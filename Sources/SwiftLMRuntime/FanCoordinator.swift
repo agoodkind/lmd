@@ -15,6 +15,9 @@ private let log = AppLogger.logger(category: "FanCoordinator")
 
 /// Configuration knobs for ``FanCoordinator``.
 public struct FanCoordinatorConfig: Sendable {
+  public static let defaultActivePriority = 50
+  public static let defaultCoolingPriority = 20
+
   /// Fan indices to drive. Empty = observe only.
   public let fanIndices: [Int]
   /// Temperature-to-RPM curve used during the cooling state.
@@ -51,13 +54,9 @@ public struct FanCoordinatorConfig: Sendable {
   public let rampMinSecondsBetweenChanges: TimeInterval
   /// When SMC max RPM cannot be read, use this value as the recorded max.
   public let fallbackMaxRpm: Int
-  /// smcd priority used while the coordinator is in `.active`. Matches
-  /// `SMCDPriority.llmActive`. Preempts fancurveagent's curve output.
+  /// Priority for fan writes during active inference.
   public let activePriority: Int
-  /// smcd priority used while the coordinator is in `.cooling` (both hold
-  /// and ramp down). Matches `SMCDPriority.llmCooling`. Stays above
-  /// fancurveagent normal priority but lets user boost (priority 50)
-  /// preempt during cooling.
+  /// Priority for fan writes during cooldown, including hold and ramp down.
   public let coolingPriority: Int
 
   public init(
@@ -79,8 +78,8 @@ public struct FanCoordinatorConfig: Sendable {
     activeFullBlastTempC: Double = 75,
     rampMinSecondsBetweenChanges: TimeInterval = 0.5,
     fallbackMaxRpm: Int = 9_000,
-    activePriority: Int = 50,
-    coolingPriority: Int = 20
+    activePriority: Int = FanCoordinatorConfig.defaultActivePriority,
+    coolingPriority: Int = FanCoordinatorConfig.defaultCoolingPriority
   ) {
     self.fanIndices = fanIndices
     self.curve = curve
