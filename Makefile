@@ -68,8 +68,9 @@ SWIFT_MK_RELEASE_BUILD_CMD := $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release
 
 include bootstrap.mk
 
-# Quality scans require fresh Swift index records instead of compiler result replays.
-lint check lint-deadcode build-check verify-quality: SWIFT_MK_SWIFTPM_COMPILE_CACHE_ENABLED := NO
+# Quality scans that invoke Periphery require fresh Swift index records instead of
+# compiler result replays. verify-quality skips deadcode, so it keeps the compile cache.
+lint check lint-deadcode build-check: SWIFT_MK_SWIFTPM_COMPILE_CACHE_ENABLED := NO
 
 .PHONY: toolchain preflight debug test-integration test-tools list-tests maintenance-build maintenance-test install-debug \
         uninstall run-serve run-tui run-bench stop-serve start-serve restart-serve \
@@ -95,7 +96,8 @@ toolchain:
 	@"$(SWIFT_MK_BIN)" toolchain version
 
 preflight:
-	@$(LMD_DEV) preflight
+	@"$(SWIFT_MK_BIN)" toolchain version
+	@"$(SWIFT_MK_BIN)" toolchain download-component MetalToolchain
 
 debug:
 	@$(LMD_DEV) debug
@@ -106,7 +108,7 @@ test-integration:
 test verify-test: test-tools
 
 test-tools: swift-mk-bin
-	@SWIFT_TEST_CMD='swift test $(LMD_MAINTENANCE_SWIFTPM_ARGS) --package-path Tools --filter "ServiceProbeTests|LMDMaintenanceTests"' "$(SWIFT_MK_BIN)" test
+	@SWIFT_TEST_CMD='"$(SWIFT_MK_BIN)" toolchain swiftpm test --package-path Tools --filter ServiceProbeTests' "$(SWIFT_MK_BIN)" test
 
 list-tests: swift-mk-bin
 	@SWIFT_TEST_CMD='swift test $(LMD_MAINTENANCE_SWIFTPM_ARGS) list --skip-build --disable-swift-testing' "$(SWIFT_MK_BIN)" test
