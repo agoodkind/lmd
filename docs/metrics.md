@@ -19,7 +19,7 @@ canonical; fix the document.
 ## Endpoints
 
 All routes are registered in `registerRoutes` in
-`Sources/lmd-serve/SwiftLMD.swift` and served on `LMD_HOST:LMD_PORT`
+`Sources/lmd-serve/SwiftLMD.swift` and served at the address in `config.toml`
 (`localhost:5400` by default).
 
 | Route | Method | Returns |
@@ -241,10 +241,8 @@ environments without Metal (see `docs/configuration.md`).
 
 `GET /metrics` renders the merged snapshot as Prometheus text
 (`Sources/SwiftLMMetrics/PrometheusExposition.swift`), content type
-`text/plain; version=0.0.4`. The route exists only when the broker
-environment sets `LMD_ENABLE_PROMETHEUS_METRICS` or `LMD_ENABLE_METRICS` to
-`1` or `true`. These are diagnostic switches read where used, not part of the
-fail-fast `BrokerConfig` seam.
+`text/plain; version=0.0.4`. Set `prometheus_metrics = true` under `[broker]`
+in `config.toml` to enable the route.
 
 Counters and gauges render natively. Each histogram renders as a `summary`
 with five suffixed series carrying the accumulator fields: `_count`, `_sum`,
@@ -274,7 +272,7 @@ endpoint degrades to no export rather than failing startup.
 
 Thermal, battery, and power time series are a separate plane from metrics and
 logs. The sampler writes one JSON object per line to `memory.jsonl` under
-`LMD_DATA_DIR`, every `LMD_SAMPLE_INTERVAL` seconds (see
+the configured `data_dir` every `sample_interval` seconds (see
 `docs/configuration.md`). Each sample
 (`Sources/SwiftLMMonitor/SensorSampler.swift`) carries:
 

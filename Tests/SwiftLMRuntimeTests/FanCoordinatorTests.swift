@@ -29,6 +29,29 @@ final class FanCurveTests: XCTestCase {
 }
 
 final class ActivityFloorTests: XCTestCase {
+  func testTOMLFanPolicyOverridesDefaults() throws {
+    let config = try FanCoordinatorConfig.load(
+      from: Data(
+        """
+        [fan]
+        active_priority = 70
+        full_blast_rpm = 9000
+        [fan.activity]
+        gpu = [{ percent = 50, rpm = 6000 }]
+        """.utf8))
+    expect(config.activePriority) == 70
+    expect(config.coolingPriority) == 20
+    expect(config.fullBlastRpm) == 9_000
+    let floor = activityFloorRpm(
+      cpuPercent: 0,
+      gpuPercent: 60,
+      pressureFreePct: 100,
+      llmActive: false,
+      policy: config.activity
+    )
+    expect(floor) == 6_000
+  }
+
   func testGPULoadRaisesFloor() {
     let floor = activityFloorRpm(
       cpuPercent: 0, gpuPercent: 85,

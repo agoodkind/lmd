@@ -22,8 +22,8 @@ struct LMDBenchCommand: ParsableCommand {
     aliases: ["benchmark", "lmd-bench"]
   )
 
-  mutating func run() {
+  mutating func run() throws {
     log.notice("bench.tool_started")
-    LMDBenchTool.run()
+    try LMDBenchTool.run()
   }
 }

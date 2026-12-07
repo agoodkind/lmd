@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import BrokerConfigKeys
 import Foundation
 
 private let log = AppLogger.logger(category: "FanCoordinator")
@@ -14,7 +15,7 @@ private let log = AppLogger.logger(category: "FanCoordinator")
 // MARK: - Configuration
 
 /// Configuration knobs for ``FanCoordinator``.
-public struct FanCoordinatorConfig: Sendable {
+public struct FanCoordinatorConfig: Decodable, Sendable {
   public static let defaultActivePriority = 50
   public static let defaultCoolingPriority = 20
 
@@ -58,6 +59,8 @@ public struct FanCoordinatorConfig: Sendable {
   public let activePriority: Int
   /// Priority for fan writes during cooldown, including hold and ramp down.
   public let coolingPriority: Int
+  public let fullBlastRpm: Int
+  public let activity: FanActivityPolicy
 
   public init(
     fanIndices: [Int] = [0, 1],
@@ -79,7 +82,9 @@ public struct FanCoordinatorConfig: Sendable {
     rampMinSecondsBetweenChanges: TimeInterval = 0.5,
     fallbackMaxRpm: Int = 9_000,
     activePriority: Int = FanCoordinatorConfig.defaultActivePriority,
-    coolingPriority: Int = FanCoordinatorConfig.defaultCoolingPriority
+    coolingPriority: Int = FanCoordinatorConfig.defaultCoolingPriority,
+    fullBlastRpm: Int = 10_000,
+    activity: FanActivityPolicy = .init()
   ) {
     self.fanIndices = fanIndices
     self.curve = curve
@@ -101,6 +106,97 @@ public struct FanCoordinatorConfig: Sendable {
     self.fallbackMaxRpm = fallbackMaxRpm
     self.activePriority = activePriority
     self.coolingPriority = coolingPriority
+    self.fullBlastRpm = fullBlastRpm
+    self.activity = activity
+  }
+
+  public static func load(from data: Data) throws -> FanCoordinatorConfig {
+    let file = try LMDConfigFile.decode(FanConfigFile.self, from: data)
+    return file.fan ?? .init()
+  }
+
+  private struct FanConfigFile: Decodable {
+    let fan: FanCoordinatorConfig?
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case fanIndices = "fan_indices"
+    case curve
+    case rampUpMinDelta = "ramp_up_min_delta"
+    case rampDownMinDelta = "ramp_down_min_delta"
+    case minSecondsBetweenChanges = "min_seconds_between_changes"
+    case coolOffMaxSeconds = "cool_off_max_seconds"
+    case coolOffTempC = "cool_off_temp_c"
+    case loadEmaAlpha = "load_ema_alpha"
+    case tempEmaAlpha = "temp_ema_alpha"
+    case emergencyTempC = "emergency_temp_c"
+    case startupBaselineRpm = "startup_baseline_rpm"
+    case releaseBaselineRpm = "release_baseline_rpm"
+    case activeRampDuration = "active_ramp_duration"
+    case holdSeconds = "hold_seconds"
+    case coolingRampDownSeconds = "cooling_ramp_down_seconds"
+    case activeFullBlastTempC = "active_full_blast_temp_c"
+    case rampMinSecondsBetweenChanges = "ramp_min_seconds_between_changes"
+    case fallbackMaxRpm = "fallback_max_rpm"
+    case activePriority = "active_priority"
+    case coolingPriority = "cooling_priority"
+    case fullBlastRpm = "full_blast_rpm"
+    case activity
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    let defaults = FanCoordinatorConfig()
+    func resolve<Value: Decodable>(_ key: CodingKeys, _ fallback: Value) throws -> Value {
+      try values.decodeIfPresent(Value.self, forKey: key) ?? fallback
+    }
+    try self.init(
+      fanIndices: resolve(.fanIndices, defaults.fanIndices),
+      curve: resolve(.curve, defaults.curve),
+      rampUpMinDelta: resolve(.rampUpMinDelta, defaults.rampUpMinDelta),
+      rampDownMinDelta: resolve(.rampDownMinDelta, defaults.rampDownMinDelta),
+      minSecondsBetweenChanges: resolve(
+        .minSecondsBetweenChanges, defaults.minSecondsBetweenChanges),
+      coolOffMaxSeconds: resolve(.coolOffMaxSeconds, defaults.coolOffMaxSeconds),
+      coolOffTempC: resolve(.coolOffTempC, defaults.coolOffTempC),
+      loadEmaAlpha: resolve(.loadEmaAlpha, defaults.loadEmaAlpha),
+      tempEmaAlpha: resolve(.tempEmaAlpha, defaults.tempEmaAlpha),
+      emergencyTempC: resolve(.emergencyTempC, defaults.emergencyTempC),
+      startupBaselineRpm: resolve(.startupBaselineRpm, defaults.startupBaselineRpm),
+      releaseBaselineRpm: resolve(.releaseBaselineRpm, defaults.releaseBaselineRpm),
+      activeRampDuration: resolve(.activeRampDuration, defaults.activeRampDuration),
+      holdSeconds: resolve(.holdSeconds, defaults.holdSeconds),
+      coolingRampDownSeconds: resolve(.coolingRampDownSeconds, defaults.coolingRampDownSeconds),
+      activeFullBlastTempC: resolve(.activeFullBlastTempC, defaults.activeFullBlastTempC),
+      rampMinSecondsBetweenChanges: resolve(
+        .rampMinSecondsBetweenChanges, defaults.rampMinSecondsBetweenChanges),
+      fallbackMaxRpm: resolve(.fallbackMaxRpm, defaults.fallbackMaxRpm),
+      activePriority: resolve(.activePriority, defaults.activePriority),
+      coolingPriority: resolve(.coolingPriority, defaults.coolingPriority),
+      fullBlastRpm: resolve(.fullBlastRpm, defaults.fullBlastRpm),
+      activity: resolve(.activity, defaults.activity)
+    )
+    let intervals = [
+      minSecondsBetweenChanges, coolOffMaxSeconds, activeRampDuration,
+      holdSeconds, coolingRampDownSeconds, rampMinSecondsBetweenChanges,
+    ]
+    let rpmValues =
+      [
+        rampUpMinDelta, rampDownMinDelta, startupBaselineRpm,
+        releaseBaselineRpm, fallbackMaxRpm, fullBlastRpm,
+      ] + curve.map(\.rpm)
+    guard intervals.allSatisfy({ $0.isFinite && $0 >= 0 }),
+      [coolOffTempC, emergencyTempC, activeFullBlastTempC].allSatisfy(\.isFinite),
+      [loadEmaAlpha, tempEmaAlpha].allSatisfy({ (0...1).contains($0) }),
+      fanIndices.allSatisfy({ $0 >= 0 }),
+      Set(fanIndices).count == fanIndices.count,
+      rpmValues.allSatisfy({ (0...Int(Int32.max)).contains($0) }),
+      curve.map(\.tempC).allSatisfy(\.isFinite),
+      zip(curve, curve.dropFirst()).allSatisfy({ $0.tempC < $1.tempC })
+    else {
+      throw DecodingError.dataCorrupted(
+        .init(codingPath: decoder.codingPath, debugDescription: "Invalid fan policy"))
+    }
   }
 
   public static let defaultCurve: [FanCurvePoint] = [
@@ -114,10 +210,17 @@ public struct FanCoordinatorConfig: Sendable {
   ]
 }
 
+// MARK: - FanCurvePoint
+
 /// One (temperature, RPM) knee in the fan curve.
-public struct FanCurvePoint: Sendable, Equatable {
+public struct FanCurvePoint: Decodable, Sendable, Equatable {
   public let tempC: Double
   public let rpm: Int
+
+  private enum CodingKeys: String, CodingKey {
+    case tempC = "temp_c"
+    case rpm
+  }
   public init(tempC: Double, rpm: Int) {
     self.tempC = tempC
     self.rpm = rpm
@@ -163,44 +266,116 @@ public struct FanInputs: Sendable {
 
 // MARK: - Activity-derived floor
 
+public struct FanLoadFloor: Decodable, Sendable {
+  public let percent: Double
+  public let rpm: Int
+
+  public init(percent: Double, rpm: Int) {
+    self.percent = percent
+    self.rpm = rpm
+  }
+}
+
+// MARK: - FanActivityPolicy
+
+public struct FanActivityPolicy: Decodable, Sendable {
+  public let cpu: [FanLoadFloor]
+  public let gpu: [FanLoadFloor]
+  public let pressure: [FanLoadFloor]
+  public let inferenceGPU: [FanLoadFloor]
+
+  private static let percent70 = 70.0
+  private static let rpm4200 = 4_200
+  private static let percent40 = 40.0
+  private static let rpm3500 = 3_500
+  private static let percent80 = 80.0
+  private static let rpm4500 = 4_500
+  private static let percent50 = 50.0
+  private static let rpm3800 = 3_800
+  private static let percent25 = 25.0
+  private static let rpm3200 = 3_200
+  private static let percent10 = 10.0
+  private static let rpm5800 = 5_800
+  private static let rpm5000 = 5_000
+  private static let idlePercent = 0.0
+
+  public static let defaultCpu: [FanLoadFloor] = [
+    .init(percent: percent70, rpm: rpm4200),
+    .init(percent: percent40, rpm: rpm3500),
+  ]
+
+  public static let defaultGpu: [FanLoadFloor] = [
+    .init(percent: percent80, rpm: rpm4500),
+    .init(percent: percent50, rpm: rpm3800),
+    .init(percent: percent25, rpm: rpm3200),
+  ]
+
+  public static let defaultPressure: [FanLoadFloor] = [
+    .init(percent: percent10, rpm: rpm4500),
+    .init(percent: percent25, rpm: rpm3800),
+  ]
+
+  public static let defaultInferenceGPU: [FanLoadFloor] = [
+    .init(percent: percent50, rpm: rpm5800),
+    .init(percent: percent25, rpm: rpm5000),
+    .init(percent: idlePercent, rpm: rpm4200),
+  ]
+
+  public init(
+    cpu: [FanLoadFloor] = FanActivityPolicy.defaultCpu,
+    gpu: [FanLoadFloor] = FanActivityPolicy.defaultGpu,
+    pressure: [FanLoadFloor] = FanActivityPolicy.defaultPressure,
+    inferenceGPU: [FanLoadFloor] = FanActivityPolicy.defaultInferenceGPU
+  ) {
+    self.cpu = cpu
+    self.gpu = gpu
+    self.pressure = pressure
+    self.inferenceGPU = inferenceGPU
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case cpu, gpu, pressure
+    case inferenceGPU = "inference_gpu"
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    let defaults = FanActivityPolicy()
+    self.cpu = try values.decodeIfPresent([FanLoadFloor].self, forKey: .cpu) ?? defaults.cpu
+    self.gpu = try values.decodeIfPresent([FanLoadFloor].self, forKey: .gpu) ?? defaults.gpu
+    self.pressure =
+      try values.decodeIfPresent([FanLoadFloor].self, forKey: .pressure) ?? defaults.pressure
+    self.inferenceGPU =
+      try values.decodeIfPresent([FanLoadFloor].self, forKey: .inferenceGPU)
+      ?? defaults.inferenceGPU
+    guard
+      (cpu + gpu + pressure + inferenceGPU).allSatisfy({ point in
+        (0...100).contains(point.percent) && (0...Int(Int32.max)).contains(point.rpm)
+      })
+    else {
+      throw DecodingError.dataCorrupted(
+        .init(codingPath: decoder.codingPath, debugDescription: "Invalid fan activity threshold"))
+    }
+  }
+}
+
 /// Maps activity signals to a minimum RPM that preempts thermal rise.
 public func activityFloorRpm(
   cpuPercent: Double,
   gpuPercent: Double,
   pressureFreePct: Int,
-  llmActive: Bool
+  llmActive: Bool,
+  policy: FanActivityPolicy = .init()
 ) -> Int {
-  var floor = 0
-  if gpuPercent >= 80 {
-    floor = max(floor, 4_500)
-  } else if gpuPercent >= 50 {
-    floor = max(floor, 3_800)
-  } else if gpuPercent >= 25 {
-    floor = max(floor, 3_200)
-  }
-
-  if cpuPercent >= 70 {
-    floor = max(floor, 4_200)
-  } else if cpuPercent >= 40 {
-    floor = max(floor, 3_500)
-  }
-
-  if pressureFreePct <= 10 {
-    floor = max(floor, 4_500)
-  } else if pressureFreePct <= 25 {
-    floor = max(floor, 3_800)
-  }
-
-  if llmActive {
-    if gpuPercent >= 50 {
-      floor = max(floor, 5_800)
-    } else if gpuPercent >= 25 {
-      floor = max(floor, 5_000)
-    } else {
-      floor = max(floor, 4_200)
-    }
-  }
-  return floor
+  let cpu = policy.cpu.filter { cpuPercent >= $0.percent }.map(\.rpm).max() ?? 0
+  let gpu = policy.gpu.filter { gpuPercent >= $0.percent }.map(\.rpm).max() ?? 0
+  let pressure =
+    policy.pressure.filter { Double(pressureFreePct) <= $0.percent }.map(\.rpm).max() ?? 0
+  let inference =
+    llmActive
+    ? policy.inferenceGPU.filter { gpuPercent >= $0.percent }.map(\.rpm).max() ?? 0
+    : 0
+  return max(cpu, gpu, pressure, inference)
 }
 
 // MARK: - Linear interpolation across the curve
@@ -522,7 +697,7 @@ public final class FanCoordinator: @unchecked Sendable {
       let targetRpm: Int
       if self.state == .active {
         if emergency || hotEnoughForFullBlast {
-          targetRpm = 10_000
+          targetRpm = self.config.fullBlastRpm
         } else if let rampStart = activeRampStartedAt,
           now.timeIntervalSince(rampStart) < self.config.activeRampDuration
         {
@@ -629,7 +804,8 @@ public final class FanCoordinator: @unchecked Sendable {
       cpuPercent: smoothCpuPct,
       gpuPercent: smoothGpuPct,
       pressureFreePct: inputs.pressureFreePct,
-      llmActive: true
+      llmActive: true,
+      policy: self.config.activity
     )
     log.debug(
       "fan.active_target_calc max_smooth_temp=\(maxSmoothTemp, privacy: .public) temp_rpm=\(tempRpm, privacy: .public) floor_rpm=\(floorRpm, privacy: .public)"
@@ -644,7 +820,8 @@ public final class FanCoordinator: @unchecked Sendable {
       cpuPercent: smoothCpuPct,
       gpuPercent: smoothGpuPct,
       pressureFreePct: inputs.pressureFreePct,
-      llmActive: false
+      llmActive: false,
+      policy: self.config.activity
     )
     log.debug(
       "fan.steady_target_calc max_smooth_temp=\(maxSmoothTemp, privacy: .public) temp_rpm=\(tempRpm, privacy: .public) floor_rpm=\(floorRpm, privacy: .public)"

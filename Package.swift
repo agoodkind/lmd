@@ -33,6 +33,7 @@ let package = Package(
     .library(name: "BrokerConfigKeys", targets: ["BrokerConfigKeys"]),
   ],
   dependencies: [
+    .package(url: "https://github.com/dduan/TOMLDecoder.git", exact: "0.4.5"),
     .package(url: "https://github.com/apple/swift-argument-parser", from: "1.7.0"),
     .package(url: "https://github.com/hummingbird-project/hummingbird", from: "2.22.0"),
     .package(url: "https://github.com/apple/swift-nio-transport-services.git", from: "1.23.0"),
@@ -72,7 +73,7 @@ let package = Package(
     ),
     .target(
       name: "BrokerConfigKeys",
-      dependencies: [],
+      dependencies: ["AppLogger", .product(name: "TOMLDecoder", package: "TOMLDecoder")],
       path: "Sources/BrokerConfigKeys",
       swiftSettings: strictConcurrency
     ),
@@ -146,6 +147,7 @@ let package = Package(
       name: "SwiftLMRuntime",
       dependencies: [
         "AppLogger",
+        "BrokerConfigKeys",
         "SwiftLMCore",
         "SwiftLMTrace",
         "SwiftLMHostProtocol",
@@ -180,7 +182,9 @@ let package = Package(
     ),
     .target(
       name: "LMDBenchTool",
-      dependencies: ["AppLogger", "SwiftLMBackend", "SwiftLMRuntime", "SwiftLMMonitor"],
+      dependencies: [
+        "AppLogger", "BrokerConfigKeys", "SwiftLMBackend", "SwiftLMRuntime", "SwiftLMMonitor",
+      ],
       path: "Sources/lmd-bench",
       swiftSettings: [.swiftLanguageMode(.v5)]
     ),
@@ -214,6 +218,7 @@ let package = Package(
       dependencies: [
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         "AppLogger",
+        "LMDServeSupport",
         "SwiftLMCore",
         "SwiftLMRuntime",
         "SwiftLMControl",
@@ -254,6 +259,7 @@ let package = Package(
         "SwiftLMHostProtocol",
         "LMDServeSupport",
         .product(name: "Hummingbird", package: "hummingbird"),
+        .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
         .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
         .product(name: "HuggingFace", package: "swift-huggingface"),
       ],

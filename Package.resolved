@@ -1,5 +1,5 @@
 {
-  "originHash" : "0fbc0feebcbf9c27ba033c9c9ae15f986ae6922a5166236006ec54edcec540cf",
+  "originHash" : "f80c187b8658d6ab1d585ca3e3cfb9e639d3037d7450016f5e95ac8176e4c76f",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -402,6 +402,15 @@
       "state" : {
         "revision" : "2f573f73af5e768d90847dce20c97fa9535d7164",
         "version" : "1.99.1"
+      }
+    },
+    {
+      "identity" : "tomldecoder",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/dduan/TOMLDecoder.git",
+      "state" : {
+        "revision" : "a2bbd2796fe3064e107de18cb56031052c4fa899",
+        "version" : "0.4.5"
       }
     },
     {

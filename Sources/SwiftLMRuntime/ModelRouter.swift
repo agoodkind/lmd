@@ -171,7 +171,7 @@ public actor ModelRouter {
   /// Reserved waiter key for memory-admission waiters, distinct from any model id.
   private static let admissionWaiterKey = "\u{0}admission"
   /// Most admission waiters parked at once before new ones are refused immediately.
-  private static let maxAdmissionWaiters = 256
+  private let maxAdmissionWaiters: Int
   public let chatMaxConcurrency: Int?
   /// The live embedding concurrency cap. Lowered by the battery throttle and
   /// restored to `configuredEmbeddingMaxConcurrency` when it releases.
@@ -226,6 +226,7 @@ public actor ModelRouter {
     settleIntervalMillis: UInt64 = 250,
     preemptCooldownMillis: UInt64 = 5_000,
     requestWaitTimeoutMillis: UInt64 = 120_000,
+    maxAdmissionWaiters: Int = 256,
     eventSink: @escaping @Sendable (RouterLifecycleEvent) -> Void = { _ in }
   ) {
     self.reserveBytes = max(0, reserveBytes)
@@ -234,6 +235,7 @@ public actor ModelRouter {
     self.settleIntervalNanos = settleIntervalMillis * Self.nanosecondsPerMillisecond
     self.preemptCooldownNanos = preemptCooldownMillis * Self.nanosecondsPerMillisecond
     self.queueTimeoutNanos = requestWaitTimeoutMillis * Self.nanosecondsPerMillisecond
+    self.maxAdmissionWaiters = maxAdmissionWaiters
     self.spawner = spawner
     self.chatMaxConcurrency = positiveLimit(chatMaxConcurrency)
     let normalizedEmbeddingLimit = positiveLimit(embeddingMaxConcurrency)
@@ -997,7 +999,7 @@ public actor ModelRouter {
   /// second timer is introduced.
   private func waitForAdmission(priority: Int, until deadline: Date) async -> WaitOutcome {
     let parked = concurrencyWaiters[Self.admissionWaiterKey]?.count ?? 0
-    if parked >= Self.maxAdmissionWaiters {
+    if parked >= self.maxAdmissionWaiters {
       return .queueFull
     }
     return await waitForConcurrencySlot(

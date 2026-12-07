@@ -5,36 +5,15 @@
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-06-05.
 //  Copyright © 2026, all rights reserved.
 //
-//  One typed boundary for every broker configuration value. The broker reads
-//  configuration exactly once, here, through a `BrokerConfigSource`. No other
-//  startup code reads `ProcessInfo.processInfo.environment` for configuration,
-//  so replacing the env-backed source with a file-backed one later is a single
-//  change at the construction site in `SwiftLMD.main`.
-//
-//  There are no silent fallbacks: every key must be present and parseable, and
-//  a load failure names every offending key at once so the operator can fix the
-//  plist in a single pass.
+//  Resolve TOML settings against built-in defaults before validating them.
 //
 
-// `BrokerConfigKey` and the spawned-broker default environment live in the
-// dependency-free `BrokerConfigKeys` leaf so the isolated `Tools/lmd-dev`
-// package can consume them without importing this heavy module. Re-export it so
-// every existing `import LMDServeSupport` consumer keeps seeing `BrokerConfigKey`
-// unchanged.
 @_exported import BrokerConfigKeys
 import Foundation
 
 // MARK: - Source
 
-/// Supplies the raw string for a configuration key. The default reads the
-/// process environment populated by the launchd plist. A future file-backed
-/// source conforms to the same protocol; switching is one line where the source
-/// is constructed.
-///
-/// `raw` returns `nil` only when the key is genuinely absent. A present but
-/// empty value is returned as the empty string so the loader can distinguish
-/// "undefined" (an error) from "defined as blank" (meaningful for
-/// auto-capable keys such as `promptCacheMaxTokens`).
+/// Supplies raw settings and distinguishes missing values from blank values.
 public protocol BrokerConfigSource: Sendable {
   func raw(_ key: BrokerConfigKey) -> String?
 }
@@ -54,9 +33,7 @@ public struct EnvironmentConfigSource: BrokerConfigSource {
 
 // MARK: - Error
 
-/// Aggregated configuration failure. Carries one problem per offending key so
-/// the broker can report every missing or invalid value in a single startup
-/// error rather than failing one key at a time.
+/// Reports all invalid broker settings together.
 public struct BrokerConfigError: Error, CustomStringConvertible {
   public struct Problem: Sendable {
     public let key: BrokerConfigKey
@@ -69,7 +46,7 @@ public struct BrokerConfigError: Error, CustomStringConvertible {
   public var description: String {
     let lines = problems.map { problem -> String in
       let shown = problem.raw.map { "\"\($0)\"" } ?? "<undefined>"
-      return "  \(problem.key.rawValue) (\(shown)): \(problem.reason)"
+      return "  \(problem.key.tomlKey) (\(shown)): \(problem.reason)"
     }
     return "broker configuration is invalid:\n" + lines.joined(separator: "\n")
   }
@@ -77,9 +54,8 @@ public struct BrokerConfigError: Error, CustomStringConvertible {
 
 // MARK: - Config
 
-/// The fully resolved, typed broker configuration. Built once at startup from a
-/// `BrokerConfigSource`; every field is concrete and validated.
-public struct BrokerConfig: Sendable {
+/// The validated broker settings for startup or reload.
+public struct BrokerConfig: Equatable, Sendable {
   public let host: String
   public let bindHost: String
   public let port: Int
@@ -104,14 +80,34 @@ public struct BrokerConfig: Sendable {
   /// When true, AC power in High Power energy mode lifts the battery hard stop.
   public let batteryHighPowerOverride: Bool
   public let disableXPC: Bool
-  public let idleMinutes: Int
-  public let embeddingIdleMinutes: Int
+  public private(set) var idleMinutes: Int
+  public private(set) var embeddingIdleMinutes: Int
   public let dataDir: String
   public let sampleInterval: Double
-  public let promptCacheEnabled: Bool
+  public let admissionMaxWaiters: Int
+  public let admissionWaitMillis: Int
+  public let evictionSettleAttempts: Int
+  public let evictionSettleMillis: Int
+  public let preemptionCooldownMillis: Int
+  public let idleSweepSeconds: Int
+  public let hostShutdownSeconds: Int
+  public let macmonPort: Int
+  public let macmonBinary: String?
+  public let prometheusMetrics: Bool
+  public let powerSampleSeconds: Int
+  public private(set) var promptCacheEnabled: Bool
   /// `nil` means "auto" (the broker chooses), defined explicitly by leaving
   /// `LMD_PROMPT_CACHE_MAX_TOKENS` blank in the plist.
-  public let promptCacheMaxTokens: Int?
+  public private(set) var promptCacheMaxTokens: Int?
+
+  public func canApplyLive(_ next: BrokerConfig) -> Bool {
+    var candidate = next
+    candidate.idleMinutes = idleMinutes
+    candidate.embeddingIdleMinutes = embeddingIdleMinutes
+    candidate.promptCacheEnabled = promptCacheEnabled
+    candidate.promptCacheMaxTokens = promptCacheMaxTokens
+    return candidate == self
+  }
 
   private static let gigabyte: Int64 = 1_073_741_824
   /// Conservative prompt-token ceiling used when the prompt cache is disabled
@@ -171,7 +167,7 @@ public struct BrokerConfig: Sendable {
       guard let text = requireString(key) else {
         return nil
       }
-      guard let value = Double(text) else {
+      guard let value = Double(text), value.isFinite else {
         record(key, text, "must be a number")
         return nil
       }
@@ -228,12 +224,12 @@ public struct BrokerConfig: Sendable {
     if let throttlePct, let mildPct, mildPct <= throttlePct {
       record(
         .batteryMildPct, String(mildPct),
-        "must be greater than LMD_BATTERY_THROTTLE_PCT (\(throttlePct))")
+        "must be greater than \(BrokerConfigKey.batteryThrottlePct.tomlKey) (\(throttlePct))")
     }
     if let mildPct, let resumePct, mildPct >= resumePct {
       record(
         .batteryMildPct, String(mildPct),
-        "must be less than LMD_BATTERY_RESUME_PCT (\(resumePct))")
+        "must be less than \(BrokerConfigKey.batteryResumePct.tomlKey) (\(resumePct))")
     }
     let batteryHighPowerOverrideValue = requireBool(.batteryHighPowerOverride)
     let disableXPC = requireBool(.disableXPC)
@@ -241,6 +237,18 @@ public struct BrokerConfig: Sendable {
     let embeddingIdleMinutes = requireInt(.embeddingIdleMinutes, min: 0)
     let dataDir = requireString(.dataDir)
     let sampleInterval = requireDouble(.sampleInterval, min: 0.1)
+    let admissionMaxWaitersValue = requireInt(.admissionMaxWaiters, min: 1, max: Int(Int32.max))
+    let admissionWaitMillisValue = requireInt(.admissionWaitMillis, min: 1, max: Int(Int32.max))
+    let evictionSettleAttemptsValue = requireInt(
+      .evictionSettleAttempts, min: 1, max: Int(Int32.max))
+    let evictionSettleMillisValue = requireInt(.evictionSettleMillis, min: 0, max: Int(Int32.max))
+    let preemptionCooldownMillisValue = requireInt(
+      .preemptionCooldownMillis, min: 0, max: Int(Int32.max))
+    let idleSweepSecondsValue = requireInt(.idleSweepSeconds, min: 1, max: Int(Int32.max))
+    let hostShutdownSecondsValue = requireInt(.hostShutdownSeconds, min: 1, max: Int(Int32.max))
+    let macmonPortValue = requireInt(.macmonPort, min: 1, max: Int(UInt16.max))
+    let powerSampleSecondsValue = requireInt(.powerSampleSeconds, min: 1, max: Int(Int32.max))
+    let prometheusMetricsValue = requireBool(.prometheusMetrics)
     let promptCacheEnabled = requireBool(.promptCacheEnabled)
 
     // An auto-capable key must be defined (present), but a blank value is the
@@ -274,7 +282,7 @@ public struct BrokerConfig: Sendable {
     }
 
     func positiveDouble(_ text: String) -> Double? {
-      guard let value = Double(text), value > 0 else {
+      guard let value = Double(text), value.isFinite, value > 0 else {
         return nil
       }
       return value
@@ -290,7 +298,7 @@ public struct BrokerConfig: Sendable {
       record(
         .embedSliceMaxTokens,
         String(embedSliceTokensValue),
-        "must not exceed the explicit LMD_EMBED_BATCH_TOKEN_BUDGET value of \(budget)")
+        "must not exceed \(BrokerConfigKey.embedBatchTokenBudget.tomlKey) (\(budget))")
     }
     let promptCacheMaxTokensValue = autoOrParsed(
       .promptCacheMaxTokens,
@@ -321,6 +329,16 @@ public struct BrokerConfig: Sendable {
       let embeddingIdleMinutes,
       let dataDir,
       let sampleInterval,
+      let admissionMaxWaitersValue,
+      let admissionWaitMillisValue,
+      let evictionSettleAttemptsValue,
+      let evictionSettleMillisValue,
+      let preemptionCooldownMillisValue,
+      let idleSweepSecondsValue,
+      let hostShutdownSecondsValue,
+      let macmonPortValue,
+      let powerSampleSecondsValue,
+      let prometheusMetricsValue,
       let promptCacheEnabled
     else {
       throw BrokerConfigError(problems: problems)
@@ -349,7 +367,39 @@ public struct BrokerConfig: Sendable {
     self.embeddingIdleMinutes = embeddingIdleMinutes
     self.dataDir = dataDir
     self.sampleInterval = sampleInterval
+    self.admissionMaxWaiters = admissionMaxWaitersValue
+    self.admissionWaitMillis = admissionWaitMillisValue
+    self.evictionSettleAttempts = evictionSettleAttemptsValue
+    self.evictionSettleMillis = evictionSettleMillisValue
+    self.preemptionCooldownMillis = preemptionCooldownMillisValue
+    self.idleSweepSeconds = idleSweepSecondsValue
+    self.hostShutdownSeconds = hostShutdownSecondsValue
+    self.macmonPort = macmonPortValue
+    self.macmonBinary = source.raw(.macmonBinary).flatMap { $0.isEmpty ? nil : $0 }
+    self.powerSampleSeconds = powerSampleSecondsValue
+    self.prometheusMetrics = prometheusMetricsValue
     self.promptCacheEnabled = promptCacheEnabled
     self.promptCacheMaxTokens = promptCacheMaxTokensValue
   }
+}
+
+// MARK: - TOML loading
+
+public func loadBrokerConfig(from data: Data) throws -> BrokerConfig {
+  let home = FileManager.default.homeDirectoryForCurrentUser
+  let appData = home.appendingPathComponent("Library/Application Support/io.goodkind.lmd")
+  let bin =
+    Bundle.main.executableURL?.deletingLastPathComponent()
+    ?? appData.appendingPathComponent("bin")
+  let defaults: [BrokerConfigKey: String] = [
+    .dataDir: appData.path,
+    .swiftlmBinary: bin.appendingPathComponent("swiftlm/SwiftLM").path,
+    .embeddingMaxConcurrency: "1",
+    .mlxCacheLimitGB: "",
+  ]
+  let overrides = try defaults.merging(LMDConfigFile.brokerOverrides(from: data)) { _, value in
+    value
+  }
+  let values = defaultBrokerEnvironment(overrides: overrides)
+  return try BrokerConfig(source: EnvironmentConfigSource(environment: values))
 }

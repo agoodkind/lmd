@@ -355,7 +355,7 @@ extension DevTool {
 
     // Bundle the SwiftLM chat binary and its metallib into a swiftlm/ subdirectory
     // so its default.metallib does not collide with lmd's own beside the binaries.
-    let swiftLMBinaryPath = try installSwiftLM(from: sourceDirectory, to: binDirectory)
+    _ = try installSwiftLM(from: sourceDirectory, to: binDirectory)
 
     let agentDirectory = homeDirectory().appendingPathComponent("Library/LaunchAgents")
     try fileManager.createDirectory(at: agentDirectory, withIntermediateDirectories: true)
@@ -365,7 +365,6 @@ extension DevTool {
     let rendered =
       template
       .replacingOccurrences(of: "{{LMD_SERVE_PATH}}", with: servePath)
-      .replacingOccurrences(of: "{{LMD_SWIFTLM_BINARY_PATH}}", with: swiftLMBinaryPath)
     try rendered.write(to: agentPlistURL(), atomically: true, encoding: .utf8)
     try writeLine("  wrote \(agentPlistURL().path)")
     try startServe()

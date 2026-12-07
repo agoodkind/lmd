@@ -8,7 +8,7 @@ lmd is a local inference and embedding server that speaks the OpenAI HTTP API on
 
 lmd runs models on the GPU through Apple MLX and Metal. CPU usage is therefore not the signal for whether lmd is busy. A model can be at full load while the CPU sits near idle. To judge lmd, read its own state, described below, rather than CPU.
 
-The interface and port come from `LMD_HOST` and `LMD_PORT`. This guide uses the default `localhost:5400`.
+`config.toml` sets the interface and port. This guide uses the default `localhost:5400`.
 
 ## Reach lmd
 
@@ -75,19 +75,19 @@ The field-by-field reference for every metric, phase, and trace attribute lives 
 lmd can push its telemetry to external systems. Both are off by default:
 
 - **OpenTelemetry**: set `OTEL_EXPORTER_OTLP_ENDPOINT` to export metrics and per-request spans to an OTLP collector. Each process identifies as `service.name` (`lmd-serve` or `lmd-model-host`) with `service.instance.id` set to its metrics source.
-- **Prometheus**: set `LMD_ENABLE_PROMETHEUS_METRICS` (or `LMD_ENABLE_METRICS`) to serve Prometheus text at `GET /metrics`. Histograms render as summaries, not buckets.
+- **Prometheus**: enable `prometheus_metrics` in the broker configuration to serve Prometheus text at `GET /metrics`.
 
-lmd also samples thermal, battery, and power to `memory.jsonl` under `LMD_DATA_DIR`. See [docs/metrics.md](metrics.md) for the export contracts and the sensor field set.
+lmd writes temperature, battery, and power samples to `memory.jsonl` in the configured data directory. [Metrics reference](metrics.md)
 
 ## Handle a refusal or slowdown
 
 Each state below has a cause and a recovery. Recognize the symptom, then apply the fix.
 
-- **Battery pause.** lmd paused inference to preserve battery. New chat and embedding requests return HTTP `503` with `{"error":{"type":"service_paused","message":"service paused to preserve battery (battery)"}}`, and in-flight requests drain. lmd resumes once charge climbs back to `LMD_BATTERY_RESUME_PCT`. It also resumes immediately when on AC power in the macOS High Power energy mode, unless `LMD_BATTERY_HIGHPOWER_OVERRIDE` is disabled.
+- **Battery pause.** lmd paused inference to preserve battery. New chat and embedding requests return HTTP `503` with `{"error":{"type":"service_paused","message":"service paused to preserve battery (battery)"}}`, and active requests drain. lmd resumes when the charge meets `battery_resume_pct`. With `battery_highpower_override` enabled, lmd also resumes on AC power in macOS High Power Mode.
 - **Slower embeddings on battery.** In a mild battery band, lmd paces embedding requests and leaves chat untouched. Connect power to lift the pacing.
 - **Wrong model kind.** A chat request against an embedding id, or the reverse, returns HTTP `400`. Call `/v1/models` and pick an id whose `kind` matches the request.
-- **Model unloaded after idle.** A model unloads after `LMD_IDLE_MINUTES` (chat) or `LMD_EMBEDDING_IDLE_MINUTES` (embedding). The next request reloads it, so the first call after idle is slower.
-- **Not enough free memory.** lmd admits a model load only while `LMD_RESERVE_GB` stays free. Free memory, or unload another model.
+- **Model unloaded after idle.** lmd uses `idle_minutes` for chat models and `embedding_idle_minutes` for embedding models. The first request after an idle unload waits for the model to load.
+- Free memory or unload another model if loading would take free memory below the configured `reserve_gb`.
 
 The thresholds and every configuration key live in [docs/configuration.md](configuration.md).
 

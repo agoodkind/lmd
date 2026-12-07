@@ -35,6 +35,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   // model's preprocessor expects. nil for non-video kinds.
   private let videoSamplingFPS: Double?
   private let embeddingTuning: EmbeddingHostTuning?
+  private let shutdownSeconds: Int
 
   private let lock = NSLock()
   private var process: Process?
@@ -55,7 +56,8 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     swiftLMLogPath: String? = nil,
     contextLength: Int? = nil,
     videoSamplingFPS: Double? = nil,
-    embeddingTuning: EmbeddingHostTuning? = nil
+    embeddingTuning: EmbeddingHostTuning? = nil,
+    shutdownSeconds: Int = 5
   ) {
     self.modelID = descriptor.id
     self.sizeBytes = descriptor.sizeBytes
@@ -69,6 +71,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     self.contextLength = contextLength
     self.videoSamplingFPS = videoSamplingFPS
     self.embeddingTuning = embeddingTuning
+    self.shutdownSeconds = shutdownSeconds
   }
 
   var isRunning: Bool {
@@ -251,6 +254,10 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   }
 
   func shutdown() {
+    _ = beginShutdown()
+  }
+
+  func beginShutdown() -> Task<Void, Never>? {
     lock.lock()
     let proc = process
     session?.cancel(reason: "evicted")
@@ -259,7 +266,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     lock.unlock()
     guard let proc else {
       log.notice("host.shutdown model=\(self.modelID, privacy: .public)")
-      return
+      return nil
     }
     proc.terminate()
     // Grace window: the helper's SIGTERM handler reaps its SwiftLM child and
@@ -268,8 +275,9 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     // does not capture the non-Sendable Process.
     let pid = proc.processIdentifier
     let modelID = self.modelID
-    Task.detached {
-      let deadline = Date().addingTimeInterval(5)
+    let grace = TimeInterval(shutdownSeconds)
+    return Task {
+      let deadline = Date().addingTimeInterval(grace)
       while kill(pid, 0) == 0, Date() < deadline {
         try? await Task.sleep(nanoseconds: 100_000_000)
       }

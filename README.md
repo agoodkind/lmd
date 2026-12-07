@@ -32,11 +32,10 @@ To use and observe a running lmd from another tool or agent, see [docs/operation
 
 TODO; add doc about video 
 
-## Environment
+## Configuration
 
-Every `lmd-serve` configuration key, its type, validity, and meaning live in [docs/configuration.md](docs/configuration.md). The values ship in `deploy/io.goodkind.lmd.serve.plist.example`. The broker fails fast at startup unless every key is defined, so edit the plist (or run `make install`) rather than relying on code defaults.
+LMD loads `config.toml` from its user configuration directory. The configuration reference lists defaults, supported settings, and reload behavior. [LMD configuration](docs/configuration.md)
 
-The client-side dispatcher also reads `LMD_HOST` and `LMD_PORT` for `lmd status`, `lmd load`, `lmd unload`, etc.
 
 ## Embeddings
 
@@ -67,7 +66,7 @@ log show --predicate 'subsystem == "io.goodkind.lmd" AND category == "Broker"' -
 log show --subsystem io.goodkind.lmd --last 30m --style ndjson
 ```
 
-Data artifacts (`memory.jsonl`, bench `results/*.json`) live under `LMD_DATA_DIR` and are separate from logs. The Apple-native logging policy is codified in `AGENTS.md` §5, and `make lint` runs the shared formatting and static-analysis gates.
+Data artifacts (`memory.jsonl`, bench `results/*.json`) live under the configured data directory and are separate from logs. The Apple-native logging policy is codified in `AGENTS.md` §5, and `make lint` runs the shared formatting and static-analysis gates.
 
 ## Develop
 

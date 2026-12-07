@@ -14,6 +14,35 @@ import XCTest
 @testable import LMDServeSupport
 
 final class BrokerConfigTests: XCTestCase {
+  func testTOMLOmissionsUseProductionDefaults() throws {
+    let config = try loadBrokerConfig(
+      from: Data(
+        """
+        [broker]
+        port = 15400
+        battery_highpower_override = false
+        """.utf8))
+    expect(config.port) == 15_400
+    expect(config.batteryHighPowerOverride) == false
+    expect(config.embeddingMaxConcurrency) == 1
+    expect(config.mlxCacheLimitGB).to(beNil())
+  }
+
+  func testClassifiesLiveAndRestartChanges() throws {
+    let defaults = try loadBrokerConfig(from: Data())
+    let live = try loadBrokerConfig(from: Data("[broker]\nidle_minutes = 5".utf8))
+    let restart = try loadBrokerConfig(from: Data("[broker]\nport = 15400".utf8))
+    expect(defaults.canApplyLive(live)) == true
+    expect(defaults.canApplyLive(restart)) == false
+  }
+
+  func testRejectedTOMLReportsTheSettingAndReason() {
+    expect { try loadBrokerConfig(from: Data("[broker]\nport = -1".utf8)) }.to(
+      throwError { (error: BrokerConfigError) in
+        expect(error.description).to(contain("port (\"-1\"): must be >= 1"))
+      })
+  }
+
   /// A complete, valid environment for every key. Tests mutate a copy to
   /// exercise individual failures. This is the shared `defaultBrokerEnvironment`
   /// the smoke harness spawns the broker with, so a value that stops parsing here
@@ -109,8 +138,8 @@ final class BrokerConfigTests: XCTestCase {
         .embedBatchTokenBudget: "",
         .mlxCacheLimitGB: "",
       ]))
-    expect(config.embedBatchTokenBudget).to(beNil())
-    expect(config.mlxCacheLimitGB).to(beNil())
+    expect(config.embedBatchTokenBudget) == nil
+    expect(config.mlxCacheLimitGB) == nil
   }
 
   func testEmbedKnobsMissingKeyFailsNamingTheKey() {

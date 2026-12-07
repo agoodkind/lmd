@@ -69,18 +69,17 @@ final class SmokeRunner {
     writeLine("starting lmd-serve at \(configuration.baseURL.absoluteString)")
     let process = Process()
     process.executableURL = brokerBinary
-    process.arguments = []
-    // The broker fails fast unless every BrokerConfigKey is defined, so build a
-    // complete environment from the shared default and override only the keys the
-    // smoke run controls. Everything else takes its default from
-    // `defaultBrokerEnvironment`, the single source of truth this harness shares
-    // with the config tests.
-    var environment = ProcessInfo.processInfo.environment
+    guard let temporaryDirectory else {
+      throw ToolError.failure("Smoke run requires a temporary configuration directory")
+    }
+    let configURL = temporaryDirectory.appendingPathComponent("config.toml")
     var overrides: [BrokerConfigKey: String] = [
       .host: configuration.host,
       .port: "\(configuration.port)",
       .disableXPC: "1",
-      .dataDir: temporaryDirectory?.path ?? fileManager.temporaryDirectory.path,
+      .dataDir: temporaryDirectory.path,
+      .swiftlmBinary: "/usr/bin/true",
+      .macmonBinary: "",
     ]
     // The broker validates the SwiftLM binary is executable at boot even though
     // smoke never spawns chat, so honor a real one from the environment and
@@ -90,8 +89,8 @@ final class SmokeRunner {
     {
       overrides[.swiftlmBinary] = swiftLMBinary
     }
-    environment.merge(defaultBrokerEnvironment(overrides: overrides)) { _, new in new }
-    process.environment = environment
+    try LMDConfigFile.writeBrokerOverrides(overrides, to: configURL)
+    process.arguments = ["--config", configURL.path]
     try process.run()
     brokerProcess = process
   }

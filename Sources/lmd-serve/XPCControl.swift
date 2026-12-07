@@ -123,6 +123,10 @@ private final class SessionHandler: @unchecked Sendable {
   /// and pull), which push frames back via `session.send` from
   /// a detached Task.
   func handle(request: BrokerRequest) -> BrokerResponse? {
+    guard state.settings.beginRequest() else {
+      return .error(BrokerError(kind: .internalError, message: "Broker is restarting"))
+    }
+    defer { state.settings.endRequest() }
     switch request {
     case .health:
       return .ok
@@ -340,59 +344,63 @@ private final class SessionHandler: @unchecked Sendable {
       log.fault("xpc.pull_no_session slug=\(slug, privacy: .public)")
       return
     }
-    Task.detached { [state] in
-      let intervalState = signposter.beginInterval(
-        "xpc.pull",
-        id: signposter.makeSignpostID(),
-        "slug=\(slug, privacy: .public)"
-      )
-      defer { signposter.endInterval("xpc.pull", intervalState) }
-      log.notice("xpc.pull_started slug=\(slug, privacy: .public)")
-      var destination: String?
-      do {
-        let stream = state.downloadCoordinator.start(slug: slug)
-        for try await event in stream {
-          switch event {
-          case .started(let eventSlug, let eventDestination):
-            destination = eventDestination
-            log.notice(
-              "xpc.pull_event_started slug=\(eventSlug, privacy: .public) destination=\(eventDestination, privacy: .public)"
-            )
-          case .progress(let line):
-            log.debug(
-              "xpc.pull_event_progress slug=\(slug, privacy: .public) line=\(line, privacy: .public)"
-            )
-          }
-          do {
-            try session.send(BrokerResponse.pullEvent(event))
-          } catch {
-            log.error(
-              "xpc.pull_send_failed slug=\(slug, privacy: .public) err=\(String(describing: error), privacy: .public)"
-            )
-            return
-          }
-        }
-        guard let destination else {
-          let payload = BrokerError(
-            kind: .pullFailed,
-            message: "pull stream ended without destination"
+    state.settings.continueRequest { [self] in
+      await sendPullEvents(slug: slug, session: session)
+    }
+  }
+
+  private func sendPullEvents(slug: String, session: XPCSession) async {
+    let intervalState = signposter.beginInterval(
+      "xpc.pull",
+      id: signposter.makeSignpostID(),
+      "slug=\(slug, privacy: .public)"
+    )
+    defer { signposter.endInterval("xpc.pull", intervalState) }
+    log.notice("xpc.pull_started slug=\(slug, privacy: .public)")
+    var destination: String?
+    do {
+      let stream = state.downloadCoordinator.start(slug: slug)
+      for try await event in stream {
+        switch event {
+        case .started(let eventSlug, let eventDestination):
+          destination = eventDestination
+          log.notice(
+            "xpc.pull_event_started slug=\(eventSlug, privacy: .public) destination=\(eventDestination, privacy: .public)"
           )
-          try session.send(BrokerResponse.error(payload))
-          return
+        case .progress(let line):
+          log.debug(
+            "xpc.pull_event_progress slug=\(slug, privacy: .public) line=\(line, privacy: .public)"
+          )
         }
-        log.notice(
-          "xpc.pull_completed slug=\(slug, privacy: .public) destination=\(destination, privacy: .public)"
-        )
-        try session.send(BrokerResponse.pullCompleted(slug: slug, destination: destination))
-      } catch {
-        let payload = BrokerError(kind: .pullFailed, message: "\(error)")
         do {
-          try session.send(BrokerResponse.error(payload))
+          try session.send(BrokerResponse.pullEvent(event))
         } catch {
           log.error(
             "xpc.pull_send_failed slug=\(slug, privacy: .public) err=\(String(describing: error), privacy: .public)"
           )
+          return
         }
+      }
+      guard let destination else {
+        let payload = BrokerError(
+          kind: .pullFailed,
+          message: "pull stream ended without destination"
+        )
+        try session.send(BrokerResponse.error(payload))
+        return
+      }
+      log.notice(
+        "xpc.pull_completed slug=\(slug, privacy: .public) destination=\(destination, privacy: .public)"
+      )
+      try session.send(BrokerResponse.pullCompleted(slug: slug, destination: destination))
+    } catch {
+      let payload = BrokerError(kind: .pullFailed, message: "\(error)")
+      do {
+        try session.send(BrokerResponse.error(payload))
+      } catch {
+        log.error(
+          "xpc.pull_send_failed slug=\(slug, privacy: .public) err=\(String(describing: error), privacy: .public)"
+        )
       }
     }
   }

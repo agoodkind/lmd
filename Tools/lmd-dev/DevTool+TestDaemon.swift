@@ -6,6 +6,7 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import BrokerConfigKeys
 import Foundation
 import SwiftMkCore
 
@@ -136,47 +137,9 @@ extension DevTool {
     if let value = environment.values["LMD_SWIFTLM_BINARY"], !value.isEmpty {
       return value
     }
-    let prodPlist = homeDirectory()
-      .appendingPathComponent("Library/LaunchAgents/io.goodkind.lmd.serve.plist")
-    if fileManager.fileExists(atPath: prodPlist.path),
-      let value = plistBuddyValue(":EnvironmentVariables:LMD_SWIFTLM_BINARY", in: prodPlist)
-    {
-      return value
-    }
-    throw ToolError.failure(
-      "set LMD_SWIFTLM_BINARY, or install the production plist so it can be read")
-  }
-
-  /// Read one entry from a plist via PlistBuddy, returning nil when the key is
-  /// absent. Runs PlistBuddy directly rather than through `runCaptured` so a
-  /// missing key never prints its error to the terminal.
-  private func plistBuddyValue(_ entry: String, in plist: URL) -> String? {
-    Output.debug("plistBuddyValue entry=\(entry) plist=\(plist.path)")
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/libexec/PlistBuddy")
-    process.arguments = ["-c", "Print \(entry)", plist.path]
-    let out = Pipe()
-    let err = Pipe()
-    process.standardOutput = out
-    process.standardError = err
-    do {
-      try process.run()
-    } catch {
-      Output.notice("plistBuddyValue launch failed entry=\(entry) error=\(error)")
-      return nil
-    }
-    process.waitUntilExit()
-    _ = err.fileHandleForReading.readDataToEndOfFile()
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    guard process.terminationStatus == 0 else {
-      return nil
-    }
-    let value = String(data: data, encoding: .utf8)?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    if let value, !value.isEmpty {
-      return value
-    }
-    return nil
+    let overrides = try LMDConfigFile.brokerOverrides(from: LMDConfigFile.read())
+    return overrides[.swiftlmBinary]
+      ?? prefixDirectory().appendingPathComponent("bin/swiftlm/SwiftLM").path
   }
 
   /// Fill the test plist template's placeholders. Battery thresholds default
@@ -187,32 +150,27 @@ extension DevTool {
   ) throws {
     Output.debug("renderTestPlist label=\(identity.label) plist=\(identity.renderedPlist.path)")
     let env = environment.values
+    let configURL = identity.dataDir.appendingPathComponent("config.toml")
+    try LMDConfigFile.writeBrokerOverrides(
+      [
+        .port: String(identity.port),
+        .dataDir: identity.dataDir.path,
+        .swiftlmBinary: swiftLMBinary,
+        .reserveGB: "8",
+        .batteryThrottlePct: env["LMD_TEST_BATTERY_THROTTLE_PCT"] ?? testBatteryThrottleDefault,
+        .batteryMildPct: env["LMD_TEST_BATTERY_MILD_PCT"] ?? testBatteryMildDefault,
+        .batteryResumePct: env["LMD_TEST_BATTERY_RESUME_PCT"] ?? testBatteryResumeDefault,
+        .batteryHighPowerOverride: env["LMD_TEST_BATTERY_HIGHPOWER_OVERRIDE"]
+          ?? testBatteryHighPowerOverrideDefault,
+      ], to: configURL)
     var contents = try String(contentsOf: template, encoding: .utf8)
     let substitutions: [(String, String)] = [
       ("{{LABEL}}", identity.label),
       ("{{CONTROL_SERVICE}}", identity.controlService),
       ("{{HOST_SERVICE}}", identity.hostService),
       ("{{LMD_SERVE_PATH}}", servePath.path),
-      ("{{LMD_PORT}}", String(identity.port)),
-      ("{{LMD_DATA_DIR}}", identity.dataDir.path),
-      ("{{LMD_SWIFTLM_BINARY}}", swiftLMBinary),
+      ("{{LMD_CONFIG_PATH}}", configURL.path),
       ("{{STDERR_LOG}}", identity.stderrLog.path),
-      (
-        "{{LMD_BATTERY_THROTTLE_PCT}}",
-        env["LMD_TEST_BATTERY_THROTTLE_PCT"]
-          ?? testBatteryThrottleDefault
-      ),
-      ("{{LMD_BATTERY_MILD_PCT}}", env["LMD_TEST_BATTERY_MILD_PCT"] ?? testBatteryMildDefault),
-      (
-        "{{LMD_BATTERY_RESUME_PCT}}",
-        env["LMD_TEST_BATTERY_RESUME_PCT"]
-          ?? testBatteryResumeDefault
-      ),
-      (
-        "{{LMD_BATTERY_HIGHPOWER_OVERRIDE}}",
-        env["LMD_TEST_BATTERY_HIGHPOWER_OVERRIDE"]
-          ?? testBatteryHighPowerOverrideDefault
-      ),
       ("{{OTEL_EXPORTER_OTLP_ENDPOINT}}", env["OTEL_EXPORTER_OTLP_ENDPOINT"] ?? ""),
       (
         "{{OTEL_EXPORTER_OTLP_PROTOCOL}}",

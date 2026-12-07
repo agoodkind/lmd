@@ -12,6 +12,7 @@
 // No Python, no node, all Swift.
 
 import AppLogger
+import BrokerConfigKeys
 import Foundation
 import SwiftLMBackend
 import SwiftLMMonitor
@@ -131,19 +132,12 @@ let tests: [String] = [
 // the same global constants the legacy class used.
 
 final class FanController {
-  static let shared = FanController()
   private let coordinator: FanCoordinator
 
-  private init() {
-    let smc: FanSMCControlling
-    do {
-      smc = try LiveFanSMCController()
-    } catch {
-      fatalError("LiveFanSMCController failed: \(error)")
-    }
-    let cfg = FanCoordinatorConfig()
+  init(config: FanCoordinatorConfig) throws {
+    let smc = try LiveFanSMCController(defaultPriority: config.activePriority)
     self.coordinator = FanCoordinator(
-      config: cfg,
+      config: config,
       smc: smc
     ) { message in log.info("\(message, privacy: .public)") }
   }
@@ -171,7 +165,7 @@ final class FanController {
 // MARK: - Memory / system monitor (runs in background, pauses current server on low battery)
 
 final class MemoryMonitor {
-  static let shared = MemoryMonitor()
+  private let fanController: FanController
 
   let outPath = memoryPath
   let intervalSeconds: Double = 15
@@ -201,7 +195,8 @@ final class MemoryMonitor {
     return URLSession(configuration: c)
   }()
 
-  private init() {
+  init(fanController: FanController) {
+    self.fanController = fanController
     try? FileManager.default.createDirectory(
       atPath: (outPath as NSString).deletingLastPathComponent,
       withIntermediateDirectories: true
@@ -354,7 +349,7 @@ final class MemoryMonitor {
       return false
     }()
     if cpuTemp > 0 || gpuTemp > 0 {
-      FanController.shared.apply(
+      fanController.apply(
         cpuTempC: cpuTemp, gpuTempC: gpuTemp,
         cpuPct: cpuPct, gpuPct: gpuPct,
         pressureFree: pressureFree,
@@ -730,7 +725,7 @@ func writeResult(_ r: ChatResult, to path: String) {
   }
 }
 
-func runModel(displayName: String, path: String, maxTokens: Int) {
+func runModel(displayName: String, path: String, maxTokens: Int, monitor: MemoryMonitor) {
   log.notice("model.phase_start model=\(displayName, privacy: .public)")
   let safe = sanitize(displayName)
   let outDir = "\(resultsDir)/\(safe)_"
@@ -754,9 +749,9 @@ func runModel(displayName: String, path: String, maxTokens: Int) {
     )
     return
   }
-  MemoryMonitor.shared.setCurrentServer(server)
+  monitor.setCurrentServer(server)
   defer {
-    MemoryMonitor.shared.setCurrentServer(nil)
+    monitor.setCurrentServer(nil)
     server.stop()
   }
 
@@ -765,15 +760,7 @@ func runModel(displayName: String, path: String, maxTokens: Int) {
     return
   }
 
-  // Warmup: one tiny request to trigger MLX JIT, kernel compile, and KV cache alloc
-  // before the real 80K-token prefills hit. Saves 5-30s on the first real request.
-  log.info("server.warmup_start model=\(displayName, privacy: .public)")
-  let warmupStart = Date()
-  _ = runChat(
-    model: path, systemPrompt: "You are helpful.", userContent: "Reply with just: ok", maxTokens: 8)
-  log.info(
-    "server.warmup_done model=\(displayName, privacy: .public) elapsed_s=\(Int(Date().timeIntervalSince(warmupStart)), privacy: .public)"
-  )
+  warmUpBenchmark(modelPath: path, displayName: displayName, maxTokens: benchmarkWarmupTokens)
 
   log.notice(
     "server.ready model=\(displayName, privacy: .public) pending=\(pending.count, privacy: .public)"
@@ -804,6 +791,25 @@ func runModel(displayName: String, path: String, maxTokens: Int) {
     )
   }
   log.notice("model.phase_done model=\(displayName, privacy: .public)")
+}
+
+private let benchmarkWarmupTokens = 8
+private let reasoningWarmupTokens = 16
+
+private func warmUpBenchmark(modelPath: String, displayName: String, maxTokens: Int) {
+  // Warmup: one tiny request to trigger MLX JIT, kernel compile, and KV cache alloc
+  // before the real 80K-token prefills hit. Saves 5-30s on the first real request.
+  log.info("server.warmup_start model=\(displayName, privacy: .public)")
+  let warmupStart = Date()
+  _ = runChat(
+    model: modelPath,
+    systemPrompt: "You are helpful.",
+    userContent: "Reply with just: ok",
+    maxTokens: maxTokens
+  )
+  log.info(
+    "server.warmup_done model=\(displayName, privacy: .public) elapsed_s=\(Int(Date().timeIntervalSince(warmupStart)), privacy: .public)"
+  )
 }
 
 // MARK: - Reasoning-eval phase
@@ -845,46 +851,43 @@ let reasoningModels: [ReasoningModel] = [
   ),
 ]
 
-func runReasoningModel(_ m: ReasoningModel) {
-  log.notice("reasoning.phase_start model=\(m.displayName, privacy: .public)")
-  let outDir = "\(reasoningResultsDir)/\(sanitize(m.displayName))_"
+func runReasoningModel(_ model: ReasoningModel, monitor: MemoryMonitor) {
+  log.notice("reasoning.phase_start model=\(model.displayName, privacy: .public)")
+  let outDir = "\(reasoningResultsDir)/\(sanitize(model.displayName))_"
   ensureDir(outDir)
 
   let pending = reasoningChatTests.filter { t in
     !isComplete("\(outDir)/\(t).json")
   }
   if pending.isEmpty {
-    log.notice("reasoning.skipped reason=all_done model=\(m.displayName, privacy: .public)")
+    log.notice("reasoning.skipped reason=all_done model=\(model.displayName, privacy: .public)")
     return
   }
 
-  let server = SwiftLMServer(model: m.path, thinking: true)
+  let server = SwiftLMServer(model: model.path, thinking: true)
   do {
-    try server.startWithCtxSize(m.ctxSize)
+    try server.startWithCtxSize(model.ctxSize)
   } catch {
     log.error(
-      "reasoning.server_start_failed model=\(m.displayName, privacy: .public) error=\(String(describing: error), privacy: .public)"
+      "reasoning.server_start_failed model=\(model.displayName, privacy: .public) error=\(String(describing: error), privacy: .public)"
     )
     return
   }
-  MemoryMonitor.shared.setCurrentServer(server)
+  monitor.setCurrentServer(server)
   defer {
-    MemoryMonitor.shared.setCurrentServer(nil)
+    monitor.setCurrentServer(nil)
     server.stop()
   }
 
   guard server.waitReady(timeout: 600) else {
-    log.error("reasoning.server_never_ready model=\(m.displayName, privacy: .public)")
+    log.error("reasoning.server_never_ready model=\(model.displayName, privacy: .public)")
     return
   }
 
-  log.info("reasoning.warmup_start model=\(m.displayName, privacy: .public)")
-  let warmupStart = Date()
-  _ = runChat(
-    model: m.path, systemPrompt: "You are helpful.", userContent: "Reply with just: ok",
-    maxTokens: 16)
-  log.info(
-    "reasoning.warmup_done model=\(m.displayName, privacy: .public) elapsed_s=\(Int(Date().timeIntervalSince(warmupStart)), privacy: .public)"
+  warmUpBenchmark(
+    modelPath: model.path,
+    displayName: model.displayName,
+    maxTokens: reasoningWarmupTokens
   )
 
   for testType in pending {
@@ -894,27 +897,34 @@ func runReasoningModel(_ m: ReasoningModel) {
       log.error("prompt.missing path=\(sysPromptPath, privacy: .public)")
       continue
     }
-    var userContent = buildRepoDump(repo: configsRepo, maxBytes: m.maxInputBytes)
+    var userContent = buildRepoDump(repo: configsRepo, maxBytes: model.maxInputBytes)
     if userContent.isEmpty { continue }
-    if userContent.count > m.maxInputBytes {
-      userContent = String(userContent.prefix(m.maxInputBytes))
+    if userContent.count > model.maxInputBytes {
+      userContent = String(userContent.prefix(model.maxInputBytes))
     }
     log.notice(
-      "reasoning.cell_running model=\(m.displayName, privacy: .public) test=\(testType, privacy: .public) bytes=\(userContent.count, privacy: .public)"
+      "reasoning.cell_running model=\(model.displayName, privacy: .public) test=\(testType, privacy: .public) bytes=\(userContent.count, privacy: .public)"
     )
     let r = runChat(
-      model: m.path, systemPrompt: sysPrompt, userContent: userContent, maxTokens: m.maxTokens)
+      model: model.path,
+      systemPrompt: sysPrompt,
+      userContent: userContent,
+      maxTokens: model.maxTokens
+    )
     writeResult(r, to: outFile)
     log.notice(
-      "reasoning.cell_completed model=\(m.displayName, privacy: .public) test=\(testType, privacy: .public) elapsed_s=\(r.elapsed_seconds, privacy: .public) http=\(r.http_code, privacy: .public)"
+      "reasoning.cell_completed model=\(model.displayName, privacy: .public) test=\(testType, privacy: .public) elapsed_s=\(r.elapsed_seconds, privacy: .public) http=\(r.http_code, privacy: .public)"
     )
   }
-  log.notice("reasoning.phase_done model=\(m.displayName, privacy: .public)")
+  log.notice("reasoning.phase_done model=\(model.displayName, privacy: .public)")
 }
 
 public enum LMDBenchTool {
-  public static func run() {
+  public static func run() throws {
     AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
+    let policy = try FanCoordinatorConfig.load(from: LMDConfigFile.read())
+    let fanController = try FanController(config: policy)
+    let monitor = MemoryMonitor(fanController: fanController)
 
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
@@ -922,14 +932,14 @@ public enum LMDBenchTool {
     let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM)
     sigInt.setEventHandler {
       log.notice("signal.received name=SIGINT action=shutdown")
-      FanController.shared.stop()
-      MemoryMonitor.shared.stop()
+      fanController.stop()
+      monitor.stop()
       exit(130)
     }
     sigTerm.setEventHandler {
       log.notice("signal.received name=SIGTERM action=shutdown")
-      FanController.shared.stop()
-      MemoryMonitor.shared.stop()
+      fanController.stop()
+      monitor.stop()
       exit(143)
     }
     sigInt.resume()
@@ -942,22 +952,27 @@ public enum LMDBenchTool {
       "bench.starting models=\(models.count, privacy: .public) tests=\(tests.count, privacy: .public) total=\(models.count * tests.count, privacy: .public)"
     )
 
-    FanController.shared.start()
-    MemoryMonitor.shared.start()
+    fanController.start()
+    monitor.start()
 
     for model in models {
-      runModel(displayName: model.displayName, path: model.path, maxTokens: model.maxTokens)
+      runModel(
+        displayName: model.displayName,
+        path: model.path,
+        maxTokens: model.maxTokens,
+        monitor: monitor
+      )
     }
 
     log.notice("bench.main_phase_done")
     log.notice("bench.reasoning_phase_starting")
     ensureDir(reasoningResultsDir)
     for model in reasoningModels {
-      runReasoningModel(model)
+      runReasoningModel(model, monitor: monitor)
     }
 
     log.notice("bench.complete")
-    MemoryMonitor.shared.stop()
-    FanController.shared.stop()
+    monitor.stop()
+    fanController.stop()
   }
 }
