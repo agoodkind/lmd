@@ -53,7 +53,7 @@ var products: [Product] = [
 var dependencies: [Package.Dependency] = [
   swiftMakefileDependency,
   .package(url: "https://github.com/Quick/Nimble.git", exact: "14.0.0"),
-  .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.0"),
+  .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.2"),
 ]
 var targets: [Target] = [
   .executableTarget(
