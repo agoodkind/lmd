@@ -1,5 +1,5 @@
 {
-  "originHash" : "18869494ab88b6a8a1e5054e3009b84c5800415884094a712c5bae4ee66f3814",
+  "originHash" : "cf3248b26b64019fb7520b9947c5dca543915e77362fec09509a3941245914f1",
   "pins" : [
     {
       "identity" : "aexml",
@@ -319,7 +319,7 @@
       "location" : "https://github.com/agoodkind/swift-makefile.git",
       "state" : {
         "branch" : "main",
-        "revision" : "86b63fe4eec16dbb7a516a6869f6df1ccc853fe2"
+        "revision" : "09b3e325e37ce45eea7d45dfd171ef37f5bd4973"
       }
     },
     {
