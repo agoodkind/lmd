@@ -85,7 +85,7 @@ extension DependencyVersionsContext {
     try archive.add(
       derived, products.appendingPathComponent("default.metallib"), "lmd/adjacent-default.metallib")
     let child = try binaryDirectory(
-      package: root.appendingPathComponent("SwiftLM"), configuration: "Release", native: false)
+      package: root.appendingPathComponent("SwiftLM"), configuration: "Release", native: true)
     try archive.add(
       child.appendingPathComponent("default.metallib"),
       products.appendingPathComponent("swiftlm/default.metallib"),
