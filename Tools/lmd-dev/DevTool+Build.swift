@@ -35,16 +35,15 @@ extension DevTool {
   /// reads exclusively from that staging directory and does not need to know
   /// about either build system.
   func build(configuration: String) throws {
-    // Build the vendored SwiftLM chat binary first, as part of the build rather
-    // than a generate hook, so the lint and audit gates (which do not build) never
-    // clone or compile it.
-    try buildSwiftLM(configuration: configuration)
     // Under `make` (or any live swift-mk gate ancestor), the existing GateProof
     // guards in the SwiftPM build steps authorize the compile, so run the build
     // directly. With no such ancestor (a direct `lmd-dev build`), run swift-mk's
     // hard lint gate in-process through GatedBuild.run and compile under the minted
     // receipt instead, so a decoupled build still gates without a make ancestor.
+    // SwiftLM builds first, as part of the build rather than a generate hook, so
+    // the lint and audit gates (which do not build) never clone or compile it.
     if GateProof.isCurrentlyGated() {
+      try buildSwiftLM(configuration: configuration)
       try buildSwiftPackage(configuration: configuration)
       try buildMetallib(configuration: configuration)
       try buildNaxAotLibraries(configuration: configuration)
@@ -65,6 +64,7 @@ extension DevTool {
   private func buildDecoupled(configuration: String) throws {
     let request = GatedBuild.Request(entry: "lmd build \(configuration)") { receipt in
       do {
+        try self.buildSwiftLM(configuration: configuration, receipt: receipt)
         try self.buildSwiftPackageWithoutGate(configuration: configuration, receipt: receipt)
         try self.buildMetallib(configuration: configuration, receipt: receipt)
         try self.buildNaxAotLibraries(configuration: configuration)
@@ -98,6 +98,8 @@ extension DevTool {
   /// `SwiftPM` chokepoint, so the build takes the per-worktree build lock (the same
   /// `Tools/.build` two builds in one worktree otherwise collide on) and inherits the
   /// shared SwiftPM cache flags the engine injects via `SWIFT_MK_SWIFTPM_CACHE_ARGS`.
+  /// Maps `.build/checkouts/mlx-swift` to `/^mlx-swift` so C++ CAS entries match the
+  /// `SwiftLM/mlx-swift` compile.
   private func swiftPackageRequest(
     configuration: String,
     product: String? = nil,
@@ -105,8 +107,33 @@ extension DevTool {
   ) -> SwiftPM.Request {
     let resolved: SwiftPM.Configuration =
       configuration.lowercased() == "release" ? .release : .debug
+    let mlxCheckoutPath = repoRoot.appendingPathComponent(".build/checkouts/mlx-swift").path
+    let mergedEnvironment = mergedCxxPrefixMapEnvironment(
+      base: environment,
+      mapping: "\(mlxCheckoutPath)=/^mlx-swift"
+    )
     return SwiftPM.Request(
-      configuration: resolved, product: product, environment: environment)
+      configuration: resolved, product: product, environment: mergedEnvironment)
+  }
+
+  /// Append one `old=new` C++ CAS prefix mapping to `SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS`
+  /// without discarding any mappings already set in `base` or the process environment.
+  func mergedCxxPrefixMapEnvironment(
+    base: [String: String],
+    mapping: String
+  ) -> [String: String] {
+    var merged = base
+    let existing =
+      base["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"]
+      ?? ProcessInfo.processInfo.environment["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"]
+      ?? ""
+    let trimmedExisting = existing.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmedExisting.isEmpty {
+      merged["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"] = mapping
+    } else {
+      merged["SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"] = "\(mapping)\n\(trimmedExisting)"
+    }
+    return merged
   }
 
   /// Build a single product binary plus the metallib. Used by smoke targets
@@ -325,6 +352,7 @@ extension DevTool {
       "lmd.xcodeproj",
       "lmd.xcworkspace",
       "Tuist/.build",
+      "Tools/.build-quantize",
       "Products/Build",
       // Force a from-scratch SwiftLM rebuild: its build tree and the rebuild
       // stamp live outside Products/Build, so a plain clean would otherwise

@@ -84,7 +84,11 @@ var targets: [Target] = [
       dependencies: [
         .product(name: "SwiftMkCore", package: swiftMakefilePackageName),
         .product(name: "BrokerConfigKeys", package: repoRootPackageName),
-        .product(name: "SwiftLMEmbed", package: repoRootPackageName),
+        .product(
+          name: "SwiftLMEmbed",
+          package: repoRootPackageName,
+          condition: .when(traits: ["ModelQuantization"])
+        ),
       ],
       path: "lmd-dev"
     ),
@@ -105,6 +109,9 @@ let package = Package(
   name: "lmd-dev",
   platforms: [.macOS(.v26)],
   products: products,
+  traits: [
+    .trait(name: "ModelQuantization")
+  ],
   dependencies: dependencies,
   targets: targets
 )

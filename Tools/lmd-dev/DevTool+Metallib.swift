@@ -20,6 +20,22 @@ extension DevTool {
   /// this xcodebuild call exists for that one capability.
   func buildMetallib(configuration: String, receipt: GateReceipt? = nil) throws {
     Output.debug("buildMetallib configuration=\(configuration)")
+    let expectedStamp = metallibStampInputs()
+    if let expectedStamp,
+      hasValidMetallibBundle(configuration: configuration, expectedStamp: expectedStamp)
+    {
+      try writeLine("  metallib (\(configuration)): up to date")
+      return
+    }
+    let siblingConfiguration = configuration == "Debug" ? "Release" : "Debug"
+    if let expectedStamp,
+      hasValidMetallibBundle(configuration: siblingConfiguration, expectedStamp: expectedStamp)
+    {
+      try reuseMetallibBundle(
+        from: siblingConfiguration, to: configuration, stamp: expectedStamp)
+      try writeLine("  metallib (\(configuration)): reused \(siblingConfiguration) bundle")
+      return
+    }
     try ensureMetalToolchain()
     try tuistInstallAndGenerate(receipt: receipt)
     // The generator name is data, bound to a constant, so swift-mk's build-tooling
@@ -48,6 +64,9 @@ extension DevTool {
       guard status == 0 else {
         throw ToolError.failure("metallib build failed (status \(status))")
       }
+      if let stamp = metallibStampInputs() {
+        try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
+      }
       return
     }
     try runSwiftMk(
@@ -62,6 +81,9 @@ extension DevTool {
       ],
       environment: xcodeBuildEnvironment()
     )
+    if let stamp = metallibStampInputs() {
+      try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
+    }
   }
 
   /// One-shot environment check. Confirms Swift, Tuist, and the Metal
@@ -107,6 +129,14 @@ extension DevTool {
   }
 
   func tuistInstallAndGenerate(receipt: GateReceipt? = nil) throws {
+    let expectedStamp = tuistStampInputs()
+    if let expectedStamp,
+      fileManager.fileExists(atPath: mlxSwiftProjectPath().path),
+      readStamp(at: tuistStampURL()) == expectedStamp
+    {
+      try writeLine("  tuist: mlx-swift project up to date")
+      return
+    }
     // The generator name is data, bound to a constant, so swift-mk's build-tooling
     // rule does not read it as spawning tuist: swift-mk runs tuist itself.
     let tuistGenerator = "tuist"
@@ -120,11 +150,17 @@ extension DevTool {
       guard Toolchain.generate(.tuist, extraArguments: ["--cache-profile", "none"]) == 0 else {
         throw ToolError.failure("tuist generate failed")
       }
+      if let stamp = tuistStampInputs() {
+        try writeStamp(stamp, to: tuistStampURL())
+      }
       return
     }
     try runSwiftMk(["toolchain", "install", "--generator", tuistGenerator])
     try runSwiftMk(
       ["toolchain", "generate", "--generator", tuistGenerator, "--", "--cache-profile", "none"])
+    if let stamp = tuistStampInputs() {
+      try writeStamp(stamp, to: tuistStampURL())
+    }
   }
 
   /// Colocate mlx-swift's metallib next to the SwiftPM test runner so MLX tests
@@ -177,12 +213,41 @@ extension DevTool {
 
 /// Shared inputs for compiling one NAX kernel into a `.metallib`: the source
 /// roots, the output directory, and the deployment-target-pinned compile flags.
-struct NaxBuildContext {
+struct NaxBuildContext: Sendable {
   let kernelsDirectory: URL
   let includeRoot: URL
   let output: URL
   let compileFlags: [String]
   let deploymentTarget: String
+}
+
+// MARK: - NaxCompileAccumulator
+
+/// Thread-safe collector for parallel NAX kernel compilations.
+/// `@unchecked Sendable` is sound because `lock` guards every access to
+/// `builtStems` and `failures`.
+private final class NaxCompileAccumulator: @unchecked Sendable {
+  private let lock = NSLock()
+  private var builtStems: [String] = []
+  private var failures: [Error] = []
+
+  func recordSuccess(_ stem: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    builtStems.append(stem)
+  }
+
+  func recordFailure(_ error: Error) {
+    lock.lock()
+    defer { lock.unlock() }
+    failures.append(error)
+  }
+
+  func results() -> (stems: [String], firstError: Error?) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (builtStems.sorted(), failures.first)
+  }
 }
 
 /// The M5 NAX kernel sources compiled ahead-of-time, each relative to the
@@ -222,24 +287,21 @@ extension DevTool {
     _ = try buildNaxMetallibs(kernelsDirectory: kernelsDirectory, into: naxLibraryDirectory())
   }
 
-  /// Compile the AOT NAX metallibs from an mlx-swift kernel source directory into
-  /// `output`, replacing whatever was there. Shared by lmd's in-process build
-  /// (`Derived/nax`) and the SwiftLM chat binary staging (`swiftlm/nax`), so both
-  /// load kernels compiled with the correct flags instead of JIT-compiling the
-  /// bf16 NAX GEMM, which the macOS 26.5 Metal compiler miscompiles. Returns the
-  /// number of kernels built.
+  /// Compile the AOT NAX metallibs in parallel from an mlx-swift kernel source
+  /// directory into `output`. Skips compilation when the stamp and every
+  /// expected `.metallib` file already match. Returns the number of kernels
+  /// newly compiled (zero when skipped as up to date).
   @discardableResult
   func buildNaxMetallibs(kernelsDirectory: URL, into output: URL) throws -> Int {
-    let includeRoot =
-      kernelsDirectory
-      .deletingLastPathComponent()  // metal
-      .deletingLastPathComponent()  // backend
-      .deletingLastPathComponent()  // mlx (inner)
-      .deletingLastPathComponent()  // Source/Cmlx/mlx (outer)
-    if fileManager.fileExists(atPath: output.path) {
-      try fileManager.removeItem(at: output)
+    let presentSources = naxKernelSources.filter { source in
+      fileManager.fileExists(
+        atPath: kernelsDirectory.appendingPathComponent(source + ".metal").path)
     }
-    try fileManager.createDirectory(at: output, withIntermediateDirectories: true)
+    if presentSources.isEmpty {
+      try removeIfExists(output)
+      try writeLine("  nax: no kernels built, runtime will JIT")
+      return 0
+    }
 
     // Match mlx-core's CMake metal command exactly: no -std (the default metal
     // version is correct), and -mmacosx-version-min set to the host OS. The
@@ -248,66 +310,119 @@ extension DevTool {
     let osVersion = ProcessInfo.processInfo.operatingSystemVersion
     let deploymentTarget =
       "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
+    let expectedStamp = naxStampInputs(
+      kernelsDirectory: kernelsDirectory,
+      deploymentTarget: deploymentTarget,
+      presentSources: presentSources
+    )
+    if let expectedStamp,
+      naxOutputIsCurrent(
+        in: output, presentSources: presentSources, expectedStamp: expectedStamp)
+    {
+      try writeLine("  nax: metallibs up to date")
+      return 0
+    }
+
+    try ensureMetalToolchain()
+    if fileManager.fileExists(atPath: output.path) {
+      try fileManager.removeItem(at: output)
+    }
+    try fileManager.createDirectory(at: output, withIntermediateDirectories: true)
+
+    let context = makeNaxBuildContext(
+      kernelsDirectory: kernelsDirectory,
+      output: output,
+      deploymentTarget: deploymentTarget
+    )
+    Output.notice(
+      "nax build kernels=\(presentSources.count) deploymentTarget=\(deploymentTarget)")
+    try writeLine(
+      "  nax: build_begin kernels=\(presentSources.count) deployment_target=\(deploymentTarget)")
+
+    let builtStems = try runParallelNaxCompiles(sources: presentSources, context: context)
+    for stem in builtStems {
+      Output.debug("nax kernel built=\(stem)")
+      try writeLine("  nax: built \(stem).metallib")
+    }
+    if let expectedStamp {
+      try writeStamp(expectedStamp, to: naxStampURL(in: output))
+    }
+    return builtStems.count
+  }
+
+  private func makeNaxBuildContext(
+    kernelsDirectory: URL,
+    output: URL,
+    deploymentTarget: String
+  ) -> NaxBuildContext {
+    let includeRoot =
+      kernelsDirectory
+      .deletingLastPathComponent()  // metal
+      .deletingLastPathComponent()  // backend
+      .deletingLastPathComponent()  // mlx (inner)
+      .deletingLastPathComponent()  // Source/Cmlx/mlx (outer)
     let compileFlags = [
       "-x", "metal", "-Wall", "-Wextra", "-fno-fast-math",
       "-Wno-c++17-extensions", "-Wno-c++20-extensions",
       "-mmacosx-version-min=\(deploymentTarget)",
     ]
-    let context = NaxBuildContext(
+    return NaxBuildContext(
       kernelsDirectory: kernelsDirectory,
       includeRoot: includeRoot,
       output: output,
       compileFlags: compileFlags,
       deploymentTarget: deploymentTarget
     )
-    Output.notice(
-      "nax build kernels=\(naxKernelSources.count) deploymentTarget=\(deploymentTarget)")
-    try writeLine(
-      "  nax: build_begin kernels=\(naxKernelSources.count) deployment_target=\(deploymentTarget)")
-    var built = 0
-    for source in naxKernelSources {
-      let didBuild = try compileNaxKernel(source: source, context: context)
-      if didBuild {
-        built += 1
+  }
+
+  private func runParallelNaxCompiles(
+    sources: [String],
+    context: NaxBuildContext
+  ) throws -> [String] {
+    let accumulator = NaxCompileAccumulator()
+    DispatchQueue.concurrentPerform(iterations: sources.count) { index in
+      let source = sources[index]
+      do {
+        let stem = try self.compileNaxKernel(source: source, context: context)
+        accumulator.recordSuccess(stem)
+      } catch {
+        Output.error("nax kernel compile failed source=\(source) error=\(error)")
+        accumulator.recordFailure(error)
       }
     }
-    if built == 0 {
-      try writeLine("  nax: no kernels built, runtime will JIT")
+    let outcome = accumulator.results()
+    if let firstError = outcome.firstError {
+      throw firstError
     }
-    return built
+    return outcome.stems
   }
 
   /// Compile one NAX kernel `.metal` source into a `.metallib`, removing the
-  /// intermediate `.air` file. Returns `false` when the source is absent so the
-  /// caller counts only the kernels that actually built.
-  private func compileNaxKernel(source: String, context: NaxBuildContext) throws -> Bool {
+  /// intermediate `.air` file. Returns the compiled stem name.
+  private func compileNaxKernel(source: String, context: NaxBuildContext) throws -> String {
+    Output.debug("compileNaxKernel source=\(source)")
     let metalFile = context.kernelsDirectory.appendingPathComponent(source + ".metal")
-    guard fileManager.fileExists(atPath: metalFile.path) else {
-      try writeLine("  nax: \(source).metal not present, skipping")
-      return false
-    }
     let stem = (source as NSString).lastPathComponent
     let airFile = context.output.appendingPathComponent(stem + ".air")
     let libraryFile = context.output.appendingPathComponent(stem + ".metallib")
-    try runPassthrough(
+    _ = try runCaptured(
       "xcrun",
       ["-sdk", "macosx", "metal"] + context.compileFlags
         + [
           "-I", context.kernelsDirectory.path, "-I", context.includeRoot.path,
           "-c", metalFile.path, "-o", airFile.path,
         ])
-    try runPassthrough(
+    _ = try runCaptured(
       "xcrun",
       [
         "-sdk", "macosx", "metal", "-mmacosx-version-min=\(context.deploymentTarget)",
         airFile.path, "-o", libraryFile.path,
       ])
-    if fileManager.fileExists(atPath: airFile.path) {
-      try fileManager.removeItem(at: airFile)
+    let localFileManager = FileManager()
+    if localFileManager.fileExists(atPath: airFile.path) {
+      try localFileManager.removeItem(at: airFile)
     }
-    Output.debug("nax kernel built=\(stem)")
-    try writeLine("  nax: built \(stem).metallib")
-    return true
+    return stem
   }
 
   /// Locate the mlx-swift fork's Metal kernel sources, whether the dependency is

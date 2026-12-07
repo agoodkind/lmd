@@ -24,9 +24,7 @@ private let shortCommitLength = 12
 
 // The build-tool command names are data bound to constants so swift-mk's
 // build-tooling rule does not read them as spawning a build tool directly.
-// build-swiftlm builds a separate project (SwiftLM) that swift-mk's Toolchain
-// does not manage, mirroring SwiftLM's own CI build recipe.
-private let swiftCommand = "swift"
+// cmake and make build SwiftLM's Metal shader library, mirroring SwiftLM's CI.
 private let cmakeCommand = "cmake"
 private let makeCommand = "make"
 
@@ -73,7 +71,7 @@ extension DevTool {
   /// lmd's resolved MLX commits so the chat binary uses the same MLX as lmd's
   /// embedding and video paths. The heavy build always targets Release and is
   /// guarded by a stamp; only the cheap staging copy runs per configuration.
-  func buildSwiftLM(configuration: String) throws {
+  func buildSwiftLM(configuration: String, receipt: GateReceipt? = nil) throws {
     Output.debug("buildSwiftLM configuration=\(configuration)")
     let swiftLMDirectory = repoRoot.appendingPathComponent("SwiftLM")
     guard fileManager.fileExists(atPath: swiftLMDirectory.path) else {
@@ -100,7 +98,7 @@ extension DevTool {
     } else {
       try ensureCMake()
       try ensureMetalToolchainForSwiftLM()
-      try compileSwiftLMBinary(in: swiftLMDirectory)
+      try compileSwiftLMBinary(in: swiftLMDirectory, receipt: receipt)
       try compileSwiftLMMetallib(in: swiftLMDirectory, releaseDirectory: releaseDirectory)
     }
 
@@ -129,14 +127,26 @@ extension DevTool {
     buildDirectory(configuration: configuration).appendingPathComponent("swiftlm")
   }
 
-  /// Ask SwiftPM for the Release directory because build systems use different output layouts.
+  /// Build the canonical SwiftPM request for SwiftLM, mapping its `mlx-swift`
+  /// submodule to the shared `/^mlx-swift` C++ CAS prefix so `lmd` reuses the
+  /// compiled Cmlx object files from the same LLVM CAS store.
+  private func swiftLMRequest(in swiftLMDirectory: URL) -> SwiftPM.Request {
+    let mlxSwiftPath = swiftLMDirectory.appendingPathComponent("mlx-swift").path
+    return SwiftPM.Request(
+      packagePath: swiftLMDirectory.path,
+      configuration: .release,
+      product: swiftLMBinaryName,
+      environment: mergedCxxPrefixMapEnvironment(
+        base: [:],
+        mapping: "\(mlxSwiftPath)=/^mlx-swift"
+      )
+    )
+  }
+
+  /// Ask SwiftPM through swift-mk for the Release directory so the path matches
+  /// the build system and flags `compileSwiftLMBinary` uses.
   private func swiftLMReleaseDirectory(_ swiftLMDirectory: URL) throws -> URL {
-    let arguments = [
-      "build", "--package-path", swiftLMDirectory.path, "-c", "release", "--show-bin-path",
-    ]
-    let path = try runCaptured(swiftCommand, arguments).output
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !path.isEmpty else {
+    guard let path = SwiftPM.binPath(swiftLMRequest(in: swiftLMDirectory)), !path.isEmpty else {
       throw ToolError.failure("swift build --show-bin-path returned no path for SwiftLM")
     }
     return URL(fileURLWithPath: path)
@@ -252,22 +262,31 @@ extension DevTool {
     try runPassthrough("brew", ["install", cmakeCommand])
   }
 
-  /// Compile SwiftLM's chat server binary in Release. The binary is a runtime
-  /// dependency, so it is always built optimized regardless of lmd's build
-  /// configuration.
-  private func compileSwiftLMBinary(in swiftLMDirectory: URL) throws {
+  /// Compile SwiftLM's chat server binary in Release through swift-mk's `SwiftPM`
+  /// chokepoint so Swift and C++ CAS caching apply.
+  private func compileSwiftLMBinary(in swiftLMDirectory: URL, receipt: GateReceipt?) throws {
     Output.debug("compileSwiftLMBinary")
-    let arguments = ["build", "-c", "release", "--product", swiftLMBinaryName]
-    try runPassthrough(swiftCommand, arguments, currentDirectory: swiftLMDirectory)
+    let request = swiftLMRequest(in: swiftLMDirectory)
+    let status: Int32
+    if let receipt {
+      status = SwiftPM.build(request, receipt: receipt)
+    } else if GateProof.isCurrentlyGated() {
+      status = SwiftPM.build(request)
+    } else {
+      let gatedRequest = GatedBuild.Request(entry: "lmd build-swiftlm") { mintedReceipt in
+        SwiftPM.build(request, receipt: mintedReceipt)
+      }
+      status = GatedBuild.run(gatedRequest)
+    }
+    guard status == 0 else {
+      throw ToolError.failure("SwiftLM build failed (status \(status))")
+    }
   }
 
-  /// Build the AOT NAX metallibs from SwiftLM's own mlx-swift kernels into a
-  /// `nax/` directory beside the chat binary, so the SwiftLM child loads the
-  /// correctly compiled bf16 NAX GEMM kernels instead of JIT-compiling them,
-  /// which the macOS 26.5 Metal compiler miscompiles (see PR #6 and AGENTS.md
-  /// 3.1). Built from SwiftLM's own source so the kernels always match the MLX
-  /// the chat binary links, independent of lmd's in-process `Derived/nax`. Skips
-  /// when the metallibs already exist and no heavy rebuild ran.
+  /// Build the shared AOT NAX metallibs into `Derived/nax` (skipped when the
+  /// stamp matches) and copy them into `nax/` beside the SwiftLM binary. Because
+  /// `pinSwiftLMMLXSubmodules` checks out SwiftLM's `mlx-swift` to lmd's exact
+  /// resolved commit, both products share one parallel NAX build.
   private func buildSwiftLMNaxMetallibs(
     in swiftLMDirectory: URL, releaseDirectory: URL, rebuild: Bool
   ) throws {
@@ -285,13 +304,15 @@ extension DevTool {
       try writeLine("  swiftlm: nax kernel source not found, chat will JIT")
       return
     }
-    if !rebuild, swiftLMNaxMetallibsPresent(in: naxOutput, kernelsDirectory: kernelsDirectory) {
+    let built = try buildNaxMetallibs(
+      kernelsDirectory: kernelsDirectory, into: naxLibraryDirectory())
+    if !rebuild, swiftLMNaxMetallibsPresent(in: naxOutput, kernelsDirectory: kernelsDirectory),
+      built == 0
+    {
       try writeLine("  swiftlm: nax metallibs up to date")
       return
     }
-    try ensureMetalToolchainForSwiftLM()
-    let built = try buildNaxMetallibs(kernelsDirectory: kernelsDirectory, into: naxOutput)
-    try writeLine("  swiftlm: built \(built) nax metallib(s)")
+    try stageNaxLibraries(from: naxLibraryDirectory(), to: releaseDirectory)
   }
 
   /// Whether `naxOutput` holds a `.metallib` for every NAX kernel whose `.metal`

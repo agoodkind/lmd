@@ -50,4 +50,13 @@ jobs:
       notarize-pattern: "*.zip"
       signing-identity-name: ${{ vars.APPLE_DEVELOPER_ID_IDENTITY }}
       apple-team-id: ${{ vars.APPLE_TEAM_ID }}
+      extra-cache-paths: |
+        .build
+        SwiftLM/.build
+        Products/.swiftlm-built-sha
+        Tuist/.build
+        Derived
+        Products/Build
+        ~/Library/Caches/org.swift.swiftpm
+        ~/Library/Caches/ccache
     secrets: inherit
