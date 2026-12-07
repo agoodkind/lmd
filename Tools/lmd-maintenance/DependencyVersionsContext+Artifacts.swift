@@ -25,7 +25,8 @@ private final class DependencyVersionsShaderArchive {
   var records: [DependencyVersionsShaderRecord] = []
   let names = [
     "steel_gemm_fused_nax", "steel_gemm_splitk_nax", "steel_gemm_gather_nax",
-    "steel_gemm_segmented_nax", "steel_attention_nax", "quantized_nax", "fp_quantized_nax",
+    "steel_gemm_segmented_nax", "steel_gemm_thin_nax", "steel_attention_nax",
+    "quantized_nax", "fp_quantized_nax",
   ]
 
   init(context: DependencyVersionsContext, configuration: String) {

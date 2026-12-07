@@ -118,7 +118,7 @@ index 0000000000000000000000000000000000000000..60c5255df816f8dae2eeb32159e5a7bb
 +  process.exitCode = 1;
 +}
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 219b5f6e895ea8542487a2f21b6ccbd8a2731466..9cfad12228ab0ed4e807c610253404e886f57200 100644
+index c38501c07f7ba0ff7aa77b84804b9205f74f2d7c..9157f119e6ae27490fb956fdbada3e548a3eb25a 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -5,86 +5,315 @@ on:
@@ -1006,7 +1006,7 @@ index 219b5f6e895ea8542487a2f21b6ccbd8a2731466..9cfad12228ab0ed4e807c610253404e8
        - name: Upload server log on failure
          if: failure()
 diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
-index 2cd7bde6af9c59cbe80ce7a8d556fefb954b236f..b8012b9bba965bafa746174cf04dc427bbfc31c0 100644
+index b8d8ea18ec35cdf47a0b1b68703db8b7bffa1527..79a95353d9494618b60d0828c641eee7bae516bb 100644
 --- a/.github/workflows/release.yml
 +++ b/.github/workflows/release.yml
 @@ -1,20 +1,6 @@
@@ -1062,7 +1062,7 @@ index 2cd7bde6af9c59cbe80ce7a8d556fefb954b236f..b8012b9bba965bafa746174cf04dc427
  
      steps:
        - uses: actions/checkout@v4
-@@ -50,35 +49,25 @@ jobs:
+@@ -50,26 +49,16 @@ jobs:
            submodules: recursive
            # Build exactly the commit CI validated. workflow_run would otherwise check out
            # the branch tip, which may already have moved on to an untested commit.
@@ -1092,10 +1092,8 @@ index 2cd7bde6af9c59cbe80ce7a8d556fefb954b236f..b8012b9bba965bafa746174cf04dc427
              exit 0
            fi
            CHANGED="$(git diff --name-only "$LAST_TAG"..HEAD || true)"
-           echo "Changed since $LAST_TAG:"; echo "$CHANGED" | head -40
-           if echo "$CHANGED" | grep -qE '\.(swift|c|cpp|h|hpp|m|mm|metal)$|^Package\.(swift|resolved)$|^\.github/workflows/release\.yml$|^mlx-swift(-lm)?$'; then
--            echo "source=true" >> $GITHUB_OUTPUT
-+            echo "source=true" >> "$GITHUB_OUTPUT"
+@@ -78,7 +67,7 @@ jobs:
+             echo "source=true" >> "$GITHUB_OUTPUT"
            else
              echo "No source changes since $LAST_TAG — build will run, publish will be skipped."
 -            echo "source=false" >> $GITHUB_OUTPUT

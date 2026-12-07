@@ -234,7 +234,7 @@ index 6089e827829be93b323eea6066fd024b3f513608..422a92c59e6f0894bb7edd5fde19cd8d
 +            ${{ runner.temp }}/swiftlm-runtime.log
 +          if-no-files-found: error
 diff --git a/.github/workflows/pull_request.yml b/.github/workflows/pull_request.yml
-index f347961d5b1d51ec4a5d9b0e405ece2de4485cc3..6b6940c333014797d8657b9eb5386e9eaf7d18b6 100644
+index 2f51cfce38d17245ffb299a3eab01ac03b4a27ee..9d4e27e1e91d26110ec62b983f228114d05213a7 100644
 --- a/.github/workflows/pull_request.yml
 +++ b/.github/workflows/pull_request.yml
 @@ -7,6 +7,10 @@ on:

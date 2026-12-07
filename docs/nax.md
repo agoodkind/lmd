@@ -10,7 +10,7 @@ Quantized models are unaffected in practice: their matrix-multiply accumulates i
 
 ## How the fix works
 
-The build compiles the seven NAX kernels ahead of time with the flags that produce correct code: the host deployment target (`-mmacosx-version-min`), no `-std` override, and `-fno-fast-math`. Forcing `-std=metal4.0` or dropping the deployment target reproduces the wrong 16-bit result. `buildNaxAotLibraries` owns this compile and the exact flag set.
+The build compiles the packaged NAX kernels ahead of time. It sets the host deployment target (`-mmacosx-version-min`), keeps the default Metal language standard, and uses `-fno-fast-math`. Forcing `-std=metal4.0` or omitting the deployment target reproduces the wrong 16-bit result. `buildNaxAotLibraries` owns the compiler flags.
 
 At runtime the accelerator loads a prebuilt kernel from a `nax/` directory beside the running binary, resolved from the binary's own location or from `LMD_AOT_LIB` when that is set. It loads a prebuilt kernel only for accelerator GEMM names, and any miss falls through to runtime compilation, so non-accelerator kernels and the float32 accelerator kernels are never perturbed. The loader prints `[nax-aot] kernel directory: <path>` once and `[nax-aot] <kernel> loaded from <file>` for each kernel it loads.
 

@@ -187,6 +187,11 @@ final class MLXVLMVideoBackendTests: XCTestCase {
     expect(metadataJSON?["requested_max_frames"] as? Int) == 8
   }
 
+  func testSteeringAndInterruptionUseVideoFinishReasons() {
+    expect(MLXVLMVideoCompletionInfo.finishReason(stopReason: .steered)) == "stop"
+    expect(MLXVLMVideoCompletionInfo.finishReason(stopReason: .interrupted)) == "cancelled"
+  }
+
   private func makeTemporaryVideoFile() throws -> URL {
     let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString, isDirectory: true)

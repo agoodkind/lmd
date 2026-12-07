@@ -1,5 +1,5 @@
 {
-  "originHash" : "f5c38b8fdca6cbff8095b95964ca981a976c017d3dc01666dd5c1fbf419e1f83",
+  "originHash" : "6cf85ae6068dc99b0d6762bef6a9272dff4e8589b48d57974b4013bc56cd9118",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -51,7 +51,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/agoodkind/mlx-swift.git",
       "state" : {
-        "revision" : "786724757aa480f049d3a913c59da7e0e61ad5dc"
+        "revision" : "2ac24867c837355336c9fe9a7a2b37dc29f0850f"
       }
     },
     {
@@ -59,7 +59,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/agoodkind/mlx-swift-lm.git",
       "state" : {
-        "revision" : "60054f77f91bc3e77c44950054dd6a9b53359352"
+        "revision" : "bd1a846e2627294038ef5a5fc604f02db2cfd5ef"
       }
     },
     {

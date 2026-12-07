@@ -389,11 +389,11 @@ public struct MLXVLMVideoCompletionInfo: Sendable, Equatable {
 
   static func finishReason(stopReason: GenerateStopReason) -> String {
     switch stopReason {
-    case .stop:
+    case .stop, .steered:
       return "stop"
     case .length:
       return "length"
-    case .cancelled:
+    case .cancelled, .interrupted:
       return "cancelled"
     }
   }

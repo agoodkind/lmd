@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Tool/Parsers/Qwen35ToolCallParser.swift b/Libraries/MLXLMCommon/Tool/Parsers/Qwen35ToolCallParser.swift
-index 90c3057..ae9f39c 100644
+index 90c3057b1fb2d4f1aafb9fc93deb5e0977af6737..ae9f39c1518237508866fcb337a566e1aa2a0654 100644
 --- a/Libraries/MLXLMCommon/Tool/Parsers/Qwen35ToolCallParser.swift
 +++ b/Libraries/MLXLMCommon/Tool/Parsers/Qwen35ToolCallParser.swift
 @@ -39,10 +39,20 @@ public struct Qwen35ToolCallParser: ToolCallParser, Sendable {
@@ -26,7 +26,7 @@ index 90c3057..ae9f39c 100644
  
 diff --git a/Tests/MLXLMTests/Qwen35FramingTests.swift b/Tests/MLXLMTests/Qwen35FramingTests.swift
 new file mode 100644
-index 0000000..4c2a0aa
+index 0000000000000000000000000000000000000000..4c2a0aabf8fadc88ec02202262c99e7bcf835685
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen35FramingTests.swift
 @@ -0,0 +1,62 @@

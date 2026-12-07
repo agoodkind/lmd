@@ -1,5 +1,5 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 9cfad12228ab0ed4e807c610253404e886f57200..fc9526fe551ac6f35583de3d59c977c12e4d0b7d 100644
+index 9157f119e6ae27490fb956fdbada3e548a3eb25a..9e4c734a48833347a1c34c10ee3f59a473d73698 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -32,6 +32,7 @@ permissions:

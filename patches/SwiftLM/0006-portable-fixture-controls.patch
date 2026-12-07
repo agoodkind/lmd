@@ -1,5 +1,5 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 529946d53e99271adc078f82994589ae77465a0b..bb7e854a2f5c70520997569c0c31d0119fcf5036 100644
+index 6b17cdbb0ed29880ad6a7e5621a0fd3ae0d98890..fc5073575276b8c9bce84f6ee01a44c831bcd9d8 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -41,6 +41,20 @@ defaults:

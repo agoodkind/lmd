@@ -358,60 +358,19 @@ index 0000000000000000000000000000000000000000..60c5255df816f8dae2eeb32159e5a7bb
 +  process.exitCode = 1;
 +}
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 50d7b6da334203ee24676ca8ed36d3eee24e67c2..6a954991fd2461a745ffe34f14441c79c1146286 100644
+index acd2d7880c15dd2c7bd8feef341794719f640e9e..12c7bd67981cee2dd02bbd63553f596963ab788d 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
-@@ -2,9 +2,36 @@ name: CI
+@@ -2,7 +2,7 @@ name: CI
  
  on:
    push:
 -    branches: [ main ]
 +    branches: [main]
    pull_request:
--    branches: [ main ]
-+    branches: [main]
-+  workflow_dispatch:
-+    inputs:
-+      core_ref:
-+        description: Exact mlx-swift commit used by the library manifest
-+        type: string
-+        required: true
-+        default: 786724757aa480f049d3a913c59da7e0e61ad5dc
-+      library_ref:
-+        description: Exact library commit; an empty value selects the triggering commit
-+        type: string
-+      swiftlm_ref:
-+        description: Exact SwiftLM commit to validate
-+        type: string
-+        required: true
-+        default: d2f09fb66097739de05c63397e18bd259edeadd0
-+      run_speculative_eval:
-+        description: Download both models for speculative decoding evaluation (15-minute limit)
-+        type: boolean
-+        default: false
-+      main_model:
-+        description: Main model downloaded only for the optional speculative evaluation
-+        type: string
-+        default: mlx-community/Qwen3.5-9B-4bit
-+      draft_model:
-+        description: Draft model downloaded only for the optional speculative evaluation
-+        type: string
-+        default: mlx-community/Qwen3.5-0.8B-MLX-4bit
- 
- concurrency:
-   group: ci-${{ github.ref }}
-@@ -13,131 +40,381 @@ concurrency:
- permissions:
-   contents: read
- 
-+env:
-+  DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
-+  CORE_REF: ${{ inputs.core_ref || '786724757aa480f049d3a913c59da7e0e61ad5dc' }}
-+  LIBRARY_REF: ${{ inputs.library_ref || github.sha }}
-+  SWIFTLM_REF: ${{ inputs.swiftlm_ref || 'd2f09fb66097739de05c63397e18bd259edeadd0' }}
-+
- jobs:
-   build-and-test:
+     branches: [main]
+   workflow_dispatch:
+@@ -51,126 +51,370 @@ jobs:
      name: Build and Test (macOS 26)
      runs-on: macos-26
      timeout-minutes: 40

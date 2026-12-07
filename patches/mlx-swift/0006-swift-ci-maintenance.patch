@@ -517,7 +517,7 @@ index fb3b066fa8cde56ac3f89b510bd21c832c0094f6..08fa01e34b001c59bc8f35631e51fd38
              PromptCacheTests MultimodalTokenExtractionTests ChatRequestParsingTests ThinkingTagStripTests OwnFeatureHTTPTests
  
 diff --git a/.github/workflows/pull_request.yml b/.github/workflows/pull_request.yml
-index 6b6940c333014797d8657b9eb5386e9eaf7d18b6..1926c8793cf77ad71b09fd72de353118abea2335 100644
+index 9d4e27e1e91d26110ec62b983f228114d05213a7..541e0e645d506d3d3a8f7214f1cfeffc2960ef17 100644
 --- a/.github/workflows/pull_request.yml
 +++ b/.github/workflows/pull_request.yml
 @@ -15,20 +15,32 @@ jobs:

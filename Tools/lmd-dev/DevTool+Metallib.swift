@@ -193,6 +193,7 @@ let naxKernelSources = [
   "steel/gemm/kernels/steel_gemm_splitk_nax",
   "steel/gemm/kernels/steel_gemm_gather_nax",
   "steel/gemm/kernels/steel_gemm_segmented_nax",
+  "steel/gemm/kernels/steel_gemm_thin_nax",
   "steel/attn/kernels/steel_attention_nax",
   "quantized_nax",
   "fp_quantized_nax",

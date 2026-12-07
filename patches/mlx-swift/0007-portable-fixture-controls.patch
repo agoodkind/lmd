@@ -79,7 +79,7 @@ index 08fa01e34b001c59bc8f35631e51fd381a65378f..5ffc53a5aa577aac7ac3d8fe57390212
        - name: Build SwiftLM and tests in Debug
          working-directory: SwiftLM
 diff --git a/.github/workflows/pull_request.yml b/.github/workflows/pull_request.yml
-index 1926c8793cf77ad71b09fd72de353118abea2335..11935cffa4b6803d43712454f2e38243d331415d 100644
+index 541e0e645d506d3d3a8f7214f1cfeffc2960ef17..1db23a9af2b835159b12900104d0ac16926c31a0 100644
 --- a/.github/workflows/pull_request.yml
 +++ b/.github/workflows/pull_request.yml
 @@ -12,6 +12,21 @@ concurrency:

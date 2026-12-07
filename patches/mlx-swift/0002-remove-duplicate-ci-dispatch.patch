@@ -1,5 +1,5 @@
 diff --git a/.github/workflows/upstream-sync.yml b/.github/workflows/upstream-sync.yml
-index 8549157..ed8d28e 100644
+index 8549157f42c7c0f3d1f217106e4106b67297f8e4..ed8d28ec9719ca43f8ac66e4bbcaae926f4d2d90 100644
 --- a/.github/workflows/upstream-sync.yml
 +++ b/.github/workflows/upstream-sync.yml
 @@ -33,10 +33,8 @@ jobs:

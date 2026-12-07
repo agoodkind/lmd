@@ -1,5 +1,261 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 7a71db02dc5bc772f45b86af25f42b0094914617..c38501c07f7ba0ff7aa77b84804b9205f74f2d7c 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -20,11 +20,7 @@ concurrency:
+ jobs:
+   build_and_unit_test:
+     runs-on: macos-15
+-    # A cold build of the release products and the test targets takes about 35 minutes,
+-    # so this leaves room for the tests and the artifact upload on a cache miss.
+-    timeout-minutes: 75
+-    outputs:
+-      artifact-checksums-sha256: ${{ steps.artifact_checksums.outputs.checksums_sha256 }}
++    timeout-minutes: 40
+     steps:
+       - uses: actions/checkout@v4
+         with:
+@@ -36,9 +32,8 @@ jobs:
+       - name: Install Metal Toolchain
+         run: xcodebuild -downloadComponent MetalToolchain || true
+ 
+-      - name: Restore Swift packages cache
+-        id: spm-cache
+-        uses: actions/cache/restore@v4
++      - name: Cache Swift packages
++        uses: actions/cache@v4
+         with:
+           path: .build
+           key: ${{ runner.os }}-spm-SwiftLM-v3-${{ hashFiles('Package.resolved') }}
+@@ -64,32 +59,15 @@ jobs:
+           clang++ -std=c++17 -O2 -o /tmp/tq_test tests/test_turbo_quant.cpp
+           /tmp/tq_test
+ 
+-      - name: CI artifact verification script tests
+-        run: |
+-          chmod +x scripts/ci-verify-artifact.sh tests/test-ci-verify-artifact.sh
+-          tests/test-ci-verify-artifact.sh
+-
+-      - name: CI MLX metallib script tests
+-        run: bash tests/test-ci-mlx-metallib.sh
+-
+       - name: Build Test Harness
+         run: swift build --build-tests
+ 
+-      # Saved here rather than in a post-job step: a job that fails or runs out of time
+-      # after this point still leaves a cache, so the next run does not start cold again.
+-      - name: Save Swift packages cache
+-        if: steps.spm-cache.outputs.cache-hit != 'true'
+-        uses: actions/cache/save@v4
+-        with:
+-          path: .build
+-          key: ${{ steps.spm-cache.outputs.cache-primary-key }}
+-
+       - name: Install MLX Metal library
+         run: |
+-          # Pinned to the MLX release of the mlx-swift checkout (see the script).
+-          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
+-          cp "$MLX_LIB" .build/release/
+-          find .build -type d -name "MacOS" -exec cp "$MLX_LIB" {}/ \;
++          python3 -m venv /tmp/mlx_venv
++          /tmp/mlx_venv/bin/pip install --quiet mlx
++          cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib .build/release/
++          find .build -type d -name "MacOS" -exec cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib {}/ \;
+ 
+       - name: SwiftBuddy Tests (MemPalace & Lifecycle)
+         run: swift test --skip-build --filter SwiftBuddyTests --disable-swift-testing
+@@ -97,12 +75,6 @@ jobs:
+       - name: SwiftLM Server Tests (Streaming & SSE)
+         run: swift test --skip-build --filter SwiftLMTests --disable-swift-testing
+ 
+-      - name: Write Binary Artifact Checksums
+-        id: artifact_checksums
+-        run: |
+-          chmod +x scripts/ci-verify-artifact.sh
+-          scripts/ci-verify-artifact.sh --write-checksums .build/release
+-
+       - name: Upload Binary Artifact
+         uses: actions/upload-artifact@v4
+         with:
+@@ -178,41 +150,13 @@ jobs:
+           submodules: recursive
+       
+       - name: Download Binary Artifact
+-        id: download_1
+         uses: actions/download-artifact@v4
+-        continue-on-error: true
+         with:
+           name: swiftlm-architecture
+           path: .build/release/
+-
+-      - name: Verify Binary Artifact
+-        id: verify_artifact_1
+-        env:
+-          DL_OK: ${{ steps.download_1.outcome == 'success' && steps.download_1.outputs.download-path != '' }}
+-          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
+-        run: |
+-          chmod +x scripts/ci-verify-artifact.sh
+-          scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing retry .build/release
+-
+-      - name: Wait before retrying binary artifact download
+-        if: steps.verify_artifact_1.outputs.ready != 'true'
+-        run: sleep 10
+-
+-      - name: Retry Download Binary Artifact
+-        id: download_2
+-        if: steps.verify_artifact_1.outputs.ready != 'true'
+-        uses: actions/download-artifact@v4
+-        continue-on-error: true
+-        with:
+-          name: swiftlm-architecture
+-          path: .build/release/
+-
+-      - name: Verify Binary Artifact (after retry)
+-        if: steps.verify_artifact_1.outputs.ready != 'true'
+-        env:
+-          DL_OK: ${{ steps.download_2.outcome == 'success' && steps.download_2.outputs.download-path != '' }}
+-          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
+-        run: scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing fail .build/release
++          
++      - name: Restore Architecture Privileges
++        run: chmod +x .build/release/SwiftLM
+ 
+       # The key is per-modality and derived from the test script, so changing the model a
+       # test loads rotates the key automatically. The previous static
+@@ -246,24 +190,11 @@ jobs:
+         env:
+           HF_HUB_DOWNLOAD_TIMEOUT: "600"
+           SWIFTLM_TEST_MODEL: ${{ matrix.test_model }}
+-          # Diagnostic: print a Swift backtrace when the server dies with a signal.
+-          SWIFT_BACKTRACE: "enable=yes,interactive=no"
+         run: |
+           chmod +x tests/test-${{ matrix.modality }}.sh
+           for attempt in 1 2 3; do
+             echo "Attempt $attempt of 3..."
+-            # Diagnostic: collect the SwiftLM crash report from every attempt, not only when the
+-            # job fails, because the job retries and a crash in attempt 1 is otherwise invisible.
+-            touch "$RUNNER_TEMP/attempt-$attempt"
+             if tests/test-${{ matrix.modality }}.sh .build/release/SwiftLM 15413; then exit 0; fi
+-            # ReportCrash writes the report a moment after the server dies, so wait before looking.
+-            sleep 10
+-            reports=$(find "$HOME/Library/Logs/DiagnosticReports" -name '*SwiftLM*' -newer "$RUNNER_TEMP/attempt-$attempt" 2>/dev/null || true)
+-            if [ -z "$reports" ]; then echo "no new SwiftLM crash report for attempt $attempt"; fi
+-            for f in $reports; do
+-              echo "===== crash report, attempt $attempt: $f"
+-              head -c 60000 "$f"
+-            done
+             if [ "$attempt" -eq 3 ]; then echo "All attempts failed"; exit 1; fi
+             sleep 10
+           done
+@@ -648,60 +579,28 @@ jobs:
+           submodules: recursive
+ 
+       - name: Download Binary Artifact
+-        id: download_1
+         uses: actions/download-artifact@v4
+-        continue-on-error: true   # retry or fall back to building if download fails / expires
++        continue-on-error: true   # fall back to building if artifact expired
+         with:
+           name: swiftlm-architecture
+           path: .build/release/
+ 
+-      - name: Verify Binary Artifact
+-        id: verify_artifact_1
+-        env:
+-          DL_OK: ${{ steps.download_1.outcome == 'success' && steps.download_1.outputs.download-path != '' }}
+-          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
+-        run: |
+-          chmod +x scripts/ci-verify-artifact.sh
+-          scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing retry .build/release
+-
+-      - name: Wait before retrying binary artifact download
+-        if: steps.verify_artifact_1.outputs.ready != 'true'
+-        run: sleep 10
+-
+-      - name: Retry Download Binary Artifact
+-        id: download_2
+-        if: steps.verify_artifact_1.outputs.ready != 'true'
+-        uses: actions/download-artifact@v4
+-        continue-on-error: true
+-        with:
+-          name: swiftlm-architecture
+-          path: .build/release/
+-
+-      - name: Verify Binary Artifact (after retry)
+-        id: verify_artifact_2
+-        if: steps.verify_artifact_1.outputs.ready != 'true'
+-        env:
+-          DL_OK: ${{ steps.download_2.outcome == 'success' && steps.download_2.outputs.download-path != '' }}
+-          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build_and_unit_test.outputs.artifact-checksums-sha256 }}
+-        run: scripts/ci-verify-artifact.sh --download-ok "$DL_OK" --verify-checksums --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA256" --on-missing fallback .build/release
+-
+       - name: Select Xcode 26 (Swift 6.2)
+-        if: steps.verify_artifact_1.outputs.ready != 'true' && steps.verify_artifact_2.outputs.ready != 'true'
++        if: hashFiles('.build/release/SwiftLM') == ''
+         run: sudo xcode-select -s /Applications/Xcode_26.3.app
+ 
+       - name: Build (Release) if artifact missing
+-        if: steps.verify_artifact_1.outputs.ready != 'true' && steps.verify_artifact_2.outputs.ready != 'true'
+         run: |
+-          rm -rf .build/release
+-          swift build -c release
+-          scripts/ci-verify-artifact.sh --binary-only --on-missing fail .build/release
++          if [ ! -f ".build/release/SwiftLM" ]; then
++            swift build -c release
++          fi
++          chmod +x .build/release/SwiftLM
+ 
+       - name: Install MLX Metal library
+         run: |
+-          # Pinned to the MLX release of the mlx-swift checkout (see the script).
+-          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
+-          cp "$MLX_LIB" .build/release/
+-          /tmp/mlx_venv/bin/pip install --quiet huggingface_hub hf
++          python3 -m venv /tmp/mlx_venv
++          /tmp/mlx_venv/bin/pip install --quiet mlx huggingface_hub hf
++          cp /tmp/mlx_venv/lib/python*/site-packages/mlx/lib/mlx.metallib .build/release/
+ 
+       - name: Cache MLX models (2B main + 0.8B draft)
+         uses: actions/cache@v4
+@@ -827,7 +726,7 @@ jobs:
+       - name: "[3/3] Validate inference response"
+         run: |
+           RESULT=$(cat /tmp/inf_result.json)
+-          if echo "$RESULT" | grep -q '"content"'; then
++          if grep -q '"content"' <<< "$RESULT"; then
+             TEXT=$(echo "$RESULT" | python3 -c \
+               "import sys,json;d=json.load(sys.stdin);print(d['choices'][0]['message']['content'])" \
+               2>/dev/null || echo "(parse error)")
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index fe42b14725a622d129a120b613cc530f95b14af1..b8d8ea18ec35cdf47a0b1b68703db8b7bffa1527 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -74,8 +74,8 @@ jobs:
+           fi
+           CHANGED="$(git diff --name-only "$LAST_TAG"..HEAD || true)"
+           echo "Changed since $LAST_TAG:"; echo "$CHANGED" | head -40
+-          if echo "$CHANGED" | grep -qE '\.(swift|c|cpp|h|hpp|m|mm|metal)$|^Package\.(swift|resolved)$|^\.github/workflows/release\.yml$|^scripts/ci-mlx-metallib\.sh$|^mlx-swift(-lm)?$'; then
+-            echo "source=true" >> $GITHUB_OUTPUT
++          if grep -qE '\.(swift|c|cpp|h|hpp|m|mm|metal)$|^Package\.(swift|resolved)$|^\.github/workflows/release\.yml$|^mlx-swift(-lm)?$' <<< "$CHANGED"; then
++            echo "source=true" >> "$GITHUB_OUTPUT"
+           else
+             echo "No source changes since $LAST_TAG — build will run, publish will be skipped."
+             echo "source=false" >> $GITHUB_OUTPUT
+@@ -120,9 +120,9 @@ jobs:
+ 
+       - name: Install MLX Metal library
+         run: |
+-          # The release ships this file, so it is pinned to the MLX release of the
+-          # mlx-swift checkout the binary was just built from (see the script).
+-          MLX_LIB=$(bash scripts/ci-mlx-metallib.sh mlx-swift /tmp/mlx_venv)
++          python3 -m venv /tmp/mlx_venv
++          /tmp/mlx_venv/bin/pip install --quiet mlx
++          MLX_LIB=$(find /tmp/mlx_venv -name "mlx.metallib" | head -n 1)
+           cp "$MLX_LIB" .build/release/mlx.metallib
+ 
+       - name: Verify binary
 diff --git a/.gitmodules b/.gitmodules
-index 3b3baf4..ac77079 100644
+index 3b3baf45b0f96d577e50606cf32ad7abdc2cf927..ac7707919263fc9dfe4ab3b416ac466d3d7a3542 100644
 --- a/.gitmodules
 +++ b/.gitmodules
 @@ -1,6 +1,6 @@
@@ -12,7 +268,7 @@ index 3b3baf4..ac77079 100644
 -	url = https://github.com/SharpAI/mlx-swift-lm.git
 +	url = https://github.com/agoodkind/mlx-swift-lm.git
 diff --git a/Makefile b/Makefile
-index 2aef4ec..8a44f98 100644
+index 2aef4ec0ace13acf191fc942cd02d9f0028b63a7..8a44f98ab64dc380929cfe8091b9ff0520ec4fb9 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -5,7 +5,15 @@
@@ -33,9 +289,31 @@ index 2aef4ec..8a44f98 100644
  test:
  	./scripts/run-tests.sh
 diff --git a/Package.resolved b/Package.resolved
-index 336ad64..f9a8843 100644
+index 336ad64c0b4bc555141963834baed583d01a6826..a749d0e53622431cc5d2883f66561b23ae7ce4ed 100644
 --- a/Package.resolved
 +++ b/Package.resolved
+@@ -14,8 +14,8 @@
+       "kind" : "remoteSourceControl",
+       "location" : "https://github.com/mattt/EventSource.git",
+       "state" : {
+-        "revision" : "a3a85a85214caf642abaa96ae664e4c772a59f6e",
+-        "version" : "1.4.1"
++        "revision" : "c3c9534a38895f13a6fd929ea18619c97f889631",
++        "version" : "1.6.1"
+       }
+     },
+     {
+@@ -77,8 +77,8 @@
+       "kind" : "remoteSourceControl",
+       "location" : "https://github.com/apple/swift-certificates.git",
+       "state" : {
+-        "revision" : "5aa1c0d1bc204908df47c2075bdbb39573d05e8d",
+-        "version" : "1.19.0"
++        "revision" : "ac5e08be49ab662815859ef1029b757fa857ae2c",
++        "version" : "1.21.2"
+       }
+     },
+     {
 @@ -176,8 +176,8 @@
        "kind" : "remoteSourceControl",
        "location" : "https://github.com/apple/swift-nio.git",
@@ -59,7 +337,7 @@ index 336ad64..f9a8843 100644
      },
      {
 diff --git a/README.md b/README.md
-index 9f69482..da39b21 100644
+index b48be38c79610e0e49b9786acffdb373c4cd6832..e47023c821bf8b4b8d4f71330ed62267a94a2cc8 100644
 --- a/README.md
 +++ b/README.md
 @@ -152,7 +152,7 @@ Release b782 ([raw data](docs/profiling/m6/qwen36_35b_a3b_4bit.md)). ‡ At 40.8
@@ -72,7 +350,7 @@ index 9f69482..da39b21 100644
  | Prefill | 33.4 tok/s | **~264 tok/s** (≈8×; measured at 9.8K on b782) |
  | Peak memory | 38 GB process footprint | **≤19 GB** process (16.1–16.7 GB process, 16.1 GB GPU peak at 9.8K on b782) |
 diff --git a/Sources/MLXInferenceCore/InferenceEngine.swift b/Sources/MLXInferenceCore/InferenceEngine.swift
-index 8157a8f..ae4652a 100644
+index 4f08624174f36903a551f562d2b06bda54bafc21..eb5212aa357327fccf7b7a364eebedf4b413cee8 100644
 --- a/Sources/MLXInferenceCore/InferenceEngine.swift
 +++ b/Sources/MLXInferenceCore/InferenceEngine.swift
 @@ -653,7 +653,7 @@ extension InferenceEngine {
@@ -94,11 +372,11 @@ index 8157a8f..ae4652a 100644
                              if firstTokenDate == nil {
                                  firstTokenDate = Date()
 diff --git a/Sources/SwiftLM/Calibrator.swift b/Sources/SwiftLM/Calibrator.swift
-index 410b8c9..6c4a3ba 100644
+index a146a559982b3ada6486f49043dc1aebd33d0fa3..41350d544419ce4685ebc7de5d4bcc08eea6c576 100644
 --- a/Sources/SwiftLM/Calibrator.swift
 +++ b/Sources/SwiftLM/Calibrator.swift
 @@ -245,7 +245,7 @@ enum Calibrator {
-                     context: context
+                     context: context.withInlineReasoning
                  ) {
                      switch result {
 -                    case .chunk(_, tokenId: _):
@@ -107,10 +385,10 @@ index 410b8c9..6c4a3ba 100644
                              firstTokenTime = Date()
                          }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 5272aa8..4c630df 100644
+index cf52b82a0aaf013873689d643088e10765bbc0cf..38bd6730791de5d0824ff169da90633b7acd3727 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -393,21 +393,21 @@ final class ProgressTracker {
+@@ -403,21 +403,21 @@ final class ProgressTracker {
          } else if fraction == 0.0 {
               completedMB = "0.0"
          }
@@ -136,7 +414,7 @@ index 5272aa8..4c630df 100644
          return String(format: "\r[SwiftLM] Download: [%@] %@ %@ (%@ MB / %@ MB) %@", bars, pctStr, spinner, completedMB, totalMB, speedText)
      }
  
-@@ -977,6 +977,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -987,6 +987,10 @@ struct MLXServer: AsyncParsableCommand {
              case .fullGPU:
                  Memory.cacheLimit = plan.recommendedCacheLimit
                  print("[SwiftLM] \(plan.strategy.emoji) Memory strategy: FULL GPU (\(String(format: "%.1f", plan.weightMemoryGB))GB model, \(String(format: "%.1f", system.availableRAMGB))GB available, cache limited to \(plan.recommendedCacheLimit / (1024*1024))MB)")
@@ -147,7 +425,7 @@ index 5272aa8..4c630df 100644
              case .swapAssisted:
                  if self.streamExperts {
                      // SSD Streaming: expert weights are mmap'd from SSD via the OS page cache.
-@@ -1516,6 +1520,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1540,6 +1544,7 @@ struct MLXServer: AsyncParsableCommand {
              let activeMemMB = Memory.activeMemory / (1024 * 1024)
              let peakMemMB = Memory.peakMemory / (1024 * 1024)
              let cacheMemMB = Memory.cacheMemory / (1024 * 1024)
@@ -155,7 +433,7 @@ index 5272aa8..4c630df 100644
              let deviceInfo = GPU.deviceInfo()
              let totalMemMB = deviceInfo.memorySize / (1024 * 1024)
              let snapshot = await stats.snapshot()
-@@ -1543,7 +1548,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1567,7 +1572,7 @@ struct MLXServer: AsyncParsableCommand {
                  }
              }
              let payload = """
@@ -164,50 +442,105 @@ index 5272aa8..4c630df 100644
  """
              return Response(
                  status: .ok,
-@@ -2434,7 +2439,7 @@ func dflashGenerationStream(
-                 switch event {
-                 case .token(let tokenID, _, _, _):
-                     if let chunk = nextText(tokenID) {
--                        continuation.yield(.chunk(chunk, tokenId: tokenID))
-+                        continuation.yield(.chunk(chunk, tokenId: tokenID, logprob: 0))
-                     }
-                 case .prefill, .prefillProgress:
-                     break
-@@ -2936,7 +2941,7 @@ func handleChatCompletion(
+@@ -2605,6 +2610,9 @@ func handleChatCompletion(
+         prefillStepSize: config.prefillSize
+     )
+     generateParams.prefill.progress = forwardPrefillProgress
++    if chatReq.logprobs == true {
++        generateParams.logProbabilities = 0
++    }
+     // ── Seed ──
+     // The samplers draw from their own RandomState, which only `GenerateParameters.seed`
+     // seeds; seeding the global generator alone left the request's `seed` without any
+@@ -2870,8 +2878,8 @@ func handleChatCompletion(
+         // layers (RotatingKVCache under --ctx-size; this path must run before the
+         // sliding-window one, which misses on any MambaCache), and the generic path below
+         // refuses them: recurrent state cannot be
+-        // trimmed, and the onPrefillDone save runs once the producer has emitted `.info`.
+-        // Without this, every agent turn re-prefills the whole conversation. Instead:
++        // trimmed, and the onPrefillDone save runs after the first decode token has been
++        // fed. Without this, every agent turn re-prefills the whole conversation. Instead:
+         // resume from an exact cached prefix, prefill to the turn boundary, snapshot there
+         // synchronously, then generate the few tokens after it.
+         let hybridBoundary = (skipPromptCache || draftModelRef != nil || config.mtp || config.turboKV)
+@@ -3065,7 +3073,7 @@ func handleChatCompletion(
              startGeneration: startGeneration, modelId: modelId, stopSequences: stopSequences,
              includeUsage: includeUsage, promptTokenCount: promptTokenCount,
              enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
--            jsonMode: jsonMode, tokenEcho: config.tokenEcho, slot: slot,
-+            jsonMode: jsonMode, logprobs: chatReq.logprobs == true, tokenEcho: config.tokenEcho, slot: slot,
+-            jsonMode: jsonMode, tokenEcho: config.tokenEcho,
++            jsonMode: jsonMode, logprobs: chatReq.logprobs == true, tokenEcho: config.tokenEcho,
+             allowedToolCalls: chatReq.allowedToolCalls, slot: slot,
              stats: stats, genStart: genStart, prefillStart: prefillStart,
              emitPrefillProgress: emitPrefillProgress
-         )
-@@ -2945,7 +2950,7 @@ func handleChatCompletion(
-         return try await handleChatNonStreaming(
-             stream: stream, modelId: modelId, stopSequences: stopSequences,
-             promptTokenCount: promptTokenCount, enableThinking: enableThinking,
--            thinkingPreOpened: thinkingPreOpened, jsonMode: jsonMode, tokenEcho: config.tokenEcho,
-+            thinkingPreOpened: thinkingPreOpened, jsonMode: jsonMode, logprobs: chatReq.logprobs == true, tokenEcho: config.tokenEcho,
-             slot: slot, stats: stats, genStart: genStart, prefillStart: prefillStart,
-             onPrefillDone: onPrefillDone
-         )
-@@ -3154,6 +3159,7 @@ func handleChatStreaming(
+@@ -3081,7 +3089,8 @@ func handleChatCompletion(
+             return try await handleChatNonStreaming(
+                 stream: stream, modelId: modelId, stopSequences: stopSequences,
+                 promptTokenCount: promptTokenCount, enableThinking: enableThinking,
+-                thinkingPreOpened: thinkingPreOpened, jsonMode: jsonMode, tokenEcho: config.tokenEcho,
++                thinkingPreOpened: thinkingPreOpened, jsonMode: jsonMode,
++                logprobs: chatReq.logprobs == true, tokenEcho: config.tokenEcho,
+                 allowedToolCalls: chatReq.allowedToolCalls,
+                 slot: slot, stats: stats, genStart: genStart, prefillStart: prefillStart,
+                 onPrefillDone: onPrefillDone
+@@ -3298,6 +3307,7 @@ func handleChatStreaming(
      enableThinking: Bool = false,
      thinkingPreOpened: Bool = false,
      jsonMode: Bool = false,
 +    logprobs: Bool = false,
      tokenEcho: Bool = true,
+     allowedToolCalls: Set<String>? = nil,
      slot: GenerationSlot,
-     stats: ServerStats,
-@@ -3282,10 +3288,20 @@ func handleChatStreaming(
+@@ -3356,6 +3366,7 @@ func handleChatStreaming(
+         var stopped = false
+         var firstToken = true
+         var tracker = ThinkingStateTracker(startInThinking: enableThinking && thinkingPreOpened)
++        var trackInlineThinking = enableThinking
+         // Raw characters handed to the thinking tracker — not necessarily characters on
+         // the wire, since the tracker may still be holding a partial tag — plus the tail
+         // withheld because it could still open a stop sequence. Counting consumption
+@@ -3409,7 +3420,7 @@ func handleChatStreaming(
+             jsonBuffering = false
+             let cleaned = jsonModeFlushText(jsonBuffer)
+             jsonBuffer = ""
+-            let (rText, cText) = enableThinking ? tracker.process(cleaned) : ("", cleaned)
++            let (rText, cText) = trackInlineThinking ? tracker.process(cleaned) : ("", cleaned)
+             if !rText.isEmpty || !cText.isEmpty {
+                 cont.yield(sseChunk(
+                     modelId: modelId,
+@@ -3428,17 +3439,9 @@ func handleChatStreaming(
          for await generation in stream {
              if stopped { break }
              switch generation {
 -            case .chunk(let text, _):
+-                completionTokenCount += 1
+-                fullText += text
+-                unscannedStopChars += text.count
+-                // GPU yield: prevent Metal from starving macOS WindowServer
+-                if completionTokenCount % 8 == 0 {
+-                    try? await Task.sleep(for: .microseconds(50))
+-                }
+-                // Signal first token — stops the prefill heartbeat task
++            case .chunk, .reasoning:
+                 if firstToken {
+-                    // First decode token: cancel heartbeat and clear the prefill progress hook.
++                    firstToken = false
+                     heartbeatTask?.cancel()
+                     heartbeatTask = nil
+                     activePrefillProgressHook = nil
+@@ -3448,7 +3451,28 @@ func handleChatStreaming(
+                     let memSnap = MemoryUtils.snapshot()
+                     print("srv  slot update: id 0 | prefill done | n_tokens=\(promptTokenCount), t=\(String(format: "%.2f", prefillDur))s, \(String(format: "%.1f", prefillTokPerSec))t/s | OS_RAM=\(String(format: "%.1f", memSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", memSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", memSnap.gpu))GB")
+                     print("srv  generate: id 0 | ", terminator: "")
+-                    firstToken = false
++                }
++            default:
++                break
++            }
++            switch generation {
 +            case .chunk(let text, _, let tokenLogprob):
-                 completionTokenCount += 1
-                 fullText += text
-                 unscannedStopChars += text.count
++                completionTokenCount += 1
++                fullText += text
++                unscannedStopChars += text.count
 +                // Per-token OpenAI logprobs entry (chosen-token logprob; producer-only, no alternatives).
 +                // Token string reuses the streaming detokenizer output `text`; no Tokenizer is in scope here.
 +                let logprobsEntry: [[String: Any]]? = logprobs
@@ -218,10 +551,31 @@ index 5272aa8..4c630df 100644
 +                        "top_logprobs": [],
 +                      ]]
 +                    : nil
-                 // GPU yield: prevent Metal from starving macOS WindowServer
-                 if completionTokenCount % 8 == 0 {
-                     try? await Task.sleep(for: .microseconds(50))
-@@ -3392,7 +3408,8 @@ func handleChatStreaming(
++                // GPU yield: prevent Metal from starving macOS WindowServer
++                if completionTokenCount % 8 == 0 {
++                    try? await Task.sleep(for: .microseconds(50))
+                 }
+                 if tokenEcho {
+                     print(text, terminator: "")
+@@ -3498,7 +3522,7 @@ func handleChatStreaming(
+                 emittedTextCount += survivingText.count
+ 
+                 // ── Route text through thinking state machine ──
+-                let (reasoningText, contentText) = enableThinking
++                let (reasoningText, contentText) = trackInlineThinking
+                     ? tracker.process(survivingText)
+                     : ("", survivingText)
+ 
+@@ -3510,7 +3534,7 @@ func handleChatStreaming(
+                                             finishReason: nil))
+                     }
+                     // Drain anything still held for a partial tag that never completed.
+-                    if enableThinking {
++                    if trackInlineThinking {
+                         let (r, c) = tracker.flush()
+                         if !r.isEmpty || !c.isEmpty {
+                             cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
+@@ -3537,7 +3561,8 @@ func handleChatStreaming(
                              modelId: modelId,
                              reasoningContent: hasReasoning ? reasoningText : nil,
                              content: hasContent ? contentText : nil,
@@ -231,15 +585,74 @@ index 5272aa8..4c630df 100644
                          ))
                      }
                      // If tracker buffer is holding a partial tag, nothing to emit yet — that's fine.
-@@ -3529,6 +3546,7 @@ func handleChatNonStreaming(
+@@ -3595,7 +3620,7 @@ func handleChatStreaming(
+                     // The withheld tail never became a stop sequence, so it is ordinary
+                     // output and must not be dropped.
+                     if !heldStopTail.isEmpty {
+-                        let (r, c) = enableThinking
++                        let (r, c) = trackInlineThinking
+                             ? tracker.process(heldStopTail) : ("", heldStopTail)
+                         heldStopTail = ""
+                         if !r.isEmpty || !c.isEmpty {
+@@ -3605,7 +3630,7 @@ func handleChatStreaming(
+                     }
+                     // Drain text the tracker was holding on a partial tag that never
+                     // completed, otherwise the tail of the response is dropped (#108).
+-                    if enableThinking {
++                    if trackInlineThinking {
+                         let (r, c) = tracker.flush()
+                         if !r.isEmpty || !c.isEmpty {
+                             cont.yield(sseChunk(modelId: modelId,
+@@ -3648,9 +3673,14 @@ func handleChatStreaming(
+                         fflush(stdout)
+                     }
+                 }
+-            default:
+-                // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
+-                // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
++            case .reasoning(let text):
++                trackInlineThinking = false
++                completionTokenCount += 1
++                if enableThinking, !text.isEmpty {
++                    cont.yield(sseChunk(
++                        modelId: modelId, reasoningContent: text, content: nil, finishReason: nil))
++                }
++            case .steering:
+                 break
+             }
+         }
+@@ -3663,14 +3693,14 @@ func handleChatStreaming(
+             flushJSONBuffer()
+         }
+         if !stopped && !heldStopTail.isEmpty {
+-            let (r, c) = enableThinking ? tracker.process(heldStopTail) : ("", heldStopTail)
++            let (r, c) = trackInlineThinking ? tracker.process(heldStopTail) : ("", heldStopTail)
+             heldStopTail = ""
+             if !r.isEmpty || !c.isEmpty {
+                 cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
+                                     content: c.isEmpty ? nil : c, finishReason: nil))
+             }
+         }
+-        if !stopped && enableThinking {
++        if !stopped && trackInlineThinking {
+             let (r, c) = tracker.flush()
+             if !r.isEmpty || !c.isEmpty {
+                 cont.yield(sseChunk(modelId: modelId,
+@@ -3704,6 +3734,7 @@ func handleChatNonStreaming(
      enableThinking: Bool = false,
      thinkingPreOpened: Bool = false,
      jsonMode: Bool = false,
 +    logprobs: Bool = false,
      tokenEcho: Bool = true,
+     allowedToolCalls: Set<String>? = nil,
      slot: GenerationSlot,
-     stats: ServerStats,
-@@ -3542,12 +3560,20 @@ func handleChatNonStreaming(
+@@ -3713,17 +3744,26 @@ func handleChatNonStreaming(
+     onPrefillDone: (() async -> Void)? = nil
+ ) async throws -> Response {
+     var fullText = ""
++    var separateReasoning: String?
+     var completionTokenCount = 0
+     var collectedToolCalls: [ToolCallResponse] = []
      var tcIndex = 0
      var generationStopReason: GenerateStopReason = .stop
      var firstToken = true
@@ -261,7 +674,40 @@ index 5272aa8..4c630df 100644
              // End generation at the first stop sequence, as the streaming path does. The
              // text is trimmed below either way; continuing only spends compute and bills
              // the client for tokens that are discarded. `.info` never arrives on this
-@@ -3651,7 +3677,8 @@ func handleChatNonStreaming(
+@@ -3744,6 +3784,7 @@ func handleChatNonStreaming(
+                 let memSnap = MemoryUtils.snapshot()
+                 print("srv  slot update: id 0 | prefill done | n_tokens=\(promptTokenCount), t=\(String(format: "%.2f", prefillDur))s, \(String(format: "%.1f", prefillTokPerSec))t/s | OS_RAM=\(String(format: "%.1f", memSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", memSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", memSnap.gpu))GB")
+                 print("srv  generate: id 0 | ", terminator: "")
++                if let onPrefillDone { await onPrefillDone() }
+                 firstToken = false
+             }
+             if tokenEcho {
+@@ -3771,9 +3812,10 @@ func handleChatNonStreaming(
+             if let onPrefillDone { await onPrefillDone() }
+             generationStopReason = info.stopReason
+             completionTokenCount = info.generationTokenCount  // real count; see handleChatStreaming
+-        default:
+-            // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
+-            // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
++        case .reasoning(let text):
++            separateReasoning = (separateReasoning ?? "") + text
++            completionTokenCount += 1
++        case .steering:
+             break
+         }
+     }
+@@ -3800,7 +3842,9 @@ func handleChatNonStreaming(
+     // ── Thinking: extract <think>…</think> into reasoning_content ──
+     var reasoningContent: String? = nil
+     var responseContent = fullText
+-    if enableThinking {
++    if enableThinking, let separateReasoning {
++        reasoningContent = separateReasoning.isEmpty ? nil : separateReasoning
++    } else if enableThinking {
+         print("srv debug: pre-extract fullText=\(fullText.prefix(40).debugDescription)")
+         let (extracted, remaining) = extractThinkingBlock(from: fullText, alreadyOpen: thinkingPreOpened)
+         print("srv debug: extracted=\(extracted != nil ? "true" : "false"), remaining_len=\(remaining.count)")
+@@ -3837,7 +3881,8 @@ func handleChatNonStreaming(
                      reasoningContent: reasoningContent,
                      toolCalls: hasToolCalls ? collectedToolCalls : nil
                  ),
@@ -271,7 +717,7 @@ index 5272aa8..4c630df 100644
              )
          ],
          usage: TokenUsage(promptTokens: promptTokenCount, completionTokens: completionTokenCount, totalTokens: totalTokens),
-@@ -3862,7 +3889,7 @@ func handleTextStreaming(
+@@ -4071,7 +4116,7 @@ func handleTextStreaming(
          for await generation in stream {
              if stopped { break }
              switch generation {
@@ -280,7 +726,28 @@ index 5272aa8..4c630df 100644
                  if firstToken {
                      heartbeatTask?.cancel()
                      heartbeatTask = nil
-@@ -3968,7 +3995,7 @@ func handleTextNonStreaming(
+@@ -4113,7 +4158,7 @@ func handleTextStreaming(
+                         cont.yield(sseTextChunk(modelId: modelId, text: releasable, finishReason: nil))
+                     }
+                 }
+-            case .toolCall, .rejectedToolCall:
++            case .toolCall, .rejectedToolCall, .steering:
+                 // Text-completion endpoint: tool calling has no wire representation here.
+                 break
+             case .info(let info):
+@@ -4142,9 +4187,8 @@ func handleTextStreaming(
+                     cont.yield("data: [DONE]\n\n")
+                     cont.finish()
+                 }
+-            default:
+-                // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
+-                // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
++            case .reasoning:
++                // Text completions keep reasoning inline in the generated text.
+                 break
+             }
+         }
+@@ -4183,7 +4227,7 @@ func handleTextNonStreaming(
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
          switch generation {
@@ -289,7 +756,22 @@ index 5272aa8..4c630df 100644
              fullText += text
              completionTokenCount += 1
              // See handleChatNonStreaming: stop generating at the first stop sequence.
-@@ -4416,7 +4443,7 @@ func sseErrorChunk(_ error: Error) -> String {
+@@ -4199,11 +4243,10 @@ func handleTextNonStreaming(
+         case .info(let info):
+             generationStopReason = info.stopReason
+             completionTokenCount = info.generationTokenCount  // real count; see handleChatStreaming
+-        case .toolCall, .rejectedToolCall:
++        case .toolCall, .rejectedToolCall, .steering:
+             break
+-        default:
+-            // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
+-            // upstream sync) are ignored: SwiftLM still splits `<think>` out of `.chunk` text itself.
++        case .reasoning:
++            // Text completions keep reasoning inline in the generated text.
+             break
+         }
+     }
+@@ -4787,7 +4830,7 @@ func sseErrorChunk(_ error: Error) -> String {
  /// - reasoningContent: if non-nil, added to delta as "reasoning_content" (llama-server thinking style)
  /// - content: if non-nil, added to delta as "content" (standard response text)
  /// Both may be nil simultaneously (used for the final finish_reason chunk).
@@ -298,7 +780,7 @@ index 5272aa8..4c630df 100644
      var deltaObj: [String: Any] = [:]
      // Always include role on the very first chunk when we have content
      if reasoningContent != nil || content != nil {
-@@ -4432,6 +4459,9 @@ func sseChunk(modelId: String, reasoningContent: String?, content: String?, fini
+@@ -4803,6 +4846,9 @@ func sseChunk(modelId: String, reasoningContent: String?, content: String?, fini
          "index": 0,
          "delta": deltaObj,
      ]
@@ -308,7 +790,7 @@ index 5272aa8..4c630df 100644
      if let finishReason {
          choiceObj["finish_reason"] = finishReason
      }
-@@ -4640,7 +4670,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -5011,7 +5057,7 @@ struct ChatCompletionRequest: Decodable {
              let text = textContent
              let imgs = extractImages()
              let aud = extractAudio()
@@ -317,7 +799,7 @@ index 5272aa8..4c630df 100644
              switch role {
              case "system", "developer":
                  return .system(text, images: imgs, audios: aud)
-@@ -4753,6 +4783,10 @@ struct ChatCompletionRequest: Decodable {
+@@ -5128,6 +5174,10 @@ struct ChatCompletionRequest: Decodable {
      let thinkingBudget: Int?
      /// Top-level thinking override emitted by Aegis-AI gateway
      let enableThinking: Bool?
@@ -328,7 +810,7 @@ index 5272aa8..4c630df 100644
      /// Number of bits for native MLX quantized KV cache (nil = no quantization).
      /// Only 4 and 8 are supported by the underlying MLX QuantizedKVCache.
      /// Enables `QuantizedKVCache` instead of `KVCacheSimple`.  Separate from `--turbo-kv`.
-@@ -4772,6 +4806,8 @@ struct ChatCompletionRequest: Decodable {
+@@ -5147,6 +5197,8 @@ struct ChatCompletionRequest: Decodable {
          case responseFormat = "response_format"
          case chatTemplateKwargs = "chat_template_kwargs"
          case enableThinking = "enable_thinking"
@@ -336,8 +818,8 @@ index 5272aa8..4c630df 100644
 +        case topLogprobs = "top_logprobs"
          case thinkingBudget = "thinking_budget"
          case kvBits = "kv_bits"
-     }
-@@ -4841,13 +4877,48 @@ struct Choice: Encodable {
+         case toolChoice = "tool_choice"
+@@ -5291,13 +5343,48 @@ struct Choice: Encodable {
      let index: Int
      let message: AssistantMessage
      let finishReason: String
@@ -388,35 +870,57 @@ index 5272aa8..4c630df 100644
      let role: String
      let content: String?
 diff --git a/mlx-swift b/mlx-swift
-index 3185383..7867247 160000
+index eda37fbb843618e4b097a104433c3694550edada..2ac24867c837355336c9fe9a7a2b37dc29f0850f 160000
 --- a/mlx-swift
 +++ b/mlx-swift
 @@ -1 +1 @@
--Subproject commit 3185383eefa8b86e4e98f9048f98b0ae850c55cc
-+Subproject commit 786724757aa480f049d3a913c59da7e0e61ad5dc
+-Subproject commit eda37fbb843618e4b097a104433c3694550edada
++Subproject commit 2ac24867c837355336c9fe9a7a2b37dc29f0850f
 diff --git a/mlx-swift-lm b/mlx-swift-lm
-index 0573f02..60054f7 160000
+index f649ee66bef42c91fbac58809ce7ae408c6cce9d..bd1a846e2627294038ef5a5fc604f02db2cfd5ef 160000
 --- a/mlx-swift-lm
 +++ b/mlx-swift-lm
 @@ -1 +1 @@
--Subproject commit 0573f021d0a87bd5da5913911aab185d7771bd56
-+Subproject commit 60054f77f91bc3e77c44950054dd6a9b53359352
+-Subproject commit f649ee66bef42c91fbac58809ce7ae408c6cce9d
++Subproject commit bd1a846e2627294038ef5a5fc604f02db2cfd5ef
+diff --git a/tests/SwiftLMTests/ClientDisconnectTests.swift b/tests/SwiftLMTests/ClientDisconnectTests.swift
+index fd28118267b5ea4f10c3c43f676bb844dac26354..89538592727d2e44251c2839d13f045bbae24cc7 100644
+--- a/tests/SwiftLMTests/ClientDisconnectTests.swift
++++ b/tests/SwiftLMTests/ClientDisconnectTests.swift
+@@ -88,7 +88,7 @@ final class ClientDisconnectTests: XCTestCase {
+         let producer = Task {
+             var token = 0
+             while !Task.isCancelled {
+-                if case .terminated = continuation.yield(.chunk("x", tokenId: token)) { return }
++                if case .terminated = continuation.yield(.chunk("x", tokenId: token, logprob: 0)) { return }
+                 token += 1
+                 try? await Task.sleep(nanoseconds: 2_000_000)
+             }
+@@ -142,7 +142,7 @@ final class ClientDisconnectTests: XCTestCase {
+     func testNonStreamingGenerationCompletesNormallyAndRemovesTheWatch() async throws {
+         let channel = EmbeddedChannel()
+         let (stream, continuation) = AsyncStream<Generation>.makeStream()
+-        for token in 1...3 { continuation.yield(.chunk("word ", tokenId: token)) }
++        for token in 1...3 { continuation.yield(.chunk("word ", tokenId: token, logprob: 0)) }
+         continuation.yield(.info(GenerateCompletionInfo(
+             promptTokenCount: 3, generationTokenCount: 3, promptTime: 0, generationTime: 0,
+             stopReason: .stop)))
 diff --git a/tests/SwiftLMTests/DFlashStreamBridgeTests.swift b/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
-index 2f6daf0..c9c134a 100644
+index d95586478c47ccb251dd60cd94bc855f14773b89..69ee682046fe26e40c5418fd89b24410e86c1096 100644
 --- a/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
 +++ b/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
-@@ -68,7 +68,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
-             // torn down and the DFlash stream with it.
-             let generation = dflashGenerationStream(events.stream, tokenLimit: 1_000) { "t\($0) " }
+@@ -69,7 +69,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+             let generation = dflashGenerationStream(
+                 events.stream, tokenLimit: 1_000, stopTokenIDs: [], handler: SpellingHandler())
              for await item in generation {
 -                if case .chunk(let text, _) = item { received.append(text) }
 +                if let text = item.chunk { received.append(text) }
                  if received.count == 3 { break }
              }
          }
-@@ -93,7 +93,8 @@ final class DFlashStreamBridgeTests: XCTestCase {
-         // The detokenizer seam may hold text back (nil) and release it on a later token.
-         for await item in dflashGenerationStream(events, tokenLimit: 3, nextText: { $0 == 1 ? nil : "one two" }) {
+@@ -95,7 +95,8 @@ final class DFlashStreamBridgeTests: XCTestCase {
+         let handler = SpellingHandler(holdBack: [1], flushAtEnd: "end ")
+         for await item in dflashGenerationStream(events, tokenLimit: 3, stopTokenIDs: [], handler: handler) {
              switch item {
 -            case .chunk(let text, _): chunks.append(text)
 +            case .chunk:
@@ -424,8 +928,62 @@ index 2f6daf0..c9c134a 100644
              case .info(let i): info = i
              default: break
              }
+@@ -126,7 +127,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+         for await item in dflashGenerationStream(
+             events, tokenLimit: 10, stopTokenIDs: [99], handler: SpellingHandler(seen: seen))
+         {
+-            if case .chunk(let text, _) = item { chunks.append(text) }
++            if case .chunk(let text, _, _) = item { chunks.append(text) }
+         }
+         XCTAssertEqual(chunks, ["t5 "])
+         XCTAssertEqual(seen.tokens, [5])
+@@ -156,7 +157,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+             events, tokenLimit: 10, stopTokenIDs: [99], handler: SpellingHandler(seen: seen))
+         {
+             switch item {
+-            case .chunk(let text, _): chunks.append(text)
++            case .chunk(let text, _, _): chunks.append(text)
+             case .info(let i): infos.append(i)
+             default: break
+             }
+@@ -181,7 +182,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+                 handler: SpellingHandler(stopAt: 3, flushAtEnd: "end "))
+             for await item in generation {
+                 switch item {
+-                case .chunk(let text, _): chunks.append(text)
++                case .chunk(let text, _, _): chunks.append(text)
+                 case .info(let i): info = i
+                 default: break
+                 }
+@@ -221,7 +222,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+         var info: GenerateCompletionInfo?
+         for await item in dflashGenerationStream(events, tokenLimit: 1_000, stopTokenIDs: [], handler: handler) {
+             switch item {
+-            case .chunk(let text, _): content += text
++            case .chunk(let text, _, _): content += text
+             case .toolCall(let call): calls.append(call)
+             case .info(let i): info = i
+             default: break
+@@ -266,7 +267,7 @@ private struct SpellingHandler: TokenLoopHandler {
+         seen.tokens.append(token)
+         if token == stopAt { return .stop }
+         if holdBack.contains(token) { return .more }
+-        return emit(.chunk("t\(token) ", tokenId: token)) ? .more : .cancelled
++        return emit(.chunk("t\(token) ", tokenId: token, logprob: 0)) ? .more : .cancelled
+     }
+ 
+     mutating func onStopToken(
+@@ -278,7 +279,7 @@ private struct SpellingHandler: TokenLoopHandler {
+     }
+ 
+     mutating func onGenerationEnd(emit: (sending Generation) -> Bool) -> TokenLoopDisposition {
+-        if let flushAtEnd { _ = emit(.chunk(flushAtEnd, tokenId: -1)) }
++        if let flushAtEnd { _ = emit(.chunk(flushAtEnd, tokenId: -1, logprob: 0)) }
+         return .more
+     }
+ 
 diff --git a/tests/SwiftLMTests/JSONModeStreamTests.swift b/tests/SwiftLMTests/JSONModeStreamTests.swift
-index 592a21a..b8aadfb 100644
+index 592a21ae69c2d3502b835763ccbda0d190d37941..b8aadfba0bedf135f3bf4dcd5664cba91099d7c0 100644
 --- a/tests/SwiftLMTests/JSONModeStreamTests.swift
 +++ b/tests/SwiftLMTests/JSONModeStreamTests.swift
 @@ -63,7 +63,7 @@ final class JSONModeStreamTests: XCTestCase {
@@ -465,10 +1023,10 @@ index 592a21a..b8aadfb 100644
      }
 diff --git a/tests/SwiftLMTests/OwnFeatureHTTPTests.swift b/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
 new file mode 100644
-index 0000000..77ff4bc
+index 0000000000000000000000000000000000000000..88f8a1f0717299d3cc604fb9c94fb22b995e998a
 --- /dev/null
 +++ b/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,400 @@
 +import Darwin
 +import Foundation
 +import MLX
@@ -531,6 +1089,66 @@ index 0000000..77ff4bc
 +    let expected = Int(Double(ProcessInfo.processInfo.physicalMemory) * 0.8) / (1024 * 1024)
 +    XCTAssertEqual(health.memory.limitMB, expected)
 +    XCTAssertLessThan(health.memory.peakMB, 64)
++  }
++
++  func testCompletedNonStreamingRequestsReusePromptCache() async throws {
++    try await assertCompletedRequestsReusePromptCache(streaming: false)
++  }
++
++  func testCompletedStreamingRequestsReusePromptCache() async throws {
++    try await assertCompletedRequestsReusePromptCache(streaming: true)
++  }
++
++  private func assertCompletedRequestsReusePromptCache(streaming: Bool) async throws {
++    let checkpoint = try await makeCheckpoint()
++    let logURL: URL
++    do {
++      let server = try await startServer(checkpoint: checkpoint.directory, memoryLimitMB: 64)
++      defer { server.stop() }
++      let first = try await server.chat(streaming: streaming, logprobs: false)
++      let second = try await server.chat(streaming: streaming, logprobs: false)
++      XCTAssertEqual(try responseText(first, streaming: streaming), "AAA")
++      XCTAssertEqual(try responseText(second, streaming: streaming), "AAA")
++      let health = try await server.health()
++      XCTAssertLessThan(health.memory.peakMB, 64)
++      logURL = server.logURL
++    }
++    let output = try String(contentsOf: logURL, encoding: .utf8)
++    let pattern = try NSRegularExpression(
++      pattern: "Prompt cache HIT: ([0-9]+)/([0-9]+) tokens reused")
++    let matches = pattern.matches(in: output, range: NSRange(output.startIndex..., in: output))
++    XCTAssertEqual(matches.count, 1, "The second request must reuse its completed prompt: \(output)")
++    let match = try XCTUnwrap(matches.first)
++    let reusedRange = try XCTUnwrap(Range(match.range(at: 1), in: output))
++    let promptRange = try XCTUnwrap(Range(match.range(at: 2), in: output))
++    let reused = try XCTUnwrap(Int(output[reusedRange]))
++    let prompt = try XCTUnwrap(Int(output[promptRange]))
++    XCTAssertGreaterThan(reused, 0)
++    // SwiftLM replays the final prompt token after restoring the full-attention cache.
++    XCTAssertEqual(reused, prompt - 1)
++  }
++
++  private func responseText(_ response: Data, streaming: Bool) throws -> String {
++    if !streaming {
++      let reply = try JSONDecoder().decode(ChatReply.self, from: response)
++      return try XCTUnwrap(reply.choices.first?.message?.content)
++    }
++    let body = String(decoding: response, as: UTF8.self)
++    var text = ""
++    var completed = false
++    for raw in body.components(separatedBy: "\n") {
++      let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++      guard line.hasPrefix("data: ") else { continue }
++      let payload = String(line.dropFirst(6))
++      if payload == "[DONE]" {
++        completed = true
++        continue
++      }
++      let event = try JSONDecoder().decode(ChatReply.self, from: Data(payload.utf8))
++      text += event.choices.compactMap { $0.delta?.content }.joined()
++    }
++    XCTAssertTrue(completed, "The streaming response must finish: \(body)")
++    return text
 +  }
 +
 +  func testExplicitMemoryLimitAndHTTPLogprobsUseActualCheckpoint() async throws {
@@ -810,7 +1428,7 @@ index 0000000..77ff4bc
 +  }
 +}
 diff --git a/tests/SwiftLMTests/TextCompletionFinishReasonTests.swift b/tests/SwiftLMTests/TextCompletionFinishReasonTests.swift
-index 1069bc3..872b264 100644
+index 1069bc3d2180a07c410fb31a2fd54d6516fc6453..872b2644c0283240c67fd266d2a0ef6851d0bd41 100644
 --- a/tests/SwiftLMTests/TextCompletionFinishReasonTests.swift
 +++ b/tests/SwiftLMTests/TextCompletionFinishReasonTests.swift
 @@ -57,7 +57,7 @@ final class TextCompletionFinishReasonTests: XCTestCase {
@@ -849,3 +1467,100 @@ index 1069bc3..872b264 100644
          ])
          let usage = try XCTUnwrap(body["usage"] as? [String: Any])
          XCTAssertEqual(usage["completion_tokens"] as? Int, 7)
+diff --git a/tests/SwiftLMTests/ThinkingExtractionTests.swift b/tests/SwiftLMTests/ThinkingExtractionTests.swift
+index 75bd7907765f6a281fafb5d0f7edbced2c834963..2707cad420476428b06bb32564356b233e084f56 100644
+--- a/tests/SwiftLMTests/ThinkingExtractionTests.swift
++++ b/tests/SwiftLMTests/ThinkingExtractionTests.swift
+@@ -145,10 +145,12 @@ final class ThinkingExtractionTests: XCTestCase {
+ 
+     private func nonStreamingMessage(
+         for text: String,
+-        thinkingPreOpened: Bool
++        thinkingPreOpened: Bool,
++        separateReasoning: String? = nil
+     ) async throws -> (reasoning: String?, content: String?) {
+         let (stream, continuation) = AsyncStream<Generation>.makeStream()
+-        continuation.yield(.chunk(text, tokenId: 1))
++        if let separateReasoning { continuation.yield(.reasoning(separateReasoning)) }
++        continuation.yield(.chunk(text, tokenId: 1, logprob: 0))
+         continuation.yield(.info(GenerateCompletionInfo(
+             promptTokenCount: 3, generationTokenCount: 1,
+             promptTime: 0, generationTime: 0, stopReason: .stop)))
+@@ -195,4 +197,11 @@ final class ThinkingExtractionTests: XCTestCase {
+         XCTAssertEqual(preOpened.reasoning, "step 1")
+         XCTAssertEqual(preOpened.content, "See </thinking>.")
+     }
++
++    func testHandleChatNonStreamingKeepsSeparateReasoningAndAnswer() async throws {
++        let result = try await nonStreamingMessage(
++            for: "Answer", thinkingPreOpened: true, separateReasoning: "step 1")
++        XCTAssertEqual(result.reasoning, "step 1")
++        XCTAssertEqual(result.content, "Answer")
++    }
+ }
+diff --git a/tests/SwiftLMTests/ThinkingStreamSafetyNetTests.swift b/tests/SwiftLMTests/ThinkingStreamSafetyNetTests.swift
+index 5ac6e6ed46dbc5cf9d404cff3f85fd18bbd55a33..68f5fcd47a0f8476ff634cbc0bd146349991f9a3 100644
+--- a/tests/SwiftLMTests/ThinkingStreamSafetyNetTests.swift
++++ b/tests/SwiftLMTests/ThinkingStreamSafetyNetTests.swift
+@@ -78,11 +78,20 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
+         return (reasoning, content)
+     }
+ 
++    func testSeparateReasoningDoesNotConsumeAnswerWithPreOpenedThinking() async throws {
++        let result = try await streamDeltas(
++            for: [.reasoning("step 1"), .chunk("Answer", tokenId: 1, logprob: 0)],
++            thinkingPreOpened: true
++        )
++        XCTAssertEqual(result.reasoning, "step 1")
++        XCTAssertEqual(result.content, "Answer")
++    }
++
+     /// Response text held on a trailing partial-tag suffix (`<`) must be flushed even
+     /// when the generation stream ends without `.info`.
+     func testHeldContentPartialTagIsFlushedWithoutInfo() async throws {
+         let result = try await streamDeltas(for: [
+-            .chunk("the value of x <", tokenId: 1),
++            .chunk("the value of x <", tokenId: 1, logprob: 0),
+         ])
+         XCTAssertEqual(result.reasoning, "")
+         XCTAssertEqual(result.content, "the value of x <")
+@@ -92,7 +101,7 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
+     /// to `reasoning_content` when a pre-opened stream ends without `.info`.
+     func testHeldReasoningPartialTagIsFlushedWithoutInfo() async throws {
+         let result = try await streamDeltas(
+-            for: [.chunk("still thinking </", tokenId: 1)],
++            for: [.chunk("still thinking </", tokenId: 1, logprob: 0)],
+             thinkingPreOpened: true
+         )
+         XCTAssertEqual(result.reasoning, "still thinking </")
+@@ -103,7 +112,7 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
+     /// into `tracker.process` in the post-loop safety net; `tracker.flush()` must release it.
+     func testHeldStopTailMatchingTagPrefixIsFlushedWithoutInfo() async throws {
+         let result = try await streamDeltas(
+-            for: [.chunk("score <", tokenId: 1)],
++            for: [.chunk("score <", tokenId: 1, logprob: 0)],
+             stopSequences: ["<END>"]
+         )
+         XCTAssertEqual(result.reasoning, "")
+@@ -114,7 +123,7 @@ final class ThinkingStreamSafetyNetTests: XCTestCase {
+     /// safety net; text ending in `<` must still be drained when `.info` never arrives.
+     func testJSONModeBufferEndingInTagPrefixIsFlushedWithoutInfo() async throws {
+         let result = try await streamDeltas(
+-            for: [.chunk("{\"expr\": \"a <", tokenId: 1)],
++            for: [.chunk("{\"expr\": \"a <", tokenId: 1, logprob: 0)],
+             jsonMode: true
+         )
+         XCTAssertEqual(result.reasoning, "")
+diff --git a/tests/SwiftLMTests/ToolCallPromptCacheTests.swift b/tests/SwiftLMTests/ToolCallPromptCacheTests.swift
+index df990a205164eb091f57cde9b1325ebdbb32ca9d..f8b68fa44ca88635754ed784ed25633efcb9c83f 100644
+--- a/tests/SwiftLMTests/ToolCallPromptCacheTests.swift
++++ b/tests/SwiftLMTests/ToolCallPromptCacheTests.swift
+@@ -121,7 +121,7 @@ final class ToolCallPromptCacheTests: XCTestCase {
+     // MARK: What stays the same
+ 
+     func testTextTurnsStillSaveOnce() async throws {
+-        let text: [Generation] = [.chunk("Sunny", tokenId: 1), .chunk(".", tokenId: 2), info(tokens: 2)]
++        let text: [Generation] = [.chunk("Sunny", tokenId: 1, logprob: 0), .chunk(".", tokenId: 2, logprob: 0), info(tokens: 2)]
+         let nonStreaming = try await nonStreamingSaves(for: text)
+         XCTAssertEqual(nonStreaming.saves, 1)
+         let streaming = try await streamingSaves(for: text)

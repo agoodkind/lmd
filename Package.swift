@@ -46,10 +46,10 @@ let package = Package(
     .package(url: "https://github.com/Quick/Nimble.git", from: "14.0.0"),
     .package(
       url: "https://github.com/agoodkind/mlx-swift-lm.git",
-      revision: "60054f77f91bc3e77c44950054dd6a9b53359352"),
+      revision: "bd1a846e2627294038ef5a5fc604f02db2cfd5ef"),
     .package(
       url: "https://github.com/agoodkind/mlx-swift.git",
-      revision: "786724757aa480f049d3a913c59da7e0e61ad5dc"),
+      revision: "2ac24867c837355336c9fe9a7a2b37dc29f0850f"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.1"),
     .package(
       url: "https://github.com/mattt/EventSource.git",

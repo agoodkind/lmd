@@ -358,7 +358,7 @@ index 60c5255df816f8dae2eeb32159e5a7bb59e941f9..00000000000000000000000000000000
 -  process.exitCode = 1;
 -}
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index e0a0ba2bb9714cdc8b263c8cde8865d41943bc9b..127b9a713b9f08affafe854dceaf7a9114f9b19a 100644
+index 9e0a0f8d1adf5b2ef3954ee7dc0154a937178f6f..3c78633fda7b2256f84b50fa80dce62e1317f369 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
 @@ -19,7 +19,7 @@ on:
@@ -372,7 +372,7 @@ index e0a0ba2bb9714cdc8b263c8cde8865d41943bc9b..127b9a713b9f08affafe854dceaf7a91
          type: boolean
 @@ -44,7 +44,7 @@ env:
    DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
-   CORE_REF: ${{ inputs.core_ref || '786724757aa480f049d3a913c59da7e0e61ad5dc' }}
+   CORE_REF: ${{ inputs.core_ref || '2ac24867c837355336c9fe9a7a2b37dc29f0850f' }}
    LIBRARY_REF: ${{ inputs.library_ref || github.event.pull_request.head.sha || github.sha }}
 -  SWIFTLM_REF: ${{ inputs.swiftlm_ref || 'dbf4eee36701d844996038b182a272f40a41f414' }}
 +  SWIFTLM_REF: ${{ inputs.swiftlm_ref || '4cc594d1cc6f88116f1509cee5ba5b6a1471f0be' }}
