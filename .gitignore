@@ -1,4 +1,5 @@
 .build/
+Tools/.build-quantize/
 TUIQA/
 
 .swiftpm/
