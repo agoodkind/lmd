@@ -1,5 +1,5 @@
 {
-  "originHash" : "cf3248b26b64019fb7520b9947c5dca543915e77362fec09509a3941245914f1",
+  "originHash" : "9821b5a9b0cc599449d82d547f6822ac2cc2e39db1d61fb7edb5470552800df5",
   "pins" : [
     {
       "identity" : "aexml",
@@ -311,15 +311,6 @@
       "state" : {
         "revision" : "92448c359f00ebe36ae97d3bd9086f13c7692b5a",
         "version" : "1.13.2"
-      }
-    },
-    {
-      "identity" : "swift-makefile",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/agoodkind/swift-makefile.git",
-      "state" : {
-        "branch" : "main",
-        "revision" : "5799943ea4ed403164b13c1256d8b1d36ece506d"
       }
     },
     {
