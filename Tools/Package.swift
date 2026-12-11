@@ -10,35 +10,7 @@
 import Foundation
 import PackageDescription
 
-// swift-makefile is consumed upstream by default. SWIFT_MK_DEV_DIR overrides it to a
-// local checkout for development, the same override the make layer uses; never hardcode
-// a relative path to it.
-let swiftMakefileDevDir =
-  ProcessInfo.processInfo.environment["SWIFT_MK_DEV_DIR"]?
-  .trimmingCharacters(in: .whitespaces) ?? ""
-
-let swiftMakefileDependency: Package.Dependency = {
-  if !swiftMakefileDevDir.isEmpty {
-    return .package(path: swiftMakefileDevDir)
-  }
-  return .package(url: "https://github.com/agoodkind/swift-makefile.git", branch: "main")
-}()
-
-// For a path dependency, SwiftPM derives the package identity from the checkout
-// directory's basename rather than the manifest `name`, so a dev checkout in a
-// worktree (e.g. `.claude/worktrees/gate-proof`) is identified by that basename.
-// The upstream URL case keeps the canonical `swift-makefile` identity.
-let swiftMakefilePackageName: String = {
-  if !swiftMakefileDevDir.isEmpty {
-    return URL(fileURLWithPath: swiftMakefileDevDir).lastPathComponent
-  }
-  return "swift-makefile"
-}()
-
-// The root `lmd` package is consumed as a path dependency for the dependency-free
-// `BrokerConfigKeys` module, the single source of truth for the broker
-// configuration keys and the smoke harness's spawned-broker environment. Resolve
-// the repo root from this manifest's own location so a worktree checkout works,
+// Resolve the repo root from this manifest's own location so a worktree checkout works,
 // and derive the package identity from its basename since SwiftPM keys a path
 // dependency by directory name (`lmd` in the primary checkout, the worktree name
 // in a linked worktree).
@@ -46,6 +18,22 @@ let repoRootURL = URL(fileURLWithPath: #filePath)
   .deletingLastPathComponent()
   .deletingLastPathComponent()
 let repoRootPackageName = repoRootURL.lastPathComponent
+
+// Resolve swift-makefile from SWIFT_MK_DEV_DIR when developing the engine locally,
+// or from the .make snapshot that bootstrap.mk and swift.mk provision from
+// agoodkind/swift-makefile@main so lmd-dev and lmd-maintenance always build against
+// the latest engine without a stale Tools/Package.resolved pin.
+let swiftMakefilePath: String = {
+  let devDir =
+    ProcessInfo.processInfo.environment["SWIFT_MK_DEV_DIR"]?
+    .trimmingCharacters(in: .whitespaces) ?? ""
+  if !devDir.isEmpty {
+    return devDir
+  }
+  return repoRootURL.appendingPathComponent(".make").standardizedFileURL.path
+}()
+let swiftMakefileDependency = Package.Dependency.package(path: swiftMakefilePath)
+let swiftMakefilePackageName = URL(fileURLWithPath: swiftMakefilePath).lastPathComponent
 
 var products: [Product] = [
   .executable(name: "lmd-maintenance", targets: ["lmd-maintenance"])
