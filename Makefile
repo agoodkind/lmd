@@ -24,7 +24,10 @@ SWIFT_MK_OWN_RUN := 1
 # test-integration, smoke, preflight). That replaces the old swift-mk preflight
 # rail, whose `xcrun --find metal` check false-passed when the binary was present
 # but the toolchain component was not.
-SWIFT_GENERATE_CMD = $(MAKE) --no-print-directory prepare-sources
+# Read only the patch rules here. A second bootstrap can replace the active
+# swift-makefile installation and delete its record of the last build.
+PATCH_RULES := Tools/prepare-sources/prepare.mk
+SWIFT_GENERATE_CMD = $(MAKE) --no-print-directory -f $(PATCH_RULES) prepare-sources
 SWIFT_BUILD_CMD = $(LMD_DEV) build $(CONFIG)
 SWIFT_TEST_CMD = $(LMD_DEV) test
 SWIFT_CLEAN_CMD = $(LMD_DEV) clean
@@ -64,23 +67,8 @@ SWIFT_MK_RELEASE_BUILD_CMD := $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release
 
 include bootstrap.mk
 
-# Make runs Swift only when a patch, the catalog or the preparation tool changes.
-# Directory timestamps also detect deleted patches.
-PATCH_STAMP := Products/Patched/inputs
-PATCH_INPUTS := patches/manifest.json patches $(wildcard patches/*/ patches/*/*.patch)
-PATCH_PACKAGES := $(addprefix Products/Patched/SwiftLM/,\
-  Package.swift mlx-swift/Package.swift mlx-swift-lm/Package.swift)
-
-.PHONY: prepare-sources
-prepare-sources preflight clean: $(PATCH_STAMP)
-
-ifneq ($(filter-out $(wildcard $(PATCH_PACKAGES)),$(PATCH_PACKAGES)),)
-.PHONY: missing-package
-$(PATCH_STAMP): missing-package
-endif
-
-$(PATCH_STAMP): Tools/prepare-sources/main.swift $(PATCH_INPUTS)
-	@swift Tools/prepare-sources/main.swift
+include $(PATCH_RULES)
+preflight clean: $(PATCH_STAMP)
 
 # swift-mk checks Swift files automatically. Include the catalog because it
 # records the patch checksums and selects the code that LMD compiles.

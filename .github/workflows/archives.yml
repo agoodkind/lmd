@@ -20,7 +20,7 @@ jobs:
         run: apt-get update
 
       - name: Install archive tools
-        run: apt-get install --yes --no-install-recommends curl git
+        run: apt-get install --yes --no-install-recommends curl git make
 
       - uses: actions/checkout@v4
         with:
@@ -28,4 +28,7 @@ jobs:
           persist-credentials: false
 
       - name: Apply and verify the patches for each upstream archive
-        run: swift Tools/prepare-sources/main.swift
+        run: make -f Tools/prepare-sources/prepare.mk prepare-sources
+
+      - name: Verify that a repeat build skips source preparation
+        run: make -f Tools/prepare-sources/prepare.mk --question Products/Patched/inputs
