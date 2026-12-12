@@ -41,7 +41,6 @@ jobs:
       timeout-minutes: 70
       release-track: ${{ github.event_name == 'workflow_dispatch' && inputs.release-track || '' }}
       release-on-merge: stable
-      runner: macos-26
       brew-packages: ccache cmake
       make-args: "SWIFT_MK_BUILD_CACHE=ccache"
       # lmd ships bare CLI binaries: lmd-dev notarizes its own zip inside the

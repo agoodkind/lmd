@@ -67,7 +67,6 @@ jobs:
         id: runner
         uses: agoodkind/swift-makefile/.github/actions/plan-runner@main
         with:
-          runner: macos-26
           capacity-token: ${{ secrets.LOCAL_POOL_CAPACITY_TOKEN }}
 
   validate:
@@ -85,7 +84,6 @@ jobs:
       SWIFTLM_PROFILE: ${{ inputs.swiftlm_profile }}
       GH_TOKEN: ${{ github.token }}
       HOMEBREW_NO_REQUIRE_TAP_TRUST: '1'
-      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       SWIFT_MK_SWIFTPM_COMPILE_CACHE_ENABLED: 'NO'
       SWIFT_MK_SWIFTPM_CACHE_ARGS: '--build-system native --jobs 4 -Xswiftc -explicit-module-build'
     steps:
@@ -140,7 +138,7 @@ jobs:
       - name: Set up the canonical Swift build tools
         uses: agoodkind/swift-makefile/.github/actions/setup-build-env@main
         with:
-          xcode-version: '26.5'
+          xcode-version: latest-stable
           github-token: ${{ github.token }}
           install-tuist: 'true'
           install-xcodegen: 'true'
@@ -151,7 +149,9 @@ jobs:
         run: make -C validation-tools maintenance-build LINT_CONCURRENCY=4
 
       - name: Align Xcode and the runtime CPU compiler
-        run: validation-tools/Tools/.build/debug/lmd-maintenance prepare-runner "$DEVELOPER_DIR"
+        run: |
+          developer_dir="$(xcode-select --print-path)"
+          validation-tools/Tools/.build/debug/lmd-maintenance prepare-runner "$developer_dir"
 
       - name: Prepare and verify dependency versions
         run: |
