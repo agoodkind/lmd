@@ -21,7 +21,6 @@ jobs:
   swift:
     uses: agoodkind/swift-makefile/.github/workflows/_ci.yml@main
     with:
-      runner: macos-26
       brew-packages: ccache cmake
       setup-target: preflight
       make-args: "CONFIG=Release"
