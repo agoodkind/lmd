@@ -119,13 +119,8 @@ extension DevTool {
     try runSwiftMk(["toolchain", "download-component", "MetalToolchain"])
   }
 
-  /// Path to the mlx-swift Xcode project that Tuist generates under
-  /// `Tuist/.build/tuist-derived/Projects/`. The path is stable across
-  /// Tuist versions in use today.
   private func mlxSwiftProjectPath() -> URL {
-    repoRoot.appendingPathComponent(
-      "Tuist/.build/tuist-derived/Projects/mlx-swift/mlx-swift.xcodeproj"
-    )
+    patchedSwiftLM.appendingPathComponent("mlx-swift/mlx-swift.xcodeproj")
   }
 
   func tuistInstallAndGenerate(receipt: GateReceipt? = nil) throws {
@@ -311,7 +306,6 @@ extension DevTool {
     let deploymentTarget =
       "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
     let expectedStamp = naxStampInputs(
-      kernelsDirectory: kernelsDirectory,
       deploymentTarget: deploymentTarget,
       presentSources: presentSources
     )
@@ -425,24 +419,12 @@ extension DevTool {
     return stem
   }
 
-  /// Locate the mlx-swift fork's Metal kernel sources, whether the dependency is
-  /// a `swift package edit` symlink (`Packages/mlx-swift`) or a resolved checkout
-  /// (`.build/checkouts/mlx-swift`).
   private func forkMlxKernelsDirectory() -> URL? {
-    let relative = "Source/Cmlx/mlx/mlx/backend/metal/kernels"
-    let candidates = [
-      repoRoot.appendingPathComponent("Packages/mlx-swift"),
-      repoRoot.appendingPathComponent(".build/checkouts/mlx-swift"),
-    ]
-    for candidate in candidates {
-      let kernels = candidate.appendingPathComponent(relative)
-      let probe = kernels.appendingPathComponent(
-        "steel/gemm/kernels/steel_gemm_fused_nax.metal")
-      if fileManager.fileExists(atPath: probe.path) {
-        return kernels
-      }
-    }
-    return nil
+    let kernels = patchedSwiftLM.appendingPathComponent(
+      "mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/kernels")
+    let probe = kernels.appendingPathComponent("steel/gemm/kernels/steel_gemm_fused_nax.metal")
+    guard fileManager.fileExists(atPath: probe.path) else { return nil }
+    return kernels
   }
 
   /// The directory holding the ahead-of-time-compiled NAX metallibs.

@@ -5,6 +5,12 @@
       "repository": "agoodkind/mlx-swift",
       "upstream_repository": "ml-explore/mlx-swift",
       "upstream_commit": "5f8f4d11779cf403a690373cea4965a1178c96a2",
+      "archive_sha256": "1180ed651b546fc08d57d905f9915a530c69695904d0d90b37b90e682dfdf35c",
+      "archive_gitlinks": {
+        "Source/Cmlx/mlx": "1f8e74e3f12f31365464a6867c6579f0e9b29d85",
+        "Source/Cmlx/mlx-c": "ebc88f10caa1b625e6b581437a8dea6df8a70085"
+      },
+      "build_profile": "core-runtime-7867247",
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
       "expected_tree": "9651c3c3bc6592a760502e544e95d94b00e9c2b1",
       "patches": [
@@ -60,6 +66,14 @@
       "repository": "agoodkind/mlx-swift-lm",
       "upstream_repository": "ml-explore/mlx-swift-lm",
       "upstream_commit": "991266ad300f47a3b9f21e62ff5bdb679215e758",
+      "archive_sha256": "78499209d4c39097a8e3d5e9e654e8ddf646f93a2d46202aeb81a33898e59cc9",
+      "archive_gitlinks": {},
+      "build_profile": "library-runtime-60054f7",
+      "build_patch": {
+        "path": "mlx-swift-lm/local-core.patch",
+        "sha256": "e3f3c7a86164fbaf926046a5c0d50ef4876bc1c09b42d979d806650ac2ceb2e7",
+        "expected_tree": "a441db59db2845367e1889d1ad219d1e5de4f26f"
+      },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
       "expected_tree": "dc3911b172670931b8ce8e302bd94374547839bc",
       "patches": [
@@ -115,6 +129,12 @@
       "repository": "agoodkind/SwiftLM",
       "upstream_repository": "SharpAI/SwiftLM",
       "upstream_commit": "80e487287b8c9932c01783110da3de99544a5037",
+      "archive_sha256": "ea6a4e10278245fce478ffdb56fa9d2173f2d35c2e6eaed1022cc2fbce3872e8",
+      "archive_gitlinks": {
+        "mlx-swift": "3185383eefa8b86e4e98f9048f98b0ae850c55cc",
+        "mlx-swift-lm": "0573f021d0a87bd5da5913911aab185d7771bd56"
+      },
+      "build_profile": "swiftlm-runtime-4cc594d",
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
       "expected_tree": "9c8aef10b38ef4d507b462791e6284abfe431299",
       "patches": [

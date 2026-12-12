@@ -64,7 +64,7 @@ jobs:
 
       - name: Install portable build prerequisites
         working-directory: .
-        run: apt-get install --yes --no-install-recommends make curl
+        run: apt-get install --yes --no-install-recommends make curl git
 
       - name: Checkout the exact patch catalog
         uses: actions/checkout@v4
@@ -88,11 +88,18 @@ jobs:
       - name: Build and test the portable Swift commands
         run: make -C validation-tools maintenance-test
 
+      - name: Build local dependency trees from upstream archives
+        if: ${{ !inputs.core_ref && !inputs.library_ref && !inputs.swiftlm_ref }}
+        run: swift Tools/prepare-sources/main.swift
+
+      # Fork integration callers also check an explicit candidate against the recorded trees.
       - name: Read the catalog versions
+        if: inputs.core_ref || inputs.library_ref || inputs.swiftlm_ref
         id: catalog
         run: validation-tools/Tools/.build/debug/lmd-maintenance read-patch-versions patches/manifest.json
 
       - name: Checkout exact core history
+        if: inputs.core_ref || inputs.library_ref || inputs.swiftlm_ref
         uses: actions/checkout@v4
         with:
           repository: agoodkind/mlx-swift
@@ -102,6 +109,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout exact library history
+        if: inputs.core_ref || inputs.library_ref || inputs.swiftlm_ref
         uses: actions/checkout@v4
         with:
           repository: agoodkind/mlx-swift-lm
@@ -111,6 +119,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout exact SwiftLM history
+        if: inputs.core_ref || inputs.library_ref || inputs.swiftlm_ref
         uses: actions/checkout@v4
         with:
           repository: agoodkind/SwiftLM
@@ -120,6 +129,7 @@ jobs:
           persist-credentials: false
 
       - name: Reconstruct and compare the recorded fork patches
+        if: inputs.core_ref || inputs.library_ref || inputs.swiftlm_ref
         env:
           CORE_REF: ${{ inputs.core_ref || steps.catalog.outputs.core_ref }}
           LIBRARY_REF: ${{ inputs.library_ref || steps.catalog.outputs.library_ref }}
@@ -134,7 +144,7 @@ jobs:
             --swiftlm-profile "$SWIFTLM_PROFILE" --report "$RUNNER_TEMP/lmd-patches/patches.json"
 
       - name: Upload the patch reconstruction report
-        if: always()
+        if: always() && (inputs.core_ref || inputs.library_ref || inputs.swiftlm_ref)
         uses: actions/upload-artifact@v4
         with:
           name: lmd-patches-${{ inputs.lmd_ref || github.event.pull_request.head.sha || github.sha }}-${{ inputs.core_ref || steps.catalog.outputs.core_ref }}-${{ inputs.library_ref || steps.catalog.outputs.library_ref }}-${{ inputs.swiftlm_ref || steps.catalog.outputs.swiftlm_ref }}
