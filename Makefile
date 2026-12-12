@@ -24,20 +24,19 @@ SWIFT_MK_OWN_RUN := 1
 # test-integration, smoke, preflight). That replaces the old swift-mk preflight
 # rail, whose `xcrun --find metal` check false-passed when the binary was present
 # but the toolchain component was not.
+# Read only the patch rules here. A second bootstrap can replace the active
+# swift-makefile installation and delete its record of the last build.
+PATCH_RULES := Tools/prepare-sources/prepare.mk
+SWIFT_GENERATE_CMD = $(MAKE) --no-print-directory -f $(PATCH_RULES) prepare-sources
 SWIFT_BUILD_CMD = $(LMD_DEV) build $(CONFIG)
 SWIFT_TEST_CMD = $(LMD_DEV) test
 SWIFT_CLEAN_CMD = $(LMD_DEV) clean
 SWIFT_DEPLOY_CMD = $(LMD_DEV) install $(CONFIG)
-# `lmd-dev build` builds the vendored SwiftLM chat binary and its metallib as its
-# first step (see DevTool+Build.build), staged into Products/Build/$(CONFIG)/swiftlm
-# for install and release. It is part of the build, not a generate hook, so the lint
-# and audit gates do not clone or compile SwiftLM. The subcommand's stamp guard skips
-# the rebuild when SwiftLM and the MLX pins are unchanged.
 # The dev tool is now an SPM package under Tools/, so Tools/.build holds the
 # vendored swift-makefile checkout (thousands of files). Lint owned sources by an
 # explicit file list that prunes any .build, never the bare Tools directory, so
 # swiftlint does not recurse the vendored tree and overflow git check-ignore.
-SWIFT_SOURCE_ROOTS := Sources Tests Tools/lmd-dev Tools/Tests Tools/lmd-maintenance Tools/MaintenanceTests
+SWIFT_SOURCE_ROOTS := Sources Tests Tools/lmd-dev Tools/Tests Tools/lmd-maintenance Tools/MaintenanceTests Tools/prepare-sources
 SWIFT_OWNED_SWIFT_FILES := $(shell find $(SWIFT_SOURCE_ROOTS) -path '*/.build/*' -prune -o -name '*.swift' -print)
 SWIFT_PACKAGE_MANIFESTS := Package.swift Tools/Package.swift Tools/lmd-dev.swift
 SWIFT_MK_EXCLUDE_PATHS := ^Tools/.build/
@@ -67,6 +66,14 @@ SWIFT_MK_SIGN_IDENTIFIER_PREFIX := io.goodkind.lmd
 SWIFT_MK_RELEASE_BUILD_CMD := $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-sign && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-notarize && cp Products/lmd-*.zip dist/
 
 include bootstrap.mk
+
+include $(PATCH_RULES)
+preflight clean: $(PATCH_STAMP)
+
+# swift-mk checks Swift files automatically. Include the catalog because it
+# records the patch checksums and selects the code that LMD compiles.
+SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
+SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 
 # Quality scans that invoke Periphery require fresh Swift index records instead of
 # compiler result replays. verify-quality skips deadcode, so it keeps the compile cache.

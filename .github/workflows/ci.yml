@@ -45,7 +45,8 @@ jobs:
       release-timeout-minutes: 90
       extra-cache-paths: |
         .build
-        SwiftLM/.build
+        Products/Archives
+        Products/Patched
         Products/.swiftlm-built-sha
         Tuist/.build
         Derived

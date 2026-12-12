@@ -1,9 +1,6 @@
-name: Verify patches
+name: Verify fork candidates
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_call:
     inputs:
       lmd_ref:

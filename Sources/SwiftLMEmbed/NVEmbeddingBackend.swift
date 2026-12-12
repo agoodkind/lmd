@@ -12,7 +12,6 @@ import Foundation
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
-import MLXNN
 import SwiftLMBackend
 import SwiftLMCore
 import SwiftLMMetrics

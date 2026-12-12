@@ -101,22 +101,6 @@
       }
     },
     {
-      "identity" : "mlx-swift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/agoodkind/mlx-swift.git",
-      "state" : {
-        "revision" : "786724757aa480f049d3a913c59da7e0e61ad5dc"
-      }
-    },
-    {
-      "identity" : "mlx-swift-lm",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/agoodkind/mlx-swift-lm.git",
-      "state" : {
-        "revision" : "60054f77f91bc3e77c44950054dd6a9b53359352"
-      }
-    },
-    {
       "identity" : "nimble",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Quick/Nimble.git",

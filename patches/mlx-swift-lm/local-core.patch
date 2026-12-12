@@ -1,0 +1,30 @@
+diff --git a/Package.swift b/Package.swift
+--- a/Package.swift
++++ b/Package.swift
+@@ -64,20 +64,11 @@
+         .default(enabledTraits: ["FoundationModelsIntegration"]),
+     ],
+     dependencies: [
+-        // ── Dependency Update Flow ────────────────────────────────────────────────
+-        // ml-explore/mlx-swift  →  agoodkind/mlx-swift (sync bot PR + CI)
+-        //
+-        // agoodkind/mlx-swift adds custom Metal ops NOT in Apple upstream:
+-        //   MLXFast.turboDecodeK/V, turboQuantEncode  (TurboKV compression)
+-        //   MLXFast.preadInto, prefault               (SSD streaming)
+-        // We MUST depend on the agoodkind fork, NOT ml-explore/mlx-swift.
+-        //
+-        // Standalone builds pin the validated fork revision. Consumer builds must
+-        // select the same revision for the Swift code and Metal kernels.
+-        // ─────────────────────────────────────────────────────────────────────────
+-        .package(
+-            url: "https://github.com/agoodkind/mlx-swift.git",
+-            revision: "786724757aa480f049d3a913c59da7e0e61ad5dc"),
+-
++        // WARNING: Keep LMD's local, patched copy of mlx-swift.
++        // LMD and SwiftLM must use the same sources for Swift code and Metal kernels.
++        // LMD's patches add MLXFast.turboQuantEncode, MLXFast.turboDecodeK and
++        // MLXFast.turboDecodeV for TurboKV compression. SSD streaming depends on
++        // MLXFast.preadInto and MLXFast.prefault.
++        .package(path: "../mlx-swift"),
+         .package(url: "https://github.com/swiftlang/swift-syntax.git", "600.0.0" ..< "604.0.0"),
+         .package(

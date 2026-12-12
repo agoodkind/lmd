@@ -7,7 +7,6 @@
 - **benchmark orchestrator** for long-running model comparison jobs
 
 TODO add pointer for other docs including logging and metrics
-TODO add doc for the forks of mlx-* and SwiftLM and why (gemma, etc)
 ## Install
 
 ```
@@ -71,7 +70,9 @@ Data artifacts (`memory.jsonl`, bench `results/*.json`) live under `LMD_DATA_DIR
 
 ## Develop
 
-The chat backend, [SwiftLM](https://github.com/agoodkind/SwiftLM), is vendored as the `SwiftLM/` git submodule, so clone with `git clone --recurse-submodules` (or run `git submodule update --init --recursive` after a plain clone; `make build` also initializes it). `make build` builds SwiftLM's chat binary and its Metal library alongside lmd's own, so you no longer build or install SwiftLM separately. SwiftPM pulls [macos-smc-fan](https://github.com/agoodkind/macos-smc-fan) from `https://github.com/agoodkind/macos-smc-fan.git` on branch `main`. A clone of this repo plus `tuist` and `cmake` on `PATH` (`brew install tuist cmake`) is enough for `make build`.
+Install Tuist and CMake with `brew install tuist cmake`. Run `make build` from a regular clone. LMD downloads upstream archives for SwiftLM, mlx-swift and mlx-swift-lm, checks their SHA-256 hashes and applies the patches in the [patch catalog](patches/manifest.json). SwiftPM and Tuist compile the same local MLX sources for LMD and SwiftLM.
+
+Run `make prepare-sources` before opening a fresh checkout in an IDE. After changing a patch, update its checksum and expected Git tree in the catalog. The next build applies the revised series. SwiftPM also resolves [macos-smc-fan](https://github.com/agoodkind/macos-smc-fan) from its `main` branch.
 
 ```
 make build              # hybrid SwiftPM (binaries) + xcodebuild (metallib)

@@ -98,8 +98,6 @@ extension DevTool {
   /// `SwiftPM` chokepoint, so the build takes the per-worktree build lock (the same
   /// `Tools/.build` two builds in one worktree otherwise collide on) and inherits the
   /// shared SwiftPM cache flags the engine injects via `SWIFT_MK_SWIFTPM_CACHE_ARGS`.
-  /// Maps `.build/checkouts/mlx-swift` to `/^mlx-swift` so C++ CAS entries match the
-  /// `SwiftLM/mlx-swift` compile.
   private func swiftPackageRequest(
     configuration: String,
     product: String? = nil,
@@ -107,7 +105,7 @@ extension DevTool {
   ) -> SwiftPM.Request {
     let resolved: SwiftPM.Configuration =
       configuration.lowercased() == "release" ? .release : .debug
-    let mlxCheckoutPath = repoRoot.appendingPathComponent(".build/checkouts/mlx-swift").path
+    let mlxCheckoutPath = patchedSwiftLM.appendingPathComponent("mlx-swift").path
     let mergedEnvironment = mergedCxxPrefixMapEnvironment(
       base: environment,
       mapping: "\(mlxCheckoutPath)=/^mlx-swift"
@@ -201,11 +199,6 @@ extension DevTool {
   /// across.
   private func stageMetallibBetweenBuildAndTest(configuration: String) -> Bool {
     do {
-      // Refresh the AOT NAX metallibs here, after `--build-tests` has resolved
-      // `.build/checkouts/mlx-swift`, so the NAX kernel source is present.
-      // Building earlier (in test()/snapshotUpdate()) would find no source on a
-      // fresh checkout or after clean and clear Derived/nax, forcing the tests
-      // onto the JIT-miscompiled bf16 NAX path.
       try buildNaxAotLibraries(configuration: configuration)
       try stageMetallibForSwiftTest(configuration: configuration)
       return true
@@ -354,10 +347,7 @@ extension DevTool {
       "Tuist/.build",
       "Tools/.build-quantize",
       "Products/Build",
-      // Force a from-scratch SwiftLM rebuild: its build tree and the rebuild
-      // stamp live outside Products/Build, so a plain clean would otherwise
-      // leave them and skip the heavy build.
-      "SwiftLM/.build",
+      "Products/Patched",
       "Products/.swiftlm-built-sha",
     ] {
       try removeIfExists(repoRoot.appendingPathComponent(path))
