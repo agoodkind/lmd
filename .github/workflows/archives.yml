@@ -1,0 +1,31 @@
+name: Verify upstream archives
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  archives:
+    # The main branch ruleset requires this exact check name.
+    name: Verify recorded fork patches
+    runs-on: ubuntu-24.04
+    container: swift:6.3.2-noble@sha256:c4336909a71b2e69b884f4078cdf98c0cd081911632cb349ef72abc4cbed69fc
+    timeout-minutes: 15
+    steps:
+      - name: Refresh Ubuntu package metadata
+        run: apt-get update
+
+      - name: Install archive tools
+        run: apt-get install --yes --no-install-recommends curl git
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Apply and verify the patches for each upstream archive
+        run: swift Tools/prepare-sources/main.swift

@@ -186,6 +186,8 @@ func prepare() throws {
       files.fileExists(atPath: destination.appendingPathComponent(path + "/Package.swift").path)
     })
   {
+    // Make can request a recheck after a checkout that changed only file timestamps.
+    try key.write(to: stamp, atomically: true, encoding: .utf8)
     return
   }
   try files.createDirectory(at: cache, withIntermediateDirectories: true)

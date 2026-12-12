@@ -24,6 +24,7 @@ SWIFT_MK_OWN_RUN := 1
 # test-integration, smoke, preflight). That replaces the old swift-mk preflight
 # rail, whose `xcrun --find metal` check false-passed when the binary was present
 # but the toolchain component was not.
+SWIFT_GENERATE_CMD = $(MAKE) --no-print-directory prepare-sources
 SWIFT_BUILD_CMD = $(LMD_DEV) build $(CONFIG)
 SWIFT_TEST_CMD = $(LMD_DEV) test
 SWIFT_CLEAN_CMD = $(LMD_DEV) clean
@@ -32,9 +33,9 @@ SWIFT_DEPLOY_CMD = $(LMD_DEV) install $(CONFIG)
 # vendored swift-makefile checkout (thousands of files). Lint owned sources by an
 # explicit file list that prunes any .build, never the bare Tools directory, so
 # swiftlint does not recurse the vendored tree and overflow git check-ignore.
-SWIFT_SOURCE_ROOTS := Sources Tests Tools/lmd-dev Tools/Tests Tools/lmd-maintenance Tools/MaintenanceTests
+SWIFT_SOURCE_ROOTS := Sources Tests Tools/lmd-dev Tools/Tests Tools/lmd-maintenance Tools/MaintenanceTests Tools/prepare-sources
 SWIFT_OWNED_SWIFT_FILES := $(shell find $(SWIFT_SOURCE_ROOTS) -path '*/.build/*' -prune -o -name '*.swift' -print)
-SWIFT_PACKAGE_MANIFESTS := Package.swift Tools/Package.swift Tools/lmd-dev.swift Tools/prepare-sources/main.swift
+SWIFT_PACKAGE_MANIFESTS := Package.swift Tools/Package.swift Tools/lmd-dev.swift
 SWIFT_MK_EXCLUDE_PATHS := ^Tools/.build/
 
 SWIFT_FORMAT_TARGETS := $(SWIFT_OWNED_SWIFT_FILES) $(SWIFT_PACKAGE_MANIFESTS)
@@ -63,14 +64,28 @@ SWIFT_MK_RELEASE_BUILD_CMD := $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release
 
 include bootstrap.mk
 
-# SwiftPM resolves local MLX packages before it compiles lmd-dev.
+# Make runs Swift only when a patch, the catalog or the preparation tool changes.
+# Directory timestamps also detect deleted patches.
+PATCH_STAMP := Products/Patched/inputs
+PATCH_INPUTS := patches/manifest.json patches $(wildcard patches/*/ patches/*/*.patch)
+PATCH_PACKAGES := $(addprefix Products/Patched/SwiftLM/,\
+  Package.swift mlx-swift/Package.swift mlx-swift-lm/Package.swift)
+
 .PHONY: prepare-sources
-prepare-sources:
+prepare-sources preflight clean: $(PATCH_STAMP)
+
+ifneq ($(filter-out $(wildcard $(PATCH_PACKAGES)),$(PATCH_PACKAGES)),)
+.PHONY: missing-package
+$(PATCH_STAMP): missing-package
+endif
+
+$(PATCH_STAMP): Tools/prepare-sources/main.swift $(PATCH_INPUTS)
 	@swift Tools/prepare-sources/main.swift
 
-SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json Tools/prepare-sources/main.swift)
-$(SWIFT_MK_FRESH_RECORD) verify-build verify-test verify-quality preflight \
-  test test-tools check lint lint-deadcode build-check clean: prepare-sources
+# swift-mk checks Swift files automatically. Include the catalog because it
+# records the patch checksums and selects the code that LMD compiles.
+SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
+SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 
 # Quality scans that invoke Periphery require fresh Swift index records instead of
 # compiler result replays. verify-quality skips deadcode, so it keeps the compile cache.
