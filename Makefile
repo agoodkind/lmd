@@ -9,7 +9,7 @@
 
 TARGET ?=
 CONFIG ?= Debug
-LMD_DEV = SWIFT_MK_BIN="$(SWIFT_MK_BIN)" swift Tools/lmd-dev.swift
+LMD_DEV = SWIFT_MK_BIN='$(SWIFT_MK_BIN)' swift Tools/lmd-dev.swift
 LMD_MAINTENANCE_ROOT ?= $(CURDIR)
 LMD_MAINTENANCE_JOBS ?= 4
 LMD_MAINTENANCE_TEST_FILTER ?= LMDMaintenanceTests
@@ -57,9 +57,9 @@ SWIFT_MK_SIGN_IDENTIFIER_PREFIX := io.goodkind.lmd
 
 # SWIFT_MK_RELEASE_BUILD_CMD builds Release binaries, signs and notarizes
 # bare command-line zips with lmd-dev, and copies archives into dist/.
-# Set _SWIFT_MK_PROVISIONED=1 so nested Make calls reuse the engine snapshot
-# already provisioned by release-build instead of repeating network lookups.
-SWIFT_MK_RELEASE_BUILD_CMD := _SWIFT_MK_PROVISIONED=1 $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release && _SWIFT_MK_PROVISIONED=1 $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-sign && _SWIFT_MK_PROVISIONED=1 $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-notarize && cp Products/lmd-*.zip dist/
+# release-build already runs prepare-sources and wraps this command in
+# swift-mk build, so invoking lmd-dev directly avoids nested Make calls.
+SWIFT_MK_RELEASE_BUILD_CMD = $(LMD_DEV) build Release && $(LMD_DEV) ci-sign && $(LMD_DEV) ci-notarize && cp Products/lmd-*.zip dist/
 
 include bootstrap.mk
 
