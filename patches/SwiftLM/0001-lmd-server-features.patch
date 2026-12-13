@@ -1,5 +1,5 @@
 diff --git a/Sources/MLXInferenceCore/InferenceEngine.swift b/Sources/MLXInferenceCore/InferenceEngine.swift
-index 4f08624..4c8ee1c 100644
+index 4f08624174f36903a551f562d2b06bda54bafc21..4c8ee1c828fc87690f3971ac8693756b7e8551cd 100644
 --- a/Sources/MLXInferenceCore/InferenceEngine.swift
 +++ b/Sources/MLXInferenceCore/InferenceEngine.swift
 @@ -786,7 +786,7 @@ extension InferenceEngine {
@@ -12,7 +12,7 @@ index 4f08624..4c8ee1c 100644
                              if firstTokenDate == nil {
                                  firstTokenDate = Date()
 diff --git a/Sources/SwiftLM/Calibrator.swift b/Sources/SwiftLM/Calibrator.swift
-index a146a55..41350d5 100644
+index a146a559982b3ada6486f49043dc1aebd33d0fa3..41350d544419ce4685ebc7de5d4bcc08eea6c576 100644
 --- a/Sources/SwiftLM/Calibrator.swift
 +++ b/Sources/SwiftLM/Calibrator.swift
 @@ -245,7 +245,7 @@ enum Calibrator {
@@ -25,7 +25,7 @@ index a146a55..41350d5 100644
                              firstTokenTime = Date()
                          }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index beb4cf9..85ab7cb 100644
+index 313913b9debf089bf1236588cf586a40b454f1b7..1f42dc1f27407bea14d067db7c00500e1155c904 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -974,6 +974,10 @@ struct MLXServer: AsyncParsableCommand {
@@ -39,7 +39,7 @@ index beb4cf9..85ab7cb 100644
              case .swapAssisted:
                  if self.streamExperts {
                      // SSD Streaming: expert weights are mmap'd from SSD via the OS page cache.
-@@ -3790,7 +3794,7 @@ func handleChatStreaming(
+@@ -4478,7 +4482,7 @@ func handleChatStreaming(
          generationLoop: for await generation in stream {
              if stopped { break }
              switch generation {
@@ -48,7 +48,7 @@ index beb4cf9..85ab7cb 100644
                  completionTokenCount += 1
                  fullText += text
                  unscannedStopChars += text.count
-@@ -4046,7 +4050,7 @@ func handleChatNonStreaming(
+@@ -4734,7 +4738,7 @@ func handleChatNonStreaming(
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
          switch generation {
@@ -57,7 +57,7 @@ index beb4cf9..85ab7cb 100644
              fullText += text
              completionTokenCount += 1
              // End generation at the first stop sequence, as the streaming path does. The
-@@ -4395,7 +4399,7 @@ func handleTextStreaming(
+@@ -5083,7 +5087,7 @@ func handleTextStreaming(
          for await generation in stream {
              if stopped { break }
              switch generation {
@@ -66,7 +66,7 @@ index beb4cf9..85ab7cb 100644
                  if firstToken {
                      heartbeatTask?.cancel()
                      heartbeatTask = nil
-@@ -4526,7 +4530,7 @@ func handleTextNonStreaming(
+@@ -5214,7 +5218,7 @@ func handleTextNonStreaming(
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
          switch generation {

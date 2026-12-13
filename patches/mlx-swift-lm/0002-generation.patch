@@ -85,7 +85,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..e99c55548b3de987724c3f8dd90235bd
      /// The mask is built once per token in the eval loop's overlap window (see
      /// `buildMaskArray`) and passed in here, so this runs no `bitmaskToMLXArray`
 diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
-index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039efd748349e 100644
+index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..5aceeb469407258715714abaf2b6e9b60d3d94aa 100644
 --- a/Libraries/MLXLMCommon/Evaluate.swift
 +++ b/Libraries/MLXLMCommon/Evaluate.swift
 @@ -272,6 +272,13 @@ public struct GenerateParameters: Sendable {
@@ -372,6 +372,15 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
              }
          } else {
              materializedTopLogProbabilities = []
+@@ -1163,7 +1310,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+
+     var y: LMInput.Text
+     let cacheStorage: KVCacheStorage
+-    var cache: [KVCache] {
++    public internal(set) var cache: [KVCache] {
+         get { cacheStorage.cache }
+         set { cacheStorage.replace(with: newValue) }
+     }
 @@ -1183,8 +1330,11 @@ public struct TokenIterator: TokenIteratorProtocol {
          KVCacheTree.leaves(in: cache).map(\.cache.evictedTokenCount).max() ?? 0
      }
@@ -533,17 +542,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
  /// so that the end of the generation task can be observed.
  ///
  /// - Parameters:
-@@ -2492,7 +2626,8 @@ public func generate(
-     parameters: GenerateParameters, context: ModelContext,
-     components: GenerationComponents = .init(),
-     wiredMemoryTicket: WiredMemoryTicket? = nil,
--    tools: [[String: any Sendable]]? = nil
-+    tools: [[String: any Sendable]]? = nil,
-+    onAutoregressivePrefill: (([KVCache]) -> Void)? = nil
- ) throws -> AsyncStream<Generation> {
-     // Read the prompt before the iterator queues its prefill, which this would wait for.
-     let reasoningPrimedInside = promptPrimesReasoning(
-@@ -2509,6 +2644,7 @@ public func generate(
+@@ -2509,6 +2643,7 @@ public func generate(
              wiredMemoryTicket: wiredMemoryTicket,
              tools: tools,
              toolCallPolicy: parameters.toolCallPolicy,
@@ -551,16 +550,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
              reasoningPrimedInside: reasoningPrimedInside)
          return stream
      }
-@@ -2516,6 +2652,8 @@ public func generate(
-     let iterator = try TokenIterator(
-         input: input, model: context.model, cache: cache, state: state,
-         parameters: parameters, components: components)
-+    // Compression can replace whole layers. The generator mutates these references during decode.
-+    onAutoregressivePrefill?(iterator.cache)
-     let (stream, _) = generateTask(
-         promptTokenCount: input.text.tokens.size,
-         modelConfiguration: context.configuration,
-@@ -2524,6 +2662,7 @@ public func generate(
+@@ -2524,6 +2659,7 @@ public func generate(
          wiredMemoryTicket: wiredMemoryTicket,
          tools: tools,
          toolCallPolicy: parameters.toolCallPolicy,
@@ -568,7 +558,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
          reasoningPrimedInside: reasoningPrimedInside)
      return stream
  }
-@@ -2632,6 +2771,7 @@ public func generate(
+@@ -2632,6 +2768,7 @@ public func generate(
              format: context.configuration.toolCallFormat ?? .json,
              tools: tools,
              toolCallPolicy: parameters.toolCallPolicy,
@@ -576,7 +566,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
              reasoning: context.configuration.reasoningConfig.map {
                  (config: $0, primedInside: reasoningPrimedInside)
              }
-@@ -2693,6 +2833,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
+@@ -2693,6 +2830,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
      wiredMemoryTicket: WiredMemoryTicket? = nil,
      tools: [[String: any Sendable]]? = nil,
      toolCallPolicy: ToolCallPolicy = .init(),
@@ -584,7 +574,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
      reasoningPrimedInside: Bool = false
  ) -> (AsyncStream<Generation>, Task<Void, Never>) {
      generateLoopTask(
-@@ -2707,6 +2848,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
+@@ -2707,6 +2845,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
              format: modelConfiguration.toolCallFormat ?? .json,
              tools: tools,
              toolCallPolicy: toolCallPolicy,
@@ -592,7 +582,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
              reasoning: modelConfiguration.reasoningConfig.map {
                  (config: $0, primedInside: reasoningPrimedInside)
              }
-@@ -2994,6 +3136,7 @@ public func generate(
+@@ -2994,6 +3133,7 @@ public func generate(
              format: context.configuration.toolCallFormat ?? .json,
              tools: tools,
              toolCallPolicy: parameters.toolCallPolicy,
@@ -600,7 +590,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
              reasoning: context.configuration.reasoningConfig.map {
                  (config: $0, primedInside: reasoningPrimedInside)
              }
-@@ -3406,6 +3549,7 @@ private func generateLoopTask<
+@@ -3406,6 +3546,7 @@ private func generateLoopTask<
              let generateTime = now - start
  
              let mtpStats = iterator as? MTPStatsCollecting
@@ -608,7 +598,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
              let reasoningTokenCount = iterator.reasoningTokenCount.map {
                  Swift.min(Swift.max($0, 0), tokenCount)
              }
-@@ -3418,8 +3562,10 @@ private func generateLoopTask<
+@@ -3418,8 +3559,10 @@ private func generateLoopTask<
                  promptTime: promptTime + iterator.promptPrefillTime,
                  generationTime: generateTime,
                  stopReason: stopReason ?? .cancelled,
@@ -621,7 +611,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
                  passthroughReason: mtpStats?.passthroughReason,
                  speculativeDecodingTelemetry: iterator.speculativeDecodingTelemetry
              )
-@@ -3509,10 +3655,10 @@ public struct GenerateCompletionInfo: Sendable {
+@@ -3509,10 +3652,10 @@ public struct GenerateCompletionInfo: Sendable {
      /// Context tokens no longer retained by at least one rotating attention cache.
      public let evictedTokenCount: Int
  
@@ -634,7 +624,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
      public let answerTokenCount: Int?
  
      /// The time interval (in seconds) taken to process the input prompt.
-@@ -3528,6 +3674,7 @@ public struct GenerateCompletionInfo: Sendable {
+@@ -3528,6 +3671,7 @@ public struct GenerateCompletionInfo: Sendable {
      /// in this stream, or nil for non-MTP iterators. Sourced from the
      /// iterator's ``MTPStatsCollecting`` conformance when present.
      public let proposedDraftTokens: Int?
@@ -642,7 +632,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
  
      /// Total tokens accepted by the target across all speculation rounds in
      /// this stream, or nil for non-MTP iterators. The acceptance rate is
-@@ -3819,7 +3966,220 @@ public enum TokenGeneration: Sendable {
+@@ -3819,7 +3963,220 @@ public enum TokenGeneration: Sendable {
      }
  }
  
@@ -864,7 +854,7 @@ index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039ef
  public func generateMTP(
      input: LMInput,
      cache: [KVCache]? = nil,
-@@ -3829,10 +4189,19 @@ public func generateMTP(
+@@ -3829,10 +4186,19 @@ public func generateMTP(
      wiredMemoryTicket: WiredMemoryTicket? = nil,
      tools: [[String: any Sendable]]? = nil
  ) throws -> AsyncStream<Generation> {
