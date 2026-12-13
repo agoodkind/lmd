@@ -94,12 +94,12 @@
         "mlx-swift-lm": "d99ccfa86c8ef516c299df16a5fc498ac85f00a5"
       },
       "build_patch": {
-        "expected_tree": "2d80e1d88dd7f0cec648320ffba7400e77755148",
+        "expected_tree": "e4577e4758c725dbe76e0781ef86a33bc82cc21a",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "5af65ef7b824e66a473c09602c1237063a5b3684",
+      "expected_tree": "b8eaf310e733f0589761a31b36ae2cfeb59cf8cc",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -130,6 +130,11 @@
           "path": "SwiftLM/0006-prompt-cache.patch",
           "sha256": "5e9723fe6ff699ec202229652874788a72bc2b768883aa4858195c886a1e340a",
           "expected_tree": "5af65ef7b824e66a473c09602c1237063a5b3684"
+        },
+        {
+          "path": "SwiftLM/0007-scoring.patch",
+          "sha256": "a91c3581b2a1054565e8ea158096f362a95337a9fb7e6851b19ffa1347ba6069",
+          "expected_tree": "b8eaf310e733f0589761a31b36ae2cfeb59cf8cc"
         }
       ],
       "profiles": []
