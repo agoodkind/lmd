@@ -1,8 +1,8 @@
+# Prepare the local patched dependency packages under Products/Patched/SwiftLM.
 # Make runs Tools/prepare-sources/main.swift only when patches/manifest.json,
-# a patch file under patches/, or the preparation script changes, or when a
-# generated Package.swift file is missing. Including the patches directories
-# as prerequisites also catches deleted patch files through directory
-# modification times.
+# a patch file under patches/, or the preparation script changes, or when any
+# generated Package.swift file is missing. Listing the patches directories as
+# prerequisites detects deleted patch files through directory modification times.
 PATCH_STAMP := Products/Patched/inputs
 PATCH_INPUTS := patches/manifest.json patches $(wildcard patches/*/ patches/*/*.patch)
 PATCH_PACKAGES := $(addprefix Products/Patched/SwiftLM/,\

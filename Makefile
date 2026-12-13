@@ -2,9 +2,9 @@
 #  Makefile
 #  lmd
 #
-#  Consumer of swift-mk: build, test, clean, lint, fmt, and check route through
-#  swift-mk so the gates run over lmd's own sources. The dev tool drives the
-#  actual compile and the developer-only subcommands.
+#  Shared build, test, clean, lint, format, and check targets run through
+#  swift-mk so formatting and static-analysis gates cover LMD's own sources.
+#  Tools/lmd-dev.swift runs the actual compilation and developer subcommands.
 #
 
 TARGET ?=
@@ -15,29 +15,25 @@ LMD_MAINTENANCE_JOBS ?= 4
 LMD_MAINTENANCE_TEST_FILTER ?= LMDMaintenanceTests
 LMD_MAINTENANCE_SWIFTPM_ARGS := --build-system native --jobs $(LMD_MAINTENANCE_JOBS) -Xswiftc -explicit-module-build
 
-# swift-mk owns build/test/clean/lint/fmt/check; the dev tool runs the compile.
 SWIFT_MK_MODULES := swift-build.mk swift-release.mk
 SWIFT_MK_OWN_RUN := 1
-# The MLX metallib build needs the on-demand Metal toolchain. lmd-dev ensures it
-# in-code: buildMetallib and preflight run `swift-mk toolchain download-component
-# MetalToolchain` unconditionally, on every metallib path (build, test,
-# test-integration, smoke, preflight). That replaces the old swift-mk preflight
-# rail, whose `xcrun --find metal` check false-passed when the binary was present
-# but the toolchain component was not.
-# Run only the patch rules here instead of invoking the root Makefile.
-# Running the root Makefile inside SWIFT_GENERATE_CMD triggers bootstrap.mk
-# a second time, which can replace the active swift-makefile installation
-# and delete its record of the previous build.
+
+# swift-mk runs SWIFT_GENERATE_CMD before building or testing to prepare the
+# local patched dependency packages under Products/Patched/SwiftLM. Invoke
+# Make directly on Tools/prepare-sources/prepare.mk rather than the root
+# Makefile, because running the root Makefile inside SWIFT_GENERATE_CMD
+# executes bootstrap.mk a second time, which can replace the active
+# swift-makefile installation and erase its record of the previous build.
 PATCH_RULES := Tools/prepare-sources/prepare.mk
 SWIFT_GENERATE_CMD = $(MAKE) --no-print-directory -f $(PATCH_RULES) prepare-sources
 SWIFT_BUILD_CMD = $(LMD_DEV) build $(CONFIG)
 SWIFT_TEST_CMD = $(LMD_DEV) test
 SWIFT_CLEAN_CMD = $(LMD_DEV) clean
 SWIFT_DEPLOY_CMD = $(LMD_DEV) install $(CONFIG)
-# The dev tool is now an SPM package under Tools/, so Tools/.build holds the
-# vendored swift-makefile checkout (thousands of files). Lint owned sources by an
-# explicit file list that prunes any .build, never the bare Tools directory, so
-# swiftlint does not recurse the vendored tree and overflow git check-ignore.
+
+# List owned Swift source directories explicitly and prune any .build directory
+# so SwiftLint and SwiftFormat skip the vendored swift-makefile checkout under
+# Tools/.build.
 SWIFT_SOURCE_ROOTS := Sources Tests Tools/lmd-dev Tools/Tests Tools/lmd-maintenance Tools/MaintenanceTests Tools/prepare-sources
 SWIFT_OWNED_SWIFT_FILES := $(shell find $(SWIFT_SOURCE_ROOTS) -path '*/.build/*' -prune -o -name '*.swift' -print)
 SWIFT_PACKAGE_MANIFESTS := Package.swift Tools/Package.swift Tools/lmd-dev.swift
@@ -52,19 +48,15 @@ SWIFTCHECK_EXTRA_EXCLUDE_PATHS := $(SWIFT_MK_EXCLUDE_PATHS)
 PERIPHERY_ARGS ?= scan --config $(SWIFT_MK_PERIPHERY_CONFIG) --strict -- \
 	--build-system native --jobs 4 -Xswiftc -explicit-module-build
 
-# swift-mk owns post-build signing of the bare CLI binaries the xcconfig override
-# cannot reach. lmd declares the built products, the resource-bundle directory, and
-# the bundle-id prefix; after `build`, the engine signs each artifact with
-# <prefix>.<basename> through the canonical codesign channel, but only when an
-# identity is set (CI), so a local unsigned Debug build is untouched. CONFIG-scoped
-# so the paths match whichever configuration was built.
+# After build finishes, swift-mk signs these bare command-line binaries and
+# resource bundles using <prefix>.<basename> when a signing identity is
+# configured in CI. Local unsigned Debug builds skip signing.
 SWIFT_MK_SIGN_PRODUCTS := Products/Build/$(CONFIG)/lmd Products/Build/$(CONFIG)/lmd-serve Products/Build/$(CONFIG)/swiftlm/SwiftLM
 SWIFT_MK_SIGN_BUNDLES_DIR := Products/Build/$(CONFIG)
 SWIFT_MK_SIGN_IDENTIFIER_PREFIX := io.goodkind.lmd
 
-# Release artifacts for the shared _release.yml pipeline: build, post-build
-# codesign, then lmd-dev's own notarization (bare CLI zips cannot be stapled,
-# so the shared workflow runs with notarize disabled), then the zip into dist/.
+# The release workflow builds the Release binaries, signs and notarizes the
+# bare command-line zip with lmd-dev, and copies the archive into dist/.
 SWIFT_MK_RELEASE_BUILD_CMD := $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-sign && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-notarize && cp Products/lmd-*.zip dist/
 
 include bootstrap.mk
@@ -84,8 +76,8 @@ preflight clean: $(PATCH_STAMP)
 SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
 SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 
-# Quality scans that invoke Periphery require fresh Swift index records instead of
-# compiler result replays. verify-quality skips deadcode, so it keeps the compile cache.
+# Disable the SwiftPM compile cache for targets that run Periphery because
+# dead-code analysis requires fresh Swift index records.
 lint check lint-deadcode build-check: SWIFT_MK_SWIFTPM_COMPILE_CACHE_ENABLED := NO
 
 .PHONY: toolchain preflight debug test-integration test-tools list-tests maintenance-build maintenance-test install-debug \
@@ -94,16 +86,14 @@ lint check lint-deadcode build-check: SWIFT_MK_SWIFTPM_COMPILE_CACHE_ENABLED := 
         snapshot-update log-smoke tui-qa smoke video-smoke \
         sign notarize notary-setup dist ci-sign ci-notarize
 
-# lmd-dev shells out to $(SWIFT_MK_BIN) from these entry points, so each one
-# must build the binary first; without this a fresh checkout (CI) ran lmd-dev
-# before any swift-mk existed.
+# Build swift-mk-bin before targets that invoke $(SWIFT_MK_BIN) directly so a
+# fresh checkout compiles the helper binary first.
 toolchain preflight ci-sign: swift-mk-bin
 
-# Every dev-tool entry point that compiles or runs a product routes through the
-# gated `build` chokepoint first, so the lint gates cannot be bypassed by
-# invoking the dev tool's own compile paths. The dev tool's inner build is
-# incremental after the gated build. `ci-sign`/`ci-notarize` stay un-gated
-# because SWIFT_MK_RELEASE_BUILD_CMD already runs the gated build first.
+# Run the gated build target before developer commands that compile or launch
+# LMD products so formatting and lint checks always run first. ci-sign and
+# ci-notarize omit this prerequisite because SWIFT_MK_RELEASE_BUILD_CMD runs
+# build before signing.
 debug install-debug test-integration snapshot-update \
         run-serve run-tui run-bench smoke video-smoke tui-qa \
         sign notarize dist: build
