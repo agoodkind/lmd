@@ -74,7 +74,15 @@ Additional technical documentation:
 
 Install Tuist and CMake with `brew install tuist cmake`, then run `make build` from a standard clone. During preparation, `lmd` downloads pinned upstream source archives for SwiftLM, `mlx-swift` (including its `mlx` and `mlx-c` submodules), and `mlx-swift-lm`, verifies each archive's SHA-256 checksum, and applies patches from [manifest.json](patches/manifest.json). SwiftPM and Tuist compile one shared set of local patched MLX sources for both `lmd` and SwiftLM.
 
-Run `make prepare-sources` before opening a fresh checkout in an IDE. After editing a patch, update its SHA-256 checksum and expected Git tree in `patches/manifest.json` so a subsequent build applies that revised series. SwiftPM also resolves `macos-smc-fan` from its `main` branch.
+Run `make prepare-sources` before opening a fresh checkout in an IDE.
+
+After editing a patch, update `patches/manifest.json`:
+
+1. Update the edited patch's `sha256` checksum.
+2. Update `expected_tree` for that patch and for every later patch in that dependency's series with a changed Git tree.
+3. Run `make prepare-sources` to verify that every patch and tree hash matches.
+
+SwiftPM also resolves `macos-smc-fan` from its `main` branch.
 
 Common development commands:
 
