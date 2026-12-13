@@ -1,0 +1,77 @@
+diff --git a/Sources/MLXInferenceCore/InferenceEngine.swift b/Sources/MLXInferenceCore/InferenceEngine.swift
+index 4f08624..4c8ee1c 100644
+--- a/Sources/MLXInferenceCore/InferenceEngine.swift
++++ b/Sources/MLXInferenceCore/InferenceEngine.swift
+@@ -786,7 +786,7 @@ extension InferenceEngine {
+                     for await generation in stream {
+                         guard !Task.isCancelled else { break }
+ 
+-                        if case .chunk(let text, tokenId: _) = generation {
++                        if let text = generation.chunk {
+                             // Record time-to-first-token on the very first chunk
+                             if firstTokenDate == nil {
+                                 firstTokenDate = Date()
+diff --git a/Sources/SwiftLM/Calibrator.swift b/Sources/SwiftLM/Calibrator.swift
+index a146a55..41350d5 100644
+--- a/Sources/SwiftLM/Calibrator.swift
++++ b/Sources/SwiftLM/Calibrator.swift
+@@ -245,7 +245,7 @@ enum Calibrator {
+                     context: context.withInlineReasoning
+                 ) {
+                     switch result {
+-                    case .chunk(_, tokenId: _):
++                    case .chunk:
+                         if firstTokenTime == nil {
+                             firstTokenTime = Date()
+                         }
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index beb4cf9..85ab7cb 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -974,6 +974,10 @@ struct MLXServer: AsyncParsableCommand {
+             case .fullGPU:
+                 Memory.cacheLimit = plan.recommendedCacheLimit
+                 print("[SwiftLM] \(plan.strategy.emoji) Memory strategy: FULL GPU (\(String(format: "%.1f", plan.weightMemoryGB))GB model, \(String(format: "%.1f", system.availableRAMGB))GB available, cache limited to \(plan.recommendedCacheLimit / (1024*1024))MB)")
++                // Limit MLX allocations to 80% of physical RAM.
++                let memoryBackstopBytes = Int(Double(system.totalRAMBytes) * 0.8)
++                Memory.memoryLimit = memoryBackstopBytes
++                print("[SwiftLM]    memory ceiling capped at \(memoryBackstopBytes / (1024*1024*1024))GB (80% of physical RAM)")
+             case .swapAssisted:
+                 if self.streamExperts {
+                     // SSD Streaming: expert weights are mmap'd from SSD via the OS page cache.
+@@ -3790,7 +3794,7 @@ func handleChatStreaming(
+         generationLoop: for await generation in stream {
+             if stopped { break }
+             switch generation {
+-            case .chunk(let text, _):
++            case .chunk(let text, _, _):
+                 completionTokenCount += 1
+                 fullText += text
+                 unscannedStopChars += text.count
+@@ -4046,7 +4050,7 @@ func handleChatNonStreaming(
+     let stopWindow = stopScanWindow(stopSequences)
+     generationLoop: for await generation in stream {
+         switch generation {
+-        case .chunk(let text, _):
++        case .chunk(let text, _, _):
+             fullText += text
+             completionTokenCount += 1
+             // End generation at the first stop sequence, as the streaming path does. The
+@@ -4395,7 +4399,7 @@ func handleTextStreaming(
+         for await generation in stream {
+             if stopped { break }
+             switch generation {
+-            case .chunk(let text, _):
++            case .chunk(let text, _, _):
+                 if firstToken {
+                     heartbeatTask?.cancel()
+                     heartbeatTask = nil
+@@ -4526,7 +4530,7 @@ func handleTextNonStreaming(
+     let stopWindow = stopScanWindow(stopSequences)
+     generationLoop: for await generation in stream {
+         switch generation {
+-        case .chunk(let text, _):
++        case .chunk(let text, _, _):
+             fullText += text
+             completionTokenCount += 1
+             // See handleChatNonStreaming: stop generating at the first stop sequence.

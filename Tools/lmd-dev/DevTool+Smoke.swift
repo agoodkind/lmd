@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 /// The lowest valid TCP port.
 private let minimumPort = 1

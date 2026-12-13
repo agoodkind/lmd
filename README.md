@@ -1,91 +1,104 @@
 # lmd
 
-- **broker** on `localhost:5400` exposes an OpenAI-compatible HTTP API over any MLX model on disk
-- **JIT model routing** spawns a dedicated [SwiftLM](https://github.com/SharpAI/SwiftLM) child per model, allocates ports from a pool, shuts them down under memory pressure
-- **sensor sampling** to `memory.jsonl` for thermal, battery, and power time-series
-- **multi-tab TUI** (monitor, library, bench, events) rendered in raw terminal mode
-- **benchmark orchestrator** for long-running model comparison jobs
+`lmd` is a macOS-native server and command-line toolkit for running local MLX models.
 
-TODO add pointer for other docs including logging and metrics
-TODO add doc for the forks of mlx-* and SwiftLM and why (gemma, etc)
+Core capabilities:
+
+- `lmd-serve` listens on `localhost:5400` and serves an OpenAI-compatible HTTP API over local MLX models on disk.
+- Just-in-time model routing spawns a dedicated model host process (using [SwiftLM](https://github.com/SharpAI/SwiftLM) for chat models) per loaded model, assigns ports from a pool, and evicts idle or excess processes under memory pressure.
+- `lmd-serve` records thermal, battery, and power sensor time-series data in `memory.jsonl`.
+- `lmd-tui` renders monitor, library, benchmark, and events tabs in raw terminal mode.
+- `lmd-bench` runs long model comparison jobs that survive terminal disconnects.
+
 ## Install
 
-```
-make install
-```
+Run `make install` to build and install binaries and register `lmd-serve` as a LaunchAgent. `lmd-serve` starts immediately and restarts automatically at every login.
 
-TODO: document install script
+`make install` installs five command-line binaries on disk.
 
-The broker starts running immediately and at every subsequent login. 
+Installed binaries:
 
 | Binary | Role | Lifecycle |
 |---|---|---|
-| `lmd` | Dispatcher. `lmd serve`, `lmd tui`, `lmd bench`, `lmd qa` execs the right sibling. | Short-lived (the user runs it). |
-| `lmd-serve` | Broker + sensor sampler. Fan control is disabled during the current moratorium. | 24/7 LaunchAgent. |
-| `lmd-tui` | Interactive dashboard (monitor / library / bench / events tabs). | Foreground while the user wants it open. |
-| `lmd-bench` | Benchmark orchestrator. Long runs that survive terminal close. | Foreground or detached via `nohup`. |
-| `lmd-qa` | TUI QA harness for CI (three drivers: tmux, pty, iTerm). | CI only. |
+| `lmd` | Dispatches `lmd serve`, `lmd tui`, `lmd bench`, and `lmd qa` to each matching sibling binary. | Runs when a user starts it. |
+| `lmd-serve` | Runs HTTP routing and sensor sampling. During a fan-control moratorium, `lmd-serve` does not control fans. | Runs continuously as a LaunchAgent. |
+| `lmd-tui` | Displays interactive monitor, library, bench, and events tabs. | Runs in foreground while open. |
+| `lmd-bench` | Runs long benchmark jobs that survive terminal disconnects. | Runs in foreground or detached with `nohup`. |
+| `lmd-qa` | Drives terminal interface tests across tmux, pty, and iTerm drivers. | Runs in CI. |
 
-To use and observe a running lmd from another tool or agent, see [docs/operations.md](docs/operations.md).
+Read [operations.md](docs/operations.md) to operate and inspect a running `lmd` instance from another tool or agent.
 
-## Video
+## Configuration
 
-TODO; add doc about video 
+Read [configuration.md](docs/configuration.md) for every `lmd-serve` configuration key, its type, its valid values, and its behavior. [io.goodkind.lmd.serve.plist.example](deploy/io.goodkind.lmd.serve.plist.example) sets default values. Because `lmd-serve` exits at startup when a LaunchAgent plist omits any required key, edit that plist or run `make install` instead of relying on code defaults.
 
-## Environment
-
-Every `lmd-serve` configuration key, its type, validity, and meaning live in [docs/configuration.md](docs/configuration.md). The values ship in `deploy/io.goodkind.lmd.serve.plist.example`. The broker fails fast at startup unless every key is defined, so edit the plist (or run `make install`) rather than relying on code defaults.
-
-The client-side dispatcher also reads `LMD_HOST` and `LMD_PORT` for `lmd status`, `lmd load`, `lmd unload`, etc.
+`lmd` also reads `LMD_HOST` and `LMD_PORT` for commands such as `lmd status`, `lmd load`, and `lmd unload`.
 
 ## Embeddings
 
-`POST /v1/embeddings` accepts an OpenAI-shaped body (`model`, `input` as a string or array of strings, optional `encoding_format`, must not set `stream`).
+`POST /v1/embeddings` accepts an OpenAI-compatible JSON body containing `model`, `input` (a string or an array of strings), and an optional `encoding_format`. Do not set `stream` on embedding requests.
 
-Models are classified as `chat` or `embedding` when the catalog scans disk: `sentence_bert_config.json` or `modules.json`, `config.json` architectures (BERT family, Snowflake Arctic Embed, and similar), `model_type` hints, plus name patterns such as `embed` or `bge`. See `ModelCatalog.inferModelKind` in `SwiftLMRuntime`.
+When `ModelCatalog` scans disk, `ModelCatalog.inferModelKind` in `SwiftLMRuntime` classifies each model as `chat` or `embedding`. `ModelCatalog.inferModelKind` inspects `sentence_bert_config.json`, `modules.json`, `config.json` architectures (including BERT family models and Snowflake Arctic Embed), `model_type` fields, and name patterns such as `embed` or `bge`.
 
-`GET /v1/models` and `GET /swiftlmd/loaded` include a `kind` field per entry (`chat` or `embedding`). Chat requests against an embedding id return HTTP 400.
+`GET /v1/models` and `GET /swiftlmd/loaded` include a `kind` field (`chat` or `embedding`) for each entry. Chat requests targeting an embedding model ID return HTTP 400.
 
-Embedding inference uses backend families in process (`SwiftLMEmbed`, weights from the same directories as chat models). MLX-compatible embedder metadata routes to MLXEmbedders. NVIDIA Mistral bidirectional SentenceTransformers metadata, including models such as `nvidia/NV-EmbedCode-7b-v1`, routes to the native NVIDIA embedding backend.
+`SwiftLMEmbed` runs embedding inference in process using weights from model directories shared with chat models. Models with MLX-compatible embedder metadata use `MLXEmbedders`, and models with NVIDIA Mistral bidirectional SentenceTransformers metadata (such as `nvidia/NV-EmbedCode-7b-v1`) use `NVEmbeddingBackend`.
 
-Smoke test from the dispatcher: `lmd embed -h` then `lmd embed -m <id> -t "hello"`.
+Run `lmd embed -h` followed by `lmd embed -m <id> -t "hello"` to test an embedding model from `lmd`.
 
 ## Observability
 
-lmd exposes two planes. For runtime state (loaded models, in-flight work, GPU memory, request spans), read the HTTP endpoints on `localhost:5400`: `/swiftlmd/loaded`, `/swiftlmd/metrics`, and `/swiftlmd/traces`. To use and observe a running lmd, see [docs/operations.md](docs/operations.md); for the field-by-field reference, see [docs/metrics.md](docs/metrics.md).
+`lmd` exposes runtime state over HTTP on `localhost:5400` at `/swiftlmd/loaded`, `/swiftlmd/metrics`, and `/swiftlmd/traces`. Read [metrics.md](docs/metrics.md) for a field-by-field HTTP metrics reference.
 
-For a log narrative, everything structured flows through `os.Logger` under subsystem `io.goodkind.lmd`:
+Every component writes structured diagnostic logs to `os.Logger` under subsystem `io.goodkind.lmd`.
 
-```
-# Live tail.
+```sh
+# Stream live informational logs.
 log stream --subsystem io.goodkind.lmd --info
 
-# Last hour with category filter.
+# Show Broker category logs from one hour ago until now.
 log show --predicate 'subsystem == "io.goodkind.lmd" AND category == "Broker"' --last 1h
 
-# NDJSON for parsing.
+# Export 30 minutes of logs as NDJSON for automated parsing.
 log show --subsystem io.goodkind.lmd --last 30m --style ndjson
 ```
 
-Data artifacts (`memory.jsonl`, bench `results/*.json`) live under `LMD_DATA_DIR` and are separate from logs. The Apple-native logging policy is codified in `AGENTS.md` §5, and `make lint` runs the shared formatting and static-analysis gates.
+`lmd` writes data artifacts (`memory.jsonl` and benchmark `results/*.json`) under `LMD_DATA_DIR`, separate from system logs. Read section 5 of [AGENTS.md](AGENTS.md) for Apple-native logging rules, and run `make lint` to run formatting and static-analysis checks.
+
+Additional technical documentation:
+
+- [nax.md](docs/nax.md) explains M5 accelerator (NAX) kernels and a 16-bit Metal JIT workaround.
+- [quantization.md](docs/quantization.md) explains quantized embedding weights and deployment steps.
 
 ## Develop
 
-The chat backend, [SwiftLM](https://github.com/agoodkind/SwiftLM), is vendored as the `SwiftLM/` git submodule, so clone with `git clone --recurse-submodules` (or run `git submodule update --init --recursive` after a plain clone; `make build` also initializes it). `make build` builds SwiftLM's chat binary and its Metal library alongside lmd's own, so you no longer build or install SwiftLM separately. SwiftPM pulls [macos-smc-fan](https://github.com/agoodkind/macos-smc-fan) from `https://github.com/agoodkind/macos-smc-fan.git` on branch `main`. A clone of this repo plus `tuist` and `cmake` on `PATH` (`brew install tuist cmake`) is enough for `make build`.
+Install Tuist and CMake with `brew install tuist cmake`, then run `make build` from a standard clone. During preparation, `lmd` downloads pinned upstream source archives for SwiftLM, `mlx-swift` (including its `mlx` and `mlx-c` submodules), and `mlx-swift-lm`, verifies each archive's SHA-256 checksum, and applies patches from [manifest.json](patches/manifest.json). SwiftPM and Tuist compile one shared set of local patched MLX sources for both `lmd` and SwiftLM.
 
-```
-make build              # hybrid SwiftPM (binaries) + xcodebuild (metallib)
-make debug              # SwiftPM debug build only (no metallib refresh)
-make test               # unit + snapshot + integration tests
-make lint               # formatting and static-analysis gates
-make tui-qa             # interactive TUI QA: tmux + pty + iTerm drivers
-make run-tui            # launch the TUI in foreground
-make run-serve          # run the broker in foreground (bypasses launchd)
-make restart-serve      # pick up a new broker binary under launchd
-make uninstall          # remove binaries + LaunchAgent
+Run `make prepare-sources` before opening a fresh checkout in an IDE.
+
+After editing a patch, update `patches/manifest.json`:
+
+1. Update the edited patch's `sha256` checksum.
+2. Update `expected_tree` for that patch and for every later patch in that dependency's series with a changed Git tree.
+3. Run `make prepare-sources` to verify that every patch and tree hash matches.
+
+SwiftPM also resolves `macos-smc-fan` from its `main` branch.
+
+Common development commands:
+
+```sh
+make build              # Run hybrid SwiftPM binary build and Xcode Metal library build.
+make debug              # Build debug SwiftPM binaries without refreshing default.metallib.
+make test               # Run unit, snapshot, and integration tests.
+make lint               # Run formatting and static-analysis checks.
+make tui-qa             # Run interactive TUI QA across tmux, pty, and iTerm drivers.
+make run-tui            # Start lmd-tui in foreground.
+make run-serve          # Start lmd-serve in foreground without launchd.
+make restart-serve      # Reload lmd-serve binary under launchd.
+make uninstall          # Remove installed binaries and LaunchAgent plist.
 ```
 
 ## Related projects
 
-- [macos-smc-fan](https://github.com/agoodkind/macos-smc-fan) Swift package linked by the fan policy library. `lmd-serve` does not currently take over fans.
-- [Fan Curve](https://github.com/agoodkind/macos-fan-curve) the LaunchAgent that owns fans independently of `lmd-serve` during the current moratorium.
+- [macos-smc-fan](https://github.com/agoodkind/macos-smc-fan) provides a Swift package that `lmd` links for fan policy types, although `lmd-serve` does not currently control fans.
+- [Fan Curve](https://github.com/agoodkind/macos-fan-curve) runs as an independent LaunchAgent that controls fans during `lmd-serve`'s fan-control moratorium.

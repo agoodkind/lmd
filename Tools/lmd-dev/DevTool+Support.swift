@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 /// A `key=value` line splits into exactly this many parts.
 private let keyValuePairComponentCount = 2
@@ -130,6 +130,45 @@ extension DevTool {
       environment: environment,
       captureOutput: false
     )
+  }
+
+  func runCapturedStdout(
+    _ executable: String,
+    _ arguments: [String],
+    currentDirectory: URL? = nil,
+    environment: [String: String]? = nil
+  ) throws -> CommandResult {
+    Output.debug("runCapturedStdout executable=\(executable)")
+    let process = Process()
+    if executable.hasPrefix("/") || executable.hasPrefix(".") {
+      process.executableURL = URL(fileURLWithPath: executable)
+      process.arguments = arguments
+    } else {
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      process.arguments = [executable] + arguments
+    }
+    process.currentDirectoryURL = currentDirectory ?? repoRoot
+    process.environment = environment ?? ProcessInfo.processInfo.environment
+
+    let stdoutPipe = Pipe()
+    process.standardOutput = stdoutPipe
+    process.standardError = FileHandle.standardError
+
+    try process.run()
+    let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+
+    let output = String(data: data, encoding: .utf8) ?? ""
+    if process.terminationStatus != 0 {
+      if !output.isEmpty {
+        try write(output)
+      }
+      throw ToolError.failure(
+        "command failed (\(process.terminationStatus)): \(([executable] + arguments).joined(separator: " "))"
+      )
+    }
+
+    return CommandResult(status: process.terminationStatus, output: output)
   }
 
   func runCaptured(

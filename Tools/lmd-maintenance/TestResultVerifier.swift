@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 enum TestResultVerifier {
   static func verifySwiftPM(log: URL, discovery: URL, selectors: [String]) throws -> [String] {

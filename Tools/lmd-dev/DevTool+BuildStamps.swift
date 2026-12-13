@@ -8,11 +8,20 @@
 
 import CryptoKit
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Build stamps
 
 extension DevTool {
+  var patchedSwiftLM: URL {
+    repoRoot.appendingPathComponent("Products/Patched/SwiftLM")
+  }
+
+  func dependencyStamp() throws -> String {
+    let inputs = repoRoot.appendingPathComponent("Products/Patched/inputs")
+    return try String(contentsOf: inputs, encoding: .utf8)
+  }
+
   func tuistStampURL() -> URL {
     repoRoot.appendingPathComponent("Tuist/.build/.tuist-generated-sha")
   }
@@ -24,6 +33,46 @@ extension DevTool {
 
   func naxStampURL(in output: URL) -> URL {
     output.appendingPathComponent(".nax-built-sha")
+  }
+
+  func releaseBuildStampURL() -> URL {
+    releaseBuildDirectory().appendingPathComponent(".release-built-sha")
+  }
+
+  func currentReleaseBuildStamp() -> String? {
+    do {
+      let head = try runCaptured("git", ["rev-parse", "HEAD"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let status = try runCaptured("git", ["status", "--porcelain"]).output
+      let dependencies = try dependencyStamp()
+      let payload = "\(head)\n\(dependencies)\n\(status)"
+      return sha256Hex(of: Data(payload.utf8))
+    } catch {
+      Output.debug("release build stamp unavailable error=\(error)")
+      return nil
+    }
+  }
+
+  func hasCurrentReleaseBuild() -> Bool {
+    guard let expected = currentReleaseBuildStamp(),
+      readStamp(at: releaseBuildStampURL()) == expected
+    else {
+      return false
+    }
+    let requiredPaths =
+      productBinaries + [
+        "swiftlm/SwiftLM",
+        "swiftlm/default.metallib",
+        "default.metallib",
+        "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib",
+      ]
+    for relative in requiredPaths {
+      let path = releaseBuildDirectory().appendingPathComponent(relative).path
+      if !fileManager.fileExists(atPath: path) {
+        return false
+      }
+    }
+    return true
   }
 
   func readStamp(at url: URL) -> String? {
@@ -40,6 +89,73 @@ extension DevTool {
     try fileManager.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try content.write(to: url, atomically: true, encoding: .utf8)
+  }
+
+  func poolArtifactDirectory(namespace: String, key: String) -> URL? {
+    guard
+      let poolRoot = environment.values["SWIFT_MK_POOL_CACHE_ROOT"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !poolRoot.isEmpty
+    else {
+      return nil
+    }
+    var isDirectory: ObjCBool = false
+    guard fileManager.fileExists(atPath: poolRoot, isDirectory: &isDirectory),
+      isDirectory.boolValue
+    else {
+      return nil
+    }
+    guard let toolchain = currentToolchainIdentity() else {
+      return nil
+    }
+    let digest = sha256Hex(of: Data("\(key)\n\(toolchain)".utf8))
+    return URL(fileURLWithPath: poolRoot)
+      .appendingPathComponent(namespace)
+      .appendingPathComponent(digest)
+  }
+
+  func publishPoolDirectory(from source: URL, to destination: URL) {
+    do {
+      let parent = destination.deletingLastPathComponent()
+      try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+      if fileManager.fileExists(atPath: destination.path) {
+        return
+      }
+      let tempName = ".\(destination.lastPathComponent).\(UUID().uuidString)"
+      let temp = parent.appendingPathComponent(tempName)
+      try fileManager.copyItem(at: source, to: temp)
+      do {
+        try fileManager.moveItem(at: temp, to: destination)
+      } catch {
+        Output.notice("pool cache move skipped path=\(destination.path) error=\(error)")
+        do {
+          try fileManager.removeItem(at: temp)
+        } catch {
+          Output.notice("pool cache temp cleanup failed path=\(temp.path) error=\(error)")
+        }
+      }
+    } catch {
+      Output.notice("pool cache publish skipped path=\(destination.path) error=\(error)")
+    }
+  }
+
+  private func currentToolchainIdentity() -> String? {
+    guard let metalVersion = metalCompilerVersion() else {
+      return nil
+    }
+    do {
+      let devDir = try runCapturedStdout("xcode-select", ["-p"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let swiftVersion = try runCapturedStdout("swift", ["--version"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !devDir.isEmpty, !swiftVersion.isEmpty else {
+        return nil
+      }
+      return "\(devDir)\n\(swiftVersion)\n\(metalVersion)"
+    } catch {
+      Output.notice("pool cache toolchain identity unavailable error=\(error)")
+      return nil
+    }
   }
 
   func sha256Hex(of data: Data) -> String {
@@ -61,6 +177,7 @@ extension DevTool {
 
   func tuistStampInputs() -> String? {
     let trackedFiles = [
+      "Products/Patched/inputs",
       "Tuist/Package.swift",
       "Tuist/Package.resolved",
       "Project.swift",
@@ -87,7 +204,8 @@ extension DevTool {
     }
     do {
       let data = try Data(contentsOf: resolvedURL)
-      return "tuist_resolved=\(sha256Hex(of: data))\nmetal=\(metalVersion)\n"
+      return try dependencyStamp()
+        + "\ntuist_resolved=\(sha256Hex(of: data))\nmetal=\(metalVersion)\n"
     } catch {
       Output.debug("metallib stamp missing Tuist/Package.resolved error=\(error)")
       return nil
@@ -121,7 +239,6 @@ extension DevTool {
   }
 
   func naxStampInputs(
-    kernelsDirectory: URL,
     deploymentTarget: String,
     presentSources: [String]
   ) -> String? {
@@ -130,24 +247,16 @@ extension DevTool {
       return nil
     }
     do {
-      let head = try runCaptured(
-        "git", ["-C", kernelsDirectory.path, "rev-parse", "HEAD"]
-      ).output.trimmingCharacters(in: .whitespacesAndNewlines)
-      let status = try runCaptured(
-        "git", ["-C", kernelsDirectory.path, "status", "--porcelain", "--", "."]
-      ).output.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !head.isEmpty, status.isEmpty else {
-        return nil
-      }
+      let inputs = try dependencyStamp()
       let kernelList = presentSources.sorted().joined(separator: ",")
       return [
-        "mlx-swift=\(head)",
+        "mlx-swift=\(inputs)",
         "deployment=\(deploymentTarget)",
         "metal=\(metalVersion)",
         "kernels=\(kernelList)",
       ].joined(separator: "\n") + "\n"
     } catch {
-      Output.debug("nax stamp git probe failed error=\(error)")
+      Output.debug("nax stamp input missing error=\(error)")
       return nil
     }
   }

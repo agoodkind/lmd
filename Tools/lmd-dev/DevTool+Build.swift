@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Build
 
@@ -35,85 +35,31 @@ extension DevTool {
   /// reads exclusively from that staging directory and does not need to know
   /// about either build system.
   func build(configuration: String) throws {
-    // Under `make` (or any live swift-mk gate ancestor), the existing GateProof
-    // guards in the SwiftPM build steps authorize the compile, so run the build
-    // directly. With no such ancestor (a direct `lmd-dev build`), run swift-mk's
-    // hard lint gate in-process through GatedBuild.run and compile under the minted
-    // receipt instead, so a decoupled build still gates without a make ancestor.
-    // SwiftLM builds first, as part of the build rather than a generate hook, so
-    // the lint and audit gates (which do not build) never clone or compile it.
-    if GateProof.isCurrentlyGated() {
-      try buildSwiftLM(configuration: configuration)
-      try buildSwiftPackage(configuration: configuration)
-      try buildMetallib(configuration: configuration)
-      try buildNaxAotLibraries(configuration: configuration)
-      try stageBuildArtifacts(products: productBinaries, configuration: configuration)
-    } else {
-      try buildDecoupled(configuration: configuration)
+    try buildSwiftLM(configuration: configuration)
+    try buildSwiftPackage(configuration: configuration)
+    try buildMetallib(configuration: configuration)
+    try buildNaxAotLibraries(configuration: configuration)
+    try stageBuildArtifacts(products: productBinaries, configuration: configuration)
+    if configuration.lowercased() == "release", let stamp = currentReleaseBuildStamp() {
+      try writeStamp(stamp, to: releaseBuildStampURL())
     }
   }
 
-  /// Build with no `make`/`swift-mk` ancestor by running swift-mk's hard lint gate
-  /// in-process, then compiling under the receipt the gate mints. lmd declares no
-  /// generate, dead-code coverage, or log-audit command in its Makefile, so the gate
-  /// runs with no hooks and its dead-code step is the package periphery scan; lmd
-  /// signing is post-build codesign, not an xcconfig override, so no signing options
-  /// are passed. The compile closure runs the same SwiftPM and metallib steps the
-  /// gated path runs, minus the per-step GateProof guards since the gate has already
-  /// passed in this process.
-  private func buildDecoupled(configuration: String) throws {
-    let request = GatedBuild.Request(entry: "lmd build \(configuration)") { receipt in
-      do {
-        try self.buildSwiftLM(configuration: configuration, receipt: receipt)
-        try self.buildSwiftPackageWithoutGate(configuration: configuration, receipt: receipt)
-        try self.buildMetallib(configuration: configuration, receipt: receipt)
-        try self.buildNaxAotLibraries(configuration: configuration)
-        try self.stageBuildArtifacts(
-          products: productBinaries, configuration: configuration)
-        return 0
-      } catch {
-        Output.error("lmd decoupled compile failed: \(error)")
-        return 1
-      }
+  func mergedProcessEnvironment(_ overrides: [String: String]) -> [String: String] {
+    var merged = ProcessInfo.processInfo.environment
+    for (key, value) in overrides {
+      merged[key] = value
     }
-    let status = GatedBuild.run(request)
-    guard status == 0 else {
-      throw ToolError.failure("gated build failed (status \(status))")
-    }
+    return merged
   }
 
-  /// The SwiftPM build of every product without the GateProof guard, for the
-  /// decoupled path where `GatedBuild.run` has already run the hard gate in-process
-  /// and minted the receipt that authorizes this compile.
-  private func buildSwiftPackageWithoutGate(configuration: String, receipt: GateReceipt) throws {
-    Output.debug("buildSwiftPackageWithoutGate configuration=\(configuration)")
-    let status = SwiftPM.build(
-      swiftPackageRequest(configuration: configuration), receipt: receipt)
-    guard status == 0 else {
-      throw ToolError.failure("swift build failed (status \(status))")
-    }
-  }
-
-  /// The SwiftPM request that routes a `swift build`/`swift test` through swift-mk's
-  /// `SwiftPM` chokepoint, so the build takes the per-worktree build lock (the same
-  /// `Tools/.build` two builds in one worktree otherwise collide on) and inherits the
-  /// shared SwiftPM cache flags the engine injects via `SWIFT_MK_SWIFTPM_CACHE_ARGS`.
-  /// Maps `.build/checkouts/mlx-swift` to `/^mlx-swift` so C++ CAS entries match the
-  /// `SwiftLM/mlx-swift` compile.
-  private func swiftPackageRequest(
-    configuration: String,
-    product: String? = nil,
-    environment: [String: String] = [:]
-  ) -> SwiftPM.Request {
-    let resolved: SwiftPM.Configuration =
-      configuration.lowercased() == "release" ? .release : .debug
-    let mlxCheckoutPath = repoRoot.appendingPathComponent(".build/checkouts/mlx-swift").path
-    let mergedEnvironment = mergedCxxPrefixMapEnvironment(
-      base: environment,
+  private func swiftPackageEnvironment(extra: [String: String] = [:]) -> [String: String] {
+    let mlxCheckoutPath = patchedSwiftLM.appendingPathComponent("mlx-swift").path
+    let overrides = mergedCxxPrefixMapEnvironment(
+      base: extra,
       mapping: "\(mlxCheckoutPath)=/^mlx-swift"
     )
-    return SwiftPM.Request(
-      configuration: resolved, product: product, environment: mergedEnvironment)
+    return mergedProcessEnvironment(overrides)
   }
 
   /// Append one `old=new` C++ CAS prefix mapping to `SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS`
@@ -150,21 +96,22 @@ extension DevTool {
   /// SwiftPM's convention: `debug`, `release`).
   func buildSwiftPackage(configuration: String) throws {
     Output.debug("buildSwiftPackage configuration=\(configuration)")
-    let status = SwiftPM.build(swiftPackageRequest(configuration: configuration))
-    guard status == 0 else {
-      throw ToolError.failure("swift build failed (status \(status))")
-    }
+    try runSwiftMk(
+      ["toolchain", "swiftpm", "build", "--configuration", configuration],
+      environment: swiftPackageEnvironment())
   }
 
   /// SwiftPM build of one product. Faster than `buildSwiftPackage` when the
   /// caller only needs a single binary.
   func buildSwiftPackageProduct(_ product: String, configuration: String) throws {
     Output.debug("buildSwiftPackageProduct product=\(product) configuration=\(configuration)")
-    let status = SwiftPM.build(
-      swiftPackageRequest(configuration: configuration, product: product))
-    guard status == 0 else {
-      throw ToolError.failure("swift build failed (status \(status))")
-    }
+    try runSwiftMk(
+      [
+        "toolchain", "swiftpm", "build",
+        "--configuration", configuration,
+        "--product", product,
+      ],
+      environment: swiftPackageEnvironment())
   }
 
   /// Copy SwiftPM binaries and the Xcode-built metallib into the single
@@ -195,24 +142,26 @@ extension DevTool {
 // MARK: - Test
 
 extension DevTool {
-  /// Stage the metallib next to the SwiftPM test runners between `--build-tests` and the
-  /// test run. Returns false to fail the test gate rather than throwing out of the
-  /// `@Sendable` afterBuildTests closure the SwiftPM chokepoint holds one build lock
-  /// across.
-  private func stageMetallibBetweenBuildAndTest(configuration: String) -> Bool {
-    do {
-      // Refresh the AOT NAX metallibs here, after `--build-tests` has resolved
-      // `.build/checkouts/mlx-swift`, so the NAX kernel source is present.
-      // Building earlier (in test()/snapshotUpdate()) would find no source on a
-      // fresh checkout or after clean and clear Derived/nax, forcing the tests
-      // onto the JIT-miscompiled bf16 NAX path.
-      try buildNaxAotLibraries(configuration: configuration)
-      try stageMetallibForSwiftTest(configuration: configuration)
-      return true
-    } catch {
-      Output.error("staging metallib for swift test failed: \(error)")
-      return false
+  private func runSwiftPackageTests(
+    configuration: String,
+    filter: String?,
+    extraEnvironment: [String: String]
+  ) throws {
+    let env = swiftPackageEnvironment(extra: extraEnvironment)
+    try runSwiftMk(
+      ["toolchain", "swiftpm", "build", "--configuration", configuration, "--", "--build-tests"],
+      environment: env)
+    try buildNaxAotLibraries(configuration: configuration)
+    try stageMetallibForSwiftTest(configuration: configuration)
+    var testArguments = [
+      "toolchain", "swiftpm", "test",
+      "--configuration", configuration,
+      "--skip-build",
+    ]
+    if let filter {
+      testArguments.append(contentsOf: ["--filter", filter])
     }
+    try runSwiftMk(testArguments, environment: env)
   }
 
   func test() throws {
@@ -222,58 +171,18 @@ extension DevTool {
     if let testFilter, testFilter.isEmpty {
       throw ToolError.failure("LMD_TEST_FILTER must contain a test name or pattern.")
     }
-    // Fail fast and clearly when invoked without a swift-mk gate ancestor, before the
-    // metallib build below shells `swift-mk toolchain build` and fails opaquely.
-    if let status = GateProof.refusal(entry: "lmd build") {
-      throw ToolError.failure("gate proof refused (status \(status))")
-    }
-    // Run the suite via SwiftPM instead of `tuist test`. Tuist's static-framework
-    // SPM integration fails to propagate internal C-target module maps (EventSource
-    // -> async-http-client / swift-nio / _NumericsShims) on Xcode 26, which breaks
-    // only the static-framework test build; the SwiftPM executable build is fine,
-    // so `swift test` sidesteps it. The static base is required by the Swift Macro
-    // targets, so it cannot be flipped. swift-mk's SWIFT_TEST_MODE=spm is the
-    // framework-owned form of this once LMD routes through swift-mk.
-    //
-    // SwiftPM cannot compile the Metal shaders, so it never produces mlx-swift's
-    // metallib and an MLX test crashes with "Failed to load the default metallib".
-    // The metallib is built by xcodebuild (the same step the product build uses),
-    // then colocated next to the test runner where mlx's loader looks first, between
-    // `--build-tests` and the `--skip-build` test run inside the chokepoint's held lock.
     let configuration = "Debug"
     try buildMetallib(configuration: configuration)
-    let request = SwiftPM.TestRequest(
-      package: swiftPackageRequest(
-        configuration: configuration,
-        environment: ["LMD_BINARY_DIR": releaseBuildDirectory().path]),
-      buildTests: true,
-      skipBuild: true,
-      filter: testFilter
-    ) { [self] in
-      stageMetallibBetweenBuildAndTest(configuration: configuration)
-    }
-    let status = SwiftPM.test(request)
-    guard status == 0 else {
-      throw ToolError.failure("swift test failed (status \(status))")
-    }
+    try runSwiftPackageTests(
+      configuration: configuration,
+      filter: testFilter,
+      extraEnvironment: ["LMD_BINARY_DIR": releaseBuildDirectory().path])
   }
 
-  /// Run the integration suite against the isolated launchd test daemon.
-  ///
-  /// The plain `test` target skips the broker-backed integration tests so the
-  /// unit run stays headless. This target builds the product binaries, brings up
-  /// the isolated `test-daemon` (an isolated daemon on :5401 with `.test` Mach
-  /// services and its own data dir, so production on :5400 is never touched),
-  /// points the tests at it via `LMD_TEST_BASE_URL` and `LMD_CONTROL_SERVICE`,
-  /// runs them, then tears the daemon down whatever the outcome.
   func testIntegration() throws {
     Output.debug("testIntegration")
     let configuration = "Debug"
     try build(configuration: configuration)
-    // The product binaries the daemon runs are built above, so bring the isolated
-    // :5401 daemon up before the test-build below and tear it down whatever the
-    // outcome. The metallib is staged next to the test runners between `--build-tests`
-    // and the `--skip-build` run inside the chokepoint's held lock.
     try testDaemonUp()
     defer { teardownTestDaemonAfterIntegration() }
     let environment: [String: String] = [
@@ -283,18 +192,10 @@ extension DevTool {
       "LMD_CONTROL_SERVICE": "io.goodkind.lmd.control.test",
       "LMD_TEST_BASE_URL": "http://localhost:5401",
     ]
-    let request = SwiftPM.TestRequest(
-      package: swiftPackageRequest(configuration: configuration, environment: environment),
-      buildTests: true,
-      skipBuild: true,
-      filter: "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests)"
-    ) { [self] in
-      stageMetallibBetweenBuildAndTest(configuration: configuration)
-    }
-    let status = SwiftPM.test(request)
-    guard status == 0 else {
-      throw ToolError.failure("swift test failed (status \(status))")
-    }
+    try runSwiftPackageTests(
+      configuration: configuration,
+      filter: "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests)",
+      extraEnvironment: environment)
   }
 
   /// Best-effort teardown of the isolated test daemon after the integration run,
@@ -309,34 +210,15 @@ extension DevTool {
 
   func snapshotUpdate() throws {
     Output.debug("snapshotUpdate")
-    // Fail fast and clearly when invoked without a swift-mk gate ancestor, before the
-    // metallib build below shells `swift-mk toolchain build` and fails opaquely.
-    if let status = GateProof.refusal(entry: "lmd build") {
-      throw ToolError.failure("gate proof refused (status \(status))")
-    }
-    // Same SwiftPM path as `test()`: `tuist test` breaks on Xcode 26's static-framework
-    // SPM integration, and SwiftLMTUITests is a SwiftPM test target, so the snapshots
-    // update via `swift test --filter` with SNAPSHOT_UPDATE=1. The metallib is built and
-    // colocated first, the same as the regular test run.
     let configuration = "Debug"
     try buildMetallib(configuration: configuration)
-    let request = SwiftPM.TestRequest(
-      package: swiftPackageRequest(
-        configuration: configuration,
-        environment: [
-          "LMD_BINARY_DIR": releaseBuildDirectory().path,
-          "SNAPSHOT_UPDATE": "1",
-        ]),
-      buildTests: true,
-      skipBuild: true,
-      filter: "SwiftLMTUITests"
-    ) { [self] in
-      stageMetallibBetweenBuildAndTest(configuration: configuration)
-    }
-    let status = SwiftPM.test(request)
-    guard status == 0 else {
-      throw ToolError.failure("swift test failed (status \(status))")
-    }
+    try runSwiftPackageTests(
+      configuration: configuration,
+      filter: "SwiftLMTUITests",
+      extraEnvironment: [
+        "LMD_BINARY_DIR": releaseBuildDirectory().path,
+        "SNAPSHOT_UPDATE": "1",
+      ])
   }
 }
 
@@ -354,10 +236,7 @@ extension DevTool {
       "Tuist/.build",
       "Tools/.build-quantize",
       "Products/Build",
-      // Force a from-scratch SwiftLM rebuild: its build tree and the rebuild
-      // stamp live outside Products/Build, so a plain clean would otherwise
-      // leave them and skip the heavy build.
-      "SwiftLM/.build",
+      "Products/Patched",
       "Products/.swiftlm-built-sha",
     ] {
       try removeIfExists(repoRoot.appendingPathComponent(path))

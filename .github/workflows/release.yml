@@ -42,7 +42,7 @@ jobs:
       release-track: ${{ github.event_name == 'workflow_dispatch' && inputs.release-track || '' }}
       release-on-merge: stable
       brew-packages: ccache cmake
-      make-args: "SWIFT_MK_BUILD_CACHE=ccache"
+      make-args: "SWIFT_MK_BUILD_CACHE=ccache SWIFT_MK_DEV_DIR=.swift-makefile"
       # lmd ships bare CLI binaries: lmd-dev notarizes its own zip inside the
       # build hook (a zip of bare binaries cannot be stapled), so the shared
       # notarize step is disabled; the pattern still drives attestation.
@@ -51,12 +51,10 @@ jobs:
       signing-identity-name: ${{ vars.APPLE_DEVELOPER_ID_IDENTITY }}
       apple-team-id: ${{ vars.APPLE_TEAM_ID }}
       extra-cache-paths: |
-        .build
-        SwiftLM/.build
+        Products/Archives
+        Products/Patched
         Products/.swiftlm-built-sha
-        Tuist/.build
         Derived
         Products/Build
-        ~/Library/Caches/org.swift.swiftpm
-        ~/Library/Caches/ccache
+        .swift-makefile/swiftcheck/.build
     secrets: inherit

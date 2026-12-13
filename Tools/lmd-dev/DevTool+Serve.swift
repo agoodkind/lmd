@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 /// How long to wait for launchd to drop a service label after `bootout` before
 /// bootstrapping again, in seconds. Shared with the test daemon lifecycle.
