@@ -56,6 +56,7 @@ public enum BrokerConfigKey: String, CaseIterable, Sendable {
   case reserveGB = "LMD_RESERVE_GB"
   case sampleInterval = "LMD_SAMPLE_INTERVAL"
   case swiftlmBinary = "LMD_SWIFTLM_BINARY"
+  case usageEnabled = "LMD_USAGE_ENABLED"
 
   public var tomlKey: String { String(rawValue.dropFirst("LMD_".count)).lowercased() }
 }
@@ -118,5 +119,6 @@ private func defaultBrokerConfigValue(for key: BrokerConfigKey) -> String {
   case .promptCacheMaxTokens: return ""
   case .promptCacheEnabled: return "true"
   case .mlxCacheLimitGB: return "2"
+  case .usageEnabled: return "false"
   }
 }

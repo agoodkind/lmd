@@ -82,6 +82,7 @@ public struct BrokerConfig: Equatable, Sendable {
   public private(set) var embeddingIdleMinutes: Int
   public let dataDir: String
   public let sampleInterval: Double
+  public let usageEnabled: Bool
   public let admissionMaxWaiters: Int
   public let admissionWaitMillis: Int
   public let evictionSettleAttempts: Int
@@ -250,6 +251,7 @@ public struct BrokerConfig: Equatable, Sendable {
     let powerSampleSecondsValue = requireInt(.powerSampleSeconds, min: 1, max: Int(Int32.max))
     let prometheusMetricsValue = requireBool(.prometheusMetrics)
     let promptCacheEnabled = requireBool(.promptCacheEnabled)
+    let usageEnabledValue = requireBool(.usageEnabled)
 
     // An auto-capable key must be defined (present), but a blank value is the
     // explicit way to request "auto" (nil). An unparseable value records a
@@ -341,7 +343,8 @@ public struct BrokerConfig: Equatable, Sendable {
       let macmonPortValue,
       let powerSampleSecondsValue,
       let prometheusMetricsValue,
-      let promptCacheEnabled
+      let promptCacheEnabled,
+      let usageEnabledValue
     else {
       throw BrokerConfigError(problems: problems)
     }
@@ -381,6 +384,7 @@ public struct BrokerConfig: Equatable, Sendable {
     self.powerSampleSeconds = powerSampleSecondsValue
     self.prometheusMetrics = prometheusMetricsValue
     self.promptCacheEnabled = promptCacheEnabled
+    self.usageEnabled = usageEnabledValue
     self.promptCacheMaxTokens = promptCacheMaxTokensValue
   }
 }

@@ -140,7 +140,7 @@ let project = Project(
     ),
     frameworkTarget(
       "SwiftLMCore",
-      dependencies: []
+      dependencies: [.target(name: "AppLogger")]
     ),
     frameworkTarget(
       "SwiftLMMetrics",
@@ -173,6 +173,7 @@ let project = Project(
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
         .external(name: "MLXHuggingFace"),
+        .external(name: "Hub"),
         .external(name: "Tokenizers"),
       ]
     ),
@@ -198,6 +199,8 @@ let project = Project(
         .target(name: "SwiftLMCore"),
         .target(name: "SwiftLMTrace"),
         .target(name: "SwiftLMHostProtocol"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXLMCommon"),
         .external(name: "SMCFanXPCClient"),
       ]
     ),
@@ -218,6 +221,7 @@ let project = Project(
       dependencies: [
         .target(name: "AppLogger"),
         .target(name: "SwiftLMCore"),
+        .target(name: "SwiftLMHostProtocol"),
         .target(name: "SwiftLMRuntime"),
       ]
     ),
@@ -289,8 +293,11 @@ let project = Project(
         .target(name: "AppLogger"),
         .target(name: "LMDServeSupport"),
         .target(name: "SwiftLMCore"),
+        .target(name: "SwiftLMBackend"),
         .target(name: "SwiftLMRuntime"),
         .target(name: "SwiftLMControl"),
+        .target(name: "SwiftLMMonitor"),
+        .external(name: "MLX"),
         .target(name: "LMDTUIHost"),
         .target(name: "LMDBenchTool"),
         .target(name: "LMDQATool"),
@@ -313,6 +320,7 @@ let project = Project(
         .target(name: "LMDServeSupport"),
         .external(name: "Hummingbird"),
         .external(name: "ServiceLifecycle"),
+        .external(name: "MCP"),
         .external(name: "NIOTransportServices"),
         .external(name: "HuggingFace"),
       ],
@@ -332,7 +340,9 @@ let project = Project(
         .target(name: "AppLogger"),
         .target(name: "SwiftLMBackend"),
         .target(name: "SwiftLMCore"),
+        .external(name: "MLXLLM"),
         .external(name: "MLX"),
+        .external(name: "MLXNN"),
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
         .external(name: "MLXHuggingFace"),
