@@ -14,7 +14,7 @@ import SwiftMkCore
 extension DevTool {
   func signLocal(targets: [String]) throws {
     let signing = try localSigningConfig()
-    let selectedTargets = targets.isEmpty ? productBinaries : targets
+    let selectedTargets = targets.isEmpty ? releaseSigningTargets() : targets
     let identity = signingIdentityThroughSwiftMk(
       source: try signing.required("CODE_SIGN_IDENTITY"),
       team: signing["DEVELOPMENT_TEAM"])
@@ -44,10 +44,14 @@ extension DevTool {
     let team = teamCandidates.compactMap(\.self).first { !$0.isEmpty }
     let identity = signingIdentityThroughSwiftMk(source: identitySource, team: team)
     try signTargets(
-      productBinaries,
+      releaseSigningTargets(),
       identity: identity,
       bundleIdentifierPrefix: defaultBundleIdentifierPrefix
     )
+  }
+
+  private func releaseSigningTargets() -> [String] {
+    productBinaries + ["swiftlm/SwiftLM"]
   }
 
   /// Resolve the code-signing identity through swift-mk so this post-build
