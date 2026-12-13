@@ -1,0 +1,276 @@
+//
+//  OpenAIDecisions.swift
+//  LMDServeSupport
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import MLXLMCommon
+
+private let log = AppLogger.logger(category: "OpenAIDecisions")
+
+public struct OpenAIDecisions: Sendable {
+  private typealias Fields = [String: JSONValue]
+  private typealias Invalid = AnthropicMessages.Invalid
+
+  private struct Request: Decodable {
+    let model: String
+    let input: JSONValue
+    let questions: [Question]
+  }
+
+  private struct Question: Decodable {
+    let name: String
+    let instructions: String
+    let type: String
+    let choices: [JSONValue]?
+    let levels: [JSONValue]?
+  }
+
+  private struct Option {
+    let key: String
+    let value: JSONValue
+    let description: JSONValue
+
+    init(_ item: JSONValue, index: Int, score: Bool) throws {
+      let fields: Fields
+      let field = score ? "label" : "value"
+      if case .object(let object) = item {
+        fields = object
+      } else {
+        fields = [field: item]
+      }
+      guard let raw = fields[field] else { throw Invalid("Provide \(field) for each option.") }
+      let label: String
+      switch raw {
+      case .bool(let flag) where !score: label = String(flag)
+      case .string(let text): label = text
+      default: throw Invalid("Use text for levels and text or booleans for choices.")
+      }
+      key = score ? String(index) : label
+      value = raw
+      switch fields["description"] ?? .null {
+      case .null: description = score ? .string(label) : .null
+      case .string(let text):
+        if score {
+          description = .string(text.isEmpty ? label : "\(label): \(text)")
+        } else {
+          description = .string(text)
+        }
+      default: throw Invalid("Use text or null for each description.")
+      }
+    }
+  }
+
+  private struct Prepared {
+    let name: String
+    let type: String
+    let options: [Option]
+
+    init(_ question: Question) throws {
+      name = question.name
+      type = question.type
+      guard !name.isEmpty, !question.instructions.isEmpty else {
+        throw Invalid("Provide a name and instructions for each question.")
+      }
+      let minimumOptions = 2
+      switch type {
+      case "predicate": options = []
+      case "choice":
+        let limit = 255
+        guard let choices = question.choices, (minimumOptions...limit).contains(choices.count)
+        else {
+          throw Invalid("Provide 2 to 255 choices.")
+        }
+        options = try choices.enumerated().map { try Option($1, index: $0, score: false) }
+        guard Set(options.map(\.key)).count == options.count else {
+          throw Invalid("Use unique choice values.")
+        }
+      case "score":
+        let limit = 10
+        guard let levels = question.levels, (minimumOptions...limit).contains(levels.count) else {
+          throw Invalid("Provide 2 to 10 ordered levels.")
+        }
+        options = try levels.enumerated().map { try Option($1, index: $0, score: true) }
+      default: throw Invalid("Use predicate, choice or score for each question type.")
+      }
+    }
+
+    func systemQuestion(_ instructions: String) -> JSONValue {
+      var fields: Fields = [
+        "instructions": .string(instructions), "type": .string(type == "predicate" ? "noul" : type),
+      ]
+      if type == "choice" {
+        let pairs = options.map { ($0.key, $0.description) }
+        fields["criteria"] = .object(Dictionary(uniqueKeysWithValues: pairs))
+      } else if type == "score" {
+        fields["criteria"] = .array(options.map(\.description))
+      }
+      return .object(fields)
+    }
+  }
+
+  public let systemBody: Data
+  private let model: String
+  private let questions: [Prepared]
+
+  public init(_ data: Data) throws {
+    let request = try JSONDecoder().decode(Request.self, from: data)
+    let limit = 64
+    guard !request.model.isEmpty else { throw Invalid("Provide a model.") }
+    guard (1...limit).contains(request.questions.count) else {
+      throw Invalid("SwiftLM accepts 1 to 64 questions per request.")
+    }
+    model = request.model
+    questions = try request.questions.map(Prepared.init)
+    var fields: Fields = [:]
+    for (question, original) in zip(questions, request.questions) {
+      guard fields[question.name] == nil else { throw Invalid("Use unique question names.") }
+      fields[question.name] = question.systemQuestion(original.instructions)
+    }
+    let body: Fields = [
+      "model": .string(model), "state": .string(try Self.text(request.input)),
+      "questions": .object(fields),
+    ]
+    systemBody = try JSONEncoder().encode(body)
+    log.debug("decisions.prepared questions=\(fields.count, privacy: .public)")
+  }
+
+  private static func text(_ input: JSONValue) throws -> String {
+    if case .string(let text) = input { return text }
+    guard case .array(let messages) = input, !messages.isEmpty else {
+      throw Invalid("Provide input text or user messages.")
+    }
+    var texts: [String] = []
+    for message in messages {
+      guard case .object(let fields) = message,
+        fields["role"] == nil || fields["role"] == .string("user")
+      else { throw Invalid("Use user messages for decision input.") }
+      switch fields["content"] {
+      case .string(let text): texts.append(text)
+      case .array(let parts) where !parts.isEmpty:
+        for part in parts {
+          guard case .object(let object) = part, object["type"] == .string("input_text"),
+            case .string(let text) = object["text"]
+          else { throw Invalid("SwiftLM decisions accept only input_text parts.") }
+          texts.append(text)
+        }
+      default: throw Invalid("Provide text for each user message.")
+      }
+    }
+    return texts.joined(separator: "\n\n")
+  }
+
+  public static func invalid(_ error: Error) -> BackendChatResult {
+    let badRequest = 400
+    return backendErrorResult(
+      statusCode: badRequest,
+      message: (error as? Invalid)?.localizedDescription ?? "Invalid decision request.",
+      type: "invalid_request_error")
+  }
+}
+
+// MARK: - OpenAIDecisions
+
+extension OpenAIDecisions {
+  private struct Reply: Decodable {
+    struct Answer: Decodable {
+      let type: String
+      let noul: Double?
+      let probabilities: [String: Double]?
+    }
+
+    let answers: [String: Answer]
+    let usage: [String: Int]
+  }
+
+  private enum Failure: Error {
+    case invalidReply
+  }
+
+  public func response(_ result: BackendChatResult) -> BackendChatResult {
+    let ok = 200
+    let badGateway = 502
+    do {
+      guard case let .buffered(status, _, body) = result else { throw Failure.invalidReply }
+      guard status == ok else { return result }
+      let reply = try JSONDecoder().decode(Reply.self, from: body)
+      guard let tokens = reply.usage["input_tokens"], tokens >= 0, reply.usage["output_tokens"] == 0
+      else { throw Failure.invalidReply }
+      let answers = try questions.map { question in
+        try Self.answer(question, reply.answers[question.name])
+      }
+      let fields: Fields = [
+        "object": .string("decision"), "model": .string(model), "answers": .array(answers),
+        "usage": .object(["input_tokens": .int(tokens), "output_tokens": .int(0)]),
+      ]
+      return .buffered(
+        statusCode: ok, contentType: "application/json", body: try JSONEncoder().encode(fields))
+    } catch {
+      return backendErrorResult(
+        statusCode: badGateway,
+        message: "SwiftLM returned invalid decision scores.",
+        type: "server_error")
+    }
+  }
+
+  private static func rounded(_ value: Double) -> JSONValue {
+    let scale = 10_000.0
+    return .double((value * scale).rounded(.toNearestOrEven) / scale)
+  }
+
+  private static func answer(_ question: Prepared, _ reply: Reply.Answer?) throws -> JSONValue {
+    var fields: Fields = ["name": .string(question.name), "type": .string(question.type)]
+    if question.type == "predicate" {
+      guard reply?.type == "noul", let probability = reply?.noul, (0...1).contains(probability)
+      else { throw Failure.invalidReply }
+      fields["probability"] = rounded(probability)
+      return .object(fields)
+    }
+    guard reply?.type == question.type, let distribution = reply?.probabilities,
+      distribution.count == question.options.count
+    else { throw Failure.invalidReply }
+    let weights = try question.options.map { option in
+      guard let value = distribution[option.key], (0...1).contains(value) else {
+        throw Failure.invalidReply
+      }
+      return value
+    }
+    let tolerance = 1e-6
+    guard abs(weights.reduce(0, +) - 1) < tolerance,
+      let best = weights.indices.max(by: { weights[$0] < weights[$1] })
+    else { throw Failure.invalidReply }
+    let score = question.type == "score"
+    let rows: [JSONValue] = weights.indices.map { index in
+      let value = question.options[index].value
+      var row: Fields = [
+        "value": score ? .int(index) : value, "probability": rounded(weights[index]),
+      ]
+      if score { row["label"] = value }
+      return .object(row)
+    }
+    fields["probabilities"] = .array(rows)
+    let count = Double(weights.count)
+    if score {
+      var expected = 0.0
+      var spread = 0.0
+      var uniform = 0.0
+      let half = 0.5
+      let midpoint = (count - 1) * half
+      for index in weights.indices {
+        expected += Double(index) * weights[index]
+        spread += Double(abs(index - best)) * weights[index]
+        uniform += abs(Double(index) - midpoint) / count
+      }
+      fields["score"] = rounded(expected)
+      fields["confidence"] = rounded(max(0, 1 - spread / uniform))
+    } else {
+      fields["choice"] = question.options[best].value
+      fields["confidence"] = rounded(max(0, (weights[best] * count - 1) / (count - 1)))
+    }
+    return .object(fields)
+  }
+}
