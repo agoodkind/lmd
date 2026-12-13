@@ -41,6 +41,9 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
   /// When true, the model is never auto-unloaded, evicted, or preempted.
   public let pinned: Bool
   public let ignoredFields: [String]
+  public let chat: ChatLoadOptions?
+  public let draftBytes: Int64?
+  public var memoryEstimate: ChatMemoryEstimate?
 
   public init(
     identifier: String? = nil,
@@ -52,7 +55,10 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     ttlSeconds: Int? = nil,
     priority: Int? = nil,
     pinned: Bool = false,
-    ignoredFields: [String] = []
+    ignoredFields: [String] = [],
+    chat: ChatLoadOptions? = nil,
+    draftBytes: Int64? = nil,
+    memoryEstimate: ChatMemoryEstimate? = nil
   ) {
     self.identifier = Self.normalizedString(identifier)
     self.contextLength = Self.positiveInt(contextLength)
@@ -64,9 +70,20 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     self.priority = priority
     self.pinned = pinned
     self.ignoredFields = ignoredFields.sorted()
+    self.chat = chat
+    self.draftBytes = draftBytes
+    self.memoryEstimate = memoryEstimate
   }
 
   public static let `default` = ModelLoadConfig()
+
+  public func reservationBytes(for model: ModelDescriptor) -> Int64 {
+    memoryEstimate?.totalBytes ?? weightBytes(for: model)
+  }
+
+  public func weightBytes(for model: ModelDescriptor) -> Int64 {
+    model.sizeBytes + (draftBytes ?? 0)
+  }
 
   /// Resolved eviction priority for a model of `kind`, applying the explicit
   /// override when present and the kind default otherwise.
@@ -104,7 +121,10 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
       ttlSeconds: ttlSeconds,
       priority: priority,
       pinned: pinned,
-      ignoredFields: Array(Set(ignored))
+      ignoredFields: Array(Set(ignored)),
+      chat: chat,
+      draftBytes: draftBytes,
+      memoryEstimate: memoryEstimate
     )
   }
 
@@ -122,7 +142,9 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
       ttlSeconds: override.ttlSeconds ?? ttlSeconds,
       priority: override.priority ?? priority,
       pinned: pinned || override.pinned,
-      ignoredFields: Array(Set(ignoredFields).union(override.ignoredFields))
+      ignoredFields: Array(Set(ignoredFields).union(override.ignoredFields)),
+      chat: override.chat ?? chat,
+      draftBytes: override.chat == nil ? draftBytes : override.draftBytes
     )
   }
 
@@ -152,5 +174,8 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     case priority
     case pinned
     case ignoredFields = "ignored_fields"
+    case chat
+    case draftBytes = "draft_bytes"
+    case memoryEstimate = "memory_estimate"
   }
 }
