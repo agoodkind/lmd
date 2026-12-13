@@ -12,6 +12,7 @@ import SwiftLMCore
 import XCTest
 
 @testable import LMDServeSupport
+@testable import SwiftLMBackend
 
 private actor CompletionCounter {
   private(set) var value = 0
@@ -385,6 +386,11 @@ final class VideoChatRoutingTests: XCTestCase {
     expect(value) == 1
   }
 
+}
+
+// MARK: - VideoChatRoutingTests
+
+extension VideoChatRoutingTests {
   func testBuildsMLXVLMRequestFromOpenAIVideoMessage() throws {
     let videoFile = try writeFile(named: "clip.mp4")
     var json = chatRequest(videoURL: videoFile.absoluteString, fps: 3, maxFrames: 24)
@@ -402,6 +408,8 @@ final class VideoChatRoutingTests: XCTestCase {
     expect(request.maxFrames) == 24
     expect(request.maxTokens) == 128
     expect(request.temperature) == (expected: 0.2, delta: 0.001)
+    expect(request.ignoreEOS) == false
+    expect(request.stopSequences).to(beEmpty())
   }
 
   func testBuildsMLXVLMRequestFromRawHTTPJSONNumbers() throws {
@@ -463,6 +471,9 @@ final class VideoChatRoutingTests: XCTestCase {
       .unsupportedRole("system"),
       .unsupportedContent,
       .noVideoContent,
+      .invalidIgnoreEOS,
+      .invalidReturnProgress,
+      .invalidStop,
       .invalidMaxTokens,
       .invalidTemperature,
     ]
@@ -597,5 +608,134 @@ final class VideoChatRoutingTests: XCTestCase {
     } catch {
       fail("expected \(expectedError), got \(error)", file: file, line: line)
     }
+  }
+
+  func testVideoRequestAcceptsExplicitStopsAlongsideIgnoreEOS() throws {
+    let videoFile = try writeFile(named: "clip.mov")
+    var json = chatRequest(videoURL: videoFile.absoluteString)
+    json["ignore_eos"] = true
+    json["stop"] = ["END", "done"]
+    let data = try JSONSerialization.data(withJSONObject: json)
+    let request = try makeMLXVLMVideoCompletionRequest(from: data)
+    expect(request.ignoreEOS) == true
+    expect(request.stopSequences) == ["END", "done"]
+
+    json["ignore_eos"] = false
+    json["stop"] = "END"
+    let explicit = try makeMLXVLMVideoCompletionRequest(
+      from: JSONSerialization.data(withJSONObject: json))
+    expect(explicit.ignoreEOS) == false
+    expect(explicit.stopSequences) == ["END"]
+  }
+
+  func testVideoSamplingSurvivesFrameReplacementAndConfiguresMLX() throws {
+    let videoFile = try writeFile(named: "clip.mov")
+    let body = """
+      {"messages":[{"role":"user","content":[{"type":"video_url",
+        "video_url":{"url":"\(videoFile.absoluteString)"}}]}],
+       "temperature":0.001,"top_p":0.875,"top_k":37,"min_p":0.125,"seed":-2,
+       "frequency_penalty":-0.5,"presence_penalty":1.25,"repetition_penalty":1.125,
+       "max_tokens":32,"ignore_eos":true,"stop":"END","return_progress":true,"stream":true}
+      """
+    let request = try makeMLXVLMVideoCompletionRequest(from: Data(body.utf8))
+    let sampled = request.replacingVideos([.frames([])], sampledFrameCount: 2, sampledFPS: 1)
+    let settings = VideoGenerationSettings(request: sampled, stopIDs: [1], unknownID: 3) { _ in
+      fail("Preparing sampling options must not emit progress.")
+    }
+    let parameters = settings.parameters
+    expect(parameters.useServerSampling) == true
+    expect(parameters.seed) == UInt64.max - 1
+    expect(parameters.temperature) == 0.01
+    expect(parameters.topP) == 0.875
+    expect(parameters.topK) == 37
+    expect(parameters.minP) == 0.125
+    expect(parameters.frequencyPenalty) == -0.5
+    expect(parameters.presencePenalty) == 1.25
+    expect(parameters.repetitionPenalty) == 1.125
+    expect(parameters.maxTokens) == 32
+    expect(parameters.suppressedTokenIDs) == Set([1, 3])
+    expect(parameters.prefill.progress != nil) == true
+    expect(sampled.stopSequences) == ["END"]
+  }
+
+  func testVideoSamplingMatchesChatValidationAndDisablesNegativeOneTopK() throws {
+    let videoFile = try writeFile(named: "clip.mov")
+    var json = chatRequest(videoURL: videoFile.absoluteString)
+    json["top_k"] = -1
+    let data = try JSONSerialization.data(withJSONObject: json)
+    let request = try makeMLXVLMVideoCompletionRequest(from: data)
+    let settings = VideoGenerationSettings(request: request, stopIDs: [], unknownID: nil) { _ in
+      fail("A request without return_progress emitted prefill progress.")
+    }
+    expect(settings.parameters.topK) == 0
+    expect(settings.parameters.seed) == nil
+    for (key, number) in [
+      ("top_p", 0.0), ("min_p", -0.5), ("top_k", -2), ("seed", 0.5),
+      ("repetition_penalty", 0), ("frequency_penalty", 3), ("presence_penalty", -3),
+    ] {
+      var invalid = json
+      invalid[key] = number
+      let body = try JSONSerialization.data(withJSONObject: invalid)
+      expect(try makeMLXVLMVideoCompletionRequest(from: body)).to(throwError())
+    }
+    json["seed"] = true
+    let booleanSeed = try JSONSerialization.data(withJSONObject: json)
+    expect(try makeMLXVLMVideoCompletionRequest(from: booleanSeed)).to(throwError())
+  }
+
+  func testVideoUsageOptionsSurviveFrameSampling() throws {
+    let videoFile = try writeFile(named: "clip.mov")
+    var json = chatRequest(videoURL: videoFile.absoluteString)
+    json["stream"] = true
+    for enabled in [true, false] {
+      json["stream_options"] = ["include_usage": enabled]
+      let data = try JSONSerialization.data(withJSONObject: json)
+      let request = try makeMLXVLMVideoCompletionRequest(from: data)
+      let sampled = request.replacingVideos([], sampledFrameCount: 1, sampledFPS: 2)
+      expect(sampled.includeUsage) == enabled
+    }
+    json["stream_options"] = ["include_usage": 0]
+    assertVideoRequestBuildError(.invalidStreamOptions, json: json)
+  }
+
+  func testVideoProgressRequiresBooleanTrueAndStreaming() throws {
+    let videoFile = try writeFile(named: "clip.mov")
+    var json = chatRequest(videoURL: videoFile.absoluteString)
+    json["return_progress"] = true
+    json["stream"] = nil
+    assertVideoRequestBuildError(.invalidReturnProgress, json: json)
+    json["stream"] = false
+    assertVideoRequestBuildError(.invalidReturnProgress, json: json)
+    json["stream"] = 1
+    assertVideoRequestBuildError(.invalidReturnProgress, json: json)
+    json["stream"] = true
+    let data = try JSONSerialization.data(withJSONObject: json)
+    expect(try makeMLXVLMVideoCompletionRequest(from: data).returnProgress) == true
+    json["return_progress"] = 1
+    assertVideoRequestBuildError(.invalidReturnProgress, json: json)
+    json["return_progress"] = NSNull()
+    assertVideoRequestBuildError(.invalidReturnProgress, json: json)
+    json["return_progress"] = false
+    json["stream"] = false
+    let buffered = try JSONSerialization.data(withJSONObject: json)
+    expect(try makeMLXVLMVideoCompletionRequest(from: buffered).returnProgress) == false
+  }
+
+  func testVideoRequestRejectsNonBooleanIgnoreEOSAndInvalidStops() throws {
+    let videoFile = try writeFile(named: "clip.mov")
+    var json = chatRequest(videoURL: videoFile.absoluteString)
+    json["ignore_eos"] = 1
+    assertVideoRequestBuildError(.invalidIgnoreEOS, json: json)
+    json["ignore_eos"] = "false"
+    assertVideoRequestBuildError(.invalidIgnoreEOS, json: json)
+    json["ignore_eos"] = NSNull()
+    assertVideoRequestBuildError(.invalidIgnoreEOS, json: json)
+    json["ignore_eos"] = true
+    json["stop"] = 1
+    assertVideoRequestBuildError(.invalidStop, json: json)
+    json["stop"] = ["END", ""]
+    assertVideoRequestBuildError(.invalidStop, json: json)
+    json["stop"] = ["a", "b", "c", "d", "e"]
+    assertVideoRequestBuildError(.invalidStop, json: json)
   }
 }

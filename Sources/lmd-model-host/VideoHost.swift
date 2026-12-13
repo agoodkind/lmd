@@ -84,9 +84,11 @@ actor VideoHost {
       // The backend pins the model load and generation to its own GPU thread, so
       // the result's event stream can be drained outside this preference. The
       // preference covers frame sampling and the load for the buffered path.
+      try Task.checkCancellation()
       let result = try await withTaskExecutorPreference(gpuThread) {
         try await backend.complete(routeRequest)
       }
+      try Task.checkCancellation()
       try await VideoFrameCodec.stream(
         result: result, requestID: request.requestID, send: send)
       recordRequestSpan(
@@ -97,15 +99,20 @@ actor VideoHost {
         attributes: ["stream": "\(request.stream)"]
       )
     } catch {
-      log.error(
-        "video.request_failed request_id=\(request.requestID, privacy: .public) stream=\(request.stream, privacy: .public) err=\(error, privacy: .public)"
-      )
+      let cancelled = error is CancellationError
+      if cancelled {
+        log.info("video.cancelled request_id=\(request.requestID, privacy: .public)")
+      } else {
+        log.error(
+          "video.request_failed request_id=\(request.requestID, privacy: .public) stream=\(request.stream, privacy: .public) err=\(error, privacy: .public)"
+        )
+      }
       send(VideoFrameCodec.encodeFailure(error, requestID: request.requestID))
       recordRequestSpan(
         request: request,
         startedAt: requestStartedAt,
         startedNanoseconds: requestStartedNanoseconds,
-        outcome: "failed",
+        outcome: cancelled ? "cancelled" : "failed",
         attributes: ["error": "\(error)", "stream": "\(request.stream)"]
       )
     }

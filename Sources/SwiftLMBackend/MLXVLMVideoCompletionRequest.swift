@@ -16,6 +16,7 @@ import SwiftLMCore
 public enum MLXVLMVideoGenerationEvent: Sendable, Equatable {
   case chunk(String)
   case info(MLXVLMVideoCompletionInfo)
+  case progress(total: Int, processed: Int, timeMs: Double)
 }
 
 // MARK: - Model descriptor
@@ -27,7 +28,7 @@ public struct MLXVLMVideoModelDescriptor: Sendable, Equatable {
   public let sizeBytes: Int64
 
   public var directoryURL: URL {
-    URL(fileURLWithPath: path, isDirectory: true)
+    URL(fileURLWithPath: path, isDirectory: !path.lowercased().hasSuffix(".gguf"))
   }
 
   public init(id: String, displayName: String, path: String, sizeBytes: Int64 = 0) throws {
@@ -56,6 +57,27 @@ public struct MLXVLMVideoModelDescriptor: Sendable, Equatable {
 // MARK: - Request DTO
 
 public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
+  public struct Sampling: Decodable, Sendable {
+    public let temperature: Float?
+    let topP: Float?
+    let topK: Int?
+    let minP: Float?
+    let presencePenalty: Float?
+    let frequencyPenalty: Float?
+    let repetitionPenalty: Float?
+    let seed: Int?
+
+    func apply(to parameters: inout GenerateParameters) {
+      if let topP { parameters.topP = topP }
+      if let topK { parameters.topK = max(0, topK) }
+      if let minP { parameters.minP = minP }
+      parameters.presencePenalty = presencePenalty
+      parameters.frequencyPenalty = frequencyPenalty
+      parameters.repetitionPenalty = repetitionPenalty
+      parameters.seed = seed.map { UInt64(bitPattern: Int64($0)) }
+    }
+  }
+
   public let messages: [MLXVLMVideoMessage]
   public let videoURLs: [URL]
   public let preSampledVideos: [UserInput.Video]?
@@ -65,6 +87,11 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
   public let maxFrames: Int?
   public let maxTokens: Int
   public let temperature: Float
+  public let ignoreEOS: Bool
+  public let returnProgress: Bool
+  public let includeUsage: Bool
+  public let stopSequences: [String]
+  public let sampling: Sampling?
 
   public init(
     chatText: String,
@@ -72,7 +99,12 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
     fps: Double? = nil,
     maxFrames: Int? = nil,
     maxTokens: Int = 512,
-    temperature: Float = 0.6
+    temperature: Float = 0.6,
+    ignoreEOS: Bool = false,
+    returnProgress: Bool = false,
+    includeUsage: Bool = true,
+    stopSequences: [String] = [],
+    sampling: Sampling? = nil
   ) {
     self.init(
       messages: [.user(chatText)],
@@ -80,7 +112,12 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
       fps: fps,
       maxFrames: maxFrames,
       maxTokens: maxTokens,
-      temperature: temperature
+      temperature: temperature,
+      ignoreEOS: ignoreEOS,
+      returnProgress: returnProgress,
+      includeUsage: includeUsage,
+      stopSequences: stopSequences,
+      sampling: sampling
     )
   }
 
@@ -93,7 +130,12 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
     fps: Double? = nil,
     maxFrames: Int? = nil,
     maxTokens: Int = 512,
-    temperature: Float = 0.6
+    temperature: Float = 0.6,
+    ignoreEOS: Bool = false,
+    returnProgress: Bool = false,
+    includeUsage: Bool = true,
+    stopSequences: [String] = [],
+    sampling: Sampling? = nil
   ) {
     self.messages = messages
     self.videoURLs = videoURLs
@@ -103,7 +145,12 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
     self.fps = fps
     self.maxFrames = maxFrames
     self.maxTokens = maxTokens
-    self.temperature = temperature
+    self.temperature = sampling?.temperature ?? temperature
+    self.sampling = sampling
+    self.ignoreEOS = ignoreEOS
+    self.returnProgress = returnProgress
+    self.includeUsage = includeUsage
+    self.stopSequences = stopSequences
   }
 
   /// Return a copy that substitutes the URL-based video list for a
@@ -123,8 +170,20 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
       fps: fps,
       maxFrames: maxFrames,
       maxTokens: maxTokens,
-      temperature: temperature
+      temperature: temperature,
+      ignoreEOS: ignoreEOS,
+      returnProgress: returnProgress,
+      includeUsage: includeUsage,
+      stopSequences: stopSequences,
+      sampling: sampling
     )
+  }
+
+  public static func validStops(_ sequences: [String]) -> Bool {
+    let maximumLength = 16_384
+    let maximumCount = 4
+    return sequences.count <= maximumCount
+      && sequences.allSatisfy { !$0.isEmpty && $0.unicodeScalars.count <= maximumLength }
   }
 
   func validate(fileManager: FileManager = .default) throws {
@@ -136,6 +195,9 @@ public struct MLXVLMVideoCompletionRequest: @unchecked Sendable {
     }
     guard temperature >= 0 else {
       throw MLXVLMVideoBackendError.invalidTemperature(temperature)
+    }
+    guard Self.validStops(stopSequences) else {
+      throw MLXVLMVideoBackendError.invalidStop
     }
     try validateSamplingBounds()
     let allVideoURLs = videoURLs + messages.flatMap(\.videoURLs)
@@ -260,6 +322,7 @@ public struct MLXVLMVideoChatCompletionResponse: Sendable, Codable, Equatable {
   public let model: String
   public let choices: [Choice]
   public let usage: Usage?
+  public let timings: [String: JSONValue]?
   public let metadata: MLXVLMVideoMetadata
 
   public init(
@@ -278,7 +341,8 @@ public struct MLXVLMVideoChatCompletionResponse: Sendable, Codable, Equatable {
       Choice(
         index: 0,
         message: AssistantMessage(role: "assistant", content: content),
-        finishReason: completionInfo?.finishReason ?? "stop"
+        finishReason: completionInfo?.finishReason ?? "stop",
+        stopSequence: completionInfo?.stopSequence
       )
     ]
     if let completionInfo {
@@ -290,6 +354,7 @@ public struct MLXVLMVideoChatCompletionResponse: Sendable, Codable, Equatable {
     } else {
       self.usage = nil
     }
+    self.timings = completionInfo?.timings
     self.metadata = metadata
   }
 
@@ -297,11 +362,13 @@ public struct MLXVLMVideoChatCompletionResponse: Sendable, Codable, Equatable {
     public let index: Int
     public let message: AssistantMessage
     public let finishReason: String
+    public let stopSequence: String?
 
     enum CodingKeys: String, CodingKey {
       case index
       case message
       case finishReason = "finish_reason"
+      case stopSequence = "stop_sequence"
     }
   }
 
@@ -357,6 +424,22 @@ public struct MLXVLMVideoCompletionInfo: Sendable, Equatable {
   public let promptTime: TimeInterval
   public let generateTime: TimeInterval
   public let finishReason: String
+  public let stopSequence: String?
+  private let firstEmissionCount: Int
+
+  public var timings: [String: JSONValue] {
+    let millisecondsPerSecond = 1_000.0
+    let decoded = generationTokenCount - firstEmissionCount
+    return [
+      "prompt_n": .int(promptTokenCount),
+      "cache_n": .int(0),
+      "predicted_n": .int(generationTokenCount),
+      "prompt_ms": .double(promptTime * millisecondsPerSecond),
+      "predicted_ms": .double(generateTime * millisecondsPerSecond),
+      "prompt_per_second": .double(promptTime > 0 ? Double(promptTokenCount) / promptTime : 0),
+      "predicted_per_second": .double(generateTime > 0 ? Double(decoded) / generateTime : 0),
+    ]
+  }
 
   /// Count of generated output units, exposed under a name free of the
   /// log-sensitive substring so structured logs can report it without
@@ -365,12 +448,14 @@ public struct MLXVLMVideoCompletionInfo: Sendable, Equatable {
     generationTokenCount
   }
 
-  init(info: GenerateCompletionInfo) {
+  init(info: GenerateCompletionInfo, firstEmissionCount: Int) {
     self.promptTokenCount = info.promptTokenCount
     self.generationTokenCount = info.generationTokenCount
     self.promptTime = info.promptTime
     self.generateTime = info.generateTime
+    self.firstEmissionCount = firstEmissionCount
     self.finishReason = Self.finishReason(stopReason: info.stopReason)
+    self.stopSequence = nil
   }
 
   init(
@@ -378,13 +463,17 @@ public struct MLXVLMVideoCompletionInfo: Sendable, Equatable {
     generationTokenCount: Int,
     promptTime: TimeInterval,
     generateTime: TimeInterval,
-    finishReason: String
+    firstEmissionCount: Int,
+    finishReason: String,
+    stopSequence: String? = nil
   ) {
     self.promptTokenCount = promptTokenCount
     self.generationTokenCount = generationTokenCount
     self.promptTime = promptTime
     self.generateTime = generateTime
+    self.firstEmissionCount = firstEmissionCount
     self.finishReason = finishReason
+    self.stopSequence = finishReason == "stop" ? stopSequence : nil
   }
 
   static func finishReason(stopReason: GenerateStopReason) -> String {
@@ -413,6 +502,8 @@ public enum MLXVLMVideoBackendError: Error, Equatable {
   case invalidFPS(Double)
   case invalidMaxFrames(Int)
   case invalidMaxTokens(Int)
+  case invalidReturnProgress
+  case invalidStop
   case invalidTemperature(Float)
   case modelNotLoaded(modelID: String)
   case nonFileVideoURL(URL)

@@ -1,0 +1,12 @@
+{%- for message in messages -%}
+  {%- for call in message.get('tool_calls') or [] -%}
+    {{- call.id -}}
+  {%- endfor -%}
+  {%- if message.reasoning_content -%}
+    {{- message.reasoning_content -}}
+  {%- else -%}
+    <think>
+  {%- endif -%}
+  {{- message.content -}}
+{%- endfor -%}
+{{- suffix -}}

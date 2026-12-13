@@ -1,9 +1,12 @@
 import Foundation
+import MLXLMCommon
 import Nimble
+import SwiftLMCore
 import SwiftLMHostProtocol
 import XCTest
 
 @testable import LMDServeSupport
+@testable import SwiftLMBackend
 
 /// Round-trips a video `BackendChatResult` through the codec to prove the broker
 /// reconstructs the same HTTP envelope and body bytes the host serialized, and
@@ -83,6 +86,119 @@ final class VideoFrameCodecTests: XCTestCase {
     expect(assembled) == expected
   }
 
+  func testCancellationAfterVideoHeaderDoesNotSendDone() async {
+    let id = requestID
+    let frames = AsyncStream<BackendFrame>.makeStream()
+    let events = AsyncThrowingStream<BackendStreamEvent, Error>.makeStream()
+    let task = Task {
+      defer { frames.continuation.finish() }
+      try await VideoFrameCodec.stream(
+        result: .streaming(
+          statusCode: 200,
+          contentType: "text/event-stream",
+          events: events.stream,
+          appendDoneFrame: true,
+          lifetimeToken: nil),
+        requestID: id
+      ) { frame in
+        frames.continuation.yield(frame)
+      }
+    }
+    var iterator = frames.stream.makeAsyncIterator()
+    let header = await iterator.next()
+    expect(header) != nil
+    task.cancel()
+    events.continuation.finish()
+    let result = await task.result
+    expect { try result.get() }.to(
+      throwError { error in expect(error is CancellationError) == true })
+    let next = await iterator.next()
+    expect(next) == nil
+  }
+
+  func testProgressSurvivesVideoFramesBetweenRoleAndText() async throws {
+    let request = VideoChatRouteRequest(
+      model: ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny"),
+      endpoint: .chatCompletions,
+      bodyData: Data(),
+      wantsStream: true,
+      videos: [])
+    let info = MLXVLMVideoCompletionInfo(
+      promptTokenCount: 8,
+      generationTokenCount: 1,
+      promptTime: 0.002,
+      generateTime: 0.001,
+      firstEmissionCount: 1,
+      finishReason: "stop",
+      stopSequence: "\nEND")
+    for includeUsage in [true, false] {
+      let events = AsyncThrowingStream<MLXVLMVideoGenerationEvent, Error> { sink in
+        sink.yield(.progress(total: 8, processed: 3, timeMs: 0.5))
+        sink.yield(.progress(total: 8, processed: 8, timeMs: 1.5))
+        sink.yield(.chunk("yes"))
+        sink.yield(.info(info))
+        sink.finish()
+      }
+      let result = InProcessVLMVideoChatBackend.streamCompletion(
+        request: request, generationEvents: events, includeUsage: includeUsage)
+      let frames = try await VideoFrameCodec.encode(result: result, requestID: requestID)
+      let decoded = try await VideoFrameCodec.decode(frames: stream(frames))
+      guard case .streaming(_, _, let rebuilt, false, _) = decoded else {
+        fail("Expected a video stream with a single terminator.")
+        return
+      }
+      var chunks: [Data] = []
+      for try await event in rebuilt { chunks.append(try encodeBackendStreamEvent(event)) }
+      expect(chunks.last) == backendDoneFrame()
+      let bodies = try chunks.dropLast().map { chunk in
+        try JSONDecoder().decode([String: JSONValue].self, from: Data(chunk.dropFirst(6)))
+      }
+      try checkProgress(bodies, includeUsage: includeUsage)
+    }
+  }
+
+  private func checkProgress(_ bodies: [[String: JSONValue]], includeUsage: Bool) throws {
+    let start = try XCTUnwrap(bodies.first)
+    expect(start["choices"])
+      == .array([.object(["index": .int(0), "delta": .object(["role": .string("assistant")])])])
+    let progress = bodies.dropFirst().prefix(2)
+    for body in progress {
+      expect(body["id"]) == start["id"]
+      expect(body["created"]) == start["created"]
+      expect(body["model"]) == .string("tiny")
+      expect(body["object"]) == .string("chat.completion.chunk")
+      expect(body["choices"]) == .array([.object(["index": .int(0), "delta": .object([:])])])
+    }
+    expect(progress.compactMap { $0["prompt_progress"] }) == [
+      .object(["total": .int(8), "cache": .int(0), "processed": .int(3), "time_ms": .double(0.5)]),
+      .object(["total": .int(8), "cache": .int(0), "processed": .int(8), "time_ms": .double(1.5)]),
+    ]
+    expect(bodies.dropFirst(3).first?["choices"])
+      == .array([.object(["index": .int(0), "delta": .object(["content": .string("yes")])])])
+    expect(bodies.last?["id"]) == start["id"]
+    expect(bodies.last?["choices"])
+      == .array([
+        .object([
+          "index": .int(0), "delta": .object([:]), "finish_reason": .string("stop"),
+          "stop_sequence": .string("\nEND"),
+        ])
+      ])
+    if includeUsage {
+      expect(bodies.last?["usage"])
+        == .object([
+          "prompt_tokens": .int(8), "completion_tokens": .int(1), "total_tokens": .int(9),
+        ])
+    } else {
+      expect(bodies.last?["usage"]) == nil
+    }
+    expect(bodies.last?["timings"])
+      == .object([
+        "prompt_n": .int(8), "cache_n": .int(0), "predicted_n": .int(1),
+        "prompt_ms": .int(2), "predicted_ms": .int(1),
+        "prompt_per_second": .int(4_000), "predicted_per_second": .int(0),
+      ])
+  }
+
   func testNotConfiguredFailureRoundTripsToTypedError() async {
     let frame = VideoFrameCodec.encodeFailure(
       VideoChatBackendError.notConfigured, requestID: requestID)
@@ -100,10 +216,15 @@ final class VideoFrameCodecTests: XCTestCase {
   }
 
   func testRequestBuildFailureRoundTripsToSpecificCase() async {
-    let frame = VideoFrameCodec.encodeFailure(
-      VideoChatRequestBuildError.noVideoContent, requestID: requestID)
-    await assertDecodeThrows(frame) { error in
-      expect(error as? VideoChatRequestBuildError) == .noVideoContent
+    let errors: [VideoChatRequestBuildError] = [
+      .noVideoContent, .invalidIgnoreEOS, .invalidStop, .invalidReturnProgress,
+      .invalidSampling("Use a number for top_p."),
+    ]
+    for expected in errors {
+      let frame = VideoFrameCodec.encodeFailure(expected, requestID: requestID)
+      await assertDecodeThrows(frame) { error in
+        expect(error as? VideoChatRequestBuildError) == expected
+      }
     }
   }
 
