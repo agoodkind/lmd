@@ -32,7 +32,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache upstream archives
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: Products/Archives
           key: lmd-archives-${{ hashFiles('patches/manifest.json') }}
