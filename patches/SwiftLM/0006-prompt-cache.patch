@@ -1,0 +1,2244 @@
+diff --git a/Sources/SwiftLM/PrefillState.swift b/Sources/SwiftLM/PrefillState.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c8b589e25a25810130673c2f2b2d0749a0ab579
+--- /dev/null
++++ b/Sources/SwiftLM/PrefillState.swift
+@@ -0,0 +1,138 @@
++//
++//  PrefillState.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++// The generation executor and the HTTP stream share only this request's counters and sink.
++final class PrefillState: @unchecked Sendable {
++    private let lock = NSLock()
++    private let report: Bool
++    private var sink: AsyncStream<String>.Continuation?
++    private var started = ContinuousClock.now
++    private var model = ""
++    private var text = false
++    private var total = 0
++    private var lookup = PromptReuse.miss
++    private var replayed = false
++    private var prefix = 0
++    private var processed = 0
++    private var generated = 0
++    private var closed = false
++
++    init(report: Bool = false) {
++        self.report = report
++    }
++
++    var done: Bool { lock.withLock { closed } }
++    var nPast: Int { lock.withLock { processed } }
++    var replayedReply: Bool {
++        get { lock.withLock { replayed } }
++        set { lock.withLock { replayed = newValue } }
++    }
++
++    var reuse: PromptReuse {
++        get { lock.withLock { lookup } }
++        set { lock.withLock { lookup = newValue } }
++    }
++
++    func observe(_ parameters: inout GenerateParameters, legacy: Bool) {
++        guard report || legacy else { return }
++        parameters.prefill.prefix = { [weak self] count in
++            guard let self else { return }
++            self.lock.withLock { self.prefix = max(0, count) }
++        }
++        parameters.prefill.progress = { [weak self] count, _ in
++            guard let self else { return }
++            // MLX can enqueue a prefill chunk asynchronously.
++            if self.report { Stream.defaultStream.synchronize() }
++            self.lock.withLock { self.publish(self.prefix + count) }
++        }
++    }
++
++    func begin(
++        _ sink: AsyncStream<String>.Continuation, model: String, total: Int, text: Bool = false
++    ) {
++        lock.withLock {
++            self.model = model
++            self.text = text
++            self.total = total
++            self.started = .now
++            if report { self.sink = sink }
++        }
++    }
++
++    func update(nPast: Int) {
++        lock.withLock { publish(nPast) }
++    }
++
++    func finish() {
++        lock.withLock {
++            publish(total)
++            closed = true
++            sink = nil
++        }
++    }
++
++    func detach() {
++        lock.withLock {
++            closed = true
++            sink = nil
++        }
++    }
++
++    func reportGeneration(_ count: Int?, to output: AsyncStream<String>.Continuation) {
++        guard report, let count else { return }
++        lock.withLock {
++            guard count > generated else { return }
++            generated = count
++            output.yield("data: {\"choices\":[],\"generation_progress\":{\"generated\":\(count)}}\r\n\r\n")
++        }
++    }
++
++    private func publish(_ count: Int) {
++        guard !closed else { return }
++        let cached = lookup.cachedTokens
++        let next = min(total, max(count, cached))
++        guard next > processed else { return }
++        processed = next
++        guard let sink else { return }
++        let progress: [String: Any] = [
++            "total": total, "cache": cached, "processed": next,
++            "time_ms": (ContinuousClock.now - started) / .milliseconds(1),
++        ]
++        let choice: [String: Any] = text ? ["index": 0, "text": ""] : ["index": 0, "delta": [:] as [String: String]]
++        let chunk: [String: Any] = [
++            "id": (text ? "cmpl-" : "chatcmpl-") + UUID().uuidString,
++            "object": text ? "text_completion" : "chat.completion.chunk",
++            "model": model, "created": Int(Date().timeIntervalSince1970),
++            "choices": [choice], "prompt_progress": progress,
++        ]
++        do {
++            let data = try JSONSerialization.data(withJSONObject: chunk)
++            sink.yield("data: \(String(decoding: data, as: UTF8.self))\r\n\r\n")
++        } catch {
++            sink.yield(sseErrorChunk(error))
++            closed = true
++        }
++    }
++
++    func heartbeat(_ sink: AsyncStream<String>.Continuation) -> Task<Void, Never> {
++        Task {
++            while !done {
++                do { try await Task.sleep(for: .seconds(2)) } catch { return }
++                lock.withLock {
++                    guard !closed else { return }
++                    let elapsed = Int((ContinuousClock.now - started).components.seconds)
++                    sink.yield(ssePrefillChunk(nPast: processed, promptTokens: total, elapsedSeconds: elapsed))
++                }
++            }
++        }
++    }
++}
+diff --git a/Sources/SwiftLM/PromptCacheBlocks.swift b/Sources/SwiftLM/PromptCacheBlocks.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9cd908627fd6d641d979effe74fa6f094ba9932
+--- /dev/null
++++ b/Sources/SwiftLM/PromptCacheBlocks.swift
+@@ -0,0 +1,193 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import CryptoKit
++import Foundation
++import Hummingbird
++import MLX
++import MLXLMCommon
++
++struct PromptCacheSalt: Sendable, Decodable {
++    let digest: String
++
++    init(from decoder: Swift.Decoder) throws {
++        let value = try decoder.singleValueContainer()
++        let salt = try value.decode(String.self)
++        guard !salt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
++            throw DecodingError.dataCorruptedError(in: value, debugDescription: "cache_salt cannot be empty.")
++        }
++        digest = Data(SHA256.hash(data: Data(salt.utf8))).base64EncodedString()
++    }
++}
++
++struct PromptCacheScope: Sendable {
++    let digest: String?
++    let generation: UInt64
++}
++
++struct PromptCacheReport: Encodable, Sendable {
++    let enabled: Bool
++    let entries: Int
++    let maxEntries: Int
++    let hits: Int
++    let misses: Int
++    let diskHits: Int
++    let evictions: Int
++    let sharedBlocks: Int
++    let sharedBytes: Int
++    /// Logical tensor sizes exclude allocator overhead, views' backing storage and token IDs.
++    let retainedTensorBytes: Int
++    /// The portion of retainedTensorBytes that DFlash2 uses for target activations.
++    let retainedFeatureBytes: Int
++    let retainedReplyBytes: Int
++    let retainedCheckpointBytes: Int
++    let diskEntries: Int
++    let diskBytes: Int64
++    let diskLimitBytes: Int64
++}
++
++func registerPromptCacheRoutes(_ router: Router<ConnectionRequestContext>, cache: PromptCache) {
++    @Sendable func report(clear: Bool) async throws -> Response {
++        let encoder = JSONEncoder()
++        encoder.keyEncodingStrategy = .convertToSnakeCase
++        let data = try await encoder.encode(cache.report(clear: clear))
++        return Response(status: .ok, headers: jsonHeaders(), body: .init(byteBuffer: ByteBuffer(bytes: data)))
++    }
++    router.get("/swiftlmd/prompt-cache") { _, _ in try await report(clear: false) }
++    router.delete("/swiftlmd/prompt-cache") { _, _ in try await report(clear: true) }
++}
++
++/// Each block owns its tensor memory. A view would retain the full prompt after eviction.
++final class PromptCacheBlock {
++    static let size = 128
++    let layers: [[MLXArray]]
++
++    init(_ layers: [[MLXArray]], range: Range<Int>) {
++        self.layers = layers.map { arrays in
++            arrays.map { tensor in
++                let slice = tensor[.ellipsis, range, 0...]
++                return MLXArray(data: slice.asData(access: .noCopyIfContiguous))
++            }
++        }
++    }
++
++    var bytes: Int { layers.flatMap { $0 }.reduce(0) { $0 + $1.nbytes } }
++
++    func compatible(with states: [[MLXArray]]) -> Bool {
++        guard layers.count == states.count else { return false }
++        for (layer, state) in zip(layers, states) {
++            guard layer.count == state.count else { return false }
++            for (old, new) in zip(layer, state) {
++                guard old.dtype == new.dtype, old.shape.prefix(2) == new.shape.prefix(2),
++                      old.dim(3) == new.dim(3) else { return false }
++            }
++        }
++        return true
++    }
++}
++
++/// The turbo3 scheme protects boundary layers with eight-bit affine quantization.
++enum CompressedPromptLayer {
++    case turbo(TurboQuantKVCache)
++    case affine(QuantizedKVCache)
++
++    init?(_ layer: KVCache) {
++        if type(of: layer) == TurboQuantKVCache.self, let turbo = layer as? TurboQuantKVCache,
++           turbo.bits == 3, turbo.keyBits == 3, turbo.valueBits == 3 {
++            self = .turbo(turbo)
++        } else if type(of: layer) == QuantizedKVCache.self, let affine = layer as? QuantizedKVCache,
++                  affine.bits == 8, affine.mode == .affine, [32, 64, 128].contains(affine.groupSize) {
++            self = .affine(affine)
++        } else {
++            return nil
++        }
++    }
++
++    var identifier: String {
++        switch self {
++        case .turbo(let layer): return "turbo3:v1:" + layer.metaState[4]
++        case .affine(let layer): return "affine8:v1:\(layer.groupSize)"
++        }
++    }
++
++    func accepts(_ state: [MLXArray], metadata: [String], length: Int) -> Bool {
++        guard length > 0, let first = state.first, first.ndim == 4, first.dim(1) > 0 else { return false }
++        let shape = [1, first.dim(1), length]
++        switch self {
++        case .turbo(let layer):
++            guard metadata.count == 6, metadata[0] == String(length),
++                  metadata[1...4] == layer.metaState[1...4],
++                  let width = Int32(metadata[5]), width > 0,
++                  state.count == 4 || state.count == 5 else { return false }
++            let packed = shape + [(Int(width) * 3 + 31) / 32]
++            for index in [0, 2] {
++                guard state[index].shape == packed, state[index].dtype == .uint32,
++                      state[index + 1].shape == shape, state[index + 1].dtype == .float32 else { return false }
++            }
++            return state.count == 4 || (state[4].shape == [Int(width)] && state[4].dtype == .float32)
++        case .affine(let layer):
++            var expected = layer.metaState
++            expected[1] = String(length)
++            guard metadata == expected, state.count == 6 else { return false }
++            for index in [0, 3] {
++                let weights = state[index], scale = state[index + 1], bias = state[index + 2]
++                guard weights.ndim == 4, weights.dim(3) > 0, weights.dtype == .uint32,
++                      weights.shape.prefix(3).elementsEqual(shape),
++                      scale.ndim == 4, scale.shape.prefix(3).elementsEqual(shape),
++                      scale.dim(3) * layer.groupSize == weights.dim(3) * 4,
++                      [.float16, .bfloat16, .float32].contains(scale.dtype),
++                      bias.shape == scale.shape, bias.dtype == scale.dtype else { return false }
++            }
++            return true
++        }
++    }
++}
++
++extension PromptCache.CachedState {
++    mutating func shareBlocks(with entries: [Self], cache: [KVCache]) {
++        let width = PromptCacheBlock.size
++        guard tokens.count >= width, !cache.isEmpty, cache.count == states.count,
++              cache.allSatisfy({ type(of: $0) == KVCacheSimple.self }),
++              states.allSatisfy({ arrays in
++                  arrays.count == 2 && arrays.allSatisfy { $0.ndim == 4 && $0.dim(2) == tokens.count }
++              }) else { return }
++        var shared = 0
++        for entry in entries where entry.digest == digest {
++            guard let first = entry.blocks.first, first.compatible(with: states) else { continue }
++            let common = zip(entry.tokens, tokens).prefix { $0 == $1 }.count / width
++            if common > shared {
++                blocks = Array(entry.blocks.prefix(common))
++                shared = common
++            }
++        }
++        for start in stride(from: shared * width, to: tokens.count, by: width) {
++            blocks.append(PromptCacheBlock(states, range: start ..< min(start + width, tokens.count)))
++        }
++        states = []
++    }
++
++    func restoredLayers(length: Int) -> [[MLXArray]] {
++        guard let first = blocks.first else { return states }
++        let count = (length + PromptCacheBlock.size - 1) / PromptCacheBlock.size
++        return first.layers.indices.map { layer in
++            first.layers[layer].indices.map { part in
++                let arrays = blocks.prefix(count).map { $0.layers[layer][part] }
++                let joined = concatenated(arrays, axis: 2)
++                return joined[.ellipsis, ..<length, 0...]
++            }
++        }
++    }
++
++    func compatible(with cache: [KVCache]) -> Bool {
++        guard classes.count == cache.count else { return false }
++        for (i, layer) in cache.enumerated() {
++            guard classes[i] == ObjectIdentifier(type(of: layer)) else { return false }
++            if layer is TurboQuantKVCache || layer is QuantizedKVCache {
++                guard let format = CompressedPromptLayer(layer),
++                      format.accepts(states[i], metadata: metaStates[i], length: tokens.count) else { return false }
++            }
++            // Keep and capacity affect token history. The allocation step comes from the snapshot.
++            if layer is RotatingKVCache, metaStates[i].prefix(2) != layer.metaState.prefix(2) { return false }
++        }
++        return true
++    }
++}
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b73357fab3c715d63b2604f6efab0fb08628591
+--- /dev/null
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -0,0 +1,723 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++
++import CryptoKit
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import os
++
++/// PromptCache serializes all reads and writes to this store.
++struct PromptCacheDisk: Sendable {
++    private static let log = Logger(subsystem: "io.goodkind.lmd", category: "PromptCacheDisk")
++    let directory: URL
++    private let fingerprint: String
++    private let budget: Int64
++
++    private enum Recurrent: String {
++        case mamba
++        case qwen4 = "qwen4:2"
++        case qwen4PLE = "qwen4:4"
++
++        var slots: Int { self == .qwen4PLE ? 4 : 2 }
++
++        // ArraysCache lists the allocated slots even on a fresh, empty model.
++        init?(qwen4 cache: Qwen4RecurrentCache) {
++            let metadata = cache.metaState
++            guard !cache.isArmed, metadata.count == 2 else { return nil }
++            switch metadata[0] {
++            case "2": self = .qwen4
++            case "4": self = .qwen4PLE
++            default: return nil
++            }
++            guard metadata[1].isEmpty || accepts(metadata: metadata) else { return nil }
++        }
++
++        func accepts(metadata: [String]) -> Bool {
++            switch self {
++            case .mamba: return true  // Older snapshots predate slot metadata.
++            case .qwen4: return metadata == ["2", "0,1"]
++            case .qwen4PLE: return metadata == ["4", "0,1,2,3"]
++            }
++        }
++
++        func accepts(state: [MLXArray]) -> Bool {
++            guard state.count == slots else { return false }
++            if self == .mamba { return true }
++            // A unit convolution kernel has an empty history along axis 1.
++            func history(_ value: MLXArray) -> Bool {
++                value.ndim == 3 && value.dim(0) == 1 && value.dim(2) > 0
++                    && [.float16, .bfloat16, .float32].contains(value.dtype)
++            }
++            let delta = state[1]
++            guard history(state[0]), delta.ndim == 4, delta.dim(0) == 1,
++                  delta.shape.allSatisfy({ $0 > 0 }), delta.dtype == .float32 else { return false }
++            if self == .qwen4 { return true }
++            let ids = state[3]
++            return history(state[2]) && ids.ndim == 2 && ids.dim(0) == 1
++                && ids.dim(1) > 0 && ids.dtype.isInteger
++        }
++    }
++
++    private struct Record: Codable {
++        let fingerprint: String
++        let saltDigest: String?
++        let tokens: [Int]
++        let classes: [String]
++        let metadata: [[String]]
++        let checkpoints: [Int]
++        var lostPositions: [Int]?
++        var visionDelta: Int?
++        var replyStart: Int?
++        // Missing in the original single-file format.
++        var blocks: [String]?
++
++        var requiresFeatures: Bool { saltDigest?.hasPrefix("dflash2:") == true }
++
++        func validFeatureShape(_ shape: [Int]) -> Bool {
++            guard let match = saltDigest?.wholeMatch(of: #/dflash2:([1-9][0-9]*):[a-fA-F0-9]{64}/#),
++                  let width = Int32(match.1), !tokens.isEmpty, shape == [1, tokens.count, Int(width)],
++                  blocks == nil, visionDelta == nil, !classes.isEmpty, metadata.count == classes.count
++            else { return false }
++            return classes.indices.allSatisfy { index in
++                if classes[index] == "simple" { return metadata[index] == [""] }
++                guard let kind = Recurrent(rawValue: classes[index]), kind != .mamba else { return false }
++                return kind.accepts(metadata: metadata[index])
++            }
++        }
++
++        func acceptsFeatures(_ tensor: MLXArray?) -> Bool {
++            guard let tensor else { return !requiresFeatures }
++            return validFeatureShape(tensor.shape) && [.float16, .bfloat16, .float32].contains(tensor.dtype)
++        }
++
++        func validPositions(_ positions: [Int]) -> Bool {
++            var previous = 0
++            for position in positions {
++                guard position > previous, position < tokens.count else { return false }
++                previous = position
++            }
++            return true
++        }
++
++        var validBoundaries: Bool {
++            guard validPositions(checkpoints) else { return false }
++            if let lostPositions {
++                guard validPositions(lostPositions), Set(checkpoints).isDisjoint(with: lostPositions)
++                else { return false }
++            }
++            guard let start = replyStart else { return true }
++            guard start > 0, start < tokens.count, tokens.count.isMultiple(of: ReplyCheckpoint.pageSize),
++                  classes.allSatisfy({ $0 == "simple" || Recurrent(rawValue: $0) != nil })
++            else { return false }
++            if classes.contains(where: { Recurrent(rawValue: $0) != nil }) {
++                return checkpoints.last == start && (lostPositions?.last ?? 0) < start
++            }
++            // DFlash2 needs the target's recurrent state at the original prompt boundary.
++            return !requiresFeatures && checkpoints.isEmpty && lostPositions == nil
++        }
++
++        func restorablePrefix(_ shared: Int) -> Int {
++            guard shared < tokens.count, classes.contains(where: { Recurrent(rawValue: $0) != nil })
++            else { return shared }
++            // A wrapped attention ring cannot rewind to an earlier recurrent checkpoint.
++            for index in classes.indices where classes[index] == "rotating" {
++                guard metadata.indices.contains(index), metadata[index].count > 3,
++                      let capacity = Int(metadata[index][1]), let offset = Int(metadata[index][3]),
++                      offset < capacity else { return 0 }
++            }
++            return checkpoints.last(where: { $0 <= shared }) ?? 0
++        }
++
++        func validRecurrentState(_ states: [[MLXArray]], checkpoints: [RecurrentCheckpoint]) -> Bool {
++            guard states.count == classes.count, metadata.count == classes.count,
++                  validBoundaries else { return false }
++            var recurrentCount = 0
++            for index in classes.indices {
++                guard let kind = Recurrent(rawValue: classes[index]) else { continue }
++                recurrentCount += 1
++                let end = states[index]
++                guard kind.accepts(metadata: metadata[index]), kind.accepts(state: end) else { return false }
++                for checkpoint in checkpoints {
++                    guard let tensors = checkpoint.layers[index], tensors.count == end.count,
++                          zip(tensors, end).allSatisfy({ $0.shape == $1.shape && $0.dtype == $1.dtype })
++                    else { return false }
++                }
++            }
++            return checkpoints.isEmpty || (recurrentCount > 0
++                && checkpoints.allSatisfy { $0.layers.count == recurrentCount })
++        }
++    }
++
++    // Replaying the last token can change the tail's floating-point bytes.
++    // Keep the newest state for each prompt without retaining all its token IDs.
++    private struct PromptKey: Hashable {
++        let model: String
++        let salt: String?
++        let tokens: SHA256.Digest
++        let classes: [String]
++
++        init(_ record: Record) {
++            model = record.fingerprint
++            salt = record.saltDigest
++            tokens = record.tokens.withUnsafeBytes { SHA256.hash(data: $0) }
++            classes = record.classes
++        }
++    }
++
++    private struct File {
++        let url: URL
++        let modified: Date
++        let bytes: Int64
++
++        var isBlock: Bool { url.lastPathComponent.hasSuffix(".block.safetensors") }
++        var id: String { String(url.lastPathComponent.prefix(64)) }
++    }
++
++    init(model: URL, contextSize: Int?, budget: Int64,
++         root: URL = URL.cachesDirectory.appendingPathComponent("io.goodkind.lmd/prompts")) throws {
++        let path = model.standardizedFileURL
++        let name = Self.digest(Data(path.path.utf8))
++        directory = root.appendingPathComponent(name)
++        self.budget = budget
++        fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize)
++        try FileManager.default.createDirectory(
++            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
++        try trim()
++    }
++
++    private static func digest(_ data: Data) -> String {
++        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
++    }
++
++    private static func modelFingerprint(path: URL, contextSize: Int?) throws -> String {
++        let manager = FileManager.default
++        var identity = ["swiftlm-prompt-v1", path.path, contextSize.map(String.init) ?? "default"]
++        var files: [URL]
++        if path.pathExtension.lowercased() == "gguf" && !path.hasDirectoryPath {
++            let filename = path.deletingPathExtension().lastPathComponent
++            if let split = filename.wholeMatch(of: #/(.+)-00001-of-([0-9]{5})/#),
++               let count = Int(split.2), count > 1 {
++                files = (1...count).map { index in
++                    let part = String(format: "%05d", index)
++                    return path.deletingLastPathComponent().appendingPathComponent(
++                        "\(split.1)-\(part)-of-\(split.2).\(path.pathExtension)")
++                }
++            } else {
++                files = [path]
++            }
++        } else {
++            files = try manager.contentsOfDirectory(at: path, includingPropertiesForKeys: nil)
++                .filter { ["json", "model", "tiktoken", "jinja", "txt", "safetensors", "bin", "npz"]
++                    .contains($0.pathExtension.lowercased()) }
++                .sorted { $0.path < $1.path }
++            guard files.contains(where: { $0.lastPathComponent == "config.json" }),
++                  files.contains(where: { ["safetensors", "bin", "npz"].contains($0.pathExtension) }),
++                  files.contains(where: { $0.lastPathComponent.hasPrefix("tokenizer.") })
++            else { throw StoreError.incompleteModel }
++        }
++        // Weights can be many GB. Use their filesystem identity and timestamps.
++        for file in files {
++            let resolved = file.resolvingSymlinksInPath()
++            let info = try manager.attributesOfItem(atPath: resolved.path)
++            guard let size = info[.size] as? NSNumber, let inode = info[.systemFileNumber] as? NSNumber,
++                  let modified = info[.modificationDate] as? Date
++            else { throw StoreError.incompleteModel }
++            identity += [file.lastPathComponent, resolved.path, inode.stringValue, size.stringValue,
++                         String(modified.timeIntervalSince1970.bitPattern)]
++            if !["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased()) {
++                identity.append(try digest(Data(contentsOf: resolved, options: .mappedIfSafe)))
++            }
++        }
++        return try digest(JSONEncoder().encode(identity))
++    }
++
++    private enum StoreError: LocalizedError {
++        case incompleteModel, invalidSnapshot
++        var errorDescription: String? {
++            switch self {
++            case .incompleteModel: "Cannot identify model weights and tokenizer for disk prompt caching."
++            case .invalidSnapshot: "Prompt cache snapshot failed validation."
++            }
++        }
++    }
++
++    private func files() throws -> [File] {
++        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
++        let urls = try FileManager.default.contentsOfDirectory(
++            at: directory, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
++        return try urls.compactMap { url -> File? in
++            guard url.lastPathComponent.wholeMatch(of: #/[a-f0-9]{64}(\.block)?\.safetensors/#) != nil else {
++                return nil
++            }
++            let values = try url.resourceValues(forKeys: keys)
++            guard values.isRegularFile == true, values.isSymbolicLink == false,
++                  let size = values.fileSize, let date = values.contentModificationDate else { return nil }
++            return File(url: url, modified: date, bytes: Int64(size))
++        }.sorted { $0.modified > $1.modified }
++    }
++
++    private func trim(prefer newest: URL? = nil) throws {
++        var inventory = try files()
++        if let newest, let index = inventory.firstIndex(where: { $0.url.lastPathComponent == newest.lastPathComponent }) {
++            inventory.insert(inventory.remove(at: index), at: 0)
++        }
++        let blocks = Dictionary(uniqueKeysWithValues: inventory.filter(\.isBlock).map { ($0.id, $0) })
++        var retained = Set<String>()
++        var prompts = Set<PromptKey>()
++        var remaining = budget
++        // Charge a block once, to the newest surviving snapshot that needs it.
++        for file in inventory where !file.isBlock {
++            guard file.bytes <= remaining else {
++                try FileManager.default.removeItem(at: file.url)
++                continue
++            }
++            let needed: Set<String>
++            let key: PromptKey
++            do {
++                let record = try header(file.url)
++                key = PromptKey(record)
++                needed = Set(record.blocks ?? []).subtracting(retained)
++            } catch {
++                discard(file.url, error: error)
++                continue
++            }
++            var available = remaining - file.bytes
++            let fits = needed.allSatisfy { id in
++                guard let block = blocks[id], block.bytes <= available else { return false }
++                available -= block.bytes
++                return true
++            }
++            guard fits, prompts.insert(key).inserted else {
++                try FileManager.default.removeItem(at: file.url)
++                continue
++            }
++            remaining = available
++            retained.formUnion(needed)
++        }
++        for (id, block) in blocks where !retained.contains(id) {
++            try FileManager.default.removeItem(at: block.url)
++        }
++    }
++
++    func usage() throws -> (entries: Int, bytes: Int64, budget: Int64) {
++        let stored = try files()
++        return (stored.count { !$0.isBlock }, stored.reduce(0) { $0 + $1.bytes }, budget)
++    }
++
++    func clear() throws {
++        for file in try files() {
++            try FileManager.default.removeItem(at: file.url)
++        }
++    }
++
++    private func classes(for cache: [KVCache]) -> [String]? {
++        guard !cache.isEmpty else { return nil }
++        var classes: [String] = []
++        for layer in cache {
++            if type(of: layer) == KVCacheSimple.self,
++               let simple = layer as? KVCacheSimple, !simple.turboQuantEnabled {
++                classes.append("simple")
++            } else if let compressed = CompressedPromptLayer(layer) {
++                classes.append(compressed.identifier)
++            } else if type(of: layer) == RotatingKVCache.self {
++                classes.append("rotating")
++            } else if type(of: layer) == MambaCache.self {
++                classes.append("mamba")
++            } else if let qwen4 = layer as? Qwen4RecurrentCache, let kind = Recurrent(qwen4: qwen4) {
++                classes.append(kind.rawValue)
++            } else {
++                return nil
++            }
++        }
++        return classes
++    }
++
++    func save(_ state: PromptCache.CachedState, cache: [KVCache], replyStart: Int? = nil) {
++        guard let classes = classes(for: cache) else { return }
++        var record = Record(fingerprint: fingerprint, saltDigest: state.digest, tokens: state.tokens, classes: classes,
++                            metadata: state.metaStates, checkpoints: state.checkpoints.map(\.position),
++                            lostPositions: state.lostPositions.isEmpty ? nil : state.lostPositions,
++                            visionDelta: state.visionDelta, replyStart: replyStart)
++        guard record.acceptsFeatures(state.features),
++              record.validRecurrentState(state.states, checkpoints: state.checkpoints) else { return }
++        var arrays: [String: MLXArray] = [:]
++        arrays["features"] = state.features
++        for (index, layer) in state.states.enumerated() {
++            for (part, array) in layer.enumerated() { arrays["\(index).\(part)"] = array }
++        }
++        for checkpoint in state.checkpoints {
++            for (index, layer) in checkpoint.layers {
++                for (part, array) in layer.enumerated() {
++                    arrays["\(checkpoint.position).\(index).\(part)"] = array
++                }
++            }
++        }
++        guard arrays.values.reduce(Int64(0), { $0 + Int64($1.nbytes) }) < budget else { return }
++        do {
++            if state.features == nil, canShare(state, classes: classes) {
++                arrays = try split(state, record: &record)
++            }
++            let encoder = JSONEncoder()
++            encoder.outputFormatting = [.sortedKeys]
++            let metadata = try encoder.encode(record).base64EncodedString()
++            let temporary = directory.appendingPathComponent(".\(UUID()).safetensors")
++            defer {
++                if FileManager.default.fileExists(atPath: temporary.path) {
++                    do { try FileManager.default.removeItem(at: temporary) }
++                    catch { Self.log.error("cache.cleanup_failed \(error.localizedDescription, privacy: .public)") }
++                }
++            }
++            try MLX.save(arrays: arrays, metadata: ["prompt": metadata], url: temporary)
++            let data = try Data(contentsOf: temporary, options: .alwaysMapped)
++            guard data.count <= budget else {
++                try trim()
++                return
++            }
++            let destination = directory.appendingPathComponent("\(Self.digest(data)).safetensors")
++            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
++            guard rename(temporary.path, destination.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
++            try trim(prefer: destination)
++        } catch {
++            Self.log.error("cache.write_failed \(error.localizedDescription, privacy: .public)")
++            do { try trim() }
++            catch { Self.log.error("cache.cleanup_failed \(error.localizedDescription, privacy: .public)") }
++        }
++    }
++
++    private func header(_ url: URL) throws -> Record {
++        struct Feature: Decodable {
++            let shape: [Int]
++            let dtype: String
++            let data_offsets: [UInt64]
++
++            func valid(for record: Record, payloadBytes: UInt64) -> Bool {
++                guard record.validFeatureShape(shape), ["F16", "BF16", "F32"].contains(dtype),
++                      data_offsets.count == 2, data_offsets[0] < data_offsets[1],
++                      data_offsets[1] <= payloadBytes else { return false }
++                let rowBytes = UInt64(shape[2]) * (dtype == "F32" ? 4 : 2)
++                let size = data_offsets[1] - data_offsets[0]
++                return size.isMultiple(of: rowBytes) && size / rowBytes == UInt64(record.tokens.count)
++            }
++        }
++        struct Header: Decodable {
++            let __metadata__: [String: String]
++            let features: Feature?
++        }
++        let file = try FileHandle(forReadingFrom: url)
++        defer { try? file.close() }
++        guard let raw = try file.read(upToCount: 8), raw.count == 8 else { throw StoreError.invalidSnapshot }
++        let size = raw.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
++        guard size <= 100_000_000, size <= budget, let data = try file.read(upToCount: Int(size)),
++              data.count == Int(size) else { throw StoreError.invalidSnapshot }
++        let header = try JSONDecoder().decode(Header.self, from: data)
++        guard let encoded = header.__metadata__["prompt"],
++              let decoded = Data(base64Encoded: encoded) else { throw StoreError.invalidSnapshot }
++        let record = try JSONDecoder().decode(Record.self, from: decoded)
++        guard record.validBoundaries else { throw StoreError.invalidSnapshot }
++        if let features = header.features {
++            let end = try file.seekToEnd()
++            guard end >= size + 8, features.valid(for: record, payloadBytes: end - size - 8)
++            else { throw StoreError.invalidSnapshot }
++        } else if record.requiresFeatures {
++            throw StoreError.invalidSnapshot
++        }
++        if record.saltDigest?.hasPrefix(VisionPrompt.prefix) == true {
++            guard let delta = record.visionDelta, (-record.tokens.count...0).contains(delta),
++                  Int32(exactly: delta) != nil else { throw StoreError.invalidSnapshot }
++        }
++        if let blocks = record.blocks {
++            guard !blocks.isEmpty, blocks.count == record.tokens.count / PromptCacheBlock.size,
++                  record.classes.allSatisfy({ $0 == "simple" }), record.checkpoints.isEmpty,
++                  blocks.allSatisfy({ $0.wholeMatch(of: #/[a-f0-9]{64}/#) != nil })
++            else { throw StoreError.invalidSnapshot }
++        }
++        return record
++    }
++
++    func best(tokens: [Int], cache: [KVCache], digest: String?, exceeding: Int,
++              search: inout PromptCacheSearch, limit: Int? = nil,
++              score: (PromptCache.CachedState, Int) -> Int?) -> (state: PromptCache.CachedState, shared: Int)? {
++        let maximum = min(tokens.count, limit ?? tokens.count)
++        let threshold = max(0, exceeding)
++        guard maximum > threshold, let classes = classes(for: cache) else { return nil }
++        do {
++            var candidates: [(file: File, record: Record, shared: Int, length: Int)] = []
++            var cleanup = false
++            for file in try files() where !file.isBlock && file.bytes <= budget {
++                do {
++                    let record = try header(file.url)
++                    guard record.fingerprint == fingerprint, record.saltDigest == digest,
++                          record.classes == classes else { continue }
++                    var shared = 0
++                    for (current, saved) in zip(tokens.prefix(maximum), record.tokens) {
++                        guard current == saved else { break }
++                        shared += 1
++                    }
++                    if let start = record.replyStart {
++                        shared = ReplyCheckpoint.match(shared: shared, promptCount: start)
++                    }
++                    guard shared > 0 else { continue }
++                    search.match(shared, lost: record.lostPositions ?? [])
++                    let length = record.restorablePrefix(shared)
++                    if length > threshold { candidates.append((file, record, shared, length)) }
++                } catch {
++                    cleanup = true
++                    discard(file.url, error: error)
++                }
++            }
++            var best: (file: File, state: PromptCache.CachedState, shared: Int, count: Int)?
++            for (file, record, shared, length) in candidates.sorted(by: { $0.length > $1.length }) {
++                guard length > (best?.count ?? threshold) else { break }
++                do {
++                    let state = try read(file.url, record: record, cache: cache)
++                    if let count = score(state, shared), count > (best?.count ?? threshold) {
++                        best = (file, state, shared, count)
++                    }
++                } catch {
++                    search.failed(length)
++                    cleanup = true
++                    discard(file.url, error: error)
++                }
++            }
++            if cleanup {
++                do { try trim() }
++                catch { Self.log.error("cache.cleanup_failed \(error.localizedDescription, privacy: .public)") }
++            }
++            guard let (file, state, shared, _) = best else { return nil }
++            var tensors = state.states.flatMap { $0 } + state.checkpoints.flatMap { $0.layers.values.flatMap { $0 } }
++            if let features = state.features { tensors.append(features) }
++            if let features = state.reply?.features { tensors.append(features) }
++            eval(tensors)
++            do {
++                try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.url.path)
++            } catch {
++                Self.log.error("cache.timestamp_failed \(error.localizedDescription, privacy: .public)")
++            }
++            return (state, shared)
++        } catch {
++            Self.log.error("cache.restore_failed \(error.localizedDescription, privacy: .public)")
++            return nil
++        }
++    }
++
++    private func discard(_ url: URL, error: Error) {
++        Self.log.error("cache.invalid_snapshot \(error.localizedDescription, privacy: .public)")
++        do { try FileManager.default.removeItem(at: url) }
++        catch { Self.log.error("cache.cleanup_failed \(error.localizedDescription, privacy: .public)") }
++    }
++
++    private func read(_ url: URL, record: Record, cache: [KVCache]) throws -> PromptCache.CachedState {
++        let data = try Data(contentsOf: url, options: .alwaysMapped)
++        guard Self.digest(data) == url.deletingPathExtension().lastPathComponent,
++              record.metadata.count == cache.count else { throw StoreError.invalidSnapshot }
++        var arrays = try MLX.loadArrays(url: url)
++        let features = arrays.removeValue(forKey: "features")
++        guard record.acceptsFeatures(features) else { throw StoreError.invalidSnapshot }
++        if let blocks = record.blocks {
++            arrays = try reconstruct(blocks, record: record, tail: arrays)
++        }
++        func tensors(_ prefix: String, count: Int) throws -> [MLXArray] {
++            try (0..<count).map { part in
++                guard let array = arrays.removeValue(forKey: "\(prefix).\(part)") else {
++                    throw StoreError.invalidSnapshot
++                }
++                return array
++            }
++        }
++        var states: [[MLXArray]] = []
++        for (index, layer) in cache.enumerated() {
++            let recurrent = Recurrent(rawValue: record.classes[index])
++            let metadata = record.metadata[index]
++            if let compressed = CompressedPromptLayer(layer) {
++                let count: Int
++                switch compressed {
++                case .turbo: count = arrays["\(index).4"] == nil ? 4 : 5
++                case .affine: count = 6
++                }
++                let packed = try tensors("\(index)", count: count)
++                guard compressed.accepts(packed, metadata: metadata, length: record.tokens.count) else {
++                    throw StoreError.invalidSnapshot
++                }
++                let restored = try type(of: layer).restore(state: packed, metaState: metadata)
++                guard restored.metaState == metadata, restored.offset == record.tokens.count else {
++                    throw StoreError.invalidSnapshot
++                }
++                states.append(packed)
++                continue
++            }
++            let state = try tensors("\(index)", count: recurrent?.slots ?? 2)
++            if recurrent == nil {
++                guard state.allSatisfy({ $0.ndim == 4 && $0.dim(0) == 1 && $0.dim(2) > 0 }) else {
++                    throw StoreError.invalidSnapshot
++                }
++                if layer is RotatingKVCache {
++                    guard metadata.prefix(3) == layer.metaState.prefix(3), metadata.count > 4,
++                          Int(metadata[3]) == record.tokens.count else { throw StoreError.invalidSnapshot }
++                } else {
++                    guard state.allSatisfy({ $0.dim(2) == record.tokens.count }) else {
++                        throw StoreError.invalidSnapshot
++                    }
++                }
++                _ = try type(of: layer).restore(state: state, metaState: metadata)
++            }
++            states.append(state)
++        }
++        var checkpoints: [RecurrentCheckpoint] = []
++        for position in record.checkpoints {
++            var layers: [Int: [MLXArray]] = [:]
++            for index in cache.indices {
++                guard let kind = Recurrent(rawValue: record.classes[index]) else { continue }
++                layers[index] = try tensors("\(position).\(index)", count: kind.slots)
++            }
++            checkpoints.append(RecurrentCheckpoint(position: position, layers: layers))
++        }
++        guard arrays.isEmpty, record.validRecurrentState(states, checkpoints: checkpoints)
++        else { throw StoreError.invalidSnapshot }
++        var state = PromptCache.CachedState(
++            tokens: Array(record.tokens.prefix(record.replyStart ?? record.tokens.count)),
++            states: states, metaStates: record.metadata,
++            checkpoints: checkpoints, digest: record.saltDigest,
++            classes: cache.map { ObjectIdentifier(type(of: $0)) }, visionDelta: record.visionDelta)
++        state.lostPositions = record.lostPositions ?? []
++        if let start = record.replyStart {
++            let previous = state.checkpoints.popLast()?.layers ?? [:]
++            // Copy each feature range so dropping the reply also frees its activation storage.
++            var suffix: MLXArray?
++            if let features {
++                let prompt = features[0..., ..<start, 0...]
++                let reply = features[0..., start..., 0...]
++                state.features = MLXArray(data: prompt.asData(access: .noCopyIfContiguous))
++                suffix = MLXArray(data: reply.asData(access: .noCopyIfContiguous))
++            }
++            state.reply = ReplyCheckpoint(tokens: record.tokens[start...], states: states,
++                promptCount: start, durable: true, recurrent: Set(previous.keys), features: suffix)
++            state.states = states.enumerated().map { index, layer in
++                if let base = previous[index] { return base }
++                return layer.map { $0[.ellipsis, ..<start, 0...] }
++            }
++        } else {
++            state.features = features
++        }
++        return state
++    }
++}
++
++// MARK: - Shared disk blocks
++
++extension PromptCacheDisk {
++    private func canShare(_ state: PromptCache.CachedState, classes: [String]) -> Bool {
++        guard state.tokens.count >= PromptCacheBlock.size, state.checkpoints.isEmpty,
++              classes.allSatisfy({ $0 == "simple" }), state.states.count == classes.count,
++              let sample = state.states.first?.first, sample.ndim == 4,
++              sample.dim(0) == 1, sample.dim(2) == state.tokens.count else { return false }
++        return state.states.allSatisfy { layer in
++            layer.count == 2 && layer.allSatisfy { $0.shape == sample.shape && $0.dtype == sample.dtype }
++        }
++    }
++
++    private func blockURL(_ id: String) -> URL {
++        directory.appendingPathComponent("\(id).block.safetensors")
++    }
++
++    // Bind every block to the preceding block, model version, tenant and exact token sequence.
++    private func scope(_ record: Record, preceding: String, start: Int) throws -> String {
++        let ids = record.tokens[start..<(start + PromptCacheBlock.size)]
++        var data = Data("\(record.fingerprint):\(record.saltDigest ?? ""):\(preceding):".utf8)
++        data.append(try JSONEncoder().encode(Array(ids)))
++        return Self.digest(data)
++    }
++
++    private func split(_ state: PromptCache.CachedState, record: inout Record) throws -> [String: MLXArray] {
++        let width = PromptCacheBlock.size
++        let tensors = state.states.flatMap { $0 }
++        var ids: [String] = []
++        var start = 0
++        while start <= state.tokens.count - width {
++            let range = start..<(start + width)
++            let scopeID = try scope(record, preceding: ids.last ?? "", start: start)
++            // One tensor keeps serialization independent of dictionary iteration order.
++            let kv = stacked(tensors.map { $0[.ellipsis, range, 0...] })
++            let data = try MLX.saveToData(arrays: ["kv": kv], metadata: ["scope": scopeID])
++            let id = Self.digest(data)
++            try install(data, at: blockURL(id))
++            ids.append(id)
++            start += width
++        }
++        record.blocks = ids
++        if start == state.tokens.count { return ["end": MLXArray(Int32(0))] }
++        return ["tail": stacked(tensors.map { $0[.ellipsis, start..., 0...] })]
++    }
++
++    private func install(_ data: Data, at url: URL) throws {
++        let manager = FileManager.default
++        if manager.fileExists(atPath: url.path) {
++            let attributes = try manager.attributesOfItem(atPath: url.path)
++            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw StoreError.invalidSnapshot }
++            if try Data(contentsOf: url, options: .alwaysMapped) == data { return }
++        }
++        let temporary = directory.appendingPathComponent(".\(UUID()).safetensors")
++        guard manager.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600])
++        else { throw CocoaError(.fileWriteUnknown) }
++        guard rename(temporary.path, url.path) == 0 else {
++            try manager.removeItem(at: temporary)
++            throw CocoaError(.fileWriteUnknown)
++        }
++    }
++
++    private func readBlock(_ id: String, expected: String) throws -> MLXArray {
++        let url = blockURL(id)
++        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
++        guard attributes[.type] as? FileAttributeType == .typeRegular,
++              let size = attributes[.size] as? NSNumber, size.int64Value <= budget
++        else { throw StoreError.invalidSnapshot }
++        let data = try Data(contentsOf: url, options: .alwaysMapped)
++        guard Self.digest(data) == id else {
++            discard(url, error: StoreError.invalidSnapshot)
++            throw StoreError.invalidSnapshot
++        }
++        let (arrays, metadata) = try MLX.loadArraysAndMetadata(data: data)
++        guard metadata["scope"] == expected, arrays.count == 1, let kv = arrays["kv"] else {
++            throw StoreError.invalidSnapshot
++        }
++        return kv
++    }
++
++    private func reconstruct(
++        _ ids: [String], record: Record, tail: [String: MLXArray]
++    ) throws -> [String: MLXArray] {
++        let width = PromptCacheBlock.size
++        var pieces: [MLXArray] = []
++        for (index, id) in ids.enumerated() {
++            let previous = index == 0 ? "" : ids[index - 1]
++            let expected = try scope(record, preceding: previous, start: index * width)
++            let block = try readBlock(id, expected: expected)
++            guard block.ndim == 5, block.dim(0) == record.classes.count * 2,
++                  block.dim(1) == 1, block.dim(3) == width else { throw StoreError.invalidSnapshot }
++            if let first = pieces.first, first.shape != block.shape || first.dtype != block.dtype {
++                throw StoreError.invalidSnapshot
++            }
++            pieces.append(block)
++        }
++        guard let first = pieces.first, tail.count == 1 else { throw StoreError.invalidSnapshot }
++        let remainder = record.tokens.count % width
++        if remainder > 0 {
++            var shape = first.shape
++            shape[3] = remainder
++            guard let last = tail["tail"], last.shape == shape, last.dtype == first.dtype else {
++                throw StoreError.invalidSnapshot
++            }
++            pieces.append(last)
++        } else if tail["end"] == nil {
++            throw StoreError.invalidSnapshot
++        }
++        var result = [String: MLXArray]()
++        for layer in record.classes.indices {
++            for part in 0..<2 {
++                let arrays = pieces.map { $0[layer * 2 + part] }
++                result["\(layer).\(part)"] = concatenated(arrays, axis: 2)
++            }
++        }
++        return result
++    }
++}
+diff --git a/Sources/SwiftLM/PromptCacheSearch.swift b/Sources/SwiftLM/PromptCacheSearch.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a40651d39cb36185a646ec71369c6eac1484f56
+--- /dev/null
++++ b/Sources/SwiftLM/PromptCacheSearch.swift
+@@ -0,0 +1,90 @@
++//
++//  PromptCacheSearch.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++
++/// A single lookup can find a longer prefix than the state it can restore.
++struct PromptCacheSearch {
++    private var prefix = 0
++    private var lastLost = 0
++    private var failedRead = 0
++
++    mutating func match(_ length: Int, lost: [Int]) {
++        prefix = max(prefix, length)
++        if let position = lost.last(where: { $0 <= length }) {
++            lastLost = max(lastLost, position)
++        }
++    }
++
++    mutating func failed(_ count: Int) {
++        failedRead = max(failedRead, count)
++    }
++
++    func result(restored: Int, fromDisk: Bool, replay: Bool = false) -> PromptReuse {
++        let end: PromptReuse.End
++        let count: Int
++        if failedRead > restored {
++            end = .diskReadFailed
++            count = failedRead
++        } else if prefix > restored {
++            end = .withoutState
++            count = prefix - restored
++        } else {
++            end = prefix > 0 ? .prefixEnd : .nothingMatched
++            count = prefix
++        }
++        // Replaying the final token computes logits even when the full prefix matched.
++        let reused = replay && restored > 0 ? restored - 1 : restored
++        return PromptReuse(
++            cachedTokens: reused, prefixTokens: prefix,
++            stateSource: reused == 0 ? nil : (fromDisk ? .disk : .memory),
++            lostState: lastLost > restored || failedRead > restored,
++            reuseEnd: end, reuseEndTokens: count)
++    }
++}
++
++struct PromptReuse: Encodable, Equatable, Sendable {
++    enum Source: String, Encodable, Sendable {
++        case memory, disk
++    }
++
++    enum End: String, Encodable, Sendable {
++        case nothingMatched = "nothing_matched"
++        case prefixEnd = "prefix_end"
++        case withoutState = "kv_without_state"
++        case diskReadFailed = "disk_read_failed"
++    }
++
++    static let miss = PromptCacheSearch().result(restored: 0, fromDisk: false)
++
++    let cachedTokens: Int
++    let prefixTokens: Int
++    let stateSource: Source?
++    let lostState: Bool
++    let reuseEnd: End
++    let reuseEndTokens: Int
++
++    enum CodingKeys: String, CodingKey {
++        case cachedTokens = "cached_tokens"
++        case prefixTokens = "prefix_tokens"
++        case stateSource = "state_source"
++        case lostState = "lost_state"
++        case reuseEnd = "reuse_end"
++        case reuseEndTokens = "reuse_end_tokens"
++    }
++
++    func encode(to encoder: Encoder) throws {
++        var fields = encoder.container(keyedBy: CodingKeys.self)
++        try fields.encode(cachedTokens, forKey: .cachedTokens)
++        try fields.encode(prefixTokens, forKey: .prefixTokens)
++        try fields.encode(stateSource, forKey: .stateSource)
++        try fields.encode(lostState, forKey: .lostState)
++        try fields.encode(reuseEnd, forKey: .reuseEnd)
++        try fields.encode(reuseEndTokens, forKey: .reuseEndTokens)
++    }
++}
+diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4PromptState.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c233d57048186ea237cc4c6ce62fcae414681ce4
+--- /dev/null
++++ b/Sources/SwiftLM/Qwen4PromptState.swift
+@@ -0,0 +1,53 @@
++//
++//  Qwen4PromptState.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import MLXLLM
++import MLXLMCommon
++
++extension KVCache {
++    var recurrentPromptState: Bool { self is MambaCache || self is Qwen4RecurrentCache }
++}
++
++/// Qwen4 indexes attention with a second key and value pair. A fresh CacheList
++/// cannot infer child sizes from its empty arrays, so restore each child directly.
++struct Qwen4PromptState {
++    let layers: [KVCache]
++    private let indexed: [CacheList]
++    private let recurrent: [Qwen4RecurrentCache]
++
++    init?(_ cache: [KVCache]) {
++        var layers: [KVCache] = []
++        var indexed: [CacheList] = []
++        var recurrent: [Qwen4RecurrentCache] = []
++        for layer in cache {
++            if let state = layer as? Qwen4RecurrentCache {
++                guard !state.isArmed else { return nil }
++                layers.append(state)
++                recurrent.append(state)
++            } else if let pair = layer as? CacheList, pair.metaState.first == "2",
++                      PromptCache.supportsReply([pair[0], pair[1]]) {
++                layers += [pair[0], pair[1]]
++                indexed.append(pair)
++            } else {
++                return nil
++            }
++        }
++        guard !recurrent.isEmpty, !indexed.isEmpty else { return nil }
++        self.layers = layers
++        self.indexed = indexed
++        self.recurrent = recurrent
++    }
++
++    func synchronize(position: Int) {
++        for pair in indexed { pair.offset = position }
++        for state in recurrent {
++            state.clearTransients()
++            state.offset = position
++        }
++    }
++}
+diff --git a/Sources/SwiftLM/ReplyCheckpoint.swift b/Sources/SwiftLM/ReplyCheckpoint.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..2519faf5f2502b8520b9e6e8fd76e88dd526c08f
+--- /dev/null
++++ b/Sources/SwiftLM/ReplyCheckpoint.swift
+@@ -0,0 +1,140 @@
++//
++//  ReplyCheckpoint.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import CryptoKit
++import Foundation
++import MLX
++import MLXLMCommon
++
++/// Only the HTTP finalizer reads the arrays after it joins the generation worker.
++struct ReplySnapshot: @unchecked Sendable {
++    let cache: [KVCache]
++
++    func save(prompt: [Int], generated: [Int], to store: PromptCache,
++              scope: PromptCacheScope, prefill: PrefillState) async {
++        guard let offset = cache.first?.offset, offset >= prompt.count,
++              cache.allSatisfy({ layer in
++                  let values = layer.state
++                  return layer.offset == offset && values.count == 2
++                      && values.allSatisfy { $0.ndim == 4 && $0.dim(0) == 1 && $0.dim(2) == offset }
++              }) else { return }
++        await store.save(tokens: prompt, cache: cache, scope: scope)
++        await store.saveReply(prompt: prompt, generated: generated, cache: cache, scope: scope, prefill: prefill)
++    }
++}
++
++/// Store only the extra keys and values. Dropping this tail preserves the original prompt.
++struct ReplyCheckpoint {
++    static let pageSize = 32
++    let tokens: [Int]
++    let layers: [[MLXArray]]
++    let durable: Bool
++    let features: MLXArray?
++
++    init(tokens: ArraySlice<Int>, states: [[MLXArray]], promptCount: Int, durable: Bool,
++         recurrent: Set<Int> = [], features: MLXArray? = nil) {
++        self.tokens = Array(tokens)
++        self.durable = durable
++        self.features = features
++        let range = promptCount..<(promptCount + tokens.count)
++        self.layers = states.enumerated().map { index, layer in
++            if recurrent.contains(index) { return layer.map(detachedArray) }
++            return PromptCacheBlock([layer], range: range).layers[0]
++        }
++    }
++
++    static func match(shared: Int, promptCount: Int) -> Int {
++        guard shared > promptCount else { return shared }
++        return max(promptCount, shared - shared % pageSize)
++    }
++
++    func match(_ input: [Int], promptCount: Int) -> Int {
++        var matched = promptCount
++        for (token, saved) in zip(input.dropFirst(promptCount), tokens) {
++            guard token == saved else { break }
++            matched += 1
++        }
++        return Self.match(shared: matched, promptCount: promptCount)
++    }
++
++    func append(to cache: [KVCache], count: Int) {
++        for (layer, extra) in zip(cache, layers) {
++            if layer.recurrentPromptState {
++                var target = layer
++                target.state = extra.map(detachedArray)
++            } else {
++                _ = layer.update(keys: extra[0][.ellipsis, ..<count, 0...],
++                                 values: extra[1][.ellipsis, ..<count, 0...])
++            }
++        }
++    }
++}
++
++/// The generation worker alone captures state. The HTTP finalizer reads the last
++/// checkpoint only after waiting for the worker to exit.
++final class RecurrentReply: @unchecked Sendable {
++    let layers: [KVCache]
++    let promptCount: Int
++    private(set) var last: RecurrentCheckpoint?
++
++    init?(layers: [KVCache], promptCount: Int, last: RecurrentCheckpoint? = nil) {
++        guard layers.contains(where: { $0.recurrentPromptState }),
++              PromptCache.supportsReply(layers.filter { !$0.recurrentPromptState }) else { return nil }
++        self.layers = layers
++        self.promptCount = promptCount
++        self.last = last
++    }
++
++    func observe(generated: Int) {
++        let end = promptCount + generated
++        guard end.isMultiple(of: ReplyCheckpoint.pageSize),
++              layers.allSatisfy({ $0.recurrentPromptState || $0.offset == end }) else { return }
++        last = RecurrentCheckpoint(position: end, layers: recurrentSnapshot(layers))
++    }
++}
++
++/// A fingerprint detects a replay after memory pressure releases the corresponding tensors.
++struct ReplyFingerprint {
++    let scope: String?
++    let length: Int
++    let digest: SHA256.Digest
++
++    init(scope: String?, prompt: [Int], generated: [Int]) {
++        self.scope = scope
++        let width = ReplyCheckpoint.pageSize - prompt.count % ReplyCheckpoint.pageSize
++        length = prompt.count + width
++        var hash = SHA256()
++        prompt.withUnsafeBytes { hash.update(bufferPointer: $0) }
++        generated.prefix(width).withUnsafeBytes { hash.update(bufferPointer: $0) }
++        digest = hash.finalize()
++    }
++
++    func matches(_ input: [Int], scope: String?) -> Bool {
++        guard self.scope == scope, input.count >= length else { return false }
++        return input.prefix(length).withUnsafeBytes { bytes in
++            var hash = SHA256()
++            hash.update(bufferPointer: bytes)
++            return hash.finalize() == digest
++        }
++    }
++}
++
++extension PromptCache {
++    nonisolated static func replyBoundary(promptCount: Int, generatedCount: Int) -> Int? {
++        guard promptCount > 0, generatedCount > 0, generatedCount <= Int.max - promptCount else { return nil }
++        let total = promptCount + generatedCount
++        let end = total - total % ReplyCheckpoint.pageSize
++        return end > promptCount ? end : nil
++    }
++
++    nonisolated static func supportsReply(_ cache: [KVCache]) -> Bool {
++        !cache.isEmpty && cache.allSatisfy {
++            type(of: $0) == KVCacheSimple.self && ($0 as? KVCacheSimple)?.turboQuantEnabled == false
++        }
++    }
++}
+diff --git a/Sources/SwiftLM/ReplyGeneration.swift b/Sources/SwiftLM/ReplyGeneration.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5c616f0d7a1032ebf4247a2d47920defa66be4a
+--- /dev/null
++++ b/Sources/SwiftLM/ReplyGeneration.swift
+@@ -0,0 +1,91 @@
++//
++//  ReplyGeneration.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import MLX
++import MLXLMCommon
++import os
++
++struct ReplyGeneration: Sendable {
++    let stream: AsyncStream<Generation>
++    private let producer: Task<Void, Never>
++    private let recorded: OSAllocatedUnfairLock<[Int]>
++
++    init(
++        input: LMInput, cache: [KVCache], parameters: GenerateParameters,
++        context: ModelContext, components: GenerationComponents,
++        recurrent: RecurrentReply? = nil, state: LMOutput.State? = nil
++    ) throws {
++        let iterator = try TokenIterator(
++            input: input, model: context.model, cache: cache,
++            state: state, parameters: parameters, components: components)
++        let base = TextToolTokenLoopHandler(
++            tokenizer: context.tokenizer,
++            stopStrings: context.configuration.effectiveStopStrings,
++            format: context.configuration.toolCallFormat ?? .json,
++            toolCallPolicy: parameters.toolCallPolicy,
++            textProgress: parameters.textProgress)
++        let result = OSAllocatedUnfairLock(initialState: [Int]())
++        let run = generateLoopTask(
++            promptTokenCount: input.text.tokens.size,
++            modelConfiguration: context.configuration,
++            tokenizer: context.tokenizer,
++            iterator: iterator,
++            handler: Recorder(base: base, result: result, recurrent: recurrent))
++        stream = run.0
++        producer = run.1
++        recorded = result
++    }
++
++    /// Wait for the producer's MLX synchronization before inspecting its cache.
++    func finish() async -> [Int] {
++        producer.cancel()
++        await producer.value
++        return recorded.withLock { $0 }
++    }
++
++    private struct Recorder: TokenLoopHandler {
++        typealias Output = Generation
++
++        var base: TextToolTokenLoopHandler
++        let result: OSAllocatedUnfairLock<[Int]>
++        let recurrent: RecurrentReply?
++        var tokens: [Int] = []
++
++        var additionalStopTokenIDs: Set<Int> { base.additionalStopTokenIDs }
++        var receivesStopTokens: Bool { base.receivesStopTokens }
++
++        mutating func onToken(
++            _ token: Int, logProbabilities: DeferredTokenLogProbabilities?,
++            emit: (sending Generation) -> Bool
++        ) -> TokenLoopDisposition {
++            // The decoder can buffer a token or emit several events for it.
++            tokens.append(token)
++            recurrent?.observe(generated: tokens.count)
++            return base.onToken(token, logProbabilities: logProbabilities, emit: emit)
++        }
++
++        mutating func onStopToken(
++            _ token: Int, logProbabilities: DeferredTokenLogProbabilities?,
++            emit: (sending Generation) -> Bool
++        ) -> TokenLoopDisposition {
++            base.onStopToken(token, logProbabilities: logProbabilities, emit: emit)
++        }
++
++        mutating func onGenerationEnd(
++            emit: (sending Generation) -> Bool
++        ) -> TokenLoopDisposition {
++            let disposition = base.onGenerationEnd(emit: emit)
++            result.withLock { [tokens] output in output = tokens }
++            return disposition
++        }
++
++        func infoEvent(_ info: GenerateCompletionInfo) -> Generation {
++            base.infoEvent(info)
++        }
++    }
++}
+diff --git a/Sources/SwiftLM/VisionPrompt.swift b/Sources/SwiftLM/VisionPrompt.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..81c08cb96afb229c78d8afc6b895dbb70e597fd2
+--- /dev/null
++++ b/Sources/SwiftLM/VisionPrompt.swift
+@@ -0,0 +1,119 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import CryptoKit
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXVLM
++
++/// A continuation can reuse the rotary delta only after the last visual feature.
++struct VisionPrompt {
++    static let prefix = "vision.v1."
++    let scope: PromptCacheScope
++    let mediaEnd: Int
++
++    private struct Tensor: Encodable {
++        let shape: [Int]
++        let dtype: String
++        let digest: Data
++
++        init(_ array: MLXArray) {
++            shape = array.shape
++            dtype = String(describing: array.dtype)
++            digest = withExtendedLifetime(array) {
++                Data(SHA256.hash(data: array.asData(access: .noCopyIfContiguous).data))
++            }
++        }
++    }
++
++    private struct Media: Encodable {
++        let pixels: Tensor
++        let positions: Tensor?
++        let grid: [[Int]]?
++
++        init(_ pixels: MLXArray, _ positions: MLXArray?, _ frames: [THW]?) {
++            self.pixels = Tensor(pixels)
++            self.positions = positions.map(Tensor.init)
++            grid = frames?.map { [$0.t, $0.h, $0.w] }
++        }
++    }
++
++    private struct Identity: Encodable {
++        let decoder: String
++        let salt: String?
++        let image: Media?
++        let video: Media?
++        let prefix: [Int]
++    }
++
++    init?(model: any BatchedVisionDecoder, input: LMInput, tokens: [Int], scope: PromptCacheScope) throws {
++        guard input.image != nil || input.video != nil else { return nil }
++        let ids = model.visionTokenIDs
++        guard let last = tokens.lastIndex(where: ids.contains), last + 1 < tokens.count else { return nil }
++        mediaEnd = last + 1
++        let identity = Identity(
++            decoder: String(reflecting: type(of: model)), salt: scope.digest,
++            image: input.image.map { Media($0.pixels, $0.positionIds, $0.frames) },
++            video: input.video.map { Media($0.pixels, $0.positionIds, $0.frames) },
++            prefix: Array(tokens[...last]))
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.sortedKeys]
++        let digest = Data(SHA256.hash(data: try encoder.encode(identity))).base64EncodedString()
++        self.scope = PromptCacheScope(digest: Self.prefix + digest, generation: scope.generation)
++    }
++
++    struct Prepared {
++        let output: LMOutput
++        let reply: (scope: PromptCacheScope, delta: Int)?
++    }
++
++    static func prepare(
++        _ input: LMInput, tokens: [Int], model: any BatchedVisionDecoder, cache: [KVCache],
++        prefill: PrefillParameters, store: PromptCache, scope: PromptCacheScope?, slot: GenerationSlot
++    ) async throws -> Prepared? {
++        try Task.checkCancellation()
++        let current: PromptCacheScope
++        if let scope { current = scope } else { current = await store.scope(for: nil) }
++        let prompt = try VisionPrompt(model: model, input: input, tokens: tokens, scope: current)
++        var remainder = input
++        var state: LMOutput.State?
++        var reused = 0
++        var exact = false
++        if let prompt,
++           let saved = await store.restoreSnapshot(
++               newTokens: tokens, into: cache, scope: prompt.scope, prefill: slot.prefill) {
++            guard let delta = saved.visionDelta, let offset = Int32(exactly: delta),
++                  saved.count >= prompt.mediaEnd else { return nil }
++            exact = saved.count == tokens.count
++            reused = saved.count
++            if exact {
++                // Replay the last text token to compute the first output distribution.
++                guard cache.allSatisfy({ $0.trim(1) == 1 }) else { return nil }
++                reused -= 1
++            }
++            guard cache.allSatisfy({ $0.offset == reused }) else { return nil }
++            var restored = LMOutput.State()
++            restored[model.visionDeltaKey] = MLXArray([offset])
++            state = restored
++            let text = input.text.tokens.reshaped(1, tokens.count)
++            remainder = LMInput(tokens: text[0..., reused...])
++        }
++        try Task.checkCancellation()
++        prefill.prefix?(reused)
++        let prepared = try model.prepare(remainder, cache: cache, state: state, prefill: prefill)
++        guard case .logits(let output) = prepared else { return nil }
++        try Task.checkCancellation()
++        guard let prompt, let delta = output.state?[model.visionDeltaKey],
++              delta.size == 1, cache.allSatisfy({ $0.offset == tokens.count })
++        else { return Prepared(output: output, reply: nil) }
++        let offset = delta.item(Int.self)
++        guard (-tokens.count...0).contains(offset), Int32(exactly: offset) != nil else {
++            return Prepared(output: output, reply: nil)
++        }
++        // An exact reply match can extend a shorter prompt. Save the new base for its next reply.
++        if !exact || slot.prefill.replayedReply {
++            await store.save(tokens: tokens, cache: cache, scope: prompt.scope, visionDelta: offset)
++        }
++        return Prepared(output: output, reply: (prompt.scope, offset))
++    }
++}
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..f42742b6e8ab98c85300d54e292e9161e19827b7
+--- /dev/null
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -0,0 +1,535 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class PromptCacheDiskTests: XCTestCase {
++    private func fixture() throws -> URL {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: root) }
++        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
++            try Data("{}".utf8).write(to: root.appendingPathComponent(name))
++        }
++        return root
++    }
++
++    private func makeCache(_ model: URL, context: Int? = nil, bytes: Int64 = 16384) throws -> PromptCache {
++        let disk = try PromptCacheDisk(model: model, contextSize: context, budget: bytes,
++                                       root: model.appendingPathComponent("cache"))
++        return PromptCache(maxEntries: 1, disk: disk)
++    }
++
++    private func layer(_ length: Int, value: Float) -> KVCacheSimple {
++        let result = KVCacheSimple()
++        let values = MLXArray.ones([1, 2, length, 4]) * value
++        _ = result.update(keys: values, values: values)
++        return result
++    }
++
++    private struct DigitTokenizer: MLXLMCommon.Tokenizer {
++        var bosToken: String? { nil }
++        var eosToken: String? { nil }
++        var unknownToken: String? { nil }
++        func convertTokenToId(_ token: String) -> Int? { Int(token) }
++        func convertIdToToken(_ id: Int) -> String? { String(id) }
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.compactMap(\.wholeNumberValue) }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { tokenIds.map(String.init).joined() }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            throw TokenizerError.missingChatTemplate
++        }
++    }
++
++    func testGenerationExposesTheConvertedLayersForPromptReuse() async throws {
++        let root = try fixture()
++        let config = Data("""
++            {"model_type":"qwen2","hidden_size":64,"num_hidden_layers":1,
++             "num_attention_heads":1,"num_key_value_heads":1,"head_dim":64,
++             "intermediate_size":64,"vocab_size":10,"max_position_embeddings":128,
++             "rope_theta":10000,"rms_norm_eps":0.00001,"tie_word_embeddings":false}
++            """.utf8)
++        let model = try await LLMTypeRegistry.shared.createModel(configuration: config, modelType: "qwen2")
++        let context = ModelContext(configuration: .init(directory: root, eosTokenIds: []), model: model,
++                                   processor: StandInUserInputProcessor(), tokenizer: DigitTokenizer())
++        let parameters = GenerateParameters(maxTokens: 2, quantizedKVStart: 2, kvScheme: "turbo3", temperature: 0)
++        let tokens = [1, 2, 3, 4]
++        var layers = [KVCache]()
++        let stream = try MLXLMCommon.generate(
++            input: LMInput(tokens: MLXArray(tokens)), parameters: parameters, context: context,
++            onAutoregressivePrefill: { layers = $0 })
++        var completed: GenerateCompletionInfo?
++        for await event in stream {
++            if let info = event.info { completed = info }
++        }
++        XCTAssertEqual(completed?.promptTokenCount, tokens.count)
++        let turbo = try XCTUnwrap(layers.first as? TurboQuantKVCache)
++        XCTAssertTrue(turbo.isCompressed)
++        let cache = try makeCache(root)
++        await cache.save(tokens: tokens, cache: layers)
++        let target = TurboQuantKVCache(bits: 3)
++        let restarted = try makeCache(root)
++        let hit = await restarted.restore(newTokens: tokens + [5], into: [target])
++        XCTAssertEqual(hit, tokens.count)
++        XCTAssertTrue(target.isCompressed)
++    }
++
++    func testTurboLookupRestoresResolvedBoundaryGroupSize() async throws {
++        for width in [32, 64, 96] {
++            let root = try fixture()
++            let original = PromptCache(disk: try store(root))
++            let tokens = [1, 2, 3, 4]
++            let tensor = MLXArray.ones([1, 1, tokens.count, width], dtype: .float16)
++            var layers: [KVCache] = [KVCacheSimple(), KVCacheSimple()]
++            for layer in layers { _ = layer.update(keys: tensor, values: tensor) }
++            _ = maybeTurboQuantizeKVCache(cache: &layers, keyBits: 3, valueBits: 3, quantizedKVStart: 2)
++            let scope = await original.scope(for: nil)
++            await original.save(tokens: tokens, cache: layers, scope: scope)
++            let restarted = PromptCache(disk: try store(root))
++            for cache in [original, restarted] {
++                let progress = PrefillState()
++                let result = await cache.restoreTurbo(
++                    newTokens: tokens + [5], layers: layers.count, scope: scope, prefill: progress)
++                let hit = try XCTUnwrap(result)
++                XCTAssertEqual(hit.count, tokens.count)
++                XCTAssertEqual(progress.reuse.stateSource, cache === original ? .memory : .disk)
++                for layer in hit.cache {
++                    let boundary = try XCTUnwrap(layer as? QuantizedKVCache)
++                    XCTAssertEqual(boundary.groupSize, width == 64 ? 64 : 32)
++                    XCTAssertEqual(boundary.offset, tokens.count)
++                }
++                let report = try await cache.report()
++                XCTAssertEqual(report.misses, 0)
++                let miss = await cache.restoreTurbo(
++                    newTokens: [9, 8, 7], layers: layers.count, scope: scope, prefill: progress)
++                XCTAssertNil(miss)
++                let afterMiss = try await cache.report()
++                XCTAssertEqual(afterMiss.misses, 1)
++            }
++        }
++    }
++
++    func testTurboQuantRestoresPackedPromptAndProtectedLayersAfterRestart() async throws {
++        let model = try fixture()
++        let disk = try store(model)
++        let original = PromptCache(disk: disk)
++        let tokens = Array(0..<32)
++        let tensor = MLXArray.ones([1, 1, 32, 64], dtype: .float16)
++        let turbo = TurboQuantKVCache(bits: 3)
++        _ = turbo.update(keys: tensor, values: tensor)
++        let next = MLXArray.ones([1, 1, 1, 64], dtype: .float16)
++        eval(turbo.compressedAttention(queries: next, keys: next, values: next, scale: 0.125))
++        let protected = QuantizedKVCache(groupSize: 64, bits: 8)
++        _ = protected.updateQuantized(keys: tensor, values: tensor)
++        _ = protected.updateQuantized(keys: next, values: next)
++        await original.save(tokens: tokens, cache: [turbo, protected])
++        XCTAssertEqual(turbo.offset, 33)
++        XCTAssertEqual(try disk.usage().entries, 1)
++        XCTAssertTrue(try files(disk, blocks: true).isEmpty)
++
++        let restarted = PromptCache(disk: try store(model))
++        for store in [original, restarted] {
++            let invalid: [[KVCache]] = [
++                [TurboQuantKVCache(bits: 3, seed: 43), QuantizedKVCache()],
++                [TurboQuantKVCache(bits: 4), QuantizedKVCache()],
++                [TurboQuantKVCache(bits: 3), QuantizedKVCache(groupSize: 32)],
++                [KVCacheSimple(), KVCacheSimple()],
++            ]
++            for layers in invalid {
++                let miss = await store.restore(newTokens: tokens, into: layers)
++                XCTAssertNil(miss)
++                XCTAssertEqual(layers[0].offset, 0)
++            }
++            let target = TurboQuantKVCache(bits: 3)
++            let boundary = QuantizedKVCache()
++            let progress = PrefillState()
++            let hit = await store.restore(newTokens: tokens + [99], into: [target, boundary], prefill: progress)
++            XCTAssertEqual(hit, tokens.count)
++            XCTAssertEqual(progress.reuse.stateSource, store === original ? .memory : .disk)
++            XCTAssertTrue(target.isCompressed)
++            XCTAssertEqual(boundary.offset, tokens.count)
++            XCTAssertEqual(target.offset, tokens.count)
++            for (actual, source) in [(target as KVCache, turbo as KVCache), (boundary, protected)] {
++                let expected = source.copy()
++                expected.trim(1)
++                XCTAssertEqual(actual.metaState, expected.metaState)
++                XCTAssertEqual(actual.state.count, expected.state.count)
++                for (saved, restored) in zip(expected.state, actual.state) {
++                    XCTAssertEqual(saved.shape, restored.shape)
++                    XCTAssertEqual(saved.dtype, restored.dtype)
++                    XCTAssertEqual(saved.asData(access: .copy).data, restored.asData(access: .copy).data)
++                }
++            }
++            eval(target.compressedAttention(queries: next, keys: next, values: next, scale: 0.125))
++            XCTAssertEqual(target.offset, 33)
++            let partial = TurboQuantKVCache(bits: 3)
++            let prefix = await store.restore(newTokens: Array(tokens.prefix(20)) + [99],
++                                             into: [partial, QuantizedKVCache()])
++            XCTAssertEqual(prefix, 20)
++            XCTAssertEqual(partial.offset, 20)
++        }
++    }
++
++    func testOnlyAConfirmedReplySurvivesPressureAndRestart() async throws {
++        let model = try fixture()
++        let disk = try store(model)
++        let cache = PromptCache(disk: disk)
++        let scope = try await cache.scope(for: salt("history"))
++        let prompt = Array(0..<20)
++        let first = Array(20..<101)
++        await cache.save(tokens: prompt, cache: [layer(20, value: 1)], scope: scope)
++        let cold = try await cache.report()
++        await cache.saveReply(prompt: prompt, generated: first, cache: [layer(101, value: 2)],
++                              scope: scope, prefill: PrefillState())
++        let warm = try await cache.report()
++        XCTAssertEqual(warm.diskBytes, cold.diskBytes)
++        XCTAssertGreaterThan(warm.retainedTensorBytes, cold.retainedTensorBytes)
++        let next = prompt + first + [500]
++        let fromMemory = KVCacheSimple()
++        let hit = await cache.restore(newTokens: next, into: [fromMemory], scope: scope)
++        XCTAssertEqual(hit, 96)
++        let keys = try XCTUnwrap(fromMemory.state.first)
++        XCTAssertEqual(keys[0, 0, 19, 0].item(Float.self), 1)
++        XCTAssertEqual(keys[0, 0, 20, 0].item(Float.self), 2)
++        let edited = await cache.restore(newTokens: Array(next.prefix(70)) + [998],
++                                         into: [KVCacheSimple()], scope: scope)
++        XCTAssertEqual(edited, 64)
++
++        await cache.evict(keepMostRecent: true)
++        let pressure = try await cache.report()
++        XCTAssertEqual(pressure.retainedTensorBytes, cold.retainedTensorBytes)
++        let prefill = PrefillState()
++        let remaining = await cache.restore(newTokens: next, into: [KVCacheSimple()],
++                                            scope: scope, prefill: prefill)
++        XCTAssertEqual(remaining, prompt.count)
++        XCTAssertTrue(prefill.replayedReply)
++        let reply = Array(102..<167)
++        await cache.save(tokens: next, cache: [layer(next.count, value: 3)], scope: scope)
++        await cache.saveReply(prompt: next, generated: reply, cache: [layer(167, value: 3)],
++                              scope: scope, prefill: prefill)
++        let restarted = PromptCache(disk: try store(model))
++        let source = PrefillState()
++        let target = KVCacheSimple()
++        let replay = await restarted.restore(newTokens: next + reply + [42], into: [target],
++                                             scope: scope, prefill: source)
++        XCTAssertEqual(replay, 160)
++        XCTAssertEqual(target.offset, 160)
++        XCTAssertEqual(source.reuse.stateSource, .disk)
++        XCTAssertTrue(source.replayedReply)
++        XCTAssertEqual(target.state.first?.min().item(Float.self), 3)
++        let other = try await restarted.scope(for: salt("unrelated"))
++        let isolated = await restarted.restore(newTokens: next + reply, into: [KVCacheSimple()], scope: other)
++        XCTAssertNil(isolated)
++    }
++
++    func testReplyUsesOnlyCommittedPositionsAndCannotUndoClear() async throws {
++        let cache = PromptCache()
++        let scope = await cache.scope(for: nil)
++        let prompt = Array(0..<20)
++        let generated = Array(20..<96)
++        let current = PrefillState()
++        await cache.save(tokens: prompt, cache: [layer(20, value: 1)], scope: scope)
++        await cache.saveReply(prompt: prompt, generated: generated, cache: [layer(95, value: 2)],
++                              scope: scope, prefill: current)
++        let hit = await cache.restore(newTokens: prompt + generated, into: [KVCacheSimple()], scope: scope)
++        XCTAssertEqual(hit, 64)
++        _ = try await cache.report(clear: true)
++        await cache.saveReply(prompt: prompt, generated: generated, cache: [layer(96, value: 2)],
++                              scope: scope, prefill: current)
++        let fresh = await cache.scope(for: nil)
++        let lookup = PrefillState()
++        let miss = await cache.restore(newTokens: prompt + generated, into: [KVCacheSimple()],
++                                      scope: fresh, prefill: lookup)
++        XCTAssertNil(miss)
++        XCTAssertFalse(lookup.replayedReply)
++    }
++
++    func testRestartRestoresLongestPrefixAndPromotesIt() async throws {
++        let model = try fixture()
++        let first = try makeCache(model)
++        await first.save(tokens: [1, 2, 3, 4], cache: [layer(4, value: 7)])
++        let second = try makeCache(model)
++        await second.save(tokens: [1, 8, 9], cache: [layer(3, value: 2)])
++        let fresh = KVCacheSimple()
++        let progress = PrefillState()
++        let hit = await second.restore(newTokens: [1, 2, 3, 9], into: [fresh], prefill: progress)
++        XCTAssertEqual(progress.reuse, PromptReuse(cachedTokens: 3, prefixTokens: 3, stateSource: .disk,
++                                                   lostState: false, reuseEnd: .prefixEnd, reuseEndTokens: 3))
++        XCTAssertEqual(hit, 3)
++        XCTAssertEqual(fresh.offset, 3)
++        let keys = try XCTUnwrap(fresh.state.first)
++        XCTAssertEqual(keys.asArray(Float.self), [Float](repeating: 7, count: 24))
++        try FileManager.default.removeItem(at: model.appendingPathComponent("cache"))
++        let next = PrefillState()
++        let promoted = await second.restore(newTokens: [1, 2, 3, 4], into: [KVCacheSimple()], prefill: next)
++        XCTAssertEqual(next.reuse, PromptReuse(cachedTokens: 3, prefixTokens: 4, stateSource: .memory,
++                                                   lostState: false, reuseEnd: .prefixEnd, reuseEndTokens: 4))
++        XCTAssertEqual(promoted, 4)
++    }
++
++    func testRejectsIncompatibleContextTokenizerWeightsAndLayerType() async throws {
++        let model = try fixture()
++        let first = try makeCache(model)
++        await first.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++        let changed = try makeCache(model, context: 32)
++        let contextMiss = await changed.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertNil(contextMiss)
++        let original = try makeCache(model)
++        let wrongLayer = await original.restore(newTokens: [1, 2], into: [RotatingKVCache(maxSize: 32)])
++        XCTAssertNil(wrongLayer)
++        for name in ["tokenizer.json", "model.safetensors"] {
++            let latest = try makeCache(model)
++            await latest.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++            try Data("changed".utf8).write(to: model.appendingPathComponent(name))
++            let restarted = try makeCache(model)
++            let miss = await restarted.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++            XCTAssertNil(miss)
++        }
++    }
++
++    func testHybridRestoresOnlyAtCheckpointBeforeEdit() async throws {
++        let model = try fixture()
++        let original = try makeCache(model)
++        let recurrent = MambaCache()
++        recurrent.state = [MLXArray.ones([1, 3, 8]), MLXArray.ones([1, 2, 4, 4])]
++        let checkpoint = RecurrentCheckpoint(position: 2, layers: [1: recurrent.state.map { $0 * 7 }])
++        await original.save(tokens: [1, 2, 3, 4], cache: [layer(4, value: 1), recurrent],
++                            allowRecurrent: true, checkpoints: [checkpoint])
++        let restarted = try makeCache(model)
++        let fresh = [KVCacheSimple(), MambaCache()] as [any KVCache]
++        let progress = PrefillState()
++        let hit = await restarted.restoreExactPrefix(newTokens: [1, 2, 3, 9], limit: 4, into: fresh, prefill: progress)
++        XCTAssertEqual(progress.reuse, PromptReuse(cachedTokens: 2, prefixTokens: 3, stateSource: .disk,
++                                                   lostState: false, reuseEnd: .withoutState, reuseEndTokens: 1))
++        XCTAssertEqual(hit, 2)
++        XCTAssertEqual(fresh[0].offset, 2)
++        let restored = try XCTUnwrap(fresh[1].state.last)
++        XCTAssertEqual(restored.sum().item(Float.self), 224)
++    }
++
++    func testDroppedCheckpointDiffersFromAPrefixThatNeverHadOne() async throws {
++        let model = try fixture()
++        let original = try makeCache(model)
++        let recurrent = MambaCache()
++        recurrent.state = [MLXArray.ones([1, 3, 8]), MLXArray.ones([1, 2, 4, 4])]
++        let positions = [1, 2, 3, 6, 9]
++        let checkpoints = positions.map { RecurrentCheckpoint(position: $0, layers: [1: recurrent.state]) }
++        let tokens = Array(0..<10)
++        await original.save(tokens: tokens, cache: [layer(10, value: 1), recurrent],
++                            allowRecurrent: true, checkpoints: checkpoints)
++        for store in [original, try makeCache(model)] {
++            for (shared, expected, lost) in [(2, 1, true), (5, 3, false)] {
++                let progress = PrefillState()
++                let restored = await store.restoreExactPrefix(
++                    newTokens: Array(tokens.prefix(shared)) + [99], limit: 10,
++                    into: [KVCacheSimple(), MambaCache()], prefill: progress)
++                XCTAssertEqual(restored, expected)
++                XCTAssertEqual(progress.reuse.lostState, lost)
++                XCTAssertEqual(progress.reuse.reuseEnd, .withoutState)
++                XCTAssertEqual(progress.reuse.reuseEndTokens, shared - expected)
++            }
++        }
++    }
++
++    func testCorruptLongerMatchReportsTheShorterStateActuallyUsed() async throws {
++        let model = try fixture()
++        let disk = try store(model)
++        let cache = PromptCache(maxEntries: 1, disk: disk)
++        await cache.save(tokens: [1, 2, 3, 4], cache: [layer(4, value: 7)])
++        let file = try XCTUnwrap(files(disk, blocks: false).first)
++        await cache.save(tokens: [1, 2, 9], cache: [layer(3, value: 8)])
++        var bytes = try Data(contentsOf: file)
++        bytes[bytes.count - 1] ^= 1
++        try bytes.write(to: file)
++        let progress = PrefillState()
++        let hit = await cache.restore(newTokens: [1, 2, 3, 4, 5], into: [KVCacheSimple()], prefill: progress)
++        XCTAssertEqual(hit, 2)
++        XCTAssertEqual(progress.reuse, PromptReuse(cachedTokens: 2, prefixTokens: 4, stateSource: .memory,
++                                                   lostState: true, reuseEnd: .diskReadFailed, reuseEndTokens: 4))
++        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
++    }
++
++    func testWrappedRingRejectsDeepTrimAfterRestart() async throws {
++        let model = try fixture()
++        let original = try makeCache(model)
++        let ring = RotatingKVCache(maxSize: 4, keep: 0, step: 4)
++        for i in 0..<8 {
++            let state = MLXArray([Float(i)], [1, 1, 1, 1])
++            _ = ring.update(keys: state, values: state)
++        }
++        await original.save(tokens: Array(0..<8), cache: [ring])
++        let restarted = try makeCache(model)
++        let fresh = RotatingKVCache(maxSize: 4, keep: 0, step: 4)
++        let miss = await restarted.restore(newTokens: [0, 1, 2, 3, 99], into: [fresh])
++        XCTAssertNil(miss)
++        let hit = await restarted.restore(newTokens: Array(0..<9), into: [fresh])
++        XCTAssertEqual(hit, 8)
++        let restored = try XCTUnwrap(fresh.state.first)
++        XCTAssertEqual(restored.asArray(Float.self).sorted(), [4, 5, 6, 7])
++    }
++
++    func testShrinkBudgetAndCorruption() async throws {
++        let model = try fixture()
++        let original = try makeCache(model)
++        await original.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++        let root = model.appendingPathComponent("cache")
++        let namespace = try XCTUnwrap(FileManager.default.contentsOfDirectory(
++            at: root, includingPropertiesForKeys: nil).first)
++        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(
++            at: namespace, includingPropertiesForKeys: nil).first)
++        var bytes = try Data(contentsOf: file)
++        bytes[bytes.count - 1] ^= 1
++        try bytes.write(to: file)
++        let restarted = try makeCache(model)
++        let progress = PrefillState()
++        let miss = await restarted.restore(newTokens: [1, 2], into: [KVCacheSimple()], prefill: progress)
++        XCTAssertEqual(progress.reuse, PromptReuse(cachedTokens: 0, prefixTokens: 2, stateSource: nil,
++                                                   lostState: true, reuseEnd: .diskReadFailed, reuseEndTokens: 2))
++        XCTAssertNil(miss)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
++        await restarted.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++        let tiny = try makeCache(model, bytes: 1)
++        let evicted = await tiny.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertNil(evicted)
++        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: namespace.path).isEmpty)
++    }
++
++    private func store(_ model: URL, bytes: Int64 = 128 * 1024) throws -> PromptCacheDisk {
++        try PromptCacheDisk(model: model, contextSize: nil, budget: bytes,
++                            root: model.appendingPathComponent("cache"))
++    }
++
++    private func files(_ disk: PromptCacheDisk, blocks: Bool) throws -> [URL] {
++        try FileManager.default.contentsOfDirectory(at: disk.directory, includingPropertiesForKeys: nil)
++            .filter { $0.lastPathComponent.hasSuffix(".block.safetensors") == blocks }
++    }
++
++    private func salt(_ value: String) throws -> PromptCacheSalt {
++        try JSONDecoder().decode(PromptCacheSalt.self, from: JSONEncoder().encode(value))
++    }
++
++    func testRepeatedPromptReplacesThePriorSnapshotAndReclaimsItsBlocks() async throws {
++        let model = try fixture()
++        let disk = try store(model)
++        let tokens = Array(0...PromptCacheBlock.size)
++        for value: Float in [1, 2] {
++            let cache = PromptCache(maxEntries: 1, disk: try store(model))
++            await cache.save(tokens: tokens, cache: [layer(tokens.count, value: value)])
++            XCTAssertEqual(try disk.usage().entries, 1)
++            XCTAssertEqual(try files(disk, blocks: true).count, 1)
++        }
++        let restarted = PromptCache(maxEntries: 1, disk: try store(model))
++        let target = KVCacheSimple()
++        let hit = await restarted.restore(newTokens: tokens, into: [target])
++        XCTAssertEqual(hit, tokens.count)
++        XCTAssertEqual(target.state[0].min().item(Float.self), 2)
++    }
++
++    func testSharedBlocksSurviveRestartAndQuotaEviction() async throws {
++        let model = try fixture()
++        let disk = try store(model)
++        let prefix = Array(0 ..< PromptCacheBlock.size)
++        let firstTokens = prefix + [997]
++        let nextTokens = prefix + [998]
++        let first = PromptCache(maxEntries: 1, disk: disk)
++        await first.save(tokens: firstTokens, cache: [layer(firstTokens.count, value: 7)])
++        let firstUsage = try disk.usage()
++        let firstManifest = try XCTUnwrap(files(disk, blocks: false).first)
++        let firstBlock = try XCTUnwrap(files(disk, blocks: true).first)
++
++        let second = PromptCache(maxEntries: 1, disk: try store(model))
++        await second.save(tokens: nextTokens, cache: [layer(nextTokens.count, value: 7)])
++        XCTAssertEqual(try files(disk, blocks: true), [firstBlock])
++        let usage = try disk.usage()
++        XCTAssertEqual(usage.entries, 2)
++        let blockSize = try XCTUnwrap(firstBlock.resourceValues(forKeys: [.fileSizeKey]).fileSize)
++        XCTAssertEqual(usage.bytes, firstUsage.bytes * 2 - Int64(blockSize))
++
++        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)],
++                                              ofItemAtPath: firstManifest.path)
++        let smaller = try store(model, bytes: firstUsage.bytes)
++        XCTAssertEqual(try smaller.usage().entries, 1)
++        XCTAssertEqual(try smaller.usage().bytes, firstUsage.bytes)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: firstManifest.path))
++        XCTAssertTrue(FileManager.default.fileExists(atPath: firstBlock.path))
++        let restarted = PromptCache(maxEntries: 1, disk: smaller)
++        let target = KVCacheSimple()
++        let restored = await restarted.restore(newTokens: nextTokens, into: [target])
++        XCTAssertEqual(restored, nextTokens.count)
++        XCTAssertEqual(target.offset, nextTokens.count)
++        XCTAssertEqual(target.state[0].min().item(Float.self), 7)
++        _ = try await restarted.report(clear: true)
++        XCTAssertEqual(try smaller.usage().bytes, 0)
++        XCTAssertTrue(try files(disk, blocks: true).isEmpty)
++    }
++
++    func testCorruptSharedBlockInvalidatesOnlyItsSalt() async throws {
++        let model = try fixture()
++        let disk = try store(model)
++        let cache = PromptCache(maxEntries: 1, disk: disk)
++        let prefix = Array(0 ..< PromptCacheBlock.size)
++        let scopeA = try await cache.scope(for: salt("a"))
++        let scopeB = try await cache.scope(for: salt("b"))
++        await cache.save(tokens: prefix, cache: [layer(prefix.count, value: 2)], scope: scopeA)
++        let shared = try XCTUnwrap(files(disk, blocks: true).first)
++        await cache.save(tokens: prefix + [900], cache: [layer(prefix.count + 1, value: 2)], scope: scopeA)
++        await cache.save(tokens: prefix, cache: [layer(prefix.count, value: 2)], scope: scopeB)
++        XCTAssertEqual(try files(disk, blocks: true).count, 2)
++        XCTAssertEqual(try disk.usage().entries, 3)
++        var bytes = try Data(contentsOf: shared)
++        bytes[bytes.count - 1] ^= 1
++        try bytes.write(to: shared)
++
++        let fresh = PromptCache(maxEntries: 1, disk: try store(model))
++        let miss = await fresh.restore(newTokens: prefix, into: [KVCacheSimple()], scope: scopeA)
++        XCTAssertNil(miss)
++        XCTAssertEqual(try disk.usage().entries, 1)
++        XCTAssertEqual(try files(disk, blocks: true).count, 1)
++        let target = KVCacheSimple()
++        let hit = await fresh.restore(newTokens: prefix, into: [target], scope: scopeB)
++        XCTAssertEqual(hit, prefix.count)
++        XCTAssertEqual(target.state[0].max().item(Float.self), 2)
++    }
++
++    func testDivergentBlocksAndTailRestoreInOrderAcrossLayers() async throws {
++        let model = try fixture()
++        let disk = try store(model)
++        let cache = PromptCache(maxEntries: 1, disk: disk)
++        let width = PromptCacheBlock.size
++        let prefix = Array(0 ..< width)
++        func layers(_ tokens: [Int]) -> [KVCacheSimple] {
++            [0, 500].map { offset in
++                let layer = KVCacheSimple()
++                let keys = MLXArray(tokens.map { Float(offset + $0) }).reshaped(1, 1, -1, 1)
++                _ = layer.update(keys: keys, values: -keys)
++                return layer
++            }
++        }
++        let first = prefix + Array(repeating: 4, count: width) + [5]
++        let second = prefix + Array(repeating: 7, count: width) + [8]
++        await cache.save(tokens: first, cache: layers(first))
++        await cache.save(tokens: second, cache: layers(second))
++        XCTAssertEqual(try files(disk, blocks: true).count, 3)
++        let restarted = PromptCache(maxEntries: 1, disk: try store(model))
++        let target = [KVCacheSimple(), KVCacheSimple()]
++        let hit = await restarted.restore(newTokens: first, into: target)
++        XCTAssertEqual(hit, first.count)
++        for (actual, expected) in zip(target, layers(first)) {
++            XCTAssertEqual(actual.offset, first.count)
++            for (a, b) in zip(actual.state, expected.state) {
++                XCTAssertEqual(a.asArray(Float.self), b.asArray(Float.self))
++            }
++        }
++        let orphan = disk.directory.appendingPathComponent(String(repeating: "a", count: 64) + ".block.safetensors")
++        try Data("abandoned".utf8).write(to: orphan)
++        _ = try store(model)
++        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
++    }
++}
+diff --git a/tests/SwiftLMTests/PromptCacheScopeTests.swift b/tests/SwiftLMTests/PromptCacheScopeTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c8613febf1b9c319efdee5b200604fd22a41bac
+--- /dev/null
++++ b/tests/SwiftLMTests/PromptCacheScopeTests.swift
+@@ -0,0 +1,81 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class PromptCacheScopeTests: XCTestCase {
++    private func salt(_ raw: String) throws -> PromptCacheSalt {
++        try JSONDecoder().decode(PromptCacheSalt.self, from: JSONEncoder().encode(raw))
++    }
++
++    private func layer(_ tokens: [Int]) -> KVCacheSimple {
++        let layer = KVCacheSimple()
++        let values = MLXArray(tokens.map(Float.init), [1, 1, tokens.count, 1])
++        _ = layer.update(keys: values, values: values)
++        return layer
++    }
++
++    func testOnlyCompatibleHistoriesShareBlocksAndEvictionReleasesThem() async throws {
++        let cache = PromptCache(maxEntries: 3)
++        let scope = try await cache.scope(for: salt("tenant A"))
++        let other = try await cache.scope(for: salt("tenant B"))
++        let prefix = Array(0..<PromptCacheBlock.size)
++        let a = prefix + Array(repeating: 1, count: 32)
++        let b = prefix + Array(repeating: 2, count: 32)
++        await cache.save(tokens: a, cache: [layer(a)], scope: scope)
++        await cache.save(tokens: b, cache: [layer(b)], scope: scope)
++        await cache.save(tokens: a, cache: [layer(a)], scope: other)
++        let before = try await cache.report()
++        XCTAssertEqual(before.entries, 3)
++        XCTAssertEqual(before.sharedBlocks, 1)
++        let bytesPerToken = 2 * MemoryLayout<Float>.size
++        XCTAssertEqual(before.retainedTensorBytes, (a.count * 2 + b.count - prefix.count) * bytesPerToken)
++        XCTAssertEqual(before.sharedBytes, prefix.count * 2 * MemoryLayout<Float>.size)
++        let target = KVCacheSimple()
++        let hit = await cache.restore(newTokens: b + [4], into: [target], scope: scope)
++        XCTAssertEqual(hit, b.count)
++        let values = try XCTUnwrap(target.state.first)
++        XCTAssertEqual(values.asArray(Float.self), b.map(Float.init))
++        let partial = KVCacheSimple()
++        let partialHit = await cache.restore(newTokens: Array(prefix.prefix(33)), into: [partial], scope: scope)
++        XCTAssertEqual(partialHit, 33)
++        XCTAssertEqual(partial.offset, 33)
++        let miss = await cache.restore(newTokens: b, into: [KVCacheSimple()])
++        XCTAssertNil(miss)
++        await cache.evict(keepMostRecent: true)
++        let after = try await cache.report()
++        XCTAssertEqual(after.entries, 1)
++        XCTAssertEqual(after.evictions, 2)
++        XCTAssertEqual(after.sharedBlocks, 0)
++        XCTAssertEqual(after.retainedTensorBytes, b.count * bytesPerToken)
++        let retained = await cache.restore(newTokens: b, into: [KVCacheSimple()], scope: scope)
++        XCTAssertEqual(retained, b.count)
++    }
++
++    func testHybridScopesAndClearProtectAgainstLateSaves() async throws {
++        XCTAssertThrowsError(try salt("  "))
++        let cache = PromptCache(maxEntries: 3)
++        let scope = try await cache.scope(for: salt("first"))
++        let other = try await cache.scope(for: salt("second"))
++        let tokens = [5, 6, 7]
++        let recurrent = MambaCache()
++        recurrent.state = [MLXArray.ones([1, 3, 8]), MLXArray.ones([1, 2, 4, 4])]
++        await cache.save(tokens: tokens, cache: [layer(tokens), recurrent], allowRecurrent: true, scope: scope)
++        let fresh: [any KVCache] = [KVCacheSimple(), MambaCache()]
++        let miss = await cache.restoreExactPrefix(newTokens: tokens, limit: 3, into: fresh, scope: other)
++        XCTAssertNil(miss)
++        let hit = await cache.restoreExactPrefix(newTokens: tokens, limit: 3, into: fresh, scope: scope)
++        XCTAssertEqual(hit, 3)
++        let retained = try await cache.report()
++        XCTAssertEqual(retained.retainedTensorBytes, (tokens.count * 2 + 24 + 32) * MemoryLayout<Float>.size)
++        _ = try await cache.report(clear: true)
++        await cache.save(tokens: tokens, cache: [layer(tokens)], scope: scope)
++        let after = try await cache.report()
++        XCTAssertEqual(after.entries, 0)
++        XCTAssertEqual(after.retainedTensorBytes, 0)
++    }
++}
+diff --git a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
+index eec86c5af6ab3f8f97f42486910cebc1b78f9529..5c9049b233f56f63109bd9f98eb816eca73f8589 100644
+--- a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
++++ b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
+@@ -124,7 +124,15 @@ final class QwenVLMPromptCacheTests: XCTestCase {
+ 
+     func testOnlyTheVerifiedClassesAreCacheSafe() throws {
+         XCTAssertTrue(isQwenHybridVLM(try makeTinyModel()))
+-        let subclass = SharpAIInternS2PreviewModel(try tinyConfiguration())
++        let manifest = try JSONDecoder().decode(HadamardQuantizedManifest.self, from: Data("""
++            {
++                "schema_version": 2, "base_model_type": "qwen3_5",
++                "tensor_namespace": "mlx-vlm-qwen3_5", "gdn_activation_layout": "grouped",
++                "quantization": {"bits": 2, "group_size": 32, "mode": "affine"},
++                "modules": [{"path": "model.embed_tokens", "block": 32, "embedding": true}]
++            }
++            """.utf8))
++        let subclass = try PrismHadamardQwen35(tinyConfiguration(), manifest: manifest)
+         XCTAssertFalse(isQwenHybridVLM(subclass), "an unverified subclass must keep skipping")
+     }
+ 
