@@ -22,7 +22,7 @@ jobs:
       - name: Install archive tools
         run: apt-get install --yes --no-install-recommends curl git make
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false

@@ -21,7 +21,7 @@ runs:
   using: composite
   steps:
     - name: Checkout LMD maintenance source
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: agoodkind/lmd
         ref: ${{ inputs.ref }}
