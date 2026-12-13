@@ -67,9 +67,12 @@ final class ChatMemoryEstimateTests: XCTestCase {
     // FP32 attention norms promote the query, key and value projections.
     expect(estimate.kvBits) == 32
     expect(estimate.cacheBytes) == 8_704
-    expect(estimate.prefillBytes) == 5_120
-    expect(estimate.decodeBytes) == 1_280
-    expect(estimate.totalBytes) == 20_304
+    // Each slot converts 288 scale and bias pairs in the block and four at the output.
+    expect(estimate.layerCastBytes) == 2_304
+    expect(estimate.outputCastBytes) == 32
+    expect(estimate.prefillBytes) == 9_728
+    expect(estimate.decodeBytes) == 5_888
+    expect(estimate.totalBytes) == 24_912
     expect(estimate.isLowerBound) == true
   }
 
@@ -77,9 +80,20 @@ final class ChatMemoryEstimateTests: XCTestCase {
     let file = try ggufFile(halfEmbedding: true)
     let estimate = try ChatMemoryEstimate.estimate(ggufAt: file, contextLength: 1)
     // The projection needs a 4 x 32 FP32 copy, four logits and one 32-element input.
-    expect(estimate.prefillBytes) == 656
-    expect(estimate.decodeBytes) == 656
-    expect(estimate.totalBytes) == estimate.modelBytes + estimate.cacheBytes + 656
+    expect(estimate.outputCastBytes) == 512
+    expect(estimate.layerCastBytes) == 2_304
+    expect(estimate.prefillBytes) == 2_960
+    expect(estimate.decodeBytes) == 2_960
+    expect(estimate.totalBytes) == estimate.modelBytes + estimate.cacheBytes + 2_960
+  }
+
+  func testGGUFCastsDenseQueryAndAffineProjectionsOncePerSlot() throws {
+    let file = try ggufFile(halfQuery: true)
+    let estimate = try ChatMemoryEstimate.estimate(ggufAt: file, contextLength: 1)
+    // The 64 x 32 query needs 8,192 bytes. The other matrices use 224 affine groups.
+    expect(estimate.layerCastBytes) == 9_984
+    expect(estimate.outputCastBytes) == 32
+    expect(estimate.decodeBytes) == 10_624
   }
 
   func testGGUFImageUsesMergedPatchesAndPaddedAttentionHeads() throws {
@@ -128,12 +142,13 @@ final class ChatMemoryEstimateTests: XCTestCase {
         ChatMemoryEstimate.EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")))
   }
 
-  private func ggufFile(halfEmbedding: Bool = false) throws -> URL {
+  private func ggufFile(halfEmbedding: Bool = false, halfQuery: Bool = false) throws -> URL {
     let url = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString)
       .appendingPathExtension("gguf")
     var fixture = GGUF()
-    try fixture.make(halfEmbedding: halfEmbedding).write(to: url, options: .withoutOverwriting)
+    let data = fixture.make(halfEmbedding: halfEmbedding, halfQuery: halfQuery)
+    try data.write(to: url, options: .withoutOverwriting)
     addTeardownBlock { try FileManager.default.removeItem(at: url) }
     return url
   }
@@ -386,7 +401,7 @@ extension ChatMemoryEstimateTests {
     private var header = Data("GGUF".utf8)
     private var weights = Data()
 
-    mutating func make(halfEmbedding: Bool) -> Data {
+    mutating func make(halfEmbedding: Bool, halfQuery: Bool) -> Data {
       let parameters: [String: UInt32] = [
         "qwen3.embedding_length": 32, "qwen3.feed_forward_length": 32,
         "qwen3.attention.head_count": 2, "qwen3.attention.head_count_kv": 1,
@@ -423,7 +438,7 @@ extension ChatMemoryEstimateTests {
       for key in ["attn_norm", "attn_q_norm", "attn_k_norm", "ffn_norm"] {
         tensor("blk.0.\(key)")
       }
-      tensor("blk.0.attn_q", rows: 64)
+      tensor("blk.0.attn_q", rows: 64, half: halfQuery)
       tensor("blk.0.attn_output", rows: 32, width: 64)
       for key in ["attn_k", "attn_v", "ffn_gate", "ffn_up", "ffn_down"] {
         tensor("blk.0.\(key)", rows: 32)

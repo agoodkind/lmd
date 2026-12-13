@@ -11,6 +11,18 @@ import AppLogger
 private let log = AppLogger.logger(category: "ChatMemoryCosts")
 
 extension ChatMemoryEstimate {
+  public enum EstimationError: Error, Equatable, CustomStringConvertible, Sendable {
+    case invalid(String)
+    case unsupported(String)
+
+    public var description: String {
+      switch self {
+      case .invalid(let reason): "Invalid chat memory estimate input. \(reason)"
+      case .unsupported(let reason): "Unsupported chat memory estimate. \(reason)"
+      }
+    }
+  }
+
   enum Limits {
     static let cacheStep: Int64 = 256
     static let fullAttentionInterval: Int64 = 4
