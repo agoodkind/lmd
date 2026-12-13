@@ -31,13 +31,15 @@ enum HostMemory {
     return BackendStats(
       rssBytes: rss,
       gpuActiveBytes: Int64(snapshot.activeMemory),
-      gpuCacheBytes: Int64(snapshot.cacheMemory)
+      gpuCacheBytes: Int64(snapshot.cacheMemory),
+      allocator: .init(
+        peakBytes: Int64(snapshot.peakMemory),
+        loadPeakBytes: nil,
+        limitBytes: Int64(MLX.Memory.memoryLimit))
     )
   }
 
-  /// Resident set size for a child process. GPU bytes are intentionally zero
-  /// because the helper cannot read another process's MLX allocator snapshot.
-  static func childProcessStats(processID: pid_t) -> BackendStats {
+  static func childProcessRSS(processID: pid_t) throws -> Int64 {
     var info = proc_taskinfo()
     let expectedSize = Int32(MemoryLayout<proc_taskinfo>.size)
     let readSize = proc_pidinfo(
@@ -47,7 +49,7 @@ enum HostMemory {
       &info,
       expectedSize
     )
-    let rss = readSize == expectedSize ? Int64(info.pti_resident_size) : 0
-    return BackendStats(rssBytes: rss, gpuActiveBytes: 0, gpuCacheBytes: 0)
+    guard readSize == expectedSize else { throw CocoaError(.fileReadUnknown) }
+    return Int64(info.pti_resident_size)
   }
 }

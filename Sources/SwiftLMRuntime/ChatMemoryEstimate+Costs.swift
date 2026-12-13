@@ -1,0 +1,113 @@
+//
+//  ChatMemoryEstimate+Costs.swift
+//  SwiftLMRuntime
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+
+private let log = AppLogger.logger(category: "ChatMemoryCosts")
+
+extension ChatMemoryEstimate {
+  enum Limits {
+    static let cacheStep: Int64 = 256
+    static let fullAttentionInterval: Int64 = 4
+    static let defaultPrefill = 512
+    static let halfBytes: Int64 = 2
+    static let floatBytes: Int64 = 4
+    static let bitsPerByte: Int64 = 8
+    static let pair: Int64 = 2
+    static let defaultGroup: Int64 = 64
+    static let smallGroup: Int64 = 32
+    static let fourBits = 4
+    static let eightBits = 8
+    static let groupSizes = [defaultGroup, smallGroup]
+    static let affineBits = [fourBits, eightBits]
+  }
+
+  struct Layout {
+    let attention: Int64
+    let index: Int64
+    let fixed: Int64
+    var linearWidth: Int64 = 0
+  }
+
+  struct Costs {
+    let cache: Int64
+    let prefill: Int64
+    let decode: Int64
+    var capture: Int64 = 0
+    var snapshots: SnapshotCosts?
+
+    func workspace(slots: Int64, draft: Costs?) throws -> (prefill: Int64, decode: Int64) {
+      // The draft projects target features before trimming its context window.
+      let packed = slots > 1 ? capture : 0
+      let projecting = try sum(packed, draft?.prefill ?? 0)
+      let preparing = try product(slots, sum(capture, max(prefill, projecting)))
+      let generating = try product(slots, max(decode, draft?.decode ?? 0))
+      return (preparing, generating)
+    }
+
+    func retainedBytes(entries: Int) throws -> SnapshotCosts? {
+      guard let snapshots else { return nil }
+      guard entries > 0 else { throw EstimationError.invalid("Use a positive prompt cache size.") }
+      let scaled = try snapshots.scaled(by: Int64(entries))
+      let total = try scaled.total
+      log.debug(
+        "memory.prompt_snapshots_estimated entries=\(entries, privacy: .public) bytes=\(total, privacy: .public)"
+      )
+      return scaled
+    }
+  }
+
+  struct SnapshotCosts {
+    let prompt: Int64
+    let history: Int64
+    var total: Int64 { get throws { try sum(prompt, history) } }
+
+    private init(prompt: Int64, history: Int64) {
+      self.prompt = prompt
+      self.history = history
+    }
+
+    init(tokens: Int64, row: Int64, recurrent: Int64) throws {
+      guard tokens > 1 else {
+        self.init(prompt: 0, history: 0)
+        return
+      }
+      // SwiftLM keeps up to four earlier recurrent states and one complete reply page.
+      let checkpoints: Int64 = 4
+      let page: Int64 = 32
+      let promptBytes = try sum(recurrent, product(tokens - 1, row))
+      let lastPromptPosition = tokens - 1
+      let earlier = try product(min(checkpoints, lastPromptPosition - 1), recurrent)
+      let end = tokens - tokens % page
+      let reply = try end > 0 ? sum(recurrent, recurrent, product(end, row)) : 0
+      // The reply shares all prompt rows. Reserve only the additional bytes.
+      let extra = max(0, reply - promptBytes)
+      self.init(prompt: promptBytes, history: try sum(earlier, extra))
+    }
+
+    func scaled(by entries: Int64) throws -> Self {
+      try Self(prompt: product(entries, prompt), history: product(entries, history))
+    }
+  }
+
+  static func product(_ factors: Int64...) throws -> Int64 {
+    try factors.reduce(1) { partial, factor in
+      let (value, overflow) = partial.multipliedReportingOverflow(by: factor)
+      guard !overflow else { throw EstimationError.invalid("Tensor size exceeds Int64.") }
+      return value
+    }
+  }
+
+  static func sum(_ parts: Int64...) throws -> Int64 {
+    try parts.reduce(0) { partial, part in
+      let (value, overflow) = partial.addingReportingOverflow(part)
+      guard !overflow else { throw EstimationError.invalid("Memory total exceeds Int64.") }
+      return value
+    }
+  }
+}
