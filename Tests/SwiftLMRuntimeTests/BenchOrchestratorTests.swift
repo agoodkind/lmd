@@ -13,12 +13,13 @@ import XCTest
 
 @testable import SwiftLMRuntime
 
-private final class FakeBackend: BenchBackend, @unchecked Sendable {
+private final class FakeBackend: MeasuredBenchBackend, @unchecked Sendable {
   struct Call: Equatable {
     let model: String
     let variant: String
     let prompt: String
   }
+
   var loaded: [String] = []
   var calls: [Call] = []
   var failModelID: String?
@@ -28,7 +29,7 @@ private final class FakeBackend: BenchBackend, @unchecked Sendable {
 
   func loadIfNeeded(_ model: BenchModelSpec) throws {
     try syncQ.sync {
-      if let f = failModelID, f == model.id {
+      if failModelID == model.id {
         throw NSError(domain: "fake", code: 1)
       }
       loaded.append(model.id)
@@ -36,18 +37,31 @@ private final class FakeBackend: BenchBackend, @unchecked Sendable {
   }
 
   func runChat(
+    model _: BenchModelSpec,
+    variant _: BenchVariant,
+    systemPrompt _: String,
+    userContent _: String,
+    timeout _: TimeInterval
+  ) throws -> Data {
+    fail("The orchestrator skipped the measured request.")
+    throw URLError(.unsupportedURL)
+  }
+
+  func runMeasuredChat(
     model: BenchModelSpec,
     variant: BenchVariant,
     systemPrompt: String,
     userContent _: String,
     timeout _: TimeInterval
   ) async throws -> BenchChatResult {
+    let prefixLength = 16
+    let failureCode = 2
     let shouldFail = syncQ.sync { () -> Bool in
       calls.append(
         Call(
           model: model.id,
           variant: variant.name,
-          prompt: String(systemPrompt.prefix(16))
+          prompt: String(systemPrompt.prefix(prefixLength))
         ))
       if let pattern = failCellPattern {
         return systemPrompt.contains(pattern)
@@ -56,7 +70,7 @@ private final class FakeBackend: BenchBackend, @unchecked Sendable {
     }
     await beforeReply?(systemPrompt)
     if shouldFail {
-      throw NSError(domain: "fake", code: 2)
+      throw NSError(domain: "fake", code: failureCode)
     }
     return BenchChatResult(
       response: Data(#"{"ok": true}"#.utf8),
@@ -71,16 +85,17 @@ private final class FakeBackend: BenchBackend, @unchecked Sendable {
     )
   }
 
-  func unload(_: BenchModelSpec) {}
+  func unload(_: BenchModelSpec) {
+    // The fake does not start a server.
+  }
 }
 
 final class BenchOrchestratorTests: XCTestCase {
-  private var tempDir: URL!
+  private let tempDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("bench-orch-\(UUID().uuidString)")
 
   override func setUpWithError() throws {
     try super.setUpWithError()
-    tempDir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("bench-orch-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
   }
 
@@ -98,8 +113,8 @@ final class BenchOrchestratorTests: XCTestCase {
     let pd = tempDir.appendingPathComponent("prompts")
     let rd = tempDir.appendingPathComponent("results")
     try FileManager.default.createDirectory(at: pd, withIntermediateDirectories: true)
-    for p in prompts {
-      try Data(p.body.utf8).write(to: pd.appendingPathComponent(p.name))
+    for prompt in prompts {
+      try Data(prompt.body.utf8).write(to: pd.appendingPathComponent(prompt.name))
     }
     return BenchConfig(
       promptsDir: pd.path,
@@ -277,6 +292,12 @@ final class BenchOrchestratorTests: XCTestCase {
       now: { now.withLock { $0 } },
       events: { event in events.withLock { $0.append(event) } }
     )
+    let summary = Mutex<BenchModelMetrics?>(nil)
+    runner.measurements = { measurement in
+      if case .modelFinished(_, let metrics) = measurement {
+        summary.withLock { $0 = metrics }
+      }
+    }
     async let counts = runner.run()
     var iterator = requests.makeAsyncIterator()
     guard let first = await iterator.next(), let second = await iterator.next() else {
@@ -305,16 +326,10 @@ final class BenchOrchestratorTests: XCTestCase {
     let result = await counts
     expect(result.completed) == limit
     expect(result.failed) == 1
-    let summary = try XCTUnwrap(
-      events.withLock { recorded in
-        recorded.compactMap { event -> BenchModelMetrics? in
-          guard case .modelFinished(_, let metrics) = event else { return nil }
-          return metrics
-        }.first
-      })
-    expect(summary.completionTokens) == limit
-    expect(summary.elapsedSeconds) == duration
-    expect(summary.outputTokensPerSecond) == Double(limit) / duration
+    let metrics = try XCTUnwrap(summary.withLock { $0 })
+    expect(metrics.completionTokens) == limit
+    expect(metrics.elapsedSeconds) == duration
+    expect(metrics.outputTokensPerSecond) == Double(limit) / duration
   }
 
   func testNonPositiveParallelismFailsBeforeLoading() async throws {
