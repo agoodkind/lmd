@@ -62,9 +62,11 @@ final class EngineRoutesTests: XCTestCase {
 
   private struct Usage: Decodable {
     let promptTokens: Int
+    let completionTokens: Int
 
     enum CodingKeys: String, CodingKey {
       case promptTokens = "prompt_tokens"
+      case completionTokens = "completion_tokens"
     }
   }
 
@@ -138,6 +140,58 @@ final class EngineRoutesTests: XCTestCase {
       expect(rejection.error.type) == "invalid_request_error"
       expect(rejection.error.message).to(contain("{}"))
     }
+  }
+
+  func testRepeatedParallelBatchesFinishEveryRequest() async throws {
+    let base = try localDaemon()
+    let environment = ProcessInfo.processInfo.environment
+    guard environment["LMD_TEST_HUB_SERVICE"]?.hasPrefix("io.goodkind.lmd.control.test") == true,
+      environment["LMD_TEST_BATCH_MODEL"] == "fixture/utf17"
+    else {
+      throw XCTSkip("Use the isolated eight-slot broker with LMD_TEST_BATCH_MODEL=fixture/utf17.")
+    }
+    let slots = 8
+    let alias = "batch-\(UUID().uuidString.lowercased())"
+    let load = ModelLoadRequest(
+      model: "fixture/utf17", identifier: alias, chat: ChatLoadOptions(parallel: slots))
+    let _: ModelLoadResponse = try await request(
+      base, "/api/v1/models/load", body: JSONEncoder().encode(load), status: 202)
+    do {
+      let configuration = URLSessionConfiguration.ephemeral
+      configuration.httpMaximumConnectionsPerHost = slots
+      let session = URLSession(configuration: configuration)
+      defer { session.invalidateAndCancel() }
+      let url = try XCTUnwrap(URL(string: "/v1/chat/completions", relativeTo: base)?.absoluteURL)
+      for _ in 0..<3 {
+        try await withThrowingTaskGroup(of: Int.self) { group in
+          for _ in 0..<slots {
+            group.addTask {
+              var call = URLRequest(url: url)
+              call.httpMethod = "POST"
+              call.setValue("application/json", forHTTPHeaderField: "Content-Type")
+              call.httpBody = Data(
+                """
+                {"model":"\(alias)","messages":[{"role":"user","content":"Hello"}],
+                 "max_tokens":128,"ignore_eos":true,"temperature":0,"cache_salt":"\(UUID())"}
+                """.utf8)
+              let (data, response) = try await session.data(for: call)
+              let http = try XCTUnwrap(response as? HTTPURLResponse)
+              guard http.statusCode == 200 else {
+                throw UnexpectedStatus(path: url.path, expected: 200, actual: http.statusCode)
+              }
+              return try JSONDecoder().decode(Chat.self, from: data).usage.completionTokens
+            }
+          }
+          for try await count in group {
+            expect(count) == 128
+          }
+        }
+      }
+    } catch {
+      try await unload(base, alias: alias)
+      throw error
+    }
+    try await unload(base, alias: alias)
   }
 
   func testReleaseAndAliasReloadKeepDenseModelConfigurationAndDiskCache() async throws {
