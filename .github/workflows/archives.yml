@@ -30,5 +30,7 @@ jobs:
       - name: Apply and verify the patches for each upstream archive
         run: make -f Tools/prepare-sources/prepare.mk prepare-sources
 
+      # Confirm that Make skips source preparation when inputs have not changed,
+      # because other CI jobs do not test the incremental skip rule in prepare.mk.
       - name: Verify that a repeat build skips source preparation
         run: make -f Tools/prepare-sources/prepare.mk --question Products/Patched/inputs

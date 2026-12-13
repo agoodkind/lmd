@@ -1,7 +1,7 @@
 diff --git a/Package.swift b/Package.swift
 --- a/Package.swift
 +++ b/Package.swift
-@@ -64,20 +64,11 @@
+@@ -64,21 +64,20 @@
          .default(enabledTraits: ["FoundationModelsIntegration"]),
      ],
      dependencies: [
@@ -20,11 +20,20 @@ diff --git a/Package.swift b/Package.swift
 -            url: "https://github.com/agoodkind/mlx-swift.git",
 -            revision: "786724757aa480f049d3a913c59da7e0e61ad5dc"),
 -
-+        // WARNING: Keep LMD's local, patched copy of mlx-swift.
-+        // LMD and SwiftLM must use the same sources for Swift code and Metal kernels.
-+        // LMD's patches add MLXFast.turboQuantEncode, MLXFast.turboDecodeK and
-+        // MLXFast.turboDecodeV for TurboKV compression. SSD streaming depends on
-+        // MLXFast.preadInto and MLXFast.prefault.
++        // ── Dependency Update Flow ────────────────────────────────────────────────
++        // ml-explore/mlx-swift archive  →  patches/mlx-swift/*  →  ../mlx-swift
++        //
++        // LMD's patches add custom Metal operations that ml-explore/mlx-swift does
++        // not provide:
++        //   MLXFast.turboDecodeK/V, turboQuantEncode  (TurboKV compression)
++        //   MLXFast.preadInto, prefault               (SSD streaming)
++        // Keep the local patched ../mlx-swift package instead of ml-explore/mlx-swift.
++        //
++        // LMD's patch catalog (patches/manifest.json) pins the upstream archive and
++        // patches. LMD, mlx-swift-lm, and SwiftLM must compile the same local copy
++        // for Swift code and Metal kernels.
++        // ─────────────────────────────────────────────────────────────────────────
 +        .package(path: "../mlx-swift"),
          .package(url: "https://github.com/swiftlang/swift-syntax.git", "600.0.0" ..< "604.0.0"),
          .package(
+             url: "https://github.com/huggingface/swift-transformers.git",

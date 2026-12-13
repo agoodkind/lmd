@@ -9,8 +9,10 @@
 
 import Foundation
 
-// SwiftPM resolves the development tools against LMD itself. Prepare the local
-// packages before resolving that graph, using only the Swift standard toolchain.
+// SwiftPM resolves Tools/Package.swift against the root LMD package, which
+// depends on the local patched packages under Products/Patched/SwiftLM. This
+// script uses only the Swift standard toolchain so Make can prepare those local
+// packages before SwiftPM resolves the development tool package graph.
 #if canImport(CryptoKit)
   import CryptoKit
 #endif
@@ -137,8 +139,9 @@ func replay(
   try run("tar", ["-xzf", input.path, "--strip-components=1"], in: directory)
   try run("git", ["init", "--quiet", "--object-format=sha1"], in: directory)
   try run("git", ["add", "--force", "--all"], in: directory)
-  // GitHub archives omit submodule commit IDs. Restore the index entries
-  // before applying patches that replace them with sources or other gitlinks.
+  // GitHub source archives omit submodule commit entries. Restore each recorded
+  // gitlink in the temporary Git index before applying patches that modify or
+  // replace those submodule paths.
   for (path, commit) in source.archiveGitlinks {
     try run(
       "git", ["update-index", "--add", "--cacheinfo", "160000,\(commit),\(path)"], in: directory)
@@ -186,7 +189,8 @@ func prepare() throws {
       files.fileExists(atPath: destination.appendingPathComponent(path + "/Package.swift").path)
     })
   {
-    // Make can request a recheck after a checkout that changed only file timestamps.
+    // Update the stamp file modification time when the inputs still match so Make
+    // skips preparation on subsequent builds after a checkout updates file timestamps.
     try key.write(to: stamp, atomically: true, encoding: .utf8)
     return
   }

@@ -24,8 +24,10 @@ SWIFT_MK_OWN_RUN := 1
 # test-integration, smoke, preflight). That replaces the old swift-mk preflight
 # rail, whose `xcrun --find metal` check false-passed when the binary was present
 # but the toolchain component was not.
-# Read only the patch rules here. A second bootstrap can replace the active
-# swift-makefile installation and delete its record of the last build.
+# Run only the patch rules here instead of invoking the root Makefile.
+# Running the root Makefile inside SWIFT_GENERATE_CMD triggers bootstrap.mk
+# a second time, which can replace the active swift-makefile installation
+# and delete its record of the previous build.
 PATCH_RULES := Tools/prepare-sources/prepare.mk
 SWIFT_GENERATE_CMD = $(MAKE) --no-print-directory -f $(PATCH_RULES) prepare-sources
 SWIFT_BUILD_CMD = $(LMD_DEV) build $(CONFIG)
@@ -70,8 +72,15 @@ include bootstrap.mk
 include $(PATCH_RULES)
 preflight clean: $(PATCH_STAMP)
 
-# swift-mk checks Swift files automatically. Include the catalog because it
-# records the patch checksums and selects the code that LMD compiles.
+# When swift-mk runs build, test, or check, it checks LMD's Swift source
+# files to decide whether a repeat build can skip compilation. Those Swift
+# source checks do not inspect patches/manifest.json or the patch files
+# under patches/, even though the patch catalog selects the upstream
+# archive revisions and local changes that LMD compiles. Adding
+# $(PATCH_STAMP) to SWIFT_MK_FRESH_INPUTS and the Git object hash of
+# patches/manifest.json to SWIFT_MK_FRESH_CONFIG_KEY forces Make to rebuild
+# whenever the patch catalog changes or source preparation updates
+# Products/Patched/inputs, while unchanged builds still skip compilation.
 SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
 SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 

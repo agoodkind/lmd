@@ -11,6 +11,11 @@
         "Source/Cmlx/mlx-c": "ebc88f10caa1b625e6b581437a8dea6df8a70085"
       },
       "build_profile": "core-runtime-7867247",
+      "build_patch": {
+        "path": "mlx-swift/local-warning.patch",
+        "sha256": "676bb3beba3ced4bf0f20767b9571243cf9a615694dc800f22e2894905c8e772",
+        "expected_tree": "9b11665218efbf2f2cf12b0c6d6d5e46e3092130"
+      },
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
       "expected_tree": "9651c3c3bc6592a760502e544e95d94b00e9c2b1",
       "patches": [
@@ -71,8 +76,8 @@
       "build_profile": "library-runtime-60054f7",
       "build_patch": {
         "path": "mlx-swift-lm/local-core.patch",
-        "sha256": "bb89a0ec403dfd266e417182b8c6c662ac6b96f9da8724fe5a229b984a7bd219",
-        "expected_tree": "72f6d3bdd5f7446dc449f2702afb4b4bb57229a0"
+        "sha256": "b88c188f2b33e97335271743e8467100cf588a0d918f324ae725da99945ff7a7",
+        "expected_tree": "7f403a3a54e08a451016d9062cd43467512c1ca9"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
       "expected_tree": "dc3911b172670931b8ce8e302bd94374547839bc",
@@ -135,6 +140,11 @@
         "mlx-swift-lm": "0573f021d0a87bd5da5913911aab185d7771bd56"
       },
       "build_profile": "swiftlm-runtime-4cc594d",
+      "build_patch": {
+        "path": "SwiftLM/local-dependencies.patch",
+        "sha256": "eac6aef66978b062c32bfdfdf99157e9ad1b584579ffad771b449969b0b72bf2",
+        "expected_tree": "334d0b23cb9c9965ad6a5a63053dda8b17ed0ca4"
+      },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
       "expected_tree": "9c8aef10b38ef4d507b462791e6284abfe431299",
       "patches": [
