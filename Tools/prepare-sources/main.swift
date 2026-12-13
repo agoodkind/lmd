@@ -248,6 +248,7 @@ func prepare() throws {
     return
   }
   try files.createDirectory(at: cache, withIntermediateDirectories: true)
+  try files.createDirectory(at: products, withIntermediateDirectories: true)
   let scratch = products.appendingPathComponent("prepare-\(UUID().uuidString)")
   try files.createDirectory(at: scratch, withIntermediateDirectories: false)
   defer {
