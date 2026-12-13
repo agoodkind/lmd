@@ -94,12 +94,12 @@
         "mlx-swift-lm": "d99ccfa86c8ef516c299df16a5fc498ac85f00a5"
       },
       "build_patch": {
-        "expected_tree": "0f4d9cdc2569a92ab1087cdad2798eb0ec468d6d",
+        "expected_tree": "84dcea6a515e2a139938ad1fbe819d9071012ec2",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "7f5014d82bf923910f25a5dfe9e7ebcef0afd021",
+      "expected_tree": "1373111480045ee48ece76524e95bf70013fd217",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -140,6 +140,11 @@
           "path": "SwiftLM/0008-serving.patch",
           "sha256": "3f3ebd2671f24acc58a6141967b9ce35fc5c242d64672622f6d7329864646849",
           "expected_tree": "7f5014d82bf923910f25a5dfe9e7ebcef0afd021"
+        },
+        {
+          "path": "SwiftLM/0009-speech.patch",
+          "sha256": "ee75b61a57188823423c1dd516001a100124b5a3e5e1879547a958d7f41e9ee8",
+          "expected_tree": "1373111480045ee48ece76524e95bf70013fd217"
         }
       ],
       "profiles": []
