@@ -137,6 +137,9 @@ private final class SessionHandler: @unchecked Sendable {
     case .preload(let request):
       return runBlockingResponse { try await self.preload(request: request) }
 
+    case let .promptCache(model, clear):
+      return runBlockingResponse { await self.state.cacheReply(model: model, clear: clear) }
+
     case .unload(let request):
       return runBlockingResponse { try await self.unload(request: request) }
 
@@ -147,7 +150,15 @@ private final class SessionHandler: @unchecked Sendable {
       return runBlockingResponse { try await self.metrics() }
 
     case .pullStart(let slug):
-      return runBlockingResponse { await self.pullStart(slug: slug) }
+      return runBlockingResponse { await self.pullStart(slug: slug, selection: HubSelection()) }
+    case let .pullSelected(slug, selection):
+      return runBlockingResponse { await self.pullStart(slug: slug, selection: selection) }
+    case let .searchHub(query, format, draftsOnly, limit):
+      return runBlockingResponse {
+        let matches = try await self.state.downloadCoordinator.search(
+          query: query, format: format, draftsOnly: draftsOnly, limit: limit)
+        return .hubMatches(matches)
+      }
     case .events:
       startEvents()
       return .ok
@@ -187,11 +198,11 @@ private final class SessionHandler: @unchecked Sendable {
     }
   }
 
-  private func pullStart(slug: String) async -> BrokerResponse {
+  private func pullStart(slug: String, selection: HubSelection) async -> BrokerResponse {
     if let reason = await state.router.powerPauseReason() {
       return .error(brokerServicePausedError(reason: reason))
     }
-    startPull(slug: slug)
+    startPull(slug: slug, selection: selection)
     return .ok
   }
 
@@ -338,18 +349,18 @@ private final class SessionHandler: @unchecked Sendable {
 
   // MARK: - Streaming pull
 
-  private func startPull(slug: String) {
+  private func startPull(slug: String, selection: HubSelection) {
     let session = queue.sync { self.session }
     guard let session else {
       log.fault("xpc.pull_no_session slug=\(slug, privacy: .public)")
       return
     }
     state.settings.continueRequest { [self] in
-      await sendPullEvents(slug: slug, session: session)
+      await sendPullEvents(slug: slug, selection: selection, session: session)
     }
   }
 
-  private func sendPullEvents(slug: String, session: XPCSession) async {
+  private func sendPullEvents(slug: String, selection: HubSelection, session: XPCSession) async {
     let intervalState = signposter.beginInterval(
       "xpc.pull",
       id: signposter.makeSignpostID(),
@@ -359,7 +370,8 @@ private final class SessionHandler: @unchecked Sendable {
     log.notice("xpc.pull_started slug=\(slug, privacy: .public)")
     var destination: String?
     do {
-      let stream = state.downloadCoordinator.start(slug: slug)
+      let stream = state.downloadCoordinator.start(
+        slug: slug, selection: selection, onCompletion: state.refreshCatalog)
       for try await event in stream {
         switch event {
         case .started(let eventSlug, let eventDestination):

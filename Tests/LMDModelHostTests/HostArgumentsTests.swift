@@ -32,6 +32,27 @@ final class HostArgumentsTests: XCTestCase {
     expect(args?.videoSamplingFPS) == 2.0
   }
 
+  func testChatOptionsSurviveHostParsing() throws {
+    let base = ["--model", "/a", "--kind", "chat", "--host-service", "svc", "--chat-options"]
+    let options = #"{"draft_model":"/tiny draft","prefill_size":64}"#
+    let args = try XCTUnwrap(HostArguments.parse(base + [options]))
+    expect(args.chatOptions?.swiftLMArguments(for: args.modelPath)) == [
+      "--draft-model", "/tiny draft", "--prefill-size", "64",
+    ]
+    expect(HostArguments.parse(base + ["invalid"])) == nil
+  }
+
+  func testFlushesShortEventsBeforeStreamEnds() {
+    var boundary = ChatStreamBoundary()
+    let first = "data: a\r\n\r\n"
+    let second = "data: b\n\n"
+    let stream = (first + second + "data: c").utf8
+    let positions = stream.enumerated().compactMap { offset, byte in
+      boundary.consumed(byte) ? offset + 1 : nil
+    }
+    expect(positions) == [first.utf8.count, first.utf8.count + second.utf8.count]
+  }
+
   func testParsesChatSwiftLMFields() {
     let args = HostArguments.parse([
       "--model", "/models/qwen",

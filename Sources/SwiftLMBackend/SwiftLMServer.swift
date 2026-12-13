@@ -9,6 +9,7 @@
 import AppLogger
 import Darwin
 import Foundation
+import SwiftLMCore
 
 private let log = AppLogger.logger(category: "SwiftLMServer")
 
@@ -76,6 +77,7 @@ public final class SwiftLMServer {
   public let thinking: Bool
   /// Optional sliding-window context size. `nil` uses the model default.
   public let contextSize: Int?
+  public let chatOptions: ChatLoadOptions?
 
   public let config: SwiftLMServerConfig
 
@@ -97,11 +99,13 @@ public final class SwiftLMServer {
     thinking: Bool = false,
     contextSize: Int? = nil,
     config: SwiftLMServerConfig,
+    chatOptions: ChatLoadOptions? = nil,
     log: @escaping @Sendable (String) -> Void = { _ in }
   ) {
     self.model = model
     self.thinking = thinking
     self.contextSize = contextSize
+    self.chatOptions = chatOptions
     self.config = config
     self.logSink = log
   }
@@ -131,6 +135,9 @@ public final class SwiftLMServer {
     if let ctx = contextSize {
       args.append("--ctx-size")
       args.append("\(ctx)")
+    }
+    if let chatOptions {
+      args += chatOptions.swiftLMArguments(for: model)
     }
     p.arguments = args
 

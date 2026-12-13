@@ -41,6 +41,63 @@ final class FramesTests: XCTestCase {
     }
   }
 
+  func testMeasuredFootprintDoesNotAddUnifiedMemoryTwice() throws {
+    let stats = BackendStats(
+      rssBytes: 4_096,
+      gpuActiveBytes: 2_048,
+      gpuCacheBytes: 512,
+      allocator: .init(peakBytes: 8_192, loadPeakBytes: 4_096, limitBytes: 16_384))
+    expect(stats.footprintBytes) == 4_096
+    let frame = try roundTrip(stats.frame)
+    guard case let .stats(_, active, cache, snapshot) = frame else {
+      fail("Expected the measured model memory.")
+      return
+    }
+    expect(active) == 2_048
+    expect(cache) == 512
+    expect(snapshot?.peakBytes) == 8_192
+    expect(snapshot?.loadPeakBytes) == 4_096
+    expect(snapshot?.reasoning) == nil
+  }
+
+  func testLegacyMemoryFrameAndSnapshotDecodeWithoutReasoning() throws {
+    let frame = Data(#"{"stats":{"rssBytes":100,"gpuActiveBytes":42,"gpuCacheBytes":7}}"#.utf8)
+    let snapshot = Data(#"{"rss_bytes":100,"gpu_active_bytes":42,"gpu_cache_bytes":7}"#.utf8)
+    let decoder = JSONDecoder()
+    let stats = try decoder.decode(BackendStats.self, from: snapshot)
+    expect(stats.reasoning) == nil
+    expect(try decoder.decode(BackendFrame.self, from: frame)) == stats.frame
+  }
+
+  func testReasoningDistinguishesDisabledAndUnmeasuredTemplates() throws {
+    struct WireValue: Decodable {
+      let thinks: Bool
+    }
+    let disabled = BackendReasoning(
+      efforts: ["low", "high"],
+      defaultEffort: "off",
+      aliases: ["minimal": "low"],
+      thinks: .init(rawValue: false))
+    let wire = try JSONEncoder().encode(disabled)
+    expect(try JSONDecoder().decode(WireValue.self, from: wire).thinks) == false
+    let unmeasured = Data(#"{"efforts":[],"aliases":{},"default":null,"forced":null}"#.utf8)
+    let unknown = try JSONDecoder().decode(BackendReasoning.self, from: unmeasured)
+    expect(unknown.thinks) == nil
+    for reading in [disabled, unknown] {
+      let stats = BackendStats(
+        rssBytes: 100,
+        gpuActiveBytes: 42,
+        gpuCacheBytes: 7,
+        allocator: .init(peakBytes: 70, loadPeakBytes: 60, limitBytes: 120, reasoning: reading))
+      expect(try self.roundTrip(stats)) == stats
+      guard case let .stats(_, _, _, result) = try roundTrip(stats.frame) else {
+        fail("Expected a stats frame with template capabilities.")
+        return
+      }
+      expect(result?.reasoning) == reading
+    }
+  }
+
   func testThrottleLevelRoundTrips() throws {
     for level in [ThrottleLevel.none, .mild, .hard] {
       expect(try self.roundTrip(level)) == level
@@ -55,6 +112,8 @@ final class FramesTests: XCTestCase {
   }
 
   func testHostInboundControlRoundTrips() throws {
+    let cancel = HostInbound.control(.cancel(UUID()))
+    expect(try self.roundTrip(cancel)) == cancel
     for level in [ThrottleLevel.none, .mild, .hard] {
       let inbound = HostInbound.control(.applyPowerThrottle(level))
       expect(try self.roundTrip(inbound)) == inbound

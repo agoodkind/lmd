@@ -17,6 +17,47 @@ import SwiftLMRuntime
 import XCTest
 
 final class EmbeddingsRouteTests: XCTestCase {
+  func testModelLookupAgainstRunningBroker() async throws {
+    guard let base = ProcessInfo.processInfo.environment["LMD_TEST_BASE_URL"], !base.isEmpty else {
+      throw XCTSkip("Run make test-integration with the launchd test daemon.")
+    }
+    let prefix = "\(base)/v1/models"
+    let (missingStatus, missingBody) = await httpGet(url: "\(prefix)/missing/\(UUID())")
+    struct Failure: Decodable {
+      struct Detail: Decodable {
+        let code: String
+      }
+
+      let error: Detail
+    }
+    struct Entry: Decodable, Equatable {
+      let id: String
+      let object: String
+      let kind: String
+    }
+    struct Catalog: Decodable {
+      let data: [Entry]
+    }
+    let decoder = JSONDecoder()
+    expect(missingStatus) == 404
+    let missing = try decoder.decode(Failure.self, from: missingBody)
+    expect(missing.error.code) == "model_not_found"
+    let (status, body) = await httpGet(url: prefix)
+    expect(status) == 200
+    let catalog = try decoder.decode(Catalog.self, from: body)
+    guard let model = catalog.data.first else {
+      throw XCTSkip("The test daemon needs a model on disk for a successful lookup.")
+    }
+    let encoded = try XCTUnwrap(
+      model.id.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+    for path in [model.id, encoded] {
+      let (detailStatus, data) = await httpGet(url: "\(prefix)/\(path)")
+      expect(detailStatus) == 200
+      let entry = try decoder.decode(Entry.self, from: data)
+      expect(entry) == model
+    }
+  }
+
   func testEmbeddingsBatchAgainstRunningBroker() async throws {
     guard let base = ProcessInfo.processInfo.environment["LMD_TEST_BASE_URL"],
       !base.isEmpty

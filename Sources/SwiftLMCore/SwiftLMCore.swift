@@ -15,3 +15,147 @@ import Foundation
 public enum SwiftLMCore {
   public static let version = "0.1.0"
 }
+
+// MARK: - ChatLoadOptions
+
+/// The broker resolves a local draft identifier to its directory before launching SwiftLM.
+public struct ChatLoadOptions: Codable, Equatable, Sendable {
+  public enum Speculation: String, Codable, Sendable {
+    case dflash2
+    case mtp
+    case standard
+  }
+
+  public enum PrefillBackend: String, Codable, Sendable {
+    case coreML = "coreml"
+    case mlx
+  }
+
+  public let prefillBackend: PrefillBackend?
+  public let languageOnly: Bool
+  public var draftModel: String?
+  public let speculation: Speculation?
+  public let turboKV: Bool
+  public let promptCacheDiskMB: Int?
+  public let promptCacheEntries: Int?
+  public let prefillSize: Int?
+  public let parallel: Int?
+  public let memoryLimitMB: Int?
+  public let defaultReasoningEffort: ReasoningEffort?
+  public let reasoningEffort: ReasoningEffort?
+
+  public init(
+    prefillBackend: PrefillBackend? = nil,
+    languageOnly: Bool = false,
+    draftModel: String? = nil,
+    speculation: Speculation? = nil,
+    turboKV: Bool = false,
+    promptCacheDiskMB: Int? = nil,
+    promptCacheEntries: Int? = nil,
+    prefillSize: Int? = nil,
+    parallel: Int? = nil,
+    memoryLimitMB: Int? = nil,
+    defaultReasoningEffort: ReasoningEffort? = nil,
+    reasoningEffort: ReasoningEffort? = nil
+  ) {
+    self.prefillBackend = prefillBackend
+    self.languageOnly = languageOnly
+    self.draftModel = draftModel
+    self.speculation = speculation
+    self.turboKV = turboKV
+    self.promptCacheDiskMB = promptCacheDiskMB
+    self.promptCacheEntries = promptCacheEntries
+    self.prefillSize = prefillSize
+    self.parallel = parallel
+    self.memoryLimitMB = memoryLimitMB
+    self.defaultReasoningEffort = defaultReasoningEffort
+    self.reasoningEffort = reasoningEffort
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case prefillBackend = "prefill_backend"
+    case languageOnly = "language_only"
+    case draftModel = "draft_model"
+    case speculation
+    case turboKV = "turbo_kv"
+    case promptCacheDiskMB = "prompt_cache_disk_mb"
+    case promptCacheEntries = "prompt_cache_entries"
+    case prefillSize = "prefill_size"
+    case parallel
+    case memoryLimitMB = "memory_limit_mb"
+    case defaultReasoningEffort = "default_reasoning_effort"
+    case reasoningEffort = "reasoning_effort"
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      prefillBackend: values.decodeIfPresent(PrefillBackend.self, forKey: .prefillBackend),
+      languageOnly: values.decodeIfPresent(Bool.self, forKey: .languageOnly) ?? false,
+      draftModel: values.decodeIfPresent(String.self, forKey: .draftModel),
+      speculation: values.decodeIfPresent(Speculation.self, forKey: .speculation),
+      turboKV: values.decodeIfPresent(Bool.self, forKey: .turboKV) ?? false,
+      promptCacheDiskMB: values.decodeIfPresent(Int.self, forKey: .promptCacheDiskMB),
+      promptCacheEntries: values.decodeIfPresent(Int.self, forKey: .promptCacheEntries),
+      prefillSize: values.decodeIfPresent(Int.self, forKey: .prefillSize),
+      parallel: values.decodeIfPresent(Int.self, forKey: .parallel),
+      memoryLimitMB: values.decodeIfPresent(Int.self, forKey: .memoryLimitMB),
+      defaultReasoningEffort: values.decodeIfPresent(
+        ReasoningEffort.self, forKey: .defaultReasoningEffort),
+      reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)
+    )
+  }
+
+  public func coreMLBundle(for modelPath: String) -> URL? {
+    guard prefillBackend == .coreML else { return nil }
+    return URL(fileURLWithPath: modelPath, isDirectory: true).appendingPathComponent(
+      "prefill.mlmodelc")
+  }
+
+  private var decodingArguments: [String] {
+    var arguments: [String] = []
+    if speculation == .dflash2 { arguments.append("--dflash") }
+    if speculation == .mtp { arguments.append("--mtp") }
+    if turboKV { arguments.append("--turbo-kv") }
+    return arguments
+  }
+
+  public func swiftLMArguments(for modelPath: String) -> [String] {
+    var arguments: [String] = []
+    if languageOnly { arguments.append("--no-vision") }
+    if let bundle = coreMLBundle(for: modelPath) {
+      arguments += ["--coreml-prefill", bundle.path]
+    }
+    arguments += decodingArguments
+    if let promptCacheDiskMB {
+      arguments += ["--prompt-cache-disk-mb", String(promptCacheDiskMB)]
+    }
+    if let draftModel {
+      arguments += ["--draft-model", draftModel]
+    }
+    if let promptCacheEntries {
+      arguments += ["--prompt-cache-entries", String(promptCacheEntries)]
+    }
+    if let prefillSize {
+      arguments += ["--prefill-size", String(prefillSize)]
+    }
+    if let parallel {
+      arguments += ["--parallel", String(parallel)]
+    }
+    if let memoryLimitMB {
+      arguments += ["--mem-limit", String(memoryLimitMB)]
+    }
+    return arguments + reasoningArguments
+  }
+
+  private var reasoningArguments: [String] {
+    var arguments: [String] = []
+    if let defaultReasoningEffort {
+      arguments += ["--default-reasoning-effort", defaultReasoningEffort.rawValue]
+    }
+    if let reasoningEffort {
+      arguments += ["--reasoning-effort", reasoningEffort.rawValue]
+    }
+    return arguments
+  }
+}

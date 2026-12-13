@@ -18,6 +18,163 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class BrokerProtocolTests: XCTestCase {
+  func testNativePredictionAndTurboQuantOptionsSelectDistinctSwiftLMPaths() throws {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny.gguf", sizeBytes: 64)
+    func arguments(_ json: String) throws -> [String]? {
+      let data = Data(json.utf8)
+      let request = try JSONDecoder().decode(ModelLoadRequest.self, from: data)
+      let config = try request.resolvedConfig(
+        for: target,
+        maxParallel: 2,
+        resolve: { _ in nil },
+        sameTokenizer: { _, _ in false })
+      return config.chat?.swiftLMArguments(for: target.path)
+    }
+    expect(try arguments(#"{"model":"tiny","chat":{"speculation":"mtp"}}"#)) == ["--mtp"]
+    expect(try arguments(#"{"model":"tiny","chat":{"turbo_kv":true}}"#)) == ["--turbo-kv"]
+    let conflict = #"{"model":"tiny","chat":{"turbo_kv":true,"speculation":"mtp"}}"#
+    expect(try arguments(conflict)).to(throwError())
+    let capped = #"{"model":"tiny","context_length":500,"chat":{"turbo_kv":true}}"#
+    expect(try arguments(capped)).to(throwError())
+  }
+
+  func testChatOptionsResolveLocalDraftAndReserveBothModels() throws {
+    let body = """
+      {"model":"tiny","pinned":false,"estimate_only":true,"echo_load_config":true,
+       "chat":{"draft_model":"draft","prompt_cache_entries":2,"parallel":2,
+       "prefill_size":128,"memory_limit_mb":512}}
+      """
+    let request = try JSONDecoder().decode(ModelLoadRequest.self, from: Data(body.utf8))
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
+    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
+    let config = try request.resolvedConfig(
+      for: target,
+      maxParallel: 2,
+      resolve: { $0 == draft.id ? draft : nil },
+      sameTokenizer: { $0 == target.path && $1 == draft.path }
+    )
+    expect(config.weightBytes(for: target)) == 80
+    expect(config.chat?.swiftLMArguments(for: target.path)) == [
+      "--draft-model", "/draft", "--prompt-cache-entries", "2", "--prefill-size", "128",
+      "--parallel", "2", "--mem-limit", "512",
+    ]
+    expect {
+      try request.resolvedConfig(
+        for: target, maxParallel: 2, resolve: { _ in draft }, sameTokenizer: { _, _ in false })
+    }.to(
+      throwError { (error: BrokerError) in
+        expect(error.kind) == .invalidRequest
+      })
+  }
+
+  func testResolvesDFlash2WithoutRequiringAStandaloneTokenizer() throws {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
+    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
+    let options = ChatLoadOptions(speculation: .dflash2, promptCacheDiskMB: 64)
+    let request = ModelLoadRequest(model: target.id, chat: options)
+    let config = try request.resolvedConfig(
+      for: target,
+      maxParallel: 2,
+      resolve: { $0 == "incoai/Qwen4-35B-A3B-DFlash2" ? draft : nil },
+      sameTokenizer: { _, _ in false }
+    )
+    expect(config.chat?.swiftLMArguments(for: target.path)) == [
+      "--dflash", "--prompt-cache-disk-mb", "64", "--draft-model", "/draft",
+    ]
+    expect(config.weightBytes(for: target)) == 80
+  }
+
+  func testDiskCacheRequiresDFlash2ForAnExplicitDraft() throws {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
+    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
+    func resolve(_ options: ChatLoadOptions) throws -> ModelLoadConfig {
+      try ModelLoadRequest(model: target.id, chat: options).resolvedConfig(
+        for: target, maxParallel: 2, resolve: { _ in draft }, sameTokenizer: { _, _ in true })
+    }
+    var options = ChatLoadOptions(draftModel: draft.id, promptCacheDiskMB: 64)
+    expect(try resolve(options)).to(throwError())
+    options = ChatLoadOptions(draftModel: draft.id, speculation: .dflash2, promptCacheDiskMB: 64)
+    let config = try resolve(options)
+    expect(config.chat?.promptCacheDiskMB) == 64
+    expect(config.chat?.draftModel) == draft.path
+  }
+
+  func testLanguageOnlyLoadDisablesAutomaticVisionSelection() throws {
+    let body = Data(#"{"model":"fixture","chat":{"language_only":true}}"#.utf8)
+    let request = try JSONDecoder().decode(ModelLoadRequest.self, from: body)
+    expect(request.chat?.swiftLMArguments(for: "/models/qwen.gguf")) == ["--no-vision"]
+    expect(ChatLoadOptions().swiftLMArguments(for: "/models/qwen.gguf")).to(beEmpty())
+  }
+
+  func testReasoningModesPreserveExplicitNoneAndChildArguments() throws {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny")
+    func arguments(_ chat: String) throws -> [String]? {
+      let body = Data(#"{"model":"tiny","chat":\#(chat)}"#.utf8)
+      let request = try JSONDecoder().decode(ModelLoadRequest.self, from: body)
+      let encoded = try JSONEncoder().encode(request)
+      let decoded = try JSONDecoder().decode(ModelLoadRequest.self, from: encoded)
+      expect(decoded) == request
+      let config = try decoded.resolvedConfig(
+        for: target, maxParallel: 2, resolve: { _ in nil }, sameTokenizer: { _, _ in false })
+      return config.chat?.swiftLMArguments(for: target.path)
+    }
+
+    expect(try arguments("{}")).to(beEmpty())
+    for effort in ["none", "xhigh"] {
+      let fallback = try arguments(#"{"default_reasoning_effort":"\#(effort)"}"#)
+      expect(fallback) == ["--default-reasoning-effort", effort]
+      let forced = try arguments(#"{"reasoning_effort":"\#(effort)"}"#)
+      expect(forced) == ["--reasoning-effort", effort]
+    }
+    expect(try arguments(#"{"reasoning_effort":"unknown"}"#)).to(throwError())
+    expect(try arguments(#"{"default_reasoning_effort":false}"#)).to(throwError())
+  }
+
+  func testCoreMLPrefillUsesTheResolvedModelDirectory() throws {
+    let options = ChatLoadOptions(prefillBackend: .coreML)
+    let target = ModelDescriptor(id: "tiny", displayName: "test", path: "/local/test")
+    let request = ModelLoadRequest(model: "tiny", chat: options)
+    let config = try request.resolvedConfig(
+      for: target, maxParallel: 2, resolve: { _ in nil }, sameTokenizer: { _, _ in false })
+    expect(config.chat?.swiftLMArguments(for: target.path)) == [
+      "--coreml-prefill", "/local/test/prefill.mlmodelc",
+    ]
+  }
+
+  func testRejectInvalidChatOptionsBeforeLaunch() {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny")
+    let invalid: [ChatLoadOptions] = [
+      .init(promptCacheEntries: 0), .init(parallel: 3), .init(memoryLimitMB: .max),
+      .init(prefillSize: -1), .init(draftModel: "tiny"), .init(promptCacheDiskMB: -1),
+      .init(speculation: .dflash2, promptCacheDiskMB: .max),
+      .init(defaultReasoningEffort: .high, reasoningEffort: .disabled),
+      .init(defaultReasoningEffort: .medium, reasoningEffort: .medium),
+      .init(prefillBackend: .coreML, parallel: 2),
+    ]
+    for options in invalid {
+      let request = ModelLoadRequest(model: target.id, chat: options)
+      expect {
+        try request.resolvedConfig(
+          for: target, maxParallel: 2, resolve: { _ in target }, sameTokenizer: { _, _ in true })
+      }.to(
+        throwError { (error: BrokerError) in
+          expect(error.kind) == .invalidRequest
+        })
+    }
+  }
+
+  func testModelOnlyHTTPControlRequestsUseTheCLIOptions() throws {
+    let body = Data(#"{"model":"fixture/dense"}"#.utf8)
+    let decoder = JSONDecoder()
+    let load = try decoder.decode(ModelLoadRequest.self, from: body)
+    let unload = try decoder.decode(ModelUnloadRequest.self, from: body)
+    expect(load) == ModelLoadRequest(model: "fixture/dense")
+    expect(unload) == ModelUnloadRequest(model: "fixture/dense")
+    let invalid = Data(#"{"model":"fixture/dense","pinned":"true"}"#.utf8)
+    expect { try decoder.decode(ModelLoadRequest.self, from: invalid) }.to(throwError())
+    expect { try decoder.decode(ModelLoadRequest.self, from: Data("{}".utf8)) }.to(throwError())
+  }
+
   func testRequestRoundTrip() throws {
     let cases: [BrokerRequest] = [
       .health,
