@@ -42,6 +42,7 @@ registry the plist and this doc are checked against.
 | `LMD_SAMPLE_INTERVAL` | double | >= 0.1 | `15` | Seconds between sensor samples. |
 | `LMD_PROMPT_CACHE_MAX_TOKENS` | int or blank | positive, or blank for auto | (blank) | Prompt-token ceiling for chat requests; blank lets the broker choose. |
 | `LMD_PROMPT_CACHE_ENABLED` | bool | as above | `true` | Whether the prompt cache is enabled. |
+| `LMD_USAGE_ENABLED` | bool | as above | `false` | When true, the broker saves hourly chat usage totals per model under `LMD_DATA_DIR` and serves them at `GET /swiftlmd/usage`. |
 | `LMD_MLX_CACHE_LIMIT_GB` | double or blank | positive, or blank for auto | (blank) | MLX allocator cache cap for embedding backends; blank lets the broker choose from free memory. |
 
 ## Diagnostic switches
