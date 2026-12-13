@@ -55,8 +55,8 @@ SWIFT_MK_SIGN_PRODUCTS := Products/Build/$(CONFIG)/lmd Products/Build/$(CONFIG)/
 SWIFT_MK_SIGN_BUNDLES_DIR := Products/Build/$(CONFIG)
 SWIFT_MK_SIGN_IDENTIFIER_PREFIX := io.goodkind.lmd
 
-# The release workflow builds the Release binaries, signs and notarizes the
-# bare command-line zip with lmd-dev, and copies the archive into dist/.
+# SWIFT_MK_RELEASE_BUILD_CMD builds Release binaries, signs and notarizes
+# bare command-line zips with lmd-dev, and copies archives into dist/.
 SWIFT_MK_RELEASE_BUILD_CMD := $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-sign && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-notarize && cp Products/lmd-*.zip dist/
 
 include bootstrap.mk
