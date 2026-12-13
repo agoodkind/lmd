@@ -112,11 +112,46 @@ extension DevTool {
     return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private func ensureMetalToolchain() throws {
-    // GitHub runners can expose the standalone metal path before xcodebuild's
-    // CompileMetalFile step can use the on-demand component.
+  func ensureMetalToolchain() throws {
     Output.debug("ensureMetalToolchain")
+    if let currentStamp = currentMetalToolchainStamp(),
+      readStamp(at: metalToolchainStampURL()) == currentStamp
+    {
+      return
+    }
     try runSwiftMk(["toolchain", "download-component", "MetalToolchain"])
+    if let verifiedStamp = currentMetalToolchainStamp() {
+      try writeStamp(verifiedStamp, to: metalToolchainStampURL())
+    }
+  }
+
+  private func metalToolchainStampURL() -> URL {
+    productsDirectory().appendingPathComponent(".metal-toolchain-ready")
+  }
+
+  private func currentMetalToolchainStamp() -> String? {
+    let developerDirResult: CommandResult
+    let metalPath: String
+    do {
+      developerDirResult = try run(
+        "xcode-select",
+        ["-p"],
+        currentDirectory: nil,
+        environment: nil,
+        captureOutput: true)
+      metalPath = try captureMetalPath()
+    } catch {
+      Output.debug("metal toolchain probe skipped error=\(error)")
+      return nil
+    }
+    let developerDir = developerDirResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !developerDir.isEmpty,
+      !metalPath.isEmpty,
+      fileManager.isExecutableFile(atPath: metalPath)
+    else {
+      return nil
+    }
+    return "\(developerDir)\n\(metalPath)"
   }
 
   private func mlxSwiftProjectPath() -> URL {

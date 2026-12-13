@@ -24,7 +24,8 @@ jobs:
       brew-packages: ccache cmake
       setup-target: preflight
       make-args: "CONFIG=Release"
-      # build signs the CLI binaries + MLX bundle via SWIFT_MK_SIGN_* (Makefile).
+      # Import the Developer ID certificate once so lmd-dev ci-release signs
+      # the CLI binaries and MLX bundle during the release dry run.
       import-signing-cert: true
       # The identity and team come from repository variables, so rotating a
       # certificate or moving teams is one settings edit rather than a commit in

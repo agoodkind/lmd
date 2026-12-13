@@ -33,7 +33,7 @@ SWIFT_MK_OWN_RUN := 1
 # bootstrap.mk a second time and can replace the active swift-makefile
 # installation or erase its record of the previous build.
 PATCH_RULES := Tools/prepare-sources/prepare.mk
-SWIFT_GENERATE_CMD = $(MAKE) --no-print-directory -f $(PATCH_RULES) prepare-sources
+SWIFT_GENERATE_CMD = $(MAKE) --silent --no-print-directory -f $(PATCH_RULES) prepare-sources
 SWIFT_BUILD_CMD = $(LMD_DEV) build $(CONFIG)
 SWIFT_TEST_CMD = $(LMD_DEV) test
 SWIFT_CLEAN_CMD = $(LMD_DEV) clean
@@ -67,24 +67,10 @@ PERIPHERY_ARGS ?= scan --config $(SWIFT_MK_PERIPHERY_CONFIG) --strict -- \
 
 # Signing and release
 
-# After build finishes, swift-mk signs these bare command-line binaries and
-# resource bundles using <prefix>.<basename> when CI configures a signing
-# identity. Local unsigned Debug builds skip signing.
-SWIFT_MK_SIGN_PRODUCTS := \
-	Products/Build/$(CONFIG)/lmd \
-	Products/Build/$(CONFIG)/lmd-serve \
-	Products/Build/$(CONFIG)/swiftlm/SwiftLM
-SWIFT_MK_SIGN_BUNDLES_DIR := Products/Build/$(CONFIG)
-SWIFT_MK_SIGN_IDENTIFIER_PREFIX := io.goodkind.lmd
-
-# release-build runs prepare-sources and wraps this command in swift-mk build,
-# so invoking lmd-dev directly builds, signs, notarizes, and copies release
-# archives into dist/ without nested Make calls.
-SWIFT_MK_RELEASE_BUILD_CMD = \
-	$(LMD_DEV) build Release && \
-	$(LMD_DEV) ci-sign && \
-	$(LMD_DEV) ci-notarize && \
-	cp Products/lmd-*.zip dist/
+# release-build runs prepare-sources and wraps this command in swift-mk build.
+# lmd-dev ci-release builds Release binaries incrementally, signs all binaries
+# and resource bundles once, notarizes the zip, and copies it into dist/.
+SWIFT_MK_RELEASE_BUILD_CMD = $(LMD_DEV) ci-release dist
 
 # Engine and patch rules
 
@@ -135,8 +121,7 @@ toolchain:
 	@"$(SWIFT_MK_BIN)" toolchain version
 
 preflight:
-	@"$(SWIFT_MK_BIN)" toolchain version
-	@"$(SWIFT_MK_BIN)" toolchain download-component MetalToolchain
+	@$(LMD_DEV) preflight
 
 debug:
 	@$(LMD_DEV) debug

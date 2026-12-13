@@ -54,7 +54,7 @@ extension DevTool {
       try writeLine("  swiftlm: build up to date")
     } else {
       try ensureCMake()
-      try ensureMetalToolchainForSwiftLM()
+      try ensureMetalToolchain()
       try compileSwiftLMBinary(in: swiftLMDirectory, receipt: receipt)
       try compileSwiftLMMetallib(in: swiftLMDirectory, releaseDirectory: releaseDirectory)
     }
@@ -113,33 +113,6 @@ extension DevTool {
 // MARK: - Build steps
 
 extension DevTool {
-  /// Ensure the on-demand Metal toolchain is available. Best-effort through
-  /// swift-mk (the same call lmd's metallib path uses), which is on PATH when the
-  /// build generate hook runs under `make`. Standalone runs may lack swift-mk, so
-  /// fall back to requiring that `metal` is already reachable and error clearly if
-  /// not.
-  private func ensureMetalToolchainForSwiftLM() throws {
-    Output.debug("ensureMetalToolchainForSwiftLM")
-    do {
-      try runSwiftMk(["toolchain", "download-component", "MetalToolchain"])
-    } catch {
-      Output.warning("swiftlm: metal toolchain download via swift-mk unavailable: \(error)")
-      guard isMetalCompilerReachable() else {
-        throw ToolError.failure(
-          "Metal toolchain unavailable; run `xcodebuild -downloadComponent MetalToolchain`")
-      }
-    }
-  }
-
-  /// Whether the Metal shader compiler is reachable through `xcrun`.
-  private func isMetalCompilerReachable() -> Bool {
-    do {
-      _ = try runCaptured("xcrun", ["--find", "metal"])
-      return true
-    } catch {
-      return false
-    }
-  }
 
   /// Install cmake through Homebrew when it is not already on PATH. cmake drives
   /// the Metal shader library build; SwiftLM's CI assumes it is present.

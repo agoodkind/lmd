@@ -49,6 +49,19 @@ extension DevTool {
     _ = try notarize(mode: .local)
   }
 
+  func releaseCI(distDirectory: String = "dist") throws {
+    Output.debug("releaseCI distDirectory=\(distDirectory)")
+    try build(configuration: "Release")
+    try signCI()
+    let zipPath = try notarize(mode: .ci)
+    let destinationDirectory = URL(
+      fileURLWithPath: distDirectory, relativeTo: repoRoot
+    ).standardizedFileURL
+    try fileManager.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+    let destination = destinationDirectory.appendingPathComponent(zipPath.lastPathComponent)
+    try copyReplacingItem(at: zipPath, to: destination)
+  }
+
   @discardableResult
   func notarize(mode: NotarizeMode) throws -> URL {
     Output.debug("notarize mode=\(mode)")
@@ -115,10 +128,9 @@ extension DevTool {
   }
 
   /// Copy the staged SwiftLM subdirectory (chat binary plus its metallib) into the
-  /// notarize scratch dir and verify the signed binary, so it rides in the same
-  /// zip as lmd's CLIs. `ci-sign` signed the SwiftLM Mach-O via
-  /// `SWIFT_MK_SIGN_PRODUCTS`; the metallib ships unsigned as data covered by the
-  /// zip's notarization.
+  /// notarize scratch directory and verify the signed binary so it ships in the same
+  /// zip as LMD's command-line binaries. `signCI` and `signLocal` sign `swiftlm/SwiftLM`
+  /// directly; the metallib ships unsigned as data covered by zip notarization.
   private func stageSwiftLMForNotarize(into directory: URL) throws {
     Output.debug("stageSwiftLMForNotarize directory=\(directory.path)")
     let staged = releaseBuildDirectory().appendingPathComponent("swiftlm")
