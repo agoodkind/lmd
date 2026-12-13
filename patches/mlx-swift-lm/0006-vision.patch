@@ -1,0 +1,1719 @@
+diff --git a/Libraries/MLXLLM/GGUFVisionCheckpoint.swift b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..e64802c6ef17f54372b985d71a93e9cefb84afe1
+--- /dev/null
++++ b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
+@@ -0,0 +1,146 @@
++//
++//  GGUFVisionCheckpoint.swift
++//  MLXLLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLXLMCommon
++import MLXNN
++
++/// A Qwen language checkpoint and the vision encoder selected for its first shard.
++public struct GGUFVisionCheckpoint: Sendable {
++    private let text: GGUFCheckpoint
++    public let projector: GGUFVisionProjector
++    public let configuration: Data
++    public let info: GGUFModelInfo
++
++    public var architecture: String { info.architecture }
++
++    public init(url: URL) throws {
++        let text = try GGUFCheckpoint(url: url)
++        guard let projector = try Self.projectorURL(for: url, architecture: text.info.architecture)
++        else {
++            throw GGUFError("Select a Qwen3-VL, Qwen3.5 or Qwen4 GGUF with a matching mmproj file.")
++        }
++        try self.init(text: text, projectorURL: projector)
++    }
++
++    static func projectorURL(for url: URL, architecture: String) throws -> URL? {
++        guard ["qwen3vl", "qwen4exp", "qwen35", "qwen35moe"].contains(architecture) else { return nil }
++        let directory = url.deletingLastPathComponent()
++        let manager = FileManager.default
++        let selected = directory.appendingPathComponent("mmproj-lmd-" + url.lastPathComponent)
++        if manager.fileExists(atPath: selected.path) { return selected }
++        let specific = directory.appendingPathComponent("mmproj-" + url.lastPathComponent)
++        if manager.fileExists(atPath: specific.path) { return specific }
++        let files = try manager.contentsOfDirectory(
++            at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
++        let candidates = files.filter { file in
++            let name = file.lastPathComponent.lowercased()
++            guard name.hasPrefix("mmproj"), name.hasSuffix(".gguf"),
++                !name.hasPrefix("mmproj-lmd-")
++            else { return false }
++            // A projector explicitly paired with another text file is private to that variant.
++            if name.hasPrefix("mmproj-") {
++                let target = String(file.lastPathComponent.dropFirst("mmproj-".count))
++                if manager.fileExists(atPath: directory.appendingPathComponent(target).path) {
++                    return false
++                }
++            }
++            return true
++        }
++        guard candidates.count <= 1 else {
++            throw GGUFError(
++                "Multiple projectors found. Name the matching file \(specific.lastPathComponent).")
++        }
++        return candidates.first
++    }
++
++    init(text: GGUFCheckpoint, projectorURL: URL) throws {
++        let projector = try GGUFVisionProjector(
++            url: projectorURL, outputWidth: text.info.hiddenSize)
++        let vocabulary = try GGUFTokenizer(archive: text.archive)
++        func token(_ name: String) throws -> Int {
++            guard let index = vocabulary.tokens.firstIndex(of: name),
++                [3, 4].contains(vocabulary.types[index]), index != vocabulary.eos
++            else { throw GGUFError("The GGUF tokenizer needs a special token for \(name).") }
++            return index
++        }
++        let decoder = JSONDecoder()
++        guard case .object(var language) = try decoder.decode(JSONValue.self, from: text.configuration)
++        else { throw GGUFError("Expected a GGUF language configuration.") }
++        let family: String
++        let eos: JSONValue
++        if text.info.architecture == "qwen3vl" {
++            guard text.archive.integer("qwen3vl.n_deepstack_layers") == projector.deepstackCount,
++                projector.deepstackCount <= text.info.layers
++            else { throw GGUFError("Qwen3-VL text and projector DeepStack counts do not match.") }
++            let half = text.info.headSize / 2
++            guard case .integers(let sections) = text.archive.metadata["qwen3vl.rope.dimension_sections"],
++                sections.count == 4, sections.last == 0,
++                sections.prefix(3).allSatisfy({ (1 ... half).contains($0) }),
++                sections.reduce(0, +) == half,
++                sections[1] <= (half + 1) / 3, sections[2] <= half / 3,
++                let stops = language["eos_token_id"]
++            else { throw GGUFError("Invalid Qwen3-VL rotary sections or missing EOS tokens.") }
++            language["model_type"] = .string("qwen3_vl_text")
++            language["rope_scaling"] = .object([
++                "mrope_interleaved": .bool(true),
++                "mrope_section": .array(sections.prefix(3).map(JSONValue.int)),
++            ])
++            eos = stops
++        } else {
++            guard projector.deepstackCount == 0 else {
++                throw GGUFError("DeepStack requires a Qwen3-VL text checkpoint.")
++            }
++            eos = .int(vocabulary.eos)
++        }
++        switch text.info.architecture {
++        case "qwen3vl": family = "qwen3_vl"
++        case "qwen4exp": family = "qwen4_moe"
++        case "qwen35": family = "qwen3_5"
++        case "qwen35moe": family = "qwen3_5_moe"
++        default: throw GGUFError("Unsupported GGUF vision architecture.")
++        }
++        let vision = try decoder.decode(JSONValue.self, from: projector.configuration)
++        let fields: [String: JSONValue] = [
++            "model_type": .string(family), "text_config": .object(language), "vision_config": vision,
++            "image_token_id": .int(try token("<|image_pad|>")),
++            "video_token_id": .int(try token("<|video_pad|>")),
++            "vision_start_token_id": .int(try token("<|vision_start|>")),
++            "vision_end_token_id": .int(try token("<|vision_end|>")),
++            "eos_token_id": eos, "vocab_size": .int(vocabulary.tokens.count),
++        ]
++        var info = text.info
++        guard projector.weightBytes <= Int64.max - info.weightBytes else {
++            throw GGUFError("Combined vision and language weight size exceeds Int64.")
++        }
++        info.projectorURL = projectorURL
++        info.weightBytes += projector.weightBytes
++        info.decodedBufferSizes = (info.decodedBufferSizes + projector.decodedBufferSizes).sorted(
++            by: >)
++        self.info = info
++        self.configuration = try JSONEncoder().encode(fields)
++        self.text = text
++        self.projector = projector
++    }
++
++    package func tokenizer(using loader: any TokenizerLoader) async throws -> any Tokenizer {
++        try await GGUFTokenizer(archive: text.archive).load(using: loader)
++    }
++
++    package func loadLanguage(into model: Module) throws {
++        if architecture == "qwen3vl" {
++            try text.loadDense(into: model)
++        } else if let qwen = text.hybrid as? GGUFQwen35 {
++            try qwen.weights.load(into: model, removingPrefix: "language_model.")
++        } else if let qwen = model as? Qwen4MoEModel {
++            try text.load(into: qwen)
++        } else {
++            throw GGUFError("The GGUF text weights and vision language module do not match.")
++        }
++    }
++}
+diff --git a/Libraries/MLXLLM/GGUFVisionProjector.swift b/Libraries/MLXLLM/GGUFVisionProjector.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef458152bf90377346d41f6098fb78e6af491e4a
+--- /dev/null
++++ b/Libraries/MLXLLM/GGUFVisionProjector.swift
+@@ -0,0 +1,237 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import Foundation
++import MLX
++import MLXNN
++
++/// Inspect Qwen3-VL merger metadata and tensor headers before loading the weights.
++public struct GGUFVisionProjector: Sendable {
++    public let configuration: Data
++    let deepstackCount: Int
++    public let processorConfiguration: Data
++    public let decodedBufferSizes: [Int64]
++    public let weightBytes: Int64
++
++    private let parameters: [String: GGUFArchive.Tensor]
++    private let firstPatch: GGUFArchive.Tensor
++    private let secondPatch: GGUFArchive.Tensor
++
++    public init(url: URL, outputWidth: Int) throws {
++        let archive = try GGUFArchive(url: url)
++        let vision = try Vision(archive: archive, outputWidth: outputWidth)
++        let processor = try Processor(archive: archive, patchSize: vision.patchSize)
++        let encoder = JSONEncoder()
++        encoder.keyEncodingStrategy = .convertToSnakeCase
++        configuration = try encoder.encode(vision)
++        deepstackCount = vision.deepstackVisualIndexes.count
++        processorConfiguration = try encoder.encode(processor)
++
++        var remaining = archive.tensors
++        var weights = [String: GGUFArchive.Tensor]()
++        func take(_ name: String, _ shape: [Int], linear: Bool = false) throws -> GGUFArchive.Tensor
++        {
++            guard let tensor = remaining.removeValue(forKey: name) else {
++                throw GGUFError("Missing vision tensor \(name).")
++            }
++            guard tensor.shape == shape else {
++                throw GGUFError("Expected \(name) shape \(shape), found \(tensor.shape).")
++            }
++            switch tensor.storage {
++            case .f32, .f16, .bf16: return tensor
++            default:
++                guard linear, shape.count == 2,
++                    tensor.storage.block.elements > 1 || tensor.storage == .e4m3
++                else {
++                    throw GGUFError(
++                        "Unsupported vision tensor precision \(tensor.storage) for \(name).")
++                }
++                return tensor
++            }
++        }
++        func bind(_ name: String, _ path: String, _ shape: [Int]) throws {
++            weights[path + ".weight"] = try take(name + ".weight", shape, linear: shape.count == 2)
++            weights[path + ".bias"] = try take(name + ".bias", [shape[0]])
++        }
++
++        let width = vision.hiddenSize
++        let patch = vision.patchSize
++        let plane = [width, vision.inChannels, patch, patch]
++        let first = try take("v.patch_embd.weight", plane)
++        let second = try take("v.patch_embd.weight.1", plane)
++        guard first.storage == second.storage else {
++            throw GGUFError("The two temporal patch weights must use the same precision.")
++        }
++        firstPatch = first
++        secondPatch = second
++        weights["patch_embed.proj.bias"] = try take("v.patch_embd.bias", [width])
++        weights["pos_embed.weight"] = try take(
++            "v.position_embd.weight", [vision.numPositionEmbeddings, width])
++
++        for index in 0 ..< vision.depth {
++            let source = "v.blk.\(index)."
++            let target = "blocks.\(index)."
++            try bind(source + "ln1", target + "norm1", [width])
++            try bind(source + "ln2", target + "norm2", [width])
++            try bind(source + "attn_qkv", target + "attn.qkv", [3 * width, width])
++            try bind(source + "attn_out", target + "attn.proj", [width, width])
++            try bind(
++                source + "ffn_up", target + "mlp.linear_fc1", [vision.intermediateSize, width])
++            try bind(
++                source + "ffn_down", target + "mlp.linear_fc2", [width, vision.intermediateSize])
++        }
++
++        let merged = width * vision.spatialMergeSize * vision.spatialMergeSize
++        try bind("v.post_ln", "merger.norm", [width])
++        try bind("mm.0", "merger.linear_fc1", [merged, merged])
++        try bind("mm.2", "merger.linear_fc2", [outputWidth, merged])
++        for (index, block) in vision.deepstackVisualIndexes.enumerated() {
++            let source = "v.deepstack.\(block)."
++            let target = "deepstack_merger_list.\(index)."
++            try bind(source + "norm", target + "norm", [merged])
++            try bind(source + "fc1", target + "linear_fc1", [merged, merged])
++            try bind(source + "fc2", target + "linear_fc2", [outputWidth, merged])
++        }
++        if let unexpected = remaining.keys.sorted().first {
++            throw GGUFError("Unexpected vision tensor \(unexpected).")
++        }
++        parameters = weights
++        let kernel = GGUFArchive.Tensor(
++            shape: [width, vision.temporalPatchSize, patch, patch, vision.inChannels],
++            storage: first.storage, data: Data())
++        let sizes = try GGUFModelInfo.measure(Array(weights.values) + [kernel])
++        decodedBufferSizes = sizes.buffers
++        weightBytes = sizes.bytes
++    }
++
++    /// Populate a standalone Qwen3VLVision.VisionModel.
++    package func load(into model: Module) throws {
++        func array(_ tensor: GGUFArchive.Tensor) throws -> MLXArray {
++            let dtype: DType
++            switch tensor.storage {
++            case .f32: dtype = .float32
++            case .f16: dtype = .float16
++            case .bf16: dtype = .bfloat16
++            default: throw GGUFError("Unsupported vision tensor precision \(tensor.storage).")
++            }
++            return MLXArray(tensor.data, tensor.shape, dtype: dtype)
++        }
++
++        var weights = [String: MLXArray]()
++        var bits = [String: Int]()
++        for (key, tensor) in parameters {
++            let path = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
++            if let width = try tensor.materialize(path: path, into: &weights) {
++                bits[path] = width
++            }
++        }
++        // llama.cpp splits the temporal axis. MLX Conv3d expects channels last.
++        let planes = try stacked([array(firstPatch), array(secondPatch)], axis: 1)
++        weights["patch_embed.proj.weight"] = contiguous(planes.movedAxis(source: 2, destination: 4))
++        if !bits.isEmpty {
++            // Preserve the learned .bias separately from the affine groups' .biases.
++            quantize(model: model) { path, layer in
++                guard layer is Linear, let width = bits[path] else { return nil }
++                return (32, width, .affine)
++            }
++        }
++        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++        eval(model)
++    }
++}
++
++extension GGUFVisionProjector {
++    private struct Vision: Encodable {
++        let modelType = "qwen3_vl"
++        let depth: Int
++        let hiddenSize: Int
++        let intermediateSize: Int
++        let outHiddenSize: Int
++        let numHeads: Int
++        let patchSize: Int
++        let spatialMergeSize = 2
++        let temporalPatchSize = 2
++        let numPositionEmbeddings: Int
++        let inChannels = 3
++        let hiddenAct = "gelu_pytorch_tanh"
++        let deepstackVisualIndexes: [Int]
++
++        init(archive: GGUFArchive, outputWidth: Int) throws {
++            let metadata = archive.metadata
++            guard case .text("clip") = metadata["general.architecture"],
++                case .text("mmproj") = metadata["general.type"],
++                case .text("qwen3vl_merger") = metadata["clip.projector_type"],
++                archive.integer("clip.has_vision_encoder") == 1
++            else { throw GGUFError("Expected a vision-only Qwen3-VL merger projector.") }
++            for key in ["clip.has_audio_encoder", "clip.has_gen_audio_encoder", "clip.use_silu"]
++            where metadata[key] != nil && archive.integer(key) != 0 {
++                throw GGUFError("Unsupported Qwen3-VL projector flag \(key).")
++            }
++            guard archive.integer("clip.use_gelu") == 1,
++                case .float(let epsilon) = metadata["clip.vision.attention.layer_norm_epsilon"],
++                epsilon == 1e-6,
++                archive.integer("clip.vision.spatial_merge_size") == spatialMergeSize
++            else {
++                throw GGUFError("Expected GELU, layer norm epsilon 1e-6 and 2x2 spatial merging.")
++            }
++
++            func dimension(_ field: String) throws -> Int {
++                let key = "clip.vision." + field
++                guard let value = archive.integer(key), value > 0, value <= Int32.max else {
++                    throw GGUFError("Missing or invalid \(key).")
++                }
++                return value
++            }
++            depth = try dimension("block_count")
++            guard case .integers(let layers) = metadata["clip.vision.is_deepstack_layers"],
++                layers.count == depth, layers.allSatisfy({ $0 == 0 || $0 == 1 })
++            else { throw GGUFError("Expected one Boolean DeepStack flag per vision block.") }
++            deepstackVisualIndexes = layers.indices.filter { layers[$0] == 1 }
++            outHiddenSize = try dimension("projection_dim")
++            guard outHiddenSize == outputWidth else {
++                throw GGUFError(
++                    "Vision output width \(outHiddenSize) does not match text width \(outputWidth)."
++                )
++            }
++            hiddenSize = try dimension("embedding_length")
++            intermediateSize = try dimension("feed_forward_length")
++            numHeads = try dimension("attention.head_count")
++            guard hiddenSize % numHeads == 0, hiddenSize / numHeads % 4 == 0 else {
++                throw GGUFError("Each vision attention head needs a width divisible by four.")
++            }
++            patchSize = try dimension("patch_size")
++            let imageSize = try dimension("image_size")
++            let side = imageSize / patchSize
++            guard imageSize % patchSize == 0, side % spatialMergeSize == 0, side * side <= Int32.max
++            else {
++                throw GGUFError("Invalid vision patch grid.")
++            }
++            numPositionEmbeddings = side * side
++        }
++    }
++
++    private struct Processor: Encodable {
++        let imageMean: [Float]
++        let imageStd: [Float]
++        let patchSize: Int
++        let mergeSize = 2
++        let temporalPatchSize = 2
++        let minPixels: Int
++        let maxPixels: Int
++        let imageProcessorType = "Qwen2VLImageProcessorFast"
++
++        init(archive: GGUFArchive, patchSize: Int) throws {
++            guard case .floats(let mean) = archive.metadata["clip.vision.image_mean"],
++                case .floats(let std) = archive.metadata["clip.vision.image_std"],
++                mean.allSatisfy(\.isFinite), std.allSatisfy({ $0.isFinite && $0 > 0 })
++            else { throw GGUFError("Expected finite RGB means and positive standard deviations.") }
++            imageMean = mean
++            imageStd = std
++            self.patchSize = patchSize
++            // Match the native Qwen3.5 budget of 64 to 16,384 merged image tokens.
++            let stride = patchSize * mergeSize
++            guard stride <= 32_768 else { throw GGUFError("Unsupported vision patch size.") }
++            minPixels = 64 * stride * stride
++            maxPixels = 16_384 * stride * stride
++        }
++    }
++}
+diff --git a/Libraries/MLXVLM/GGUFVision.swift b/Libraries/MLXVLM/GGUFVision.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..98737a447f9da554c8307ed9c35890897147a9f9
+--- /dev/null
++++ b/Libraries/MLXVLM/GGUFVision.swift
+@@ -0,0 +1,127 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import Foundation
++import MLXLLM
++import MLXLMCommon
++
++enum GGUFVision {
++    private struct Metadata: Decodable {
++        struct Text: Decodable {
++            let vocabulary: Int
++            let width: Int
++
++            enum CodingKeys: String, CodingKey {
++                case vocabulary = "vocab_size"
++                case width = "hidden_size"
++            }
++        }
++
++        let text: Text
++        let vision: Qwen3VLConfiguration.VisionConfiguration
++        let image: Int
++        let video: Int
++        let start: Int
++        let end: Int?
++
++        enum CodingKeys: String, CodingKey {
++            case text = "text_config"
++            case vision = "vision_config"
++            case image = "image_token_id"
++            case video = "video_token_id"
++            case start = "vision_start_token_id"
++            case end = "vision_end_token_id"
++        }
++    }
++
++    static func load(_ checkpoint: GGUFVisionCheckpoint, tokenizer: any Tokenizer) throws
++        -> (model: any LanguageModel, processor: any UserInputProcessor)
++    {
++        let decoder = JSONDecoder()
++        let metadata = try decoder.decode(Metadata.self, from: checkpoint.configuration)
++        let processor = try decoder.decode(
++            Qwen3VLProcessorConfiguration.self, from: checkpoint.projector.processorConfiguration)
++        try validate(metadata, processor: processor)
++        try validateTokens(metadata, tokenizer: tokenizer)
++
++        switch checkpoint.architecture {
++        case "qwen3vl":
++            let config = try decoder.decode(
++                Qwen3VLConfiguration.self, from: checkpoint.configuration)
++            let model = Qwen3VL(config)
++            try model.loadGGUFWeights(
++                language: checkpoint.loadLanguage(into:), vision: checkpoint.projector.load(into:))
++            materializeModelForInference(model)
++            return (model, Qwen3VLProcessor(processor, tokenizer: tokenizer))
++        case "qwen4exp":
++            let model = try Qwen4MoE.loadGGUF(checkpoint)
++            return (model, Qwen4VLProcessor(processor, tokenizer: tokenizer))
++        case "qwen35", "qwen35moe":
++            let config = try decoder.decode(
++                Qwen35Configuration.self, from: checkpoint.configuration)
++            let model = checkpoint.architecture == "qwen35moe" ? Qwen35MoE(config) : Qwen35(config)
++            try checkpoint.loadLanguage(into: model.languageModel)
++            try checkpoint.projector.load(into: model.vision())
++            materializeModelForInference(model)
++            return (model, Qwen3VLProcessor(processor, tokenizer: tokenizer))
++        default:
++            throw VLMError.processing(
++                "Unsupported GGUF vision architecture: \(checkpoint.architecture).")
++        }
++    }
++
++    private static func validate(
++        _ metadata: Metadata, processor: Qwen3VLProcessorConfiguration
++    ) throws {
++        let vision = metadata.vision
++        guard vision.numPositionEmbeddings > 0 else {
++            throw VLMError.processing("The GGUF vision model needs a position grid.")
++        }
++        let side = Double(vision.numPositionEmbeddings).squareRoot()
++        guard side.rounded() == side, vision.depth > 0, vision.hiddenSize > 0,
++            vision.intermediateSize > 0, vision.numHeads > 0,
++            vision.hiddenSize.isMultiple(of: vision.numHeads),
++            (vision.hiddenSize / vision.numHeads).isMultiple(of: 4),
++            vision.outHiddenSize == metadata.text.width, vision.inChannels == 3
++        else {
++            throw VLMError.processing("Invalid GGUF vision dimensions or text projection width.")
++        }
++        guard processor.patchSize > 0, processor.mergeSize > 0, processor.temporalPatchSize > 0,
++            processor.patchSize == vision.patchSize,
++            processor.mergeSize == vision.spatialMergeSize,
++            processor.temporalPatchSize == vision.temporalPatchSize,
++            processor.imageMean.count == 3, processor.imageMean.allSatisfy(\.isFinite),
++            processor.imageStd.count == 3, processor.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
++            processor.minPixels > 0, processor.maxPixels >= processor.minPixels
++        else {
++            throw VLMError.processing("The GGUF image processor does not match the vision model.")
++        }
++    }
++
++    private static func validateTokens(_ metadata: Metadata, tokenizer: any Tokenizer) throws {
++        guard let end = tokenizer.convertTokenToId("<|vision_end|>"),
++            metadata.end == nil || metadata.end == end,
++            tokenizer.convertTokenToId("<|vision_start|>") == metadata.start,
++            tokenizer.convertTokenToId("<|image_pad|>") == metadata.image,
++            tokenizer.convertTokenToId("<|video_pad|>") == metadata.video
++        else {
++            throw VLMError.processing("The tokenizer and GGUF vision token IDs do not match.")
++        }
++        let ids = Set([metadata.start, metadata.image, metadata.video, end])
++        guard metadata.text.vocabulary > 0, ids.count == 4,
++            ids.allSatisfy((0 ..< metadata.text.vocabulary).contains)
++        else {
++            throw VLMError.processing("GGUF vision tokens require four distinct vocabulary IDs.")
++        }
++        // QwenVL expands each image placeholder by encoding its complete delimiter sequence.
++        guard
++            tokenizer.encode(text: "<|vision_start|><|image_pad|><|vision_end|>")
++                == [metadata.start, metadata.image, end],
++            tokenizer.encode(
++                text: "<|vision_start|><|video_pad|><|vision_end|>", addSpecialTokens: false)
++                == [metadata.start, metadata.video, end]
++        else {
++            throw VLMError.processing(
++                "The tokenizer must encode each GGUF vision marker as one token.")
++        }
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Qwen25VL.swift b/Libraries/MLXVLM/Models/Qwen25VL.swift
+index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..3e9796dc9761c95b53d77ad559e57008f701a8af 100644
+--- a/Libraries/MLXVLM/Models/Qwen25VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen25VL.swift
+@@ -925,7 +925,7 @@ public struct Qwen25VLProcessor: UserInputProcessor {
+ /// Qwen2.5VL VLM
+ ///
+ /// This is typically created by ``VLMModelFactory``.
+-public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
++public class Qwen25VL: Module, BatchedVisionDecoder, KVCacheDimensionProvider {
+ 
+     @ModuleInfo(key: "vision_tower") private var visionModel: Vision.VisionModel
+     @ModuleInfo(key: "language_model") private var languageModel: Language.LanguageModel
+@@ -1012,8 +1012,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+             embeds = mergedVisionEmbeds(inputIds: inputIds2D, pixelValues: pixels, frames: frames)
+             let (positionIds, ropeDeltas) = Qwen25VL.getRopeIndex(
+                 inputIds: inputIds2D,
+-                imageGridTHW: frames,
+-                videoGridTHW: nil,
++                imageGridTHW: input.image?.frames,
++                videoGridTHW: input.video?.frames,
+                 spatialMergeSize: config.visionConfiguration.spatialMergeSize,
+                 imageTokenId: config.baseConfiguration.imageTokenId,
+                 videoTokenId: config.baseConfiguration.videoTokenId,
+@@ -1052,8 +1052,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+ 
+         let (positionIds, ropeDeltas) = Qwen25VL.getRopeIndex(
+             inputIds: inputIds,
+-            imageGridTHW: frames,
+-            videoGridTHW: nil,
++            imageGridTHW: input.image?.frames,
++            videoGridTHW: input.video?.frames,
+             spatialMergeSize: config.visionConfiguration.spatialMergeSize,
+             imageTokenId: config.baseConfiguration.imageTokenId,
+             videoTokenId: config.baseConfiguration.videoTokenId,
+@@ -1259,6 +1259,19 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+         languageModel(input.tokens, cache: cache, state: state)
+     }
+ 
++    public var visionTokenIDs: Set<Int> {
++        [config.baseConfiguration.imageTokenId, config.baseConfiguration.videoTokenId]
++    }
++
++    public var visionDeltaKey: LMOutput.Key<MLXArray> { ropeDeltasKey }
++
++    public func decodeBatch(
++        _ tokens: MLXArray, cache: [KVCache], offsets: [Int], states: [LMOutput.State?]
++    ) -> MLXArray {
++        let positions = decodePositions(offsets: offsets, states: states)
++        return languageModel(tokens, cache: cache, state: nil, positionIds: positions).logits
++    }
++
+     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+         let weights = filterLMHeadWeights(
+             from: weights,
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 92bff2bfe2127243b0be35c252cea3c2438cf40c..0e3b60cb3b494b0966ea139a24bedb4995f0b77a 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -1666,7 +1666,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+         try languageModel.prepare()
+     }
+ 
+-    private func vision() throws -> Qwen3VLVision.VisionModel {
++    func vision() throws -> Qwen3VLVision.VisionModel {
+         if let visionModel { return visionModel }
+         return try onDemandVision.load().model
+     }
+diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
+index 9c19ac34782fe59b1a1fd6ea06e689c6f097adcb..61ce4188c42e3c074f01145bbfd961d7fa8666a2 100644
+--- a/Libraries/MLXVLM/Models/Qwen3VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
+@@ -109,6 +109,10 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+     }
+ 
+     public func prepare(input: UserInput) async throws -> LMInput {
++        try await prepare(input: input, timestampVideos: false)
++    }
++
++    func prepare(input: UserInput, timestampVideos: Bool) async throws -> LMInput {
+         let messages = Qwen3VLMessageGenerator().generate(
+             from: input.removingSpecialTokenLabels(using: tokenizer))
+         var promptTokens = try tokenizer.applyChatTemplate(
+@@ -143,14 +147,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+         var processedVideo: LMInput.ProcessedVideo?
+         if !input.videos.isEmpty {
+             var accumulatedFrames: [[MLXArray]] = []
++            var timestamps: [[Double]] = []
+ 
+             for video in input.videos {
+                 var resizedSize: CGSize = .zero
+-                let sequence = try await MediaProcessing.asProcessedSequence(
+-                    video,
+-                    processing: input.processing.video,
+-                    targetFPS: { _ in Double(2) }
+-                ) { frame in
++                func processFrame(_ frame: VideoFrame) throws -> VideoFrame {
+                     let processed = MediaProcessing.apply(
+                         try frame.image.asCIImage(), processing: input.processing)
+                     if resizedSize == .zero {
+@@ -175,7 +176,21 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+                     let finalImage = preprocess(image: processed, resizedSize: resizedSize)
+                     return VideoFrame(image: .ciImage(finalImage), timeStamp: frame.timeStamp)
+                 }
+-                accumulatedFrames.append(sequence.frames)
++                if timestampVideos, case .frames(let frames) = video.source {
++                    // Keep the caller's sampling times, including nonuniform presentation times.
++                    guard !frames.isEmpty else { throw VLMError.processing("Qwen4 requires at least one video frame.") }
++                    accumulatedFrames.append(try frames.map { frame in
++                        let processed = try processFrame(frame)
++                        return MediaProcessing.asMLXArray(try processed.image.asCIImage())
++                    })
++                    timestamps.append(frames.map { $0.timeStamp.seconds })
++                } else {
++                    let sequence = try await MediaProcessing.asProcessedSequence(
++                        video, processing: input.processing.video, targetFPS: { _ in Double(2) },
++                        frameProcessing: processFrame)
++                    accumulatedFrames.append(sequence.frames)
++                    if timestampVideos { timestamps.append(sequence.timestamps.map { $0.seconds }) }
++                }
+             }
+ 
+             let videoFrames = try accumulatedFrames.map {
+@@ -189,7 +204,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+             let concatenated = concatenated(videoFrames.map { $0.0 })
+             processedVideo = .init(pixels: concatenated, frames: videoFrames.map { $0.1 })
+ 
+-            if let frames = processedVideo?.frames {
++            if timestampVideos {
++                promptTokens = try Qwen4VLProcessor.expandVideos(
++                    tokens: promptTokens, grids: videoFrames.map { $0.1 }, timestamps: timestamps,
++                    config: config, tokenizer: tokenizer)
++            } else if let frames = processedVideo?.frames {
+                 promptTokens = try QwenVL.replacePaddingTokens(
+                     in: promptTokens,
+                     frames: frames,
+@@ -1673,7 +1692,7 @@ private final class Qwen3VLVisionStack: Module {
+     }
+ }
+ 
+-public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
++public final class Qwen3VL: Module, BatchedVisionDecoder, KVCacheDimensionProvider {
+ 
+     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
+     @ModuleInfo(key: "language_model") private var languageModel: Qwen3VLLanguage.LanguageModel
+@@ -1690,10 +1709,33 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
+         _languageModel.wrappedValue = Qwen3VLLanguage.LanguageModel(config)
+     }
+ 
++    func loadGGUFWeights(language: (Module) throws -> Void, vision: (Module) throws -> Void) throws {
++        guard let visionModel else {
++            throw VLMError.processing("Qwen3-VL GGUF requires the full vision model.")
++        }
++        try language(languageModel)
++        try vision(visionModel)
++    }
++
+     public var vocabularySize: Int { config.vocabSize }
+     public var kvHeads: [Int] { languageModel.kvHeads }
+     public var kvCacheStart: KVCacheStart { .deferred }
+ 
++    public var visionTokenIDs: Set<Int> { [config.imageTokenIndex, config.videoTokenIndex] }
++
++    public var visionDeltaKey: LMOutput.Key<MLXArray> { ropeDeltasKey }
++
++    public func decodeBatch(
++        _ tokens: MLXArray, cache: [KVCache], offsets: [Int], states: [LMOutput.State?]
++    ) -> MLXArray {
++        let positions = decodePositions(offsets: offsets, states: states)
++        return languageModel(
++            tokens, cache: cache, state: nil, inputEmbeddings: nil, mask: nil,
++            positionIds: positions, visualIndices: nil, deepstackEmbeds: nil,
++            pixelValues: nil, imageGridTHW: nil, videoGridTHW: nil
++        ).logits
++    }
++
+     public var loraLayers: [Module] {
+         languageModel.model.layers
+     }
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoE.swift b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..211c7f44d4b192ea73a472d9c2542405b182b355
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+@@ -0,0 +1,228 @@
++//
++//  Qwen4MoE.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++//
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++
++private let ropeDelta = LMOutput.Key<MLXArray>("qwen4_moe.ropeDeltas")
++
++public final class Qwen4MoE: Module, VLMModel, PreparedInputSplitting {
++    private struct Configuration: Decodable {
++        struct Text: Decodable {
++            struct Rope: Decodable {
++                let ropeTheta: Double
++                let partialRotaryFactor: Double
++                let mropeSection: [Int]
++
++                enum CodingKeys: String, CodingKey {
++                    case ropeTheta = "rope_theta"
++                    case partialRotaryFactor = "partial_rotary_factor"
++                    case mropeSection = "mrope_section"
++                }
++            }
++            let headDim: Int
++            let hiddenSize: Int
++            let rope: Rope
++
++            enum CodingKeys: String, CodingKey {
++                case headDim = "head_dim"
++                case hiddenSize = "hidden_size"
++                case rope = "rope_parameters"
++            }
++        }
++        let text: Text
++        let vision: Qwen3VLConfiguration.VisionConfiguration
++        let image: Int
++        let video: Int
++        let start: Int
++
++        enum CodingKeys: String, CodingKey {
++            case text = "text_config"
++            case vision = "vision_config"
++            case image = "image_token_id"
++            case video = "video_token_id"
++            case start = "vision_start_token_id"
++        }
++    }
++
++    private let config: Configuration
++    @ModuleInfo(key: "language_model") var language: Qwen4MoEModel
++    @ModuleInfo(key: "vision_tower") var vision: Qwen3VLVision.VisionModel
++    private let rotary: Qwen3VLLanguage.RotaryEmbedding
++
++    static func create(_ data: Data) throws -> any LanguageModel {
++        try makeModel(data)
++    }
++
++    static func loadGGUF(_ checkpoint: GGUFVisionCheckpoint) throws -> Qwen4MoE {
++        let model = try makeModel(checkpoint.configuration)
++        try checkpoint.loadLanguage(into: model.language)
++        try checkpoint.projector.load(into: model.vision)
++        materializeModelForInference(model)
++        return model
++    }
++
++    private static func makeModel(_ data: Data) throws -> Qwen4MoE {
++        let config = try JSONDecoder.json5().decode(Configuration.self, from: data)
++        let params = config.text.rope
++        let dim = Int(Double(config.text.headDim) * params.partialRotaryFactor)
++        guard config.vision.outHiddenSize == config.text.hiddenSize,
++            config.vision.deepstackVisualIndexes.isEmpty, config.vision.spatialMergeSize > 0,
++            params.mropeSection.count == 3, params.mropeSection.reduce(0, +) == dim / 2,
++            let language = try Qwen4MoEModel.create(data) as? Qwen4MoEModel
++        else {
++            throw VLMError.processing("Qwen4 vision and text dimensions do not match.")
++        }
++        return Qwen4MoE(config, language: language, rotaryDim: dim)
++    }
++
++    private init(_ config: Configuration, language: Qwen4MoEModel, rotaryDim: Int) {
++        self.config = config
++        _language.wrappedValue = language
++        _vision.wrappedValue = Qwen3VLVision.VisionModel(config.vision)
++        rotary = Qwen3VLLanguage.RotaryEmbedding(
++            headDim: rotaryDim, base: config.text.rope.ropeTheta,
++            ropeScaling: .init(mropeInterleaved: true, mropeSection: config.text.rope.mropeSection))
++    }
++
++    public var vocabularySize: Int { language.vocabularySize }
++    public var loraLayers: [Module] { language.loraLayers }
++
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        try language.newCache(parameters: parameters)
++    }
++
++    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
++        let text = try language.sanitize(weights: weights)
++        var result = Dictionary(
++            uniqueKeysWithValues: text.map { ("language_model." + $0.key, $0.value) })
++        let prefixes = ["model.visual.", "model.vision_tower.", "vision_tower.", "visual."]
++        for (key, value) in weights {
++            if let prefix = prefixes.first(where: { key.hasPrefix($0) }) {
++                result["vision_tower." + key.dropFirst(prefix.count)] = value
++            }
++        }
++        return Qwen3VLVision.VisionModel.sanitize(weights: result, config: config.vision)
++    }
++
++    private func merge(
++        _ pixels: MLXArray?, frames: [THW]?, token: Int, ids: [Int],
++        embeddings: inout MLXArray
++    ) throws {
++        let slots = ids.indices.filter { ids[$0] == token }
++        guard let pixels, let frames, !frames.isEmpty else {
++            guard slots.isEmpty else {
++                throw VLMError.processing("Qwen4 media input lacks pixel data or frame dimensions.")
++            }
++            return
++        }
++        let mergeSize = config.vision.spatialMergeSize
++        let patchWidth =
++            config.vision.patchSize * config.vision.patchSize
++            * config.vision.temporalPatchSize * config.vision.inChannels
++        let rows = frames.reduce(0) { $0 + $1.product }
++        guard
++            frames.allSatisfy({
++                $0.t > 0 && $0.h > 0 && $0.w > 0 && $0.h % mergeSize == 0 && $0.w % mergeSize == 0
++            }),
++            pixels.shape == [rows, patchWidth], slots.count == rows / (mergeSize * mergeSize)
++        else {
++            throw VLMError.processing(
++                "Qwen4 media patch dimensions or token count do not match the grid.")
++        }
++        let typed = pixels.asType(vision.patchEmbed.proj.weight.dtype)
++        let features = vision(typed, gridTHW: frames).0.asType(embeddings.dtype)
++        embeddings[0, MLXArray(slots), 0...] = features
++    }
++
++    private func forward(
++        ids: MLXArray, embeddings: MLXArray, positions: MLXArray,
++        cache: [KVCache]?, lastTokenOnly: Bool
++    ) -> MLXArray {
++        let (cosine, sine) = rotary(positionIds: positions, dtype: embeddings.dtype)
++        return language.multimodalLogits(
++            ids: ids, embeddings: embeddings, cosine: cosine,
++            sine: sine, cache: cache, lastTokenOnly: lastTokenOnly)
++    }
++
++    public func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        let tokens = input.text.tokens
++        let ids = tokens.ndim == 1 ? tokens[.newAxis] : tokens
++        guard ids.ndim == 2, ids.dim(0) == 1, ids.dim(1) > 0 else {
++            throw VLMError.processing("Qwen4 vision requires one nonempty token sequence.")
++        }
++        let offset = cache.first?.offset ?? 0
++        let start = try QwenVL.continuationAnchor(
++            model: "Qwen4MoE", key: ropeDelta, cacheOffset: offset, batchSize: 1, state: state)
++        let imageGrid = input.image?.frames
++        let videoGrid = input.video?.frames
++        let values = ids.asArray(Int.self)
++        var embeddings = language.embedTokens(ids)
++        try merge(
++            input.image?.pixels, frames: imageGrid, token: config.image, ids: values,
++            embeddings: &embeddings)
++        try merge(
++            input.video?.pixels, frames: videoGrid, token: config.video, ids: values,
++            embeddings: &embeddings)
++        // Each video timestamp starts a new temporal grid in the language model.
++        let slices = videoGrid?.flatMap { Array(repeating: THW(1, $0.h, $0.w), count: $0.t) }
++        let (positions, deltas) = Qwen3VLLanguage.getRopeIndex(
++            inputIds: ids, imageGridTHW: imageGrid, videoGridTHW: slices,
++            spatialMergeSize: config.vision.spatialMergeSize, imageTokenId: config.image,
++            videoTokenId: config.video, visionStartTokenId: config.start,
++            attentionMask: input.text.mask, positionOffset: start)
++        let total = ids.dim(1)
++        let active = cache.isEmpty ? nil : cache
++        func chunk(_ range: Range<Int>) -> MLXArray {
++            forward(
++                ids: ids[0..., range], embeddings: embeddings[0..., range],
++                positions: positions[0..., 0..., range], cache: active, lastTokenOnly: true)
++        }
++        var processed = 0
++        if let active {
++            processed = try prefill.forEachChunk(total: total) { range in
++                _ = chunk(range)
++                asyncEval(active)
++            }
++        }
++        let logits = chunk(processed ..< total)
++        prefill.progress?(total, total)
++        let next = QwenVL.continuationResumeState(
++            ropeDeltas: deltas, cacheOffset: offset, key: ropeDelta)
++        return .logits(LMOutput(logits: logits, state: next))
++    }
++
++    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
++        -> LMOutput
++    {
++        let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
++        let offset = cache?.first?.offset ?? 0
++        precondition(
++            offset == 0 || state?[ropeDelta] != nil, "Qwen4 needs the saved media position delta.")
++        let delta = state?[ropeDelta] ?? MLXArray([0])
++        let positions = MLXArray(offset ..< (offset + ids.dim(1)))[.newAxis] + delta.reshaped(-1, 1)
++        let logits = forward(
++            ids: ids, embeddings: language.embedTokens(ids),
++            positions: positions, cache: cache, lastTokenOnly: false)
++        var next = state ?? LMOutput.State()
++        next[ropeDelta] = delta
++        return LMOutput(logits: logits, state: next)
++    }
++
++    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
++        -> LMInput?
++    {
++        QwenVL.splitPreparedInput(
++            input, droppingFirst: prefixTokenCount, imageTokenId: config.image,
++            videoTokenId: config.video, mergeSize: config.vision.spatialMergeSize)
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Qwen4VLProcessor.swift b/Libraries/MLXVLM/Models/Qwen4VLProcessor.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6700d0b4b4540ddf12c91669ac6cc5f3a48e98a6
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Qwen4VLProcessor.swift
+@@ -0,0 +1,65 @@
++//
++//  Qwen4VLProcessor.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++//
++
++import Foundation
++import MLXLMCommon
++
++public struct Qwen4VLProcessor: UserInputProcessor {
++    private let processor: Qwen3VLProcessor
++
++    public init(_ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer) {
++        processor = Qwen3VLProcessor(config, tokenizer: tokenizer)
++    }
++
++    public func prepare(input: UserInput) async throws -> LMInput {
++        try await processor.prepare(input: input, timestampVideos: true)
++    }
++
++    static func expandVideos(
++        tokens: [Int], grids: [THW], timestamps: [[Double]],
++        config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer
++    ) throws -> [Int] {
++        guard let start = tokenizer.convertTokenToId("<|vision_start|>"),
++            let end = tokenizer.convertTokenToId("<|vision_end|>"),
++            let pad = tokenizer.convertTokenToId("<|video_pad|>")
++        else {
++            throw VLMError.processing(
++                "Qwen4 requires the vision delimiters and video padding token.")
++        }
++        let ranges = tokens.ranges(of: [start, pad, end])
++        guard ranges.count == grids.count, grids.count == timestamps.count else {
++            throw VLMError.processing(
++                "Qwen4 needs one placeholder and one set of timestamps per video.")
++        }
++        var result = [Int]()
++        var cursor = 0
++        for (index, range) in ranges.enumerated() {
++            result.append(contentsOf: tokens[cursor ..< range.lowerBound])
++            let grid = grids[index]
++            let times = timestamps[index]
++            let stride = config.temporalPatchSize
++            guard stride > 0, !times.isEmpty, (times.count - 1) / stride + 1 == grid.t else {
++                throw VLMError.processing("Qwen4 video timestamps do not match the temporal grid.")
++            }
++            let count = grid.h * grid.w / (config.mergeSize * config.mergeSize)
++            for frame in 0 ..< grid.t {
++                let first = frame * stride
++                let last = min(first + stride, times.count) - 1
++                let midpoint = (times[first] + times[last]) / 2
++                let stamp = String(
++                    format: "<%.1f seconds>", locale: Locale(identifier: "en_US_POSIX"), midpoint)
++                result.append(contentsOf: tokenizer.encode(text: stamp, addSpecialTokens: false))
++                result.append(start)
++                result.append(contentsOf: repeatElement(pad, count: count))
++                result.append(end)
++            }
++            cursor = range.upperBound
++        }
++        result.append(contentsOf: tokens[cursor...])
++        return result
++    }
++}
+diff --git a/Libraries/MLXVLM/VLMModel.swift b/Libraries/MLXVLM/VLMModel.swift
+index 01579438489c1c115b3979a1ad0e8fdfce5a2182..5d2a92bf93e6df1def7e946a97510f99dc0cb281 100644
+--- a/Libraries/MLXVLM/VLMModel.swift
++++ b/Libraries/MLXVLM/VLMModel.swift
+@@ -6,6 +6,31 @@ import MLXLMCommon
+ public protocol VLMModel: LanguageModel, LoRAModel {
+ }
+ 
++/// These models retain a constant rotary delta per prompt. Only their KV caches advance at decode.
++public protocol BatchedVisionDecoder: VLMModel {
++    /// Each token in this set consumes a visual feature during prefill.
++    var visionTokenIDs: Set<Int> { get }
++    /// Text continuations reuse the rotary delta from the preceding visual prompt.
++    var visionDeltaKey: LMOutput.Key<MLXArray> { get }
++
++    /// Decode one token per row after independently preparing each multimodal prompt.
++    func decodeBatch(
++        _ tokens: MLXArray, cache: [KVCache], offsets: [Int], states: [LMOutput.State?]
++    ) -> MLXArray
++}
++
++extension BatchedVisionDecoder {
++    func decodePositions(
++        offsets: [Int], states: [LMOutput.State?]
++    ) -> MLXArray {
++        let deltas = states.map { state in
++            (state?[visionDeltaKey] ?? MLXArray(0)).asType(.int32).reshaped(1)
++        }
++        let positions = MLXArray(offsets.map(Int32.init)) + concatenated(deltas)
++        return broadcast(positions.reshaped(1, offsets.count, 1), to: [3, offsets.count, 1])
++    }
++}
++
+ extension LMInput.Text {
+     /// Whether the mask, if any, keeps every token: the all-ones mask a processor pairs with
+     /// media. Reduced on the GPU, so only one scalar is read back.
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..0335febe6445ef66134c71c010f9c78800b8d769 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -2,6 +2,7 @@
+ 
+ import Foundation
+ import MLX
++import MLXLLM
+ import MLXLMCommon
+ import MLXNN
+ 
+@@ -95,6 +96,7 @@ public enum VLMTypeRegistry {
+         "qwen3_5": create(Qwen35Configuration.self, Qwen35.init),
+         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
+         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
++        "qwen4_moe": Qwen4MoE.create,
+         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
+         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
+         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
+@@ -130,6 +132,8 @@ public enum VLMProcessorTypeRegistry {
+             Qwen25VLProcessorConfiguration.self, Qwen25VLProcessor.init),
+         "Qwen3VLProcessor": create(
+             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
++        "Qwen4VLProcessor": create(
++            Qwen3VLProcessorConfiguration.self, Qwen4VLProcessor.init),
+         "Qwen3_5VLProcessor": create(
+             Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
+         "Qwen3_5_VLProcessor": create(
+@@ -431,6 +435,29 @@ public final class VLMModelFactory: GenericModelFactory {
+         tokenizerLoader: any TokenizerLoader
+     ) async throws -> sending ModelContext {
+         let modelDirectory = configuration.modelDirectory
++        if modelDirectory.isFileURL, !modelDirectory.hasDirectoryPath,
++            modelDirectory.pathExtension.lowercased() == "gguf"
++        {
++            guard configuration.excludedComponents.isEmpty else {
++                throw VLMError.processing(
++                    "GGUF vision requires the full model.")
++            }
++            let checkpoint = try GGUFVisionCheckpoint(url: modelDirectory)
++            let baseConfig = try JSONDecoder().decode(
++                BaseConfiguration.self, from: checkpoint.configuration)
++            let tokenizer: any Tokenizer
++            if configuration.tokenizerDirectory == modelDirectory {
++                tokenizer = try await checkpoint.tokenizer(using: tokenizerLoader)
++            } else {
++                tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
++            }
++            let (model, processor) = try GGUFVision.load(checkpoint, tokenizer: tokenizer)
++            try model.validate(tokenizer: tokenizer)
++            return makeContext(
++                configuration: configuration, baseConfig: baseConfig,
++                eosTokenIds: baseConfig.effectiveEOSTokenIds, model: model,
++                baseProcessor: processor, tokenizer: tokenizer)
++        }
+ 
+         // Load config.json once and decode for both base config and model-specific config
+         let configurationURL = modelDirectory.appending(component: "config.json")
+@@ -476,32 +503,6 @@ public final class VLMModelFactory: GenericModelFactory {
+         // token IDs so the token iterators mask them during sampling.
+         mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
+ 
+-        var mutableConfiguration = configuration
+-        mutableConfiguration.eosTokenIds = eosTokenIds
+-        mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
+-        if mutableConfiguration.generationConfig == nil {
+-            mutableConfiguration.generationConfig = generationConfig
+-        }
+-
+-        // Chat conventions. An explicit value on the configuration wins, followed
+-        // by a registered resolver that sees the repo id. Checkpoint metadata then
+-        // resolves the model declaration against the selected tool template.
+-        let modelId = configuration.name
+-        if mutableConfiguration.toolCallFormat == nil {
+-            mutableConfiguration.toolCallFormat =
+-                conventionsRegistry.toolCallFormat(
+-                    modelId: modelId, modelType: baseConfig.modelType)
+-                ?? ToolCallFormat.resolved(
+-                    forTokenizerDirectory: configuration.tokenizerDirectory,
+-                    modelFormat: model.toolCallFormat)
+-        }
+-        if mutableConfiguration.reasoningConfig == nil {
+-            mutableConfiguration.reasoningConfig =
+-                conventionsRegistry.reasoningConfig(
+-                    modelId: modelId, modelType: baseConfig.modelType)
+-                ?? model.reasoningConfig
+-        }
+-
+         // Load tokenizer from model directory (or alternate tokenizer repo),
+         // processor config, and weights in parallel using async let.
+         // Note: loadProcessorConfig does synchronous I/O but is marked async to enable
+@@ -545,6 +546,44 @@ public final class VLMModelFactory: GenericModelFactory {
+         let baseProcessor = try await processorRegistry.createModel(
+             configuration: processorConfiguration.data,
+             processorType: processorConfiguration.processorType, tokenizer: tokenizer)
++        return makeContext(
++            configuration: configuration, baseConfig: baseConfig, eosTokenIds: eosTokenIds,
++            generationConfig: generationConfig, model: model,
++            baseProcessor: baseProcessor, tokenizer: tokenizer)
++    }
++
++    private func makeContext(
++        configuration: ResolvedModelConfiguration, baseConfig: BaseConfiguration,
++        eosTokenIds: Set<Int>, generationConfig: GenerationConfigFile? = nil, model: any LanguageModel,
++        baseProcessor: any UserInputProcessor, tokenizer: any Tokenizer
++    ) -> ModelContext {
++        let modelDirectory = configuration.modelDirectory
++        var mutableConfiguration = configuration
++        mutableConfiguration.eosTokenIds = eosTokenIds
++        mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
++        if mutableConfiguration.generationConfig == nil {
++            mutableConfiguration.generationConfig = generationConfig
++        }
++
++        // Chat conventions. An explicit value on the configuration wins, followed
++        // by a registered resolver that sees the repo id. Checkpoint metadata then
++        // resolves the model declaration against the selected tool template.
++        let modelId = configuration.name
++        if mutableConfiguration.toolCallFormat == nil {
++            mutableConfiguration.toolCallFormat =
++                conventionsRegistry.toolCallFormat(
++                    modelId: modelId, modelType: baseConfig.modelType)
++                ?? ToolCallFormat.resolved(
++                    forTokenizerDirectory: configuration.tokenizerDirectory,
++                    modelFormat: model.toolCallFormat)
++        }
++        if mutableConfiguration.reasoningConfig == nil {
++            mutableConfiguration.reasoningConfig =
++                conventionsRegistry.reasoningConfig(
++                    modelId: modelId, modelType: baseConfig.modelType)
++                ?? model.reasoningConfig
++        }
++
+         let processor: any UserInputProcessor
+         if let messageGenerator = mutableConfiguration.messageGenerator {
+             processor = MessageGeneratorUserInputProcessor(
+diff --git a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
+index dcee33214c8724ce896ba7cc45acc59ebd913f53..6b62038ba3ab0df1f69703fd72cd16310b23dc26 100644
+--- a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
++++ b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
+@@ -72,6 +72,7 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
+         Qwen35ProcessorLoadingResolver(),
+         Inkling2ProcessorLoadingResolver(),
+         ModelTypeProcessorResolver(processorTypes: [
++            "qwen4_moe": "Qwen4VLProcessor",
+             "mistral3": "Mistral3Processor",
+             "gemma4_unified": "Gemma4UnifiedProcessor",
+             "diffusion_gemma": "DiffusionGemma4Processor",
+diff --git a/Tests/MLXLMTests/GGUFVisionProjectorTests.swift b/Tests/MLXLMTests/GGUFVisionProjectorTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e4fc06bc3659893d23e0420e7226d6f63040f16
+--- /dev/null
++++ b/Tests/MLXLMTests/GGUFVisionProjectorTests.swift
+@@ -0,0 +1,333 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXVLM
++
++final class GGUFVisionProjectorTests: XCTestCase {
++    func testSplitTemporalKernelAndMixedPrecisionMatchNativeVision() throws {
++        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gguf")
++        defer { try? FileManager.default.removeItem(at: url) }
++        for dtype in [DType.float16, .float32, .bfloat16] {
++            let fixture = GGUFVisionProjectorFixture(dtype: dtype)
++            try fixture.write(to: url)
++            let projector = try GGUFVisionProjector(url: url, outputWidth: 16)
++            XCTAssertEqual(projector.decodedBufferSizes, fixture.decodedBufferSizes)
++            XCTAssertEqual(projector.weightBytes, fixture.decodedBufferSizes.reduce(0, +))
++            let vision = try JSONDecoder().decode(
++                Qwen3VLConfiguration.VisionConfiguration.self, from: projector.configuration)
++            let processor = try JSONDecoder().decode(
++                Qwen3VLProcessorConfiguration.self, from: projector.processorConfiguration)
++            XCTAssertEqual(vision.numPositionEmbeddings, 4)
++            XCTAssertEqual(vision.numHeads, 2)
++            XCTAssertEqual(vision.deepstackVisualIndexes, [])
++            XCTAssertEqual(processor.patchSize, 2)
++            XCTAssertEqual(processor.mergeSize, 2)
++            XCTAssertEqual(processor.temporalPatchSize, 2)
++            XCTAssertEqual(processor.imageMean, [0.25, 0.5, 0.75])
++            XCTAssertEqual(processor.imageStd, [0.5, 0.5, 0.5])
++
++            let reference = Qwen3VLVision.VisionModel(vision)
++            try reference.update(
++                parameters: ModuleParameters.unflattened(fixture.native), verify: .all)
++            let loaded = Qwen3VLVision.VisionModel(vision)
++            try projector.load(into: loaded)
++            let actual = Dictionary(uniqueKeysWithValues: loaded.parameters().flattened())
++            for (name, expected) in fixture.native {
++                let weight = try XCTUnwrap(actual[name], name)
++                XCTAssertEqual(weight.dtype, expected.dtype, name)
++                XCTAssertEqual(weight.shape, expected.shape, name)
++                XCTAssertEqual(weight.asArray(Float.self), expected.asArray(Float.self), name)
++            }
++            let pixels = MLXArray(0 ..< 96).reshaped(4, 24).asType(.float32) / 96
++            let grid = [THW(1, 2, 2)]
++            let (expected, _) = reference(pixels, gridTHW: grid)
++            let (output, deepstack) = loaded(pixels, gridTHW: grid)
++            XCTAssertTrue(deepstack.isEmpty)
++            XCTAssertEqual(output.shape, [1, 16])
++            XCTAssertGreaterThan(abs(expected).max().item(Float.self), 0)
++            XCTAssertLessThan(abs(output - expected).max().item(Float.self), 1e-5)
++        }
++    }
++
++    func testMixedQuantizedLinearsMatchDenseVisionAndAllocationSizes() throws {
++        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gguf")
++        defer { try? FileManager.default.removeItem(at: url) }
++        var fixture = GGUFVisionProjectorFixture(intermediateSize: 256)
++        var dense = fixture.native
++        let projections = [("mm.0", "merger.linear_fc1", 4), ("mm.2", "merger.linear_fc2", 8)]
++        for (source, path, bits) in projections {
++            let shape = try XCTUnwrap(dense[path + ".weight"]).shape
++            let (bytes, values) = affineMatrix(shape, bits: bits)
++            fixture.encoded[source + ".weight"] = (bits == 4 ? 2 : 8, bytes)
++            dense[path + ".weight"] = values
++        }
++        // Q6_K decodes to dense half precision. Each code is 33, or 1 after centering.
++        var blocks = Data()
++        var decoded = [Float16]()
++        for row in 0 ..< 16 {
++            blocks.append(Data(repeating: 0x11, count: 128))
++            blocks.append(Data(repeating: 0xaa, count: 64))
++            for group in 0 ..< 16 {
++                let scale = Int8(group - row)
++                blocks.append(UInt8(bitPattern: scale))
++                decoded.append(contentsOf: repeatElement(Float16(scale) / 256, count: 16))
++            }
++            blocks.append(contentsOf: [0, 0x1c])  // Float16(1 / 256)
++        }
++        fixture.encoded["v.blk.0.ffn_down.weight"] = (14, blocks)
++        dense["blocks.0.mlp.linear_fc2.weight"] = MLXArray(decoded, [16, 256])
++        try fixture.write(to: url)
++        let projector = try GGUFVisionProjector(url: url, outputWidth: 16)
++        let config = try JSONDecoder().decode(
++            Qwen3VLConfiguration.VisionConfiguration.self, from: projector.configuration)
++        let reference = Qwen3VLVision.VisionModel(config)
++        try reference.update(parameters: ModuleParameters.unflattened(dense), verify: .all)
++        let loaded = Qwen3VLVision.VisionModel(config)
++        try projector.load(into: loaded)
++        let actual = Dictionary(uniqueKeysWithValues: loaded.parameters().flattened())
++        let sizes = actual.values.map { Int64($0.nbytes) }.sorted(by: >)
++        XCTAssertEqual(projector.decodedBufferSizes, sizes)
++        XCTAssertEqual(projector.weightBytes, sizes.reduce(0, +))
++        for (_, path, bits) in projections {
++            let packed = try XCTUnwrap(actual[path + ".weight"])
++            XCTAssertEqual(packed.dtype, .uint32)
++            let matrix = try dequantized(
++                packed, scales: XCTUnwrap(actual[path + ".scales"]),
++                biases: XCTUnwrap(actual[path + ".biases"]), groupSize: 32, bits: bits)
++            let expectedWeight = try XCTUnwrap(dense[path + ".weight"])
++            let expectedBias = try XCTUnwrap(dense[path + ".bias"])
++            XCTAssertEqual(matrix.asArray(Float.self), expectedWeight.asArray(Float.self))
++            XCTAssertEqual(
++                actual[path + ".bias"]?.asArray(Float.self), expectedBias.asArray(Float.self))
++        }
++        let down = try XCTUnwrap(actual["blocks.0.mlp.linear_fc2.weight"])
++        XCTAssertEqual(down.dtype, .float16)
++        XCTAssertEqual(down.asArray(Float16.self), decoded)
++        let pixels = MLXArray(0 ..< 96).reshaped(4, 24).asType(.float32) / 96
++        let grid = [THW(1, 2, 2)]
++        let expected = reference(pixels, gridTHW: grid).0
++        let output = loaded(pixels, gridTHW: grid).0
++        XCTAssertGreaterThan(abs(expected).max().item(Float.self), 0)
++        XCTAssertLessThan(abs(output - expected).max().item(Float.self), 0.0005)
++    }
++
++    private func affineMatrix(_ shape: [Int], bits: Int) -> (Data, MLXArray) {
++        var bytes = Data()
++        var dense = [Float16]()
++        let levels = 1 << bits
++        for group in 0 ..< shape.reduce(1, *) / 32 {
++            let scale = Float16(group % 3 + 1) / Float16(levels * 32)
++            withUnsafeBytes(of: scale.bitPattern.littleEndian) { bytes.append(contentsOf: $0) }
++            let base = group * 71
++            let codes = (0 ..< 32).map { lane in (lane * 41 + lane / 16 + base) % levels }
++            let signed = codes.map { $0 - levels / 2 }
++            dense.append(contentsOf: signed.map { Float16($0) * scale })
++            if bits == 4 {
++                for lane in 0 ..< 16 {
++                    bytes.append(UInt8(codes[lane] | (codes[lane + 16] << 4)))
++                }
++            } else {
++                bytes.append(contentsOf: signed.map { UInt8(bitPattern: Int8($0)) })
++            }
++        }
++        return (bytes, MLXArray(dense, shape))
++    }
++
++    func testRejectsIncompatibleMetadataAndWeightsDuringInspection() throws {
++        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gguf")
++        defer { try? FileManager.default.removeItem(at: url) }
++        let base = GGUFVisionProjectorFixture()
++        func reject(_ reason: String, change: (inout GGUFVisionProjectorFixture) throws -> Void)
++            throws
++        {
++            var fixture = base
++            try change(&fixture)
++            try fixture.write(to: url)
++            XCTAssertThrowsError(try GGUFVisionProjector(url: url, outputWidth: 16)) { error in
++                XCTAssertTrue(error.localizedDescription.contains(reason), "\(error)")
++            }
++        }
++        try reject("DeepStack") { $0.deepstack = [2] }
++        try reject("DeepStack") { $0.deepstack = [0, 0] }
++        try reject("v.deepstack.0.norm.weight") { $0.deepstack = [1] }
++        try reject("v.deepstack.1.norm.weight") {
++            $0 = GGUFVisionProjectorFixture(withDeepstack: true)
++            $0.tensors["v.deepstack.1.norm.weight"] = MLXArray.ones([16])
++        }
++        try reject("standard deviations") { $0.std = [0.5, 0, 0.5] }
++        try reject("temporal patch") { fixture in
++            fixture.tensors["v.patch_embd.weight.1"] = MLXArray.zeros([16, 3, 2, 2])
++        }
++        try reject("v.patch_embd.weight.1") { fixture in
++            fixture.tensors["v.patch_embd.weight.1"] = MLXArray.zeros([16, 2, 2, 3])
++        }
++        try reject("mm.2.weight") { $0.tensors["mm.2.weight"] = MLXArray.zeros([64, 16]) }
++        try reject("mm.2.bias") { $0.tensors["mm.2.bias"] = MLXArray.zeros([64]) }
++        try reject("Invalid shape") { $0.encoded["v.blk.0.attn_qkv.weight"] = (2, Data()) }
++        for key in [
++            "v.position_embd.weight", "v.patch_embd.weight", "mm.0.bias", "v.post_ln.weight",
++        ] {
++            try reject(key) { fixture in
++                let tensor = try XCTUnwrap(fixture.tensors[key])
++                fixture.encoded[key] = (43, Data(repeating: 0, count: tensor.size))
++            }
++        }
++        try reject("attn_qkv.bias") { $0.tensors["v.blk.0.attn_qkv.bias"] = nil }
++        try reject("Unexpected vision tensor") { $0.tensors["mm.1.weight"] = MLXArray.zeros([16]) }
++        try base.write(to: url)
++        XCTAssertThrowsError(try GGUFVisionProjector(url: url, outputWidth: 8))
++    }
++}
++
++struct GGUFVisionProjectorFixture {
++    let outputWidth: Int
++    let intermediateSize: Int
++    let native: [String: MLXArray]
++    var tensors: [String: MLXArray]
++    var encoded: [String: (type: UInt32, bytes: Data)] = [:]
++    var deepstack: [UInt8] = [0]
++    var depth = 1
++    var std: [Float] = [0.5, 0.5, 0.5]
++
++    var decodedBufferSizes: [Int64] { native.values.map { Int64($0.nbytes) }.sorted(by: >) }
++
++    init(
++        outputWidth: Int = 16, dtype: DType = .float16, intermediateSize: Int = 32,
++        withDeepstack: Bool = false
++    ) {
++        self.outputWidth = outputWidth
++        self.intermediateSize = intermediateSize
++        var parameters = [String: MLXArray]()
++        var wire = [String: MLXArray]()
++        func parameter(_ path: String, _ shape: [Int], _ precision: DType = .float32) -> MLXArray {
++            let seed = parameters.count * 31
++            let values = (0 ..< shape.reduce(1, *)).map { index in
++                Float((index * 11 + seed) % 251 - 125) / 1024
++            }
++            let array = MLXArray(values, shape).asType(precision)
++            parameters[path] = array
++            return array
++        }
++
++        let kernel = parameter("patch_embed.proj.weight", [16, 2, 2, 2, 3], dtype)
++        wire["v.patch_embd.weight"] = contiguous(kernel[0..., 0].transposed(0, 3, 1, 2))
++        wire["v.patch_embd.weight.1"] = contiguous(kernel[0..., 1].transposed(0, 3, 1, 2))
++        wire["v.patch_embd.bias"] = parameter("patch_embed.proj.bias", [16])
++        wire["v.position_embd.weight"] = parameter("pos_embed.weight", [4, 16])
++        for (target, source, shape) in [
++            ("blocks.0.norm1", "v.blk.0.ln1", [16]),
++            ("blocks.0.norm2", "v.blk.0.ln2", [16]),
++            ("blocks.0.attn.qkv", "v.blk.0.attn_qkv", [48, 16]),
++            ("blocks.0.attn.proj", "v.blk.0.attn_out", [16, 16]),
++            ("blocks.0.mlp.linear_fc1", "v.blk.0.ffn_up", [intermediateSize, 16]),
++            ("blocks.0.mlp.linear_fc2", "v.blk.0.ffn_down", [16, intermediateSize]),
++            ("merger.norm", "v.post_ln", [16]),
++            ("merger.linear_fc1", "mm.0", [64, 64]),
++            ("merger.linear_fc2", "mm.2", [outputWidth, 64]),
++        ] {
++            wire[source + ".weight"] = parameter(
++                target + ".weight", shape, shape.count == 1 ? .float32 : dtype)
++            wire[source + ".bias"] = parameter(target + ".bias", [shape[0]])
++        }
++        if withDeepstack {
++            depth = 2
++            deepstack = [0, 1]
++            for (key, value) in wire where key.hasPrefix("v.blk.0.") {
++                wire[key.replacingOccurrences(of: "v.blk.0.", with: "v.blk.1.")] = value
++            }
++            for (key, value) in parameters where key.hasPrefix("blocks.0.") {
++                parameters[key.replacingOccurrences(of: "blocks.0.", with: "blocks.1.")] = value
++            }
++            for (target, source, shape) in [
++                ("norm", "norm", [64]), ("linear_fc1", "fc1", [64, 64]),
++                ("linear_fc2", "fc2", [outputWidth, 64]),
++            ] {
++                let prefix = "deepstack_merger_list.0." + target
++                wire["v.deepstack.1." + source + ".weight"] = parameter(prefix + ".weight", shape)
++                wire["v.deepstack.1." + source + ".bias"] = parameter(prefix + ".bias", [shape[0]])
++            }
++        }
++        tensors = wire
++        native = parameters
++    }
++
++    func write(to url: URL) throws {
++        var bytes = Data("GGUF".utf8)
++        func put<T: FixedWidthInteger>(_ value: T) {
++            withUnsafeBytes(of: value.littleEndian) { bytes.append(contentsOf: $0) }
++        }
++        func string(_ value: String) {
++            put(UInt64(value.utf8.count))
++            bytes.append(contentsOf: value.utf8)
++        }
++        let labels = [
++            "general.architecture": "clip", "general.type": "mmproj",
++            "clip.projector_type": "qwen3vl_merger",
++        ]
++        let dimensions = [
++            "image_size": 4, "patch_size": 2, "projection_dim": outputWidth,
++            "spatial_merge_size": 2, "embedding_length": 16,
++            "feed_forward_length": intermediateSize,
++            "block_count": depth, "attention.head_count": 2,
++        ]
++        put(UInt32(3))
++        put(UInt64(tensors.count))
++        put(UInt64(labels.count + dimensions.count + 6))
++        for (name, value) in labels {
++            string(name)
++            put(UInt32(8))
++            string(value)
++        }
++        for (key, value) in dimensions {
++            string("clip.vision." + key)
++            put(UInt32(4))
++            put(UInt32(value))
++        }
++        for name in ["clip.use_gelu", "clip.has_vision_encoder"] {
++            string(name)
++            put(UInt32(7))
++            put(UInt8(1))
++        }
++        string("clip.vision.attention.layer_norm_epsilon")
++        put(UInt32(6))
++        put(Float(1e-6).bitPattern)
++        string("clip.vision.is_deepstack_layers")
++        put(UInt32(9))
++        put(UInt32(7))
++        put(UInt64(deepstack.count))
++        bytes.append(contentsOf: deepstack)
++        let channels: [String: [Float]] = ["image_mean": [0.25, 0.5, 0.75], "image_std": std]
++        for (key, values) in channels {
++            string("clip.vision." + key)
++            put(UInt32(9))
++            put(UInt32(6))
++            put(UInt64(values.count))
++            for value in values { put(value.bitPattern) }
++        }
++
++        var payload = Data()
++        for (key, array) in tensors {
++            string(key)
++            put(UInt32(array.ndim))
++            for dimension in array.shape.reversed() { put(UInt64(dimension)) }
++            let storage: UInt32
++            switch array.dtype {
++            case .float16: storage = 1
++            case .bfloat16: storage = 30
++            default: storage = 0
++            }
++            put(encoded[key]?.type ?? storage)
++            while payload.count % 32 != 0 { payload.append(0) }
++            put(UInt64(payload.count))
++            payload.append(encoded[key]?.bytes ?? array.asData(access: .copy).data)
++        }
++        while bytes.count % 32 != 0 { bytes.append(0) }
++        try (bytes + payload).write(to: url, options: .atomic)
++    }
++}
+diff --git a/Tests/MLXLMTests/GGUFVisionTests.swift b/Tests/MLXLMTests/GGUFVisionTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d43a96d0595bbec290de1b92d8474f4c9cef47d
+--- /dev/null
++++ b/Tests/MLXLMTests/GGUFVisionTests.swift
+@@ -0,0 +1,177 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import CoreImage
++import Foundation
++import MLX
++import MLXHuggingFace
++import MLXLMCommon
++import MLXNN
++import Tokenizers
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXVLM
++
++extension GGUFHybridFixture {
++    static func writeVisionPair(to directory: URL, architecture: String) throws -> URL {
++        let model: any LanguageModel
++        switch architecture {
++        case "qwen4exp": model = try qwen4(vocabulary: 264)
++        case "qwen35", "qwen35moe":
++            model = try qwen35(moe: architecture == "qwen35moe", vocabulary: 264)
++        default: throw GGUFError("Unknown test architecture \(architecture).")
++        }
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        let file = directory.appendingPathComponent("\(architecture).gguf")
++        let fixture = try GGUFHybridFixture(model, merged: true)
++        try fixture.encode().write(to: file, options: .atomic)
++        try GGUFVisionProjectorFixture().write(
++            to: directory.appendingPathComponent("mmproj-" + file.lastPathComponent))
++        return file
++    }
++}
++
++final class GGUFVisionTests: XCTestCase {
++    func testQwen3VLDeepStackChangesImageLogits() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let file = directory.appendingPathComponent("qwen3vl.gguf")
++        let projector = directory.appendingPathComponent("mmproj-qwen3vl.gguf")
++        var fixture = GGUFVisionProjectorFixture(withDeepstack: true)
++        try fixture.write(to: projector)
++        try GGUFHybridFixture(deepstackLayers: 0).encode().write(to: file)
++        XCTAssertThrowsError(try GGUFModelInfo.inspect(url: file)) { error in
++            XCTAssertTrue(error.localizedDescription.contains("DeepStack"), "\(error)")
++        }
++        try GGUFHybridFixture(deepstackLayers: 1).encode().write(to: file, options: .atomic)
++        let vision = try await VLMModelFactory.shared.load(
++            from: file, using: #huggingFaceTokenizerLoader())
++        let loaded = try XCTUnwrap(vision.model as? Qwen3VL)
++        XCTAssertEqual(loaded.config.visionConfiguration.deepstackVisualIndexes, [1])
++        let sizes = loaded.parameters().flattened().map { Int64($0.1.nbytes) }.sorted(by: >)
++        XCTAssertEqual(try GGUFModelInfo.inspect(url: file).decodedBufferSizes, sizes)
++        let baseline = try await imageLogits(vision, color: .white)
++        fixture.tensors["v.deepstack.1.fc2.bias"] = MLXArray(0 ..< 16).asType(.float32)
++        try fixture.write(to: projector)
++        let changed = try await VLMModelFactory.shared.load(
++            from: file, using: #huggingFaceTokenizerLoader())
++        let output = try await imageLogits(changed, color: .white)
++        XCTAssertGreaterThan(abs(baseline - output).max().item(Float.self), 1e-5)
++    }
++
++    func testQwen4Vision() async throws {
++        try await checkVision("qwen4exp")
++    }
++
++    func testDenseQwen35Vision() async throws {
++        try await checkVision("qwen35")
++    }
++
++    func testMoEQwen35Vision() async throws {
++        try await checkVision("qwen35moe")
++    }
++
++    private func checkVision(_ architecture: String) async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let file = try GGUFHybridFixture.writeVisionPair(to: directory, architecture: architecture)
++        let text = try await LLMModelFactory.shared.load(
++            from: file, using: #huggingFaceTokenizerLoader())
++        let vision = try await VLMModelFactory.shared.load(
++            from: file, using: #huggingFaceTokenizerLoader())
++        let sizes = text.model.parameters().flattened().map { Int64($0.1.nbytes) }.sorted(by: >)
++        let textInfo = try GGUFModelInfo.inspect(url: file, includeVision: false)
++        XCTAssertNil(textInfo.projectorURL)
++        XCTAssertEqual(textInfo.weightBytes, sizes.reduce(0, +))
++        XCTAssertEqual(textInfo.decodedBufferSizes, sizes)
++        let combined = try GGUFModelInfo.inspect(url: file, includeVision: true)
++        let expected = sizes + GGUFVisionProjectorFixture().decodedBufferSizes
++        XCTAssertEqual(combined.projectorURL?.lastPathComponent, "mmproj-\(architecture).gguf")
++        XCTAssertEqual(combined.weightBytes, expected.reduce(0, +))
++        XCTAssertEqual(combined.decodedBufferSizes, expected.sorted(by: >))
++        XCTAssertEqual(vision.configuration.eosTokenIds, [0])
++        XCTAssertEqual(vision.tokenizer.convertTokenToId("<|video_pad|>"), 261)
++
++        let ids = MLXArray([1, 2, 3, 7], [1, 4])
++        let reference = text.model(ids, cache: try text.model.newCache(parameters: nil))
++        let actual = try logits(vision.model, input: LMInput(tokens: ids))
++        XCTAssertEqual(actual.shape, [1, 1, 264])
++        assertClose(actual, reference[0..., (-1)...], atol: 1e-4, reducedAtol: 0.003)
++
++        let white = try await imageLogits(vision, color: .white)
++        let black = try await imageLogits(vision, color: .black)
++        XCTAssertEqual(white.shape, [1, 1, 264])
++        XCTAssertGreaterThan(abs(white - black).max().item(Float.self), 1e-5)
++    }
++
++    private func imageLogits(_ context: ModelContext, color: CIColor) async throws -> MLXArray {
++        let image = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 4, height: 4))
++        var input = UserInput(prompt: "ab", images: [.ciImage(image)])
++        input.processing = .init(minPixels: 16, maxPixels: 16)
++        let prepared = try await context.processor.prepare(input: input)
++        XCTAssertEqual(prepared.image?.pixels.shape, [4, 24])
++        XCTAssertEqual(prepared.text.tokens.asArray(Int.self), [262, 260, 263, 1])
++        return try logits(context.model, input: prepared)
++    }
++
++    private func logits(_ model: any LanguageModel, input: LMInput) throws -> MLXArray {
++        let result = try model.prepare(
++            input, cache: model.newCache(parameters: nil), state: nil, prefill: .init())
++        guard case .logits(let output) = result else {
++            throw VLMError.processing("Expected GGUF prefill logits.")
++        }
++        // A full-precision Qwen3.5 head projects every prompt position.
++        return output.logits[0..., (-1)...]
++    }
++
++    func testExplicitProjectorAppliesOnlyToTheSelectedVariant() throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let model = try GGUFHybridFixture.writeVisionPair(to: directory, architecture: "qwen4exp")
++        let projector = directory.appendingPathComponent("mmproj-lmd-qwen4exp.gguf")
++        try FileManager.default.moveItem(
++            at: directory.appendingPathComponent("mmproj-qwen4exp.gguf"), to: projector)
++        let other = directory.appendingPathComponent("other.gguf")
++        try FileManager.default.copyItem(at: model, to: other)
++        XCTAssertEqual(try GGUFModelInfo.inspect(url: model).projectorURL, projector)
++        XCTAssertNil(try GGUFModelInfo.inspect(url: other).projectorURL)
++        try FileManager.default.removeItem(at: model)
++        XCTAssertNil(try GGUFModelInfo.inspect(url: other).projectorURL)
++    }
++
++    func testVisionFactoryRejectsMissingIncompatibleAndAmbiguousProjectors() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let file = directory.appendingPathComponent("language.gguf")
++        let fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen4(vocabulary: 264), merged: true)
++        try fixture.encode().write(to: file)
++        func reject(_ reason: String) async throws {
++            do {
++                _ = try await VLMModelFactory.shared.load(
++                    from: file, using: #huggingFaceTokenizerLoader())
++                XCTFail("The factory accepted a projector despite \(reason).")
++            } catch let error as GGUFError {
++                XCTAssertTrue(error.description.contains(reason), error.description)
++            }
++        }
++        try await reject("matching mmproj")
++        let first = directory.appendingPathComponent("mmproj-a.gguf")
++        try GGUFVisionProjectorFixture(outputWidth: 8).write(to: first)
++        try await reject("output width")
++        try GGUFVisionProjectorFixture().write(
++            to: directory.appendingPathComponent("mmproj-b.gguf"))
++        try await reject("Multiple projectors")
++        XCTAssertThrowsError(try GGUFModelInfo.inspect(url: file, includeVision: true))
++        XCTAssertNil(try GGUFModelInfo.inspect(url: file, includeVision: false).projectorURL)
++        try GGUFVisionProjectorFixture().write(
++            to: directory.appendingPathComponent("mmproj-language.gguf"))
++        let info = try GGUFModelInfo.inspect(url: file, includeVision: true)
++        XCTAssertEqual(info.projectorURL?.lastPathComponent, "mmproj-language.gguf")
++    }
++}

@@ -44,12 +44,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "544e217db40e1040b03cb37c2fe8cfff710fd601",
+        "expected_tree": "84cef6a1bd88e53f7d55208e1741e8cfb7d63a5d",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "649f5b4a9a07f9ea339ffeb9c654fc4703033af6",
+      "expected_tree": "38883c482eefbe8fe299dbf618c1220756462e7a",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -75,6 +75,11 @@
           "path": "mlx-swift-lm/0005-ranking.patch",
           "sha256": "f5f6699a93561dea1ea26e6afd7ac274b63f91731d22b9264549a67f4601fe05",
           "expected_tree": "649f5b4a9a07f9ea339ffeb9c654fc4703033af6"
+        },
+        {
+          "path": "mlx-swift-lm/0006-vision.patch",
+          "sha256": "304efd59c99c7f3c69ced1e8c6b547988238e4231670bb1821d8bff1b52bf89b",
+          "expected_tree": "38883c482eefbe8fe299dbf618c1220756462e7a"
         }
       ],
       "profiles": []
