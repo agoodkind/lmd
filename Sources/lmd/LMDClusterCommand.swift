@@ -19,7 +19,7 @@ struct LMDClusterCommand: ParsableCommand {
     abstract: "Plan model placement and run Llama inference across Macs.",
     subcommands: [
       ClusterDiscovery.Advertise.self, ClusterDiscovery.Peers.self, ClusterInventory.self,
-      Plan.self, ClusterInfer.self, ClusterWorker.self,
+      Plan.self, ClusterInfer.self, ClusterWorker.self, ClusterRing.self,
     ]
   )
 
