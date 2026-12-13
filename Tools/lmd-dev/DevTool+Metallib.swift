@@ -36,6 +36,12 @@ extension DevTool {
       try writeLine("  metallib (\(configuration)): reused \(siblingConfiguration) bundle")
       return
     }
+    if let expectedStamp,
+      try restoreMetallibFromPoolCache(configuration: configuration, stamp: expectedStamp)
+    {
+      try writeLine("  metallib (\(configuration)): restored from pool cache")
+      return
+    }
     try ensureMetalToolchain()
     try tuistInstallAndGenerate()
     // The generator name is data, bound to a constant, so swift-mk's build-tooling
@@ -55,6 +61,53 @@ extension DevTool {
     )
     if let stamp = metallibStampInputs() {
       try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
+      saveMetallibToPoolCache(configuration: configuration, stamp: stamp)
+    }
+  }
+
+  private func restoreMetallibFromPoolCache(configuration: String, stamp: String) throws -> Bool {
+    guard let poolDir = poolArtifactDirectory(namespace: "lmd-metallib", key: stamp) else {
+      return false
+    }
+    let cachedBundle = poolDir.appendingPathComponent("mlx-swift_Cmlx.bundle")
+    let cachedMetallib = cachedBundle.appendingPathComponent("Contents/Resources/default.metallib")
+    guard fileManager.fileExists(atPath: cachedMetallib.path) else {
+      return false
+    }
+    let destinationDir = derivedProductsDirectory(configuration: configuration)
+    try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+    try copyReplacingItem(
+      at: cachedBundle, to: destinationDir.appendingPathComponent("mlx-swift_Cmlx.bundle"))
+    try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
+    return true
+  }
+
+  private func saveMetallibToPoolCache(configuration: String, stamp: String) {
+    guard let poolDir = poolArtifactDirectory(namespace: "lmd-metallib", key: stamp),
+      !fileManager.fileExists(atPath: poolDir.path)
+    else {
+      return
+    }
+    let builtBundle = derivedProductsDirectory(configuration: configuration)
+      .appendingPathComponent("mlx-swift_Cmlx.bundle")
+    guard fileManager.fileExists(atPath: builtBundle.path) else {
+      return
+    }
+    let staging = productsDirectory().appendingPathComponent(".pool-metallib-\(UUID().uuidString)")
+    do {
+      try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+      defer {
+        do {
+          try fileManager.removeItem(at: staging)
+        } catch {
+          Output.notice("pool metallib staging cleanup failed error=\(error)")
+        }
+      }
+      try copyReplacingItem(
+        at: builtBundle, to: staging.appendingPathComponent("mlx-swift_Cmlx.bundle"))
+      publishPoolDirectory(from: staging, to: poolDir)
+    } catch {
+      Output.notice("pool metallib cache save skipped error=\(error)")
     }
   }
 
@@ -74,21 +127,16 @@ extension DevTool {
   }
 
   private func captureMetalPath() throws -> String {
-    let result = try run(
-      "xcrun",
-      ["--find", "metal"],
-      currentDirectory: nil,
-      environment: nil,
-      captureOutput: true
-    )
+    let result = try runCapturedStdout("xcrun", ["--find", "metal"])
     return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   func ensureMetalToolchain() throws {
     Output.debug("ensureMetalToolchain")
-    if let currentStamp = currentMetalToolchainStamp(),
-      readStamp(at: metalToolchainStampURL()) == currentStamp
-    {
+    if let currentStamp = currentMetalToolchainStamp() {
+      if readStamp(at: metalToolchainStampURL()) != currentStamp {
+        try writeStamp(currentStamp, to: metalToolchainStampURL())
+      }
       return
     }
     try runSwiftMk(["toolchain", "download-component", "MetalToolchain"])
@@ -105,13 +153,9 @@ extension DevTool {
     let developerDirResult: CommandResult
     let metalPath: String
     do {
-      developerDirResult = try run(
-        "xcode-select",
-        ["-p"],
-        currentDirectory: nil,
-        environment: nil,
-        captureOutput: true)
+      developerDirResult = try runCapturedStdout("xcode-select", ["-p"])
       metalPath = try captureMetalPath()
+      _ = try runCaptured("xcrun", ["metal", "--version"])
     } catch {
       Output.debug("metal toolchain probe skipped error=\(error)")
       return nil

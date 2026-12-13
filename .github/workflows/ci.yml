@@ -23,7 +23,7 @@ jobs:
     with:
       brew-packages: ccache cmake
       setup-target: preflight
-      make-args: "CONFIG=Release"
+      make-args: "CONFIG=Release SWIFT_MK_DEV_DIR=.swift-makefile"
       # Import the Developer ID certificate once so lmd-dev ci-release signs
       # the CLI binaries and MLX bundle during the release dry run.
       import-signing-cert: true
@@ -50,4 +50,5 @@ jobs:
         Products/.swiftlm-built-sha
         Derived
         Products/Build
+        .swift-makefile/swiftcheck/.build
     secrets: inherit

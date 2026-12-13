@@ -27,6 +27,14 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
+      - name: Cache upstream archives
+        uses: actions/cache@v5
+        with:
+          path: Products/Archives
+          key: lmd-archives-${{ hashFiles('patches/manifest.json') }}
+          restore-keys: |
+            lmd-archives-
+
       - name: Apply and verify the patches for each upstream archive
         run: make -f Tools/prepare-sources/prepare.mk prepare-sources
 

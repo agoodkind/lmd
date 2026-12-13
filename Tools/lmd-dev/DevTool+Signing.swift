@@ -143,7 +143,7 @@ extension DevTool {
         "swift-mk not found (set SWIFT_MK_BIN or install swift-mk); the build routes its "
           + "toolchain through swift-mk")
     }
-    return try runCaptured(bin, arguments, environment: env)
+    return try runCapturedStdout(bin, arguments, environment: env)
   }
 }
 

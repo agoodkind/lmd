@@ -14,10 +14,10 @@ import Foundation
 public enum Output {
   public enum Level: Int, Sendable {
     case debug = 0
+    case error = 4
     case info = 1
     case notice = 2
     case warning = 3
-    case error = 4
   }
 
   private static let levelEnvironmentName = "SWIFT_MK_LOG_LEVEL"
@@ -98,10 +98,6 @@ public enum Output {
     guard let data = text.data(using: .utf8), !data.isEmpty else {
       return
     }
-    do {
-      try handle.write(contentsOf: data)
-    } catch {
-      // Standard stream writes cannot recover if the stream is closed.
-    }
+    handle.write(data)
   }
 }

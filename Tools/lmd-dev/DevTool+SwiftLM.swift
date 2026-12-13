@@ -52,6 +52,10 @@ extension DevTool {
     let didHeavyBuild = !alreadyBuilt
     if alreadyBuilt {
       try writeLine("  swiftlm: build up to date")
+    } else if try restoreSwiftLMFromPoolCache(
+      stampInputs: stampInputs, into: releaseDirectory)
+    {
+      try writeLine("  swiftlm: restored from pool cache")
     } else {
       try ensureCMake()
       try ensureMetalToolchain()
@@ -67,10 +71,69 @@ extension DevTool {
     // AOT set.
     if didHeavyBuild {
       try writeSwiftLMStamp(stampInputs)
+      saveSwiftLMToPoolCache(stampInputs: stampInputs, from: releaseDirectory)
     }
 
     try stageSwiftLMArtifacts(
       from: releaseDirectory, into: swiftLMStagingDirectory(configuration: configuration))
+  }
+
+  private func restoreSwiftLMFromPoolCache(
+    stampInputs: String, into releaseDirectory: URL
+  ) throws -> Bool {
+    guard let poolDir = poolArtifactDirectory(namespace: "lmd-swiftlm", key: stampInputs) else {
+      return false
+    }
+    let cachedBinary = poolDir.appendingPathComponent(swiftLMBinaryName)
+    let cachedMetallib = poolDir.appendingPathComponent("default.metallib")
+    guard fileManager.isExecutableFile(atPath: cachedBinary.path),
+      fileManager.fileExists(atPath: cachedMetallib.path)
+    else {
+      return false
+    }
+    try fileManager.createDirectory(at: releaseDirectory, withIntermediateDirectories: true)
+    try copyReplacingItem(
+      at: cachedBinary, to: releaseDirectory.appendingPathComponent(swiftLMBinaryName))
+    try copyReplacingItem(
+      at: cachedMetallib, to: releaseDirectory.appendingPathComponent("default.metallib"))
+    let cachedNax = poolDir.appendingPathComponent("nax")
+    if fileManager.fileExists(atPath: cachedNax.path) {
+      let naxDir = naxLibraryDirectory()
+      try copyReplacingItem(at: cachedNax, to: naxDir)
+    }
+    return true
+  }
+
+  private func saveSwiftLMToPoolCache(stampInputs: String, from releaseDirectory: URL) {
+    guard let poolDir = poolArtifactDirectory(namespace: "lmd-swiftlm", key: stampInputs),
+      !fileManager.fileExists(atPath: poolDir.path)
+    else {
+      return
+    }
+    let staging = productsDirectory().appendingPathComponent(".pool-swiftlm-\(UUID().uuidString)")
+    do {
+      try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+      defer {
+        do {
+          try fileManager.removeItem(at: staging)
+        } catch {
+          Output.notice("pool swiftlm staging cleanup failed error=\(error)")
+        }
+      }
+      try copyReplacingItem(
+        at: releaseDirectory.appendingPathComponent(swiftLMBinaryName),
+        to: staging.appendingPathComponent(swiftLMBinaryName))
+      try copyReplacingItem(
+        at: releaseDirectory.appendingPathComponent("default.metallib"),
+        to: staging.appendingPathComponent("default.metallib"))
+      let naxDir = naxLibraryDirectory()
+      if fileManager.fileExists(atPath: naxDir.path) {
+        try copyReplacingItem(at: naxDir, to: staging.appendingPathComponent("nax"))
+      }
+      publishPoolDirectory(from: staging, to: poolDir)
+    } catch {
+      Output.notice("pool swiftlm cache save skipped error=\(error)")
+    }
   }
 }
 

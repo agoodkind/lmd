@@ -91,6 +91,64 @@ extension DevTool {
     try content.write(to: url, atomically: true, encoding: .utf8)
   }
 
+  func poolArtifactDirectory(namespace: String, key: String) -> URL? {
+    guard
+      let poolRoot = environment.values["SWIFT_MK_POOL_CACHE_ROOT"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !poolRoot.isEmpty
+    else {
+      return nil
+    }
+    var isDirectory: ObjCBool = false
+    guard fileManager.fileExists(atPath: poolRoot, isDirectory: &isDirectory),
+      isDirectory.boolValue
+    else {
+      return nil
+    }
+    let toolchain = currentToolchainIdentity()
+    let digest = sha256Hex(of: Data("\(key)\n\(toolchain)".utf8))
+    return URL(fileURLWithPath: poolRoot)
+      .appendingPathComponent(namespace)
+      .appendingPathComponent(digest)
+  }
+
+  func publishPoolDirectory(from source: URL, to destination: URL) {
+    do {
+      let parent = destination.deletingLastPathComponent()
+      try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+      if fileManager.fileExists(atPath: destination.path) {
+        return
+      }
+      let tempName = ".\(destination.lastPathComponent).\(UUID().uuidString)"
+      let temp = parent.appendingPathComponent(tempName)
+      try fileManager.copyItem(at: source, to: temp)
+      do {
+        try fileManager.moveItem(at: temp, to: destination)
+      } catch {
+        Output.notice("pool cache move skipped path=\(destination.path) error=\(error)")
+        do {
+          try fileManager.removeItem(at: temp)
+        } catch {
+          Output.notice("pool cache temp cleanup failed path=\(temp.path) error=\(error)")
+        }
+      }
+    } catch {
+      Output.notice("pool cache publish skipped path=\(destination.path) error=\(error)")
+    }
+  }
+
+  private func currentToolchainIdentity() -> String {
+    do {
+      let devDir = try runCapturedStdout("xcode-select", ["-p"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let swiftVersion = try runCapturedStdout("swift", ["--version"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      return "\(devDir)\n\(swiftVersion)"
+    } catch {
+      return "unknown"
+    }
+  }
+
   func sha256Hex(of data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }

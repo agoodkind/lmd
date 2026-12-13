@@ -20,6 +20,8 @@ import Foundation
 public enum Shell {
   public static let launchFailureStatus: Int32 = 127
   private static let maxLaunchAttempts = 5
+  private static let readChunkByteCount = 65_536
+  private static let terminateGraceSeconds: Double = 1.0
 
   public struct Result: Sendable {
     public let status: Int32
@@ -98,7 +100,7 @@ public enum Shell {
   @discardableResult
   public static func runWritingOutput(
     _ executable: String,
-    _ arguments: [String] = [],
+    _ arguments: [String],
     toFile path: String,
     environment: [String: String] = [:]
   ) -> Int32 {
@@ -116,7 +118,7 @@ public enum Shell {
       do {
         try handle.close()
       } catch {
-        Output.debug("Shell.runWritingOutput close failed path=\(path) error=\(error)")
+        Output.warning("Shell.runWritingOutput close failed path=\(path) error=\(error)")
       }
     }
     var launchError: Error?
@@ -167,6 +169,8 @@ public enum Shell {
     forwardOutput: Bool,
     timeoutSeconds: Double
   ) -> ForwardingStreamingResult {
+    Output.debug("Shell.runCapturing executable=\(executable)")
+    let finished = DispatchSemaphore(value: 0)
     var launchError: Error?
     guard
       let process = startWithRetry(
@@ -179,6 +183,9 @@ public enum Shell {
           }
           process.standardOutput = Pipe()
           process.standardError = Pipe()
+          process.terminationHandler = { _ in
+            finished.signal()
+          }
           return process
         }, launchError: &launchError),
       let outPipe = process.standardOutput as? Pipe,
@@ -191,27 +198,21 @@ public enum Shell {
 
     let outCollector = StreamCollector(
       handle: outPipe.fileHandleForReading,
-      forwardTo: forwardOutput ? .standardOutput : nil)
+      forwardTo: forwardOutput ? .standardOutput : nil,
+      chunkByteCount: readChunkByteCount)
     let errCollector = StreamCollector(
       handle: errPipe.fileHandleForReading,
-      forwardTo: forwardOutput ? .standardError : nil)
+      forwardTo: forwardOutput ? .standardError : nil,
+      chunkByteCount: readChunkByteCount)
     outCollector.start()
     errCollector.start()
 
     var timedOut = false
     if timeoutSeconds > 0 {
-      let deadline = Date().addingTimeInterval(timeoutSeconds)
-      while process.isRunning, Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.05)
-      }
-      if process.isRunning {
+      if finished.wait(timeout: .now() + timeoutSeconds) == .timedOut {
         timedOut = true
         process.terminate()
-        let killDeadline = Date().addingTimeInterval(1.0)
-        while process.isRunning, Date() < killDeadline {
-          Thread.sleep(forTimeInterval: 0.02)
-        }
-        if process.isRunning {
+        if finished.wait(timeout: .now() + terminateGraceSeconds) == .timedOut {
           kill(process.processIdentifier, SIGKILL)
         }
       }
@@ -220,10 +221,12 @@ public enum Shell {
     outCollector.wait()
     errCollector.wait()
 
+    let stdoutText = String(bytes: outCollector.data(), encoding: .utf8) ?? ""
+    let stderrText = String(bytes: errCollector.data(), encoding: .utf8) ?? ""
     return ForwardingStreamingResult(
       status: process.terminationStatus,
-      stdout: String(decoding: outCollector.data(), as: UTF8.self),
-      stderr: String(decoding: errCollector.data(), as: UTF8.self),
+      stdout: stdoutText,
+      stderr: stderrText,
       timedOut: timedOut)
   }
 
@@ -249,7 +252,7 @@ public enum Shell {
         return process
       } catch {
         launchError = error
-        Output.debug("Shell: launch attempt \(attempt)/\(maxLaunchAttempts) failed: \(error)")
+        Output.notice("Shell: launch attempt \(attempt)/\(maxLaunchAttempts) failed: \(error)")
       }
     }
     return nil
@@ -261,13 +264,15 @@ public enum Shell {
 private final class StreamCollector: @unchecked Sendable {
   private let handle: FileHandle
   private let forwardTo: FileHandle?
+  private let chunkByteCount: Int
   private let lock = NSLock()
   private let group = DispatchGroup()
   private var buffer = Data()
 
-  init(handle: FileHandle, forwardTo: FileHandle?) {
+  init(handle: FileHandle, forwardTo: FileHandle?, chunkByteCount: Int) {
     self.handle = handle
     self.forwardTo = forwardTo
+    self.chunkByteCount = chunkByteCount
   }
 
   func start() {
@@ -277,28 +282,25 @@ private final class StreamCollector: @unchecked Sendable {
       while true {
         let chunk: Data
         do {
-          guard let read = try handle.read(upToCount: 65_536), !read.isEmpty else {
+          guard let read = try handle.read(upToCount: chunkByteCount), !read.isEmpty else {
             break
           }
           chunk = read
         } catch {
+          Output.notice("Shell: pipe read failed error=\(error)")
           break
         }
         lock.lock()
         buffer.append(chunk)
         lock.unlock()
         if let forwardTo {
-          do {
-            try forwardTo.write(contentsOf: chunk)
-          } catch {
-            // Stop forwarding if the destination stream closed.
-          }
+          forwardTo.write(chunk)
         }
       }
       do {
         try handle.close()
       } catch {
-        Output.debug("Shell: pipe close failed error=\(error)")
+        Output.notice("Shell: pipe close failed error=\(error)")
       }
     }
   }

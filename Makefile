@@ -47,6 +47,7 @@ SWIFT_DEPLOY_CMD = $(LMD_DEV) install $(CONFIG)
 SWIFT_SOURCE_ROOTS := \
 	Sources \
 	Tests \
+	Tools/LMDToolSupport \
 	Tools/lmd-dev \
 	Tools/Tests \
 	Tools/lmd-maintenance \
