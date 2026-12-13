@@ -8,6 +8,7 @@
 
 import ArgumentParser
 import SwiftLMControl
+import SwiftLMCore
 
 // MARK: - LMDLoadCommand
 
@@ -44,7 +45,88 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .long, help: "Include the effective load config in the response.")
   var echoLoadConfig = false
 
+  @Flag(name: .customLong("dflash2"), help: "Use a compatible local DFlash2 draft for Qwen4.")
+  var dflash2 = false
+
+  @Flag(name: .long, help: "Use the model's multi-token prediction head.")
+  var mtp = false
+
+  @Flag(name: .customLong("turbo-kv"), help: "Compress eligible text caches with TurboQuant.")
+  var turboKV = false
+
+  @Option(
+    name: .customLong("prompt-cache-disk-mb"),
+    help: "Disk cache per model in MiB. Zero disables it.")
+  var promptCacheDiskMB: Int?
+
+  @Option(help: "Local model ID for standard speculative decoding or a DFlash2 override.")
+  var draftModel: String?
+
+  @Option(help: "Number of prompt prefixes to retain in memory.")
+  var promptCacheEntries: Int?
+
+  @Flag(name: .long, help: "Load the language model without the vision encoder.")
+  var languageOnly = false
+
+  @Flag(name: .customLong("coreml-prefill"), help: "Use the model's prefill.mlmodelc bundle.")
+  var coreMLPrefill = false
+
+  @Option(help: "Prompt tokens to process per prefill step.")
+  var prefillSize: Int?
+
+  @Option(help: "Concurrent SwiftLM request slots.")
+  var parallel: Int?
+
+  @Option(name: .customLong("memory-limit-mb"), help: "MLX memory reclamation threshold in MiB.")
+  var memoryLimitMB: Int?
+
+  @Option(
+    name: .long,
+    help: "Use this reasoning effort when a request omits its reasoning settings.",
+    transform: LMDLoadCommand.parseEffort)
+  var defaultReasoningEffort: ReasoningEffort?
+
+  @Option(
+    name: .long,
+    help: "Force this reasoning effort for every request to the loaded model.",
+    transform: LMDLoadCommand.parseEffort)
+  var reasoningEffort: ReasoningEffort?
+
+  private static func parseEffort(_ value: String) throws -> ReasoningEffort {
+    guard let effort = ReasoningEffort(rawValue: value) else {
+      throw ValidationError(
+        "Choose none, off, on, minimal, low, medium, high, xhigh or max for reasoning effort.")
+    }
+    return effort
+  }
+
+  func validate() throws {
+    if mtp, dflash2 || draftModel != nil {
+      throw ValidationError("Use --mtp without --dflash2 or --draft-model.")
+    }
+    guard defaultReasoningEffort == nil || reasoningEffort == nil else {
+      throw ValidationError("Choose either --default-reasoning-effort or --reasoning-effort.")
+    }
+  }
+
   mutating func run() throws {
+    var speculation: ChatLoadOptions.Speculation?
+    if dflash2 { speculation = .dflash2 }
+    if mtp { speculation = .mtp }
+    let options = ChatLoadOptions(
+      prefillBackend: coreMLPrefill ? .coreML : nil,
+      languageOnly: languageOnly,
+      draftModel: draftModel,
+      speculation: speculation,
+      turboKV: turboKV,
+      promptCacheDiskMB: promptCacheDiskMB,
+      promptCacheEntries: promptCacheEntries,
+      prefillSize: prefillSize,
+      parallel: parallel,
+      memoryLimitMB: memoryLimitMB,
+      defaultReasoningEffort: defaultReasoningEffort,
+      reasoningEffort: reasoningEffort
+    )
     try loadCommand(
       request: ModelLoadRequest(
         model: model,
@@ -54,7 +136,8 @@ struct LMDLoadCommand: ParsableCommand {
         priority: priority,
         pinned: pinned,
         estimateOnly: estimateOnly,
-        echoLoadConfig: echoLoadConfig
+        echoLoadConfig: echoLoadConfig,
+        chat: options == ChatLoadOptions() ? nil : options
       )
     )
   }

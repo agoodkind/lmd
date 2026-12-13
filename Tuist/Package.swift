@@ -30,6 +30,7 @@ let package = Package(
   platforms: [.macOS(.v14)],
   dependencies: [
     .package(url: "https://github.com/apple/swift-argument-parser", from: "1.7.0"),
+    .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "1.0.0-rc.1"),
     .package(url: "https://github.com/hummingbird-project/hummingbird", from: "2.22.0"),
     .package(url: "https://github.com/apple/swift-nio-transport-services.git", from: "1.23.0"),
     .package(url: "https://github.com/apple/swift-log.git", from: "1.12.0"),

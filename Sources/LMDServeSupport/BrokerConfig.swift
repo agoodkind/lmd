@@ -109,6 +109,7 @@ public struct BrokerConfig: Sendable {
   public let dataDir: String
   public let sampleInterval: Double
   public let promptCacheEnabled: Bool
+  public let usageEnabled: Bool
   /// `nil` means "auto" (the broker chooses), defined explicitly by leaving
   /// `LMD_PROMPT_CACHE_MAX_TOKENS` blank in the plist.
   public let promptCacheMaxTokens: Int?
@@ -242,6 +243,7 @@ public struct BrokerConfig: Sendable {
     let dataDir = requireString(.dataDir)
     let sampleInterval = requireDouble(.sampleInterval, min: 0.1)
     let promptCacheEnabled = requireBool(.promptCacheEnabled)
+    let usageEnabledValue = requireBool(.usageEnabled)
 
     // An auto-capable key must be defined (present), but a blank value is the
     // explicit way to request "auto" (nil). An unparseable value records a
@@ -321,7 +323,8 @@ public struct BrokerConfig: Sendable {
       let embeddingIdleMinutes,
       let dataDir,
       let sampleInterval,
-      let promptCacheEnabled
+      let promptCacheEnabled,
+      let usageEnabledValue
     else {
       throw BrokerConfigError(problems: problems)
     }
@@ -350,6 +353,7 @@ public struct BrokerConfig: Sendable {
     self.dataDir = dataDir
     self.sampleInterval = sampleInterval
     self.promptCacheEnabled = promptCacheEnabled
+    self.usageEnabled = usageEnabledValue
     self.promptCacheMaxTokens = promptCacheMaxTokensValue
   }
 }

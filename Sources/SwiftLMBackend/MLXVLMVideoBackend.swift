@@ -8,24 +8,24 @@
 
 import AppLogger
 import Foundation
+import Hub
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
 import MLXVLM
+import Synchronization
 import Tokenizers
 
 private let videoLog = AppLogger.logger(category: "MLXVLMVideoBackend")
 
 /// In-process VLM video generation backed by mlx-swift-lm.
 ///
-/// The backend intentionally passes video files as ``UserInput.Video.url`` through
-/// ``Chat.Message`` so model-specific processors own video decoding, temporal
-/// sampling, and prompt preparation. Request-side `fps` and `max_frames` values
-/// are validated and preserved for observability, but the current Swift Qwen
-/// processors in upstream `mlx-swift-lm` still choose their own sampling policy.
+/// The video route samples frames before generation. The Qwen4 processor uses
+/// their presentation times to add timestamps to the prompt.
 public actor MLXVLMVideoBackend {
   public let model: MLXVLMVideoModelDescriptor
   private var container: ModelContainer?
+  private var loading: Task<Void, Error>?
   // mlx 0.32 keeps Metal command encoders in thread-local storage, so the model
   // load, the vision/prefill forward, and every generation step must run on one
   // fixed OS thread or a later eval faults with "no Stream(gpu, 0) in current
@@ -42,22 +42,43 @@ public actor MLXVLMVideoBackend {
   /// GPU thread so the model's first encoder is created there, matching every
   /// later forward and generation step.
   public func load() async throws {
-    if container != nil {
-      return
-    }
-    container = try await withTaskExecutorPreference(gpuThread) {
+    try Task.checkCancellation()
+    let pending = loadTask { url in
       try await VLMModelFactory.shared.loadContainer(
-        from: self.model.directoryURL,
-        using: #huggingFaceTokenizerLoader()
+        from: url, using: VideoTokenizerLoader())
+    }
+    try await pending?.value
+    try Task.checkCancellation()
+  }
+
+  func loadTask(
+    using loader: @escaping @Sendable (URL) async throws -> ModelContainer
+  ) -> Task<Void, Error>? {
+    guard container == nil else { return nil }
+    if let loading { return loading }
+    let task = Task {
+      defer {
+        if !Task.isCancelled { loading = nil }
+      }
+      try Task.checkCancellation()
+      let loaded = try await withTaskExecutorPreference(gpuThread) {
+        try await loader(self.model.directoryURL)
+      }
+      try Task.checkCancellation()
+      container = loaded
+      videoLog.notice(
+        "vlm_video.model_loaded model=\(self.model.id, privacy: .public) path=\(self.model.path, privacy: .public)"
       )
     }
-    videoLog.notice(
-      "vlm_video.model_loaded model=\(self.model.id, privacy: .public) path=\(self.model.path, privacy: .public)"
-    )
+    loading = task
+    videoLog.info("vlm_video.load_started model=\(self.model.id, privacy: .public)")
+    return task
   }
 
   /// Release the in-process model container.
   public func shutdown() {
+    loading?.cancel()
+    loading = nil
     container = nil
     videoLog.notice("vlm_video.model_unloaded model=\(self.model.id, privacy: .public)")
   }
@@ -66,6 +87,7 @@ public actor MLXVLMVideoBackend {
   public func complete(
     _ request: MLXVLMVideoCompletionRequest
   ) async throws -> MLXVLMVideoChatCompletionResponse {
+    guard !request.returnProgress else { throw MLXVLMVideoBackendError.invalidReturnProgress }
     var content = ""
     var completionInfo: MLXVLMVideoCompletionInfo?
     for try await event in try await stream(request) {
@@ -74,8 +96,11 @@ public actor MLXVLMVideoBackend {
         content += text
       case .info(let info):
         completionInfo = info
+      case .progress:
+        throw MLXVLMVideoBackendError.invalidReturnProgress
       }
     }
+    try Task.checkCancellation()
     let metadata = MLXVLMVideoMetadata(request: request)
     videoLog.notice(
       "vlm_video.completion_finished model=\(self.model.id, privacy: .public) videos=\(metadata.videoCount, privacy: .public) max_tokens=\(request.maxTokens, privacy: .public)"
@@ -88,13 +113,8 @@ public actor MLXVLMVideoBackend {
     )
   }
 
-  /// Generate an OpenAI-compatible assistant response as a stream of events,
-  /// one `.chunk` per detokenized step followed by a single `.info`. Each chunk
-  /// is yielded from inside the generation loop on the GPU thread, so a caller
-  /// iterating this stream receives a token's text the moment that token is
-  /// decoded. The yielded values are plain `String`s and a value-type info, so
-  /// the consuming task touches no MLX state; only the per-chunk text crosses
-  /// from the GPU thread to the consumer through the stream's continuation.
+  /// Emit text from the GPU thread once it cannot start a stop sequence.
+  /// The last event reports the token counts and finish reason.
   public func stream(
     _ request: MLXVLMVideoCompletionRequest
   ) async throws -> AsyncThrowingStream<MLXVLMVideoGenerationEvent, Error> {
@@ -108,8 +128,8 @@ public actor MLXVLMVideoBackend {
       // the consumer without moving any GPU step off that thread.
       let task = Task {
         do {
-          let completionInfo = try await self.generate(request) { chunk in
-            continuation.yield(.chunk(chunk))
+          let completionInfo = try await self.generate(request) { event in
+            continuation.yield(event)
           }
           videoLog.notice(
             "vlm_video.generation_finished generated=\(completionInfo.generatedCount, privacy: .public) prompt_s=\(String(format: "%.2f", completionInfo.promptTime), privacy: .public) generate_s=\(String(format: "%.2f", completionInfo.generateTime), privacy: .public) finish=\(completionInfo.finishReason, privacy: .public)"
@@ -144,21 +164,18 @@ public actor MLXVLMVideoBackend {
   /// the chunk from this thread.
   private func generate(
     _ request: MLXVLMVideoCompletionRequest,
-    emit: @escaping @Sendable (String) -> Void
+    emit: @escaping @Sendable (MLXVLMVideoGenerationEvent) -> Void
   ) async throws -> MLXVLMVideoCompletionInfo {
     guard let container else {
       throw MLXVLMVideoBackendError.modelNotLoaded(modelID: model.id)
     }
 
-    let parameters = GenerateParameters(
-      maxTokens: request.maxTokens,
-      temperature: request.temperature
-    )
-
     return try await withTaskExecutorPreference(gpuThread) {
       // Build the non-Sendable `UserInput` inside this isolation region so it is
       // created and consumed on the GPU thread without crossing back to the
       // actor; `request` is value-type and `@unchecked Sendable`.
+      try Task.checkCancellation()
+      let started = ContinuousClock.now
       let userInput = request.makeUserInput()
       let preparedInput = try await container.prepare(input: userInput)
       // `LMInput` is non-Sendable, so it must cross into the `perform` body via
@@ -168,8 +185,9 @@ public actor MLXVLMVideoBackend {
       return try await container.perform(nonSendable: preparedInput) { context, input in
         try Self.runGenerationLoop(
           input: input,
-          parameters: parameters,
+          request: request,
           context: context,
+          started: started,
           emit: emit
         )
       }
@@ -183,69 +201,301 @@ public actor MLXVLMVideoBackend {
   /// caller as soon as the token decodes.
   private static func runGenerationLoop(
     input: LMInput,
-    parameters: GenerateParameters,
+    request: MLXVLMVideoCompletionRequest,
     context: ModelContext,
-    emit: (String) -> Void
+    started: ContinuousClock.Instant,
+    emit: @escaping @Sendable (MLXVLMVideoGenerationEvent) -> Void
   ) throws -> MLXVLMVideoCompletionInfo {
-    var iterator = try TokenIterator(
-      input: input, model: context.model, parameters: parameters)
-    let promptTokenCount = input.text.tokens.size
-
+    try Task.checkCancellation()
     let stopTokenIds = buildStopTokenIds(
       modelConfiguration: context.configuration,
       tokenizer: context.tokenizer
     )
+    let settings = VideoGenerationSettings(
+      request: request,
+      stopIDs: stopTokenIds,
+      unknownID: context.tokenizer.unknownTokenId,
+      emit: emit)
+    let emitText: (String) -> Void = { emit(.chunk($0)) }
+    var iterator = try TokenIterator(
+      input: input, model: context.model, parameters: settings.parameters)
+    let promptTokenCount = input.text.tokens.size
+    var stops = VideoStopMatcher(request.stopSequences)
 
     var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
     var generationTokenCount = 0
     var stopReason: GenerateStopReason = .cancelled
 
-    // `TokenIterator.promptPrefillTime` is internal to MLXLMCommon, so prompt
-    // time is the wall time of the first `next()`, which returns the
-    // prompt-primed first token. Subsequent `next()` calls accrue to generation
-    // time.
-    var start = Date.timeIntervalSinceReferenceDate
-    var promptTime: TimeInterval = 0
-    loop: while true {
-      if let maxTokens = parameters.maxTokens, generationTokenCount >= maxTokens {
+    var first: (time: ContinuousClock.Instant, count: Int)?
+    func consume(_ fragment: String?) -> Bool {
+      guard let fragment, !fragment.isEmpty else { return false }
+      if first == nil { first = (.now, generationTokenCount) }
+      return stops.append(fragment, emit: emitText)
+    }
+
+    loop: while !Task.isCancelled {
+      if generationTokenCount >= request.maxTokens {
         stopReason = .length
         break loop
       }
-      guard let token = iterator.next() else {
-        if let maxTokens = parameters.maxTokens, generationTokenCount >= maxTokens {
-          stopReason = .length
-        }
-        break loop
+      let next = iterator.next()
+      if generationTokenCount == 0 {
+        settings.progress?.finish(promptTokens: promptTokenCount)
       }
-      if promptTime == 0 {
-        let now = Date.timeIntervalSinceReferenceDate
-        promptTime = now - start
-        start = now
-      }
-      if token == context.tokenizer.unknownTokenId || stopTokenIds.contains(token) {
+      guard let token = next else { break loop }
+      if settings.stopIDs.contains(token) {
         stopReason = .stop
         break loop
       }
       generationTokenCount += 1
       detokenizer.append(token: token)
-      if let chunk = detokenizer.next() {
-        emit(chunk)
+      if consume(detokenizer.next()) {
+        stopReason = .stop
+        break loop
       }
     }
-    let generationTime = Date.timeIntervalSinceReferenceDate - start
-
     // TokenIterator uses asyncEval() to keep the pipeline full; drain it on this
     // thread before returning so no eval lands on another thread later.
     Stream().synchronize()
+    try Task.checkCancellation()
 
-    let finishReason = MLXVLMVideoCompletionInfo.finishReason(stopReason: stopReason)
+    if consume(detokenizer.finish()) { stopReason = .stop }
+    stops.finish(emit: emitText)
+
+    let finished = ContinuousClock.now
+    let boundary = first?.time ?? finished
     return MLXVLMVideoCompletionInfo(
       promptTokenCount: promptTokenCount,
       generationTokenCount: generationTokenCount,
-      promptTime: promptTime,
-      generateTime: generationTime,
-      finishReason: finishReason
+      promptTime: started.duration(to: boundary) / .seconds(1),
+      generateTime: boundary.duration(to: finished) / .seconds(1),
+      firstEmissionCount: first?.count ?? generationTokenCount,
+      finishReason: MLXVLMVideoCompletionInfo.finishReason(stopReason: stopReason),
+      stopSequence: stops.stopSequence
     )
+  }
+}
+
+// MARK: - VideoGenerationSettings
+
+struct VideoGenerationSettings {
+  let parameters: GenerateParameters
+  let stopIDs: Set<Int>
+  let progress: VideoPrefillProgress?
+
+  init(
+    request: MLXVLMVideoCompletionRequest,
+    stopIDs: Set<Int>,
+    unknownID: Int?,
+    emit: @escaping @Sendable (MLXVLMVideoGenerationEvent) -> Void
+  ) {
+    var ids = stopIDs
+    if let unknownID { ids.insert(unknownID) }
+    var sampling = GenerateParameters(
+      maxTokens: request.maxTokens, temperature: request.temperature)
+    request.sampling?.apply(to: &sampling)
+    sampling.useServerSampling = true
+    if request.ignoreEOS { sampling.suppressedTokenIDs = ids }
+    progress = request.returnProgress ? VideoPrefillProgress(emit: emit) : nil
+    if let progress {
+      sampling.prefill.progress = { processed, total in
+        progress.update(processed: processed, total: total)
+      }
+    }
+    parameters = sampling
+    self.stopIDs = request.ignoreEOS ? [] : ids
+  }
+}
+
+// MARK: - VideoPrefillProgress
+
+final class VideoPrefillProgress: Sendable {
+  private struct State {
+    var total: Int?
+    var processed = 0
+    var finished = false
+  }
+
+  private let state = Mutex(State())
+  private let start = ContinuousClock.now
+  private let emit: @Sendable (MLXVLMVideoGenerationEvent) -> Void
+
+  init(emit: @escaping @Sendable (MLXVLMVideoGenerationEvent) -> Void) {
+    self.emit = emit
+  }
+
+  func update(processed: Int, total: Int) {
+    state.withLock { current in
+      guard !current.finished, !Task.isCancelled, processed > current.processed,
+        processed <= total, current.total == nil || current.total == total
+      else { return }
+      // MLX reports expanded vision positions. Its last callback can precede GPU evaluation.
+      current.total = total
+      current.processed = processed
+      if processed < total { send(processed: processed, total: total) }
+    }
+  }
+
+  func finish(promptTokens: Int) {
+    state.withLock { current in
+      guard !current.finished, !Task.isCancelled else { return }
+      current.finished = true
+      let total = current.total ?? promptTokens
+      send(processed: total, total: total)
+    }
+  }
+
+  private func send(processed: Int, total: Int) {
+    let elapsed = start.duration(to: .now) / .milliseconds(1)
+    emit(.progress(total: total, processed: processed, timeMs: elapsed))
+  }
+}
+
+// MARK: - VideoStopMatcher
+
+struct VideoStopMatcher {
+  private struct Pattern {
+    let sequence: String
+    let pattern: [Unicode.Scalar]
+    let fallback: [Int]
+    var matched = 0
+
+    init(_ stop: String) {
+      sequence = stop
+      let scalars = Array(stop.unicodeScalars)
+      var lengths = Array(repeating: 0, count: scalars.count)
+      // A partial match can itself end in a shorter prefix of the same stop string.
+      var prefix = 0
+      for index in scalars.indices.dropFirst() {
+        while prefix > 0, scalars[prefix] != scalars[index] { prefix = lengths[prefix - 1] }
+        if scalars[prefix] == scalars[index] { prefix += 1 }
+        lengths[index] = prefix
+      }
+      pattern = scalars
+      fallback = lengths
+    }
+
+    mutating func match(_ scalar: Unicode.Scalar) -> Bool {
+      while matched > 0, pattern[matched] != scalar { matched = fallback[matched - 1] }
+      if pattern[matched] == scalar { matched += 1 }
+      return matched == pattern.count
+    }
+  }
+
+  private var patterns: [Pattern]
+  private var pending = ArraySlice<Unicode.Scalar>()
+  private(set) var stopSequence: String?
+
+  init(_ sequences: [String]) {
+    patterns = sequences.filter { !$0.isEmpty }.map(Pattern.init)
+  }
+
+  mutating func append(_ chunk: String, emit: (String) -> Void) -> Bool {
+    guard stopSequence == nil else { return true }
+    guard !patterns.isEmpty else {
+      emit(chunk)
+      return false
+    }
+    for scalar in chunk.unicodeScalars {
+      pending.append(scalar)
+      var completed = 0
+      for index in patterns.indices where patterns[index].match(scalar) {
+        if patterns[index].matched > completed {
+          completed = patterns[index].matched
+          stopSequence = patterns[index].sequence
+        }
+      }
+      if completed > 0 {
+        pending.removeLast(completed)
+        finish(emit: emit)
+        return true
+      }
+    }
+    let retained = patterns.map(\.matched).max() ?? 0
+    emitPrefix(pending.count - retained, emit: emit)
+    return false
+  }
+
+  mutating func finish(emit: (String) -> Void) {
+    emitPrefix(pending.count, emit: emit)
+  }
+
+  private mutating func emitPrefix(_ count: Int, emit: (String) -> Void) {
+    guard count > 0 else { return }
+    var output = ""
+    output.unicodeScalars.append(contentsOf: pending.prefix(count))
+    emit(output)
+    pending.removeFirst(count)
+  }
+}
+
+// MARK: - VideoTokenizerLoader
+
+struct VideoTokenizerLoader: MLXLMCommon.TokenizerLoader {
+  func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+    let files = LanguageModelConfigurationFromHub(modelFolder: tokenizerDirectory(in: directory))
+    guard var config = try await files.tokenizerConfig else {
+      throw Tokenizers.TokenizerError.missingConfig
+    }
+    if let template = config.chatTemplate.string() {
+      let compatible = QwenChatTemplate.compatible(template)
+      if compatible != template {
+        guard var fields = config.dictionary() else {
+          throw Tokenizers.TokenizerError.missingConfig
+        }
+        fields["chat_template"] = .init(compatible)
+        config = Config(fields)
+        videoLog.debug("video.template_adjusted")
+      }
+    }
+    let tokenizer = try await Tokenizers.PreTrainedTokenizer(
+      tokenizerConfig: config, tokenizerData: files.tokenizerData)
+    let adapted = #adaptHuggingFaceTokenizer(tokenizer)
+    guard let template = config.chatTemplate.string() else { return adapted }
+    return TemplateTokenizer(upstream: adapted, template: template)
+  }
+
+  private func tokenizerDirectory(in directory: URL) -> URL {
+    let manager = FileManager.default
+    let filename = "tokenizer.json"
+    if manager.fileExists(atPath: directory.appending(path: filename).path) { return directory }
+    let compatibility = directory.appending(path: "tokenizer-compat", directoryHint: .isDirectory)
+    guard manager.fileExists(atPath: compatibility.appending(path: filename).path) else {
+      return directory
+    }
+    videoLog.debug("video.compatibility_directory_selected")
+    return compatibility
+  }
+
+  private struct TemplateTokenizer: MLXLMCommon.Tokenizer {
+    let upstream: any MLXLMCommon.Tokenizer
+    let template: String
+
+    var bosToken: String? { upstream.bosToken }
+    var eosToken: String? { upstream.eosToken }
+    var unknownToken: String? { upstream.unknownToken }
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+      upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+      upstream.decode(tokenIds: tokenIds, skipSpecialTokens: skipSpecialTokens)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { upstream.convertTokenToId(token) }
+    func convertIdToToken(_ id: Int) -> String? { upstream.convertIdToToken(id) }
+
+    func applyChatTemplate(
+      messages: [MLXLMCommon.Message],
+      tools: [MLXLMCommon.ToolSpec]?,
+      additionalContext: MLXLMCommon.Message?
+    ) throws -> [Int] {
+      try upstream.applyChatTemplate(
+        messages: QwenChatTemplate.messages(messages, template: template),
+        tools: tools,
+        additionalContext: additionalContext)
+    }
   }
 }
 

@@ -90,6 +90,8 @@
         <string>15</string>
         <key>LMD_PROMPT_CACHE_MAX_TOKENS</key>
         <string></string>
+        <key>LMD_USAGE_ENABLED</key>
+        <string>false</string>
         <key>LMD_PROMPT_CACHE_ENABLED</key>
         <string>true</string>
         <key>LMD_MLX_CACHE_LIMIT_GB</key>

@@ -31,6 +31,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private let swiftLMBinaryPath: String?
   private let swiftLMLogPath: String?
   private let contextLength: Int?
+  private let chatOptions: ChatLoadOptions?
   // Sampling rate forwarded to a video host so it samples frames at the rate the
   // model's preprocessor expects. nil for non-video kinds.
   private let videoSamplingFPS: Double?
@@ -39,10 +40,12 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private let lock = NSLock()
   private var process: Process?
   private var session: XPCSession?
-  private var lastStats = BackendStats(rssBytes: 0, gpuActiveBytes: 0, gpuCacheBytes: 0)
+  private var lastStats: BackendStats?
   private var lastMetricsSnapshot: MetricsSnapshot?
   private var readyContinuation: CheckedContinuation<Void, Error>?
   private var isReady = false
+  private var exited = false
+  private let termination = AsyncStream<Void>.makeStream()
   private var streams: [UUID: AsyncThrowingStream<BackendFrame, Error>.Continuation] = [:]
 
   init(
@@ -54,11 +57,14 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     swiftLMBinaryPath: String? = nil,
     swiftLMLogPath: String? = nil,
     contextLength: Int? = nil,
+    chatOptions: ChatLoadOptions? = nil,
+    draftBytes: Int64? = nil,
     videoSamplingFPS: Double? = nil,
     embeddingTuning: EmbeddingHostTuning? = nil
   ) {
     self.modelID = descriptor.id
-    self.sizeBytes = descriptor.sizeBytes
+    self.sizeBytes = descriptor.sizeBytes + (draftBytes ?? 0)
+    self.chatOptions = chatOptions
     self.kind = kind
     self.modelPath = descriptor.path
     self.hostBinaryPath = hostBinaryPath
@@ -102,9 +108,10 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
       readyContinuation = nil
       lock.unlock()
       cont?.resume()
-    case .stats(let rss, let active, let cache):
+    case let .stats(rss, active, cache, allocator):
       lock.lock()
-      lastStats = BackendStats(rssBytes: rss, gpuActiveBytes: active, gpuCacheBytes: cache)
+      lastStats = BackendStats(
+        rssBytes: rss, gpuActiveBytes: active, gpuCacheBytes: cache, allocator: allocator)
       lock.unlock()
     case .responseStarted(let id, _, _), .chunk(let id, _), .vectors(let id, _, _),
       .usage(let id, _, _):
@@ -142,9 +149,12 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
 
   func spawn() async throws {
     let token = UUID().uuidString
-    await pending.register(token: token, modelID: modelID)
 
     let proc = Process()
+    proc.terminationHandler = { [weak self, pending] _ in
+      self?.hostExited()
+      Task { await pending.drop(token: token) }
+    }
     proc.executableURL = URL(fileURLWithPath: hostBinaryPath)
     // MLX loads its metallib relative to cwd; the host lives beside it.
     proc.currentDirectoryURL = URL(
@@ -154,6 +164,13 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
       "--kind", kind.rawValue,
       "--host-service", hostService,
     ]
+    if let chatOptions {
+      let encoded = try JSONEncoder().encode(chatOptions)
+      guard let json = String(data: encoded, encoding: .utf8) else {
+        throw ModelServerError.spawnFailed(modelID: modelID, message: "Invalid chat options")
+      }
+      arguments += ["--chat-options", json]
+    }
     if let videoSamplingFPS {
       arguments.append(contentsOf: ["--video-sampling-fps", String(videoSamplingFPS)])
     }
@@ -181,6 +198,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     proc.arguments = arguments
     let stdinPipe = Pipe()
     proc.standardInput = stdinPipe
+    await pending.register(token: token, modelID: modelID)
     do {
       try proc.run()
     } catch {
@@ -196,32 +214,107 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   }
 
   func waitReady() async throws {
-    let alreadyReady = withLock { isReady }
-    if alreadyReady { return }
     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-      withLock { readyContinuation = cont }
+      withLock {
+        if exited {
+          cont.resume(throwing: ModelServerError.sessionLost(modelID: modelID))
+        } else if isReady {
+          cont.resume()
+        } else {
+          readyContinuation = cont
+        }
+      }
     }
   }
 
+  func waitForExit() async throws {
+    var iterator = termination.stream.makeAsyncIterator()
+    _ = await iterator.next()
+    try Task.checkCancellation()
+  }
+
+  private func hostExited() {
+    let error = ModelServerError.sessionLost(modelID: modelID)
+    lock.lock()
+    exited = true
+    let ready = readyContinuation
+    readyContinuation = nil
+    let outstanding = streams
+    streams.removeAll()
+    session = nil
+    lock.unlock()
+    ready?.resume(throwing: error)
+    for stream in outstanding.values { stream.finish(throwing: error) }
+    termination.continuation.finish()
+    log.info("host.exited model=\(self.modelID, privacy: .public)")
+  }
+
+}
+
+// MARK: - XPCModelServer
+
+extension XPCModelServer {
   func send(_ request: BackendRequest) -> AsyncThrowingStream<BackendFrame, Error> {
     AsyncThrowingStream { continuation in
-      lock.lock()
-      streams[request.requestID] = continuation
-      let session = self.session
-      lock.unlock()
-      guard let session else {
-        continuation.finish(throwing: ModelServerError.sessionLost(modelID: modelID))
+      let id = request.requestID
+      let connection: XPCSession
+      do {
+        connection = try lock.withLock {
+          guard !exited, let session else {
+            throw ModelServerError.sessionLost(modelID: modelID)
+          }
+          guard streams[id] == nil else {
+            throw ModelServerChatError.hostFailed(message: "Duplicate request ID.")
+          }
+          streams[id] = continuation
+          return session
+        }
+      } catch {
+        log.error("host.stream_registration_failed request=\(id, privacy: .public)")
+        continuation.finish(throwing: error)
         return
       }
-      do {
-        try session.send(HostInbound.request(request))
-      } catch {
-        continuation.finish(throwing: error)
+      if request.kind == .chat || request.kind == .video {
+        continuation.onTermination = { [weak self] reason in
+          guard case .cancelled = reason else { return }
+          self?.cancelChat(id, connection: connection)
+        }
       }
+      do {
+        try connection.send(HostInbound.request(request))
+      } catch {
+        log.error(
+          "host.send_failed request=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+        )
+        let stream = withLock { streams.removeValue(forKey: id) }
+        stream?.finish(throwing: error)
+      }
+    }
+  }
+
+  private func cancelChat(_ id: UUID, connection: XPCSession) {
+    // A terminal host frame may already have removed the stream.
+    let stream = withLock { streams.removeValue(forKey: id) }
+    guard stream != nil else { return }
+    do {
+      try connection.send(HostInbound.control(.cancel(id)))
+      log.debug("chat.cancel_sent request=\(id, privacy: .public)")
+    } catch {
+      log.error(
+        "chat.cancel_failed request=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+      )
     }
   }
 
   func stats() -> BackendStats {
+    guard let reportedMemory else {
+      log.debug("host.memory_pending model=\(self.modelID, privacy: .public)")
+      return BackendStats(rssBytes: 0, gpuActiveBytes: 0, gpuCacheBytes: 0)
+    }
+    return reportedMemory
+  }
+
+  var reportedMemory: BackendStats? {
     withLock { lastStats }
   }
 

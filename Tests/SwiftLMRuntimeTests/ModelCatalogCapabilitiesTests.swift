@@ -63,6 +63,42 @@ final class ModelCatalogCapabilitiesTests: XCTestCase {
     expect(capabilities) == ModelCapabilities(text: true, vision: true, video: false)
   }
 
+  func testQwen4MoERequiresTheVisionTowerAndVideoProcessor() throws {
+    func capabilities() -> ModelCapabilities {
+      ModelCatalog.inferModelCapabilities(
+        modelDir: tempDir.path, kind: .chat, fileManager: .default)
+    }
+    let config = """
+      {
+        "model_type": "qwen4_moe",
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+        "vision_start_token_id": 248054,
+        "image_token_id": 248056,
+        "video_token_id": 248057
+      }
+      """
+    try write(filename: "config.json", json: config)
+    expect(capabilities()) == .textOnly
+    try write(
+      filename: "preprocessor_config.json",
+      json: """
+        {"image_processor_type": "Qwen2VLImageProcessorFast", "temporal_patch_size": 2}
+        """
+    )
+    expect(capabilities())
+      == ModelCapabilities(text: true, vision: true, video: true, videoSamplingFPS: 2.0)
+    let textConfig = """
+      {
+        "model_type": "qwen4_moe",
+        "vision_start_token_id": 248054,
+        "image_token_id": 248056,
+        "video_token_id": 248057
+      }
+      """
+    try write(filename: "config.json", json: textConfig)
+    expect(capabilities()) == .textOnly
+  }
+
   func testEmbeddingKindRemainsTextOnlyEvenWithVideoMetadata() throws {
     try write(
       filename: "config.json",

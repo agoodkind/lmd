@@ -11,18 +11,17 @@ import Foundation
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ModelCatalog")
+private let signposter = AppLogger.signposter(category: "Performance")
 
 // MARK: - ModelCatalog
 
 /// Discovers MLX models on disk and exposes them as ``ModelDescriptor``s.
 ///
 /// The catalog walks a set of root directories (typically `~/.lmstudio/models`
-/// and the HF hub cache) and yields one descriptor per model. A "model"
-/// is a directory that contains a `config.json` file. That is the convention
-/// both LM Studio and HuggingFace use.
+/// and the HF hub cache) for directories with a configuration and weights.
 public struct ModelCatalog {
   public let roots: [String]
-  private let fileManager: FileManager
+  let fileManager: FileManager
 
   public init(roots: [String], fileManager: FileManager = .default) {
     self.roots = roots
@@ -50,6 +49,8 @@ public struct ModelCatalog {
   /// keep the entry with the larger size (actual weights beat empty
   /// snapshot stubs) and drop the duplicate.
   public func allModels() -> [ModelDescriptor] {
+    let interval = signposter.beginInterval("catalog.scan", id: signposter.makeSignpostID())
+    defer { signposter.endInterval("catalog.scan", interval) }
     var results: [ModelDescriptor] = []
     for root in roots where fileManager.fileExists(atPath: root) {
       results.append(contentsOf: models(under: root))
@@ -67,8 +68,8 @@ public struct ModelCatalog {
       }
     }
 
-    var deduped = Array(bySlug.values)
-    deduped.sort { $0.displayName.lowercased() < $1.displayName.lowercased() }
+    var deduped = Array(bySlug.values) + ggufModels()
+    deduped.sort { ($0.displayName.lowercased(), $0.id) < ($1.displayName.lowercased(), $1.id) }
     return deduped
   }
 
@@ -112,10 +113,13 @@ public struct ModelCatalog {
       // An unreadable directory has no listable weights, so treat it as empty.
       return false
     }
-    let weightSuffixes = [".safetensors", ".gguf", ".npz", ".bin", ".pth"]
+    let weightSuffixes = [".safetensors", ".npz", ".bin", ".pth"]
     return entries.contains { entry in
       let name = entry.lowercased()
-      return weightSuffixes.contains { suffix in name.hasSuffix(suffix) }
+      guard weightSuffixes.contains(where: { name.hasSuffix($0) }) else { return false }
+      var isDirectory: ObjCBool = false
+      return fileManager.fileExists(atPath: "\(dir)/\(entry)", isDirectory: &isDirectory)
+        && !isDirectory.boolValue
     }
   }
 
@@ -201,6 +205,11 @@ public struct ModelCatalog {
     )
   }
 
+}
+
+// MARK: - ModelCatalog
+
+extension ModelCatalog {
   /// Classify a directory that already contains `config.json`.
   public static func inferModelKind(
     modelDir: String,
@@ -256,6 +265,22 @@ public struct ModelCatalog {
       return .textOnly
     }
     let metadata = modelMetadata(modelDir: modelDir, config: config, fileManager: fileManager)
+    if stringValue(config["model_type"]) == "qwen4_moe" {
+      // The MLX text checkpoint keeps media token IDs but omits the vision tower.
+      guard hasValue(config["vision_config"]),
+        hasValue(config["vision_start_token_id"]),
+        hasValue(config["image_token_id"]),
+        hasValue(config["video_token_id"]),
+        metadata.contains(where: { processor in
+          hasValue(processor["image_processor_type"]) && hasValue(processor["temporal_patch_size"])
+        })
+      else {
+        return .textOnly
+      }
+      return ModelCapabilities(
+        text: true, vision: true, video: true, videoSamplingFPS: qwenFamilySamplingFPS()
+      )
+    }
     if qwen25VLSupportsVideo(config: config, metadata: metadata) {
       return ModelCapabilities(
         text: true, vision: true, video: true,
@@ -278,10 +303,8 @@ public struct ModelCatalog {
     return .textOnly
   }
 
-  /// The Qwen2-VL, Qwen2.5-VL, and Qwen3-VL Swift processors hardcode a 2.0
-  /// FPS resampling rate. We declare that value as the model default while
-  /// still allowing callers to request a different route extraction rate.
-  private static func qwenFamilySamplingFPS() -> Double {
+  /// The video route uses the Qwen processor's default rate unless the request specifies a rate.
+  static func qwenFamilySamplingFPS() -> Double {
     2.0
   }
 

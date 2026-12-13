@@ -51,7 +51,6 @@ BenchConfig
 BenchOrchestrator
 BrokerBenchBackend
 FanCoordinator
-JSONEnforcement
 LiveFanSMCController
 ModelCatalog
 ModelRouter

@@ -6,21 +6,30 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import AppLogger
 import Foundation
 import Hummingbird
+import MLXLMCommon
 import SwiftLMCore
+import SwiftLMRuntime
 
-public enum OpenAIChatEndpoint: Sendable, Equatable {
-  case chatCompletions
-  case completions
+private let log = AppLogger.logger(category: "ChatIngress")
 
-  public var path: String {
-    switch self {
-    case .chatCompletions:
-      return "/v1/chat/completions"
-    case .completions:
-      return "/v1/completions"
-    }
+public enum OpenAIChatEndpoint: String, Sendable, CaseIterable {
+  case applyTemplate = "/apply-template"
+  case chatCompletions = "/v1/chat/completions"
+  case completions = "/v1/completions"
+  case countTokens = "/v1/chat/completions/count_tokens"
+  case detokenize = "/detokenize"
+  case judgments = "/v1/judgments"
+  case rerank = "/v1/rerank"
+  case systemOne = "/v1/systemone"
+  case tokenize = "/tokenize"
+
+  public var path: String { rawValue }
+
+  public var generatesText: Bool {
+    self == .chatCompletions || self == .completions
   }
 }
 
@@ -46,6 +55,24 @@ public struct ParsedChatIngress: @unchecked Sendable {
     self.modelID = modelID
     self.wantsStream = wantsStream
     self.mediaInspection = mediaInspection
+  }
+
+  public func applying(_ profile: ModelProfile) throws -> ParsedChatIngress {
+    switch endpoint {
+    case .chatCompletions, .completions, .countTokens, .applyTemplate:
+      let body = try profile.applying(to: bodyData)
+      return try parseChatIngress(endpoint: endpoint, bodyData: body)
+    case .judgments, .rerank, .systemOne, .tokenize, .detokenize:
+      // Only model lookup needs the base ID. Scoring and tokenization use the caller's fields.
+      return ParsedChatIngress(
+        endpoint: endpoint,
+        bodyData: bodyData,
+        json: json,
+        modelID: profile.modelID,
+        wantsStream: wantsStream,
+        mediaInspection: mediaInspection
+      )
+    }
   }
 }
 
@@ -322,7 +349,7 @@ public func parseChatIngress(
     bodyData: bodyData,
     json: json,
     modelID: modelID,
-    wantsStream: (json["stream"] as? Bool) ?? false,
+    wantsStream: endpoint.generatesText && (json["stream"] as? Bool) == true,
     mediaInspection: mediaInspection
   )
 }
@@ -374,12 +401,7 @@ public func chatRoutingDecision(
   wantsStream: Bool,
   videoInspection: ChatMediaInspection
 ) -> ChatRoutingDecision {
-  let endpoint: OpenAIChatEndpoint
-  if path == OpenAIChatEndpoint.completions.path {
-    endpoint = .completions
-  } else {
-    endpoint = .chatCompletions
-  }
+  let endpoint = OpenAIChatEndpoint(rawValue: path) ?? .chatCompletions
   let prepared = PreparedChatRequest(
     endpoint: endpoint,
     bodyData: bodyData,
@@ -436,17 +458,22 @@ public func canonicalizeBackendChatResult(
 }
 
 func rewriteBufferedChatBody(_ body: Data, requestedModelID: String) -> Data {
-  guard var json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+  do {
+    var fields = try JSONDecoder().decode([String: JSONValue].self, from: body)
+    switch fields["model"] {
+    case .object(var reference):
+      reference["id"] = .string(requestedModelID)
+      fields["model"] = .object(reference)
+    case .string:
+      fields["model"] = .string(requestedModelID)
+    default:
+      return body
+    }
+    return try JSONEncoder().encode(fields)
+  } catch {
+    log.debug("chat.preserved_raw_response")
     return body
   }
-  guard json["model"] != nil else {
-    return body
-  }
-  json["model"] = requestedModelID
-  guard let encoded = try? JSONSerialization.data(withJSONObject: json, options: []) else {
-    return body
-  }
-  return encoded
 }
 
 func canonicalizeChatSSEStream(
@@ -455,32 +482,39 @@ func canonicalizeChatSSEStream(
 ) -> AsyncThrowingStream<BackendStreamEvent, Error> {
   AsyncThrowingStream<BackendStreamEvent, Error> { continuation in
     let task = Task {
-      var carry = ""
+      var pending = Data()
       var sentFirstRole = false
       do {
         for try await event in events {
+          try Task.checkCancellation()
           guard case .rawBytes(let bytes) = event else {
+            if !pending.isEmpty {
+              continuation.yield(.rawBytes(pending))
+              pending.removeAll(keepingCapacity: true)
+            }
             continuation.yield(event)
             continue
           }
-          guard let text = String(data: bytes, encoding: .utf8) else {
-            continuation.yield(event)
-            continue
-          }
-          carry += text
-          while let separator = nextSSESeparator(in: carry) {
-            let frame = String(carry[..<separator.range.lowerBound])
-            carry = String(carry[separator.range.upperBound...])
+          // The host can split an extended UTF-8 character across transport chunks.
+          pending.append(bytes)
+          while let separator = nextSSESeparator(in: pending) {
+            let raw = pending[..<separator.lowerBound]
+            let terminator = pending[separator]
+            pending.removeSubrange(..<separator.upperBound)
+            guard let frame = String(data: raw, encoding: .utf8) else {
+              continuation.yield(.rawBytes(raw + terminator))
+              continue
+            }
             let rewritten = rewriteSSEFrame(
               frame,
               requestedModelID: requestedModelID,
               sentFirstRole: &sentFirstRole
             )
-            continuation.yield(.rawBytes(Data((rewritten + separator.terminator).utf8)))
+            continuation.yield(.rawBytes(Data(rewritten.utf8) + terminator))
           }
         }
-        if !carry.isEmpty {
-          continuation.yield(.rawBytes(Data(carry.utf8)))
+        if !pending.isEmpty {
+          continuation.yield(.rawBytes(pending))
         }
         continuation.finish()
       } catch {
@@ -493,27 +527,10 @@ func canonicalizeChatSSEStream(
   }
 }
 
-struct SSESeparator {
-  let range: Range<String.Index>
-  let terminator: String
-}
-
-func nextSSESeparator(in text: String) -> SSESeparator? {
-  let crlf = text.range(of: "\r\n\r\n")
-  let lf = text.range(of: "\n\n")
-  switch (crlf, lf) {
-  case (let crlf?, let lf?):
-    if crlf.lowerBound <= lf.lowerBound {
-      return SSESeparator(range: crlf, terminator: "\r\n\r\n")
-    }
-    return SSESeparator(range: lf, terminator: "\n\n")
-  case (let crlf?, nil):
-    return SSESeparator(range: crlf, terminator: "\r\n\r\n")
-  case (nil, let lf?):
-    return SSESeparator(range: lf, terminator: "\n\n")
-  case (nil, nil):
-    return nil
-  }
+private func nextSSESeparator(in bytes: Data) -> Range<Data.Index>? {
+  let crlf = bytes.range(of: Data("\r\n\r\n".utf8))
+  let lf = bytes.range(of: Data("\n\n".utf8))
+  return [crlf, lf].compactMap(\.self).min { $0.lowerBound < $1.lowerBound }
 }
 
 func rewriteSSEFrame(

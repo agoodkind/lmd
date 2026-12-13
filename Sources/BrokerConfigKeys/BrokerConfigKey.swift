@@ -54,6 +54,7 @@ public enum BrokerConfigKey: String, CaseIterable, Sendable {
   case reserveGB = "LMD_RESERVE_GB"
   case sampleInterval = "LMD_SAMPLE_INTERVAL"
   case swiftlmBinary = "LMD_SWIFTLM_BINARY"
+  case usageEnabled = "LMD_USAGE_ENABLED"
 }
 
 // MARK: - Default environment
@@ -136,5 +137,7 @@ private func defaultBrokerConfigValue(for key: BrokerConfigKey) -> String {
     return "true"
   case .mlxCacheLimitGB:
     return "2"
+  case .usageEnabled:
+    return "false"
   }
 }

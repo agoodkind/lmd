@@ -189,6 +189,18 @@ public final class BrokerClient: @unchecked Sendable {
     }
   }
 
+  public func promptCache(model: String, clear: Bool) async throws -> Data {
+    let reply = try await sendForReply(.promptCache(model: model, clear: clear))
+    switch reply {
+    case .promptCacheJSON(let data):
+      return data
+    case .error(let error):
+      throw error
+    default:
+      throw BrokerClientError.unexpectedResponse(message: "expected prompt cache metadata")
+    }
+  }
+
   // MARK: - Streaming events
 
   /// Subscribe to broker lifecycle events. The stream includes a
@@ -224,6 +236,21 @@ public final class BrokerClient: @unchecked Sendable {
 
   // MARK: - Streaming pull
 
+  public func searchHub(
+    query: String, format: HubSelection.Format?, draftsOnly: Bool, limit: Int
+  ) async throws -> [HubSelection.Match] {
+    let reply = try await sendForReply(
+      .searchHub(query: query, format: format, draftsOnly: draftsOnly, limit: limit))
+    switch reply {
+    case .hubMatches(let matches):
+      return matches
+    case .error(let error):
+      throw error
+    default:
+      throw BrokerClientError.unexpectedResponse(message: "Expected Hugging Face search results.")
+    }
+  }
+
   /// Start a model pull and yield each progress event. The stream
   /// terminates with `pullCompleted` (success) or throws on `error`.
   ///
@@ -231,11 +258,16 @@ public final class BrokerClient: @unchecked Sendable {
   /// session, decoded by `pullDelegate`. The initial `sendForReply`
   /// receives an immediate `.ok` ack so the client knows the session is
   /// live before it starts awaiting frames.
-  public func pull(slug: String) -> AsyncThrowingStream<PullEvent, Error> {
+  public func pull(
+    slug: String, selection: HubSelection? = nil
+  ) -> AsyncThrowingStream<PullEvent, Error> {
     let stream = pullDelegate.makeStream()
     log.notice("client.pull_started slug=\(slug, privacy: .public)")
     do {
-      try session.send(BrokerRequest.pullStart(slug: slug)) {
+      let request =
+        selection.map { BrokerRequest.pullSelected(slug: slug, selection: $0) }
+        ?? .pullStart(slug: slug)
+      try session.send(request) {
         [weak self] (result: Result<BrokerResponse, Error>) in
         switch result {
         case .success(let response):

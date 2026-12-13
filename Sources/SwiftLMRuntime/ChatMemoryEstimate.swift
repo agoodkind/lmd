@@ -1,0 +1,495 @@
+//
+//  ChatMemoryEstimate.swift
+//  SwiftLMRuntime
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import SwiftLMCore
+
+private let log = AppLogger.logger(category: "ChatMemoryEstimate")
+
+/// Estimate inference tensor sizes. All slots share weights. Each slot owns its cache.
+/// GGUF estimates include a single image within the context window when a projector exists.
+/// Actual image sizes, overlapping Metal operations and retained prompts affect the peak.
+public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
+  public let modelBytes: Int64
+  public let allocatorPaddingBytes: Int64?
+  public let draftBytes: Int64
+  public let cacheBytes: Int64
+  public let draftCacheBytes: Int64
+  public let promptSnapshotBytes: Int64?
+  public let historySnapshotBytes: Int64?
+  public let prefillBytes: Int64
+  public let decodeBytes: Int64
+  public let totalBytes: Int64
+  public let parallel: Int
+  public let contextLength: Int?
+  public let kvBits: Int
+  public let isLowerBound: Bool
+
+  private enum CodingKeys: String, CodingKey {
+    case allocatorPaddingBytes = "allocator_padding_bytes"
+    case cacheBytes = "cache_bytes"
+    case contextLength = "context_length"
+    case decodeBytes = "decode_bytes"
+    case draftBytes = "draft_bytes"
+    case draftCacheBytes = "draft_cache_bytes"
+    case isLowerBound = "is_lower_bound"
+    case kvBits = "kv_bits"
+    case modelBytes = "model_bytes"
+    case parallel
+    case prefillBytes = "prefill_bytes"
+    case promptSnapshotBytes = "prompt_snapshot_bytes"
+    case historySnapshotBytes = "history_snapshot_bytes"
+    case totalBytes = "total_bytes"
+  }
+
+  public enum EstimationError: Error, Equatable, CustomStringConvertible, Sendable {
+    case invalid(String)
+    case unsupported(String)
+
+    public var description: String {
+      switch self {
+      case .invalid(let reason): "Invalid chat memory estimate input. \(reason)"
+      case .unsupported(let reason): "Unsupported chat memory estimate. \(reason)"
+      }
+    }
+  }
+
+  /// Supply activeTokens for a request with unbounded history. Without a token count,
+  /// report only the known weights and fixed recurrent state.
+  public static func estimate(
+    metadata: Data,
+    modelBytes: Int64,
+    contextLength: Int?,
+    options: ChatLoadOptions? = nil,
+    draftBytes: Int64 = 0,
+    draftMetadata: Data? = nil,
+    kvBits: Int? = nil,
+    activeTokens: Int? = nil,
+    allocatorPaddingBytes: Int64? = nil
+  ) throws -> ChatMemoryEstimate {
+    try estimate(
+      metadata: metadata,
+      modelBytes: modelBytes,
+      contextLength: contextLength,
+      gguf: nil,
+      options: options,
+      draftBytes: draftBytes,
+      draftMetadata: draftMetadata,
+      kvBits: kvBits,
+      activeTokens: activeTokens,
+      allocatorPaddingBytes: allocatorPaddingBytes)
+  }
+
+  static func estimate(
+    metadata: Data,
+    modelBytes: Int64,
+    contextLength: Int?,
+    gguf: GGUFWorkspace?,
+    options: ChatLoadOptions? = nil,
+    draftBytes: Int64 = 0,
+    draftMetadata: Data? = nil,
+    kvBits: Int? = nil,
+    activeTokens: Int? = nil,
+    allocatorPaddingBytes: Int64? = nil
+  ) throws -> ChatMemoryEstimate {
+    let slots = Int64(options?.parallel ?? 1)
+    let step = options?.prefillSize ?? Limits.defaultPrefill
+    guard modelBytes >= 0, draftBytes >= 0, slots > 0, step > 0,
+      (allocatorPaddingBytes ?? 0) >= 0,
+      (contextLength ?? 1) > 0, (activeTokens ?? 1) > 0
+    else {
+      throw EstimationError.invalid(
+        "Use nonnegative weight sizes and positive token and slot counts.")
+    }
+    let target = try Model.read(metadata)
+    let dflash = options?.speculation == .dflash2
+    if dflash, !target.isQwen4 {
+      throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
+    }
+    let bits = try target.precision(
+      requested: kvBits, bounded: contextLength != nil, dflash: dflash, gguf: gguf)
+    let length = contextLength ?? activeTokens
+    let tokens = Int64(length ?? 0)
+    let draft = try draftMetadata.map { try Model.read($0, dflash: dflash) }
+    let costs = try target.costs(
+      tokens: tokens,
+      step: Int64(step),
+      bits: bits,
+      bounded: contextLength != nil && !dflash,
+      dflash: dflash ? draft : nil,
+      gguf: gguf)
+    let extra = try draft?.draftCosts(
+      tokens: tokens, step: Int64(step), bounded: contextLength != nil, dflash: dflash)
+    let needsDraft = options?.speculation != nil || options?.draftModel != nil || draftBytes > 0
+    let lowerBound =
+      length == nil || target.unknownPrecision
+      || (needsDraft && (draft == nil || draftBytes == 0)) || draft?.unknownPrecision == true
+    let targetCache = try product(slots, costs.cache)
+    let draftCache = try product(slots, extra?.cache ?? 0)
+    let snapshots = try costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
+    let (prefill, decode) = try costs.workspace(slots: slots, draft: extra)
+    let total = try sum(
+      modelBytes,
+      allocatorPaddingBytes ?? 0,
+      draftBytes,
+      targetCache,
+      draftCache,
+      snapshots?.total ?? 0,
+      max(prefill, decode))
+    log.debug("memory.estimated slots=\(slots, privacy: .public) bytes=\(total, privacy: .public)")
+    return ChatMemoryEstimate(
+      modelBytes: modelBytes,
+      allocatorPaddingBytes: allocatorPaddingBytes,
+      draftBytes: draftBytes,
+      cacheBytes: targetCache,
+      draftCacheBytes: draftCache,
+      promptSnapshotBytes: snapshots?.prompt,
+      historySnapshotBytes: snapshots?.history,
+      prefillBytes: prefill,
+      decodeBytes: decode,
+      totalBytes: total,
+      parallel: Int(slots),
+      contextLength: length,
+      kvBits: bits,
+      isLowerBound: lowerBound)
+  }
+
+}
+
+// MARK: - Model configuration
+
+extension ChatMemoryEstimate {
+  private struct Model: Decodable {
+    let modelType: String
+    let dtype: String?
+    let torchDtype: String?
+    let numHiddenLayers: Int64
+    let numAttentionHeads: Int64
+    let numKeyValueHeads: Int64?
+    let headDim: Int64?
+    let hiddenSize: Int64
+    let vocabSize: Int64
+    let intermediateSize: Int64?
+    let layerTypes: [String]?
+    let fullAttentionInterval: Int64?
+    let numExperts: Int64?
+    let numExpertsPerTok: Int64?
+    let moeIntermediateSize: Int64?
+    let sharedExpertIntermediateSize: Int64?
+    let indexerHeadDim: Int64?
+    let indexerNHeads: Int64?
+    let indexerCompressRatio: Int64?
+    let indexerBudget: Int64?
+    let linearNumKeyHeads: Int64?
+    let linearNumValueHeads: Int64?
+    let linearKeyHeadDim: Int64?
+    let linearValueHeadDim: Int64?
+    let linearConvKernelDim: Int64?
+    let hcCount: Int64?
+    let pleLayerIds: [Int64]?
+    let pleConvKernelSize: Int64?
+    let ngramSize: Int64?
+    let blockSize: Int64?
+    let slidingWindow: Int64?
+    let dflashConfig: Drafter?
+
+    struct Drafter: Decodable {
+      let targetLayerIds: [Int64]
+    }
+
+    private struct Discriminator: Decodable {
+      let modelType: String
+    }
+
+    private struct Envelope: Decodable {
+      let architectures: [String]?
+      let textConfig: Model?
+    }
+
+    private static let qwen35 = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"]
+
+    static func read(_ data: Data, dflash: Bool = false) throws -> Model {
+      let decoder = JSONDecoder()
+      decoder.keyDecodingStrategy = .convertFromSnakeCase
+      var isQwen35Root = false
+      do {
+        let root = try decoder.decode(Discriminator.self, from: data)
+        isQwen35Root = qwen35.contains(root.modelType)
+        let supported = ["llama", "qwen2", "qwen3", "qwen4_moe", "qwen4_moe_text"] + qwen35
+        guard supported.contains(root.modelType) else {
+          throw EstimationError.unsupported(root.modelType)
+        }
+        let envelope = try decoder.decode(Envelope.self, from: data)
+        if dflash, envelope.architectures?.contains("DFlash2DraftModel") != true {
+          throw EstimationError.unsupported("Expected a DFlash2DraftModel draft checkpoint.")
+        }
+        let model = try envelope.textConfig ?? decoder.decode(Model.self, from: data)
+        guard supported.contains(model.modelType), !dflash || !model.isQwen35 else {
+          throw EstimationError.unsupported(model.modelType)
+        }
+        try model.validate()
+        if dflash, model.dflashConfig == nil {
+          throw EstimationError.invalid("DFlash2 requires dflash_config.")
+        }
+        return model
+      } catch DecodingError.keyNotFound where isQwen35Root {
+        throw EstimationError.unsupported("Incomplete Qwen3.5 text dimensions.")
+      } catch let error as DecodingError {
+        throw EstimationError.invalid("Cannot decode model metadata. \(error)")
+      }
+    }
+
+    private func validate() throws {
+      if isQwen35, numKeyValueHeads == nil {
+        throw EstimationError.unsupported("Missing Qwen3.5 KV head count.")
+      }
+      guard numAttentionHeads > 0, heads > 0 else {
+        throw EstimationError.invalid("Attention and KV head counts must be positive.")
+      }
+      guard hiddenSize > 0, numHiddenLayers > 0, vocabSize > 0, dimension > 0,
+        numAttentionHeads.isMultiple(of: heads), (intermediateSize ?? 1) > 0,
+        (hcCount ?? 1) > 0, headDim != nil || hiddenSize.isMultiple(of: numAttentionHeads)
+      else {
+        throw EstimationError.invalid(
+          "Check the layer count, attention heads and model dimensions.")
+      }
+    }
+
+    var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
+    var dimension: Int64 { headDim ?? hiddenSize / numAttentionHeads }
+    var isQwen4: Bool { modelType == "qwen4_moe" || modelType == "qwen4_moe_text" }
+    var isQwen35: Bool { Self.qwen35.contains(modelType) }
+    var unknownPrecision: Bool { dtype == nil && torchDtype == nil }
+
+    func elementBytes(gguf: GGUFWorkspace? = nil) throws -> Int64 {
+      switch dtype ?? torchDtype {
+      case nil: gguf?.float32Attention == true ? Limits.floatBytes : Limits.halfBytes
+      case "float16", "bfloat16", "half": Limits.halfBytes
+      case "float32": Limits.floatBytes
+      default: throw EstimationError.unsupported("Unknown activation data type.")
+      }
+    }
+
+    func precision(requested: Int?, bounded: Bool, dflash: Bool, gguf: GGUFWorkspace?) throws -> Int
+    {
+      let native = try Int(elementBytes(gguf: gguf) * Limits.bitsPerByte)
+      guard let requested, requested != native else { return native }
+      guard Limits.affineBits.contains(requested) else {
+        throw EstimationError.unsupported("Use 4 or 8 bits for affine KV compression.")
+      }
+      if dflash { return native }
+      guard !isQwen4 else {
+        throw EstimationError.unsupported("Qwen4 requires uncompressed indexer history.")
+      }
+      // SwiftLM applies affine compression only to simple caches, never rotating caches.
+      if bounded { return native }
+      return requested
+    }
+
+    // KVCacheSimple grows in 256-row steps. RotatingKVCache stops at the requested window.
+    func costs(
+      tokens: Int64,
+      step: Int64,
+      bits: Int,
+      bounded: Bool,
+      dflash: Model?,
+      gguf: GGUFWorkspace? = nil
+    ) throws -> Costs {
+      let bytes = try elementBytes(gguf: gguf)
+      let layout = try cacheLayout(bytes: bytes)
+      let rows =
+        try bounded && !isQwen4
+        ? tokens : product(sum(tokens, Limits.cacheStep - 1) / Limits.cacheStep, Limits.cacheStep)
+      let pair = try keyValuePair(bytes: bytes, bits: bits)
+      let cache = try sum(layout.fixed, product(rows, layout.attention, sum(pair, layout.index)))
+      guard tokens > 0 else { return Costs(cache: cache, prefill: 0, decode: 0) }
+      let chunk = min(step, tokens)
+      let block = dflash?.blockSize ?? 1
+      guard block > 0 else { throw EstimationError.invalid("Use a positive draft block size.") }
+      let prefill = try workspace(
+        length: chunk, history: tokens, bytes: bytes, layout: layout, gguf: gguf)
+      let decode = try workspace(
+        length: block, history: tokens, bytes: bytes, layout: layout, gguf: gguf)
+      var capture: Int64 = 0
+      var replay: Int64 = 0
+      var snapshots: SnapshotCosts?
+      if let dflash, let count = dflash.dflashConfig?.targetLayerIds.count {
+        guard count > 0, dflash.hiddenSize == hiddenSize, dflash.vocabSize == vocabSize else {
+          throw EstimationError.invalid("DFlash2 and target model dimensions do not match.")
+        }
+        let featureRow = try product(Int64(count), hiddenSize, bytes)
+        capture = try product(tokens, featureRow)
+        // A snapshot can cover all but the last token. Cache entries and active slots
+        // are independent. The saved keys, values and features use unpadded lengths.
+        let attentionRow = try product(layout.attention, sum(pair, layout.index))
+        snapshots = try SnapshotCosts(
+          tokens: tokens, row: sum(attentionRow, featureRow), recurrent: layout.fixed)
+        let linear = numHiddenLayers - layout.attention
+        replay = try sum(layout.fixed, product(block, linear, hiddenSize, hcCount ?? 1, bytes))
+      }
+      return try Costs(
+        cache: cache,
+        prefill: gguf?.image?.prefillBytes(text: prefill) ?? prefill,
+        decode: sum(decode, replay),
+        capture: capture,
+        snapshots: snapshots)
+    }
+
+    private func keyValuePair(bytes: Int64, bits: Int) throws -> Int64 {
+      let elements = try product(Limits.pair, heads, dimension)
+      guard Limits.affineBits.contains(bits) else { return try product(elements, bytes) }
+      guard let group = Limits.groupSizes.first(where: { dimension.isMultiple(of: $0) }) else {
+        throw EstimationError.unsupported("Affine KV compression requires 32-element head groups.")
+      }
+      // Each affine group stores a scale and bias in the original activation type.
+      return try sum(
+        product(elements / Limits.bitsPerByte, Int64(bits)),
+        product(elements / group, Limits.pair, bytes))
+    }
+
+    private func recurrentLayers() throws -> Int64 {
+      if let layerTypes {
+        let allowed =
+          ["linear_attention", "full_attention"] + (isQwen4 ? ["indexed_attention"] : [])
+        guard layerTypes.count == numHiddenLayers, layerTypes.allSatisfy(allowed.contains) else {
+          throw EstimationError.invalid("Invalid hybrid layer schedule.")
+        }
+        return Int64(layerTypes.count { $0 == "linear_attention" })
+      }
+      let interval = fullAttentionInterval ?? Limits.fullAttentionInterval
+      guard isQwen35, interval > 0 else {
+        throw EstimationError.invalid(
+          "Supply layer_types or a positive Qwen3.5 attention interval.")
+      }
+      return numHiddenLayers - numHiddenLayers / interval
+    }
+
+    private func cacheLayout(bytes: Int64) throws -> Layout {
+      let plain = Layout(attention: numHiddenLayers, index: 0, fixed: 0)
+      guard isQwen35 || isQwen4 else { return plain }
+      let recurrent = try recurrentLayers()
+      if isQwen35, recurrent == 0 { return plain }
+      guard let linearNumKeyHeads, let linearNumValueHeads, let linearKeyHeadDim,
+        let linearValueHeadDim, let linearConvKernelDim
+      else {
+        if isQwen35 {
+          throw EstimationError.unsupported("Incomplete Qwen3.5 recurrent dimensions.")
+        }
+        throw EstimationError.invalid("Incomplete Qwen4 recurrent dimensions.")
+      }
+      guard linearNumKeyHeads > 0, linearNumValueHeads > 0, linearKeyHeadDim > 0,
+        linearValueHeadDim > 0, linearConvKernelDim > 0,
+        linearNumValueHeads.isMultiple(of: linearNumKeyHeads)
+      else {
+        throw EstimationError.invalid("Invalid recurrent state dimensions.")
+      }
+      let values = try product(linearNumValueHeads, linearValueHeadDim)
+      let channels = try sum(
+        product(Limits.pair, linearNumKeyHeads, linearKeyHeadDim), values)
+      let convolution = try product(channels, linearConvKernelDim - 1, bytes)
+      let state = try product(
+        linearNumValueHeads, linearKeyHeadDim, linearValueHeadDim, Limits.floatBytes)
+      let fixed = try product(recurrent, sum(convolution, state))
+      if isQwen35 {
+        // The fused QKV, Z, B and A projections have different widths from full attention.
+        let width = try sum(channels, values, product(Limits.pair, linearNumValueHeads))
+        return Layout(
+          attention: numHiddenLayers - recurrent, index: 0, fixed: fixed, linearWidth: width)
+      }
+      guard let indexerHeadDim, indexerHeadDim > 0, let hcCount else {
+        throw EstimationError.invalid("Qwen4 requires its indexer and stream dimensions.")
+      }
+      // The text indexer stores both the raw key and its value buffer in a second cache.
+      return try Layout(
+        attention: numHiddenLayers - recurrent,
+        index: product(Limits.pair, indexerHeadDim, bytes),
+        fixed: sum(fixed, embeddingHistory(bytes: bytes, streams: hcCount)))
+    }
+
+    private func embeddingHistory(bytes: Int64, streams: Int64) throws -> Int64 {
+      guard let pleLayerIds, !pleLayerIds.isEmpty else { return 0 }
+      guard let ngramSize, ngramSize > 1, let pleConvKernelSize, pleConvKernelSize > 0 else {
+        throw EstimationError.invalid("Qwen4 requires n-gram and embedding convolution sizes.")
+      }
+      let history = try product(ngramSize, pleConvKernelSize - 1, hiddenSize, streams, bytes)
+      let ids = try product(ngramSize - 1, Int64(MemoryLayout<Int32>.size))
+      return try product(Int64(pleLayerIds.count), sum(history, ids))
+    }
+
+    // Use the largest working set among layer projections, attention, and vocabulary output.
+    private func feedForwardWidth() throws -> Int64 {
+      guard isQwen35, modelType.contains("_moe") || (numExperts ?? 0) > 0 else {
+        return intermediateSize ?? 0
+      }
+      guard let numExperts, let numExpertsPerTok, let moeIntermediateSize,
+        let sharedExpertIntermediateSize
+      else {
+        throw EstimationError.unsupported("Incomplete Qwen3.5 expert dimensions.")
+      }
+      guard numExpertsPerTok > 0, numExpertsPerTok <= numExperts, moeIntermediateSize > 0,
+        sharedExpertIntermediateSize > 0
+      else {
+        throw EstimationError.invalid("Invalid Qwen3.5 expert dimensions.")
+      }
+      return try max(
+        numExperts, sharedExpertIntermediateSize, product(numExpertsPerTok, moeIntermediateSize))
+    }
+
+    private func workspace(
+      length: Int64, history: Int64, bytes: Int64, layout: Layout, gguf: GGUFWorkspace?
+    ) throws -> Int64 {
+      let residual = try product(length, hiddenSize, hcCount ?? 1, bytes)
+      let queryHeads = try product(numAttentionHeads, isQwen4 || isQwen35 ? Limits.pair : 1)
+      let fullWidth = try product(sum(queryHeads, product(Limits.pair, heads)), dimension)
+      let width = max(layout.linearWidth, layout.attention > 0 ? fullWidth : 0)
+      let projections = try product(length, width, bytes)
+      let outputBytes = gguf?.float32Output == true ? Limits.floatBytes : bytes
+      let logits = try sum(product(length, vocabSize, outputBytes), gguf?.outputCasts ?? 0)
+      let feedForward = try product(length, feedForwardWidth(), bytes)
+      guard isQwen4 else { return try sum(residual, max(projections, logits, feedForward)) }
+      guard let indexerCompressRatio, indexerCompressRatio > 0, let indexerNHeads,
+        indexerNHeads > 0,
+        let indexerBudget, indexerBudget > 0
+      else {
+        throw EstimationError.invalid("Qwen4 requires its indexer budget, ratio, and head count.")
+      }
+      let blocks = history / indexerCompressRatio
+      var attention = projections
+      if blocks > indexerBudget / indexerCompressRatio {
+        let scores = try product(length, indexerNHeads, blocks, Limits.floatBytes)
+        let selection =
+          try length == 1
+          ? product(
+            sum(indexerBudget, history % indexerCompressRatio), Limits.pair, heads, dimension, bytes
+          )
+          : product(length, history)
+        attention = try sum(projections, max(scores, selection))
+      }
+      return try sum(residual, max(logits, attention))
+    }
+
+    func draftCosts(tokens: Int64, step: Int64, bounded: Bool, dflash: Bool) throws -> Costs {
+      let bytes = try elementBytes()
+      let native = Int(bytes * Limits.bitsPerByte)
+      guard dflash else {
+        return try costs(tokens: tokens, step: step, bits: native, bounded: bounded, dflash: nil)
+      }
+      guard let slidingWindow, slidingWindow > 0, let blockSize, blockSize > 1 else {
+        throw EstimationError.invalid("DFlash2 requires its attention window and block size.")
+      }
+      guard tokens > 0 else { return Costs(cache: 0, prefill: 0, decode: 0) }
+      let pair = try keyValuePair(bytes: bytes, bits: native)
+      let cache = try product(min(slidingWindow, tokens), numHiddenLayers, pair)
+      // The first draft projects all captured prompt features before trimming each cache.
+      let prefill = try product(tokens, sum(product(hiddenSize, bytes), pair))
+      let decode = try product(blockSize - 1, vocabSize, Limits.floatBytes)
+      return Costs(cache: cache, prefill: prefill, decode: decode)
+    }
+  }
+}

@@ -1,0 +1,161 @@
+//
+//  ChatMemoryEstimate+GGUF.swift
+//  SwiftLMRuntime
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import MLXLLM
+import SwiftLMCore
+
+private let log = AppLogger.logger(category: "GGUFMemoryEstimate")
+
+extension ChatMemoryEstimate {
+  public static func estimate(
+    ggufAt url: URL,
+    contextLength: Int?,
+    options: ChatLoadOptions? = nil,
+    draftBytes: Int64 = 0,
+    draftMetadata: Data? = nil
+  ) throws -> ChatMemoryEstimate {
+    let includeVision =
+      options?.languageOnly != true && options?.speculation == nil && options?.draftModel == nil
+    let info = try GGUFModelInfo.inspect(url: url, includeVision: includeVision)
+    if options?.speculation == .mtp, info.mtpLayers != 1 {
+      throw EstimationError.invalid("MTP requires a GGUF checkpoint with a prediction head.")
+    }
+    guard options?.speculation != .dflash2 || info.architecture == "qwen4exp" else {
+      throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
+    }
+    let pageSize = Int64(getpagesize())
+    let padding = try allocatorPadding(info.decodedBufferSizes, pageSize: pageSize)
+    let casts = info.outputCastBufferSizes
+    let output = try sum(
+      casts.reduce(Int64(0)) { try sum($0, $1) },
+      allocatorPadding(casts, pageSize: pageSize))
+    let image = try imageWorkspace(
+      vision: info.visionConfiguration,
+      processor: info.processorConfiguration,
+      contextLength: contextLength)
+    log.debug("memory.gguf_inspected bytes=\(info.weightBytes, privacy: .public)")
+    return try estimate(
+      metadata: info.configuration,
+      modelBytes: info.weightBytes,
+      contextLength: contextLength,
+      gguf: GGUFWorkspace(
+        float32Attention: info.float32Attention,
+        float32Output: info.float32Output,
+        outputCasts: output,
+        image: image),
+      options: options,
+      draftBytes: draftBytes,
+      draftMetadata: draftMetadata,
+      allocatorPaddingBytes: padding
+    )
+  }
+
+  struct GGUFWorkspace {
+    let float32Attention: Bool
+    let float32Output: Bool
+    let outputCasts: Int64
+    let image: ImageWorkspace?
+  }
+
+  struct ImageWorkspace {
+    let input: Int64
+    let vision: Int64
+    let merged: Int64
+
+    func prefillBytes(text: Int64) throws -> Int64 {
+      // The input retains the pixels. Text chunks use slices of the merged embeddings.
+      try sum(input, max(vision, sum(merged, text)))
+    }
+  }
+
+  private struct Vision: Decodable {
+    let patchSize: Int64
+    let spatialMergeSize: Int64
+    let temporalPatchSize: Int64
+    let inChannels: Int64
+    let hiddenSize: Int64
+    let intermediateSize: Int64
+    let numHeads: Int64
+    let outHiddenSize: Int64
+  }
+
+  private struct Processor: Decodable {
+    let maxPixels: Int64
+  }
+
+  static func imageWorkspace(vision: Data?, processor: Data?, contextLength: Int?) throws
+    -> ImageWorkspace?
+  {
+    guard vision != nil || processor != nil else { return nil }
+    guard let vision, let processor else {
+      throw EstimationError.invalid("Missing GGUF image processor or vision dimensions.")
+    }
+    guard let contextLength, contextLength > 0 else { return nil }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let config = try decoder.decode(Vision.self, from: vision)
+    let pixels = try decoder.decode(Processor.self, from: processor).maxPixels
+    let patch = try product(config.patchSize, config.patchSize)
+    let group = try product(config.spatialMergeSize, config.spatialMergeSize)
+    guard patch > 0, group > 0, config.numHeads > 0 else {
+      throw EstimationError.invalid("Invalid GGUF image grid or head count.")
+    }
+    // Qwen3VLProcessor caps a single image at 1,280 merged tokens by default.
+    let imageBudget: Int64 = 1_280
+    let tokens = min(Int64(contextLength), imageBudget, pixels / patch / group)
+    let patches = try product(tokens, group)
+    let input = try product(
+      patches, patch, config.inChannels, config.temporalPatchSize, Int64(MemoryLayout<Float>.size))
+    // The vision tower processes all patches before SwiftLM chunks the text.
+    let half = Int64(MemoryLayout<Float16>.size)
+    let residual = try product(patches, config.hiddenSize, half)
+    let head = config.hiddenSize / config.numHeads
+    let narrow: Int64 = 64
+    let medium: Int64 = 80
+    let wide: Int64 = 128
+    let projections: Int64 = 3
+    let fused = [narrow, medium, wide].first { $0 >= head } ?? head
+    let qkv = try product(projections, residual)
+    let padded = try fused == head ? 0 : product(projections, patches, config.numHeads, fused, half)
+    let attention = try sum(qkv, padded, product(patches, config.numHeads, fused, half))
+    let feedForward = try product(patches, config.intermediateSize, half)
+    let encoder = try sum(residual, max(attention, feedForward))
+    let features = try product(tokens, config.outHiddenSize, half)
+    return try ImageWorkspace(
+      input: input, vision: max(encoder, sum(residual, features)), merged: features)
+  }
+
+  // Match MetalAllocator::malloc in the pinned mlx-swift fork. Each buffer occupies
+  // whole pages above the page size and uses quarter-power-of-two steps above 32 KiB.
+  static func allocatorPadding(_ sizes: [Int64], pageSize: Int64) throws -> Int64 {
+    let threshold: Int64 = 32_768
+    let quarter = 2
+    let limit = Int128(Int64.max)
+    func rounded(_ bytes: Int128, to step: Int128) -> Int128 {
+      ((bytes + step - 1) / step) * step
+    }
+    var padding: Int128 = 0
+    guard pageSize > 0 else { throw EstimationError.invalid("Invalid page size.") }
+    for size in sizes where size > pageSize {
+      let aligned = rounded(Int128(size), to: Int128(pageSize))
+      var allocated = aligned
+      if aligned > threshold {
+        let exponent = Int128.bitWidth - 1 - aligned.leadingZeroBitCount
+        let granularity = max(Int128(threshold), Int128(1) << (exponent - quarter))
+        allocated = rounded(aligned, to: granularity)
+      }
+      padding += allocated - Int128(size)
+      guard allocated <= limit, padding <= limit else {
+        throw EstimationError.invalid("Metal buffer sizes exceed Int64.")
+      }
+    }
+    return Int64(padding)
+  }
+}

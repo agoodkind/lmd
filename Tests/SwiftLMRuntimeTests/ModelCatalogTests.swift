@@ -55,6 +55,54 @@ final class ModelCatalogTests: XCTestCase {
     expect(tiny?.sizeBytes ?? 0) >= 1_024
   }
 
+  func testLookupDiscoversNewModelsAndDropsDeletedAliases() throws {
+    var index = ModelCatalog.Index(catalog: ModelCatalog(roots: [tempDir.path]))
+    try makeFakeModel(publisher: "sample", name: "Tiny", sizeBytes: 32)
+    let model = try XCTUnwrap(index.resolve(id: "sample/Tiny"))
+    expect(index.resolve(id: "Tiny")) == model
+    expect(index.resolve(id: model.path)) == model
+    expect(index.resolve(id: "custom", aliasID: model.id)) == model
+
+    try FileManager.default.removeItem(atPath: model.path)
+    expect(index.resolve(id: "custom", aliasID: model.id) == nil) == true
+    expect(index.resolve(id: "sample/Tiny") == nil) == true
+    expect(index.models.isEmpty) == true
+  }
+
+  func testRefreshReplacesMetadataAfterDownload() throws {
+    try makeFakeModel(publisher: "sample", name: "Tiny", sizeBytes: 32)
+    var index = ModelCatalog.Index(catalog: ModelCatalog(roots: [tempDir.path]))
+    let model = try XCTUnwrap(index.find(id: "sample/Tiny"))
+    expect(model.kind) == .chat
+    let directory = URL(fileURLWithPath: model.path)
+    try Data("[]".utf8).write(to: directory.appendingPathComponent("modules.json"))
+    expect(index.refresh().first?.kind) == .embedding
+    expect(index.resolve(id: "Tiny")?.kind) == .embedding
+    try FileManager.default.removeItem(at: directory.appendingPathComponent("weights.bin"))
+    expect(index.resolve(id: "Tiny") == nil) == true
+  }
+
+  func testGGUFListingSeparatesVariantsAndRequiresEveryPart() throws {
+    let directory = tempDir.appendingPathComponent("sample/Tiny")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let catalog = ModelCatalog(roots: [tempDir.path])
+    for name in [
+      "Tiny-Q4.gguf", "Tiny-Q8-00001-of-00003.gguf", "Tiny-Q8-00003-of-00003.gguf",
+      "mmproj-Tiny.gguf",
+    ] {
+      try Data("GGUF".utf8).write(to: directory.appendingPathComponent(name))
+    }
+    expect(catalog.ggufVariants().map(\.partCount)) == [1]
+    try Data("GGUF".utf8).write(to: directory.appendingPathComponent("Tiny-Q8-00002-of-00003.gguf"))
+    let variants = catalog.ggufVariants()
+    expect(variants.map(\.partCount)) == [1, 3]
+    let firstPart = directory.appendingPathComponent("Tiny-Q8-00001-of-00003.gguf")
+    let listed = URL(fileURLWithPath: try XCTUnwrap(variants.last?.firstPath))
+    expect(listed.resolvingSymlinksInPath()) == firstPart.resolvingSymlinksInPath()
+    try Data("{}".utf8).write(to: directory.appendingPathComponent("config.json"))
+    expect(catalog.allModels().isEmpty) == true
+  }
+
   func testIgnoresNonModelDirectories() throws {
     let bogus = tempDir.appendingPathComponent("bogus")
     try FileManager.default.createDirectory(at: bogus, withIntermediateDirectories: true)

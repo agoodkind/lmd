@@ -30,8 +30,10 @@ public protocol ModelServer: AnyObject, Sendable {
   func waitReady() async throws
   /// Stream the frames for one request, correlated by `request.requestID`.
   func send(_ request: BackendRequest) -> AsyncThrowingStream<BackendFrame, Error>
-  /// Most recent footprint the host reported.
+  /// Legacy callers request the last report asynchronously.
   func stats() async -> BackendStats
+  /// Admission decisions must distinguish an absent measurement from zero bytes.
+  var reportedMemory: BackendStats? { get }
   /// Forward a battery throttle level to the host as an out-of-band control
   /// message. The host applies it to its in-process backend so the GPU cache
   /// shrinks under battery pressure, matching the in-process router behavior.
@@ -43,6 +45,8 @@ public protocol ModelServer: AnyObject, Sendable {
 
 extension ModelServer {
   public var isRunning: Bool { true }
+
+  public var reportedMemory: BackendStats? { nil }
 
   public func applyPowerThrottle(_: ThrottleLevel) {}
 }

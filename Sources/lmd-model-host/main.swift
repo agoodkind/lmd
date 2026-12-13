@@ -11,6 +11,7 @@
 import AppLogger
 import Darwin
 import Foundation
+import LMDServeSupport
 import SwiftLMEmbed
 import SwiftLMHostProtocol
 import SwiftLMMetrics
@@ -25,6 +26,19 @@ import XPC
 
 AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
 private let log = AppLogger.logger(category: "ModelHost")
+
+if CommandLine.arguments.dropFirst().elementsEqual([MediaRecognition.hostArgument]) {
+  Task {
+    do {
+      try await runRecognitionHost()
+      exit(EXIT_SUCCESS)
+    } catch {
+      log.error("recognition.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
+      exit(EXIT_FAILURE)
+    }
+  }
+  dispatchMain()
+}
 
 guard let args = HostArguments.parse(Array(CommandLine.arguments.dropFirst())) else {
   FileHandle.standardError.write(Data("lmd-model-host: bad arguments\n".utf8))
@@ -128,6 +142,7 @@ if args.kind == .video {
   videoHost = nil
 }
 
+let chatRequests = ChatRequestRegistry()
 let chatHost: ChatHost?
 do {
   if args.kind == .chat {
@@ -135,7 +150,8 @@ do {
       modelPath: args.modelPath,
       binaryPath: args.swiftLMBinaryPath,
       logPath: args.swiftLMLogPath,
-      contextLength: args.contextLength
+      contextLength: args.contextLength,
+      chatOptions: args.chatOptions
     ) { pid in childReaper.update(pid) }
   } else {
     chatHost = nil
@@ -165,6 +181,9 @@ do {
     machService: args.hostService,
     incomingMessageHandler: { (inbound: HostInbound) -> (any Encodable)? in
       switch inbound {
+      case .control(.cancel(let id)):
+        chatRequests.cancel(id)
+        return nil
       case .control(.applyPowerThrottle(let level)):
         // Only embedding has a GPU cache to shrink; video is unaffected.
         if let embeddingHost {
@@ -192,19 +211,15 @@ do {
               .failed(requestID: request.requestID, message: "video host not initialized"))
             return nil
           }
-          Task {
-            defer { box.sendMetricsSnapshot() }
-            await videoHost.serve(request, send: box.send)
-          }
+          chatRequests.start(
+            request, host: videoHost, send: box.send, complete: box.sendMetricsSnapshot)
         case .chat:
           guard let chatHost else {
             box.send(.failed(requestID: request.requestID, message: "chat host not initialized"))
             return nil
           }
-          Task {
-            defer { box.sendMetricsSnapshot() }
-            await chatHost.serve(request, send: box.send)
-          }
+          chatRequests.start(
+            request, host: chatHost, send: box.send, complete: box.sendMetricsSnapshot)
         }
         return nil
       }
@@ -247,33 +262,26 @@ Task {
       return
     }
   }
+  if let chatHost {
+    if let stats = await chatHost.stats() { box.send(stats.frame) }
+  } else {
+    box.send(HostMemory.currentStats().frame)
+  }
   box.send(.ready)
   log.notice("host.ready model=\(args.modelPath, privacy: .public)")
 }
 
-// Push memory stats every 2 seconds. Chat reports child SwiftLM RSS and zero
-// GPU bytes because MLX allocator stats cannot be read across the process
-// boundary. Embedding and video report this helper's in-process MLX stats.
+// The broker reads the latest sample without contacting the model during a status request.
 let statsTimer = DispatchSource.makeTimerSource(queue: .global())
 statsTimer.schedule(deadline: .now() + 2, repeating: 2)
 statsTimer.setEventHandler {
   if let chatHost {
     Task {
-      let stats = await chatHost.stats()
-      box.send(
-        .stats(
-          rssBytes: stats.rssBytes,
-          gpuActiveBytes: stats.gpuActiveBytes,
-          gpuCacheBytes: stats.gpuCacheBytes))
+      if let stats = await chatHost.stats() { box.send(stats.frame) }
       box.sendMetricsSnapshot()
     }
   } else {
-    let stats = HostMemory.currentStats()
-    box.send(
-      .stats(
-        rssBytes: stats.rssBytes,
-        gpuActiveBytes: stats.gpuActiveBytes,
-        gpuCacheBytes: stats.gpuCacheBytes))
+    box.send(HostMemory.currentStats().frame)
     box.sendMetricsSnapshot()
   }
 }

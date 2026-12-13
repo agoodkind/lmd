@@ -13,6 +13,7 @@ private final class FakeModelServer: ModelServer, @unchecked Sendable {
   var isRunning = true
 
   private let framesFor: @Sendable (BackendRequest) -> [BackendFrame]
+  private let pending: AsyncThrowingStream<BackendFrame, Error>?
   private let lock = NSLock()
   private var request: BackendRequest?
 
@@ -25,11 +26,13 @@ private final class FakeModelServer: ModelServer, @unchecked Sendable {
   init(
     modelID: String,
     sizeBytes: Int64,
+    pending: AsyncThrowingStream<BackendFrame, Error>? = nil,
     framesFor: @escaping @Sendable (BackendRequest) -> [BackendFrame]
   ) {
     self.modelID = modelID
     self.sizeBytes = sizeBytes
     self.framesFor = framesFor
+    self.pending = pending
   }
 
   func spawn() {}
@@ -40,6 +43,7 @@ private final class FakeModelServer: ModelServer, @unchecked Sendable {
     self.request = request
     lock.unlock()
     let frames = framesFor(request)
+    if let pending { return pending }
     return AsyncThrowingStream { continuation in
       for frame in frames {
         continuation.yield(frame)
@@ -58,6 +62,55 @@ private final class FakeModelServer: ModelServer, @unchecked Sendable {
 }
 
 final class ModelServerRequestsTests: XCTestCase {
+  func testCacheActionsUseTheSelectedHostAndReturnItsStatistics() async throws {
+    let statistics = Data(#"{"entries":2,"disk_entries":1}"#.utf8)
+    let server = FakeModelServer(modelID: "tiny", sizeBytes: 42) { request in
+      [
+        .responseStarted(
+          requestID: request.requestID, statusCode: 200, contentType: "application/json"),
+        .chunk(requestID: request.requestID, data: statistics),
+        .done(requestID: request.requestID),
+      ]
+    }
+    for action in [PromptCacheAction.inspect, .clear] {
+      let result = try await promptCacheResult(server: server, action: action)
+      guard case .buffered(200, _, let body) = result else {
+        fail("The cache host must return a JSON reply.")
+        return
+      }
+      expect(body) == statistics
+      expect(server.lastRequest?.cacheAction) == action
+      expect(server.lastRequest?.stream) == false
+    }
+  }
+
+  func testNonGenerationRoutesDoNotStartStreams() async throws {
+    let body = Data(#"{"model":"tiny","prompt":"hi","stream":true}"#.utf8)
+    let server = FakeModelServer(modelID: "tiny", sizeBytes: 42) { request in
+      [
+        .responseStarted(
+          requestID: request.requestID, statusCode: 200, contentType: "application/json"),
+        .done(requestID: request.requestID),
+      ]
+    }
+    for endpoint in [
+      OpenAIChatEndpoint.tokenize, .detokenize, .countTokens, .applyTemplate, .judgments,
+      .rerank, .systemOne,
+    ] {
+      let ingress = try parseChatIngress(endpoint: endpoint, bodyData: body)
+      let request = prepareChatRequest(
+        ingress: ingress,
+        bodyData: body,
+        json: ingress.json,
+        model: ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny")
+      )
+      _ = try await completeChatWithModelServer(
+        server: server, request: request, requestID: UUID(), headers: [:])
+      expect(server.lastRequest?.endpointPath) == endpoint.path
+      expect(server.lastRequest?.stream) == false
+    }
+  }
+
   func testBufferedChatResponseRoundTripsBodyAndRequestMetadata() async throws {
     let body = Data(#"{"id":"chatcmpl-test"}"#.utf8)
     let server = FakeModelServer(modelID: "model-a", sizeBytes: 42) { request in
@@ -90,6 +143,24 @@ final class ModelServerRequestsTests: XCTestCase {
     expect(server.lastRequest?.kind) == .chat
     expect(server.lastRequest?.endpointPath) == "/v1/chat/completions"
     expect(server.lastRequest?.headers["X-Test"]) == "1"
+  }
+
+  func testCancellationBeforeHeadersClosesTheFrameReader() async throws {
+    let request = preparedChatRequest(wantsStream: true)
+    try await checkCancellationBeforeHeaders { server in
+      try await completeChatWithModelServer(
+        server: server, request: request, requestID: UUID(), headers: [:])
+    }
+  }
+
+  func testVideoCancellationBeforeHeadersClosesStreamingAndBufferedFrameReaders() async throws {
+    for wantsStream in [true, false] {
+      let request = routeRequest(model: videoModel(), wantsStream: wantsStream)
+      try await checkCancellationBeforeHeaders { server in
+        try await completeVideoChatWithModelServer(
+          server: server, request: request, requestID: UUID())
+      }
+    }
   }
 
   func testStreamingChatResponsePropagatesRawBytes() async throws {
@@ -293,6 +364,35 @@ final class ModelServerRequestsTests: XCTestCase {
       try await embedWithModelServer(server: server, inputs: ["a"], requestID: UUID())
     }.to(throwError(ModelServerEmbeddingError.contextLengthExceeded(message: message)))
   }
+}
+
+private func checkCancellationBeforeHeaders(
+  _ send: @escaping @Sendable (FakeModelServer) async throws -> BackendChatResult
+) async throws {
+  let pending = AsyncThrowingStream<BackendFrame, Error>.makeStream()
+  let sent = AsyncStream<Void>.makeStream()
+  let cancelled = AsyncStream<Void>.makeStream()
+  pending.continuation.onTermination = { reason in
+    if case .cancelled = reason { cancelled.continuation.yield(()) }
+    cancelled.continuation.finish()
+  }
+  let server = FakeModelServer(modelID: "tiny", sizeBytes: 1, pending: pending.stream) { _ in
+    sent.continuation.finish()
+    return []
+  }
+  let task = Task { try await send(server) }
+  var submission = sent.stream.makeAsyncIterator()
+  _ = await submission.next()
+  task.cancel()
+  do {
+    _ = try await task.value
+    fail("Cancellation must interrupt a pending response header.")
+  } catch {
+    guard error is CancellationError else { throw error }
+  }
+  var termination = cancelled.stream.makeAsyncIterator()
+  let event = await termination.next()
+  expect(event != nil) == true
 }
 
 private func preparedChatRequest(wantsStream: Bool) -> PreparedChatRequest {
