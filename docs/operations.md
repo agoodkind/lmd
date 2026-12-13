@@ -29,16 +29,184 @@ List the models lmd can serve, each with its kind:
 curl -s localhost:5400/v1/models
 ```
 
-Every entry carries a `kind` of `chat` or `embedding`. Send chat to a `chat` id, and embeddings to an `embedding` id.
+Choose a model ID from the list. Use `GET /v1/models/{id}` to inspect its input capabilities. A saved profile uses the base model's weights. Explicit request fields override the profile defaults.
 
-- Chat: `POST /v1/chat/completions`
-- Embeddings: `POST /v1/embeddings`
+- Send chat requests to `POST /v1/chat/completions`, `POST /v1/responses` or `POST /v1/messages`. Send embeddings to `POST /v1/embeddings`. Send a text prompt in `prompt` to `POST /v1/completions`.
+- For Responses custom tools, use `{"type":"custom"}` and set `format.type` to `text` or `grammar`. The grammar guides the model through the prompt. LMD does not enforce it. Return a `custom_tool_call_output` with the original `call_id`.
+- For constrained JSON, send `response_format` with `json_schema` or `json_object` to Chat Completions. For Responses, use `text.format`. For Messages, supply a JSON schema in `output_config.format` or `output_format`. Alternatively, set one field in `structured_outputs` to `json`, `choice`, `regex` or `grammar`. For example, `{"structured_outputs":{"choice":["yes","no"]}}` limits the answer to those strings. Use `guided_grammar` for a standalone EBNF grammar.
+- To require a function call, include its definition in `tools`. Set `tool_choice` to `required` or specify a function by name. Messages accepts `{"type":"any"}` or `{"type":"tool","name":"read"}`. The model proposes a call. The client controls execution.
+- Use standard decoding with uncompressed caches for constrained output or required function calls. Omit thinking, stop sequences, log probabilities and penalties. Set a positive temperature for sampling. A token limit can interrupt generation. Check the finish reason before parsing the result.
+- Count prompt tokens with `POST /v1/chat/completions/count_tokens` or `POST /v1/messages/count_tokens`. Use the same messages and tools as the generation request.
+- Set `store` to `false` in a Responses request to skip in-memory retention. The broker forgets stored responses on restart.
+- Send a query and a text array in `documents` to `POST /v1/rerank` with a supported Jina or Qwen3 reranker.
+- Send text in `input` and up to 64 questions in `questions` to `POST /v1/decisions`. Give each question a unique `name`, a `type` of `predicate`, `choice` or `score`, and `instructions`. Provide 2 to 255 choices or 2 to 10 ordered levels where applicable. LMD uses the chat model to score the options.
+- Set `defer_loading` on a Messages tool to omit its definition until a tool result includes a `tool_reference` with its `tool_name`. Include the same history when counting tokens.
+- Request `GET /v1/audio/voices` to list local voices. Send a voice ID in `voice`, the text in `input` and `"model":"apple-tts"` to `POST /v1/audio/speech`. The response contains mono WAV audio. Limit the input to 4,096 characters.
+- Send multipart audio to `POST /v1/audio/transcriptions` with `model=apple-speech` and a `file` field. Apple Speech requires installed language assets. For speaker labels, set `response_format=diarized_json`. Install the compiled FluidInference models `pyannote_segmentation.mlmodelc` and `wespeaker_v2.mlmodelc` in `~/Library/Application Support/io.goodkind.lmd/diarization/`. Labels distinguish speakers within one recording.
+- Use `apple-vision-ocr` to read text from images or PDF pages.
 
-> Note: A chat request against an embedding id returns HTTP `400`. Call `/v1/models` and pick a `chat` id. See the Embeddings section in [README.md](../README.md).
+## Control generation and track progress
+
+Set `temperature` to zero for greedy decoding. For sampling, use a positive temperature up to 2. LMD applies `min_p`, `top_k` and `top_p` in that order. The repetition penalty includes the prompt. Presence and frequency penalties count generated tokens only.
+
+Set `ignore_eos` to `true` to suppress the model's end tokens. Specify an output limit. Client stop strings still apply. Messages reports a matching string in `stop_sequence`. Omit `ignore_eos` for structured output and for tool choices other than `auto`.
+
+Set both `stream` and `return_progress` to `true` to receive `prompt_progress` before the first output token. Check `processed` against `total`. The processed count includes `cache`, the number of tokens the model reused. The `time_ms` field measures elapsed prompt processing time. Messages sends progress in `ping` events. Responses uses `response.in_progress`.
+
+Chat Completions and Completions also report `generation_progress.generated` when SwiftLM provides a cumulative count. Use `GET /status` to inspect the age and phase of active requests. A request only reports token counts that the model host has supplied.
+
+For Chat Completions and text completions, set `stream_options.include_usage` to `true` to receive final token counts. Messages reports new input in `input_tokens` and reused input in `cache_read_input_tokens`. Responses includes both in `input_tokens` and reports reuse in `input_tokens_details.cached_tokens`.
+
+Check the reasoning count in `usage.completion_tokens_details.reasoning_tokens` for Chat Completions, `usage.output_tokens_details.reasoning_tokens` for Responses and `usage.output_tokens_details.thinking_tokens` for Messages. These counts exclude the opening and closing markers. When SwiftLM matches a stop string, it counts each token through the match, including tokens that form a single character. It omits the stop string from the reply.
+
+Read `timings` in a buffered SwiftLM reply or in the stream event with `finish_reason`, even when the stream omits usage. For Messages, read `message_delta.timings`. For Responses, read `response.timings` in `response.completed` or `response.incomplete`.
+
+Compare `prompt_n` with `cache_n` to see how many prompt tokens SwiftLM reused. SwiftLM measures `prompt_ms` from admission to the first decoded text and `predicted_ms` from that point to completion. The prompt rate excludes cached tokens. The generation rate excludes all tokens in the first text fragment and returns zero for a single fragment. Check `predicted_n` for the full output count. When SwiftLM reports draft counts, compare `draft_n_accepted` with `draft_n` for that request.
+
+## Check why a prompt needed more work
+
+Read `usage.prompt_tokens_details` for Chat Completions and text completions. Read `usage.input_tokens_details` for Responses and `usage` for Messages.
+
+1. Compare `prefix_tokens` with the reused input count. On an exact match, the model can replay the final token to predict the next one.
+2. Check `state_source` for `memory` or `disk`. A null value means the request did not reuse a saved state.
+3. Read `reuse_end` with `reuse_end_tokens`. For `prefix_end`, the count gives the length of the matching prefix. For `nothing_matched`, the count is zero. For `kv_without_state`, the count gives the matching tokens the model had to process again after the last usable checkpoint. For `disk_read_failed`, the count gives the length of the prefix the failed read could have restored.
+
+Check `lost_state` to distinguish a discarded checkpoint or failed restore from a prefix that never had a saved checkpoint.
+
+To reuse a generated answer, include the assistant turn in the next request exactly as the model produced it. For Responses, a stored `previous_response_id` supplies that history. SwiftLM compares token IDs after applying the chat template. An edit, a different image or a template that omits earlier reasoning can shorten the match.
+
+For example, a 20-token prompt and 81 generated tokens complete three 32-token pages. A follow-up that repeats those tokens can resume at token 96. SwiftLM keeps the first reply checkpoint in RAM. After the client replays a matching page, subsequent replies that complete at least one full page beyond the prompt can also use the disk cache. Memory pressure can discard an unconfirmed reply while preserving its prompt.
+
+## Set reasoning effort
+
+Run `lmd load "$MODEL" --default-reasoning-effort low` to set a default for requests that omit both effort and the thinking switch. To force an effort for the entire load, use `--reasoning-effort` instead. Unload the model before changing either option. A request overrides a profile default. A forced load setting overrides both.
+
+Inspect `reasoning` on `GET /v1/models/{id}` after loading. The `efforts` array lists grades that produce distinct prompts. A model that only switches thinking on and off can report an empty array. Check `aliases` for the grade the template accepts. For example, the Qwen4 template uses `high` for `medium`.
+
+The request field depends on the API.
+
+| API | Effort | Token limit for thinking |
+| --- | --- | --- |
+| Chat Completions | Set `reasoning_effort`. | Set `thinking_token_budget`. |
+| Responses | Set `reasoning.effort`. | Set `thinking_token_budget`. |
+| Messages | Set `thinking.type` to `adaptive` and choose `output_config.effort`. | Use `thinking.type=enabled` with `thinking.budget_tokens` of at least 1024. |
+
+Use `none` or `off` to disable thinking, or `on` for the template's enabled default. The available grade names are `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A token limit requires a reasoning model and standard decoding. Leave room for the answer in the total output limit.
+
+## Replay encrypted reasoning
+
+- For Responses, set `store` to `false` or include `"reasoning.encrypted_content"` in the `include` array. Append the returned output items to the next input in order, including the reasoning item and its assistant message or tool call. LMD omits the reasoning text from these replies.
+- For Messages, set `thinking.display` to `omitted` or `updates`. Keep the thinking block with its signature in the next assistant turn. For streams, collect the signature from `signature_delta` events.
+- Use the same model ID for replay. Set `preserve_thinking` to `true` to keep earlier reasoning in templates that support it. Messages also accepts a `clear_thinking_20251015` edit with `keep` set to `all` in `context_management.edits`.
+
+On first use, LMD creates `reasoning.key` in the current account’s LMD Application Support directory. Only the owner can read or write the key. Keep this key private. Deleting it prevents replay of existing encrypted items. The broker can reopen encrypted items after a restart. A restart clears its in-memory response IDs.
+
+## Control request priority and duration
+
+Set `priority` to `foreground`, `normal` or `background` on a Chat Completions, Completions, Messages or Responses request. The broker defaults to `normal`. When requests compete for a model slot, the broker selects the highest priority first. It promotes a waiting request one level every ten seconds, up to `foreground`. Ties keep their arrival order. A new request cannot interrupt a running request through this setting.
+
+Set `timeout` to a positive number of seconds to limit the request. The deadline includes the wait for a slot and inference. Before streaming starts, an expired request returns HTTP 504. After headers, the deadline ends the stream. Check `requests.timed_out` on `GET /status` to distinguish timeouts from cancellations.
+
+## Send a PDF
+
+Choose a vision model or `apple-vision-ocr`. Send the PDF in a user message with the content part for the selected API.
+
+| API | Content part | PDF data |
+| --- | --- | --- |
+| Chat Completions | `file` | Set `file.file_data` to a base64 PDF or a `data:application/pdf;base64,` URL. |
+| Responses | `input_file` | Set `file_data` to a base64 PDF or a PDF data URL. |
+| Messages | `document` | Set `source.type` to `base64`, `source.media_type` to `application/pdf` and `source.data` to the base64 PDF. |
+
+Remove encryption before sending the PDF. LMD reads the text and renders an image for each page in order. Limit each request to 64 images including PDF pages. PDF source data, extracted text and rendered PNGs share a 64 MiB limit. The renderer stops after 30 seconds.
+
+## Connect MCP tools
+
+1. Store the bearer token in a private file. Create `mcp.json` in the broker's `LMD_DATA_DIR`. Set `apiKeyFile` to the absolute path of the token file.
+2. Set `mcpServers` to an object with one entry per server. For a local process, specify an absolute `command` and optional `args` and `environment` arrays. List environment variable names only. For a Streamable HTTP server, specify its `url` instead. Set each server's `tools` array to restrict the available tools.
+3. Set `exposeTools` to `true` to include tool definitions in authenticated chat requests or `false` to use only the MCP endpoints. Restart the broker.
+4. Send the token in the `Authorization: Bearer` header. Check `GET /v1/mcp/servers` and `GET /v1/mcp/tools` for the available tools.
+5. Review any tool call the model proposes. To execute it, send `tool_name` and an `arguments` object to `POST /v1/mcp/execute`. Use the exact `server__tool` identifier from the tool list.
+
+## Load a GGUF model with vision
+
+1. Select language weights and a matching Qwen vision projector in the same directory. The projector converts images and video frames into inputs for the language model. Use a dense Qwen3-VL checkpoint for DeepStack. Qwen3.5 and Qwen4 require projectors without DeepStack.
+2. Run `lmd pull unsloth/Qwen3.5-0.8B-GGUF --format gguf --file Qwen3.5-0.8B-Q4_K_M.gguf --projector mmproj-F16.gguf` to download a small example. LMD validates the pair before publishing it. For split models, LMD downloads every shard and reports the first shard as the model ID.
+3. Set `MODEL` to the reported path. Run `lmd load "$MODEL" --estimate-only --echo-load-config` to include the projector in the estimate. Remove `--estimate-only` to load the model.
+4. To use only text, unload the model and run `lmd load "$MODEL" --language-only`. This skips the vision encoder. Speculative decoding also selects text mode for GGUF chat.
+
+For local files, place the projector beside the first shard. Prefix the full model filename with `mmproj-` to select a specific pair. LMD also recognizes a single unassigned `mmproj*.gguf` in that directory. An explicit pairing from `lmd pull` takes priority.
+
+## Estimate and load a chat model
+
+1. Run `lmd ls` to identify the local model. Set `MODEL` to its ID.
+2. Run `lmd load "$MODEL" --context-length 4096 --parallel 2 --estimate-only --echo-load-config` to inspect memory requirements. A lower bound excludes allocations the broker cannot predict.
+3. Run the same command without `--estimate-only` to load the model. Inspect the active settings in the TUI library.
+4. Run `lmd unload "$MODEL"` to release the model.
+
+For Qwen4 MoE text, add `--dflash2` to select the local Inco draft. Use `--draft-model` to select another compatible draft. Run `lmd search Qwen4 --draft` to find draft repositories.
+
+For a Qwen3.5 GGUF with one embedded prediction layer, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. Omit the external draft and disk cache options.
+
+For ordinary text generation, use `--turbo-kv` to compress eligible cache layers after 8,192 tokens. Omit the context cap, speculation and Core ML prefill. For a model with a vision projector, also select `--language-only`.
+
+Run `lmd load "$MODEL" --dflash2 --parallel 2` to let two requests share draft generation and target verification. Set `--prefill-size` to control how many prompt tokens each request processes per step. The `usage.dflash` object in each chat response reports how many draft tokens the target accepted and how long verification took.
+
+GGUF estimates include decoded weights, Metal buffer padding, per-slot attention caches and temporary workspace. A lower bound can exclude temporary allocations during loading or inference. The broker keeps the last measured peak for each chat model until it restarts. With matching weight sizes, context length and chat options, `reservation_bytes` uses the larger of the estimate and that peak. `--memory-limit-mb` sets the MLX reclamation threshold during loading and inference. Memory use can exceed that value.
+
+Check `layer_cast_bytes` and `output_cast_bytes` for temporary buffers when the model converts projections to FP32. The estimate already includes these per-slot costs when it knows the token count. Do not add them to `total_bytes` again.
+
+To process the first 64 tokens of a cold prompt with Core ML on macOS 15 or later, use a local dense Qwen2, Qwen3 or Llama checkpoint with full attention and unscaled rotary positions.
+
+1. Run `lmd export-prefill "$MODEL" --tokens 64` to compile the model. The exporter writes `prefill.mlmodelc` in the model directory. It accepts floating-point and MLX affine weights and stores them in half precision. Move an existing bundle before exporting again.
+2. Run `lmd load "$MODEL" --coreml-prefill` with one text slot. Omit the context cap and draft model.
+3. Send a chat prompt longer than 64 tokens. Core ML chooses between the CPU and the Neural Engine. MLX processes the remaining tokens and generates the reply. MLX handles shorter prompts and prompts of exactly 64 tokens on its own.
+
+For ordinary decoding or DFlash2, use `--prompt-cache-entries` to limit prefixes in RAM and `--prompt-cache-disk-mb` to allocate disk space per model. Disk snapshots contain token IDs and model state. Use `lmd cache list` to inspect their sizes. After confirmation, `lmd cache clear "$MODEL"` deletes disk snapshots for that model. Unloading the model releases its in-memory cache.
+
+For DFlash2, set `--context-length` when estimating memory. The `prompt_snapshot_bytes` estimate covers the saved target state and the layer outputs the draft uses. The `history_snapshot_bytes` estimate adds space for earlier recurrent checkpoints and the latest complete reply page. Both estimates scale with `--prompt-cache-entries`. Active generation caches scale with `--parallel`. LMD omits both snapshot estimates when it lacks a token count.
+
+To isolate prompt reuse, supply a nonempty `cache_salt` string in each chat or text completion request. Use the same value only for requests that can share prefixes. Run `lmd cache live "$MODEL"` to inspect hit counts and storage while the model runs. The `--clear` option deletes both RAM and disk entries for the model and its profiles after confirmation. The `retained_tensor_bytes` field counts the logical size of saved tensors, including recurrent checkpoints. It counts each shared block once and excludes allocator overhead.
+
+Compare `retained_reply_bytes` and `retained_checkpoint_bytes` to see how much memory the last reply and earlier recurrent states use. For DFlash2, `retained_feature_bytes` includes the draft inputs from both prompts and replies. These measurements overlap. Changing the target layers the draft uses prevents reuse.
+
+## Release idle model memory
+
+Send `POST /v1/memory/release` with an empty body or `{}` to stop all idle model hosts, including pinned ones. The broker checks all models before it stops any. HTTP 409 means a request, load or another release prevented the operation. HTTP 503 means the broker could not finish the operation in time or has started shutting down.
+
+The next request for each model restores its load settings, including its identifier and draft. Disk snapshots remain available. Run `lmd unload "$MODEL"` to discard the saved settings instead.
+
+## Run a benchmark
+
+Set `parallelism_per_model` in the benchmark configuration to the number of simultaneous requests. Run `lmd bench run "$CONFIG"` against the default local broker or supply `--port` for an isolated broker. The aggregate rate divides successful output tokens by elapsed time from the first request to the last reply. Model loading finishes before that interval starts.
+
+To benchmark an existing local oMLX or Splash server, select the same model ID in the configuration and start the server with that model. Run `lmd bench run "$CONFIG" --engine omlx --port "$PORT"` or select `--engine splash`. LMD checks the model catalog and leaves the server’s loaded models alone. Each engine uses a separate results directory. Compare runs only when the checkpoint, quantization, prompt, context limit and sampling settings match.
+
+To compare runs at a fixed output length, set `ignore_eos` to `true` and specify `max_tokens` in a JSON or TOML variant. Use a separate variant with `ignore_eos` set to `false` for a control. Compare `benchmark.requested_ignore_eos` with the actual `benchmark.completion_tokens` in each result.
+
+For DFlash2, compare accepted and proposed tokens, verification time and total elapsed time across runs with the same prompt, seed and sampling settings.
+
+Inspect `benchmark.output_gap_seconds` for the median, 95th percentile and maximum delay between nonempty text or reasoning events. A single event can include several tokens. LMD omits these measurements when the stream contains fewer than two output events.
+
+## Run Llama workers
+
+Run `lmd cluster ring` to check MLX communication on this Mac. Three local processes verify each sum and report the time in nanoseconds. This command does not load a model or measure network performance between Macs.
+
+1. Install the same LMD version on each Mac. Copy the Llama safetensors shards and configuration files to each Mac, including the coordinator. Keep the shard filenames and file contents identical. Use a bias-free model with SiLU and unscaled rotary embeddings. LMD supports floating-point weights and MLX affine quantization. Keep the scales and biases for each packed matrix, including any in separate shards.
+2. Set `MODEL` to the checkpoint directory on the coordinator. Reserve memory for the operating system, activations and attention cache. Set `LOCAL_BYTES` and `REMOTE_BYTES` to the remaining weight budgets.
+3. Run `lmd cluster inventory --model "$MODEL" --peer "local=$LOCAL_BYTES" --peer "studio=$REMOTE_BYTES" > peers.json`. Replace `studio` with a configured SSH host. Check the layer assignments with `lmd cluster plan peers.json`. If the model shares its input and output weights, each endpoint needs a copy when the first and last layers run on different workers.
+4. Run `lmd cluster infer peers.json --model "$MODEL" --max-tokens 16 --ssh studio 1 42 > result.json`. Replace `1 42` with prompt token IDs. If `studio` stores the checkpoint in a different directory, add `--peer-model studio=/Volumes/Models/TinyLlama`. Each peer runs locally unless an explicit `--ssh` option selects it. Remote workers require an established SSH host key, noninteractive authentication and `lmd` on the remote SSH command path. Add `--ssh-config "$SSH_CONFIG"` to use a separate OpenSSH configuration file for all remote workers.
+5. Use `--measure-transport` to measure round-trip latency and payload throughput on each worker connection. Inspect `generatedTokens` and `timings` in the result. The measurements include scheduling. The worker reports model computation and JSON processing separately.
+6. Use `--rebalance-from result.json` for another run with the same peer order and connection types. This requires decode timings from the prompt workers. Write the new output to a different file.
+
+If setup reports a checkpoint mismatch, compare the weight files, model configuration and optional generation configuration across the Macs. When all workers use SSH, the coordinator reads its local checkpoint once to check the workers' digests before sending the prompt.
+
+To run only prompt processing on the selected peers, add `--local-decode` and request at least two tokens. The peers generate the first token, then a worker on this Mac restores the attention cache for every layer. Use a single floating-point precision for dense weights, scales and biases. The entire checkpoint must fit locally. Set `--local-decode-bytes` to cap the space for weights, caches and transfer buffers. Check `transferredCacheBytes`, `cacheTransferMS` and `localDecodeTiming`. If the first token ends generation, the workers skip cache transfer.
 
 ## Check what lmd is doing
 
-Read lmd's own state as read-only proof of whether it is idle, busy, or contending. Do not infer load from CPU.
+Use `GET /ready` for admission checks. The endpoint returns HTTP 503 during release, a power pause, critical memory pressure or shutdown. A model can be ready to restore even when its weights are absent from memory.
+
+Use `GET /status` to inspect current requests, model loads, queued work, memory, cache reuse and stored responses. Request counters cover chat, scoring, tokenization and embedding calls. The cache rates include only responses with both prompt and cached token counts. The memory peak uses observed totals and individual allocator peaks. The broker does not add peaks from different times.
 
 The quickest view needs no curl:
 
@@ -46,7 +214,7 @@ The quickest view needs no curl:
 lmd status
 ```
 
-It prints lmd's memory allocation and one line per loaded model, each marked `[idle]` or `[busy]` with its kind, size, and last-used time. A `[busy]` line is direct proof a model is running a request. An empty list is proof nothing is loaded.
+The CLI lists the state and size of each loaded model. After a model host reports its memory use, the CLI also shows its resident set size (RSS), MLX active memory, cached memory and peak allocation. For chat models, the load peak covers startup before the first request. The TUI library displays these MLX measurements beside the estimate.
 
 For a script, read the same state over HTTP:
 
@@ -54,7 +222,7 @@ For a script, read the same state over HTTP:
 curl -s localhost:5400/swiftlmd/loaded
 ```
 
-It returns `allocated_gb`, `available_gb`, `reserve_gb`, and a per-model list that includes `in_flight_requests`. A `models` value of `[]` is positive proof nothing is loaded or in flight.
+The broker reports `allocated_gb`, `available_gb`, `reserve_gb` and a list of loaded models. Each entry includes `in_flight_requests`. Inspect `memory.allocator.sampled_at` for the time of the latest measurement. The broker counts the larger of RSS and the sum of active and cached MLX bytes. These measurements can overlap on Apple silicon. Until the first sample, the broker uses the model's weight size.
 
 For GPU memory and per-phase timing, read the metrics snapshot:
 

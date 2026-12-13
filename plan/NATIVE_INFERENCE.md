@@ -1,0 +1,138 @@
+# Native inference coverage
+
+LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc1](https://github.com/jundot/omlx/releases/tag/v0.8.6rc1) and [Splash 1.8.0](https://github.com/incoai/splash/releases/tag/1.8.0). LMD exposes controls through its CLI, TUI, HTTP API and XPC. The scope excludes dashboards and websites.
+
+## Archive migration
+
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A fresh replay reproduced the SwiftLM and MLX Swift LM sources and tests. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+
+The following checks used synthetic checkpoints or small fixtures on one M5 Max. Each row covers the stated behavior. The tests did not measure production Qwen4 throughput.
+
+| Capability | Current evidence | Remaining work |
+| --- | --- | --- |
+| Qwen4 | Upstream Qwen4Exp implements text inference. The separate Qwen4 MoE implementation supports draft feature capture, per-request verification and multimodal inputs. | Verify trained model compatibility and long contexts. |
+| Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. | Compare trained model acceptance and throughput. |
+| Prism | Synthetic PQ2_0 blocks, signed rotations, inverse embedding lookup and malformed metadata tests passed. | Verify trained Bonsai checkpoints. |
+| DeepStack | A synthetic dense Qwen3-VL checkpoint produced different logits when the projector supplied intermediate image features. | Verify trained projectors. The loader rejects DeepStack for Qwen3.5 and Qwen4. |
+| Compressed prompts | TurboQuant tests restored packed layers from RAM and disk. They checked 32-, 64- and 96-value attention heads and rejected mismatched configurations. | Measure compression quality, longer conversations and physical disk writes. |
+| Memory | Tests covered output casts, layer casts, attention precision, patch merging and temporary allocations for one image. | Measure longer sessions, overlapping requests, expert stacks and prediction heads. |
+| Client behavior | An isolated broker served ten buffered and streaming requests across four APIs. Usage totals matched the server counts even when clients omitted usage events. | Compare long tool histories, token limits and trained model defaults. |
+| Decisions | The broker scored a text predicate with a synthetic model. Adapter tests covered choices and ordered scores. | Verify dedicated heads, calibration and refusal behavior. |
+| Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. | Verify realtime transcription and audio processing. |
+| Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Measure equivalent checkpoints on both reference engines. |
+| Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Use the ring transport for inference and measure worker scheduling. |
+
+### Memory measurements
+
+The isolated broker used 32-token prompt chunks and one slot. The table compares the revised estimate before loading with the highest MLX allocation across two runs on the M5 Max. Each run used a fresh model host. Values use MiB rounded to the nearest whole number.
+
+| Checkpoint and request | Context limit | Estimate | Peak |
+| --- | ---: | ---: | ---: |
+| Qwen2.5 0.5B IQ3_XS, text | 256 | 2,677 | 2,377 |
+| Qwen3.5 0.8B Q4_K_M, text | 256 | 2,307 | 2,186 |
+| Qwen3.5 0.8B Q4_K_M with F16 projector, one 100 by 100 image | 4,096 | 2,642 | 2,317 |
+| Qwen3.5 0.8B Q4_K_M with F16 projector, four video frames | 4,096 | 2,642 | 2,464 |
+
+The model host reported video peaks of 1,366 and 2,464 MiB. The estimate budgets one set of eligible projection conversions per slot. Actual peak use depends on how many buffers Metal retains at once.
+
+### Concurrent requests
+
+An isolated broker and a two-layer Qwen2 fixture used eight generation slots. Each buffered request included 23 prompt tokens, a unique cache salt and 128 output tokens. The client ran one warmup and five timed batches per concurrency level. The eight-request case included three additional runs with the same warmup and repetition counts.
+
+| Concurrent requests | Timed batches | Aggregate output tokens per second |
+| ---: | ---: | ---: |
+| 1 | 5 | 829 |
+| 2 | 5 | 1,070 |
+| 4 | 5 | 1,880 |
+| 8 | 20 | 1,955 |
+
+The client divided total output tokens by total batch time, including local HTTP and excluding model loading and warmups. All timed requests reported zero cached tokens. The shared HTTP session lost a connection during repeated eight-request batches. After the model host created a separate session with enough connections for its slots, the broker completed all 234 requests including warmups. The synthetic model does not predict trained model throughput.
+
+### Model registry comparison
+
+The Swift factories select implementations by model type. A registration establishes which loader the factory selects. Each checkpoint still needs an inference test.
+
+| Family | Model types and outstanding work |
+| --- | --- |
+| Qwen3.5, Qwen3.6 and Ornith | The published Qwen3.6 35B and Ornith 122B configurations use `qwen3_5_moe`. Test their weights with the existing loader. |
+| Qwen3.8 | The factories recognize `qwen3_8` and `qwen3_8_moe`. SwiftLM selects text for Flash-Next's `qwen4_exp`. Complete Flash-Next vision support. |
+| Inkling and Bonsai | The vision factory recognizes `inkling2` and `inkling2_loop`. Both factories register `prism_hadamard_qwen35`. Verify Bonsai 2 and 2.5 variants independently. |
+| Embedding and ranking | The broker classifies `xlm-roberta` as an embedding model. Verify sequence classification through the reranking endpoint. Implement ModernBERT. |
+| OCR | The vision factory registers `glm_ocr`. Verify prompts and stopping behavior. Add support for DeepSeek-OCR and DOTS-OCR. |
+| Additional architectures | The registries lack `flint`, `minimax_m3`, `minimax_m3_vl`, `deepseek_v4`, `deepseek_v41`, `glm5_next` and `mimo_v2`. |
+| Decisions | The broker uses a chat model to score options. Add dedicated Clef, OpenJev and Decision 3.0 scoring and refusal behavior. |
+
+### Remaining implementation
+
+| Area | Next verification or change |
+| --- | --- |
+| Decoding | Compare trained draft models, implement missing sparse prefill and vision speculation, and measure rollback and sampling costs. |
+| Storage | Complete weight streaming, adapter handling, conversion, cache precision controls and SSD write accounting. |
+| Scheduling | Support suspension and resumption at generation boundaries. Measure contention and time without progress. |
+| Media | Verify overlapping speakers, long documents and sustained cancellation. Add realtime audio processing. |
+| Acceleration | Demonstrate Neural Engine execution and compare M5 kernels against the upstream Metal implementation. |
+
+The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
+
+## Historical model execution measurements
+
+The following sections record the earlier inference worktree through `b6a659f`. They establish regression targets for the archive migration. They do not establish current performance or compatibility.
+
+| Capability | What LMD implements | What remains open |
+| --- | --- | --- |
+| Qwen4 MoE | MLXLLM implements text decoding. MLXVLM accepts image and video inputs. Native and GGUF text checkpoints matched for both prefill and cached decoding on a synthetic two-layer model. | Verify production checkpoints and long contexts. |
+| Qwen4 prompt state | A synthetic two-layer GGUF reused 31 of 32 prompt tokens from RAM and from disk after a model reload. The four-slot recurrent cache restored convolution history, recurrent state, embedding history and token IDs. At token 64, the restored tensors and continuation scores matched uninterrupted decoding byte for byte. Full prefill chose the same tokens. Its scores differed from uninterrupted decoding by at most 0.000425. | Measure trained models, different attention budgets and longer contexts. |
+| DFlash2 | SwiftLM batches Qwen4 draft proposals and target verification. The broker ran a 19-token greedy request and a 27-token seeded request together on a synthetic two-layer GGUF. Both replies matched single-request decoding. Tests cover independent acceptance, rollback, stop tokens, prompt chunks and cancellation. | Verify sampled distributions and throughput on trained checkpoints. |
+| DFlash2 prompt reuse | The broker restored 36 of 37 tokens from RAM and again from disk on a synthetic Qwen4 GGUF. Cold and cached runs produced identical replies, accepted two of 93 proposals and completed 32 verification cycles. Two concurrent requests with different cache salts matched individual runs. | Verify longer prompts and trained draft acceptance. |
+| DFlash2 replies | Chat Completions, Messages and Responses reused 32 tokens in RAM and 96 of 101 after a model reload. Each continuation matched a cold request. A stop string and a client disconnect each left 64 reusable tokens. Tests compared the recurrent state, attention index and draft input bytes at a page boundary inside a proposal. | Verify longer sessions and naturally generated tool histories on trained models. |
+| DFlash2 snapshot memory | A three-turn synthetic chat with a 96-token context retained 30,000 bytes of tensors, matching the combined prompt and history estimate. That total includes 7,712 bytes for four earlier checkpoints and 6,920 bytes for the latest reply. | Measure allocator overhead and mixed-precision targets. |
+| Continuous batching | Qwen2, Qwen3 and Llama share decoding with or without a compatible draft. Qwen2.5-VL and Qwen3-VL prepare media separately and decode compatible requests together. A text completion generated 96 tokens while a Chat Completions request stopped on its first end token. SwiftLM reported a peak batch size of two. A new request can join a running batch. | Measure speculative acceptance and throughput with trained drafts. |
+| Prompt reuse | SwiftLM shares blocks of 128 tokens in RAM and on disk for compatible dense prefixes. Qwen2.5-VL and Qwen3-VL can reuse matching image and video prefixes after restart. Text completions reused 252 of 253 prompt tokens from RAM and again from disk after a model reload. Changing the cache salt reduced reuse to zero. The broker inspects and clears resident caches. | Verify Qwen4 KV formats, recurrent state precision and cached state compression against [Splash settings](https://github.com/incoai/splash/blob/1.8.0/README.md#settings). Measure physical disk writes and longer sessions. |
+| GGUF | LMD supports dense Qwen2, Qwen3 and Llama, Qwen3.5 dense and MoE, and Qwen4 MoE (`qwen4exp`). Seven IQ1, IQ2 and IQ3 decoders matched GGML on 917,504 synthetic values. | Add MTP and Hadamard transforms. Check [Splash model coverage](https://github.com/incoai/splash/blob/1.8.0/README.md#models) for Qwen3.6, both Qwen3.8 families, Ornith, Flint, Inkling, Bonsai and NVFP4. |
+| Metal GGUF decoding | MLX decodes Q4_K, Q5_K and Q6_K blocks in batches. The Swift and Metal paths produced the same SHA-256 hash over all 419 output arrays from 151 tensors in Qwen3.5 0.8B. The arrays totaled 958,136,320 bytes. | Measure release builds and other quantization formats. |
+| GGUF vision | The loader pairs Qwen3.5 and Qwen4 weights with F16, BF16 or F32 projectors. `lmd pull` downloaded [Qwen3.5 0.8B Q4_K_M and its F16 projector](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/main). Both files matched the published SHA-256 hashes. The broker identified black and white images. Language-only mode rejected images with HTTP 400 and answered a text question. | Verify trained MoE checkpoints. Add support for quantized projectors and DeepStack. |
+| Apple silicon | Qwen4 gathers selected attention blocks during single-token decoding. MLX compiles DFlash2 grouped convolutions. LMD exports Core ML prefixes for compatible dense Qwen2, Qwen3 and Llama checkpoints. With a 64-token prefix, 4-bit Qwen2.5 0.5B matched MLX on two long prompts and skipped Core ML on a short prompt. The compute plan preferred the CPU for all 1,502 operations. | Verify Neural Engine execution and longer contexts. Evaluate specialized kernels. |
+| Memory | The broker includes Metal buffer padding in GGUF estimates. It distinguishes fixed Qwen3.5 recurrent state from growing attention caches and includes the configured DFlash2 prompt chunks and captured features. On Qwen2.5 0.5B IQ3_XS with a 256-token window and 32-token prefill chunks, LMD estimated 1,005 MiB before the first load. MLX peaked at 993 MiB during loading and 1,428 MiB after inference. LMD reserved the measured peak for a matching reload. | Estimate temporary allocations before first inference and measure streamed experts. Verify estimates across longer sessions. |
+| Vision memory | For Qwen3.5 0.8B, LMD estimated 962 MiB for text and 1,175 MiB with the F16 projector. MLX peaked at 930 MiB and 1,134 MiB respectively during loading. Image inference raised the peak to 2,667 MiB. LMD reserved that peak for the next matching load. | Estimate temporary image allocations before the first request. |
+
+The Qwen3.5 video test timed the interval between the debug host's load start and completion. Each fresh process used the same 0.8B Q4_K_M checkpoint, F16 projector and four-frame red clip. A scalar load took 198.825 seconds. The Metal runs followed it on the same Mac. The tests did not clear the file or shader caches. Every run returned red.
+
+The table compares three fresh processes per Metal implementation. Memory figures show medians in MiB. macOS measures the peak physical footprint over the process lifetime and the resident set after the response. The MLX allocator tracks GPU buffers separately. These measures can overlap.
+
+| Metal output allocation | Load times in seconds | Peak physical footprint | Peak MLX allocation | Resident set after response |
+| --- | --- | ---: | ---: | ---: |
+| Matrix slice updates | 12.641, 7.658, 8.006 | 4,537 | 2,757 | 462 |
+| Page-aligned buffers | 7.870, 7.749, 7.848 | 3,965 | 2,607 | 1,113 |
+
+The disk cache test used a two-layer Qwen2 fixture and a 1 MiB quota. Each of 100 edits reused 326 to 328 of 342 tokens. The new snapshot files totaled 2,407,200 bytes. The cache retained at most 1,028,756 bytes on disk and reported 87,552 bytes of prompt tensors in RAM at each sample. After a restart, the last prompt reused 341 tokens. Changing only the cache salt reduced reuse to zero.
+
+## Historical serving measurements
+
+| Capability | What LMD implements | What remains open |
+| --- | --- | --- |
+| Chat APIs | The broker serves Chat Completions, Messages and Responses. SwiftLM constrains sampling with JSON schemas, choices, regular expressions and grammars. Each API streamed a required tool call using Qwen2.5 0.5B. A follow-up Responses request used the matching tool result. | Verify longer conversations. Check deferred tools, model sampling defaults and context limits against the [Splash API](https://github.com/incoai/splash/blob/1.8.0/docs/api.md). |
+| Sampling | SwiftLM applies repetition penalties to the full history and presence and frequency penalties to generated tokens. A synthetic Qwen2 with a draft generated 24 tokens with `ignore_eos` and zero without it. Buffered and streaming Messages and video replies reported the exact client stop string. | Compare seeded sampling distributions with trained drafts. |
+| Prompt progress | Chat Completions, text completions, Messages and Responses reported increasing prompt counts before output. The last count matched usage. A synthetic Qwen4 video request reported 158 and then 159 prompt tokens before generating four tokens. | Verify progress for longer multimodal inputs. |
+| Reasoning counts | With a synthetic template and a 12-token limit, Chat Completions, Messages and Responses reported 12 reasoning tokens when thinking started in the prompt and zero when disabled. Buffered replies, streams and saved benchmarks agreed. DFlash2 counts the target's committed token IDs. A synthetic model generated four token IDs for `AéB`. Chat Completions counted three through the stop string `é` and Messages counted four through `éB`. Both returned `A` with thinking off. | Verify more model-specific delimiters. |
+| Request timings | SwiftLM reports prompt and generation times in buffered replies and final stream events. Chat and text streams included counts with usage disabled. Messages and Responses preserved them, including completed and incomplete Responses. Four benchmark results preserved both server and client measurements. Six synthetic DFlash2 replies each reported 30 proposals and zero acceptances. | Compare [Splash timing rules](https://github.com/incoai/splash/blob/1.8.0/docs/api.md#output-limits-and-streaming) for multi-token speculative cycles, client stop strings and tools. Verify draft totals with thinking limits. Add equivalent timing reports for video. |
+| Cache diagnostics | All four APIs distinguished a cold request from a RAM hit and a disk hit after reload. Each exact match reused 252 of 253 tokens. An edited Responses prompt reused 234. Cache tests distinguished discarded checkpoints from missing ones and restored a two-token RAM prefix after a four-token disk snapshot failed validation. | Verify cache loss reports under sustained memory pressure. |
+| Reply reuse | Chat Completions, Messages and Responses reused 96 tokens from RAM and 160 from disk after a reload with a two-layer Qwen2. Responses also reused 96 tokens with `previous_response_id`. A stop string and a disconnect each left 64 reusable tokens with one and two slots. Simulated memory pressure discarded the first reply and retained its prompt. | Verify extended conversations and reply retention with rotating caches, quantized caches and standard speculative drafts. |
+| Reasoning effort | Chat Completions, Messages and Responses accept effort independently of the thinking budget. SwiftLM compares rendered prompts to report distinct efforts. With the [Qwen4 compatibility template](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/tokenizer-compat/chat_template.jinja) and tiny synthetic weights, Chat and Messages both counted 70, 71 and 72 tokens at low, high and xhigh. | Verify generation quality at each effort on trained Qwen4 weights. |
+| Reasoning replay | LMD encrypts stateless reasoning in Responses and hidden thinking signatures in Messages. After a broker restart, each API replayed the same 163-token prompt as before restart on Qwen3 0.6B. Messages token counting matched generation. The broker rejected altered ciphertext and cross-model replay. | Check longer tool histories and interoperability with additional clients. |
+| Custom tools | [Qwen3 0.6B](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit) called a custom echo tool in buffered and streaming Responses. The broker accepted the tool result by call ID. Messages returned a schema-constrained JSON answer. | Verify longer tool inputs and multiple custom calls in one turn. |
+| MCP | The broker discovers tools, filters the catalog and executes explicit authenticated calls. Local stdio and Streamable HTTP servers verified discovery, access control and execution. | Verify interoperability with external servers. |
+| Tokenization | The broker renders the generation template, counts chat tokens and encodes and decodes text. | Verify multimodal counts against each processor. |
+| Scoring | SwiftLM scored text with synthetic Jina and Qwen3 rerankers. The broker answered a single-choice System One request and rejected an ordinary chat model for reranking. | Verify additional ranking heads, probability calibration and typed decision client compatibility. |
+| PDF input | A sandboxed media process converts each inline PDF page into selectable text and a PNG. Apple Vision read both page labels in order through Chat Completions, Messages and Responses. The three-API test took 3.145 seconds in one debug run and 92.202 seconds in another. A sample of the OCR worker during the longer run showed TextRecognition calling ANECompiler. The broker also rejected 13 malformed PDFs, including nine concurrent requests in groups of three. Qwen3.5 0.8B identified red and blue pages with an open question but answered red for both when the question listed those choices. | Verify longer documents, sustained load and mixed text and graphics. |
+| Media | The broker sampled four frames at 2 fps from each of two clips. Qwen3.5 0.8B identified both colors correctly. Apple Vision read a synthetic PNG. Apple Speech and two Core ML speaker models transcribed 27.8 seconds of synthesized speech and identified the returning speaker. | Investigate a Metal timeout during the first synthetic Qwen4 video request. The same request succeeded after two separate model reloads. Verify speaker accuracy on real recordings and overlapping speech. |
+| Video cancellation | A buffered client and a streaming client disconnected while the debug host loaded Qwen3.5 0.8B. A third request shared the load. The host reported two cancellations and generated one reply. A subsequent stream returned the correct color and the completion marker. | Verify cancellation during sustained generation. |
+| Usage | The broker saved hourly totals and restored them after a restart. Each metric tracks how many responses supplied that count. The status API reports cache reuse, active requests, host memory and stored responses. Retrieving a response and continuing from it counted two hits. Deleting it freed all retained bytes and the next lookup counted one miss. | Measure growth during sustained use and compare disk write and scheduler fields with [Splash status](https://github.com/incoai/splash/blob/1.8.0/docs/api.md#status-readiness-and-metrics). |
+| Readiness and release | Release returned HTTP 409 while a 180-token request finished. Afterward, release stopped the worker processes and the broker stayed ready. Reload restored DFlash2, two slots and a three-token prefill size. A separate test verified alias and disk cache restoration. | Verify pressure and shutdown behavior on a live broker. |
+| Scheduling | The router orders requests waiting for model slots by priority and promotes waiting requests every ten seconds. Two synthetic Qwen4 requests with 250 ms and 100 ms deadlines returned HTTP 504. The worker generated 20 of 180 and 15 of 200 tokens. Buffered and streaming disconnects also stopped the worker's generation. | Evaluate preemption of active generation and fairness under sustained contention. Compare per-token progress and phase reporting with the reference engines. |
+| Model management | The CLI searches Hugging Face and downloads selected files. An isolated broker refreshed its catalog and served a tiny Qwen2 GGUF. A saved profile generated seven tokens with `ignore_eos`. An explicit `false` stopped the next request at the first end token without reloading. Claude Code, Codex and OpenCode each completed a local request with a synthetic model. | Verify multi-turn coding tasks and tool execution with a trained checkpoint. |
+| Benchmarks | The CLI measures time to first text, generation and aggregate throughput, cache hits, DFlash2 acceptance and verification time. Two fixed-length runs produced 16 tokens each. Both controls stopped at the first end token and produced zero. In a separate broker test, 4-bit Qwen2.5 0.5B produced identical replies with and without a draft. Ordinary batching averaged 171 output tokens/s. A draft with the first two layers of the target averaged 108 tokens/s. | Compare trained drafts, longer contexts and cache hits. |
+| Distributed inference | LMD partitions Llama weights and starts local or SSH workers. It checks each worker's checkpoint before sending the prompt. Three workers on one Mac matched all 12 single-worker token IDs on CPU and Metal for a 20-token prompt. Metal also matched after rebalancing the four layers from 1/2/1 to 2/1/1. A fourth worker reproduced the same output after restoring 5,120 bytes of attention state. | Verify discovery, SSH inference, cancellation, cache transfer and rebalancing across separate Macs. Compare [oMLX distributed inference](https://github.com/jundot/omlx/blob/v0.8.6rc1/docs/experimental/distributed-cluster.md), including Ring and JACCL. |
+| SSH checkpoints | One and three SSH workers on loopback rejected a different model configuration. With matching files at different paths, three SSH workers matched all 12 local token IDs on CPU and Metal. A local worker and two SSH workers also matched after transferring 2,048 bytes of attention state for an eight-token prompt. | Verify separate machines with different home directories and independent copies of a checkpoint. |
+| Quantized workers | Three workers ran [4-bit SmolLM 135M](https://huggingface.co/mlx-community/SmolLM-135M-4bit) on one Mac. Two used SSH over loopback. All 12 greedy tokens matched direct MLX inference after Metal rebalancing from 8/15/7 to 11/15/4 layers. CPU and Metal also matched after a local worker restored 460,800 bytes of attention state. Interrupting the coordinator stopped all workers. | Measure memory budgets and transport costs on separate Macs. |
+
+The broker comparison used one Mac without competing builds. Each configuration ran one warmup and three timed pairs of concurrent requests. Each request used greedy decoding, 56 prompt tokens, zero cached tokens and 48 output tokens. Aggregate throughput divides 288 output tokens by total client time, including curl startup and HTTP. The three pairs took 1.68 seconds without the draft and 2.67 seconds with it. The draft used a truncated checkpoint for testing.

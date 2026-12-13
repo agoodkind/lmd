@@ -4,7 +4,7 @@
 
 Core capabilities:
 
-- `lmd-serve` listens on `localhost:5400` and serves an OpenAI-compatible HTTP API over local MLX models on disk.
+- `lmd-serve` listens on `localhost:5400` and serves OpenAI and Anthropic requests with local MLX and GGUF models.
 - Just-in-time model routing spawns a dedicated model host process (using [SwiftLM](https://github.com/SharpAI/SwiftLM) for chat models) per loaded model, assigns ports from a pool, and evicts idle or excess processes under memory pressure.
 - `lmd-serve` records thermal, battery, and power sensor time-series data in `memory.jsonl`.
 - `lmd-tui` renders monitor, library, benchmark, and events tabs in raw terminal mode.
