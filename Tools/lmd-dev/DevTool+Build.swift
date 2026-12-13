@@ -35,12 +35,16 @@ extension DevTool {
   /// reads exclusively from that staging directory and does not need to know
   /// about either build system.
   func build(configuration: String) throws {
+    let isRelease = configuration.lowercased() == "release"
+    if isRelease {
+      try removeIfExists(releaseBuildStampURL())
+    }
     try buildSwiftLM(configuration: configuration)
     try buildSwiftPackage(configuration: configuration)
     try buildMetallib(configuration: configuration)
     try buildNaxAotLibraries(configuration: configuration)
     try stageBuildArtifacts(products: productBinaries, configuration: configuration)
-    if configuration.lowercased() == "release", let stamp = currentReleaseBuildStamp() {
+    if isRelease, let stamp = currentReleaseBuildStamp() {
       try writeStamp(stamp, to: releaseBuildStampURL())
     }
   }
@@ -194,7 +198,8 @@ extension DevTool {
     ]
     try runSwiftPackageTests(
       configuration: configuration,
-      filter: "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests)",
+      filter:
+        "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests|PDFChatTests|EngineRoutesTests)",
       extraEnvironment: environment)
   }
 
@@ -311,7 +316,9 @@ extension DevTool {
         try writeLine("  removed \(path.path)")
       }
     }
-    for resourceName in ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle", "nax"] {
+    for resourceName in [
+      "mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle", "nax", "pdf.sb",
+    ] {
       let path = binDirectory.appendingPathComponent(resourceName)
       if fileManager.fileExists(atPath: path.path) {
         try fileManager.removeItem(at: path)
@@ -337,6 +344,9 @@ extension DevTool {
   func stageRuntimeResources(for configuration: String) throws {
     Output.debug("stageRuntimeResources configuration=\(configuration)")
     let destination = buildDirectory(configuration: configuration)
+    try copyReplacingItem(
+      at: repoRoot.appendingPathComponent("deploy/pdf.sb"),
+      to: destination.appendingPathComponent("pdf.sb"))
     let resourceNames = ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"]
     var copied = Set<String>()
     for searchRoot in runtimeResourceSearchRoots(configuration: configuration) {
@@ -398,6 +408,9 @@ extension DevTool {
 
   func copyRuntimeResources(from sourceDirectory: URL, to destinationDirectory: URL) throws {
     Output.debug("copyRuntimeResources source=\(sourceDirectory.path)")
+    try copyReplacingItem(
+      at: sourceDirectory.appendingPathComponent("pdf.sb"),
+      to: destinationDirectory.appendingPathComponent("pdf.sb"))
     for resourceName in ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"] {
       let source = sourceDirectory.appendingPathComponent(resourceName)
       if fileManager.fileExists(atPath: source.path) {

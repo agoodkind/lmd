@@ -41,11 +41,25 @@ extension DevTool {
 
   func currentReleaseBuildStamp() -> String? {
     do {
-      let head = try runCaptured("git", ["rev-parse", "HEAD"]).output
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      let status = try runCaptured("git", ["status", "--porcelain"]).output
+      let trackedChanges = try runCapturedStdout(
+        "git", ["status", "--porcelain", "--untracked-files=no"]
+      ).output
+      // The shared workflow puts its swift-makefile checkout next to the LMD sources.
+      let untrackedInputs = try runCapturedStdout(
+        "git",
+        ["ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude,top).swift-makefile"]
+      ).output
+      guard trackedChanges.isEmpty, untrackedInputs.isEmpty else {
+        Output.debug("release build stamp unavailable for a modified checkout")
+        return nil
+      }
       let dependencies = try dependencyStamp()
-      let payload = "\(head)\n\(dependencies)\n\(status)"
+      guard let swiftLMStamp = swiftLMArtifactStamp(dependencies: dependencies) else {
+        return nil
+      }
+      let head = try runCapturedStdout("git", ["rev-parse", "HEAD"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let payload = "\(head)\n\(swiftLMStamp)"
       return sha256Hex(of: Data(payload.utf8))
     } catch {
       Output.debug("release build stamp unavailable error=\(error)")
@@ -63,6 +77,8 @@ extension DevTool {
       productBinaries + [
         "swiftlm/SwiftLM",
         "swiftlm/default.metallib",
+        "swiftlm/LICENSE.ggml",
+        "pdf.sb",
         "default.metallib",
         "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib",
       ]
@@ -105,10 +121,7 @@ extension DevTool {
     else {
       return nil
     }
-    guard let toolchain = currentToolchainIdentity() else {
-      return nil
-    }
-    let digest = sha256Hex(of: Data("\(key)\n\(toolchain)".utf8))
+    let digest = sha256Hex(of: Data(key.utf8))
     return URL(fileURLWithPath: poolRoot)
       .appendingPathComponent(namespace)
       .appendingPathComponent(digest)
@@ -139,7 +152,7 @@ extension DevTool {
     }
   }
 
-  private func currentToolchainIdentity() -> String? {
+  func currentToolchainIdentity() -> String? {
     guard let metalVersion = metalCompilerVersion() else {
       return nil
     }
@@ -153,7 +166,7 @@ extension DevTool {
       }
       return "\(devDir)\n\(swiftVersion)\n\(metalVersion)"
     } catch {
-      Output.notice("pool cache toolchain identity unavailable error=\(error)")
+      Output.notice("artifact cache toolchain identity unavailable error=\(error)")
       return nil
     }
   }
@@ -166,13 +179,19 @@ extension DevTool {
     Output.debug("metalCompilerVersion")
     do {
       let output = try runCaptured("xcrun", ["-sdk", "macosx", "metal", "--version"]).output
-      let firstLine = output.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-      let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-      return trimmed.isEmpty ? nil : trimmed
+      return Self.metalVersion(from: output)
     } catch {
       Output.debug("metal version probe failed error=\(error)")
       return nil
     }
+  }
+
+  static func metalVersion(from output: String) -> String? {
+    // The compiler reports its version before the runner-specific InstalledDir.
+    output.split(whereSeparator: \.isNewline)
+      .lazy
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .first { $0.hasPrefix("Apple metal version ") }
   }
 
   func tuistStampInputs() -> String? {
@@ -198,18 +217,12 @@ extension DevTool {
   }
 
   func metallibStampInputs() -> String? {
-    let resolvedURL = repoRoot.appendingPathComponent("Tuist/Package.resolved")
-    guard let metalVersion = metalCompilerVersion() else {
+    guard let projectInputs = tuistStampInputs(),
+      let toolchain = currentToolchainIdentity()
+    else {
       return nil
     }
-    do {
-      let data = try Data(contentsOf: resolvedURL)
-      return try dependencyStamp()
-        + "\ntuist_resolved=\(sha256Hex(of: data))\nmetal=\(metalVersion)\n"
-    } catch {
-      Output.debug("metallib stamp missing Tuist/Package.resolved error=\(error)")
-      return nil
-    }
+    return "\(projectInputs)\n\(toolchain)"
   }
 
   func hasValidMetallibBundle(configuration: String, expectedStamp: String) -> Bool {
@@ -239,7 +252,7 @@ extension DevTool {
   }
 
   func naxStampInputs(
-    deploymentTarget: String,
+    context: NaxBuildContext,
     presentSources: [String]
   ) -> String? {
     Output.debug("naxStampInputs kernels=\(presentSources.count)")
@@ -251,7 +264,8 @@ extension DevTool {
       let kernelList = presentSources.sorted().joined(separator: ",")
       return [
         "mlx-swift=\(inputs)",
-        "deployment=\(deploymentTarget)",
+        "compile=\(context.compileFlags.joined(separator: " "))",
+        "link=\(context.linkFlags.joined(separator: " "))",
         "metal=\(metalVersion)",
         "kernels=\(kernelList)",
       ].joined(separator: "\n") + "\n"
