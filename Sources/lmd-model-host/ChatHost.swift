@@ -72,7 +72,16 @@ actor ChatHost {
     self.logPath = logPath
     self.contextLength = contextLength
     self.chatOptions = chatOptions
-    self.session = upstream?.session ?? .shared
+    if let upstream {
+      self.session = upstream.session
+    } else {
+      let configuration = URLSessionConfiguration.ephemeral
+      // Keep model traffic independent of readiness and memory probes.
+      if let slots = chatOptions?.parallel, slots > configuration.httpMaximumConnectionsPerHost {
+        configuration.httpMaximumConnectionsPerHost = slots
+      }
+      self.session = URLSession(configuration: configuration)
+    }
     self.port = upstream?.port
     self.onChildPIDChange = onChildPIDChange
   }
