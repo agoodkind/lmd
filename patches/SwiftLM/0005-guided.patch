@@ -1,0 +1,880 @@
+diff --git a/Sources/SwiftLM/ChatConstraint.swift b/Sources/SwiftLM/ChatConstraint.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..42aeea2fb4274774a3d6128ebd8bde2d08d6a753
+--- /dev/null
++++ b/Sources/SwiftLM/ChatConstraint.swift
+@@ -0,0 +1,178 @@
++//
++//  ChatConstraint.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLXGuidedGeneration
++import MLXLMCommon
++
++/// Bind each tool's name to its own parameter grammar before decoding.
++enum ChatConstraint: Sendable {
++    case schema(String)
++    case grammar(String)
++    case text(JSONValue)
++    case call(format: JSONValue, names: Set<String>)
++
++    typealias Field = ChatCompletionRequest.CodingKeys
++
++    static func invalid(_ field: Field, _ message: String) -> DecodingError {
++        .dataCorrupted(.init(codingPath: [field], debugDescription: message))
++    }
++
++    var callsTool: Bool {
++        if case .call = self { return true }
++        return false
++    }
++
++    static func select(_ request: ChatCompletionRequest) throws -> Self? {
++        var result: Self?
++        if let schema = try request.responseFormat?.grammarSchema() {
++            result = .schema(schema)
++        }
++        if let grammar = request.guidedGrammar {
++            guard result == nil, !grammar.isEmpty, !grammar.contains("\0") else {
++                throw invalid(.guidedGrammar, "Provide one nonempty grammar without a response format.")
++            }
++            result = .grammar(grammar)
++        }
++        if let options = request.structuredOutputs {
++            guard result == nil, options.count == 1, let (type, value) = options.first else {
++                throw invalid(.structuredOutputs, "Provide exactly one output constraint.")
++            }
++            result = try structured(type, value)
++        }
++        switch request.toolChoice {
++        case nil, .auto, .noTools:
++            if result != nil, request.activeTools?.isEmpty == false {
++                throw invalid(.toolChoice, "Choose either tool calling or structured output.")
++            }
++        case .required, .function:
++            guard result == nil else {
++                throw invalid(.toolChoice, "A required function call cannot use another output format.")
++            }
++            result = try required(request)
++        }
++        return result
++    }
++
++    private static func literal(_ value: String) -> JSONValue {
++        .object(["type": .string("const_string"), "value": .string(value)])
++    }
++
++    private static func alternatives(_ values: [JSONValue]) -> JSONValue {
++        .object(["type": .string("or"), "elements": .array(values)])
++    }
++
++    private static func structured(_ type: String, _ value: JSONValue) throws -> Self {
++        switch (type, value) {
++        case ("json", .object(let schema)):
++            try ResponseFormat.validate(value)
++            return .schema(String(decoding: try JSONEncoder().encode(schema), as: UTF8.self))
++        case ("regex", .string(let pattern)) where !pattern.isEmpty && !pattern.contains("\0"):
++            return .text(.object(["type": .string("regex"), "pattern": .string(pattern)]))
++        case ("grammar", .string(let grammar)) where !grammar.isEmpty && !grammar.contains("\0"):
++            return .grammar(grammar)
++        case ("choice", .array(let options)) where !options.isEmpty:
++            return .text(alternatives(try options.map { item in
++                guard case .string(let text) = item, !text.isEmpty, !text.contains("\0") else {
++                    throw invalid(.structuredOutputs, "Each choice must be a nonempty string.")
++                }
++                return literal(text)
++            }))
++        default:
++            throw invalid(.structuredOutputs, "Provide a JSON schema, regex, grammar or list of choices.")
++        }
++    }
++
++    private static func required(_ request: ChatCompletionRequest) throws -> Self {
++        guard let tools = request.activeTools, !tools.isEmpty else {
++            throw invalid(.toolChoice, "Provide a matching function in tools.")
++        }
++        var names = Set<String>()
++        var formats = [JSONValue]()
++        for tool in tools {
++            let name = tool.function.name
++            guard tool.type == "function", !name.isEmpty, names.insert(name).inserted else {
++                throw invalid(.tools, "Provide unique, nonempty function names.")
++            }
++            var schema: [String: JSONValue]
++            if let parameters = tool.function.parameters, !parameters.isEmpty {
++                let data = try JSONSerialization.data(withJSONObject: parameters.mapValues(\.value))
++                schema = try JSONDecoder().decode([String: JSONValue].self, from: data)
++                guard schema["type"] == nil || schema["type"] == .string("object") else {
++                    throw invalid(.tools, "Function arguments must use an object schema.")
++                }
++                schema["type"] = .string("object")
++            } else {
++                schema = ["type": .string("object"), "properties": .object([:]),
++                          "additionalProperties": .bool(false)]
++            }
++            try ResponseFormat.validate(.object(schema))
++            let key = String(decoding: try JSONEncoder().encode(name), as: UTF8.self)
++            let args: JSONValue = .object(["type": .string("json_schema"), "json_schema": .object(schema)])
++            let start = literal("{\"name\":\(key),\"arguments\":")
++            formats.append(.object(["type": .string("sequence"),
++                                    "elements": .array([start, args, literal("}")])]))
++        }
++        return .call(format: alternatives(formats), names: names)
++    }
++
++    func compile(_ vocabulary: GrammarTokenizer) throws -> GrammarConstraint {
++        do {
++            switch self {
++            case .schema(let schema):
++                return try GrammarConstraint(tokenizer: vocabulary, jsonSchema: schema)
++            case .grammar(let rules):
++                return try GrammarConstraint(tokenizer: vocabulary, grammar: rules)
++            case .text(let format), .call(let format, _):
++                let data = try JSONEncoder().encode(["format": format])
++                return try GrammarConstraint(tokenizer: vocabulary,
++                                             structuralTag: String(decoding: data, as: UTF8.self))
++            }
++        } catch {
++            throw Self.invalid(callsTool ? .tools : .structuredOutputs,
++                               "XGrammar could not compile the requested constraint.")
++        }
++    }
++
++    func finish(_ text: String) throws -> ToolCallResponse? {
++        switch self {
++        case .call(_, let names):
++            let fields = try JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8))
++            guard case .string(let name) = fields["name"], names.contains(name),
++                  case .object(let args) = fields["arguments"] else {
++                throw Self.invalid(.toolChoice, "The model did not produce a complete function call.")
++            }
++            let arguments = String(decoding: try JSONEncoder().encode(args), as: UTF8.self)
++            return ToolCallResponse(id: "call_\(UUID().uuidString)", type: "function",
++                                    function: ToolCallFunction(name: name, arguments: arguments))
++        case .schema:
++            _ = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
++        case .grammar, .text:
++            break
++        }
++        return nil
++    }
++}
++
++extension ChatCompletionRequest {
++    var selectedName: String? {
++        guard case .function(let name) = toolChoice else { return nil }
++        return name
++    }
++
++    var maximumCalls: Int {
++        if toolChoice == .noTools { return 0 }
++        return parallelToolCalls == false ? 1 : .max
++    }
++
++    var activeTools: [ToolDef]? {
++        if toolChoice == .noTools { return nil }
++        if let selectedName { return tools?.filter { $0.function.name == selectedName } }
++        return tools
++    }
++}
+diff --git a/Sources/SwiftLM/GuidedChat.swift b/Sources/SwiftLM/GuidedChat.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae556acd7032277e95c1f07c209588f9ade6a54a
+--- /dev/null
++++ b/Sources/SwiftLM/GuidedChat.swift
+@@ -0,0 +1,206 @@
++//
++//  GuidedChat.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import Hummingbird
++import MLX
++import MLXGuidedGeneration
++import MLXLMCommon
++import NIOCore
++
++struct ResponseFormat: Decodable {
++    struct Schema: Decodable {
++        let name: String
++        let schema: [String: JSONValue]
++        let strict: Bool?
++    }
++
++    let type: String
++    let jsonSchema: Schema?
++
++    enum CodingKeys: String, CodingKey {
++        case type
++        case jsonSchema = "json_schema"
++    }
++
++    static func invalid(_ message: String) -> DecodingError {
++        .dataCorrupted(.init(codingPath: [ChatCompletionRequest.CodingKeys.responseFormat],
++                             debugDescription: message))
++    }
++
++    func grammarSchema() throws -> String? {
++        switch type {
++        case "text":
++            guard jsonSchema == nil else { throw Self.invalid("Use type json_schema with json_schema.") }
++            return nil
++        case "json_object":
++            guard jsonSchema == nil else { throw Self.invalid("Use type json_schema with json_schema.") }
++            return #"{"type":"object","additionalProperties":true}"#
++        case "json_schema":
++            guard let jsonSchema, !jsonSchema.name.isEmpty else {
++                throw Self.invalid("Provide json_schema.name and json_schema.schema.")
++            }
++            try Self.validate(.object(jsonSchema.schema))
++            let data = try JSONEncoder().encode(jsonSchema.schema)
++            guard let schema = String(data: data, encoding: .utf8) else {
++                throw Self.invalid("Encode the JSON Schema as UTF-8.")
++            }
++            return schema
++        default:
++            throw Self.invalid("Choose text, json_object or json_schema for response_format.type.")
++        }
++    }
++
++    // XGrammar warns and ignores some JSON Schema keywords. Reject unknown constraints
++    // before compiling a grammar that would accept more than the client requested.
++    static func validate(_ schema: JSONValue) throws {
++        guard case .object(let fields) = schema, !fields.isEmpty else {
++            throw invalid("Provide a nonempty schema object.")
++        }
++        for (key, value) in fields {
++            switch key {
++            case "title", "description", "type", "enum", "const", "required",
++                 "minLength", "maxLength", "minItems", "maxItems":
++                continue
++            case "properties", "$defs", "definitions":
++                guard case .object(let children) = value else {
++                    throw invalid("Provide an object for \(key).")
++                }
++                for child in children.values { try validate(child) }
++            case "items":
++                try validate(value)
++            case "additionalProperties":
++                if case .bool = value { continue }
++                try validate(value)
++            case "anyOf":
++                guard case .array(let alternatives) = value, !alternatives.isEmpty else {
++                    throw invalid("Provide a nonempty array for anyOf.")
++                }
++                for branch in alternatives { try validate(branch) }
++            case "$ref":
++                guard case .string(let ref) = value, ref.hasPrefix("#/") else {
++                    throw invalid("Use a local JSON Schema reference.")
++                }
++            default:
++                throw invalid("Unsupported JSON Schema keyword: \(key).")
++            }
++        }
++    }
++}
++
++private actor GuidedTokenizerCache {
++    struct Vocabulary: Sendable {
++        let tokenizer: GrammarTokenizer
++        let whitespaceBias: MaterializedArray
++        let whitespaceIDs: Set<Int>
++    }
++
++    static let shared = GuidedTokenizerCache()
++    private weak var owner: ModelContainer?
++    private var cached: Vocabulary?
++
++    func vocabulary(for container: ModelContainer) async throws -> Vocabulary {
++        if owner === container, let cached { return cached }
++        let tokenizer = await container.tokenizer
++        let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
++        guard let eos = tokenizer.eosTokenId, vocabulary.vocab.indices.contains(eos) else {
++            throw ResponseFormat.invalid("This tokenizer lacks a usable end-of-sequence token.")
++        }
++        let grammar = try GrammarTokenizer(
++            vocab: vocabulary.vocab, vocabType: vocabulary.vocabType, eosTokenId: Int32(eos))
++        let whitespace = WhitespaceTokenBias.compute(tokenizer: tokenizer)
++        let result = Vocabulary(tokenizer: grammar, whitespaceBias: whitespace.bias.materialized(),
++                                whitespaceIDs: whitespace.tokenIDs)
++        owner = container
++        cached = result
++        return result
++    }
++}
++
++struct GuidedChat: Sendable {
++    let constraint: GrammarConstraint
++    let output: ChatConstraint
++    let parameters: GenerateParameters
++    private let vocabulary: GuidedTokenizerCache.Vocabulary
++    let maximum: Int
++    let cache: KVCacheConfiguration?
++
++    static func prepare(
++        _ request: ChatCompletionRequest, reasoning: ChatReasoning, container: ModelContainer,
++        maximum: Int, contextLimit: Int?, speculative: Bool, turboKV: Bool
++    ) async throws -> GuidedChat? {
++        guard let output = try ChatConstraint.select(request) else { return nil }
++        if request.ignoreEOS == true {
++            throw ChatConstraint.invalid(.ignoreEOS, "Constrained output cannot use ignore_eos.")
++        }
++        guard maximum > 0 else { throw ResponseFormat.invalid("Provide a positive max_tokens.") }
++        guard !speculative, !turboKV, request.kvBits == nil else {
++            throw ResponseFormat.invalid("Constrained output requires standard decoding and uncompressed caches.")
++        }
++        guard request.stop?.values.isEmpty != false, request.logprobs != true,
++              reasoning.budget == nil, reasoning.enabled != true else {
++            throw ResponseFormat.invalid("Constrained output cannot combine stop sequences, logprobs or thinking.")
++        }
++        let temperature = request.samplingTemperature ?? 0
++        let topP = Float(request.topP ?? 1)
++        let minP = Float(request.minP ?? 0)
++        let topK = max(0, request.topK ?? 0)
++        guard temperature.isFinite, temperature >= 0, topP > 0, topP <= 1,
++              minP >= 0, minP <= 1, topK >= 0, request.repetitionPenalty ?? 1 == 1,
++              request.frequencyPenalty ?? 0 == 0, request.presencePenalty ?? 0 == 0 else {
++            throw ResponseFormat.invalid("Use valid temperature, top_p, min_p and top_k without penalties.")
++        }
++        let vocabulary = try await GuidedTokenizerCache.shared.vocabulary(for: container)
++        var parameters = GenerateParameters(
++            temperature: temperature, topP: topP, topK: min(topK, vocabulary.tokenizer.vocabSize),
++            minP: minP, seed: samplingSeed(request.seed))
++        parameters.useServerSampling = true
++        let constraint = try output.compile(vocabulary.tokenizer)
++        let cache = try contextLimit.map { limit in
++            KVCacheConfiguration(capacity: try .init(maxTokens: limit))
++        }
++        return GuidedChat(constraint: constraint, output: output, parameters: parameters,
++                          vocabulary: vocabulary, maximum: maximum, cache: cache)
++    }
++
++    struct Result: Sendable {
++        let content: String
++        let count: Int
++        let reason: String
++        let call: ToolCallResponse?
++    }
++
++    func generate(
++        input: LMInput, container: ModelContainer, prefill: PrefillParameters,
++        firstEmission: (@Sendable (Int) -> Void)? = nil,
++        emit: @escaping @Sendable (String) -> Void
++    ) async throws -> Result {
++        try await container.perform { context in
++            var text = ""
++            do {
++                let count = try GuidedGenerationLoop.run(
++                    input: input, context: context, constraint: constraint,
++                    maxTokens: maximum, vocabSize: vocabulary.tokenizer.vocabSize, kvCache: cache,
++                    whitespaceBias: vocabulary.whitespaceBias, whitespaceTokenIDs: vocabulary.whitespaceIDs,
++                    logitSampler: parameters.sampler(), prefill: prefill, firstEmission: firstEmission
++                ) { delta in
++                    text += delta
++                    if !output.callsTool, !delta.isEmpty { emit(delta) }
++                    return !Task.isCancelled
++                }
++                try Task.checkCancellation()
++                let call = try output.finish(text)
++                return Result(content: call == nil ? text : "", count: count,
++                              reason: call == nil ? "stop" : "tool_calls", call: call)
++            } catch GuidedGenerationError.incompleteOutput {
++                return Result(content: output.callsTool ? "" : text, count: maximum,
++                              reason: "length", call: nil)
++            }
++        }
++    }
++}
+diff --git a/Sources/SwiftLM/GuidedChatResponse.swift b/Sources/SwiftLM/GuidedChatResponse.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..39f7560ec33b9139e2d60ccde6aa0fd65030d00f
+--- /dev/null
++++ b/Sources/SwiftLM/GuidedChatResponse.swift
+@@ -0,0 +1,101 @@
++//
++//  GuidedChatResponse.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import Hummingbird
++import MLXLMCommon
++import NIOCore
++
++struct GuidedChatResponse: Sendable {
++    let generation: GuidedChat
++    let container: ModelContainer
++    let input: LMInput
++    let prefill: PrefillParameters
++    let model: String
++    let slot: GenerationSlot
++    let stats: ServerStats
++    let started: Date
++
++    private var promptCount: Int { input.text.tokens.size }
++
++    private var firstEmission: @Sendable (Int) -> Void {
++        { [slot] count in slot.textCounts.emitted(generated: count) }
++    }
++
++    func buffered() async throws -> Response {
++        defer { slot.release() }
++        let result: GuidedChat.Result
++        do {
++            result = try await generation.generate(
++                input: input, container: container, prefill: prefill, firstEmission: firstEmission
++            ) { _ in }
++        } catch {
++            await slot.finishStats(fallback: stats, tokens: 0, duration: Date().timeIntervalSince(started))
++            throw error
++        }
++        let timings = slot.timings(prompt: promptCount, generated: result.count)
++        let duration = Date().timeIntervalSince(started)
++        await slot.finishStats(fallback: stats, tokens: result.count, duration: duration)
++        let message = AssistantMessage(role: "assistant", content: result.call == nil ? result.content : nil,
++                                       toolCalls: result.call.map { [$0] })
++        let response = ChatCompletionResponse(
++            id: "chatcmpl-\(UUID().uuidString)", model: model, created: Int(Date().timeIntervalSince1970),
++            choices: [Choice(index: 0, message: message, finishReason: result.reason)],
++            usage: TokenUsage(promptTokens: promptCount, completionTokens: result.count,
++                              totalTokens: promptCount + result.count, details: .miss),
++            timings: timings)
++        let data = try JSONEncoder().encode(response)
++        return Response(status: .ok, headers: jsonHeaders(), body: .init(byteBuffer: ByteBuffer(bytes: data)))
++    }
++
++    func streaming(includeUsage: Bool) -> Response {
++        let (stream, sink) = AsyncStream<String>.makeStream()
++        sink.yield(": connected\r\n\r\n")
++        slot.prefill.begin(sink, model: model, total: promptCount)
++        let heartbeat = startSSEKeepalive(sink)
++        let task = Task {
++            defer {
++                heartbeat.cancel()
++                slot.prefill.detach()
++                slot.release()
++                sink.finish()
++            }
++            do {
++                let result = try await generation.generate(
++                    input: input, container: container, prefill: prefill, firstEmission: firstEmission
++                ) { delta in
++                    slot.prefill.finish()
++                    sink.yield(sseChunk(modelId: model, reasoningContent: nil, content: delta, finishReason: nil))
++                }
++                let timings = slot.timings(prompt: promptCount, generated: result.count)
++                let duration = Date().timeIntervalSince(started)
++                slot.prefill.finish()
++                if let call = result.call {
++                    sink.yield(sseToolCallChunk(modelId: model, index: 0, name: call.function.name,
++                                                arguments: call.function.arguments))
++                }
++                sink.yield(sseChunk(modelId: model, reasoningContent: nil, content: nil,
++                                    finishReason: result.reason, timings: timings))
++                if includeUsage {
++                    sink.yield(sseUsageChunk(
++                        modelId: model, promptTokens: promptCount, completionTokens: result.count,
++                        timings: timings))
++                }
++                await slot.finishStats(fallback: stats, tokens: result.count, duration: duration)
++            } catch {
++                await slot.finishStats(fallback: stats, tokens: 0, duration: Date().timeIntervalSince(started))
++                if Task.isCancelled { return }
++                sink.yield("data: \(errorJSON(error))\r\n\r\n")
++            }
++            sink.yield("data: [DONE]\r\n\r\n")
++        }
++        sink.onTermination = { @Sendable _ in task.cancel() }
++        return Response(status: .ok, headers: sseHeaders(),
++                        body: .init(asyncSequence: stream.map { ByteBuffer(string: $0) }))
++    }
++}
+diff --git a/tests/SwiftLMTests/GuidedChatTests.swift b/tests/SwiftLMTests/GuidedChatTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c1a2411cdecb4ca27dba3774fb7869af32d6f3a
+--- /dev/null
++++ b/tests/SwiftLMTests/GuidedChatTests.swift
+@@ -0,0 +1,317 @@
++//
++//  GuidedChatTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import Hummingbird
++import HTTPTypes
++import MLX
++import MLXGuidedGeneration
++import MLXLMCommon
++import MLXNN
++import NIOCore
++import XCTest
++import os
++
++@testable import SwiftLM
++
++final class GuidedChatTests: XCTestCase {
++    private let schema = #"""
++        {"type":"json_schema","json_schema":{"name":"answer","strict":true,
++          "schema":{"type":"object","properties":{"ok":{"const":true}},
++                    "required":["ok"],"additionalProperties":false}}}
++        """#
++
++    private struct Envelope: Decodable {
++        struct Entry: Decodable {
++            struct Message: Decodable {
++                let content: String?
++                let tool_calls: [ToolCallResponse]?
++            }
++            let message: Message?
++            let delta: Message?
++            let finish_reason: String?
++        }
++        let choices: [Entry]
++        let usage: [String: JSONValue]?
++        let timings: [String: JSONValue]?
++    }
++
++    private final class Bytes: @unchecked Sendable {
++        var data = Data()
++    }
++
++    private struct Writer: ResponseBodyWriter {
++        let bytes: Bytes
++
++        mutating func write(_ buffer: ByteBuffer) async throws {
++            bytes.data.append(contentsOf: buffer.readableBytesView)
++        }
++
++        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {}
++    }
++
++    private func run(
++        format: String, stream: Bool, extra: String = "", maximum: Int = 8, speculative: Bool = false,
++        path: String = "/v1/chat/completions", status: HTTPResponse.Status = .ok,
++        candidate: String = #"{"ok":false}"#, temperature: Double = 0
++    ) async throws -> Data {
++        let source = """
++            {"messages":[{"role":"user","content":"Answer."}],"response_format":\(format),
++             "stream":\(stream),"stream_options":{"include_usage":true},"temperature":\(temperature)\(extra)}
++            """
++        let data = Data(source.utf8)
++        let request = Request(
++            head: .init(method: .post, scheme: "http", authority: "localhost", path: path),
++            body: RequestBody(buffer: ByteBuffer(bytes: data)))
++        let container = ModelContainer(context: ModelContext(
++            configuration: .init(id: "tiny"), model: FixedScores(),
++            processor: OriginalPrompt(), tokenizer: Vocab(candidate: candidate)))
++        let config = ServerConfig(
++            modelId: "tiny", maxTokens: maximum, ctxSize: nil, temp: 0, topP: 1, topK: nil,
++            minP: nil, repeatPenalty: nil, thinking: true, thinkingBudget: nil,
++            maxPromptTokens: nil, promptCacheEntries: 1, tokenEcho: false, isVision: false,
++            prefillSize: 32, turboKV: false, mtp: speculative, numMtpTokens: 1, mtpAssistantModel: nil)
++        let stats = ServerStats()
++        let response = try await handleChatCompletion(
++            request: request, bodyData: data, config: config, container: container,
++            semaphore: AsyncSemaphore(limit: 1), stats: stats, promptCache: PromptCache())
++        XCTAssertEqual(response.status, status)
++        let bytes = Bytes()
++        try await response.body.write(Writer(bytes: bytes))
++        let snapshot = await stats.snapshot()
++        XCTAssertEqual(snapshot.requestsActive, 0)
++        return bytes.data
++    }
++
++    func testAlternativesRegexAndGrammarRejectThePreferredPlainText() async throws {
++        for extra in [
++            #","structured_outputs":{"choice":["yes","valid"]}"#,
++            #","structured_outputs":{"regex":"v[a-z]{4}"}"#,
++            #","structured_outputs":{"grammar":"root ::= \"valid\""}"#,
++            #","guided_grammar":"root ::= \"valid\"""#,
++        ] {
++            let data = try await run(format: "null", stream: false, extra: extra, candidate: "valid")
++            let reply = try JSONDecoder().decode(Envelope.self, from: data)
++            XCTAssertEqual(reply.choices.first?.message?.content, "valid")
++            XCTAssertEqual(reply.choices.first?.finish_reason, "stop")
++        }
++    }
++
++    func testSampledSchemaMasksBeforeTopK() async throws {
++        let data = try await run(format: "null", stream: false, extra: #"""
++            ,"structured_outputs":{"json":{"type":"object","properties":{"ok":{"const":true}},
++              "required":["ok"],"additionalProperties":false}},"top_k":1,"seed":17
++            """#, temperature: 0.7)
++        let response = try JSONDecoder().decode(Envelope.self, from: data)
++        XCTAssertEqual(response.choices.first?.message?.content, #"{"ok":true}"#)
++    }
++
++    private let tools = #"""
++        ,"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object",
++          "properties":{"ok":{"const":true}},"required":["ok"],"additionalProperties":false}}},
++          {"type":"function","function":{"name":"other"}}]
++        """#
++
++    func testRequiredFunctionBindsArgumentsAndBuffersUntilComplete() async throws {
++        let candidate = #"{"name":"read","arguments":{"ok":true}}"#
++        let data = try await run(format: "null", stream: false, extra: tools + #","tool_choice":"required""#,
++                                 candidate: candidate)
++        let entry = try XCTUnwrap(JSONDecoder().decode(Envelope.self, from: data).choices.first)
++        XCTAssertEqual(entry.finish_reason, "tool_calls")
++        let call = try XCTUnwrap(entry.message?.tool_calls?.first)
++        XCTAssertEqual(call.function.name, "read")
++        XCTAssertEqual(call.function.arguments, #"{"ok":true}"#)
++        XCTAssertNil(entry.message?.content)
++        let named = tools + #","tool_choice":{"type":"function","function":{"name":"read"}}"#
++        let stream = try await run(format: "null", stream: true, extra: named, candidate: candidate)
++        let events = try String(decoding: stream, as: UTF8.self).components(separatedBy: .newlines)
++            .filter { $0.hasPrefix("data: {") }.map {
++                try JSONDecoder().decode(Envelope.self, from: Data($0.dropFirst(6).utf8))
++            }
++        XCTAssertEqual(events.compactMap { $0.choices.first?.delta?.tool_calls?.first?.function.name }, ["read"])
++        XCTAssertTrue(events.compactMap { $0.choices.first?.delta?.content }.joined().isEmpty)
++        XCTAssertEqual(events.compactMap { $0.choices.first?.finish_reason }, ["tool_calls"])
++        let truncated = try await run(format: "null", stream: false, extra: named, maximum: 1, candidate: "{")
++        let short = try XCTUnwrap(JSONDecoder().decode(Envelope.self, from: truncated).choices.first)
++        XCTAssertEqual(short.finish_reason, "length")
++        XCTAssertNil(short.message?.tool_calls)
++    }
++
++    func testRejectsConflictingConstraintsAndUnknownTools() async throws {
++        for extra in [
++            #","structured_outputs":{"choice":[]}"#,
++            #","structured_outputs":{"grammar":"x","choice":["yes"]}"#,
++            #","tool_choice":"required""#,
++            tools + #","tool_choice":{"type":"function","function":{"name":"absent"}}"#,
++        ] {
++            _ = try await run(format: "null", stream: false, extra: extra, status: .badRequest)
++        }
++        _ = try await run(format: schema, stream: false, extra: #","guided_grammar":"root ::= \"a\"""#,
++                          status: .badRequest)
++    }
++
++    func testBufferedSchemaMasksThePreferredInvalidTokens() async throws {
++        let data = try await run(format: schema, stream: false)
++        let response = try JSONDecoder().decode(Envelope.self, from: data)
++        XCTAssertEqual(response.choices.first?.message?.content, #"{"ok":true}"#)
++        XCTAssertEqual(response.choices.first?.finish_reason, "stop")
++        XCTAssertEqual(response.usage?["completion_tokens"], .int(1))
++        XCTAssertEqual(response.timings?["prompt_n"], .int(3))
++        XCTAssertEqual(response.timings?["predicted_n"], .int(1))
++    }
++
++    func testFirstEmissionCountsBufferedTokensBeforeTextAndFinalFlush() throws {
++        for delay in [2, 4] {
++            let tokenizer = Vocab(candidate: "v", bufferUntil: delay)
++            let vocabulary = try GrammarTokenizer(vocab: tokenizer.tokens, vocabType: .raw, eosTokenId: 1)
++            let constraint = try ChatConstraint.grammar(#"root ::= "vvv""#).compile(vocabulary)
++            let context = ModelContext(configuration: .init(id: "tiny"), model: FixedScores(),
++                                       processor: OriginalPrompt(), tokenizer: tokenizer)
++            let events = OSAllocatedUnfairLock(initialState: [String]())
++            let count = try GuidedGenerationLoop.run(
++                input: LMInput(tokens: MLXArray([0])), context: context, constraint: constraint,
++                maxTokens: 8, vocabSize: vocabulary.vocabSize,
++                firstEmission: { generated in events.withLock { $0.append("first:\(generated)") } }
++            ) { delta in
++                events.withLock { $0.append(delta) }
++                return true
++            }
++            XCTAssertEqual(count, 3)
++            let expected = delay == 2 ? ["first:2", "vv", "v"] : ["first:3", "vvv"]
++            XCTAssertEqual(events.withLock { $0 }, expected)
++        }
++    }
++
++    func testJSONObjectsAcceptOtherKeysButRejectPlainText() async throws {
++        let data = try await run(format: #"{"type":"json_object"}"#, stream: false)
++        let response = try JSONDecoder().decode(Envelope.self, from: data)
++        XCTAssertEqual(response.choices.first?.message?.content, #"{"ok":false}"#)
++    }
++
++    func testStreamingSchemaIncludesContentFinishUsageAndDone() async throws {
++        let data = try await run(format: schema, stream: true)
++        let lines = String(decoding: data, as: UTF8.self).components(separatedBy: .newlines)
++        XCTAssertEqual(lines.filter { $0 == "data: [DONE]" }.count, 1)
++        let events = try lines.filter { $0.hasPrefix("data: {") }.map {
++            try JSONDecoder().decode(Envelope.self, from: Data($0.dropFirst(6).utf8))
++        }
++        XCTAssertEqual(events.compactMap { $0.choices.first?.delta?.content }.joined(), #"{"ok":true}"#)
++        XCTAssertEqual(events.compactMap { $0.choices.first?.finish_reason }, ["stop"])
++        XCTAssertEqual(events.last?.usage?["completion_tokens"], .int(1))
++        let finish = try XCTUnwrap(events.first { $0.choices.first?.finish_reason != nil })
++        let timings = try XCTUnwrap(finish.timings)
++        XCTAssertEqual(timings["predicted_n"], .int(1))
++        XCTAssertEqual(events.last?.usage?["timings"], .object(timings))
++    }
++
++    func testCountingAndTemplatingUseTheSameUnmodifiedMessagesAsGeneration() async throws {
++        let count = try await run(format: schema, stream: false, path: "/v1/chat/completions/count_tokens")
++        let tokens = try JSONDecoder().decode([String: Int].self, from: count)
++        let template = try await run(format: schema, stream: false, path: "/apply-template")
++        let rendered = try JSONDecoder().decode([String: String].self, from: template)
++        XCTAssertEqual(rendered["prompt"], "invalidinvalidinvalid")
++        let answer = try await run(format: schema, stream: false)
++        let response = try JSONDecoder().decode(Envelope.self, from: answer)
++        XCTAssertEqual(tokens["input_tokens"], 3)
++        XCTAssertEqual(response.usage?["prompt_tokens"], .int(3))
++    }
++
++    func testBudgetExhaustionDoesNotClaimACompleteObject() async throws {
++        let data = try await run(format: schema, stream: false, maximum: 1, candidate: "{")
++        let response = try JSONDecoder().decode(Envelope.self, from: data)
++        XCTAssertEqual(response.choices.first?.finish_reason, "length")
++        XCTAssertEqual(response.choices.first?.message?.content, "{")
++        XCTAssertEqual(response.usage?["completion_tokens"], .int(1))
++    }
++
++    func testNestedContentPreservesLiteralMarkdown() async throws {
++        let candidate = #"{"item":{"text":"```json"}}"#
++        let data = try await run(format: #"{"type":"json_object"}"#, stream: false, candidate: candidate)
++        let response = try JSONDecoder().decode(Envelope.self, from: data)
++        XCTAssertEqual(response.choices.first?.message?.content, candidate)
++    }
++
++    func testRejectsMissingSchemaAndUnsupportedOptionsBeforeGeneration() async throws {
++        for format in [#"{"type":"json_schema"}"#,
++                       #"{"type":"json_schema","json_schema":{"name":"n","schema":{"not":{"type":"string"}}}}"#] {
++            _ = try await run(format: format, stream: false, status: .badRequest)
++        }
++        for option in [#","stop":["}"]"#, #","enable_thinking":true"#, #","logprobs":true"#, ""] {
++            _ = try await run(format: schema, stream: true, extra: option,
++                              speculative: option.isEmpty, status: .badRequest)
++        }
++    }
++}
++
++private struct OriginalPrompt: UserInputProcessor {
++    func prepare(input: UserInput) async throws -> LMInput {
++        guard case .chat(let messages) = input.prompt, messages.count == 1,
++              messages.first?.role == .user, messages.first?.content == "Answer.",
++              input.additionalContext?["enable_thinking"] as? Bool == false else {
++            throw ResponseFormat.invalid("Unexpected change to the prompt or reasoning mode.")
++        }
++        return LMInput(tokens: MLXArray([0, 0, 0]))
++    }
++}
++
++// The unconstrained winner is plain text. The next choices are EOS, a candidate
++// object and the one object allowed by the schema.
++private final class FixedScores: Module, LanguageModel, KVCacheDimensionProvider {
++    let kvHeads = [1]
++
++    func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        .tokens(input.text)
++    }
++
++    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++        MLXArray([Float(4), 3, 2, 1]).reshaped(1, 1, 4)
++    }
++}
++
++private struct Vocab: MLXLMCommon.Tokenizer {
++    let candidate: String
++    var bufferUntil = 0
++    var tokens: [String] { ["invalid", "<eos>", candidate, #"{"ok":true}"#] }
++    var eosToken: String? { "<eos>" }
++    var bosToken: String? { nil }
++    var unknownToken: String? { nil }
++
++    func convertTokenToId(_ token: String) -> Int? { tokens.firstIndex(of: token) }
++    func convertIdToToken(_ id: Int) -> String? { tokens.indices.contains(id) ? tokens[id] : nil }
++    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++        if let id = convertTokenToId(text) { return [id] }
++        return []
++    }
++    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++        tokenIds.compactMap(convertIdToToken).joined()
++    }
++    func makeStreamingDetokenizer() -> any StreamingDetokenizer {
++        let decoder = NaiveStreamingDetokenizer(tokenizer: self)
++        guard bufferUntil > 0 else { return decoder }
++        return BufferedDecoder(base: decoder, remaining: bufferUntil)
++    }
++    func applyChatTemplate(
++        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++        additionalContext: [String: any Sendable]?
++    ) throws -> [Int] { [0] }
++}
++
++private struct BufferedDecoder: StreamingDetokenizer {
++    var base: NaiveStreamingDetokenizer
++    var remaining: Int
++
++    mutating func append(token: Int) {
++        base.append(token: token)
++        remaining -= 1
++    }
++
++    mutating func next() -> String? { remaining > 0 ? nil : base.next() }
++    mutating func finish() -> String? { base.finish() }
++}
+diff --git a/tests/SwiftLMTests/JSONModeStreamTests.swift b/tests/SwiftLMTests/JSONModeStreamTests.swift
+index d2f316531290333ea7534161f95c26dabfac0498..b5c6b566ac829a252594a073215edda4cb19684e 100644
+--- a/tests/SwiftLMTests/JSONModeStreamTests.swift
++++ b/tests/SwiftLMTests/JSONModeStreamTests.swift
+@@ -134,6 +134,49 @@ final class JSONModeStreamTests: XCTestCase {
+ 
+     /// The bug itself: a reply shorter than the flush threshold, delivered as one chunk,
+     /// never reached the client.
++    func testNoneAndSingleFunctionLimitsControlBufferedAndStreamingCalls() async throws {
++        for (options, expected) in [(#""tool_choice":"none""#, 0), (#""parallel_tool_calls":false"#, 1)] {
++            let data = Data(#"{"messages":[],\#(options)}"#.utf8)
++            let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: data)
++            for streaming in [false, true] {
++                let (stream, sink) = AsyncStream<Generation>.makeStream()
++                for name in ["read", "write"] {
++                    let function = ToolCall.Function(name: name, arguments: [String: JSONValue]())
++                    sink.yield(.toolCall(ToolCall(function: function)))
++                }
++                sink.yield(info(stopReason: .stop, tokens: 2))
++                sink.finish()
++                let semaphore = AsyncSemaphore(limit: 1)
++                await semaphore.wait()
++                let slot = GenerationSlot(semaphore: semaphore)
++                let response: Response
++                if streaming {
++                    response = handleChatStreaming(
++                        startGeneration: { (stream, nil) }, modelId: "test", stopSequences: [],
++                        includeUsage: false, promptTokenCount: 3, maximumCalls: request.maximumCalls,
++                        tokenEcho: false, slot: slot, stats: ServerStats(), genStart: Date(),
++                        prefillStart: Date(), emitPrefillProgress: false)
++                } else {
++                    response = try await handleChatNonStreaming(
++                        stream: stream, modelId: "test", stopSequences: [], promptTokenCount: 3,
++                        maximumCalls: request.maximumCalls, tokenEcho: false, slot: slot,
++                        stats: ServerStats(), genStart: Date(), prefillStart: Date())
++                }
++                let writer = BodySink()
++                try await response.body.write(CollectingWriter(sink: writer))
++                let text = String(decoding: writer.data, as: UTF8.self)
++                XCTAssertEqual(text.components(separatedBy: #""name":"read""#).count - 1, expected)
++                XCTAssertFalse(text.contains(#""name":"write""#))
++            }
++        }
++    }
++
++    func testOrdinaryChatKeepsConsecutiveObjects() async throws {
++        let text = #"{"note":1}{"answer":2}"#
++        let deltas = try await contentDeltas(for: chunks([text]) + [info(stopReason: .stop, tokens: 1)], jsonMode: false)
++        XCTAssertEqual(deltas, [text])
++    }
++
+     func testReplyShorterThanTheFlushThresholdIsSentWhenTheStreamEnds() async throws {
+         let deltas = try await contentDeltas(for: [
+             .chunk("{\"ok\": true}", tokenId: 1), info(stopReason: .stop, tokens: 5),

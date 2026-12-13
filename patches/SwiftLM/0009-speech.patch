@@ -1,0 +1,175 @@
+diff --git a/Sources/MLXInferenceCore/AudioProcessor.swift b/Sources/MLXInferenceCore/AudioProcessor.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..88eb10a12ba5915234c25fe64241734941845e4d
+--- /dev/null
++++ b/Sources/MLXInferenceCore/AudioProcessor.swift
+@@ -0,0 +1,62 @@
++import Foundation
++import MLX
++
++public struct AudioProcessor: Sendable {
++    private let bands: Int
++
++    public init(nMels: Int = 80) {
++        self.bands = nMels
++    }
++
++    public enum AudioError: Error {
++        case invalidMelCount
++        case expectedMono16kHz
++    }
++
++    public func chunkAndProcess(samples: [Float], sampleRate: Float) throws -> [MLXArray] {
++        guard sampleRate == 16_000 else { throw AudioError.expectedMono16kHz }
++        let length = 30 * 16_000
++        return try stride(from: 0, to: samples.count, by: length).map { offset in
++            let end = min(offset + length, samples.count)
++            var chunk = Array(samples[offset..<end])
++            chunk.append(contentsOf: repeatElement(0, count: length - chunk.count))
++            return try generateMelSpectrogram(samples: chunk, sampleRate: sampleRate)
++        }
++    }
++
++    public func generateMelSpectrogram(samples: [Float], sampleRate: Float) throws -> MLXArray {
++        guard sampleRate == 16_000 else { throw AudioError.expectedMono16kHz }
++        return try melSpectrogram(MLXArray(samples))
++    }
++
++    public func melSpectrogram(_ samples: MLXArray) throws -> MLXArray {
++        guard samples.ndim == 1 else { throw AudioError.expectedMono16kHz }
++        guard (1...200).contains(bands) else { throw AudioError.invalidMelCount }
++        let length = 400
++        let hop = 160
++        let count = samples.size / hop
++        guard count > 0 else { return MLXArray.zeros([bands, 0]) }
++        let bins = length / 2 + 1
++        let paddedSamples = padded(samples, widths: [IntOrPair(length / 2)])
++        let frames = asStrided(paddedSamples, [count, length], strides: [hop, 1])
++        let window = MLXArray((0..<length).map { index in
++            Float(0.5 - 0.5 * cos(2 * Double.pi * Double(index) / Double(length)))
++        })
++        let magnitudes = abs(MLXFFT.rfft(frames * window))
++        let maxMel = 2595.0 * log10(1.0 + 8000.0 / 700.0)
++        let edges = (0..<(bands + 2)).map { index in
++            700.0 * (pow(10.0, maxMel * Double(index) / (2595.0 * Double(bands + 1))) - 1.0)
++        }
++        var weights = [Float](repeating: 0, count: bins * bands)
++        for bin in 0..<bins {
++            let frequency = Double(bin * 16_000) / Double(length)
++            for band in 0..<bands {
++                let rising = (frequency - edges[band]) / (edges[band + 1] - edges[band])
++                let falling = (edges[band + 2] - frequency) / (edges[band + 2] - edges[band + 1])
++                weights[bin * bands + band] = Float(max(0, min(rising, falling)))
++            }
++        }
++        let energies = matmul(magnitudes * magnitudes, MLXArray(weights, [bins, bands]))
++        return MLX.log10(maximum(energies, MLXArray(Float(1e-10)))).transposed()
++    }
++}
+diff --git a/Sources/SwiftLMTestSTFT/main.swift b/Sources/SwiftLMTestSTFT/main.swift
+index a958a50d868bbef2b0a4698a6335fb44d29b81a8..a45702a04f9338dc91ed2ff1e8f54003a3791e8b 100644
+--- a/Sources/SwiftLMTestSTFT/main.swift
++++ b/Sources/SwiftLMTestSTFT/main.swift
+@@ -18,16 +18,15 @@ struct SwiftLMTestSTFT {
+         
+         let audioInput = UserInput.Audio.url(url)
+         print("Extracting 16kHz Mono Float32 Samples natively via AVFoundation...")
+-        let samples = try MediaProcessing.extractAudioSamples(from: audioInput)
++        var processing = UserInput.AudioProcessing()
++        processing.sampleRate = 16_000
++        let samples = try await audioInput.asMLXArray(processing: processing)
+         
+-        print("Extracted \(samples.count) raw PCM samples.")
+-        print("Sample Head: \(samples.prefix(10))")
+-        
+-        // Pass through AudioProcessor
+-        let processor = AudioProcessor(nMels: 128)
++        print("Extracted \(samples.size) raw PCM samples.")
++        print("Sample Head: \(samples[..<min(samples.size, 10)])")
+         
+         print("Converting sequence geometry to 128-bin Mel Spectrogram using nFft=400 hopLength=160...")
+-        var melSpec = try processor.generateMelSpectrogram(samples: samples)
++        var melSpec = try AudioProcessor(nMels: 128).melSpectrogram(samples).transposed()
+         print("Generated Spectral bounds: \(melSpec.shape)")
+         
+         // Final dimensional reshaping for VLM prompt sequence
+diff --git a/tests/SwiftBuddyTests/AudioExtractionTests.swift b/tests/SwiftBuddyTests/AudioExtractionTests.swift
+index 5c0d949e709cd3d21f8d3d52979bc32fb6dc6586..3bdebb14484a0e7fe9933728c2c02649077c696d 100644
+--- a/tests/SwiftBuddyTests/AudioExtractionTests.swift
++++ b/tests/SwiftBuddyTests/AudioExtractionTests.swift
+@@ -1,4 +1,5 @@
+ import XCTest
++import MLX
+ import MLXInferenceCore
+ import MLXLMCommon
+ import AVFoundation
+@@ -52,20 +53,17 @@ final class AudioExtractionTests: XCTestCase {
+     // Feature 4: PCM samples → mel spectrogram via FFT
+     func testAudio_MelSpectrogramGeneration() throws {
+         let sampleRate: Float = 16000.0
+-        let duration: Float = 1.0
+-        let count = Int(sampleRate * duration)
+-        var samples = [Float](repeating: 0, count: count)
+-        
+-        for i in 0..<count {
+-            let t = Float(i) / sampleRate
+-            samples[i] = sin(2.0 * Float.pi * 440.0 * t) // 440 Hz Sine
+-        }
+-        
+         let processor = AudioProcessor()
+-        let mel = try processor.generateMelSpectrogram(samples: samples, sampleRate: sampleRate)
+-        
+-        XCTAssertEqual(mel.shape[0], 80, "Must have exactly 80 mel bins")
+-        XCTAssertTrue(mel.shape[1] > 0, "Must have valid frames")
++        func strongestBand(_ frequency: Float) throws -> Int {
++            let angularStep = 2 * Float.pi * frequency / sampleRate
++            let samples = (0..<1600).map { sin(angularStep * Float($0)) }
++            let mel = try processor.generateMelSpectrogram(samples: samples, sampleRate: sampleRate)
++            XCTAssertEqual(mel.shape[0], 80)
++            XCTAssertGreaterThan(mel.shape[1], 0)
++            let center = mel[1..., mel.shape[1] / 2]
++            return 1 + center.argMax().item(Int.self)
++        }
++        XCTAssertLessThan(try strongestBand(440), try strongestBand(1500))
+     }
+ 
+     // Feature 5: Mel spectrogram dimensions match Whisper expected
+diff --git a/tests/SwiftBuddyTests/AudioFusionTests.swift b/tests/SwiftBuddyTests/AudioFusionTests.swift
+index 71425c39c59eeb004e090d3fc588107a37f6bd78..2983a0e089cf3f409ca25ba57ea6c9a4d752888f 100644
+--- a/tests/SwiftBuddyTests/AudioFusionTests.swift
++++ b/tests/SwiftBuddyTests/AudioFusionTests.swift
+@@ -14,25 +14,25 @@ final class AudioFusionTests: XCTestCase {
+     func testAudio_Gemma4ConfigParsed() throws {
+         let jsonPayload = """
+         {
+-            "model_type": "gemma4",
++            "model_type": "gemma4_unified",
+             "text_config": {},
+             "vision_config": {},
+             "audio_config": {
+-                "model_type": "gemma4_audio",
++                "model_type": "gemma4_unified_audio",
+                 "hidden_size": 1024,
+-                "num_hidden_layers": 12,
+-                "num_attention_heads": 8
++                "audio_samples_per_token": 320,
++                "output_proj_dims": 1536
+             }
+         }
+         """.data(using: .utf8)!
+         
+         let decoder = JSONDecoder()
+-        let config = try decoder.decode(Gemma4Configuration.self, from: jsonPayload)
++        let config = try decoder.decode(Gemma4UnifiedConfiguration.self, from: jsonPayload)
+         
+-        XCTAssertNotNil(config.audioConfig)
+-        XCTAssertEqual(config.audioConfig?.hiddenSize, 1024)
+-        XCTAssertEqual(config.audioConfig?.numHiddenLayers, 12)
+-        XCTAssertEqual(config.audioConfig?.numAttentionHeads, 8)
++        let audio = try XCTUnwrap(config.audioConfiguration)
++        XCTAssertEqual(audio.hiddenSize, 1024)
++        XCTAssertEqual(audio.audioSamplesPerToken, 320)
++        XCTAssertEqual(audio.outputProjectionDimensions, 1536)
+     }
+ 
+     // Feature 14: Audio tokens interleaved with text tokens at correct positions
