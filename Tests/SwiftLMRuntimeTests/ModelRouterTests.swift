@@ -61,8 +61,10 @@ private final class FakeModelServer: ModelServer, @unchecked Sendable {
     }
   }
 
+  var reportedMemory: BackendStats?
+
   func stats() -> BackendStats {
-    BackendStats(rssBytes: 0, gpuActiveBytes: 0, gpuCacheBytes: 0)
+    reportedMemory ?? BackendStats(rssBytes: 0, gpuActiveBytes: 0, gpuCacheBytes: 0)
   }
 
   func applyPowerThrottle(_ level: ThrottleLevel) {
@@ -81,6 +83,7 @@ private final class FakeModelServer: ModelServer, @unchecked Sendable {
 
 enum TestModelServerError: Error {
   case failed
+  case missingQueueState(String)
 }
 
 /// A probe that always reports abundant memory and no pressure. Used by tests
@@ -173,6 +176,194 @@ final class ModelRouterTests: XCTestCase {
     )
   }
 
+  func testCacheLookupDoesNotSpawnOrResetIdleTime() async throws {
+    let (router, created) = makeRouter()
+    let missing = await router.residentChat(modelID: "missing")
+    expect(missing == nil) == true
+    expect(created().isEmpty) == true
+    let server = try await router.routeAndBegin(desc("A", 1))
+    await router.requestDone(modelID: "A")
+    let before = await router.loadedModelInfos().first
+    let selected = await router.residentChat(modelID: "A")
+    let after = await router.loadedModelInfos().first
+    expect(selected === server) == true
+    expect(after?.lastUsed) == before?.lastUsed
+    expect(after?.inFlightRequests) == 0
+    created()[0].markStoppedExternally()
+    let stale = await router.residentChat(modelID: "A")
+    expect(stale == nil) == true
+  }
+
+  func testMemoryAccountingSeparatesCurrentFootprintAndReloadPeak() async throws {
+    let (router, created) = makeRouter()
+    let model = desc("observed", 1)
+    let config = ModelLoadConfig(contextLength: 128)
+    _ = try await router.routeAndBegin(model, loadConfig: config)
+    await router.requestDone(modelID: model.id)
+    let initial = await router.snapshot()
+    expect(initial.allocatedBytes) == gb
+    expect(initial.loaded.first?.memory) == nil
+
+    let server = try XCTUnwrap(created().first)
+    server.reportedMemory = BackendStats(
+      rssBytes: 2 * gb,
+      gpuActiveBytes: 2 * gb,
+      gpuCacheBytes: gb,
+      allocator: .init(peakBytes: 6 * gb, loadPeakBytes: 4 * gb, limitBytes: 8 * gb))
+    let live = await router.snapshot()
+    expect(live.allocatedBytes) == 3 * gb
+    expect(live.loaded.first?.memory?.allocator?.loadPeakBytes) == 4 * gb
+    expect(live.loaded.first?.sizeBytes) == 3 * gb
+    await router.unload(modelID: model.id)
+    let observed = await router.reservationBytes(for: model, config: config)
+    let changed = await router.reservationBytes(for: model, config: .default)
+    let replaced = await router.reservationBytes(for: desc("observed", 2), config: config)
+    expect(observed) == 6 * gb
+    expect(changed) == gb
+    expect(replaced) == 2 * gb
+  }
+
+  func testWeightReleaseChecksEveryRouteBeforeStoppingPinnedOrIdleServers() async throws {
+    let events = RouterEventsBox()
+    let (router, created) = makeRouter { events.append($0) }
+    let empty = await router.releaseIdleWeights()
+    expect(empty?.released) == false
+    let pinned = ModelLoadConfig(identifier: "alias", pinned: true)
+    _ = try await router.routeAndBegin(desc("A", 1), loadConfig: pinned)
+    await router.requestDone(modelID: "A")
+    let last = await router.loadedModelInfos().first?.lastUsed
+    let expired = await router.releaseIfIdle(modelID: "A", lastUsed: try XCTUnwrap(last))
+    expect(expired) == false
+    _ = try await router.routeEmbeddingAndBegin(embeddingDesc("B", 1))
+    let active = await router.releaseIdleWeights()
+    expect(active == nil) == true
+    expect(created().allSatisfy(\.isRunning)) == true
+    await router.embeddingRequestDone(modelID: "B")
+    await router.applyPowerThrottle(.hard)
+    let paused = await router.releaseIdleWeights()
+    expect(paused == nil) == true
+    await router.applyPowerThrottle(.none)
+    let cancelled = await Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return await router.releaseIdleWeights()
+    }.value
+    expect(cancelled == nil) == true
+    expect(created().allSatisfy(\.isRunning)) == true
+    let released = await router.releaseIdleWeights()
+    expect(released?.releasedIDs) == ["A", "B"]
+    expect(created().allSatisfy(\.didStop)) == true
+    expect(events.getAll()).to(contain(.modelReleased(modelID: "A", kind: .chat)))
+    await router.unload(modelID: "A")
+    let after = await router.weightStatus()
+    expect(after.releasedIDs) == ["B"]
+    _ = try await router.routeAndBegin(desc("A", 1))
+    let fresh = await router.loadedModelInfos().first
+    expect(fresh?.loadConfig) == ModelLoadConfig.default
+  }
+
+  func testIdleReleaseRejectsStaleTimestampAndRestoresSettings() async throws {
+    let (router, _) = makeRouter()
+    let model = desc("A", 1)
+    let metadata = Data(
+      """
+      {"model_type":"qwen2","hidden_size":64,"intermediate_size":128,
+       "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,
+       "vocab_size":288,"torch_dtype":"float16"}
+      """.utf8)
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: metadata, modelBytes: model.sizeBytes, contextLength: 512)
+    let config = ModelLoadConfig(
+      identifier: "alias",
+      contextLength: 512,
+      ttlSeconds: 30,
+      chat: ChatLoadOptions(draftModel: "/draft", promptCacheEntries: 2, memoryLimitMB: 4_096),
+      draftBytes: gb,
+      memoryEstimate: estimate
+    )
+    _ = try await router.routeAndBegin(model, loadConfig: config)
+    await router.requestDone(modelID: model.id)
+    let info = await router.loadedModelInfos().first
+    let last = try XCTUnwrap(info?.lastUsed)
+    let stale = await router.releaseIfIdle(modelID: model.id, lastUsed: last.addingTimeInterval(-1))
+    expect(stale) == false
+    let released = await router.releaseIfIdle(modelID: model.id, lastUsed: last)
+    expect(released) == true
+    _ = try await router.routeAndBegin(model)
+    let restored = await router.loadedModelInfos().first
+    expect(restored?.loadConfig) == config
+    let status = await router.weightStatus()
+    expect(status.restores) == 1
+    expect(status.released) == false
+  }
+
+  func testSharedRestoreBlocksReleaseAndCountsOneSpawn() async throws {
+    let model = desc("A", 1)
+    let original = FakeModelServer(modelID: "A", kind: .chat, sizeBytes: gb)
+    let gate = DelayedModelServerSpawner(
+      server: FakeModelServer(modelID: "A", kind: .chat, sizeBytes: gb))
+    let spawn = gate.makeSpawner()
+    let spawner: ModelServerSpawner = { target, kind, config in
+      if original.didSpawn { return try await spawn(target, kind, config) }
+      original.spawn()
+      return original
+    }
+    let router = ModelRouter(reserveBytes: 0, memoryProbe: abundantMemoryProbe, spawner: spawner)
+    let pinned = ModelLoadConfig(identifier: "fixed", pinned: true)
+    _ = try await router.routeAndBegin(model, loadConfig: pinned)
+    await router.requestDone(modelID: model.id)
+    _ = await router.releaseIdleWeights()
+    async let first = router.routeAndBegin(model)
+    await gate.waitUntilStarted()
+    let loading = await router.weightStatus()
+    expect(loading.restoring) == true
+    expect(loading.loading) == 1
+    let result = await router.releaseIdleWeights()
+    expect(result == nil) == true
+    async let second = router.routeAndBegin(model)
+    await gate.release()
+    let servers = try await [first, second]
+    expect(servers[0] === servers[1]) == true
+    let status = await router.weightStatus()
+    expect(status.restores) == 1
+    expect(status.running) == 2
+    let restored = await router.loadedModelInfos().first
+    expect(restored?.loadConfig) == pinned
+  }
+
+  func testFailedRestoreRetainsConfigurationUntilRetry() async throws {
+    let model = desc("A", 1)
+    let original = FakeModelServer(modelID: "A", kind: .chat, sizeBytes: gb)
+    let retry = RetryModelServerSpawner(
+      server: FakeModelServer(modelID: "A", kind: .chat, sizeBytes: gb))
+    let spawn = retry.makeSpawner()
+    let spawner: ModelServerSpawner = { target, kind, config in
+      if original.didSpawn { return try await spawn(target, kind, config) }
+      original.spawn()
+      return original
+    }
+    let router = ModelRouter(reserveBytes: 0, memoryProbe: abundantMemoryProbe, spawner: spawner)
+    let config = ModelLoadConfig(identifier: "alias", ttlSeconds: 90)
+    _ = try await router.routeAndBegin(model, loadConfig: config)
+    await router.requestDone(modelID: model.id)
+    _ = await router.releaseIdleWeights()
+    do {
+      _ = try await router.routeAndBegin(model)
+      fail("The first restore should fail.")
+    } catch let failure as ModelRouter.RouteError {
+      guard case .backendLaunchFailed = failure else { throw failure }
+    }
+    let failed = await router.weightStatus()
+    expect(failed.restoreFailures) == 1
+    expect(failed.restores) == 0
+    expect(failed.releasedIDs) == ["A"]
+    _ = try await router.routeAndBegin(model)
+    let restored = await router.loadedModelInfos().first
+    expect(restored?.loadConfig) == config
+    let status = await router.weightStatus()
+    expect(status.restores) == 1
+    expect(status.restoreFailures) == 1
+  }
+
   func testFirstRouteSpawnsServer() async throws {
     let (router, created) = makeRouter()
     let server = try await router.routeAndBegin(desc("A", 20))
@@ -244,6 +435,29 @@ final class ModelRouterTests: XCTestCase {
     expect(created().count) == 2
     expect(created()[0].didStop) == true
     expect(created()[1].didStop) == false
+  }
+
+  func testCacheReservationCanRejectWeightsThatFit() async throws {
+    let metadata = Data(
+      """
+      {"model_type":"qwen2","hidden_size":64,"intermediate_size":128,
+       "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,
+       "vocab_size":288,"torch_dtype":"float16"}
+      """.utf8)
+    let target = desc("tiny", 1)
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: metadata, modelBytes: target.sizeBytes, contextLength: 512)
+    let config = ModelLoadConfig(contextLength: 512, memoryEstimate: estimate)
+    let (router, created) = makeRouter(model: MemoryModel(totalGB: 1))
+    await router.setQueueTimeoutNanos(0)
+    do {
+      _ = try await router.routeAndBegin(target, loadConfig: config)
+      fail("The router admitted a cache that exceeds available memory.")
+    } catch let error as ModelRouter.RouteError {
+      guard case .insufficientHeadroom(_, let needing, _) = error else { throw error }
+      expect(needing) == estimate.totalBytes
+    }
+    expect(created().isEmpty) == true
   }
 
   func testRefusesWhenEvictingAllIdleStillInsufficient() async throws {
@@ -690,10 +904,8 @@ final class ModelRouterTests: XCTestCase {
       _ = try await router.routeAndBegin(desc("overflow", 50))
       fail("expected the overflow request to surface insufficientHeadroom")
     } catch let error as ModelRouter.RouteError {
-      guard case .insufficientHeadroom = error else {
-        fail("expected insufficientHeadroom, got \(error)")
-        return
-      }
+      guard case .insufficientHeadroom(let id, _, _) = error else { throw error }
+      expect(id) == "overflow"
     }
 
     await router.applyPowerThrottle(.hard, haltReason: "low_power_mode")
@@ -722,6 +934,92 @@ final class ModelRouterTests: XCTestCase {
       spawner: makeRecordingSpawner(),
       embeddingMaxConcurrency: embeddingMaxConcurrency
     )
+  }
+
+  private func waitForQueueState(
+    _ description: String, router: ModelRouter, until observed: () async -> Bool
+  ) async throws {
+    for _ in 0..<1_024 {
+      if await observed() { return }
+      await Task.yield()
+    }
+    // Drain existing waiters and reject late arrivals before awaiting child task cleanup.
+    await router.applyPowerThrottle(.hard)
+    await router.shutdownAll()
+    throw TestModelServerError.missingQueueState(description)
+  }
+
+  func testForegroundChatAcquiresSlotBeforeEarlierBackgroundChat() async throws {
+    let router = makeChatRouter(chatMaxConcurrency: 1)
+    let model = desc("A", 1)
+    let order = OrderRecorder()
+    _ = try await router.routeAndBegin(model)
+    async let background: Void = RequestPriority.$current.withValue(.background) {
+      try await acquireThenRecord(router: router, model: model, index: 0, order: order)
+    }
+    try await waitForQueueState("background request parked", router: router) {
+      await router.weightStatus().queued == 1
+    }
+    async let foreground: Void = RequestPriority.$current.withValue(.foreground) {
+      try await acquireThenRecord(router: router, model: model, index: 1, order: order)
+    }
+    try await waitForQueueState("both requests parked", router: router) {
+      await router.weightStatus().queued == 2
+    }
+    await router.requestDone(modelID: model.id)
+    try await waitForQueueState("first admission", router: router) {
+      await order.values().count == 1
+    }
+    let first = await order.values()
+    expect(first) == [1]
+    let pending = await router.weightStatus()
+    expect(pending.queued) == 1
+    expect(pending.running) == 1
+    await router.requestDone(modelID: model.id)
+    try await waitForQueueState("second admission", router: router) {
+      await order.values().count == 2
+    }
+    _ = try await (foreground, background)
+    let recorded = await order.values()
+    expect(recorded) == [1, 0]
+    await router.requestDone(modelID: model.id)
+  }
+
+  func testCancellationRemovesParkedChatBeforeActiveRequestFinishes() async throws {
+    let router = makeChatRouter(chatMaxConcurrency: 1)
+    let model = desc("A", 1)
+    _ = try await router.routeAndBegin(model)
+    let completion = OrderRecorder()
+    let waiter = Task {
+      do {
+        _ = try await router.routeAndBegin(model)
+        await completion.append(0)
+      } catch {
+        await completion.append(1)
+        throw error
+      }
+    }
+    defer { waiter.cancel() }
+    try await waitForQueueState("second request parked", router: router) {
+      await router.weightStatus().queued == 1
+    }
+    waiter.cancel()
+    try await waitForQueueState("canceled request removed", router: router) {
+      guard await router.weightStatus().queued == 0 else { return false }
+      return await completion.values().count == 1
+    }
+    let result = await waiter.result
+    let active = await router.weightStatus()
+    expect(active.running) == 1
+    expect(active.queued) == 0
+    await router.requestDone(modelID: model.id)
+    guard case .failure(let failure) = result else {
+      fail("The router admitted the canceled request.")
+      return
+    }
+    expect(failure is CancellationError) == true
+    let idle = await router.weightStatus()
+    expect(idle.running) == 0
   }
 
   func testChatContentionQueuesThenProceeds() async throws {

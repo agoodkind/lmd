@@ -61,7 +61,12 @@ private final class LoadingEntry: Sendable {
   let needingBytes: Int64
   let task: Task<ModelServer, Error>
 
-  init(kind: RouteKind, needingBytes: Int64, task: Task<ModelServer, Error>) {
+  let config: ModelLoadConfig
+
+  init(
+    kind: RouteKind, needingBytes: Int64, config: ModelLoadConfig, task: Task<ModelServer, Error>
+  ) {
+    self.config = config
     self.id = UUID()
     self.kind = kind
     self.needingBytes = needingBytes
@@ -109,12 +114,13 @@ private enum WaitOutcome: Sendable, Equatable {
 /// `ModelRouter`'s actor-isolated state. Resumed with a typed outcome so the
 /// caller can distinguish a normal retry from timeout, teardown, or a power-stop
 /// cancellation. `priority` is the requestor's load priority, used as a
-/// best-effort resume hint for admission waiters; concurrency-slot waiters share
-/// a single default and wake FIFO.
+/// best-effort resume hint for admission waiters. Request priority orders model slots.
 private final class ConcurrencyWaiter {
   let id: UUID
   let priority: Int
   let continuation: CheckedContinuation<WaitOutcome, Never>
+  let requestPriority = RequestPriority.current
+  let since = ContinuousClock.now
 
   init(id: UUID, priority: Int, continuation: CheckedContinuation<WaitOutcome, Never>) {
     self.id = id
@@ -127,6 +133,7 @@ private enum UnloadDisposition {
   case evicted
   /// Reclaimed to make room for a strictly higher-priority load.
   case preempted
+  case released
   case unloaded
 }
 
@@ -135,6 +142,7 @@ public enum RouterLifecycleEvent: Sendable, Equatable {
   case modelUnloaded(modelID: String, kind: SwiftLMTrace.BackendKind)
   case modelEvicted(modelID: String, kind: SwiftLMTrace.BackendKind)
   case modelPreempted(modelID: String, kind: SwiftLMTrace.BackendKind)
+  case modelReleased(modelID: String, kind: SwiftLMTrace.BackendKind)
   case modelLoadCancelled(modelID: String, kind: SwiftLMTrace.BackendKind, loadID: String)
   case backendLaunchFailed(
     modelID: String,
@@ -196,9 +204,28 @@ public actor ModelRouter {
 
   private var routes: [String: RouteState] = [:]
 
-  /// FIFO waiters per model id, shared by all backend kinds. When a concurrency
-  /// slot frees, the matching request-done path wakes the oldest waiter for
-  /// that id, so contention queues rather than rejecting with a 429.
+  private struct ReleasedModel {
+    let kind: RouteKind
+    let config: ModelLoadConfig
+    let loadID: UUID
+  }
+
+  private var releasedModels: [String: ReleasedModel] = [:]
+  private var restoreCount = 0
+  private var restoreFailures = 0
+  // Include suspended admissions between a wakeup and the next actor turn.
+  private var pendingRoutes: [String: Int] = [:]
+
+  private struct LoadSample {
+    let weightBytes: Int64
+    let chat: ChatLoadOptions?
+    let contextLength: Int?
+    let peakBytes: Int64
+  }
+
+  private var lastChatLoads: [String: LoadSample] = [:]
+
+  /// Each model has an independent priority queue. Ties preserve arrival order.
   private var concurrencyWaiters: [String: [ConcurrencyWaiter]] = [:]
 
   /// Models currently being preempted. While a model id is in this set its new
@@ -437,6 +464,32 @@ public actor ModelRouter {
     return freed
   }
 
+  /// Keep the observed peak separate from the estimate for a new set of load options.
+  public func reservationBytes(for model: ModelDescriptor, config: ModelLoadConfig) -> Int64 {
+    let estimate = config.reservationBytes(for: model)
+    guard model.kind == .chat else { return estimate }
+    let sample: LoadSample?
+    if case .loaded(let entry) = routes[model.id] {
+      sample = loadSample(entry)
+    } else {
+      sample = lastChatLoads[model.id]
+    }
+    guard let sample, sample.weightBytes == config.weightBytes(for: model),
+      sample.chat == config.chat, sample.contextLength == config.contextLength
+    else { return estimate }
+    return max(estimate, sample.peakBytes)
+  }
+
+  private func loadSample(_ entry: LoadedEntry) -> LoadSample? {
+    guard entry.kind == .chat, let peak = entry.server.reportedMemory?.allocator?.peakBytes
+    else { return nil }
+    return LoadSample(
+      weightBytes: entry.server.sizeBytes,
+      chat: entry.loadConfig.chat,
+      contextLength: entry.loadConfig.contextLength,
+      peakBytes: peak)
+  }
+
   public func snapshot() -> Snapshot {
     pruneStoppedServers()
     var total: Int64 = 0
@@ -445,13 +498,16 @@ public actor ModelRouter {
       guard case .loaded(let entry) = state else {
         continue
       }
-      total += entry.server.sizeBytes
+      let memory = entry.server.reportedMemory
+      let footprint = memory?.footprintBytes ?? entry.server.sizeBytes
+      total = Int64(clamping: Int128(total) + Int128(footprint))
       candidates.append(
         EvictionCandidate(
           modelID: entry.server.modelID,
-          sizeBytes: entry.server.sizeBytes,
+          sizeBytes: footprint,
           lastUsed: entry.lastUsed,
           inFlightRequests: entry.inFlight,
+          memory: memory,
           isEmbedding: entry.kind == .embedding,
           priority: entry.loadConfig.effectivePriority(for: loadConfigKind(entry.kind)),
           pinned: entry.loadConfig.isPinned,
@@ -521,6 +577,13 @@ public actor ModelRouter {
     loadInfo(modelID: modelID, kind: .video)
   }
 
+  /// Cache inspection must not load a model or renew its idle timeout.
+  public func residentChat(modelID: String) -> ModelServer? {
+    pruneStoppedServers()
+    guard case .loaded(let entry) = routes[modelID], entry.kind == .chat else { return nil }
+    return entry.server
+  }
+
   /// Enumerate every currently resident model server.
   public func loadedModelInfos() -> [LoadedModelInfo] {
     pruneStoppedServers()
@@ -566,7 +629,10 @@ public actor ModelRouter {
     loadConfig: ModelLoadConfig? = nil,
     requestID: UUID? = nil
   ) async throws -> ModelServer {
-    let effectiveLoadConfig = (loadConfig ?? .default).normalized(for: loadConfigKind(kind))
+    try Task.checkCancellation()
+    pendingRoutes[model.id, default: 0] += 1
+    defer { finishAdmission(model.id) }
+    let effectiveLoadConfig = resolvedConfig(model.id, kind: kind, requested: loadConfig)
     let requestorPriority = effectiveLoadConfig.effectivePriority(for: loadConfigKind(kind))
     let deadline = Date().addingTimeInterval(
       Double(queueTimeoutNanos) / Self.nanosecondsPerSecond)
@@ -594,6 +660,10 @@ public actor ModelRouter {
         let result = try await attemptRoute(
           model, kind: kind, loadConfig: loadConfig, deadline: deadline)
         routed = result
+        if Task.isCancelled {
+          requestDone(modelID: model.id, kind: kind, requestID: requestID)
+          throw CancellationError()
+        }
         return result.server
       } catch let error as RouteError where Self.isAdmissionFailure(error) {
         // Cannot be served right now but may be once memory frees: park in the
@@ -601,7 +671,7 @@ public actor ModelRouter {
         if Date() >= deadline {
           throw error
         }
-        switch await waitForAdmission(priority: requestorPriority, until: deadline) {
+        switch try await waitForAdmission(priority: requestorPriority, until: deadline) {
         case .retry:
           continue
         case .timedOut, .queueFull:
@@ -639,7 +709,7 @@ public actor ModelRouter {
     }
     pruneStoppedServers()
     try validateRouteKind(model: model, kind: kind)
-    let effectiveLoadConfig = (loadConfig ?? .default).normalized(for: loadConfigKind(kind))
+    let effectiveLoadConfig = resolvedConfig(model.id, kind: kind, requested: loadConfig)
     routeAcquire: while let state = routes[model.id] {
       switch state {
       case .loaded(let entry):
@@ -658,11 +728,14 @@ public actor ModelRouter {
           continue routeAcquire
         }
       case .loading(let loading):
+        if loadConfig != nil, loading.config != effectiveLoadConfig {
+          throw RouteError.loadConfigConflict(modelID: model.id)
+        }
         return try await awaitLoading(
           loading: loading,
           model: model,
           kind: kind,
-          loadConfig: effectiveLoadConfig,
+          loadConfig: loading.config,
           deadline: deadline)
       }
     }
@@ -691,7 +764,7 @@ public actor ModelRouter {
       return .reload
     }
     if let concurrencyLimit = concurrencyLimit(for: kind), entry.inFlight >= concurrencyLimit {
-      let slot = await waitForConcurrencySlot(
+      let slot = try await waitForConcurrencySlot(
         modelID: model.id, timeoutNanos: remainingNanos(until: deadline))
       switch slot {
       case .retry:
@@ -747,12 +820,25 @@ public actor ModelRouter {
     loadConfig: ModelLoadConfig,
     deadline: Date
   ) async throws -> RoutedServer {
+    let saved = releasedModels[model.id]
+    let reservation = reservationBytes(for: model, config: loadConfig)
     try await ensureHeadroom(
-      modelID: model.id, needing: model.sizeBytes, loadConfig: loadConfig, kind: kind)
+      modelID: model.id, needing: reservation, loadConfig: loadConfig, kind: kind)
+    // Another request may have created the route while memory settled.
+    if routes[model.id] != nil {
+      return try await attemptRoute(model, kind: kind, loadConfig: loadConfig, deadline: deadline)
+    }
+    guard saved?.loadID == releasedModels[model.id]?.loadID else {
+      throw RouteError.queueDrained(modelID: model.id)
+    }
+    if let saved, saved.kind != kind || saved.config != loadConfig {
+      unload(modelID: model.id)
+    }
     let loadTask = Task {
       try await spawner(model, kind, loadConfig)
     }
-    let loading = LoadingEntry(kind: kind, needingBytes: model.sizeBytes, task: loadTask)
+    let loading = LoadingEntry(
+      kind: kind, needingBytes: reservation, config: loadConfig, task: loadTask)
     routes[model.id] = .loading(loading)
     let server = try await finishLoad(
       model: model, kind: kind, loading: loading, loadConfig: loadConfig, deadline: deadline)
@@ -935,16 +1021,31 @@ public actor ModelRouter {
     modelID: String,
     timeoutNanos: UInt64,
     priority: Int = 0
-  ) async -> WaitOutcome {
+  ) async throws -> WaitOutcome {
+    try Task.checkCancellation()
     let waiterID = UUID()
-    return await withCheckedContinuation { continuation in
-      concurrencyWaiters[modelID, default: []].append(
-        ConcurrencyWaiter(id: waiterID, priority: priority, continuation: continuation))
-      Task.detached { [weak self] in
-        try? await Task.sleep(nanoseconds: timeoutNanos)
-        await self?.expireConcurrencyWaiter(modelID: modelID, waiterID: waiterID)
-      }
+    let expiry = DispatchSource.makeTimerSource(queue: .global())
+    expiry.schedule(deadline: .now() + .nanoseconds(Int(clamping: timeoutNanos)))
+    expiry.setEventHandler { [weak self] in
+      Task { await self?.expireConcurrencyWaiter(modelID: modelID, waiterID: waiterID) }
     }
+    expiry.resume()
+    defer { expiry.cancel() }
+    let outcome = await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        concurrencyWaiters[modelID, default: []].append(
+          ConcurrencyWaiter(id: waiterID, priority: priority, continuation: continuation))
+      }
+    } onCancel: {
+      Task { await self.expireConcurrencyWaiter(modelID: modelID, waiterID: waiterID) }
+    }
+    if Task.isCancelled {
+      if outcome == .retry, modelID != Self.admissionWaiterKey {
+        wakeNextConcurrencyWaiter(modelID: modelID)
+      }
+      throw CancellationError()
+    }
+    return outcome
   }
 
   /// Resume a still-queued waiter with `.timedOut` after its timeout elapsed. A
@@ -960,12 +1061,13 @@ public actor ModelRouter {
     waiter.continuation.resume(returning: .timedOut)
   }
 
-  /// Wake the oldest waiter for `modelID`, if any, after a slot frees.
+  /// Promote waiting requests before selecting the next available slot.
   private func wakeNextConcurrencyWaiter(modelID: String) {
-    guard var waiters = concurrencyWaiters[modelID], !waiters.isEmpty else {
-      return
-    }
-    let waiter = waiters.removeFirst()
+    guard var waiters = concurrencyWaiters[modelID],
+      let selected = RequestPriority.nextIndex(
+        waiters.map { ($0.requestPriority, $0.since) }, now: .now)
+    else { return }
+    let waiter = waiters.remove(at: selected)
     concurrencyWaiters[modelID] = waiters.isEmpty ? nil : waiters
     waiter.continuation.resume(returning: .retry)
   }
@@ -997,12 +1099,12 @@ public actor ModelRouter {
   /// Returns `.queueFull` when the queue
   /// is full. Reuses the concurrency waiter's timer under a reserved key so no
   /// second timer is introduced.
-  private func waitForAdmission(priority: Int, until deadline: Date) async -> WaitOutcome {
+  private func waitForAdmission(priority: Int, until deadline: Date) async throws -> WaitOutcome {
     let parked = concurrencyWaiters[Self.admissionWaiterKey]?.count ?? 0
     if parked >= self.maxAdmissionWaiters {
       return .queueFull
     }
-    return await waitForConcurrencySlot(
+    return try await waitForConcurrencySlot(
       modelID: Self.admissionWaiterKey,
       timeoutNanos: remainingNanos(until: deadline),
       priority: priority)
@@ -1120,6 +1222,10 @@ public actor ModelRouter {
   }
 
   public func unload(modelID: String) {
+    if let saved = releasedModels.removeValue(forKey: modelID), routes[modelID] == nil {
+      log.notice("router.release_forgotten model=\(modelID, privacy: .public)")
+      eventSink(.modelUnloaded(modelID: modelID, kind: saved.kind))
+    }
     unload(modelID: modelID, disposition: .unloaded)
   }
 
@@ -1151,6 +1257,10 @@ public actor ModelRouter {
     }
     switch state {
     case .loaded(let entry):
+      if let sample = loadSample(entry) {
+        lastChatLoads[modelID] = sample
+        log.debug("router.load_peak_recorded bytes=\(sample.peakBytes, privacy: .public)")
+      }
       entry.server.shutdown()
       reportUnload(modelID: modelID, entry: entry, disposition: disposition)
     case .loading(let loading):
@@ -1184,6 +1294,10 @@ public actor ModelRouter {
     let event: RouterLifecycleEvent
     let tracePhase: String
     switch disposition {
+    case .released:
+      reason = "released"
+      event = .modelReleased(modelID: modelID, kind: entry.kind)
+      tracePhase = TracePhase.Router.modelUnloaded.rawValue
     case .unloaded:
       reason = "unloaded"
       event = .modelUnloaded(modelID: modelID, kind: entry.kind)
@@ -1211,7 +1325,7 @@ public actor ModelRouter {
   }
 
   public func shutdownAll() {
-    let modelIDs = Array(routes.keys)
+    let modelIDs = Set(routes.keys).union(releasedModels.keys)
     log.notice("router.shutdown_all count=\(modelIDs.count, privacy: .public)")
     for modelID in modelIDs {
       unload(modelID: modelID)
@@ -1232,6 +1346,7 @@ public actor ModelRouter {
     } catch {
       let errorDescription = String(describing: error)
       if clearLoadingIfCurrent(modelID: model.id, loading: loading) {
+        if releasedModels[model.id] != nil { restoreFailures += 1 }
         log.error(
           "router.backend_launch_failed model=\(model.id, privacy: .public) kind=\(kind.rawValue, privacy: .public) load_id=\(loading.id.uuidString, privacy: .public) err=\(errorDescription, privacy: .public)"
         )
@@ -1255,10 +1370,13 @@ public actor ModelRouter {
 
     switch state {
     case .loaded(var entry):
+      guard entry.loadID == loading.id else {
+        throw RouteError.queueDrained(modelID: model.id)
+      }
       while let concurrencyLimit = concurrencyLimit(for: kind),
         entry.inFlight >= concurrencyLimit
       {
-        let slot = await waitForConcurrencySlot(
+        let slot = try await waitForConcurrencySlot(
           modelID: model.id, timeoutNanos: remainingNanos(until: deadline))
         switch slot {
         case .retry:
@@ -1273,7 +1391,7 @@ public actor ModelRouter {
         case .powerPaused(let reason):
           throw RouteError.powerPaused(reason: reason)
         }
-        guard case .loaded(let refreshed)? = routes[model.id] else {
+        guard case .loaded(let refreshed)? = routes[model.id], refreshed.loadID == loading.id else {
           throw RouteError.backendLaunchFailed(modelID: model.id)
         }
         entry = refreshed
@@ -1291,6 +1409,7 @@ public actor ModelRouter {
       )
       entry.inFlight = 1
       routes[model.id] = .loaded(entry)
+      if releasedModels.removeValue(forKey: model.id) != nil { restoreCount += 1 }
       if kind == .embedding {
         server.applyPowerThrottle(wireThrottleLevel(currentThrottleLevel))
       }
@@ -1326,6 +1445,90 @@ public actor ModelRouter {
     }
     removeRoute(modelID: modelID)
     return true
+  }
+}
+
+// MARK: - ModelRouter
+
+extension ModelRouter {
+  public struct WeightStatus: Sendable {
+    public let released: Bool
+    public let restoring: Bool
+    public let restores: Int
+    public let restoreFailures: Int
+    public let releasedIDs: [String]
+    public let loading: Int
+    public let running: Int
+    public let queued: Int
+    public let paused: Bool
+  }
+
+  public func weightStatus() -> WeightStatus {
+    pruneStoppedServers()
+    var loading = 0
+    var running = 0
+    for state in routes.values {
+      switch state {
+      case .loading: loading += 1
+      case .loaded(let entry): running += entry.inFlight
+      }
+    }
+    let ids = releasedModels.keys.sorted()
+    return WeightStatus(
+      released: !ids.isEmpty,
+      restoring: ids.contains { pendingRoutes[$0] != nil },
+      restores: restoreCount,
+      restoreFailures: restoreFailures,
+      releasedIDs: ids,
+      loading: loading,
+      running: running,
+      queued: concurrencyWaiters.values.reduce(0) { $0 + $1.count },
+      paused: powerHalted
+    )
+  }
+
+  /// Check all routes before stopping any server. Explicit release includes pinned models.
+  public func releaseIdleWeights() -> WeightStatus? {
+    guard !Task.isCancelled else { return nil }
+    let status = weightStatus()
+    guard !Task.isCancelled, !status.paused, status.loading == 0, status.running == 0,
+      status.queued == 0,
+      draining.isEmpty, pendingRoutes.isEmpty
+    else { return nil }
+    for (id, state) in routes {
+      if case .loaded(let entry) = state { release(id, entry: entry) }
+    }
+    return weightStatus()
+  }
+
+  public func releaseIfIdle(modelID: String, lastUsed: Date) -> Bool {
+    guard !Task.isCancelled, !powerHalted, !draining.contains(modelID),
+      pendingRoutes[modelID] == nil,
+      concurrencyWaiters[modelID] == nil, case .loaded(let entry) = routes[modelID],
+      entry.inFlight == 0, entry.lastUsed == lastUsed, !entry.loadConfig.isPinned,
+      entry.server.isRunning
+    else { return false }
+    release(modelID, entry: entry)
+    return true
+  }
+
+  private func release(_ modelID: String, entry: LoadedEntry) {
+    releasedModels[modelID] = ReleasedModel(
+      kind: entry.kind, config: entry.loadConfig, loadID: entry.loadID)
+    unload(modelID: modelID, disposition: .released)
+  }
+
+  private func resolvedConfig(_ id: String, kind: RouteKind, requested: ModelLoadConfig?)
+    -> ModelLoadConfig
+  {
+    if let requested { return requested.normalized(for: loadConfigKind(kind)) }
+    guard let saved = releasedModels[id], saved.kind == kind else { return .default }
+    return saved.config
+  }
+
+  private func finishAdmission(_ modelID: String) {
+    guard let count = pendingRoutes[modelID] else { return }
+    pendingRoutes[modelID] = count == 1 ? nil : count - 1
   }
 }
 

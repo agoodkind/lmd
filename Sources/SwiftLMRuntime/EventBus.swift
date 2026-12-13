@@ -53,6 +53,13 @@ public struct BrokerEvent: Sendable, Hashable, Codable {
         message: "spawned \(kind.rawValue) model=\(modelID)",
         ts: ts
       )
+    case let .modelReleased(modelID, kind):
+      self.init(
+        kind: .modelUnloaded,
+        model: modelID,
+        message: "released \(kind.rawValue) model=\(modelID)",
+        ts: ts
+      )
     case .modelUnloaded(let modelID, let kind):
       self.init(
         kind: .modelUnloaded,
