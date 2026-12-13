@@ -1373,10 +1373,10 @@ index 0000000000000000000000000000000000000000..2519faf5f2502b8520b9e6e8fd76e88d
 +}
 diff --git a/Sources/SwiftLM/ReplyGeneration.swift b/Sources/SwiftLM/ReplyGeneration.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..c5c616f0d7a1032ebf4247a2d47920defa66be4a
+index 0000000000000000000000000000000000000000..de94411a8368d4ce7006e4df479313b42173232b
 --- /dev/null
 +++ b/Sources/SwiftLM/ReplyGeneration.swift
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,90 @@
 +//
 +//  ReplyGeneration.swift
 +//  SwiftLM
@@ -1397,16 +1397,15 @@ index 0000000000000000000000000000000000000000..c5c616f0d7a1032ebf4247a2d47920de
 +    init(
 +        input: LMInput, cache: [KVCache], parameters: GenerateParameters,
 +        context: ModelContext, components: GenerationComponents,
++        handler: ChatTokenLoopHandler? = nil,
 +        recurrent: RecurrentReply? = nil, state: LMOutput.State? = nil
 +    ) throws {
 +        let iterator = try TokenIterator(
 +            input: input, model: context.model, cache: cache,
 +            state: state, parameters: parameters, components: components)
-+        let base = TextToolTokenLoopHandler(
-+            tokenizer: context.tokenizer,
-+            stopStrings: context.configuration.effectiveStopStrings,
-+            format: context.configuration.toolCallFormat ?? .json,
-+            toolCallPolicy: parameters.toolCallPolicy,
++        let base = handler ?? makeChatTokenLoopHandler(
++            tokenizer: context.tokenizer, configuration: context.configuration,
++            tools: nil, toolCallPolicy: parameters.toolCallPolicy,
 +            textProgress: parameters.textProgress)
 +        let result = OSAllocatedUnfairLock(initialState: [Int]())
 +        let run = generateLoopTask(
@@ -1430,7 +1429,7 @@ index 0000000000000000000000000000000000000000..c5c616f0d7a1032ebf4247a2d47920de
 +    private struct Recorder: TokenLoopHandler {
 +        typealias Output = Generation
 +
-+        var base: TextToolTokenLoopHandler
++        var base: ChatTokenLoopHandler
 +        let result: OSAllocatedUnfairLock<[Int]>
 +        let recurrent: RecurrentReply?
 +        var tokens: [Int] = []
@@ -1595,10 +1594,10 @@ index 0000000000000000000000000000000000000000..81c08cb96afb229c78d8afc6b895dbb7
 +}
 diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..f42742b6e8ab98c85300d54e292e9161e19827b7
+index 0000000000000000000000000000000000000000..e51ffe3aa3557d4a6a5494bc5b8a60694e33045a
 --- /dev/null
 +++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,536 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import Foundation
@@ -1663,8 +1662,9 @@ index 0000000000000000000000000000000000000000..f42742b6e8ab98c85300d54e292e9161
 +        let parameters = GenerateParameters(maxTokens: 2, quantizedKVStart: 2, kvScheme: "turbo3", temperature: 0)
 +        let tokens = [1, 2, 3, 4]
 +        var layers = [KVCache]()
-+        let stream = try MLXLMCommon.generate(
++        let stream = try chatGenerateStream(
 +            input: LMInput(tokens: MLXArray(tokens)), parameters: parameters, context: context,
++            enableThinking: true, thinkingPreOpened: true,
 +            onAutoregressivePrefill: { layers = $0 })
 +        var completed: GenerateCompletionInfo?
 +        for await event in stream {

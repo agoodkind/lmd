@@ -44,12 +44,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "55161869b9c866892a812e757112d6fb4df85663",
+        "expected_tree": "65dcab37dc5d5d8df76071a6fae6c8454b816851",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "7782ce4a18b9f7087e2683ed5e12b288f75fe6cd",
+      "expected_tree": "7449e3c452630c84d5a34d816bf9bd3112ea0e58",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -58,28 +58,28 @@
         },
         {
           "path": "mlx-swift-lm/0002-generation.patch",
-          "sha256": "b98ee51afd52d62e0a14f8d9f1c81e9667a5eba0ee927a7fe772ae4401ebfc78",
-          "expected_tree": "a7710d826bd4431af3af93473c7c3dc3381d5154"
+          "sha256": "623ed6833e6dc72a8bd0504590203392901ff490437606a8aa217aa239bda39c",
+          "expected_tree": "53c92e164d93db8537c354e40b4d77022538b30f"
         },
         {
           "path": "mlx-swift-lm/0003-gguf.patch",
           "sha256": "39bd696b4691b9fdfe5f382644f5acddee603816721d8a1bc288c28559a4be06",
-          "expected_tree": "1f328ab292e6a31ae00765aa772202ca1236dd56"
+          "expected_tree": "bf00d14ea568552ebc751eb248c7bf41e91a27e6"
         },
         {
           "path": "mlx-swift-lm/0004-qwen4.patch",
           "sha256": "b6e7de95331b1f0fbd25acb6fc01a741db427061eddaccfc2c2a23aa9de8ca59",
-          "expected_tree": "6bad75034eec6302fcd7e142880feac48bf3a13f"
+          "expected_tree": "ed12af53497af2d34c7bda0c7c540a89ed44d71e"
         },
         {
           "path": "mlx-swift-lm/0005-ranking.patch",
           "sha256": "f5f6699a93561dea1ea26e6afd7ac274b63f91731d22b9264549a67f4601fe05",
-          "expected_tree": "4ed18af7441d6c54a1b20dbbcbfd00f3d372d61c"
+          "expected_tree": "8dffe83880575cea1fcf958ee3a8d48e6d4bf8be"
         },
         {
           "path": "mlx-swift-lm/0006-vision.patch",
           "sha256": "304efd59c99c7f3c69ced1e8c6b547988238e4231670bb1821d8bff1b52bf89b",
-          "expected_tree": "7782ce4a18b9f7087e2683ed5e12b288f75fe6cd"
+          "expected_tree": "7449e3c452630c84d5a34d816bf9bd3112ea0e58"
         }
       ],
       "profiles": []
@@ -87,64 +87,64 @@
     {
       "repository": "agoodkind/SwiftLM",
       "upstream_repository": "SharpAI/SwiftLM",
-      "upstream_commit": "22f619101d75711e0ff7c6d247ef0de536e34470",
-      "archive_sha256": "8f046795acbbf01f7ff27d8e46de82b12f20ad9006409efcdcdd041595a3fda7",
+      "upstream_commit": "839844b4cfa546f9aa734587111e01937e8295d3",
+      "archive_sha256": "9fdfe90f0c0775ce2e75a19a4323b113b23c150f89635229934d5c8997e1b1b1",
       "archive_gitlinks": {
         "mlx-swift": "584b4226edccaf2bf24f55fa959314e4cb31038f",
-        "mlx-swift-lm": "d99ccfa86c8ef516c299df16a5fc498ac85f00a5"
+        "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "84dcea6a515e2a139938ad1fbe819d9071012ec2",
+        "expected_tree": "c9408284c92c8c6670fae5a784d7dc3c7e2c014d",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "1373111480045ee48ece76524e95bf70013fd217",
+      "expected_tree": "97ab18e4b6f7a7d349d968107a997a07533d6b85",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
-          "sha256": "e46dc75379e64b55c8d801cb7ae56db5a970719c3a4cecdc7e54be142fc466be",
-          "expected_tree": "15cd564f8fb4b58b3ca5a5567036eb859b908300"
+          "sha256": "082939d27ed00ec134209e16aa3efe40abda0cb14ca31eabd676d1ed144e0aa7",
+          "expected_tree": "fe0bd668f98a1e52ed5991c933619ea4297c6192"
         },
         {
           "path": "SwiftLM/0002-batching.patch",
           "sha256": "d13180a7a9fcb3e766e7b6723ad8ecb55ee271c6d7c990b64f08e151223740bb",
-          "expected_tree": "48b5300cd2ea57627d881360d81ede5947c2d599"
+          "expected_tree": "e8a96dc2684e02f39f359a65114f02a351382dcb"
         },
         {
           "path": "SwiftLM/0003-coreml.patch",
           "sha256": "059a27d331c5e2a247219f1c513e35f4e6c2153088fd4b65cc31834a17b3dc18",
-          "expected_tree": "1435664680f6accf9ff0f69a05b9953da21db997"
+          "expected_tree": "59749598da178fce6e8aefbff60a0ada496a2b16"
         },
         {
           "path": "SwiftLM/0004-dflash.patch",
           "sha256": "4ac9ff78ca39bf0388a17728133780aabf91997594261b3bf01f439547a2e886",
-          "expected_tree": "c3b42fda98b3ea6b712542e76657e2abba423727"
+          "expected_tree": "da02d82db52b38cf0369b53413d64d28a8373631"
         },
         {
           "path": "SwiftLM/0005-guided.patch",
           "sha256": "bb69357a5fa7eca8217622c6cec7dfb129a4844658c92182f96f7ba556e491dc",
-          "expected_tree": "98b15cbd3efc4deb80a4a91e0975b53b89a25349"
+          "expected_tree": "954f5b759348413a3fab798b65fccd403ec4b2bb"
         },
         {
           "path": "SwiftLM/0006-prompt-cache.patch",
-          "sha256": "5e9723fe6ff699ec202229652874788a72bc2b768883aa4858195c886a1e340a",
-          "expected_tree": "5af65ef7b824e66a473c09602c1237063a5b3684"
+          "sha256": "174909b254c227b6306d27b85a47295868681583a178d96e2f2e38bedc3dd8e0",
+          "expected_tree": "9d5e6e40ccefe967875e68ae720951e83aaf3f65"
         },
         {
           "path": "SwiftLM/0007-scoring.patch",
           "sha256": "a91c3581b2a1054565e8ea158096f362a95337a9fb7e6851b19ffa1347ba6069",
-          "expected_tree": "b8eaf310e733f0589761a31b36ae2cfeb59cf8cc"
+          "expected_tree": "8dd6b9b8ddfadfde87351dc26a4737ce8095b014"
         },
         {
           "path": "SwiftLM/0008-serving.patch",
-          "sha256": "3f3ebd2671f24acc58a6141967b9ce35fc5c242d64672622f6d7329864646849",
-          "expected_tree": "7f5014d82bf923910f25a5dfe9e7ebcef0afd021"
+          "sha256": "56e4e9daefb28036f19c637baabdb0377e68d84f7e3c400d87bdb81a480ed09a",
+          "expected_tree": "d96a590765195649d205e61d05393e0172ce2d7a"
         },
         {
           "path": "SwiftLM/0009-speech.patch",
           "sha256": "ee75b61a57188823423c1dd516001a100124b5a3e5e1879547a958d7f41e9ee8",
-          "expected_tree": "1373111480045ee48ece76524e95bf70013fd217"
+          "expected_tree": "97ab18e4b6f7a7d349d968107a997a07533d6b85"
         }
       ],
       "profiles": []
