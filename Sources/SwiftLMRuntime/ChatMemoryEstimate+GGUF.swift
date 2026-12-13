@@ -32,10 +32,11 @@ extension ChatMemoryEstimate {
     }
     let pageSize = Int64(getpagesize())
     let padding = try allocatorPadding(info.decodedBufferSizes, pageSize: pageSize)
-    let casts = info.outputCastBufferSizes
-    let output = try sum(
-      casts.reduce(Int64(0)) { try sum($0, $1) },
-      allocatorPadding(casts, pageSize: pageSize))
+    func castBytes(_ sizes: [Int64]) throws -> Int64 {
+      try sum(
+        sizes.reduce(Int64(0)) { try sum($0, $1) },
+        allocatorPadding(sizes, pageSize: pageSize))
+    }
     let image = try imageWorkspace(
       vision: info.visionConfiguration,
       processor: info.processorConfiguration,
@@ -48,7 +49,8 @@ extension ChatMemoryEstimate {
       gguf: GGUFWorkspace(
         float32Attention: info.float32Attention,
         float32Output: info.float32Output,
-        outputCasts: output,
+        outputCasts: castBytes(info.outputCastBufferSizes),
+        layerCasts: castBytes(info.layerCastBufferSizes),
         image: image),
       options: options,
       draftBytes: draftBytes,
@@ -61,6 +63,7 @@ extension ChatMemoryEstimate {
     let float32Attention: Bool
     let float32Output: Bool
     let outputCasts: Int64
+    let layerCasts: Int64
     let image: ImageWorkspace?
   }
 

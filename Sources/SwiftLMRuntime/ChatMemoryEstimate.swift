@@ -18,6 +18,9 @@ private let log = AppLogger.logger(category: "ChatMemoryEstimate")
 public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
   public let modelBytes: Int64
   public let allocatorPaddingBytes: Int64?
+  /// Each slot can allocate these temporary GGUF buffers during a forward pass.
+  public let outputCastBytes: Int64?
+  public let layerCastBytes: Int64?
   public let draftBytes: Int64
   public let cacheBytes: Int64
   public let draftCacheBytes: Int64
@@ -40,24 +43,14 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     case draftCacheBytes = "draft_cache_bytes"
     case isLowerBound = "is_lower_bound"
     case kvBits = "kv_bits"
+    case layerCastBytes = "layer_cast_bytes"
     case modelBytes = "model_bytes"
+    case outputCastBytes = "output_cast_bytes"
     case parallel
     case prefillBytes = "prefill_bytes"
     case promptSnapshotBytes = "prompt_snapshot_bytes"
     case historySnapshotBytes = "history_snapshot_bytes"
     case totalBytes = "total_bytes"
-  }
-
-  public enum EstimationError: Error, Equatable, CustomStringConvertible, Sendable {
-    case invalid(String)
-    case unsupported(String)
-
-    public var description: String {
-      switch self {
-      case .invalid(let reason): "Invalid chat memory estimate input. \(reason)"
-      case .unsupported(let reason): "Unsupported chat memory estimate. \(reason)"
-      }
-    }
   }
 
   /// Supply activeTokens for a request with unbounded history. Without a token count,
@@ -109,9 +102,6 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     }
     let target = try Model.read(metadata)
     let dflash = options?.speculation == .dflash2
-    if dflash, !target.isQwen4 {
-      throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
-    }
     let bits = try target.precision(
       requested: kvBits, bounded: contextLength != nil, dflash: dflash, gguf: gguf)
     let length = contextLength ?? activeTokens
@@ -146,6 +136,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     return ChatMemoryEstimate(
       modelBytes: modelBytes,
       allocatorPaddingBytes: allocatorPaddingBytes,
+      outputCastBytes: gguf?.outputCasts,
+      layerCastBytes: gguf?.layerCasts,
       draftBytes: draftBytes,
       cacheBytes: targetCache,
       draftCacheBytes: draftCache,
@@ -165,6 +157,15 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
 // MARK: - Model configuration
 
 extension ChatMemoryEstimate {
+  private struct Discriminator: Decodable {
+    let modelType: String
+  }
+
+  private struct Envelope: Decodable {
+    let architectures: [String]?
+    let textConfig: Model?
+  }
+
   private struct Model: Decodable {
     let modelType: String
     let dtype: String?
@@ -201,15 +202,6 @@ extension ChatMemoryEstimate {
 
     struct Drafter: Decodable {
       let targetLayerIds: [Int64]
-    }
-
-    private struct Discriminator: Decodable {
-      let modelType: String
-    }
-
-    private struct Envelope: Decodable {
-      let architectures: [String]?
-      let textConfig: Model?
     }
 
     private static let qwen35 = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"]
@@ -278,6 +270,9 @@ extension ChatMemoryEstimate {
 
     func precision(requested: Int?, bounded: Bool, dflash: Bool, gguf: GGUFWorkspace?) throws -> Int
     {
+      if dflash, !isQwen4 {
+        throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
+      }
       let native = try Int(elementBytes(gguf: gguf) * Limits.bitsPerByte)
       guard let requested, requested != native else { return native }
       guard Limits.affineBits.contains(requested) else {
@@ -444,7 +439,9 @@ extension ChatMemoryEstimate {
     private func workspace(
       length: Int64, history: Int64, bytes: Int64, layout: Layout, gguf: GGUFWorkspace?
     ) throws -> Int64 {
-      let residual = try product(length, hiddenSize, hcCount ?? 1, bytes)
+      // Metal retains input buffers until each command finishes. Budget one set
+      // of layer casts per forward pass, including overlap with the output projection.
+      let live = try sum(gguf?.layerCasts ?? 0, product(length, hiddenSize, hcCount ?? 1, bytes))
       let queryHeads = try product(numAttentionHeads, isQwen4 || isQwen35 ? Limits.pair : 1)
       let fullWidth = try product(sum(queryHeads, product(Limits.pair, heads)), dimension)
       let width = max(layout.linearWidth, layout.attention > 0 ? fullWidth : 0)
@@ -452,7 +449,7 @@ extension ChatMemoryEstimate {
       let outputBytes = gguf?.float32Output == true ? Limits.floatBytes : bytes
       let logits = try sum(product(length, vocabSize, outputBytes), gguf?.outputCasts ?? 0)
       let feedForward = try product(length, feedForwardWidth(), bytes)
-      guard isQwen4 else { return try sum(residual, max(projections, logits, feedForward)) }
+      guard isQwen4 else { return try sum(live, max(projections, logits, feedForward)) }
       guard let indexerCompressRatio, indexerCompressRatio > 0, let indexerNHeads,
         indexerNHeads > 0,
         let indexerBudget, indexerBudget > 0
@@ -471,7 +468,7 @@ extension ChatMemoryEstimate {
           : product(length, history)
         attention = try sum(projections, max(scores, selection))
       }
-      return try sum(residual, max(logits, attention))
+      return try sum(live, max(logits, attention))
     }
 
     func draftCosts(tokens: Int64, step: Int64, bounded: Bool, dflash: Bool) throws -> Costs {

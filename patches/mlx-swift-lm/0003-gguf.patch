@@ -1790,10 +1790,10 @@ index 0000000000000000000000000000000000000000..c98d909763973e1e27733df119ea6a6b
 +}
 diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac39ecb6439f3eb51474320d3a2dc6a777d8c3b1
+index 0000000000000000000000000000000000000000..1d0bb8b8a6df992c206b9698bceb68662da8ff41
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFModelInfo.swift
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,278 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import Foundation
@@ -1823,6 +1823,7 @@ index 0000000000000000000000000000000000000000..ac39ecb6439f3eb51474320d3a2dc6a7
 +    public private(set) var float32Attention = false
 +    public private(set) var float32Output = false
 +    public private(set) var outputCastBufferSizes: [Int64] = []
++    public private(set) var layerCastBufferSizes: [Int64] = []
 +
 +    public static func inspect(url: URL, includeVision: Bool = true) throws -> Self {
 +        let text = try GGUFCheckpoint(url: url)
@@ -1841,20 +1842,53 @@ index 0000000000000000000000000000000000000000..ac39ecb6439f3eb51474320d3a2dc6a7
 +        info.float32Attention = (0 ..< info.layers).allSatisfy {
 +            tensors["blk.\($0).attn_norm.weight"]?.storage == .f32
 +        }
++        info.layerCastBufferSizes = try info.layerCasts(tensors)
 +        if tensors["output_norm.weight"]?.storage == .f32,
 +            let output = tensors["output.weight"] ?? tensors["token_embd.weight"]
 +        {
 +            info.float32Output = true
-+            info.outputCastBufferSizes = try info.outputCasts(output)
++            info.outputCastBufferSizes = try Self.projectionCasts(output)
 +        }
 +        return info
 +    }
 +
-+    private func outputCasts(_ tensor: GGUFArchive.Tensor) throws -> [Int64] {
-+        let (elements, overflow) = Int64(vocabularySize).multipliedReportingOverflow(
-+            by: Int64(hiddenSize))
++    private func layerCasts(_ tensors: [String: GGUFArchive.Tensor]) throws -> [Int64] {
++        let attention = [
++            "attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv_gate", "attn_qkv",
++            "attn_gate", "ssm_beta_alpha", "ssm_beta", "ssm_alpha", "ssm_out",
++        ]
++        // Expert stacks use separate gather kernels. Only count dense and shared projections.
++        let feedForward = [
++            "ffn_gate", "ffn_up", "ffn_down", "ffn_gate_inp", "ffn_gate_shexp",
++            "ffn_up_shexp", "ffn_down_shexp",
++        ]
++        var buffers: [Int64] = []
++        for index in 0 ..< layers {
++            let prefix = "blk.\(index)."
++            var projections: [String] = []
++            if tensors[prefix + "attn_norm.weight"]?.storage == .f32 {
++                projections += attention
++            }
++            if tensors[prefix + "ffn_norm.weight"]?.storage == .f32
++                || tensors[prefix + "post_attention_norm.weight"]?.storage == .f32
++            {
++                projections += feedForward
++            }
++            for name in projections {
++                if let tensor = tensors[prefix + name + ".weight"] {
++                    buffers += try Self.projectionCasts(tensor)
++                }
++            }
++        }
++        return buffers
++    }
++
++    private static func projectionCasts(_ tensor: GGUFArchive.Tensor) throws -> [Int64] {
++        guard tensor.shape.count == 2 else { throw GGUFError("Expected a projection matrix.") }
++        let (elements, overflow) = Int64(tensor.shape[0]).multipliedReportingOverflow(
++            by: Int64(tensor.shape[1]))
 +        guard !overflow, elements <= Int64.max / 4 else {
-+            throw GGUFError("Vocabulary projection size overflow.")
++            throw GGUFError("Projection size overflow.")
 +        }
 +        if tensor.storage.affineBits != nil {
 +            // QuantizedMatmul converts the scale and bias for each 32-element group.
