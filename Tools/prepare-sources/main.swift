@@ -1,0 +1,256 @@
+#!/usr/bin/env swift
+//
+//  main.swift
+//  prepare-sources
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
+//  Copyright © 2026, all rights reserved.
+//
+
+import Foundation
+
+// SwiftPM resolves Tools/Package.swift against the root LMD package, which
+// depends on the local patched packages under Products/Patched/SwiftLM. This
+// script uses only the Swift standard toolchain so Make can prepare those local
+// packages before SwiftPM resolves the development tool package graph.
+#if canImport(CryptoKit)
+  import CryptoKit
+#endif
+
+struct Catalog: Decodable {
+  struct Patch: Decodable {
+    let path: String
+    let sha256: String
+    let expectedTree: String
+  }
+
+  struct Profile: Decodable {
+    let name: String
+    let patch: Patch
+  }
+
+  struct Submodule: Decodable {
+    let path: String
+    let upstreamRepository: String
+    let upstreamCommit: String
+    let archiveSha256: String
+  }
+
+  struct Source: Decodable {
+    let upstreamRepository: String
+    let upstreamCommit: String
+    let archiveSha256: String
+    let archiveGitlinks: [String: String]
+    let archiveSubmodules: [Submodule]?
+    let patches: [Patch]
+    let profiles: [Profile]
+    let buildProfile: String?
+    let buildPatch: Patch?
+  }
+
+  let sources: [Source]
+}
+
+// MARK: - Failure
+
+struct Failure: Error, CustomStringConvertible {
+  let description: String
+
+  init(_ message: String) { description = message }
+}
+
+// MARK: - Output
+
+enum Output {
+  static func info(_ message: String) {
+    FileHandle.standardOutput.write(Data((message + "\n").utf8))
+  }
+
+  static func error(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+  }
+}
+
+let files = FileManager.default
+let root = URL(fileURLWithPath: files.currentDirectoryPath)
+let patches = root.appendingPathComponent("patches")
+let products = root.appendingPathComponent("Products")
+let cache = products.appendingPathComponent("Archives")
+let destination = products.appendingPathComponent("Patched")
+
+@discardableResult
+func run(_ tool: String, _ arguments: [String], in directory: URL = root) throws -> String {
+  let task = Process()
+  task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+  task.arguments = [tool] + arguments
+  task.currentDirectoryURL = directory
+  if tool == "git" {
+    var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    task.environment = environment
+  }
+  let pipe = Pipe()
+  task.standardOutput = pipe
+  try task.run()
+  let data = pipe.fileHandleForReading.readDataToEndOfFile()
+  task.waitUntilExit()
+  guard task.terminationStatus == 0 else {
+    Output.error("dependency.command_failed tool=\(tool) status=\(task.terminationStatus)")
+    throw Failure("\(tool) \(arguments.joined(separator: " ")) failed in \(directory.path)")
+  }
+  guard let output = String(data: data, encoding: .utf8) else {
+    throw Failure("\(tool) returned invalid UTF-8.")
+  }
+  return output.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func digest(_ file: URL) throws -> String {
+  #if canImport(CryptoKit)
+    let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
+    return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+  #else
+    let output = try run("sha256sum", [file.path])
+    let hexLength = 64
+    return String(output.prefix(hexLength))
+  #endif
+}
+
+func verify(_ file: URL, _ expected: String) throws {
+  guard try digest(file) == expected else { throw Failure("SHA-256 mismatch for \(file.path)") }
+}
+
+func archive(repository: String, commit: String, sha256: String, scratch: URL) throws -> URL {
+  let file = cache.appendingPathComponent("\(commit).tar.gz")
+  if files.fileExists(atPath: file.path) {
+    try verify(file, sha256)
+    return file
+  }
+  Output.info("dependency.download repository=\(repository) commit=\(commit)")
+  let download = scratch.appendingPathComponent(file.lastPathComponent)
+  let url = "https://codeload.github.com/\(repository)/tar.gz/\(commit)"
+  let options = ["--fail", "--silent", "--show-error", "--retry", "2"]
+  try run("curl", options + ["--output", download.path, url])
+  try verify(download, sha256)
+  try files.moveItem(at: download, to: file)
+  return file
+}
+
+func replay(
+  _ source: Catalog.Source, series: [Catalog.Patch], scratch: URL, output: URL
+) throws {
+  let input = try archive(
+    repository: source.upstreamRepository,
+    commit: source.upstreamCommit,
+    sha256: source.archiveSha256,
+    scratch: scratch)
+  let directory = scratch.appendingPathComponent(source.upstreamCommit)
+  try files.createDirectory(at: directory, withIntermediateDirectories: false)
+  try run("tar", ["-xzf", input.path, "--strip-components=1"], in: directory)
+  for submodule in source.archiveSubmodules ?? [] {
+    let submoduleArchive = try archive(
+      repository: submodule.upstreamRepository,
+      commit: submodule.upstreamCommit,
+      sha256: submodule.archiveSha256,
+      scratch: scratch)
+    let submoduleDirectory = directory.appendingPathComponent(submodule.path)
+    try files.createDirectory(at: submoduleDirectory, withIntermediateDirectories: true)
+    try run("tar", ["-xzf", submoduleArchive.path, "--strip-components=1"], in: submoduleDirectory)
+  }
+  try run("git", ["init", "--quiet", "--object-format=sha1"], in: directory)
+  try run("git", ["add", "--force", "--all"], in: directory)
+  // GitHub source archives omit submodule commit entries. Restore each recorded
+  // gitlink in the temporary Git index before applying patches that modify or
+  // replace those submodule paths.
+  for (path, commit) in source.archiveGitlinks {
+    try run(
+      "git", ["update-index", "--add", "--cacheinfo", "160000,\(commit),\(path)"], in: directory)
+  }
+  for patch in series {
+    let path = patches.appendingPathComponent(patch.path)
+    try run("git", ["apply", "--cached", "--whitespace=nowarn", path.path], in: directory)
+    let tree = try run("git", ["write-tree"], in: directory)
+    guard tree == patch.expectedTree else {
+      throw Failure(
+        "Incorrect source tree after \(patch.path). Expected \(patch.expectedTree), got \(tree)")
+    }
+  }
+  try files.createDirectory(at: output, withIntermediateDirectories: true)
+  try run("git", ["checkout-index", "--all", "--prefix=\(output.path)/"], in: directory)
+}
+
+func selectedPatches(for source: Catalog.Source) throws -> [Catalog.Patch] {
+  var selected = source.patches
+  if let buildProfile = source.buildProfile {
+    guard let profile = source.profiles.first(where: { $0.name == buildProfile }) else {
+      throw Failure("Missing build profile \(buildProfile)")
+    }
+    selected.append(profile.patch)
+  }
+  if let patch = source.buildPatch { selected.append(patch) }
+  for patch in selected {
+    try verify(patches.appendingPathComponent(patch.path), patch.sha256)
+  }
+  return selected
+}
+
+func prepare() throws {
+  let manifest = patches.appendingPathComponent("manifest.json")
+  let decoder = JSONDecoder()
+  decoder.keyDecodingStrategy = .convertFromSnakeCase
+  let catalog = try decoder.decode(Catalog.self, from: Data(contentsOf: manifest))
+  let paths = ["SwiftLM/mlx-swift", "SwiftLM/mlx-swift-lm", "SwiftLM"]
+  let packages = ["ml-explore/mlx-swift", "ml-explore/mlx-swift-lm", "SharpAI/SwiftLM"]
+  guard catalog.sources.map(\.upstreamRepository) == packages else {
+    throw Failure("Expected mlx-swift, mlx-swift-lm and SwiftLM in the patch catalog.")
+  }
+  let series = try catalog.sources.map(selectedPatches)
+  let key =
+    try digest(manifest) + "\n"
+    + digest(root.appendingPathComponent("Tools/prepare-sources/main.swift"))
+  let stamp = destination.appendingPathComponent("inputs")
+  if files.fileExists(atPath: stamp.path), try String(contentsOf: stamp, encoding: .utf8) == key,
+    paths.allSatisfy({ path in
+      files.fileExists(atPath: destination.appendingPathComponent(path + "/Package.swift").path)
+    })
+  {
+    // Update the stamp file modification time when the inputs still match so Make
+    // skips preparation on subsequent builds after a checkout updates file timestamps.
+    try key.write(to: stamp, atomically: true, encoding: .utf8)
+    return
+  }
+  try files.createDirectory(at: cache, withIntermediateDirectories: true)
+  let scratch = products.appendingPathComponent("prepare-\(UUID().uuidString)")
+  try files.createDirectory(at: scratch, withIntermediateDirectories: false)
+  defer {
+    do {
+      try files.removeItem(at: scratch)
+    } catch {
+      Output.error("dependency.cleanup_failed path=\(scratch.path) error=\(error)")
+    }
+  }
+  let staged = scratch.appendingPathComponent("Patched")
+  let shortCommitLength = 7
+  for index in paths.indices.reversed() {
+    let label =
+      catalog.sources[index].buildProfile
+      ?? String(catalog.sources[index].upstreamCommit.prefix(shortCommitLength))
+    Output.info(
+      "dependency.prepare target=\(catalog.sources[index].upstreamRepository) ref=\(label)")
+    try replay(
+      catalog.sources[index],
+      series: series[index],
+      scratch: scratch,
+      output: staged.appendingPathComponent(paths[index]))
+  }
+  try key.write(to: staged.appendingPathComponent("inputs"), atomically: true, encoding: .utf8)
+  if files.fileExists(atPath: destination.path) { try files.removeItem(at: destination) }
+  try files.moveItem(at: staged, to: destination)
+}
+
+do {
+  try prepare()
+} catch {
+  Output.error("LMD dependency preparation failed: \(error)")
+  exit(1)
+}

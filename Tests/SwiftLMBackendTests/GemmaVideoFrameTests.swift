@@ -135,8 +135,8 @@ final class GemmaVideoFrameTests: XCTestCase {
       contentsOf: directory.appendingPathComponent("preprocessor_config.json"))
     let configuration = try JSONDecoder().decode(
       Gemma4ProcessorConfiguration.self, from: configData)
-    expect(configuration.boiTokenString) == "<start_of_image>"
-    expect(configuration.eoiTokenString) == "<end_of_image>"
+    expect(configuration.boiTokenId) == 255_999
+    expect(configuration.eoiTokenId) == 258_882
 
     let frameCount = 2
     let frames = (0..<frameCount).map { index in

@@ -1,33 +1,17 @@
-# bootstrap.mk obtains .make/scripts/swift-mk-bootstrap.sh and runs it. The helper
-# provisions the whole .make/ engine snapshot, swift.mk included, then owns every
-# later validation, reuse, and failure decision itself, so a policy change there
-# reaches every consumer on its next parse with no consumer-repo change. swift.mk
-# fetches the shared lint/format/periphery/osv configs and the selected modules as
-# part of that same snapshot, so this stub is the only file a consumer commits and
-# it rarely changes. Consumer Makefiles set their project commands and
-# SWIFT_MK_MODULES, then include this file.
-#
-# Embedded shell runs under bash (not make's default $(shell) sh) so the body can
-# follow the repo shell rules: set -euo pipefail, [[ ]], and full if/then/fi.
-
 SWIFT_MK_DEV_DIR ?=
 SWIFT_MK := .make/swift.mk
 SWIFT_MK_BASE_URL ?= https://raw.githubusercontent.com/agoodkind/swift-makefile/main
 SWIFT_MK_API_REPO ?= agoodkind/swift-makefile
 SWIFT_MK_API_REF ?= main
-# The same override swift.mk and the helper already read for the engine tarball.
-# Reused here rather than introduced fresh, so obtaining the helper below is
-# redirectable to a test server with the one variable that already exists for
-# exactly this purpose.
+# Environment, command-line, and override assignments keep source mode even for main.
+# A Makefile assignment pins only when its value differs from main.
+SWIFT_MK_API_REF_PINNED := $(if $(filter-out file default undefined automatic,$(origin SWIFT_MK_API_REF)),1,)
+# A build checkout must disable release selection during bootstrap as well as resolve.
+SWIFT_MK_BUILD_REPO ?=
 SWIFT_MK_CODELOAD_BASE ?= https://codeload.github.com
 
 SWIFT_MK_BOOTSTRAP := .make/scripts/swift-mk-bootstrap.sh
 
-# The block downloads the tarball for SWIFT_MK_API_REF because
-# SWIFT_MK_BASE_URL would select main for consumers pinned to another ref.
-# The block reuses a nonempty cached helper unless SWIFT_MK_DEV_DIR supplies
-# scripts/swift-mk-bootstrap.sh.
-# Every branch ends with chmod +x on .make/scripts/swift-mk-bootstrap.sh.
 define _swift_mk_get_bootstrap
 	set -euo pipefail; \
 	if [[ -n "$(SWIFT_MK_DEV_DIR)" && -f "$(SWIFT_MK_DEV_DIR)/scripts/swift-mk-bootstrap.sh" ]]; then \
@@ -51,15 +35,6 @@ define _swift_mk_get_bootstrap
 	chmod +x "$(SWIFT_MK_BOOTSTRAP)"
 endef
 
-# Print the trace header before any other work. This is a minimal self-contained
-# core: adopt an inherited TRACEPARENT (any well-formed one, normalized to flags
-# 01), then the canonical TRACE_ID/SPAN_ID pair, then the SWIFT_MK_TRACE_ID/
-# SWIFT_MK_SPAN_ID aliases, or mint a fresh id, so the consumer bootstrap needs no
-# fetch and works offline. The full trace logic (same precedence plus stricter
-# W3C validation) lives once in scripts/swift-mk-trace.sh, which swift.mk runs for
-# the engine build. Wrapped in a define so make treats the shell body literally,
-# not as make comments/parens. The log directory is absolutized so the header is
-# usable from any cwd.
 define swift_mk_trace_min
 $(shell /usr/bin/env bash -c 'set -euo pipefail; \
 	log_dir=".make/logs"; \
@@ -127,7 +102,6 @@ $(shell /usr/bin/env bash -c 'set -euo pipefail; \
 	fi; \
 	if [[ "$$prev" != "$$trace" ]]; then \
 		printf "%s\n" "$$trace" >"$$log_dir/.run"; \
-		printf "🔎 logs=%s trace_id=%s span_id=%s\n" "$$log_dir" "$$trace" "$$span" >&2; \
 	fi; \
 	printf "ok %s %s %s" "$$tp" "$$trace" "$$span"')
 endef
@@ -142,72 +116,19 @@ SWIFT_MK_SPAN_ID := $(SPAN_ID)
 export TRACEPARENT TRACE_ID SPAN_ID SWIFT_MK_TRACE_ID SWIFT_MK_SPAN_ID
 endif
 
-ifeq ($(strip $(SWIFT_MK_SKIP_FETCH)),1)
-$(if $(wildcard $(SWIFT_MK_BOOTSTRAP)),,$(error swift-makefile expected $(SWIFT_MK_BOOTSTRAP); rerun without SWIFT_MK_SKIP_FETCH))
+ifeq ($(strip $(_SWIFT_MK_PROVISIONED)),1)
+$(if $(wildcard $(SWIFT_MK_BOOTSTRAP)),,$(error swift-makefile expected $(SWIFT_MK_BOOTSTRAP); the engine snapshot is incomplete))
 else
 $(if $(filter ok,$(shell /usr/bin/env bash -c 'mkdir -p .make && $(call _swift_mk_get_bootstrap) && printf ok')),,$(error swift-makefile failed to obtain $(SWIFT_MK_BOOTSTRAP)))
 endif
 
-# In SWIFT_MK_DEV_DIR mode the helper's own main() returns immediately without
-# touching .make (a developer checkout is the source of truth, not a fetched
-# snapshot), so swift.mk itself is copied here directly, exactly as this file has
-# always done for dev-dir mode.
 ifneq ($(strip $(SWIFT_MK_DEV_DIR)),)
 $(if $(filter ok,$(shell mkdir -p .make && cp "$(SWIFT_MK_DEV_DIR)/swift.mk" "$(SWIFT_MK)" && printf ok)),,$(error swift-makefile failed to copy swift.mk from $(SWIFT_MK_DEV_DIR)))
 endif
 
-# The helper provisions the whole engine snapshot (swift.mk included outside
-# dev-dir mode) and owns validation, reuse, and failure from here on. A
-# successful run guarantees every required asset, including every selected
-# module, is already on disk, so SWIFT_MK_SKIP_FETCH is forced to 1 for the
-# include below: without it, swift.mk's own snapshot check would run this same
-# helper a second time and cost a second network round trip on an
-# already-warm parse.
-#
-# Every SWIFT_MK_* variable the helper reads is forwarded explicitly. That is
-# the six below, which is the complete set the helper references.
-#
-# SWIFT_MK_BASE_URL is deliberately not among them: the helper never reads it.
-# It belongs to swift.mk's own per-file fetch path. Forwarding a variable the
-# helper ignores would suggest it has an effect there.
-#
-# Make only auto-exports variables that came from the process environment, so a
-# consumer who sets one on the make command line, or with a plain assignment in
-# their own Makefile before this include, sets the Make variable without
-# exporting it. This file then acts on the value while the helper, which owns
-# every asset install, never sees it, and the two halves disagree about what the
-# user asked for.
-#
-# That split produced three distinct bugs in the go-makefile peer, so forward
-# the whole set rather than adding names one at a time as each is found:
-#
-#   SWIFT_MK_DEV_DIR       this file takes its dev branch while the helper
-#                          downloads upstream over the developer's own checkout,
-#                          so they build and lint against main believing they
-#                          are testing local edits
-#   SWIFT_MK_SKIP_FETCH    this file honors it while the helper fetches anyway,
-#                          so an air-gapped or pre-vendored build fails at parse
-#                          time, the exact case the flag exists to serve
-#   SWIFT_MK_CODELOAD_BASE the redirect is silently ineffective and the helper
-#                          reaches real codeload while appearing redirected, so
-#                          a test written that way passes against production
-#   SWIFT_MK_API_REPO      the helper falls back to its own defaults and fetches
-#   SWIFT_MK_API_REF       the wrong repository or ref's assets
-#
-# Adding a SWIFT_MK_* variable that the helper reads means adding it here too.
-# GITHUB_ACTIONS and GITHUB_RUN_ID ride along so the CI rule holds even when a
-# caller passes them as make variables rather than through the environment.
-$(if $(filter ok,$(shell SWIFT_MK_API_REPO="$(SWIFT_MK_API_REPO)" SWIFT_MK_API_REF="$(SWIFT_MK_API_REF)" SWIFT_MK_MODULES="$(SWIFT_MK_MODULES)" SWIFT_MK_CODELOAD_BASE="$(SWIFT_MK_CODELOAD_BASE)" SWIFT_MK_DEV_DIR="$(SWIFT_MK_DEV_DIR)" SWIFT_MK_SKIP_FETCH="$(SWIFT_MK_SKIP_FETCH)" GITHUB_ACTIONS="$(GITHUB_ACTIONS)" GITHUB_RUN_ID="$(GITHUB_RUN_ID)" bash "$(SWIFT_MK_BOOTSTRAP)" >&2 && printf ok)),,$(error swift-makefile failed to provision the engine snapshot))
-# Only in fetched mode. The helper returns immediately in dev-dir mode without
-# provisioning anything, because there the checkout is the source of truth and no
-# snapshot extract runs, so forcing skip-fetch here would leave swift.mk with no
-# way to populate the selected modules or the renamed configs: its
-# swift-mk-fetch-path fallback, which copies them out of SWIFT_MK_DEV_DIR, is
-# reachable only when skip-fetch is not 1. A dev-dir consumer would get swift.mk
-# and nothing else, which breaks the documented way to test an engine change in a
-# consumer before pushing it.
+$(if $(filter ok,$(shell SWIFT_MK_API_REPO="$(SWIFT_MK_API_REPO)" SWIFT_MK_API_REF="$(SWIFT_MK_API_REF)" SWIFT_MK_API_REF_PINNED="$(SWIFT_MK_API_REF_PINNED)" SWIFT_MK_BUILD_REPO="$(SWIFT_MK_BUILD_REPO)" SWIFT_MK_MODULES="$(SWIFT_MK_MODULES)" SWIFT_MK_CODELOAD_BASE="$(SWIFT_MK_CODELOAD_BASE)" SWIFT_MK_DEV_DIR="$(SWIFT_MK_DEV_DIR)" _SWIFT_MK_PROVISIONED="$(_SWIFT_MK_PROVISIONED)" GITHUB_ACTIONS="$(GITHUB_ACTIONS)" GITHUB_RUN_ID="$(GITHUB_RUN_ID)" bash "$(SWIFT_MK_BOOTSTRAP)" >&2 && printf ok)),,$(error swift-makefile failed to provision the engine snapshot))
 ifeq ($(strip $(SWIFT_MK_DEV_DIR)),)
-override SWIFT_MK_SKIP_FETCH := 1
+override _SWIFT_MK_PROVISIONED := 1
 endif
 
 -include $(SWIFT_MK)

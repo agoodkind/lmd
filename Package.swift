@@ -43,12 +43,8 @@ let package = Package(
     .package(url: "https://github.com/swift-server/swift-service-lifecycle.git", from: "2.6.0"),
     .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
     .package(url: "https://github.com/Quick/Nimble.git", from: "14.0.0"),
-    .package(
-      url: "https://github.com/agoodkind/mlx-swift-lm.git",
-      revision: "60054f77f91bc3e77c44950054dd6a9b53359352"),
-    .package(
-      url: "https://github.com/agoodkind/mlx-swift.git",
-      revision: "786724757aa480f049d3a913c59da7e0e61ad5dc"),
+    .package(path: "Products/Patched/SwiftLM/mlx-swift-lm"),
+    .package(path: "Products/Patched/SwiftLM/mlx-swift"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "0.9.0"),
     .package(
       url: "https://github.com/mattt/EventSource.git",

@@ -1,0 +1,36 @@
+name: Verify upstream archives
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  archives:
+    # The main branch ruleset requires this exact check name.
+    name: Verify recorded fork patches
+    runs-on: ubuntu-24.04
+    container: swift:6.3.2-noble@sha256:c4336909a71b2e69b884f4078cdf98c0cd081911632cb349ef72abc4cbed69fc
+    timeout-minutes: 15
+    steps:
+      - name: Refresh Ubuntu package metadata
+        run: apt-get update
+
+      - name: Install archive tools
+        run: apt-get install --yes --no-install-recommends curl git make
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Apply and verify the patches for each upstream archive
+        run: make -f Tools/prepare-sources/prepare.mk prepare-sources
+
+      # Confirm that Make skips source preparation when inputs have not changed,
+      # because other CI jobs do not test the incremental skip rule in prepare.mk.
+      - name: Verify that a repeat build skips source preparation
+        run: make -f Tools/prepare-sources/prepare.mk --question Products/Patched/inputs

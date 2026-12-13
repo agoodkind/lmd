@@ -13,6 +13,15 @@ import SwiftMkCore
 // MARK: - Build stamps
 
 extension DevTool {
+  var patchedSwiftLM: URL {
+    repoRoot.appendingPathComponent("Products/Patched/SwiftLM")
+  }
+
+  func dependencyStamp() throws -> String {
+    let inputs = repoRoot.appendingPathComponent("Products/Patched/inputs")
+    return try String(contentsOf: inputs, encoding: .utf8)
+  }
+
   func tuistStampURL() -> URL {
     repoRoot.appendingPathComponent("Tuist/.build/.tuist-generated-sha")
   }
@@ -61,6 +70,7 @@ extension DevTool {
 
   func tuistStampInputs() -> String? {
     let trackedFiles = [
+      "Products/Patched/inputs",
       "Tuist/Package.swift",
       "Tuist/Package.resolved",
       "Project.swift",
@@ -87,7 +97,8 @@ extension DevTool {
     }
     do {
       let data = try Data(contentsOf: resolvedURL)
-      return "tuist_resolved=\(sha256Hex(of: data))\nmetal=\(metalVersion)\n"
+      return try dependencyStamp()
+        + "\ntuist_resolved=\(sha256Hex(of: data))\nmetal=\(metalVersion)\n"
     } catch {
       Output.debug("metallib stamp missing Tuist/Package.resolved error=\(error)")
       return nil
@@ -121,7 +132,6 @@ extension DevTool {
   }
 
   func naxStampInputs(
-    kernelsDirectory: URL,
     deploymentTarget: String,
     presentSources: [String]
   ) -> String? {
@@ -130,24 +140,16 @@ extension DevTool {
       return nil
     }
     do {
-      let head = try runCaptured(
-        "git", ["-C", kernelsDirectory.path, "rev-parse", "HEAD"]
-      ).output.trimmingCharacters(in: .whitespacesAndNewlines)
-      let status = try runCaptured(
-        "git", ["-C", kernelsDirectory.path, "status", "--porcelain", "--", "."]
-      ).output.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !head.isEmpty, status.isEmpty else {
-        return nil
-      }
+      let inputs = try dependencyStamp()
       let kernelList = presentSources.sorted().joined(separator: ",")
       return [
-        "mlx-swift=\(head)",
+        "mlx-swift=\(inputs)",
         "deployment=\(deploymentTarget)",
         "metal=\(metalVersion)",
         "kernels=\(kernelList)",
       ].joined(separator: "\n") + "\n"
     } catch {
-      Output.debug("nax stamp git probe failed error=\(error)")
+      Output.debug("nax stamp input missing error=\(error)")
       return nil
     }
   }
