@@ -339,13 +339,10 @@ func runBenchFromConfig(
       say("  ▶ \(model.id) pending=\(pending) parallelism=\(config.parallelismPerModel)")
     case .cellStarted(let cell):
       say("    \(cell.promptFilename) [\(cell.variant.name)] started")
-    case let .cellFinished(cell, metrics, bytes):
-      let result = LMDBenchRunCommand.summary(cell: cell, metrics: metrics, bytes: bytes)
-      say("    \(cell.promptFilename)\(result)")
+    case .cellFinished, .modelFinished:
+      break
     case let .cellFailed(cell, error):
       say(" ✗ \(cell.promptFilename) [\(cell.variant.name)]: \(error)")
-    case let .modelFinished(model, metrics):
-      say("  \(model.id) \(metrics)")
     case let .runFinished(done, failed):
       say("done. completed=\(done) failed=\(failed)")
       log.notice(
@@ -354,6 +351,15 @@ func runBenchFromConfig(
     }
   }
   let orchestrator = BenchOrchestrator(config: config, backend: backend, events: report)
+  orchestrator.measurements = { measurement in
+    switch measurement {
+    case let .cellFinished(cell, metrics, bytes):
+      let result = LMDBenchRunCommand.summary(cell: cell, metrics: metrics, bytes: bytes)
+      say("    \(cell.promptFilename)\(result)")
+    case let .modelFinished(model, metrics):
+      say("  \(model.id) \(metrics)")
+    }
+  }
   let result = await orchestrator.run()
   if result.failed > 0 {
     throw ExitCode.failure

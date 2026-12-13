@@ -19,7 +19,7 @@ private let timeoutGrace: TimeInterval = 5
 
 // MARK: - BrokerBenchBackend
 
-public final class BrokerBenchBackend: BenchBackend, @unchecked Sendable {
+public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable {
   public enum ReferenceEngine: String, Codable, Sendable {
     case omlx
     case splash
@@ -109,6 +109,22 @@ public final class BrokerBenchBackend: BenchBackend, @unchecked Sendable {
   }
 
   public func runChat(
+    model: BenchModelSpec,
+    variant: BenchVariant,
+    systemPrompt: String,
+    userContent: String,
+    timeout: TimeInterval
+  ) async throws -> Data {
+    let result = try await runMeasuredChat(
+      model: model,
+      variant: variant,
+      systemPrompt: systemPrompt,
+      userContent: userContent,
+      timeout: timeout)
+    return result.response
+  }
+
+  public func runMeasuredChat(
     model: BenchModelSpec,
     variant: BenchVariant,
     systemPrompt: String,
