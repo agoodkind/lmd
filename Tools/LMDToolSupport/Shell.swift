@@ -103,18 +103,43 @@ public enum Shell {
     environment: [String: String] = [:]
   ) -> Int32 {
     Output.debug("Shell.runWritingOutput \(executable) \(arguments.joined(separator: " "))")
-    let captured = runCapturing(
-      executable,
-      arguments,
-      environment: environment,
-      forwardOutput: false,
-      timeoutSeconds: 0)
+    let fileURL = URL(fileURLWithPath: path)
+    FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+    let handle: FileHandle
     do {
-      try Data(captured.combined.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+      handle = try FileHandle(forWritingTo: fileURL)
     } catch {
-      Output.error("Shell.runWritingOutput write failed path=\(path) error=\(error)")
+      Output.error("Shell.runWritingOutput open failed path=\(path) error=\(error)")
+      return launchFailureStatus
     }
-    return captured.status
+    defer {
+      do {
+        try handle.close()
+      } catch {
+        Output.debug("Shell.runWritingOutput close failed path=\(path) error=\(error)")
+      }
+    }
+    var launchError: Error?
+    guard
+      let process = startWithRetry(
+        {
+          let process = Process()
+          process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+          process.arguments = [executable] + arguments
+          if let childEnv = mergedEnvironment(environment) {
+            process.environment = childEnv
+          }
+          process.standardOutput = handle
+          process.standardError = handle
+          return process
+        }, launchError: &launchError)
+    else {
+      let message = launchError.map { "\($0)" } ?? "Shell.runWritingOutput: launch failed"
+      Output.error(message)
+      return launchFailureStatus
+    }
+    process.waitUntilExit()
+    return process.terminationStatus
   }
 
   @discardableResult
