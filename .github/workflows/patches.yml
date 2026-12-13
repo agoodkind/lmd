@@ -44,10 +44,14 @@ defaults:
     working-directory: lmd
 
 jobs:
+  swift-image:
+    uses: agoodkind/swift-makefile/.github/workflows/_swift-image.yml@main
+
   portable:
     name: Verify recorded fork patches
+    needs: swift-image
     runs-on: ubuntu-24.04
-    container: swift:6.3.2-noble@sha256:c4336909a71b2e69b884f4078cdf98c0cd081911632cb349ef72abc4cbed69fc
+    container: ${{ needs.swift-image.outputs.image }}
     timeout-minutes: 60
     env:
       LMD_REF: ${{ inputs.lmd_ref || github.event.pull_request.head.sha || github.sha }}
