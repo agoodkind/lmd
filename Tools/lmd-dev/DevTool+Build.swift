@@ -48,6 +48,9 @@ extension DevTool {
       try buildMetallib(configuration: configuration)
       try buildNaxAotLibraries(configuration: configuration)
       try stageBuildArtifacts(products: productBinaries, configuration: configuration)
+      if configuration.lowercased() == "release", let stamp = currentReleaseBuildStamp() {
+        try writeStamp(stamp, to: releaseBuildStampURL())
+      }
     } else {
       try buildDecoupled(configuration: configuration)
     }
@@ -70,6 +73,9 @@ extension DevTool {
         try self.buildNaxAotLibraries(configuration: configuration)
         try self.stageBuildArtifacts(
           products: productBinaries, configuration: configuration)
+        if configuration.lowercased() == "release", let stamp = self.currentReleaseBuildStamp() {
+          try self.writeStamp(stamp, to: self.releaseBuildStampURL())
+        }
         return 0
       } catch {
         Output.error("lmd decoupled compile failed: \(error)")

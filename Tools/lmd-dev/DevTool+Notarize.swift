@@ -51,7 +51,11 @@ extension DevTool {
 
   func releaseCI(distDirectory: String = "dist") throws {
     Output.debug("releaseCI distDirectory=\(distDirectory)")
-    try build(configuration: "Release")
+    if hasCurrentReleaseBuild() {
+      try writeLine("  release: reusing current Release build")
+    } else {
+      try build(configuration: "Release")
+    }
     try signCI()
     let zipPath = try notarize(mode: .ci)
     let destinationDirectory = URL(

@@ -35,6 +35,46 @@ extension DevTool {
     output.appendingPathComponent(".nax-built-sha")
   }
 
+  func releaseBuildStampURL() -> URL {
+    releaseBuildDirectory().appendingPathComponent(".release-built-sha")
+  }
+
+  func currentReleaseBuildStamp() -> String? {
+    do {
+      let head = try runCaptured("git", ["rev-parse", "HEAD"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let status = try runCaptured("git", ["status", "--porcelain"]).output
+      let dependencies = try dependencyStamp()
+      let payload = "\(head)\n\(dependencies)\n\(status)"
+      return sha256Hex(of: Data(payload.utf8))
+    } catch {
+      Output.debug("release build stamp unavailable error=\(error)")
+      return nil
+    }
+  }
+
+  func hasCurrentReleaseBuild() -> Bool {
+    guard let expected = currentReleaseBuildStamp(),
+      readStamp(at: releaseBuildStampURL()) == expected
+    else {
+      return false
+    }
+    let requiredPaths =
+      productBinaries + [
+        "swiftlm/SwiftLM",
+        "swiftlm/default.metallib",
+        "default.metallib",
+        "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib",
+      ]
+    for relative in requiredPaths {
+      let path = releaseBuildDirectory().appendingPathComponent(relative).path
+      if !fileManager.fileExists(atPath: path) {
+        return false
+      }
+    }
+    return true
+  }
+
   func readStamp(at url: URL) -> String? {
     do {
       return try String(contentsOf: url, encoding: .utf8)

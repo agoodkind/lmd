@@ -463,7 +463,9 @@ extension DevTool {
   }
 
   /// The directory holding the ahead-of-time-compiled NAX metallibs.
+  /// Stored under `Products/Build/nax` rather than `Derived/nax` so `tuist generate`
+  /// cannot wipe compiled NAX libraries between `buildSwiftLM` and `buildNaxAotLibraries`.
   func naxLibraryDirectory() -> URL {
-    repoRoot.appendingPathComponent("Derived/nax")
+    repoRoot.appendingPathComponent("Products/Build/nax")
   }
 }
