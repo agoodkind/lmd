@@ -44,14 +44,24 @@ private struct BenchModelSpecDTO: Decodable {
   let max_input_bytes_override: Int?  // swiftlint:disable:this identifier_name
 }
 
-// swift-format-ignore: AlwaysUseLowerCamelCase
-// Field names mirror the snake_case keys in the bench config JSON verbatim.
+// MARK: - BenchVariantDTO
+
 private struct BenchVariantDTO: Decodable {
   let name: String
-  let prompt_glob: String  // swiftlint:disable:this identifier_name
-  let max_input_bytes: Int?  // swiftlint:disable:this identifier_name
-  let max_tokens: Int?  // swiftlint:disable:this identifier_name
+  let promptGlob: String
+  let maxInputBytes: Int?
+  let maxTokens: Int?
   let thinking: Bool?
+  let endToken: BenchVariant.EndToken?
+
+  enum CodingKeys: String, CodingKey {
+    case endToken = "ignore_eos"
+    case maxInputBytes = "max_input_bytes"
+    case maxTokens = "max_tokens"
+    case name
+    case promptGlob = "prompt_glob"
+    case thinking
+  }
 }
 
 // MARK: - Public loader
@@ -96,10 +106,11 @@ public func loadBenchConfig(fromJSON data: Data) throws -> BenchConfig {
     variants: dto.variants.map { v in
       BenchVariant(
         name: v.name,
-        promptGlob: v.prompt_glob,
-        maxInputBytes: v.max_input_bytes ?? 300_000,
-        maxTokens: v.max_tokens ?? 8_192,
-        thinking: v.thinking ?? false
+        promptGlob: v.promptGlob,
+        maxInputBytes: v.maxInputBytes ?? BenchVariant.defaultMaxInputBytes,
+        maxTokens: v.maxTokens ?? BenchVariant.defaultMaxTokens,
+        thinking: v.thinking ?? false,
+        endToken: v.endToken
       )
     },
     skipExisting: dto.skip_existing ?? true,

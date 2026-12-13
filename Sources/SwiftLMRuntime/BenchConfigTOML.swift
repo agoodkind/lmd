@@ -270,9 +270,10 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
     BenchVariant(
       name: try requireString(tbl, "name"),
       promptGlob: try requireString(tbl, "prompt_glob"),
-      maxInputBytes: optionalInt(tbl, "max_input_bytes") ?? 300_000,
-      maxTokens: optionalInt(tbl, "max_tokens") ?? 8_192,
-      thinking: optionalBool(tbl, "thinking") ?? false
+      maxInputBytes: optionalInt(tbl, "max_input_bytes") ?? BenchVariant.defaultMaxInputBytes,
+      maxTokens: optionalInt(tbl, "max_tokens") ?? BenchVariant.defaultMaxTokens,
+      thinking: optionalBool(tbl, "thinking") ?? false,
+      endToken: try endTokenPolicy(tbl)
     )
   }
 
@@ -294,6 +295,15 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
 }
 
 // MARK: - Table access helpers
+
+private func endTokenPolicy(_ table: [String: TOMLValue]) throws -> BenchVariant.EndToken? {
+  guard let value = table["ignore_eos"] else { return nil }
+  guard case .bool(let ignore) = value else {
+    throw BenchConfigTOMLError.typeMismatch(
+      key: "ignore_eos", expected: "bool", got: value.typeName)
+  }
+  return ignore ? .ignore : .stop
+}
 
 private func requireString(_ tbl: [String: TOMLValue], _ key: String) throws -> String {
   guard let v = tbl[key] else {

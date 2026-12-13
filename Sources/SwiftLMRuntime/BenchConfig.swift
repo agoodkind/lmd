@@ -27,6 +27,24 @@ private let log = AppLogger.logger(category: "BenchConfig")
 /// Example: `review` variant uses the `review-*.txt` prompts with strict
 /// JSON response-format; `chat` variant uses `chat-*.txt` free-form.
 public struct BenchVariant: Sendable, Equatable {
+  public static let defaultMaxInputBytes = 300_000
+  public static let defaultMaxTokens = 8_192
+
+  /// Omit the policy to inherit the model profile's end-of-sequence behavior.
+  public enum EndToken: Codable, Sendable {
+    case ignore
+    case stop
+
+    public init(from decoder: Decoder) throws {
+      self = try decoder.singleValueContainer().decode(Bool.self) ? .ignore : .stop
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var value = encoder.singleValueContainer()
+      try value.encode(self == .ignore)
+    }
+  }
+
   /// Short identifier used in the result filenames.
   public let name: String
   /// Glob applied under `promptsDir` to pick prompts. `review-*.txt`, etc.
@@ -37,19 +55,22 @@ public struct BenchVariant: Sendable, Equatable {
   public let maxTokens: Int
   /// Enable SwiftLM's `--thinking` flag for this variant.
   public let thinking: Bool
+  public let endToken: EndToken?
 
   public init(
     name: String,
     promptGlob: String,
-    maxInputBytes: Int = 300_000,
-    maxTokens: Int = 8_192,
-    thinking: Bool = false
+    maxInputBytes: Int = BenchVariant.defaultMaxInputBytes,
+    maxTokens: Int = BenchVariant.defaultMaxTokens,
+    thinking: Bool = false,
+    endToken: EndToken? = nil
   ) {
     self.name = name
     self.promptGlob = promptGlob
     self.maxInputBytes = maxInputBytes
     self.maxTokens = maxTokens
     self.thinking = thinking
+    self.endToken = endToken
   }
 }
 
@@ -181,10 +202,16 @@ public struct BenchCell: Sendable, Equatable {
     self.promptFilename = promptFilename
   }
 
-  /// Result JSON path for this cell. `<resultsDir>/<modelSlug>/<promptStem>.json`.
+  /// Explicit end-token policies keep separate results for the same prompt.
   public func resultPath(under resultsDir: String) -> String {
     let modelSlug = BenchCell.sanitize(model.id)
     let stem = (promptFilename as NSString).deletingPathExtension
+    if let endToken = variant.endToken {
+      let name = BenchCell.sanitize(variant.name)
+      let cap = model.maxTokensOverride ?? variant.maxTokens
+      let directory = "\(name)-ignore_eos-\(endToken == .ignore)-\(cap)"
+      return "\(resultsDir)/\(modelSlug)/\(directory)/\(stem).json"
+    }
     return "\(resultsDir)/\(modelSlug)/\(stem).json"
   }
 
