@@ -1,0 +1,1789 @@
+diff --git a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
+index 98485afe3761c1ec6ec65c78f3528729f9d904a2..e99c55548b3de987724c3f8dd90235bd05d6ab96 100644
+--- a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
++++ b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
+@@ -84,6 +84,7 @@ public enum GuidedGenerationLoop {
+     ///   - prefill: Prompt prefill parameters (step size, chunking strategy,
+     ///     progress callback). Defaults to a 512-token step with balanced
+     ///     chunking.
++    ///   - firstEmission: Reports the cumulative token count just before the first nonempty text delta.
+     ///   - emit: Callback for each text delta. Return `false` to stop.
+     /// - Returns: Total number of tokens generated (including FF tokens).
+     /// - Throws: `GuidedGenerationError.incompleteOutput` if maxTokens is
+@@ -110,6 +111,7 @@ public enum GuidedGenerationLoop {
+         logitProcessor: (any LogitProcessor)? = nil,
+         logitSampler: (any LogitSampler)? = nil,
+         prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
++        firstEmission: (@Sendable (Int) -> Void)? = nil,
+         emit: (String) -> Bool
+     ) throws -> Int {
+         let model = context.model
+@@ -195,6 +197,12 @@ public enum GuidedGenerationLoop {
+         let startInstant = clock.now
+         var accumulatedText = ""
+ 
++        func emitText(_ text: String, generated: Int) -> Bool {
++            if accumulatedText.isEmpty && !text.isEmpty { firstEmission?(generated) }
++            accumulatedText += text
++            return emit(text)
++        }
++
+         // Logit dimension is constant across the generation; capture once so the
+         // grammar-mask array can be built outside applyMaskAndSample.
+         let logitDim = logits.shape[logits.ndim - 1]
+@@ -341,12 +349,9 @@ public enum GuidedGenerationLoop {
+             // Yield the sampled token
+             detokenizer.append(token: tokenId)
+             processor?.didEmit(token: tokenId)
+-            if let text = detokenizer.next() {
+-                accumulatedText += text
+-                if !emit(text) {
+-                    consumerStopped = true
+-                    break
+-                }
++            if let text = detokenizer.next(), !emitText(text, generated: tokenCount + 1) {
++                consumerStopped = true
++                break
+             }
+             tokenCount += 1
+ 
+@@ -397,13 +402,10 @@ public enum GuidedGenerationLoop {
+                     diagnosticSink?.recordFastForwardToken(Int(ffToken))
+                     detokenizer.append(token: Int(ffToken))
+                     processor?.didEmit(token: Int(ffToken))
+-                    if let text = detokenizer.next() {
+-                        accumulatedText += text
+-                        if !emit(text) {
+-                            consumerStopped = true
+-                            shouldStopAfterFF = true
+-                            break
+-                        }
++                    if let text = detokenizer.next(), !emitText(text, generated: tokenCount + 1) {
++                        consumerStopped = true
++                        shouldStopAfterFF = true
++                        break
+                     }
+                     tokenCount += 1
+                 }
+@@ -478,8 +480,7 @@ public enum GuidedGenerationLoop {
+         }
+ 
+         if !consumerStopped, let text = detokenizer.finish(), !text.isEmpty {
+-            accumulatedText += text
+-            _ = emit(text)
++            _ = emitText(text, generated: tokenCount)
+         }
+ 
+         if diagnosticLog {
+@@ -542,7 +543,7 @@ public enum GuidedGenerationLoop {
+         return stopTokenIDs
+     }
+ 
+-    /// Apply a *prebuilt* grammar mask and optional bias to logits, then argmax.
++    /// Apply the grammar mask and optional bias before sampling.
+     ///
+     /// The mask is built once per token in the eval loop's overlap window (see
+     /// `buildMaskArray`) and passed in here, so this runs no `bitmaskToMLXArray`
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+index 4e52221a10e821c41f1f9164817e0c4c43d4cf26..be5f22f546b88fbe772af6a3aa7039efd748349e 100644
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -272,6 +272,13 @@ public struct GenerateParameters: Sendable {
+     /// The logits that ``logProbabilities`` reports. See ``LogProbabilitySource``.
+     public var logProbabilitySource: LogProbabilitySource = .processed
+ 
++    /// Exclude these token IDs from this request's draws without modifying the model or prompt.
++    /// IDs outside the vocabulary are ignored. Leave at least one token available.
++    public var suppressedTokenIDs: Set<Int> = []
++
++    /// Apply temperature before min-p, top-k and nucleus sampling, with full request history.
++    public var useServerSampling: Bool = false
++
+     /// Optional seed for reproducible sampling. When set, the sampler's RNG
+     /// (`TopPSampler` / `CategoricalSampler`) is seeded deterministically, so
+     /// the same `(seed, prompt, parameters)` produces the same sampled
+@@ -304,6 +311,12 @@ public struct GenerateParameters: Sendable {
+     /// Request-level controls for block-diffusion generation.
+     public var diffusion: BlockDiffusionParameters = .init()
+ 
++    /// Each iterator starts with its own copy of the configured reasoning counter.
++    public var reasoningCounter: ReasoningTokenCounter?
++
++    /// Optional observer for clients that stop as soon as decoded text matches a delimiter.
++    public var textProgress: TextTokenProgress?
++
+     public init(
+         maxTokens: Int? = nil,
+         maxKVSize: Int? = nil,
+@@ -326,7 +339,8 @@ public struct GenerateParameters: Sendable {
+         frequencyContextSize: Int = 20,
+         prefill: PrefillParameters = .init(),
+         seed: UInt64? = nil,
+-        toolCallPolicy: ToolCallPolicy = .init()
++        toolCallPolicy: ToolCallPolicy = .init(),
++        suppressedTokenIDs: Set<Int> = []
+     ) {
+         self.maxTokens = maxTokens
+         self.maxKVSize = maxKVSize
+@@ -350,6 +364,7 @@ public struct GenerateParameters: Sendable {
+         self.prefill = prefill
+         self.seed = seed
+         self.toolCallPolicy = toolCallPolicy
++        self.suppressedTokenIDs = suppressedTokenIDs
+     }
+ 
+     /// Creates generation parameters with request-level block-diffusion controls.
+@@ -439,21 +454,37 @@ public struct GenerateParameters: Sendable {
+     }
+ 
+     public func sampler() -> LogitSampler {
++        let base = baseSampler()
++        guard !suppressedTokenIDs.isEmpty,
++            let suppressor = SuppressTokensProcessor(tokenIds: suppressedTokenIDs)
++        else { return base }
++        return SuppressTokensSampler(base: base, suppressor: suppressor)
++    }
++
++    private func baseSampler() -> LogitSampler {
+         let usesTopP = topP > 0 && topP < 1
+         let usesTopK = topK > 0
+         let usesMinP = minP > 0
+ 
+-        if temperature == 0 {
++        if temperature == 0 || (useServerSampling && (topK == 1 || minP == 1)) {
+             return ArgMaxSampler()
+         } else if usesTopP || usesTopK || usesMinP {
+             return TopPSampler(
+-                temperature: temperature, topP: topP, topK: topK, minP: minP, seed: seed)
++                temperature: temperature, topP: topP, topK: topK, minP: minP, seed: seed,
++                useServerSampling: useServerSampling)
+         } else {
+             return CategoricalSampler(temperature: temperature, seed: seed)
+         }
+     }
+ 
+     public func processor() -> LogitProcessor? {
++        if useServerSampling {
++            let repetition = repetitionPenalty ?? 1
++            let presence = presencePenalty ?? 0
++            let frequency = frequencyPenalty ?? 0
++            guard repetition != 1 || presence != 0 || frequency != 0 else { return nil }
++            return ServerPenalties(repetition: repetition, presence: presence, frequency: frequency)
++        }
+         let repetitionContext: RepetitionContext?
+         if let repetitionPenalty, repetitionPenalty != 0, repetitionContextSize > 0 {
+             repetitionContext = RepetitionContext(
+@@ -550,12 +581,15 @@ public struct TopPSampler: LogitDistributionSampler {
+     let minP: MLXArray?
+     let negInf: MLXArray
+     let randomState: MLXRandom.RandomState
++    let useServerSampling: Bool
++    var drawScale: MLXArray { useServerSampling ? MLXArray(Float(1)) : 1 / temp }
+ 
+     public init(
+         temperature: Float, topP: Float = 1.0, topK: Int = 0, minP: Float = 0.0,
+-        seed: UInt64? = nil
++        seed: UInt64? = nil, useServerSampling: Bool = false
+     ) {
+         self.temp = MLXArray(temperature)
++        self.useServerSampling = useServerSampling
+         if topP > 0 && topP < 1 {
+             self.topP = MLXArray(topP)
+         } else {
+@@ -579,17 +613,28 @@ public struct TopPSampler: LogitDistributionSampler {
+     }
+ 
+     fileprivate func sample(logProbabilities: MLXArray) -> MLXArray {
++        draw(filtered(logProbabilities))
++    }
++
++    fileprivate func draw(_ scores: MLXArray) -> MLXArray {
+         withRandomState(randomState) {
+-            categorical(filtered(logProbabilities) * (1 / temp))
++            categorical(scores * drawScale)
+         }
+     }
+ 
+     public func logProbabilities(logits: MLXArray) -> MLXArray {
+-        logSoftmax(filtered(logSoftmax(logits.asType(.float32))) * (1 / temp))
++        logSoftmax(filtered(logSoftmax(logits.asType(.float32))) * drawScale)
+     }
+ 
+     /// The log probabilities with the filtered tokens at `-inf`.
+-    private func filtered(_ logProbabilities: MLXArray) -> MLXArray {
++    fileprivate func filtered(_ logProbabilities: MLXArray) -> MLXArray {
++        if useServerSampling {
++            var scores = logProbabilities.asType(.float32) / temp
++            if let minP { scores = applyMinP(scores, minP: minP) }
++            if let topK { scores = applyTopK(scores, topK: topK) }
++            if let topP { scores = applyTopP(logSoftmax(scores), topP: topP) }
++            return scores
++        }
+         var logprobs = logProbabilities
+ 
+         // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
+@@ -611,6 +656,12 @@ public struct TopPSampler: LogitDistributionSampler {
+         let sortedIndices = argSort(logprobs, axis: -1)
+         let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
+         let sortedProbs = exp(sortedLogprobs)
++        if useServerSampling {
++            // Exclusive mass above each candidate keeps the largest token even for tiny top-p.
++            let preceding = cumsum(sortedProbs, axis: -1, reverse: true, inclusive: false)
++            let filtered = MLX.where(preceding .< topP, sortedLogprobs, negInf)
++            return putAlong(logprobs, sortedIndices, values: filtered, axis: -1)
++        }
+         let cumulativeProbs = cumsum(sortedProbs, axis: -1)
+ 
+         // Mask low-probability tail in sorted order, scatter back to original vocab order.
+@@ -634,7 +685,7 @@ public struct TopPSampler: LogitDistributionSampler {
+         guard topK < vocabularySize else { return logprobs }
+         // O(V) partition on negated logprobs so top-k land at [0, topK).
+         // Indices at [topK, V) are the tokens to mask out.
+-        let maskIndices = argPartition(-logprobs, kth: topK - 1, axis: -1)[0..., topK...]
++        let maskIndices = argPartition(-logprobs, kth: topK - 1, axis: -1)[.ellipsis, topK...]
+         return putAlong(logprobs, maskIndices, values: negInf, axis: -1)
+     }
+ }
+@@ -662,6 +713,94 @@ public struct CategoricalSampler: LogitDistributionSampler {
+     }
+ }
+ 
++extension LogitSampler {
++    private var verificationSampler: LogitSampler {
++        (self as? SuppressTokensSampler)?.base ?? self
++    }
++
++    private func verificationScores(_ logits: MLXArray) -> MLXArray {
++        let scores = (self as? SuppressTokensSampler)?.suppressor.process(logits: logits) ?? logits
++        if let sampler = verificationSampler as? TopPSampler {
++            return sampler.filtered(LogProbabilityDistribution(logits: scores).values)
++        }
++        return scores
++    }
++
++    /// Keep the exact filtered scores that produced each proposal.
++    fileprivate func sampleForVerification(_ logits: inout MLXArray) -> MLXArray {
++        logits = verificationScores(logits)
++        let sampler = verificationSampler
++        if let filtered = sampler as? TopPSampler { return filtered.draw(logits) }
++        return sampler.sample(logits: logits)
++    }
++
++    /// A verifier row predicts the next token after the preceding draft tokens.
++    fileprivate func verify(
++        logits: MLXArray, start: Int, proposals: [MLXArray], draftScores: [MLXArray],
++        processor: inout LogitProcessor?, pending: inout [Int]
++    ) -> (accepted: Int, next: MLXArray, processed: MLXArray) {
++        let count = proposals.count
++        let rows: MLXArray
++        (processor as? ServerPenalties)?.prepare(vocabularySize: logits.dim(-1))
++        if var history = processor?.copy() {
++            var processed = [MLXArray]()
++            for index in 0 ... count {
++                let row = logits[0..., start + index, 0...]
++                processed.append(history.process(logits: row))
++                if index < count { history.didSample(token: proposals[index]) }
++            }
++            rows = concatenated(processed)
++        } else {
++            rows = logits[0..., start..., 0...].squeezed(axis: 0)
++        }
++
++        let candidates = concatenated(proposals)
++        let accepted: Int
++        let next: MLXArray
++        if let sampling = verificationRandomness {
++            let scores = verificationScores(rows[..<count])
++            let target = MLX.softmax((scores * sampling.scale).asType(.float32), axis: -1)
++            let draft = MLX.softmax(
++                (concatenated(draftScores) * sampling.scale).asType(.float32), axis: -1)
++            let indices = candidates[0..., .newAxis]
++            let targetMass = takeAlong(target, indices, axis: -1)
++            let draftMass = takeAlong(draft, indices, axis: -1)
++            let draws = MLXRandom.uniform(Float(0) ..< 1, [count, 1], key: sampling.state)
++            let rejected = logicalAnd(draftMass .> targetMass, draws * draftMass .>= targetMass)
++            accepted = rejected.asArray(Bool.self).firstIndex(of: true) ?? count
++            if accepted < count {
++                // Categorical accepts unnormalized log weights. Exact zeros stay at negative infinity.
++                let row = accepted ... accepted
++                let residual = MLX.maximum(target[row] - draft[row], MLXArray(0.0))
++                next = MLXRandom.categorical(MLX.log(residual), key: sampling.state)
++            } else {
++                next = sample(logits: rows[count...])
++            }
++        } else {
++            let greedy = sample(logits: rows)
++            let mismatch = greedy[..<count] .!= candidates
++            accepted = mismatch.asArray(Bool.self).firstIndex(of: true) ?? count
++            next = greedy[accepted ... accepted]
++        }
++
++        if accepted > 0 {
++            pending.append(contentsOf: candidates[..<accepted].asArray(Int.self))
++            for proposal in proposals.prefix(accepted) { processor?.didSample(token: proposal) }
++        }
++        processor?.didSample(token: next)
++        pending.append(next.item(Int.self))
++        return (accepted, next, rows)
++    }
++
++    private var verificationRandomness: (state: MLXRandom.RandomState, scale: MLXArray)? {
++        switch verificationSampler {
++        case let sampler as TopPSampler: return (sampler.randomState, sampler.drawScale)
++        case let sampler as CategoricalSampler: return (sampler.randomState, 1 / sampler.temp)
++        default: return nil
++        }
++    }
++}
++
+ /// GPU-resident ring buffer of recent token IDs.
+ ///
+ /// Shared by penalty processors to avoid duplicating ring buffer logic.
+@@ -922,6 +1061,8 @@ public protocol TokenIteratorProtocol: Sequence, IteratorProtocol where Element
+     var tokenCount: Int { get }
+     var promptPrefillTime: TimeInterval { get }
+     var state: LMOutput.State? { get }
++    var acceptedDraftTokens: Int { get }
++    var totalDraftTokens: Int { get }
+     var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? { get }
+     var lastLogProbabilities: DeferredTokenLogProbabilities? { get }
+     var evictedTokenCount: Int { get }
+@@ -939,6 +1080,10 @@ protocol GenerationFinalizingTokenIterator: TokenIteratorProtocol {
+ }
+ 
+ extension TokenIteratorProtocol {
++    public var acceptedDraftTokens: Int {
++        speculativeDecodingTelemetry?.acceptedDraftTokenCount ?? 0
++    }
++    public var totalDraftTokens: Int { speculativeDecodingTelemetry?.draftTokenCount ?? 0 }
+     public var state: LMOutput.State? { nil }
+     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? { nil }
+     public var lastLogProbabilities: DeferredTokenLogProbabilities? { nil }
+@@ -1074,8 +1219,10 @@ public struct DeferredTokenLogProbabilities {
+                 topTokenIDs.asArray(Int32.self),
+                 topLogProbabilityValues.asArray(Float.self)
+             )
+-            .map { token, logProbability in
+-                GenerateTokenLogProbability(token: Int(token), logProbability: logProbability)
++            .compactMap { token, logProbability in
++                guard logProbability.isFinite else { return nil }
++                return GenerateTokenLogProbability(
++                    token: Int(token), logProbability: logProbability)
+             }
+         } else {
+             materializedTopLogProbabilities = []
+@@ -1183,8 +1330,11 @@ public struct TokenIterator: TokenIteratorProtocol {
+         KVCacheTree.leaves(in: cache).map(\.cache.evictedTokenCount).max() ?? 0
+     }
+ 
++    private var reasoningCounter: ReasoningTokenCounter?
++
+     public var reasoningTokenCount: Int? {
+-        (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
++        reasoningCounter?.count
++            ?? (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
+     }
+ 
+     var kvCachePlan: KVCachePlan { cacheStorage.plan }
+@@ -1267,6 +1417,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+         self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
+         self.logProbabilitySource = parameters.logProbabilitySource
+         self.maxTokens = parameters.maxTokens
++        self.reasoningCounter = parameters.reasoningCounter
+ 
+         self.promptPrefillTime = try measure {
+             try prepare(
+@@ -1418,7 +1569,16 @@ public struct TokenIterator: TokenIteratorProtocol {
+     mutating func convertToToken(logits: MLXArray) -> MLXArray {
+         // process the logits (one hot array of possible tokens)
+         let modelLogits = logits[0..., -1, 0...]
+-        let logits = processor?.process(logits: modelLogits) ?? modelLogits
++        var logits = processor?.process(logits: modelLogits) ?? modelLogits
++
++        // Normalize and sample the same masked distribution, including custom iterator samplers.
++        let sampler: LogitSampler
++        if let masked = self.sampler as? SuppressTokensSampler {
++            logits = masked.suppressor.process(logits: logits)
++            sampler = masked.base
++        } else {
++            sampler = self.sampler
++        }
+ 
+         // Filtered sampling already normalizes logits, so reuse that distribution.
+         let y: MLXArray
+@@ -1509,6 +1669,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+     }
+ 
+     public mutating func recordEmittedToken(_ token: Int) {
++        reasoningCounter?.record(token)
+         processor?.didEmit(token: token)
+     }
+ }
+@@ -1613,11 +1774,15 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+         KVCacheTree.leaves(in: mainCache).map(\.cache.evictedTokenCount).max() ?? 0
+     }
+ 
++    private var reasoningCounter: ReasoningTokenCounter?
++
+     public var reasoningTokenCount: Int? {
+-        (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
++        reasoningCounter?.count
++            ?? (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
+     }
+ 
+     public mutating func recordEmittedToken(_ token: Int) {
++        reasoningCounter?.record(token)
+         processor?.didEmit(token: token)
+     }
+ 
+@@ -1726,6 +1891,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
+ 
+         self.maxTokens = parameters.maxTokens
++        self.reasoningCounter = parameters.reasoningCounter
+         self.numDraftTokens = numDraftTokens
+ 
+         self.promptPrefillTime = try measure {
+@@ -1831,6 +1997,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+         // Draft generation: autoregressive loop with draft model
+         var draftProcessor = processor?.copy()  // Copy to discard later
+         var draftTokens = [MLXArray]()
++        var draftScores = [MLXArray]()
+         var draftState: LMOutput.State?
+         for _ in 0 ..< numDraft {
+             let draftResult = draftModel(
+@@ -1839,7 +2006,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+             draftState = draftResult.state
+             var draftLogits = draftResult.logits[0..., -1, 0...]
+             draftLogits = draftProcessor?.process(logits: draftLogits) ?? draftLogits
+-            let draftToken = sampler.sample(logits: draftLogits)
++            let draftToken = sampler.sampleForVerification(&draftLogits)
++            draftScores.append(draftLogits)
+             draftProcessor?.didSample(token: draftToken)
+             asyncEval(draftToken)
+             draftTokens.append(draftToken)
+@@ -1861,51 +2029,17 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+         let modelLogits = mainLogits[0..., verifyStart..., 0...].squeezed(axis: 0)
+         state = mainResult.state
+ 
+-        let mainTokens: MLXArray
+-        let verifyLogits: MLXArray
+-        if var verifyProcessor = processor?.copy() {
+-            // Process each position sequentially so that the processor sees tokens sampled at earlier positions
+-            var sampled = [MLXArray]()
+-            var processed = [MLXArray]()
+-            for i in 0 ..< (numDraft + 1) {
+-                var logits = mainLogits[0..., verifyStart + i, 0...]
+-                logits = verifyProcessor.process(logits: logits)
+-                let token = sampler.sample(logits: logits)
+-                verifyProcessor.didSample(token: token)
+-                sampled.append(token)
+-                processed.append(logits)
+-            }
+-            mainTokens = concatenated(sampled)
+-            verifyLogits = concatenated(processed)
+-        } else {
+-            // Batch-sample all verify tokens from main model in one operation
+-            verifyLogits = modelLogits
+-            mainTokens = sampler.sample(logits: verifyLogits)
+-        }
+-
+-        // Compare and accept proposed tokens
+-        eval(mainTokens, draftTokens)
+-        let mainTokensList = mainTokens.asArray(Int.self)
+-        let draftTokensList = concatenated(draftTokens).asArray(Int.self)
+-        var accepted = 0
+-        for i in 0 ..< numDraft {
+-            guard mainTokensList[i] == draftTokensList[i] else {
+-                break
+-            }
+-
+-            processor?.didSample(token: draftTokens[i])
+-            pendingTokens.append(mainTokensList[i])
+-            accepted += 1
++        let (accepted, finalToken, verified) = sampler.verify(
++            logits: mainLogits, start: verifyStart, proposals: draftTokens,
++            draftScores: draftScores, processor: &processor, pending: &pendingTokens)
++        if logProbabilityTopK != nil {
++            let emitted = concatenated(Array(draftTokens.prefix(accepted)) + [finalToken])
++            let rows = verified[0 ... accepted]
++            let processed = (sampler as? SuppressTokensSampler)?.suppressor.process(logits: rows)
++                ?? rows
++            recordLogProbabilities(
++                of: [emitted], model: [modelLogits[0 ... accepted]], processed: [processed])
+         }
+-
+-        // Always emit the main model's token at position `accepted`
+-        // (either the correction token or the bonus token if all drafts matched)
+-        let finalToken = mainTokens[accepted ... accepted]
+-        processor?.didSample(token: finalToken)
+-        pendingTokens.append(mainTokensList[accepted])
+-        recordLogProbabilities(
+-            of: [mainTokens[0 ... accepted]], model: [modelLogits[0 ... accepted]],
+-            processed: [verifyLogits[0 ... accepted]])
+         mainCommittedPendingTokenCount = accepted
+         // When every draft is accepted the draft cache still trails the main
+         // cache by one accepted token; `draftY` carries that token into the
+@@ -2435,7 +2569,7 @@ public func generate(
+ /// * Important: if the stream is terminated early (e.g. break from the loop) computation will continue
+ /// using the model, parameters, KVCache, etc. for some time (typically a few ms).  This is typically OK for
+ /// one-shot calls, but for "chat session" type calls consider using
+-/// ``generateTask(promptTokenCount:modelConfiguration:tokenizer:iterator:wiredMemoryTicket:tools:toolCallPolicy:reasoningPrimedInside:)``
++/// ``generateTask(promptTokenCount:modelConfiguration:tokenizer:iterator:wiredMemoryTicket:tools:toolCallPolicy:textProgress:reasoningPrimedInside:)``
+ /// so that the end of the generation task can be observed.
+ ///
+ /// - Parameters:
+@@ -2492,7 +2626,8 @@ public func generate(
+     parameters: GenerateParameters, context: ModelContext,
+     components: GenerationComponents = .init(),
+     wiredMemoryTicket: WiredMemoryTicket? = nil,
+-    tools: [[String: any Sendable]]? = nil
++    tools: [[String: any Sendable]]? = nil,
++    onAutoregressivePrefill: (([KVCache]) -> Void)? = nil
+ ) throws -> AsyncStream<Generation> {
+     // Read the prompt before the iterator queues its prefill, which this would wait for.
+     let reasoningPrimedInside = promptPrimesReasoning(
+@@ -2509,6 +2644,7 @@ public func generate(
+             wiredMemoryTicket: wiredMemoryTicket,
+             tools: tools,
+             toolCallPolicy: parameters.toolCallPolicy,
++            textProgress: parameters.textProgress,
+             reasoningPrimedInside: reasoningPrimedInside)
+         return stream
+     }
+@@ -2516,6 +2652,8 @@ public func generate(
+     let iterator = try TokenIterator(
+         input: input, model: context.model, cache: cache, state: state,
+         parameters: parameters, components: components)
++    // Compression can replace whole layers. The generator mutates these references during decode.
++    onAutoregressivePrefill?(iterator.cache)
+     let (stream, _) = generateTask(
+         promptTokenCount: input.text.tokens.size,
+         modelConfiguration: context.configuration,
+@@ -2524,6 +2662,7 @@ public func generate(
+         wiredMemoryTicket: wiredMemoryTicket,
+         tools: tools,
+         toolCallPolicy: parameters.toolCallPolicy,
++        textProgress: parameters.textProgress,
+         reasoningPrimedInside: reasoningPrimedInside)
+     return stream
+ }
+@@ -2632,6 +2771,7 @@ public func generate(
+             format: context.configuration.toolCallFormat ?? .json,
+             tools: tools,
+             toolCallPolicy: parameters.toolCallPolicy,
++            textProgress: parameters.textProgress,
+             reasoning: context.configuration.reasoningConfig.map {
+                 (config: $0, primedInside: reasoningPrimedInside)
+             }
+@@ -2693,6 +2833,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
+     wiredMemoryTicket: WiredMemoryTicket? = nil,
+     tools: [[String: any Sendable]]? = nil,
+     toolCallPolicy: ToolCallPolicy = .init(),
++    textProgress: TextTokenProgress? = nil,
+     reasoningPrimedInside: Bool = false
+ ) -> (AsyncStream<Generation>, Task<Void, Never>) {
+     generateLoopTask(
+@@ -2707,6 +2848,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
+             format: modelConfiguration.toolCallFormat ?? .json,
+             tools: tools,
+             toolCallPolicy: toolCallPolicy,
++            textProgress: textProgress,
+             reasoning: modelConfiguration.reasoningConfig.map {
+                 (config: $0, primedInside: reasoningPrimedInside)
+             }
+@@ -2994,6 +3136,7 @@ public func generate(
+             format: context.configuration.toolCallFormat ?? .json,
+             tools: tools,
+             toolCallPolicy: parameters.toolCallPolicy,
++            textProgress: parameters.textProgress,
+             reasoning: context.configuration.reasoningConfig.map {
+                 (config: $0, primedInside: reasoningPrimedInside)
+             }
+@@ -3406,6 +3549,7 @@ private func generateLoopTask<
+             let generateTime = now - start
+ 
+             let mtpStats = iterator as? MTPStatsCollecting
++            let recordsDrafts = iterator is MTPTokenIterator || iterator.speculativeDecodingTelemetry != nil
+             let reasoningTokenCount = iterator.reasoningTokenCount.map {
+                 Swift.min(Swift.max($0, 0), tokenCount)
+             }
+@@ -3418,8 +3562,10 @@ private func generateLoopTask<
+                 promptTime: promptTime + iterator.promptPrefillTime,
+                 generationTime: generateTime,
+                 stopReason: stopReason ?? .cancelled,
+-                proposedDraftTokens: mtpStats?.proposedDraftTokens,
+-                acceptedDraftTokens: mtpStats?.acceptedDraftTokens,
++                proposedDraftTokens: mtpStats?.proposedDraftTokens
++                    ?? (recordsDrafts ? iterator.totalDraftTokens : nil),
++                acceptedDraftTokens: mtpStats?.acceptedDraftTokens
++                    ?? (recordsDrafts ? iterator.acceptedDraftTokens : nil),
+                 passthroughReason: mtpStats?.passthroughReason,
+                 speculativeDecodingTelemetry: iterator.speculativeDecodingTelemetry
+             )
+@@ -3509,10 +3655,10 @@ public struct GenerateCompletionInfo: Sendable {
+     /// Context tokens no longer retained by at least one rotating attention cache.
+     public let evictedTokenCount: Int
+ 
+-    /// Tokens emitted inside the reasoning span when a thinking budget was configured.
++    /// Tokens emitted inside the reasoning span when generation tracks reasoning tokens.
+     public let reasoningTokenCount: Int?
+ 
+-    /// Generated tokens outside the reasoning span when a thinking budget was configured.
++    /// Generated tokens outside the reasoning span when generation tracks reasoning tokens.
+     public let answerTokenCount: Int?
+ 
+     /// The time interval (in seconds) taken to process the input prompt.
+@@ -3528,6 +3674,7 @@ public struct GenerateCompletionInfo: Sendable {
+     /// in this stream, or nil for non-MTP iterators. Sourced from the
+     /// iterator's ``MTPStatsCollecting`` conformance when present.
+     public let proposedDraftTokens: Int?
++    public var totalDraftTokens: Int { proposedDraftTokens ?? 0 }
+ 
+     /// Total tokens accepted by the target across all speculation rounds in
+     /// this stream, or nil for non-MTP iterators. The acceptance rate is
+@@ -3819,7 +3966,220 @@ public enum TokenGeneration: Sendable {
+     }
+ }
+ 
+-/// Compatibility entry point for callers requesting Multi-Token Prediction generation.
++public struct MTPTokenIterator: TokenIteratorProtocol {
++
++    var y: LMInput.Text
++    let model: any MTPLanguageModel
++
++    public var state: LMOutput.State?
++    var cache: [KVCache]
++    var mtpCaches: [[KVCache]]
++    let quantizeKVCache: (inout [KVCache]) -> Void
++
++    var processor: LogitProcessor?
++    let sampler: LogitSampler
++
++    public var tokenCount = 0
++    public let maxTokens: Int?
++    private var reasoningCounter: ReasoningTokenCounter?
++
++    public var reasoningTokenCount: Int? { reasoningCounter?.count }
++
++    public mutating func recordEmittedToken(_ token: Int) {
++        reasoningCounter?.record(token)
++        processor?.didEmit(token: token)
++    }
++
++    let numMTPTokens: Int
++
++    var mtpLogits: [MLXArray]?
++
++    private var pendingTokens = [Int]()
++    private var pendingIndex = 0
++
++    public var acceptedDraftTokens: Int = 0
++    public var totalDraftTokens: Int = 0
++    public var promptPrefillTime: TimeInterval = 0.0
++
++    public init(
++        input: LMInput,
++        model: any MTPLanguageModel,
++        cache: [KVCache]? = nil,
++        parameters: GenerateParameters,
++        numMTPTokens: Int = 1
++    ) throws {
++        self.y = input.text
++        self.model = model
++        self.cache = try cache ?? model.newCache(parameters: parameters)
++        self.mtpCaches = model.makeMTPCaches(parameters: parameters)
++
++        guard canTrimPromptCache(self.cache) else {
++            throw KVCacheError(message: "MTP Speculative decoding requires trimmable KV caches.")
++        }
++
++        self.sampler = parameters.sampler()
++        self.processor = GenerationComponents().logitProcessor(parameters: parameters, model: model)
++
++        self.maxTokens = parameters.maxTokens
++        self.reasoningCounter = parameters.reasoningCounter
++        self.numMTPTokens = numMTPTokens
++
++        self.quantizeKVCache = { cache in
++            maybeQuantizeKVCache(
++                cache: &cache,
++                kvBits: parameters.kvBits,
++                kvGroupSize: parameters.kvGroupSize,
++                quantizedKVStart: parameters.quantizedKVStart,
++                kvScheme: parameters.kvScheme
++            )
++        }
++
++        self.promptPrefillTime = try measure {
++            try prepare(input: input, prefill: parameters.prefill)
++        }
++    }
++
++    mutating func prepare(input: LMInput, prefill: PrefillParameters = .init()) throws {
++        processor?.prompt(input.text.tokens)
++
++        switch try model.prepare(input, cache: cache, state: state, prefill: prefill) {
++        case .tokens(let tokens):
++            y = tokens
++        case .logits(let result):
++            var logits = result.logits[0..., -1, 0...]
++            logits = processor?.process(logits: logits) ?? logits
++            let token = sampler.sample(logits: logits)
++            processor?.didSample(token: token)
++            y = .init(tokens: token)
++            state = result.state
++        }
++    }
++
++    mutating func speculateRound() {
++        let remaining = maxTokens.map { $0 - tokenCount } ?? numMTPTokens
++        let numDraft = Swift.min(remaining, numMTPTokens)
++        guard numDraft > 0 else {
++            return
++        }
++
++        var draftTokens = [MLXArray]()
++        var draftProcessedLogits = [MLXArray]()
++        if let previousMTP = mtpLogits, !previousMTP.isEmpty {
++            let countToSample = Swift.min(numDraft, previousMTP.count)
++            var draftProcessor = processor?.copy()
++            for i in 0 ..< countToSample {
++                var draftLogit = previousMTP[i]
++                draftLogit = draftProcessor?.process(logits: draftLogit) ?? draftLogit
++                let draftToken = sampler.sampleForVerification(&draftLogit)
++                draftProcessor?.didSample(token: draftToken)
++                draftTokens.append(draftToken)
++                draftProcessedLogits.append(draftLogit)
++            }
++        }
++
++        if draftTokens.isEmpty {
++            let mtpResult = model.callMTP(y.tokens[.newAxis], cache: cache, mtpCaches: mtpCaches)
++            guard !mtpResult.isEmpty else { return }
++
++            let mainLogits = mtpResult[0]
++            var logits = mainLogits[0..., -1, 0...]
++            logits = processor?.process(logits: logits) ?? logits
++            let token = sampler.sample(logits: logits)
++            processor?.didSample(token: token)
++
++            pendingTokens.append(token.item(Int.self))
++            y = .init(tokens: token)
++
++            self.mtpLogits =
++                mtpResult.count > 1 ? mtpResult.dropFirst().map { $0[0..., -1, 0...] } : nil
++
++            var evalArrays = [token]
++            if let mtpLogits = self.mtpLogits { evalArrays.append(contentsOf: mtpLogits) }
++            eval(evalArrays)
++
++            quantizeKVCache(&cache)
++            for i in mtpCaches.indices {
++                quantizeKVCache(&mtpCaches[i])
++            }
++            return
++        }
++
++        for layer in cache {
++            if let mamba = layer as? MambaCache { mamba.checkpoint() }
++        }
++
++        let verifyTokens = [y.tokens] + draftTokens
++        let verifyInput = LMInput.Text(tokens: concatenated(verifyTokens))
++        let verifyStart = verifyInput.tokens.dim(0) - (draftTokens.count + 1)
++
++        let mtpResult = model.callMTP(
++            verifyInput.tokens[.newAxis], cache: cache, mtpCaches: mtpCaches)
++        guard !mtpResult.isEmpty else { return }
++
++        let mainLogits = mtpResult[0]
++
++        eval(mainLogits)
++
++        let (accepted, finalTokenOut, _) = sampler.verify(
++            logits: mainLogits, start: verifyStart, proposals: draftTokens,
++            draftScores: draftProcessedLogits, processor: &processor, pending: &pendingTokens)
++        self.acceptedDraftTokens += accepted
++        self.totalDraftTokens += draftTokens.count
++
++        let rejectedCount = draftTokens.count - accepted
++        trimPromptCache(cache, numTokens: rejectedCount)
++        for mtpCache in mtpCaches {
++            trimPromptCache(mtpCache, numTokens: rejectedCount)
++        }
++
++        quantizeKVCache(&cache)
++        for i in mtpCaches.indices {
++            quantizeKVCache(&mtpCaches[i])
++        }
++
++        y = .init(tokens: finalTokenOut)
++
++        if accepted == draftTokens.count && mtpResult.count > 1 {
++            self.mtpLogits = mtpResult.dropFirst().map { headLogits in
++                headLogits[0..., headLogits.dim(1) - 1, 0...]
++            }
++        } else {
++            self.mtpLogits = nil
++        }
++
++        var evalArrays = [finalTokenOut] + draftTokens
++        if let mtpLogits = self.mtpLogits { evalArrays.append(contentsOf: mtpLogits) }
++        eval(evalArrays)
++    }
++
++    mutating public func next() -> Int? {
++        if let maxTokens, tokenCount >= maxTokens {
++            return nil
++        }
++
++        if pendingIndex < pendingTokens.count {
++            let token = pendingTokens[pendingIndex]
++            pendingIndex += 1
++            tokenCount += 1
++            return token
++        }
++
++        pendingTokens.removeAll(keepingCapacity: true)
++        pendingIndex = 0
++        speculateRound()
++
++        if pendingTokens.isEmpty {
++            return nil
++        }
++
++        let token = pendingTokens[pendingIndex]
++        pendingIndex += 1
++        tokenCount += 1
++        return token
++    }
++}
++
++/// Generate tokens with the model's built-in prediction heads.
+ public func generateMTP(
+     input: LMInput,
+     cache: [KVCache]? = nil,
+@@ -3829,10 +4189,19 @@ public func generateMTP(
+     wiredMemoryTicket: WiredMemoryTicket? = nil,
+     tools: [[String: any Sendable]]? = nil
+ ) throws -> AsyncStream<Generation> {
+-    try generate(
+-        input: input,
+-        cache: cache,
+-        parameters: parameters,
+-        context: context,
+-        wiredMemoryTicket: wiredMemoryTicket)
++    guard let model = context.model as? any MTPLanguageModel else {
++        return try generate(
++            input: input, cache: cache, parameters: parameters, context: context,
++            wiredMemoryTicket: wiredMemoryTicket, tools: tools)
++    }
++    let primed = promptPrimesReasoning(
++        input: input, modelConfiguration: context.configuration, tokenizer: context.tokenizer)
++    let iterator = try MTPTokenIterator(
++        input: input, model: model, cache: cache,
++        parameters: parameters, numMTPTokens: numMTPTokens)
++    return generateTask(
++        promptTokenCount: input.text.tokens.size, modelConfiguration: context.configuration,
++        tokenizer: context.tokenizer, iterator: iterator, wiredMemoryTicket: wiredMemoryTicket,
++        tools: tools, toolCallPolicy: parameters.toolCallPolicy,
++        textProgress: parameters.textProgress, reasoningPrimedInside: primed).0
+ }
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index 467a94b76c332d88981f47f2da11be3b2b5b3bbe..34be1bb6fc9e1c8aad88c0eed06c7dea50be37f6 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -2082,7 +2082,7 @@ open class MambaCache: ArraysCache {
+         return cache
+     }
+ 
+-    private var savedState: [MLXArray]?
++    private var savedState: SpeculativeCheckpoint?
+ 
+     private struct SpeculativeCheckpoint {
+         var state: [MLXArray?]
+@@ -2100,16 +2100,15 @@ open class MambaCache: ArraysCache {
+     open override var isTrimmable: Bool { true }
+ 
+     open func checkpoint() {
+-        let currentState = self.state
+-        if !currentState.isEmpty {
+-            savedState = currentState.map { $0[.ellipsis] }
+-        }
++        savedState = SpeculativeCheckpoint(
++            state: cache.map { $0?[.ellipsis] }, offset: offset,
++            leftPadding: leftPadding, lengths: lengths)
+     }
+ 
+     @discardableResult
+     open override func trim(_ n: Int) -> Int {
+         if n > 0, let saved = savedState {
+-            self.state = saved
++            restore(saved)
+             savedState = nil
+             return n
+         }
+@@ -2138,12 +2137,16 @@ open class MambaCache: ArraysCache {
+     @discardableResult
+     package func restoreSpeculativeCheckpoint() -> Bool {
+         guard let checkpoint = speculativeCheckpoint else { return false }
++        restore(checkpoint)
++        speculativeCheckpoint = nil
++        return true
++    }
++
++    private func restore(_ checkpoint: SpeculativeCheckpoint) {
+         cache = checkpoint.state
+         offset = checkpoint.offset
+         leftPadding = checkpoint.leftPadding
+         lengths = checkpoint.lengths
+-        speculativeCheckpoint = nil
+-        return true
+     }
+ 
+     package func discardSpeculativeCheckpoint() {
+@@ -2496,6 +2499,7 @@ public class CacheList: BaseKVCache {
+     public override func copy() -> any KVCache {
+         let copiedCaches = caches.map { $0.copy() }
+         let new = CacheList(caches: copiedCaches)
++        new.offset = offset
+         return new
+     }
+ 
+@@ -2562,11 +2566,12 @@ public class CacheList: BaseKVCache {
+ 
+     @discardableResult
+     public override func trim(_ n: Int) -> Int {
+-        guard caches.allSatisfy({ canRewindConvolutionCache($0, positions: n) }) else { return 0 }
++        guard n > 0, caches.allSatisfy({ canRewindConvolutionCache($0, positions: n) }) else { return 0 }
+         var result = 0
+         for cache in caches {
+             result = cache.trim(n)
+         }
++        offset = max(0, offset - result)
+         return result
+     }
+ 
+@@ -3146,28 +3151,31 @@ private func canRewindConvolutionCache(_ cache: KVCache, positions: Int) -> Bool
+ package func rewindSpeculativePromptCache(
+     _ cache: [KVCache], numTokens: Int
+ ) -> Int {
++    // MambaCache.trim restores a prompt checkpoint. Speculative verification
++    // saves a separate state after the bonus token. Convolution caches trim history.
++    func recurrentCheckpoint(_ entry: KVCache) -> MambaCache? {
++        guard !(entry is RewindableConvolutionCache) else { return nil }
++        return entry as? MambaCache
++    }
++
+     guard numTokens > 0,
+         cache.allSatisfy({ entry in
+-            if entry.isTrimmable {
+-                return entry.offset >= numTokens
+-                    && canRewindConvolutionCache(entry, positions: numTokens)
++            if let recurrent = recurrentCheckpoint(entry) {
++                return numTokens == 1 && recurrent.hasSpeculativeCheckpoint
+             }
+-            // A recurrent checkpoint records one atomic verify step. Models
+-            // that support wider rollback use bounded trimmable recurrent
+-            // caches (for example LFM's RewindableConvolutionCache).
+-            return numTokens == 1
+-                && (entry as? MambaCache)?.hasSpeculativeCheckpoint == true
++            return entry.isTrimmable && entry.offset >= numTokens
++                && canRewindConvolutionCache(entry, positions: numTokens)
+         })
+     else { return 0 }
+ 
+     for entry in cache {
+-        if entry.isTrimmable {
+-            guard entry.trim(numTokens) == numTokens else {
+-                preconditionFailure("Speculative cache validation and rewind diverged")
++        if let recurrent = recurrentCheckpoint(entry) {
++            guard recurrent.restoreSpeculativeCheckpoint() else {
++                preconditionFailure("Missing recurrent speculative checkpoint")
+             }
+         } else {
+-            guard (entry as? MambaCache)?.restoreSpeculativeCheckpoint() == true else {
+-                preconditionFailure("Missing recurrent speculative checkpoint")
++            guard entry.trim(numTokens) == numTokens else {
++                preconditionFailure("Speculative cache validation and rewind diverged")
+             }
+         }
+     }
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index d5e16cad3c0283c1ae595f05508cbcf944b1f738..1af5cc72d4e0dd9f8fc3cc5f52101aabaf664726 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -159,11 +159,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         KVCacheTree.leaves(in: mainCache).map(\.cache.evictedTokenCount).max() ?? 0
+     }
+ 
++    private var reasoningCounter: ReasoningTokenCounter?
++
+     public var reasoningTokenCount: Int? {
+-        (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
++        reasoningCounter?.count
++            ?? (processor as? any GenerationReasoningTokenCounting)?.generationReasoningTokenCount
+     }
+ 
+     public mutating func recordEmittedToken(_ token: Int) {
++        reasoningCounter?.record(token)
+         processor?.didEmit(token: token)
+     }
+ 
+@@ -280,6 +284,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         }
+ 
+         self.maxTokens = parameters.maxTokens
++        self.reasoningCounter = parameters.reasoningCounter
+         // A round presents `blockSize` positions at once, and a sliding layer can only show a
+         // query the `maxSize` entries before it. Past that the extra drafts still decode
+         // correctly -- masks are position-relative and the staged view is clamped -- but the
+diff --git a/Libraries/MLXLMCommon/QwenChatTemplate.swift b/Libraries/MLXLMCommon/QwenChatTemplate.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea5bc250176df90725ddd7e9f9f86c9d4d1b7d56
+--- /dev/null
++++ b/Libraries/MLXLMCommon/QwenChatTemplate.swift
+@@ -0,0 +1,72 @@
++//
++//  QwenChatTemplate.swift
++//  MLXLMCommon
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++
++public enum QwenChatTemplate {
++    public static func compatible(_ source: String) -> String {
++        // Older Qwen3 templates discard reasoning before the latest user message.
++        if !source.contains("preserve_thinking"),
++            source.contains("message.reasoning_content is defined"),
++            source.contains("ns.last_query_index")
++        {
++            return source.replacingOccurrences(
++                of: "{%- if loop.index0 > ns.last_query_index %}",
++                with:
++                    "{%- if (preserve_thinking | default(false)) or loop.index0 > ns.last_query_index %}"
++            )
++        }
++        return compatibleToolLoop(source)
++    }
++
++    private static func compatibleToolLoop(_ source: String) -> String {
++        // The Qwen4 tool-order loop uses the Swift Jinja keyword "call" as an identifier.
++        guard let start = source.range(of: "for call in message.get('tool_calls') or []"),
++            let end = source.range(of: "endfor", range: start.upperBound ..< source.endIndex)
++        else { return source }
++        let scope = start.lowerBound ..< end.lowerBound
++        let loop = String(source[scope]).replacingOccurrences(
++            of: #"\bcall(?=\s+(in|is)\b|\.(id\b|get\())"#,
++            with: "qwen_tool_entry", options: .regularExpression)
++        return source.replacingCharacters(in: scope, with: loop)
++    }
++
++    /// Give templates that emit their own thinking delimiters the prior reasoning separately.
++    public static func messages(_ messages: [Message], template: String) -> [Message] {
++        guard template.contains("reasoning_content"), template.contains("<think>") else {
++            return messages
++        }
++        return messages.map { message in
++            guard message["role"] as? String == "assistant", message["reasoning_content"] == nil
++            else { return message }
++            var result = message
++            if let text = message["content"] as? String, let split = split(text) {
++                result["reasoning_content"] = split.reasoning
++                result["content"] = split.answer
++            } else if var parts = message["content"] as? [Message],
++                let first = parts.first, first["type"] as? String == "text",
++                let text = first["text"] as? String, let split = split(text)
++            {
++                result["reasoning_content"] = split.reasoning
++                parts[0]["text"] = split.answer
++                result["content"] = parts
++            }
++            return result
++        }
++    }
++
++    private static func split(_ value: String) -> (reasoning: String, answer: String)? {
++        let opening = "<think>"
++        guard value.hasPrefix(opening), let end = value.range(of: "</think>") else { return nil }
++        let inner = value[..<end.lowerBound].dropFirst(opening.count)
++        return (
++            String(inner).trimmingCharacters(in: .newlines),
++            String(value[end.upperBound...]).trimmingCharacters(in: .newlines)
++        )
++    }
++}
+diff --git a/Libraries/MLXLMCommon/ServerPenalties.swift b/Libraries/MLXLMCommon/ServerPenalties.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..62601531d7c2c7eb82c92a68f0116886c34bcb5e
+--- /dev/null
++++ b/Libraries/MLXLMCommon/ServerPenalties.swift
+@@ -0,0 +1,85 @@
++//
++//  ServerPenalties.swift
++//  MLXLMCommon
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import MLX
++
++/// Repetition uses the entire prompt and output. Additive penalties count only generated tokens.
++final class ServerPenalties: LogitProcessor {
++    private let repetition: Float
++    private let presence: Float
++    private let frequency: Float
++    private var promptIDs: MLXArray?
++    private var seenInPrompt: MLXArray?
++    private var counts: MLXArray?
++    private var pending: [MLXArray] = []
++
++    init(repetition: Float, presence: Float, frequency: Float) {
++        self.repetition = repetition
++        self.presence = presence
++        self.frequency = frequency
++    }
++
++    func prompt(_ prompt: MLXArray) {
++        promptIDs = repetition == 1 ? nil : prompt.flattened()
++        seenInPrompt = nil
++        counts = nil
++        pending = []
++    }
++
++    @discardableResult
++    func prepare(vocabularySize size: Int) -> MLXArray {
++        if let ids = promptIDs {
++            // Media placeholders may fall outside the output vocabulary.
++            let valid = MLX.where((ids .>= 0) .&& (ids .< size), ids, MLXArray(Int32(size)))
++            let hits = MLXArray.zeros([size + 1], type: Int32.self)
++                .at[valid.asType(.int32)].add(1)
++            seenInPrompt = (hits[..<size] .> 0)
++            promptIDs = nil
++        }
++        var histogram = counts ?? MLXArray.zeros([size], type: Float.self)
++        if !pending.isEmpty {
++            let ids = concatenated(pending).asType(.int32)
++            histogram = histogram.at[ids].add(MLXArray.ones([ids.size], type: Float.self))
++            pending = []
++        }
++        counts = histogram
++        return histogram
++    }
++
++    func process(logits: MLXArray) -> MLXArray {
++        let histogram = prepare(vocabularySize: logits.dim(-1))
++        let generated = histogram .> 0
++        var result = logits
++        if repetition != 1 {
++            let seen = seenInPrompt.map { $0 .|| generated } ?? generated
++            let adjusted = MLX.where(logits .< 0, logits * repetition, logits / repetition)
++            result = MLX.where(seen, adjusted, logits)
++        }
++        if presence != 0 { result = result - generated.asType(.float32) * presence }
++        if frequency != 0 { result = result - histogram * frequency }
++        return result
++    }
++
++    func didSample(token: MLXArray) {
++        // Verification can commit a proposal before the original processor sees logits.
++        if let counts {
++            self.counts = counts.at[token.flattened().asType(.int32)].add(1)
++        } else {
++            pending.append(token.flattened())
++        }
++    }
++
++    func copy() -> Self {
++        let other = Self(repetition: repetition, presence: presence, frequency: frequency)
++        other.promptIDs = promptIDs
++        other.seenInPrompt = seenInPrompt
++        other.counts = counts
++        other.pending = pending
++        return other
++    }
++}
+diff --git a/Libraries/MLXLMCommon/SuppressTokens.swift b/Libraries/MLXLMCommon/SuppressTokens.swift
+index 7b2f1051e35a8b52a6b6e16788733f13d8e97271..655020a4afcac84671188ecf92aac19f3ccdf15a 100644
+--- a/Libraries/MLXLMCommon/SuppressTokens.swift
++++ b/Libraries/MLXLMCommon/SuppressTokens.swift
+@@ -51,7 +51,7 @@ public struct SuppressTokensProcessor: LogitProcessor {
+     /// Negative IDs are ignored. Returns `nil` when no valid IDs remain
+     /// (nothing to suppress).
+     public init?(tokenIds: Set<Int>) {
+-        let sorted = tokenIds.filter { $0 >= 0 }.sorted()
++        let sorted = tokenIds.filter { UInt32(exactly: $0) != nil }.sorted()
+         guard !sorted.isEmpty else { return nil }
+         self.sortedIds = sorted
+         self.broadcastIndices = MLXArray(sorted.map { UInt32($0) })[.newAxis, 0...]
+@@ -66,6 +66,10 @@ public struct SuppressTokensProcessor: LogitProcessor {
+ 
+     public func process(logits: MLXArray) -> MLXArray {
+         let vocabularySize = logits.dim(-1)
++        // putAlong requires the same rank for logits and indices.
++        if logits.ndim != 2, vocabularySize > 0 {
++            return process(logits: logits.reshaped(-1, vocabularySize)).reshaped(logits.shape)
++        }
+         if sortedIds.last! < vocabularySize {
+             return putAlong(
+                 logits, broadcastIndices, values: negInfValues.asType(logits.dtype), axis: -1)
+diff --git a/Libraries/MLXLMCommon/ThinkingBudget.swift b/Libraries/MLXLMCommon/ThinkingBudget.swift
+index 9e4d415317fd84fd474722b59881bb3387f97121..49cf4aba736028d7f273885f6d59fd8a0722378f 100644
+--- a/Libraries/MLXLMCommon/ThinkingBudget.swift
++++ b/Libraries/MLXLMCommon/ThinkingBudget.swift
+@@ -585,7 +585,7 @@ struct ThinkingBudgetPlan: Sendable {
+         self.exactTrackingWindow = (endTokenSequences.map(\.count).max() ?? 1) + 4
+     }
+ 
+-    private static func encodeBoundary(
++    fileprivate static func encodeBoundary(
+         _ boundary: String, tokenizer: any Tokenizer
+     ) throws -> [Int] {
+         let tokenIDs = tokenizer.encode(text: boundary, addSpecialTokens: false)
+@@ -603,6 +603,32 @@ struct ThinkingBudgetPlan: Sendable {
+     }
+ }
+ 
++/// Counts emitted token IDs without modifying logits or imposing a thinking budget.
++public struct ReasoningTokenCounter: Sendable {
++    private var boundaries: ReasoningBoundaryTracker
++    private var committed = 0
++
++    public init(reasoning: ReasoningConfig, tokenizer: any Tokenizer, primedInside: Bool) throws {
++        let start = try ThinkingBudgetPlan.encodeBoundary(
++            reasoning.startDelimiter, tokenizer: tokenizer)
++        let ends = try ([reasoning.endDelimiter] + reasoning.implicitEndDelimiters).map {
++            try ThinkingBudgetPlan.encodeBoundary($0, tokenizer: tokenizer)
++        }
++        boundaries = ReasoningBoundaryTracker(start: start, ends: ends)
++        if primedInside { boundaries.reset(with: start) }
++    }
++
++    public mutating func record(_ token: Int) {
++        committed += boundaries.observe(token).committedReasoningTokenCount
++    }
++
++    /// If generation stops inside a partial closing marker, its tokens remain reasoning.
++    public var count: Int {
++        var copy = boundaries
++        return committed + copy.finish()
++    }
++}
++
+ private struct ReasoningBoundaryTracker: Sendable {
+     struct Observation {
+         var startedReasoning = false
+diff --git a/Libraries/MLXLMCommon/TokenLoopHandler.swift b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+index f6ee69c99be0de0598aa57dfe727fcee40229c98..6cea82f3c44d158f44b10ebb13c93a26ad6bbb24 100644
+--- a/Libraries/MLXLMCommon/TokenLoopHandler.swift
++++ b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+@@ -69,11 +69,39 @@ extension TokenLoopHandler {
+     public var receivesStopTokens: Bool { false }
+ }
+ 
++/// Counts accepted tokens even when a decoder buffers text or emits several fragments at once.
++public struct TextTokenProgress: Sendable {
++    private var generated = 0
++    private var reasoning: ReasoningTokenCounter?
++    private let publish: @Sendable (Int, Int) -> Void
++
++    public init(
++        reasoning: ReasoningTokenCounter? = nil,
++        publish: @escaping @Sendable (_ generated: Int, _ reasoning: Int) -> Void
++    ) {
++        self.reasoning = reasoning
++        self.publish = publish
++    }
++
++    public mutating func record(_ token: Int) {
++        generated += 1
++        reasoning?.record(token)
++    }
++
++    /// Publish the counts immediately before emitting a decoded text fragment.
++    public func willEmitText() {
++        publish(generated, reasoning?.count ?? 0)
++    }
++}
++
+ /// Decodes response text and tool calls into ``Generation`` events.
+ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+     public typealias Output = Generation
+ 
+     private static let logger = MLXLogger(label: "TokenStreamProtocol")
++    private var textProgress: TextTokenProgress?
++    private var currentToken: Int?
++    private var currentLogProbability: Float?
+     private var decoder: any TokenStreamDecoder
+     var cachedPromptTokenCount = 0
+     var speculativeDecodingFallbackReason: SpeculativeDecodingFallbackReason?
+@@ -89,8 +117,10 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+         tokenizer: Tokenizer, stopStrings: Set<String> = [], format: ToolCallFormat,
+         tools: [[String: any Sendable]]? = nil,
+         toolCallPolicy: ToolCallPolicy = .init(),
++        textProgress: TextTokenProgress? = nil,
+         reasoning: (config: ReasoningConfig, primedInside: Bool)? = nil
+     ) {
++        self.textProgress = textProgress
+         self.decoder = format.makeTokenStreamDecoder(
+             tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
+             toolCallPolicy: toolCallPolicy, reasoning: reasoning)
+@@ -104,7 +134,10 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+         logProbabilities: DeferredTokenLogProbabilities?,
+         emit: (sending Generation) -> Bool
+     ) -> TokenLoopDisposition {
+-        process(token, emit: emit)
++        textProgress?.record(token)
++        currentToken = token
++        currentLogProbability = logProbabilities?.materialize().chosen.logProbability
++        return process(token, emit: emit)
+     }
+ 
+     public mutating func onStopToken(
+@@ -164,6 +197,7 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+         switch event {
+         case .reasoning(let reasoning):
+             hasOutput = hasOutput || !reasoning.isEmpty
++            textProgress?.willEmitText()
+             if !emit(.reasoning(reasoning)) {
+                 return .cancelled
+             }
+@@ -171,7 +205,8 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+ 
+         case .response(let response):
+             hasOutput = hasOutput || !response.isEmpty
+-            if !emit(.chunk(response)) {
++            textProgress?.willEmitText()
++            if !emit(.chunk(response, tokenId: currentToken, logprob: currentLogProbability)) {
+                 return .cancelled
+             }
+             return .more
+diff --git a/Tests/MLXGuidedGenerationTests/ConcurrentMaskTests.swift b/Tests/MLXGuidedGenerationTests/ConcurrentMaskTests.swift
+index d245cbd50c2acefc1f5f0a04c9b4fc3546865f32..f9227b064ff624eea684204dadc36d7ad4b86a44 100644
+--- a/Tests/MLXGuidedGenerationTests/ConcurrentMaskTests.swift
++++ b/Tests/MLXGuidedGenerationTests/ConcurrentMaskTests.swift
+@@ -2,6 +2,7 @@
+ 
+ import Foundation
+ import MLX
++import MLXLMCommon
+ import Testing
+ 
+ @testable import MLXGuidedGeneration
+@@ -14,6 +15,22 @@ import Testing
+ @Suite
+ struct ConcurrentMaskTests {
+ 
++    @Test
++    func samplerReceivesOnlyAllowedCandidates() {
++        struct LastAllowed: LogitSampler {
++            func sample(logits: MLXArray) -> MLXArray {
++                let ids = MLXArray(0 ..< logits.dim(-1))
++                return argMax(which(logits .> -Float.infinity, ids, -1), axis: -1)
++            }
++        }
++
++        let logits = MLXArray([Float(1), 0, 2]).reshaped(1, 1, 3)
++        let token = GuidedGenerationLoop.applyMaskAndSample(
++            logits: logits, maskArray: MLXArray([Float(0), 0, -Float.infinity]),
++            logitSampler: LastAllowed())
++        #expect(token == 1)
++    }
++
+     // MARK: - applyMaskAndSample Tests
+ 
+     @Test
+diff --git a/Tests/MLXLMTests/CancelledPrefillTests.swift b/Tests/MLXLMTests/CancelledPrefillTests.swift
+index fe8a90bd821334bc0a60cece371421debd077ebe..5c0a60967a12015a68059bbbb1ed79542515c7c3 100644
+--- a/Tests/MLXLMTests/CancelledPrefillTests.swift
++++ b/Tests/MLXLMTests/CancelledPrefillTests.swift
+@@ -232,7 +232,7 @@ private func respond(
+     var info: GenerateCompletionInfo?
+     for try await generation in session.streamDetails(to: prompt, images: [], videos: []) {
+         switch generation {
+-        case .chunk(let chunk): text += chunk
++        case .chunk(let chunk, _, _): text += chunk
+         case .info(let completion): info = completion
+         default: break
+         }
+diff --git a/Tests/MLXLMTests/RotatingKVCacheRewindTests.swift b/Tests/MLXLMTests/RotatingKVCacheRewindTests.swift
+index b3808b22b196da371a04f578f3f7010b45dac53e..10cc8e4aba3f7e06df31eec6058b8283911de89d 100644
+--- a/Tests/MLXLMTests/RotatingKVCacheRewindTests.swift
++++ b/Tests/MLXLMTests/RotatingKVCacheRewindTests.swift
+@@ -188,6 +188,19 @@ final class RotatingKVCacheRewindTests: XCTestCase {
+         }
+     }
+ 
++    func testCompositeCopyPreservesAndRewindsTheVerifiedPosition() throws {
++        let cache = CacheList(KVCacheSimple(), KVCacheSimple())
++        fill([cache[0], cache[1]], positions: 0 ..< 8)
++        cache.offset = 8
++        let copy = try XCTUnwrap(cache.copy() as? CacheList)
++        XCTAssertEqual(copy.offset, 8)
++        XCTAssertEqual(copy.trim(3), 3)
++        XCTAssertEqual([copy.offset, copy[0].offset, copy[1].offset], [5, 5, 5])
++        XCTAssertEqual([cache.offset, cache[0].offset, cache[1].offset], [8, 8, 8])
++        XCTAssertEqual(copy.trim(10), 5)
++        XCTAssertEqual(copy.offset, 0)
++    }
++
+     func testNestedCachesUseTheSmallestRewindLimit() {
+         let small = RotatingKVCache(maxSize: 8, rewindCapacity: 2)
+         let large = RotatingKVCache(maxSize: 8, rewindCapacity: 4)
+diff --git a/Tests/MLXLMTests/StreamingFinalizationTests.swift b/Tests/MLXLMTests/StreamingFinalizationTests.swift
+index 7d68aa626dc616d1835c2a2d99793f683d5a7cf8..b28298c3f98b5450be7b3a9dcdbef60cf080925d 100644
+--- a/Tests/MLXLMTests/StreamingFinalizationTests.swift
++++ b/Tests/MLXLMTests/StreamingFinalizationTests.swift
+@@ -147,7 +147,7 @@ import Testing
+         var info: GenerateCompletionInfo?
+         for await event in stream {
+             switch event {
+-            case .chunk(let text):
++            case .chunk(let text, _, _):
+                 #expect(info == nil)
+                 output += text
+             case .info(let value): info = value
+diff --git a/Tests/MLXLMTests/ThinkingBudgetTests.swift b/Tests/MLXLMTests/ThinkingBudgetTests.swift
+index 270255a0db7aed18be6507493559747542619d3e..de0611d477e34372a5d1fb6751021c4a2c1b03a2 100644
+--- a/Tests/MLXLMTests/ThinkingBudgetTests.swift
++++ b/Tests/MLXLMTests/ThinkingBudgetTests.swift
+@@ -65,6 +65,32 @@ final class ThinkingBudgetTests: XCTestCase {
+         }
+     }
+ 
++    func testCountsGeneratedReasoningSpansWithoutABudget() throws {
++        var configuration = reasoning
++        configuration.implicitEndDelimiters = ["<tool_call>"]
++        var counter = try ReasoningTokenCounter(
++            reasoning: configuration, tokenizer: tokenizer, primedInside: false)
++        for id in tokenizer.encode(
++            text: "hello<think>abcd</think>yes<think>xy<tool_call>name", addSpecialTokens: false)
++        {
++            counter.record(id)
++        }
++        XCTAssertEqual(counter.count, 6)
++    }
++
++    func testCounterKeepsOnlyEmittedTokensInsideAPrimedSpan() throws {
++        var counter = try ReasoningTokenCounter(
++            reasoning: reasoning, tokenizer: tokenizer, primedInside: true)
++        for id in tokenizer.encode(text: "abc</th", addSpecialTokens: false) {
++            counter.record(id)
++        }
++        XCTAssertEqual(counter.count, 7)
++        for id in tokenizer.encode(text: "ink>result", addSpecialTokens: false) {
++            counter.record(id)
++        }
++        XCTAssertEqual(counter.count, 3)
++    }
++
+     func testCountsEmittedReasoningTokensAfterFinalization() throws {
+         var processor = try ThinkingBudgetProcessor(
+             configuration: ThinkingBudgetConfiguration(maximumTokenCount: 32),
+diff --git a/Tests/MLXLMTests/TokenLoopHandlerTests.swift b/Tests/MLXLMTests/TokenLoopHandlerTests.swift
+index 02ca42516f3b09ef0c9f80751accd44cdddc5dea..4429112adff4acad7e9a4ce1be7294e22868fc14 100644
+--- a/Tests/MLXLMTests/TokenLoopHandlerTests.swift
++++ b/Tests/MLXLMTests/TokenLoopHandlerTests.swift
+@@ -141,6 +141,37 @@ final class TokenLoopHandlerTests: XCTestCase {
+         }
+     }
+ 
++    func testTextProgressReportsRawTokenCountsBeforeBufferedText() async throws {
++        let tokenizer = ByteTokenizer()
++        let counter = try ReasoningTokenCounter(
++            reasoning: .thinkTagsWithEnableThinking, tokenizer: tokenizer, primedInside: true)
++        let (reports, sink) = AsyncStream<[Int]>.makeStream()
++        let progress = TextTokenProgress(reasoning: counter) { total, reasoning in
++            sink.yield([total, reasoning])
++        }
++        let tokens = tokenizer.encode(text: "é!</think>x", addSpecialTokens: false)
++        let (stream, task) = generateTask(
++            promptTokenCount: 1, modelConfiguration: .init(id: "test"), tokenizer: tokenizer,
++            iterator: Iterator(tokens: tokens, reportsLogProbabilities: false),
++            textProgress: progress)
++        await task.value
++        sink.finish()
++        var pending = reports.makeAsyncIterator()
++        var fragments: [String: [Int]] = [:]
++        var text = ""
++        for await event in stream {
++            guard case .chunk(let fragment, _, _) = event else { continue }
++            text += fragment
++            fragments[text] = await pending.next()
++        }
++        XCTAssertEqual(text, "é!</think>x")
++        XCTAssertEqual(fragments["é"], [2, 2])
++        XCTAssertEqual(fragments["é!"], [3, 3])
++        XCTAssertEqual(fragments[text], [tokens.count, 3])
++        let extra = await pending.next()
++        XCTAssertNil(extra)
++    }
++
+     func testCompositionPreservesTextAndToolCalls() async {
+         let text =
+             #"start<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>end"#
+@@ -161,7 +192,7 @@ final class TokenLoopHandlerTests: XCTestCase {
+             case .probability(let value): observedTokens.append(value.chosen.token)
+             case .generation(let generation):
+                 switch generation {
+-                case .chunk(let text): response += text
++                case .chunk(let text, _, _): response += text
+                 case .reasoning: XCTFail("no reasoning protocol is configured")
+                 case .toolCall(let call): calls.append(call.function)
+                 case .rejectedToolCall: XCTFail("valid tool call was rejected")
+diff --git a/Tests/MLXLMTests/TokenSuppressionTests.swift b/Tests/MLXLMTests/TokenSuppressionTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3f3f8da73a8281c35168718775b4c62ff9dd4ee
+--- /dev/null
++++ b/Tests/MLXLMTests/TokenSuppressionTests.swift
+@@ -0,0 +1,232 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++final class TokenSuppressionTests: XCTestCase {
++    private final class Scores: Module, MTPLanguageModel, SuppressedTokensProviding {
++        var suppressedTokenIds = Set<Int>()
++        var inputs: [[Int]] = []
++        let draft: Bool
++        let targetLogits: [Float]
++        let draftLogits: [Float]
++
++        init(
++            draft: Bool = false, targetLogits: [Float] = [1000, log(3), 0, -1],
++            draftLogits: [Float] = [100, 0, 4, -1]
++        ) {
++            self.draft = draft
++            self.targetLogits = targetLogits
++            self.draftLogits = draftLogits
++            super.init()
++        }
++
++        func prepare(
++            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++        ) throws -> PrepareResult {
++            .tokens(input.text)
++        }
++
++        func newCache(parameters: GenerateParameters?) throws -> [KVCache] { [] }
++
++        private func scores(draft: Bool, length: Int) -> MLXArray {
++            let logits = draft ? draftLogits : targetLogits
++            return broadcast(MLXArray(logits), to: [1, length, logits.count])
++        }
++
++        func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
++            inputs.append(tokens.asArray(Int.self))
++            return scores(draft: draft, length: tokens.dim(-1))
++        }
++
++        func callMTP(_ tokens: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray] {
++            [self(tokens, cache: cache), scores(draft: true, length: 1)]
++        }
++    }
++
++    func testServerFiltersApplyTemperatureBeforeThresholdsAndRenormalizeAfterTopK() {
++        Device.withDefaultDevice(.cpu) {
++            let scores = MLXArray([Float(0), 1, 0.8, -0.1], [1, 4])
++            for (temperature, minP, topK, topP) in [
++                (Float(0.1), Float(0.5), 0, Float(1)),
++                (1, 0, 2, 0.53),
++                (1, 0, 0, 1e-10),
++            ] {
++                var parameters = GenerateParameters(
++                    temperature: temperature, topP: topP, topK: topK, minP: minP, seed: 42)
++                parameters.useServerSampling = true
++                let sampler = parameters.sampler()
++                for _ in 0 ..< 16 {
++                    XCTAssertEqual(sampler.sample(logits: scores).item(Int.self), 1)
++                }
++            }
++        }
++    }
++
++    func testServerPenaltiesCountAllOutputAndOnlyRepeatPromptTokens() throws {
++        try Device.withDefaultDevice(.cpu) {
++            var parameters = GenerateParameters(
++                temperature: 0, repetitionPenalty: 2, presencePenalty: 1, frequencyPenalty: 0.5)
++            parameters.useServerSampling = true
++            var processor = try XCTUnwrap(parameters.processor())
++            processor.prompt(MLXArray([0] + Array(repeating: 1, count: 24) + [59, -1]))
++            let scores = MLXArray([Float(4), -1, 4, 4], [1, 4])
++            func values(_ state: any LogitProcessor) -> [Float] {
++                state.process(logits: scores).asArray(Float.self)
++            }
++            XCTAssertEqual(values(processor), [2, -2, 4, 4])
++            var draft = processor.copy()
++            for _ in 0 ..< 26 { draft.didSample(token: MLXArray([2])) }
++            XCTAssertEqual(values(draft), [2, -2, -12, 4])
++            XCTAssertEqual(values(processor), [2, -2, 4, 4])
++            processor.didSample(token: MLXArray([0]))
++            XCTAssertEqual(values(processor), [0.5, -2, 4, 4])
++        }
++    }
++
++    func testSamplersMaskEachRowAndIgnoreOutOfRangeIDs() {
++        Device.withDefaultDevice(.cpu) {
++            let scores = MLXArray([Float(10), -1, 20])
++            for var parameters in [
++                GenerateParameters(temperature: 0),
++                GenerateParameters(temperature: 1, seed: 5),
++                GenerateParameters(temperature: 1, topP: 0.9, topK: 1, minP: 0.3, seed: 5),
++            ] {
++                parameters.suppressedTokenIDs = [Int.min, -1, 0, 2, 3, Int.max]
++                let sampler = parameters.sampler()
++                for shape in [[3], [2, 3], [2, 2, 3]] {
++                    let draws = sampler.sample(logits: broadcast(scores, to: shape))
++                    XCTAssertEqual(draws.shape, Array(shape.dropLast()))
++                    XCTAssertEqual(draws.asArray(Int.self), Array(repeating: 1, count: draws.size))
++                }
++            }
++            let invalid = GenerateParameters(temperature: 0, suppressedTokenIDs: [-1, 3, Int.max])
++            XCTAssertEqual(invalid.sampler().sample(logits: scores).item(Int.self), 2)
++        }
++    }
++
++    func testLogProbabilitiesNormalizeAfterRequestAndModelMasks() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let model = Scores()
++            model.suppressedTokenIds = [3]
++            let input = LMInput(tokens: MLXArray([0]))
++            let parameters = GenerateParameters(
++                maxTokens: 2, temperature: 1, topK: 1, logProbabilities: 8,
++                seed: 7, suppressedTokenIDs: [0, Int.max])
++            var masked = try TokenIterator(input: input, model: model, parameters: parameters)
++            XCTAssertEqual(masked.next(), 1)
++            let probabilities = try XCTUnwrap(masked.lastLogProbabilities?.materialize())
++            XCTAssertEqual(probabilities.chosen.token, 1)
++            XCTAssertEqual(probabilities.chosen.logProbability, log(0.75), accuracy: 1e-5)
++            XCTAssertEqual(probabilities.topLogProbabilities.map(\.token), [1, 2])
++            let total = probabilities.topLogProbabilities.reduce(Float(0)) {
++                $0 + exp($1.logProbability)
++            }
++            XCTAssertEqual(total, 1, accuracy: 1e-5)
++            XCTAssertEqual(model.inputs.first, [0])
++            XCTAssertEqual(model.suppressedTokenIds, [3])
++            var ordinary = try TokenIterator(
++                input: input, model: model, parameters: .init(maxTokens: 1, temperature: 0))
++            XCTAssertEqual(ordinary.next(), 0)
++        }
++    }
++
++    func testSpeculativeDraftAndCorrectionRespectTheRequestMask() throws {
++        try Device.withDefaultDevice(.cpu) {
++            for temperature: Float in [0, 1] {
++                let target = Scores()
++                let parameters = GenerateParameters(
++                    maxTokens: 4, temperature: temperature, topK: 1, seed: 9,
++                    suppressedTokenIDs: [0])
++                var iterator = try SpeculativeTokenIterator(
++                    input: LMInput(tokens: MLXArray([3])), mainModel: target,
++                    draftModel: Scores(draft: true), parameters: parameters, numDraftTokens: 2)
++                XCTAssertEqual((0 ..< 4).compactMap { _ in iterator.next() }, [1, 1, 1, 1])
++                XCTAssertEqual(target.inputs.first, [3, 2, 2])
++            }
++        }
++    }
++
++    func testMTPMasksTheFirstDrawDraftAndRejectionSample() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let model = Scores()
++            let parameters = GenerateParameters(
++                maxTokens: 4, temperature: 1, topK: 1, seed: 10, suppressedTokenIDs: [0])
++            var iterator = try MTPTokenIterator(
++                input: LMInput(tokens: MLXArray([3])), model: model, parameters: parameters)
++            XCTAssertEqual((0 ..< 4).compactMap { _ in iterator.next() }, [1, 1, 1, 1])
++            XCTAssertEqual(model.inputs.prefix(2).map { $0 }, [[3], [1, 2]])
++        }
++    }
++
++    func testSeededAcceptanceAndCorrectionsAreLocalToEachRequest() throws {
++        try Device.withDefaultDevice(.cpu) {
++            for mtp in [false, true] {
++                func generate(_ seed: UInt64) throws -> [Int] {
++                    let input = LMInput(tokens: MLXArray([3]))
++                    let target: [Float] = [1, 1, 0, -1]
++                    let draft: [Float] = [-2, 0, 0.3, 0]
++                    let model = Scores(targetLogits: target, draftLogits: draft)
++                    let parameters = GenerateParameters(
++                        maxTokens: 32, temperature: 1, topK: 3, seed: seed)
++                    var iterator: any TokenIteratorProtocol
++                    if mtp {
++                        iterator = try MTPTokenIterator(
++                            input: input, model: model, parameters: parameters)
++                    } else {
++                        iterator = try SpeculativeTokenIterator(
++                            input: input, mainModel: model,
++                            draftModel: Scores(draft: true, draftLogits: draft),
++                            parameters: parameters, numDraftTokens: 2)
++                    }
++                    var tokens = [Int]()
++                    while let token = iterator.next() { tokens.append(token) }
++                    XCTAssertEqual(tokens.count, 32)
++                    XCTAssertGreaterThan(iterator.acceptedDraftTokens, 0)
++                    XCTAssertLessThan(iterator.acceptedDraftTokens, iterator.totalDraftTokens)
++                    XCTAssertFalse(tokens.contains(3), "Top-k excludes the target's last token.")
++                    return tokens
++                }
++                let first = try withRandomState(.init(seed: 10)) { try generate(41) }
++                let unrelated = try generate(63)
++                let repeated = try withRandomState(.init(seed: 20)) { try generate(41) }
++                XCTAssertNotEqual(first, unrelated)
++                XCTAssertEqual(first, repeated, "mtp=\(mtp)")
++            }
++        }
++    }
++
++    func testPenaltiesUseTheDraftPrefixForVerificationAndBonusDraws() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let input = LMInput(tokens: MLXArray([3]))
++            let scores = [Float](repeating: 0, count: 4)
++            for seed: UInt64 in [2, 17, 37, 101] {
++                let parameters = GenerateParameters(
++                    maxTokens: 3, temperature: 1, topK: 3, presencePenalty: 100, seed: seed)
++                // Identical distributions must accept every proposal. After two distinct
++                // proposals the penalty leaves just one viable token for the bonus draw.
++                let regular = try TokenIterator(
++                    input: input, model: Scores(targetLogits: scores), parameters: parameters)
++                let expected = Array(regular)
++                XCTAssertEqual(Set(expected), [0, 1, 2])
++                var speculative = try SpeculativeTokenIterator(
++                    input: input, mainModel: Scores(targetLogits: scores),
++                    draftModel: Scores(draft: true, draftLogits: scores),
++                    parameters: parameters, numDraftTokens: 2)
++                let tokens = (0 ..< 3).compactMap { _ in speculative.next() }
++                XCTAssertEqual(tokens, expected, "seed=\(seed)")
++                XCTAssertEqual(speculative.acceptedDraftTokens, 2)
++
++                var mtp = try MTPTokenIterator(
++                    input: input, model: Scores(targetLogits: scores, draftLogits: scores),
++                    parameters: parameters)
++                let mtpTokens = (0 ..< 3).compactMap { _ in mtp.next() }
++                XCTAssertEqual(mtpTokens, expected, "seed=\(seed)")
++                XCTAssertEqual(mtp.acceptedDraftTokens, 1)
++            }
++        }
++    }
++}
+diff --git a/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift b/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift
+index aef88a8225249ea75db8b797cb6cecd2bd3be33c..767390cd3155efeed264793ee2aab9fc327f8e86 100644
+--- a/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift
++++ b/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift
+@@ -133,7 +133,7 @@ import Testing
+         var info: GenerateCompletionInfo?
+         for await event in stream {
+             switch event {
+-            case .chunk(let text):
++            case .chunk(let text, _, _):
+                 #expect(info == nil)
+                 output += text
+             case .info(let value): info = value
