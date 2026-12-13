@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 /// The production daemon port the isolated test daemon must never collide with.
 private let productionDaemonPort = 5_400

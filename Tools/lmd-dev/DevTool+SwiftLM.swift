@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Constants
 
@@ -37,7 +37,7 @@ private let swiftLMMetallibCMakeFlags = [
 // MARK: - SwiftLM chat binary
 
 extension DevTool {
-  func buildSwiftLM(configuration: String, receipt: GateReceipt? = nil) throws {
+  func buildSwiftLM(configuration: String) throws {
     Output.debug("buildSwiftLM configuration=\(configuration)")
     let swiftLMDirectory = patchedSwiftLM
     let stampInputs = try dependencyStamp()
@@ -55,7 +55,7 @@ extension DevTool {
     } else {
       try ensureCMake()
       try ensureMetalToolchain()
-      try compileSwiftLMBinary(in: swiftLMDirectory, receipt: receipt)
+      try compileSwiftLMBinary(in: swiftLMDirectory)
       try compileSwiftLMMetallib(in: swiftLMDirectory, releaseDirectory: releaseDirectory)
     }
 
@@ -84,26 +84,25 @@ extension DevTool {
     buildDirectory(configuration: configuration).appendingPathComponent("swiftlm")
   }
 
-  /// Build the canonical SwiftPM request for SwiftLM, mapping its `mlx-swift`
-  /// package to the shared `/^mlx-swift` C++ CAS prefix so `lmd` reuses the
-  /// compiled Cmlx object files from the same LLVM CAS store.
-  private func swiftLMRequest(in swiftLMDirectory: URL) -> SwiftPM.Request {
+  private func swiftLMEnvironment(in swiftLMDirectory: URL) -> [String: String] {
     let mlxSwiftPath = swiftLMDirectory.appendingPathComponent("mlx-swift").path
-    return SwiftPM.Request(
-      packagePath: swiftLMDirectory.path,
-      configuration: .release,
-      product: swiftLMBinaryName,
-      environment: mergedCxxPrefixMapEnvironment(
-        base: [:],
-        mapping: "\(mlxSwiftPath)=/^mlx-swift"
-      )
-    )
+    return mergedProcessEnvironment(
+      mergedCxxPrefixMapEnvironment(base: [:], mapping: "\(mlxSwiftPath)=/^mlx-swift"))
   }
 
   /// Ask SwiftPM through swift-mk for the Release directory so the path matches
   /// the build system and flags `compileSwiftLMBinary` uses.
   private func swiftLMReleaseDirectory(_ swiftLMDirectory: URL) throws -> URL {
-    guard let path = SwiftPM.binPath(swiftLMRequest(in: swiftLMDirectory)), !path.isEmpty else {
+    let result = try runSwiftMkCaptured(
+      [
+        "toolchain", "swiftpm", "bin-path",
+        "--package-path", swiftLMDirectory.path,
+        "--configuration", "Release",
+        "--product", swiftLMBinaryName,
+      ],
+      environment: swiftLMEnvironment(in: swiftLMDirectory))
+    let path = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !path.isEmpty else {
       throw ToolError.failure("swift build --show-bin-path returned no path for SwiftLM")
     }
     return URL(fileURLWithPath: path)
@@ -128,25 +127,18 @@ extension DevTool {
     try runPassthrough("brew", ["install", cmakeCommand])
   }
 
-  /// Compile SwiftLM's chat server binary in Release through swift-mk's `SwiftPM`
-  /// chokepoint so Swift and C++ CAS caching apply.
-  private func compileSwiftLMBinary(in swiftLMDirectory: URL, receipt: GateReceipt?) throws {
+  /// Compile SwiftLM's chat server binary in Release through swift-mk's CLI
+  /// so Swift and C++ CAS caching apply.
+  private func compileSwiftLMBinary(in swiftLMDirectory: URL) throws {
     Output.debug("compileSwiftLMBinary")
-    let request = swiftLMRequest(in: swiftLMDirectory)
-    let status: Int32
-    if let receipt {
-      status = SwiftPM.build(request, receipt: receipt)
-    } else if GateProof.isCurrentlyGated() {
-      status = SwiftPM.build(request)
-    } else {
-      let gatedRequest = GatedBuild.Request(entry: "lmd build-swiftlm") { mintedReceipt in
-        SwiftPM.build(request, receipt: mintedReceipt)
-      }
-      status = GatedBuild.run(gatedRequest)
-    }
-    guard status == 0 else {
-      throw ToolError.failure("SwiftLM build failed (status \(status))")
-    }
+    try runSwiftMk(
+      [
+        "toolchain", "swiftpm", "build",
+        "--package-path", swiftLMDirectory.path,
+        "--configuration", "Release",
+        "--product", swiftLMBinaryName,
+      ],
+      environment: swiftLMEnvironment(in: swiftLMDirectory))
   }
 
   /// Build the shared AOT NAX metallibs into `Derived/nax` (skipped when the

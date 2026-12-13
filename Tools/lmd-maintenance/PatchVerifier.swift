@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 struct PatchVerifier {
   struct Report: Codable {

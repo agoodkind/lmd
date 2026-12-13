@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 enum CoreToolVerification {
   private static let commandTimeoutSeconds: Double = 30

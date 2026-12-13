@@ -7,8 +7,8 @@
 //
 
 import Foundation
+import LMDToolSupport
 import Nimble
-import SwiftMkCore
 import Synchronization
 import XCTest
 

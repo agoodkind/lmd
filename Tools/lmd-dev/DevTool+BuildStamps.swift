@@ -8,7 +8,7 @@
 
 import CryptoKit
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Build stamps
 

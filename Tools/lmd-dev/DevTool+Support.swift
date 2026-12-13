@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 /// A `key=value` line splits into exactly this many parts.
 private let keyValuePairComponentCount = 2

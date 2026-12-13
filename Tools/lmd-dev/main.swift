@@ -8,7 +8,7 @@
 
 import Darwin
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Product constants
 

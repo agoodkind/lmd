@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Signing
 
@@ -133,6 +133,17 @@ extension DevTool {
           + "toolchain through swift-mk")
     }
     return try runPassthrough(bin, arguments, environment: env)
+  }
+
+  func runSwiftMkCaptured(_ arguments: [String], environment env: [String: String]? = nil) throws
+    -> CommandResult
+  {
+    guard let bin = swiftMkBinaryPath() else {
+      throw ToolError.failure(
+        "swift-mk not found (set SWIFT_MK_BIN or install swift-mk); the build routes its "
+          + "toolchain through swift-mk")
+    }
+    return try runCaptured(bin, arguments, environment: env)
   }
 }
 
