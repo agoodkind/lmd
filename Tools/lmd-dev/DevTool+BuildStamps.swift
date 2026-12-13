@@ -105,7 +105,9 @@ extension DevTool {
     else {
       return nil
     }
-    let toolchain = currentToolchainIdentity()
+    guard let toolchain = currentToolchainIdentity() else {
+      return nil
+    }
     let digest = sha256Hex(of: Data("\(key)\n\(toolchain)".utf8))
     return URL(fileURLWithPath: poolRoot)
       .appendingPathComponent(namespace)
@@ -137,15 +139,21 @@ extension DevTool {
     }
   }
 
-  private func currentToolchainIdentity() -> String {
+  private func currentToolchainIdentity() -> String? {
     do {
       let devDir = try runCapturedStdout("xcode-select", ["-p"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
       let swiftVersion = try runCapturedStdout("swift", ["--version"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      return "\(devDir)\n\(swiftVersion)"
+      let metalVersion = try runCaptured("xcrun", ["metal", "--version"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !devDir.isEmpty, !swiftVersion.isEmpty, !metalVersion.isEmpty else {
+        return nil
+      }
+      return "\(devDir)\n\(swiftVersion)\n\(metalVersion)"
     } catch {
-      return "unknown"
+      Output.notice("pool cache toolchain identity unavailable error=\(error)")
+      return nil
     }
   }
 

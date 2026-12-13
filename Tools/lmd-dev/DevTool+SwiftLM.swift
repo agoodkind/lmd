@@ -78,10 +78,18 @@ extension DevTool {
       from: releaseDirectory, into: swiftLMStagingDirectory(configuration: configuration))
   }
 
+  private func swiftLMPoolCacheKey(stampInputs: String) -> String {
+    let cmakeFlags = swiftLMMetallibCMakeFlags.joined(separator: "\n")
+    return "\(stampInputs)\n\(cmakeFlags)"
+  }
+
   private func restoreSwiftLMFromPoolCache(
     stampInputs: String, into releaseDirectory: URL
   ) throws -> Bool {
-    guard let poolDir = poolArtifactDirectory(namespace: "lmd-swiftlm", key: stampInputs) else {
+    guard
+      let poolDir = poolArtifactDirectory(
+        namespace: "lmd-swiftlm", key: swiftLMPoolCacheKey(stampInputs: stampInputs))
+    else {
       return false
     }
     let cachedBinary = poolDir.appendingPathComponent(swiftLMBinaryName)
@@ -99,13 +107,17 @@ extension DevTool {
     let cachedNax = poolDir.appendingPathComponent("nax")
     if fileManager.fileExists(atPath: cachedNax.path) {
       let naxDir = naxLibraryDirectory()
+      try fileManager.createDirectory(
+        at: naxDir.deletingLastPathComponent(), withIntermediateDirectories: true)
       try copyReplacingItem(at: cachedNax, to: naxDir)
     }
     return true
   }
 
   private func saveSwiftLMToPoolCache(stampInputs: String, from releaseDirectory: URL) {
-    guard let poolDir = poolArtifactDirectory(namespace: "lmd-swiftlm", key: stampInputs),
+    guard
+      let poolDir = poolArtifactDirectory(
+        namespace: "lmd-swiftlm", key: swiftLMPoolCacheKey(stampInputs: stampInputs)),
       !fileManager.fileExists(atPath: poolDir.path)
     else {
       return

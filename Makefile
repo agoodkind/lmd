@@ -135,7 +135,7 @@ test-integration:
 	@$(LMD_DEV) test-integration
 
 test-tools: swift-mk-bin
-	@SWIFT_TEST_CMD='"$(SWIFT_MK_BIN)" toolchain swiftpm test --package-path Tools --filter ServiceProbeTests' "$(SWIFT_MK_BIN)" test
+	@SWIFT_TEST_CMD='"$(SWIFT_MK_BIN)" toolchain swiftpm test --package-path Tools --filter LMDDevTests' "$(SWIFT_MK_BIN)" test
 
 list-tests: swift-mk-bin
 	@SWIFT_TEST_CMD='swift test $(LMD_MAINTENANCE_SWIFTPM_ARGS) list --skip-build --disable-swift-testing' "$(SWIFT_MK_BIN)" test
