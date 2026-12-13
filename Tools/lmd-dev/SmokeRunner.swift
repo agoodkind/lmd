@@ -8,7 +8,7 @@
 
 import BrokerConfigKeys
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 /// How long to wait for the broker `/health` endpoint, in seconds.
 private let healthDeadlineSeconds: TimeInterval = 30

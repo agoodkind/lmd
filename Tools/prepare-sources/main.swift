@@ -75,8 +75,21 @@ let files = FileManager.default
 let root = URL(fileURLWithPath: files.currentDirectoryPath)
 let patches = root.appendingPathComponent("patches")
 let products = root.appendingPathComponent("Products")
-let cache = products.appendingPathComponent("Archives")
+let cache = resolveArchiveCacheDirectory()
 let destination = products.appendingPathComponent("Patched")
+
+func resolveArchiveCacheDirectory() -> URL {
+  if let poolRoot = ProcessInfo.processInfo.environment["SWIFT_MK_POOL_CACHE_ROOT"]?
+    .trimmingCharacters(in: .whitespacesAndNewlines),
+    !poolRoot.isEmpty
+  {
+    var isDirectory: ObjCBool = false
+    if files.fileExists(atPath: poolRoot, isDirectory: &isDirectory), isDirectory.boolValue {
+      return URL(fileURLWithPath: poolRoot).appendingPathComponent("lmd-archives")
+    }
+  }
+  return products.appendingPathComponent("Archives")
+}
 
 @discardableResult
 func run(_ tool: String, _ arguments: [String], in directory: URL = root) throws -> String {
@@ -132,7 +145,22 @@ func archive(repository: String, commit: String, sha256: String, scratch: URL) t
   let options = ["--fail", "--silent", "--show-error", "--retry", "2"]
   try run("curl", options + ["--output", download.path, url])
   try verify(download, sha256)
-  try files.moveItem(at: download, to: file)
+  let staged = cache.appendingPathComponent("\(commit).tar.gz.\(UUID().uuidString).tmp")
+  try files.copyItem(at: download, to: staged)
+  do {
+    try files.moveItem(at: staged, to: file)
+  } catch {
+    do {
+      try files.removeItem(at: staged)
+    } catch {
+      Output.error("dependency.cleanup_failed path=\(staged.path) error=\(error)")
+    }
+    if files.fileExists(atPath: file.path) {
+      try verify(file, sha256)
+      return file
+    }
+    throw error
+  }
   return file
 }
 
@@ -220,6 +248,7 @@ func prepare() throws {
     return
   }
   try files.createDirectory(at: cache, withIntermediateDirectories: true)
+  try files.createDirectory(at: products, withIntermediateDirectories: true)
   let scratch = products.appendingPathComponent("prepare-\(UUID().uuidString)")
   try files.createDirectory(at: scratch, withIntermediateDirectories: false)
   defer {

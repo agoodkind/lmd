@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 private let shortDependencyCommitLength = 7
 

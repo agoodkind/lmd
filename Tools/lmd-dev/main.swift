@@ -8,7 +8,7 @@
 
 import Darwin
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Product constants
 
@@ -197,6 +197,8 @@ final class DevTool: @unchecked Sendable {
       try signCI()
     case "ci-notarize":
       _ = try notarize(mode: .ci)
+    case "ci-release":
+      try releaseCI(distDirectory: rest.first ?? "dist")
     default:
       return false
     }

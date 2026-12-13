@@ -19,35 +19,22 @@ let repoRootURL = URL(fileURLWithPath: #filePath)
   .deletingLastPathComponent()
 let repoRootPackageName = repoRootURL.lastPathComponent
 
-// Resolve swift-makefile from SWIFT_MK_DEV_DIR when developing the engine locally,
-// or from the .make snapshot that bootstrap.mk and swift.mk provision from
-// agoodkind/swift-makefile@main so lmd-dev and lmd-maintenance always build against
-// the latest engine without a stale Tools/Package.resolved pin.
-let swiftMakefilePath: String = {
-  let devDir =
-    ProcessInfo.processInfo.environment["SWIFT_MK_DEV_DIR"]?
-    .trimmingCharacters(in: .whitespaces) ?? ""
-  if !devDir.isEmpty {
-    return devDir
-  }
-  return repoRootURL.appendingPathComponent(".make").standardizedFileURL.path
-}()
-let swiftMakefileDependency = Package.Dependency.package(path: swiftMakefilePath)
-let swiftMakefilePackageName = URL(fileURLWithPath: swiftMakefilePath).lastPathComponent
-
 var products: [Product] = [
   .executable(name: "lmd-maintenance", targets: ["lmd-maintenance"])
 ]
 var dependencies: [Package.Dependency] = [
-  swiftMakefileDependency,
   .package(url: "https://github.com/Quick/Nimble.git", exact: "14.0.0"),
   .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.0"),
 ]
 var targets: [Target] = [
+  .target(
+    name: "LMDToolSupport",
+    path: "LMDToolSupport"
+  ),
   .executableTarget(
     name: "lmd-maintenance",
     dependencies: [
-      .product(name: "SwiftMkCore", package: swiftMakefilePackageName),
+      "LMDToolSupport",
       .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux])),
     ],
     path: "lmd-maintenance"
@@ -56,7 +43,7 @@ var targets: [Target] = [
     name: "LMDMaintenanceTests",
     dependencies: [
       "lmd-maintenance",
-      .product(name: "SwiftMkCore", package: swiftMakefilePackageName),
+      "LMDToolSupport",
       .product(name: "Nimble", package: "Nimble"),
     ],
     path: "MaintenanceTests"
@@ -70,7 +57,7 @@ var targets: [Target] = [
     .executableTarget(
       name: "lmd-dev",
       dependencies: [
-        .product(name: "SwiftMkCore", package: swiftMakefilePackageName),
+        "LMDToolSupport",
         .product(name: "BrokerConfigKeys", package: repoRootPackageName),
         .product(
           name: "SwiftLMEmbed",
@@ -84,7 +71,7 @@ var targets: [Target] = [
       name: "LMDDevTests",
       dependencies: [
         "lmd-dev",
-        .product(name: "SwiftMkCore", package: swiftMakefilePackageName),
+        "LMDToolSupport",
         .product(name: "AppLogger", package: repoRootPackageName),
         .product(name: "Nimble", package: "Nimble"),
       ],

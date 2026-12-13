@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 enum MaintenanceTestExecutable {
   static func locate(for testType: AnyClass) throws -> URL {

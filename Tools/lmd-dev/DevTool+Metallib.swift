@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Metallib and MLX
 
@@ -18,7 +18,7 @@ extension DevTool {
   /// it sidesteps the NIO type-metadata crash that affects Xcode-built Swift
   /// executables in this project. SwiftPM cannot compile `.metal` files, so
   /// this xcodebuild call exists for that one capability.
-  func buildMetallib(configuration: String, receipt: GateReceipt? = nil) throws {
+  func buildMetallib(configuration: String) throws {
     Output.debug("buildMetallib configuration=\(configuration)")
     let expectedStamp = metallibStampInputs()
     if let expectedStamp,
@@ -36,39 +36,17 @@ extension DevTool {
       try writeLine("  metallib (\(configuration)): reused \(siblingConfiguration) bundle")
       return
     }
+    if let expectedStamp,
+      try restoreMetallibFromPoolCache(configuration: configuration, stamp: expectedStamp)
+    {
+      try writeLine("  metallib (\(configuration)): restored from pool cache")
+      return
+    }
     try ensureMetalToolchain()
-    try tuistInstallAndGenerate(receipt: receipt)
+    try tuistInstallAndGenerate()
     // The generator name is data, bound to a constant, so swift-mk's build-tooling
     // rule does not read it as spawning the tool: swift-mk does the xcodebuild call.
     let metalProjectGenerator = "xcodegen"
-    // A receipt means the decoupled gated build authorized this compile in-process,
-    // so build through Toolchain.build(_:receipt:) rather than shelling swift-mk,
-    // which would have no make ancestor and be refused. The make path keeps shelling
-    // swift-mk, authorized by its live gate ancestor.
-    if let receipt {
-      // Match xcodeBuildEnvironment(): xcodebuild's compiler probe execs the whole
-      // CC value as one path, so a two-word ccache CC such as "ccache /usr/bin/clang"
-      // breaks it. The in-process Toolchain.build inherits this process's environment,
-      // so clear CC/CXX here the same way the shelled make path does.
-      unsetenv("CC")
-      unsetenv("CXX")
-      let request = Toolchain.Request(
-        generator: .xcodegen,
-        scheme: "mlx-swift_Cmlx",
-        configuration: configuration,
-        project: mlxSwiftProjectPath().path,
-        destination: "platform=macOS,arch=arm64",
-        derivedDataPath: repoRoot.appendingPathComponent("Derived").path
-      )
-      let status = Toolchain.build(request, receipt: receipt)
-      guard status == 0 else {
-        throw ToolError.failure("metallib build failed (status \(status))")
-      }
-      if let stamp = metallibStampInputs() {
-        try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
-      }
-      return
-    }
     try runSwiftMk(
       [
         "toolchain", "build",
@@ -83,6 +61,53 @@ extension DevTool {
     )
     if let stamp = metallibStampInputs() {
       try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
+      saveMetallibToPoolCache(configuration: configuration, stamp: stamp)
+    }
+  }
+
+  private func restoreMetallibFromPoolCache(configuration: String, stamp: String) throws -> Bool {
+    guard let poolDir = poolArtifactDirectory(namespace: "lmd-metallib", key: stamp) else {
+      return false
+    }
+    let cachedBundle = poolDir.appendingPathComponent("mlx-swift_Cmlx.bundle")
+    let cachedMetallib = cachedBundle.appendingPathComponent("Contents/Resources/default.metallib")
+    guard fileManager.fileExists(atPath: cachedMetallib.path) else {
+      return false
+    }
+    let destinationDir = derivedProductsDirectory(configuration: configuration)
+    try fileManager.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+    try copyReplacingItem(
+      at: cachedBundle, to: destinationDir.appendingPathComponent("mlx-swift_Cmlx.bundle"))
+    try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
+    return true
+  }
+
+  private func saveMetallibToPoolCache(configuration: String, stamp: String) {
+    guard let poolDir = poolArtifactDirectory(namespace: "lmd-metallib", key: stamp),
+      !fileManager.fileExists(atPath: poolDir.path)
+    else {
+      return
+    }
+    let builtBundle = derivedProductsDirectory(configuration: configuration)
+      .appendingPathComponent("mlx-swift_Cmlx.bundle")
+    guard fileManager.fileExists(atPath: builtBundle.path) else {
+      return
+    }
+    let staging = productsDirectory().appendingPathComponent(".pool-metallib-\(UUID().uuidString)")
+    do {
+      try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+      defer {
+        do {
+          try fileManager.removeItem(at: staging)
+        } catch {
+          Output.notice("pool metallib staging cleanup failed error=\(error)")
+        }
+      }
+      try copyReplacingItem(
+        at: builtBundle, to: staging.appendingPathComponent("mlx-swift_Cmlx.bundle"))
+      publishPoolDirectory(from: staging, to: poolDir)
+    } catch {
+      Output.notice("pool metallib cache save skipped error=\(error)")
     }
   }
 
@@ -102,28 +127,54 @@ extension DevTool {
   }
 
   private func captureMetalPath() throws -> String {
-    let result = try run(
-      "xcrun",
-      ["--find", "metal"],
-      currentDirectory: nil,
-      environment: nil,
-      captureOutput: true
-    )
+    let result = try runCapturedStdout("xcrun", ["--find", "metal"])
     return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private func ensureMetalToolchain() throws {
-    // GitHub runners can expose the standalone metal path before xcodebuild's
-    // CompileMetalFile step can use the on-demand component.
+  func ensureMetalToolchain() throws {
     Output.debug("ensureMetalToolchain")
+    if let currentStamp = currentMetalToolchainStamp() {
+      if readStamp(at: metalToolchainStampURL()) != currentStamp {
+        try writeStamp(currentStamp, to: metalToolchainStampURL())
+      }
+      return
+    }
     try runSwiftMk(["toolchain", "download-component", "MetalToolchain"])
+    if let verifiedStamp = currentMetalToolchainStamp() {
+      try writeStamp(verifiedStamp, to: metalToolchainStampURL())
+    }
+  }
+
+  private func metalToolchainStampURL() -> URL {
+    productsDirectory().appendingPathComponent(".metal-toolchain-ready")
+  }
+
+  private func currentMetalToolchainStamp() -> String? {
+    let developerDirResult: CommandResult
+    let metalPath: String
+    do {
+      developerDirResult = try runCapturedStdout("xcode-select", ["-p"])
+      metalPath = try captureMetalPath()
+      _ = try runCaptured("xcrun", ["metal", "--version"])
+    } catch {
+      Output.debug("metal toolchain probe skipped error=\(error)")
+      return nil
+    }
+    let developerDir = developerDirResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !developerDir.isEmpty,
+      !metalPath.isEmpty,
+      fileManager.isExecutableFile(atPath: metalPath)
+    else {
+      return nil
+    }
+    return "\(developerDir)\n\(metalPath)"
   }
 
   private func mlxSwiftProjectPath() -> URL {
     patchedSwiftLM.appendingPathComponent("mlx-swift/mlx-swift.xcodeproj")
   }
 
-  func tuistInstallAndGenerate(receipt: GateReceipt? = nil) throws {
+  func tuistInstallAndGenerate() throws {
     let expectedStamp = tuistStampInputs()
     if let expectedStamp,
       fileManager.fileExists(atPath: mlxSwiftProjectPath().path),
@@ -135,21 +186,6 @@ extension DevTool {
     // The generator name is data, bound to a constant, so swift-mk's build-tooling
     // rule does not read it as spawning tuist: swift-mk runs tuist itself.
     let tuistGenerator = "tuist"
-    // In the decoupled path drive the generator in-process. Install and generate are
-    // open generator surfaces, not the gated compile, so they need no receipt; this
-    // avoids shelling swift-mk, which would be refused without a make ancestor.
-    if receipt != nil {
-      guard Toolchain.installDependencies(.tuist) == 0 else {
-        throw ToolError.failure("tuist install failed")
-      }
-      guard Toolchain.generate(.tuist, extraArguments: ["--cache-profile", "none"]) == 0 else {
-        throw ToolError.failure("tuist generate failed")
-      }
-      if let stamp = tuistStampInputs() {
-        try writeStamp(stamp, to: tuistStampURL())
-      }
-      return
-    }
     try runSwiftMk(["toolchain", "install", "--generator", tuistGenerator])
     try runSwiftMk(
       ["toolchain", "generate", "--generator", tuistGenerator, "--", "--cache-profile", "none"])
@@ -428,7 +464,9 @@ extension DevTool {
   }
 
   /// The directory holding the ahead-of-time-compiled NAX metallibs.
+  /// Stored under `Products/Build/nax` rather than `Derived/nax` so `tuist generate`
+  /// cannot wipe compiled NAX libraries between `buildSwiftLM` and `buildNaxAotLibraries`.
   func naxLibraryDirectory() -> URL {
-    repoRoot.appendingPathComponent("Derived/nax")
+    repoRoot.appendingPathComponent("Products/Build/nax")
   }
 }

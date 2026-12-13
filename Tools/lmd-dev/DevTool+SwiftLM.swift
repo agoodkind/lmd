@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 // MARK: - Constants
 
@@ -37,7 +37,7 @@ private let swiftLMMetallibCMakeFlags = [
 // MARK: - SwiftLM chat binary
 
 extension DevTool {
-  func buildSwiftLM(configuration: String, receipt: GateReceipt? = nil) throws {
+  func buildSwiftLM(configuration: String) throws {
     Output.debug("buildSwiftLM configuration=\(configuration)")
     let swiftLMDirectory = patchedSwiftLM
     let stampInputs = try dependencyStamp()
@@ -52,10 +52,14 @@ extension DevTool {
     let didHeavyBuild = !alreadyBuilt
     if alreadyBuilt {
       try writeLine("  swiftlm: build up to date")
+    } else if try restoreSwiftLMFromPoolCache(
+      stampInputs: stampInputs, into: releaseDirectory)
+    {
+      try writeLine("  swiftlm: restored from pool cache")
     } else {
       try ensureCMake()
-      try ensureMetalToolchainForSwiftLM()
-      try compileSwiftLMBinary(in: swiftLMDirectory, receipt: receipt)
+      try ensureMetalToolchain()
+      try compileSwiftLMBinary(in: swiftLMDirectory)
       try compileSwiftLMMetallib(in: swiftLMDirectory, releaseDirectory: releaseDirectory)
     }
 
@@ -67,10 +71,81 @@ extension DevTool {
     // AOT set.
     if didHeavyBuild {
       try writeSwiftLMStamp(stampInputs)
+      saveSwiftLMToPoolCache(stampInputs: stampInputs, from: releaseDirectory)
     }
 
     try stageSwiftLMArtifacts(
       from: releaseDirectory, into: swiftLMStagingDirectory(configuration: configuration))
+  }
+
+  private func swiftLMPoolCacheKey(stampInputs: String) -> String {
+    let cmakeFlags = swiftLMMetallibCMakeFlags.joined(separator: "\n")
+    return "\(stampInputs)\n\(cmakeFlags)"
+  }
+
+  private func restoreSwiftLMFromPoolCache(
+    stampInputs: String, into releaseDirectory: URL
+  ) throws -> Bool {
+    guard
+      let poolDir = poolArtifactDirectory(
+        namespace: "lmd-swiftlm", key: swiftLMPoolCacheKey(stampInputs: stampInputs))
+    else {
+      return false
+    }
+    let cachedBinary = poolDir.appendingPathComponent(swiftLMBinaryName)
+    let cachedMetallib = poolDir.appendingPathComponent("default.metallib")
+    guard fileManager.isExecutableFile(atPath: cachedBinary.path),
+      fileManager.fileExists(atPath: cachedMetallib.path)
+    else {
+      return false
+    }
+    try fileManager.createDirectory(at: releaseDirectory, withIntermediateDirectories: true)
+    try copyReplacingItem(
+      at: cachedBinary, to: releaseDirectory.appendingPathComponent(swiftLMBinaryName))
+    try copyReplacingItem(
+      at: cachedMetallib, to: releaseDirectory.appendingPathComponent("default.metallib"))
+    let cachedNax = poolDir.appendingPathComponent("nax")
+    if fileManager.fileExists(atPath: cachedNax.path) {
+      let naxDir = naxLibraryDirectory()
+      try fileManager.createDirectory(
+        at: naxDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try copyReplacingItem(at: cachedNax, to: naxDir)
+    }
+    return true
+  }
+
+  private func saveSwiftLMToPoolCache(stampInputs: String, from releaseDirectory: URL) {
+    guard
+      let poolDir = poolArtifactDirectory(
+        namespace: "lmd-swiftlm", key: swiftLMPoolCacheKey(stampInputs: stampInputs)),
+      !fileManager.fileExists(atPath: poolDir.path)
+    else {
+      return
+    }
+    let staging = productsDirectory().appendingPathComponent(".pool-swiftlm-\(UUID().uuidString)")
+    do {
+      try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+      defer {
+        do {
+          try fileManager.removeItem(at: staging)
+        } catch {
+          Output.notice("pool swiftlm staging cleanup failed error=\(error)")
+        }
+      }
+      try copyReplacingItem(
+        at: releaseDirectory.appendingPathComponent(swiftLMBinaryName),
+        to: staging.appendingPathComponent(swiftLMBinaryName))
+      try copyReplacingItem(
+        at: releaseDirectory.appendingPathComponent("default.metallib"),
+        to: staging.appendingPathComponent("default.metallib"))
+      let naxDir = naxLibraryDirectory()
+      if fileManager.fileExists(atPath: naxDir.path) {
+        try copyReplacingItem(at: naxDir, to: staging.appendingPathComponent("nax"))
+      }
+      publishPoolDirectory(from: staging, to: poolDir)
+    } catch {
+      Output.notice("pool swiftlm cache save skipped error=\(error)")
+    }
   }
 }
 
@@ -84,26 +159,25 @@ extension DevTool {
     buildDirectory(configuration: configuration).appendingPathComponent("swiftlm")
   }
 
-  /// Build the canonical SwiftPM request for SwiftLM, mapping its `mlx-swift`
-  /// package to the shared `/^mlx-swift` C++ CAS prefix so `lmd` reuses the
-  /// compiled Cmlx object files from the same LLVM CAS store.
-  private func swiftLMRequest(in swiftLMDirectory: URL) -> SwiftPM.Request {
+  private func swiftLMEnvironment(in swiftLMDirectory: URL) -> [String: String] {
     let mlxSwiftPath = swiftLMDirectory.appendingPathComponent("mlx-swift").path
-    return SwiftPM.Request(
-      packagePath: swiftLMDirectory.path,
-      configuration: .release,
-      product: swiftLMBinaryName,
-      environment: mergedCxxPrefixMapEnvironment(
-        base: [:],
-        mapping: "\(mlxSwiftPath)=/^mlx-swift"
-      )
-    )
+    return mergedProcessEnvironment(
+      mergedCxxPrefixMapEnvironment(base: [:], mapping: "\(mlxSwiftPath)=/^mlx-swift"))
   }
 
   /// Ask SwiftPM through swift-mk for the Release directory so the path matches
   /// the build system and flags `compileSwiftLMBinary` uses.
   private func swiftLMReleaseDirectory(_ swiftLMDirectory: URL) throws -> URL {
-    guard let path = SwiftPM.binPath(swiftLMRequest(in: swiftLMDirectory)), !path.isEmpty else {
+    let result = try runSwiftMkCaptured(
+      [
+        "toolchain", "swiftpm", "bin-path",
+        "--package-path", swiftLMDirectory.path,
+        "--configuration", "Release",
+        "--product", swiftLMBinaryName,
+      ],
+      environment: swiftLMEnvironment(in: swiftLMDirectory))
+    let path = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !path.isEmpty else {
       throw ToolError.failure("swift build --show-bin-path returned no path for SwiftLM")
     }
     return URL(fileURLWithPath: path)
@@ -113,33 +187,6 @@ extension DevTool {
 // MARK: - Build steps
 
 extension DevTool {
-  /// Ensure the on-demand Metal toolchain is available. Best-effort through
-  /// swift-mk (the same call lmd's metallib path uses), which is on PATH when the
-  /// build generate hook runs under `make`. Standalone runs may lack swift-mk, so
-  /// fall back to requiring that `metal` is already reachable and error clearly if
-  /// not.
-  private func ensureMetalToolchainForSwiftLM() throws {
-    Output.debug("ensureMetalToolchainForSwiftLM")
-    do {
-      try runSwiftMk(["toolchain", "download-component", "MetalToolchain"])
-    } catch {
-      Output.warning("swiftlm: metal toolchain download via swift-mk unavailable: \(error)")
-      guard isMetalCompilerReachable() else {
-        throw ToolError.failure(
-          "Metal toolchain unavailable; run `xcodebuild -downloadComponent MetalToolchain`")
-      }
-    }
-  }
-
-  /// Whether the Metal shader compiler is reachable through `xcrun`.
-  private func isMetalCompilerReachable() -> Bool {
-    do {
-      _ = try runCaptured("xcrun", ["--find", "metal"])
-      return true
-    } catch {
-      return false
-    }
-  }
 
   /// Install cmake through Homebrew when it is not already on PATH. cmake drives
   /// the Metal shader library build; SwiftLM's CI assumes it is present.
@@ -155,25 +202,18 @@ extension DevTool {
     try runPassthrough("brew", ["install", cmakeCommand])
   }
 
-  /// Compile SwiftLM's chat server binary in Release through swift-mk's `SwiftPM`
-  /// chokepoint so Swift and C++ CAS caching apply.
-  private func compileSwiftLMBinary(in swiftLMDirectory: URL, receipt: GateReceipt?) throws {
+  /// Compile SwiftLM's chat server binary in Release through swift-mk's CLI
+  /// so Swift and C++ CAS caching apply.
+  private func compileSwiftLMBinary(in swiftLMDirectory: URL) throws {
     Output.debug("compileSwiftLMBinary")
-    let request = swiftLMRequest(in: swiftLMDirectory)
-    let status: Int32
-    if let receipt {
-      status = SwiftPM.build(request, receipt: receipt)
-    } else if GateProof.isCurrentlyGated() {
-      status = SwiftPM.build(request)
-    } else {
-      let gatedRequest = GatedBuild.Request(entry: "lmd build-swiftlm") { mintedReceipt in
-        SwiftPM.build(request, receipt: mintedReceipt)
-      }
-      status = GatedBuild.run(gatedRequest)
-    }
-    guard status == 0 else {
-      throw ToolError.failure("SwiftLM build failed (status \(status))")
-    }
+    try runSwiftMk(
+      [
+        "toolchain", "swiftpm", "build",
+        "--package-path", swiftLMDirectory.path,
+        "--configuration", "Release",
+        "--product", swiftLMBinaryName,
+      ],
+      environment: swiftLMEnvironment(in: swiftLMDirectory))
   }
 
   /// Build the shared AOT NAX metallibs into `Derived/nax` (skipped when the

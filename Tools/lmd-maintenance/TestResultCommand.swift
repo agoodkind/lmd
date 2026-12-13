@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import SwiftMkCore
+import LMDToolSupport
 
 enum TestResultCommand {
   static func run(_ arguments: [String]) throws {
