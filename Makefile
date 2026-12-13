@@ -57,7 +57,9 @@ SWIFT_MK_SIGN_IDENTIFIER_PREFIX := io.goodkind.lmd
 
 # SWIFT_MK_RELEASE_BUILD_CMD builds Release binaries, signs and notarizes
 # bare command-line zips with lmd-dev, and copies archives into dist/.
-SWIFT_MK_RELEASE_BUILD_CMD := $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-sign && $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-notarize && cp Products/lmd-*.zip dist/
+# Set _SWIFT_MK_PROVISIONED=1 so nested Make calls reuse the engine snapshot
+# already provisioned by release-build instead of repeating network lookups.
+SWIFT_MK_RELEASE_BUILD_CMD := _SWIFT_MK_PROVISIONED=1 $(MAKE) SWIFT_MK_SKIP_FETCH=1 build CONFIG=Release && _SWIFT_MK_PROVISIONED=1 $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-sign && _SWIFT_MK_PROVISIONED=1 $(MAKE) SWIFT_MK_SKIP_FETCH=1 ci-notarize && cp Products/lmd-*.zip dist/
 
 include bootstrap.mk
 
