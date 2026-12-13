@@ -393,6 +393,10 @@ public struct MLXVLMVideoCompletionInfo: Sendable, Equatable {
       return "stop"
     case .length:
       return "length"
+    case .steered:
+      return "steered"
+    case .interrupted:
+      return "interrupted"
     case .cancelled:
       return "cancelled"
     }

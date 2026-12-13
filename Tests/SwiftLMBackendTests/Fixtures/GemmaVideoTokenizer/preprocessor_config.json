@@ -7,7 +7,7 @@
   "boi_token_id": 2,
   "eoi_token_id": 3,
   "video_token_id": 1,
-  "video_seq_length": 4,
+  "video_soft_tokens_per_frame": 4,
   "video_frame_size": {"width": 4, "height": 4},
   "video_max_frames": 2,
   "video_fps": 1

@@ -1,9 +1,10 @@
 diff --git a/Package.swift b/Package.swift
 --- a/Package.swift
 +++ b/Package.swift
-@@ -339,6 +339,20 @@
- 
- let standaloneExampleDirectories = ["cmake_project", "export", "extensions"]
+@@ -354,6 +354,20 @@
+     linkerSettings: linkerSettings,
+     plugins: cudaBuildPlugins,
+ )
  
 +// ── Dependency Update Flow ────────────────────────────────────────────────
 +// ml-explore/mlx-swift archive  →  patches/mlx-swift/*  →  Products/Patched/SwiftLM/mlx-swift

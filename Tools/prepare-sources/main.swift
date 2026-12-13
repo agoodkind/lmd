@@ -29,14 +29,22 @@ struct Catalog: Decodable {
     let patch: Patch
   }
 
+  struct Submodule: Decodable {
+    let path: String
+    let upstreamRepository: String
+    let upstreamCommit: String
+    let archiveSha256: String
+  }
+
   struct Source: Decodable {
     let upstreamRepository: String
     let upstreamCommit: String
     let archiveSha256: String
     let archiveGitlinks: [String: String]
+    let archiveSubmodules: [Submodule]?
     let patches: [Patch]
     let profiles: [Profile]
-    let buildProfile: String
+    let buildProfile: String?
     let buildPatch: Patch?
   }
 
@@ -112,20 +120,18 @@ func verify(_ file: URL, _ expected: String) throws {
   guard try digest(file) == expected else { throw Failure("SHA-256 mismatch for \(file.path)") }
 }
 
-func archive(_ source: Catalog.Source, scratch: URL) throws -> URL {
-  let file = cache.appendingPathComponent("\(source.upstreamCommit).tar.gz")
+func archive(repository: String, commit: String, sha256: String, scratch: URL) throws -> URL {
+  let file = cache.appendingPathComponent("\(commit).tar.gz")
   if files.fileExists(atPath: file.path) {
-    try verify(file, source.archiveSha256)
+    try verify(file, sha256)
     return file
   }
-  Output.info(
-    "dependency.download repository=\(source.upstreamRepository) commit=\(source.upstreamCommit)")
+  Output.info("dependency.download repository=\(repository) commit=\(commit)")
   let download = scratch.appendingPathComponent(file.lastPathComponent)
-  let url =
-    "https://codeload.github.com/\(source.upstreamRepository)/tar.gz/\(source.upstreamCommit)"
+  let url = "https://codeload.github.com/\(repository)/tar.gz/\(commit)"
   let options = ["--fail", "--silent", "--show-error", "--retry", "2"]
   try run("curl", options + ["--output", download.path, url])
-  try verify(download, source.archiveSha256)
+  try verify(download, sha256)
   try files.moveItem(at: download, to: file)
   return file
 }
@@ -133,10 +139,24 @@ func archive(_ source: Catalog.Source, scratch: URL) throws -> URL {
 func replay(
   _ source: Catalog.Source, series: [Catalog.Patch], scratch: URL, output: URL
 ) throws {
-  let input = try archive(source, scratch: scratch)
+  let input = try archive(
+    repository: source.upstreamRepository,
+    commit: source.upstreamCommit,
+    sha256: source.archiveSha256,
+    scratch: scratch)
   let directory = scratch.appendingPathComponent(source.upstreamCommit)
   try files.createDirectory(at: directory, withIntermediateDirectories: false)
   try run("tar", ["-xzf", input.path, "--strip-components=1"], in: directory)
+  for submodule in source.archiveSubmodules ?? [] {
+    let submoduleArchive = try archive(
+      repository: submodule.upstreamRepository,
+      commit: submodule.upstreamCommit,
+      sha256: submodule.archiveSha256,
+      scratch: scratch)
+    let submoduleDirectory = directory.appendingPathComponent(submodule.path)
+    try files.createDirectory(at: submoduleDirectory, withIntermediateDirectories: true)
+    try run("tar", ["-xzf", submoduleArchive.path, "--strip-components=1"], in: submoduleDirectory)
+  }
   try run("git", ["init", "--quiet", "--object-format=sha1"], in: directory)
   try run("git", ["add", "--force", "--all"], in: directory)
   // GitHub source archives omit submodule commit entries. Restore each recorded
@@ -159,6 +179,21 @@ func replay(
   try run("git", ["checkout-index", "--all", "--prefix=\(output.path)/"], in: directory)
 }
 
+func selectedPatches(for source: Catalog.Source) throws -> [Catalog.Patch] {
+  var selected = source.patches
+  if let buildProfile = source.buildProfile {
+    guard let profile = source.profiles.first(where: { $0.name == buildProfile }) else {
+      throw Failure("Missing build profile \(buildProfile)")
+    }
+    selected.append(profile.patch)
+  }
+  if let patch = source.buildPatch { selected.append(patch) }
+  for patch in selected {
+    try verify(patches.appendingPathComponent(patch.path), patch.sha256)
+  }
+  return selected
+}
+
 func prepare() throws {
   let manifest = patches.appendingPathComponent("manifest.json")
   let decoder = JSONDecoder()
@@ -169,17 +204,7 @@ func prepare() throws {
   guard catalog.sources.map(\.upstreamRepository) == packages else {
     throw Failure("Expected mlx-swift, mlx-swift-lm and SwiftLM in the patch catalog.")
   }
-  let series = try catalog.sources.map { source -> [Catalog.Patch] in
-    guard let profile = source.profiles.first(where: { $0.name == source.buildProfile }) else {
-      throw Failure("Missing build profile \(source.buildProfile)")
-    }
-    var selected = source.patches + [profile.patch]
-    if let patch = source.buildPatch { selected.append(patch) }
-    for patch in selected {
-      try verify(patches.appendingPathComponent(patch.path), patch.sha256)
-    }
-    return selected
-  }
+  let series = try catalog.sources.map(selectedPatches)
   let key =
     try digest(manifest) + "\n"
     + digest(root.appendingPathComponent("Tools/prepare-sources/main.swift"))
@@ -205,8 +230,13 @@ func prepare() throws {
     }
   }
   let staged = scratch.appendingPathComponent("Patched")
+  let shortCommitLength = 7
   for index in paths.indices.reversed() {
-    Output.info("dependency.prepare profile=\(catalog.sources[index].buildProfile)")
+    let label =
+      catalog.sources[index].buildProfile
+      ?? String(catalog.sources[index].upstreamCommit.prefix(shortCommitLength))
+    Output.info(
+      "dependency.prepare target=\(catalog.sources[index].upstreamRepository) ref=\(label)")
     try replay(
       catalog.sources[index],
       series: series[index],
