@@ -140,14 +140,15 @@ extension DevTool {
   }
 
   private func currentToolchainIdentity() -> String? {
+    guard let metalVersion = metalCompilerVersion() else {
+      return nil
+    }
     do {
       let devDir = try runCapturedStdout("xcode-select", ["-p"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
       let swiftVersion = try runCapturedStdout("swift", ["--version"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      let metalVersion = try runCaptured("xcrun", ["metal", "--version"]).output
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !devDir.isEmpty, !swiftVersion.isEmpty, !metalVersion.isEmpty else {
+      guard !devDir.isEmpty, !swiftVersion.isEmpty else {
         return nil
       }
       return "\(devDir)\n\(swiftVersion)\n\(metalVersion)"
