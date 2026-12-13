@@ -65,13 +65,13 @@ func latestMonitorSnapshot() -> MonitorSnapshot {
 func latestLibraryEntries() -> [LibraryEntry] {
   let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
   let disk = catalog.allModels().filter { $0.sizeBytes > 0 }
-  let loadedByID: [String: (Double, Int)] = {
+  let loadedByID: [String: LoadedSnapshot.LoadedModel] = {
     let result = runBlocking { try await broker.loaded() }
     switch result {
     case .success(let snap):
-      var next: [String: (Double, Int)] = [:]
+      var next: [String: LoadedSnapshot.LoadedModel] = [:]
       for model in snap.models {
-        next[model.modelID] = (model.sizeGB, model.inFlightRequests)
+        next[model.modelID] = model
       }
       return next
     case .failure(let err):
@@ -82,15 +82,55 @@ func latestLibraryEntries() -> [LibraryEntry] {
 
   return disk.map { desc in
     let loaded = loadedByID[desc.id]
-    return LibraryEntry(
+    var entry = LibraryEntry(
       id: desc.id,
       displayName: desc.displayName,
       slug: desc.slug ?? "-",
       sizeGB: Double(desc.sizeBytes) / 1_073_741_824,
       isLoaded: loaded != nil,
-      inFlightRequests: loaded?.1 ?? 0
+      inFlightRequests: loaded?.inFlightRequests ?? 0
     )
+    if let loaded, let config = loaded.loadConfig, desc.kind == .chat {
+      entry.chat = chatDetails(config, loaded: loaded, catalog: disk)
+    }
+    return entry
   }
+}
+
+private func chatDetails(
+  _ config: ModelLoadConfig, loaded: LoadedSnapshot.LoadedModel, catalog: [ModelDescriptor]
+) -> LibraryEntry.ChatDetails? {
+  let options = config.chat
+  guard
+    loaded.memory != nil || config.memoryEstimate != nil || config.contextLength != nil
+      || (options != nil && options != ChatLoadOptions())
+  else {
+    return nil
+  }
+  let estimate = config.memoryEstimate
+  var details = LibraryEntry.ChatDetails(
+    estimatedBytes: estimate?.totalBytes, isLowerBound: estimate?.isLowerBound == true)
+  details.activeBytes = loaded.memory?.gpuActiveBytes
+  details.cacheBytes = loaded.memory?.gpuCacheBytes
+  details.loadPeakBytes = loaded.memory?.allocator?.loadPeakBytes
+  details.peakBytes = loaded.memory?.allocator?.peakBytes
+  details.parallel = options?.parallel ?? estimate?.parallel
+  details.prefillSize = options?.prefillSize
+  details.prefillBackend = options?.prefillBackend?.rawValue
+  details.contextLength = config.contextLength
+  details.promptCacheDiskMB = options?.promptCacheDiskMB
+  details.promptCacheEntries = options?.promptCacheEntries
+  details.memoryLimitMB = options?.memoryLimitMB
+  details.kvBits = estimate?.kvBits
+  if options?.speculation == .mtp {
+    details.speculation = "MTP"
+  }
+  if let path = options?.draftModel {
+    let draft = catalog.first { $0.path == path }
+    details.draftModel = draft?.displayName ?? URL(fileURLWithPath: path).lastPathComponent
+    details.speculation = options?.speculation == .dflash2 ? "DFlash2" : "standard"
+  }
+  return details
 }
 
 // MARK: - Boot

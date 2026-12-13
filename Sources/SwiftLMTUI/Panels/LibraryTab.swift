@@ -22,12 +22,76 @@ private let log = AppLogger.logger(category: "LibraryTab")
 /// One row in the library. The host builds it from the ModelCatalog plus
 /// the `/swiftlmd/loaded` snapshot.
 public struct LibraryEntry: Sendable, Equatable {
+  public struct ChatDetails: Sendable, Equatable {
+    public var parallel: Int?
+    public var prefillSize: Int?
+    public var prefillBackend: String?
+    public var contextLength: Int?
+    public var draftModel: String?
+    public var speculation: String?
+    public var promptCacheDiskMB: Int?
+    public var promptCacheEntries: Int?
+    public var memoryLimitMB: Int?
+    public var kvBits: Int?
+    public var estimatedBytes: Int64?
+    public var activeBytes: Int64?
+    public var cacheBytes: Int64?
+    public var loadPeakBytes: Int64?
+    public var peakBytes: Int64?
+    public var isLowerBound: Bool
+
+    public init(estimatedBytes: Int64? = nil, isLowerBound: Bool = false) {
+      self.estimatedBytes = estimatedBytes
+      self.isLowerBound = isLowerBound
+    }
+
+    private func appendPrefill(to append: (String, String) -> Void) {
+      if let prefillBackend { append("prefill backend", prefillBackend) }
+      if let prefillSize { append("prefill", "\(prefillSize) tokens") }
+    }
+
+    private func appendMemory(to append: (String, String) -> Void) {
+      if let estimatedBytes {
+        append(isLowerBound ? "lower bound" : "estimate", "\(estimatedBytes) bytes")
+      }
+      if let activeBytes { append("MLX active", "\(activeBytes) bytes") }
+      if let cacheBytes { append("MLX cache", "\(cacheBytes) bytes") }
+      if let loadPeakBytes { append("load peak", "\(loadPeakBytes) bytes") }
+      if let peakBytes { append("MLX peak", "\(peakBytes) bytes") }
+    }
+
+    func lines(width: Int) -> [String] {
+      var rows: [String] = []
+      func append(_ label: String, _ value: String) {
+        let line = "\(Theme.dim)\(label)\(Ansi.reset) \(value)"
+        rows.append(VisibleText.truncate(line, width))
+      }
+      appendMemory(to: append)
+      if let promptCacheDiskMB {
+        append("disk quota", promptCacheDiskMB == 0 ? "off" : "\(promptCacheDiskMB) MiB")
+      }
+      if let promptCacheEntries {
+        let unit = promptCacheEntries == 1 ? "entry" : "entries"
+        append("prompt cache", "\(promptCacheEntries) \(unit)")
+      }
+      if let kvBits { append("KV cache", "\(kvBits) bits") }
+      if let parallel { append("parallel", "\(parallel)") }
+      appendPrefill(to: append)
+      if let contextLength { append("context", "\(contextLength) tokens") }
+      if let memoryLimitMB { append("MLX threshold", "\(memoryLimitMB) MiB") }
+      if let speculation { append("speculation", speculation) }
+      if let draftModel { append("draft", draftModel) }
+      return rows
+    }
+  }
+
   public let id: String
   public let displayName: String
   public let slug: String
   public let sizeGB: Double
   public let isLoaded: Bool
   public let inFlightRequests: Int
+  public var chat: ChatDetails?
 
   public init(
     id: String,
@@ -242,6 +306,9 @@ public final class LibraryTab: Tab {
         }
         detailLines.append(kv("status", status))
         detailLines.append(kv("size", sizeText))
+        if e.isLoaded, let chat = e.chat {
+          detailLines.append(contentsOf: chat.lines(width: detailsWidth))
+        }
         detailLines.append("")
         detailLines.append("\(Theme.dim)name\(Ansi.reset)")
         detailLines.append(VisibleText.truncate(e.displayName, detailsWidth))

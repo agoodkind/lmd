@@ -88,4 +88,52 @@ final class LibraryTabTests: XCTestCase {
     let combined = buf.rowsPainted.values.joined(separator: "\n")
     expect(combined.contains("no models found")) == true
   }
+
+  func testSelectedLoadedChatDetailsTrackRefreshAndSelection() {
+    let tab = LibraryTab()
+    var entries = fixtureEntries()
+    var settings = LibraryEntry.ChatDetails(estimatedBytes: 12_345, isLowerBound: true)
+    settings.activeBytes = 4_096
+    settings.cacheBytes = 128
+    settings.loadPeakBytes = 6_144
+    settings.peakBytes = 8_192
+    settings.parallel = 2
+    settings.prefillSize = 256
+    settings.contextLength = 8_192
+    settings.promptCacheDiskMB = 4_096
+    settings.promptCacheEntries = 3
+    settings.memoryLimitMB = 16_384
+    settings.kvBits = 16
+    settings.speculation = "DFlash2"
+    settings.draftModel = "Tiny draft"
+    entries[0].chat = settings
+    tab.entries = entries
+
+    func rendered() -> String {
+      let screen = BufferedScreen(rows: 30, cols: 120)
+      tab.render(into: screen, contentRows: 1...25)
+      return screen.rowsPainted.values.joined(separator: "\n")
+    }
+    let initial = rendered()
+    for value in [
+      "lower bound", "12345 bytes", "4096 MiB", "3 entries", "16 bits",
+      "4096 bytes", "128 bytes", "6144 bytes", "8192 bytes", "MLX peak",
+      "256 tokens", "8192 tokens", "16384 MiB", "DFlash2", "Tiny draft",
+    ] {
+      expect(initial.contains(value)) == true
+    }
+    entries[0].chat?.peakBytes = 9_000
+    entries[0].chat?.isLowerBound = false
+    entries[0].chat?.promptCacheDiskMB = 0
+    tab.entries = entries
+    let refreshed = rendered()
+    expect(refreshed.contains("9000 bytes")) == true
+    expect(refreshed.contains("estimate")) == true
+    expect(refreshed.contains("lower bound")) == false
+    expect(refreshed.contains("off")) == true
+    _ = tab.handle(.key(.scrollDown))
+    let other = rendered()
+    expect(other.contains("disk quota")) == false
+    expect(other.contains("12345 bytes")) == false
+  }
 }
