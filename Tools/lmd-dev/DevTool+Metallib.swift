@@ -20,7 +20,7 @@ extension DevTool {
   /// this xcodebuild call exists for that one capability.
   func buildMetallib(configuration: String) throws {
     Output.debug("buildMetallib configuration=\(configuration)")
-    let expectedStamp = metallibStampInputs()
+    let expectedStamp = try metallibStampInputs()
     if let expectedStamp,
       hasValidMetallibBundle(configuration: configuration, expectedStamp: expectedStamp)
     {
@@ -59,7 +59,7 @@ extension DevTool {
       ],
       environment: xcodeBuildEnvironment()
     )
-    if let stamp = metallibStampInputs() {
+    if let stamp = try metallibStampInputs() {
       try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
       saveMetallibToPoolCache(configuration: configuration, stamp: stamp)
     }
@@ -323,10 +323,7 @@ extension DevTool {
   /// directory into `output`. Skips compilation when the stamp and every
   /// expected `.metallib` file already match.
   func buildNaxMetallibs(kernelsDirectory: URL, into output: URL) throws {
-    let presentSources = naxKernelSources.filter { source in
-      fileManager.fileExists(
-        atPath: kernelsDirectory.appendingPathComponent(source + ".metal").path)
-    }
+    let presentSources = presentNaxSources(in: kernelsDirectory)
     if presentSources.isEmpty {
       try removeIfExists(output)
       try writeLine("  nax: no kernels built, runtime will JIT")
@@ -337,15 +334,13 @@ extension DevTool {
     // version is correct), and -mmacosx-version-min set to the host OS. The
     // macOS 26.5 metal4.0 codegen miscompiles the M5 NAX bf16 GEMM; forcing
     // -std=metal4.0 or omitting the deployment target produces wrong bf16.
-    let osVersion = ProcessInfo.processInfo.operatingSystemVersion
-    let deploymentTarget =
-      "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
+    let deploymentTarget = hostDeploymentTarget
     let context = makeNaxBuildContext(
       kernelsDirectory: kernelsDirectory,
       output: output,
       deploymentTarget: deploymentTarget
     )
-    let expectedStamp = naxStampInputs(
+    let expectedStamp = try naxStampInputs(
       context: context,
       presentSources: presentSources
     )
@@ -380,7 +375,7 @@ extension DevTool {
       Output.debug("nax kernel built=\(stem)")
       try writeLine("  nax: built \(stem).metallib")
     }
-    if let completedStamp = expectedStamp
+    if let completedStamp = try expectedStamp
       ?? naxStampInputs(
         context: context, presentSources: presentSources)
     {
@@ -407,7 +402,14 @@ extension DevTool {
     return true
   }
 
-  private func makeNaxBuildContext(
+  func presentNaxSources(in kernelsDirectory: URL) -> [String] {
+    naxKernelSources.filter { source in
+      fileManager.fileExists(
+        atPath: kernelsDirectory.appendingPathComponent(source + ".metal").path)
+    }
+  }
+
+  func makeNaxBuildContext(
     kernelsDirectory: URL,
     output: URL,
     deploymentTarget: String
@@ -480,8 +482,7 @@ extension DevTool {
   }
 
   private func forkMlxKernelsDirectory() -> URL? {
-    let kernels = patchedSwiftLM.appendingPathComponent(
-      "mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/kernels")
+    let kernels = mlxKernels
     let probe = kernels.appendingPathComponent("steel/gemm/kernels/steel_gemm_fused_nax.metal")
     guard fileManager.fileExists(atPath: probe.path) else { return nil }
     return kernels
