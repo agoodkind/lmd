@@ -193,6 +193,8 @@ Inspect `benchmark.output_gap_seconds` for the median, 95th percentile and maxim
 
 ## Run Llama workers
 
+Run `lmd cluster infer peers.json --model "$MODEL" --ring --max-tokens 12 1 42` with at least two local workers. Replace `1 42` with the prompt token IDs. Each worker sends its output tensor to the next worker over loopback TCP. The final worker returns the prediction to the coordinator. Check `ringSetupMS` and `ringSentBytes` for each worker. Omit `--ssh` and `--measure-transport` with `--ring`.
+
 Run `lmd cluster ring` to check MLX communication on this Mac. Three local processes verify each sum and report the time in nanoseconds. This command does not load a model or measure network performance between Macs.
 
 1. Install the same LMD version on each Mac. Copy the Llama safetensors shards and configuration files to each Mac, including the coordinator. Keep the shard filenames and file contents identical. Use a bias-free model with SiLU and unscaled rotary embeddings. LMD supports floating-point weights and MLX affine quantization. Keep the scales and biases for each packed matrix, including any in separate shards.

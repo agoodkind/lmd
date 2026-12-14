@@ -97,19 +97,9 @@ public struct LlamaPartition: Codable, Sendable {
       let signposter = AppLogger.signposter()
       let interval = signposter.beginInterval("LlamaPartition", id: signposter.makeSignpostID())
       defer { signposter.endInterval("LlamaPartition", interval) }
-      guard !restoring, position == self.position else {
-        throw InvalidInput("The requested position does not match the cached sequence length.")
-      }
-      var hidden = try model.embed(input, start: partition.start, digest: digest)
-      let length = hidden.dim(1)
-      guard position == 0 || length == 1, length <= contextLength - position else {
-        throw InvalidInput("Supply one token after the prompt and stay within the model context.")
-      }
-      for layer in model.layers {
-        hidden = model.block(hidden, layer: layer)
-      }
-      self.position += length
-      log.debug("cluster.cache_updated position=\(self.position, privacy: .public)")
+      let embedded = try model.embed(input, start: partition.start, digest: digest)
+      try validate(position: position, length: embedded.dim(1))
+      let hidden = evaluateLayers(embedded)
       if partition.end == partition.layerCount {
         return .logits(try model.logits(hidden))
       }
@@ -121,6 +111,57 @@ public struct LlamaPartition: Codable, Sendable {
         configurationHash: digest,
         precision: try LlamaPartitionCache.Precision(hidden.dtype)
       )
+    }
+
+    /// The first partition embeds token IDs. Adjacent partitions exchange native tensors.
+    public func forward(
+      tokens: [Int32]?,
+      length: Int,
+      position: Int,
+      receive: ([Int]) throws -> MLXArray,
+      send: (MLXArray) throws -> Void
+    ) throws -> [Float]? {
+      let signposter = AppLogger.signposter()
+      let interval = signposter.beginInterval("LlamaTensorStep", id: signposter.makeSignpostID())
+      defer { signposter.endInterval("LlamaTensorStep", interval) }
+      try validate(position: position, length: length)
+      let input: MLXArray
+      if partition.start == 0 {
+        guard let tokens, tokens.count == length else {
+          throw InvalidInput("Supply one token ID per input position on the first partition.")
+        }
+        input = try model.embed(.tokens(tokens), start: partition.start, digest: digest)
+      } else {
+        guard tokens == nil else { throw InvalidInput("Only the first partition takes tokens.") }
+        let shape = [1, length, model.config.hiddenSize]
+        input = try receive(shape)
+        guard input.shape == shape else { throw InvalidInput("Invalid activation dimensions.") }
+        _ = try LlamaPartitionCache.Precision(input.dtype)
+      }
+      let hidden = evaluateLayers(input)
+      if partition.end == partition.layerCount { return try model.logits(hidden) }
+      try checkedEval(hidden)
+      try send(hidden)
+      return nil
+    }
+
+    private func validate(position: Int, length: Int) throws {
+      guard !restoring, position == self.position else {
+        throw InvalidInput("The requested position does not match the cached sequence length.")
+      }
+      guard length > 0, position == 0 || length == 1, length <= contextLength - position else {
+        throw InvalidInput("Supply one token after the prompt and stay within the model context.")
+      }
+    }
+
+    private func evaluateLayers(_ input: MLXArray) -> MLXArray {
+      var hidden = input
+      for layer in model.layers {
+        hidden = model.block(hidden, layer: layer)
+      }
+      position += input.dim(1)
+      log.debug("cluster.cache_updated position=\(self.position, privacy: .public)")
+      return hidden
     }
 
     /// Prepare this worker to export its prompt cache or restore all layers for local decoding.

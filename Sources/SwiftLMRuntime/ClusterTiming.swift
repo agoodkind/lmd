@@ -17,6 +17,8 @@ public struct ClusterTiming: Codable, Sendable {
   public let endLayerExclusive: Int
   public let setupMS: Double
   public private(set) var transport: ClusterTransport?
+  public var ringSetupMS: Double?
+  public private(set) var ringSentBytes: Int?
   public private(set) var promptComputeMS: Double = 0
   public private(set) var promptOverheadMS: Double = 0
   public private(set) var decodeComputeMS: Double = 0
@@ -67,6 +69,13 @@ public struct ClusterTiming: Codable, Sendable {
     }
     let measuredPeer = peer
     log.debug("cluster.step_measured peer=\(measuredPeer, privacy: .public)")
+  }
+
+  public mutating func recordRing(
+    prompt: Bool, computeMS: Double, sendMS: Double, sentBytes: Int
+  ) {
+    ringSentBytes = (ringSentBytes ?? 0) + sentBytes
+    record(prompt: prompt, elapsedMS: computeMS + sendMS, computeMS: computeMS)
   }
 
   func predictedMS(layers: Int) -> Double {

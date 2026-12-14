@@ -30,6 +30,10 @@ struct ClusterInfer: AsyncParsableCommand {
       startup, prompt and decode. Overhead includes encoding, transport and scheduling.
       Reserve memory for the attention cache, activations and the operating system.
 
+      With --ring, at least two local workers exchange activation tensors over
+      loopback TCP. Overhead measures MLX send time. Each rank reports its
+      connection time and the bytes it sent, including precision headers.
+
       With --local-decode, peers process the prompt and predict the first token.
       If generation continues, a local worker restores their attention caches.
       The full model and cache must fit locally. Use one floating-point precision for weights and scales.
@@ -61,6 +65,9 @@ struct ClusterInfer: AsyncParsableCommand {
 
   @Flag(help: "Run MLX on the CPU on every peer.")
   var cpu = false
+
+  @Flag(help: "Exchange activations over MLX TCP Ring between local workers.")
+  var ring = false
 
   @Flag(help: "Transfer the prompt cache and decode subsequent tokens on this Mac.")
   var localDecode = false
@@ -134,13 +141,25 @@ struct ClusterInfer: AsyncParsableCommand {
 
   func run() async throws {
     let pool = ClusterWorkerPool()
-    let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-    let previous = signal(SIGINT, SIG_IGN)
-    interrupt.setEventHandler { pool.cancel() }
-    interrupt.activate()
+    let interrupts = [SIGINT, SIGTERM].map { number in
+      // Workers must accept Process.terminate(). A child inherits SIG_IGN, but exec
+      // restores the default action for a signal with a handler.
+      let previous =
+        number == SIGINT
+        ? signal(number, SIG_IGN)
+        : signal(number) { _ in
+          // The dispatch source cancels the pool outside the signal handler.
+        }
+      let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+      source.setEventHandler { pool.cancel(signal: number) }
+      source.activate()
+      return (source, previous)
+    }
     defer {
-      interrupt.cancel()
-      signal(SIGINT, previous)
+      for (source, previous) in interrupts {
+        source.cancel()
+        signal(Int32(source.handle), previous)
+      }
     }
     do {
       try await withTaskCancellationHandler {
@@ -150,7 +169,7 @@ struct ClusterInfer: AsyncParsableCommand {
       }
     } catch is CancellationError {
       let signalExitBase: Int32 = 128
-      throw ExitCode(signalExitBase + SIGINT)
+      throw ExitCode(signalExitBase + (pool.cancellationSignal ?? SIGINT))
     }
   }
 
@@ -161,7 +180,16 @@ struct ClusterInfer: AsyncParsableCommand {
     let plan = try selectedPlan()
     let result: Result
     do {
-      result = try execute(plan, using: pool)
+      if ring {
+        guard ssh.isEmpty, !measureTransport else {
+          throw ValidationError("Use --ring with local peers and omit --measure-transport.")
+        }
+        result = try ClusterRing.withHostfile(size: plan.assignments.count) { hostfile in
+          try execute(plan, using: pool, hostfile: hostfile)
+        }
+      } else {
+        result = try execute(plan, using: pool, hostfile: nil)
+      }
     } catch {
       // Cancelling a blocked read can report EOF before the next cancellation check.
       let interrupted = pool.cancelled
@@ -192,6 +220,9 @@ struct ClusterInfer: AsyncParsableCommand {
       let previous = try Data(contentsOf: URL(fileURLWithPath: rebalanceFrom))
       let samples = try JSONDecoder().decode(Previous.self, from: previous).timings
       for sample in samples {
+        guard (sample.ringSetupMS != nil) == ring else {
+          throw ValidationError("Use the same TCP Ring setting when rebalancing.")
+        }
         if let path = sample.transport?.path, (path == .ssh) != ssh.contains(sample.peer) {
           throw ValidationError(
             "Use the same local or SSH worker for \(sample.peer) when rebalancing.")
@@ -221,14 +252,14 @@ struct ClusterInfer: AsyncParsableCommand {
   }
 
   private func execute(
-    _ plan: LayerPartitionRequest.Plan, using pool: ClusterWorkerPool
+    _ plan: LayerPartitionRequest.Plan, using pool: ClusterWorkerPool, hostfile: URL?
   ) throws -> Result {
     guard let last = plan.assignments.last else { throw ValidationError("Provide a peer.") }
     var peers: [Peer] = []
     let commands = try remoteArguments(for: plan)
     let paths = try ClusterTransport.modelPaths(peerModel, sshPeers: Set(commands.keys))
     var modelInfo: ClusterWorker.Ready?
-    for assignment in plan.assignments {
+    for (index, assignment) in plan.assignments.enumerated() {
       let partition = LlamaPartition(
         layers: assignment.startLayer..<assignment.endLayerExclusive,
         layerCount: last.endLayerExclusive,
@@ -236,7 +267,8 @@ struct ClusterInfer: AsyncParsableCommand {
       )
       let start = ContinuousClock.now
       let arguments = commands[assignment.peer]
-      let channel = try pool.start(peer: assignment.peer, sshArguments: arguments)
+      let channel = try pool.start(
+        peer: assignment.peer, sshArguments: arguments, hostfile: hostfile, rank: index)
       let version = measureTransport ? ClusterWorker.transportVersion : nil
       try channel.send(
         ClusterWorker.Request(
@@ -244,7 +276,8 @@ struct ClusterInfer: AsyncParsableCommand {
           cpu: cpu,
           partition: partition,
           transportVersion: version,
-          transfer: localDecode ? .init(promptLength: tokens.count, decodeSteps: nil) : nil
+          transfer: localDecode ? .init(promptLength: tokens.count, decodeSteps: nil) : nil,
+          ring: ring ? .init(index: index, size: plan.assignments.count) : nil
         ))
       guard let ready = try channel.receive(ClusterWorker.Ready.self) else {
         throw ValidationError("Worker \(assignment.peer) exited during setup.")
@@ -271,6 +304,7 @@ struct ClusterInfer: AsyncParsableCommand {
     ) {
       try ClusterWorker.Checkpoint(model: model).digest
     }
+    if ring { try connectRing(&peers, pool: pool) }
     return try decode(peers: peers, info: modelInfo, pool: pool)
   }
 
@@ -279,6 +313,51 @@ struct ClusterInfer: AsyncParsableCommand {
 // MARK: - ClusterInfer
 
 extension ClusterInfer {
+  private func connectRing(_ peers: inout [Peer], pool: ClusterWorkerPool) throws {
+    // Each MLX rank waits for its neighbors. Start every rank before reading replies.
+    for peer in peers { try peer.channel.send(true) }
+    let timeout = DispatchWorkItem { pool.stopUnconnectedRing() }
+    let timeoutSeconds = 30
+    DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(timeoutSeconds), execute: timeout)
+    defer { timeout.cancel() }
+    for index in peers.indices {
+      guard let elapsed = try peers[index].channel.receive(Double.self) else {
+        throw ValidationError("TCP Ring rank \(index) disconnected during setup.")
+      }
+      peers[index].timing.ringSetupMS = elapsed
+    }
+  }
+
+  private func evaluateRing(_ peers: inout [Peer], generation: ClusterGeneration) throws
+    -> LlamaPartition.Payload
+  {
+    for (index, peer) in peers.enumerated() {
+      try peer.channel.send(
+        ClusterRingLink.Step(
+          position: generation.position,
+          length: generation.input.count,
+          tokens: index == 0 ? generation.input : nil,
+          returnLogits: maxTokens == 1))
+    }
+    for index in peers.indices {
+      guard let reply = try peers[index].channel.receive(ClusterRingLink.Reply.self) else {
+        throw ValidationError("TCP Ring rank \(index) disconnected during inference.")
+      }
+      peers[index].timing.recordRing(
+        prompt: generation.position == 0,
+        computeMS: reply.computeMS,
+        sendMS: reply.sendMS,
+        sentBytes: reply.sentBytes)
+      if let output = reply.output {
+        guard index == peers.count - 1 else {
+          throw ValidationError("Only the final rank can return a prediction.")
+        }
+        return output
+      }
+    }
+    throw ValidationError("The final TCP Ring rank did not return a prediction.")
+  }
+
   private struct LocalDecoder {
     var peer: Peer
     let bytes: Int64
@@ -354,6 +433,8 @@ extension ClusterInfer {
           throw ValidationError("Missing local decode worker.")
         }
         payload = result
+      } else if ring {
+        payload = try evaluateRing(&peers, generation: generation)
       } else {
         for index in peers.indices {
           let step = ClusterWorker.Step(
