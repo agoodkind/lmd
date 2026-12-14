@@ -55,6 +55,15 @@ final class ClusterTransportTests: XCTestCase {
       expect(try ClusterTransport.sshArguments(peer: invalid, configuration: file)).to(throwError())
     }
     expect(try ClusterTransport.sshArguments(peer: "studio", configuration: "")).to(throwError())
+    let path = "/Volumes/Test/lmd"
+    expect(try ClusterTransport.sshArguments(peer: "studio", configuration: nil, executable: path))
+      == options + ["--", "studio", path, "cluster", "worker"]
+    for executable in ["lmd", "/", "/bin/a b", "/bin/a&b", "/a\nb", "/bin/$HOME"] {
+      expect {
+        try ClusterTransport.sshArguments(
+          peer: "studio", configuration: nil, executable: executable)
+      }.to(throwError())
+    }
   }
 
   func testModelPathsApplyOnlyToSelectedSSHWorkers() throws {

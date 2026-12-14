@@ -19,7 +19,9 @@ public struct ClusterTransport: Codable, Sendable {
     case ssh
   }
 
-  public static func sshArguments(peer: String, configuration: String?) throws -> [String] {
+  public static func sshArguments(
+    peer: String, configuration: String?, executable: String? = nil
+  ) throws -> [String] {
     guard !peer.isEmpty, !peer.hasPrefix("-"),
       peer.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_:@".contains($0)) })
     else { throw LayerPartitionRequest.PlanningError.invalid("Specify an SSH host or alias.") }
@@ -32,7 +34,18 @@ public struct ClusterTransport: Codable, Sendable {
       }
       arguments += ["-F", configuration]
     }
-    return arguments + ["--", peer, "lmd", "cluster", "worker"]
+    var command = "lmd"
+    if let executable {
+      guard executable.hasPrefix("/"), !executable.hasSuffix("/"),
+        executable.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "/._-+".contains($0)) }
+        )
+      else {
+        throw LayerPartitionRequest.PlanningError.invalid(
+          "Use an absolute SSH executable path without spaces or shell operators.")
+      }
+      command = executable
+    }
+    return arguments + ["--", peer, command, "cluster", "worker"]
   }
 
   public static func modelPaths(_ overrides: [String], sshPeers: Set<String>) throws

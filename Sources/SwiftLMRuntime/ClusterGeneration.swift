@@ -26,7 +26,8 @@ public struct ClusterGeneration: Sendable {
     maximum: Int,
     contextLength: Int,
     vocabularySize: Int,
-    stopTokens: Set<Int32>
+    stopTokens: Set<Int32>,
+    cachedTokens: Int = 0
   ) throws {
     guard maximum > 0, !prompt.isEmpty, prompt.count <= contextLength else {
       throw LayerPartitionRequest.PlanningError.invalid(
@@ -38,7 +39,12 @@ public struct ClusterGeneration: Sendable {
       throw LayerPartitionRequest.PlanningError.invalid(
         "Use prompt and stop token IDs from the model vocabulary.")
     }
-    self.input = prompt
+    guard prompt.indices.contains(cachedTokens) else {
+      throw LayerPartitionRequest.PlanningError.invalid(
+        "The prefix must leave at least one prompt token to process.")
+    }
+    self.input = Array(prompt.dropFirst(cachedTokens))
+    self.position = cachedTokens
     self.maximum = maximum
     self.contextLength = contextLength
     self.vocabularySize = vocabularySize

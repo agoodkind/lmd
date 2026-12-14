@@ -49,12 +49,12 @@ struct ClusterRingLink {
     log.info("cluster.ring_joined rank=\(rank.index, privacy: .public)")
   }
 
-  func evaluate(_ session: LlamaPartition.Session, channel: ClusterChannel) throws -> Bool {
+  func evaluate(_ operation: LlamaPartition.WorkerStep, channel: ClusterChannel) throws -> Bool {
     guard let step = try channel.receive(Step.self) else { return false }
     var start = ContinuousClock.now
     var sentBytes = 0
     var sendMS = 0.0
-    let scores = try session.forward(
+    let scores = try operation.forward(
       tokens: step.tokens,
       length: step.length,
       position: step.position,

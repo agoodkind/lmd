@@ -7,12 +7,10 @@
 //
 
 import AppLogger
-import CryptoKit
 import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
-import SwiftLMCore
 
 private let log = AppLogger.logger(category: "LlamaPartition")
 
@@ -55,52 +53,80 @@ public struct LlamaPartition: Codable, Sendable {
   }
 
   public final class Session {
-    private let partition: LlamaPartition
-    private var model: Decoder
-    private let digest: Data
-    private var position = 0
+    public let rank: Rank
+    public private(set) var position = 0
+    public private(set) var promptLength = 0
+    public var stopTokens: Set<Int32> { rank.stopTokens }
+    public var contextLength: Int { rank.contextLength }
+    public var vocabularySize: Int { rank.vocabularySize }
+
+    private var partition: LlamaPartition { rank.partition }
+    private var model: Decoder { rank.model }
+    private var caches: [Int: KVCacheSimple] = [:]
     private var transfer: LlamaPartitionCache?
     private var restoring = false
-    public let stopTokens: Set<Int32>
-    public var contextLength: Int { model.config.maxPositionEmbeddings }
-    public var vocabularySize: Int { model.config.vocabSize }
 
-    public init(
+    public convenience init(
       partition: LlamaPartition,
       configuration: Data,
       weights: [String: MLXArray],
       generationConfiguration: Data? = nil
     ) throws {
-      let decoder = JSONDecoder()
-      decoder.keyDecodingStrategy = .convertFromSnakeCase
-      let config = try decoder.decode(Configuration.self, from: configuration)
-      try config.validate()
-      guard partition.start >= 0, partition.start < partition.end,
-        partition.end <= partition.layerCount, partition.layerCount == config.numHiddenLayers
-      else {
-        throw InvalidInput("Match the planned layer ranges to num_hidden_layers in config.json.")
+      try self.init(
+        rank: Rank(
+          partition: partition,
+          configuration: configuration,
+          weights: weights,
+          generationConfiguration: generationConfiguration))
+    }
+
+    init(rank: Rank) {
+      self.rank = rank
+    }
+
+    convenience init(rank: Rank, source: Session, prefixLength: Int) throws {
+      self.init(rank: rank)
+      guard source.rank === rank, source.transfer == nil,
+        (0...source.promptLength).contains(prefixLength), prefixLength <= contextLength
+      else { throw InvalidInput("Choose a prompt prefix from this rank outside cache transfer.") }
+      guard prefixLength > 0 else { return }
+      let signposter = AppLogger.signposter()
+      let interval = signposter.beginInterval("LlamaPrefix", id: signposter.makeSignpostID())
+      defer { signposter.endInterval("LlamaPrefix", interval) }
+      for layer in partition.layers {
+        guard let history = source.caches[layer], history.offset == source.position,
+          let tensors = history.currentKeyValues()
+        else { throw InvalidInput("Missing prompt cache for layer \(layer).") }
+        try Task.checkCancellation()
+        let copy = KVCacheSimple()
+        let prefix = copy.update(
+          keys: tensors.keys[.ellipsis, ..<prefixLength, 0...],
+          values: tensors.values[.ellipsis, ..<prefixLength, 0...])
+        try checkedEval(prefix.0, prefix.1)
+        caches[layer] = copy
       }
-      let generation = try generationConfiguration.map { data in
-        try decoder.decode(GenerationConfig.self, from: data)
-      }
-      stopTokens = generation?.eosTokenId?.ids ?? config.eosTokenId?.ids ?? []
-      guard stopTokens.allSatisfy({ $0 >= 0 && $0 < config.vocabSize }) else {
-        throw InvalidInput("The model declares a stop token outside its vocabulary.")
-      }
-      self.partition = partition
-      digest = Data(SHA256.hash(data: configuration))
-      model = try Decoder(
-        config: config, configuration: configuration, weights: weights, partition: partition)
+      position = prefixLength
+      promptLength = prefixLength
     }
 
     /// Supply the prompt at position zero, then one new token at each successive position.
     public func forward(_ input: Payload, position: Int) throws -> Payload {
+      try process(input, position: position, suffix: false)
+    }
+
+    /// Continue prompt processing from a matching prefix before decoding any generated token.
+    public func prefill(_ input: Payload, position: Int) throws -> Payload {
+      try process(input, position: position, suffix: true)
+    }
+
+    private func process(_ input: Payload, position: Int, suffix: Bool) throws -> Payload {
       let signposter = AppLogger.signposter()
       let interval = signposter.beginInterval("LlamaPartition", id: signposter.makeSignpostID())
       defer { signposter.endInterval("LlamaPartition", interval) }
-      let embedded = try model.embed(input, start: partition.start, digest: digest)
-      try validate(position: position, length: embedded.dim(1))
+      let embedded = try model.embed(input, start: partition.start, digest: rank.digest)
+      try validate(position: position, length: embedded.dim(1), suffix: suffix)
       let hidden = evaluateLayers(embedded)
+      if position == 0 || suffix { promptLength = self.position }
       if partition.end == partition.layerCount {
         return .logits(try model.logits(hidden))
       }
@@ -109,7 +135,7 @@ public struct LlamaPartition: Codable, Sendable {
       return .activations(
         data: data,
         nextLayer: partition.end,
-        configurationHash: digest,
+        configurationHash: rank.digest,
         precision: try LlamaPartitionCache.Precision(hidden.dtype)
       )
     }
@@ -122,16 +148,41 @@ public struct LlamaPartition: Codable, Sendable {
       receive: ([Int]) throws -> MLXArray,
       send: (MLXArray) throws -> Void
     ) throws -> [Float]? {
+      try validate(position: position, length: length, suffix: false)
+      let result = try process(tokens: tokens, length: length, receive: receive, send: send)
+      if position == 0 { promptLength = self.position }
+      return result
+    }
+
+    /// Continue a shared prompt on ranks that exchange native activations.
+    public func prefill(
+      tokens: [Int32]?,
+      length: Int,
+      position: Int,
+      receive: ([Int]) throws -> MLXArray,
+      send: (MLXArray) throws -> Void
+    ) throws -> [Float]? {
+      try validate(position: position, length: length, suffix: true)
+      let result = try process(tokens: tokens, length: length, receive: receive, send: send)
+      promptLength = self.position
+      return result
+    }
+
+    private func process(
+      tokens: [Int32]?,
+      length: Int,
+      receive: ([Int]) throws -> MLXArray,
+      send: (MLXArray) throws -> Void
+    ) throws -> [Float]? {
       let signposter = AppLogger.signposter()
       let interval = signposter.beginInterval("LlamaTensorStep", id: signposter.makeSignpostID())
       defer { signposter.endInterval("LlamaTensorStep", interval) }
-      try validate(position: position, length: length)
       let input: MLXArray
       if partition.start == 0 {
         guard let tokens, tokens.count == length else {
           throw InvalidInput("Supply one token ID per input position on the first partition.")
         }
-        input = try model.embed(.tokens(tokens), start: partition.start, digest: digest)
+        input = try model.embed(.tokens(tokens), start: partition.start, digest: rank.digest)
       } else {
         guard tokens == nil else { throw InvalidInput("Only the first partition takes tokens.") }
         let shape = [1, length, model.config.hiddenSize]
@@ -146,19 +197,28 @@ public struct LlamaPartition: Codable, Sendable {
       return nil
     }
 
-    private func validate(position: Int, length: Int) throws {
+    private func validate(position: Int, length: Int, suffix: Bool) throws {
       guard !restoring, position == self.position else {
         throw InvalidInput("The requested position does not match the cached sequence length.")
       }
-      guard length > 0, position == 0 || length == 1, length <= contextLength - position else {
-        throw InvalidInput("Supply one token after the prompt and stay within the model context.")
+      guard length > 0, length <= contextLength - position else {
+        throw InvalidInput("Supply at least one token within the model context.")
+      }
+      if suffix {
+        guard transfer == nil, position == promptLength else {
+          throw InvalidInput("Finish the prompt before decoding or transferring attention state.")
+        }
+      } else if position > 0, length != 1 {
+        throw InvalidInput("Supply one token after the prompt.")
       }
     }
 
     private func evaluateLayers(_ input: MLXArray) -> MLXArray {
       var hidden = input
       for layer in model.layers {
-        hidden = model.block(hidden, layer: layer)
+        let cache = caches[layer.index] ?? KVCacheSimple()
+        caches[layer.index] = cache
+        hidden = model.block(hidden, layer: layer, cache: cache)
       }
       position += input.dim(1)
       log.debug("cluster.cache_updated position=\(self.position, privacy: .public)")
@@ -203,7 +263,7 @@ public struct LlamaPartition: Codable, Sendable {
 
     public func exportCache(layer: Int) throws -> (keys: Data, values: Data) {
       guard let transfer, partition.layers.contains(layer), transfer.offset == position,
-        let cache = model.caches[layer], cache.offset == position
+        let cache = caches[layer], cache.offset == position
       else { throw InvalidInput("Missing prompt cache for layer \(layer).") }
       let tensors = cache.state
       let pairCount = 2
@@ -222,7 +282,7 @@ public struct LlamaPartition: Codable, Sendable {
       guard restoring, let transfer, position == 0 else {
         throw InvalidInput("This session cannot accept a prompt cache.")
       }
-      try transfer.validate(header, layer: model.caches.count)
+      try transfer.validate(header, layer: caches.count)
       guard keys.count == transfer.tensorBytes, values.count == transfer.tensorBytes else {
         throw InvalidInput("The attention cache payload does not match its dimensions.")
       }
@@ -236,102 +296,26 @@ public struct LlamaPartition: Codable, Sendable {
       guard cache.offset == transfer.offset else {
         throw InvalidInput("The restored cache offset does not match the prompt.")
       }
-      model.caches[header.layer] = cache
-      if model.caches.count == partition.layerCount {
+      caches[header.layer] = cache
+      if caches.count == partition.layerCount {
         position = transfer.offset
+        promptLength = transfer.offset
         restoring = false
       }
     }
   }
-
-  private struct GenerationConfig: Decodable {
-    let eosTokenId: StopTokens?
-  }
-
-  private struct StopTokens: Decodable {
-    let ids: Set<Int32>
-
-    init(from decoder: Swift.Decoder) throws {
-      let value = try JSONValue(from: decoder)
-      if case .int(let number) = value, let id = Int32(exactly: number) {
-        ids = [id]
-      } else {
-        ids = try decoder.singleValueContainer().decode(Set<Int32>.self)
-      }
-    }
-  }
-
-  private struct Configuration: Decodable {
-    struct Unsupported: Decodable {}
-
-    struct Disabled: Decodable {
-      init(from decoder: Swift.Decoder) throws {
-        let value = try decoder.singleValueContainer()
-        if try value.decode(Bool.self) {
-          throw InvalidInput("Use full attention without MLP bias or traditional RoPE.")
-        }
-      }
-    }
-
-    let modelType: PartitionArchitecture
-    let hiddenSize: Int
-    let numHiddenLayers: Int
-    let numAttentionHeads: Int
-    let numKeyValueHeads: Int
-    let intermediateSize: Int
-    let vocabSize: Int
-    let eosTokenId: StopTokens?
-    let maxPositionEmbeddings: Int
-    let rmsNormEps: Float
-    let ropeTheta: Float
-    let tieWordEmbeddings: Bool
-    let hiddenAct: String?
-    let attentionBias: JSONValue?
-    let useSlidingWindow: Disabled?
-    let mlpBias: Disabled?
-    let ropeTraditional: Disabled?
-    let ropeScaling: Unsupported?
-    let ropeParameters: Unsupported?
-    let headDim: Int?
-
-    var headWidth: Int { hiddenSize / numAttentionHeads }
-
-    func validate() throws {
-      let qwen = modelType == .qwen2
-      guard hiddenAct == "silu" || (qwen && hiddenAct == nil),
-        attentionBias == nil || attentionBias == .bool(qwen),
-        ropeScaling == nil, ropeParameters == nil
-      else {
-        throw InvalidInput(
-          "Use SiLU, unscaled RoPE and full attention. Only Qwen2 requires Q/K/V biases.")
-      }
-      let dimensions = [
-        hiddenSize, numAttentionHeads, numKeyValueHeads, intermediateSize, vocabSize,
-        maxPositionEmbeddings,
-      ]
-      let rotaryPairSize = 2
-      guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }),
-        hiddenSize.isMultiple(of: numAttentionHeads),
-        numAttentionHeads.isMultiple(of: numKeyValueHeads),
-        headWidth.isMultiple(of: rotaryPairSize), headDim == nil || headDim == headWidth,
-        rmsNormEps > 0, ropeTheta > 0
-      else { throw InvalidInput("Check the model dimensions, rms_norm_eps and rope_theta.") }
-    }
-  }
-
 }
 
 // MARK: - LlamaPartition
 
 extension LlamaPartition {
-  private struct Decoder {
+  struct Decoder {
     let config: Configuration
     let weights: [String: MLXArray]
     let layers: [LlamaPartitionWeights.Layer]
     let embedding: LlamaPartitionWeights.Matrix?
     let norm: MLXArray?
     let head: LlamaPartitionWeights.Matrix?
-    var caches: [Int: KVCacheSimple] = [:]
 
     init(
       config: Configuration,
@@ -392,10 +376,10 @@ extension LlamaPartition {
       }
     }
 
-    mutating func block(_ hidden: MLXArray, layer: LlamaPartitionWeights.Layer) -> MLXArray {
+    func block(_ hidden: MLXArray, layer: LlamaPartitionWeights.Layer, cache: KVCacheSimple)
+      -> MLXArray
+    {
       let input = MLXFast.rmsNorm(hidden, weight: layer.inputNorm, eps: config.rmsNormEps)
-      let cache = caches[layer.index] ?? KVCacheSimple()
-      caches[layer.index] = cache
       let residual = hidden + attention(input, layer: layer, cache: cache)
       let state = MLXFast.rmsNorm(residual, weight: layer.postNorm, eps: config.rmsNormEps)
       return residual + layer.down(silu(layer.gate(state)) * layer.up(state))

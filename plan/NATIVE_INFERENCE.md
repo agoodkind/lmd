@@ -294,6 +294,12 @@ On the Debug build at `2c76306`, two and three local workers ran a four-layer sy
 
 For a two-layer synthetic Qwen2 checkpoint, the planner accepted worker budgets of 111,104 and 111,232 bytes. Reducing the first budget by one byte failed placement. The two-worker local and TCP Ring runs matched all 288 first-step scores and all 12 greedy tokens from the single-worker run on each device. Local decoding restored 768 bytes of cache. The first rank sent 388 bytes with transfer and 1,840 bytes without transfer.
 
+### Persistent workers
+
+The four-layer Qwen2 fixture used seven prompts in three batches. On CPU and Metal, each two-worker and three-worker configuration used local processes, SSH loopback and TCP Ring. The SSH cases used one SSH worker with the isolated binary. All 84 responses matched eight greedy token IDs from individual cold runs. All ranks agreed on the reused lengths of 0, 5, 3, 0, 6, 7 and 7 tokens.
+
+With two local workers on CPU, interrupting the coordinator while it waited for input, read a partial line or waited for a slow output reader took 118, 125 and 123 ms respectively. Each process returned status 130 for the requested interrupt.
+
 At token eight, CPU and Metal selected different tokens in both single-worker and distributed runs. When the CPU processed the prefix again, IDs 85 and 117 both scored 0.41796875. Metal scored ID 117 about 0.00049 higher than ID 85.
 
 ### Model registry comparison

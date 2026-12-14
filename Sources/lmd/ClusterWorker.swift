@@ -17,9 +17,10 @@ private let log = AppLogger.logger(category: "ClusterWorker")
 
 struct ClusterWorker: ParsableCommand {
   static let transportVersion = 1
+  static let currentSessionVersion = 1
   static let configuration = CommandConfiguration(
     commandName: "worker",
-    abstract: "Evaluate a Llama or Qwen2 partition for a single session.",
+    abstract: "Evaluate a Llama or Qwen2 partition across generation requests.",
     shouldDisplay: false
   )
 
@@ -30,6 +31,18 @@ struct ClusterWorker: ParsableCommand {
     let transportVersion: Int?
     let transfer: Transfer?
     var ring: ClusterRingLink.Rank?
+    var sessionVersion: Int?
+
+    func validateVersions() throws {
+      if let transportVersion, transportVersion != ClusterWorker.transportVersion {
+        throw ValidationError("Use matching versions of lmd to measure transport.")
+      }
+      if let sessionVersion {
+        guard sessionVersion == ClusterWorker.currentSessionVersion, transfer == nil else {
+          throw ValidationError("Use matching session versions and omit cache transfer.")
+        }
+      }
+    }
   }
 
   struct Transfer: Codable {
@@ -44,6 +57,13 @@ struct ClusterWorker: ParsableCommand {
     let stopTokens: Set<Int32>
     let transportVersion: Int?
     let cache: LlamaPartitionCache?
+    var sessionVersion: Int?
+  }
+
+  enum Command: Codable {
+    case begin(id: Int, tokens: [Int32])
+    case step(id: Int, prefill: Bool)
+    case finish(id: Int, retain: Bool)
   }
 
   struct Step: Codable {
@@ -70,9 +90,7 @@ struct ClusterWorker: ParsableCommand {
     guard let request = try channel.receive(Request.self) else {
       throw ValidationError("Provide a partition request on standard input.")
     }
-    if let version = request.transportVersion, version != Self.transportVersion {
-      throw ValidationError("Use matching versions of lmd to measure transport.")
-    }
+    try request.validateVersions()
     try Device.withDefaultDevice(request.cpu ? .cpu : .gpu) {
       let (session, digest) = try openSession(request)
       let layout = try request.transfer.map { transfer in
@@ -88,7 +106,8 @@ struct ClusterWorker: ParsableCommand {
           vocabularySize: session.vocabularySize,
           stopTokens: session.stopTokens,
           transportVersion: request.transportVersion,
-          cache: layout
+          cache: layout,
+          sessionVersion: request.sessionVersion
         ))
       let measured = request.transportVersion != nil
       if measured { try channel.echoProbes() }
@@ -96,7 +115,12 @@ struct ClusterWorker: ParsableCommand {
         try channel.restoreCache(layout, into: session)
       }
       let link = try request.ring.map { try ClusterRingLink($0, channel: channel) }
-      while try evaluate(session, channel: channel, measured: measured, link: link) {
+      if request.sessionVersion != nil {
+        try serve(session.rank, channel: channel, measured: measured, link: link)
+        return
+      }
+      let operation = LlamaPartition.WorkerStep(session: session)
+      while try evaluate(operation, channel: channel, measured: measured, link: link) {
         if let layout, request.transfer?.decodeSteps == nil {
           try channel.exportCache(layout, layers: request.partition.layers, from: session)
           break
@@ -106,16 +130,39 @@ struct ClusterWorker: ParsableCommand {
     log.info("cluster.worker_finished")
   }
 
+  private func serve(
+    _ rank: LlamaPartition.Rank,
+    channel: ClusterChannel,
+    measured: Bool,
+    link: ClusterRingLink?
+  ) throws {
+    let sessions = LlamaPartition.Sessions(rank: rank)
+    while let command = try channel.receive(Command.self) {
+      switch command {
+      case let .begin(id, tokens):
+        try channel.send(sessions.begin(id: id, tokens: tokens))
+      case let .step(id, prefill):
+        let operation = try sessions.step(id: id, prefill: prefill)
+        guard try evaluate(operation, channel: channel, measured: measured, link: link) else {
+          throw ValidationError("Supply a worker step after the step command.")
+        }
+      case let .finish(id, retain):
+        try sessions.finish(id: id, retain: retain)
+        try channel.send(true)
+      }
+    }
+  }
+
   private func evaluate(
-    _ session: LlamaPartition.Session,
+    _ operation: LlamaPartition.WorkerStep,
     channel: ClusterChannel,
     measured: Bool,
     link: ClusterRingLink?
   ) throws -> Bool {
-    if let link { return try link.evaluate(session, channel: channel) }
+    if let link { return try link.evaluate(operation, channel: channel) }
     guard let (step, received) = try channel.receiveTimed(Step.self) else { return false }
     let start = ContinuousClock.now
-    let result = try session.forward(step.input, position: step.position)
+    let result = try operation.forward(step.input, position: step.position)
     let output: LlamaPartition.Payload
     if case .logits(let logits) = result, !step.returnLogits {
       output = .tokens([try Self.bestToken(logits)])
