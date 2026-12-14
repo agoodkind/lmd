@@ -1,0 +1,426 @@
+diff --git a/Package.swift b/Package.swift
+index b944d80a9cd9a23553db54d2c22681146ba31dc1..7bad888adeab6ea052aec910cd61ff018edc0437 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -40,2 +40,3 @@ let package = Package(
+                 .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
++                .product(name: "MLXRerankers", package: "mlx-swift-lm"),
+                 .product(name: "Transformers", package: "swift-transformers"),
+diff --git a/Sources/SwiftLM/ScoringRoutes.swift b/Sources/SwiftLM/ScoringRoutes.swift
+index fae2a1c9989e896e3de373552dc1e2b14c39e8cf..bd2a21de48664a027cf46722ba20fa5fc9e0189f 100644
+--- a/Sources/SwiftLM/ScoringRoutes.swift
++++ b/Sources/SwiftLM/ScoringRoutes.swift
+@@ -28,5 +28,11 @@ struct ScoringError: LocalizedError {
+ struct ScoringRoutes {
+-    let container: ModelContainer
++    enum Backend: Sendable {
++        case language(ModelContainer)
++        case encoder(RerankerContainer)
++    }
++
++    let backend: Backend
+     let config: ServerConfig
+     let semaphore: AsyncSemaphore
++    let stats: ServerStats
+
+@@ -42,3 +48,4 @@ struct ScoringRoutes {
+             guard await semaphore.wait() else { throw CancellationError() }
+-            let slot = GenerationSlot(semaphore: semaphore)
++            let slot = GenerationSlot(semaphore: semaphore, stats: stats)
++            await stats.requestStarted()
+             defer { slot.release() }
+@@ -49,6 +56,15 @@ struct ScoringRoutes {
+                 let input = try JSONDecoder().decode(RankingRequest.self, from: data)
+-                let reranker = try await RankingRequest.reranker(
+-                    container: container, modelID: config.modelId, limit: limit)
+-                body = try await input.score(using: reranker, prefillSize: config.prefillSize)
++                switch backend {
++                case .encoder(let encoder):
++                    body = try await input.scoreEncoder(
++                        encoder, prefillSize: config.prefillSize, limit: limit)
++                case .language(let container):
++                    let reranker = try await RankingRequest.reranker(
++                        container: container, modelID: config.modelId, limit: limit)
++                    body = try await input.score(using: reranker, prefillSize: config.prefillSize)
++                }
+             } else {
++                guard case .language(let container) = backend else {
++                    throw ScoringError("model", "Use a language model for decisions.")
++                }
+                 let scorer = DecisionScorer(
+@@ -119,8 +135,17 @@ struct RankingRequest: Decodable {
+
+-    func score(using reranker: any Reranker, prefillSize: Int) async throws -> Data {
++    func scoreEncoder(_ reranker: RerankerContainer, prefillSize: Int, limit: Int?) async throws -> Data {
++        guard instruction == nil else {
++            throw ScoringError("instruction", "Encoder rerankers do not accept instructions.")
++        }
++        return try await score(using: reranker, prefillSize: prefillSize, encoderLimit: limit)
++    }
++
++    func score(using reranker: any Reranker, prefillSize: Int, encoderLimit: Int? = nil) async throws -> Data {
+         guard !documents.isEmpty else { throw ScoringError("documents", "Provide documents to rank.") }
+         if let topN, topN <= 0 { throw ScoringError("top_n", "Provide a positive top_n.") }
++        var options = RerankExecutionOptions(prefillStepSize: prefillSize, truncation: .error)
++        if let encoderLimit { options.maxBatchTokens = min(options.maxBatchTokens, encoderLimit) }
+         let response = try await reranker.rerank(
+             query: query, documents: documents, instruction: instruction, topK: topN,
+-            options: .init(prefillStepSize: prefillSize, truncation: .error))
++            options: options)
+         let results = response.results.map { result in
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 8f86bce8bd661356fe55ba074f02548ba8bd9bd4..51438a745ebeff9d3622bac2202f4e7bcf1ddc62 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -21,2 +21,3 @@ import MLXLLM
+ import MLXLMCommon
++import MLXRerankers
+ import MLXNN
+@@ -1279,2 +1280,20 @@ struct MLXServer: AsyncParsableCommand {
+         phase = .mainModelLoad
++        if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
++            guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil else {
++                throw ValidationError("Use text-only encoder reranking without generation options.")
++            }
++            let reranker = try await RerankerModelFactory.shared.loadContainer(
++                from: downloader,
++                using: TransformersTokenizerLoader(modelId: resolvedModelId),
++                configuration: modelConfig
++            ) { progress in tracker.printProgress(progress) }
++            tracker.finish()
++            Memory.clearCache()
++            let config = serverConfig(loadedAsVision: false, ggufDrafter: nil)
++            try await serve(
++                makeRouter(), config: config, backend: .encoder(reranker),
++                semaphore: AsyncSemaphore(limit: parallel), stats: ServerStats(),
++                partitionPlan: partitionPlan, phase: &phase)
++            return
++        }
+         if isVision && isAudio {
+@@ -1575,26 +1594,3 @@ struct MLXServer: AsyncParsableCommand {
+         // ── Capture CLI defaults into a shared config ──
+-        let config = ServerConfig(
+-            modelId: modelId,
+-            maxTokens: self.maxTokens,
+-            ctxSize: self.ctxSize,
+-            temp: self.temp,
+-            topP: self.topP,
+-            topK: self.topK,
+-            minP: self.minP,
+-            repeatPenalty: self.repeatPenalty,
+-            thinking: self.thinking,
+-            thinkingBudget: self.thinkingBudget,
+-            maxPromptTokens: self.maxPromptTokens,
+-            promptCacheEntries: self.promptCacheEntries,
+-            tokenEcho: !self.noTokenEcho,
+-            isVision: loadedAsVision,
+-            prefillSize: self.prefillSize,
+-            turboKV: self.turboKV,
+-            mtp: self.mtp,
+-            numMtpTokens: ggufDrafter == nil ? self.numMtpTokens : 1,
+-            mtpAssistantModel: self.mtpAssistantModel,
+-            ggufDrafter: ggufDrafter,
+-            defaultReasoningEffort: self.defaultReasoningEffort,
+-            reasoningEffort: self.reasoningEffort
+-        )
++        let config = serverConfig(loadedAsVision: loadedAsVision, ggufDrafter: ggufDrafter)
+
+@@ -1686,18 +1682,3 @@ struct MLXServer: AsyncParsableCommand {
+
+-        // ── Build Hummingbird router ──
+-        // The non-streaming handlers need the connection to notice a client leaving.
+-        let router = Router(context: ConnectionRequestContext.self)
+-
+-        // ── CORS middleware ──
+-        if let origin = corsOrigin {
+-            router.add(middleware: CORSMiddleware(allowedOrigin: origin))
+-        }
+-
+-        // ── API key authentication middleware ──
+-        if let key = apiKeyValue {
+-            router.add(middleware: ApiKeyMiddleware(apiKey: key))
+-        }
+-
+-        // Health (enhanced v3 with memory + stats + partition plan)
+-        let isSSDStream = self.streamExperts  // capture before escaping closure
++        let router = makeRouter()
+         registerPromptCacheRoutes(router, cache: promptCache)
+@@ -1706,63 +1687,2 @@ struct MLXServer: AsyncParsableCommand {
+             defaultEffort: config.defaultReasoningEffort, forced: config.reasoningEffort)
+-        let reasoningJSON = String(decoding: try JSONEncoder().encode(capabilities), as: UTF8.self)
+-        registerAllocatorRoute(router, loadPeakBytes: Memory.peakMemory, reasoning: capabilities)
+-        router.get("/health") { [partitionPlan] _, _ -> Response in
+-            let activeMemMB = Memory.activeMemory / (1024 * 1024)
+-            let peakMemMB = Memory.peakMemory / (1024 * 1024)
+-            let cacheMemMB = Memory.cacheMemory / (1024 * 1024)
+-            let allocationLimitMB = Memory.memoryLimit / 1_048_576
+-            let deviceInfo = GPU.deviceInfo()
+-            let totalMemMB = deviceInfo.memorySize / (1024 * 1024)
+-            let snapshot = await stats.snapshot()
+-            let ordinaryPeak = await batcher?.peakBatchSize ?? 0
+-            let speculativePeak = await speculativeBatcher?.peakBatchSize ?? 0
+-            let dflashPeak = await dflashBatcher?.peakBatchSize ?? 0
+-            let peakBatchSize = max(ordinaryPeak, speculativePeak, dflashPeak)
+-            let prefillJSON = try coreMLPrefill?.statusJSON() ?? #"{"enabled":false}"#
+-            let defaultEffort = config.defaultReasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
+-            let forcedEffort = config.reasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
+-            // Build partition info string
+-            var partitionJson = ""
+-            if let plan = partitionPlan {
+-                let isSSD = isSSDStream
+-                let pData: [String: Any] = [
+-                    "strategy": isSSD ? "ssd_streaming" : plan.strategy.rawValue,
+-                    "overcommit_ratio": round(plan.overcommitRatio * 100) / 100,
+-                    "model_weight_gb": round(plan.weightMemoryGB * 10) / 10,
+-                    "kv_cache_gb": round(plan.kvCacheMemoryGB * 10) / 10,
+-                    "total_required_gb": round(plan.totalRequiredGB * 10) / 10,
+-                    "gpu_layers": isSSD ? plan.totalLayers : plan.gpuLayers,
+-                    "cpu_layers": isSSD ? 0 : (plan.totalLayers - plan.gpuLayers),
+-                    "total_layers": plan.totalLayers,
+-                    "estimated_tok_s": isSSD
+-                        ? round(max(plan.estimatedTokensPerSec, plan.estimatedTokensPerSec * plan.overcommitRatio) * 10) / 10
+-                        : round(plan.estimatedTokensPerSec * 10) / 10,
+-                    "ssd_stream": isSSD
+-                ]
+-                if let pJson = try? JSONSerialization.data(withJSONObject: pData),
+-                   let pStr = String(data: pJson, encoding: .utf8) {
+-                    partitionJson = ",\"partition\":\(pStr)"
+-                }
+-            }
+-            let payload = """
+-{"status":"ok","model":"\(modelId)","reasoning":\(reasoningJSON),"default_reasoning_effort":\(defaultEffort),"reasoning_effort":\(forcedEffort),"vision":\(loadedAsVision),"memory":{"active_mb":\(activeMemMB),"peak_mb":\(peakMemMB),"cache_mb":\(cacheMemMB),"limit_mb":\(allocationLimitMB),"total_system_mb":\(totalMemMB),"gpu_architecture":"\(deviceInfo.architecture)"},"coreml_prefill":\(prefillJSON),"stats":{"peak_batch_size":\(peakBatchSize),"requests_total":\(snapshot.requestsTotal),"requests_active":\(snapshot.requestsActive),"tokens_generated":\(snapshot.tokensGenerated),"avg_tokens_per_sec":\(String(format: "%.2f", snapshot.avgTokensPerSec))}\(partitionJson)}
+-"""
+-            return Response(
+-                status: .ok,
+-                headers: jsonHeaders(),
+-                body: .init(byteBuffer: ByteBuffer(string: payload))
+-            )
+-        }
+-
+-        // Models list
+-        router.get("/v1/models") { _, _ -> Response in
+-            let payload = """
+-            {"object":"list","data":[{"id":"\(modelId)","object":"model","created":\(Int(Date().timeIntervalSince1970)),"owned_by":"mlx-community","reasoning":\(reasoningJSON)}]}
+-            """
+-            return Response(
+-                status: .ok,
+-                headers: jsonHeaders(),
+-                body: .init(byteBuffer: ByteBuffer(string: payload))
+-            )
+-        }
+
+@@ -1815,9 +1735,2 @@ struct MLXServer: AsyncParsableCommand {
+
+-        let scoring = ScoringRoutes(container: container, config: config, semaphore: semaphore)
+-        for path in ["/v1/rerank", "/v1/judgments", "/v1/systemone"] {
+-            router.post(RouterPath(path)) { request, _ -> Response in
+-                try await monitorClient(request) { try await scoring.handle($0) }
+-            }
+-        }
+-
+         for path in ["/tokenize", "/detokenize"] {
+@@ -1859,2 +1772,136 @@ struct MLXServer: AsyncParsableCommand {
+
++        try await serve(
++            router, config: config, backend: .language(container), semaphore: semaphore, stats: stats,
++            partitionPlan: partitionPlan, phase: &phase, capabilities: capabilities,
++            batcher: batcher, speculativeBatcher: speculativeBatcher, dflashBatcher: dflashBatcher,
++            coreMLPrefill: coreMLPrefill)
++    }
++
++    private func serverConfig(loadedAsVision: Bool, ggufDrafter: MTPDrafterContainer?) -> ServerConfig {
++        ServerConfig(
++            modelId: model,
++            maxTokens: self.maxTokens,
++            ctxSize: self.ctxSize,
++            temp: self.temp,
++            topP: self.topP,
++            topK: self.topK,
++            minP: self.minP,
++            repeatPenalty: self.repeatPenalty,
++            thinking: self.thinking,
++            thinkingBudget: self.thinkingBudget,
++            maxPromptTokens: self.maxPromptTokens,
++            promptCacheEntries: self.promptCacheEntries,
++            tokenEcho: !self.noTokenEcho,
++            isVision: loadedAsVision,
++            prefillSize: self.prefillSize,
++            turboKV: self.turboKV,
++            mtp: self.mtp,
++            numMtpTokens: ggufDrafter == nil ? self.numMtpTokens : 1,
++            mtpAssistantModel: self.mtpAssistantModel,
++            ggufDrafter: ggufDrafter,
++            defaultReasoningEffort: self.defaultReasoningEffort,
++            reasoningEffort: self.reasoningEffort
++        )
++    }
++
++    private func makeRouter() -> Router<ConnectionRequestContext> {
++        // ── Build Hummingbird router ──
++        // The non-streaming handlers need the connection to notice a client leaving.
++        let router = Router(context: ConnectionRequestContext.self)
++
++        // ── CORS middleware ──
++        if let origin = cors {
++            router.add(middleware: CORSMiddleware(allowedOrigin: origin))
++        }
++
++        // ── API key authentication middleware ──
++        if let key = apiKey {
++            router.add(middleware: ApiKeyMiddleware(apiKey: key))
++        }
++        return router
++    }
++
++    private func serve(
++        _ router: Router<ConnectionRequestContext>, config: ServerConfig, backend: ScoringRoutes.Backend,
++        semaphore: AsyncSemaphore, stats: ServerStats, partitionPlan: PartitionPlan?, phase: inout LoadPhase,
++        capabilities: ReasoningCapabilities? = nil, batcher: ContinuousBatcher? = nil,
++        speculativeBatcher: SpeculativeBatcher? = nil, dflashBatcher: DFlashBatcher? = nil,
++        coreMLPrefill: CoreMLPrefill? = nil
++    ) async throws {
++        let modelId = config.modelId
++        let loadedAsVision = config.isVision
++        let isSSDStream = streamExperts
++        let reasoningJSON = String(decoding: try JSONEncoder().encode(capabilities), as: UTF8.self)
++        registerAllocatorRoute(router, loadPeakBytes: Memory.peakMemory, reasoning: capabilities)
++        router.get("/health") { [partitionPlan] _, _ -> Response in
++            let activeMemMB = Memory.activeMemory / (1024 * 1024)
++            let peakMemMB = Memory.peakMemory / (1024 * 1024)
++            let cacheMemMB = Memory.cacheMemory / (1024 * 1024)
++            let allocationLimitMB = Memory.memoryLimit / 1_048_576
++            let deviceInfo = GPU.deviceInfo()
++            let totalMemMB = deviceInfo.memorySize / (1024 * 1024)
++            let snapshot = await stats.snapshot()
++            let ordinaryPeak = await batcher?.peakBatchSize ?? 0
++            let speculativePeak = await speculativeBatcher?.peakBatchSize ?? 0
++            let dflashPeak = await dflashBatcher?.peakBatchSize ?? 0
++            let peakBatchSize = max(ordinaryPeak, speculativePeak, dflashPeak)
++            let prefillJSON = try coreMLPrefill?.statusJSON() ?? #"{"enabled":false}"#
++            let defaultEffort = config.defaultReasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
++            let forcedEffort = config.reasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
++            // Build partition info string
++            var partitionJson = ""
++            if let plan = partitionPlan {
++                let isSSD = isSSDStream
++                let pData: [String: Any] = [
++                    "strategy": isSSD ? "ssd_streaming" : plan.strategy.rawValue,
++                    "overcommit_ratio": round(plan.overcommitRatio * 100) / 100,
++                    "model_weight_gb": round(plan.weightMemoryGB * 10) / 10,
++                    "kv_cache_gb": round(plan.kvCacheMemoryGB * 10) / 10,
++                    "total_required_gb": round(plan.totalRequiredGB * 10) / 10,
++                    "gpu_layers": isSSD ? plan.totalLayers : plan.gpuLayers,
++                    "cpu_layers": isSSD ? 0 : (plan.totalLayers - plan.gpuLayers),
++                    "total_layers": plan.totalLayers,
++                    "estimated_tok_s": isSSD
++                        ? round(max(plan.estimatedTokensPerSec, plan.estimatedTokensPerSec * plan.overcommitRatio) * 10) / 10
++                        : round(plan.estimatedTokensPerSec * 10) / 10,
++                    "ssd_stream": isSSD
++                ]
++                if let pJson = try? JSONSerialization.data(withJSONObject: pData),
++                   let pStr = String(data: pJson, encoding: .utf8) {
++                    partitionJson = ",\"partition\":\(pStr)"
++                }
++            }
++            let payload = """
++{"status":"ok","model":"\(modelId)","reasoning":\(reasoningJSON),"default_reasoning_effort":\(defaultEffort),"reasoning_effort":\(forcedEffort),"vision":\(loadedAsVision),"memory":{"active_mb":\(activeMemMB),"peak_mb":\(peakMemMB),"cache_mb":\(cacheMemMB),"limit_mb":\(allocationLimitMB),"total_system_mb":\(totalMemMB),"gpu_architecture":"\(deviceInfo.architecture)"},"coreml_prefill":\(prefillJSON),"stats":{"peak_batch_size":\(peakBatchSize),"requests_total":\(snapshot.requestsTotal),"requests_active":\(snapshot.requestsActive),"tokens_generated":\(snapshot.tokensGenerated),"avg_tokens_per_sec":\(String(format: "%.2f", snapshot.avgTokensPerSec))}\(partitionJson)}
++"""
++            return Response(
++                status: .ok,
++                headers: jsonHeaders(),
++                body: .init(byteBuffer: ByteBuffer(string: payload))
++            )
++        }
++
++        // Models list
++        router.get("/v1/models") { _, _ -> Response in
++            let payload = """
++            {"object":"list","data":[{"id":"\(modelId)","object":"model","created":\(Int(Date().timeIntervalSince1970)),"owned_by":"mlx-community","reasoning":\(reasoningJSON)}]}
++            """
++            return Response(
++                status: .ok,
++                headers: jsonHeaders(),
++                body: .init(byteBuffer: ByteBuffer(string: payload))
++            )
++        }
++
++        let scoring = ScoringRoutes(backend: backend, config: config, semaphore: semaphore, stats: stats)
++        for path in ["/v1/rerank", "/v1/judgments", "/v1/systemone"] {
++            router.post(RouterPath(path)) { request, context -> Response in
++                try await monitorClient(request) { request in
++                    try await cancellingOnClientDisconnect(context.channel) {
++                        try await scoring.handle(request)
++                    }
++                }
++            }
++        }
++
+         // Prometheus-compatible metrics endpoint
+diff --git a/tests/SwiftLMTests/ScoringRoutesTests.swift b/tests/SwiftLMTests/ScoringRoutesTests.swift
+index 2cba348c52e77a60da911a6ee9c3b0d14ec5d4fd..d855abaf783046a5750c91a617076ec5693484cc 100644
+--- a/tests/SwiftLMTests/ScoringRoutesTests.swift
++++ b/tests/SwiftLMTests/ScoringRoutesTests.swift
+@@ -9,2 +9,4 @@
+ import Foundation
++import HTTPTypes
++import Hummingbird
+ import MLX
+@@ -12,2 +14,3 @@ import MLXLLM
+ import MLXLMCommon
++import NIOCore
+ import XCTest
+@@ -35,2 +38,54 @@ final class ScoringRoutesTests: XCTestCase {
+
++    private struct RankedBody: ResponseBodyWriter {
++        var data = Data()
++
++        mutating func write(_ buffer: ByteBuffer) async throws {
++            data.append(contentsOf: buffer.readableBytesView)
++        }
++
++        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {
++            let output = try JSONDecoder().decode(RankingRequest.Output.self, from: data)
++            XCTAssertEqual(output.model, "local-reranker")
++            XCTAssertEqual(output.results.count, 1)
++            XCTAssertEqual(output.results.first?.index, 1)
++            XCTAssertEqual(output.results.first?.relevanceScore, 0.75)
++            XCTAssertEqual(output.results.first?.document, ["text": "cat"])
++        }
++    }
++
++    func testEncoderRerankingHonorsLimitsAndRejectsUnsupportedRequests() async throws {
++        let encoder = RerankerContainer(modelID: "encoder", scoreKind: .normalizedRelevance) {
++            query, documents, instruction, options in
++            XCTAssertEqual(query, "pet")
++            XCTAssertEqual(documents, ["car", "cat"])
++            XCTAssertNil(instruction)
++            XCTAssertEqual(options.maxBatchTokens, 128)
++            XCTAssertEqual(options.prefillStepSize, 32)
++            return [0.25, 0.75]
++        }
++        let config = ServerConfig(
++            modelId: "encoder", maxTokens: 512, ctxSize: 256, temp: 0, topP: 1,
++            topK: nil, minP: nil, repeatPenalty: nil, thinking: false, thinkingBudget: nil,
++            maxPromptTokens: 128, promptCacheEntries: 1, tokenEcho: false, isVision: false,
++            prefillSize: 32, turboKV: false, mtp: false, numMtpTokens: 0, mtpAssistantModel: nil)
++        let routes = ScoringRoutes(
++            backend: .encoder(encoder), config: config, semaphore: AsyncSemaphore(limit: 1), stats: ServerStats())
++        func post(_ path: String, _ body: String) async throws -> Response {
++            try await routes.handle(Request(
++                head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: path),
++                body: .init(buffer: ByteBuffer(string: body))))
++        }
++        let response = try await post("/v1/rerank", """
++            {"model":"local-reranker","query":"pet","documents":["car","cat"],
++             "top_n":1,"return_documents":true}
++            """)
++        XCTAssertEqual(response.status, .ok)
++        try await response.body.write(RankedBody())
++        let instructed = try await post(
++            "/v1/rerank", #"{"query":"pet","documents":["cat"],"instruction":"score"}"#)
++        XCTAssertEqual(instructed.status, .badRequest)
++        let judgment = try await post("/v1/judgments", "{}")
++        XCTAssertEqual(judgment.status, .badRequest)
++    }
++
+     func testJinaRanksTheOriginalDocumentsAndHonorsTopN() async throws {

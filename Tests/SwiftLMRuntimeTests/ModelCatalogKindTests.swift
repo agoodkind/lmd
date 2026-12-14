@@ -101,6 +101,37 @@ final class ModelCatalogKindTests: XCTestCase {
     expect(kind) == .embedding
   }
 
+  func testModernBertEmbeddingsDoNotRequireSentenceTransformerMetadata() throws {
+    let dir = try tempModelDir()
+    addTeardownBlock { try FileManager.default.removeItem(atPath: dir) }
+    for config in [
+      CatalogConfigFixture(architectures: ["ModernBertModel"]),
+      CatalogConfigFixture(architectures: ["ModernBertForMaskedLM"]),
+      CatalogConfigFixture(modelType: "modernbert"),
+    ] {
+      try writeConfig(dir, value: config)
+      let kind = ModelCatalog.inferModelKind(
+        modelDir: dir, displayName: "encoder", slug: nil, fileManager: .default)
+      expect(kind) == .embedding
+    }
+  }
+
+  func testSequenceClassificationUsesTheRerankRouteBeforeEmbeddingHints() throws {
+    let dir = try tempModelDir()
+    addTeardownBlock { try FileManager.default.removeItem(atPath: dir) }
+    try writeJSON(EmptyJSONFixture(), to: "\(dir)/modules.json")
+    for (modelType, architecture) in [
+      ("modernbert", "ModernBertForSequenceClassification"),
+      ("xlm-roberta", "XLMRobertaForSequenceClassification"),
+    ] {
+      try writeConfig(
+        dir, value: CatalogConfigFixture(architectures: [architecture], modelType: modelType))
+      let kind = ModelCatalog.inferModelKind(
+        modelDir: dir, displayName: "bge-reranker", slug: nil, fileManager: .default)
+      expect(kind) == .chat
+    }
+  }
+
   func testLlamaStaysChat() throws {
     let dir = try tempModelDir()
     try writeConfig(

@@ -355,6 +355,8 @@ let project = Project(
       dependencies: [
         .target(name: "SwiftLMEmbed"),
         .target(name: "SwiftLMCore"),
+        .target(name: "SwiftLMTrace"),
+        .external(name: "MLXEmbedders"),
         .external(name: "MLX"),
       ]
     ),

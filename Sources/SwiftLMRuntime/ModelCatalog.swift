@@ -217,26 +217,28 @@ extension ModelCatalog {
     slug: String?,
     fileManager: FileManager
   ) -> ModelKind {
+    let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager)
+    let architectures = config?["architectures"] as? [String] ?? []
+    // SwiftLM serves reranking through the chat host, including sentence-transformer checkpoints.
+    if architectures.contains("ModernBertForSequenceClassification")
+      || architectures.contains("XLMRobertaForSequenceClassification")
+    {
+      return .chat
+    }
     if fileManager.fileExists(atPath: "\(modelDir)/sentence_bert_config.json") {
       return .embedding
     }
     if fileManager.fileExists(atPath: "\(modelDir)/modules.json") {
       return .embedding
     }
-    let configPath = "\(modelDir)/config.json"
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
-      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else {
-      return heuristicNameKind(displayName: displayName, slug: slug)
-    }
-    if let arch = (json["architectures"] as? [String])?.first,
-      architectureLooksEmbedding(arch)
-    {
+    if architectures.contains(where: architectureLooksEmbedding) {
       return .embedding
     }
-    if let mt = json["model_type"] as? String {
-      let lower = mt.lowercased()
-      if ["bert", "mistralbidirectional", "nomic_bert", "xlm-roberta", "mpnet"].contains(lower) {
+    if let mt = config?["model_type"] as? String {
+      let types = [
+        "bert", "mistralbidirectional", "modernbert", "nomic_bert", "xlm-roberta", "mpnet",
+      ]
+      if types.contains(mt.lowercased()) {
         return .embedding
       }
     }
@@ -354,6 +356,7 @@ extension ModelCatalog {
   }
 
   private static func architectureLooksEmbedding(_ arch: String) -> Bool {
+    if arch == "ModernBertModel" || arch == "ModernBertForMaskedLM" { return true }
     let pattern =
       "^(Bert|XLMRoberta|MPNet|NomicBert|JinaBert|GTE|SnowflakeArcticEmbed|RobertaForMaskedLM|MistralBiDirectional)"
     guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {

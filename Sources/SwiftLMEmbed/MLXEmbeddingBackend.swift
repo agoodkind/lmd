@@ -157,13 +157,12 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       // Record the real token count so both embedding backends emit the metric
       // the /v1/embeddings usage field is documented against.
       SwiftLMMetrics.observeValue("lmd_embed_batch_tokens_real", Double(totalTokens))
-      let mask = (padded .!= padId)
-      let tokenTypes = MLXArray.zeros(like: padded)
-      Self.traceEmbed(TracePhase.Embedding.requestPreForward.rawValue, context: traceCtx)
-      let modelOutput = context.model(
-        padded, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: mask)
-      Self.traceEmbed(TracePhase.Embedding.requestPostForward.rawValue, context: traceCtx)
-      let result = context.pooling(modelOutput, normalize: true, applyLayerNorm: true)
+      let result = Self.pooledEmbeddings(
+        padded,
+        lengths: encoded.map(\.count),
+        model: context.model,
+        pooling: context.pooling,
+        trace: traceCtx)
       Self.traceEmbed(TracePhase.Embedding.requestPostPool.rawValue, context: traceCtx)
       result.eval()
       Self.traceEmbed(TracePhase.Embedding.requestPostEval.rawValue, context: traceCtx)
@@ -175,6 +174,24 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       )
       return EmbeddingForwardResult(rows: rows, realTokens: totalTokens)
     }
+  }
+
+  static func pooledEmbeddings(
+    _ padded: MLXArray,
+    lengths: [Int],
+    model: any EmbeddingModel,
+    pooling: Pooling,
+    trace: TraceContext
+  ) -> MLXArray {
+    // A real end token can have the same ID as padding.
+    let positions = MLXArray(0..<padded.dim(1))
+    let mask = positions .< MLXArray(lengths).expandedDimensions(axis: 1)
+    let tokenTypes = MLXArray.zeros(like: padded)
+    traceEmbed(TracePhase.Embedding.requestPreForward.rawValue, context: trace)
+    let output = model(
+      padded, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: mask)
+    traceEmbed(TracePhase.Embedding.requestPostForward.rawValue, context: trace)
+    return pooling(output, mask: mask, normalize: true, applyLayerNorm: true)
   }
 
   /// Emit one embedding trace phase. Split out so `embed` stays within the

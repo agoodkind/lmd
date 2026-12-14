@@ -38,7 +38,7 @@ Choose a model ID from the list. Use `GET /v1/models/{id}` to inspect its input 
 - Use standard decoding with uncompressed caches for constrained output or required function calls. Omit thinking, stop sequences, log probabilities and penalties. Set a positive temperature for sampling. A token limit can interrupt generation. Check the finish reason before parsing the result.
 - Count prompt tokens with `POST /v1/chat/completions/count_tokens` or `POST /v1/messages/count_tokens`. Use the same messages and tools as the generation request.
 - Set `store` to `false` in a Responses request to skip in-memory retention. The broker forgets stored responses on restart.
-- Send a query and a text array in `documents` to `POST /v1/rerank` with a supported Jina or Qwen3 reranker.
+- Send a query and a text array in `documents` to `POST /v1/rerank` with a supported Jina, Qwen3, ModernBERT or XLM-RoBERTa reranker. Omit `instruction` for ModernBERT and XLM-RoBERTa sequence classifiers.
 - Send text in `input` and up to 64 questions in `questions` to `POST /v1/decisions`. Give each question a unique `name`, a `type` of `predicate`, `choice` or `score`, and `instructions`. Provide 2 to 255 choices or 2 to 10 ordered levels where applicable. LMD uses the chat model to score the options.
 - Set `defer_loading` on a Messages tool to omit its definition until a tool result includes a `tool_reference` with its `tool_name`. Include the same history when counting tokens.
 - Request `GET /v1/audio/voices` to list local voices. Send a voice ID in `voice`, the text in `input` and `"model":"apple-tts"` to `POST /v1/audio/speech`. The response contains mono WAV audio. Limit the input to 4,096 characters.
