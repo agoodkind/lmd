@@ -18,6 +18,27 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class BrokerProtocolTests: XCTestCase {
+  func testActiveAttentionDiskQuotaAppliesOnlyToOrdinarySingleSlotText() throws {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
+    func arguments(_ settings: String) throws -> [String]? {
+      let json = #"{"model":"tiny","chat":{"active_kv_disk_mb":\#(settings)}}"#
+      let request = try JSONDecoder().decode(ModelLoadRequest.self, from: Data(json.utf8))
+      let config = try request.resolvedConfig(
+        for: target,
+        maxParallel: 2,
+        resolve: { _ in nil },
+        sameTokenizer: { _, _ in false })
+      return config.chat?.swiftLMArguments(for: target.path)
+    }
+    expect(try arguments("8")) == ["--active-kv-disk-mb", "8"]
+    for invalid in [
+      "0", "-1", String(Int.max), #"8,"parallel":2"#, #"8,"prompt_cache_disk_mb":4"#,
+      #"8,"kv_format":"bf16""#, #"8,"kv_bits":4"#, #"8,"preemption":true"#,
+    ] {
+      expect(try arguments(invalid)).to(throwError())
+    }
+  }
+
   func testSelectsRecurrentStorageSeparatelyFromQwen4Attention() throws {
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
     func arguments(_ fields: String) throws -> [String]? {

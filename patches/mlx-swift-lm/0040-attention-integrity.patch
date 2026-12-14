@@ -1,0 +1,60 @@
+diff --git a/Libraries/MLXLMCommon/Qwen4NVFP4Cache.swift b/Libraries/MLXLMCommon/Qwen4NVFP4Cache.swift
+--- a/Libraries/MLXLMCommon/Qwen4NVFP4Cache.swift
++++ b/Libraries/MLXLMCommon/Qwen4NVFP4Cache.swift
+@@ -96,12 +96,20 @@
+         guard result.accepts(state, metadata: metaState, length: length) else {
+             throw KVCacheError(message: "Invalid attention cache tensors.")
+         }
+-        if encoding == .int8, length > 0 {
++        if encoding == .bf16, length > 0 {
++            let valid = all(stacked(state.map { all(isFinite($0)) }))
++            try checkedEval(valid)
++            guard valid.item(Bool.self) else { throw KVCacheError(message: "Nonfinite BF16 attention state.") }
++        } else if encoding == .int8, length > 0 {
+             let checks = [0, 2].flatMap { index in
+                 let scale = state[index + 1]
++                // A positive scale preserves order. Check both ends of each row without unpacking the history.
++                let low = state[index].min(axis: -1, keepDims: true).asType(.float32)
++                let high = state[index].max(axis: -1, keepDims: true).asType(.float32)
+                 return [
+-                    all(state[index] .>= Int8(-127)),
++                    all(low .>= Float(-127)),
+                     all(isFinite(scale) & (scale .> Float.zero)),
++                    all(isFinite(maximum(-low, high) * scale)),
+                 ]
+             }
+             let valid = all(stacked(checks))
+diff --git a/Tests/MLXLMTests/StoredAttentionCacheTests.swift b/Tests/MLXLMTests/StoredAttentionCacheTests.swift
+--- a/Tests/MLXLMTests/StoredAttentionCacheTests.swift
++++ b/Tests/MLXLMTests/StoredAttentionCacheTests.swift
+@@ -79,6 +79,30 @@
+         XCTAssertThrowsError(try type(of: cache).restore(state: malformed, metaState: cache.metaState))
+     }
+
++    func testRestoreRejectsOverflowingINT8RowsAndNonfiniteBF16Values() throws {
++        let shape = [1, 1, 2, 4]
++        let packed = try StoredAttentionCache.make(kvHeads: 1, headDim: 4, format: .int8)
++        let metadata = packed.metadata(length: 2)
++        let scales = MLXArray([Float(1), Float.greatestFiniteMagnitude], [1, 1, 2, 1])
++        let codes: [Int8] = [-127, 0, 0, 127, -1, 0, 0, 1]
++        let safe = MLXArray(codes, shape)
++        let state = [safe, scales, safe, scales]
++        XCTAssertNoThrow(try type(of: packed).restore(state: state, metaState: metadata))
++        let dense = try StoredAttentionCache.make(kvHeads: 1, headDim: 4, format: .bf16)
++        for index in 0...1 {
++            var invalid = state
++            var changed = codes
++            changed[4] = index == 0 ? -127 : 127
++            invalid[2 * index] = MLXArray(changed, shape)
++            XCTAssertThrowsError(try type(of: packed).restore(state: invalid, metaState: metadata))
++
++            var tensors = [MLXArray](repeating: .ones(shape, dtype: .bfloat16), count: 2)
++            let value: Float = index == 0 ? .nan : .infinity
++            tensors[index] = MLXArray.full(shape, values: MLXArray(value), dtype: .bfloat16)
++            XCTAssertThrowsError(try type(of: dense).restore(state: tensors, metaState: metadata))
++        }
++    }
++
+     func testSparseGatherAndRestartRetainTheSelectedPrecision() throws {
+         let input = MLXArray(0..<(2 * 7 * 32)).asType(.float32).reshaped(2, 1, 7, 32)
+         let keys = sin(input * 0.1)

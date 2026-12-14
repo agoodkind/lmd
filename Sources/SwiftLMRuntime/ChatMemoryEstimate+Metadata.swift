@@ -82,6 +82,10 @@ extension ChatMemoryEstimate.Model {
     bounded: Bool,
     gguf: ChatMemoryEstimate.GGUFWorkspace?
   ) throws -> Int {
+    if options?.activeKVDiskMB != nil {
+      let bytes = try activeElementBytes(gguf: gguf)
+      return Int(bytes * ChatMemoryEstimate.Limits.bitsPerByte)
+    }
     if let format = options?.kvFormat {
       guard request == nil else {
         throw EstimationError.invalid("Omit kv_bits when the model uses kv_format.")
@@ -103,6 +107,7 @@ extension ChatMemoryEstimate.Model {
     guard let options else { return nil }
     if options.prefillBackend == .specPrefill || options.kvBits != nil || options.kvFormat != nil
       || options.stateFormat != nil || options.recurrentSnapshot != nil
+      || options.activeKVDiskMB != nil
     {
       return maxPositionEmbeddings
     }
@@ -144,7 +149,7 @@ extension ChatMemoryEstimate.Model {
       throw EstimationError.invalid("Select a checkpoint with recurrent layers.")
     }
     if let format = options.kvFormat {
-      guard layout.attention > 0, layerTypes?.contains("sliding_attention") != true,
+      guard layout.attention > 0, !slidingAttention,
         options.kvBits == nil, !options.turboKV
       else { throw EstimationError.invalid("Select one cache format with full attention.") }
       if format == .nvfp4, !isQwen4 || !dimension.isMultiple(of: ChatMemoryEstimate.Limits.nvGroup)

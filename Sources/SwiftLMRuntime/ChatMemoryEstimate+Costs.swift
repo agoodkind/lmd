@@ -131,7 +131,13 @@ extension ChatMemoryEstimate {
     var capture: Int64 = 0
     var snapshots: SnapshotCosts?
 
-    func includingHistory(_ model: Model, tokens: Int64, bits: Int) throws -> Costs {
+    func includingHistory(_ model: Model, tokens: Int64, bits: Int, diskStep: Int64?) throws
+      -> Costs
+    {
+      if let diskStep {
+        let bytes = Int64(bits) / Limits.bitsPerByte
+        return try activeCosts(model, tokens: tokens, step: diskStep, bytes: bytes, base: self)
+      }
       guard ["llama", "qwen2", "qwen3"].contains(model.modelType) else { return self }
       if let snapshots {
         return try Costs(

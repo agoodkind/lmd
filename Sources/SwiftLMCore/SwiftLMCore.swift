@@ -81,6 +81,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public let kvFormat: KVFormat?
   public let stateFormat: StateFormat?
   public let recurrentSnapshot: RecurrentSnapshot?
+  public let activeKVDiskMB: Int?
   public let promptCacheDiskMB: Int?
   public let promptCacheEntries: Int?
   public let prefillSize: Int?
@@ -103,6 +104,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     kvFormat: KVFormat? = nil,
     stateFormat: StateFormat? = nil,
     recurrentSnapshot: RecurrentSnapshot? = nil,
+    activeKVDiskMB: Int? = nil,
     promptCacheDiskMB: Int? = nil,
     promptCacheEntries: Int? = nil,
     prefillSize: Int? = nil,
@@ -124,6 +126,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     self.kvFormat = kvFormat
     self.stateFormat = stateFormat
     self.recurrentSnapshot = recurrentSnapshot
+    self.activeKVDiskMB = activeKVDiskMB
     self.promptCacheDiskMB = promptCacheDiskMB
     self.promptCacheEntries = promptCacheEntries
     self.prefillSize = prefillSize
@@ -148,6 +151,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case kvFormat = "kv_format"
     case stateFormat = "state_format"
     case recurrentSnapshot = "recurrent_snapshot"
+    case activeKVDiskMB = "active_kv_disk_mb"
     case promptCacheDiskMB = "prompt_cache_disk_mb"
     case promptCacheEntries = "prompt_cache_entries"
     case prefillSize = "prefill_size"
@@ -173,6 +177,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       kvFormat: values.decodeIfPresent(KVFormat.self, forKey: .kvFormat),
       stateFormat: values.decodeIfPresent(StateFormat.self, forKey: .stateFormat),
       recurrentSnapshot: values.decodeIfPresent(RecurrentSnapshot.self, forKey: .recurrentSnapshot),
+      activeKVDiskMB: values.decodeIfPresent(Int.self, forKey: .activeKVDiskMB),
       promptCacheDiskMB: values.decodeIfPresent(Int.self, forKey: .promptCacheDiskMB),
       promptCacheEntries: values.decodeIfPresent(Int.self, forKey: .promptCacheEntries),
       prefillSize: values.decodeIfPresent(Int.self, forKey: .prefillSize),
@@ -220,6 +225,12 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     return speculation == .mtp ? "--mtp-assistant-model" : "--draft-model"
   }
 
+  public var requiresMemoryEstimate: Bool {
+    speculation == .dflash2 || speculation == .mtp || preemption || streamExperts
+      || prefillBackend == .specPrefill || activeKVDiskMB != nil || kvFormat != nil
+      || stateFormat != nil || kvBits != nil || recurrentSnapshot != nil
+  }
+
   private var decodingArguments: [String] {
     var arguments: [String] = []
     if speculation == .dflash2 { arguments.append("--dflash") }
@@ -247,9 +258,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       arguments += ["--coreml-prefill", bundle.path]
     }
     arguments += decodingArguments
-    if let promptCacheDiskMB {
-      arguments += ["--prompt-cache-disk-mb", String(promptCacheDiskMB)]
-    }
+    arguments += diskArguments
     if let draftModel {
       arguments += [draftArgument, draftModel]
     }
@@ -266,6 +275,17 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       arguments += ["--mem-limit", String(memoryLimitMB)]
     }
     return arguments + reasoningArguments
+  }
+
+  private var diskArguments: [String] {
+    var arguments: [String] = []
+    if let activeKVDiskMB {
+      arguments += ["--active-kv-disk-mb", String(activeKVDiskMB)]
+    }
+    if let promptCacheDiskMB {
+      arguments += ["--prompt-cache-disk-mb", String(promptCacheDiskMB)]
+    }
+    return arguments
   }
 
   private var reasoningArguments: [String] {

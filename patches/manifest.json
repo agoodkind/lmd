@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "c104779a32fc53bfd3283943b5596b078f234fd6",
+        "expected_tree": "f9c94b77bf797e937da2b42d71b103254be296a0",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "a1e3fa09a7cee82f4237bfeb3b00034e4808e581",
+      "expected_tree": "2084657788680394b03eed952f93f35ea665e98f",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -245,6 +245,16 @@
           "path": "mlx-swift-lm/0038-attention-format.patch",
           "sha256": "22f3f090faa71c22b239aa0a984e86351696ce664e8031d396b717c8a9e1e5ba",
           "expected_tree": "a1e3fa09a7cee82f4237bfeb3b00034e4808e581"
+        },
+        {
+          "path": "mlx-swift-lm/0039-active-disk.patch",
+          "sha256": "f69f1b607353698d737164f88c7624405105c8c2196d4292ec51f454f6f1b7f2",
+          "expected_tree": "62d3c8881d55af874755fa0764f3a554574f35b1"
+        },
+        {
+          "path": "mlx-swift-lm/0040-attention-integrity.patch",
+          "sha256": "013d70c9c06ba9130a1732022509859993da2a3f67d5b2effdabe33fe023a64b",
+          "expected_tree": "2084657788680394b03eed952f93f35ea665e98f"
         }
       ],
       "profiles": []
@@ -259,12 +269,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "43c17fee2d181249657cee2d9a35e57492429db0",
+        "expected_tree": "cfde50d10fdad1d53a6f45f466147a5da96377ad",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "96216a9a31b1466ce5d1bff7cb076ef6bf7ab6ec",
+      "expected_tree": "d03e00a8ac9a628b39bff5bae0be5e57e7c2ff51",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -465,6 +475,16 @@
           "path": "SwiftLM/0040-attention-format.patch",
           "sha256": "a0a31722ddb8884c9dbccb00c77a9e956cb8284fca97f5814bea8d2b39db0c82",
           "expected_tree": "96216a9a31b1466ce5d1bff7cb076ef6bf7ab6ec"
+        },
+        {
+          "path": "SwiftLM/0041-active-attention.patch",
+          "sha256": "07f722955a7410e69dae76fe0bd0c1215c17c5f4d080d870f30d1fcd9ae61312",
+          "expected_tree": "8e6d4c296cb037c2e4767c8a5cbd0827914ad0d3"
+        },
+        {
+          "path": "SwiftLM/0042-prompt-reuse.patch",
+          "sha256": "92778fe86f81f0838a3dc1e7c70d05647df86429a2df81af7e284d3696e80acb",
+          "expected_tree": "d03e00a8ac9a628b39bff5bae0be5e57e7c2ff51"
         }
       ],
       "profiles": []

@@ -201,6 +201,10 @@ To process the first 64 tokens of a cold prompt with Core ML on macOS 15 or late
 2. Run `lmd load "$MODEL" --coreml-prefill` with one text slot. Omit the context cap and draft model.
 3. Send a chat prompt longer than 64 tokens. Core ML chooses between the CPU and the Neural Engine. MLX processes the remaining tokens and generates the reply. MLX handles shorter prompts and prompts of exactly 64 tokens on its own.
 
+Use `--active-kv-disk-mb` to limit temporary attention storage during a single text request. Select Qwen2, Qwen3 with full attention or Llama. For example, run `lmd load "$MODEL" --active-kv-disk-mb 512 --context-length 8192 --parallel 1`. Use ordinary MLX decoding without speculation, compression, preemption or saved prompts.
+
+SwiftLM reads older keys and values from a temporary file during attention and closes the file when the request ends. Check `active_kv_read_bytes` and `active_kv_write_bytes` in `timings` for the number of bytes SwiftLM transferred. If a request exceeds the quota, SwiftLM reports `kv_disk_quota`. Increase the quota or shorten the context.
+
 For ordinary decoding or DFlash2, use `--prompt-cache-entries` to limit prefixes in RAM and `--prompt-cache-disk-mb` to allocate disk space per model. Disk snapshots contain token IDs and model state. Use `lmd cache list` to inspect their sizes. After confirmation, `lmd cache clear "$MODEL"` deletes disk snapshots for that model. Unloading the model releases its in-memory cache.
 
 For affine disk reuse, choose a text model that initializes every layer with affine storage.
