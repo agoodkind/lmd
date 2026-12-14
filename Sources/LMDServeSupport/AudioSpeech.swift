@@ -116,7 +116,7 @@ public struct SpeechWave: Sendable {
   private static let maximumSize = 33_554_432
 
   public init() {
-    limit = Self.maximumSize
+    self.init(limit: Self.maximumSize)
   }
 
   init(limit: Int) {
@@ -160,6 +160,7 @@ public struct SpeechWave: Sendable {
     wave.append(contentsOf: "data".utf8)
     write(size)
     wave.append(samples)
+    log.debug("speech.encoded pcm_bytes=\(size, privacy: .public) hertz=\(rate, privacy: .public)")
     return wave
   }
 }
