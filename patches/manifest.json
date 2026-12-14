@@ -229,12 +229,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "8bffc958fb77aa10deb807c11ea07e8cbbcc9c3a",
+        "expected_tree": "36870019c47cad2a32e9baf17f2852227a62fff9",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "10f1d165760483a4552e58f86f6ec3e5a55d8584",
+      "expected_tree": "34b47b4137ab87454dc536997c1a3e7dbd527742",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -365,6 +365,11 @@
           "path": "SwiftLM/0026-turbo-widths.patch",
           "sha256": "050a158680c222ec0546eb84caf2b36c9126eff60948caec6dd62ca74c965dbb",
           "expected_tree": "10f1d165760483a4552e58f86f6ec3e5a55d8584"
+        },
+        {
+          "path": "SwiftLM/0027-batch-mask.patch",
+          "sha256": "da3c01292f09c53989e3a47c39a0517fbb70173f0444587e7142c4f9f9f043c3",
+          "expected_tree": "34b47b4137ab87454dc536997c1a3e7dbd527742"
         }
       ],
       "profiles": []
