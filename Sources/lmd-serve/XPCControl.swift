@@ -109,6 +109,7 @@ private final class SessionHandler: @unchecked Sendable {
   let queue: DispatchQueue
   private var session: XPCSession?
   private var eventTask: Task<Void, Never>?
+  private var batches: [UUID: Task<Void, Never>] = [:]
 
   init(state: BrokerState, queue: DispatchQueue) {
     self.state = state
@@ -139,6 +140,18 @@ private final class SessionHandler: @unchecked Sendable {
     case .unload(let request):
       return runBlockingResponse { try await self.unload(request: request) }
 
+    case let .clusterInfer(id, model, prompts):
+      return startClusterCall(id) { [state] in
+        await state.clusterReply(id: id, model: model, prompts: prompts)
+      }
+    case let .clusterLoad(id, request):
+      return startClusterCall(id) { [state] in
+        try await state.clusterLoad(id: id, request: request)
+      }
+    case .cancelCluster(let id):
+      let batch = queue.sync { batches[id] }
+      batch?.cancel()
+      return nil
     case .embed(let model, let inputs):
       return runBlockingResponse { try await self.embed(model: model, inputs: inputs) }
 
@@ -166,11 +179,49 @@ private final class SessionHandler: @unchecked Sendable {
       log.notice("xpc.session_canceled reason=\(reason, privacy: .public)")
       eventTask?.cancel()
       eventTask = nil
+      for batch in batches.values { batch.cancel() }
+      batches.removeAll()
       session = nil
     }
   }
 
-  // MARK: - Reply-bearing handlers
+}
+
+// MARK: - SessionHandler
+
+extension SessionHandler {
+
+  private func startClusterCall(
+    _ id: UUID, operation: @escaping @Sendable () async throws -> BrokerResponse
+  ) -> BrokerResponse {
+    queue.sync {
+      guard let session, batches[id] == nil else {
+        return .error(BrokerError(kind: .invalidRequest, message: "Invalid cluster session or ID."))
+      }
+      batches[id] = Task { [weak self] in
+        let reply: BrokerResponse
+        do {
+          reply = try await operation()
+        } catch {
+          log.error("cluster.call_failed id=\(id.uuidString, privacy: .public)")
+          let failure =
+            (error as? BrokerError)
+            ?? BrokerError(kind: .launchFailed, message: error.localizedDescription)
+          reply = .clusterError(id, failure)
+        }
+        do {
+          try self?.queue.sync {
+            defer { self?.batches[id] = nil }
+            guard self?.session != nil else { return }
+            try session.send(reply)
+          }
+        } catch {
+          log.error("cluster.reply_failed id=\(id.uuidString, privacy: .public)")
+        }
+      }
+      return .ok
+    }
+  }
 
   private func loaded() async -> BrokerResponse {
     let snap = await state.router.snapshot()
@@ -178,7 +229,11 @@ private final class SessionHandler: @unchecked Sendable {
     let reserveBytes = await state.router.reserveBytes
     return .loaded(
       brokerLoadedSnapshot(
-        state: state, snap: snap, reading: reading, reserveBytes: reserveBytes))
+        state: state,
+        snap: snap,
+        reading: reading,
+        reserveBytes: reserveBytes,
+        includeCluster: true))
   }
 
   private func preload(request: ModelLoadRequest) async -> BrokerResponse {

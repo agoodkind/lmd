@@ -67,6 +67,12 @@ struct ClusterInfer: AsyncParsableCommand {
   @Flag(help: "Keep workers open. Read a JSON array of token sequences per input line.")
   var batch = false
 
+  @Flag(name: .customLong("cluster-host"), help: .hidden)
+  var clusterHost = false
+
+  @Option(name: .customLong("cluster-context-length"), help: .hidden)
+  var clusterContextLength: Int?
+
   @Option(help: "Set a different checkpoint path for an SSH peer. Repeat host=/path for each peer.")
   var peerModel: [String] = []
 
@@ -115,7 +121,7 @@ struct ClusterInfer: AsyncParsableCommand {
   }
 
   func run() async throws {
-    let pool = ClusterWorkerPool()
+    let pool = ClusterWorkerPool(persistent: batch)
     let interrupts = [SIGINT, SIGTERM].map { number in
       // Workers must accept Process.terminate(). A child inherits SIG_IGN, but exec
       // restores the default action for a signal with a handler.
@@ -167,10 +173,12 @@ struct ClusterInfer: AsyncParsableCommand {
       }
     } catch {
       // Cancelling a blocked read can report EOF before the next cancellation check.
-      let interrupted = pool.cancelled
+      let interrupted = pool.cancellationSignal != nil
+      let failed = pool.cancelled && !interrupted
       pool.cancel()
       pool.waitForExit()
       if interrupted { throw CancellationError() }
+      if failed { throw ValidationError("A worker exited during cluster inference.") }
       throw error
     }
     try pool.close()
@@ -186,6 +194,9 @@ struct ClusterInfer: AsyncParsableCommand {
 
   private func selectedPlan() throws -> LayerPartitionRequest.Plan {
     guard maxTokens > 0 else { throw ValidationError("Provide a positive --max-tokens.") }
+    guard !clusterHost || batch, clusterContextLength == nil || clusterHost else {
+      throw ValidationError("The model host requires batch input.")
+    }
     guard batch == tokens.isEmpty, !batch || !localDecode else {
       throw ValidationError("Provide prompt IDs or use --batch without --local-decode.")
     }
@@ -328,7 +339,7 @@ extension ClusterInfer {
           position: generation.position,
           length: generation.input.count,
           tokens: index == 0 ? generation.input : nil,
-          returnLogits: maxTokens == 1))
+          returnLogits: !clusterHost && maxTokens == 1))
     }
     for index in peers.indices {
       guard let reply = try peers[index].channel.receive(ClusterRingLink.Reply.self) else {

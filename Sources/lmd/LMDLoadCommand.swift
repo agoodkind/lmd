@@ -46,6 +46,9 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .long, help: "Include the effective load config in the response.")
   var echoLoadConfig = false
 
+  @OptionGroup(title: "Persistent cluster")
+  var clusterOptions: ClusterLoadArguments
+
   @Flag(name: .customLong("dflash2"), help: "Use a compatible local DFlash2 draft for Qwen4.")
   var dflash2 = false
 
@@ -226,8 +229,14 @@ struct LMDLoadCommand: ParsableCommand {
       preemption: preemption,
       memoryLimitMB: memoryLimitMB,
       defaultReasoningEffort: defaultReasoningEffort,
-      reasoningEffort: reasoningEffort
+      reasoningEffort: reasoningEffort,
+      cluster: try clusterOptions.options()
     )
+    do {
+      try options.validateCluster()
+    } catch {
+      throw ValidationError(error.localizedDescription)
+    }
     try loadCommand(
       request: ModelLoadRequest(
         model: model,

@@ -81,6 +81,56 @@ final class CLICompatibilityTests: XCTestCase {
     expect(writeError) == EPIPE
   }
 
+  func testClusterOptionsRequireAnInventoryAndGenerationRequiresOneInputMode() throws {
+    let binary = try resolveBinary("lmd")
+    let settings = [
+      ["--cpu"], ["--ring"], ["--max-tokens", "1"], ["--stop-token", "2"],
+      ["--ssh", "studio"], ["--ssh-config", "hosts"], ["--ssh-executable", "/bin/lmd"],
+      ["--peer-model", "studio=/model"],
+    ]
+    for options in settings {
+      let result = try run(binary: binary, arguments: ["load", "fixture"] + options)
+      expect(result.status) != 0
+      expect(result.output).to(contain("Provide --cluster"))
+    }
+    for options in [[], ["--batch", "1"]] {
+      let result = try run(
+        binary: binary, arguments: ["cluster", "generate", "fixture"] + options)
+      expect(result.status) != 0
+      expect(result.output).to(contain("Provide nonnegative prompt IDs"))
+    }
+  }
+
+  func testClusterLoadBoundsInventoryAndRejectsSwiftLMOptionsBeforeConnecting() throws {
+    let binary = try resolveBinary("lmd")
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    addTeardownBlock { try FileManager.default.removeItem(at: file) }
+    let args = ["load", "fixture", "--cluster", file.path, "--cpu", "--max-tokens", "4"]
+    let plan = """
+      {"peers":[{"id":"studio","availableBytes":1024}],
+       "layerBytes":[1],"firstOverheadBytes":0,"lastOverheadBytes":0}
+      """
+    let maximum = 32_768
+    var data = Data(plan.utf8)
+    data.append(Data(repeating: 32, count: maximum - data.count))
+    try data.write(to: file)
+    let rejected = ["--stop-token", "2", "--stop-token", "3", "--parallel", "2"]
+    let incompatible = try run(binary: binary, arguments: args + rejected)
+    expect(incompatible.status) != 0
+    expect(incompatible.output).to(contain("separately from SwiftLM generation options"))
+
+    data.append(32)
+    try data.write(to: file)
+    let oversized = try run(binary: binary, arguments: args)
+    expect(oversized.status) != 0
+    expect(oversized.output).to(contain("at most 32768 bytes"))
+
+    try Data(#"{"assignments":[]}"#.utf8).write(to: file)
+    let computedPlan = try run(binary: binary, arguments: args)
+    expect(computedPlan.status) != 0
+    expect(computedPlan.output).to(contain("lmd cluster inventory"))
+  }
+
   func testRootHelpFromLmdBinary() throws {
     let binary = try resolveBinary("lmd")
     let result = try run(binary: binary, arguments: ["--help"])

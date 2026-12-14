@@ -185,23 +185,23 @@ final class LoadedAliasStore: @unchecked Sendable {
   }
 }
 
-/// Tracks the live `XPCModelServer` per model id so a host dial-in binds to the
-/// server the router spawned, and so eviction can drop the entry. Keyed on the
-/// same model id the router and the spawn-token registry use.
+/// Status and unload requests look up each model's current server and descriptor by ID.
 final class HostServerStore: @unchecked Sendable {
   private let lock = NSLock()
   private var byModelID: [String: (model: ModelDescriptor, server: XPCModelServer)] = [:]
 
-  func register(model: ModelDescriptor, server: XPCModelServer) {
-    lock.lock()
-    byModelID[model.id] = (model, server)
-    lock.unlock()
+  func register(model: ModelDescriptor, server: XPCModelServer) throws {
+    try lock.withLock {
+      try Task.checkCancellation()
+      byModelID[model.id] = (model, server)
+    }
   }
 
-  func remove(modelID: String) {
+  func remove(modelID: String, matching server: XPCModelServer? = nil) {
     lock.lock()
+    defer { lock.unlock() }
+    if let server, byModelID[modelID]?.server !== server { return }
     byModelID.removeValue(forKey: modelID)
-    lock.unlock()
   }
 
   func server(forModelID modelID: String) -> XPCModelServer? {
@@ -239,7 +239,7 @@ final class BrokerState: @unchecked Sendable {
   let mcp: MCPGateway?
   let profiles = ModelProfileStore()
   let aliasStore: LoadedAliasStore
-  let pendingSpawns: PendingSpawns
+  let pendingSpawns: PendingSpawns<XPCModelServer>
   let hostServers: HostServerStore
 
   init(
@@ -247,7 +247,7 @@ final class BrokerState: @unchecked Sendable {
     router: ModelRouter,
     config: BrokerConfig,
     aliasStore: LoadedAliasStore,
-    pendingSpawns: PendingSpawns,
+    pendingSpawns: PendingSpawns<XPCModelServer>,
     hostServers: HostServerStore
   ) throws {
     self.mcp = try MCPGateway.load(directory: config.dataDir)
@@ -268,15 +268,6 @@ final class BrokerState: @unchecked Sendable {
   func resolve(id: String) -> ModelDescriptor? {
     let aliasID = aliasStore.resolve(id)?.id
     return catalog.withLock { $0.resolve(id: id, aliasID: aliasID) }
-  }
-}
-
-extension BrokerState: HostServerRegistry {
-  // A dial-in binds to the XPCModelServer the embedding spawner registered for
-  // this model id. Returns nil for a model with no live host, so the listener
-  // drops an unmatched session.
-  func server(forModelID modelID: String) -> XPCModelServer? {
-    hostServers.server(forModelID: modelID)
   }
 }
 
@@ -346,7 +337,7 @@ func openAIModelId(_ m: ModelDescriptor) -> String {
 private func modelEntry(
   _ model: ModelDescriptor, state: BrokerState, profile: ModelProfile? = nil
 ) -> OpenAIModelsResponse.ModelEntry {
-  let reasoning = state.server(forModelID: model.id)?.reportedMemory?.reasoning
+  let reasoning = state.hostServers.server(forModelID: model.id)?.reportedMemory?.reasoning
   return OpenAIModelsResponse.ModelEntry(
     id: profile?.id ?? openAIModelId(model),
     object: "model",
@@ -383,10 +374,12 @@ func brokerLoadedSnapshot(
   state: BrokerState,
   snap: ModelRouter.Snapshot,
   reading: MemoryReading,
-  reserveBytes: Int64
+  reserveBytes: Int64,
+  includeCluster: Bool = false
 ) -> LoadedSnapshot {
   let entries = snap.loaded.map { candidate -> LoadedSnapshot.LoadedModel in
     let descriptor = state.hostServers.descriptor(for: candidate.modelID)
+    let privateLaunch = !includeCluster && candidate.loadConfig.chat?.cluster != nil
     return LoadedSnapshot.LoadedModel(
       modelID: candidate.modelID,
       sizeGB: Double(candidate.sizeBytes) / bytesPerGigabyte,
@@ -398,7 +391,7 @@ func brokerLoadedSnapshot(
       identifier: candidate.loadConfig.identifier,
       contextLength: candidate.loadConfig.contextLength,
       ttlSeconds: candidate.loadConfig.ttlSeconds,
-      loadConfig: candidate.loadConfig,
+      loadConfig: privateLaunch ? nil : candidate.loadConfig,
       capabilities: descriptor?.capabilities ?? .textOnly
     )
   }
@@ -444,10 +437,7 @@ private func streamedMemoryEstimate(
   }
 }
 
-private func chatMemoryEstimate(
-  for descriptor: ModelDescriptor, config: ModelLoadConfig
-) throws -> ChatMemoryEstimate? {
-  guard descriptor.kind == .chat else { return nil }
+private func validatePrefillBundle(_ descriptor: ModelDescriptor, config: ModelLoadConfig) throws {
   if let bundle = config.chat?.coreMLBundle(for: descriptor.path) {
     var directory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: bundle.path, isDirectory: &directory),
@@ -457,6 +447,13 @@ private func chatMemoryEstimate(
         kind: .notConfigured, message: "Provide the compiled prefill model at \(bundle.path).")
     }
   }
+}
+
+private func chatMemoryEstimate(
+  for descriptor: ModelDescriptor, config: ModelLoadConfig
+) throws -> ChatMemoryEstimate? {
+  guard descriptor.kind == .chat else { return nil }
+  try validatePrefillBundle(descriptor, config: config)
   let interval = signposter.beginInterval("chat.estimate", id: signposter.makeSignpostID())
   defer { signposter.endInterval("chat.estimate", interval) }
   func metadata(_ path: String) throws -> Data {
@@ -464,6 +461,10 @@ private func chatMemoryEstimate(
     return try Data(contentsOf: url)
   }
   do {
+    if let cluster = config.chat?.cluster {
+      return try ChatMemoryEstimate.estimateCluster(
+        model: descriptor, options: cluster, contextLength: config.contextLength)
+    }
     if descriptor.path.lowercased().hasSuffix(".gguf") {
       return try ChatMemoryEstimate.estimate(
         ggufAt: URL(fileURLWithPath: descriptor.path),
@@ -506,10 +507,33 @@ private func chatMemoryEstimate(
   }
 }
 
+private func preloadModel(
+  _ state: BrokerState, descriptor: ModelDescriptor, config: ModelLoadConfig?
+) async throws {
+  do {
+    if descriptor.kind == .embedding {
+      _ = try await state.router.routeEmbeddingAndBegin(descriptor, loadConfig: config)
+      await state.router.embeddingRequestDone(modelID: descriptor.id)
+    } else {
+      _ = try await state.router.routeAndBegin(descriptor, loadConfig: config)
+      await state.router.requestDone(modelID: descriptor.id)
+    }
+  } catch let error as ModelRouter.RouteError {
+    if case .powerPaused(let reason) = error {
+      throw brokerServicePausedError(reason: reason)
+    }
+    throw error
+  }
+}
+
 func performModelLoad(
   state: BrokerState,
-  request: ModelLoadRequest
+  request: ModelLoadRequest,
+  allowCluster: Bool = false
 ) async throws -> ModelLoadResponse {
+  guard allowCluster || request.chat?.cluster == nil else {
+    throw BrokerError(kind: .invalidRequest, message: "Load cluster workers over XPC.")
+  }
   guard let descriptor = state.resolve(id: request.model) else {
     throw BrokerError(kind: .modelNotFound, message: "unknown model \(request.model)")
   }
@@ -549,20 +573,7 @@ func performModelLoad(
   let startedAt = Date()
   // A benchmark preload can reuse a resident model with its existing draft and cache settings.
   let requested = request == ModelLoadRequest(model: request.model) ? nil : loadConfig
-  do {
-    if descriptor.kind == .embedding {
-      _ = try await state.router.routeEmbeddingAndBegin(descriptor, loadConfig: requested)
-      await state.router.embeddingRequestDone(modelID: descriptor.id)
-    } else {
-      _ = try await state.router.routeAndBegin(descriptor, loadConfig: requested)
-      await state.router.requestDone(modelID: descriptor.id)
-    }
-  } catch let error as ModelRouter.RouteError {
-    if case .powerPaused(let reason) = error {
-      throw brokerServicePausedError(reason: reason)
-    }
-    throw error
-  }
+  try await preloadModel(state, descriptor: descriptor, config: requested)
   state.aliasStore.set(loadConfig.identifier, descriptor: descriptor)
   return ModelLoadResponse(
     type: descriptor.kind == .embedding ? "embedding" : "llm",
@@ -578,13 +589,7 @@ func performModelUnload(
   request: ModelUnloadRequest
 ) async throws -> ModelUnloadResponse {
   if request.all {
-    let loaded = await state.router.loadedModelInfos()
-    let released = await state.router.weightStatus().releasedIDs
-    let modelIDs = Set(loaded.map(\.modelID)).union(released).sorted()
-    for modelID in modelIDs {
-      await state.router.unload(modelID: modelID)
-      state.aliasStore.clear(modelID: modelID)
-    }
+    let modelIDs = await state.router.shutdownAll()
     return ModelUnloadResponse(status: "unloaded", modelIDs: modelIDs)
   }
 
@@ -695,7 +700,7 @@ struct SwiftLMD {
     // can capture them before `BrokerState` exists, then injected into the
     // state so the host listener and HTTP handlers see the same instances.
     let aliasStore = LoadedAliasStore()
-    let pendingSpawns = PendingSpawns()
+    let pendingSpawns = PendingSpawns<XPCModelServer>()
     let hostServers = HostServerStore()
 
     // Router. `ModelRouter` writes its own structured logs directly.
@@ -729,12 +734,13 @@ struct SwiftLMD {
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,
           embeddingTuning: embeddingTuning
         )
-        hostServers.register(model: model, server: server)
+        try hostServers.register(model: model, server: server)
         do {
-          try await server.spawn()
+          try server.spawn()
           try await server.waitReady()
         } catch {
-          hostServers.remove(modelID: model.id)
+          server.shutdown()
+          hostServers.remove(modelID: model.id, matching: server)
           throw error
         }
         return server
@@ -861,7 +867,7 @@ struct SwiftLMD {
       log.info("host.disabled reason=environment")
     } else {
       do {
-        hostListener = try startHostListener(pending: state.pendingSpawns, registry: state)
+        hostListener = try startHostListener(pending: state.pendingSpawns)
       } catch let skipped as XPCListenerSkippedError {
         hostListener = nil
         log.notice("host.listener_skipped reason=\(skipped.reason, privacy: .public)")

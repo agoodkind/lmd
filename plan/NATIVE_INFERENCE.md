@@ -300,6 +300,10 @@ The four-layer Qwen2 fixture used seven prompts in three batches. On CPU and Met
 
 With two local workers on CPU, interrupting the coordinator while it waited for input, read a partial line or waited for a slow output reader took 118, 125 and 123 ms respectively. Each process returned status 130 for the requested interrupt.
 
+An isolated XPC broker repeated the seven prompts with two workers on local CPU, Metal with one SSH worker and Metal over TCP Ring. All 21 replies matched the single-worker token IDs and reused the expected prefixes. Both HTTP load routes rejected the cluster settings. The HTTP model listing omitted the private launch configuration.
+
+The CLI canceled a pending load while an SSH peer withheld its readiness message. The broker removed the pending entry and the peer exited. Terminating a worker stopped the other rank and coordinator. A later generation request started fresh workers. Separate tests interrupted the CLI and ended it abruptly during active generation. Both retries returned the same 512 token IDs.
+
 At token eight, CPU and Metal selected different tokens in both single-worker and distributed runs. When the CPU processed the prefix again, IDs 85 and 117 both scored 0.41796875. Metal scored ID 117 about 0.00049 higher than ID 85.
 
 ### Model registry comparison
