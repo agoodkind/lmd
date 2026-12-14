@@ -518,6 +518,12 @@ func performModelLoad(
     sameTokenizer: sameTokenizer
   )
   loadConfig.memoryEstimate = try chatMemoryEstimate(for: descriptor, config: loadConfig)
+  do {
+    try loadConfig.resolveAdapter(for: descriptor)
+  } catch {
+    throw BrokerError(
+      kind: .invalidRequest, message: "Cannot load adapter. \(error.localizedDescription)")
+  }
   let reservation = await state.router.reservationBytes(for: descriptor, config: loadConfig)
   let estimateGB = Double(reservation) / bytesPerGigabyte
   let canLoad = await canLoadModel(state: state, descriptor: descriptor, config: loadConfig)
@@ -708,6 +714,7 @@ struct SwiftLMD {
           : nil
         let server = XPCModelServer(
           descriptor: model,
+          weightBytes: loadConfig.weightBytes(for: model),
           kind: hostBackendKind(kind),
           hostBinaryPath: hostBinaryPath,
           hostService: brokerHostServiceName,
@@ -716,7 +723,6 @@ struct SwiftLMD {
           swiftLMLogPath: kind == .chat ? defaultLogPath : nil,
           contextLength: kind == .chat ? loadConfig.chatContextLength : nil,
           chatOptions: kind == .chat ? loadConfig.chat : nil,
-          draftBytes: loadConfig.draftBytes,
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,
           embeddingTuning: embeddingTuning,
           shutdownSeconds: config.hostShutdownSeconds

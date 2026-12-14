@@ -34,6 +34,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
 
   public let prefillBackend: PrefillBackend?
   public let languageOnly: Bool
+  public var adapter: String?
+  public var adapterDigest: String?
   public var draftModel: String?
   public let speculation: Speculation?
   public let streamExperts: Bool
@@ -50,6 +52,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public init(
     prefillBackend: PrefillBackend? = nil,
     languageOnly: Bool = false,
+    adapter: String? = nil,
     draftModel: String? = nil,
     speculation: Speculation? = nil,
     streamExperts: Bool = false,
@@ -65,6 +68,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   ) {
     self.prefillBackend = prefillBackend
     self.languageOnly = languageOnly
+    self.adapter = adapter
     self.draftModel = draftModel
     self.speculation = speculation
     self.streamExperts = streamExperts
@@ -82,6 +86,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   enum CodingKeys: String, CodingKey {
     case prefillBackend = "prefill_backend"
     case languageOnly = "language_only"
+    case adapter
+    case adapterDigest = "adapter_digest"
     case draftModel = "draft_model"
     case speculation
     case streamExperts = "stream_experts"
@@ -101,6 +107,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     try self.init(
       prefillBackend: values.decodeIfPresent(PrefillBackend.self, forKey: .prefillBackend),
       languageOnly: values.decodeIfPresent(Bool.self, forKey: .languageOnly) ?? false,
+      adapter: values.decodeIfPresent(String.self, forKey: .adapter),
       draftModel: values.decodeIfPresent(String.self, forKey: .draftModel),
       speculation: values.decodeIfPresent(Speculation.self, forKey: .speculation),
       streamExperts: values.decodeIfPresent(Bool.self, forKey: .streamExperts) ?? false,
@@ -115,6 +122,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
         ReasoningEffort.self, forKey: .defaultReasoningEffort),
       reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)
     )
+    adapterDigest = try values.decodeIfPresent(String.self, forKey: .adapterDigest)
   }
 
   /// A foreground request can suspend normal work that already interrupted background work.
@@ -164,6 +172,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public func swiftLMArguments(for modelPath: String) -> [String] {
     var arguments: [String] = []
     if languageOnly || streamExperts { arguments.append("--no-vision") }
+    if let adapter { arguments += ["--adapter", adapter] }
+    if let adapterDigest { arguments += ["--adapter-digest", adapterDigest] }
     if let bundle = coreMLBundle(for: modelPath) {
       arguments += ["--coreml-prefill", bundle.path]
     }

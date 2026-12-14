@@ -51,6 +51,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
 
   init(
     descriptor: ModelDescriptor,
+    weightBytes: Int64,
     kind: BackendKind,
     hostBinaryPath: String,
     hostService: String,
@@ -59,13 +60,12 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     swiftLMLogPath: String? = nil,
     contextLength: Int? = nil,
     chatOptions: ChatLoadOptions? = nil,
-    draftBytes: Int64? = nil,
     videoSamplingFPS: Double? = nil,
     embeddingTuning: EmbeddingHostTuning? = nil,
     shutdownSeconds: Int = 5
   ) {
     self.modelID = descriptor.id
-    self.sizeBytes = descriptor.sizeBytes + (draftBytes ?? 0)
+    self.sizeBytes = weightBytes
     self.chatOptions = chatOptions
     self.kind = kind
     self.modelPath = descriptor.path

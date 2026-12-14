@@ -26,16 +26,18 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
   public let draftCacheBytes: Int64
   public let promptSnapshotBytes: Int64?
   public let historySnapshotBytes: Int64?
-  public let prefillBytes: Int64
-  public let decodeBytes: Int64
-  public let totalBytes: Int64
+  public internal(set) var prefillBytes: Int64
+  public internal(set) var decodeBytes: Int64
+  public internal(set) var totalBytes: Int64
   public let parallel: Int
   public let contextLength: Int?
   public let kvBits: Int
   public let isLowerBound: Bool
   public internal(set) var expertStreaming: ExpertStorage?
+  public internal(set) var adapterBytes: Int64?
 
   private enum CodingKeys: String, CodingKey {
+    case adapterBytes = "adapter_bytes"
     case allocatorPaddingBytes = "allocator_padding_bytes"
     case cacheBytes = "cache_bytes"
     case contextLength = "context_length"
@@ -125,16 +127,14 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       ? scoringCosts(target: target, draft: draft, tokens: tokens, step: Int64(step))
       : draft?.draftCosts(
         tokens: tokens, step: Int64(step), bounded: contextLength != nil, dflash: dflash)
-    let needsDraft = options?.speculation != nil || options?.draftModel != nil || draftBytes > 0
-    let lowerBound =
-      length == nil || target.unknownPrecision
-      || (needsDraft && (draft == nil || draftBytes == 0)) || draft?.unknownPrecision == true
+    let uncertainDraft = incompleteDraft(draft, options: options, bytes: draftBytes)
+    let lowerBound = length == nil || target.unknownPrecision || uncertainDraft
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
     let snapshots = try costs.retainedBytes(
       entries: options?.promptCacheEntries ?? 1, sparse: sparse ? target : nil, length: tokens)
-    let weights = try sum(modelBytes, allocatorPaddingBytes ?? 0, draftBytes)
-    let total = try sum(weights, reservation.total, snapshots?.total ?? 0)
+    let total = try sum(
+      modelBytes, allocatorPaddingBytes ?? 0, draftBytes, reservation.total, snapshots?.total ?? 0)
     log.debug("memory.estimated slots=\(slots, privacy: .public) bytes=\(total, privacy: .public)")
     return ChatMemoryEstimate(
       modelBytes: modelBytes,

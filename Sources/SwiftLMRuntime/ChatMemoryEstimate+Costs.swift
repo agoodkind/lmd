@@ -8,6 +8,7 @@
 
 import AppLogger
 import MLXLMCommon
+import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ChatMemoryCosts")
 
@@ -54,6 +55,11 @@ extension ChatMemoryEstimate {
         "Set a context length to reserve the suspended request's cache.")
     }
     return tokens
+  }
+
+  static func incompleteDraft(_ draft: Model?, options: ChatLoadOptions?, bytes: Int64) -> Bool {
+    let requested = options?.speculation != nil || options?.draftModel != nil || bytes > 0
+    return (requested && (draft == nil || bytes == 0)) || draft?.unknownPrecision == true
   }
 
   static func scoringCosts(target: Model, draft: Model?, tokens: Int64, step: Int64) throws

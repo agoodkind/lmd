@@ -7,6 +7,7 @@
 //
 
 import ArgumentParser
+import Foundation
 import SwiftLMControl
 import SwiftLMCore
 
@@ -70,6 +71,9 @@ struct LMDLoadCommand: ParsableCommand {
 
   @Flag(name: .long, help: "Load the language model without the vision encoder.")
   var languageOnly = false
+
+  @Option(help: "Load an MLX or PEFT LoRA adapter from a local directory.")
+  var adapter: String?
 
   @Flag(name: .customLong("coreml-prefill"), help: "Use the model's prefill.mlmodelc bundle.")
   var coreMLPrefill = false
@@ -136,6 +140,7 @@ struct LMDLoadCommand: ParsableCommand {
     let options = ChatLoadOptions(
       prefillBackend: prefillBackend,
       languageOnly: languageOnly,
+      adapter: adapter.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
       draftModel: draftModel,
       speculation: speculation,
       streamExperts: streamExperts,

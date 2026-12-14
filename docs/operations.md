@@ -149,6 +149,10 @@ For local files, place the projector beside the first shard. Prefix the full mod
 
 For Qwen4 MoE text, add `--dflash2` to select the local Inco draft. Use `--draft-model` to select another compatible draft. Run `lmd search Qwen4 --draft` to find draft repositories.
 
+To apply a low-rank adaptation (LoRA) to the language model, run `lmd load "$MODEL" --adapter "$DIRECTORY" --echo-load-config`. Choose an MLX or PEFT adapter for the decoder’s linear projections. Use ordinary MLX generation without speculative decoding, expert streaming or a separate prefill backend.
+
+Check `chat.adapter_digest` for the revision. The broker includes the configuration and weight contents in the digest. Unload the model before changing adapters. Saved prompts require a matching revision.
+
 To read selected Qwen4 MoE experts from SSD, run `lmd load "$MODEL" --stream-experts --language-only --echo-load-config`. Use a local safetensors checkpoint that stacks the gate, up and down projections by expert. Select one generation slot and omit speculation, preemption, Core ML and TurboQuant. Check `memory_estimate.expert_streaming` for the expert cache and workspace budgets. The broker keeps shared weights in memory.
 
 For a Qwen3.5 GGUF or MLX checkpoint with an embedded prediction head, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. GGUF requires an embedded head.
