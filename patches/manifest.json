@@ -24,15 +24,20 @@
       "build_patch": {
         "path": "mlx-swift/local-warning.patch",
         "sha256": "9248e1044f4b016523dfcc49678fe4ae0acd40b205c5163591fa199f3bc201bf",
-        "expected_tree": "67537504064ef6599fd72242b60abd67b8339b69"
+        "expected_tree": "d085654c50fa3f9566a5090cdeeecd3f3cfebc4d"
       },
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
-      "expected_tree": "def4f26418ff514552ed80f481d8a8bd8bf573bb",
+      "expected_tree": "2f75a86b64017bd0f6d3cd72cdb9676d35e30efe",
       "patches": [
         {
           "path": "mlx-swift/0001-lmd-custom-ops.patch",
           "sha256": "f97ad5fb8f69c0c430224b27e63d1a4653e44843db96d02cdc04668b1122e172",
           "expected_tree": "def4f26418ff514552ed80f481d8a8bd8bf573bb"
+        },
+        {
+          "path": "mlx-swift/0002-metal-slice-update.patch",
+          "sha256": "7dc6c4d843ad6cd4ca48f0753add1753145a3aeb7606e24d8fa5345a39953bd6",
+          "expected_tree": "2f75a86b64017bd0f6d3cd72cdb9676d35e30efe"
         }
       ],
       "profiles": []
