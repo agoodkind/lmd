@@ -61,8 +61,11 @@ struct LMDLoadCommand: ParsableCommand {
     transform: LMDLoadCommand.parseAffineBits)
   var kvBits: ChatLoadOptions.AffineBits?
 
-  @Flag(name: .customLong("nvfp4-kv"), help: "Use NVFP4 for Qwen4 MoE attention.")
-  var nvfp4KV = false
+  @Option(
+    name: .customLong("kv-format"),
+    help: "Store attention keys and values as bf16, int8 or Qwen4 MoE nvfp4.",
+    transform: LMDLoadCommand.parseKVFormat)
+  var kvFormat: ChatLoadOptions.KVFormat?
 
   @Option(
     help: "Store live recurrent state as fp32 or bf16.",
@@ -142,6 +145,13 @@ struct LMDLoadCommand: ParsableCommand {
     return precision
   }
 
+  private static func parseKVFormat(_ value: String) throws -> ChatLoadOptions.KVFormat {
+    guard let format = ChatLoadOptions.KVFormat(rawValue: value) else {
+      throw ValidationError("Use --kv-format bf16, int8 or nvfp4.")
+    }
+    return format
+  }
+
   private static func parseStateFormat(_ value: String) throws -> ChatLoadOptions.StateFormat {
     guard let precision = ChatLoadOptions.StateFormat(rawValue: value) else {
       throw ValidationError("Choose fp32 or bf16 for --state-format.")
@@ -200,7 +210,7 @@ struct LMDLoadCommand: ParsableCommand {
       turboKV: turboKV,
       turboKVBits: turboPrecision,
       kvBits: kvBits,
-      nvfp4KV: nvfp4KV,
+      kvFormat: kvFormat,
       stateFormat: stateFormat,
       recurrentSnapshot: recurrentSnapshot,
       promptCacheDiskMB: promptCacheDiskMB,

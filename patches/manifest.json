@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "bd2b8786c2fb109342810402b51f7782004eadc4",
+        "expected_tree": "c104779a32fc53bfd3283943b5596b078f234fd6",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "e0ade38f55225cf492b181872473900a02b5661a",
+      "expected_tree": "a1e3fa09a7cee82f4237bfeb3b00034e4808e581",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -240,6 +240,11 @@
           "path": "mlx-swift-lm/0037-qwen4-nvfp4.patch",
           "sha256": "6411b39b95a4bdbc46975b0aa6a0c5e336f0e51ec79b7b59b248a3694540dd13",
           "expected_tree": "e0ade38f55225cf492b181872473900a02b5661a"
+        },
+        {
+          "path": "mlx-swift-lm/0038-attention-format.patch",
+          "sha256": "22f3f090faa71c22b239aa0a984e86351696ce664e8031d396b717c8a9e1e5ba",
+          "expected_tree": "a1e3fa09a7cee82f4237bfeb3b00034e4808e581"
         }
       ],
       "profiles": []
@@ -254,12 +259,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "f70f7226ce334f45de2953bdb7ffed236ef16ae5",
+        "expected_tree": "43c17fee2d181249657cee2d9a35e57492429db0",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "73f0a6a00e06a36ea29cda0cf9b8b043ebf99b77",
+      "expected_tree": "96216a9a31b1466ce5d1bff7cb076ef6bf7ab6ec",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -455,6 +460,11 @@
           "path": "SwiftLM/0039-qwen4-nvfp4.patch",
           "sha256": "ae41258d680ec5b4d383c172d53802c27b3421238745cd540a215a30db988762",
           "expected_tree": "73f0a6a00e06a36ea29cda0cf9b8b043ebf99b77"
+        },
+        {
+          "path": "SwiftLM/0040-attention-format.patch",
+          "sha256": "a0a31722ddb8884c9dbccb00c77a9e956cb8284fca97f5814bea8d2b39db0c82",
+          "expected_tree": "96216a9a31b1466ce5d1bff7cb076ef6bf7ab6ec"
         }
       ],
       "profiles": []

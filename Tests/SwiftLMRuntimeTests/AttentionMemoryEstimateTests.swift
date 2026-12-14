@@ -14,6 +14,42 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class AttentionMemoryEstimateTests: XCTestCase {
+  func testExplicitAttentionPrecisionUsesNativeHeadDimensionsAndScaleCounts() throws {
+    let dense = try XCTUnwrap(String(data: ChatMemoryFixtures.dense, encoding: .utf8))
+    func estimate(_ model: String, _ format: ChatLoadOptions.KVFormat) throws -> ChatMemoryEstimate
+    {
+      let source = dense.replacingOccurrences(of: "llama", with: model)
+      return try ChatMemoryEstimate.estimate(
+        metadata: Data(source.utf8),
+        modelBytes: 1,
+        contextLength: 257,
+        options: ChatLoadOptions(kvFormat: format))
+    }
+    let signed = try estimate("qwen2", .int8)
+    let bf16 = try estimate("qwen3", .bf16)
+    // Each layer stores two 32-wide vectors. Signed INT8 adds one FP32 scale per vector.
+    expect(signed.cacheBytes) == 512 * 2 * (64 + 8)
+    expect(signed.promptSnapshotBytes) == 256 * 2 * (64 + 8)
+    expect(signed.kvBits) == 8
+    expect(bf16.cacheBytes) == 512 * 2 * 128
+    expect(bf16.promptSnapshotBytes) == 256 * 2 * 128
+    expect(bf16.kvBits) == 16
+    expect(try estimate("llama", .bf16)).to(throwError())
+    expect(try estimate("qwen2", .nvfp4)).to(throwError())
+  }
+
+  func testQwen4SignedAttentionKeepsTheIndexAndSeparatesRecurrentPrecision() throws {
+    let result = try ChatMemoryEstimate.estimate(
+      metadata: ChatMemoryFixtures.hybrid,
+      modelBytes: 1,
+      contextLength: 257,
+      options: ChatLoadOptions(kvFormat: .int8, stateFormat: .bf16))
+    let fixed: Int64 = 840 - 256
+    let row: Int64 = 16 + 8 + 32
+    expect(result.cacheBytes) == fixed + 512 * row
+    expect(result.promptSnapshotBytes) == fixed + 256 * row
+  }
+
   func testRecurrentStatePrecisionPreservesConvolutionAndAttentionHistory() throws {
     let full = try ChatMemoryEstimate.estimate(
       metadata: ChatMemoryFixtures.hybrid, modelBytes: 1, contextLength: 257)
@@ -40,7 +76,7 @@ final class AttentionMemoryEstimateTests: XCTestCase {
         metadata: metadata,
         modelBytes: 1,
         contextLength: 257,
-        options: ChatLoadOptions(nvfp4KV: true))
+        options: ChatLoadOptions(kvFormat: .nvfp4))
     }
     let result = try estimate(Data(wide.utf8))
     // Each K/V pair adds 32 packed bytes, four scales and 32 bytes of indexer state.
@@ -53,7 +89,7 @@ final class AttentionMemoryEstimateTests: XCTestCase {
 
   func testNVFP4ReservesPrefillWorkspaceAndForwardsTheModelLimit() throws {
     let source = try XCTUnwrap(String(data: ChatMemoryFixtures.hybrid, encoding: .utf8))
-    let options = ChatLoadOptions(nvfp4KV: true)
+    let options = ChatLoadOptions(kvFormat: .nvfp4)
     func estimate(_ width: Int) throws -> ChatMemoryEstimate {
       let model = source.replacingOccurrences(
         of: #""head_dim":8"#, with: #""head_dim":\#(width),"max_position_embeddings":32768"#)

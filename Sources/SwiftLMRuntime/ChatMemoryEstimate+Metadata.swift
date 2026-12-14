@@ -82,7 +82,17 @@ extension ChatMemoryEstimate.Model {
     bounded: Bool,
     gguf: ChatMemoryEstimate.GGUFWorkspace?
   ) throws -> Int {
-    if options?.nvfp4KV == true { return ChatMemoryEstimate.Limits.fourBits }
+    if let format = options?.kvFormat {
+      guard request == nil else {
+        throw EstimationError.invalid("Omit kv_bits when the model uses kv_format.")
+      }
+      switch format {
+      case .bf16:
+        return Int(ChatMemoryEstimate.Limits.halfBytes * ChatMemoryEstimate.Limits.bitsPerByte)
+      case .int8: return ChatMemoryEstimate.Limits.eightBits
+      case .nvfp4: return ChatMemoryEstimate.Limits.fourBits
+      }
+    }
     // A request can override a four-bit default with eight-bit affine storage.
     let requested = request ?? options?.kvBits.map { _ in ChatMemoryEstimate.Limits.eightBits }
     let draft = options?.speculation == .dflash2
@@ -91,7 +101,7 @@ extension ChatMemoryEstimate.Model {
 
   func loadWindow(_ options: ChatLoadOptions?) -> Int? {
     guard let options else { return nil }
-    if options.prefillBackend == .specPrefill || options.kvBits != nil || options.nvfp4KV
+    if options.prefillBackend == .specPrefill || options.kvBits != nil || options.kvFormat != nil
       || options.stateFormat != nil || options.recurrentSnapshot != nil
     {
       return maxPositionEmbeddings
@@ -102,7 +112,12 @@ extension ChatMemoryEstimate.Model {
   private static func validateFamily(_ family: String, options: ChatLoadOptions?) throws {
     guard let options else { return }
     let indexed = ["qwen4_moe", "qwen4_moe_text"].contains(family)
-    if options.nvfp4KV, !indexed {
+    if options.kvFormat != nil, !indexed, !qwen35.contains(family),
+      !["qwen2", "qwen3"].contains(family)
+    {
+      throw EstimationError.invalid("Select a supported Qwen text model for kv_format.")
+    }
+    if options.kvFormat == .nvfp4, !indexed {
       throw EstimationError.invalid("NVFP4 requires Qwen4 MoE attention.")
     }
     if options.recurrentSnapshot == .int8 || options.stateFormat == .bf16,
@@ -117,10 +132,10 @@ extension ChatMemoryEstimate.Model {
   ) throws {
     guard let options else { return }
     let recurrent = options.recurrentSnapshot == .int8 || options.stateFormat == .bf16
-    guard recurrent || options.nvfp4KV || options.kvBits != nil else { return }
+    guard recurrent || options.kvFormat != nil || options.kvBits != nil else { return }
     let textOnly = options.languageOnly || options.streamExperts || options.speculation == .dflash2
     if envelope.visionConfig != nil, !textOnly,
-      options.nvfp4KV || (recurrent && (options.promptCacheDiskMB ?? 0) > 0)
+      options.kvFormat != nil || (recurrent && (options.promptCacheDiskMB ?? 0) > 0)
     {
       throw EstimationError.invalid("Select language_only for this cache on a vision model.")
     }
@@ -128,13 +143,26 @@ extension ChatMemoryEstimate.Model {
     if recurrent, layout.fixed == 0 {
       throw EstimationError.invalid("Select a checkpoint with recurrent layers.")
     }
-    if options.nvfp4KV {
-      guard isQwen4, layout.attention > 0,
-        dimension.isMultiple(of: ChatMemoryEstimate.Limits.nvGroup)
-      else { throw EstimationError.invalid("Use Qwen4 MoE attention with 16-element groups.") }
+    if let format = options.kvFormat {
+      guard layout.attention > 0, layerTypes?.contains("sliding_attention") != true,
+        options.kvBits == nil, !options.turboKV
+      else { throw EstimationError.invalid("Select one cache format with full attention.") }
+      if format == .nvfp4, !isQwen4 || !dimension.isMultiple(of: ChatMemoryEstimate.Limits.nvGroup)
+      {
+        throw EstimationError.invalid("Use Qwen4 MoE attention with 16-element groups.")
+      }
       return
     }
-    guard options.kvBits != nil else { return }
+    if options.kvBits != nil {
+      try validateAffine(options, envelope: envelope, layout: layout)
+    }
+  }
+
+  private func validateAffine(
+    _ options: ChatLoadOptions,
+    envelope: ChatMemoryEstimate.Envelope,
+    layout: ChatMemoryEstimate.Layout
+  ) throws {
     guard envelope.visionConfig == nil || options.languageOnly else {
       throw EstimationError.invalid("Use language_only for affine text caches on vision models.")
     }
