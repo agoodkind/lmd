@@ -21,7 +21,8 @@ public struct ModelProfileStore: Sendable {
   private let fileMode = 0o600
 
   public init() {
-    directory = URL.applicationSupportDirectory.appending(path: "io.goodkind.lmd/profiles")
+    self.init(
+      directory: URL.applicationSupportDirectory.appending(path: "io.goodkind.lmd/profiles"))
   }
 
   init(directory: URL) {
