@@ -185,7 +185,14 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
         else {
           throw BrokerError(kind: .invalidRequest, message: "select a separate chat draft model")
         }
-        guard chat.speculation == .dflash2 || sameTokenizer(target.path, draft.path) else {
+        if chat.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
+          throw BrokerError(kind: .invalidRequest, message: "Select an MLX MTP assistant.")
+        }
+        // MTP assistants use the target tokenizer and may omit their own tokenizer.
+        guard
+          chat.speculation == .dflash2 || chat.speculation == .mtp
+            || sameTokenizer(target.path, draft.path)
+        else {
           throw BrokerError(
             kind: .invalidRequest, message: "target and draft need identical tokenizer.json files")
         }
@@ -216,8 +223,10 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
         kind: .invalidRequest,
         message: "Preemption requires batched generation without Core ML, TurboQuant or MTP.")
     }
-    if options.speculation == .mtp, options.draftModel != nil {
-      throw BrokerError(kind: .invalidRequest, message: "Use MTP without a separate draft model.")
+    if options.speculation == .mtp, options.draftModel != nil,
+      target.path.lowercased().hasSuffix(".gguf")
+    {
+      throw BrokerError(kind: .invalidRequest, message: "GGUF MTP uses its embedded head.")
     }
     if options.turboKV == true {
       guard options.speculation == nil, options.draftModel == nil, contextLength == nil,

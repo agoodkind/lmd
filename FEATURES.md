@@ -107,6 +107,9 @@ This inventory covers the entire repository and the intended capabilities of the
 | DFlash2 speculative decoding | **WIP** |
 | Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
+| Qwen prediction heads in safetensors checkpoints | **WIP** |
+| Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
+| Target and assistant memory reservations for MTP | **WIP** |
 | SpecPrefill sparse prompt processing | **WIP** |
 | Automatic draft compatibility validation | **WIP** |
 | Batched draft generation and target verification | **WIP** |
@@ -249,6 +252,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3.5 and Qwen3.8 vision registrations | Merged |
 | Prism Hadamard vision registration | Merged |
 | Gemma 3, Gemma 4 and Diffusion Gemma | Merged |
+| Gemma 4 video inference with mixed frame sizes | **WIP** |
 | Idefics3 and SmolVLM | Merged |
 | FastVLM and LLaVA Qwen2 | Merged |
 | Pixtral and Mistral 3 | Merged |

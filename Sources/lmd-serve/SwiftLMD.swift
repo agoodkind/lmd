@@ -466,7 +466,9 @@ private func chatMemoryEstimate(
       draftMetadata: config.chat?.draftModel.map(metadata)
     )
   } catch ChatMemoryEstimate.EstimationError.unsupported(let reason) {
-    if config.chat?.speculation == .dflash2 || config.chat?.preemption == true {
+    if config.chat?.speculation == .dflash2 || config.chat?.speculation == .mtp
+      || config.chat?.preemption == true
+    {
       throw BrokerError(kind: .invalidRequest, message: reason)
     }
     log.info(

@@ -1,0 +1,102 @@
+//
+//  MTPMemoryEstimateTests.swift
+//  SwiftLMRuntimeTests
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
+//  Copyright © 2026, all rights reserved.
+//
+
+import Foundation
+import Nimble
+import SwiftLMCore
+import XCTest
+
+@testable import SwiftLMRuntime
+
+final class MTPMemoryEstimateTests: XCTestCase {
+  private func qwen(_ type: String, layers: Int) -> Data {
+    Data(
+      """
+      {"model_type":"\(type)","text_config":{
+        "model_type":"qwen3_5_text","dtype":"float16","vocab_size":64,"hidden_size":16,
+        "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,
+        "intermediate_size":32,"layer_types":["full_attention"],"full_attention_interval":1,
+        "linear_num_value_heads":2,"linear_num_key_heads":1,"linear_key_head_dim":8,
+        "linear_value_head_dim":8,"linear_conv_kernel_dim":2,"max_position_embeddings":512,
+        "mtp_num_hidden_layers":\(layers)}}
+      """.utf8)
+  }
+
+  private func gemma(_ type: String, width: Int = 16) -> Data {
+    Data(
+      """
+      {"model_type":"\(type)","dtype":"bfloat16","backbone_hidden_size":\(width),"text_config":{
+        "hidden_size":16,"intermediate_size":32,"num_hidden_layers":3,"num_attention_heads":2,
+        "num_key_value_heads":1,"head_dim":8,"global_head_dim":16,"vocab_size":64,
+        "num_kv_shared_layers":1,"sliding_window":8,"max_position_embeddings":32,
+        "layer_types":["sliding_attention","full_attention","sliding_attention"]}}
+      """.utf8)
+  }
+
+  private func estimate(
+    _ target: Data, assistant: Data? = nil, context: Int? = nil, languageOnly: Bool = false
+  ) throws -> ChatMemoryEstimate {
+    let options = ChatLoadOptions(
+      languageOnly: languageOnly,
+      draftModel: assistant == nil ? nil : "/assistant",
+      speculation: .mtp,
+      prefillSize: 4,
+      parallel: 2)
+    return try ChatMemoryEstimate.estimate(
+      metadata: target,
+      modelBytes: 1_000,
+      contextLength: context,
+      options: options,
+      draftBytes: assistant == nil ? 0 : 500,
+      draftMetadata: assistant)
+  }
+
+  func testQwenAllocatesIndependentPredictionCachesAtTheGrowthBoundary() throws {
+    let target = qwen("qwen3_5", layers: 1)
+    let embedded = try estimate(target, context: 256)
+    let external = try estimate(target, assistant: qwen("qwen3_5_mtp", layers: 1), context: 257)
+    expect(embedded.draftBytes) == 0
+    expect(external.draftBytes) == 500
+    // Each prediction layer stores 256 rows per allocation, with two 8-element FP16 vectors.
+    expect(embedded.draftCacheBytes) == 16_384
+    expect(external.draftCacheBytes) == 32_768
+    expect(external.totalBytes) == 1_500 + external.cacheBytes + external.draftCacheBytes
+      + max(external.prefillBytes, external.decodeBytes)
+    expect(try self.estimate(target).contextLength) == 512
+  }
+
+  func testGemmaAssistantSharesOnlyTheTargetsOwningLayers() throws {
+    for family in ["gemma4", "gemma4_unified"] {
+      let target = gemma(family)
+      let estimate = try estimate(target, assistant: gemma(family + "_assistant"))
+      // Each slot stores eight sliding positions and 32 full positions.
+      expect(estimate.cacheBytes) == 4_608
+      expect(estimate.draftBytes) == 500
+      expect(estimate.draftCacheBytes) == 0
+      expect(estimate.contextLength) == 32
+      expect(estimate.isLowerBound) == true
+      let config = ModelLoadConfig(
+        chat: ChatLoadOptions(draftModel: "/assistant", speculation: .mtp), memoryEstimate: estimate
+      )
+      expect(config.chatContextLength) == 32
+    }
+  }
+
+  func testRejectsMissingHeadsAndIncompatibleAssistants() {
+    let target = gemma("gemma4")
+    let assistant = gemma("gemma4_assistant")
+    let missing = qwen("qwen3_5", layers: 0)
+    expect(try self.estimate(missing)).to(throwError())
+    expect(try self.estimate(target)).to(throwError())
+    expect(try self.estimate(missing, assistant: assistant)).to(throwError())
+    expect(try self.estimate(target, assistant: assistant, languageOnly: true)).to(throwError())
+    expect(try self.estimate(target, assistant: self.gemma("gemma4_assistant", width: 8)))
+      .to(throwError())
+    expect(try self.estimate(target, assistant: assistant, context: .max)).to(throwError())
+  }
+}

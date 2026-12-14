@@ -79,7 +79,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       allocatorPaddingBytes: allocatorPaddingBytes)
   }
 
-  static func estimate(
+  static func estimateOrdinary(
     metadata: Data,
     modelBytes: Int64,
     contextLength: Int?,
@@ -205,7 +205,10 @@ extension ChatMemoryEstimate {
       let targetLayerIds: [Int64]
     }
 
-    private static let qwen35 = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"]
+    private static let qwen35 = [
+      "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
+      "qwen3_8", "qwen3_8_text", "qwen3_8_moe", "qwen3_8_moe_text",
+    ]
 
     static func read(_ data: Data, dflash: Bool = false) throws -> Model {
       let decoder = JSONDecoder()

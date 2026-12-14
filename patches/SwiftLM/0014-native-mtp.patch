@@ -1,0 +1,610 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61caac59338 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -740,10 +740,10 @@ struct MLXServer: AsyncParsableCommand {
+     @Flag(name: .long, help: "Enable Multi-Token Prediction (MTP) Speculative Decoding.")
+     var mtp: Bool = false
+
+-    @Option(name: .long, help: "Draft tokens per MTP round. Qwen3.5 GGUF uses one. Other models default to three.")
++    @Option(name: .long, help: "Draft tokens per MTP round. Qwen NextN heads predict one token. Other models default to three.")
+     var numMtpTokens: Int = 3
+
+-    @Option(name: .long, help: "Assistant checkpoint providing MTP heads, for model families that ship them separately instead of in the main checkpoint (Gemma 4). Ignored when the main model carries its own MTP heads (Qwen3.5, DeepSeek V4).")
++    @Option(name: .long, help: "Load a separate MTP assistant. Qwen defaults to the prediction head in its target checkpoint.")
+     var mtpAssistantModel: String?
+
+     func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> DFlashDraftModel {
+@@ -817,6 +817,18 @@ struct MLXServer: AsyncParsableCommand {
+         if dflash && mtp {
+             throw ValidationError("Choose either --dflash or --mtp.")
+         }
++        if mtp && !(1..<Int.max).contains(numMtpTokens) {
++            throw ValidationError("Set --num-mtp-tokens to a positive value with room for one bonus token.")
++        }
++        if mtp && draftModel != nil {
++            throw ValidationError("Use --mtp-assistant-model instead of --draft-model with --mtp.")
++        }
++        if !mtp && mtpAssistantModel != nil {
++            throw ValidationError("--mtp-assistant-model requires --mtp.")
++        }
++        if mtp && audio {
++            throw ValidationError("Audio generation does not support --mtp.")
++        }
+         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
+             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
+         }
+@@ -881,10 +893,6 @@ struct MLXServer: AsyncParsableCommand {
+             setenv("MLX_MAX_OPS_PER_BUFFER", "50", 1)
+         }
+
+-        if self.mtp {
+-            setenv("SWIFTLM_MTP_ENABLE", "1", 1)
+-        }
+-
+         // SSD expert streaming keeps one persistent pread buffer set per layer, so
+         // concurrent requests overwrite each other's experts and corrupt the heap.
+         if self.streamExperts && self.parallel > 1 {
+@@ -932,9 +940,6 @@ struct MLXServer: AsyncParsableCommand {
+                 guard draftModel == nil, mtpAssistantModel == nil else {
+                     throw ValidationError("GGUF --mtp uses its embedded prediction layer. Remove the separate draft or assistant model.")
+                 }
+-                guard numMtpTokens > 0 else {
+-                    throw ValidationError("Set --num-mtp-tokens to a positive integer.")
+-                }
+             }
+             if vision, gguf?.projectorURL == nil {
+                 throw ValidationError("Place a matching mmproj GGUF beside the selected language checkpoint.")
+@@ -1235,17 +1240,8 @@ struct MLXServer: AsyncParsableCommand {
+         // subsequent image request failed. InferenceEngine.swift (SwiftBuddy's loader)
+         // already auto-detects unconditionally; this mirrors that for the CLI binary
+         // while keeping --vision/--audio as explicit overrides.
+-        // Speculative/MTP decoding (--draft-model, --dflash, --mtp) only wires up
+-        // BaseLanguageModel from LLMModelFactory — a VLMModelFactory container isn't
+-        // a DualModelMTP/generateMTP participant. Auto-detection must not flip a
+-        // speculative-decoding session into VLM mode just because the checkpoint
+-        // carries a vision_config (e.g. mlx-community/Qwen3.5-*-4bit ships one even
+-        // when used purely as a text draft/main pair): doing so crashed the server
+-        // with a Trace/BPT trap on the first real generation request, caught by CI's
+-        // speculative-decoding suite. --vision remains a valid explicit override.
+         let speculativeDecodingRequested = self.draftModel != nil || self.dflash || self.mtp
+-        let autoDetectedVision = !self.audio && architecture.supportsVision
+-            && !speculativeDecodingRequested && !self.noVision
++        let autoDetectedVision = try autoSelectVision(for: architecture)
+         // A text-only model type has no VLM or audio implementation to load, so --vision and
+         // --audio cannot be honoured for it; load it as a language model and say so.
+         let textOnlyModel = architecture.modelType.map { ModelArchitectureProbe.textOnlyModelTypes.contains($0) } ?? false
+@@ -1253,7 +1249,7 @@ struct MLXServer: AsyncParsableCommand {
+             print("[SwiftLM] Note: \(architecture.modelType ?? "unknown") is implemented as a text-only model; ignoring --vision/--audio and loading as a text-only LLM.")
+         }
+         var isVision = (self.vision || autoDetectedVision) && !textOnlyModel
+-        if architecture.supportsVision, !self.vision, !self.audio, speculativeDecodingRequested {
++        if architecture.supportsVision, !isVision, !self.audio, speculativeDecodingRequested {
+             print(
+                 "[SwiftLM] Note: \(architecture.modelType ?? "unknown") reports vision support, but speculative/MTP decoding was requested; loading as a text-only LLM."
+             )
+@@ -1289,7 +1285,7 @@ struct MLXServer: AsyncParsableCommand {
+             ) { progress in tracker.printProgress(progress) }
+             tracker.finish()
+             Memory.clearCache()
+-            let config = serverConfig(loadedAsVision: false, ggufDrafter: nil)
++            let config = await serverConfig(loadedAsVision: false, mtpDrafter: nil)
+             try await serve(
+                 makeRouter(), config: config, backend: .encoder(reranker),
+                 semaphore: AsyncSemaphore(limit: parallel), stats: ServerStats(),
+@@ -1315,7 +1311,7 @@ struct MLXServer: AsyncParsableCommand {
+                 ) { progress in
+                     tracker.printProgress(progress)
+                 }
+-            } catch where gguf == nil && !self.vision && isVLMCheckpointMismatch(error) {
++            } catch where gguf == nil && !self.vision && !self.mtp && isVLMCheckpointMismatch(error) {
+                 // Vision was only auto-detected, and the vision side of the checkpoint
+                 // doesn't match the VLM code (e.g. a preprocessor_config.json without
+                 // image_mean). The text model can still serve, so fall back rather than
+@@ -1400,24 +1396,14 @@ struct MLXServer: AsyncParsableCommand {
+             draftModelRef = nil
+         }
+
+-        let ggufDrafter: MTPDrafterContainer?
+-        if self.mtp, gguf != nil {
+-            phase = .mtpAssistantLoad
+-            ggufDrafter = try GGUFModelInfo.loadMTPDrafter(from: ggufURL)
+-        } else {
+-            ggufDrafter = nil
+-        }
++        if self.mtp { phase = .mtpAssistantLoad }
++        let mtpDrafter = try await loadMTPDrafter(
++            target: container, modelType: architecture.modelType, loadedAsVision: loadedAsVision,
++            gguf: gguf == nil ? nil : ggufURL, downloader: downloader)
+
+-        // ── Load the MTP assistant, for families that ship MTP heads separately ──
+-        // Qwen3.5 and DeepSeek V4 carry their MTP heads inside the main checkpoint and
+-        // conform to MTPLanguageModel directly, so generateMTP already works for them.
+-        // Gemma 4 does not: Google ships the heads as a separate assistant checkpoint,
+-        // and Gemma4AssistantModel conforms to DualModelMTP — MTPLanguageModel plus a
+-        // back-reference to the trunk it drafts for. Loading it here and injecting that
+-        // reference is what makes --mtp mean anything for Gemma 4; without it the flag
+-        // is silently a no-op, because the main model fails the MTPLanguageModel test.
++        // Legacy DualModelMTP assistants use a direct reference to their target.
+         var mtpAssistantModelRef: (any DualModelMTP)? = nil
+-        if self.mtp, let assistantPath = self.mtpAssistantModel {
++        if self.mtp, mtpDrafter == nil, let assistantPath = self.mtpAssistantModel {
+             print("[SwiftLM] Loading MTP assistant: \(assistantPath)")
+             var assistantConfig = resolveModelConfiguration(for: assistantPath)
+             if self.streamExperts { assistantConfig.lazyLoad = true }
+@@ -1431,16 +1417,11 @@ struct MLXServer: AsyncParsableCommand {
+             mtpAssistantModelRef = await assistantContainer.perform { assistantContext in
+                 assistantContext.model as? (any DualModelMTP)
+             }
+-            if mtpAssistantModelRef == nil {
+-                print("[SwiftLM] ⚠️  \(assistantPath) does not provide MTP heads (not a DualModelMTP).")
+-                print("[SwiftLM]    Ignoring --mtp-assistant-model; generation will not use MTP.")
+-            } else {
+-                // The assistant drafts *for* this trunk, so it needs a reference to it.
+-                let assistant = mtpAssistantModelRef
+-                await container.perform { mainContext in
+-                    assistant?.mainModelRef = mainContext.model
+-                }
+-                print("[SwiftLM] MTP assistant ready (\(self.numMtpTokens) tokens/round)")
++            guard let assistant = mtpAssistantModelRef else {
++                throw ValidationError("The selected MTP assistant cannot predict tokens for this model.")
++            }
++            await container.perform { mainContext in
++                assistant.mainModelRef = mainContext.model
+             }
+         }
+         let loadedMTPAssistant = mtpAssistantModelRef
+@@ -1592,7 +1573,7 @@ struct MLXServer: AsyncParsableCommand {
+         print("[SwiftLM] Model loaded. Starting HTTP server on \(host):\(port)")
+
+         // ── Capture CLI defaults into a shared config ──
+-        let config = serverConfig(loadedAsVision: loadedAsVision, ggufDrafter: ggufDrafter)
++        let config = await serverConfig(loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter)
+
+         let parallelSlots = self.parallel
+         let corsOrigin = self.cors
+@@ -1777,8 +1758,69 @@ struct MLXServer: AsyncParsableCommand {
+             coreMLPrefill: coreMLPrefill)
+     }
+
+-    private func serverConfig(loadedAsVision: Bool, ggufDrafter: MTPDrafterContainer?) -> ServerConfig {
+-        ServerConfig(
++    private func gemmaAssistantTarget(_ type: String?) -> Bool {
++        type == "gemma4" || type == "gemma4_unified"
++    }
++
++    func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
++        if mtp, gemmaAssistantTarget(architecture.modelType) {
++            guard mtpAssistantModel != nil, !noVision else {
++                throw ValidationError("Gemma 4 MTP requires --mtp-assistant-model and the vision-language target.")
++            }
++            return true
++        }
++        // A Qwen checkpoint can include vision weights even when the caller requests text speculation.
++        return !audio && architecture.supportsVision && draftModel == nil && !dflash && !mtp && !noVision
++    }
++
++    func loadMTPDrafter(
++        target: ModelContainer, modelType: String?, loadedAsVision: Bool,
++        gguf: URL?, downloader: any Downloader
++    ) async throws -> MTPDrafterContainer? {
++        guard mtp else { return nil }
++        if let gguf {
++            guard !loadedAsVision, mtpAssistantModel == nil else {
++                throw ValidationError("GGUF MTP requires a text target with an embedded prediction head.")
++            }
++            return try GGUFModelInfo.loadMTPDrafter(from: gguf)
++        }
++
++        let qwen = modelType.map(Qwen35MTPDraftModel.modelTypes.contains) ?? false
++        let gemma = gemmaAssistantTarget(modelType)
++        guard qwen || gemma else {
++            if mtpAssistantModel == nil {
++                let supported = await target.perform { context in context.model is any MTPLanguageModel }
++                guard supported else {
++                    throw ValidationError("The selected model does not support --mtp.")
++                }
++            }
++            return nil
++        }
++        if gemma, !loadedAsVision || mtpAssistantModel == nil {
++            throw ValidationError("Load a Gemma 4 vision-language target and a compatible MTP assistant.")
++        }
++
++        // Only the Qwen vision drafter needs multimodal rotary offsets.
++        let factory = qwen && loadedAsVision ? MTPDrafterModelFactory.visionLanguage : MTPDrafterModelFactory.shared
++        let loader = TransformersTokenizerLoader(modelId: model)
++        let context: MTPDrafterContext
++        if let mtpAssistantModel {
++            context = try await factory.load(
++                from: downloader, using: loader, configuration: resolveModelConfiguration(for: mtpAssistantModel))
++        } else {
++            let directory = try await target.modelDirectory
++            context = try await factory.load(from: directory, using: loader)
++        }
++        return try await target.perform(nonSendable: context) { main, draft in
++            try draft.model.validateCompatibility(with: main.model)
++            return MTPDrafterContainer(context: draft)
++        }
++    }
++
++    func serverConfig(loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?) async -> ServerConfig {
++        let maximumBlock = await mtpDrafter?.perform { $0.model.maximumBlockSize }
++        let width = maximumBlock.map { min(numMtpTokens, $0 - 1) } ?? numMtpTokens
++        return ServerConfig(
+             modelId: model,
+             maxTokens: self.maxTokens,
+             ctxSize: self.ctxSize,
+@@ -1796,9 +1838,9 @@ struct MLXServer: AsyncParsableCommand {
+             prefillSize: self.prefillSize,
+             turboKV: self.turboKV,
+             mtp: self.mtp,
+-            numMtpTokens: ggufDrafter == nil ? self.numMtpTokens : 1,
++            numMtpTokens: width,
+             mtpAssistantModel: self.mtpAssistantModel,
+-            ggufDrafter: ggufDrafter,
++            mtpDrafter: mtpDrafter,
+             defaultReasoningEffort: self.defaultReasoningEffort,
+             reasoningEffort: self.reasoningEffort
+         )
+@@ -2066,7 +2108,7 @@ struct ServerConfig: Sendable {
+     let mtp: Bool
+     let numMtpTokens: Int
+     let mtpAssistantModel: String?
+-    var ggufDrafter: MTPDrafterContainer? = nil
++    var mtpDrafter: MTPDrafterContainer? = nil
+     var defaultReasoningEffort: ReasoningEffort? = nil
+     var reasoningEffort: ReasoningEffort? = nil
+ }
+@@ -3864,8 +3906,8 @@ private func cachedGeneration(
+                 promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
+         let vlmTextCacheSafe = qwenHybridVLM
+             || (context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
+-        // The GGUF drafter needs hidden states for the entire prompt.
+-        let skipPromptCache = config.ggufDrafter != nil || shouldSkipPromptCache(
++        // The Qwen drafter needs hidden states for the entire prompt.
++        let skipPromptCache = config.mtpDrafter != nil || shouldSkipPromptCache(
+             isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
+             isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty)
+         let promptLength = promptTokens.count
+@@ -4024,7 +4066,7 @@ private func cachedGeneration(
+                 }
+                 input = LMInput(text: sliceText(lmInput.text, from: start))
+             }
+-            if let drafter = config.ggufDrafter {
++            if let drafter = config.mtpDrafter {
+                 stream = try await drafter.perform { [input, cache, params] draft in
+                     try chatGenerateStream(
+                         input: input, cache: cache, parameters: params, context: context,
+@@ -4036,7 +4078,9 @@ private func cachedGeneration(
+                     input: input, cache: cache, parameters: params, context: mtpCtx,
+                     mtp: true, numMTPTokens: config.numMtpTokens, tools: toolSpecs,
+                     enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
+-            } else if !skipPromptCache, !config.mtp, !config.turboKV, PromptCache.supportsReply(cache) {
++            } else if config.mtp {
++                throw ValidationError("The selected model does not provide a compatible MTP head.")
++            } else if !skipPromptCache, !config.turboKV, PromptCache.supportsReply(cache) {
+                 let reply = try ReplyGeneration(
+                     input: input, cache: cache, parameters: params, context: context,
+                     components: genComponents, handler: replyHandler)
+@@ -6434,17 +6478,7 @@ func pendingStopPrefixLength(_ text: String, stopSequences: [String]) -> Int {
+     return longest
+ }
+
+-/// The context `generateMTP` should run against, and whether MTP applies at all.
+-///
+-/// Two shapes exist. Qwen3.5 and DeepSeek V4 carry MTP heads inside the main checkpoint,
+-/// so the main context is already an `MTPLanguageModel` and is used as-is. Gemma 4 ships
+-/// the heads as a separate assistant checkpoint: there the *assistant* is the
+-/// `MTPLanguageModel`, so it is swapped into a derived context while the tokenizer,
+-/// processor and configuration — and the KV cache passed alongside — stay the trunk's.
+-/// That mirrors the reference usage in Gemma4MTPBench, which passes the assistant as the
+-/// model and the main model's cache.
+-///
+-/// Returns nil when MTP does not apply, so callers fall through to plain generation.
++/// Select a legacy prediction head or assistant. Qwen uses the separate drafter factory.
+ func mtpContext(main: ModelContext, assistant: (any DualModelMTP)?) -> ModelContext? {
+     if let assistant, let assistantModel = assistant as? (any LanguageModel) {
+         return ModelContext(
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..b88d8d13d0f057f62ce16562f3235889f4341103
+--- /dev/null
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -0,0 +1,296 @@
++//
++//  NativeMTPTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++//  Copyright © 2026, all rights reserved.
++//
++
++import ArgumentParser
++import Foundation
++import HTTPTypes
++import Hummingbird
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++import MLXVLM
++import MLXInferenceCore
++import NIOCore
++import XCTest
++import os
++
++@testable import SwiftLM
++
++final class NativeMTPTests: XCTestCase {
++    private struct Offline: Downloader {
++        func download(
++            id: String, revision: String?, matching patterns: [String], useLatest: Bool,
++            progressHandler: @Sendable @escaping (Progress) -> Void
++        ) async throws -> URL {
++            throw URLError(.notConnectedToInternet)
++        }
++    }
++
++    private struct Collect: ResponseBodyWriter {
++        let sink: OSAllocatedUnfairLock<Data>
++
++        mutating func write(_ buffer: ByteBuffer) async throws {
++            sink.withLock { $0.append(contentsOf: buffer.readableBytesView) }
++        }
++
++        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {}
++    }
++
++    private struct Reply: Decodable {
++        struct Choice: Decodable {
++            struct Message: Decodable { let content: String }
++            let message: Message
++        }
++        struct Timing: Decodable {
++            let draft_n: Int?
++            let draft_n_accepted: Int?
++            let predicted_n: Int
++        }
++        let choices: [Choice]
++        let timings: Timing
++    }
++
++    private func folder() throws -> URL {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        return directory
++    }
++
++    private func checkpoint(includeHead: Bool, vocabulary: Int = 288) throws -> URL {
++        let directory = try folder()
++        let tokenizer = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++            .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
++        for name in ["tokenizer.json", "tokenizer_config.json"] {
++            try FileManager.default.copyItem(
++                at: tokenizer.appendingPathComponent(name), to: directory.appendingPathComponent(name))
++        }
++        let config = Data("""
++            {"model_type":"qwen3_5","vision_config":{
++             "model_type":"qwen3_5_vit","depth":1,"hidden_size":16,"intermediate_size":32,
++             "out_hidden_size":16,"num_heads":2,"patch_size":2,"spatial_merge_size":1,
++             "temporal_patch_size":1,"num_position_embeddings":16},"text_config":{
++             "model_type":"qwen3_5_text","vocab_size":\(vocabulary),"hidden_size":16,
++             "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
++             "intermediate_size":32,"head_dim":8,"full_attention_interval":1,
++             "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":2,
++             "linear_key_head_dim":8,"linear_value_head_dim":8,"mtp_num_hidden_layers":1,
++             "tie_word_embeddings":true,"max_position_embeddings":128}}
++            """.utf8)
++        try config.write(to: directory.appendingPathComponent("config.json"))
++        let configuration = try JSONDecoder().decode(MLXLLM.Qwen35Configuration.self, from: config)
++        let target = MLXLLM.Qwen35Model(configuration)
++        var tensors = target.parameters().flattened()
++        if includeHead {
++            let head = MLXLLM.Qwen35MTPDraftModel(configuration)
++            tensors += head.parameters().flattened()
++        }
++        // The tied projection favors the tokenizer's A row for every positive state.
++        var weights = [String: MLXArray]()
++        for (key, tensor) in tensors {
++            if key.hasSuffix("embed_tokens.weight") {
++                var values = [Float](repeating: 1, count: tensor.size)
++                for index in 36 * 16 ..< 37 * 16 { values[index] = 2 }
++                weights[key] = MLXArray(values, tensor.shape)
++            } else if key.contains("norm") || key == "mtp.fc.weight" {
++                weights[key] = MLXArray.ones(tensor.shape)
++            } else {
++                weights[key] = MLXArray.zeros(tensor.shape)
++            }
++        }
++        try save(arrays: weights, metadata: ["format": "mlx"],
++                 url: directory.appendingPathComponent("model.safetensors"))
++        return directory
++    }
++
++    private func complete(directory: URL, prediction: Bool) async throws -> Reply {
++        var arguments = ["--model", directory.path]
++        if prediction { arguments.append("--mtp") }
++        let server = try MLXServer.parse(arguments)
++        let target = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let head = try await server.loadMTPDrafter(
++            target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
++        let config = await server.serverConfig(loadedAsVision: false, mtpDrafter: head)
++        if prediction { XCTAssertEqual(config.numMtpTokens, 1) }
++        return try await chat(target: target, config: config)
++    }
++
++    private func chat(target: ModelContainer, config: ServerConfig) async throws -> Reply {
++        let body = Data("""
++            {"messages":[{"role":"user","content":"A"}],"temperature":0,"max_tokens":8}
++            """.utf8)
++        let request = Request(
++            head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
++            body: .init(buffer: ByteBuffer(bytes: body)))
++        let response = try await handleChatCompletion(
++            request: request, bodyData: body, config: config, container: target,
++            semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: PromptCache())
++        let sink = OSAllocatedUnfairLock(initialState: Data())
++        try await response.body.write(Collect(sink: sink))
++        let data = sink.withLock { $0 }
++        XCTAssertEqual(response.status, .ok, String(decoding: data, as: UTF8.self))
++        return try JSONDecoder().decode(Reply.self, from: data)
++    }
++
++    func testEmbeddedHeadPredictsTheSameTokensAsGreedyDecoding() async throws {
++        let directory = try checkpoint(includeHead: true)
++        let ordinary = try await complete(directory: directory, prediction: false)
++        let predicted = try await complete(directory: directory, prediction: true)
++        XCTAssertNil(ordinary.timings.draft_n)
++        XCTAssertEqual(ordinary.choices.first?.message.content, "AAAAAAAA")
++        XCTAssertEqual(predicted.choices.first?.message.content, ordinary.choices.first?.message.content)
++        XCTAssertEqual(predicted.timings.predicted_n, 8)
++        XCTAssertGreaterThan(try XCTUnwrap(predicted.timings.draft_n), 0)
++        XCTAssertEqual(predicted.timings.draft_n_accepted, predicted.timings.draft_n)
++    }
++
++    func testQwenTextAndVisionChooseCompatibleDrafters() async throws {
++        let directory = try checkpoint(includeHead: true)
++        let architecture = try await ModelArchitectureProbe.inspect(configuration: .init(directory: directory))
++        XCTAssertTrue(architecture.supportsVision)
++        let arguments = ["--model", directory.path, "--mtp"]
++        let text = try MLXServer.parse(arguments)
++        XCTAssertFalse(try text.autoSelectVision(for: architecture))
++        let vision = try MLXServer.parse(arguments + ["--vision"])
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
++        let tokenizer = try await TransformersTokenizerLoader().load(from: directory)
++        let target = ModelContainer(context: ModelContext(
++            configuration: .init(directory: directory), model: MLXVLM.Qwen35(config),
++            processor: StandInUserInputProcessor(), tokenizer: tokenizer))
++        let head = try await vision.loadMTPDrafter(
++            target: target, modelType: architecture.modelType, loadedAsVision: vision.vision,
++            gguf: nil, downloader: Offline())
++        let selected = try XCTUnwrap(head)
++        let matches = await selected.perform { $0.model is Qwen35VLMNextNDraftModel }
++        XCTAssertTrue(matches)
++        do {
++            _ = try await vision.loadMTPDrafter(
++                target: target, modelType: architecture.modelType, loadedAsVision: vision.vision,
++                gguf: directory.appendingPathComponent("target.gguf"), downloader: Offline())
++            XCTFail("The text GGUF drafter cannot verify a vision-language target.")
++        } catch is ValidationError {}
++    }
++
++    func testUnsupportedTargetAndMismatchedAssistantFailBeforeGeneration() async throws {
++        let directory = try checkpoint(includeHead: true)
++        let other = try checkpoint(includeHead: true, vocabulary: 256)
++        let target = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let arguments = ["--model", directory.path, "--mtp"]
++        let server = try MLXServer.parse(arguments)
++        XCTAssertThrowsError(try MLXServer.parse(arguments + ["--num-mtp-tokens", String(Int.max)]))
++        XCTAssertThrowsError(try MLXServer.parse(arguments + ["--draft-model", other.path]))
++        do {
++            _ = try await server.loadMTPDrafter(
++                target: target, modelType: "unsupported", loadedAsVision: false, gguf: nil, downloader: Offline())
++            XCTFail("An unsupported target should reject explicit MTP.")
++        } catch is ValidationError {}
++        let mismatch = try MLXServer.parse(arguments + ["--mtp-assistant-model", other.path])
++        do {
++            _ = try await mismatch.loadMTPDrafter(
++                target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
++            XCTFail("The assistant vocabulary must match its target.")
++        } catch is MTPDrafterCompatibilityError {}
++    }
++
++    private struct Prompt: UserInputProcessor {
++        func prepare(input: UserInput) async throws -> LMInput { LMInput(tokens: MLXArray([36, 36, 36])) }
++    }
++
++    func testGemmaAssistantUsesTheVLMTargetAndRequestedDraftWidth() async throws {
++        let directory = try folder()
++        let tokenizerURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++            .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
++        let tokenizer = try await TransformersTokenizerLoader().load(from: tokenizerURL)
++        for family in ["gemma4", "gemma4_unified"] {
++            let text = """
++                {"model_type":"\(family)_text","vocab_size":288,"hidden_size":8,
++                 "intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":1,
++                 "num_key_value_heads":1,"num_global_key_value_heads":1,"head_dim":8,
++                 "global_head_dim":8,"num_kv_shared_layers":0,"hidden_size_per_layer_input":0,
++                 "sliding_window":32,"attention_k_eq_v":true,"use_double_wide_mlp":false,
++                 "layer_types":["sliding_attention","full_attention"],"rope_parameters":{},
++                 "tie_word_embeddings":true}
++                """
++            let draftJSON = Data("""
++                {"model_type":"\(family)_assistant","backbone_hidden_size":8,"text_config":\(text)}
++                """.utf8)
++            let assistant = try folder()
++            try draftJSON.write(to: assistant.appendingPathComponent("config.json"))
++            let model = Gemma4AssistantDraftModel(
++                try JSONDecoder().decode(Gemma4AssistantConfiguration.self, from: draftJSON))
++            let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++            try save(arrays: weights, metadata: ["format": "mlx"],
++                     url: assistant.appendingPathComponent("model.safetensors"))
++
++            let targetModel: any LanguageModel
++            if family == "gemma4" {
++                let data = Data("""
++                    {"model_type":"gemma4","text_config":\(text),"vision_config":{
++                     "hidden_size":4,"intermediate_size":8,"num_hidden_layers":1,
++                     "num_attention_heads":1,"num_key_value_heads":1,"head_dim":4,
++                     "patch_size":2,"position_embedding_size":4,"pooling_kernel_size":1}}
++                    """.utf8)
++                targetModel = MLXVLM.Gemma4(try JSONDecoder().decode(MLXVLM.Gemma4Configuration.self, from: data))
++            } else {
++                let data = Data("""
++                    {"model_type":"gemma4_unified","text_config":\(text)}
++                    """.utf8)
++                targetModel = Gemma4Unified(try JSONDecoder().decode(Gemma4UnifiedConfiguration.self, from: data))
++            }
++            // A positive residual and tied embedding make the target emit A independent of the draft.
++            var values = [String: MLXArray]()
++            for (key, value) in targetModel.parameters().flattened() {
++                if key == "language_model.model.embed_tokens.weight" {
++                    var rows = [Float](repeating: 1, count: value.size)
++                    for index in 36 * 8 ..< 37 * 8 { rows[index] = 2 }
++                    values[key] = MLXArray(rows, value.shape)
++                } else if key.contains("norm") || key.hasSuffix("layer_scalar") {
++                    values[key] = MLXArray.ones(value.shape)
++                } else {
++                    values[key] = MLXArray.zeros(value.shape)
++                }
++            }
++            try targetModel.update(parameters: ModuleParameters.unflattened(values), verify: .all)
++            let target = ModelContainer(context: ModelContext(
++                configuration: .init(directory: directory), model: targetModel, processor: Prompt(), tokenizer: tokenizer))
++            let args = ["--model", directory.path, "--mtp"]
++            let metadata = ModelArchitectureInfo(modelType: family, processorClass: nil, supportsVision: true)
++            XCTAssertThrowsError(try MLXServer.parse(args).autoSelectVision(for: metadata))
++            let explicit = args + ["--mtp-assistant-model", assistant.path]
++            XCTAssertThrowsError(try MLXServer.parse(explicit + ["--no-vision"]).autoSelectVision(for: metadata))
++            let server = try MLXServer.parse(explicit + ["--num-mtp-tokens", "2"])
++            let vision = try server.autoSelectVision(for: metadata)
++            XCTAssertTrue(vision)
++            let head = try await server.loadMTPDrafter(
++                target: target, modelType: family, loadedAsVision: vision, gguf: nil, downloader: Offline())
++            let config = await server.serverConfig(loadedAsVision: vision, mtpDrafter: head)
++            XCTAssertEqual(config.numMtpTokens, 2)
++            let reply = try await chat(target: target, config: config)
++            XCTAssertEqual(reply.choices.first?.message.content, "AAAAAAAA")
++            XCTAssertGreaterThan(try XCTUnwrap(reply.timings.draft_n), 0)
++        }
++    }
++
++    func testMissingEmbeddedHeadFailsLoading() async throws {
++        let directory = try checkpoint(includeHead: false)
++        let server = try MLXServer.parse(["--model", directory.path, "--mtp"])
++        let target = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        do {
++            _ = try await server.loadMTPDrafter(
++                target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
++            XCTFail("Qwen MTP requires prediction weights.")
++        } catch {
++            XCTAssertFalse(error is URLError)
++        }
++    }
++}

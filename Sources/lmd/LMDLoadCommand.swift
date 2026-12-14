@@ -48,7 +48,7 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .customLong("dflash2"), help: "Use a compatible local DFlash2 draft for Qwen4.")
   var dflash2 = false
 
-  @Flag(name: .long, help: "Use the model's multi-token prediction head.")
+  @Flag(name: .long, help: "Use a prediction head or the assistant selected by --draft-model.")
   var mtp = false
 
   @Flag(name: .customLong("turbo-kv"), help: "Compress eligible text caches with TurboQuant.")
@@ -59,7 +59,7 @@ struct LMDLoadCommand: ParsableCommand {
     help: "Disk cache per model in MiB. Zero disables it.")
   var promptCacheDiskMB: Int?
 
-  @Option(help: "Local model ID for standard speculative decoding or a DFlash2 override.")
+  @Option(help: "Local ID of a standard draft, DFlash2 override or MTP assistant.")
   var draftModel: String?
 
   @Option(help: "Number of prompt prefixes to retain in memory.")
@@ -104,8 +104,8 @@ struct LMDLoadCommand: ParsableCommand {
   }
 
   func validate() throws {
-    if mtp, dflash2 || draftModel != nil {
-      throw ValidationError("Use --mtp without --dflash2 or --draft-model.")
+    if mtp, dflash2 {
+      throw ValidationError("Choose either --mtp or --dflash2.")
     }
     guard defaultReasoningEffort == nil || reasoningEffort == nil else {
       throw ValidationError("Choose either --default-reasoning-effort or --reasoning-effort.")

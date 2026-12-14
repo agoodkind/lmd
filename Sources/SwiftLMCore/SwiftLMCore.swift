@@ -151,7 +151,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       arguments += ["--prompt-cache-disk-mb", String(promptCacheDiskMB)]
     }
     if let draftModel {
-      arguments += ["--draft-model", draftModel]
+      let flag = speculation == .mtp ? "--mtp-assistant-model" : "--draft-model"
+      arguments += [flag, draftModel]
     }
     if let promptCacheEntries {
       arguments += ["--prompt-cache-entries", String(promptCacheEntries)]

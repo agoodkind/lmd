@@ -149,7 +149,9 @@ For local files, place the projector beside the first shard. Prefix the full mod
 
 For Qwen4 MoE text, add `--dflash2` to select the local Inco draft. Use `--draft-model` to select another compatible draft. Run `lmd search Qwen4 --draft` to find draft repositories.
 
-For a Qwen3.5 GGUF with one embedded prediction layer, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. Omit the external draft and disk cache options.
+For a Qwen3.5 GGUF or MLX checkpoint with an embedded prediction head, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. GGUF requires an embedded head.
+
+For a compatible separate Qwen prediction head or Gemma 4 assistant, run `lmd load "$MODEL" --mtp --draft-model "$ASSISTANT"`. Use the vision-language target for Gemma 4 and Gemma 4 Unified. Omit the disk cache option for MTP.
 
 For ordinary text generation, use `--turbo-kv` to compress eligible cache layers after 8,192 tokens. Omit the context cap, speculation and Core ML prefill. For a model with a vision projector, also select `--language-only`.
 

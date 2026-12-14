@@ -201,6 +201,7 @@ let project = Project(
         .target(name: "SwiftLMHostProtocol"),
         .external(name: "MLXLLM"),
         .external(name: "MLXLMCommon"),
+        .external(name: "MLXVLM"),
         .external(name: "SMCFanXPCClient"),
       ]
     ),
