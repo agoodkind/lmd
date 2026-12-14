@@ -85,11 +85,13 @@ public actor OpenAIResponses {
   }
 
   private func read(_ id: String) -> Stored? {
-    guard let entry = stored.first(where: { $0.id == id }) else {
+    guard let index = stored.firstIndex(where: { $0.id == id }) else {
       misses += 1
       log.debug("responses.missed")
       return nil
     }
+    let entry = stored.remove(at: index)
+    stored.append(entry)
     hits += 1
     log.debug("responses.hit")
     return entry
