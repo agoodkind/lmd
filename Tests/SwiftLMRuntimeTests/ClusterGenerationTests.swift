@@ -105,6 +105,28 @@ final class ClusterGenerationTests: XCTestCase {
     expect(try generation.accept(1)).to(throwError())
   }
 
+  func testGenerationCountsTheReusedPrefixAgainstTheContextLimit() throws {
+    func start(_ count: Int) throws -> ClusterGeneration {
+      try ClusterGeneration(
+        prompt: [1, 2, 3],
+        maximum: 5,
+        contextLength: 4,
+        vocabularySize: 8,
+        stopTokens: [],
+        cachedTokens: count)
+    }
+    var generation = try start(2)
+    expect(generation.input) == [3]
+    expect(generation.position) == 2
+    try generation.accept(5)
+    expect(generation.position) == 3
+    try generation.accept(6)
+    expect(generation.generatedTokens) == [5, 6]
+    expect(generation.input.isEmpty) == true
+    expect(try start(3)).to(throwError())
+    expect(try start(-1)).to(throwError())
+  }
+
   func testStopsAtTheDecodeOrContextLimit() throws {
     for (maximum, context) in [(1, 4), (5, 2)] {
       var generation = try ClusterGeneration(

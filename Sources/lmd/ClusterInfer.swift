@@ -61,6 +61,12 @@ struct ClusterInfer: AsyncParsableCommand {
   @Option(help: "Use this SSH configuration file for all peers selected with --ssh.")
   var sshConfig: String?
 
+  @Option(name: .customLong("ssh-executable"), help: "Use this absolute lmd path on SSH peers.")
+  var sshExecutable: String?
+
+  @Flag(help: "Keep workers open. Read a JSON array of token sequences per input line.")
+  var batch = false
+
   @Option(help: "Set a different checkpoint path for an SSH peer. Repeat host=/path for each peer.")
   var peerModel: [String] = []
 
@@ -89,13 +95,13 @@ struct ClusterInfer: AsyncParsableCommand {
   var rebalanceFrom: String?
 
   @Argument(help: "Provide the prompt as integer token IDs.")
-  var tokens: [Int32]
+  var tokens: [Int32] = []
 
   private struct Previous: Decodable {
     let timings: [ClusterTiming]
   }
 
-  private struct Result: Encodable {
+  struct Result: Encodable {
     let nextToken: Int32?
     let logits: [Float]?
     let generatedTokens: [Int32]
@@ -105,39 +111,7 @@ struct ClusterInfer: AsyncParsableCommand {
     let localDecodeTiming: ClusterTiming?
     let transferredCacheBytes: Int64?
     let cacheTransferMS: Double?
-  }
-
-  private struct Peer {
-    let channel: ClusterChannel
-    var timing: ClusterTiming
-
-    mutating func evaluate(_ step: ClusterWorker.Step) throws -> LlamaPartition.Payload {
-      let start = ContinuousClock.now
-      let sent = try channel.send(step)
-      guard let (reply, received) = try channel.receiveTimed(ClusterWorker.Reply.self) else {
-        throw ValidationError("Worker \(timing.peer) exited before returning the next result.")
-      }
-      let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
-      var transfer: ClusterTransport.Transfer?
-      if timing.transport != nil {
-        guard let worker = try channel.receive(ClusterWorker.CodingTimes.self) else {
-          throw ValidationError("Worker \(timing.peer) did not return JSON timings.")
-        }
-        transfer = ClusterTransport.Transfer(
-          sentBytes: sent.bytes,
-          receivedBytes: received.bytes,
-          encodingMS: sent.elapsedMS + worker.encodingMS,
-          decodingMS: received.elapsedMS + worker.decodingMS
-        )
-      }
-      timing.record(
-        prompt: step.position == 0,
-        elapsedMS: elapsed,
-        computeMS: reply.computeMS,
-        transfer: transfer
-      )
-      return reply.output
-    }
+    var cachedTokens: Int?
   }
 
   func run() async throws {
@@ -179,7 +153,7 @@ struct ClusterInfer: AsyncParsableCommand {
     let interval = signposter.beginInterval("ClusterInfer", id: signposter.makeSignpostID())
     defer { signposter.endInterval("ClusterInfer", interval) }
     let plan = try selectedPlan()
-    let result: Result
+    let result: Result?
     do {
       if ring {
         guard ssh.isEmpty, !measureTransport else {
@@ -200,14 +174,24 @@ struct ClusterInfer: AsyncParsableCommand {
       throw error
     }
     try pool.close()
+    if let result { try write(result, pool: pool) }
+    log.notice("cluster.inference_finished")
+  }
+
+  func write(_ result: some Encodable, pool: ClusterWorkerPool) throws {
     var output = try JSONEncoder().encode(result)
     output.append(contentsOf: "\n".utf8)
-    try FileHandle.standardOutput.write(contentsOf: output)
-    log.notice("cluster.inference_finished")
+    try ClusterBatchOutput.write(output, pool: pool)
   }
 
   private func selectedPlan() throws -> LayerPartitionRequest.Plan {
     guard maxTokens > 0 else { throw ValidationError("Provide a positive --max-tokens.") }
+    guard batch == tokens.isEmpty, !batch || !localDecode else {
+      throw ValidationError("Provide prompt IDs or use --batch without --local-decode.")
+    }
+    if sshExecutable != nil, ssh.isEmpty {
+      throw ValidationError("Select an SSH peer with --ssh before setting --ssh-executable.")
+    }
     if localDecode, maxTokens <= 1 {
       throw ValidationError("Use --max-tokens 2 or higher with --local-decode.")
     }
@@ -247,18 +231,20 @@ struct ClusterInfer: AsyncParsableCommand {
     var arguments: [String: [String]] = [:]
     for host in ssh {
       guard peers.contains(host) else { throw ValidationError("Unknown SSH peer \(host).") }
-      arguments[host] = try ClusterTransport.sshArguments(peer: host, configuration: sshConfig)
+      arguments[host] = try ClusterTransport.sshArguments(
+        peer: host, configuration: sshConfig, executable: sshExecutable)
     }
     return arguments
   }
 
   private func execute(
     _ plan: LayerPartitionRequest.Plan, using pool: ClusterWorkerPool, hostfile: URL?
-  ) throws -> Result {
+  ) throws -> Result? {
     guard let last = plan.assignments.last else { throw ValidationError("Provide a peer.") }
     var peers: [Peer] = []
     let commands = try remoteArguments(for: plan)
     let paths = try ClusterTransport.modelPaths(peerModel, sshPeers: Set(commands.keys))
+    let sessionVersion = batch ? ClusterWorker.currentSessionVersion : nil
     var modelInfo: ClusterWorker.Ready?
     for (index, assignment) in plan.assignments.enumerated() {
       let partition = LlamaPartition(
@@ -278,16 +264,16 @@ struct ClusterInfer: AsyncParsableCommand {
           partition: partition,
           transportVersion: version,
           transfer: localDecode ? .init(promptLength: tokens.count, decodeSteps: nil) : nil,
-          ring: ring ? .init(index: index, size: plan.assignments.count) : nil
+          ring: ring ? .init(index: index, size: plan.assignments.count) : nil,
+          sessionVersion: sessionVersion
         ))
       guard let ready = try channel.receive(ClusterWorker.Ready.self) else {
         throw ValidationError("Worker \(assignment.peer) exited during setup.")
       }
-      guard ready.transportVersion == version else {
-        throw ValidationError("Worker \(assignment.peer) does not support transport measurements.")
-      }
-      guard (ready.cache != nil) == localDecode else {
-        throw ValidationError("Worker \(assignment.peer) does not support this cache transfer.")
+      guard ready.sessionVersion == sessionVersion, ready.transportVersion == version,
+        (ready.cache != nil) == localDecode
+      else {
+        throw ValidationError("Worker \(assignment.peer) does not support the requested protocol.")
       }
       if let modelInfo, ready != modelInfo {
         throw ValidationError("Use the same model and generation settings on every peer.")
@@ -306,6 +292,10 @@ struct ClusterInfer: AsyncParsableCommand {
       try ClusterWorker.Checkpoint(model: model).digest
     }
     if ring { try connectRing(&peers, pool: pool) }
+    if batch {
+      try runBatches(peers: peers, info: modelInfo, pool: pool)
+      return nil
+    }
     return try decode(peers: peers, info: modelInfo, pool: pool)
   }
 
@@ -329,7 +319,7 @@ extension ClusterInfer {
     }
   }
 
-  private func evaluateRing(_ peers: inout [Peer], generation: ClusterGeneration) throws
+  func evaluateRing(_ peers: inout [Peer], generation: ClusterGeneration) throws
     -> LlamaPartition.Payload
   {
     for (index, peer) in peers.enumerated() {
@@ -345,7 +335,7 @@ extension ClusterInfer {
         throw ValidationError("TCP Ring rank \(index) disconnected during inference.")
       }
       peers[index].timing.recordRing(
-        prompt: generation.position == 0,
+        prompt: generation.generatedTokens.isEmpty,
         computeMS: reply.computeMS,
         sendMS: reply.sendMS,
         sentBytes: reply.sentBytes)

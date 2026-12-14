@@ -458,9 +458,9 @@ The regular `lmd-serve` broker currently disables fan control. The standalone be
 | Distributed prompt processing with local decoding | **WIP** |
 | Attention cache transfer | **WIP** |
 | Checkpoint integrity validation | **WIP** |
-| Persistent workers | **WIP** |
-| Prompt affinity | **WIP** |
-| Concurrent pipeline execution | **WIP** |
+| Persistent workers across token batches | **WIP** |
+| Shared prompt prefixes on every rank | **WIP** |
+| Concurrent pipeline execution over local and SSH connections | **WIP** |
 | Performance-based layer rebalancing | **WIP** |
 | Worker failure and cancellation handling | **WIP** |
 | Transport and serialization measurements | **WIP** |
