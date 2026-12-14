@@ -109,6 +109,27 @@ At each concurrency level, one warmup batch preceded five measured batches. All 
 
 LMD reused 35 prompt tokens on every measured request. oMLX reused zero. The measurements do not isolate prompt processing speed or establish throughput for trained models. Each trial collected only one to four host sensor samples, too few for a sustained power comparison. Splash 1.8.0 rejected the Qwen2 architecture during model validation.
 
+### Cold prompt comparison
+
+LMD Debug at `109ce31` and oMLX 0.8.6rc1 ran the same FP16 fixture and sampling settings on the M5 Max. Each system prompt repeated the letter A before “Write A.” The user message was empty. Each engine ran one warmup and five measured batches for every combination of 1,024, 4,096, 8,192, 32,768, 65,536 and 131,072 prompt tokens, one to eight concurrent requests in powers of two, and 128 or 512 output tokens. The benchmark excluded trials when it detected competing inference or compilation or a gap over 300 ms in workload monitoring.
+
+Both engines reported the expected token counts and zero cached prompt tokens for all 900 measured request pairs. Decoded text matched for all 150 pairs at 1,024 tokens and differed for all 750 pairs at longer lengths. The text comparison cannot distinguish token IDs that decode to the same bytes.
+
+At 4,096 tokens, the fourth prediction gave token 195 a score of 0.39916992 and token 119 a score of 0.39770508. SwiftLM chose 195. After oMLX subtracted the log of the sum of the exponentials in FP16, both scores rounded to -5.2773438 and oMLX chose 119. The same calculation in FP32 selected token 195.
+
+The 131,072-token trials generated 512 tokens per request. The power and memory readings cover the entire Mac. macOS reported nominal thermal conditions throughout all 96 trials. The engines generated different text in these trials.
+
+| Engine | Requests at once | Median latency (ms) | 95th percentile (ms) | Median time to first text (ms) | Output tokens/s | Mean power (W) | Peak RAM (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| LMD | 1 | 4615.4 | 4915.6 | 3324.5 | 109.5 | 45.4 | 75.4 |
+| oMLX | 1 | 4207.6 | 4260.5 | 3747.1 | 121.8 | 55.5 | 77.3 |
+| LMD | 2 | 33878.3 | 35914.4 | 20282.3 | 30.1 | 25.6 | 80.2 |
+| oMLX | 2 | 7385.9 | 7588.6 | 5037.9 | 136.3 | 64.7 | 95.5 |
+| LMD | 4 | 35685.9 | 36164.6 | 20189.0 | 57.4 | 45.9 | 87.5 |
+| oMLX | 4 | 10572.8 | 10723.1 | 9557.1 | 192.9 | 70.8 | 97.4 |
+| LMD | 8 | 51429.7 | 53813.7 | 33223.2 | 80.8 | 34.1 | 98.2 |
+| oMLX | 8 | 17844.0 | 18180.2 | 16018.4 | 230.2 | 80.4 | 99.9 |
+
 ### Neural Engine execution
 
 SwiftLM exported a 256-token Core ML prompt encoder for a synthetic two-layer Qwen2 checkpoint with 512 hidden units and eight attention heads. On the M5 Max, Core ML preferred the Neural Engine for 56 operations and the CPU for 35. It did not report a preference for 80 operations.
