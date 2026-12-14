@@ -184,7 +184,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Metal-accelerated GGUF decoding | **WIP** |
 | Quantized vision projectors | **WIP** |
 | GGUF prediction heads | **WIP** |
-| General model weight conversion | **WIP** |
+| Local MLX text model conversion to affine, MXFP4, MXFP8 or NVFP4 weights | **WIP** |
 | Quantized checkpoint quality comparisons | **WIP** |
 | SSD expert streaming | **WIP** |
 | Bounded expert cache for stacked Qwen4 MoE safetensors | **WIP** |
@@ -535,6 +535,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd load --stream-experts` | Read selected Qwen4 expert weights from SSD | **WIP** |
 | `lmd unload` | Unload models | Merged |
 | `lmd pull` | Download models | Merged |
+| `lmd quantize` | Convert and reload a local text checkpoint | **WIP** |
 | `lmd rm` | Delete local models | Merged |
 | `lmd embed` | Generate embeddings | Merged |
 | `lmd tui` | Open the terminal interface | Merged |

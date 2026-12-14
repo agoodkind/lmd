@@ -31,7 +31,7 @@ struct LMDExportPrefillCommand: ParsableCommand {
     guard tokens > 0 else {
       throw ValidationError("Specify a positive prefix length with --tokens.")
     }
-    let directory = try modelDirectory()
+    let directory = try localMLXDirectory(model)
     let exporter = try resolveSiblingBinary("swiftlm/SwiftLM")
     guard FileManager.default.isExecutableFile(atPath: exporter.path) else {
       throw ValidationError("Install SwiftLM at \(exporter.path) with make install.")
@@ -52,18 +52,18 @@ struct LMDExportPrefillCommand: ParsableCommand {
     }
     log.notice("prefill.export_completed directory=\(directory.path, privacy: .public)")
   }
+}
 
-  private func modelDirectory() throws -> URL {
-    let local = URL(fileURLWithPath: model, isDirectory: true).standardizedFileURL
-    if FileManager.default.fileExists(atPath: local.appendingPathComponent("config.json").path) {
-      return local
-    }
-    let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
-    guard let match = ModelCatalog.Index(catalog: catalog).find(id: model),
-      FileManager.default.fileExists(atPath: "\(match.path)/config.json")
-    else {
-      throw ValidationError("Specify a local MLX model ID or a directory with config.json.")
-    }
-    return URL(fileURLWithPath: match.path, isDirectory: true)
+func localMLXDirectory(_ model: String) throws -> URL {
+  let local = URL(fileURLWithPath: model, isDirectory: true).standardizedFileURL
+  if FileManager.default.fileExists(atPath: local.appendingPathComponent("config.json").path) {
+    return local
   }
+  let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
+  guard let match = ModelCatalog.Index(catalog: catalog).find(id: model),
+    FileManager.default.fileExists(atPath: "\(match.path)/config.json")
+  else {
+    throw ValidationError("Specify a local MLX model ID or a directory with config.json.")
+  }
+  return URL(fileURLWithPath: match.path, isDirectory: true)
 }

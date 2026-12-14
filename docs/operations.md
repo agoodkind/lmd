@@ -140,6 +140,16 @@ Remove encryption before sending the PDF. LMD reads the text and renders an imag
 
 For local files, place the projector beside the first shard. Prefix the full model filename with `mmproj-` to select a specific pair. LMD also recognizes a single unassigned `mmproj*.gguf` in that directory. An explicit pairing from `lmd pull` takes priority.
 
+## Quantize a local text model
+
+Choose a floating-point MLX text checkpoint with its tokenizer. Conversion requires memory for the full model. LMD rejects checkpoints with auxiliary vision, audio or prediction weights.
+
+1. Set `MODEL` to the local model ID or directory. Set `OUTPUT` to a new directory outside the source model, under an existing parent directory.
+2. Run `lmd quantize "$MODEL" "$OUTPUT" --mode affine --bits 4 --group-size 64`. The command reloads the converted checkpoint and checks for finite scores before it saves the output directory.
+3. Compare answers with the original model using the same prompts and sampling settings.
+
+For a fixed format, use `--mode mxfp4`, `--mode mxfp8` or `--mode nvfp4` and omit the bit count and group size.
+
 ## Estimate and load a chat model
 
 1. Run `lmd ls` to identify the local model. Set `MODEL` to its ID.

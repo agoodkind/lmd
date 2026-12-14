@@ -35,6 +35,7 @@ struct LMDCommand: AsyncParsableCommand {
       LMDStatusCommand.self,
       LMDLoadCommand.self,
       LMDExportPrefillCommand.self,
+      LMDQuantizeCommand.self,
       LMDUnloadCommand.self,
       LMDEmbedCommand.self,
       LMDSearchCommand.self,
