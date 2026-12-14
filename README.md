@@ -10,6 +10,8 @@ Core capabilities:
 - `lmd-tui` renders monitor, library, benchmark, and events tabs in raw terminal mode.
 - `lmd-bench` runs long model comparison jobs that survive terminal disconnects.
 
+See the complete list of features in [FEATURES.md](FEATURES.md).
+
 ## Install
 
 Run `make install` to build and install binaries and register `lmd-serve` as a LaunchAgent. `lmd-serve` starts immediately and restarts automatically at every login.

@@ -27,6 +27,7 @@ Edit the source of truth, not this file.
 | CI release pipeline (sign, notarize, tag, release) | `.github/workflows/release.yml` |
 | Active design notes | `plan/*.md` |
 | User-facing overview | `README.md` |
+| Feature inventory | Update [FEATURES.md](FEATURES.md) when a feature changes or its merge status changes. |
 | Using and observing a running lmd | `docs/operations.md` |
 | M5 accelerator (NAX) kernels and the 16-bit miscompile workaround | `docs/nax.md` |
 | Quantized embedding weights and how to put them in production | `docs/quantization.md` |
