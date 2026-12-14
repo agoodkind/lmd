@@ -170,6 +170,7 @@ let project = Project(
       dependencies: [
         .target(name: "AppLogger"),
         .target(name: "SwiftLMCore"),
+        .external(name: "MLXLLM"),
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
         .external(name: "MLXHuggingFace"),
