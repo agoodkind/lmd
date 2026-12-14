@@ -189,6 +189,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Bounded expert cache for stacked Qwen4 MoE safetensors | **WIP** |
 | Expert read counts, cache hits and evictions | **WIP** |
 | On-demand embedding row loading and caching | **WIP** |
+| Bounded GGUF input embedding caches and temporary decoding memory estimates | **WIP** |
 | LoRA inference and adapter-specific cache isolation | **WIP** |
 
 The merged MLX dependency already includes low-level SSD expert reads, prefetching and TurboKV primitives. The WIP entries cover their complete integration into LMD inference.

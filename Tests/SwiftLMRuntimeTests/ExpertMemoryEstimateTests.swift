@@ -24,6 +24,28 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     return try JSONDecoder().decode(ChatMemoryEstimate.ExpertStorage.self, from: data)
   }
 
+  func testGGUFReservesRowDecodingForEachSlotAtTheCurrentBatchWidth() throws {
+    let workspace = ChatMemoryEstimate.GGUFWorkspace(
+      float32Attention: false,
+      float32Output: false,
+      outputCasts: 0,
+      layerCasts: 0,
+      image: nil
+    ) { tokens in
+      tokens * 1_024
+    }
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: ChatMemoryFixtures.dense,
+      modelBytes: 1_000,
+      contextLength: 17,
+      gguf: workspace,
+      options: ChatLoadOptions(prefillSize: 4, parallel: 2))
+    // Each slot keeps a 128-byte FP16 activation alongside each decoded row.
+    expect(estimate.prefillBytes) == 9_216
+    expect(estimate.decodeBytes) == 2_304
+    expect(estimate.totalBytes) == 1_000 + estimate.cacheBytes + estimate.prefillBytes
+  }
+
   func testOnlyStreamedTensorBytesLeaveTheResidentBudget() throws {
     let options = ChatLoadOptions(streamExperts: true, promptCacheEntries: 2)
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 1_000)
