@@ -116,6 +116,11 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   }
 
   var isMLXCompatibleEmbedding: Bool {
+    if architectures.contains("ModernBertForSequenceClassification")
+      || architectures.contains("XLMRobertaForSequenceClassification")
+    {
+      return false
+    }
     guard let modelType else {
       return architectures.contains(where: Self.mlxCompatibleArchitecture)
     }
@@ -125,6 +130,7 @@ struct EmbeddingConfigFile: Equatable, Sendable {
       "gemma3",
       "gemma3_text",
       "gemma3n",
+      "modernbert",
       "nomic_bert",
       "qwen3",
       "roberta",
@@ -160,6 +166,8 @@ struct EmbeddingConfigFile: Equatable, Sendable {
       "Bert",
       "GTE",
       "JinaBert",
+      "ModernBertForMaskedLM",
+      "ModernBertModel",
       "MPNet",
       "NomicBert",
       "RobertaForMaskedLM",

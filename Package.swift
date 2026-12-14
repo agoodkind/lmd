@@ -302,6 +302,8 @@ let package = Package(
       dependencies: [
         "SwiftLMEmbed",
         "SwiftLMCore",
+        "SwiftLMTrace",
+        .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "Nimble", package: "Nimble"),
       ],

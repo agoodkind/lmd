@@ -363,6 +363,35 @@ final class NVEmbeddingBackendTests: XCTestCase {
   }
 }
 
+// MARK: - NVEmbeddingBackendTests
+
+extension NVEmbeddingBackendTests {
+  func testModernBertEncodersSelectMLX() throws {
+    for architecture in ["ModernBertModel", "ModernBertForMaskedLM"] {
+      let path = try writeModel(
+        config: TestModelConfig(architectures: [architecture], modelType: "modernbert"))
+      addTeardownBlock { try FileManager.default.removeItem(atPath: path) }
+      let backend = try EmbeddingBackendFactory.makeBackend(descriptor: descriptor(path: path))
+      expect(backend is MLXEmbeddingBackend) == true
+    }
+  }
+
+  func testSequenceClassifiersCannotLoadAsEmbeddingModels() throws {
+    for (modelType, architecture) in [
+      ("modernbert", "ModernBertForSequenceClassification"),
+      ("xlm-roberta", "XLMRobertaForSequenceClassification"),
+    ] {
+      let path = try writeModel(
+        config: TestModelConfig(architectures: [architecture], modelType: modelType))
+      addTeardownBlock { try FileManager.default.removeItem(atPath: path) }
+      let model = descriptor(path: path)
+      let expected = EmbeddingBackendSelectionError.unsupportedEmbeddingBackend(
+        modelID: model.id, modelType: modelType, architectures: [architecture])
+      expect(try EmbeddingBackendSelector.select(descriptor: model)).to(throwError(expected))
+    }
+  }
+}
+
 private struct TestModelConfig: Encodable {
   let architectures: [String]
   let autoMap: TestAutoMap?
