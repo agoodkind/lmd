@@ -661,6 +661,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | OpenAI Embeddings clients | Merged |
 | LM Studio-style model load and unload requests | Merged |
 | OpenAI Responses clients | **WIP** |
+| Consecutive developer instructions in OpenAI Responses requests | **WIP** |
 | Anthropic Messages clients | **WIP** |
 | Claude Code | **WIP** |
 | Codex | **WIP** |

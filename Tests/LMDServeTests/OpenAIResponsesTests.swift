@@ -278,6 +278,27 @@ extension OpenAIResponsesTests {
     return .buffered(statusCode: 200, contentType: "application/json", body: Data(response.utf8))
   }
 
+  func testLeadingDeveloperMessagesShareOneSystemTurnWithoutChangingUserMessages() async throws {
+    let input = """
+      {"model":"tiny","input":[
+        {"role":"developer","content":[{"type":"input_text","text":"Alpha"}]},
+        {"role":"developer","content":[{"type":"input_text","text":"Beta"},
+                                       {"type":"input_text","text":"Gamma"}]},
+        {"role":"user","content":"One"},{"role":"user","content":"Two"}]}
+      """
+    let request = try await OpenAIResponses().prepare(Data(input.utf8))
+    let chat = try JSONDecoder().decode(Fields.self, from: request.chatBody)
+    let parts: [Fields.Value] = ["Alpha", "Beta", "Gamma"].map { text in
+      .object(["type": .string("text"), "text": .string(text)])
+    }
+    expect(chat["messages"])
+      == .array([
+        .object(["role": .string("system"), "content": .array(parts)]),
+        .object(["role": .string("user"), "content": .string("One")]),
+        .object(["role": .string("user"), "content": .string("Two")]),
+      ])
+  }
+
   func testFollowUpInheritsModelAndMessagesButReplacesInstructions() async throws {
     let storage = OpenAIResponses(capacity: 1)
     let input = #"{"model":"tiny","instructions":"Old","input":"Q"}"#
