@@ -491,6 +491,7 @@ private func chatMemoryEstimate(
   } catch ChatMemoryEstimate.EstimationError.unsupported(let reason) {
     if config.chat?.speculation == .dflash2 || config.chat?.speculation == .mtp
       || config.chat?.preemption == true || config.chat?.streamExperts == true
+      || config.chat?.prefillBackend == .specPrefill
     {
       throw BrokerError(kind: .invalidRequest, message: reason)
     }

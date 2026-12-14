@@ -27,6 +27,11 @@ extension ChatMemoryEstimate {
     activeTokens: Int? = nil,
     allocatorPaddingBytes: Int64? = nil
   ) throws -> ChatMemoryEstimate {
+    if options?.prefillBackend == .specPrefill,
+      draftBytes <= 0 || kvBits != nil || gguf != nil || options?.speculation != nil
+    {
+      throw EstimationError.invalid("SpecPrefill requires a separate MLX scoring model.")
+    }
     guard options?.streamExperts != true else {
       throw EstimationError.invalid("Inspect expert tensors before estimating streamed weights.")
     }

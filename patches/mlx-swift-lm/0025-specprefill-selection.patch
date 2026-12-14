@@ -1,0 +1,458 @@
+diff --git a/Libraries/MLXLMCommon/SpecPrefillPlan.swift b/Libraries/MLXLMCommon/SpecPrefillPlan.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..2844bcbba98b85ceb217374c026749a764315308
+--- /dev/null
++++ b/Libraries/MLXLMCommon/SpecPrefillPlan.swift
+@@ -0,0 +1,103 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++
++struct SpecPrefillSelectionError: LocalizedError {
++    let message: String
++    var errorDescription: String? { message }
++
++    init(_ message: String) { self.message = message }
++}
++
++/// Ranges refer to positions in the original prompt, including the cached prefix.
++public struct SpecPrefillPlan: Sendable {
++    public let protectedRange: Range<Int>
++    public let scoreRange: Range<Int>
++    public let kickoffIndex: Int
++    public let keepFraction: Double
++
++    /// Return nil when the conversation suffix fits the ordinary prefill threshold.
++    public init?(
++        promptCount: Int, cachedCount: Int = 0, protectedPrefixCount: Int = 0,
++        threshold: Int = 8192, keepFraction: Double = 0.2
++    ) throws {
++        guard promptCount >= 0, promptCount <= Int32.max,
++            (0 ... promptCount).contains(cachedCount),
++            (0 ... promptCount).contains(protectedPrefixCount)
++        else {
++            throw SpecPrefillSelectionError("Check the prompt length and both prefix lengths.")
++        }
++        guard threshold >= 0, keepFraction > 0, keepFraction <= 1 else {
++            throw SpecPrefillSelectionError(
++                "Use a nonnegative threshold and a keep fraction greater than zero and at most one.")
++        }
++        let start = max(cachedCount, protectedPrefixCount)
++        guard promptCount - start > threshold else { return nil }
++        self.protectedRange = cachedCount ..< start
++        self.scoreRange = start ..< promptCount
++        self.kickoffIndex = promptCount - 1
++        self.keepFraction = keepFraction
++    }
++
++    /// Keep the highest-scoring chunks and the final 16 chunks, including any partial chunk.
++    /// The decoder consumes the final prompt token separately to predict the first reply token.
++    public func runs(importance: [Float], windowSize: Int = 0) throws -> [Range<Int>] {
++        try Task.checkCancellation()
++        guard windowSize >= 0, importance.count == scoreRange.count,
++            importance.allSatisfy({ $0.isFinite && $0 >= 0 })
++        else {
++            throw SpecPrefillSelectionError(
++                "Use a nonnegative window and one finite nonnegative score per conversation token.")
++        }
++
++        let width = 32
++        let chunks = (scoreRange.count + width - 1) / width
++        let tail = min(16, chunks)
++        let ranked = chunks - tail
++        let keep = max(1, Int(ceil(keepFraction * Double(chunks))))
++        let budget = max(0, keep - tail)
++        var result: [Range<Int>] = []
++        func retain(_ start: Int, _ end: Int) {
++            let end = min(end, kickoffIndex)
++            guard start < end else { return }
++            if let last = result.last, start <= last.upperBound {
++                result[result.count - 1] = last.lowerBound ..< max(end, last.upperBound)
++            } else {
++                result.append(start ..< end)
++            }
++        }
++
++        retain(protectedRange.lowerBound, protectedRange.upperBound)
++        if budget == ranked {
++            retain(scoreRange.lowerBound, kickoffIndex)
++            return result
++        }
++        if budget > 0 {
++            // All ranked chunks have equal width. The partial final chunk always belongs to the tail.
++            var scores = [(index: Int, total: Double)]()
++            scores.reserveCapacity(ranked)
++            for index in 0 ..< ranked {
++                let start = index * width
++                let sum = importance[start ..< start + width].reduce(0.0) { $0 + Double($1) }
++                scores.append((index, sum))
++            }
++            try Task.checkCancellation()
++            scores.sort {
++                $0.total == $1.total ? $0.index < $1.index : $0.total > $1.total
++            }
++            for index in scores.prefix(budget).map(\.index).sorted() {
++                let start = scoreRange.lowerBound + index * width
++                retain(start, start + width)
++            }
++        }
++        // Sliding attention also needs every position in the last full window.
++        let tailStart = scoreRange.lowerBound + ranked * width
++        let windowStart = max(scoreRange.lowerBound, scoreRange.upperBound - windowSize)
++        let start = min(tailStart, windowStart)
++        while let last = result.last, last.lowerBound >= start {
++            result.removeLast()
++        }
++        retain(start, kickoffIndex)
++        return result
++    }
++}
+diff --git a/Libraries/MLXLMCommon/SpecPrefillScorer.swift b/Libraries/MLXLMCommon/SpecPrefillScorer.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..06452a8962ed3e079c25735bb12d748e7d2dcd40
+--- /dev/null
++++ b/Libraries/MLXLMCommon/SpecPrefillScorer.swift
+@@ -0,0 +1,161 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++import MLX
++
++/// Use one scorer per draft request. Submit all full-history attention layers for
++/// step zero, then all layers for step one, and continue in decode order.
++public final class SpecPrefillScorer {
++    public static let defaultLookahead = 8
++    private static let poolWidth = 13
++    private static let tileElements = 1 << 20
++    private let tokenCount: Int
++    private let lookahead: Int
++    private let tileHeads: Int
++    private var activeStep = -1
++    private var best: MLXArray?
++    private var completed: MLXArray?
++
++    /// Limit each score matrix to 4 MiB of Float32 values or one head, whichever is larger.
++    public static func headLimit(tokenCount: Int) throws -> Int {
++        try headLimit(tokenCount: tokenCount, tileElements: tileElements)
++    }
++
++    /// Reserve the largest scoring workspace for any suffix up to the specified length.
++    public static func maximumWorkspaceBytes(tokenCount: Int, queryHeads: Int) throws -> Int64 {
++        var length = tokenCount
++        var peak: Int64 = 0
++        repeat {
++            let bytes = try workspaceBytes(tokenCount: length, queryHeads: queryHeads)
++            peak = max(peak, bytes)
++            // Within a fixed head count the longest suffix uses the most memory.
++            // Jump to the longest shorter suffix that fits at least one more head.
++            let heads = try headLimit(tokenCount: length)
++            if heads >= queryHeads { break }
++            length = tileElements / (heads + 1) - poolWidth
++        } while length > 0
++        return peak
++    }
++
++    /// Peak tensor budget for scoring, excluding model weights, attention inputs and KV storage.
++    public static func workspaceBytes(tokenCount: Int, queryHeads: Int) throws -> Int64 {
++        guard queryHeads > 0, queryHeads <= Int32.max else {
++            throw SpecPrefillSelectionError("Specify a positive draft attention head count.")
++        }
++        let heads = try Int64(min(queryHeads, headLimit(tokenCount: tokenCount)))
++        let length = Int64(tokenCount)
++        func product(_ lhs: Int64, _ rhs: Int64) throws -> Int64 {
++            let (result, overflow) = lhs.multipliedReportingOverflow(by: rhs)
++            guard !overflow else {
++                throw SpecPrefillSelectionError("The attention workspace size exceeds Int64.")
++            }
++            return result
++        }
++        // Eight matrices cover the product, scaling, cast, softmax, padding, prefix sum,
++        // difference and division. Only the padding and prefix sum need extra columns.
++        let matrices = try product(heads, 8 * length + 2 * Int64(poolWidth))
++        // Keep the completed sum, current step maximum, tile maximum and both reduction inputs.
++        let vectors = 5 * length
++        guard matrices <= Int64.max - vectors else {
++            throw SpecPrefillSelectionError("The attention workspace size exceeds Int64.")
++        }
++        return try product(matrices + vectors, Int64(MemoryLayout<Float>.stride))
++    }
++
++    private static func headLimit(tokenCount: Int, tileElements: Int) throws -> Int {
++        guard tokenCount > 0, tokenCount <= Int(Int32.max) - poolWidth, tileElements > 0 else {
++            throw SpecPrefillSelectionError("Check the draft prompt length and attention tile size.")
++        }
++        return max(1, tileElements / (tokenCount + poolWidth))
++    }
++
++    public convenience init(
++        tokenCount: Int, lookahead: Int = SpecPrefillScorer.defaultLookahead
++    ) throws {
++        try self.init(tokenCount: tokenCount, lookahead: lookahead, tileElements: Self.tileElements)
++    }
++
++    init(tokenCount: Int, lookahead: Int, tileElements: Int) throws {
++        guard lookahead > 0, lookahead <= Int32.max else {
++            throw SpecPrefillSelectionError("Check the draft lookahead depth.")
++        }
++        self.tokenCount = tokenCount
++        self.lookahead = lookahead
++        self.tileHeads = try Self.headLimit(tokenCount: tokenCount, tileElements: tileElements)
++    }
++
++    /// Supply one post-rotation query per head and the corresponding key history.
++    /// Keys start at the first scored token. Ignore any later lookahead positions.
++    public func record(queries: MLXArray, keys: MLXArray, step: Int) throws {
++        try Task.checkCancellation()
++        guard step >= 0, step < lookahead, step == activeStep || step == activeStep + 1 else {
++            throw SpecPrefillSelectionError("Record consecutive draft steps starting at zero.")
++        }
++        guard queries.ndim == 4, keys.ndim == 4, queries.dim(0) == 1, keys.dim(0) == 1,
++            queries.dim(2) == 1, keys.dim(2) >= tokenCount,
++            queries.dim(1) > 0, keys.dim(1) > 0, queries.dim(1).isMultiple(of: keys.dim(1)),
++            queries.dim(3) > 0, queries.dim(3) == keys.dim(3),
++            [DType.float16, .bfloat16, .float32].contains(queries.dtype), queries.dtype == keys.dtype
++        else {
++            throw SpecPrefillSelectionError(
++                "Provide matching floating-point queries [1,H,1,D] and full prompt keys [1,KV,N,D].")
++        }
++        var layerBest = step == activeStep ? best : nil
++        let kvHeads = keys.dim(1)
++        let group = queries.dim(1) / kvHeads
++        let dimension = keys.dim(3)
++        let scale = 1 / sqrt(Float(dimension))
++        let grouped = queries.reshaped(kvHeads, group, dimension)
++
++        // M5 matrix products round Float32 operands to TF32. One query per key head
++        // selects matrix-vector multiplication and preserves all Float32 input bits.
++        let queryWidth = queries.dtype == .float32 ? 1 : min(group, tileHeads)
++        let headsPerTile = tileHeads / queryWidth
++        for start in stride(from: 0, to: kvHeads, by: headsPerTile) {
++            let heads = start ..< min(kvHeads, start + headsPerTile)
++            let transposed = keys[0, heads, ..<tokenCount, 0...].transposed(0, 2, 1)
++            for first in stride(from: 0, to: group, by: queryWidth) {
++                try Task.checkCancellation()
++                let slice = first ..< min(group, first + queryWidth)
++                let q = grouped[heads, slice, 0...]
++                let logits = (matmul(q, transposed) * scale).reshaped(-1, tokenCount)
++                let weights = softmax(logits.asType(.float32), axis: -1, precise: true)
++                let pooled = smooth(weights).max(axis: 0)
++                let reduced = layerBest.map { maximum($0, pooled) } ?? pooled
++                // Evaluation releases intermediate attention matrices before the next tile.
++                try checkedEval(reduced)
++                layerBest = reduced
++            }
++        }
++
++        if step != activeStep, let best {
++            let total = completed.map { $0 + best } ?? best
++            try checkedEval(total)
++            completed = total
++        }
++        best = layerBest
++        activeStep = step
++    }
++
++    /// Return the mean across lookahead steps after maximizing over heads and layers.
++    public func importance() throws -> [Float] {
++        try Task.checkCancellation()
++        guard activeStep == lookahead - 1, let best else {
++            throw SpecPrefillSelectionError("Capture a full-history attention layer for every draft step.")
++        }
++        let mean = (completed.map { $0 + best } ?? best) / Float(lookahead)
++        try checkedEval(mean)
++        let values = mean.asArray(Float.self)
++        guard values.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
++            throw SpecPrefillSelectionError("The draft produced invalid attention scores.")
++        }
++        return values
++    }
++
++    private func smooth(_ weights: MLXArray) -> MLXArray {
++        let radius = Self.poolWidth / 2
++        // One extra leading zero supplies the first prefix sum. Edge windows include zero padding.
++        let prefix = cumsum(padded(weights, widths: [0, [radius + 1, radius]]), axis: -1)
++        return (prefix[0..., Self.poolWidth...] - prefix[0..., ..<tokenCount]) / Float(Self.poolWidth)
++    }
++}
+diff --git a/Tests/MLXLMTests/SpecPrefillSelectionTests.swift b/Tests/MLXLMTests/SpecPrefillSelectionTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bacbb7b4ba9a135f0fdf9638e40b391589041c7
+--- /dev/null
++++ b/Tests/MLXLMTests/SpecPrefillSelectionTests.swift
+@@ -0,0 +1,176 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++import MLX
++import XCTest
++
++@testable import MLXLMCommon
++
++final class SpecPrefillSelectionTests: XCTestCase {
++    func testThresholdAppliesAfterBothPrefixes() throws {
++        XCTAssertNil(try SpecPrefillPlan(promptCount: 8192))
++        XCTAssertNil(try SpecPrefillPlan(promptCount: 8292, cachedCount: 100))
++        XCTAssertNil(
++            try SpecPrefillPlan(promptCount: 8292, cachedCount: 50, protectedPrefixCount: 100))
++        let system = try XCTUnwrap(
++            SpecPrefillPlan(promptCount: 8293, cachedCount: 50, protectedPrefixCount: 100))
++        XCTAssertEqual(system.protectedRange, 50 ..< 100)
++        XCTAssertEqual(system.scoreRange, 100 ..< 8293)
++        XCTAssertEqual(system.kickoffIndex, 8292)
++        let cached = try XCTUnwrap(
++            SpecPrefillPlan(promptCount: 8293, cachedCount: 100, protectedPrefixCount: 50))
++        XCTAssertEqual(cached.protectedRange, 100 ..< 100)
++        XCTAssertEqual(cached.scoreRange, system.scoreRange)
++    }
++
++    func testChunkRankingPreservesAbsolutePositionsAndMergesTheWindow() throws {
++        let plan = try XCTUnwrap(
++            SpecPrefillPlan(
++                promptCount: 3221, cachedCount: 12, protectedPrefixCount: 20, threshold: 0))
++        // 101 chunks give a budget of 21. The partial last chunk counts toward the 16-chunk tail.
++        var scores = [Float](repeating: 0, count: 3201)
++        for chunk in [0, 4, 6, 7, 84] {
++            for index in 0 ..< 32 { scores[chunk * 32 + index] = 1 }
++        }
++        scores[42 * 32] = 31
++        XCTAssertEqual(
++            try plan.runs(importance: scores),
++            [12 ..< 52, 148 ..< 180, 212 ..< 276, 2708 ..< 3220])
++        XCTAssertEqual(
++            try plan.runs(importance: scores, windowSize: 1024),
++            [12 ..< 52, 148 ..< 180, 212 ..< 276, 2197 ..< 3220])
++        XCTAssertEqual(try plan.runs(importance: scores, windowSize: 5000), [12 ..< 3220])
++        let tied = [Float](repeating: 1, count: scores.count)
++        XCTAssertEqual(try plan.runs(importance: tied), [12 ..< 180, 2740 ..< 3220])
++    }
++
++    func testTailFloorAndAllTokensLeaveExactlyOneKickoff() throws {
++        let one = try XCTUnwrap(SpecPrefillPlan(promptCount: 5, cachedCount: 4, threshold: 0))
++        XCTAssertEqual(try one.runs(importance: [1]), [])
++        let scores = [Float](repeating: 1, count: 1024)
++        let floor = try XCTUnwrap(SpecPrefillPlan(promptCount: 1024, threshold: 0))
++        XCTAssertEqual(try floor.runs(importance: scores), [512 ..< 1023])
++        let full = try XCTUnwrap(
++            SpecPrefillPlan(
++                promptCount: 1056, cachedCount: 32, threshold: 0, keepFraction: 1))
++        XCTAssertEqual(try full.runs(importance: scores), [32 ..< 1055])
++    }
++
++    func testInvalidBoundariesAndImportanceFail() throws {
++        XCTAssertThrowsError(try SpecPrefillPlan(promptCount: -1))
++        XCTAssertThrowsError(try SpecPrefillPlan(promptCount: 4, cachedCount: 5))
++        XCTAssertThrowsError(try SpecPrefillPlan(promptCount: 4, protectedPrefixCount: -1))
++        XCTAssertThrowsError(try SpecPrefillPlan(promptCount: 4, threshold: -1))
++        for fraction in [0.0, -1, 1.1, .nan, .infinity] {
++            XCTAssertThrowsError(try SpecPrefillPlan(promptCount: 4, keepFraction: fraction))
++        }
++        let plan = try XCTUnwrap(SpecPrefillPlan(promptCount: 1, threshold: 0))
++        XCTAssertThrowsError(try plan.runs(importance: []))
++        XCTAssertThrowsError(try plan.runs(importance: [1], windowSize: -1))
++        for score in [Float.nan, .infinity, -1] {
++            XCTAssertThrowsError(try plan.runs(importance: [score]))
++        }
++    }
++
++    func testTiledAndUntiledGroupedAttentionMatchScalarReference() throws {
++        let count = 23
++        let narrow = try SpecPrefillScorer(tokenCount: count, lookahead: 2, tileElements: 36)
++        let normal = try SpecPrefillScorer(tokenCount: count, lookahead: 2)
++        var expected = [Double](repeating: 0, count: count)
++        for step in 0 ..< 2 {
++            var best = [Double](repeating: 0, count: count)
++            for layer in 0 ..< 2 {
++                let queries = (0 ..< 16).map { i in Float((i + 5 * step + layer) % 7 - 3) / 3 }
++                var keys = [Float]()
++                for head in 0 ..< 2 {
++                    for token in 0 ..< count {
++                        for lane in 0 ..< 4 {
++                            let seed = 3 * layer + lane + 2 * head
++                            keys.append(Float((token * (lane + 1) + seed) % 11 - 5) / 4)
++                        }
++                    }
++                    // The two draft tokens after the prompt must not affect the softmax.
++                    keys.append(contentsOf: [Float](repeating: 100, count: 8))
++                }
++                let q = MLXArray(queries, [1, 4, 1, 4])
++                let k = MLXArray(keys, [1, 2, count + 2, 4])
++                try narrow.record(queries: q, keys: k, step: step)
++                try normal.record(queries: q, keys: k, step: step)
++                for head in 0 ..< 4 {
++                    let keyStart = (head / 2) * (count + 2) * 4
++                    var weights = [Double]()
++                    for token in 0 ..< count {
++                        var dot = 0.0
++                        for lane in 0 ..< 4 {
++                            let key = keys[keyStart + token * 4 + lane]
++                            dot += Double(queries[head * 4 + lane]) * Double(key)
++                        }
++                        weights.append(exp(dot / 2))
++                    }
++                    let total = weights.reduce(0, +)
++                    for token in 0 ..< count {
++                        let range = max(0, token - 6) ..< min(count, token + 7)
++                        let average = weights[range].reduce(0, +) / total / 13
++                        best[token] = max(best[token], average)
++                    }
++                }
++            }
++            for token in 0 ..< count { expected[token] += best[token] / 2 }
++        }
++        for scorer in [narrow, normal] {
++            let actual = try scorer.importance()
++            XCTAssertEqual(actual.count, count)
++            for (value, reference) in zip(actual, expected) {
++                XCTAssertEqual(Double(value), reference, accuracy: 1e-6)
++            }
++        }
++    }
++
++    func testWorkspaceCapsHeadTilesAndRejectsInvalidSizes() throws {
++        XCTAssertEqual(try SpecPrefillScorer.workspaceBytes(tokenCount: 32, queryHeads: 2), 2896)
++        let bytes = try SpecPrefillScorer.workspaceBytes(tokenCount: 131072, queryHeads: 32)
++        XCTAssertEqual(bytes, 31_982_296)
++        XCTAssertEqual(try SpecPrefillScorer.workspaceBytes(tokenCount: 131072, queryHeads: 7), bytes)
++        XCTAssertThrowsError(try SpecPrefillScorer.workspaceBytes(tokenCount: .max, queryHeads: 1))
++        XCTAssertThrowsError(try SpecPrefillScorer.workspaceBytes(tokenCount: 128, queryHeads: 0))
++    }
++
++    func testMaximumWorkspaceIncludesShorterSuffixesWithWiderTiles() throws {
++        let wide = try SpecPrefillScorer.workspaceBytes(tokenCount: 131059, queryHeads: 32)
++        let narrow = try SpecPrefillScorer.workspaceBytes(tokenCount: 131072, queryHeads: 32)
++        XCTAssertGreaterThan(wide, narrow)
++        XCTAssertEqual(wide, 36_173_116)
++        for count in [131059, 131072] {
++            let maximum = try SpecPrefillScorer.maximumWorkspaceBytes(
++                tokenCount: count, queryHeads: 32)
++            XCTAssertEqual(maximum, wide)
++        }
++        XCTAssertEqual(
++            try SpecPrefillScorer.maximumWorkspaceBytes(tokenCount: 131072, queryHeads: 7), narrow)
++        XCTAssertThrowsError(
++            try SpecPrefillScorer.maximumWorkspaceBytes(tokenCount: 0, queryHeads: 32))
++        XCTAssertThrowsError(
++            try SpecPrefillScorer.maximumWorkspaceBytes(tokenCount: .max, queryHeads: 32))
++        XCTAssertThrowsError(
++            try SpecPrefillScorer.maximumWorkspaceBytes(tokenCount: 131072, queryHeads: 0))
++    }
++
++    func testRejectsIncompleteLookaheadAndWindowedKeys() throws {
++        XCTAssertEqual(try SpecPrefillScorer.headLimit(tokenCount: 131072), 7)
++        XCTAssertThrowsError(try SpecPrefillScorer(tokenCount: 0))
++        XCTAssertThrowsError(try SpecPrefillScorer(tokenCount: 3, lookahead: 0))
++        let scorer = try SpecPrefillScorer(tokenCount: 1, lookahead: 2)
++        let q = MLXArray.ones([1, 2, 1, 4])
++        let k = MLXArray.ones([1, 1, 1, 4])
++        XCTAssertThrowsError(try scorer.record(queries: q, keys: k, step: 1))
++        XCTAssertThrowsError(try scorer.record(queries: q, keys: .ones([1, 3, 1, 4]), step: 0))
++        XCTAssertThrowsError(try scorer.record(queries: q, keys: .ones([1, 1, 1, 2]), step: 0))
++        let window = try SpecPrefillScorer(tokenCount: 2)
++        XCTAssertThrowsError(try window.record(queries: q, keys: k, step: 0))
++        try scorer.record(queries: q, keys: k, step: 0)
++        XCTAssertThrowsError(try scorer.importance())
++        try scorer.record(queries: q, keys: k, step: 1)
++        let edge = try XCTUnwrap(scorer.importance().first)
++        XCTAssertEqual(edge, 1 / Float(13), accuracy: 1e-6)
++    }
++}

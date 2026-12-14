@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import MLXLMCommon
 
 private let log = AppLogger.logger(category: "ChatMemoryCosts")
 
@@ -55,6 +56,49 @@ extension ChatMemoryEstimate {
     return tokens
   }
 
+  static func scoringCosts(target: Model, draft: Model?, tokens: Int64, step: Int64) throws
+    -> Costs
+  {
+    guard let draft else { throw EstimationError.invalid("Select a SpecPrefill scoring model.") }
+    let supported = ["llama", "qwen2", "qwen3"]
+    guard supported.contains(target.modelType), supported.contains(draft.modelType),
+      target.vocabSize == draft.vocabSize,
+      let maximum = target.maxPositionEmbeddings, tokens > 0, tokens <= maximum,
+      let draftMaximum = draft.maxPositionEmbeddings,
+      draftMaximum > SpecPrefillScorer.defaultLookahead
+    else {
+      throw EstimationError.invalid(
+        "Check SpecPrefill model types, vocabulary sizes and context lengths.")
+    }
+    let lookahead = Int64(SpecPrefillScorer.defaultLookahead)
+    let count = min(tokens - 1, Int64(draftMaximum) - lookahead)
+    guard try SpecPrefillPlan(promptCount: Int(count)) != nil else {
+      throw EstimationError.invalid("Choose longer contexts for SpecPrefill and draft scoring.")
+    }
+    let layers = try draft.draftCosts(
+      tokens: sum(count, lookahead), step: step, bounded: false, dflash: false)
+    let scoring = try SpecPrefillScorer.maximumWorkspaceBytes(
+      tokenCount: Int(count), queryHeads: Int(draft.numAttentionHeads))
+    // The scorer reads every layer's final query after the draft computes the logits.
+    let queries = try product(
+      draft.numHiddenLayers, draft.numAttentionHeads, draft.dimension, draft.elementBytes())
+    let workspace = max(layers.prefill, try sum(layers.decode, scoring, queries))
+    log.debug("memory.scoring_estimated bytes=\(workspace, privacy: .public)")
+    return Costs(cache: layers.cache, prefill: workspace, decode: 0)
+  }
+
+  static func retainedPrompts(_ target: Model, length: Int, entries: Int) throws
+    -> SnapshotCosts
+  {
+    guard entries > 0 else { throw EstimationError.invalid("Use a positive prompt cache size.") }
+    let bytes = try target.elementBytes()
+    let layout = try target.cacheLayout(bytes: bytes)
+    let pair = try target.keyValuePair(bytes: bytes, bits: Int(bytes * Limits.bitsPerByte))
+    let row = try product(layout.attention, sum(pair, layout.index))
+    return try SnapshotCosts(tokens: Int64(length), row: row, recurrent: layout.fixed)
+      .scaled(by: Int64(entries))
+  }
+
   struct Reservation {
     let target: Int64
     let draft: Int64
@@ -93,7 +137,11 @@ extension ChatMemoryEstimate {
       )
     }
 
-    func retainedBytes(entries: Int) throws -> SnapshotCosts? {
+    func retainedBytes(entries: Int, sparse: Model?, length: Int64) throws -> SnapshotCosts? {
+      if let sparse {
+        // Short requests still produce reusable dense prompt and reply snapshots.
+        return try retainedPrompts(sparse, length: Int(length), entries: entries)
+      }
       guard let snapshots else { return nil }
       guard entries > 0 else { throw EstimationError.invalid("Use a positive prompt cache size.") }
       let scaled = try snapshots.scaled(by: Int64(entries))

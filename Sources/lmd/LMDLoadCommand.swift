@@ -74,6 +74,14 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .customLong("coreml-prefill"), help: "Use the model's prefill.mlmodelc bundle.")
   var coreMLPrefill = false
 
+  @Flag(name: .customLong("spec-prefill"), help: "Use --draft-model to select long prompt chunks.")
+  var specPrefill = false
+
+  private var prefillBackend: ChatLoadOptions.PrefillBackend? {
+    if specPrefill { return .specPrefill }
+    return coreMLPrefill ? .coreML : nil
+  }
+
   @Option(help: "Prompt tokens to process per prefill step.")
   var prefillSize: Int?
 
@@ -107,6 +115,12 @@ struct LMDLoadCommand: ParsableCommand {
   }
 
   func validate() throws {
+    if specPrefill, coreMLPrefill {
+      throw ValidationError("Choose either --spec-prefill or --coreml-prefill.")
+    }
+    if specPrefill, draftModel == nil {
+      throw ValidationError("Select a local scoring model with --draft-model.")
+    }
     if mtp, dflash2 {
       throw ValidationError("Choose either --mtp or --dflash2.")
     }
@@ -120,7 +134,7 @@ struct LMDLoadCommand: ParsableCommand {
     if dflash2 { speculation = .dflash2 }
     if mtp { speculation = .mtp }
     let options = ChatLoadOptions(
-      prefillBackend: coreMLPrefill ? .coreML : nil,
+      prefillBackend: prefillBackend,
       languageOnly: languageOnly,
       draftModel: draftModel,
       speculation: speculation,

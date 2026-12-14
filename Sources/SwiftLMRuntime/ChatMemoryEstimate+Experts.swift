@@ -35,18 +35,6 @@ extension ChatMemoryEstimate {
   // Until the first memory sample, only the shared weights are certain to be resident.
   var residentExpertWeights: Int64? { expertStreaming == nil ? nil : modelBytes }
 
-  private static func retainedExpertPrompts(_ target: Model, length: Int, entries: Int) throws
-    -> SnapshotCosts
-  {
-    guard entries > 0 else { throw EstimationError.invalid("Use a positive prompt cache size.") }
-    let bytes = try target.elementBytes()
-    let layout = try target.cacheLayout(bytes: bytes)
-    let pair = try target.keyValuePair(bytes: bytes, bits: Int(bytes * Limits.bitsPerByte))
-    let row = try product(layout.attention, sum(pair, layout.index))
-    return try SnapshotCosts(tokens: Int64(length), row: row, recurrent: layout.fixed)
-      .scaled(by: Int64(entries))
-  }
-
   public static func estimateStreaming(
     metadata: Data,
     modelBytes: Int64,
@@ -78,7 +66,7 @@ extension ChatMemoryEstimate {
       bits: bits,
       bounded: false,
       dflash: nil)
-    let snapshots = try retainedExpertPrompts(
+    let snapshots = try retainedPrompts(
       target, length: length, entries: options.promptCacheEntries ?? 1)
     let shared = modelBytes - experts.streamedBytes
     let total = try sum(

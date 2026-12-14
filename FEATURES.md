@@ -111,6 +111,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
 | Target and assistant memory reservations for MTP | **WIP** |
 | SpecPrefill sparse prompt processing | **WIP** |
+| SpecPrefill scoring for dense Qwen2, Qwen3 and Llama text models | **WIP** |
 | Automatic draft compatibility validation | **WIP** |
 | Batched draft generation and target verification | **WIP** |
 | Partial acceptance and cache rollback | **WIP** |
@@ -528,6 +529,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd status` | Inspect loaded models and memory | Merged |
 | `lmd load` | Load or estimate a model | Merged |
 | `lmd load --preemption` | Allow higher-priority requests to interrupt batched generation | **WIP** |
+| `lmd load --spec-prefill` | Select long prompt chunks with a separate scoring model | **WIP** |
 | `lmd load --stream-experts` | Read selected Qwen4 expert weights from SSD | **WIP** |
 | `lmd unload` | Unload models | Merged |
 | `lmd pull` | Download models | Merged |
