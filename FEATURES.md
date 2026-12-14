@@ -628,6 +628,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | Median and 95th percentile embedding latency | Merged |
 | Thermal and memory sampling during benchmarks | Merged |
 | Concurrent chat benchmark execution | **WIP** |
+| Cold prompt cache trials that require zero cached tokens | **WIP** |
 | Warmup and measured batches for each prompt | **WIP** |
 | Median and 95th percentile chat latency | **WIP** |
 | Sampling controls and recorded model load settings | **WIP** |

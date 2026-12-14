@@ -51,6 +51,37 @@ final class BenchEndTokenTests: XCTestCase {
     expect(try loadBenchConfig(fromJSON: Data(invalid.utf8))).to(throwError())
   }
 
+  func testColdTrialsIsolateEachRequestAndRequireAReportedCacheMiss() throws {
+    let json = """
+      {"prompts_dir":"/p","results_dir":"/r","models":[{"id":"tiny"}],
+       "variants":[{"name":"cold","prompt_glob":"*.txt","cold_prompt_cache":true}]}
+      """
+    let config = try loadBenchConfig(fromJSON: Data(json.utf8))
+    let model = try XCTUnwrap(config.models.first)
+    let variant = try XCTUnwrap(config.variants.first)
+    let first = try request(model, variant: variant)
+    let second = try request(model, variant: variant)
+    let salt = try XCTUnwrap(first["cache_salt"])
+    let next = try XCTUnwrap(second["cache_salt"])
+    expect(salt) != next
+    let normal = try request(model, variant: BenchVariant(name: "normal", promptGlob: "*"))
+    expect(normal["cache_salt"]) == nil
+
+    func finish(_ details: String) throws -> Int? {
+      var stream = BenchChatStream(coldPromptCache: true)
+      let reply = #"data: {"choices":[{"delta":{"content":"A"},"finish_reason":"stop"}]}"#
+      let usage = """
+        data: {"usage":{"prompt_tokens":2,"completion_tokens":1,"prompt_tokens_details":\(details)}}
+        """
+      _ = try stream.consume(reply, elapsed: 0)
+      _ = try stream.consume(usage, elapsed: 1)
+      return try stream.consume("data: [DONE]", elapsed: 1)?.metrics.cachedTokens
+    }
+    expect(try finish(#"{"cached_tokens":0}"#)) == 0
+    expect(try finish(#"{"cached_tokens":1}"#)).to(throwError())
+    expect(try finish("{}")).to(throwError())
+  }
+
   func testChatSendsExplicitSamplingAndThinkingWithoutInventingDefaults() throws {
     let model = BenchModelSpec(id: "tiny")
     let variant = BenchVariant(
@@ -97,12 +128,14 @@ final class BenchEndTokenTests: XCTestCase {
       prompt_glob = "*.txt"
       max_tokens = 64
       ignore_eos = true
+      cold_prompt_cache = true
       """
     let config = try loadBenchConfig(fromTOMLText: toml)
     let variant = try XCTUnwrap(config.variants.first)
     let chat = try request(XCTUnwrap(config.models.first), variant: variant)
     expect(chat["max_tokens"]) == .int(64)
     expect(chat["ignore_eos"]) == .bool(true)
+    expect(chat["cache_salt"]) != nil
     let invalid = toml.replacingOccurrences(of: "true", with: #""true""#)
     expect(try loadBenchConfig(fromTOMLText: invalid)).to(throwError())
   }
@@ -140,6 +173,19 @@ final class BenchEndTokenTests: XCTestCase {
     let backend = try await BrokerBenchBackend(reference: .omlx, port: 8_080, session: session)
     let model = BenchModelSpec(id: "tiny")
     try backend.loadIfNeeded(model)
+    let variant = BenchVariant(name: "cold", promptGlob: "*", promptCache: .cold)
+    let chat = try backend.chatRequest(
+      model: model, variant: variant, systemPrompt: "", userContent: "A", timeout: 1)
+    let fields = try JSONDecoder().decode(Fields.self, from: XCTUnwrap(chat.httpBody))
+    expect(fields["cache_salt"]) == nil
+    expect(chat.value(forHTTPHeaderField: "X-oMLX-Cache-Store")) == "off"
+    let standard = try backend.chatRequest(
+      model: model,
+      variant: BenchVariant(name: "normal", promptGlob: "*"),
+      systemPrompt: "",
+      userContent: "A",
+      timeout: 1)
+    expect(standard.value(forHTTPHeaderField: "X-oMLX-Cache-Store")) == nil
     backend.unload(model)
     expect(try backend.loadIfNeeded(BenchModelSpec(id: "Tiny"))).to(throwError())
   }

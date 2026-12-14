@@ -186,10 +186,12 @@ struct BenchChatStream {
   private let loadConfig: [String: JSONValue]?
   private let requestedSampling: [String: JSONValue]?
   private let endToken: BenchVariant.EndToken?
+  private let coldPromptCache: Bool
   private let reference: (engine: BrokerBenchBackend.ReferenceEngine, model: String)?
 
   init(
     endToken: BenchVariant.EndToken? = nil,
+    coldPromptCache: Bool = false,
     reference: (engine: BrokerBenchBackend.ReferenceEngine, model: String)? = nil,
     loadTimeSeconds: TimeInterval? = nil,
     loadConfig: [String: JSONValue]? = nil,
@@ -199,6 +201,7 @@ struct BenchChatStream {
     self.loadConfig = loadConfig
     self.requestedSampling = requestedSampling
     self.endToken = endToken
+    self.coldPromptCache = coldPromptCache
     self.reference = reference
   }
 
@@ -258,13 +261,18 @@ struct BenchChatStream {
     guard let usage else {
       throw BrokerError.invalidStream("The chat stream omitted prompt or completion token counts.")
     }
+    let cached = try usage.cachedTokenCount()
+    if coldPromptCache, cached != 0 {
+      throw BrokerError.invalidStream(
+        "Cold trials require the server to report zero cached prompt tokens.")
+    }
     let metrics = BenchChatMetrics(
       elapsedSeconds: elapsed,
       firstTokenSeconds: firstToken,
       lastTokenSeconds: lastToken,
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
-      cachedTokens: try usage.cachedTokenCount(),
+      cachedTokens: cached,
       dflash: usage.dflash,
       requestedIgnoreEos: endToken,
       outputGaps: outputGaps,

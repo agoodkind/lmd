@@ -193,6 +193,8 @@ Add `--measure-device` to sample host memory, power, temperature, thermal state 
 
 To benchmark an existing local oMLX or Splash server, select the same model ID in the configuration and start the server with that model. Run `lmd bench run "$CONFIG" --engine omlx --port "$PORT"` or select `--engine splash`. LMD checks the model catalog and leaves the server’s loaded models alone. Each engine uses a separate results directory. Compare runs only when the checkpoint, quantization, prompt, context limit and sampling settings match.
 
+Set `cold_prompt_cache` to `true` in a variant to measure requests without prompt reuse. LMD assigns each broker request a unique cache salt. For oMLX, LMD disables new cache entries with `X-oMLX-Cache-Store: off`. Start oMLX with an empty cache because it still checks existing entries. Disable prompt reuse on the Splash server. The benchmark rejects a response if the server omits the cached token count or reports a cache hit. This setting does not unload weights or clear the operating system’s file cache.
+
 To compare runs at a fixed output length, set `ignore_eos` to `true` and specify `max_tokens` in a JSON or TOML variant. Use a separate variant with `ignore_eos` set to `false` for a control. Compare `benchmark.requested_ignore_eos` with the actual `benchmark.completion_tokens` in each result.
 
 Set `temperature`, `top_p`, `top_k` and `seed` in each variant to compare sampling settings across engines. For DFlash2, compare accepted and proposed token counts alongside draft, verification and rollback times. The `draft_ms`, `verify_ms` and `replay_ms` fields use milliseconds.
