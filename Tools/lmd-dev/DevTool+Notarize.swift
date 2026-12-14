@@ -51,12 +51,19 @@ extension DevTool {
 
   func releaseCI(distDirectory: String = "dist") throws {
     Output.debug("releaseCI distDirectory=\(distDirectory)")
+    let expectedVersion = try environment.required("RELEASE_TAG")
     if hasCurrentReleaseBuild() {
       try writeLine("  release: reusing current Release build")
     } else {
       try build(configuration: "Release")
     }
     try signCI()
+    let cli = releaseBuildDirectory().appendingPathComponent("lmd")
+    let version = try runCapturedStdout(cli.path, ["--version"]).output
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard version == expectedVersion else {
+      throw ToolError.failure("lmd --version reported \(version), expected \(expectedVersion)")
+    }
     let zipPath = try notarize(mode: .ci)
     let destinationDirectory = URL(
       fileURLWithPath: distDirectory, relativeTo: repoRoot
