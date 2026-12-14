@@ -32,6 +32,14 @@ final class BrokerProtocolTests: XCTestCase {
     }
     expect(try arguments(#"{"model":"tiny","chat":{"speculation":"mtp"}}"#)) == ["--mtp"]
     expect(try arguments(#"{"model":"tiny","chat":{"turbo_kv":true}}"#)) == ["--turbo-kv"]
+    for bits in ["2", "2.5", "3", "3.5", "4", "6", "8"] {
+      let request = #"{"model":"tiny","chat":{"turbo_kv_bits":\#(bits)}}"#
+      expect(try arguments(request)) == ["--turbo-kv-bits", bits]
+    }
+    let invalid = #"{"model":"tiny","chat":{"turbo_kv_bits":2.25}}"#
+    expect(try arguments(invalid)).to(throwError())
+    let window = #"{"model":"tiny","context_length":512,"chat":{"turbo_kv_bits":2.5}}"#
+    expect(try arguments(window)).to(throwError())
     expect(try arguments(#"{"model":"tiny","chat":{"preemption":true,"parallel":2}}"#)) == [
       "--preemption", "--parallel", "2",
     ]

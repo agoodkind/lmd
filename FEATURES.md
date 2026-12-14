@@ -154,7 +154,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Active attention state storage on SSD | **WIP** |
 | BF16 and INT8 attention caches | **WIP** |
 | NVFP4 attention caches | **WIP** |
-| TurboQuant at 2, 2.5, 3, 3.5, 4, 6 and 8 bits | **WIP** |
+| TurboQuant at 2, 2.5, 3, 3.5, 4, 6 and 8 bits with `--turbo-kv-bits` | **WIP** |
 | FP32 and BF16 active recurrent state | **WIP** |
 | Exact and INT8 saved recurrent state | **WIP** |
 | Compressed snapshot persistence and restoration | **WIP** |

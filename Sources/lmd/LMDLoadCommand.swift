@@ -59,6 +59,12 @@ struct LMDLoadCommand: ParsableCommand {
   var turboKV = false
 
   @Option(
+    name: .customLong("turbo-kv-bits"),
+    help: "Set TurboQuant precision to 2, 2.5, 3, 3.5, 4, 6 or 8 bits.",
+    transform: LMDLoadCommand.parseTurboPrecision)
+  var turboPrecision: ChatLoadOptions.TurboPrecision?
+
+  @Option(
     name: .customLong("prompt-cache-disk-mb"),
     help: "Disk cache per model in MiB. Zero disables it.")
   var promptCacheDiskMB: Int?
@@ -110,6 +116,13 @@ struct LMDLoadCommand: ParsableCommand {
     transform: LMDLoadCommand.parseEffort)
   var reasoningEffort: ReasoningEffort?
 
+  private static func parseTurboPrecision(_ value: String) throws -> ChatLoadOptions.TurboPrecision
+  {
+    guard let bits = Double(value), let precision = ChatLoadOptions.TurboPrecision(rawValue: bits)
+    else { throw ValidationError("Choose 2, 2.5, 3, 3.5, 4, 6 or 8 bits for TurboQuant.") }
+    return precision
+  }
+
   private static func parseEffort(_ value: String) throws -> ReasoningEffort {
     guard let effort = ReasoningEffort(rawValue: value) else {
       throw ValidationError(
@@ -145,6 +158,7 @@ struct LMDLoadCommand: ParsableCommand {
       speculation: speculation,
       streamExperts: streamExperts,
       turboKV: turboKV,
+      turboKVBits: turboPrecision,
       promptCacheDiskMB: promptCacheDiskMB,
       promptCacheEntries: promptCacheEntries,
       prefillSize: prefillSize,

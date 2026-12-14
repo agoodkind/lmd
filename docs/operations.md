@@ -173,7 +173,7 @@ For dense Qwen2, Qwen3 or Llama text checkpoints, run `lmd load "$MODEL" --spec-
 
 SpecPrefill scores the uncached conversation after the initial system and developer instructions. It requires more than 8,192 tokens to score and room for eight additional positions in the scoring model. Shorter prompts and inputs beyond the scorer’s capacity use ordinary prompt processing. Check `timings.specprefill_skipped_n` for the number of tokens the target omitted. Sparse processing can change the answer. LMD does not save sparse attention state for later requests.
 
-For ordinary text generation, use `--turbo-kv` to compress eligible cache layers after 8,192 tokens. Omit the context cap, speculation and Core ML prefill. For a model with a vision projector, also select `--language-only`.
+For ordinary text generation, use `--turbo-kv` for three bits or select 2, 2.5, 3, 3.5, 4, 6 or 8 with `--turbo-kv-bits`. SwiftLM compresses eligible cache layers after 8,192 tokens. Fractional widths use the lower bit count for keys and the higher count for values. Boundary layers use eight-bit affine quantization. Omit the context cap, speculation and Core ML prefill. For a model with a vision projector, also select `--language-only`. Omit TurboQuant for Qwen4 models that require uncompressed indexer history.
 
 Run `lmd load "$MODEL" --dflash2 --parallel 2` to let two requests share draft generation and target verification. Set `--prefill-size` to control how many prompt tokens each request processes per step. The `usage.dflash` object in each chat response reports how many draft tokens the target accepted and how long verification took.
 

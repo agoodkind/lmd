@@ -104,7 +104,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       throw EstimationError.invalid(
         "Use nonnegative weight sizes and positive token and slot counts.")
     }
-    let target = try Model.read(metadata)
+    let target = try Model.read(metadata, options: options)
     let dflash = options?.speculation == .dflash2
     let sparse = options?.prefillBackend == .specPrefill
     let bits = try target.precision(
@@ -160,15 +160,6 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
 // MARK: - Model configuration
 
 extension ChatMemoryEstimate {
-  private struct Discriminator: Decodable {
-    let modelType: String
-  }
-
-  private struct Envelope: Decodable {
-    let architectures: [String]?
-    let textConfig: Model?
-  }
-
   struct Model: Decodable {
     let modelType: String
     var dtype: String?
@@ -206,58 +197,6 @@ extension ChatMemoryEstimate {
 
     struct Drafter: Decodable {
       let targetLayerIds: [Int64]
-    }
-
-    private static let qwen35 = [
-      "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
-      "qwen3_8", "qwen3_8_text", "qwen3_8_moe", "qwen3_8_moe_text",
-    ]
-
-    static func read(_ data: Data, dflash: Bool = false) throws -> Model {
-      let decoder = JSONDecoder()
-      decoder.keyDecodingStrategy = .convertFromSnakeCase
-      var isQwen35Root = false
-      do {
-        let root = try decoder.decode(Discriminator.self, from: data)
-        isQwen35Root = qwen35.contains(root.modelType)
-        let supported = ["llama", "qwen2", "qwen3", "qwen4_moe", "qwen4_moe_text"] + qwen35
-        guard supported.contains(root.modelType) else {
-          throw EstimationError.unsupported(root.modelType)
-        }
-        let envelope = try decoder.decode(Envelope.self, from: data)
-        if dflash, envelope.architectures?.contains("DFlash2DraftModel") != true {
-          throw EstimationError.unsupported("Expected a DFlash2DraftModel draft checkpoint.")
-        }
-        let model = try envelope.textConfig ?? decoder.decode(Model.self, from: data)
-        guard supported.contains(model.modelType), !dflash || !model.isQwen35 else {
-          throw EstimationError.unsupported(model.modelType)
-        }
-        try model.validate()
-        if dflash, model.dflashConfig == nil {
-          throw EstimationError.invalid("DFlash2 requires dflash_config.")
-        }
-        return model
-      } catch DecodingError.keyNotFound where isQwen35Root {
-        throw EstimationError.unsupported("Incomplete Qwen3.5 text dimensions.")
-      } catch let error as DecodingError {
-        throw EstimationError.invalid("Cannot decode model metadata. \(error)")
-      }
-    }
-
-    private func validate() throws {
-      if isQwen35, numKeyValueHeads == nil {
-        throw EstimationError.unsupported("Missing Qwen3.5 KV head count.")
-      }
-      guard numAttentionHeads > 0, heads > 0 else {
-        throw EstimationError.invalid("Attention and KV head counts must be positive.")
-      }
-      guard hiddenSize > 0, numHiddenLayers > 0, vocabSize > 0, dimension > 0,
-        numAttentionHeads.isMultiple(of: heads), (intermediateSize ?? 1) > 0,
-        (hcCount ?? 1) > 0, headDim != nil || hiddenSize.isMultiple(of: numAttentionHeads)
-      else {
-        throw EstimationError.invalid(
-          "Check the layer count, attention heads and model dimensions.")
-      }
     }
 
     var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
