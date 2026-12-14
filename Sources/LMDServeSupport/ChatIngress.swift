@@ -709,7 +709,7 @@ private struct ChatCompletionChunk: Encodable {
   }
 }
 
-public func encodeSSEData<T: Encodable>(_ value: T) throws -> Data {
+func encodeSSEData<T: Encodable>(_ value: T) throws -> Data {
   let payload = try JSONEncoder().encode(value)
   var data = Data("data: ".utf8)
   data.append(payload)

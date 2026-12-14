@@ -64,12 +64,27 @@ private func recognizeUpload(_ recording: AudioTranscription.Input, io: Realtime
   guard !recording.diarize else {
     throw Failure.invalid("Use a nonstreaming request for speaker identification.")
   }
-  // Cancel the file analyzer on disconnect so transcribeAudio removes the private recording.
+  // The broker closes the command pipe even if SIGTERM arrives before dispatch registers it.
   signal(SIGTERM, SIG_IGN)
   let task = Task {
-    _ = try await transcribeAudio(recording) { segment in
-      try await io.write(RealtimeSpeech.Event.delta(segment))
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      defer { group.cancelAll() }
+      group.addTask {
+        if try await io.read(RealtimeSpeech.Command.self) != nil {
+          throw Failure.invalid("Send only one recording per transcription session.")
+        }
+        throw CancellationError()
+      }
+      group.addTask {
+        try Task.checkCancellation()
+        _ = try await transcribeAudio(recording) { segment in
+          try await io.write(RealtimeSpeech.Event.delta(segment))
+        }
+      }
+      // Only transcription can succeed. Wait for both tasks to finish before sending done.
+      _ = try await group.next()
     }
+    try Task.checkCancellation()
   }
   let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
   source.setEventHandler { task.cancel() }

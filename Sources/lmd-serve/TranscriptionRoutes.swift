@@ -7,7 +7,6 @@
 //
 
 import AppLogger
-import AsyncAlgorithms
 import Foundation
 import Hummingbird
 import LMDServeSupport
@@ -21,19 +20,19 @@ func registerTranscriptionRoutes(on router: Router<BasicRequestContext>) {
     let interval = signposter.beginInterval("speech.transcribe", id: signposter.makeSignpostID())
     defer { signposter.endInterval("speech.transcribe", interval) }
     do {
-      return try await request.body.consumeWithCancellationOnInboundClose { stream in
-        let body = try await collectAudioUpload(stream)
-        let upload = try AudioTranscription.parse(
-          contentType: request.headers[.contentType], body: body)
-        if upload.streaming { return try await streamTranscription(upload.input) }
-        let reply = try await AudioTranscription.handle(upload) { input in
-          try await invokeSpeechHost(input)
+      return try await TranscriptionStream.response { send in
+        try await request.body.consumeWithCancellationOnInboundClose { stream in
+          let body = try await collectAudioUpload(stream)
+          let upload = try AudioTranscription.parse(
+            contentType: request.headers[.contentType], body: body)
+          if upload.streaming {
+            try await streamTranscription(upload.input, send: send)
+            return nil
+          }
+          return try await AudioTranscription.handle(upload) { input in
+            try await invokeSpeechHost(input)
+          }
         }
-        log.notice("speech.completed")
-        return Response(
-          status: .ok,
-          headers: [.contentType: reply.contentType],
-          body: .init(byteBuffer: ByteBuffer(data: reply.body)))
       }
     } catch let failure as AudioTranscription.Failure {
       return transcriptionFailure(failure)
@@ -49,52 +48,20 @@ func registerTranscriptionRoutes(on router: Router<BasicRequestContext>) {
   }
 }
 
-private func streamTranscription(_ input: AudioTranscription.Input) async throws -> Response {
-  let frames = AsyncThrowingChannel<ByteBuffer, Error>()
-  let producer = Task {
-    do {
-      let final = try await withRealtimeHost { pipe in
-        try await pipe.write(
-          RealtimeSpeech.Command.upload(input), limit: RealtimeSpeech.uploadLimit)
-        var transcript = RealtimeSpeech.Transcript(source: .upload)
-        while let event = try await pipe.read(RealtimeSpeech.Event.self) {
-          let fields = try transcript.receive(event)
-          let frame = ByteBuffer(data: try encodeSSEData(fields))
-          if transcript.finished { return frame }
-          await frames.send(frame)
-          try Task.checkCancellation()
-        }
-        throw MediaRecognition.Failure.unavailable("The speech host closed unexpectedly.")
-      }
-      await frames.send(final)
-      frames.finish()
-      log.notice("speech.stream_finished")
-    } catch {
-      log.notice(
-        "speech.stream_interrupted kind=\(String(reflecting: type(of: error)), privacy: .public)")
-      frames.fail(error)
+private func streamTranscription(
+  _ input: AudioTranscription.Input, send: @escaping TranscriptionStream.Send
+) async throws {
+  let final = try await withRealtimeHost { pipe in
+    try await pipe.write(RealtimeSpeech.Command.upload(input), limit: RealtimeSpeech.uploadLimit)
+    var transcript = RealtimeSpeech.Transcript(source: .upload)
+    while let event = try await pipe.read(RealtimeSpeech.Event.self) {
+      let fields = try transcript.receive(event)
+      if transcript.finished { return fields }
+      try await send(fields)
     }
+    throw MediaRecognition.Failure.unavailable("The speech host closed unexpectedly.")
   }
-  let lifetime = BackendLifetimeToken {
-    producer.cancel()
-    await producer.value
-  }
-
-  // Wait for the first result before committing the HTTP status on a malformed recording.
-  var iterator = frames.makeAsyncIterator()
-  guard let first = try await iterator.next() else { throw CancellationError() }
-  let body = ResponseBody { writer in
-    defer { producer.cancel() }
-    try await writer.write(first)
-    for try await frame in frames {
-      try await writer.write(frame)
-    }
-    try await writer.finish(nil)
-    await lifetime.finish()
-  }
-  return Response(
-    status: .ok, headers: [.contentType: "text/event-stream", .cacheControl: "no-cache"], body: body
-  )
+  try await send(final)
 }
 
 private func collectAudioUpload(_ stream: RequestBody) async throws -> Data {
