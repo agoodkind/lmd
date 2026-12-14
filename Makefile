@@ -91,6 +91,18 @@ preflight clean: $(PATCH_STAMP)
 SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
 SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 
+# Make does not track CONFIG or the staged binaries as source prerequisites.
+# Ask swift-mk to check the configuration before a smoke run starts a local broker.
+ifneq ($(filter smoke video-smoke,$(MAKECMDGOALS)),)
+ifeq ($(strip $(LMD_BINARY_DIR)$(filter 1,$(LMD_SMOKE_USE_RUNNING_DAEMON))),)
+.PHONY: smoke-inputs
+$(SWIFT_MK_FRESH_RECORD): smoke-inputs
+ifeq ($(wildcard Products/Build/$(CONFIG)/lmd-serve),)
+SWIFT_MK_FRESH_FORCE := 1
+endif
+endif
+endif
+
 # Disable the SwiftPM compile cache for targets that run Periphery because
 # dead-code analysis requires fresh Swift index records.
 lint check lint-deadcode build-check: SWIFT_MK_SWIFTPM_COMPILE_CACHE_ENABLED := NO
@@ -150,10 +162,10 @@ snapshot-update:
 	@$(LMD_DEV) snapshot-update
 
 smoke:
-	@$(LMD_DEV) smoke
+	@$(LMD_DEV) smoke $(CONFIG)
 
 video-smoke:
-	@$(LMD_DEV) video-smoke
+	@$(LMD_DEV) video-smoke $(CONFIG)
 
 tui-qa:
 	@$(LMD_DEV) tui-qa $(TARGET)

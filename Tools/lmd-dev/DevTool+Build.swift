@@ -86,15 +86,6 @@ extension DevTool {
     return merged
   }
 
-  /// Build a single product binary plus the metallib. Used by smoke targets
-  /// that only need `lmd-serve`. Same hybrid rationale as `build`.
-  func buildProduct(_ product: String, configuration: String) throws {
-    try buildSwiftPackageProduct(product, configuration: configuration)
-    try buildMetallib(configuration: configuration)
-    try buildNaxAotLibraries(configuration: configuration)
-    try stageBuildArtifacts(products: [product], configuration: configuration)
-  }
-
   /// SwiftPM build of every product. Outputs land at
   /// `.build/<configuration>/<product>` (configuration is lower-cased per
   /// SwiftPM's convention: `debug`, `release`).
@@ -102,19 +93,6 @@ extension DevTool {
     Output.debug("buildSwiftPackage configuration=\(configuration)")
     try runSwiftMk(
       ["toolchain", "swiftpm", "build", "--configuration", configuration],
-      environment: swiftPackageEnvironment())
-  }
-
-  /// SwiftPM build of one product. Faster than `buildSwiftPackage` when the
-  /// caller only needs a single binary.
-  func buildSwiftPackageProduct(_ product: String, configuration: String) throws {
-    Output.debug("buildSwiftPackageProduct product=\(product) configuration=\(configuration)")
-    try runSwiftMk(
-      [
-        "toolchain", "swiftpm", "build",
-        "--configuration", configuration,
-        "--product", product,
-      ],
       environment: swiftPackageEnvironment())
   }
 
