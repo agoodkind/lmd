@@ -55,6 +55,17 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(help: "Read selected Qwen4 MoE experts from a local safetensors checkpoint.")
   var streamExperts = false
 
+  @Option(
+    name: .customLong("kv-bits"),
+    help: "Use 4 or 8 bits for affine attention caches.",
+    transform: LMDLoadCommand.parseAffineBits)
+  var kvBits: ChatLoadOptions.AffineBits?
+
+  @Option(
+    help: "Save recurrent state on disk as exact or int8.",
+    transform: LMDLoadCommand.parseSnapshot)
+  var recurrentSnapshot: ChatLoadOptions.RecurrentSnapshot?
+
   @Flag(name: .customLong("turbo-kv"), help: "Compress eligible text caches with TurboQuant.")
   var turboKV = false
 
@@ -116,6 +127,20 @@ struct LMDLoadCommand: ParsableCommand {
     transform: LMDLoadCommand.parseEffort)
   var reasoningEffort: ReasoningEffort?
 
+  private static func parseAffineBits(_ value: String) throws -> ChatLoadOptions.AffineBits {
+    guard let bits = Int(value), let precision = ChatLoadOptions.AffineBits(rawValue: bits) else {
+      throw ValidationError("Choose 4 or 8 for --kv-bits.")
+    }
+    return precision
+  }
+
+  private static func parseSnapshot(_ value: String) throws -> ChatLoadOptions.RecurrentSnapshot {
+    guard let format = ChatLoadOptions.RecurrentSnapshot(rawValue: value) else {
+      throw ValidationError("Choose exact or int8 for --recurrent-snapshot.")
+    }
+    return format
+  }
+
   private static func parseTurboPrecision(_ value: String) throws -> ChatLoadOptions.TurboPrecision
   {
     guard let bits = Double(value), let precision = ChatLoadOptions.TurboPrecision(rawValue: bits)
@@ -159,6 +184,8 @@ struct LMDLoadCommand: ParsableCommand {
       streamExperts: streamExperts,
       turboKV: turboKV,
       turboKVBits: turboPrecision,
+      kvBits: kvBits,
+      recurrentSnapshot: recurrentSnapshot,
       promptCacheDiskMB: promptCacheDiskMB,
       promptCacheEntries: promptCacheEntries,
       prefillSize: prefillSize,

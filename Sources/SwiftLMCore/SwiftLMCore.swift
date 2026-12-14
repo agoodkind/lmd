@@ -32,6 +32,16 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case mlx
   }
 
+  public enum AffineBits: Int, Codable, Sendable {
+    case four = 4
+    case eight = 8
+  }
+
+  public enum RecurrentSnapshot: String, Codable, Sendable {
+    case exact
+    case int8
+  }
+
   public enum TurboPrecision: Double, Codable, Sendable {
     case two = 2
     case twoAndHalf = 2.5
@@ -56,6 +66,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public let streamExperts: Bool
   public let turboKV: Bool
   public let turboKVBits: TurboPrecision?
+  public let kvBits: AffineBits?
+  public let recurrentSnapshot: RecurrentSnapshot?
   public let promptCacheDiskMB: Int?
   public let promptCacheEntries: Int?
   public let prefillSize: Int?
@@ -74,6 +86,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     streamExperts: Bool = false,
     turboKV: Bool = false,
     turboKVBits: TurboPrecision? = nil,
+    kvBits: AffineBits? = nil,
+    recurrentSnapshot: RecurrentSnapshot? = nil,
     promptCacheDiskMB: Int? = nil,
     promptCacheEntries: Int? = nil,
     prefillSize: Int? = nil,
@@ -91,6 +105,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     self.streamExperts = streamExperts
     self.turboKV = turboKV || turboKVBits != nil
     self.turboKVBits = turboKVBits
+    self.kvBits = kvBits
+    self.recurrentSnapshot = recurrentSnapshot
     self.promptCacheDiskMB = promptCacheDiskMB
     self.promptCacheEntries = promptCacheEntries
     self.prefillSize = prefillSize
@@ -111,6 +127,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case streamExperts = "stream_experts"
     case turboKV = "turbo_kv"
     case turboKVBits = "turbo_kv_bits"
+    case kvBits = "kv_bits"
+    case recurrentSnapshot = "recurrent_snapshot"
     case promptCacheDiskMB = "prompt_cache_disk_mb"
     case promptCacheEntries = "prompt_cache_entries"
     case prefillSize = "prefill_size"
@@ -132,6 +150,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       streamExperts: values.decodeIfPresent(Bool.self, forKey: .streamExperts) ?? false,
       turboKV: values.decodeIfPresent(Bool.self, forKey: .turboKV) ?? false,
       turboKVBits: values.decodeIfPresent(TurboPrecision.self, forKey: .turboKVBits),
+      kvBits: values.decodeIfPresent(AffineBits.self, forKey: .kvBits),
+      recurrentSnapshot: values.decodeIfPresent(RecurrentSnapshot.self, forKey: .recurrentSnapshot),
       promptCacheDiskMB: values.decodeIfPresent(Int.self, forKey: .promptCacheDiskMB),
       promptCacheEntries: values.decodeIfPresent(Int.self, forKey: .promptCacheEntries),
       prefillSize: values.decodeIfPresent(Int.self, forKey: .prefillSize),
@@ -185,6 +205,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     if speculation == .mtp { arguments.append("--mtp") }
     if preemption { arguments.append("--preemption") }
     if streamExperts { arguments.append("--stream-experts") }
+    if let kvBits { arguments += ["--kv-bits", String(kvBits.rawValue)] }
+    if let recurrentSnapshot { arguments += ["--recurrent-snapshot", recurrentSnapshot.rawValue] }
     if let turboKVBits {
       arguments += ["--turbo-kv-bits", turboKVBits.argument]
     } else if turboKV {

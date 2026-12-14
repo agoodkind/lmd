@@ -59,6 +59,7 @@ final class AdapterSamplingTests: XCTestCase {
   func testBothAdaptersForwardSamplingAndProgressAlongsideReasoning() async throws {
     let options: Fields = [
       "stream": .bool(true), "return_progress": .bool(true), "ignore_eos": .bool(true),
+      "kv_bits": .int(4),
       "temperature": .double(0.75), "top_p": .double(0.9), "min_p": .double(0.2),
       "top_k": .int(-1), "seed": .int(-42), "repetition_penalty": .double(1.5),
       "presence_penalty": .double(-0.5), "frequency_penalty": .double(0.25),
@@ -104,7 +105,7 @@ final class AdapterSamplingTests: XCTestCase {
     let invalid: [(String, JSONValue)] = [
       ("return_progress", .bool(true)), ("return_progress", .string("true")),
       ("stream", .int(1)), ("ignore_eos", .int(1)), ("ignore_eos", .null),
-      ("normalize_greedy", .int(1)),
+      ("normalize_greedy", .int(1)), ("kv_bits", .int(3)), ("kv_bits", .string("8")),
       ("temperature", .double(-0.5)), ("temperature", .int(3)), ("top_p", .int(0)),
       ("top_p", .double(1.1)), ("top_k", .double(1.5)), ("top_k", .int(-2)),
       ("min_p", .double(1.1)), ("min_p", .bool(false)), ("presence_penalty", .int(-3)),

@@ -1,0 +1,495 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -677,5 +677,8 @@
+     @Option(name: .customLong("prompt-cache-disk-mb"), help: "Keep up to this many MiB of prompt state per model on disk. Zero disables persistence.")
+     var promptCacheDiskMB: Int = 0
+
++    @Option(name: .long, help: "Save recurrent state in disk prompt snapshots as exact or int8.")
++    var recurrentSnapshot: RecurrentSnapshot = .exact
++
+     @Flag(name: .long, help: "Enable thinking/reasoning mode (Qwen3.5 etc). Default: disabled")
+     var thinking: Bool = false
+@@ -923,6 +926,11 @@
+         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
+             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
+         }
++        if recurrentSnapshot == .int8 {
++            guard promptCacheDiskMB > 0, !mtp, !turboKV, kvBits == nil, !audio else {
++                throw ValidationError("INT8 recurrent snapshots require a positive --prompt-cache-disk-mb without MTP, KV compression or audio.")
++            }
++        }
+         if let thinkingBudget, thinkingBudget < 0 {
+             throw ValidationError("--thinking-budget must be 0 or more.")
+         }
+@@ -1237,7 +1245,7 @@
+         phase = .mainModelLoad
+         if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
+             guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
+-                  adapter == nil, kvBits == nil else {
++                  adapter == nil, kvBits == nil, recurrentSnapshot == .exact else {
+                 throw ValidationError("Use text-only encoder reranking without generation options.")
+             }
+             let reranker = try await RerankerModelFactory.shared.loadContainer(
+@@ -1315,7 +1323,7 @@
+         let loadedAsVision = isVision
+         if let decision = try await ScoringRoutes.Backend.decision(in: container) {
+             guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
+-                  !turboKV, kvBits == nil, !streamExperts else {
++                  !turboKV, kvBits == nil, !streamExperts, recurrentSnapshot == .exact else {
+                 throw ValidationError("Use decision models without generation options or adapters.")
+             }
+             tracker.finish()
+@@ -1423,7 +1431,8 @@
+         var cacheExecution = PromptCacheDisk.Execution(
+             vision: loadedAsVision, streamExperts: streamExperts,
+             adapterDigest: loadedAdapter,
+-            coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) })
++            coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) },
++            recurrentSnapshot: recurrentSnapshot)
+         if self.dflash {
+             let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
+             dflashModel = draft
+@@ -1615,9 +1624,17 @@
+             guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
+                 throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
+             }
+-            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
+-                                       budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
+-        } else {
++            if recurrentSnapshot == .int8 {
++                try await container.perform { context in
++                    try RecurrentSnapshot.int8.validate(model: context.model)
++                }
++            }
++            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
++                                       budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
++        } else {
++            guard recurrentSnapshot == .exact else {
++                throw ValidationError("This execution mode cannot save recurrent prompt snapshots on disk.")
++            }
+             disk = nil
+         }
+         let promptCache = PromptCache(maxEntries: config.promptCacheEntries, disk: disk)
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+--- a/Sources/SwiftLM/PromptCacheDisk.swift
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -14,6 +14,7 @@
+     let directory: URL
+     private let fingerprint: String
+     private let budget: Int64
++    private let recurrentSnapshot: RecurrentSnapshot
+
+     private enum Recurrent: String {
+         case mamba
+@@ -72,5 +73,15 @@
+         var replyStart: Int?
+         // Missing in the original single-file format.
+         var blocks: [String]?
++        var recurrentLayout: RecurrentSnapshot.Layout?
++
++        // Slot one is the delta state. Keep convolution histories, token IDs and attention tensors exact.
++        var recurrentKeys: [String] {
++            classes.indices.flatMap { index -> [String] in
++                guard Recurrent(rawValue: classes[index]) != nil else { return [] }
++                let key = "\(index).1"
++                return [key] + checkpoints.map { "\($0).\(key)" }
++            }
++        }
+
+         var requiresFeatures: Bool { saltDigest?.hasPrefix("dflash2:") == true }
+@@ -181,6 +192,7 @@
+         var adapterDigest: String?
+         var coreMLPrefill: URL?
+         var dflash: (weights: URL, blockSize: Int)?
++        var recurrentSnapshot: RecurrentSnapshot = .exact
+     }
+
+     init(model: URL, contextSize: Int?, budget: Int64, execution: Execution = .init(),
+@@ -189,6 +201,7 @@
+         let name = Self.digest(Data(path.path.utf8))
+         directory = root.appendingPathComponent(name)
+         self.budget = budget
++        recurrentSnapshot = execution.recurrentSnapshot
+         fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
+         try FileManager.default.createDirectory(
+             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+@@ -245,6 +258,9 @@
+             let weights = ["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased())
+             try appendRevision(file, hashContents: !weights)
+         }
++        if let codec = execution.recurrentSnapshot.codec {
++            identity += ["recurrent", codec]
++        }
+         if let digest = execution.adapterDigest {
+             identity += ["lora", digest]
+         }
+@@ -386,8 +402,11 @@
+                 }
+             }
+         }
+-        guard arrays.values.reduce(Int64(0), { $0 + Int64($1.nbytes) }) < budget else { return }
+-        do {
++        do {
++            if recurrentSnapshot == .int8 {
++                record.recurrentLayout = try recurrentSnapshot.encode(&arrays, keys: record.recurrentKeys)
++            }
++            guard arrays.values.reduce(Int64(0), { $0 + Int64($1.nbytes) }) < budget else { return }
+             if state.features == nil, canShare(state, classes: classes) {
+                 arrays = try split(state, record: &record)
+             }
+@@ -544,7 +563,13 @@
+         let data = try Data(contentsOf: url, options: .alwaysMapped)
+         guard Self.digest(data) == url.deletingPathExtension().lastPathComponent,
+               record.metadata.count == cache.count else { throw StoreError.invalidSnapshot }
+-        var arrays = try MLX.loadArrays(url: url)
++        guard record.recurrentLayout?.codec == recurrentSnapshot.codec else {
++            throw StoreError.invalidSnapshot
++        }
++        var arrays = try MLX.loadArrays(url: url)
++        if let layout = record.recurrentLayout {
++            try layout.restore(&arrays, keys: record.recurrentKeys)
++        }
+         let features = arrays.removeValue(forKey: "features")
+         guard record.acceptsFeatures(features) else { throw StoreError.invalidSnapshot }
+         if let blocks = record.blocks {
+diff --git a/Sources/SwiftLM/RecurrentSnapshot.swift b/Sources/SwiftLM/RecurrentSnapshot.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SwiftLM/RecurrentSnapshot.swift
+@@ -0,0 +1,92 @@
++//
++//  RecurrentSnapshot.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//  Copyright © 2026, all rights reserved.
++//
++
++import ArgumentParser
++import MLX
++import MLXLLM
++import MLXLMCommon
++
++enum RecurrentSnapshot: String, ExpressibleByArgument, Sendable {
++    case exact
++    case int8
++
++    // Legacy snapshots have neither a format tag nor a precision component in their fingerprint.
++    var codec: String? { self == .int8 ? "int8_rowwise_last_axis_v1" : nil }
++
++    func validate(model: any LanguageModel) throws {
++        guard self == .int8 else { return }
++        let cache = try model.newCache(parameters: nil)
++        if model is Qwen4MoEModel, Qwen4PromptState(cache) != nil { return }
++
++        // Jamba also creates MambaCache entries, but its second slot has three dimensions.
++        let gatedDelta = model is Qwen35Model || model is Qwen35TextModel || isQwenHybridVLM(model)
++        guard gatedDelta, cache.contains(where: { type(of: $0) == MambaCache.self }),
++              cache.allSatisfy({
++                  type(of: $0) == MambaCache.self || type(of: $0) == KVCacheSimple.self
++                      || type(of: $0) == RotatingKVCache.self
++              }) else {
++            throw ValidationError("INT8 recurrent snapshots require Qwen3.5 or Qwen4 MoE gated delta state.")
++        }
++    }
++
++    private enum Invalid: Error { case geometry, values }
++
++    struct Layout: Codable {
++        let codec: String
++        let shapes: [String: [Int]]
++
++        func restore(_ arrays: inout [String: MLXArray], keys: [String]) throws {
++            guard !keys.isEmpty, keys.count == shapes.count else { throw Invalid.geometry }
++            var checks: [MLXArray] = []
++            for key in keys {
++                guard let shape = shapes[key], RecurrentSnapshot.valid(shape),
++                      let codes = arrays[key], codes.dtype == .int8, codes.shape == shape,
++                      let scale = arrays.removeValue(forKey: key + ".scale"),
++                      scale.dtype == .float32, scale.shape == Array(shape.dropLast()) + [1]
++                else { throw Invalid.geometry }
++                let values = codes.asType(.float32)
++                let decoded = values * scale
++                checks.append(all(values .>= Float(-127)))
++                checks.append(all(isFinite(scale) & (scale .> Float.zero)))
++                checks.append(all(isFinite(decoded)))
++                arrays[key] = decoded
++            }
++            try RecurrentSnapshot.validate(checks)
++        }
++    }
++
++    private static func valid(_ shape: [Int]) -> Bool {
++        shape.count == 4 && shape.first == 1 && shape.allSatisfy { $0 > 0 }
++    }
++
++    private static func validate(_ checks: [MLXArray]) throws {
++        let valid = all(stacked(checks))
++        try checkedEval(valid)
++        guard valid.item(Bool.self) else { throw Invalid.values }
++    }
++
++    func encode(_ arrays: inout [String: MLXArray], keys: [String]) throws -> Layout {
++        guard let codec, !keys.isEmpty else { throw Invalid.geometry }
++        var shapes: [String: [Int]] = [:]
++        var checks: [MLXArray] = []
++        for key in keys {
++            guard let state = arrays[key], state.dtype == .float32, Self.valid(state.shape) else {
++                throw Invalid.geometry
++            }
++            shapes[key] = state.shape
++            let peak = abs(state).max(axis: -1, keepDims: true)
++            let scale = maximum(peak / Float(127), Float(1e-12))
++            checks.append(all(isFinite(state)))
++            checks.append(all(isFinite(scale) & (scale .> Float.zero)))
++            arrays[key] = clip((state / scale).round(), min: Float(-127), max: Float(127)).asType(.int8)
++            arrays[key + ".scale"] = scale
++        }
++        try Self.validate(checks)
++        return Layout(codec: codec, shapes: shapes)
++    }
++}
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+--- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -1,10 +1,12 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
+
+ import ArgumentParser
+-import Foundation
+-import MLX
+-import MLXLLM
+-import MLXLMCommon
++import CryptoKit
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXVLM
+ import XCTest
+
+ @testable import SwiftLM
+@@ -582,6 +584,211 @@
+         }
+     }
+
++    func testRecurrentSnapshotOptionRequiresCompatibleDiskCaching() throws {
++        let model = ["--model", "tiny"]
++        let disk = ["--prompt-cache-disk-mb", "2"]
++        let compressed = ["--recurrent-snapshot", "int8"]
++        XCTAssertEqual(try MLXServer.parse(model).recurrentSnapshot, .exact)
++        XCTAssertEqual(try MLXServer.parse(model + disk + ["--recurrent-snapshot", "exact"]).recurrentSnapshot, .exact)
++        XCTAssertEqual(try MLXServer.parse(model + disk + compressed).recurrentSnapshot, .int8)
++        XCTAssertThrowsError(try MLXServer.parse(model + compressed))
++        XCTAssertThrowsError(try MLXServer.parse(model + disk + ["--recurrent-snapshot", "int4"]))
++        XCTAssertThrowsError(try MLXServer.parse(model + disk + compressed + ["--kv-bits", "8"]))
++        for flag in ["--mtp", "--audio", "--turbo-kv"] {
++            XCTAssertThrowsError(try MLXServer.parse(model + disk + compressed + [flag]))
++        }
++    }
++
++    func testINT8RejectsJambaDespiteItsMambaCache() throws {
++        let data = Data("""
++            {"model_type":"jamba","hidden_size":8,"intermediate_size":16,
++             "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
++             "attn_layer_offset":1,"attn_layer_period":2,
++             "expert_layer_offset":1,"expert_layer_period":2,
++             "mamba_d_conv":4,"mamba_d_state":8,"mamba_expand":2,
++             "num_experts":4,"num_experts_per_tok":2,"rms_norm_eps":1e-6,
++             "max_position_embeddings":128,"vocab_size":32}
++            """.utf8)
++        let jamba = JambaModel(try JSONDecoder().decode(JambaConfiguration.self, from: data))
++        let cache = try jamba.newCache(parameters: nil)
++        XCTAssertTrue(cache[0] is MambaCache)
++        XCTAssertTrue(cache[1] is KVCacheSimple)
++        XCTAssertNoThrow(try RecurrentSnapshot.exact.validate(model: jamba))
++        XCTAssertThrowsError(try RecurrentSnapshot.int8.validate(model: jamba)) { error in
++            XCTAssertTrue(error is ValidationError)
++        }
++    }
++
++    func testINT8AcceptsQwen35TextAndVisionBackbones() throws {
++        let vision = try QwenVLMPromptCacheTests.tinyConfiguration()
++        let text = try JSONDecoder().decode(
++            MLXLLM.Qwen35Configuration.self, from: JSONEncoder().encode(vision))
++        let model = Qwen35Model(text)
++        XCTAssertNoThrow(try RecurrentSnapshot.int8.validate(model: model))
++        XCTAssertNoThrow(try RecurrentSnapshot.int8.validate(model: model.languageModel))
++        XCTAssertNoThrow(try RecurrentSnapshot.int8.validate(model: MLXVLM.Qwen35(vision)))
++    }
++
++    private func recurrentData() -> MLXArray {
++        let magnitudes: [Float] = [0, 0.001, 1, 100]
++        let samples = (0..<4096).map { index in
++            Float(index % 64 - 31) / 32 * magnitudes[(index / 64) % 4]
++        }
++        return MLXArray(samples, [1, 2, 32, 64])
++    }
++
++    private func checkReconstruction(_ loaded: MLXArray, _ original: MLXArray) {
++        XCTAssertEqual(loaded.dtype, .float32)
++        XCTAssertEqual(loaded.shape, original.shape)
++        let error = abs(loaded - original)
++        let peak = abs(original).max(axis: -1, keepDims: true)
++        XCTAssertTrue(all(error .<= (peak / Float(254) + Float(1e-6))).item(Bool.self))
++        XCTAssertGreaterThan(error.max().item(Float.self), 0)
++        let relative = ((error * error).sum() / (original * original).sum()).item(Float.self)
++        XCTAssertLessThan(relative, 0.0001)
++    }
++
++    func testINT8DiskQuotaAndCheckpointRestorationKeepLiveStateExact() async throws {
++        let model = try fixture()
++        let root = model.appendingPathComponent("cache")
++        let budget: Int64 = 16_384
++        let mode = PromptCacheDisk.Execution(recurrentSnapshot: .int8)
++        let tokens = [1, 2, 3, 4]
++        let recurrent = MambaCache()
++        let end = recurrentData()
++        let earlier = end * Float(-0.5)
++        let history = MLXArray.ones([1, 3, 8], dtype: .float16)
++        recurrent.state = [history, end]
++        let boundary = RecurrentCheckpoint(position: 2, layers: [1: [history * 3, earlier]])
++        let layers: [KVCache] = [layer(4, value: 7), recurrent]
++
++        let exact = try makeCache(model, bytes: budget)
++        await exact.save(tokens: tokens, cache: layers, allowRecurrent: true, checkpoints: [boundary])
++        let disk = try PromptCacheDisk(model: model, contextSize: nil, budget: budget, execution: mode, root: root)
++        XCTAssertEqual(try disk.usage().entries, 0)
++        let store = PromptCache(maxEntries: 1, disk: disk)
++        await store.save(tokens: tokens, cache: layers, allowRecurrent: true, checkpoints: [boundary])
++        let usage = try disk.usage()
++        XCTAssertEqual(usage.entries, 1)
++        XCTAssertLessThanOrEqual(usage.bytes, budget)
++        XCTAssertLessThan(usage.bytes, Int64(end.nbytes + earlier.nbytes))
++        let url = try XCTUnwrap(files(disk, blocks: false).first)
++        let arrays = try MLX.loadArrays(url: url)
++        for key in ["1.1", "2.1.1"] {
++            XCTAssertEqual(arrays[key]?.dtype, .int8)
++            XCTAssertEqual(arrays[key + ".scale"]?.dtype, .float32)
++            XCTAssertEqual(arrays[key + ".scale"]?.shape, [1, 2, 32, 1])
++        }
++        let live: [KVCache] = [KVCacheSimple(), MambaCache()]
++        let memoryHit = await store.restoreExactPrefix(newTokens: tokens, limit: 4, into: live)
++        XCTAssertEqual(memoryHit, 4)
++        XCTAssertTrue(arrayEqual(try XCTUnwrap(live[1].state.last), end).item(Bool.self))
++
++        let incompatible = try makeCache(model, bytes: budget)
++        let miss = await incompatible.restoreExactPrefix(
++            newTokens: tokens, limit: 4, into: [KVCacheSimple(), MambaCache()])
++        XCTAssertNil(miss)
++        for (limit, expected) in [(4, 4), (3, 2)] {
++            let resumed = try makeCache(model, bytes: budget, execution: mode)
++            let restored: [KVCache] = [KVCacheSimple(), MambaCache()]
++            let hit = await resumed.restoreExactPrefix(newTokens: tokens, limit: limit, into: restored)
++            XCTAssertEqual(hit, expected)
++            guard hit == expected else { continue }
++            XCTAssertEqual(restored[0].offset, expected)
++            XCTAssertEqual(restored[0].state[0].min().item(Float.self), 7)
++            XCTAssertTrue(arrayEqual(restored[1].state[0], expected == 4 ? history : history * 3).item(Bool.self))
++            checkReconstruction(restored[1].state[1], expected == 4 ? end : earlier)
++        }
++    }
++
++    func testExactAndINT8VersionsCoexistAndRememberTheirPrecision() async throws {
++        let model = try fixture()
++        let recurrent = MambaCache()
++        let values = recurrentData()
++        recurrent.state = [MLXArray.ones([1, 3, 8]), values]
++        let tokens = [1, 2, 3]
++        for mode in [RecurrentSnapshot.exact, .int8] {
++            let cache = try makeCache(model, bytes: 64 * 1024, execution: .init(recurrentSnapshot: mode))
++            await cache.save(tokens: tokens, cache: [layer(3, value: 1), recurrent], allowRecurrent: true)
++        }
++        XCTAssertEqual(try store(model).usage().entries, 2)
++        for mode in [RecurrentSnapshot.exact, .int8] {
++            let cache = try makeCache(model, bytes: 64 * 1024, execution: .init(recurrentSnapshot: mode))
++            let state = MambaCache()
++            let hit = await cache.restoreExactPrefix(newTokens: tokens, limit: 3, into: [KVCacheSimple(), state])
++            XCTAssertEqual(hit, 3)
++            let loaded = try XCTUnwrap(state.state.last)
++            if mode == .exact {
++                XCTAssertTrue(arrayEqual(loaded, values).item(Bool.self))
++            } else {
++                checkReconstruction(loaded, values)
++            }
++        }
++    }
++
++    func testINT8Qwen4PreservesBothHistoriesAndTokenIDs() async throws {
++        let model = try fixture()
++        let execution = PromptCacheDisk.Execution(recurrentSnapshot: .int8)
++        let original = try makeCache(model, execution: execution)
++        let state = Qwen4RecurrentCache(size: 4)
++        let values = recurrentData()
++        state.state = [
++            .ones([1, 3, 4], dtype: .bfloat16), values, .ones([1, 2, 4], dtype: .float16),
++            MLXArray([1031, 90, 321], [1, 3]),
++        ]
++        let tokens = [1, 2, 3]
++        await original.save(tokens: tokens, cache: [layer(3, value: 1), state], allowRecurrent: true)
++        let restarted = try makeCache(model, execution: execution)
++        let restored = Qwen4RecurrentCache(size: 4)
++        let hit = await restarted.restoreExactPrefix(newTokens: tokens, limit: 3, into: [KVCacheSimple(), restored])
++        XCTAssertEqual(hit, 3)
++        guard restored.state.count == 4 else { return XCTFail("Incomplete Qwen4 state.") }
++        for index in [0, 2, 3] {
++            XCTAssertEqual(restored.state[index].dtype, state.state[index].dtype)
++            XCTAssertTrue(arrayEqual(restored.state[index], state.state[index]).item(Bool.self))
++        }
++        checkReconstruction(restored.state[1], values)
++    }
++
++    func testINT8DiskRestoreRejectsCorruptionBeforeUpdatingAnyLayer() async throws {
++        let model = try fixture()
++        let execution = PromptCacheDisk.Execution(recurrentSnapshot: .int8)
++        let disk = try PromptCacheDisk(model: model, contextSize: nil, budget: 64 * 1024, execution: execution,
++                                       root: model.appendingPathComponent("cache"))
++        let tokens = [1, 2, 3, 4]
++        let recurrent = MambaCache()
++        recurrent.state = [MLXArray.ones([1, 3, 8]), recurrentData()]
++        let cp = RecurrentCheckpoint(position: 2, layers: [1: recurrent.state])
++        let original = PromptCache(maxEntries: 1, disk: disk)
++        await original.save(tokens: tokens, cache: [layer(4, value: 1), recurrent],
++                            allowRecurrent: true, checkpoints: [cp])
++        let file = try XCTUnwrap(files(disk, blocks: false).first)
++        let (good, metadata) = try MLX.loadArraysAndMetadata(data: Data(contentsOf: file))
++        try FileManager.default.removeItem(at: file)
++        let scale = "2.1.1.scale"
++        let corrupt: [(String, MLXArray?)] = [
++            (scale, MLXArray.ones([1, 2, 32, 1]) * Float.infinity),
++            (scale, nil), (scale, .ones([1, 2, 32, 2])), (scale, .zeros([1, 2, 32, 1])),
++            (scale, .ones([1, 2, 32, 1], dtype: .float16)),
++            ("1.1", .zeros([1, 2, 32, 32], dtype: .int8)),
++            ("1.1", .zeros([1, 2, 32, 64], dtype: .uint8)),
++        ]
++        for (name, replacement) in corrupt {
++            var arrays = good
++            arrays[name] = replacement
++            let data = try MLX.saveToData(arrays: arrays, metadata: metadata)
++            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
++            let url = disk.directory.appendingPathComponent(digest + ".safetensors")
++            try data.write(to: url)
++            let fresh: [KVCache] = [KVCacheSimple(), MambaCache()]
++            let cache = PromptCache(maxEntries: 1, disk: disk)
++            let hit = await cache.restoreExactPrefix(newTokens: tokens, limit: 4, into: fresh)
++            XCTAssertNil(hit)
++            XCTAssertTrue(fresh.allSatisfy { $0.state.isEmpty })
++            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
++        }
++    }
++
+     func testHybridRestoresOnlyAtCheckpointBeforeEdit() async throws {
+         let model = try fixture()
+         let original = try makeCache(model)
+diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
+--- a/tests/SwiftLMTests/DFlash2Tests.swift
++++ b/tests/SwiftLMTests/DFlash2Tests.swift
+@@ -203,6 +203,7 @@
+
+     func testQwen4PromptRestoreMatchesColdLogitsInMemoryAndAfterDiskRestart() async throws {
+         let model = try await makeTarget()
++        XCTAssertNoThrow(try RecurrentSnapshot.int8.validate(model: model))
+         // The prefix ends halfway through a two-token indexer block.
+         let prefix = [1, 5, 2, 6, 3]
+         let prompt = prefix + [7, 4, 8, 9]

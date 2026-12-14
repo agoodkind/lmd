@@ -104,6 +104,9 @@ public struct ModelProfile: Codable, Sendable {
 
   private static func supports(_ key: String, value: JSONValue) throws -> Bool {
     switch key {
+    case "kv_bits":
+      guard case .int(let bits) = value else { return false }
+      return ChatLoadOptions.AffineBits(rawValue: bits) != nil
     case "ignore_eos":
       guard case .bool = value else { return false }
       return true

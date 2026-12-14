@@ -185,6 +185,8 @@ For dense Qwen2, Qwen3 or Llama text checkpoints, run `lmd load "$MODEL" --spec-
 
 SpecPrefill scores the uncached conversation after the initial system and developer instructions. It requires more than 8,192 tokens to score and room for eight additional positions in the scoring model. Shorter prompts and inputs beyond the scorer’s capacity use ordinary prompt processing. Check `timings.specprefill_skipped_n` for the number of tokens the target omitted. Sparse processing can change the answer. LMD does not save sparse attention state for later requests.
 
+Use `--kv-bits 4` or `--kv-bits 8` for affine attention caches during ordinary text generation. Omit the context cap, speculation, preemption, expert streaming, TurboQuant and Core ML prefill. For a vision checkpoint, also select `--language-only`. A `kv_bits` value in a request overrides the profile and load defaults. LMD estimates memory for the eight-bit override even when the model defaults to four bits.
+
 For ordinary text generation, use `--turbo-kv` for three bits or select 2, 2.5, 3, 3.5, 4, 6 or 8 with `--turbo-kv-bits`. SwiftLM compresses eligible cache layers after 8,192 tokens. Fractional widths use the lower bit count for keys and the higher count for values. Boundary layers use eight-bit affine quantization. Omit the context cap, speculation and Core ML prefill. For a model with a vision projector, also select `--language-only`. Omit TurboQuant for Qwen4 models that require uncompressed indexer history.
 
 Run `lmd load "$MODEL" --dflash2 --parallel 2` to let two requests share draft generation and target verification. Set `--prefill-size` to control how many prompt tokens each request processes per step. The `usage.dflash` object in each chat response reports how many draft tokens the target accepted and how long verification took.
@@ -200,6 +202,8 @@ To process the first 64 tokens of a cold prompt with Core ML on macOS 15 or late
 3. Send a chat prompt longer than 64 tokens. Core ML chooses between the CPU and the Neural Engine. MLX processes the remaining tokens and generates the reply. MLX handles shorter prompts and prompts of exactly 64 tokens on its own.
 
 For ordinary decoding or DFlash2, use `--prompt-cache-entries` to limit prefixes in RAM and `--prompt-cache-disk-mb` to allocate disk space per model. Disk snapshots contain token IDs and model state. Use `lmd cache list` to inspect their sizes. After confirmation, `lmd cache clear "$MODEL"` deletes disk snapshots for that model. Unloading the model releases its in-memory cache.
+
+For affine disk reuse, choose a text model that initializes every layer with affine storage. For supported Qwen3.5 and Qwen4 MoE recurrent models, set a positive disk quota and add `--recurrent-snapshot int8` to compress saved recurrent state. Omit attention compression for this mode. Live recurrent state remains in FP32. Use `--recurrent-snapshot exact` or omit the option to save the original precision.
 
 For DFlash2, set `--context-length` when estimating memory. The `prompt_snapshot_bytes` estimate covers the saved target state and the layer outputs the draft uses. The `history_snapshot_bytes` estimate adds space for earlier recurrent checkpoints and the latest complete reply page. Both estimates scale with `--prompt-cache-entries`. Active generation caches scale with `--parallel`. LMD omits both snapshot estimates when it lacks a token count.
 

@@ -1,0 +1,267 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -725,6 +725,9 @@
+     @Flag(name: .long, help: "Enable 16-worker background SSD thread pool queue (PAPPS). Requires --stream-experts.")
+     var ssdPrefetch: Bool = false
+
++    @Option(name: .customLong("kv-bits"), help: "Use 4-bit or 8-bit affine KV compression when a text request omits kv_bits.")
++    var kvBits: Int?
++
+     @Flag(name: .customLong("turbo-kv"), help: "Use three-bit TurboQuant after 8192 tokens unless --turbo-kv-bits selects another precision.")
+     var defaultTurboKV = false
+
+@@ -854,6 +857,19 @@
+
+     func validate() throws {
+         try validateAdapter()
++        if let kvBits {
++            guard kvBits == 4 || kvBits == 8 else {
++                throw ValidationError("Use --kv-bits 4 or 8.")
++            }
++            guard !turboKV, ctxSize == nil, !preemption, !streamExperts, !vision, !audio,
++                  !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
++                  coreMLPrefillPath == nil, exportPrefill == nil, !info else {
++                throw ValidationError("Use --kv-bits with ordinary unbounded MLX text generation and without TurboQuant.")
++            }
++            guard promptCacheDiskMB == 0 else {
++                throw ValidationError("Disable disk prompt caching when using --kv-bits.")
++            }
++        }
+         if turboKVBits != nil {
+             guard ctxSize == nil, !preemption, !streamExperts, !vision, !audio, !dflash, draftModel == nil else {
+                 throw ValidationError("Use --turbo-kv-bits with ordinary text generation and no context cap.")
+@@ -1179,6 +1195,10 @@
+         if turboKV, let type = architecture.modelType, ["qwen4_moe", "qwen4_moe_text", "qwen4exp"].contains(type) {
+             throw ValidationError("Qwen4 requires uncompressed indexer history. Omit TurboQuant.")
+         }
++        if kvBits != nil, architecture.modelType == "qwen4_moe" || architecture.modelType == "qwen4_moe_text"
++            || (gguf != nil && architecture.modelType == "qwen4exp") {
++            throw ValidationError("Qwen4 MoE requires uncompressed indexer history. Omit --kv-bits.")
++        }
+         if streamExperts, architecture.modelType != "qwen4_moe", architecture.modelType != "qwen4_moe_text" {
+             throw ValidationError("Select Qwen4 MoE safetensors for expert streaming.")
+         }
+@@ -1217,7 +1237,7 @@
+         phase = .mainModelLoad
+         if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
+             guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
+-                  adapter == nil else {
++                  adapter == nil, kvBits == nil else {
+                 throw ValidationError("Use text-only encoder reranking without generation options.")
+             }
+             let reranker = try await RerankerModelFactory.shared.loadContainer(
+@@ -1295,7 +1315,7 @@
+         let loadedAsVision = isVision
+         if let decision = try await ScoringRoutes.Backend.decision(in: container) {
+             guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
+-                  !turboKV, !streamExperts else {
++                  !turboKV, kvBits == nil, !streamExperts else {
+                 throw ValidationError("Use decision models without generation options or adapters.")
+             }
+             tracker.finish()
+@@ -1307,6 +1327,11 @@
+                 partitionPlan: partitionPlan, phase: &phase)
+             return
+         }
++        if let kvBits {
++            try await container.perform { context in
++                try validateAffineDefault(kvBits, model: context.model)
++            }
++        }
+         let loadedAdapter = try await loadAdapter(into: container)
+         let sparse: SpecPrefill?
+         if let path = specPrefillDraft {
+@@ -1735,6 +1760,9 @@
+
+     func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
+         if streamExperts { return false }
++        if kvBits != nil, architecture.supportsVision, !noVision {
++            throw ValidationError("Add --no-vision to select text generation with --kv-bits.")
++        }
+         if mtp, gemmaAssistantTarget(architecture.modelType) {
+             guard mtpAssistantModel != nil, !noVision else {
+                 throw ValidationError("Gemma 4 MTP requires --mtp-assistant-model and the vision-language target.")
+@@ -1831,6 +1859,7 @@
+             prefillSize: self.prefillSize,
+             turboKV: self.turboKV,
+             turboKVPrecision: self.turboKVBits ?? .three,
++            kvBits: self.kvBits,
+             mtp: self.mtp,
+             numMtpTokens: width,
+             mtpAssistantModel: self.mtpAssistantModel,
+@@ -2107,6 +2136,7 @@
+     let prefillSize: Int
+     let turboKV: Bool
+     var turboKVPrecision: TurboKVPrecision = .three
++    var kvBits: Int? = nil
+     let mtp: Bool
+     let numMtpTokens: Int
+     let mtpAssistantModel: String?
+@@ -3444,6 +3474,20 @@
+     }
+ }
+
++func validateAffineDefault(_ bits: Int, model: any LanguageModel) throws {
++    try validateKVCompression(bits, model: type(of: model))
++    let status = try model.cacheStatus(parameters: GenerateParameters(kvBits: bits))
++    if status.compressedLayerCount > 0 { return }
++    // Deferred layers expose their head dimensions only after the first prefill.
++    if status.pendingLayerCount > 0 {
++        if let provider = model as? any KVCacheDimensionProvider, case .compressed = provider.kvCacheStart {
++            throw ValidationError("Affine KV compression requires head dimensions divisible by 32.")
++        }
++        return
++    }
++    throw ValidationError("This model lacks an eligible attention cache. Omit --kv-bits.")
++}
++
+ private func validateKVCompression(_ bits: Int?, container: ModelContainer, contextLength: Int?) async throws {
+     guard bits != nil else { return }
+     try await container.perform { context in
+@@ -3476,8 +3520,10 @@
+     let reasoning: ChatReasoning
+     let preparation: GenerationSlot?
+     do {
+-        chatReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: bodyData)
+-        try chatReq.validateSampling(generation: request.uri.path == "/v1/chat/completions")
++        let generate = request.uri.path == "/v1/chat/completions"
++        let decoded = try JSONDecoder().decode(ChatCompletionRequest.self, from: bodyData)
++        chatReq = generate ? decoded.applyingKVDefault(config) : decoded
++        try chatReq.validateSampling(generation: generate)
+         if let maximum = chatReq.maxCompletionTokens, maximum < 1 {
+             throw ChatConstraint.invalid(.maxCompletionTokens, "Use a positive max_completion_tokens value.")
+         }
+@@ -5851,7 +5897,8 @@
+     let suppressed: Set<Int>
+     let preparation: GenerationSlot?
+     do {
+-        compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
++        compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
++            .applyingKVDefault(config)
+         try compReq.validateSampling()
+         preparation = try await config.sparse?.reservePreparation()
+         try await compReq.validateNormalizedGreedy(config: config, container: container)
+@@ -7195,10 +7242,8 @@
+     let preserveThinking: Bool?
+     /// Top-level thinking override emitted by Aegis-AI gateway
+     let enableThinking: Bool?
+-    /// Number of bits for native MLX quantized KV cache (nil = no quantization).
+-    /// Only 4 and 8 are supported by the underlying MLX QuantizedKVCache.
+-    /// Enables `QuantizedKVCache` instead of `KVCacheSimple`.  Separate from `--turbo-kv`.
+-    let kvBits: Int?
++    /// The request can override the server's affine KV precision.
++    var kvBits: Int?
+
+     enum CodingKeys: String, CodingKey {
+         case model, messages, stream, temperature, tools, stop, seed, priority
+@@ -7326,7 +7371,7 @@
+ struct TextCompletionRequest: Decodable {
+     let priority: GenerationPriority?
+     let model: String?
+-    let kvBits: Int?
++    var kvBits: Int?
+     let prompt: String
+     let stream: Bool?
+     let streamOptions: StreamOptions?
+diff --git a/Sources/SwiftLM/SamplingRequest.swift b/Sources/SwiftLM/SamplingRequest.swift
+--- a/Sources/SwiftLM/SamplingRequest.swift
++++ b/Sources/SwiftLM/SamplingRequest.swift
+@@ -11,6 +11,7 @@
+ import MLXLMCommon
+
+ protocol SamplingRequest {
++    var kvBits: Int? { get set }
+     var stream: Bool? { get }
+     var returnProgress: Bool? { get }
+     var ignoreEOS: Bool? { get }
+@@ -34,6 +35,12 @@
+ }
+
+ extension SamplingRequest {
++    func applyingKVDefault(_ config: ServerConfig) -> Self {
++        var request = self
++        if request.kvBits == nil { request.kvBits = config.kvBits }
++        return request
++    }
++
+     func validateSampling(generation: Bool = true) throws {
+         func reject(_ key: ChatCompletionRequest.CodingKeys, _ message: String) -> DecodingError {
+             ChatConstraint.invalid(key, message)
+diff --git a/tests/SwiftLMTests/RequestValidationTests.swift b/tests/SwiftLMTests/RequestValidationTests.swift
+--- a/tests/SwiftLMTests/RequestValidationTests.swift
++++ b/tests/SwiftLMTests/RequestValidationTests.swift
+@@ -1,6 +1,8 @@
+ import XCTest
+ import Foundation
+ import MLXLLM
++import ArgumentParser
++import struct MLXInferenceCore.ModelArchitectureInfo
+ import MLXLMCommon
+ import MLXVLM
+ @testable import SwiftLM
+@@ -24,6 +26,64 @@
+
+     private let messages = #"[{"role":"user","content":"hi"}]"#
+
++    func testAffineDefaultAndRequestOverridesOnBothEndpoints() async throws {
++        let base = ["--model", "tiny"]
++        let ordinary = try MLXServer.parse(base)
++        let uncompressed = await ordinary.serverConfig(loadedAsVision: false, mtpDrafter: nil)
++        let chat = try decodeChat(#"{"messages":\#(messages)}"#)
++        let text = try decodeText(#"{"prompt":"hi"}"#)
++        XCTAssertNil(chat.applyingKVDefault(uncompressed).kvBits)
++        XCTAssertNil(text.applyingKVDefault(uncompressed).kvBits)
++        for bits in [4, 8] {
++            let command = try MLXServer.parse(base + ["--kv-bits", String(bits)])
++            let config = await command.serverConfig(loadedAsVision: false, mtpDrafter: nil)
++            let resolved = chat.applyingKVDefault(config)
++            XCTAssertEqual(resolved.kvBits, bits)
++            XCTAssertEqual(text.applyingKVDefault(config).kvBits, bits)
++            let parameters = GenerateParameters(kvBits: resolved.kvBits)
++            XCTAssertFalse(resolved.allowsBatching(parameters: parameters))
++            let cache = try makeAttentionKVCache(parameters: parameters, start: .compressed(headDim: 32))
++            XCTAssertEqual((cache as? QuantizedKVCache)?.bits, bits)
++
++            let other = bits == 4 ? 8 : 4
++            let custom = try decodeChat(#"{"messages":\#(messages),"kv_bits":\#(other)}"#)
++            let completion = try decodeText(#"{"prompt":"hi","kv_bits":\#(other)}"#)
++            XCTAssertEqual(custom.applyingKVDefault(config).kvBits, other)
++            XCTAssertEqual(completion.applyingKVDefault(config).kvBits, other)
++            let bad = try decodeText(#"{"prompt":"hi","kv_bits":3}"#).applyingKVDefault(config)
++            XCTAssertThrowsError(try validateKVCompression(bad.kvBits, model: Qwen3Model.self))
++        }
++    }
++
++    func testAffineDefaultRejectsConflictingLoadsAndIncompatibleHeads() throws {
++        let base = ["--model", "tiny", "--kv-bits"]
++        for invalid in ["0", "2", "3", "4.5", "6", "16"] {
++            XCTAssertThrowsError(try MLXServer.parse(base + [invalid]))
++        }
++        let flags = base + ["4"]
++        for conflict in [
++            ["--turbo-kv"], ["--turbo-kv-bits", "8"], ["--ctx-size", "256"], ["--preemption"],
++            ["--stream-experts"], ["--vision"], ["--audio"], ["--draft-model", "draft"],
++            ["--dflash"], ["--mtp"], ["--coreml-prefill", "sidecar"], ["--spec-prefill-draft", "draft"],
++            ["--prompt-cache-disk-mb", "1"],
++        ] {
++            XCTAssertThrowsError(try MLXServer.parse(flags + conflict), "\(conflict)")
++        }
++        let vision = ModelArchitectureInfo(modelType: "qwen3_5", processorClass: nil, supportsVision: true)
++        XCTAssertThrowsError(try MLXServer.parse(flags).autoSelectVision(for: vision))
++        XCTAssertFalse(try MLXServer.parse(flags + ["--no-vision"]).autoSelectVision(for: vision))
++        func model(_ width: Int) throws -> Qwen3Model {
++            let json = """
++                {"hidden_size":\(width),"num_hidden_layers":1,"num_attention_heads":1,
++                 "num_key_value_heads":1,"head_dim":\(width),"intermediate_size":32,
++                 "vocab_size":260,"rms_norm_eps":0.00001,"max_position_embeddings":2048}
++                """
++            return Qwen3Model(try JSONDecoder().decode(Qwen3Configuration.self, from: Data(json.utf8)))
++        }
++        XCTAssertNoThrow(try validateAffineDefault(4, model: model(32)))
++        XCTAssertThrowsError(try validateAffineDefault(8, model: model(16)))
++    }
++
+     func testQwen4RejectsCompressedCacheBeforeInferenceOnBothEndpoints() throws {
+         for bits in [4, 8] {
+             let chat = try decodeChat(#"{"messages":\#(messages),"kv_bits":\#(bits)}"#)

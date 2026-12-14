@@ -121,7 +121,7 @@ private func chatDetails(
   details.promptCacheDiskMB = options?.promptCacheDiskMB
   details.promptCacheEntries = options?.promptCacheEntries
   details.memoryLimitMB = options?.memoryLimitMB
-  details.kvBits = estimate?.kvBits
+  details.kvBits = options?.kvBits?.rawValue ?? estimate?.kvBits
   if options?.speculation == .mtp {
     details.speculation = "MTP"
   }

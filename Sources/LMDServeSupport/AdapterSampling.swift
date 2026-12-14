@@ -9,6 +9,7 @@
 import AppLogger
 import Foundation
 import MLXLMCommon
+import SwiftLMCore
 
 private let log = AppLogger.logger(category: "AdapterSampling")
 
@@ -23,6 +24,7 @@ enum AdapterSampling {
   private enum MessageKey: String, CodingKey {
     case frequencyPenalty
     case ignoreEos
+    case kvBits
     case logitBias
     case minP
     case normalizeGreedy
@@ -46,7 +48,7 @@ enum AdapterSampling {
       (.repetitionPenalty, "repetition_penalty"), (.seed, "seed"), (.logitBias, "logit_bias"),
       (.stop, "stop"), (.stopSequences, "stop_sequences"), (.stream, "stream"),
       (.ignoreEos, "ignore_eos"), (.returnProgress, "return_progress"),
-      (.normalizeGreedy, "normalize_greedy"),
+      (.normalizeGreedy, "normalize_greedy"), (.kvBits, "kv_bits"),
     ]
     var fields: Fields = [:]
     for (key, name) in keys where container.contains(key) {
@@ -99,6 +101,12 @@ enum AdapterSampling {
 
   private static func sampling(_ fields: Fields) throws -> Fields {
     var result: Fields = [:]
+    if let bits = fields["kv_bits"] {
+      guard case .int(let value) = bits, ChatLoadOptions.AffineBits(rawValue: value) != nil else {
+        throw Invalid("Set kv_bits to 4 or 8.")
+      }
+      result["kv_bits"] = bits
+    }
     let numeric = [
       "temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty",
       "repetition_penalty",

@@ -251,15 +251,6 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     {
       throw BrokerError(kind: .invalidRequest, message: "GGUF MTP uses its embedded head.")
     }
-    if options.turboKV == true {
-      guard options.speculation == nil, options.draftModel == nil, contextLength == nil,
-        options.prefillBackend != .coreML, !target.capabilities.vision || options.languageOnly
-      else {
-        throw BrokerError(
-          kind: .invalidRequest,
-          message: "Use TurboQuant with MLX text generation, without speculation or a context cap.")
-      }
-    }
     if options.prefillBackend == .specPrefill {
       guard options.supportsSparsePrefill, !target.path.lowercased().hasSuffix(".gguf"),
         !target.capabilities.vision || options.languageOnly
@@ -298,6 +289,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
       throw BrokerError(kind: .invalidRequest, message: "prefill_size must be positive")
     }
     try validateExpertStreaming(options, for: target)
+    try validateCache(options, for: target)
     try validatePrefill(options, for: target)
     if options.speculation == .standard, options.draftModel == nil {
       throw BrokerError(kind: .invalidRequest, message: "standard speculation needs draft_model")

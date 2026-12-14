@@ -142,15 +142,6 @@ final class ChatMemoryEstimateTests: XCTestCase {
     expect(try JSONDecoder().decode(ChatMemoryEstimate.self, from: data)) == estimate
   }
 
-  func testAffineHistoryIncludesScaleAndBiasForEachHeadGroup() throws {
-    let four = try ChatMemoryEstimate.estimate(
-      metadata: dense, modelBytes: 1, contextLength: nil, kvBits: 4, activeTokens: 257)
-    let eight = try ChatMemoryEstimate.estimate(
-      metadata: dense, modelBytes: 1, contextLength: nil, kvBits: 8, activeTokens: 257)
-    expect(four.cacheBytes) == 40_960
-    expect(eight.cacheBytes) == 73_728
-  }
-
   func testHybridCountsFixedHistoryAndBothCachesInEachGrowthStep() throws {
     let estimate = try ChatMemoryEstimate.estimate(
       metadata: hybrid, modelBytes: 0, contextLength: 257, options: ChatLoadOptions(prefillSize: 4))

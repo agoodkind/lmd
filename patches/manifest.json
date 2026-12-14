@@ -244,12 +244,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "ce57c30b061741bbcfce8282e99256e2e50d4295",
+        "expected_tree": "e35c7f79f3740e597d6f93ce18a8049aff1b6995",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "07403d0f1a59f2da7497a46cf80c35c9427a6366",
+      "expected_tree": "3f220a3f373eebdda7be8b4c057bc60e5181c01c",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -420,6 +420,21 @@
           "path": "SwiftLM/0034-ocr-defaults.patch",
           "sha256": "337b0d4b157af602b0192ce4d84de08f6e1e764b0d5c8cf26eeb2269a8790ffe",
           "expected_tree": "07403d0f1a59f2da7497a46cf80c35c9427a6366"
+        },
+        {
+          "path": "SwiftLM/0035-affine-default.patch",
+          "sha256": "ee5ca58fe579b1f10c4aa54d620eab59faa8c37794fca12186e9cafa7e9b8aae",
+          "expected_tree": "7fe7525484adf1bcebd66c4e9db64085ec34061b"
+        },
+        {
+          "path": "SwiftLM/0036-recurrent-int8.patch",
+          "sha256": "14eb032e5065a91801a749672009b7fbc2ca9b9856cd863c31447317020d119e",
+          "expected_tree": "52015ea5cf0c5e2068bf61770c08b3c67b9d7d36"
+        },
+        {
+          "path": "SwiftLM/0037-affine-persistence.patch",
+          "sha256": "99d4e9e34249d7a0a09320dc7ada8fb0be8c158e4081a54d6b64960537a8ca9d",
+          "expected_tree": "3f220a3f373eebdda7be8b4c057bc60e5181c01c"
         }
       ],
       "profiles": []
