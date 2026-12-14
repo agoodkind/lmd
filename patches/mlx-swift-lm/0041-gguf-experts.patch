@@ -1,0 +1,807 @@
+diff --git a/Libraries/MLXLLM/GGUFArchive.swift b/Libraries/MLXLLM/GGUFArchive.swift
+--- a/Libraries/MLXLLM/GGUFArchive.swift
++++ b/Libraries/MLXLLM/GGUFArchive.swift
+@@ -1,5 +1,6 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
+
++import Darwin
+ import Foundation
+
+ struct GGUFError: LocalizedError, CustomStringConvertible {
+@@ -116,12 +117,16 @@
+         let data: Data
+         var rowCapacity: Int = 0
+         var ngramHead = false
++        var expertSpan: GGUFExpertSpan?
+     }
+
+     var metadata: [String: Value] = [:]
+     var tensors: [String: Tensor] = [:]
+
+-    init(url: URL) throws {
++    let streamExperts: Bool
++
++    init(url: URL, streamExperts: Bool = false) throws {
++        self.streamExperts = streamExperts
+         try append(url: url, index: 0)
+         let count = integer("split.count") ?? 1
+         guard (1 ... 99999).contains(count) else { throw GGUFError("Invalid shard count.") }
+@@ -157,7 +162,22 @@
+     }
+
+     private mutating func append(url: URL, index: Int) throws {
+-        let data = try Data(contentsOf: url, options: .alwaysMapped)
++        try Task.checkCancellation()
++        let handle: FileHandle?
++        let data: Data
++        if streamExperts {
++            // Parse the shard and read its experts through the same open file.
++            let file = try FileHandle(forReadingFrom: url)
++            guard let size = Int(exactly: try file.seekToEnd()), size > 0,
++                let address = mmap(nil, size, PROT_READ, MAP_PRIVATE, file.fileDescriptor, 0),
++                address != MAP_FAILED
++            else { throw GGUFError("Cannot map GGUF shard \(url.lastPathComponent).") }
++            handle = file
++            data = Data(bytesNoCopy: address, count: size, deallocator: .unmap)
++        } else {
++            handle = nil
++            data = try Data(contentsOf: url, options: .alwaysMapped)
++        }
+         try data.withUnsafeBytes { bytes in
+             var reader = GGUFReader(bytes: bytes)
+             guard try reader.read(UInt32.self) == 0x4655_4747,
+@@ -220,8 +240,13 @@
+                     length <= data.count - reader.offset - offset
+                 else { throw GGUFError("Invalid or duplicate tensor \(name).") }
+                 let start = reader.offset + offset
+-                tensors[name] = Tensor(
+-                    shape: shape, storage: storage, data: data[start ..< start + length])
++                if let handle, name.hasSuffix("_exps.weight") {
++                    let span = GGUFExpertSpan(handle: handle, name: name, start: start, count: length)
++                    tensors[name] = Tensor(shape: shape, storage: storage, data: Data(), expertSpan: span)
++                } else {
++                    tensors[name] = Tensor(
++                        shape: shape, storage: storage, data: data[start ..< start + length])
++                }
+                 previousEnd = offset + length
+             }
+         }
+diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift
+--- a/Libraries/MLXLLM/GGUFQwen4Weights.swift
++++ b/Libraries/MLXLLM/GGUFQwen4Weights.swift
+@@ -46,6 +46,8 @@
+     private var rotation: GGUFHadamard?
+     private var source: [String: Tensor]
+     private var bindings: [Binding] = []
++    private let streamExperts: Bool
++    private(set) var routedLayers: [GGUFExpertLayer] = []
+     private var multipliers: [Int] = []
+     private var sizes: [Int] = []
+     private(set) var buffers: [Tensor] = []
+@@ -53,6 +55,7 @@
+     init(metadata: GGUFQwen4.Metadata, config: Qwen4MoEConfiguration, rowBudget: Int) throws {
+         self.config = config
+         self.rowBudget = rowBudget
++        streamExperts = metadata.archive.streamExperts
+         source = metadata.archive.tensors
+         let hidden = config.hiddenSize
+         try weight("token_embd", "model.embed_tokens", [config.vocabSize, hidden])
+@@ -85,6 +88,7 @@
+     init(archive: GGUFArchive, config: Qwen35TextConfiguration, rowBudget: Int) throws {
+         self.config = config
+         self.rowBudget = rowBudget
++        streamExperts = archive.streamExperts
+         rotation = try GGUFHadamard(archive: archive)
+         source = archive.tensors
+         guard let dim = config.headDim else { throw GGUFError("Missing Qwen3.5 head dimension.") }
+@@ -174,6 +178,7 @@
+         guard let first = sources.first, sources.allSatisfy({ $0.storage == first.storage }) else {
+             throw GGUFError("Incompatible storage for \(name).")
+         }
++        if streamExperts, name.hasPrefix("mtp.") { return }
+         let inputOnly = name.contains(".ngram_embedding.") || name == "mtp.embed_tokens"
+             || (name.hasSuffix(".embed_tokens") && !config.tieWordEmbeddings)
+         let tensor = try inputOnly ? first.inputRows(budget: rowBudget) : first
+@@ -296,18 +301,28 @@
+         try weight("\(wire).ffn_gate_inp", "\(name).gate", [count, hidden])
+         let sharedGate = try consume("\(wire).ffn_gate_inp_shexp.weight", shape: [hidden])
+         try bind([sharedGate], "\(name).shared_expert_gate", [1, hidden])
+-        if source["\(wire).ffn_gate_up_exps.weight"] != nil {
+-            let both = try consume(
+-                "\(wire).ffn_gate_up_exps.weight", shape: [count, width * 2, hidden])
+-            try bind([both], "\(name).switch_mlp", [count, width, hidden], .splitExperts)
+-        } else {
+-            for key in ["gate", "up"] {
+-                try weight(
+-                    "\(wire).ffn_\(key)_exps", "\(name).switch_mlp.\(key)_proj",
+-                    [count, width, hidden])
++        let shape = [count, width, hidden]
++        let fused = source["\(wire).ffn_gate_up_exps.weight"] != nil
++        let gate = try consume(
++            fused ? "\(wire).ffn_gate_up_exps.weight" : "\(wire).ffn_gate_exps.weight",
++            shape: fused ? [count, 2 * width, hidden] : shape)
++        let up = try fused ? gate : consume("\(wire).ffn_up_exps.weight", shape: shape)
++        let down = try consume("\(wire).ffn_down_exps.weight", shape: [count, hidden, width])
++        if streamExperts {
++            // A Qwen3.5 file can contain a prediction head even when the target runs without it.
++            if !name.hasPrefix("mtp.") {
++                routedLayers.append(
++                    try GGUFExpertLayer(gate: gate, up: up, down: down, fused: fused, hidden: hidden, width: width))
+             }
++        } else {
++            if fused {
++                try bind([gate], "\(name).switch_mlp", shape, .splitExperts)
++            } else {
++                try bind([gate], "\(name).switch_mlp.gate_proj", shape)
++                try bind([up], "\(name).switch_mlp.up_proj", shape)
++            }
++            try bind([down], "\(name).switch_mlp.down_proj", down.shape)
+         }
+-        try weight("\(wire).ffn_down_exps", "\(name).switch_mlp.down_proj", [count, hidden, width])
+         for key in ["gate", "up", "down"] {
+             let shape = key == "down" ? [hidden, shared] : [shared, hidden]
+             try weight("\(wire).ffn_\(key)_shexp", "\(name).shared_expert.\(key)_proj", shape)
+diff --git a/Libraries/MLXLLM/GGUFQwen.swift b/Libraries/MLXLLM/GGUFQwen.swift
+--- a/Libraries/MLXLLM/GGUFQwen.swift
++++ b/Libraries/MLXLLM/GGUFQwen.swift
+@@ -7,6 +7,7 @@
+
+ protocol GGUFHybridCheckpoint: Sendable {
+     var info: GGUFModelInfo { get }
++    var weights: GGUFHybridWeights { get }
+     func load(into model: LanguageModel) throws
+ }
+
+@@ -17,8 +18,17 @@
+     let info: GGUFModelInfo
+     let tensors: [String: GGUFArchive.Tensor]
+
+-    init(url: URL, rowBudget: Int = GGUFRowEmbedding.defaultBudget) throws {
+-        let file = try GGUFArchive(url: url)
++    private(set) var expertStreaming: Qwen4ExpertStreaming?
++
++    init(
++        url: URL, rowBudget: Int = GGUFRowEmbedding.defaultBudget, streamExperts: Bool = false
++    ) throws {
++        let file = try GGUFArchive(url: url, streamExperts: streamExperts)
++        if streamExperts {
++            guard case .text(let type) = file.metadata["general.architecture"],
++                type == "qwen4exp" || type == "qwen35moe"
++            else { throw GGUFError("Stream experts from Qwen4 MoE or Qwen3.5 MoE GGUF.") }
++        }
+         switch file.metadata["general.architecture"] {
+         case .text("qwen4exp"):
+             self.hybrid = try GGUFQwen4(archive: file, rowBudget: rowBudget)
+@@ -29,7 +39,13 @@
+         }
+         if let checkpoint = hybrid {
+             self.archive = file
+-            self.info = checkpoint.info
++            var info = checkpoint.info
++            if streamExperts {
++                let layout = try GGUFExpertLayout(layers: checkpoint.weights.routedLayers, info: info)
++                info.expertStreaming = layout.reservation
++                expertStreaming = Qwen4ExpertStreaming(gguf: layout)
++            }
++            self.info = info
+             self.configuration = checkpoint.info.configuration
+             self.tensors = [:]
+             return
+@@ -203,7 +219,24 @@
+         ]
+     }
+
++    func streamingModel() throws -> any LanguageModel {
++        guard let expertStreaming else { throw GGUFError("Initialize the GGUF expert layout before loading.") }
++        switch info.architecture {
++        case "qwen4exp":
++            return try Qwen4MoEModel(Qwen4MoEModel.configuration(configuration), streaming: expertStreaming)
++        case "qwen35moe":
++            let config = try JSONDecoder().decode(Qwen35Configuration.self, from: configuration)
++            return Qwen35MoEModel(config, streaming: expertStreaming)
++        default:
++            throw GGUFError("Unsupported GGUF expert architecture.")
++        }
++    }
++
+     func load(into model: LanguageModel) throws {
++        let attached = (model as? Qwen4MoEModel)?.expertStreaming ?? (model as? Qwen35Model)?.expertStreaming
++        guard attached === expertStreaming else {
++            throw GGUFError("Load the model with its own GGUF expert layout.")
++        }
+         if let hybrid { return try hybrid.load(into: model) }
+         try loadDense(into: model)
+         materializeModelForInference(model)
+diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
+--- a/Libraries/MLXLLM/GGUFModelInfo.swift
++++ b/Libraries/MLXLLM/GGUFModelInfo.swift
+@@ -30,8 +30,16 @@
+     public private(set) var outputCastBufferSizes: [Int64] = []
+     public private(set) var layerCastBufferSizes: [Int64] = []
+
+-    public static func inspect(url: URL, includeVision: Bool = true) throws -> Self {
+-        let text = try GGUFCheckpoint(url: url)
++    /// The resident buffer totals exclude routed stacks when the caller streams experts.
++    public internal(set) var expertStreaming: Qwen4ExpertReservation?
++
++    public static func inspect(
++        url: URL, includeVision: Bool = true, streamExperts: Bool = false
++    ) throws -> Self {
++        guard !streamExperts || !includeVision else {
++            throw GGUFError("Select text-only inspection when streaming GGUF experts.")
++        }
++        let text = try GGUFCheckpoint(url: url, streamExperts: streamExperts)
+         var info = text.info
+         if includeVision,
+             let projector = try GGUFVisionCheckpoint.projectorURL(
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+@@ -82,15 +82,21 @@
+
+     private let cacheLock = NSLock()
+     private let statusLock = NSLock()
+-    private let layout: ExpertLayout
++    private enum Source {
++        case safetensors(ExpertLayout.Layer)
++        case gguf(GGUFExpertLayer)
++    }
++
++    private let layers: [Source]
++    private let hidden: Int
+     private let experts: Int
+     private let topK: Int
+     private var cache: [[Entry]]
+     private var counters = Qwen4ExpertMetrics()
+     private var failure: Qwen4ExpertError?
+
+-    public var reservation: Qwen4ExpertReservation { layout.reservation }
+-    var namespaces: [String] { layout.namespaces }
++    public let reservation: Qwen4ExpertReservation
++    let namespaces: [String]
+     var failed: Bool { statusLock.withLock { failure != nil } }
+
+     public static func inspect(directory: URL) throws -> Qwen4ExpertReservation {
+@@ -99,12 +105,25 @@
+     }
+
+     init(layout: ExpertLayout) {
+-        self.layout = layout
++        layers = layout.layers.map(Source.safetensors)
++        reservation = layout.reservation
++        namespaces = layout.namespaces
++        hidden = layout.configuration.hiddenSize
+         experts = layout.configuration.numExperts
+         topK = layout.configuration.numExpertsPerTok
+         cache = Array(repeating: [], count: layout.layers.count)
+     }
+
++    init(gguf: GGUFExpertLayout) {
++        layers = gguf.layers.map(Source.gguf)
++        reservation = gguf.reservation
++        namespaces = []
++        hidden = gguf.hidden
++        experts = gguf.experts
++        topK = gguf.topK
++        cache = Array(repeating: [], count: gguf.layers.count)
++    }
++
+     public func metrics() -> Qwen4ExpertMetrics { statusLock.withLock { counters } }
+
+     public func throwIfFailed() throws {
+@@ -115,27 +134,32 @@
+     // Routed reads use the validated descriptor even if a different checkpoint later
+     // appears at the same path. A short read must never publish a partial weight.
+     private func read(_ tensor: ExpertTensor, expert: Int) throws -> MLXArray {
++        let data = try read(
++            tensor.handle, name: tensor.name, start: tensor.offset + Int64(expert) * Int64(tensor.bytes),
++            count: tensor.bytes)
++        return MLXArray(data, tensor.shape, dtype: tensor.dtype)
++    }
++
++    private func read(_ handle: FileHandle, name: String, start: Int64, count: Int) throws -> Data {
+         try Task.checkCancellation()
+-        let count = tensor.bytes
+-        let start = tensor.offset + Int64(expert) * Int64(count)
+         var data = Data(count: count)
+         try data.withUnsafeMutableBytes { destination in
+             guard let address = destination.baseAddress else {
+-                throw Qwen4ExpertError.invalid("Empty tensor \(tensor.name).")
++                throw Qwen4ExpertError.invalid("Empty tensor \(name).")
+             }
+             var consumed = 0
+             while consumed < count {
+                 try Task.checkCancellation()
+                 let length = min(4 * 1024 * 1024, count - consumed)
+                 let amount = pread(
+-                    tensor.handle.fileDescriptor, address.advanced(by: consumed), length,
++                    handle.fileDescriptor, address.advanced(by: consumed), length,
+                     start + Int64(consumed))
+                 if amount < 0 {
+                     if errno == EINTR { continue }
+                     throw Qwen4ExpertError.read(
+-                        "\(tensor.name): \(String(cString: strerror(errno)))")
++                        "\(name): \(String(cString: strerror(errno)))")
+                 }
+-                guard amount > 0 else { throw Qwen4ExpertError.truncated(tensor.name) }
++                guard amount > 0 else { throw Qwen4ExpertError.truncated(name) }
+                 consumed += amount
+                 statusLock.withLock {
+                     counters.readCount += 1
+@@ -143,9 +167,27 @@
+                 }
+             }
+         }
+-        return MLXArray(data, tensor.shape, dtype: tensor.dtype)
++        return data
+     }
+
++    private func projection(_ spec: GGUFExpertProjection, expert: Int) throws -> Projection {
++        let data = try read(
++            spec.span.handle, name: spec.span.name, start: spec.offset(expert), count: spec.bytes)
++        try Task.checkCancellation()
++        let tensor = GGUFArchive.Tensor(shape: spec.shape, storage: spec.storage, data: data)
++        var weights = [String: MLXArray]()
++        let bits = try tensor.materialize(path: "part", into: &weights)
++        guard let weight = weights["part.weight"],
++            (bits != nil) == (weights["part.scales"] != nil),
++            (bits != nil) == (weights["part.biases"] != nil)
++        else { throw Qwen4ExpertError.invalid("Incomplete GGUF expert projection.") }
++        let result = Projection(
++            weight: weight, scales: weights["part.scales"], biases: weights["part.biases"],
++            quantization: bits.map { .init(groupSize: 32, bits: $0) })
++        try checkedEval(result.buffers)
++        return result
++    }
++
+     private func projection(_ spec: ExpertProjection, expert: Int) throws -> Projection {
+         try Projection(
+             weight: read(spec.weight, expert: expert),
+@@ -169,12 +211,17 @@
+                 counters.evictions += 1
+             }
+         }
+-        let spec = layout.layers[layer]
+-        let entry = try Entry(
+-            expert: expert,
+-            gate: projection(spec.gate, expert: expert),
+-            up: projection(spec.up, expert: expert),
+-            down: projection(spec.down, expert: expert))
++        let entry: Entry
++        switch layers[layer] {
++        case .safetensors(let spec):
++            entry = try Entry(
++                expert: expert, gate: projection(spec.gate, expert: expert),
++                up: projection(spec.up, expert: expert), down: projection(spec.down, expert: expert))
++        case .gguf(let spec):
++            entry = try Entry(
++                expert: expert, gate: projection(spec.gate, expert: expert),
++                up: projection(spec.up, expert: expert), down: projection(spec.down, expert: expert))
++        }
+         try Task.checkCancellation()
+         let bytes = entry.bytes
+         cache[layer].append(entry)
+@@ -203,8 +250,8 @@
+         try Task.checkCancellation()
+         return try cacheLock.withLock {
+             try throwIfFailed()
+-            guard layout.layers.indices.contains(layer), x.ndim == 3, !x.shape.contains(0),
+-                x.dim(-1) == layout.layers[layer].down.weight.shape[0],
++            guard layers.indices.contains(layer), x.ndim == 3, !x.shape.contains(0),
++                x.dim(-1) == hidden,
+                 indices.dtype == .uint32 || indices.dtype == .int32,
+                 indices.shape == [x.dim(0), x.dim(1), topK], weights.shape == indices.shape
+             else { throw Qwen4ExpertError.invalid("Check the routed activation dimensions.") }
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -764,7 +764,7 @@
+             if modelDirectory.pathExtension.lowercased() == "gguf"
+                 && !modelDirectory.hasDirectoryPath
+             {
+-                try GGUFCheckpoint(url: modelDirectory)
++                try GGUFCheckpoint(url: modelDirectory, streamExperts: configuration.streamExperts)
+             } else {
+                 nil
+             }
+@@ -789,11 +789,15 @@
+         let model: LanguageModel
+         do {
+             if configuration.streamExperts {
+-                guard gguf == nil, configuration.weightFileSelection == .automatic else {
++                guard configuration.weightFileSelection == .automatic else {
+                     throw ModelFactoryError.invalidConfiguration(
+-                        "Expert streaming requires the checkpoint's safetensors files.")
++                        "Use automatic weight selection for streamed experts.")
++                }
++                if let gguf {
++                    model = try gguf.streamingModel()
++                } else {
++                    model = try Qwen4MoEModel.streaming(configData, directory: modelDirectory)
+                 }
+-                model = try Qwen4MoEModel.streaming(configData, directory: modelDirectory)
+             } else {
+                 model = try await typeRegistry.createModel(
+                     configuration: configData, modelType: baseConfig.modelType)
+diff --git a/Tests/MLXLMTests/GGUFQwen4Tests.swift b/Tests/MLXLMTests/GGUFQwen4Tests.swift
+--- a/Tests/MLXLMTests/GGUFQwen4Tests.swift
++++ b/Tests/MLXLMTests/GGUFQwen4Tests.swift
+@@ -303,7 +303,13 @@
+         tensors["per_layer_token_embd.weight"] = concatenated(tables)
+     }
+
+-    func encode() -> Data {
++    func encode(
++        shard: Int? = nil, packed: [String: (GGUFStorage, Data)] = [:]
++    ) -> Data {
++        let tensors = self.tensors.filter { name, _ in
++            guard let shard else { return true }
++            return name.hasSuffix("_exps.weight") == (shard == 1)
++        }
+         var bytes = Data("GGUF".utf8)
+         func put<T: FixedWidthInteger>(_ value: T) {
+             withUnsafeBytes(of: value.littleEndian) { bytes.append(contentsOf: $0) }
+@@ -354,7 +360,14 @@
+         put(UInt32(3))
+         put(UInt64(tensors.count))
+         let fieldCount = strings.count + arrays.count + wide.count + numbers.count + 6
+-        put(UInt64(fieldCount + (recurrent == nil ? 0 : 1)))
++        put(UInt64(fieldCount + (recurrent == nil ? 0 : 1) + (shard == nil ? 0 : 3)))
++        if let shard {
++            for (key, value) in ["split.no": shard, "split.count": 2, "split.tensors.count": self.tensors.count] {
++                string(key)
++                put(UInt32(4))
++                put(UInt32(value))
++            }
++        }
+         if let recurrent {
+             string("\(architecture).attention.recurrent_layers")
+             put(UInt32(9))
+@@ -419,11 +432,15 @@
+             case .bfloat16: type = 30
+             default: type = 0
+             }
+-            put(type)
++            put(packed[name]?.0.rawValue ?? type)
+             while payload.count % 32 != 0 { payload.append(0) }
+             put(UInt64(payload.count))
+-            let wire = type == 0 ? array.asType(.float32) : array
+-            payload.append(wire.asData(access: .copy).data)
++            if let (_, data) = packed[name] {
++                payload.append(data)
++            } else {
++                let wire = type == 0 ? array.asType(.float32) : array
++                payload.append(wire.asData(access: .copy).data)
++            }
+         }
+         while bytes.count % 32 != 0 { bytes.append(0) }
+         return bytes + payload
+diff --git a/Libraries/MLXLLM/GGUFExpertLayout.swift b/Libraries/MLXLLM/GGUFExpertLayout.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/GGUFExpertLayout.swift
+@@ -0,0 +1,150 @@
++//
++//  GGUFExpertLayout.swift
++//  MLXLLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Darwin
++import Foundation
++
++/// The archive bounds each span against its shard before constructing the expert layout.
++struct GGUFExpertSpan: Sendable {
++    let handle: FileHandle
++    let name: String
++    let start: Int
++    let count: Int
++}
++
++struct GGUFExpertProjection: Sendable {
++    let span: GGUFExpertSpan
++    let shape: [Int]
++    let storage: GGUFStorage
++    let bytes: Int
++    let experts: Int
++    private let stride: Int
++    private let first: Int
++
++    init(_ tensor: GGUFArchive.Tensor, shape: [Int], fused: Bool = false, up: Bool = false) throws {
++        guard let span = tensor.expertSpan, let count = tensor.shape.first, count > 0,
++            shape.count == 2, !up || fused, span.start >= 0, span.count > 0,
++            span.start <= Int.max - span.count
++        else { throw GGUFError("Invalid GGUF expert source.") }
++        let parts = fused ? 2 : 1
++        let rows = try ExpertLayout.multiply(shape[0], parts)
++        let bytes = try tensor.storage.byteCount(shape)
++        let stride = try ExpertLayout.multiply(bytes, parts)
++        guard tensor.shape == [count, rows, shape[1]],
++            try ExpertLayout.multiply(stride, count) == span.count
++        else { throw GGUFError("Invalid expert stack \(span.name).") }
++        self.span = span
++        self.shape = shape
++        self.storage = tensor.storage
++        self.bytes = bytes
++        self.experts = count
++        self.stride = stride
++        self.first = span.start + (up ? bytes : 0)
++    }
++
++    func offset(_ expert: Int) throws -> Int64 {
++        guard (0..<experts).contains(expert) else {
++            throw GGUFError("Invalid expert index for \(span.name).")
++        }
++        // The complete stack fits in the file, including both halves of a fused projection.
++        return Int64(first + expert * stride)
++    }
++
++    func costs(page: Int) throws -> (resident: Int, staging: Int, casts: Int) {
++        let matrix = GGUFArchive.Tensor(shape: shape, storage: storage, data: Data())
++        let measured = try GGUFModelInfo.measure([matrix])
++        let resident = try measured.buffers.reduce(0) { total, size in
++            try ExpertLayout.add(total, ExpertLayout.allocationBytes(Int(size), page: page))
++        }
++        let elements = try ExpertLayout.multiply(shape[0], shape[1])
++        let casts: Int
++        let decoder: Int
++        if storage.affineBits != nil {
++            // Repacking stages a group of 32 codes, two half scales and a second copy of the words.
++            let words = Int(measured.bytes) - elements / 8
++            decoder = try ExpertLayout.add(Int(measured.bytes), words)
++            let scales = try ExpertLayout.allocationBytes(elements / 32 * 4, page: page)
++            casts = try ExpertLayout.multiply(scales, 2)
++        } else {
++            decoder = [.f32, .f16, .bf16].contains(storage) ? 0 : Int(measured.bytes)
++            casts = try Int(measured.bytes) / elements == 4
++                ? 0 : ExpertLayout.allocationBytes(ExpertLayout.multiply(elements, 4), page: page)
++        }
++        var temporary = decoder
++        if [.q4K, .q5K, .q6K].contains(storage) {
++            // GGUFMetal processes up to 16,384 blocks at once. Reserve its input and
++            // unpacking scratch for low/high codes, shifts, scales and intermediate halves.
++            let blocks = min(bytes / storage.block.bytes, 16_384)
++            let input = try ExpertLayout.allocationBytes(blocks * storage.block.bytes, page: page)
++            let bytePlanes = 6
++            let halfPlanes = 3
++            let planes = (bytePlanes + halfPlanes * MemoryLayout<Float16>.size) * storage.block.elements
++            let scratch = try ExpertLayout.allocationBytes(blocks * planes, page: page)
++            temporary = max(temporary, try ExpertLayout.add(input, scratch))
++        }
++        return (resident, try ExpertLayout.add(bytes, temporary), casts)
++    }
++}
++
++struct GGUFExpertLayer: Sendable {
++    let gate: GGUFExpertProjection
++    let up: GGUFExpertProjection
++    let down: GGUFExpertProjection
++
++    init(
++        gate: GGUFArchive.Tensor, up: GGUFArchive.Tensor, down: GGUFArchive.Tensor,
++        fused: Bool, hidden: Int, width: Int
++    ) throws {
++        self.gate = try GGUFExpertProjection(gate, shape: [width, hidden], fused: fused)
++        self.up = try GGUFExpertProjection(up, shape: [width, hidden], fused: fused, up: fused)
++        self.down = try GGUFExpertProjection(down, shape: [hidden, width])
++    }
++}
++
++struct GGUFExpertLayout: Sendable {
++    let layers: [GGUFExpertLayer]
++    let hidden: Int
++    let experts: Int
++    let topK: Int
++    let reservation: Qwen4ExpertReservation
++
++    init(layers: [GGUFExpertLayer], info: GGUFModelInfo) throws {
++        guard let count = info.expertCount, let active = info.activeExpertCount,
++            active > 0, active <= count, layers.count == info.layers, !layers.isEmpty
++        else { throw GGUFError("Expected a routed expert stack for every decoder layer.") }
++        let page = Int(getpagesize())
++        var streamed = 0
++        var limit = 0
++        var peak = 0
++        for layer in layers {
++            var entry = 0
++            var staging = 0
++            var casts = 0
++            for projection in [layer.gate, layer.up, layer.down] {
++                guard projection.experts == count else { throw GGUFError("Inconsistent expert counts.") }
++                let sizes = try projection.costs(page: page)
++                entry = try ExpertLayout.add(entry, sizes.resident)
++                streamed = try ExpertLayout.add(streamed, ExpertLayout.multiply(projection.bytes, count))
++                staging = max(staging, sizes.staging)
++                if sizes.casts > 0 { casts = try ExpertLayout.add(casts, sizes.casts) }
++            }
++            limit = try ExpertLayout.add(limit, ExpertLayout.multiply(entry, active))
++            peak = max(peak, staging, casts)
++        }
++        let routes = try ExpertLayout.multiply(ExpertLayout.chunkTokens, active)
++        let width = try ExpertLayout.add(info.hiddenSize, info.intermediateSize)
++        let activation = try ExpertLayout.multiply(
++            ExpertLayout.multiply(routes, width), 3 * MemoryLayout<Float>.size)
++        self.layers = layers
++        self.hidden = info.hiddenSize
++        self.experts = count
++        self.topK = active
++        self.reservation = Qwen4ExpertReservation(
++            streamedBytes: Int64(streamed), cacheLimitBytes: Int64(limit),
++            workspaceBytes: Int64(try ExpertLayout.add(peak, activation)))
++    }
++}
+diff --git a/Tests/MLXLMTests/GGUFExpertStreamingTests.swift b/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
+@@ -0,0 +1,169 @@
++//
++//  GGUFExpertStreamingTests.swift
++//  MLXLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Foundation
++import MLX
++import MLXHuggingFace
++import MLXLMCommon
++import Tokenizers
++import XCTest
++
++@testable import MLXLLM
++
++final class GGUFExpertStreamingTests: XCTestCase {
++    private func file(_ name: String = "model.gguf") throws -> URL {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
++        addTeardownBlock { try FileManager.default.removeItem(at: root) }
++        return root.appendingPathComponent(name)
++    }
++
++    private func load(_ file: URL, stream: Bool) async throws -> ModelContext {
++        var options = ModelConfiguration(directory: file)
++        options.streamExperts = stream
++        let context = try await LLMModelFactory.shared._load(
++            configuration: options.resolved(modelDirectory: file, tokenizerDirectory: file),
++            tokenizerLoader: #huggingFaceTokenizerLoader())
++        XCTAssertEqual(context.configuration.streamExperts, stream)
++        return context
++    }
++
++    private func compare(_ file: URL, packed: Bool) async throws {
++        let resident = try GGUFModelInfo.inspect(url: file, includeVision: false)
++        let streamed = try GGUFModelInfo.inspect(url: file, includeVision: false, streamExperts: true)
++        let plan = try XCTUnwrap(streamed.expertStreaming)
++        XCTAssertNil(resident.expertStreaming)
++        XCTAssertEqual(streamed.weightBytes, streamed.decodedBufferSizes.reduce(0, +))
++        XCTAssertLessThan(streamed.weightBytes, resident.weightBytes)
++        if !packed {
++            XCTAssertEqual(streamed.weightBytes + plan.streamedBytes, resident.weightBytes)
++        }
++        let expected = try await load(file, stream: false)
++        let result = try await load(file, stream: true)
++        let store = try XCTUnwrap(
++            (result.model as? Qwen4MoEModel)?.expertStreaming ?? (result.model as? Qwen35Model)?.expertStreaming)
++        XCTAssertEqual(store.reservation, plan)
++        XCTAssertEqual(store.metrics().bytesRead, 0)
++        let names = result.model.parameters().flattened().map { $0.0 }
++        XCTAssertFalse(names.contains { $0.contains(".switch_mlp.") })
++        XCTAssertTrue(names.contains { $0.contains(".shared_expert.") })
++        XCTAssertTrue(names.contains { $0.hasSuffix(".mlp.gate.weight") })
++        let cached = try result.model.newCache(parameters: nil)
++        let native = try expected.model.newCache(parameters: nil)
++        for tokens in [[1, 2, 8, 4, 6], [3], [7]] {
++            let ids = MLXArray(tokens, [1, tokens.count])
++            let reference = expected.model(ids, cache: native)
++            let actual = result.model(ids, cache: cached)
++            try store.throwIfFailed()
++            try checkedEval(actual)
++            assertClose(actual, reference, atol: 1e-4, reducedAtol: 0.003)
++            XCTAssertEqual(
++                argMax(actual, axis: -1).asArray(Int32.self),
++                argMax(reference, axis: -1).asArray(Int32.self))
++        }
++        XCTAssertEqual(cached.map(\.offset), native.map(\.offset))
++        let metrics = store.metrics()
++        XCTAssertGreaterThan(metrics.cacheMisses, 0)
++        XCTAssertLessThanOrEqual(metrics.peakResidentBytes, plan.cacheLimitBytes)
++        XCTAssertGreaterThan(plan.workspaceBytes, 0)
++    }
++
++    func testFusedAndSeparateExpertsMatchResidentPrefillAndDecode() async throws {
++        for merged in [false, true] {
++            let qwen4 = try GGUFHybridFixture(GGUFHybridFixture.qwen4(), merged: merged)
++            let qwen35 = try GGUFHybridFixture(GGUFHybridFixture.qwen35(moe: true), merged: merged)
++            for fixture in [qwen4, qwen35] {
++                let url = try file()
++                try fixture.encode().write(to: url)
++                try await compare(url, packed: false)
++            }
++        }
++    }
++
++    func testMixedFusedExpertsAcrossShards() async throws {
++        var fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen4(), merged: true)
++        fixture.numbers["expert_feed_forward_length"] = 32
++        var packed = [String: (GGUFStorage, Data)]()
++        for index in 0..<2 {
++            let gate = "blk.\(index).ffn_gate_up_exps.weight"
++            let down = "blk.\(index).ffn_down_exps.weight"
++            let values = MLXArray(0..<(4 * 64 * 16)).asType(.float32).reshaped(4, 64, 16)
++            fixture.tensors[gate] = (sin(values * 0.1) / 16).asType(.float16)
++            fixture.tensors[down] = MLXArray.zeros([4, 16, 32])
++            var wire = Data()
++            for row in 0..<(4 * 16) {
++                withUnsafeBytes(of: Float16(0.015625).bitPattern.littleEndian) { wire.append(contentsOf: $0) }
++                for column in 0..<16 { wire.append(UInt8(truncatingIfNeeded: row * 17 + column)) }
++            }
++            packed[down] = (.q4Zero, wire)
++        }
++        let first = try file("model-00001-of-00002.gguf")
++        let second = first.deletingLastPathComponent().appendingPathComponent("model-00002-of-00002.gguf")
++        try fixture.encode(shard: 0).write(to: first)
++        XCTAssertThrowsError(try GGUFCheckpoint(url: first, streamExperts: true))
++        try fixture.encode(shard: 1, packed: packed).write(to: second)
++        XCTAssertThrowsError(try GGUFCheckpoint(url: second, streamExperts: true))
++        let info = try GGUFModelInfo.inspect(url: first, includeVision: false, streamExperts: true)
++        let wire = try XCTUnwrap(info.expertStreaming).streamedBytes
++        XCTAssertEqual(wire, 2 * 4 * (2 * 32 * 16 * 2 + 16 * 18))
++        XCTAssertNotEqual(
++            try GGUFModelInfo.inspect(url: first).weightBytes - info.weightBytes, wire)
++        try await compare(first, packed: true)
++    }
++
++    func testExpertReadsUseTheInspectedDescriptorAndBoundMisses() throws {
++        let fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen4(), merged: true)
++        let url = try file()
++        try fixture.encode().write(to: url)
++        let checkpoint = try GGUFCheckpoint(url: url, streamExperts: true)
++        let stream = try XCTUnwrap(checkpoint.expertStreaming)
++        try Data().write(to: url, options: .atomic)
++        let x = MLXArray.ones([1, 1, 16])
++        let weights = MLXArray([Float(0.75), 0.25], [1, 1, 2])
++        func project(_ first: Int32, _ second: Int32) throws -> MLXArray {
++            try stream.checkedReduce(
++                x, indices: MLXArray([first, second], [1, 1, 2]), weights: weights, layer: 0)
++        }
++        let initial = try project(0, 2)
++        let expectedBytes = Int64(2 * 3 * 8 * 16 * 2)
++        XCTAssertEqual(stream.metrics().bytesRead, expectedBytes)
++        XCTAssertEqual(stream.metrics().readCount, 6)
++        XCTAssertTrue(arrayEqual(try project(0, 2), initial).item(Bool.self))
++        XCTAssertEqual(stream.metrics().cacheHits, 2)
++        XCTAssertEqual(stream.metrics().bytesRead, expectedBytes)
++        _ = try project(1, 3)
++        XCTAssertEqual(stream.metrics().evictions, 2)
++        XCTAssertEqual(stream.metrics().bytesRead, expectedBytes * 2)
++        XCTAssertThrowsError(try project(4, 0))
++        XCTAssertLessThanOrEqual(stream.metrics().peakResidentBytes, stream.reservation.cacheLimitBytes)
++    }
++
++    func testShortReadAndInvalidStacksFailClosed() throws {
++        let url = try file()
++        var fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen4(), merged: true)
++        try fixture.encode().write(to: url)
++        let streamed = try XCTUnwrap(try GGUFCheckpoint(url: url, streamExperts: true).expertStreaming)
++        let handle = try FileHandle(forWritingTo: url)
++        try handle.truncate(atOffset: 0)
++        try handle.close()
++        _ = streamed.reduce(
++            MLXArray.ones([1, 1, 16]), indices: MLXArray([Int32(0), 1], [1, 1, 2]),
++            weights: MLXArray.ones([1, 1, 2]), layer: 0)
++        XCTAssertThrowsError(try streamed.throwIfFailed())
++        XCTAssertEqual(streamed.metrics().residentBytes, 0)
++        fixture.tensors["blk.0.ffn_gate_exps.weight"] = MLXArray.ones([4, 8, 16])
++        try fixture.encode().write(to: url, options: .atomic)
++        XCTAssertThrowsError(try GGUFCheckpoint(url: url, streamExperts: true))
++        fixture.tensors["blk.0.ffn_gate_exps.weight"] = nil
++        fixture.tensors["blk.0.ffn_gate_up_exps.weight"] = MLXArray.ones([4, 8, 16])
++        try fixture.encode().write(to: url, options: .atomic)
++        XCTAssertThrowsError(try GGUFCheckpoint(url: url, streamExperts: true))
++        let dense = try GGUFHybridFixture(GGUFHybridFixture.qwen35(moe: false), merged: true)
++        try dense.encode().write(to: url, options: .atomic)
++        XCTAssertThrowsError(try GGUFCheckpoint(url: url, streamExperts: true))
++    }
++}

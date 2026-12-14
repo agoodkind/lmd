@@ -262,14 +262,17 @@ extension ChatMemoryEstimate {
       let chunk = min(step, tokens)
       let block = dflash?.blockSize ?? 1
       guard block > 0 else { throw EstimationError.invalid("Use a positive draft block size.") }
-      let prefill = try workspace(
+      var prefill = try workspace(
         length: chunk, history: tokens, layout: layout, gguf: gguf, bits: bits)
+      if options?.streamExperts == true {
+        prefill = try sum(prefill, expertOutputBytes(tokens: chunk, width: hiddenSize))
+      }
       let decode = try workspace(
         length: block, history: tokens, layout: layout, gguf: gguf, bits: bits)
       var capture: Int64 = 0
       var replay: Int64 = 0
       var snapshots: SnapshotCosts?
-      if dflash == nil, isQwen4 || (isQwen35 && layout.fixed > 0) || layout.kvFormat != nil {
+      if dflash == nil, isQwen4 || isQwen35 || layout.kvFormat != nil {
         let line = try product(layout.attention, sum(pair, layout.index))
         snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
       }

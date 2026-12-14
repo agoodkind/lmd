@@ -35,6 +35,23 @@ extension ChatMemoryEstimate {
   // Until the first memory sample, only the shared weights are certain to be resident.
   var residentExpertWeights: Int64? { expertStreaming == nil ? nil : modelBytes }
 
+  static func expertOutputBytes(tokens: Int64, width: Int64) throws -> Int64 {
+    guard tokens > Qwen4ExpertReservation.chunkTokens else { return 0 }
+    // The reducer retains every completed chunk while it concatenates the output.
+    return try product(tokens, width, Limits.floatBytes, Limits.pair)
+  }
+
+  // GGUF inspection already excludes the routed projections from decoded resident weights.
+  func includingExperts(_ storage: ExpertStorage) throws -> Self {
+    guard storage.streamedBytes > 0, storage.cacheLimitBytes > 0, storage.workspaceBytes > 0 else {
+      throw EstimationError.invalid("Check the GGUF expert storage sizes.")
+    }
+    var result = self
+    result.expertStreaming = storage
+    result.totalBytes = try Self.sum(totalBytes, storage.cacheLimitBytes, storage.workspaceBytes)
+    return result
+  }
+
   public static func estimateStreaming(
     metadata: Data,
     modelBytes: Int64,

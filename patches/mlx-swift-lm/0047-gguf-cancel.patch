@@ -1,0 +1,308 @@
+diff --git a/Libraries/MLXLLM/GGUFStorage.swift b/Libraries/MLXLLM/GGUFStorage.swift
+--- a/Libraries/MLXLLM/GGUFStorage.swift
++++ b/Libraries/MLXLLM/GGUFStorage.swift
+@@ -124,6 +124,9 @@
+         return blocks * block.bytes
+     }
+
++    // Each block contains at most 256 values.
++    static let cancellationBlocks = 256
++
+     struct Affine {
+         let bits: Int
+         var bytes: [UInt8]
+@@ -132,7 +135,9 @@
+     }
+
+     // MLX groups 32 consecutive values. GGML separates the low and high nibbles.
+-    func repack(_ data: Data) throws -> Affine {
++    func repack(
++        _ data: Data, checkCancellation: () throws -> Void = { try Task.checkCancellation() }
++    ) throws -> Affine {
+         guard let bits = affineBits, !data.isEmpty, data.count % block.bytes == 0 else {
+             throw GGUFError("Invalid affine blocks for \(self).")
+         }
+@@ -140,8 +145,9 @@
+         var result = Affine(
+             bits: bits, bytes: .init(repeating: 0, count: groups * (bits * 4)),
+             scales: .init(repeating: 0, count: groups), biases: .init(repeating: 0, count: groups))
+-        data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+-            for group in 0 ..< groups {
++        try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
++            for group in 0 ..< groups {
++                if group.isMultiple(of: Self.cancellationBlocks) { try checkCancellation() }
+                 let sub = group % (block.elements / 32)
+                 let base = group / (block.elements / 32) * block.bytes
+                 if bits == 2 {
+@@ -245,7 +251,9 @@
+         return bits < 128 ? value : -value
+     }
+
+-    func decodeFourBit<T: BinaryFloatingPoint>(_ data: Data, as: T.Type) throws -> [T] {
++    func decodeFourBit<T: BinaryFloatingPoint>(
++        _ data: Data, as: T.Type, checkCancellation: () throws -> Void = { try Task.checkCancellation() }
++    ) throws -> [T] {
+         guard [.iq4NL, .iq4XS, .mxfp4, .nvfp4].contains(self),
+             !data.isEmpty, data.count % block.bytes == 0
+         else { throw GGUFError("Invalid nonlinear blocks for \(self).") }
+@@ -257,8 +265,9 @@
+         let groupSize = self == .nvfp4 ? 16 : 32
+         let count = data.count / block.bytes
+         var values = [T](repeating: 0, count: count * block.elements)
+-        data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+-            for index in 0 ..< count {
++        try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
++            for index in 0 ..< count {
++                if index.isMultiple(of: Self.cancellationBlocks) { try checkCancellation() }
+                 let start = index * block.bytes
+                 let codes = start + block.bytes - block.elements / 2
+                 for group in 0 ..< block.elements / groupSize {
+@@ -292,13 +301,16 @@
+     }
+
+     // Each Q2_K and Q3_K group has 16 values. MLX affine groups start at 32.
+-    func decodeSmallK(_ data: Data) throws -> [Float16] {
++    func decodeSmallK(
++        _ data: Data, checkCancellation: () throws -> Void = { try Task.checkCancellation() }
++    ) throws -> [Float16] {
+         guard self == .q2K || self == .q3K, !data.isEmpty, data.count % block.bytes == 0 else {
+             throw GGUFError("Invalid low-bit blocks for \(self).")
+         }
+         var values = [Float16](repeating: 0, count: data.count / block.bytes * 256)
+-        data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+-            for index in 0 ..< data.count / block.bytes {
++        try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
++            for index in 0 ..< data.count / block.bytes {
++                if index.isMultiple(of: Self.cancellationBlocks) { try checkCancellation() }
+                 let base = index * block.bytes
+                 let q2 = self == .q2K
+                 let factor = Float(
+@@ -334,33 +346,48 @@
+         return values
+     }
+
+-    func decodeFloat32(_ data: Data) throws -> [Float] {
++    static func decodeScalars<Value>(
++        count: Int, checkCancellation: () throws -> Void, valueAt: (Int) -> Value
++    ) rethrows -> [Value] {
++        try (0 ..< count).map { index in
++            if index.isMultiple(of: 65_536) { try checkCancellation() }
++            return valueAt(index)
++        }
++    }
++
++    func decodeFloat32(
++        _ data: Data, checkCancellation: () throws -> Void = { try Task.checkCancellation() }
++    ) throws -> [Float] {
+         guard !data.isEmpty, data.count % block.bytes == 0 else {
+             throw GGUFError("Invalid blocks for \(self).")
+         }
+         return try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+             let count = data.count / block.bytes
+             switch self {
+-            case .i8: return input.map { Float(Int8(bitPattern: $0)) }
+-            case .i16:
+-                return (0 ..< count).map {
++            case .i8:
++                return try Self.decodeScalars(count: count, checkCancellation: checkCancellation) {
++                    Float(Int8(bitPattern: input[$0]))
++                }
++            case .i16:
++                return try Self.decodeScalars(count: count, checkCancellation: checkCancellation) {
+                     Float(input.loadUnaligned(fromByteOffset: $0 * 2, as: Int16.self))
+                 }
+             case .i32:
+-                return (0 ..< count).map {
++                return try Self.decodeScalars(count: count, checkCancellation: checkCancellation) {
+                     Float(input.loadUnaligned(fromByteOffset: $0 * 4, as: Int32.self))
+                 }
+             case .i64:
+-                return (0 ..< count).map {
++                return try Self.decodeScalars(count: count, checkCancellation: checkCancellation) {
+                     Float(input.loadUnaligned(fromByteOffset: $0 * 8, as: Int64.self))
+                 }
+             case .f64:
+-                return (0 ..< count).map {
++                return try Self.decodeScalars(count: count, checkCancellation: checkCancellation) {
+                     Float(input.loadUnaligned(fromByteOffset: $0 * 8, as: Double.self))
+                 }
+             case .q8K:
+                 var values = [Float](repeating: 0, count: count * 256)
+                 for index in 0 ..< count {
++                    if index.isMultiple(of: Self.cancellationBlocks) { try checkCancellation() }
+                     let offset = index * block.bytes
+                     let scale = input.loadUnaligned(fromByteOffset: offset, as: Float.self)
+                     for i in 0 ..< 256 {
+@@ -375,11 +402,14 @@
+     }
+
+     // Q6_K has independent scales for every 16 values. MLX affine groups start at 32.
+-    static func decodeQ6K(_ data: Data) throws -> [Float16] {
+-        guard data.count % q6K.block.bytes == 0 else { throw GGUFError("Truncated Q6_K block.") }
+-        var result = [Float16](repeating: 0, count: data.count / q6K.block.bytes * 256)
+-        data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+-            for blockIndex in 0 ..< data.count / q6K.block.bytes {
++    static func decodeQ6K(
++        _ data: Data, checkCancellation: () throws -> Void = { try Task.checkCancellation() }
++    ) throws -> [Float16] {
++        guard data.count % q6K.block.bytes == 0 else { throw GGUFError("Truncated Q6_K block.") }
++        var result = [Float16](repeating: 0, count: data.count / q6K.block.bytes * 256)
++        try data.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
++            for blockIndex in 0 ..< data.count / q6K.block.bytes {
++                if blockIndex.isMultiple(of: Self.cancellationBlocks) { try checkCancellation() }
+                 let base = blockIndex * q6K.block.bytes
+                 let scale = input.loadUnaligned(fromByteOffset: base + 208, as: Float16.self)
+                 for group in 0 ..< 16 {
+diff --git a/Libraries/MLXLLM/GGUFIQ.swift b/Libraries/MLXLLM/GGUFIQ.swift
+--- a/Libraries/MLXLLM/GGUFIQ.swift
++++ b/Libraries/MLXLLM/GGUFIQ.swift
+@@ -4,7 +4,9 @@
+
+ // GGML block layouts and codebooks follow the revision in GGUFIQCodebooks.swift.
+ extension GGUFStorage {
+-    func decodeIQ<T: BinaryFloatingPoint>(_ data: Data, as: T.Type) throws -> [T] {
++    func decodeIQ<T: BinaryFloatingPoint>(
++        _ data: Data, as: T.Type, checkCancellation: () throws -> Void = { try Task.checkCancellation() }
++    ) throws -> [T] {
+         switch self {
+         case .iq1S, .iq1M, .iq2XXS, .iq2XS, .iq2S, .iq3XXS, .iq3S: break
+         default: throw GGUFError("Expected an IQ1, IQ2 or IQ3 tensor.")
+@@ -15,8 +17,9 @@
+         }
+         let count = data.count / layout.bytes
+         var output = [T](repeating: 0, count: count * layout.elements)
+-        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+-            for index in 0 ..< count {
++        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
++            for index in 0 ..< count {
++                if index.isMultiple(of: Self.cancellationBlocks) { try checkCancellation() }
+                 let start = index * layout.bytes
+                 let raw = UnsafeRawBufferPointer(rebasing: bytes[start ..< start + layout.bytes])
+                 let scale = blockScale(raw)
+diff --git a/Libraries/MLXLLM/GGUFQwen.swift b/Libraries/MLXLLM/GGUFQwen.swift
+--- a/Libraries/MLXLLM/GGUFQwen.swift
++++ b/Libraries/MLXLLM/GGUFQwen.swift
+@@ -264,8 +264,10 @@
+
+ extension GGUFArchive.Tensor {
+     func materialize(
+-        path: String, into weights: inout [String: MLXArray], useMetal: Bool = true
+-    ) throws -> Int? {
++        path: String, into weights: inout [String: MLXArray], useMetal: Bool = true,
++        checkCancellation: () throws -> Void = { try Task.checkCancellation() }
++    ) throws -> Int? {
++        try checkCancellation()
+         if useMetal, Device.defaultDevice().deviceType == .gpu,
+             [.q4K, .q5K, .q6K].contains(storage)
+         {
+@@ -277,20 +279,33 @@
+         case .f16: weights[key] = MLXArray(data, shape, dtype: .float16)
+         case .bf16: weights[key] = MLXArray(data, shape, dtype: .bfloat16)
+         case .mxfp4:
+-            weights[key] = MLXArray(try storage.decodeFourBit(data, as: Float.self), shape)
+-        case .iq1S, .iq1M, .iq2XXS, .iq2XS, .iq2S, .iq3XXS, .iq3S:
+-            weights[key] = MLXArray(try storage.decodeIQ(data, as: Float16.self), shape)
+-        case .iq4NL, .iq4XS, .nvfp4:
+-            weights[key] = MLXArray(try storage.decodeFourBit(data, as: Float16.self), shape)
+-        case .e4m3:
+-            weights[key] = MLXArray(data.map { Float16(GGUFStorage.float8($0)) }, shape)
+-        case .i8, .i16, .i32, .i64, .f64, .q8K:
+-            weights[key] = MLXArray(try storage.decodeFloat32(data), shape)
+-        case .q2K, .q3K:
+-            weights[key] = MLXArray(try storage.decodeSmallK(data), shape)
+-        case .q6K: weights[key] = MLXArray(try GGUFStorage.decodeQ6K(data), shape)
+-        default:
+-            let packed = try storage.repack(data)
++            let values = try storage.decodeFourBit(
++                data, as: Float.self, checkCancellation: checkCancellation)
++            weights[key] = MLXArray(values, shape)
++        case .iq1S, .iq1M, .iq2XXS, .iq2XS, .iq2S, .iq3XXS, .iq3S:
++            let values = try storage.decodeIQ(
++                data, as: Float16.self, checkCancellation: checkCancellation)
++            weights[key] = MLXArray(values, shape)
++        case .iq4NL, .iq4XS, .nvfp4:
++            let values = try storage.decodeFourBit(
++                data, as: Float16.self, checkCancellation: checkCancellation)
++            weights[key] = MLXArray(values, shape)
++        case .e4m3:
++            let values = try GGUFStorage.decodeScalars(
++                count: data.count, checkCancellation: checkCancellation
++            ) { Float16(GGUFStorage.float8(data[data.startIndex + $0])) }
++            weights[key] = MLXArray(values, shape)
++        case .i8, .i16, .i32, .i64, .f64, .q8K:
++            let values = try storage.decodeFloat32(data, checkCancellation: checkCancellation)
++            weights[key] = MLXArray(values, shape)
++        case .q2K, .q3K:
++            let values = try storage.decodeSmallK(data, checkCancellation: checkCancellation)
++            weights[key] = MLXArray(values, shape)
++        case .q6K:
++            let values = try GGUFStorage.decodeQ6K(data, checkCancellation: checkCancellation)
++            weights[key] = MLXArray(values, shape)
++        default:
++            let packed = try storage.repack(data, checkCancellation: checkCancellation)
+             var groups = shape
+             groups[shape.count - 1] /= 32
+             var packedShape = groups
+diff --git a/Tests/MLXLMTests/GGUFIQTests.swift b/Tests/MLXLMTests/GGUFIQTests.swift
+--- a/Tests/MLXLMTests/GGUFIQTests.swift
++++ b/Tests/MLXLMTests/GGUFIQTests.swift
+@@ -8,6 +8,45 @@
+ @testable import MLXLLM
+
+ final class GGUFIQTests: XCTestCase {
++    func testCPUDecodersStopDuringConversionBeforePublishingWeights() throws {
++        let shape = [257, 256]
++        for storage in [GGUFStorage.q4Zero, .iq2XXS, .iq4XS, .q2K, .q6K, .q8K, .e4m3, .i16] {
++            let data = Data(repeating: 0, count: try storage.byteCount(shape))
++            let tensor = GGUFArchive.Tensor(shape: shape, storage: storage, data: data)
++            var weights: [String: MLXArray] = [:]
++            var checks = 0
++            func cancelDuringConversion() throws {
++                checks += 1
++                // Allow the initial check and the first block to finish.
++                if checks == 3 { throw CancellationError() }
++            }
++            XCTAssertThrowsError(
++                try tensor.materialize(
++                    path: "expert", into: &weights, useMetal: false,
++                    checkCancellation: cancelDuringConversion)
++            ) { error in
++                XCTAssertTrue(error is CancellationError, "\(storage): \(error)")
++            }
++            XCTAssertTrue(weights.isEmpty, "\(storage)")
++        }
++    }
++
++    func testCancelledTaskStopsProjectionLoadingButCompletesAnEmbeddingLookup() async throws {
++        try await Task {
++            let projection = GGUFArchive.Tensor(
++                shape: [32, 32], storage: .q4Zero, data: Data(repeating: 0, count: 32 * 18))
++            let table = GGUFRowEmbedding(try projection.inputRows(budget: 128))
++            withUnsafeCurrentTask { $0?.cancel() }
++            var weights: [String: MLXArray] = [:]
++            XCTAssertThrowsError(try projection.materialize(path: "expert", into: &weights)) {
++                XCTAssertTrue($0 is CancellationError)
++            }
++            let row = try table.checkedRows(MLXArray([2]))
++            XCTAssertEqual(row.shape, [1, 32])
++            XCTAssertEqual(table.decodedRows, 1)
++        }.value
++    }
++
+     func testMatchesGGMLReferenceBlocks() throws {
+         for (type, bytes, expected) in IQFixtures.cases {
+             let storage = try XCTUnwrap(GGUFStorage(rawValue: type))
+diff --git a/Libraries/MLXLLM/GGUFRowEmbedding.swift b/Libraries/MLXLLM/GGUFRowEmbedding.swift
+--- a/Libraries/MLXLLM/GGUFRowEmbedding.swift
++++ b/Libraries/MLXLLM/GGUFRowEmbedding.swift
+@@ -168,7 +168,9 @@
+         let batch = GGUFArchive.Tensor(
+             shape: [rows, tensor.shape[1]], storage: tensor.storage, data: data)
+         var weights = [String: MLXArray]()
+-        let bits = try batch.materialize(path: "row", into: &weights, useMetal: false)
++        // The caller checks cancellation between tokens. This nonthrowing lookup must finish the row update.
++        let bits = try batch.materialize(
++            path: "row", into: &weights, useMetal: false, checkCancellation: {})
+         guard let values = weights["row.weight"] else {
+             throw GGUFError("The row decoder did not produce embedding values.")
+         }

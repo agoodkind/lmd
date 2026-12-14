@@ -188,8 +188,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | GGUF prediction heads | **WIP** |
 | Local MLX text model conversion to affine, MXFP4, MXFP8 or NVFP4 weights | **WIP** |
 | Quantized checkpoint quality comparisons | **WIP** |
-| SSD expert streaming | **WIP** |
-| Bounded expert cache for stacked Qwen4 MoE safetensors | **WIP** |
+| SSD expert streaming for stacked Qwen4 MoE safetensors | **WIP** |
+| Bounded expert cache for Qwen4 and Qwen3.5 MoE GGUF files and split checkpoints | **WIP** |
 | Expert read counts, cache hits and evictions | **WIP** |
 | On-demand embedding row loading and caching | **WIP** |
 | Bounded GGUF input embedding caches and temporary decoding memory estimates | **WIP** |

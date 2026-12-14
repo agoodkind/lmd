@@ -1,0 +1,103 @@
+diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
+--- a/Libraries/MLXLLM/GGUFModelInfo.swift
++++ b/Libraries/MLXLLM/GGUFModelInfo.swift
+@@ -1,6 +1,7 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
+
+ import Foundation
++import MLX
+ import MLXLMCommon
+
+ /// Inspect the checkpoint layout and rotary frequencies without allocating MLX weights.
+@@ -51,12 +52,13 @@
+             info.processorConfiguration = checkpoint.projector.processorConfiguration
+         }
+         let tensors = text.archive.tensors
+-        // MLX promotes RMSNorm to the wider input type before each projection.
+-        info.float32Attention = (0 ..< info.layers).allSatisfy {
+-            tensors["blk.\($0).attn_norm.weight"]?.storage == .f32
+-        }
+-        info.layerCastBufferSizes = try info.layerCasts(tensors)
+-        if tensors["output_norm.weight"]?.storage == .f32,
++        // Residual additions preserve FP32 embedding rows even when the norm weights use FP16.
++        let float32Embedding = tensors["token_embd.weight"]?.rowDtype == .float32
++        info.float32Attention = float32Embedding || (0 ..< info.layers).allSatisfy {
++            tensors["blk.\($0).attn_norm.weight"]?.storage == .f32
++        }
++        info.layerCastBufferSizes = try info.layerCasts(tensors, float32Embedding: float32Embedding)
++        if float32Embedding || tensors["output_norm.weight"]?.storage == .f32,
+             let output = tensors["output.weight"] ?? tensors["token_embd.weight"]
+         {
+             info.float32Output = true
+@@ -65,7 +67,9 @@
+         return info
+     }
+
+-    private func layerCasts(_ tensors: [String: GGUFArchive.Tensor]) throws -> [Int64] {
++    private func layerCasts(
++        _ tensors: [String: GGUFArchive.Tensor], float32Embedding: Bool
++    ) throws -> [Int64] {
+         let attention = [
+             "attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv_gate", "attn_qkv",
+             "attn_gate", "ssm_beta_alpha", "ssm_beta", "ssm_alpha", "ssm_out",
+@@ -79,13 +83,19 @@
+         for index in 0 ..< layers {
+             let prefix = "blk.\(index)."
+             var projections: [String] = []
+-            if tensors[prefix + "attn_norm.weight"]?.storage == .f32 {
+-                projections += attention
+-            }
+-            if tensors[prefix + "ffn_norm.weight"]?.storage == .f32
++            if float32Embedding || tensors[prefix + "attn_norm.weight"]?.storage == .f32 {
++                projections += attention
++            }
++            if float32Embedding || tensors[prefix + "ffn_norm.weight"]?.storage == .f32
+                 || tensors[prefix + "post_attention_norm.weight"]?.storage == .f32
+             {
+                 projections += feedForward
++                // GGUF stores the shared expert gate as a vector. MLX binds it as one output row.
++                if let gate = tensors[prefix + "ffn_gate_inp_shexp.weight"], gate.shape.count == 1 {
++                    let matrix = GGUFArchive.Tensor(
++                        shape: [1, gate.shape[0]], storage: gate.storage, data: Data())
++                    buffers += try Self.projectionCasts(matrix)
++                }
+             }
+             for name in projections {
+                 if let tensor = tensors[prefix + name + ".weight"] {
+diff --git a/Tests/MLXLMTests/GGUFExpertStreamingTests.swift b/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
+--- a/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
++++ b/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
+@@ -72,6 +72,33 @@
+         XCTAssertGreaterThan(plan.workspaceBytes, 0)
+     }
+
++    func testEmbeddingPrecisionControlsAttentionAndProjectionCasts() throws {
++        var fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen35(moe: true), merged: false)
++        let url = try file()
++        let embedding = try XCTUnwrap(fixture.tensors["token_embd.weight"])
++        // The Qwen3.5 loader requires FP32 decay values.
++        for key in Array(fixture.tensors.keys) where key != "blk.0.ssm_a" {
++            fixture.tensors[key] = fixture.tensors[key]?.asType(.float16)
++        }
++        let linear = [64, 32, 4, 4, 32]
++        let attention = [32, 8, 8, 16]
++        let routerAndShared = [4, 1, 8, 8, 8]
++        let widths = linear + attention + routerAndShared + routerAndShared
++        let layers = widths.map { Int64($0 * 16 * 4) }.sorted()
++        for wide in [false, true] {
++            fixture.tensors["token_embd.weight"] = embedding.asType(wide ? .float32 : .float16)
++            try fixture.encode().write(to: url, options: .atomic)
++            for streamed in [false, true] {
++                let info = try GGUFModelInfo.inspect(
++                    url: url, includeVision: false, streamExperts: streamed)
++                XCTAssertEqual(info.float32Attention, wide)
++                XCTAssertEqual(info.float32Output, wide)
++                XCTAssertEqual(info.outputCastBufferSizes, wide ? [Int64(260 * 16 * 4)] : [])
++                XCTAssertEqual(info.layerCastBufferSizes.sorted(), wide ? layers : [])
++            }
++        }
++    }
++
+     func testFusedAndSeparateExpertsMatchResidentPrefillAndDecode() async throws {
+         for merged in [false, true] {
+             let qwen4 = try GGUFHybridFixture(GGUFHybridFixture.qwen4(), merged: merged)

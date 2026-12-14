@@ -222,6 +222,48 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     expect(estimate.totalBytes) == 1_000 + estimate.cacheBytes + estimate.prefillBytes
   }
 
+  func testFullAttentionExpertsRetainPromptsWithoutRecurrentCheckpoints() throws {
+    let metadata = Data(
+      """
+      {"model_type":"qwen3_5_moe","hidden_size":16,"num_hidden_layers":1,
+       "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"dtype":"float32",
+       "num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":8,
+       "shared_expert_intermediate_size":8,"layer_types":["full_attention"],"vocab_size":128}
+      """.utf8)
+    let resident = try ChatMemoryEstimate.estimateOrdinary(
+      metadata: metadata,
+      modelBytes: 1_000,
+      contextLength: 128,
+      gguf: nil,
+      options: ChatLoadOptions(streamExperts: true, promptCacheEntries: 2))
+    expect(resident.promptSnapshotBytes) == 2 * 127 * 2 * 8 * 4
+  }
+
+  func testStreamedExpertPrefillIncludesEachChunkAndItsConcatenatedOutput() throws {
+    let metadata = ChatMemoryFixtures.hybrid
+    let options = ChatLoadOptions(streamExperts: true, prefillSize: 128)
+    let resident = try ChatMemoryEstimate.estimate(
+      metadata: metadata, modelBytes: 1_000, contextLength: 65)
+    let streamed = try ChatMemoryEstimate.estimateStreaming(
+      metadata: metadata, modelBytes: 1_000, contextLength: 65, options: options
+    ) {
+      try self.storage()
+    }
+    expect(streamed.prefillBytes - resident.prefillBytes) == 65 * 16 * 4 * 2
+    expect(streamed.decodeBytes) == resident.decodeBytes
+  }
+
+  func testGGUFDoesNotDiscountRoutedFileBytesFromDecodedResidentWeights() throws {
+    let resident = try ChatMemoryEstimate.estimate(
+      metadata: ChatMemoryFixtures.hybrid, modelBytes: 1_000, contextLength: 9)
+    let storage = try storage(2_000)
+    let estimate = try resident.includingExperts(storage)
+    expect(estimate.modelBytes) == 1_000
+    expect(estimate.totalBytes) == resident.totalBytes + 100 + 200
+    expect(estimate.expertStreaming) == storage
+    expect(estimate.promptSnapshotBytes) == resident.promptSnapshotBytes
+  }
+
   func testOnlyStreamedTensorBytesLeaveTheResidentBudget() throws {
     let options = ChatLoadOptions(streamExperts: true, promptCacheEntries: 2)
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 1_000)

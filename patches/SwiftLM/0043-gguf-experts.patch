@@ -1,0 +1,413 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -734,7 +734,7 @@
+     @Flag(name: .long, help: "Force re-calibration of optimal memory settings (normally auto-cached)")
+     var calibrate: Bool = false
+
+-    @Flag(name: .long, help: "Enable SSD expert streaming for MoE models (Flash-MoE style memory-mapping)")
++    @Flag(name: .long, help: "Read selected experts from Qwen4 MoE safetensors or Qwen4 and Qwen3.5 MoE GGUF text checkpoints.")
+     var streamExperts: Bool = false
+
+     @Flag(name: .long, help: "Enable 16-worker background SSD thread pool queue (PAPPS). Requires --stream-experts.")
+@@ -1082,30 +1082,10 @@
+         let gguf: GGUFModelInfo?
+         if ggufURL.pathExtension.lowercased() == "gguf" && !ggufURL.hasDirectoryPath {
+             phase = .architectureProbe
+-            guard !streamExperts, !audio else {
+-                throw ValidationError("GGUF loading does not support audio or expert streaming.")
+-            }
+-            let speculative = draftModel != nil || dflash || mtp
+-            guard !vision || !speculative else {
+-                throw ValidationError("Choose either vision or speculative decoding for GGUF.")
+-            }
+-            gguf = try GGUFModelInfo.inspect(url: ggufURL, includeVision: !noVision && !speculative)
+-            if mtp {
+-                guard gguf?.mtpLayers == 1 else {
+-                    throw ValidationError("--mtp requires a Qwen3.5 GGUF with an embedded prediction layer.")
+-                }
+-                guard draftModel == nil, mtpAssistantModel == nil else {
+-                    throw ValidationError("GGUF --mtp uses its embedded prediction layer. Remove the separate draft or assistant model.")
+-                }
+-            }
+-            if vision, gguf?.projectorURL == nil {
+-                throw ValidationError("Place a matching mmproj GGUF beside the selected language checkpoint.")
+-            }
+-        } else {
+-            gguf = nil
+-        }
+-        if gguf != nil {
+-            modelConfig = ModelConfiguration(directory: ggufURL)
+-        } else {
++            let selected = try ggufCheckpoint(at: ggufURL)
++            gguf = selected.info
++            modelConfig = selected.configuration
++        } else {
++            gguf = nil
+             modelConfig = resolveModelConfiguration(for: modelId)
+         }
+@@ -1153,11 +1133,10 @@
+         // Streaming is activated for `modelDirectory`, and only a load of that exact
+         // directory streams. Load from it, or a different lookup could pick another copy.
+         // A complete copy also loads from here after the MoE check turns streaming off.
+-        if let dir = modelDirectory, self.streamExperts || modelDirectoryComplete {
+-            modelConfig = ModelConfiguration(directory: dir)
+-        }
+-
+-        modelConfig.streamExperts = self.streamExperts
++        if gguf == nil, let dir = modelDirectory, self.streamExperts || modelDirectoryComplete {
++            modelConfig = ModelConfiguration(directory: dir)
++            modelConfig.streamExperts = self.streamExperts
++        }
+         let draftFootprintBytes = resolveDraftFootprintBytes(draftModel: self.draftModel)
+
+         var partitionPlan: PartitionPlan?
+@@ -1270,8 +1249,8 @@
+             || (gguf != nil && architecture.modelType == "qwen4exp") {
+             throw ValidationError("Qwen4 MoE requires uncompressed indexer history. Omit --kv-bits.")
+         }
+-        if streamExperts, architecture.modelType != "qwen4_moe", architecture.modelType != "qwen4_moe_text" {
+-            throw ValidationError("Select Qwen4 MoE safetensors for expert streaming.")
++        if streamExperts, gguf == nil, architecture.modelType != "qwen4_moe", architecture.modelType != "qwen4_moe_text" {
++            throw ValidationError("Select Qwen4 MoE safetensors or a Qwen4 or Qwen3.5 MoE GGUF for expert streaming.")
+         }
+         let autoDetectedVision = try autoSelectVision(for: architecture)
+         if nvfp4KV {
+@@ -1568,16 +1547,7 @@
+             }
+         }
+
+-        let experts: Qwen4ExpertStreaming?
+-        if streamExperts {
+-            guard await container.setStreamExperts(true),
+-                  let storage = await container.perform({ ($0.model as? Qwen4MoEModel)?.expertStreaming })
+-            else { throw ValidationError("Qwen4 did not activate expert streaming.") }
+-            try storage.throwIfFailed()
+-            experts = storage
+-        } else {
+-            experts = nil
+-        }
++        let experts = try await checkedExperts(in: container, gguf: gguf)
+
+         // ── Auto-calibration (Wisdom system) ──
+         if let plan = partitionPlan, !self.streamExperts {
+@@ -1929,6 +1899,50 @@
+         }
+     }
+
++    func ggufCheckpoint(at url: URL) throws -> (info: GGUFModelInfo, configuration: ModelConfiguration) {
++        try validateExpertOptions()
++        guard !audio else { throw ValidationError("GGUF loading does not support audio.") }
++        let speculative = draftModel != nil || dflash || mtp
++        guard !vision || !speculative else {
++            throw ValidationError("Choose either vision or speculative decoding for GGUF.")
++        }
++        let info = try GGUFModelInfo.inspect(
++            url: url, includeVision: !streamExperts && !noVision && !speculative, streamExperts: streamExperts)
++        if streamExperts {
++            guard ["qwen4exp", "qwen35moe"].contains(info.architecture), info.expertStreaming != nil else {
++                throw ValidationError("Select a Qwen4 or Qwen3.5 MoE text GGUF for expert streaming.")
++            }
++        }
++        if mtp {
++            guard info.mtpLayers == 1 else {
++                throw ValidationError("--mtp requires a Qwen3.5 GGUF with an embedded prediction layer.")
++            }
++            guard draftModel == nil, mtpAssistantModel == nil else {
++                throw ValidationError("GGUF --mtp uses its embedded prediction layer. Remove the separate draft or assistant model.")
++            }
++        }
++        if vision, info.projectorURL == nil {
++            throw ValidationError("Place a matching mmproj GGUF beside the selected language checkpoint.")
++        }
++        var configuration = ModelConfiguration(directory: url)
++        configuration.streamExperts = streamExperts
++        return (info, configuration)
++    }
++
++    func checkedExperts(in container: ModelContainer, gguf: GGUFModelInfo?) async throws -> Qwen4ExpertStreaming? {
++        guard streamExperts else { return nil }
++        guard await container.setStreamExperts(true),
++              let storage = await container.perform({ context in
++                  (context.model as? Qwen4MoEModel)?.expertStreaming
++                      ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
++              }) else { throw ValidationError("The selected model did not activate expert streaming.") }
++        if let gguf, gguf.expertStreaming != storage.reservation {
++            throw ValidationError("The GGUF expert memory requirements changed during loading. Reload the model.")
++        }
++        try storage.throwIfFailed()
++        return storage
++    }
++
+     func validateExpertOptions() throws {
+         guard streamExperts else { return }
+         guard parallel == 1, !preemption, !ssdPrefetch,
+diff --git a/tests/SwiftLMTests/GGUFFixture.swift b/tests/SwiftLMTests/GGUFFixture.swift
+--- a/tests/SwiftLMTests/GGUFFixture.swift
++++ b/tests/SwiftLMTests/GGUFFixture.swift
+@@ -3,7 +3,36 @@
+ import Foundation
+
+ enum GGUFFixture {
+-    static func checkpoint() -> Data {
++    private static func expertShapes(qwen4: Bool, vocabulary: Int) -> [String: [Int]] {
++        var shapes = [
++            "token_embd": [vocabulary, 16],
++            "blk.0.attn_q": [32, 16], "blk.0.attn_k": [8, 16], "blk.0.attn_v": [8, 16],
++            "blk.0.attn_q_norm": [8], "blk.0.attn_k_norm": [8], "blk.0.attn_output": [16, 16],
++            "blk.0.ffn_gate_inp": [4, 16], "blk.0.ffn_gate_inp_shexp": [16],
++            "blk.0.ffn_gate_shexp": [8, 16], "blk.0.ffn_up_shexp": [8, 16],
++            "blk.0.ffn_down_shexp": [16, 8], "blk.0.ffn_gate_exps": [4, 8, 16],
++            "blk.0.ffn_up_exps": [4, 8, 16], "blk.0.ffn_down_exps": [4, 16, 8],
++        ]
++        if qwen4 {
++            for prefix in ["blk.0.hc_attn", "blk.0.hc_ffn", "output_hc"] {
++                shapes[prefix + "_norm"] = [32]
++                shapes[prefix + "_up"] = [32, 4]
++                if prefix == "output_hc" { shapes[prefix + "_down"] = [4, 32] }
++                else { shapes[prefix + "_down_inject"] = [6, 32] }
++            }
++            shapes["blk.0.indexer.q_proj"] = [16, 16]
++            shapes["blk.0.indexer.k_proj"] = [8, 16]
++            shapes["blk.0.indexer.q_norm"] = [8]
++            shapes["blk.0.indexer.k_norm"] = [8]
++        } else {
++            for key in ["output_norm", "blk.0.attn_norm", "blk.0.post_attention_norm"] {
++                shapes[key] = [16]
++            }
++        }
++        return shapes
++    }
++
++    static func checkpoint(architecture: String = "qwen3") -> Data {
+         var header = Data("GGUF".utf8)
+         func put<T: FixedWidthInteger>(_ value: T) {
+             withUnsafeBytes(of: value.littleEndian) { header.append(contentsOf: $0) }
+@@ -12,26 +41,68 @@
+             put(UInt64(value.utf8.count))
+             header.append(contentsOf: value.utf8)
+         }
+-        let integers: [String: UInt32] = [
+-            "qwen3.embedding_length": 32, "qwen3.feed_forward_length": 32,
+-            "qwen3.attention.head_count": 1, "qwen3.attention.head_count_kv": 1,
+-            "qwen3.attention.key_length": 32, "qwen3.attention.value_length": 32,
+-            "qwen3.block_count": 1, "qwen3.context_length": 128, "tokenizer.ggml.eos_token_id": 3,
+-        ]
+-        let strings = [
+-            "general.architecture": "qwen3", "tokenizer.ggml.model": "gpt2",
+-            "tokenizer.ggml.pre": "qwen2", "tokenizer.chat_template": "{{ 'a' }}",
+-        ]
+-        let floats: [String: Float] = [
+-            "qwen3.attention.layer_norm_rms_epsilon": 0.00001, "qwen3.rope.freq_base": 10000,
+-        ]
+-        put(UInt32(3))
+-        put(UInt64(13))
+-        put(UInt64(integers.count + strings.count + floats.count + 3))
++        let dense = architecture == "qwen3"
++        let qwen4 = architecture == "qwen4exp"
++        var vocabulary = ["a", "b", "ab", "</s>"]
++        var numbers: [String: UInt32] = ["block_count": 1, "context_length": 128, "attention.head_count_kv": 1]
++        var arrays: [String: [UInt32]] = [:]
++        var shapes: [String: [Int]] = [:]
++        if dense {
++            numbers["embedding_length"] = 32
++            numbers["feed_forward_length"] = 32
++            numbers["attention.head_count"] = 1
++            numbers["attention.key_length"] = 32
++            numbers["attention.value_length"] = 32
++        } else {
++            for range in [33...126, 161...172, 174...323] {
++                for code in range {
++                    let token = String(Unicode.Scalar(code)!)
++                    if !vocabulary.contains(token) { vocabulary.append(token) }
++                }
++            }
++            shapes = expertShapes(qwen4: qwen4, vocabulary: vocabulary.count)
++            numbers.merge([
++                "embedding_length": 16, "attention.head_count": 2, "attention.key_length": 8,
++                "attention.value_length": 8, "ssm.state_size": 8, "ssm.group_count": 2,
++                "ssm.time_step_rank": 4, "ssm.inner_size": 32, "ssm.conv_kernel": 3,
++                "expert_count": 4, "expert_used_count": 2, "expert_feed_forward_length": 8,
++                "expert_shared_feed_forward_length": 8, "rope.dimension_count": 6,
++            ], uniquingKeysWith: { _, updated in updated })
++            arrays["rope.dimension_sections"] = [1, 1, 1, 0]
++            if qwen4 {
++                numbers["hyper_connection.count"] = 2
++                numbers["hyper_connection.low_rank"] = 4
++                numbers["attention.indexer.head_count"] = 2
++                numbers["attention.indexer.key_length"] = 8
++                numbers["attention.indexer.top_k"] = 2
++                arrays["attention.compress_ratios"] = [2]
++            } else {
++                numbers["full_attention_interval"] = 1
++            }
++        }
++        var integers = Dictionary(uniqueKeysWithValues: numbers.map { ("\(architecture).\($0.key)", $0.value) })
++        integers["tokenizer.ggml.eos_token_id"] = 3
++        let strings = [
++            "general.architecture": architecture, "tokenizer.ggml.model": "gpt2",
++            "tokenizer.ggml.pre": dense ? "qwen2" : "qwen35", "tokenizer.chat_template": "{{ 'a' }}",
++        ]
++        let floats: [String: Float] = [
++            "\(architecture).attention.layer_norm_rms_epsilon": 0.00001, "\(architecture).rope.freq_base": 10000,
++        ]
++        put(UInt32(3))
++        put(UInt64(dense ? 13 : shapes.count))
++        put(UInt64(integers.count + strings.count + floats.count + arrays.count + 3))
++        for (key, values) in arrays {
++            text("\(architecture).\(key)")
++            put(UInt32(9))
++            put(UInt32(4))
++            put(UInt64(values.count))
++            for value in values { put(value) }
++        }
+         for (key, value) in integers { text(key); put(UInt32(4)); put(value) }
+         for (key, value) in strings { text(key); put(UInt32(8)); text(value) }
+         for (key, value) in floats { text(key); put(UInt32(6)); put(value.bitPattern) }
+-        for (key, values) in ["tokens": ["a", "b", "ab", "</s>"], "merges": ["a b"]] {
++        for (key, values) in ["tokens": vocabulary, "merges": ["a b"]] {
+             text("tokenizer.ggml.\(key)")
+             put(UInt32(9))
+             put(UInt32(8))
+@@ -41,13 +112,26 @@
+         text("tokenizer.ggml.token_type")
+         put(UInt32(9))
+         put(UInt32(5))
+-        put(UInt64(4))
+-        for value in [1, 1, 1, 3] { put(Int32(value)) }
++        put(UInt64(vocabulary.count))
++        for index in vocabulary.indices { put(Int32(index == 3 ? 3 : 1)) }
+
+         var weights = Data()
+         func align(_ data: inout Data) {
+             while data.count % 32 != 0 { data.append(0) }
+         }
++        if !dense {
++            for (name, shape) in shapes.sorted(by: { $0.key < $1.key }) {
++                text("\(name).weight")
++                put(UInt32(shape.count))
++                for size in shape.reversed() { put(UInt64(size)) }
++                put(UInt32(0))
++                align(&weights)
++                put(UInt64(weights.count))
++                weights.append(Data(repeating: 0, count: shape.reduce(4, *)))
++            }
++            align(&header)
++            return header + weights
++        }
+         func tensor(_ name: String, rows: Int = 0) {
+             text("\(name).weight")
+             put(UInt32(rows == 0 ? 1 : 2))
+diff --git a/tests/SwiftLMTests/ExpertServingTests.swift b/tests/SwiftLMTests/ExpertServingTests.swift
+--- a/tests/SwiftLMTests/ExpertServingTests.swift
++++ b/tests/SwiftLMTests/ExpertServingTests.swift
+@@ -9,6 +9,8 @@
+ import Foundation
+ import HTTPTypes
+ import Hummingbird
++import MLX
++import MLXLLM
+ import MLXLMCommon
+ import NIOCore
+ import XCTest
+@@ -79,4 +81,100 @@
+         }
+         try MLXServer.parse(["--model","tiny","--stream-experts"]).validateExpertOptions()
+     }
++
++    private struct Offline: Downloader {
++        func download(
++            id: String, revision: String?, matching patterns: [String], useLatest: Bool,
++            progressHandler: @Sendable @escaping (Progress) -> Void
++        ) async throws -> URL {
++            throw URLError(.notConnectedToInternet)
++        }
++    }
++
++    private func checkpoint(_ architecture: String) throws -> URL {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        let url = directory.appendingPathComponent("tiny.gguf")
++        try GGUFFixture.checkpoint(architecture: architecture).write(to: url)
++        return url
++    }
++
++    func testGGUFExpertSelectionLoadsOnlyResidentWeightsAndActivatesTheCheckedStore() async throws {
++        for architecture in ["qwen4exp", "qwen35moe"] {
++            let file = try checkpoint(architecture)
++            let server = try MLXServer.parse(["--model", file.path, "--stream-experts"])
++            let selected = try server.ggufCheckpoint(at: file)
++            let reservation = try XCTUnwrap(selected.info.expertStreaming)
++            XCTAssertEqual(selected.info.architecture, architecture)
++            XCTAssertNil(selected.info.projectorURL)
++            XCTAssertEqual(reservation.streamedBytes, 3 * 4 * 8 * 16 * 4)
++            let resident = try GGUFModelInfo.inspect(url: file, includeVision: false)
++            XCTAssertEqual(selected.info.weightBytes + reservation.streamedBytes, resident.weightBytes)
++            let target = try await LLMModelFactory.shared.loadContainer(
++                from: Offline(), using: TransformersTokenizerLoader(), configuration: selected.configuration)
++            let storage = try await server.checkedExperts(in: target, gguf: selected.info)
++            let active = try XCTUnwrap(storage)
++            XCTAssertEqual(active.reservation, reservation)
++            let config = await server.serverConfig(
++                loadedAsVision: false, mtpDrafter: nil, experts: active, target: target)
++            XCTAssertTrue(config.experts === active)
++            XCTAssertEqual(active.metrics().bytesRead, 0)
++            XCTAssertEqual(active.metrics().residentBytes, 0)
++            let body = Data(#"{"prompt":"a","temperature":0,"max_tokens":1}"#.utf8)
++            let request = Request(
++                head: .init(method: .post, scheme: "http", authority: "localhost", path: "/v1/completions"),
++                body: .init(buffer: ByteBuffer(bytes: body)))
++            let response = try await handleTextCompletion(
++                request: request, bodyData: body, config: config, container: target,
++                semaphore: AsyncSemaphore(limit: 1), stats: ServerStats())
++            XCTAssertEqual(response.status, .ok)
++            let metrics = active.metrics()
++            XCTAssertGreaterThan(metrics.bytesRead, 0)
++            XCTAssertGreaterThan(metrics.readCount, 0)
++            XCTAssertLessThanOrEqual(metrics.peakResidentBytes, reservation.cacheLimitBytes)
++        }
++    }
++
++    func testGGUFExpertSelectionRejectsDenseModelsAndVision() throws {
++        let file = try checkpoint("qwen3")
++        let ordinary = try MLXServer.parse(["--model", file.path]).ggufCheckpoint(at: file)
++        XCTAssertFalse(ordinary.configuration.streamExperts)
++        XCTAssertNil(ordinary.info.expertStreaming)
++        let streamed = try MLXServer.parse(["--model", file.path, "--stream-experts"])
++        XCTAssertThrowsError(try streamed.ggufCheckpoint(at: file))
++        let moe = try checkpoint("qwen35moe")
++        XCTAssertThrowsError(try MLXServer.parse(["--model", moe.path, "--stream-experts", "--vision"])
++            .ggufCheckpoint(at: moe))
++    }
++
++    func testStreamedGGUFPromptRejectsResidentModeAndReplacedFileWithSameDate() async throws {
++        let file = try checkpoint("qwen35moe")
++        let server = try MLXServer.parse(["--model", file.path, "--stream-experts"])
++        let selected = try server.ggufCheckpoint(at: file)
++        func cache(stream: Bool) throws -> PromptCache {
++            let disk = try PromptCacheDisk(
++                model: file, contextSize: nil, budget: 65536, execution: .init(streamExperts: stream),
++                root: file.deletingLastPathComponent().appendingPathComponent("cache"))
++            return PromptCache(disk: disk)
++        }
++        let tokens = [1, 2]
++        let initial = try cache(stream: selected.configuration.streamExperts)
++        let layer = KVCacheSimple()
++        let values = MLXArray.ones([1, 1, tokens.count, 8])
++        _ = layer.update(keys: values, values: values)
++        await initial.save(tokens: tokens, cache: [layer])
++        let restored = try await cache(stream: true).restore(newTokens: tokens, into: [KVCacheSimple()])
++        XCTAssertEqual(restored, tokens.count)
++        let other = try await cache(stream: false).restore(newTokens: tokens, into: [KVCacheSimple()])
++        XCTAssertNil(other)
++        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
++        let date = try XCTUnwrap(attributes[.modificationDate] as? Date)
++        var bytes = try Data(contentsOf: file)
++        bytes[bytes.count - 1] ^= 1
++        try bytes.write(to: file, options: .atomic)
++        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
++        let revised = try await cache(stream: true).restore(newTokens: tokens, into: [KVCacheSimple()])
++        XCTAssertNil(revised)
++    }
+ }

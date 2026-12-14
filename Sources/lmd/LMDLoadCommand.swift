@@ -52,7 +52,7 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .long, help: "Use a prediction head or the assistant selected by --draft-model.")
   var mtp = false
 
-  @Flag(help: "Read selected Qwen4 MoE experts from a local safetensors checkpoint.")
+  @Flag(help: "Read selected experts from Qwen4 MoE safetensors or Qwen4 and Qwen3.5 MoE GGUF.")
   var streamExperts = false
 
   @Option(

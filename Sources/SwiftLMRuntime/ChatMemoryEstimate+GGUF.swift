@@ -23,7 +23,9 @@ extension ChatMemoryEstimate {
   ) throws -> ChatMemoryEstimate {
     let includeVision =
       options?.languageOnly != true && options?.speculation == nil && options?.draftModel == nil
-    let info = try GGUFModelInfo.inspect(url: url, includeVision: includeVision)
+    let streaming = options?.streamExperts == true
+    let info = try GGUFModelInfo.inspect(
+      url: url, includeVision: includeVision && !streaming, streamExperts: streaming)
     if options?.speculation == .mtp, info.mtpLayers != 1 {
       throw EstimationError.invalid("MTP requires a GGUF checkpoint with a prediction head.")
     }
@@ -42,17 +44,33 @@ extension ChatMemoryEstimate {
       processor: info.processorConfiguration,
       contextLength: contextLength)
     log.debug("memory.gguf_inspected bytes=\(info.weightBytes, privacy: .public)")
+    let workspace = try GGUFWorkspace(
+      float32Attention: info.float32Attention,
+      float32Output: info.float32Output,
+      outputCasts: castBytes(info.outputCastBufferSizes),
+      layerCasts: castBytes(info.layerCastBufferSizes),
+      image: image,
+      embeddingWorkspace: info.embeddingWorkspaceBytes(tokens:))
+    if let options, options.streamExperts {
+      guard let plan = info.expertStreaming, options.supportsExpertStreaming,
+        draftBytes == 0, draftMetadata == nil
+      else {
+        throw EstimationError.invalid("Select a supported GGUF expert model without a draft.")
+      }
+      let resident = try estimateOrdinary(
+        metadata: info.configuration,
+        modelBytes: info.weightBytes,
+        contextLength: contextLength ?? info.contextLength,
+        gguf: workspace,
+        options: options,
+        allocatorPaddingBytes: padding)
+      return try resident.includingExperts(ExpertStorage(plan))
+    }
     return try estimate(
       metadata: info.configuration,
       modelBytes: info.weightBytes,
       contextLength: contextLength,
-      gguf: GGUFWorkspace(
-        float32Attention: info.float32Attention,
-        float32Output: info.float32Output,
-        outputCasts: castBytes(info.outputCastBufferSizes),
-        layerCasts: castBytes(info.layerCastBufferSizes),
-        image: image,
-        embeddingWorkspace: info.embeddingWorkspaceBytes(tokens:)),
+      gguf: workspace,
       options: options,
       draftBytes: draftBytes,
       draftMetadata: draftMetadata,

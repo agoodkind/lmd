@@ -460,13 +460,6 @@ private func chatMemoryEstimate(
     return try Data(contentsOf: url)
   }
   do {
-    if let options = config.chat, options.streamExperts {
-      return try streamedMemoryEstimate(
-        descriptor,
-        metadata: metadata(descriptor.path),
-        contextLength: config.contextLength,
-        options: options)
-    }
     if descriptor.path.lowercased().hasSuffix(".gguf") {
       return try ChatMemoryEstimate.estimate(
         ggufAt: URL(fileURLWithPath: descriptor.path),
@@ -475,6 +468,13 @@ private func chatMemoryEstimate(
         draftBytes: config.draftBytes ?? 0,
         draftMetadata: config.chat?.draftModel.map(metadata)
       )
+    }
+    if let options = config.chat, options.streamExperts {
+      return try streamedMemoryEstimate(
+        descriptor,
+        metadata: metadata(descriptor.path),
+        contextLength: config.contextLength,
+        options: options)
     }
     return try decisionMemory(descriptor, config: config)
       ?? ChatMemoryEstimate.estimate(
