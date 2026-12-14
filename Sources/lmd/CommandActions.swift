@@ -13,6 +13,7 @@
 import AppLogger
 import ArgumentParser
 import Foundation
+import LMDBenchTool
 import SwiftLMControl
 import SwiftLMCore
 import SwiftLMRuntime
@@ -301,17 +302,13 @@ func rmCommand(modelId: String) throws {
 
 // MARK: - Bench
 
-func runBenchFromConfig(
-  configPath: String, port: UInt16, reference: BrokerBenchBackend.ReferenceEngine?
-) async throws {
-  let input: BenchConfig
+private func benchmarkConfiguration(_ configPath: String) throws -> BenchConfig {
   let useToml = configPath.hasSuffix(".toml") || configPath.hasSuffix(".tml")
   do {
     if useToml {
-      input = try loadBenchConfig(fromTOML: configPath)
-    } else {
-      input = try loadBenchConfig(fromJSON: configPath)
+      return try loadBenchConfig(fromTOML: configPath)
     }
+    return try loadBenchConfig(fromJSON: configPath)
   } catch {
     log.error(
       "bench.config_load_failed path=\(configPath, privacy: .public) err=\(String(describing: error), privacy: .public)"
@@ -319,7 +316,18 @@ func runBenchFromConfig(
     sayErr("lmd bench run: failed to load config: \(error)")
     throw ExitCode(badInputExitCode)
   }
+}
 
+func runBenchFromConfig(
+  configPath: String,
+  port: UInt16,
+  reference: BrokerBenchBackend.ReferenceEngine?,
+  measureDevice: Bool
+) async throws {
+  let input = try benchmarkConfiguration(configPath)
+  if measureDevice, !input.repeatedTrialsEnabled {
+    throw ValidationError("Set measured_batches or sustained_seconds for device measurements.")
+  }
   let backend: BrokerBenchBackend
   let config: BenchConfig
   if let reference {
@@ -351,6 +359,10 @@ func runBenchFromConfig(
     }
   }
   let orchestrator = BenchOrchestrator(config: config, backend: backend, events: report)
+  if measureDevice { orchestrator.trialObserver = BenchDeviceObserver() }
+  orchestrator.trialFinished = { _, summary, directory in
+    say("\(summary) \(directory.path)")
+  }
   orchestrator.measurements = { measurement in
     switch measurement {
     case let .cellFinished(cell, metrics, bytes):

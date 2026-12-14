@@ -249,7 +249,7 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
   let runLabel = optionalString(doc.root, "run_label") ?? ""
   let skipExisting = optionalBool(doc.root, "skip_existing") ?? true
   let testTimeoutSeconds = optionalDouble(doc.root, "test_timeout_seconds") ?? 900
-  let parallelism = optionalInt(doc.root, "parallelism_per_model") ?? 1
+  let parallelism = try integer(doc.root, "parallelism_per_model") ?? 1
 
   let modelsRaw = doc.arrayTables["models"] ?? []
   let variantsRaw = doc.arrayTables["variants"] ?? []
@@ -273,7 +273,11 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
       maxInputBytes: optionalInt(tbl, "max_input_bytes") ?? BenchVariant.defaultMaxInputBytes,
       maxTokens: optionalInt(tbl, "max_tokens") ?? BenchVariant.defaultMaxTokens,
       thinking: optionalBool(tbl, "thinking") ?? false,
-      endToken: try endTokenPolicy(tbl)
+      endToken: try endTokenPolicy(tbl),
+      temperature: try number(tbl, "temperature"),
+      topP: try number(tbl, "top_p"),
+      topK: try integer(tbl, "top_k"),
+      seed: try integer(tbl, "seed")
     )
   }
 
@@ -281,7 +285,7 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
     "config.loaded format=toml models=\(models.count, privacy: .public) variants=\(variants.count, privacy: .public)"
   )
 
-  return BenchConfig(
+  return try BenchConfig(
     promptsDir: promptsDir,
     resultsDir: resultsDir,
     repoPath: repoPath,
@@ -290,11 +294,30 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
     skipExisting: skipExisting,
     testTimeoutSeconds: testTimeoutSeconds,
     parallelismPerModel: parallelism,
-    runLabel: runLabel
-  )
+    runLabel: runLabel,
+    warmupBatches: integer(doc.root, "warmup_batches") ?? 0,
+    measuredBatches: integer(doc.root, "measured_batches"),
+    sustainedSeconds: number(doc.root, "sustained_seconds")
+  ).validated()
 }
 
 // MARK: - Table access helpers
+
+private func integer(_ table: [String: TOMLValue], _ key: String) throws -> Int? {
+  guard let value = table[key] else { return nil }
+  guard case .int(let result) = value else {
+    throw BenchConfigTOMLError.typeMismatch(key: key, expected: "int", got: value.typeName)
+  }
+  return result
+}
+
+private func number(_ table: [String: TOMLValue], _ key: String) throws -> Double? {
+  guard let value = table[key] else { return nil }
+  guard let result = optionalDouble(table, key) else {
+    throw BenchConfigTOMLError.typeMismatch(key: key, expected: "number", got: value.typeName)
+  }
+  return result
+}
 
 private func endTokenPolicy(_ table: [String: TOMLValue]) throws -> BenchVariant.EndToken? {
   guard let value = table["ignore_eos"] else { return nil }

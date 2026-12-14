@@ -392,6 +392,7 @@ func brokerLoadedSnapshot(
       lastUsed: candidate.lastUsed,
       inFlightRequests: candidate.inFlightRequests,
       kind: descriptor?.kind.rawValue ?? (candidate.isEmbedding ? "embedding" : "chat"),
+      catalogID: descriptor.map(openAIModelId),
       memory: candidate.memory,
       identifier: candidate.loadConfig.identifier,
       contextLength: candidate.loadConfig.contextLength,

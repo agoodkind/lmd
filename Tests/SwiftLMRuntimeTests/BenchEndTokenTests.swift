@@ -51,6 +51,41 @@ final class BenchEndTokenTests: XCTestCase {
     expect(try loadBenchConfig(fromJSON: Data(invalid.utf8))).to(throwError())
   }
 
+  func testChatSendsExplicitSamplingAndThinkingWithoutInventingDefaults() throws {
+    let model = BenchModelSpec(id: "tiny")
+    let variant = BenchVariant(
+      name: "greedy",
+      promptGlob: "*",
+      thinking: false,
+      temperature: 0,
+      topP: 0.75,
+      topK: 12,
+      seed: 0)
+    let chat = try request(model, variant: variant)
+    expect(chat["enable_thinking"]) == .bool(false)
+    expect(chat["temperature"]) == .int(0)
+    expect(chat["top_p"]) == .double(0.75)
+    expect(chat["top_k"]) == .int(12)
+    expect(chat["seed"]) == .int(0)
+    let inherited = try request(model, variant: BenchVariant(name: "plain", promptGlob: "*"))
+    for field in ["temperature", "top_p", "top_k", "seed"] {
+      expect(inherited[field]) == nil
+    }
+    expect(BrokerBenchBackend().session.configuration.httpMaximumConnectionsPerHost) >= 8
+  }
+
+  func testPreloadOnlyOverridesAnExplicitContext() throws {
+    let model = BenchModelSpec(id: "tiny")
+    let original = try BrokerBenchBackend.preloadBody(model)
+    let decoder = JSONDecoder()
+    expect(try decoder.decode(Fields.self, from: original)) == ["model": .string("tiny")]
+    let bounded = BenchModelSpec(id: "tiny", contextSize: 4_096)
+    let request = try BrokerBenchBackend.preloadBody(bounded)
+    expect(try decoder.decode(Fields.self, from: request)) == [
+      "model": .string("tiny"), "context_length": .int(4_096), "echo_load_config": .bool(true),
+    ]
+  }
+
   func testTOMLUsesTheSameBooleanRequestField() throws {
     let toml = """
       prompts_dir = "/p"
@@ -110,10 +145,21 @@ final class BenchEndTokenTests: XCTestCase {
   }
 
   func testReferenceResultsIdentifyEngineAndRejectModelChanges() throws {
-    let config = BenchConfig(promptsDir: "/p", resultsDir: "/r", models: [], variants: [])
+    let config = BenchConfig(
+      promptsDir: "/p",
+      resultsDir: "/r",
+      models: [],
+      variants: [],
+      warmupBatches: 1,
+      measuredBatches: 5,
+      sustainedSeconds: 60)
     let engines: [BrokerBenchBackend.ReferenceEngine] = [.omlx, .splash]
     for engine in engines {
-      expect(engine.configuration(for: config).resultsDir) == "/r/\(engine.rawValue)"
+      let reference = engine.configuration(for: config)
+      expect(reference.resultsDir) == "/r/\(engine.rawValue)"
+      expect(reference.warmupBatches) == 1
+      expect(reference.measuredBatches) == 5
+      expect(reference.sustainedSeconds) == 60
       var stream = BenchChatStream(reference: (engine, "tiny"))
       let answer =
         #"data: {"model":"tiny","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#
@@ -125,9 +171,95 @@ final class BenchEndTokenTests: XCTestCase {
       decoder.keyDecodingStrategy = .convertFromSnakeCase
       let report = try decoder.decode(BenchChatStream.Envelope.self, from: result.response)
       expect(report.benchmark?.engine) == engine
+      expect(report.benchmark?.loadTimeSeconds) == nil
+      expect(report.benchmark?.loadConfig) == nil
       var mismatch = BenchChatStream(reference: (engine, "other"))
       expect(try mismatch.consume(answer, elapsed: 0)).to(throwError())
     }
+  }
+
+  private final class PreloadProtocol: URLProtocol, @unchecked Sendable {
+    override static func canInit(with _: URLRequest) -> Bool { true }
+
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+      guard let url = request.url,
+        let response = HTTPURLResponse(
+          url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+      else {
+        client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+        return
+      }
+      let body: String
+      switch url.path {
+      case "/swiftlmd/preload":
+        body = #"{"instance_id":"tiny","load_time_seconds":0.25}"#
+      case "/swiftlmd/loaded":
+        body = """
+          {"models":[
+            {"model_id":"another","load_config":{"context_length":128}},
+            {"model_id":"/models/fixture/tiny","catalog_id":"tiny",
+             "load_config":{"context_length":512,"chat":{"parallel":8}}}
+          ]}
+          """
+      case "/v1/chat/completions":
+        body = """
+          data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}
+
+          data: {"usage":{"prompt_tokens":2,"completion_tokens":1,"dflash":\
+          {"proposed_tokens":3,"accepted_tokens":1,"verify_cycles":1,"verify_ms":2,\
+          "draft_ms":0.5,"replay_ms":0.125,"elapsed_ms":4}}}
+
+          data: [DONE]
+
+          """
+      default:
+        client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+        return
+      }
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: Data(body.utf8))
+      client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+      // Each response completes synchronously.
+    }
+  }
+
+  func testReportIncludesResidentSettingsAndObservedPreloadTime() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [PreloadProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let backend = BrokerBenchBackend(session: session)
+    let model = BenchModelSpec(id: "tiny")
+    try backend.loadIfNeeded(model)
+    let result = try await backend.runMeasuredChat(
+      model: model,
+      variant: BenchVariant(name: "seeded", promptGlob: "*", seed: 42),
+      systemPrompt: "system",
+      userContent: "prompt",
+      timeout: 1)
+    expect(result.metrics.dflash?.draftMs) == 0.5
+    expect(result.metrics.dflash?.replayMs) == 0.125
+    let output = try JSONDecoder().decode(Fields.self, from: result.response)
+    guard case .object(let report) = output["benchmark"] else {
+      fail("The benchmark report omitted the model settings.")
+      return
+    }
+    expect(report["load_time_seconds"]) == .double(0.25)
+    expect(report["load_config"])
+      == .object([
+        "context_length": .int(512), "chat": .object(["parallel": .int(8)]),
+      ])
+    expect(report["requested_sampling"])
+      == .object([
+        "enable_thinking": .bool(false), "seed": .int(42),
+      ])
+    let different = BenchModelSpec(id: model.id, contextSize: 1_024)
+    expect(try backend.loadIfNeeded(different)).to(throwError())
   }
 
   func testReportSeparatesRequestedPolicyFromMeasuredTokens() throws {

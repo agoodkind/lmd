@@ -101,7 +101,7 @@ public enum BenchMeasurement: Sendable {
 /// NOT own process management (`BenchBackend` does) or thermal policy
 /// (`FanCoordinator` does). Those live in their own layers.
 public final class BenchOrchestrator {
-  private struct Reply: Sendable {
+  struct Reply: Sendable {
     let data: Data
     let metrics: BenchChatMetrics?
 
@@ -144,6 +144,8 @@ public final class BenchOrchestrator {
   public let backend: BenchBackend
   public let events: BenchEventHandler
   public var measurements: (@Sendable (BenchMeasurement) -> Void)?
+  public var trialObserver: (any BenchTrialObserver)?
+  public var trialFinished: (@Sendable (BenchCell, BenchTrialSummary, URL) -> Void)?
   private let fileManager: FileManager
   private let promptsDir: String
   private let now: @Sendable () -> ContinuousClock.Instant
@@ -173,7 +175,7 @@ public final class BenchOrchestrator {
   @discardableResult
   public func run() async -> (completed: Int, failed: Int) {
     var matrix = config.expandMatrix(fileManager: fileManager)
-    if config.skipExisting {
+    if config.skipExisting, !config.repeatedTrialsEnabled {
       matrix = matrix.filter { cell in
         !fileManager.fileExists(atPath: cell.resultPath(under: config.resultsDir))
       }
@@ -188,6 +190,7 @@ public final class BenchOrchestrator {
     var failed = 0
 
     for (model, cells) in cellsByModel {
+      if Task.isCancelled { break }
       events(.modelStarting(model: model, pending: cells.count))
       let metrics = await runModel(model, cells: cells)
       completed += metrics.completed
@@ -204,9 +207,8 @@ public final class BenchOrchestrator {
   private func runModel(_ model: BenchModelSpec, cells: [BenchCell]) async -> BenchModelMetrics {
     var metrics = BenchModelMetrics()
     do {
-      guard config.parallelismPerModel > 0 else {
-        throw BenchError.invalidParallelism
-      }
+      _ = try config.validated()
+      if config.repeatedTrialsEnabled { return await runTrials(cells) }
       try backend.loadIfNeeded(model)
     } catch {
       for cell in cells {
@@ -260,10 +262,51 @@ public final class BenchOrchestrator {
     return metrics
   }
 
-  private enum BenchError: Error, CustomStringConvertible {
-    case invalidParallelism
-
-    var description: String { "parallelism_per_model must be positive." }
+  private func runTrials(_ cells: [BenchCell]) async -> BenchModelMetrics {
+    var metrics = BenchModelMetrics()
+    var loaded = false
+    for cell in cells {
+      do {
+        try Task.checkCancellation()
+        let prompt = try String(
+          contentsOf: URL(fileURLWithPath: promptsDir).appendingPathComponent(cell.promptFilename),
+          encoding: .utf8)
+        let trial = BenchTrial(
+          config: config,
+          cell: cell,
+          prompt: prompt,
+          content: loadUserContent(cell: cell),
+          backend: backend,
+          fileManager: fileManager,
+          now: now,
+          observer: trialObserver)
+        guard let directory = try trial.prepareDirectory() else { continue }
+        var setupSeconds: Double?
+        if !loaded {
+          let start = now()
+          try backend.loadIfNeeded(cell.model)
+          loaded = true
+          let duration = start.duration(to: now()) / .seconds(1)
+          if duration > 0 { setupSeconds = duration }
+        }
+        events(.cellStarted(cell: cell))
+        let summary = try await trial.run(in: directory, setupSeconds: setupSeconds)
+        metrics.completed += 1
+        if let tokens = summary.completionTokens {
+          metrics.completionTokens = (metrics.completionTokens ?? 0) + tokens
+        }
+        metrics.elapsedSeconds = (metrics.elapsedSeconds ?? 0) + summary.elapsedSeconds
+        trialFinished?(cell, summary, directory)
+        events(
+          .cellFinished(cell: cell, elapsed: summary.elapsedSeconds, bytes: summary.responseBytes))
+      } catch {
+        metrics.failed += 1
+        log.error("bench.trial_failed error=\(error, privacy: .private)")
+        events(.cellFailed(cell: cell, error: String(describing: error)))
+        if Task.isCancelled { break }
+      }
+    }
+    return metrics
   }
 
   private func record(_ response: Response, metrics: inout BenchModelMetrics) {
@@ -289,13 +332,13 @@ public final class BenchOrchestrator {
 
   /// Preserve the order in which models first appear while grouping cells.
   func groupByModel(_ cells: [BenchCell]) -> [(BenchModelSpec, [BenchCell])] {
-    var seen: [String: Int] = [:]
+    var seen: [BenchModelSpec: Int] = [:]
     var buckets: [(BenchModelSpec, [BenchCell])] = []
     for cell in cells {
-      if let idx = seen[cell.model.id] {
+      if let idx = seen[cell.model] {
         buckets[idx].1.append(cell)
       } else {
-        seen[cell.model.id] = buckets.count
+        seen[cell.model] = buckets.count
         buckets.append((cell.model, [cell]))
       }
     }
@@ -311,7 +354,8 @@ public final class BenchOrchestrator {
     // If a repo path is configured, dump the repo contents; otherwise the
     // prompt file is the entire exchange and there's no user content.
     if let repo = config.repoPath {
-      return readRepoDump(repo: repo, maxBytes: cell.variant.maxInputBytes)
+      let limit = cell.model.maxInputBytesOverride ?? cell.variant.maxInputBytes
+      return truncateUTF8(readRepoDump(repo: repo, maxBytes: limit), maxBytes: limit)
     }
     return ""
   }

@@ -33,6 +33,9 @@ struct LMDBenchRunCommand: AsyncParsableCommand {
   @Option(help: "Specify the local server port. Only LMD defaults to 5400.")
   var port: UInt16?
 
+  @Flag(help: "Sample host power, temperature, memory and disk activity with macmon during trials.")
+  var measureDevice = false
+
   mutating func run() async throws {
     let reference = try engine.map { name in
       guard let selected = BrokerBenchBackend.ReferenceEngine(rawValue: name) else {
@@ -43,7 +46,11 @@ struct LMDBenchRunCommand: AsyncParsableCommand {
     }
     let localPort = port ?? Self.defaultBrokerPort
     guard localPort > 0 else { throw ValidationError("Choose a nonzero server port.") }
-    try await runBenchFromConfig(configPath: configPath, port: localPort, reference: reference)
+    try await runBenchFromConfig(
+      configPath: configPath,
+      port: localPort,
+      reference: reference,
+      measureDevice: measureDevice)
   }
 
   static func summary(cell: BenchCell, metrics: BenchChatMetrics, bytes: Int) -> String {
@@ -59,6 +66,8 @@ struct LMDBenchRunCommand: AsyncParsableCommand {
         " draft_accepted=\(speculation.acceptedTokens) draft_proposed=\(speculation.proposedTokens)"
         + " acceptance_rate=\(fraction) verify_cycles=\(speculation.verifyCycles)"
         + " verify_ms=\(speculation.verifyMs) dflash_elapsed_ms=\(speculation.elapsedMs)"
+      if let duration = speculation.draftMs { draft += " draft_ms=\(duration)" }
+      if let duration = speculation.replayMs { draft += " replay_ms=\(duration)" }
     }
     return " ✓ \(elapsed) \(bytes)B [\(cell.variant.name)] first_token=\(first) "
       + "generation_tokens_per_second=\(rate) prompt_tokens=\(metrics.promptTokens) "

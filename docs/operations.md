@@ -183,11 +183,15 @@ The next request for each model restores its load settings, including its identi
 
 Set `parallelism_per_model` in the benchmark configuration to the number of simultaneous requests. Run `lmd bench run "$CONFIG"` against the default local broker or supply `--port` for an isolated broker. The aggregate rate divides successful output tokens by elapsed time from the first request to the last reply. Model loading finishes before that interval starts.
 
+For repeated trials, set `warmup_batches` to 1 and `measured_batches` to 5 in the JSON or TOML configuration. Each batch runs `parallelism_per_model` copies of the same prompt and variant. The trial summary excludes warmups and reports median and 95th percentile request latency. Set `sustained_seconds` to 1800 for at least 30 minutes of active batches. LMD saves each trial in a separate directory under the results directory.
+
+Add `--measure-device` to sample host memory, power, temperature, thermal state and disk activity during repeated trials. This option requires a running macmon server at [the local metrics endpoint](http://127.0.0.1:8765/json). The readings include other processes on the Mac.
+
 To benchmark an existing local oMLX or Splash server, select the same model ID in the configuration and start the server with that model. Run `lmd bench run "$CONFIG" --engine omlx --port "$PORT"` or select `--engine splash`. LMD checks the model catalog and leaves the server’s loaded models alone. Each engine uses a separate results directory. Compare runs only when the checkpoint, quantization, prompt, context limit and sampling settings match.
 
 To compare runs at a fixed output length, set `ignore_eos` to `true` and specify `max_tokens` in a JSON or TOML variant. Use a separate variant with `ignore_eos` set to `false` for a control. Compare `benchmark.requested_ignore_eos` with the actual `benchmark.completion_tokens` in each result.
 
-For DFlash2, compare accepted and proposed tokens, verification time and total elapsed time across runs with the same prompt, seed and sampling settings.
+Set `temperature`, `top_p`, `top_k` and `seed` in each variant to compare sampling settings across engines. For DFlash2, compare accepted and proposed token counts alongside draft, verification and rollback times. The `draft_ms`, `verify_ms` and `replay_ms` fields use milliseconds.
 
 Inspect `benchmark.output_gap_seconds` for the median, 95th percentile and maximum delay between nonempty text or reasoning events. A single event can include several tokens. LMD omits these measurements when the stream contains fewer than two output events.
 
