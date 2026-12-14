@@ -902,11 +902,10 @@ struct SwiftLMD {
     // a background Task inside the broker and writes a JSONL record
     // every `LMD_SAMPLE_INTERVAL` seconds under `LMD_DATA_DIR`.
     let dataDir = config.dataDir
-    let sampleInterval = config.sampleInterval
     let sampler = SensorSampler(
       config: .init(
         baseDir: dataDir,
-        intervalSeconds: sampleInterval
+        intervalSeconds: config.sampleInterval
       ))
     sampler.start()
 
@@ -923,6 +922,7 @@ struct SwiftLMD {
 
     let app = Application(
       router: httpRouter,
+      server: transcriptionServer(),
       configuration: .init(
         address: .hostname(config.bindHost, port: config.port),
         serverName: "swiftlmd/\(SwiftLMCore.version)"

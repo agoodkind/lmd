@@ -1,0 +1,226 @@
+//
+//  RealtimeSpeechHost.swift
+//  lmd-model-host
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AVFAudio
+import AppLogger
+import Foundation
+import LMDServeSupport
+import Speech
+
+private let log = AppLogger.logger(category: "RealtimeSpeechHost")
+private let signposter = AppLogger.signposter(category: "Performance")
+
+private typealias Failure = MediaRecognition.Failure
+
+func runRealtimeSpeechHost() async throws {
+  let interval = signposter.beginInterval("speech.realtime", id: signposter.makeSignpostID())
+  defer { signposter.endInterval("speech.realtime", interval) }
+  let io = RealtimePipe(input: .standardInput, output: .standardOutput)
+  do {
+    guard let command = try await io.read(RealtimeSpeech.Command.self) else { return }
+    guard case .start(let language) = command else {
+      throw Failure.invalid("Start the transcription session before sending audio.")
+    }
+    try await recognizeStream(language: language, io: io)
+  } catch is CancellationError {
+    log.notice("speech.disconnected")
+    return
+  } catch {
+    log.error("speech.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
+    let detail: String
+    switch error {
+    case Failure.invalid(let message), Failure.unavailable(let message):
+      detail = message
+    default:
+      detail = "Apple Speech could not finish. Check the audio format and speech assets."
+    }
+    try await io.write(RealtimeSpeech.Event.failure(detail))
+    return
+  }
+  try await io.write(RealtimeSpeech.Event.done)
+  log.info("speech.finished")
+}
+
+private func recognizeStream(language: String?, io: RealtimePipe) async throws {
+  guard SpeechTranscriber.isAvailable else {
+    throw Failure.unavailable("This device does not support Apple Speech transcription.")
+  }
+  let locale = language.map { Locale(identifier: $0) } ?? .current
+  let transcriber = try await installedTranscriber(
+    for: locale, timestamps: false, progressive: true)
+  let source = try RealtimePCM.inputFormat()
+  guard
+    let format = await SpeechAnalyzer.bestAvailableAudioFormat(
+      compatibleWith: [transcriber], considering: source)
+  else { throw Failure.unavailable("Apple Speech cannot accept this audio format.") }
+  let input = try RealtimeSpeechHost(io: io, source: source, target: format)
+  let analyzer = SpeechAnalyzer(modules: [transcriber])
+  let results = transcriber.results
+  try await analyzer.prepareToAnalyze(in: format)
+  try await io.write(RealtimeSpeech.Event.ready)
+  log.info("speech.ready")
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    group.addTask {
+      let audio = AsyncStream<AnalyzerInput> { await input.next() }
+      let end = try await analyzer.analyzeSequence(audio)
+      try await input.requireStop()
+      if let end {
+        try await analyzer.finalizeAndFinish(through: end)
+      } else {
+        try await analyzer.finalizeAndFinishThroughEndOfInput()
+      }
+    }
+    group.addTask {
+      for try await result in results where result.isFinal {
+        try Task.checkCancellation()
+        let text = String(result.text.characters)
+        if !text.isEmpty { try await io.write(RealtimeSpeech.Event.delta(text)) }
+      }
+    }
+    do {
+      while try await group.next() != nil { try Task.checkCancellation() }
+    } catch {
+      group.cancelAll()
+      await analyzer.cancelAndFinishNow()
+      throw error
+    }
+  }
+}
+
+// The analyzer requests each buffer. Read another command only after it consumes the prior chunk.
+private actor RealtimeSpeechHost {
+  private let io: RealtimePipe
+  private let pcm: RealtimePCM
+  private var pending = ArraySlice<AnalyzerInput>()
+  private var terminal: Result<Void, Error>?
+
+  init(io: RealtimePipe, source: AVAudioFormat, target: AVAudioFormat) throws {
+    self.io = io
+    self.pcm = try RealtimePCM(source: source, target: target)
+  }
+
+  func next() async -> AnalyzerInput? {
+    do {
+      while pending.isEmpty, terminal == nil {
+        try Task.checkCancellation()
+        guard let command = try await io.read(RealtimeSpeech.Command.self) else {
+          throw CancellationError()
+        }
+        switch command {
+        case .audio(let data):
+          pending = try buffers(data)
+        case .stop:
+          pending = try buffers(nil)
+          terminal = .success(())
+        case .start:
+          throw Failure.invalid("Start each transcription session only once.")
+        }
+      }
+      return pending.popFirst()
+    } catch {
+      terminal = .failure(error)
+      return nil
+    }
+  }
+
+  private func buffers(_ data: Data?) throws -> ArraySlice<AnalyzerInput> {
+    let output = try pcm.convert(data)
+    return output.map { AnalyzerInput(buffer: $0) }[...]
+  }
+
+  func requireStop() throws {
+    guard let terminal, pending.isEmpty else {
+      throw Failure.unavailable("Apple Speech stopped before it consumed all the audio.")
+    }
+    try terminal.get()
+  }
+}
+
+// MARK: - RealtimePCM
+
+struct RealtimePCM {
+  private static let bytesPerFrame = MemoryLayout<Int16>.size
+  private static let outputFrames: AVAudioFrameCount = 4_096
+  private static let conversionFailure = Failure.unavailable("Cannot convert PCM for Apple Speech.")
+  private let source: AVAudioFormat
+  private let converter: AVAudioConverter?
+
+  static func inputFormat() throws -> AVAudioFormat {
+    guard
+      let format = AVAudioFormat(
+        commonFormat: .pcmFormatInt16,
+        sampleRate: RealtimeSpeech.sampleRate,
+        channels: 1,
+        interleaved: false)
+    else { throw conversionFailure }
+    return format
+  }
+
+  init(source: AVAudioFormat, target: AVAudioFormat) throws {
+    self.source = source
+    if source == target {
+      converter = nil
+    } else {
+      guard let resampler = AVAudioConverter(from: source, to: target) else {
+        throw Self.conversionFailure
+      }
+      converter = resampler
+    }
+  }
+
+  private func decode(_ data: Data) throws -> AVAudioPCMBuffer {
+    guard !data.isEmpty, data.count <= RealtimeSpeech.maximumChunkBytes,
+      data.count.isMultiple(of: Self.bytesPerFrame)
+    else {
+      throw Failure.invalid("Send one or more mono PCM16 samples per chunk, up to 256 KiB.")
+    }
+    let frames = AVAudioFrameCount(data.count / Self.bytesPerFrame)
+    guard let buffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frames),
+      let samples = buffer.int16ChannelData?.pointee
+    else { throw Self.conversionFailure }
+    buffer.frameLength = frames
+    data.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: data.count))
+    return buffer
+  }
+
+  // Only a stop command ends the stream. A pause between chunks can leave samples in the converter.
+  func convert(_ data: Data?) throws -> [AVAudioPCMBuffer] {
+    let input = try data.map(decode)
+    guard let converter else {
+      if let input { return [input] }
+      return []
+    }
+    var supplied = false
+    var buffers = [AVAudioPCMBuffer]()
+    while true {
+      guard
+        let output = AVAudioPCMBuffer(
+          pcmFormat: converter.outputFormat, frameCapacity: Self.outputFrames)
+      else { throw Self.conversionFailure }
+      var failure: NSError?
+      let status = converter.convert(to: output, error: &failure) { _, state in
+        guard let input, !supplied else {
+          state.pointee = data == nil ? .endOfStream : .noDataNow
+          return nil
+        }
+        supplied = true
+        state.pointee = .haveData
+        return input
+      }
+      if output.frameLength > 0 { buffers.append(output) }
+      switch status {
+      case .haveData where output.frameLength > 0:
+        continue
+      case .inputRanDry where data != nil, .endOfStream where data == nil:
+        return buffers
+      default:
+        throw Self.conversionFailure
+      }
+    }
+  }
+}

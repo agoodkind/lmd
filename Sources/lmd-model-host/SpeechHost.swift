@@ -56,8 +56,9 @@ func transcribeAudio(_ input: AudioTranscription.Input) async throws -> MediaRec
 }
 
 @available(macOS 26, *)
-func installedTranscriber(for requested: Locale, timestamps: Bool) async throws -> SpeechTranscriber
-{
+func installedTranscriber(
+  for requested: Locale, timestamps: Bool, progressive: Bool = false
+) async throws -> SpeechTranscriber {
   guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested) else {
     throw AudioTranscription.Failure.invalid("Choose a language that Apple Speech supports.")
   }
@@ -66,7 +67,7 @@ func installedTranscriber(for requested: Locale, timestamps: Bool) async throws 
     throw AudioTranscription.Failure.unavailable(
       "Install the Apple Speech assets for \(locale.identifier) before transcribing audio.")
   }
-  var preset = SpeechTranscriber.Preset.transcription
+  var preset: SpeechTranscriber.Preset = progressive ? .progressiveTranscription : .transcription
   if timestamps { preset.attributeOptions.insert(.audioTimeRange) }
   return SpeechTranscriber(locale: locale, preset: preset)
 }
