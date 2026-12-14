@@ -239,12 +239,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "77d479e94deafff7d087208efee47ac5ad8a4ec0",
+        "expected_tree": "e5e019a1e1046ddcfcee9d724313fbf468032bde",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "84e88f6cf7b367cd70a04264f65aa1620fafb809",
+      "expected_tree": "c1cac3661d48c0a593e27b0217d8e439f2864896",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -405,6 +405,11 @@
           "path": "SwiftLM/0032-clef-serving.patch",
           "sha256": "c2012b764248a1320d18026898ec58395063c55f1a81ed1875a01a2e571aa808",
           "expected_tree": "84e88f6cf7b367cd70a04264f65aa1620fafb809"
+        },
+        {
+          "path": "SwiftLM/0033-chat-decisions.patch",
+          "sha256": "7c5f312c532eae8008c8c2b2f7dc55355621b6fa7db556489f6d09694cd29ee3",
+          "expected_tree": "c1cac3661d48c0a593e27b0217d8e439f2864896"
         }
       ],
       "profiles": []

@@ -39,6 +39,7 @@ final class OpenAIDecisionsTests: XCTestCase {
     let body = try prepare().systemBody
     let fields = try JSONDecoder().decode(Fields.self, from: body)
     expect(fields["state"]) == .string("Ticket\n\nCheckout fails.")
+    expect(fields["decisions_api"]) == .bool(true)
     expect(fields["question_order"])
       == .array([.string("urgent"), .string("assign"), .string("impact")])
     expect(fields["questions"])
@@ -52,6 +53,8 @@ final class OpenAIDecisionsTests: XCTestCase {
         "impact": .object([
           "type": .string("score"), "instructions": .string("Rate impact."),
           "criteria": .array([.string("low"), .string("high: Everyone")]),
+          "score_labels": .array([.string("low"), .string("high")]),
+          "score_descriptions": .array([.string(""), .string("Everyone")]),
         ]),
       ])
   }
@@ -154,6 +157,31 @@ final class OpenAIDecisionsTests: XCTestCase {
     expect(choice["choice"]) == .bool(true)
     expect(choice["confidence"]) == .double(0.5)
     expect(score["confidence"]) == .double(0.875)
+  }
+
+  func testChatRefusalPreservesTheOtherAnswersAndUsage() throws {
+    let reply = """
+      {"answers":{"urgent":{"type":"refusal"},"assign":{"type":"refusal"},
+        "impact":{"type":"score","probabilities":{"0":0.125,"1":0.875}}},
+        "usage":{"input_tokens":123,"output_tokens":0}}
+      """
+    let result = try prepare().response(
+      .buffered(statusCode: 200, contentType: "application/json", body: Data(reply.utf8)))
+    guard case .buffered(200, _, let data) = result else {
+      fail("Expected the answers and refusals in one response.")
+      return
+    }
+    let response = try JSONDecoder().decode(Fields.self, from: data)
+    guard case .array(let answers) = response["answers"], answers.count == 3,
+      case .object(let score) = answers[2]
+    else {
+      fail("Expected three answers in request order.")
+      return
+    }
+    expect(answers[0]) == .object(["name": .string("urgent"), "type": .string("refusal")])
+    expect(answers[1]) == .object(["name": .string("assign"), "type": .string("refusal")])
+    expect(score["score"]) == .double(0.875)
+    expect(response["usage"]) == .object(["input_tokens": .int(123), "output_tokens": .int(0)])
   }
 
   func testRejectsDuplicateChoicesAndImages() {

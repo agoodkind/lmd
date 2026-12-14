@@ -294,6 +294,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3 reranking | **WIP** |
 | Decision 3.0 text scoring on Qwen3.5 | **WIP** |
 | Clef joint text scoring and OpenJev calibrated text scoring | **WIP** |
+| Chat decisions with grouped choices and refusal detection | **WIP** |
 
 ## 8. Embeddings and scoring
 
