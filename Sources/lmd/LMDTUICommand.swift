@@ -14,15 +14,15 @@ private let log = AppLogger.logger(category: "DispatcherCLI")
 
 // MARK: - LMDTUICommand
 
-struct LMDTUICommand: ParsableCommand {
+struct LMDTUICommand: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "tui",
     abstract: "Launch the multi-tab TUI.",
     aliases: ["lmd-tui"]
   )
 
-  mutating func run() {
+  mutating func run() async {
     log.notice("tui.launched")
-    LMDTUIHost.run()
+    await LMDTUIHost.run()
   }
 }
