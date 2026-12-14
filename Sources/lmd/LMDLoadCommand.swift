@@ -61,6 +61,14 @@ struct LMDLoadCommand: ParsableCommand {
     transform: LMDLoadCommand.parseAffineBits)
   var kvBits: ChatLoadOptions.AffineBits?
 
+  @Flag(name: .customLong("nvfp4-kv"), help: "Use NVFP4 for Qwen4 MoE attention.")
+  var nvfp4KV = false
+
+  @Option(
+    help: "Store live recurrent state as fp32 or bf16.",
+    transform: LMDLoadCommand.parseStateFormat)
+  var stateFormat: ChatLoadOptions.StateFormat?
+
   @Option(
     help: "Save recurrent state on disk as exact or int8.",
     transform: LMDLoadCommand.parseSnapshot)
@@ -134,6 +142,13 @@ struct LMDLoadCommand: ParsableCommand {
     return precision
   }
 
+  private static func parseStateFormat(_ value: String) throws -> ChatLoadOptions.StateFormat {
+    guard let precision = ChatLoadOptions.StateFormat(rawValue: value) else {
+      throw ValidationError("Choose fp32 or bf16 for --state-format.")
+    }
+    return precision
+  }
+
   private static func parseSnapshot(_ value: String) throws -> ChatLoadOptions.RecurrentSnapshot {
     guard let format = ChatLoadOptions.RecurrentSnapshot(rawValue: value) else {
       throw ValidationError("Choose exact or int8 for --recurrent-snapshot.")
@@ -185,6 +200,8 @@ struct LMDLoadCommand: ParsableCommand {
       turboKV: turboKV,
       turboKVBits: turboPrecision,
       kvBits: kvBits,
+      nvfp4KV: nvfp4KV,
+      stateFormat: stateFormat,
       recurrentSnapshot: recurrentSnapshot,
       promptCacheDiskMB: promptCacheDiskMB,
       promptCacheEntries: promptCacheEntries,

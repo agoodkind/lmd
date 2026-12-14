@@ -242,8 +242,9 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     // Each prompt saves eight 64-byte rows and 840 bytes of recurrent state.
     expect(streamed.promptSnapshotBytes) == 2_704
     expect(streamed.historySnapshotBytes) == 6_720
-    let snapshots = 2_704 + 6_720
-    let expected = ordinary.totalBytes - 900 + 100 + 200 + Int64(snapshots)
+    // The ordinary load already includes one entry. Streaming adds a second.
+    let extra = (2_704 + 6_720) / 2
+    let expected = ordinary.totalBytes - 900 + 100 + 200 + Int64(extra)
     let config = ModelLoadConfig(chat: options, memoryEstimate: streamed)
     expect(config.reservationBytes(for: target)) == expected
     expect(config.chatContextLength) == 9

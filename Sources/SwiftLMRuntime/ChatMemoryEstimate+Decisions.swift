@@ -26,6 +26,7 @@ extension ChatMemoryEstimate {
       guard options.speculation == nil, options.draftModel == nil, options.adapter == nil,
         !options.turboKV, !options.languageOnly, !options.streamExperts, !options.preemption,
         options.kvBits == nil, options.recurrentSnapshot != .int8,
+        options.stateFormat != .bf16, !options.nvfp4KV,
         options.prefillBackend == nil || options.prefillBackend == .mlx
       else {
         throw EstimationError.invalid("Load Decision 3.0 without generation options or adapters.")

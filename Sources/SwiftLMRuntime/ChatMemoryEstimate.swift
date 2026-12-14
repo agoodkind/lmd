@@ -107,13 +107,10 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let target = try Model.read(metadata, options: options)
     let dflash = options?.speculation == .dflash2
     let sparse = options?.prefillBackend == .specPrefill
-    // A request can override a four-bit load with eight-bit affine storage.
-    let requested = kvBits ?? options?.kvBits.map { _ in Limits.eightBits }
-    let bits = try target.precision(
-      requested: requested, bounded: contextLength != nil, dflash: dflash, gguf: gguf)
+    let bits = try target.cacheBits(
+      options, request: kvBits, bounded: contextLength != nil, gguf: gguf)
     let length = try reservationLength(
-      contextLength ?? activeTokens
-        ?? (sparse || options?.kvBits != nil ? target.maxPositionEmbeddings : nil),
+      contextLength ?? activeTokens ?? target.loadWindow(options),
       maximum: target.maxPositionEmbeddings,
       preemption: options?.preemption == true)
     let tokens = Int64(length ?? 0)
@@ -124,7 +121,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       bits: bits,
       bounded: contextLength != nil && !dflash && !sparse,
       dflash: dflash ? draft : nil,
-      gguf: gguf)
+      gguf: gguf,
+      stateFormat: options?.stateFormat)
     let costs = try targetCosts.includingHistory(target, tokens: tokens, bits: bits)
     let extra =
       try sparse
@@ -243,10 +241,11 @@ extension ChatMemoryEstimate {
       bits: Int,
       bounded: Bool,
       dflash: Model?,
-      gguf: GGUFWorkspace? = nil
+      gguf: GGUFWorkspace? = nil,
+      stateFormat: ChatLoadOptions.StateFormat? = nil
     ) throws -> Costs {
       let bytes = try elementBytes(gguf: gguf)
-      let layout = try cacheLayout(bytes: bytes)
+      let layout = try cacheLayout(bytes: bytes, stateFormat: stateFormat)
       let rows = try bounded && !isQwen4 ? tokens : cacheRows(tokens, bits: bits)
       let pair = try keyValuePair(bytes: bytes, bits: bits)
       let cache = try sum(layout.fixed, product(rows, layout.attention, sum(pair, layout.index)))
@@ -255,12 +254,16 @@ extension ChatMemoryEstimate {
       let block = dflash?.blockSize ?? 1
       guard block > 0 else { throw EstimationError.invalid("Use a positive draft block size.") }
       let prefill = try workspace(
-        length: chunk, history: tokens, bytes: bytes, layout: layout, gguf: gguf)
+        length: chunk, history: tokens, layout: layout, gguf: gguf, bits: bits)
       let decode = try workspace(
-        length: block, history: tokens, bytes: bytes, layout: layout, gguf: gguf)
+        length: block, history: tokens, layout: layout, gguf: gguf, bits: bits)
       var capture: Int64 = 0
       var replay: Int64 = 0
       var snapshots: SnapshotCosts?
+      if dflash == nil, isQwen4 || (isQwen35 && layout.fixed > 0) {
+        let line = try product(layout.attention, sum(pair, layout.index))
+        snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
+      }
       if let dflash, let count = dflash.dflashConfig?.targetLayerIds.count {
         guard count > 0, dflash.hiddenSize == hiddenSize, dflash.vocabSize == vocabSize else {
           throw EstimationError.invalid("DFlash2 and target model dimensions do not match.")
@@ -285,6 +288,10 @@ extension ChatMemoryEstimate {
 
     func keyValuePair(bytes: Int64, bits: Int) throws -> Int64 {
       let elements = try product(Limits.pair, heads, dimension)
+      if isQwen4, bits == Limits.fourBits {
+        // NVFP4 stores two values per byte and one E4M3 scale per 16 values.
+        return try sum(elements / Limits.pair, elements / Limits.nvGroup)
+      }
       guard Limits.affineBits.contains(bits) else { return try product(elements, bytes) }
       guard let group = Limits.groupSizes.first(where: { dimension.isMultiple(of: $0) }) else {
         throw EstimationError.unsupported("Affine KV compression requires 32-element head groups.")
@@ -312,7 +319,8 @@ extension ChatMemoryEstimate {
       return numHiddenLayers - numHiddenLayers / interval
     }
 
-    func cacheLayout(bytes: Int64) throws -> Layout {
+    func cacheLayout(bytes: Int64, stateFormat: ChatLoadOptions.StateFormat? = nil) throws -> Layout
+    {
       let plain = Layout(attention: numHiddenLayers, index: 0, fixed: 0)
       guard isQwen35 || isQwen4 else { return plain }
       let recurrent = try recurrentLayers()
@@ -335,14 +343,20 @@ extension ChatMemoryEstimate {
       let channels = try sum(
         product(Limits.pair, linearNumKeyHeads, linearKeyHeadDim), values)
       let convolution = try product(channels, linearConvKernelDim - 1, bytes)
-      let state = try product(
-        linearNumValueHeads, linearKeyHeadDim, linearValueHeadDim, Limits.floatBytes)
+      let stateBytes = stateFormat == .bf16 ? Limits.halfBytes : Limits.floatBytes
+      let state = try product(linearNumValueHeads, linearKeyHeadDim, linearValueHeadDim, stateBytes)
       let fixed = try product(recurrent, sum(convolution, state))
+      // Gated delta expands one BF16 state matrix to FP32 for the current layer.
+      let cast = try stateFormat == .bf16 && recurrent > 0 ? product(state, Limits.pair) : 0
       if isQwen35 {
         // The fused QKV, Z, B and A projections have different widths from full attention.
         let width = try sum(channels, values, product(Limits.pair, linearNumValueHeads))
         return Layout(
-          attention: numHiddenLayers - recurrent, index: 0, fixed: fixed, linearWidth: width)
+          attention: numHiddenLayers - recurrent,
+          index: 0,
+          fixed: fixed,
+          linearWidth: width,
+          stateCast: cast)
       }
       guard let indexerHeadDim, indexerHeadDim > 0, let hcCount else {
         throw EstimationError.invalid("Qwen4 requires its indexer and stream dimensions.")
@@ -351,7 +365,8 @@ extension ChatMemoryEstimate {
       return try Layout(
         attention: numHiddenLayers - recurrent,
         index: product(Limits.pair, indexerHeadDim, bytes),
-        fixed: sum(fixed, embeddingHistory(bytes: bytes, streams: hcCount)))
+        fixed: sum(fixed, embeddingHistory(bytes: bytes, streams: hcCount)),
+        stateCast: cast)
     }
 
     private func embeddingHistory(bytes: Int64, streams: Int64) throws -> Int64 {
@@ -383,16 +398,32 @@ extension ChatMemoryEstimate {
         numExperts, sharedExpertIntermediateSize, product(numExpertsPerTok, moeIntermediateSize))
     }
 
-    private func workspace(
-      length: Int64, history: Int64, bytes: Int64, layout: Layout, gguf: GGUFWorkspace?
+    private func packedWorkspace(
+      length: Int64, history: Int64, bytes: Int64, bits: Int
     ) throws -> Int64 {
+      guard Limits.affineBits.contains(bits) else { return 0 }
+      // MLX dequantizes a full K/V pair for fused prefill. Short final chunks and
+      // other head widths use quantized matmul and materialize attention scores.
+      let fused = Limits.FusedHeadWidth(rawValue: dimension) != nil && length >= Limits.fusedMinimum
+      let queries = fused ? Limits.fusedMinimum - 1 : length
+      let scores = try product(queries, numAttentionHeads, history, bytes)
+      guard fused else { return scores }
+      return try max(scores, product(Limits.pair, heads, dimension, history, bytes))
+    }
+
+    private func workspace(
+      length: Int64, history: Int64, layout: Layout, gguf: GGUFWorkspace?, bits: Int
+    ) throws -> Int64 {
+      let bytes = try elementBytes(gguf: gguf)
       // Metal retains input buffers until each command finishes. Budget one set
       // of layer casts per forward pass, including overlap with the output projection.
       let live = try sum(gguf?.layerCasts ?? 0, product(length, hiddenSize, hcCount ?? 1, bytes))
       let queryHeads = try product(numAttentionHeads, isQwen4 || isQwen35 ? Limits.pair : 1)
       let fullWidth = try product(sum(queryHeads, product(Limits.pair, heads)), dimension)
       let width = max(layout.linearWidth, layout.attention > 0 ? fullWidth : 0)
-      let projections = try product(length, width, bytes)
+      let temporary = try packedWorkspace(
+        length: length, history: history, bytes: bytes, bits: bits)
+      let projections = try sum(product(length, width, bytes), max(temporary, layout.stateCast))
       let outputBytes = gguf?.float32Output == true ? Limits.floatBytes : bytes
       let logits = try sum(product(length, vocabSize, outputBytes), gguf?.outputCasts ?? 0)
       let feedForward = try product(length, feedForwardWidth(), bytes)
