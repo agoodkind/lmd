@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "2c9039145d14ea48e3842e361c270ab0aa6049e7",
+        "expected_tree": "d62b7002d18cd61a371da03d2af85447142c9fa0",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "b79ab668d51850a906cff91c8e71c96967beb767",
+      "expected_tree": "4cf7d2abbb0a4255b809adb4ce6fe04092fafad2",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -210,6 +210,11 @@
           "path": "mlx-swift-lm/0031-normalized-greedy.patch",
           "sha256": "79b186a078ef241424d41207048da852f48465f2d49c020eca006b922f4d86f3",
           "expected_tree": "b79ab668d51850a906cff91c8e71c96967beb767"
+        },
+        {
+          "path": "mlx-swift-lm/0032-turbo-widths.patch",
+          "sha256": "a70e44c1be43dd7f4f64295c39022767eda8470caf6faf0d3394d557f1b6904f",
+          "expected_tree": "4cf7d2abbb0a4255b809adb4ce6fe04092fafad2"
         }
       ],
       "profiles": []
@@ -224,12 +229,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "58a7c2d599e8d462f39dd76fd372ca6538e7fc70",
+        "expected_tree": "8bffc958fb77aa10deb807c11ea07e8cbbcc9c3a",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "4bd6e05dc148395748c16249a272d0993c63ff69",
+      "expected_tree": "10f1d165760483a4552e58f86f6ec3e5a55d8584",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -355,6 +360,11 @@
           "path": "SwiftLM/0025-normalized-greedy.patch",
           "sha256": "b56249715368123379a1f7e1514a886bc380a81fc4286041b0b098ddbf389cff",
           "expected_tree": "4bd6e05dc148395748c16249a272d0993c63ff69"
+        },
+        {
+          "path": "SwiftLM/0026-turbo-widths.patch",
+          "sha256": "050a158680c222ec0546eb84caf2b36c9126eff60948caec6dd62ca74c965dbb",
+          "expected_tree": "10f1d165760483a4552e58f86f6ec3e5a55d8584"
         }
       ],
       "profiles": []

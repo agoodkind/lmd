@@ -1,0 +1,173 @@
+diff --git a/Sources/SwiftLM/TurboKVPrecision.swift b/Sources/SwiftLM/TurboKVPrecision.swift
+--- a/Sources/SwiftLM/TurboKVPrecision.swift
++++ b/Sources/SwiftLM/TurboKVPrecision.swift
+@@ -10,6 +10,8 @@
+     case three = 3
+     case threeAndHalf = 3.5
+     case four = 4
++    case six = 6
++    case eight = 8
+
+     static let compressionStart = 8192
+
+@@ -19,7 +21,7 @@
+     }
+
+     init?(layer: TurboQuantKVCache) {
+-        guard let match = Self.allCases.first(where: {
++        guard !layer.affineKeyMode, let match = Self.allCases.first(where: {
+             $0.keyBits == layer.keyBits && $0.valueBits == layer.valueBits
+         }), layer.bits == match.valueBits else { return nil }
+         self = match
+@@ -47,6 +49,8 @@
+         case .three: (key, value) = (.threeBit, .threeBit)
+         case .threeAndHalf: (key, value) = (.threeBit, .fourBit)
+         case .four: (key, value) = (.fourBit, .fourBit)
++        case .six: (key, value) = (.sixBit, .sixBit)
++        case .eight: (key, value) = (.eightBit, .eightBit)
+         }
+         let selected = try TurboQuantKVCacheConfiguration(
+             keyPrecision: key, valuePrecision: value, compressionStart: Self.compressionStart)
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -25,6 +25,7 @@
+ import MLXInferenceCore
+ import NIOCore
+ import Tokenizers
++import os
+
+ extension LMInput: @retroactive @unchecked Sendable {}
+ extension MLXLMCommon.LMInput.Text: @retroactive @unchecked Sendable {}
+@@ -314,9 +315,20 @@
+     }
+ }
+
+-/// One-shot flags for TurboKV configuration notices.
+-enum TurboKVNotice {
+-    nonisolated(unsafe) static var warnedNoLayers = false
++struct TurboKVNotice: Sendable {
++    static let shared = TurboKVNotice()
++    private let issued = OSAllocatedUnfairLock(initialState: false)
++
++    func shouldWarn(cache: [KVCache], configuration: KVCacheConfiguration) -> Bool {
++        // MLX classifies nested attention layers and excludes auxiliary and recurrent state.
++        let report = kvCacheRuntimeReport(cache: cache, configuration: configuration)
++        guard report.pendingLayerCount == 0, report.compressedLayerCount == 0 else { return false }
++        return issued.withLock { warned in
++            guard !warned else { return false }
++            warned = true
++            return true
++        }
++    }
+ }
+
+ /// What a JSON `null` inside an array is handed to the template as: a real `nil`, which
+@@ -716,7 +728,7 @@
+     @Flag(name: .customLong("turbo-kv"), help: "Use three-bit TurboQuant after 8192 tokens unless --turbo-kv-bits selects another precision.")
+     var defaultTurboKV = false
+
+-    @Option(name: .customLong("turbo-kv-bits"), help: "Enable TurboQuant at 2, 2.5, 3, 3.5 or 4 bits. Boundary layers use eight-bit affine quantization.")
++    @Option(name: .customLong("turbo-kv-bits"), help: "Enable TurboQuant at 2, 2.5, 3, 3.5, 4, 6 or 8 bits. Boundary layers use eight-bit affine quantization.")
+     var turboKVBits: TurboKVPrecision?
+
+     var turboKV: Bool { defaultTurboKV || turboKVBits != nil }
+@@ -2837,7 +2849,8 @@
+         guard scope.generation == generation else { return nil }
+         var cache: [KVCache] = (0..<layers).map { _ in KVCacheSimple() }
+         _ = maybeTurboQuantizeKVCache(
+-            cache: &cache, keyBits: precision.keyBits, valueBits: precision.valueBits, quantizedKVStart: -1)
++            cache: &cache, keyBits: precision.keyBits, valueBits: precision.valueBits,
++            quantizedKVStart: -1, mseEightBitKeys: precision.keyBits == 8)
+         // Empty boundary layers use groups of 64. Prefill resolves widths such as 96 to groups of 32.
+         let boundaries = cache.indices.filter { cache[$0] is QuantizedKVCache }
+         if let hit = restoreSnapshot(newTokens: newTokens, into: cache, scope: scope,
+@@ -3855,8 +3868,8 @@
+         let (turbo, cacheScope) = try config.prepareTurbo(parameters: &params, scope: cacheScope)
+         let initialCache = try context.model.newCache(parameters: params)
+         var cache = initialCache
+-        if turbo != nil, !cache.contains(where: { type(of: $0) == KVCacheSimple.self }), !TurboKVNotice.warnedNoLayers {
+-            TurboKVNotice.warnedNoLayers = true
++        if turbo != nil, let configuration = params.kvCache,
++           TurboKVNotice.shared.shouldWarn(cache: cache, configuration: configuration) {
+             print("[SwiftLM] TurboQuant cannot compress this model's cache layers.")
+         }
+
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+--- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -180,6 +180,8 @@
+             (["--turbo-kv-bits", "3.0"], 3, 3, "turbo3"),
+             (["--turbo-kv", "--turbo-kv-bits", "3.5"], 3, 4, "turbo3v4"),
+             (["--turbo-kv-bits", "4"], 4, 4, "turbo4"),
++            (["--turbo-kv-bits", "6"], 6, 6, "turbo6"),
++            (["--turbo-kv-bits", "8"], 8, 8, "turbo8"),
+         ]
+         for (flags, keyBits, valueBits, name) in options {
+             let command = try MLXServer.parse(base + flags)
+@@ -202,6 +204,8 @@
+             let turbo = try XCTUnwrap(cache[0] as? TurboQuantKVCache)
+             XCTAssertEqual(turbo.keyBits, keyBits)
+             XCTAssertEqual(turbo.valueBits, valueBits)
++            XCTAssertFalse(turbo.affineKeyMode)
++            XCTAssertEqual(TurboKVPrecision(layer: turbo), precision)
+
+             var affine = GenerateParameters(kvBits: 4)
+             let (overridden, original) = try config.prepareTurbo(parameters: &affine, scope: scope)
+@@ -209,7 +213,7 @@
+             XCTAssertNil(affine.kvCache)
+             XCTAssertEqual(original.digest, scope.digest)
+         }
+-        for invalid in ["1", "2.25", "5", "6", "8", "nan"] {
++        for invalid in ["1", "2.25", "5", "6.5", "7", "9", "nan"] {
+             XCTAssertThrowsError(try MLXServer.parse(base + ["--turbo-kv-bits", invalid]))
+         }
+         for incompatible in [["--ctx-size", "16384"], ["--mtp"], ["--stream-experts"], ["--dflash"]] {
+@@ -217,6 +221,23 @@
+         }
+     }
+
++    func testTurboNoticeChecksNestedLayersBeforeWarningOnce() throws {
++        let configuration = try TurboKVPrecision.six.configuration()
++        let notice = TurboKVNotice()
++        let mixed = CacheList(MambaCache(), CacheList(RotatingKVCache(maxSize: 256), KVCacheSimple()))
++        XCTAssertFalse(notice.shouldWarn(cache: [mixed], configuration: configuration))
++        let ineligible = CacheList(MambaCache(), CacheList(DirectAttentionKVCache()))
++        XCTAssertTrue(notice.shouldWarn(cache: [ineligible], configuration: configuration))
++        XCTAssertFalse(notice.shouldWarn(cache: [ineligible], configuration: configuration))
++    }
++
++    func testLegacyAffineKeysCannotIdentifyAnEightBitMSESnapshot() {
++        let legacy = TurboQuantKVCache(bits: 8, keyBits: 8, valueBits: 8)
++        XCTAssertTrue(legacy.affineKeyMode)
++        XCTAssertNil(TurboKVPrecision(layer: legacy))
++        XCTAssertNil(CompressedPromptLayer(legacy))
++    }
++
+     func testTurboWidthsPreserveContinuationAcrossMemoryAndDiskRestores() async throws {
+         let tokens = Array(0 ..< 32)
+         let source = MLXArray(0 ..< 32 * 96).asType(.float32).reshaped(1, 1, 32, 96)
+@@ -234,7 +255,7 @@
+             for layer in layers { _ = layer.update(keys: keys, values: values) }
+             _ = maybeTurboQuantizeKVCache(
+                 cache: &layers, keyBits: precision.keyBits, valueBits: precision.valueBits,
+-                quantizedKVStart: 0)
++                quantizedKVStart: 0, mseEightBitKeys: precision.keyBits == 8)
+             let center = try XCTUnwrap(layers[2] as? TurboQuantKVCache)
+             let continuation = center.compressedAttention(
+                 queries: next, keys: next, values: next, scale: scale)
+@@ -262,6 +283,14 @@
+                 XCTAssertEqual(boundary.groupSize, 32)
+                 XCTAssertEqual(boundary.bits, 8)
+                 let turbo = try XCTUnwrap(hit.cache[2] as? TurboQuantKVCache)
++                XCTAssertEqual(TurboKVPrecision(layer: turbo), precision)
++                if precision == .eight {
++                    XCTAssertEqual(turbo.metaState[2], "mse8")
++                    let format = try XCTUnwrap(CompressedPromptLayer(turbo))
++                    var old = turbo.metaState
++                    old[2] = "8"
++                    XCTAssertFalse(format.accepts(turbo.state, metadata: old, length: tokens.count))
++                }
+                 XCTAssertEqual(turbo.state[0].dim(-1), 3 * precision.keyBits)
+                 XCTAssertEqual(turbo.state[2].dim(-1), 3 * precision.valueBits)
+                 let result = turbo.compressedAttention(

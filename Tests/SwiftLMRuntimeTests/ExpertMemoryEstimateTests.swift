@@ -90,6 +90,23 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     expect(fresh.chat?.adapterDigest) != digest
   }
 
+  func testTurboQuantRejectsIndexedAttentionBeforeAdmission() throws {
+    let options = ChatLoadOptions(turboKVBits: .twoAndHalf)
+    let experimental = Data(#"{"model_type":"qwen4exp"}"#.utf8)
+    for metadata in [ChatMemoryFixtures.hybrid, experimental] {
+      expect {
+        try ChatMemoryEstimate.estimate(
+          metadata: metadata, modelBytes: 1, contextLength: nil, options: options)
+      }.to(
+        throwError(
+          ChatMemoryEstimate.EstimationError.invalid(
+            "Disable TurboQuant for Qwen4 indexer history.")))
+    }
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: ChatMemoryFixtures.dense, modelBytes: 1, contextLength: nil, options: options)
+    expect(estimate.modelBytes) == 1
+  }
+
   func testDenseContextReservesRetainedAndOverlappingAttentionBuffers() throws {
     let metadata = Data(
       """
