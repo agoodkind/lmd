@@ -915,6 +915,7 @@ struct SwiftLMD {
 
     let app = Application(
       router: httpRouter,
+      server: transcriptionServer(),
       configuration: .init(
         address: .hostname(config.bindHost, port: config.port),
         serverName: "swiftlmd/\(SwiftLMCore.version)"

@@ -45,6 +45,18 @@ Choose a model ID from the list. Use `GET /v1/models/{id}` to inspect its input 
 - Send multipart audio to `POST /v1/audio/transcriptions` with `model=apple-speech` and a `file` field. Apple Speech requires installed language assets. For speaker labels, set `response_format=diarized_json`. Install the compiled FluidInference models `pyannote_segmentation.mlmodelc` and `wespeaker_v2.mlmodelc` in `~/Library/Application Support/io.goodkind.lmd/diarization/`. Labels distinguish speakers within one recording.
 - Use `apple-vision-ocr` to read text from images or PDF pages.
 
+## Transcribe live audio
+
+Use a native WebSocket client on the same Mac as LMD. Apple Speech accepts one live session at a time. Install the speech assets for the requested language.
+
+1. Connect to `ws://localhost:5400/v1/audio/transcriptions/realtime` on the broker port. Omit the `Origin` header.
+2. Within ten seconds, send `{"type":"start","model":"apple-speech","language":"en-US"}` as text. Omit `language` to use the current locale.
+3. Wait for `{"type":"ready"}`. Send binary messages with 16 kHz mono audio. Use signed little-endian 16-bit PCM, omit the WAV header and send at most 256 KiB of complete samples per message.
+4. Append the `delta` string from each `transcript.delta` event, including spaces. Start a new session before the transcript exceeds 1 MiB of UTF-8 text.
+5. Send `{"type":"stop"}` as text after the last sample. Continue reading until `transcript.done` supplies the full transcript in `text`. Closing the socket early cancels transcription.
+
+If LMD sends an `error` event, read `detail` before opening another session.
+
 ## Control generation and track progress
 
 Set `temperature` to zero for greedy decoding. For sampling, use a positive temperature up to 2. LMD applies `min_p`, `top_k` and `top_p` in that order. The repetition penalty includes the prompt. Presence and frequency penalties count generated tokens only.

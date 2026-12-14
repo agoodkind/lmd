@@ -322,6 +322,8 @@ let project = Project(
         .target(name: "LMDServeSupport"),
         .external(name: "Hummingbird"),
         .external(name: "ServiceLifecycle"),
+        .external(name: "HummingbirdWebSocket"),
+        .external(name: "AsyncAlgorithms"),
         .external(name: "MLXLLM"),
         .external(name: "MCP"),
         .external(name: "NIOTransportServices"),

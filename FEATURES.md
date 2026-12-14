@@ -463,7 +463,7 @@ The regular `lmd-serve` broker currently disables fan control. The standalone be
 
 ## 14. HTTP API inventory
 
-The merged broker registers 14 HTTP method and path combinations. The current inference worktree adds 28, including aliases and optional endpoints. The completed plan also calls for realtime speech and extended response cancellation behavior.
+The merged broker registers 14 HTTP method and path combinations. The inference worktree adds 28 HTTP combinations and a WebSocket endpoint for live transcription.
 
 ### OpenAI and Anthropic APIs
 
@@ -497,6 +497,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | GET | `/v1/audio/voices` | **WIP** |
 | POST | `/v1/audio/speech` | **WIP** |
 | POST | `/v1/audio/transcriptions` | **WIP** |
+| GET | `/v1/audio/transcriptions/realtime` (WebSocket) | **WIP** |
 | GET | `/v1/mcp/servers` | **WIP** |
 | GET | `/v1/mcp/tools` | **WIP** |
 | POST | `/v1/mcp/execute` | **WIP** |

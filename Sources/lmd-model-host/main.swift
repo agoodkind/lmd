@@ -27,10 +27,18 @@ import XPC
 AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
 private let log = AppLogger.logger(category: "ModelHost")
 
-if CommandLine.arguments.dropFirst().elementsEqual([MediaRecognition.hostArgument]) {
+let mediaMode = CommandLine.arguments.dropFirst()
+
+if mediaMode.elementsEqual([MediaRecognition.hostArgument])
+  || mediaMode.elementsEqual([RealtimeSpeech.hostArgument])
+{
   Task {
     do {
-      try await runRecognitionHost()
+      if mediaMode.first == RealtimeSpeech.hostArgument {
+        try await runRealtimeSpeechHost()
+      } else {
+        try await runRecognitionHost()
+      }
       exit(EXIT_SUCCESS)
     } catch {
       log.error("recognition.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
