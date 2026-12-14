@@ -20,6 +20,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | Automatic cleanup of orphaned model processes | Merged |
 | Configurable host, port and resource limits | Merged |
 | Typed configuration validation | Merged |
+| TOML broker defaults and live updates to idle timeouts and prompt caching | **WIP** |
+| Automatic broker restart after active HTTP and XPC requests finish | **WIP** |
 | Engine readiness and detailed runtime status | **WIP** |
 | Graceful shutdown and request draining | **WIP** |
 | Idle weight release with automatic restoration of load settings | **WIP** |
@@ -414,6 +416,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | RAM, swap and virtual memory monitoring | Merged |
 | Time-series sensor recording | Merged |
 | Benchmark-specific fan coordination through the SMC helper | Merged |
+| Configurable benchmark fan priorities, temperature curves and activity thresholds | **WIP** |
 | Per-engine power and thermal performance comparisons | **WIP** |
 
 The regular `lmd-serve` broker currently disables fan control. The standalone benchmark harness has its own fan coordinator.

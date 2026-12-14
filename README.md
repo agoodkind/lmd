@@ -32,9 +32,7 @@ Read [operations.md](docs/operations.md) to operate and inspect a running `lmd` 
 
 ## Configuration
 
-Read [configuration.md](docs/configuration.md) for every `lmd-serve` configuration key, its type, its valid values, and its behavior. [io.goodkind.lmd.serve.plist.example](deploy/io.goodkind.lmd.serve.plist.example) sets default values. Because `lmd-serve` exits at startup when a LaunchAgent plist omits any required key, edit that plist or run `make install` instead of relying on code defaults.
-
-`lmd` also reads `LMD_HOST` and `LMD_PORT` for commands such as `lmd status`, `lmd load`, and `lmd unload`.
+LMD reads `config.toml` from its user configuration directory and uses built-in defaults for omitted settings. The [configuration reference](docs/configuration.md) lists the settings and explains when edits take effect.
 
 ## Embeddings
 
@@ -65,7 +63,7 @@ log show --predicate 'subsystem == "io.goodkind.lmd" AND category == "Broker"' -
 log show --subsystem io.goodkind.lmd --last 30m --style ndjson
 ```
 
-`lmd` writes data artifacts (`memory.jsonl` and benchmark `results/*.json`) under `LMD_DATA_DIR`, separate from system logs. Read section 5 of [AGENTS.md](AGENTS.md) for Apple-native logging rules, and run `make lint` to run formatting and static-analysis checks.
+`lmd` writes data artifacts (`memory.jsonl` and benchmark `results/*.json`) in the configured data directory, separate from system logs. Read section 5 of [AGENTS.md](AGENTS.md) for Apple-native logging rules, and run `make lint` to run formatting and static-analysis checks.
 
 Additional technical documentation:
 

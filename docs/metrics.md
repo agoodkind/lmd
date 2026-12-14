@@ -19,7 +19,7 @@ canonical; fix the document.
 ## Endpoints
 
 All routes are registered in `registerRoutes` in
-`Sources/lmd-serve/SwiftLMD.swift` and served on `LMD_HOST:LMD_PORT`
+`Sources/lmd-serve/SwiftLMD.swift` and served at the address in `config.toml`
 (`localhost:5400` by default).
 
 | Route | Method | Returns |
@@ -127,7 +127,7 @@ Resolved when an embedding host spawns and stamped on the broker source (`source
 
 | Name | Meaning |
 | --- | --- |
-| `lmd_embed_resolved_cache_limit_bytes` | MLX allocator cache cap resolved for embedding backends (from `LMD_MLX_CACHE_LIMIT_GB`, or auto from free memory). |
+| `lmd_embed_resolved_cache_limit_bytes` | The broker uses `mlx_cache_limit_gb` or calculates the embedding cache limit from available memory. |
 | `lmd_embed_resolved_slot_budget` | Embedding batch slot budget resolved for the loaded embedding model. |
 
 ### Backend trace plane
@@ -210,7 +210,7 @@ Every `BackendTrace` event snapshots the process-global MLX allocator through
 | Attribute | Meaning |
 | --- | --- |
 | `mlx_active` | Bytes in live `MLXArray` buffers (weights plus any intermediates alive at that instant). |
-| `mlx_cache` | Bytes MLX's allocator holds for reuse. Bounded by the cache limit (`LMD_MLX_CACHE_LIMIT_GB`). |
+| `mlx_cache` | MLX reserves these bytes for reuse up to the cache limit. |
 | `mlx_peak` | High-water mark of MLX GPU memory since the process started. |
 
 Because the snapshot is process-global and requests interleave, a snapshot
@@ -241,10 +241,8 @@ environments without Metal (see `docs/configuration.md`).
 
 `GET /metrics` renders the merged snapshot as Prometheus text
 (`Sources/SwiftLMMetrics/PrometheusExposition.swift`), content type
-`text/plain; version=0.0.4`. The route exists only when the broker
-environment sets `LMD_ENABLE_PROMETHEUS_METRICS` or `LMD_ENABLE_METRICS` to
-`1` or `true`. These are diagnostic switches read where used, not part of the
-fail-fast `BrokerConfig` seam.
+`text/plain; version=0.0.4`. Set `prometheus_metrics = true` under `[broker]`
+in `config.toml` to enable the route.
 
 Counters and gauges render natively. Each histogram renders as a `summary`
 with five suffixed series carrying the accumulator fields: `_count`, `_sum`,
@@ -274,7 +272,7 @@ endpoint degrades to no export rather than failing startup.
 
 Thermal, battery, and power time series are a separate plane from metrics and
 logs. The sampler writes one JSON object per line to `memory.jsonl` under
-`LMD_DATA_DIR`, every `LMD_SAMPLE_INTERVAL` seconds (see
+the configured `data_dir` every `sample_interval` seconds (see
 `docs/configuration.md`). Each sample
 (`Sources/SwiftLMMonitor/SensorSampler.swift`) carries:
 

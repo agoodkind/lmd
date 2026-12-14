@@ -18,6 +18,7 @@ import Foundation
 import HTTPTypes
 import Hummingbird
 import LMDServeSupport
+import ServiceLifecycle
 import SwiftLMControl
 import SwiftLMCore
 import SwiftLMEmbed
@@ -38,6 +39,7 @@ import SwiftLMTrace
 // The `log` handle itself is a constant and is safe to create at file
 // scope; it will be usable immediately after bootstrap runs at startup.
 private let log = AppLogger.logger(category: "Broker")
+private let secondsPerMinute: TimeInterval = 60
 private let signposter = AppLogger.signposter()
 
 // MARK: - Defaults
@@ -214,13 +216,21 @@ final class HostServerStore: @unchecked Sendable {
     lock.unlock()
     return servers.compactMap { $0.metricsSnapshot() }
   }
+
+  func beginShutdown() -> [Task<Void, Never>] {
+    lock.lock()
+    let servers = Array(byModelID.values)
+    lock.unlock()
+    return servers.compactMap { $0.beginShutdown() }
+  }
 }
 
 /// Everything the HTTP handlers need. The router is a `ModelRouter` actor.
 final class BrokerState: @unchecked Sendable {
   let catalog: ModelCatalog
   let router: ModelRouter
-  let config: BrokerConfig
+  let settings: BrokerSettings
+  var config: BrokerConfig { settings.current }
   let modelsByID: [String: ModelDescriptor]
   let downloadCoordinator: HubDownloadCoordinator
   let aliasStore: LoadedAliasStore
@@ -238,7 +248,7 @@ final class BrokerState: @unchecked Sendable {
   ) {
     self.catalog = catalog
     self.router = router
-    self.config = config
+    self.settings = BrokerSettings(config)
     self.downloadCoordinator = HubDownloadCoordinator()
     self.aliasStore = aliasStore
     self.pendingSpawns = pendingSpawns
@@ -301,20 +311,6 @@ func brokerMetricsSnapshot(state: BrokerState) async -> MergedMetricsSnapshot {
   SwiftLMMetrics.setGauge("lmd_broker_memory_under_pressure", reading.underPressure ? 1 : 0)
   let snapshots = [SwiftLMMetrics.sink.snapshot()] + state.hostServers.metricsSnapshots()
   return MetricsJSON.merge(snapshots)
-}
-
-func prometheusMetricsEnabled() -> Bool {
-  let environment = ProcessInfo.processInfo.environment
-  let keys = ["LMD_ENABLE_PROMETHEUS_METRICS", "LMD_ENABLE_METRICS"]
-  for key in keys {
-    guard let rawValue = environment[key] else {
-      continue
-    }
-    if rawValue == "1" || rawValue.lowercased() == "true" {
-      return true
-    }
-  }
-  return false
 }
 
 struct ErrorEnvelope: Codable {
@@ -512,13 +508,13 @@ struct SwiftLMD {
     #endif
     slog("swiftlmd v\(SwiftLMCore.version) starting")
 
-    // Resolve configuration once, through the single typed seam. A missing or
-    // invalid value fails fast here, naming every offending key, rather than
-    // silently falling back to a guessed default. Swapping to a file-backed
-    // source is a one-line change to the source passed below.
+    let configStartup = try BrokerConfigStartup(arguments: Array(CommandLine.arguments.dropFirst()))
+    let configData: Data
     let config: BrokerConfig
     do {
-      config = try BrokerConfig(source: EnvironmentConfigSource())
+      configData = try configStartup.readInitial()
+      config = try loadBrokerConfig(from: configData)
+      _ = try FanCoordinatorConfig.load(from: configData)
     } catch {
       slog("ERROR: \(error)")
       exit(78)  // EX_CONFIG
@@ -572,7 +568,7 @@ struct SwiftLMD {
     // killed without draining its helpers. They reparent to launchd (ppid==1)
     // and hold GB. A live broker's own helpers have this broker as parent, so
     // ppid==1 never matches them.
-    reapOrphanedModelProcesses()
+    if !config.disableXPC { reapOrphanedModelProcesses() }
 
     // Shared spawn collaborators. Created here so the embedding spawner closure
     // can capture them before `BrokerState` exists, then injected into the
@@ -607,7 +603,8 @@ struct SwiftLMD {
           swiftLMLogPath: kind == .chat ? defaultLogPath : nil,
           contextLength: kind == .chat ? loadConfig.contextLength : nil,
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,
-          embeddingTuning: embeddingTuning
+          embeddingTuning: embeddingTuning,
+          shutdownSeconds: config.hostShutdownSeconds
         )
         hostServers.register(modelID: model.id, server: server)
         do {
@@ -621,6 +618,11 @@ struct SwiftLMD {
       },
       chatMaxConcurrency: config.chatMaxConcurrency,
       embeddingMaxConcurrency: config.embeddingMaxConcurrency,
+      settleAttempts: config.evictionSettleAttempts,
+      settleIntervalMillis: UInt64(config.evictionSettleMillis),
+      preemptCooldownMillis: UInt64(config.preemptionCooldownMillis),
+      requestWaitTimeoutMillis: UInt64(config.admissionWaitMillis),
+      maxAdmissionWaiters: config.admissionMaxWaiters,
       eventSink: { event in
         switch event {
         case .modelUnloaded(let modelID, _),
@@ -654,22 +656,14 @@ struct SwiftLMD {
       }
     }
 
-    // Battery throttle: graded levels with a single wide release. `mild` is a
-    // plain band that slows embeddings while charge sits in LMD_BATTERY_MILD_PCT
-    // (default 35) down to LMD_BATTERY_THROTTLE_PCT (default 20). Battery-driven
-    // `hard` is the stop: at LMD_BATTERY_THROTTLE_PCT or below it refuses new
-    // chat and embedding requests, and it holds until charge recovers to
-    // LMD_BATTERY_RESUME_PCT (default 80). Low Power Mode also forces `hard`,
-    // even at high charge, and releasing Low Power Mode falls back to the
-    // battery-derived level instead of using the battery resume hold. When
-    // LMD_BATTERY_HIGHPOWER_OVERRIDE is on, AC power in High Power energy mode
-    // lifts the `hard` stop (the `mild` band still applies). Mirrors the
-    // memory-pressure monitor.
+    // A mild throttle slows embeddings. A hard throttle stops new requests
+    // until the battery recovers or the High Power override applies.
     let powerConfig = PowerMonitor.Config(
       engagePct: config.batteryThrottlePct,
       mildEngagePct: config.batteryMildPct,
       resumePct: config.batteryResumePct,
-      highPowerOverride: config.batteryHighPowerOverride
+      highPowerOverride: config.batteryHighPowerOverride,
+      intervalSeconds: Double(config.powerSampleSeconds)
     )
     let powerMonitor = PowerMonitor(config: powerConfig) {
       let snapshot = Battery.read()
@@ -751,15 +745,12 @@ struct SwiftLMD {
     }
     _ = hostListener
 
-    // Idle-unload loop: every 60s, unload any model whose lastUsed is older
-    // than LMD_IDLE_MINUTES (default 15). Saves memory when idle.
-    let idleMinutes = config.idleMinutes
-    let chatIdleCutoff = TimeInterval(idleMinutes * 60)
-    let embedIdleMinutes = config.embeddingIdleMinutes
-    let embedIdleCutoff = TimeInterval(embedIdleMinutes * 60)
-    Task {
-      while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: 60 * 1_000_000_000)
+    // Each sweep reads the latest idle limits for chat and embedding models.
+    let idleSweep = Task {
+      for await _ in brokerTicks(everySeconds: config.idleSweepSeconds) {
+        let current = state.config
+        let chatIdleCutoff = TimeInterval(current.idleMinutes) * secondsPerMinute
+        let embedIdleCutoff = TimeInterval(current.embeddingIdleMinutes) * secondsPerMinute
         let snap = await router.snapshot()
         let now = Date()
         for c in snap.loaded
@@ -797,22 +788,23 @@ struct SwiftLMD {
       }
     }
 
-    // Sensor sampler: replaces the standalone swiftmon daemon. Runs as
-    // a background Task inside the broker and writes a JSONL record
-    // every `LMD_SAMPLE_INTERVAL` seconds under `LMD_DATA_DIR`.
+    // The sampler writes one JSONL record per interval in the data directory.
     let dataDir = config.dataDir
     let sampleInterval = config.sampleInterval
     let sampler = SensorSampler(
       config: .init(
         baseDir: dataDir,
-        intervalSeconds: sampleInterval
+        intervalSeconds: sampleInterval,
+        macmonPort: config.macmonPort,
+        macmonBinary: config.macmonBinary
       ))
     sampler.start()
 
     log.notice("fan_control.disabled reason=moratorium")
 
     // HTTP router
-    let httpRouter = Router()
+    let httpRouter = Router<BasicRequestContext>()
+    httpRouter.add(middleware: BrokerRestartMiddleware(settings: state.settings))
     registerRoutes(on: httpRouter, state: state)
 
     slog("HTTP server starting on \(config.host):\(config.port)")
@@ -824,7 +816,48 @@ struct SwiftLMD {
         serverName: "swiftlmd/\(SwiftLMCore.version)"
       )
     )
-    try await app.runService()
+    let services = ServiceGroup(
+      configuration: .init(
+        services: [app], gracefulShutdownSignals: [.sigterm, .sigint], logger: app.logger
+      )
+    )
+    let watcher = Task {
+      await watchBrokerConfig(
+        startup: configStartup, initial: configData, settings: state.settings, services: services)
+    }
+    defer {
+      watcher.cancel()
+      idleSweep.cancel()
+    }
+    try await services.run()
+    if let restartData = state.settings.restartData {
+      await state.settings.waitForRequests()
+      let hostShutdowns = hostServers.beginShutdown()
+      await router.shutdownAll()
+      for shutdown in hostShutdowns { await shutdown.value }
+      try restartBroker(arguments: configStartup.arguments, config: restartData)
+    }
+  }
+}
+
+// MARK: - BrokerRestartMiddleware
+
+private struct BrokerRestartMiddleware: RouterMiddleware {
+  let settings: BrokerSettings
+
+  func handle(
+    _ request: Request,
+    context: BasicRequestContext,
+    next: (Request, BasicRequestContext) async throws -> Response
+  ) async throws -> Response {
+    guard !settings.isRestarting else {
+      return errorResponse(
+        status: .serviceUnavailable,
+        message: "Broker is restarting",
+        type: "service_unavailable"
+      )
+    }
+    return try await next(request, context)
   }
 }
 
@@ -945,7 +978,7 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
     )
   }
 
-  if prometheusMetricsEnabled() {
+  if state.config.prometheusMetrics {
     router.get("/metrics") { _, _ async -> Response in
       let merged = await brokerMetricsSnapshot(state: state)
       let body = PrometheusExposition.render(merged)

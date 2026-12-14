@@ -8,7 +8,6 @@
 
 import AppLogger
 import Foundation
-import SMCFanProtocol
 import SMCFanXPCClient
 
 /// Routes fan control through the privileged `smcfanhelper` via
@@ -26,7 +25,7 @@ public final class LiveFanSMCController: FanSMCControlling, @unchecked Sendable 
   /// `throws` is retained for source compatibility with `try?` at call sites.
   public init(
     clientName: String = "lmd-serve",
-    defaultPriority: Int = SMCFanPriority.llmActive
+    defaultPriority: Int = FanCoordinatorConfig.defaultActivePriority
   ) throws {
     self.client = try SMCFanXPCClient(
       clientName: clientName,
