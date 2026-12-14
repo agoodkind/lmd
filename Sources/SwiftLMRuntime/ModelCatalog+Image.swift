@@ -1,5 +1,5 @@
 //
-//  ModelCatalog+OCR.swift
+//  ModelCatalog+Image.swift
 //  SwiftLMRuntime
 //
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
@@ -11,14 +11,14 @@ import Foundation
 import MLXVLM
 import SwiftLMCore
 
-private let log = AppLogger.logger(category: "OCRCapabilities")
+private let log = AppLogger.logger(category: "ImageCapabilities")
 
 // MARK: - ModelCatalog
 
 extension ModelCatalog {
-  static let ocrFamilies = ["glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2"]
+  static let imageFamilies = ["glm4v", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2"]
 
-  static func ocrCapabilities(
+  static func imageCapabilities(
     family: String, model: Data, modelDir: String, fileManager: FileManager
   ) throws -> ModelCapabilities {
     let decoder = JSONDecoder()
@@ -29,14 +29,26 @@ extension ModelCatalog {
     let processor = directory.appendingPathComponent("processor_config.json")
     let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
     let data = try Data(contentsOf: selected)
-    log.debug("catalog.checking_ocr family=\(family, privacy: .public)")
+    log.debug("catalog.checking_image family=\(family, privacy: .public)")
     switch family {
+    case "glm4v":
+      let config = try decoder.decode(Glm4VConfiguration.self, from: model)
+      try config.validate(processor: decoder.decode(GlmOcrProcessorConfiguration.self, from: data))
+      let markers = [
+        "<|image|>": config.imageTokenId, "<|begin_of_image|>": config.imageStartTokenId,
+        "<|end_of_image|>": config.imageEndTokenId,
+      ]
+      guard try imageMarkersMatch(markers, directory: directory, files: fileManager) else {
+        return .textOnly
+      }
     case "deepseekocr", "deepseek_vl_v2":
       let config = try decoder.decode(DeepseekOCRConfiguration.self, from: model)
       try config.validate(
         processor: decoder.decode(DeepseekOCRProcessorConfiguration.self, from: data))
-      guard try imageMarkerMatches(config.imageTokenId, directory: directory, files: fileManager)
-      else { return .textOnly }
+      let markers = ["<image>": config.imageTokenId]
+      guard try imageMarkersMatch(markers, directory: directory, files: fileManager) else {
+        return .textOnly
+      }
     case "dots_ocr":
       let config = try decoder.decode(DotsOcrConfiguration.self, from: model)
       try config.validate(processor: decoder.decode(DotsOcrProcessorConfiguration.self, from: data))
@@ -49,9 +61,9 @@ extension ModelCatalog {
     return ModelCapabilities(text: true, vision: true, video: false)
   }
 
-  private static func imageMarkerMatches(_ id: Int, directory: URL, files: FileManager) throws
-    -> Bool
-  {
+  private static func imageMarkersMatch(
+    _ markers: [String: Int], directory: URL, files: FileManager
+  ) throws -> Bool {
     struct Metadata: Decodable {
       struct Token: Decodable {
         let content: String
@@ -62,6 +74,12 @@ extension ModelCatalog {
       let addedTokensDecoder: [String: Token]?
     }
 
+    func matches(_ content: String, _ id: Int?) -> Bool {
+      if let expected = markers[content] { return id == expected }
+      guard let id else { return true }
+      return !markers.values.contains(id)
+    }
+
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     for name in ["tokenizer_config.json", "tokenizer.json"] {
@@ -69,11 +87,11 @@ extension ModelCatalog {
       guard files.fileExists(atPath: url.path) else { continue }
       let metadata = try decoder.decode(Metadata.self, from: Data(contentsOf: url))
       for (key, token) in metadata.addedTokensDecoder ?? [:]
-      where (token.content == "<image>") != (Int(key) == id) {
+      where !matches(token.content, Int(key)) {
         return false
       }
       for token in metadata.addedTokens ?? []
-      where (token.content == "<image>") != (token.id == id) {
+      where !matches(token.content, token.id) {
         return false
       }
     }
