@@ -29,6 +29,7 @@ struct ClusterWorker: ParsableCommand {
     let partition: LlamaPartition
     let transportVersion: Int?
     let transfer: Transfer?
+    var ring: ClusterRingLink.Rank?
   }
 
   struct Transfer: Codable {
@@ -94,7 +95,8 @@ struct ClusterWorker: ParsableCommand {
       if let layout, request.transfer?.decodeSteps != nil {
         try channel.restoreCache(layout, into: session)
       }
-      while try evaluate(session, channel: channel, measured: measured) {
+      let link = try request.ring.map { try ClusterRingLink($0, channel: channel) }
+      while try evaluate(session, channel: channel, measured: measured, link: link) {
         if let layout, request.transfer?.decodeSteps == nil {
           try channel.exportCache(layout, layers: request.partition.layers, from: session)
           break
@@ -105,8 +107,12 @@ struct ClusterWorker: ParsableCommand {
   }
 
   private func evaluate(
-    _ session: LlamaPartition.Session, channel: ClusterChannel, measured: Bool
+    _ session: LlamaPartition.Session,
+    channel: ClusterChannel,
+    measured: Bool,
+    link: ClusterRingLink?
   ) throws -> Bool {
+    if let link { return try link.evaluate(session, channel: channel) }
     guard let (step, received) = try channel.receiveTimed(Step.self) else { return false }
     let start = ContinuousClock.now
     let result = try session.forward(step.input, position: step.position)

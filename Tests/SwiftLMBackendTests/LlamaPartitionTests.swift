@@ -77,6 +77,55 @@ final class LlamaPartitionTests: XCTestCase {
     }
   }
 
+  func testNativeActivationTransfersMatchSingleWorkerPromptAndDecode() throws {
+    try Device.withDefaultDevice(.cpu) {
+      let config = try JSONDecoder().decode(LlamaConfiguration.self, from: configuration)
+      let model = withRandomState(.init(seed: 34)) { LlamaModel(config) }
+      let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+      func session(_ range: Range<Int>) throws -> LlamaPartition.Session {
+        try LlamaPartition.Session(
+          partition: .init(layers: range, layerCount: 2, availableBytes: .max),
+          configuration: configuration,
+          weights: weights)
+      }
+      let reference = try session(0..<2)
+      let first = try session(0..<1)
+      let last = try session(1..<2)
+      var position = 0
+      let steps: [[Int32]] = [[1, 5, 8], [4], [3]]
+      for tokens in steps {
+        var activation: MLXArray?
+        let intermediate = try first.forward(
+          tokens: tokens,
+          length: tokens.count,
+          position: position,
+          receive: { _ in throw UnexpectedTransfer() },
+          send: { activation = $0 })
+        expect(intermediate) == nil
+        let result = try last.forward(
+          tokens: nil,
+          length: tokens.count,
+          position: position,
+          receive: { shape in
+            let received = try XCTUnwrap(activation)
+            expect(shape) == [1, tokens.count, 16]
+            expect(received.shape) == shape
+            return received
+          },
+          send: { _ in throw UnexpectedTransfer() })
+        let resultFromReference = try reference.forward(.tokens(tokens), position: position)
+        guard case .logits(let expected) = resultFromReference else {
+          fail("The full worker must return logits.")
+          return
+        }
+        expect(result) == expected
+        position += tokens.count
+      }
+    }
+  }
+
+  private struct UnexpectedTransfer: Error {}
+
   func testRejectsActualWeightsThatExceedThePeerBudget() throws {
     try Device.withDefaultDevice(.cpu) {
       let partition = LlamaPartition(layers: 0..<1, layerCount: 2, availableBytes: 1)

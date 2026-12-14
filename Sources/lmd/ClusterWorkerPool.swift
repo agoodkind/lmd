@@ -22,14 +22,17 @@ final class ClusterWorkerPool: Sendable {
 
   private struct State {
     var workers: [Worker] = []
-    var cancelled = false
+    var cancellationSignal: Int32?
   }
 
   private let state = Mutex(State())
 
-  var cancelled: Bool { state.withLock { $0.cancelled } }
+  var cancellationSignal: Int32? { state.withLock { $0.cancellationSignal } }
+  var cancelled: Bool { cancellationSignal != nil }
 
-  func start(peer: String, sshArguments: [String]? = nil) throws -> ClusterChannel {
+  func start(
+    peer: String, sshArguments: [String]? = nil, hostfile: URL? = nil, rank: Int = 0
+  ) throws -> ClusterChannel {
     let process = Process()
     if let sshArguments {
       process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -40,6 +43,13 @@ final class ClusterWorkerPool: Sendable {
       }
       process.executableURL = executable
       process.arguments = ["cluster", "worker"]
+      if let hostfile {
+        ClusterRing.configure(process, hostfile: hostfile, rank: rank)
+        // A failed rank can leave its neighbors blocked inside MLX.
+        process.terminationHandler = { [weak self] worker in
+          if worker.terminationStatus != 0 { self?.stopWorkers() }
+        }
+      }
     }
     let input = Pipe()
     let output = Pipe()
@@ -52,7 +62,7 @@ final class ClusterWorkerPool: Sendable {
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
     try state.withLock { current in
-      guard !current.cancelled else { throw CancellationError() }
+      guard current.cancellationSignal == nil else { throw CancellationError() }
       try process.run()
       current.workers.append(Worker(process: process, channel: channel))
     }
@@ -63,14 +73,25 @@ final class ClusterWorkerPool: Sendable {
   }
 
   // Interrupt a blocked pipe read when a worker fails or the caller cancels.
-  func cancel() {
+  func cancel(signal: Int32 = SIGINT) {
     state.withLock { current in
-      current.cancelled = true
+      if current.cancellationSignal == nil { current.cancellationSignal = signal }
+    }
+    stopWorkers()
+    log.info("cluster.workers_cancelled")
+  }
+
+  func stopUnconnectedRing() {
+    log.error("cluster.ring_connection_timeout")
+    stopWorkers()
+  }
+
+  private func stopWorkers() {
+    state.withLock { current in
       for worker in current.workers where worker.process.isRunning {
         worker.process.terminate()
       }
     }
-    log.info("cluster.workers_cancelled")
   }
 
   func waitForExit() {

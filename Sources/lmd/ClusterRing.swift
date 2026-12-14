@@ -58,19 +58,7 @@ struct ClusterRing: ParsableCommand {
   }
 
   private static func measure(rank: Int) throws -> Measurement {
-    let environment = ProcessInfo.processInfo.environment
-    guard (0..<rankCount).contains(rank), environment["MLX_RANK"] == String(rank),
-      let path = environment["MLX_HOSTFILE"]
-    else { throw ValidationError("Start the local ring with lmd cluster ring.") }
-    let data = try Data(contentsOf: URL(fileURLWithPath: path))
-    let hosts = try JSONDecoder().decode([[String]].self, from: data)
-    guard hosts.count == rankCount, hosts.allSatisfy(isLoopback) else {
-      throw ValidationError("Each rank requires one local TCP port.")
-    }
-    let group = try MLXDistributed.initialize(backend: .ring, strict: true)
-    guard try group.rank == rank, try group.size == rankCount else {
-      throw ValidationError("Rank \(rank) joined the wrong MLX group.")
-    }
+    let group = try join(rank: rank, size: rankCount)
     let timings = try (0..<sampleCount).map { sample in
       let input = MLXArray((0..<elementCount).map { Int32($0 + sample + rank) })
       let start = DispatchTime.now().uptimeNanoseconds
@@ -91,6 +79,23 @@ struct ClusterRing: ParsableCommand {
     return Measurement(rank: rank, allSumNanoseconds: timings)
   }
 
+  static func join(rank: Int, size: Int) throws -> MLXDistributed.Group {
+    let environment = ProcessInfo.processInfo.environment
+    guard size > 1, (0..<size).contains(rank), environment["MLX_RANK"] == String(rank),
+      let path = environment["MLX_HOSTFILE"]
+    else { throw ValidationError("Start local workers with lmd cluster.") }
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    let hosts = try JSONDecoder().decode([[String]].self, from: data)
+    guard hosts.count == size, hosts.allSatisfy(isLoopback) else {
+      throw ValidationError("Each rank requires one local TCP port.")
+    }
+    let group = try MLXDistributed.initialize(backend: .ring, strict: true)
+    guard try group.rank == rank, try group.size == size else {
+      throw ValidationError("Rank \(rank) joined the wrong MLX group.")
+    }
+    return group
+  }
+
   private static func isLoopback(_ hosts: [String]) -> Bool {
     guard hosts.count == 1, let host = hosts.first,
       let port = UInt16(host.dropFirst(loopback.count + 1)), port > 0
@@ -102,8 +107,16 @@ struct ClusterRing: ParsableCommand {
     guard let executable = Bundle.main.executableURL else {
       throw ValidationError("Cannot locate the lmd executable.")
     }
+    return try withHostfile(size: rankCount) { hostfile in
+      try runWorkers(executable: executable, hostfile: hostfile)
+    }
+  }
+
+  static func withHostfile<Result>(size: Int, run: (URL) throws -> Result) throws -> Result {
+    guard size > 1 else { throw ValidationError("Provide at least two local peers for TCP Ring.") }
     let hostfile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try JSONEncoder().encode(localHosts()).write(to: hostfile, options: .withoutOverwriting)
+    try JSONEncoder().encode(localHosts(size: size)).write(
+      to: hostfile, options: .withoutOverwriting)
     defer {
       do {
         try FileManager.default.removeItem(at: hostfile)
@@ -112,7 +125,16 @@ struct ClusterRing: ParsableCommand {
           "cluster.hostfile_cleanup_failed error=\(error.localizedDescription, privacy: .public)")
       }
     }
-    return try runWorkers(executable: executable, hostfile: hostfile)
+    return try run(hostfile)
+  }
+
+  static func configure(_ process: Process, hostfile: URL, rank: Int) {
+    var environment = ProcessInfo.processInfo.environment
+    environment["MLX_HOSTFILE"] = hostfile.path
+    environment["MLX_RANK"] = String(rank)
+    environment["MLX_RING_SOURCE_IPS"] = loopback
+    environment["MLX_RING_VERBOSE"] = nil
+    process.environment = environment
   }
 
   private final class Completion: Sendable {
@@ -153,12 +175,7 @@ struct ClusterRing: ParsableCommand {
       let process = Process()
       process.executableURL = executable
       process.arguments = ["cluster", "ring", "--rank", String(rank)]
-      var environment = ProcessInfo.processInfo.environment
-      environment["MLX_HOSTFILE"] = hostfile.path
-      environment["MLX_RANK"] = String(rank)
-      environment["MLX_RING_SOURCE_IPS"] = loopback
-      environment["MLX_RING_VERBOSE"] = nil
-      process.environment = environment
+      configure(process, hostfile: hostfile, rank: rank)
       let output = Pipe()
       process.standardOutput = output
       process.terminationHandler = { _ in completion.finished.signal() }
@@ -196,13 +213,13 @@ struct ClusterRing: ParsableCommand {
     }
   }
 
-  private static func localHosts() throws -> [[String]] {
+  private static func localHosts(size: Int) throws -> [[String]] {
     // Keep every socket open until the kernel assigns distinct ports to all ranks.
     var sockets: [Int32] = []
     defer {
       for descriptor in sockets { Darwin.close(descriptor) }
     }
-    return try (0..<rankCount).map { _ in
+    return try (0..<size).map { _ in
       let descriptor = socket(AF_INET, SOCK_STREAM, 0)
       guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
       sockets.append(descriptor)
