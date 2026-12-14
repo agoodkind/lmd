@@ -207,6 +207,18 @@ At `d995778`, a 35-second test kept two foreground streams active against one no
 
 The normal and background streams each encoded the character é as two tokens. SwiftLM buffered the first byte until it could emit the entire character. A second 35-second run used the same weights and remapped these two token IDs to single-byte ASCII characters. All three priority references kept the same 448 token IDs. All 58 concurrent requests matched their references. The longest interval between generation updates was 10.003 seconds for each lower priority. Foreground requests generated 24,396 tokens during contention. Normal and background requests each generated three.
 
+At `fb01c5f`, the isolated broker ran the ASCII fixture for 30 minutes with one generation slot. Before the HTTP fix, two attempts stopped after 293 and 87 completed requests. CFNetwork reused connections that Hummingbird was closing. The broker now sends `Connection: close` on responses that use disconnect monitoring. The test client reads through the end of each response and verifies that header.
+
+All 2,849 requests matched their uninterrupted reference token IDs and usage. The client stopped submitting foreground requests at 30 minutes. All four remaining requests finished within another 1.553 seconds. The table excludes this final interval from token counts and gaps.
+
+| Priority | Verified replies | Tokens during contention | Longest progress gap (ms) |
+| --- | ---: | ---: | ---: |
+| Foreground | 2,847 | 1,274,933 | 973.6 |
+| Normal | 1 | 179 | 10,019.8 |
+| Background | 1 | 179 | 10,024.6 |
+
+Foreground requests that started and finished during contention had a median latency of 1,302 ms and a 95th percentile of 1,370 ms. Normal and background requests each finished after foreground submissions stopped.
+
 ### Local TCP Ring
 
 On the Debug build at `2c76306`, two and three local workers ran a four-layer synthetic Llama on CPU and Metal. Each run used a 20-token prompt. All eight combinations of device, worker count and decode location matched all 12 single-worker greedy tokens. Each nonfinal rank sent 2,032 bytes for distributed decoding or 1,284 bytes for prompt processing alone. Local decoding restored 5,120 bytes of attention state. A stop on the first prediction skipped that transfer. All 24 first-step logits matched the single-worker results within 0.00001 on both devices.
@@ -235,7 +247,7 @@ The Swift factories select implementations by model type. A registration establi
 | --- | --- |
 | Decoding | Compare trained draft models, extend sparse prefill to hybrid models and add vision speculation, and measure rollback and sampling costs. |
 | Storage | Extend expert streaming to GGUF, verify conversion quality, complete cache precision controls and measure physical SSD writes. |
-| Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Measure sustained contention and extend suspension to generation outside these batches. |
+| Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Extend suspension to generation outside these batches. |
 | Media | Verify overlapping speakers, longer PDFs and sustained cancellation. |
 | Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
 
