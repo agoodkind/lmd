@@ -1,0 +1,608 @@
+diff --git a/Sources/SwiftLM/SystemOne.swift b/Sources/SwiftLM/SystemOne.swift
+--- a/Sources/SwiftLM/SystemOne.swift
++++ b/Sources/SwiftLM/SystemOne.swift
+@@ -13,5 +13,9 @@
+     struct SystemRequest: Decodable {
+         let model: String
+         let state: JSONValue
++        let decisions_api: Bool?
++        let question_order: [String]?
++        let images: [JSONValue]?
++        let videos: [JSONValue]?
+         let questions: [String: Question]
+     }
+@@ -21,6 +25,9 @@
+         let type: Kind
+         let instructions: JSONValue?
+         let criteria: JSONValue?
++        let choice_order: [String]?
++        let score_labels: [String]?
++        let score_descriptions: [String]?
+
+         func domain() throws -> [(String, JSONValue)] {
+             if let instructions, !DecisionScorer.valid(instructions) {
+@@ -85,6 +92,7 @@
+
+     func systemAnswers(_ data: Data, context: ModelContext) throws -> Fields {
+         let request = try JSONDecoder().decode(SystemRequest.self, from: data)
++        if request.decisions_api == true { return try chatDecisions(request, context: context) }
+         guard !request.model.isEmpty, Self.valid(request.state),
+               (1...64).contains(request.questions.count) else {
+             throw ScoringError("questions", "Provide a model, state and 1 to 64 questions.")
+diff --git a/Sources/SwiftLM/DecisionScorer.swift b/Sources/SwiftLM/DecisionScorer.swift
+--- a/Sources/SwiftLM/DecisionScorer.swift
++++ b/Sources/SwiftLM/DecisionScorer.swift
+@@ -191,10 +191,76 @@
+         return values.map(Double.init)
+     }
+
+-    static func probabilities(_ logits: [Double]) -> [Double] {
+-        guard let peak = logits.max() else { return [] }
+-        let weights = logits.map { exp($0 - peak) }
+-        let sum = weights.reduce(0, +)
+-        return weights.map { $0 / sum }
++    static func letterLogProbabilities(_ logits: MLXArray, ids: [Int]) throws -> [Double] {
++        guard logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) > 0,
++              ids.allSatisfy({ (0..<logits.dim(-1)).contains($0) }) else {
++            throw ScoringError("model", "This model cannot score the answer letters.")
++        }
++        let row = logits[0, -1].asType(.float32)
++        let selected = take(row - logSumExp(row, axis: -1), MLXArray(ids), axis: 0)
++        try checkedEval(selected)
++        try Task.checkCancellation()
++        return selected.asArray(Float.self).map(Double.init)
++    }
++
++    static func probabilities(_ logits: [Double], minimumMass: Double? = nil) -> [Double] {
++        guard let peak = logits.max(), peak.isFinite else { return [] }
++        let weights = logits.map { exp($0 - peak) }
++        let sum = weights.reduce(0, +)
++        if let minimumMass, exp(peak) * sum < minimumMass { return [] }
++        return weights.map { $0 / sum }
++    }
++
++    static func optionGroups<T>(_ options: [T], width: Int) -> [[T]] {
++        let count = (options.count + width - 1) / width
++        guard count > 1 else { return [options] }
++        let size = (options.count + count - 1) / count
++        return stride(from: 0, to: options.count, by: size).map { start in
++            Array(options[start..<min(start + size, options.count)])
++        }
++    }
++
++    static func winner(_ p: [Double]) -> Int {
++        var best = 0
++        for index in p.indices where p[index] > p[best] { best = index }
++        return best
++    }
++
++    static func compose(_ parts: [[Double]], winners: [Double]) -> [Double] {
++        var combined: [Double] = []
++        for (p, share) in zip(parts, winners) {
++            let best = p[winner(p)]
++            combined.append(contentsOf: p.map { share * $0 / best })
++        }
++        let total = combined.reduce(0, +)
++        return combined.map { $0 / total }
++    }
++
++    static func letterAnswer(
++        type: Question.Kind, keys: [String], criteria: JSONValue?, probabilities p: [Double]
++    ) -> JSONValue {
++        let best = winner(p)
++        let distribution = Dictionary(uniqueKeysWithValues: zip(keys, p.map(JSONValue.double)))
++        var result: Fields = ["type": .string(type.rawValue), "probabilities": .object(distribution)]
++        let n = Double(p.count)
++        if type == .choice {
++            result["choice"] = .string(keys[best])
++            result["confidence"] = .double(p.count == 1 ? 1 : max(0, (n * p[best] - 1) / (n - 1)))
++        } else {
++            var expectation = 0.0
++            var spread = 0.0
++            var uniformSpread = 0.0
++            for i in p.indices {
++                expectation += Double(i) * p[i]
++                spread += Double(abs(i - best)) * p[i]
++                uniformSpread += abs(Double(i) - (n - 1) / 2) / n
++            }
++            result["score"] = .double(expectation)
++            result["confidence"] = .double(max(0, 1 - spread / uniformSpread))
++            if case .array(let levels) = criteria {
++                result["legend"] = .object(Dictionary(uniqueKeysWithValues: zip(keys, levels)))
++            }
++        }
++        return .object(result)
+     }
+ }
+diff --git a/Sources/SwiftLM/OpenJev.swift b/Sources/SwiftLM/OpenJev.swift
+--- a/Sources/SwiftLM/OpenJev.swift
++++ b/Sources/SwiftLM/OpenJev.swift
+@@ -159,36 +159,9 @@
+                 let logOdds = log(yes / (1 - yes)) / noulTemperature
+                 return .object(["type": .string("noul"), "noul": .double(1 / (1 + exp(-logOdds)))])
+             }
+-            let best = OpenJevReadout.winner(p)
+-            let distribution = Dictionary(uniqueKeysWithValues: zip(options.map(\.key), p.map(JSONValue.double)))
+-            var result: Fields = ["type": .string(type.rawValue), "probabilities": .object(distribution)]
+-            let n = Double(p.count)
+-            if type == .choice {
+-                result["choice"] = .string(options[best].key)
+-                result["confidence"] = .double(p.count == 1 ? 1 : max(0, (n * p[best] - 1) / (n - 1)))
+-            } else {
+-                var expectation = 0.0
+-                var spread = 0.0
+-                var uniformSpread = 0.0
+-                for i in p.indices {
+-                    expectation += Double(i) * p[i]
+-                    spread += Double(abs(i - best)) * p[i]
+-                    uniformSpread += abs(Double(i) - (n - 1) / 2) / n
+-                }
+-                result["score"] = .double(expectation)
+-                result["confidence"] = .double(max(0, 1 - spread / uniformSpread))
+-                if case .array(let levels) = criteria {
+-                    result["legend"] = .object(Dictionary(uniqueKeysWithValues: zip(options.map(\.key), levels)))
+-                }
+-            }
+-            return .object(result)
+-        }
+-    }
+-
+-    private static func winner(_ p: [Double]) -> Int {
+-        var best = 0
+-        for index in p.indices where p[index] > p[best] { best = index }
+-        return best
++            return DecisionScorer.letterAnswer(
++                type: type, keys: options.map(\.key), criteria: criteria, probabilities: p)
++        }
+     }
+
+     private struct Group {
+@@ -226,13 +199,11 @@
+         let plans = try request.questions.sorted(by: { $0.key < $1.key }).map { id, question in
+             let options = try question.options()
+             let width = Self.letters.count
+-            let count = (options.count + width - 1) / width
+-            guard count <= width else {
+-                throw ScoringError("criteria", "OpenJev requires one letter per group winner.")
+-            }
+-            let size = (options.count + count - 1) / count
+-            let groups = try stride(from: 0, to: options.count, by: size).map { start in
+-                try prepare(question, options: Array(options[start..<min(start + size, options.count)]))
++            guard options.count <= width * width else {
++                throw ScoringError("criteria", "OpenJev requires one letter per group winner.")
++            }
++            let groups = try DecisionScorer.optionGroups(options, width: width).map {
++                try prepare(question, options: $0)
+             }
+             return Plan(id: id, question: question, groups: groups)
+         }
+@@ -271,16 +242,12 @@
+             guard logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) > 0, logits.dim(-1) == vocabulary else {
+                 throw ScoringError("model", "Expected OpenJev vocabulary logits for one prompt.")
+             }
+-            let row = logits[0, -1].asType(.float32)
+-            let ids = MLXArray(Array(letterIDs.prefix(group.options.count)))
+-            let selected = take(row - logSumExp(row, axis: -1), ids, axis: 0)
+-            try checkedEval(selected)
+-            try Task.checkCancellation()
+-            let values = selected.asArray(Float.self)
+-            guard values.allSatisfy(\.isFinite) else {
+-                throw ScoringError("model", "OpenJev returned nonfinite option scores.")
+-            }
+-            return DecisionScorer.probabilities(values.map { Double($0) / readoutTemperature })
++            let ids = Array(letterIDs.prefix(group.options.count))
++            let values = try DecisionScorer.letterLogProbabilities(logits, ids: ids)
++            guard values.allSatisfy(\.isFinite) else {
++                throw ScoringError("model", "OpenJev returned nonfinite option scores.")
++            }
++            return DecisionScorer.probabilities(values.map { $0 / readoutTemperature })
+         }
+
+         var answers: Fields = [:]
+@@ -288,15 +255,9 @@
+             let parts = try plan.groups.map(predict)
+             var probabilities = parts[0]
+             if parts.count > 1 {
+-                let winners = zip(plan.groups, parts).map { group, p in group.options[Self.winner(p)] }
+-                let final = try predict(prepare(plan.question, options: winners))
+-                var combined: [Double] = []
+-                for (p, share) in zip(parts, final) {
+-                    let best = p[Self.winner(p)]
+-                    combined.append(contentsOf: p.map { share * $0 / best })
+-                }
+-                let sum = combined.reduce(0, +)
+-                probabilities = combined.map { $0 / sum }
++                let winners = zip(plan.groups, parts).map { group, p in group.options[DecisionScorer.winner(p)] }
++                let final = try predict(prepare(plan.question, options: winners))
++                probabilities = DecisionScorer.compose(parts, winners: final)
+             }
+             answers[plan.id] = plan.question.answer(
+                 plan.groups.flatMap(\.options), probabilities: probabilities, noulTemperature: noulTemperature)
+diff --git a/Sources/SwiftLM/ChatDecisions.swift b/Sources/SwiftLM/ChatDecisions.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SwiftLM/ChatDecisions.swift
+@@ -0,0 +1,192 @@
++//
++//  ChatDecisions.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXVLM
++
++extension DecisionScorer {
++    private static let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
++
++    private struct ChatOption {
++        let key: String
++        let label: String
++        let description: String
++    }
++
++    private struct ChatQuestion {
++        let name: String
++        let question: Question
++        let instructions: String
++        let options: [ChatOption]
++
++        init(name: String, question: Question) throws {
++            self.name = name
++            self.question = question
++            guard !name.isEmpty, case .string(let text) = question.instructions, !text.isEmpty else {
++                throw ScoringError("instructions", "Provide a name and text instructions for every question.")
++            }
++            switch question.type {
++            case .noul:
++                instructions = text
++                options = [
++                    ChatOption(key: "true", label: "Yes", description: "The statement is true."),
++                    ChatOption(key: "false", label: "No", description: "The statement is false."),
++                ]
++            case .choice:
++                instructions = text
++                guard case .object(let choices) = question.criteria, (2...255).contains(choices.count),
++                      let order = question.choice_order, order.count == choices.count,
++                      Set(order) == Set(choices.keys) else {
++                    throw ScoringError("choice_order", "List each of the 2 to 255 choices exactly once.")
++                }
++                options = try order.map { key in
++                    let description: String
++                    switch choices[key] {
++                    case .null: description = ""
++                    case .string(let value): description = value
++                    default: throw ScoringError("criteria", "Use text or null for choice descriptions.")
++                    }
++                    return ChatOption(key: key, label: key, description: description)
++                }
++            case .score:
++                instructions = text + " Rate along the ordered levels below (lowest first)."
++                guard case .array(let levels) = question.criteria, (2...10).contains(levels.count),
++                      let labels = question.score_labels, labels.count == levels.count,
++                      let descriptions = question.score_descriptions, descriptions.count == levels.count else {
++                    throw ScoringError("criteria", "Provide a label and description for each of 2 to 10 levels.")
++                }
++                options = labels.indices.map {
++                    ChatOption(key: String($0), label: labels[$0], description: descriptions[$0])
++                }
++            }
++        }
++
++        func prompt(state: String, group: [ChatOption], context: ModelContext) throws -> [Int] {
++            let lines = zip(DecisionScorer.letters, group).map { letter, option in
++                let label = "\(letter). \(option.label)"
++                return option.description.isEmpty ? label : "\(label): \(option.description)"
++            }
++            let user = "\(state)\n\nQuestion: \(instructions)\nOptions:\n" +
++                lines.joined(separator: "\n") + "\n\nReply with the letter of the best option only."
++            // Continue the assistant's last message, preserving the template's role and reasoning headers.
++            let marker = "CONTINUE_FINAL_MESSAGE_TAG"
++            let tag = user.contains(marker) ? UUID().uuidString : marker
++            let answer = "Answer:"
++            let tokenizer = context.tokenizer
++            let complete = try tokenizer.applyChatTemplate(
++                messages: [
++                    ["role": "user", "content": user],
++                    ["role": "assistant", "content": answer + tag + " "],
++                ], tools: nil, additionalContext: ["enable_thinking": false, "add_generation_prompt": false])
++            let rendered = tokenizer.decode(tokenIds: complete, skipSpecialTokens: false)
++            guard let end = rendered.range(of: answer + tag, options: .backwards) else {
++                throw ScoringError("model", "The chat template cannot continue the assistant answer.")
++            }
++            let prefix = String(rendered[..<end.lowerBound]) + answer
++            return tokenizer.encode(text: prefix, addSpecialTokens: !(context.model is any VLMModel))
++        }
++
++        func answer(_ p: [Double]) -> JSONValue {
++            if p.isEmpty { return .object(["type": .string("refusal")]) }
++            if question.type == .noul {
++                return .object(["type": .string("noul"), "noul": .double(p[0])])
++            }
++            return DecisionScorer.letterAnswer(
++                type: question.type, keys: options.map(\.key), criteria: question.criteria, probabilities: p)
++        }
++    }
++
++    private static func letterIDs(_ tokenizer: any Tokenizer) throws -> [[Int]] {
++        var claimed = Set<Int>()
++        return try letters.map { letter in
++            var ids: [Int] = []
++            for spelling in [String(letter), " \(letter)"] {
++                let encoded = tokenizer.encode(text: spelling, addSpecialTokens: false)
++                if encoded.count == 1, !ids.contains(encoded[0]) { ids.append(encoded[0]) }
++            }
++            guard !ids.isEmpty, claimed.isDisjoint(with: ids) else {
++                throw ScoringError("model", "The tokenizer needs distinct single-token spellings for A through Z.")
++            }
++            claimed.formUnion(ids)
++            return ids
++        }
++    }
++
++    private func chatProbabilities(
++        tokens: [Int], spellings: ArraySlice<[Int]>, requireAnswer: Bool, model: any LanguageModel
++    ) throws -> [Double] {
++        let logits = try promptLogits(tokens: tokens, model: model, cache: model.newCache(parameters: nil))
++        let ids = spellings.flatMap { $0 }
++        let values = try Self.letterLogProbabilities(logits, ids: ids)
++        var offset = 0
++        let scores = spellings.map { variants -> Double in
++            defer { offset += variants.count }
++            let first = values[offset]
++            guard variants.count == 2 else { return first }
++            let second = values[offset + 1]
++            if first == -.infinity { return second }
++            if second == -.infinity { return first }
++            return max(first, second) + log1p(exp(-abs(first - second)))
++        }
++        guard !scores.contains(where: \.isNaN) else { return [] }
++        return Self.probabilities(scores, minimumMass: requireAnswer ? 0.5 : nil)
++    }
++
++    func chatDecisions(_ request: SystemRequest, context: ModelContext) throws -> Fields {
++        guard !request.model.isEmpty, case .string(let state) = request.state,
++              request.images?.isEmpty != false, request.videos?.isEmpty != false else {
++            throw ScoringError("state", "Provide a model and text input for chat decisions.")
++        }
++        guard let order = request.question_order, (1...200).contains(order.count),
++              order.count == request.questions.count, Set(order) == Set(request.questions.keys) else {
++            throw ScoringError("question_order", "List each requested question once, in input order.")
++        }
++        let questions = try order.map { name in
++            guard let question = request.questions[name] else {
++                throw ScoringError("questions", "Missing question in the decision request.")
++            }
++            return try ChatQuestion(name: name, question: question)
++        }
++        let spellings = try Self.letterIDs(context.tokenizer)
++        var inputCount = 0
++        var answers: Fields = [:]
++        for question in questions {
++            func read(_ options: [ChatOption], requireAnswer: Bool) throws -> [Double] {
++                try Task.checkCancellation()
++                let tokens = try question.prompt(state: state, group: options, context: context)
++                inputCount += tokens.count
++                guard !tokens.isEmpty, tokens.count <= (limit ?? Int.max), inputCount <= 1_048_576 else {
++                    throw ScoringError("state", "The decision prompts exceed the context or batch token limit.")
++                }
++                return try chatProbabilities(
++                    tokens: tokens, spellings: spellings.prefix(options.count), requireAnswer: requireAnswer,
++                    model: context.model)
++            }
++            let groups = Self.optionGroups(question.options, width: spellings.count)
++            // The model may reject a whole group. Only the final answer needs half the probability mass.
++            let parts = try groups.map { try read($0, requireAnswer: groups.count == 1) }
++            let probabilities: [Double]
++            if parts.contains(where: \.isEmpty) {
++                probabilities = []
++            } else if groups.count == 1 {
++                probabilities = parts[0]
++            } else {
++                let winners = zip(groups, parts).map { $0.0[Self.winner($0.1)] }
++                let final = try read(winners, requireAnswer: true)
++                probabilities = final.isEmpty ? [] : Self.compose(parts, winners: final)
++            }
++            answers[question.name] = question.answer(probabilities)
++        }
++        return [
++            "model": .string(request.model), "answers": .object(answers),
++            "usage": .object(["input_tokens": .int(inputCount), "output_tokens": .int(0)]),
++        ]
++    }
++}
+diff --git a/tests/SwiftLMTests/ChatDecisionsTests.swift b/tests/SwiftLMTests/ChatDecisionsTests.swift
+new file mode 100644
+--- /dev/null
++++ b/tests/SwiftLMTests/ChatDecisionsTests.swift
+@@ -0,0 +1,186 @@
++//
++//  ChatDecisionsTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++import os
++
++@testable import SwiftLM
++
++final class ChatDecisionsTests: XCTestCase {
++    private struct Letters: Tokenizer {
++        let collision: Bool
++        let bosToken: String? = nil
++        let eosToken: String? = nil
++        let unknownToken: String? = nil
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            if text == " A" { return [190] }
++            if text == " B" { return [collision ? 190 : 66] }
++            return text.utf8.map(Int.init)
++        }
++
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            String(decoding: tokenIds.map(UInt8.init), as: UTF8.self)
++        }
++
++        func convertTokenToId(_ token: String) -> Int? {
++            let ids = encode(text: token, addSpecialTokens: false)
++            return ids.count == 1 ? ids.first : nil
++        }
++
++        func convertIdToToken(_ id: Int) -> String? { UnicodeScalar(id).map(String.init) }
++
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            guard messages.count == 2, messages[0]["role"] as? String == "user",
++                  messages[1]["role"] as? String == "assistant",
++                  let user = messages[0]["content"] as? String,
++                  let assistant = messages[1]["content"] as? String,
++                  additionalContext?["enable_thinking"] as? Bool == false,
++                  additionalContext?["add_generation_prompt"] as? Bool == false else {
++                throw TokenizerError.missingChatTemplate
++            }
++            return encode(
++                text: "user:\(user)\nassistant:<think></think>\(assistant)<end>",
++                addSpecialTokens: false)
++        }
++    }
++
++    private final class Readouts: Module, LanguageModel {
++        let prompts = OSAllocatedUnfairLock(initialState: [String]())
++        let weights: [[Int: Float]]
++
++        init(_ weights: [[Int: Float]]) {
++            self.weights = weights
++            super.init()
++        }
++
++        func newCache(parameters: GenerateParameters?) throws -> [KVCache] { [] }
++
++        func prepare(
++            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++        ) throws -> PrepareResult {
++            let prompt = String(decoding: input.text.tokens.asArray(UInt8.self), as: UTF8.self)
++            let index = prompts.withLock { values in
++                values.append(prompt)
++                return values.count - 1
++            }
++            guard weights.indices.contains(index) else { throw TestError.unexpectedPrompt }
++            var logits = [Float](repeating: -.infinity, count: 256)
++            for (token, weight) in weights[index] { logits[token] = log(weight) }
++            return .logits(LMOutput(logits: MLXArray(logits, [1, 1, logits.count])))
++        }
++
++        func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++            XCTFail("Scoring should consume the prepared vocabulary row.")
++            return MLXArray(0)
++        }
++    }
++
++    private enum TestError: Error { case unexpectedPrompt }
++
++    private struct Reply: Decodable {
++        struct Answer: Decodable {
++            let type: String
++            let choice: String?
++            let probabilities: [String: Double]?
++            let confidence: Double?
++            let score: Double?
++            let noul: Double?
++        }
++        let answers: [String: Answer]
++        let usage: [String: Int]
++    }
++
++    private func evaluate(
++        _ data: Data, rows: [[Int: Float]], collision: Bool = false
++    ) async throws -> (Reply, [String]) {
++        let model = Readouts(rows)
++        let prompts = model.prompts
++        let container = ModelContainer(context: ModelContext(
++            configuration: .init(id: "tiny"), model: model,
++            processor: StandInUserInputProcessor(), tokenizer: Letters(collision: collision)))
++        let scorer = DecisionScorer(modelID: "tiny", limit: 4096, prefillSize: 128)
++        let result = try await scorer.run(data, systemOne: true, container: container)
++        let reply = try JSONDecoder().decode(Reply.self, from: result)
++        let rendered = prompts.withLock { $0 }
++        XCTAssertEqual(rendered.count, rows.count)
++        XCTAssertEqual(reply.usage, [
++            "input_tokens": rendered.reduce(0) { $0 + $1.utf8.count }, "output_tokens": 0,
++        ])
++        return (reply, rendered)
++    }
++
++    func testContinuesAssistantAndMergesOnlyUniqueLetterSpellings() async throws {
++        let body = Data("""
++            {"model":"tiny","decisions_api":true,"state":"ticket",
++             "question_order":["route","level","ok","abstain"],"questions":{
++                "level":{"type":"score","instructions":"Rate.","criteria":["low","high: urgent"],
++                         "score_labels":["low","high"],"score_descriptions":["","urgent"]},
++                "ok":{"type":"noul","instructions":"Valid?"},
++                "abstain":{"type":"noul","instructions":"Unknown?"},
++                "route":{"type":"choice","instructions":"Where?","choice_order":["z","a"],
++                         "criteria":{"a":"admin","z":null}}}}
++            """.utf8)
++        let (reply, prompts) = try await evaluate(body, rows: [
++            [65: 1, 190: 2, 66: 2, 10: 4], [65: 1, 66: 3], [190: 3, 66: 1], [65: 1, 66: 1, 10: 3],
++        ])
++        let expected = "user:ticket\n\nQuestion: Where?\nOptions:\nA. z\nB. a: admin" +
++            "\n\nReply with the letter of the best option only.\nassistant:<think></think>Answer:"
++        XCTAssertEqual(prompts.first, expected)
++        XCTAssertTrue(prompts[1].contains("Rate. Rate along the ordered levels below (lowest first)."))
++        XCTAssertTrue(prompts[1].contains("A. low\nB. high: urgent\n"))
++        XCTAssertTrue(prompts[2].contains("A. Yes: The statement is true.\nB. No: The statement is false."))
++        let route = try XCTUnwrap(reply.answers["route"])
++        XCTAssertEqual(route.choice, "z")
++        XCTAssertEqual(try XCTUnwrap(route.probabilities?["z"]), 0.6, accuracy: 1e-6)
++        XCTAssertEqual(try XCTUnwrap(route.confidence), 0.2, accuracy: 1e-6)
++        XCTAssertEqual(try XCTUnwrap(reply.answers["level"]?.score), 0.75, accuracy: 1e-6)
++        XCTAssertEqual(try XCTUnwrap(reply.answers["ok"]?.noul), 0.75, accuracy: 1e-6)
++        XCTAssertEqual(reply.answers["abstain"]?.type, "refusal")
++        XCTAssertNil(reply.answers["abstain"]?.noul)
++
++        do {
++            _ = try await evaluate(body, rows: [], collision: true)
++            XCTFail("Two different option letters cannot share a token.")
++        } catch let error as ScoringError {
++            XCTAssertEqual(error.field, "model")
++        }
++    }
++
++    func testOnlyFinalGroupWinnersNeedHalfOfVocabularyMass() async throws {
++        let keys = (0..<27).map { "key\($0)" }
++        let question: [String: Any] = [
++            "type": "choice", "instructions": "Pick", "choice_order": keys,
++            "criteria": Dictionary(uniqueKeysWithValues: keys.map { ($0, NSNull()) }),
++        ]
++        let body = try JSONSerialization.data(withJSONObject: [
++            "model": "tiny", "state": "ticket", "decisions_api": true, "question_order": ["q"],
++            "questions": ["q": question],
++        ] as [String: Any])
++        let local: [Int: Float] = [65: 2, 66: 1, 10: 20]
++        let (reply, prompts) = try await evaluate(body, rows: [local, local, [65: 1, 66: 3]])
++        XCTAssertTrue(prompts[0].contains("N. key13\n"))
++        XCTAssertTrue(prompts[1].contains("A. key14\n"))
++        XCTAssertTrue(prompts[2].contains("A. key0\nB. key14\n"))
++        let answer = try XCTUnwrap(reply.answers["q"])
++        XCTAssertEqual(answer.choice, "key14")
++        XCTAssertEqual(try XCTUnwrap(answer.probabilities?["key0"]), 1.0 / 6, accuracy: 1e-6)
++        XCTAssertEqual(try XCTUnwrap(answer.probabilities?["key14"]), 0.5, accuracy: 1e-6)
++        let (refused, _) = try await evaluate(body, rows: [local, local, local])
++        XCTAssertEqual(refused.answers["q"]?.type, "refusal")
++        let (missing, _) = try await evaluate(body, rows: [[10: 1], local])
++        XCTAssertEqual(missing.answers["q"]?.type, "refusal")
++    }
++}

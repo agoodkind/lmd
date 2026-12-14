@@ -34,6 +34,7 @@ public struct OpenAIDecisions: Sendable {
     let key: String
     let value: JSONValue
     let description: JSONValue
+    let detail: String
 
     init(_ item: JSONValue, index: Int, score: Bool) throws {
       let fields: Fields
@@ -53,8 +54,11 @@ public struct OpenAIDecisions: Sendable {
       key = score ? String(index) : label
       value = raw
       switch fields["description"] ?? .null {
-      case .null: description = score ? .string(label) : .null
+      case .null:
+        detail = ""
+        description = score ? .string(label) : .null
       case .string(let text):
+        detail = text
         if score {
           description = .string(text.isEmpty ? label : "\(label): \(text)")
         } else {
@@ -109,6 +113,8 @@ public struct OpenAIDecisions: Sendable {
         fields["choice_order"] = .array(options.map { .string($0.key) })
       } else if type == "score" {
         fields["criteria"] = .array(options.map(\.description))
+        fields["score_labels"] = .array(options.map(\.value))
+        fields["score_descriptions"] = .array(options.map { .string($0.detail) })
       }
       return .object(fields)
     }
@@ -136,6 +142,7 @@ public struct OpenAIDecisions: Sendable {
       "model": .string(model), "state": .string(try Self.text(request.input)),
       "questions": .object(fields),
       "question_order": .array(questions.map { .string($0.name) }),
+      "decisions_api": .bool(true),
     ]
     systemBody = try JSONEncoder().encode(body)
     log.debug("decisions.prepared questions=\(fields.count, privacy: .public)")
@@ -235,6 +242,9 @@ extension OpenAIDecisions {
   private static func answer(
     _ question: Prepared, _ reply: Reply.Answer?, readout: Reply.Readout?
   ) throws -> JSONValue {
+    if reply?.type == "refusal", readout == nil {
+      return .object(["name": .string(question.name), "type": .string("refusal")])
+    }
     var fields: Fields = ["name": .string(question.name), "type": .string(question.type)]
     if question.type == "predicate" {
       guard reply?.type == "noul", let probability = reply?.noul, (0...1).contains(probability)
