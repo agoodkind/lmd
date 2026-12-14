@@ -10,29 +10,33 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 [SwiftLM 5730e60](https://github.com/SharpAI/SwiftLM/commit/5730e605a6bd798907aa3c5066f5ac31eeecd2bb) supplies tool schema forwarding, tool message names, DFlash prefetch sizing and parsing for templates that open a thinking block. LMD uses the upstream parser for cached replies, recurrent prefixes, speculative decoding and prediction heads. The serving patch preserves token counts and chosen token probabilities when the parser buffers text. MLX Swift LM exposes the cache layers that the iterator selects after TurboQuant compression.
 
-A clean preparation verified the archive and patch checksums and reproduced every intermediate tree. A second invocation of `make -f Tools/prepare-sources/prepare.mk prepare-sources` skipped preparation.
+A clean preparation verified the archive and patch checksums and reproduced every intermediate tree. A second invocation of `make -f Tools/prepare-sources/prepare.mk prepare-sources` skipped preparation. Removing the generated MLX Swift LM package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-The SwiftLM test harness passed 399 selected tests at SwiftLM `5730e60` with patches through `0019`. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary. The HTTP verifier confirmed that all 25 protection tests ran without skips.
+The SwiftLM test harness passed 400 selected tests at SwiftLM `5730e60` with SwiftLM patches through `0020` and MLX Swift LM patches through `0024`. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary. The HTTP verifier confirmed that all 25 protection tests ran without skips.
 
-The Debug build at `2c76306` passed the lint gates. The LMD suite passed 661 tests and skipped 16. Four video tests passed separately with one-frame and two-second clips. Ten integration tests passed against an isolated launchd broker with small checkpoints, including the PDF test after a retry. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+The Debug build at `107a62a` passed the lint gates. The LMD suite passed 687 tests, including four video tests, and skipped 12. The three development tool tests passed. Ten isolated broker integration tests previously passed at `2c76306`, including the PDF test after a retry. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+
+Make built Debug in 359.65 seconds after MLX and SwiftLM patch changes. It rebuilt SwiftLM, Metal and seven NAX libraries. The next build skipped compilation in 0.80 seconds. The first Debug build in this checkout took 2,233.74 seconds with dependency setup and concurrent test work. Neither Debug run measures the cached Release job at `81f7358`.
 
 The first PDF request timed out after 182 seconds. Two process samples showed Apple Vision waiting for the Neural Engine compiler. A separate Chat Completions request returned both page labels in 132.93 seconds. The repeated test recognized both labels in Chat Completions, Messages and Responses in 3.59 seconds total. These measurements include rendering and HTTP. They do not isolate recognition time or demonstrate Neural Engine inference.
 
 ### Inference checks
 
-MLX Swift LM passed 195 XCTest tests and 99 Swift Testing tests at `191bdfa` with patches through `0023`. The test result verifier confirmed that all six protected suites ran without skips. A separate multi-token prediction run passed 86 tests and skipped the optional greedy verification benchmark.
+MLX Swift LM passed 195 XCTest tests and 99 Swift Testing tests at `191bdfa` with patches through `0023`. The test result verifier confirmed that all six protected suites ran without skips. A separate multi-token prediction run passed 86 tests and skipped the optional greedy verification benchmark. The benchmark passed separately with sequential and batched verification across block sizes 2, 4 and 8.
 
 The following checks used synthetic checkpoints or small fixtures on one M5 Max. Each row covers the stated behavior. The tests did not measure production Qwen4 throughput.
 
 | Capability | Current evidence | Remaining work |
 | --- | --- | --- |
 | Qwen4 | Upstream Qwen4Exp implements text inference. The separate Qwen4 MoE implementation supports draft feature capture, per-request verification and multimodal inputs. | Verify trained model compatibility and long contexts. |
-| Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. SwiftLM counted accepted drafts through the final emitted token when a client stop or a model stop ended a round early. | Compare trained model acceptance and throughput. |
+| Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. SwiftLM counted accepted drafts through the final emitted token when a client stop or a model stop ended a round early. A synthetic Qwen3.5 broker test matched ordinary output for eight tokens in buffered and streaming chat and text. MTP accepted three proposals per request. With 20 prompt tokens and a 128-token context, each longer request generated 108 tokens and accepted 53 proposals. | Compare trained model acceptance and throughput. |
 | Speculative sampling | Across 4,000 seeded trials, each first-token frequency differed from its target probability by less than 0.03. After acceptance, each second-token frequency differed by less than 0.05. | Measure full requests with trained drafts. |
-| Qwen4 expert streaming | The streamed and resident models chose the same tokens during prefill and two decode steps with FP32 and packed 4-bit experts. The allocator test measured 64 KiB per 48 KiB projection. | Verify broker memory reservations and checkpoint reads during generation. |
+| Qwen4 expert streaming | The streamed and resident models chose the same tokens during prefill and two decode steps with FP32 and packed 4-bit experts. The allocator test measured 64 KiB per 48 KiB projection. With SwiftLM patch `0020`, the broker returned identical eight-token chat and text replies in both modes. The expert cache peaked at its 49,152-byte reservation after 44 evictions. A streamed 12-token prompt generated 116 tokens at a 128-token context limit. | Measure physical disk reads on larger checkpoints. |
 | Gemma 4 video | The final scores for one frame matched the image scores within relative and absolute tolerances of 0.00001. Both shared and separate output weights passed. | Measure trained video accuracy. |
-| GGUF video projectors | The broker returned identical four-token replies for synthetic mixed Q4_0 and Q8_0 projectors and their floating-point equivalents. The four-frame prompts used 136 tokens for Qwen3.5 dense and MoE and 164 for Qwen4Exp. | Check a trained quantized projector with images and video. |
+| GGUF video projectors | The broker returned identical four-token replies for synthetic mixed Q4_0 and Q8_0 projectors and their floating-point equivalents. The four-frame prompts used 136 tokens for Qwen3.5 dense and MoE and 164 for Qwen4Exp. | Check trained MoE projectors. |
+| Trained vision projector | LMD paired [Qwen3.5 0.8B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0) with [Q8_0 vision weights](https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/tree/1c0b5292de5ccd62235595d1557c0d70d46c3d9d). It recognized black and white images separately and together in either order. The broker sampled four frames at 2 fps from each clip and correctly identified red and blue. | Measure cancellation during longer video requests. |
 | Prism | Synthetic PQ2_0 blocks, signed rotations, inverse embedding lookup and malformed metadata tests passed. | Verify trained Bonsai checkpoints. |
+| GGUF embedding rows | With patch `0024`, 46 XCTest tests and 15 Swift Testing tests passed. They covered eviction, packed rows, inverse Prism rotation, Qwen4 n-gram tables, tied output weights and Qwen3.5 rollback after compiled verification. | Measure memory during long prompts with large input tables. |
 | DeepStack | A synthetic dense Qwen3-VL checkpoint produced different logits when the projector supplied intermediate image features. | Verify trained projectors. The loader rejects DeepStack for Qwen3.5 and Qwen4. |
 | Compressed prompts | TurboQuant tests restored packed layers from RAM and disk. They checked 32-, 64- and 96-value attention heads and rejected mismatched configurations. Restart tests rejected changes to weights, draft settings, model execution modes and compiled Core ML files. | Measure compression quality, longer conversations and physical disk writes. |
 | Memory | Tests covered output casts, layer casts, attention precision, patch merging and temporary allocations for one image. | Measure longer sessions, overlapping requests, expert stacks and prediction heads. |
@@ -91,14 +95,25 @@ LMD reused 35 prompt tokens on every measured request. oMLX reused zero. The mea
 
 SwiftLM exported a 256-token Core ML prompt encoder for a synthetic two-layer Qwen2 checkpoint with 512 hidden units and eight attention heads. On the M5 Max, Core ML preferred the Neural Engine for 56 operations and the CPU for 35. It did not report a preference for 80 operations.
 
-Instruments recorded hardware activity during 80 predictions after three warmups. The probe recorded the start and end times of the prediction loop. The table counts Neural Engine prediction intervals within that window and excludes compilation and loading.
+Instruments recorded hardware activity during 80 predictions after three warmups. The probe timed the prediction loop. The table counts complete Neural Engine prediction intervals within that loop, using the trace’s full precision start time. It excludes loading and compilation.
 
 | Core ML compute units | Neural Engine prediction intervals |
 | --- | ---: |
 | CPU and Neural Engine | 224 |
 | CPU only | 0 |
 
-Core ML also reported 81 layer records for the probe process with the platform `ANE_RUNTIME`. The compiler reported failures for part of the graph. The hardware events do not identify individual operations. Concurrent compilation prevents a latency comparison from these traces.
+Core ML assigned 81 layer records to `ANE_RUNTIME` in the probe’s execution schedule. The compiler reported two failures before the loop began. The Neural Engine recorded 4.646 milliseconds of prediction activity inside the loop. Hardware events omit the process ID and model. The control run and timing support mixed execution without identifying which layers ran on the Neural Engine. Concurrent compilation prevents a latency comparison from these traces.
+
+A separate run compared cache predictions with build tools idle. Each configuration used three warmups and 100 timed calls on the same input. The error column divides the Euclidean distance from the CPU cache by the length of the CPU cache vector. Core ML can use the CPU in both accelerator modes.
+
+| Hidden width | Layers | Prefix tokens | Compute units | Median (ms) | 95th percentile (ms) | Relative error |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 512 | 2 | 256 | CPU | 1.087 | 1.242 | Reference |
+| 512 | 2 | 256 | CPU and GPU | 0.538 | 1.079 | 0.52% |
+| 512 | 2 | 256 | CPU and Neural Engine | 1.926 | 1.979 | 1.15% |
+| 768 | 4 | 512 | CPU | 10.535 | 10.856 | Reference |
+| 768 | 4 | 512 | CPU and GPU | 1.443 | 2.329 | 0.81% |
+| 768 | 4 | 512 | CPU and Neural Engine | 20.964 | 23.057 | 1.61% |
 
 ### Request priority
 
@@ -113,6 +128,10 @@ An isolated Debug broker ran a synthetic Qwen2 model with one generation slot, a
 ### Local TCP Ring
 
 On the Debug build at `2c76306`, two and three local workers ran a four-layer synthetic Llama on CPU and Metal. Each run used a 20-token prompt. All eight combinations of device, worker count and decode location matched all 12 single-worker greedy tokens. Each nonfinal rank sent 2,032 bytes for distributed decoding or 1,284 bytes for prompt processing alone. Local decoding restored 5,120 bytes of attention state. A stop on the first prediction skipped that transfer. All 24 first-step logits matched the single-worker results within 0.00001 on both devices.
+
+For a two-layer synthetic Qwen2 checkpoint, the planner accepted worker budgets of 111,104 and 111,232 bytes. Reducing the first budget by one byte failed placement. The two-worker local and TCP Ring runs matched all 288 first-step scores and all 12 greedy tokens from the single-worker run on each device. Local decoding restored 768 bytes of cache. The first rank sent 388 bytes with transfer and 1,840 bytes without transfer.
+
+At token eight, CPU and Metal selected different tokens in both single-worker and distributed runs. When the CPU processed the prefix again, IDs 85 and 117 both scored 0.41796875. Metal scored ID 117 about 0.00049 higher than ID 85.
 
 ### Model registry comparison
 
@@ -136,7 +155,7 @@ The Swift factories select implementations by model type. A registration establi
 | Storage | Complete weight streaming, adapter handling, conversion, cache precision controls and SSD write accounting. |
 | Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Measure sustained contention and extend suspension to generation outside these batches. |
 | Media | Verify overlapping speakers, long documents and sustained cancellation. Add realtime audio processing. |
-| Acceleration | Compare CPU, GPU and Neural Engine results, power, latency and memory with idle build tools. Compare M5 kernels with the upstream Metal implementation. |
+| Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
 
 The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
 
