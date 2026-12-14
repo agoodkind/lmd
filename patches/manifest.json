@@ -304,12 +304,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "f4a3f60d27f5d8ce3bd8068787d1ec005ce79e80",
+        "expected_tree": "41688be32f4c6e23135a9f5330d4881bb3102057",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "4b070dc079436640b58884fd0760c570932d9637",
+      "expected_tree": "a57173f3aa17038b824a76eb770bf85bc8258715",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -525,6 +525,11 @@
           "path": "SwiftLM/0043-gguf-experts.patch",
           "sha256": "c151e54a624718f5e786df6d337460d1bc8ad633ee0108960f93bb600e478c2f",
           "expected_tree": "4b070dc079436640b58884fd0760c570932d9637"
+        },
+        {
+          "path": "SwiftLM/0044-close-monitored-http.patch",
+          "sha256": "526418458c0e1055d13170bdc43afa1ae1f3536a7c1d3f65e7b357ef86f45dd1",
+          "expected_tree": "a57173f3aa17038b824a76eb770bf85bc8258715"
         }
       ],
       "profiles": []

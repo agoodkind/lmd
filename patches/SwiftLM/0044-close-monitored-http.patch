@@ -1,0 +1,40 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -3465,11 +3465,15 @@
+ private func monitorClient(
+     _ request: Request, operation: (Request) async throws -> Response
+ ) async throws -> Response {
+-    try await request.body.consumeWithCancellationOnInboundClose { body in
+-        var input = request
+-        input.body = body
+-        return try await operation(input)
+-    }
++    var response = try await request.body.consumeWithCancellationOnInboundClose { body in
++        var input = request
++        input.body = body
++        return try await operation(input)
++    }
++    // Hummingbird closes the connection after monitoring ends. HTTP/1.1 clients
++    // need this header before they decide whether to reuse the socket.
++    response.headers[.connection] = "close"
++    return response
+ }
+
+ func collectBody(_ request: Request) async throws -> Data {
+diff --git a/tests/SwiftLMTests/OwnFeatureHTTPTests.swift b/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
+--- a/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
++++ b/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
+@@ -1269,7 +1269,11 @@
+     }
+     do {
+       let (data, response) = try await URLSession.shared.data(for: request)
+-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
++      let http = try XCTUnwrap(response as? HTTPURLResponse)
++      if body != nil && ["v1/chat/completions", "v1/completions"].contains(path) {
++        XCTAssertEqual(http.value(forHTTPHeaderField: "Connection")?.lowercased(), "close")
++      }
++      let status = http.statusCode
+       guard status == expectedStatus else { throw ServerTestError.status(status) }
+       return data
+     } catch {
