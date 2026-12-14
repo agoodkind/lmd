@@ -107,6 +107,7 @@ extension DevTool {
 
   func releaseVersionArguments(tag: String, directory: URL) throws -> [String] {
     guard !tag.isEmpty else { throw ToolError.failure("RELEASE_TAG cannot be empty") }
+    Output.debug("releaseVersionArguments tag=\(tag)")
     // SwiftPM tracks the linker arguments, so a new tag needs a distinct input path.
     let digest = sha256Hex(of: Data(tag.utf8))
     let plist = directory.appendingPathComponent("version-\(digest).plist")
