@@ -51,7 +51,8 @@ extension ChatMemoryEstimate {
         float32Output: info.float32Output,
         outputCasts: castBytes(info.outputCastBufferSizes),
         layerCasts: castBytes(info.layerCastBufferSizes),
-        image: image),
+        image: image,
+        embeddingWorkspace: info.embeddingWorkspaceBytes(tokens:)),
       options: options,
       draftBytes: draftBytes,
       draftMetadata: draftMetadata,
@@ -65,6 +66,7 @@ extension ChatMemoryEstimate {
     let outputCasts: Int64
     let layerCasts: Int64
     let image: ImageWorkspace?
+    let embeddingWorkspace: (Int64) throws -> Int64
   }
 
   struct ImageWorkspace {

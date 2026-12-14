@@ -455,7 +455,9 @@ extension ChatMemoryEstimate {
       let outputBytes = gguf?.float32Output == true ? Limits.floatBytes : bytes
       let logits = try sum(product(length, vocabSize, outputBytes), gguf?.outputCasts ?? 0)
       let feedForward = try product(length, feedForwardWidth(), bytes)
-      guard isQwen4 else { return try sum(live, max(projections, logits, feedForward)) }
+      // A row lookup finishes before the layer uses the decoded embeddings.
+      let lookup = try gguf?.embeddingWorkspace(length) ?? 0
+      guard isQwen4 else { return try sum(live, max(lookup, projections, logits, feedForward)) }
       guard let indexerCompressRatio, indexerCompressRatio > 0, let indexerNHeads,
         indexerNHeads > 0,
         let indexerBudget, indexerBudget > 0
@@ -474,7 +476,7 @@ extension ChatMemoryEstimate {
           : product(length, history)
         attention = try sum(projections, max(scores, selection))
       }
-      return try sum(live, max(logits, attention))
+      return try sum(live, max(lookup, logits, attention))
     }
 
     func draftCosts(tokens: Int64, step: Int64, bounded: Bool, dflash: Bool) throws -> Costs {
