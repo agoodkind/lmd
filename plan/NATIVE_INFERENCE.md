@@ -79,12 +79,44 @@ After the binary update, the broker reused the NVFP4 snapshot that `6f6f704` wro
 
 The four-layer Qwen2 fixture used two KV heads of width 64. Both BF16 and signed INT8 restored 4,114 of 4,115 prompt tokens from RAM and after a model reload. Each edited prompt reused 3,936 of 4,109 tokens. The following counts measure writes that macOS attributed to the SwiftLM process during one request in each condition. They include all process writes.
 
-| Attention | Cold bytes | RAM hit bytes | Disk hit bytes |
-| --- | ---: | ---: | ---: |
-| BF16 | 8,724,480 | 8,462,336 | 8,445,952 |
-| INT8 | 4,595,712 | 4,513,792 | 4,530,176 |
+| Attention | Snapshot handling | Cold bytes | RAM hit bytes | Disk hit bytes |
+| --- | --- | ---: | ---: | ---: |
+| BF16 | Rewrite at `06417de` | 8,724,480 | 8,462,336 | 8,445,952 |
+| BF16 | Reuse identical content | 8,445,952 | 0 | 65,536 |
+| INT8 | Rewrite at `06417de` | 4,595,712 | 4,513,792 | 4,530,176 |
+| INT8 | Reuse identical content | 4,497,408 | 0 | 81,920 |
+
+Each run used a distinct cache salt for its cold request. A second RAM hit with identical content also recorded zero disk writes at both precisions. With the edited prompt, macOS counted 8,433,664 bytes for BF16 and 4,489,216 bytes for INT8.
 
 For NVFP4 with BF16 recurrent state, a 507-token prompt allowed five of the 12 requested output tokens. SwiftLM rejected a 512-token prompt because the checkpoint limits the combined sequence to 512 tokens.
+
+### Active attention on SSD
+
+The isolated broker ran a four-layer Qwen2 fixture with a 16,384-token limit and a 64 MiB disk quota. Each request generated 12 tokens without reusable snapshots. The replies at 1,043, 2,067 and 4,115 tokens matched ordinary decoding in text and length. The 8,211-token trial measured storage only. The temporary buffer for file transfers peaked at 65,536 bytes in every trial.
+
+| Prompt tokens | SwiftLM bytes read | SwiftLM bytes written | macOS process bytes read | macOS process bytes written |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,043 | 28,835,840 | 2,097,152 | 32,968,704 | 2,523,136 |
+| 2,067 | 61,865,984 | 4,194,304 | 61,865,984 | 4,194,304 |
+| 4,115 | 140,509,184 | 8,388,608 | 140,509,184 | 8,388,608 |
+| 8,211 | 348,127,232 | 16,777,216 | 348,127,232 | 16,777,216 |
+
+SwiftLM rereads older attention rows during prefill and generation. The process counters include other I/O during the same request. They do not measure writes inside the SSD controller.
+
+With a 1 MiB quota, a 563-token prompt filled the quota and completed. A longer prompt exceeded it. The broker returned HTTP 507 with an explanation and accepted the next request. A streaming client disconnected at 1,002 of 12,019 prompt tokens and again after four generated tokens. The broker counted both cancellations, released the slot and completed both follow-up requests.
+
+The initial estimate omitted some temporary attention and feed-forward buffers. On the 8,211-token trial it reserved 25,359,838 bytes against a 29,996,952-byte MLX peak. With a 512-token prefill step, the revised estimate reserved 30,340,574 bytes and the repeat run recorded the same peak. These values exclude host process memory.
+
+A separate series used a fresh model host for each prefill size, the same 1,024-token prompt and four generated tokens. The margin measures the excess reservation as a percentage of the observed MLX peak.
+
+| Prefill step | Reserved bytes | Peak MLX bytes | Margin |
+| ---: | ---: | ---: | ---: |
+| 32 | 21,429,726 | 20,900,808 | 2.5% |
+| 64 | 23,430,622 | 22,382,416 | 4.7% |
+| 128 | 24,417,758 | 23,545,680 | 3.7% |
+| 256 | 26,392,030 | 25,020,268 | 5.5% |
+| 512 | 30,340,574 | 28,886,940 | 5.0% |
+| 1,024 | 38,237,662 | 36,620,284 | 4.4% |
 
 ### Memory measurements
 

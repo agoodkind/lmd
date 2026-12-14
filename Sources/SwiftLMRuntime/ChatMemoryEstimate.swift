@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXLMCommon
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ChatMemoryEstimate")
@@ -123,14 +124,15 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       dflash: dflash ? draft : nil,
       gguf: gguf,
       options: options)
-    let costs = try targetCosts.includingHistory(target, tokens: tokens, bits: bits)
+    let diskStep = options?.activeKVDiskMB == nil ? nil : Int64(step)
+    let costs = try targetCosts.includingHistory(
+      target, tokens: tokens, bits: bits, diskStep: diskStep)
     let extra =
       try sparse
       ? scoringCosts(target: target, draft: draft, tokens: tokens, step: Int64(step))
       : draft?.draftCosts(
         tokens: tokens, step: Int64(step), bounded: contextLength != nil, dflash: dflash)
     let uncertainDraft = incompleteDraft(draft, options: options, bytes: draftBytes)
-    let lowerBound = length == nil || target.unknownPrecision || uncertainDraft
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
     let snapshots = try costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
@@ -153,7 +155,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       parallel: Int(slots),
       contextLength: length,
       kvBits: bits,
-      isLowerBound: lowerBound)
+      isLowerBound: length == nil || target.unknownPrecision || uncertainDraft)
   }
 
 }
@@ -194,6 +196,8 @@ extension ChatMemoryEstimate {
     let ngramSize: Int64?
     let blockSize: Int64?
     let slidingWindow: Int64?
+    let useSlidingWindow: JSONValue?
+    let maxWindowLayers: Int64?
     let dflashConfig: Drafter?
 
     struct Drafter: Decodable {
@@ -201,7 +205,10 @@ extension ChatMemoryEstimate {
     }
 
     var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
-    var dimension: Int64 { headDim ?? hiddenSize / numAttentionHeads }
+    var dimension: Int64 {
+      if modelType == "qwen2" { return hiddenSize / numAttentionHeads }
+      return headDim ?? hiddenSize / numAttentionHeads
+    }
     var isQwen4: Bool { modelType == "qwen4_moe" || modelType == "qwen4_moe_text" }
     var isQwen35: Bool { Self.qwen35.contains(modelType) }
     var unknownPrecision: Bool { dtype == nil && torchDtype == nil }

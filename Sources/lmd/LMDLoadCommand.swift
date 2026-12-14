@@ -87,6 +87,11 @@ struct LMDLoadCommand: ParsableCommand {
   var turboPrecision: ChatLoadOptions.TurboPrecision?
 
   @Option(
+    name: .customLong("active-kv-disk-mb"),
+    help: "Store older attention keys and values on disk during a request. Set a limit in MiB.")
+  var activeKVDiskMB: Int?
+
+  @Option(
     name: .customLong("prompt-cache-disk-mb"),
     help: "Disk cache per model in MiB. Zero disables it.")
   var promptCacheDiskMB: Int?
@@ -213,6 +218,7 @@ struct LMDLoadCommand: ParsableCommand {
       kvFormat: kvFormat,
       stateFormat: stateFormat,
       recurrentSnapshot: recurrentSnapshot,
+      activeKVDiskMB: activeKVDiskMB,
       promptCacheDiskMB: promptCacheDiskMB,
       promptCacheEntries: promptCacheEntries,
       prefillSize: prefillSize,

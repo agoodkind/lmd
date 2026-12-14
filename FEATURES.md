@@ -151,7 +151,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Live cache inspection and clearing | **WIP** |
 | Disk cache inspection and clearing | **WIP** |
 | Cache hit, miss and invalidation diagnostics | **WIP** |
-| Active attention state storage on SSD | **WIP** |
+| Active attention storage on SSD for Qwen2, full-attention Qwen3 and Llama | **WIP** |
 | BF16 and symmetric INT8 attention caches for Qwen2, Qwen3, Qwen3.5 and Qwen4 MoE | **WIP** |
 | Affine 4-bit and 8-bit attention cache defaults and request overrides | **WIP** |
 | Qwen4 MoE NVFP4 attention caches for ordinary decoding and DFlash2 | **WIP** |

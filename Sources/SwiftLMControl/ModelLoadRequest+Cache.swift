@@ -13,8 +13,37 @@ private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    if let quota = options.activeKVDiskMB {
+      try validateActiveStorage(quota, options: options, target: target)
+    }
     try validateRecurrentOptions(options, for: target)
     try validateAttentionOptions(options, for: target)
+  }
+
+  private func validateActiveStorage(
+    _ quota: Int, options: ChatLoadOptions, target: ModelDescriptor
+  ) throws {
+    let bytesPerMiB = 1_048_576
+    guard quota > 0, quota <= Int.max / bytesPerMiB else {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Set active_kv_disk_mb to a positive size in MiB.")
+    }
+    guard (options.parallel ?? 1) == 1, !options.preemption, !options.streamExperts,
+      options.speculation == nil, options.draftModel == nil,
+      options.prefillBackend == nil || options.prefillBackend == .mlx,
+      !target.capabilities.vision || options.languageOnly
+    else {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Use active disk storage with one ordinary MLX text slot.")
+    }
+    guard !options.turboKV, options.kvBits == nil, options.kvFormat == nil,
+      options.recurrentSnapshot == nil, options.stateFormat == nil,
+      (options.promptCacheDiskMB ?? 0) == 0, options.promptCacheEntries == nil
+    else {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message: "Omit prompt snapshots and compression when using active disk storage.")
+    }
   }
 
   private func validateRecurrentOptions(_ options: ChatLoadOptions, for target: ModelDescriptor)
