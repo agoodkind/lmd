@@ -34,7 +34,10 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
         skipExisting: config.skipExisting,
         testTimeoutSeconds: config.testTimeoutSeconds,
         parallelismPerModel: config.parallelismPerModel,
-        runLabel: config.runLabel)
+        runLabel: config.runLabel,
+        warmupBatches: config.warmupBatches,
+        measuredBatches: config.measuredBatches,
+        sustainedSeconds: config.sustainedSeconds)
     }
   }
 
@@ -46,33 +49,59 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
     let data: [Model]
   }
 
+  private struct LoadedModel {
+    let contextSize: Int?
+    let seconds: TimeInterval?
+    let config: [String: JSONValue]?
+  }
+
+  private struct Preload: Decodable {
+    let instanceID: String?
+    let loadTimeSeconds: TimeInterval?
+    let loadConfig: [String: JSONValue]?
+
+    enum CodingKeys: String, CodingKey {
+      case instanceID = "instance_id"
+      case loadTimeSeconds = "load_time_seconds"
+      case loadConfig = "load_config"
+    }
+  }
+
   private let reference: ReferenceEngine?
   private let available: Set<String>
   public let brokerBase: String
   public let session: URLSession
 
   private let lock = NSLock()
-  private var loadedModels: Set<String> = []
+  private var loadedModels: [String: LoadedModel] = [:]
+
+  private static func benchmarkSession() -> URLSession {
+    let configuration = URLSessionConfiguration.ephemeral
+    let maximumConcurrency = 8
+    configuration.httpMaximumConnectionsPerHost = maximumConcurrency
+    log.debug("bench.session_created connections=\(maximumConcurrency, privacy: .public)")
+    return URLSession(configuration: configuration)
+  }
 
   public init(
     brokerHost: String = "localhost",
     brokerPort: Int = 5_400,
-    session: URLSession = .shared
+    session: URLSession? = nil
   ) {
     self.reference = nil
     self.available = []
     self.brokerBase = "http://\(brokerHost):\(brokerPort)"
-    self.session = session
+    self.session = session ?? Self.benchmarkSession()
   }
 
-  public init(reference: ReferenceEngine, port: UInt16, session: URLSession = .shared) async throws
-  {
+  public init(reference: ReferenceEngine, port: UInt16, session: URLSession? = nil) async throws {
+    let client = session ?? Self.benchmarkSession()
     let base = "http://127.0.0.1:\(port)"
     guard port > 0, let url = URL(string: "\(base)/v1/models") else { throw BrokerError.badURL }
     let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
     let interval = signposter.beginInterval("bench.models", id: signposter.makeSignpostID())
     defer { signposter.endInterval("bench.models", interval) }
-    let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
+    let (data, response) = try await client.data(for: request, delegate: RejectRedirects())
     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
     guard successCodes.contains(status) else {
       throw BrokerError.catalogFailed(status)
@@ -80,7 +109,7 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
     self.available = Set(try JSONDecoder().decode(Catalog.self, from: data).data.map(\.id))
     self.reference = reference
     self.brokerBase = base
-    self.session = session
+    self.session = client
   }
 
   // MARK: - BenchBackend
@@ -90,22 +119,65 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
       guard available.contains(model.id) else { throw BrokerError.unavailable(model.id) }
       return
     }
-    lock.lock()
-    if loadedModels.contains(model.id) {
-      lock.unlock()
-      return
+    try lock.withLock {
+      if let current = loadedModels[model.id], current.contextSize == model.contextSize { return }
+      loadedModels[model.id] = try preload(model)
     }
-    lock.unlock()
+  }
 
-    let body = try JSONSerialization.data(withJSONObject: ["model": model.id])
-    let (status, data) = postSync(path: "/swiftlmd/preload", body: body, timeout: preloadTimeout)
-    if !successCodes.contains(status) {
+  static func preloadBody(_ model: BenchModelSpec) throws -> Data {
+    var fields: [String: JSONValue] = ["model": .string(model.id)]
+    if let context = model.contextSize {
+      fields["context_length"] = .int(context)
+      fields["echo_load_config"] = .bool(true)
+    }
+    return try JSONEncoder().encode(fields)
+  }
+
+  private func preload(_ model: BenchModelSpec) throws -> LoadedModel {
+    let interval = signposter.beginInterval("bench.preload", id: signposter.makeSignpostID())
+    defer { signposter.endInterval("bench.preload", interval) }
+    let body = try Self.preloadBody(model)
+    let (status, data) = requestSync(path: "/swiftlmd/preload", body: body, timeout: preloadTimeout)
+    guard successCodes.contains(status) else {
       let text = String(data: data, encoding: .utf8) ?? "status \(status)"
       throw BrokerError.preloadFailed(model: model.id, message: text)
     }
-    lock.lock()
-    loadedModels.insert(model.id)
-    lock.unlock()
+    let response = try JSONDecoder().decode(Preload.self, from: data)
+    let config =
+      response.loadConfig ?? residentConfig(model: model.id, instance: response.instanceID)
+    if let context = model.contextSize, config?["context_length"] != .int(context) {
+      throw BrokerError.preloadFailed(
+        model: model.id, message: "The broker did not confirm context_length \(context).")
+    }
+    return LoadedModel(
+      contextSize: model.contextSize, seconds: response.loadTimeSeconds, config: config)
+  }
+
+  // Requesting an echo without load options would replace the resident model's settings.
+  private func residentConfig(model: String, instance: String?) -> [String: JSONValue]? {
+    let (status, data) = requestSync(path: "/swiftlmd/loaded", body: nil, timeout: unloadTimeout)
+    guard successCodes.contains(status) else {
+      log.error("bench.snapshot_unavailable status=\(status, privacy: .public)")
+      return nil
+    }
+    do {
+      let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+      var ids: Set<String> = [model]
+      if let instance { ids.insert(instance) }
+      let matches = snapshot.models.filter { entry in
+        ids.contains(entry.id) || entry.identifier.map(ids.contains) == true
+          || entry.catalogID.map(ids.contains) == true
+      }
+      guard matches.count == 1 else {
+        log.error("bench.snapshot_unmatched model=\(model, privacy: .public)")
+        return nil
+      }
+      return matches.first?.config
+    } catch {
+      log.error("bench.snapshot_invalid error=\(error, privacy: .public)")
+      return nil
+    }
   }
 
   public func runChat(
@@ -137,7 +209,7 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
       systemPrompt: systemPrompt,
       userContent: userContent,
       timeout: timeout)
-    return try await streamChat(request, model: model.id, endToken: variant.endToken)
+    return try await streamChat(request, model: model, variant: variant)
   }
 
   func chatRequest(
@@ -159,8 +231,8 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
       "stream": .bool(true),
       "stream_options": .object(["include_usage": .bool(true)]),
     ]
-    if variant.thinking {
-      body["enable_thinking"] = .bool(true)
+    for (key, value) in variant.requestedSampling {
+      body[key] = value
     }
     if let endToken = variant.endToken {
       body["ignore_eos"] = .bool(endToken == .ignore)
@@ -177,10 +249,17 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
   }
 
   private func streamChat(
-    _ request: URLRequest, model: String, endToken: BenchVariant.EndToken?
+    _ request: URLRequest, model: BenchModelSpec, variant: BenchVariant
   ) async throws -> BenchChatResult {
     let interval = signposter.beginInterval("bench.chat", id: signposter.makeSignpostID())
     defer { signposter.endInterval("bench.chat", interval) }
+    let load = lock.withLock { loadedModels[model.id] }
+    var stream = BenchChatStream(
+      endToken: variant.endToken,
+      reference: reference.map { ($0, model.id) },
+      loadTimeSeconds: load?.seconds,
+      loadConfig: load?.config,
+      requestedSampling: variant.requestedSampling)
     let start = ContinuousClock.now
     let delegate = reference.map { _ in RejectRedirects() }
     let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
@@ -192,7 +271,6 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
       }
       throw BrokerError.chatFailed(status: status, message: message)
     }
-    var stream = BenchChatStream(endToken: endToken, reference: reference.map { ($0, model) })
     for try await line in bytes.lines {
       let elapsed = start.duration(to: .now) / .seconds(1)
       if let result = try stream.consume(line, elapsed: elapsed) {
@@ -205,13 +283,18 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
 
   public func unload(_ model: BenchModelSpec) {
     guard reference == nil else { return }
-    guard let body = try? JSONSerialization.data(withJSONObject: ["model": model.id]) else {
-      return
+    do {
+      let body = try JSONEncoder().encode(["model": model.id])
+      lock.withLock {
+        let (status, _) = requestSync(path: "/swiftlmd/unload", body: body, timeout: unloadTimeout)
+        if !successCodes.contains(status) {
+          log.error("bench.unload_failed status=\(status, privacy: .public)")
+        }
+        loadedModels[model.id] = nil
+      }
+    } catch {
+      log.error("bench.unload_encoding_failed error=\(error, privacy: .public)")
     }
-    _ = postSync(path: "/swiftlmd/unload", body: body, timeout: unloadTimeout)
-    lock.lock()
-    loadedModels.remove(model.id)
-    lock.unlock()
   }
 
   // MARK: - Errors
@@ -244,12 +327,15 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
 
   // MARK: - HTTP helpers
 
-  private func postSync(path: String, body: Data, timeout: TimeInterval) -> (Int, Data) {
+  private func requestSync(path: String, body: Data?, timeout: TimeInterval) -> (Int, Data) {
     guard let url = URL(string: "\(brokerBase)\(path)") else { return (0, Data()) }
     var req = URLRequest(url: url, timeoutInterval: timeout)
-    req.httpMethod = "POST"
-    req.httpBody = body
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.cachePolicy = .reloadIgnoringLocalCacheData
+    if let body {
+      req.httpMethod = "POST"
+      req.httpBody = body
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
     let sem = DispatchSemaphore(value: 0)
     let box = MutableBox<(Int, Data)>((0, Data()))
     let task = session.dataTask(with: req) { data, resp, _ in
@@ -258,10 +344,46 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
       box.value = (status, data ?? Data())
     }
     task.resume()
-    _ = sem.wait(timeout: .now() + timeout + timeoutGrace)
+    guard sem.wait(timeout: .now() + timeout + timeoutGrace) == .success else {
+      task.cancel()
+      return (0, Data())
+    }
     return box.value
   }
 
+}
+
+// MARK: - Snapshot
+
+private struct Snapshot: Decodable {
+  struct Entry: Decodable {
+    let id: String
+    let catalogID: String?
+    let identifier: String?
+    let config: [String: JSONValue]?
+
+    enum CodingKeys: String, CodingKey {
+      case id = "model_id"
+      case catalogID = "catalog_id"
+      case identifier
+      case config = "load_config"
+    }
+  }
+
+  let models: [Entry]
+}
+
+// MARK: - BenchVariant
+
+extension BenchVariant {
+  var requestedSampling: [String: JSONValue] {
+    var fields: [String: JSONValue] = ["enable_thinking": .bool(thinking)]
+    if let temperature { fields["temperature"] = .double(temperature) }
+    if let topP { fields["top_p"] = .double(topP) }
+    if let topK { fields["top_k"] = .int(topK) }
+    if let seed { fields["seed"] = .int(seed) }
+    return fields
+  }
 }
 
 // MARK: - RejectRedirects

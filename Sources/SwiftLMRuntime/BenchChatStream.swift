@@ -29,6 +29,8 @@ public struct DFlashMetrics: Codable, Sendable {
   public let acceptedTokens: Int
   public let verifyCycles: Int
   public let verifyMs: Double
+  public let draftMs: Double?
+  public let replayMs: Double?
   public let elapsedMs: Double
 
   public var acceptanceRate: Double? {
@@ -41,6 +43,9 @@ public struct DFlashMetrics: Codable, Sendable {
 
 public struct BenchChatMetrics: Codable, Sendable {
   public let engine: BrokerBenchBackend.ReferenceEngine?
+  public let loadTimeSeconds: TimeInterval?
+  public let loadConfig: [String: JSONValue]?
+  public let requestedSampling: [String: JSONValue]?
   public let elapsedSeconds: TimeInterval
   public let firstTokenSeconds: TimeInterval?
   public let generationTokensPerSecond: Double?
@@ -81,9 +86,15 @@ public struct BenchChatMetrics: Codable, Sendable {
     dflash: DFlashMetrics? = nil,
     requestedIgnoreEos: BenchVariant.EndToken? = nil,
     outputGaps: [TimeInterval] = [],
-    engine: BrokerBenchBackend.ReferenceEngine? = nil
+    engine: BrokerBenchBackend.ReferenceEngine? = nil,
+    loadTimeSeconds: TimeInterval? = nil,
+    loadConfig: [String: JSONValue]? = nil,
+    requestedSampling: [String: JSONValue]? = nil
   ) {
     self.engine = engine
+    self.loadTimeSeconds = loadTimeSeconds
+    self.loadConfig = loadConfig
+    self.requestedSampling = requestedSampling
     outputGapSeconds = OutputGaps(outputGaps)
     self.elapsedSeconds = elapsedSeconds
     self.firstTokenSeconds = firstTokenSeconds
@@ -171,13 +182,22 @@ struct BenchChatStream {
   private var firstToken: TimeInterval?
   private var lastToken: TimeInterval?
   private var outputGaps: [TimeInterval] = []
+  private let loadTimeSeconds: TimeInterval?
+  private let loadConfig: [String: JSONValue]?
+  private let requestedSampling: [String: JSONValue]?
   private let endToken: BenchVariant.EndToken?
   private let reference: (engine: BrokerBenchBackend.ReferenceEngine, model: String)?
 
   init(
     endToken: BenchVariant.EndToken? = nil,
-    reference: (engine: BrokerBenchBackend.ReferenceEngine, model: String)? = nil
+    reference: (engine: BrokerBenchBackend.ReferenceEngine, model: String)? = nil,
+    loadTimeSeconds: TimeInterval? = nil,
+    loadConfig: [String: JSONValue]? = nil,
+    requestedSampling: [String: JSONValue]? = nil
   ) {
+    self.loadTimeSeconds = loadTimeSeconds
+    self.loadConfig = loadConfig
+    self.requestedSampling = requestedSampling
     self.endToken = endToken
     self.reference = reference
   }
@@ -248,7 +268,10 @@ struct BenchChatStream {
       dflash: usage.dflash,
       requestedIgnoreEos: endToken,
       outputGaps: outputGaps,
-      engine: reference?.engine
+      engine: reference?.engine,
+      loadTimeSeconds: loadTimeSeconds,
+      loadConfig: loadConfig,
+      requestedSampling: requestedSampling
     )
     let message = Envelope.Message(
       role: "assistant", content: content, reasoningContent: reasoning.isEmpty ? nil : reasoning

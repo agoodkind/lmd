@@ -13,7 +13,6 @@ import SwiftLMRuntime
 // MARK: - LMDBenchRunCommand
 
 struct LMDBenchRunCommand: AsyncParsableCommand {
-  private static let defaultBrokerPort: UInt16 = 5_400
   static let configuration = CommandConfiguration(
     commandName: "run",
     abstract: "Run a BenchConfig JSON or TOML file against a local server.",
@@ -30,8 +29,11 @@ struct LMDBenchRunCommand: AsyncParsableCommand {
   @Option(help: "Use a running omlx or splash server instead of the LMD broker.")
   var engine: String?
 
-  @Option(help: "Specify the local server port. Only LMD defaults to 5400.")
+  @Option(help: "Specify the local server port. LMD uses the configured broker port by default.")
   var port: UInt16?
+
+  @Flag(help: "Sample host power, temperature, memory and disk activity with macmon during trials.")
+  var measureDevice = false
 
   mutating func run() async throws {
     let reference = try engine.map { name in
@@ -41,9 +43,12 @@ struct LMDBenchRunCommand: AsyncParsableCommand {
       guard port != nil else { throw ValidationError("Specify --port for \(name).") }
       return selected
     }
-    let localPort = port ?? Self.defaultBrokerPort
-    guard localPort > 0 else { throw ValidationError("Choose a nonzero server port.") }
-    try await runBenchFromConfig(configPath: configPath, port: localPort, reference: reference)
+    if port == 0 { throw ValidationError("Choose a nonzero server port.") }
+    try await runBenchFromConfig(
+      configPath: configPath,
+      port: port,
+      reference: reference,
+      measureDevice: measureDevice)
   }
 
   static func summary(cell: BenchCell, metrics: BenchChatMetrics, bytes: Int) -> String {
@@ -59,6 +64,8 @@ struct LMDBenchRunCommand: AsyncParsableCommand {
         " draft_accepted=\(speculation.acceptedTokens) draft_proposed=\(speculation.proposedTokens)"
         + " acceptance_rate=\(fraction) verify_cycles=\(speculation.verifyCycles)"
         + " verify_ms=\(speculation.verifyMs) dflash_elapsed_ms=\(speculation.elapsedMs)"
+      if let duration = speculation.draftMs { draft += " draft_ms=\(duration)" }
+      if let duration = speculation.replayMs { draft += " replay_ms=\(duration)" }
     }
     return " ✓ \(elapsed) \(bytes)B [\(cell.variant.name)] first_token=\(first) "
       + "generation_tokens_per_second=\(rate) prompt_tokens=\(metrics.promptTokens) "

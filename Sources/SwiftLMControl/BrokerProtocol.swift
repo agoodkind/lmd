@@ -402,6 +402,7 @@ public struct LoadedSnapshot: Codable, Sendable {
 
   public struct LoadedModel: Codable, Sendable {
     public let modelID: String
+    public let catalogID: String?
     public let sizeGB: Double
     public let memory: BackendStats?
     public let lastUsed: Date
@@ -419,6 +420,7 @@ public struct LoadedSnapshot: Codable, Sendable {
       lastUsed: Date,
       inFlightRequests: Int,
       kind: String,
+      catalogID: String? = nil,
       memory: BackendStats? = nil,
       identifier: String? = nil,
       contextLength: Int? = nil,
@@ -427,6 +429,7 @@ public struct LoadedSnapshot: Codable, Sendable {
       capabilities: ModelCapabilities = .textOnly
     ) {
       self.modelID = modelID
+      self.catalogID = catalogID
       self.sizeGB = sizeGB
       self.memory = memory
       self.lastUsed = lastUsed
@@ -441,6 +444,7 @@ public struct LoadedSnapshot: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
       case modelID = "model_id"
+      case catalogID = "catalog_id"
       case sizeGB = "size_gb"
       case memory
       case lastUsed = "last_used"

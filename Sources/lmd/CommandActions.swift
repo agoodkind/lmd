@@ -13,6 +13,7 @@
 import AppLogger
 import ArgumentParser
 import Foundation
+import LMDBenchTool
 import LMDServeSupport
 import SwiftLMControl
 import SwiftLMCore
@@ -33,7 +34,6 @@ private let spawnFailureExitCode: Int32 = 126
 
 private let embeddingPreviewElementCount = 8
 private let bytesPerGigabyte = 1_073_741_824.0
-
 private let catalogNameColumnCap = 45
 private let catalogSlugColumnCap = 50
 private let catalogKindColumnWidth = 12
@@ -319,9 +319,15 @@ private func benchmarkConfiguration(_ configPath: String) throws -> BenchConfig 
 }
 
 func runBenchFromConfig(
-  configPath: String, port: UInt16?, reference: BrokerBenchBackend.ReferenceEngine?
+  configPath: String,
+  port: UInt16?,
+  reference: BrokerBenchBackend.ReferenceEngine?,
+  measureDevice: Bool
 ) async throws {
   let input = try benchmarkConfiguration(configPath)
+  if measureDevice, !input.repeatedTrialsEnabled {
+    throw ValidationError("Set measured_batches or sustained_seconds for device measurements.")
+  }
   let backend: BrokerBenchBackend
   let config: BenchConfig
   if let reference {
@@ -356,6 +362,10 @@ func runBenchFromConfig(
     }
   }
   let orchestrator = BenchOrchestrator(config: config, backend: backend, events: report)
+  if measureDevice { orchestrator.trialObserver = BenchDeviceObserver() }
+  orchestrator.trialFinished = { _, summary, directory in
+    say("\(summary) \(directory.path)")
+  }
   orchestrator.measurements = { measurement in
     switch measurement {
     case let .cellFinished(cell, metrics, bytes):
