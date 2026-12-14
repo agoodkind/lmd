@@ -19,7 +19,7 @@ struct ClusterWorker: ParsableCommand {
   static let transportVersion = 1
   static let configuration = CommandConfiguration(
     commandName: "worker",
-    abstract: "Evaluate a Llama partition for a single session.",
+    abstract: "Evaluate a Llama or Qwen2 partition for a single session.",
     shouldDisplay: false
   )
 

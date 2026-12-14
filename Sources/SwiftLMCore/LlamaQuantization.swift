@@ -11,6 +11,20 @@ import Foundation
 
 private let log = AppLogger.logger(category: "LlamaQuantization")
 
+// MARK: - PartitionArchitecture
+
+public enum PartitionArchitecture: String, Decodable, Sendable {
+  case llama
+  case qwen2
+
+  /// Qwen2 adds one bias per output channel before the rotary position transform.
+  public func requiresBias(for path: String) -> Bool {
+    guard self == .qwen2 else { return false }
+    return path.hasSuffix(".self_attn.q_proj") || path.hasSuffix(".self_attn.k_proj")
+      || path.hasSuffix(".self_attn.v_proj")
+  }
+}
+
 // MARK: - LlamaQuantization
 
 public struct LlamaQuantization: Sendable {
@@ -51,7 +65,7 @@ public struct LlamaQuantization: Sendable {
       for key in [CodingKeys.mode, .quantizationMode, .quantMethod] {
         guard let value = try fields.decodeIfPresent(String.self, forKey: key) else { continue }
         guard value == "affine" || (key == .quantMethod && value == "mlx") else {
-          throw Invalid("Use MLX affine quantization for Llama partitions.")
+          throw Invalid("Use MLX affine quantization for distributed inference.")
         }
       }
     }

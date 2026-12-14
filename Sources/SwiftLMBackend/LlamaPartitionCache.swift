@@ -30,7 +30,7 @@ public struct LlamaPartitionCache: Codable, Equatable, Sendable {
       case .float16: self = .float16
       case .float32: self = .float32
       case .bfloat16: self = .bfloat16
-      default: throw LlamaPartition.InvalidInput("Unsupported Llama activation precision.")
+      default: throw LlamaPartition.InvalidInput("Unsupported partition activation precision.")
       }
     }
 

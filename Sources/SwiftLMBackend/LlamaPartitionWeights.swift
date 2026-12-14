@@ -16,40 +16,50 @@ private let log = AppLogger.logger(category: "LlamaPartitionWeights")
 struct LlamaPartitionWeights {
   typealias Invalid = LlamaPartition.InvalidInput
 
+  struct Affine {
+    let weight: MLXArray
+    let scales: MLXArray
+    let biases: MLXArray
+    let settings: LlamaQuantization.Affine
+  }
+
   enum Matrix {
-    case affine(MLXArray, MLXArray, MLXArray, LlamaQuantization.Affine)
-    case dense(MLXArray)
+    case affine(Affine, bias: MLXArray?)
+    case dense(MLXArray, bias: MLXArray?)
 
     func callAsFunction(_ input: MLXArray) -> MLXArray {
       switch self {
-      case .dense(let weight):
+      case let .dense(weight, bias):
+        if let bias { return addMM(bias, input, weight.T) }
         return matmul(input, weight.T)
-      case let .affine(weight, scales, biases, settings):
-        return quantizedMM(
+      case let .affine(matrix, bias):
+        let result = quantizedMM(
           input,
-          weight,
-          scales: scales,
-          biases: biases,
+          matrix.weight,
+          scales: matrix.scales,
+          biases: matrix.biases,
           transpose: true,
-          groupSize: settings.groupSize,
-          bits: settings.bits,
+          groupSize: matrix.settings.groupSize,
+          bits: matrix.settings.bits,
           mode: .affine
         )
+        if let bias { return result + bias }
+        return result
       }
     }
 
     func rows(_ indices: MLXArray) -> MLXArray {
       switch self {
-      case .dense(let weight):
+      case .dense(let weight, _):
         return take(weight, indices, axis: 0)
-      case let .affine(weight, scales, biases, settings):
+      case .affine(let matrix, _):
         // Expand only the rows referenced by this step.
         return dequantized(
-          weight[indices],
-          scales: scales[indices],
-          biases: biases[indices],
-          groupSize: settings.groupSize,
-          bits: settings.bits,
+          matrix.weight[indices],
+          scales: matrix.scales[indices],
+          biases: matrix.biases[indices],
+          groupSize: matrix.settings.groupSize,
+          bits: matrix.settings.bits,
           mode: .affine
         )
       }
@@ -71,11 +81,18 @@ struct LlamaPartitionWeights {
 
   private let source: [String: MLXArray]
   private let quantization: LlamaQuantization
+  private let architecture: PartitionArchitecture
   private var remainingBytes: Int64
   private(set) var selected: [String: MLXArray] = [:]
 
-  init(source: [String: MLXArray], configuration: Data, budget: Int64) throws {
+  init(
+    source: [String: MLXArray],
+    configuration: Data,
+    architecture: PartitionArchitecture,
+    budget: Int64
+  ) throws {
     self.source = source
+    self.architecture = architecture
     quantization = try LlamaQuantization(configuration: configuration)
     remainingBytes = budget
   }
@@ -100,18 +117,26 @@ struct LlamaPartitionWeights {
 
   mutating func norm(_ name: String, _ width: Int) throws -> MLXArray {
     try validateDense(name)
+    guard source[name + ".bias"] == nil else { throw Invalid("Unexpected bias for \(name).") }
     return try tensor("\(name).weight", shape: [width])
   }
 
   mutating func matrix(_ name: String, _ rows: Int, _ columns: Int) throws -> Matrix {
     let key = "\(name).weight"
+    let bias: MLXArray?
+    if architecture.requiresBias(for: name) {
+      bias = try tensor(name + ".bias", shape: [rows])
+    } else {
+      guard source[name + ".bias"] == nil else { throw Invalid("Unexpected bias for \(name).") }
+      bias = nil
+    }
     guard source[key]?.dtype == .uint32 else {
       try validateDense(name)
-      return .dense(try tensor(key, shape: [rows, columns]))
+      return .dense(try tensor(key, shape: [rows, columns]), bias: bias)
     }
     guard let settings = quantization.settings(for: name),
       columns.isMultiple(of: settings.groupSize),
-      source["\(name).bias"] == nil, source["\(name).global_scale"] == nil
+      source["\(name).global_scale"] == nil
     else { throw Invalid("Provide valid MLX affine settings for \(name).") }
 
     let wordBits = UInt32.bitWidth
@@ -123,13 +148,14 @@ struct LlamaPartitionWeights {
     guard scales.dtype == biases.dtype else {
       throw Invalid("Use the same floating precision for \(name).scales and \(name).biases.")
     }
-    return .affine(weight, scales, biases, settings)
+    let matrix = Affine(weight: weight, scales: scales, biases: biases, settings: settings)
+    return .affine(matrix, bias: bias)
   }
 
   private func validateDense(_ name: String) throws {
-    let suffixes = ["scales", "biases", "bias", "global_scale"]
+    let suffixes = ["scales", "biases", "global_scale"]
     guard suffixes.allSatisfy({ source["\(name).\($0)"] == nil })
-    else { throw Invalid("Unexpected bias or quantization data for dense tensor \(name).") }
+    else { throw Invalid("Unexpected quantization data for dense tensor \(name).") }
   }
 
   private mutating func tensor(_ key: String, shape: [Int], packed: Bool = false) throws -> MLXArray
