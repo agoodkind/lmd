@@ -9,7 +9,7 @@ index 84da3a43669cc17f36fd8a45f13091034ee2f2e1..d6628432eac0aef22444ce16016e0c8b
 -        let asstCtx = try await factory.load(from: asstURL, using: loader)
 +        let asstCtx = try await MTPDrafterModelFactory.shared.load(from: asstURL, using: loader)
          print("      ✅ Loaded: \(type(of: asstCtx.model))")
- 
+
 -        guard let asstModel = asstCtx.model as? Gemma4AssistantModel else {
 -            print("\n❌ Assistant model is not Gemma4AssistantModel — got \(type(of: asstCtx.model))")
 -            Foundation.exit(1)
@@ -17,7 +17,7 @@ index 84da3a43669cc17f36fd8a45f13091034ee2f2e1..d6628432eac0aef22444ce16016e0c8b
 -        asstModel.mainModelRef = mainCtx.model
 -        print("      ✅ mainModelRef injected")
 +        try asstCtx.model.validateCompatibility(with: mainCtx.model)
- 
+
          // ── MTP benchmark ─────────────────────────────────────────────
          print("\n[MTP]  Running speculative decoding (numDraft=\(numDraft))…")
          var mtpOut = [Int]()
@@ -479,20 +479,20 @@ index 0000000000000000000000000000000000000000..1f81b381b483525209ac0ce03259aded
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500db37b6c95 100644
+index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500db37b6c95 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -43,17 +43,41 @@ private struct HubDownloader: Downloader, Sendable {
      }
  }
- 
+
 -private struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
 +struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
      /// Carried purely so template diagnostics can name the offending checkpoint; the
      /// on-disk directory is a snapshot hash and means nothing to the person reading it.
      let modelId: String
      init(modelId: String = "this model") { self.modelId = modelId }
- 
+
      func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
 -        let unigramRemapped = Self.remappingUnigramTokenizerClassIfNeeded(in: directory, modelId: modelId)
 +        let tokenizerDirectory = Self.tokenizerDirectory(in: directory)
@@ -526,7 +526,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        else { return directory }
 +        return compatibility
      }
- 
+
      /// swift-transformers' `TokenizerModel.from(...)` picks a concrete tokenizer
 @@ -217,9 +241,11 @@ private struct TransformersTokenizerBridge: MLXLMCommon.Tokenizer, Sendable {
      let upstream: any Tokenizers.Tokenizer
@@ -570,13 +570,13 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 @@ -627,9 +658,18 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Prompt cache entries kept in memory (LRU; values below 1 are raised to 1). More entries let interleaved sessions each keep their prefix, at the cost of one KV copy per entry. Under memory pressure the cache keeps only its most recent entry (warning) or is emptied (critical)")
      var promptCacheEntries: Int = 1
- 
+
 +    @Option(name: .customLong("prompt-cache-disk-mb"), help: "Keep up to this many MiB of prompt state per model on disk. Zero disables persistence.")
 +    var promptCacheDiskMB: Int = 0
 +
      @Flag(name: .long, help: "Enable thinking/reasoning mode (Qwen3.5 etc). Default: disabled")
      var thinking: Bool = false
- 
+
 +    @Option(name: .long, help: "Set the reasoning effort when a request omits both effort and enable_thinking.")
 +    var defaultReasoningEffort: ReasoningEffort?
 +
@@ -585,27 +585,27 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +
      @Option(name: .long, help: "Hard cap on reasoning tokens per request (overridable per request with thinking_budget). After N thinking tokens the server closes the thinking block and the model answers. 0 closes it immediately. Needs thinking enabled and --max-tokens (or the request's max_tokens) large enough to hold the budget plus the answer. Default: no cap")
      var thinkingBudget: Int?
- 
+
 @@ -645,7 +685,7 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable ALM (audio-language model) mode for audio inputs")
      var audio: Bool = false
- 
+
 -    @Option(name: .long, help: "GPU memory limit in MB (default: system limit)")
 +    @Option(name: .long, help: "MLX memory reclamation threshold in MiB, including model loading.")
      var memLimit: Int?
- 
+
      @Option(name: .long, help: "API key for bearer token authentication")
 @@ -669,12 +709,18 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable 16-worker background SSD thread pool queue (PAPPS). Requires --stream-experts.")
      var ssdPrefetch: Bool = false
- 
+
 -    @Flag(name: .long, help: "Enable TurboQuant KV-cache compression (3-bit PolarQuant+QJL). Compresses KV history > 8192 tokens to ~3.5 bits/token — recommended for 100k+ context. Default: disabled")
 +    @Flag(name: .long, help: "Use TurboQuant after 8192 tokens. The turbo3 scheme uses eight-bit affine quantization on boundary layers.")
      var turboKV: Bool = false
- 
+
      @Option(name: .long, help: "Chunk size for prefill evaluation (default: 512, lower to prevent GPU timeout on large models)")
      var prefillSize: Int = 512
- 
+
 +    @Option(name: .customLong("coreml-prefill"), help: "Use a checkpoint-matched prefill.mlmodelc on cold text chat prompts. Core ML can select CPU or Neural Engine.")
 +    var coreMLPrefillPath: String?
 +
@@ -614,18 +614,18 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +
      @Option(name: .long, help: "Draft model for speculative decoding (local path or HuggingFace ID). Must share tokenizer with main model.")
      var draftModel: String?
- 
+
 @@ -690,16 +736,95 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable Multi-Token Prediction (MTP) Speculative Decoding.")
      var mtp: Bool = false
- 
+
 -    @Option(name: .long, help: "Number of MTP tokens to generate per speculation round (default: 3)")
 +    @Option(name: .long, help: "Draft tokens per MTP round. Qwen3.5 GGUF uses one. Other models default to three.")
      var numMtpTokens: Int = 3
- 
+
      @Option(name: .long, help: "Assistant checkpoint providing MTP heads, for model families that ship them separately instead of in the main checkpoint (Gemma 4). Ignored when the main model carries its own MTP heads (Qwen3.5, DeepSeek V4).")
      var mtpAssistantModel: String?
- 
+
 +    func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> DFlashDraftModel {
 +        guard let target else {
 +            throw ValidationError("The target model does not support DFlash.")
@@ -714,7 +714,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
          }
 @@ -728,6 +853,12 @@ struct MLXServer: AsyncParsableCommand {
      }
- 
+
      private mutating func runInner(phase: inout LoadPhase) async throws {
 +        if let length = exportPrefill {
 +            let directory = URL(fileURLWithPath: model, isDirectory: true)
@@ -728,7 +728,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 @@ -777,19 +908,40 @@ struct MLXServer: AsyncParsableCommand {
          let isHubId = !ModelStorage.isLocalDirectoryPath(modelId)
              && !FileManager.default.fileExists(atPath: modelId)
- 
+
 -        var modelConfig = resolveModelConfiguration(for: modelId)
 -        if case .directory(let localDirectory) = modelConfig.id {
 -            if ModelStorage.isLocalDirectoryPath(modelId) {
@@ -795,11 +795,11 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        }
          if self.streamExperts, let dir = modelDirectory {
              mainModelProfile = ModelProfiler.profile(modelDirectory: dir, modelId: modelId)
- 
+
 @@ -1041,16 +1204,26 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
- 
+
 +        // Set the explicit threshold before the loader materializes the weights.
 +        if let memLimit {
 +            Memory.memoryLimit = memLimit * 1_048_576
@@ -847,13 +847,13 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -                print("[SwiftLM] ⚠️  DFlash enabled but target model does NOT conform to DFlashTargetModel")
 -            }
 -        }
- 
+
          // ── Load draft model for speculative decoding ──
          let draftModelRef: DraftModelRef?
 @@ -1212,6 +1378,14 @@ struct MLXServer: AsyncParsableCommand {
              draftModelRef = nil
          }
- 
+
 +        let ggufDrafter: MTPDrafterContainer?
 +        if self.mtp, gguf != nil {
 +            phase = .mtpAssistantLoad
@@ -943,7 +943,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +            defaultReasoningEffort: self.defaultReasoningEffort,
 +            reasoningEffort: self.reasoningEffort
          )
- 
+
          let parallelSlots = self.parallel
 @@ -1489,7 +1620,8 @@ struct MLXServer: AsyncParsableCommand {
          let corsStr = corsOrigin ?? "disabled"
@@ -958,7 +958,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 @@ -1498,6 +1630,57 @@ struct MLXServer: AsyncParsableCommand {
              print("[SwiftLM] ⚠️  --turbo-kv has no effect with --ctx-size \(ctx): a bounded context gives the attention layers a RotatingKVCache, and TurboKV only compresses KVCacheSimple. Drop --ctx-size to use --turbo-kv.")
          }
- 
+
 +        let batchVision = loadedAsVision ? await ContinuousBatcher.supports(container) : false
 +        let disk: PromptCacheDisk?
 +        let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
@@ -1014,7 +1014,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
          // The non-streaming handlers need the connection to notice a client leaving.
          let router = Router(context: ConnectionRequestContext.self)
 @@ -1514,13 +1697,27 @@ struct MLXServer: AsyncParsableCommand {
- 
+
          // Health (enhanced v3 with memory + stats + partition plan)
          let isSSDStream = self.streamExperts  // capture before escaping closure
 +        registerPromptCacheRoutes(router, cache: promptCache)
@@ -1061,7 +1061,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
                  status: .ok,
 @@ -1567,7 +1764,6 @@ struct MLXServer: AsyncParsableCommand {
          }
- 
+
          // Chat completions — handler extracted to avoid type-checker timeout
 -        let promptCache = PromptCache(maxEntries: config.promptCacheEntries)
          // Cached KV is the largest evictable allocation; give it back before the OS has to
@@ -1137,7 +1137,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +                }
              }
          }
- 
+
          // Text completions — handler extracted to avoid type-checker timeout
          router.post("/v1/completions") { request, context -> Response in
              do {
@@ -1164,12 +1164,12 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +    var defaultReasoningEffort: ReasoningEffort? = nil
 +    var reasoningEffort: ReasoningEffort? = nil
  }
- 
+
  // ── SSD Memory Budget ────────────────────────────────────────────────────────
 @@ -2032,6 +2263,17 @@ actor ServerStats {
          requestsActive += 1
      }
- 
+
 +    /// Preparation and the first model step can fail before a response owns completion.
 +    nonisolated func preparing<Value>(_ slot: GenerationSlot, _ operation: () async throws -> Value) async throws -> Value {
 +        do {
@@ -1202,17 +1202,17 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        var reply: ReplyCheckpoint?
 +        var features: MLXArray?
      }
- 
+
      /// Most checkpoints kept per entry; each holds one small recurrent state per layer.
 @@ -2075,11 +2324,93 @@ actor PromptCache {
- 
+
      /// Most recently used first. Holds at most `maxEntries`.
      private var entries: [CachedState] = []
 +    private var replyFingerprints: [ReplyFingerprint] = []
      private let maxEntries: Int
      private var hits: Int = 0
      private var misses: Int = 0
- 
+
 -    init(maxEntries: Int = 1) { self.maxEntries = max(1, maxEntries) }
 +    private let disk: PromptCacheDisk?
 +    private var generation: UInt64 = 0
@@ -1296,7 +1296,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        self.maxEntries = max(1, maxEntries)
 +        self.disk = disk
 +    }
- 
+
      /// How many trailing tokens of a saved prompt a newer prompt may drop or rewrite and
      /// still replace it (see `isSuperseded`).
 @@ -2150,7 +2481,7 @@ actor PromptCache {
@@ -1472,7 +1472,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +                                   digest: scope?.digest, visionDelta: visionDelta)
 +        disk.save(snapshot, cache: cache, replyStart: prompt.count)
      }
- 
+
      /// Checkpoints of the entry a restore resumed from, up to `resumedFrom`, plus that
      /// entry's end state when the restore took all of it. Both are valid for `tokens`
      /// because they lie inside the prefix it shares with the entry.
@@ -1529,7 +1529,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        }
          return dropped
      }
- 
+
      /// Find the cached entry with the longest usable common prefix with `newTokens`.
      /// Restores matched KV state, trims any excess — mirrors llama-server behaviour.
      /// Returns the number of matched tokens, or nil on a complete miss.
@@ -1650,7 +1650,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -        return matchLen
 +        return (matchLen, cached.visionDelta)
      }
- 
+
      /// Length of the common prefix between `entry` and `newTokens`, or nil when restoring
      /// that entry into `cache` and trimming the excess would corrupt a layer.
 -    private func usableMatch(_ entry: CachedState, newTokens: [Int], cache: [KVCache]) -> Int? {
@@ -1670,7 +1670,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 @@ -2367,31 +2902,64 @@ actor PromptCache {
          return matchLen
      }
- 
+
 -    /// Hybrid-model restore. Recurrent state cannot be trimmed, only resumed, so a cached
 +    func restoreDFlash(tokens: [Int], limit: Int, into cache: [KVCache],
 +                       scope: PromptCacheScope, prefill: PrefillState) -> MLXArray? {
@@ -1760,7 +1760,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        }
 +        return (length, cached.features.map { $0[0..., ..<length, 0...] })
      }
- 
+
      /// How many tokens of `entry` a hybrid restore can resume, and the checkpoint to
      /// resume from when that is short of the whole entry. Nil when it cannot.
      private func hybridResumePoint(
@@ -1824,12 +1824,12 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -    isMultimodalRequest || kvBitsSet || (isVLM && !vlmTextCacheSafe)
 +    historyPenalty || isMultimodalRequest || kvBitsSet || (isVLM && !vlmTextCacheSafe)
  }
- 
+
  /// Where a cache containing sliding-window (RotatingKVCache) layers may snapshot: the
 @@ -2589,6 +3168,17 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
- 
+
  // ── Request Body Extraction ──────────────────────────────────────────────────
- 
+
 +/// A buffered reply cannot detect a disconnected client by writing output.
 +private func monitorClient(
 +    _ request: Request, operation: (Request) async throws -> Response
@@ -1876,8 +1876,8 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
                      promptTokenCount = count
 +                    progress?.update(nPast: count)
                      prefillSeconds = prefillUs / 1_000_000.0
--                case .prefillProgress:
--                    break
+-                case .prefillProgress(let tokensProcessed, let tokensTotal):
+-                    forwardPrefillProgress(tokensProcessed, tokensTotal)
 +                case .prefillProgress(let processed, _):
 +                    progress?.update(nPast: processed)
                  case .token(let tokenID, let generatedTokens, _, _):
@@ -1913,9 +1913,9 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
                          generationTime: summary.elapsedUs / 1_000_000.0 - prefillSec,
                          stopReason: summary.generationTokens >= tokenLimit ? .length : .stop
 @@ -2696,6 +3306,46 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
- 
+
  // ── Chat Completions Handler ─────────────────────────────────────────────────
- 
+
 +extension GenerateParameters {
 +    var usesHistoryPenalty: Bool {
 +        let repetition = repetitionPenalty ?? 1
@@ -2003,7 +2003,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      let isStream = chatReq.stream ?? false
 -    let jsonMode = chatReq.responseFormat?.type == "json_object"
      let emitPrefillProgress = prefillProgressEnabled(in: request)
- 
+
      // ── Merge per-request overrides with CLI defaults ──
      let tokenLimit = chatReq.maxTokens ?? chatReq.maxCompletionTokens ?? config.maxTokens
 -    let temperature = chatReq.temperature.map(Float.init) ?? config.temp
@@ -2032,7 +2032,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +    let stopSequences = chatReq.stop?.values ?? []
 +    let modelStops = chatReq.ignoreEOS == true ? [] : implicitStops
      let includeUsage = chatReq.streamOptions?.includeUsage ?? false
- 
+
 -    // Log extra sampling params if provided (accepted for API compat, not all are used)
 -    if chatReq.frequencyPenalty != nil || chatReq.presencePenalty != nil {
 -        // These are accepted but may not affect generation if MLX doesn't support them
@@ -2097,7 +2097,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -        systemPromptText = "JSON_MODE:" + systemPromptText
 -    }
 +    let chatMessages = chatReq.messages.map { $0.toChatMessage() }
- 
+
      // `tool_choice` decides which of the request's tools the model gets to see.
      let offeredTools: [ChatCompletionRequest.ToolDef]?
 @@ -2824,10 +3479,10 @@ func handleChatCompletion(
@@ -2112,12 +2112,12 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +
 +
 +
- 
+
      // Convert OpenAI tools format → [String: any Sendable] for UserInput
      let toolSpecs: [[String: any Sendable]]? = offeredTools?.map { tool in
 @@ -2842,67 +3497,79 @@ func handleChatCompletion(
      }
- 
+
      // ── Acquire slot (concurrency limiter) ──
 -    await semaphore.wait()
 +    guard await semaphore.wait() else { throw CancellationError() }
@@ -2126,7 +2126,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
 +
      let genStart = Date()
- 
+
 -    // Pass enable_thinking to the Jinja chat template via additionalContext.
 -    var enableThinking = resolveThinking(
 -        topLevel: chatReq.enableThinking,
@@ -2181,7 +2181,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        slot.release()
 +        return invalidRequestResponse(error)
 +    }
- 
+
      // ── Prompt caching: full token sequence for prefix matching ──
      let promptTokenCount = lmInput.text.tokens.size
 +    if request.uri.path == "/v1/chat/completions/count_tokens" || request.uri.path == "/apply-template" {
@@ -2223,7 +2223,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        return try await response.buffered()
 +    }
      let promptTokens = lmInput.text.tokens.asArray(Int.self)
- 
+
      // ── Reasoning budget: per-request `thinking_budget` wins over `--thinking-budget` ──
      let budgetComponents: GenerationComponents?
      do {
@@ -2257,7 +2257,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      }
 +    generateParams.textProgress = slot.textCounts.observer(reasoning: generateParams.reasoningCounter)
 +    let params = generateParams
- 
+
      // llama-server style: announce prefill start
      print("srv  slot_launch: id 0 | prompt=\(promptTokenCount)t | thinking=\(enableThinking) | prefilling...")
 @@ -2979,46 +3655,117 @@ func handleChatCompletion(
@@ -2301,10 +2301,10 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -            handler: dflashHandler)
 +            dflashStream, tokenLimit: tokenLimit, progress: slot.prefill, reasoningCounter: params.reasoningCounter,
 +            textProgress: params.textProgress, stopTokenIDs: dflashStopTokenIDs, handler: dflashHandler)
- 
+
          return (genStream, nil)
      }
- 
+
 -    // ── Cache-aware generation (standard path) ──
 -    let (stream, onPrefillDone) = try await container.perform { context -> (AsyncStream<Generation>, (() async -> Void)?) in
 -        // Thinking stays inline: `chatGenerateStream` uses `ChatTokenLoopHandler` so
@@ -2411,7 +2411,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +            TurboKVNotice.warnedNoLayers = true
 +            print("[SwiftLM] TurboQuant cannot compress this model's cache layers.")
          }
- 
+
          // ── Prompt cache: bypass for multimodal inputs ──
 @@ -3050,9 +3797,10 @@ func handleChatCompletion(
                  promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
@@ -2424,7 +2424,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -            isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe)
 +            isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty)
          let promptLength = promptTokens.count
- 
+
          // ── Hybrid (recurrent + attention) prompt cache ──
 @@ -3064,10 +3812,21 @@ func handleChatCompletion(
          // Without this, every agent turn re-prefills the whole conversation. Instead:
@@ -2725,7 +2725,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -        }
 -    }
  }
- 
+
  /// Policy applied to every `/v1/chat/completions` generation path (standard, cache,
 @@ -3752,6 +4486,8 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
 
@@ -2868,9 +2868,9 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      let (stream, _) = generateLoopTask(
          promptTokenCount: input.text.tokens.size,
 @@ -4105,26 +4875,6 @@ struct ThinkingStateTracker {
- 
+
  // ── Chat Streaming ───────────────────────────────────────────────────────────
- 
+
 -/// Tracks prefill progress: whether it is done, and how many tokens have been processed.
 -/// n_past is updated by activePrefillProgressHook (called from LLMModel.prepare after each chunk)
 -/// and read by the SSE heartbeat task every 2 s.
@@ -2917,7 +2917,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
  ) -> Response {
 +    let stopSequences = clientStops + modelStops
      let (sseStream, cont) = AsyncStream<String>.makeStream()
- 
+
 -    let prefillState = PrefillState()
 -    // ── Prefill heartbeat (opt-in via X-SwiftLM-Prefill-Progress: true) ──
 -    // We capture the hook in a local variable so that concurrent requests
@@ -2954,7 +2954,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +    let prefillState = slot.prefill
 +    prefillState.begin(cont, model: modelId, total: promptTokenCount)
 +    var heartbeatTask = emitPrefillProgress ? prefillState.heartbeat(cont) : nil
- 
+
      // First byte on the wire before any model work: proves connection
      // liveness so a long prefill cannot trip the client's idle timeout
 @@ -4325,6 +5049,7 @@ func handleChatStreaming(
@@ -2986,7 +2986,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +            prefillState.detach()
              slot.release()
          }
- 
+
 @@ -4358,7 +5081,7 @@ func handleChatStreaming(
          // connection (heartbeat chunks flow if the client opted in).
          let generation: (stream: AsyncStream<Generation>, onPrefillDone: (() async -> Void)?)
@@ -3012,7 +3012,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
              cont.finish()
 @@ -4480,23 +5203,35 @@ func handleChatStreaming(
          }
- 
+
          generationLoop: for await generation in stream {
 +            if firstToken { prefillState.finish() }
              if stopped { break }
@@ -3064,7 +3064,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 @@ -4565,8 +5299,33 @@ func handleChatStreaming(
                      ? tracker.process(survivingText)
                      : ("", survivingText)
- 
+
 -                if stopHit != nil {
 -                    emitStopAndFinish(reasoningText: reasoningText, contentText: contentText)
 +                if let (_, matched) = stopHit {
@@ -3127,7 +3127,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
                  cont.yield(sseToolCallChunk(modelId: modelId, index: toolCallIndex, name: tc.function.name, arguments: argsJson, id: streamId, created: streamCreated))
 @@ -4619,28 +5379,20 @@ func handleChatStreaming(
                  print("[SwiftLM] Rejected tool call: reason=\(rejection.reason) tool=\(rejection.toolName ?? "?") detail=\(rejection.detail ?? "n/a")")
- 
+
              case .info(let info):
 -                // `.info` is the producer's last yield, so the cache is no longer written once
 -                // it arrives. The prompt is saved here, not on the first chunk: that raced the
@@ -3306,7 +3306,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        if clientStops.contains(matched) { stopSequence = matched }
          finishReason = "stop"
      }
- 
+
 @@ -4818,9 +5590,7 @@ func handleChatNonStreaming(
      var reasoningContent: String? = nil
      var responseContent = fullText
@@ -3362,7 +3362,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      }
 @@ -4941,9 +5719,9 @@ func handleTextCompletion(
      let emitPrefillProgress = prefillProgressEnabled(in: request)
- 
+
      let tokenLimit = compReq.maxTokens ?? config.maxTokens
 -    let temperature = compReq.temperature.map(Float.init) ?? config.temp
 +    let temperature = compReq.samplingTemperature ?? config.temp
@@ -3405,18 +3405,18 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
 +
      let genStart = Date()
- 
+
      let userInput = UserInput(prompt: compReq.prompt)
 -    let lmInput = try await container.prepare(input: userInput)
 +    let lmInput = try await stats.preparing(slot) {
 +        try await container.prepare(input: userInput)
 +    }
- 
+
      // ── Get actual prompt token count before generate() to avoid data race ──
      let promptTokenCount = lmInput.text.tokens.size
 @@ -4983,31 +5770,35 @@ func handleTextCompletion(
      }
- 
+
      let modelId = config.modelId
 -    // Thinking stays inline in the completion text; see `withInlineReasoning`.
 -    let generateText: () async throws -> AsyncStream<Generation> = {
@@ -3435,7 +3435,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +            container: container, config: config, params: params, lmInput: lmInput, promptTokens: tokens,
 +            promptCache: promptCache, cacheScope: cacheScope, slot: slot, coreMLPrefill: coreMLPrefill)
      }
- 
+
      if isStream {
 -        // Deferred: generateText runs prefill; inside the consumer task it
 -        // happens AFTER the response headers are on the wire (same rationale as
@@ -3702,7 +3702,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      return Response(
 @@ -5289,31 +6078,54 @@ func handleTextNonStreaming(
  // ── AsyncSemaphore — lightweight concurrency limiter ─────────────────────────
- 
+
  actor AsyncSemaphore {
 +    private struct Waiter {
 +        let id: UUID
@@ -3713,12 +3713,12 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      private var count: Int
 -    private var waiters: [CheckedContinuation<Void, Never>] = []
 +    private var waiters: [Waiter] = []
- 
+
      init(limit: Int) {
          self.limit = limit
          self.count = limit
      }
- 
+
 -    func wait() async {
 +    var queued: Int { waiters.count }
 +
@@ -3751,7 +3751,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
 +        waiters.remove(at: index).continuation.resume(returning: false)
      }
- 
+
      func signal() {
          if waiters.isEmpty {
              count = min(count + 1, limit)
@@ -3787,14 +3787,14 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        }
 +        await finalize?()
 +    }
- 
+
 -    init(semaphore: AsyncSemaphore, stats: ServerStats? = nil) {
 +    init(semaphore: AsyncSemaphore, stats: ServerStats? = nil, prefill: PrefillState = PrefillState()) {
          self.semaphore = semaphore
          self.stats = stats
 +        self.prefill = prefill
      }
- 
+
      func release() {
 @@ -5788,6 +6622,9 @@ func invalidRequestJSON(_ error: DecodingError) -> String {
      }
@@ -3841,7 +3841,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 @@ -5886,38 +6722,30 @@ func ssePrefillChunk(nPast: Int = 0, promptTokens: Int, elapsedSeconds: Int) ->
      return "event: prefill_progress\r\ndata: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
- 
+
 -func sseUsageChunk(
 -    modelId: String,
 -    promptTokens: Int,
@@ -3898,12 +3898,12 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -    let data = try! JSONSerialization.data(withJSONObject: chunk)
 -    return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
- 
+
  func sseToolCallChunk(
 @@ -5953,10 +6781,7 @@ func sseToolCallChunk(
      return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
- 
+
 -func sseTextChunk(
 -    modelId: String,
 -    text: String,
@@ -3931,7 +3931,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 @@ -5995,10 +6821,6 @@ struct StreamOptions: Decodable {
      }
  }
- 
+
 -struct ResponseFormat: Decodable {
 -    let type: String
 -}
@@ -3945,13 +3945,13 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
          let tool_call_id: String?
 +        let reasoning_content: String?
 +        let reasoning: String?
- 
+
          /// Extract plain text from content (handles both string and multipart)
          var textContent: String {
 @@ -6021,6 +6845,11 @@ struct ChatCompletionRequest: Decodable {
              }
          }
- 
+
 +        var hasImagePart: Bool {
 +            guard case .parts(let parts) = content else { return false }
 +            return parts.contains { $0.type == "image_url" }
@@ -4009,7 +4009,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      let enableThinking: Bool?
      /// Number of bits for native MLX quantized KV cache (nil = no quantization).
 @@ -6200,6 +7045,14 @@ struct ChatCompletionRequest: Decodable {
- 
+
      enum CodingKeys: String, CodingKey {
          case model, messages, stream, temperature, tools, stop, seed
 +        case toolChoice = "tool_choice"
@@ -4040,10 +4040,10 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -        case toolChoice = "tool_choice"
 +
      }
- 
+
      /// The tools this request offers the model once `tool_choice` is applied: none of
 @@ -6309,8 +7167,16 @@ struct StopSequences: Decodable {
- 
+
  struct TextCompletionRequest: Decodable {
      let model: String?
 +    let kvBits: Int?
@@ -4065,7 +4065,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
      let seed: Int?
 -    let streamOptions: StreamOptions?
 +
- 
+
      enum CodingKeys: String, CodingKey {
          case model, prompt, stream, temperature, stop, seed
 +        case ignoreEOS = "ignore_eos"
@@ -4085,7 +4085,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +
      }
  }
- 
+
 @@ -6339,31 +7213,56 @@ struct ChatCompletionResponse: Encodable {
      let created: Int
      let choices: [Choice]
@@ -4105,7 +4105,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -    }
 +    let timings: GenerationTimings?
  }
- 
+
  struct Choice: Encodable {
      let index: Int
      let message: AssistantMessage
@@ -4121,7 +4121,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +        self.stopSequence = stopSequence
 +        self.logprobs = logprobs
 +    }
- 
+
      enum CodingKeys: String, CodingKey {
 -        case index, message
 +        case index, message, logprobs
@@ -4154,7 +4154,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +    }
 +}
 +
- 
+
  struct AssistantMessage: Encodable {
      let role: String
 @@ -6405,7 +7304,7 @@ struct TextCompletionResponse: Encodable {
@@ -4164,7 +4164,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 -    let timings: ChatCompletionResponse.Timings?
 +    let timings: GenerationTimings?
  }
- 
+
  struct TextChoice: Encodable {
 @@ -6454,10 +7353,25 @@ struct TokenUsage: Encodable {
      let promptTokens: Int
@@ -4182,7 +4182,7 @@ index 1f42dc1f27407bea14d067db7c00500e1155c904..a345b4af211117beb3e646a41282500d
 +            case reasoningTokens = "reasoning_tokens"
 +        }
 +    }
- 
+
      enum CodingKeys: String, CodingKey {
          case promptTokens = "prompt_tokens"
 +        case details = "prompt_tokens_details"
@@ -6077,12 +6077,12 @@ index 26acf111b97416acfe85d94fbf8612ce0b0464a7..7ff9fe91d4e36ba3512d069838f64e63
 +import MLXLMCommon
 +import MLXVLM
  @testable import SwiftLM
- 
+
  // MARK: - Request shapes the OpenAI API allows that the server used to reject
 @@ -21,6 +24,65 @@ final class RequestValidationTests: XCTestCase {
- 
+
      private let messages = #"[{"role":"user","content":"hi"}]"#
- 
+
 +    func testQwen4RejectsCompressedCacheBeforeInferenceOnBothEndpoints() throws {
 +        for bits in [4, 8] {
 +            let chat = try decodeChat(#"{"messages":\#(messages),"kv_bits":\#(bits)}"#)
@@ -6143,7 +6143,7 @@ index 26acf111b97416acfe85d94fbf8612ce0b0464a7..7ff9fe91d4e36ba3512d069838f64e63
 +    }
 +
      // MARK: stop: string | [string] | null
- 
+
      func testChatStopAcceptsAString() throws {
 diff --git a/tests/SwiftLMTests/ServerSSETests.swift b/tests/SwiftLMTests/ServerSSETests.swift
 index c96b7d4af8268bf8f239858728fbd906818f39f1..1d010c9d5b7472440c9e5249fc8f2339e1db6b83 100644
@@ -6152,7 +6152,7 @@ index c96b7d4af8268bf8f239858728fbd906818f39f1..1d010c9d5b7472440c9e5249fc8f2339
 @@ -115,29 +115,51 @@ final class ServerSSETests: XCTestCase {
          XCTAssertTrue(choices.isEmpty)
      }
- 
+
 -    // MARK: - 1e: PrefillState.finish() is idempotent (Issue #2 guard)
 -
 -    func testPrefillState_FinishIsIdempotent() async {
@@ -6222,7 +6222,7 @@ index c96b7d4af8268bf8f239858728fbd906818f39f1..1d010c9d5b7472440c9e5249fc8f2339
 +            XCTAssertEqual(received, expected)
 +        }
      }
- 
+
      // MARK: - Error event stays valid JSON for any message text
 diff --git a/tests/SwiftLMTests/TokenizerClassRemapTests.swift b/tests/SwiftLMTests/TokenizerClassRemapTests.swift
 index 4b0a0e150c6b00398b468f3c4ce40eb31ccab3e6..8e73322f0550200a1d7588e67b23b7657b7ed95a 100644
@@ -6231,7 +6231,7 @@ index 4b0a0e150c6b00398b468f3c4ce40eb31ccab3e6..8e73322f0550200a1d7588e67b23b765
 @@ -59,6 +59,17 @@ final class TokenizerClassRemapTests: XCTestCase {
          XCTAssertEqual(remappingBPECompatibleTokenizerClassIfNeeded(in: dir, modelId: "test"), dir)
      }
- 
+
 +    func testQwen4UsesCompatibilityTokenizerOnlyWhenRootTokenizerIsAbsent() throws {
 +        let root = try makeModelDir(tokenizerClass: "Qwen4Tokenizer", modelType: "BPE")
 +        let compat = root.appendingPathComponent("tokenizer-compat", isDirectory: true)

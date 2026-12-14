@@ -11,7 +11,7 @@ index 19e448fd7297b959e221cea8252f4c362b3cc8d6..b165187971ac04689134dfd39a85b647
                  elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000))
          }
 diff --git a/Sources/DFlash/DFlashRuntime.swift b/Sources/DFlash/DFlashRuntime.swift
-index 7c1d98d8e019779df9ae6d36157b20619c3565ab..59e939e4bd7b041af6c840eb7b4430a895713942 100644
+index 6c42353207a18e5dbcb09f5c6132d95a6acbcf4d..d816a0a127e8f54cff57c9b809c876877f61632d 100644
 --- a/Sources/DFlash/DFlashRuntime.swift
 +++ b/Sources/DFlash/DFlashRuntime.swift
 @@ -97,6 +97,8 @@ public struct DFlashUsage: Codable, Equatable, Sendable {
@@ -32,17 +32,17 @@ index 7c1d98d8e019779df9ae6d36157b20619c3565ab..59e939e4bd7b041af6c840eb7b4430a8
          case verifyMs = "verify_ms"
          case elapsedMs = "elapsed_ms"
      }
-@@ -560,7 +564,7 @@ public enum DFlashRuntime {
+@@ -564,7 +568,7 @@ public enum DFlashRuntime {
          let firstTokenID = Int(stagedFirst.item(Int.self))
-         var stopped = stopTokenSet.contains(firstTokenID)
+         let firstIsStop = stopTokenSet.contains(firstTokenID)
          reportUsage?(DFlashUsage(
 -            proposedTokens: 0, acceptedTokens: 0, verifyCycles: 0, verifyMs: 0,
 +            proposedTokens: 0, acceptedTokens: 0, verifyCycles: 0, draftMs: 0, replayMs: 0, verifyMs: 0,
              elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000))
-         if !stopped {
+         if !firstIsStop || includeStopToken {
              yield(.token(
-@@ -737,7 +741,8 @@ public enum DFlashRuntime {
-             acceptedFromDraft += max(0, visible.count - 1)
+@@ -780,7 +784,8 @@ public enum DFlashRuntime {
+             acceptedFromDraft += emittedAcceptedDrafts
              reportUsage?(DFlashUsage(
                  proposedTokens: proposedTokens, acceptedTokens: acceptedFromDraft,
 -                verifyCycles: cyclesCompleted, verifyMs: Double(verifyNsTotal) / 1_000_000,
@@ -51,7 +51,7 @@ index 7c1d98d8e019779df9ae6d36157b20619c3565ab..59e939e4bd7b041af6c840eb7b4430a8
                  elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000))
 
              // ── Emit tokens ───────────────────────────────────
-@@ -764,7 +769,8 @@ public enum DFlashRuntime {
+@@ -824,7 +829,8 @@ public enum DFlashRuntime {
          let elapsedNanos = Int(DispatchTime.now().uptimeNanoseconds) - Int(startNanos)
          reportUsage?(DFlashUsage(
              proposedTokens: proposedTokens, acceptedTokens: acceptedFromDraft,
@@ -59,10 +59,10 @@ index 7c1d98d8e019779df9ae6d36157b20619c3565ab..59e939e4bd7b041af6c840eb7b4430a8
 +            verifyCycles: cyclesCompleted, draftMs: Double(draftNsTotal) / 1_000_000,
 +            replayMs: Double(replayNsTotal) / 1_000_000, verifyMs: Double(verifyNsTotal) / 1_000_000,
              elapsedMs: Double(elapsedNanos) / 1_000_000))
-         let acceptanceRatio = proposedTokens > 0
-             ? Double(acceptedFromDraft) / Double(proposedTokens)
+         let acceptanceRatio = generatedTokenIDs.count > 0
+             ? Double(acceptedFromDraft) / Double(generatedTokenIDs.count)
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
-index b7aab0140d1a3be2fdea22e6a5514aa3b9126b93..6ec10fd9e15dff1219e2d64ff617b78679c88b82 100644
+index 942847faa71db95546d64525d3fc3a718a4374a6..788389116f6edd89c541556a485231a70ab9b08c 100644
 --- a/tests/SwiftLMTests/DFlash2Tests.swift
 +++ b/tests/SwiftLMTests/DFlash2Tests.swift
 @@ -639,6 +639,8 @@ final class DFlash2Tests: XCTestCase {
