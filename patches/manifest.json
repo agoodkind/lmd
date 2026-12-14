@@ -219,12 +219,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "90379b8dcfef4163858b794904c087fb5394b033",
+        "expected_tree": "0affad2c82aed2b46443ee259f3b2771d625ad31",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "dd7f14ca21062342f53420e3b716241c3bbba604",
+      "expected_tree": "541db8c6ded0c853bd4e4d67e8f97cfae0a714b0",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -340,6 +340,11 @@
           "path": "SwiftLM/0023-serve-lora.patch",
           "sha256": "d42d2d4aca6aa253916ee863c7bbf765b4aae991f413866bc4ee8755c968dfca",
           "expected_tree": "dd7f14ca21062342f53420e3b716241c3bbba604"
+        },
+        {
+          "path": "SwiftLM/0024-turbo-precision.patch",
+          "sha256": "32455a1f9b8240a1a892773f7b8fa5547b564bca84126ea4c90e23de45048ac5",
+          "expected_tree": "541db8c6ded0c853bd4e4d67e8f97cfae0a714b0"
         }
       ],
       "profiles": []
