@@ -87,6 +87,19 @@ At each concurrency level, one warmup batch preceded five measured batches. All 
 
 LMD reused 35 prompt tokens on every measured request. oMLX reused zero. The measurements do not isolate prompt processing speed or establish throughput for trained models. Each trial collected only one to four host sensor samples, too few for a sustained power comparison. Splash 1.8.0 rejected the Qwen2 architecture during model validation.
 
+### Neural Engine execution
+
+SwiftLM exported a 256-token Core ML prompt encoder for a synthetic two-layer Qwen2 checkpoint with 512 hidden units and eight attention heads. On the M5 Max, Core ML preferred the Neural Engine for 56 operations and the CPU for 35. It did not report a preference for 80 operations.
+
+Instruments recorded hardware activity during 80 predictions after three warmups. The probe recorded the start and end times of the prediction loop. The table counts Neural Engine prediction intervals within that window and excludes compilation and loading.
+
+| Core ML compute units | Neural Engine prediction intervals |
+| --- | ---: |
+| CPU and Neural Engine | 224 |
+| CPU only | 0 |
+
+Core ML also reported 81 layer records for the probe process with the platform `ANE_RUNTIME`. The compiler reported failures for part of the graph. The hardware events do not identify individual operations. Concurrent compilation prevents a latency comparison from these traces.
+
 ### Request priority
 
 An isolated Debug broker ran a synthetic Qwen2 model with one generation slot, a 512-token context and preemption enabled. Each request started after the preceding request emitted text. Times use the first submission as the origin. Every reply matched the token IDs and usage counts of its uninterrupted reference.
@@ -123,7 +136,7 @@ The Swift factories select implementations by model type. A registration establi
 | Storage | Complete weight streaming, adapter handling, conversion, cache precision controls and SSD write accounting. |
 | Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Measure sustained contention and extend suspension to generation outside these batches. |
 | Media | Verify overlapping speakers, long documents and sustained cancellation. Add realtime audio processing. |
-| Acceleration | Demonstrate Neural Engine execution and compare M5 kernels against the upstream Metal implementation. |
+| Acceleration | Compare CPU, GPU and Neural Engine results, power, latency and memory with idle build tools. Compare M5 kernels with the upstream Metal implementation. |
 
 The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
 
