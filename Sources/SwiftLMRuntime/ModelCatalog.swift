@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ModelCatalog")
@@ -266,6 +267,17 @@ extension ModelCatalog {
     else {
       return .textOnly
     }
+    if stringValue(config["model_type"]) == "glm_ocr" {
+      do {
+        return try glmOcrCapabilities(
+          model: JSONSerialization.data(withJSONObject: config),
+          modelDir: modelDir,
+          fileManager: fileManager)
+      } catch {
+        log.debug("catalog.invalid_glm_ocr_metadata path=\(modelDir, privacy: .public)")
+        return .textOnly
+      }
+    }
     let metadata = modelMetadata(modelDir: modelDir, config: config, fileManager: fileManager)
     if stringValue(config["model_type"]) == "qwen4_moe" {
       // The MLX text checkpoint keeps media token IDs but omits the vision tower.
@@ -308,6 +320,24 @@ extension ModelCatalog {
   /// The video route uses the Qwen processor's default rate unless the request specifies a rate.
   static func qwenFamilySamplingFPS() -> Double {
     2.0
+  }
+
+  private static func glmOcrCapabilities(
+    model: Data, modelDir: String, fileManager: FileManager
+  ) throws -> ModelCapabilities {
+    let decoder = JSONDecoder()
+    decoder.allowsJSON5 = true
+    _ = try decoder.decode(GlmOcrConfiguration.self, from: model)
+    // MLXVLM prefers the preprocessor file even when both files declare a processor.
+    let directory = URL(fileURLWithPath: modelDir)
+    let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
+    let processor = directory.appendingPathComponent("processor_config.json")
+    let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
+    let data = try Data(contentsOf: selected)
+    let base = try decoder.decode(BaseProcessorConfiguration.self, from: data)
+    guard base.processorClass == "Glm46VProcessor" else { return .textOnly }
+    _ = try decoder.decode(GlmOcrProcessorConfiguration.self, from: data)
+    return ModelCapabilities(text: true, vision: true, video: false)
   }
 
   private static func smolVLM2VideoSamplingFPS(

@@ -99,6 +99,35 @@ final class ModelCatalogCapabilitiesTests: XCTestCase {
     expect(capabilities()) == .textOnly
   }
 
+  func testGlmOcrUsesTheSelectedProcessorAndAdvertisesImagesOnly() throws {
+    func capabilities() -> ModelCapabilities {
+      ModelCatalog.inferModelCapabilities(
+        modelDir: tempDir.path, kind: .chat, fileManager: .default)
+    }
+    let model = glmOcrModel()
+    let processor = glmOcrProcessor()
+    let images = ModelCapabilities(text: true, vision: true, video: false)
+    try write(filename: "config.json", json: model)
+    try write(filename: "tokenizer_config.json", json: processor)
+    expect(capabilities()) == .textOnly
+    try write(filename: "processor_config.json", json: processor)
+    expect(capabilities()) == images
+    try write(
+      filename: "preprocessor_config.json",
+      json: processor.replacingOccurrences(of: "Glm46VProcessor", with: "Qwen2VLProcessor"))
+    expect(capabilities()) == .textOnly
+    try write(
+      filename: "preprocessor_config.json", json: #"{"processor_class":"Glm46VProcessor"}"#)
+    expect(capabilities()) == .textOnly
+    try write(filename: "preprocessor_config.json", json: processor)
+    expect(capabilities()) == images
+    try write(
+      filename: "config.json", json: model.replacingOccurrences(of: "glm_ocr", with: "glm4v"))
+    expect(capabilities()) == .textOnly
+    try write(filename: "config.json", json: #"{"model_type":"glm_ocr"}"#)
+    expect(capabilities()) == .textOnly
+  }
+
   func testEmbeddingKindRemainsTextOnlyEvenWithVideoMetadata() throws {
     try write(
       filename: "config.json",
@@ -166,6 +195,37 @@ final class ModelCatalogCapabilitiesTests: XCTestCase {
   private func write(filename: String, directory: URL? = nil, json: String) throws {
     let file = (directory ?? tempDir).appendingPathComponent(filename)
     try json.write(to: file, atomically: true, encoding: .utf8)
+  }
+
+  private func glmOcrModel() -> String {
+    """
+    {
+      "model_type": "glm_ocr",
+      "video_token_id": 59281,
+      "text_config": {
+        "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+        "vocab_size": 59392, "rope_parameters": {"mrope_section": [4, 2, 2]}
+      },
+      "vision_config": {
+        "depth": 2, "hidden_size": 32, "intermediate_size": 64, "num_heads": 2,
+        "patch_size": 14, "out_hidden_size": 64, "spatial_merge_size": 2,
+        "temporal_patch_size": 2
+      }
+    }
+    """
+  }
+
+  private func glmOcrProcessor() -> String {
+    """
+    {
+      "processor_class": "Glm46VProcessor",
+      "image_mean": [0.48145466, 0.4578275, 0.40821073],
+      "image_std": [0.26862954, 0.26130258, 0.27577711],
+      "merge_size": 2, "patch_size": 14, "temporal_patch_size": 2,
+      "size": {"shortest_edge": 12544, "longest_edge": 9633792}
+    }
+    """
   }
 
   private func qwen25VLConfig(videoToken: Bool) -> String {
