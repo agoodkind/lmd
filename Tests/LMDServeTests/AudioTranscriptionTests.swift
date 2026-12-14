@@ -35,7 +35,9 @@ final class AudioTranscriptionTests: XCTestCase {
     }
     let audio = Data([255, 0, 128]) + Data("\r\n--sound-alike\r\n".utf8)
     let body = upload([("model", "apple-speech"), ("language", "fr")], audio: audio)
-    let reply = try await AudioTranscription.handle(contentType: contentType, body: body) { input in
+    let request = try AudioTranscription.parse(contentType: contentType, body: body)
+    expect(request.streaming) == false
+    let reply = try await AudioTranscription.handle(request) { input in
       guard input.audio == audio, input.fileExtension == "wav", input.language == "fr",
         !input.diarize
       else {
@@ -50,7 +52,8 @@ final class AudioTranscriptionTests: XCTestCase {
 
   func testPlainTextWithoutLanguage() async throws {
     let body = upload([("model", "apple-speech"), ("response_format", "text")], audio: Data([1]))
-    let reply = try await AudioTranscription.handle(contentType: contentType, body: body) { input in
+    let request = try AudioTranscription.parse(contentType: contentType, body: body)
+    let reply = try await AudioTranscription.handle(request) { input in
       guard input.language == nil else {
         throw AudioTranscription.Failure.invalid("Unexpected language.")
       }
@@ -58,6 +61,32 @@ final class AudioTranscriptionTests: XCTestCase {
     }
     expect(reply.contentType) == "text/plain; charset=utf-8"
     expect(String(data: reply.body, encoding: .utf8)) == "Hello."
+  }
+
+  func testStreamFieldSelectsResponseWithoutChangingRecognitionInput() throws {
+    let fields = [("model", "apple-speech"), ("language", "en-US"), ("response_format", "text")]
+    let audio = Data([0, 255, 128])
+    let body = upload(fields, audio: audio)
+    let original = try AudioTranscription.parse(contentType: contentType, body: body)
+    for (value, streaming) in [("true", true), ("1", true), ("FALSE", false), ("0", false)] {
+      let data = upload(fields + [("stream", value)], audio: audio)
+      let request = try AudioTranscription.parse(contentType: contentType, body: data)
+      expect(request.streaming) == streaming
+      expect(request.input) == original.input
+    }
+  }
+
+  func testNonstreamingHandlerRejectsStreamingBeforeRecognition() async throws {
+    let body = upload([("model", "apple-speech"), ("stream", "true")], audio: Data([1]))
+    let request = try AudioTranscription.parse(contentType: contentType, body: body)
+    do {
+      _ = try await AudioTranscription.handle(request) { _ in
+        throw AudioTranscription.Failure.unavailable("Unexpected transcription request.")
+      }
+      fail("The nonstreaming handler accepted a streaming upload.")
+    } catch let failure as AudioTranscription.Failure {
+      guard case .invalid = failure else { throw failure }
+    }
   }
 
   func testDiarizedUploadRetainsVoiceLabelsWhenChannelsSwap() async throws {
@@ -91,7 +120,8 @@ final class AudioTranscriptionTests: XCTestCase {
       ("chunking_strategy", "auto"), ("stream", "false"),
     ]
     let body = upload(fields, audio: Data([1]))
-    let reply = try await AudioTranscription.handle(contentType: contentType, body: body) { input in
+    let request = try AudioTranscription.parse(contentType: contentType, body: body)
+    let reply = try await AudioTranscription.handle(request) { input in
       guard input.diarize else { throw AudioTranscription.Failure.invalid("Expected diarization.") }
       let bytes = try PropertyListEncoder().encode(MediaRecognition.Reply.diarized(transcript))
       return try PropertyListDecoder().decode(MediaRecognition.Reply.self, from: bytes)
@@ -107,7 +137,7 @@ final class AudioTranscriptionTests: XCTestCase {
     expect(decoded.segments.first?.type) == "transcript.text.segment"
   }
 
-  func testRejectsInvalidRequestsBeforeTranscription() async throws {
+  func testRejectsInvalidRequestsBeforeTranscription() throws {
     let model = ("model", "apple-speech")
     let audio = Data([1])
     let invalid = [
@@ -116,7 +146,12 @@ final class AudioTranscriptionTests: XCTestCase {
       upload([model], audio: Data()),
       upload([("model", "unknown")], audio: audio),
       upload([model, ("response_format", "verbose_json")], audio: audio),
+      upload([model, ("stream", "yes")], audio: audio),
+      upload([model, ("stream", "2")], audio: audio),
+      upload([model, ("stream", "1"), ("stream", "0")], audio: audio),
+      upload([model, ("stream", "true"), ("response_format", "srt")], audio: audio),
       upload([model, ("response_format", "diarized_json"), ("stream", "true")], audio: audio),
+      upload([model, ("response_format", "diarized_json"), ("stream", "1")], audio: audio),
       upload(
         [model, ("response_format", "diarized_json"), ("chunking_strategy", "manual")], audio: audio
       ),
@@ -125,9 +160,7 @@ final class AudioTranscriptionTests: XCTestCase {
     ]
     for body in invalid {
       do {
-        _ = try await AudioTranscription.handle(contentType: contentType, body: body) { _ in
-          throw AudioTranscription.Failure.unavailable("Unexpected transcription request.")
-        }
+        _ = try AudioTranscription.parse(contentType: contentType, body: body)
         fail("The parser accepted an invalid upload.")
       } catch let failure as AudioTranscription.Failure {
         guard case .invalid(let message) = failure else { throw failure }
@@ -138,9 +171,10 @@ final class AudioTranscriptionTests: XCTestCase {
 
   func testReportsMissingSpeechAssets() async throws {
     let body = upload([("model", "apple-speech")], audio: Data([1]))
+    let request = try AudioTranscription.parse(contentType: contentType, body: body)
     let missing = AudioTranscription.Failure.unavailable("Missing speech assets.")
     do {
-      _ = try await AudioTranscription.handle(contentType: contentType, body: body) { _ in
+      _ = try await AudioTranscription.handle(request) { _ in
         throw missing
       }
       fail("The request succeeded without speech assets.")

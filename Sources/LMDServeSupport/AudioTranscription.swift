@@ -17,11 +17,17 @@ public enum AudioTranscription {
   private static let formOverhead = 65_536
   public static let bodyLimit = fileLimit + formOverhead
 
-  public struct Input: Codable, Sendable {
+  public struct Input: Codable, Equatable, Sendable {
     public let audio: Data
     public let fileExtension: String
     public let language: String?
     public let diarize: Bool
+  }
+
+  public struct Upload: Sendable {
+    public let input: Input
+    public let streaming: Bool
+    let format: String
   }
 
   public struct Reply: Sendable {
@@ -35,11 +41,7 @@ public enum AudioTranscription {
     let text: String
   }
 
-  @preconcurrency public static func handle(
-    contentType: String?,
-    body: Data,
-    transcribe: @Sendable (Input) async throws -> MediaRecognition.Reply
-  ) async throws -> Reply {
+  public static func parse(contentType: String?, body: Data) throws -> Upload {
     guard body.count <= bodyLimit else { throw Failure.tooLarge }
     let upload = try MultipartAudio(contentType: contentType, body: body)
     guard upload.fields["model"] == model else {
@@ -57,8 +59,9 @@ public enum AudioTranscription {
     if let chunking = upload.fields["chunking_strategy"], !diarize || chunking != "auto" {
       throw Failure.invalid("Only diarized_json accepts chunking_strategy=auto.")
     }
-    if let stream = upload.fields["stream"], !["false", "0"].contains(stream.lowercased()) {
-      throw Failure.invalid("Apple Speech requires a nonstreaming request.")
+    let streaming = try parseStream(upload.fields["stream"])
+    guard !streaming || !diarize else {
+      throw Failure.invalid("Set stream to false for diarized_json.")
     }
     let input = Input(
       audio: file,
@@ -66,15 +69,37 @@ public enum AudioTranscription {
       language: upload.fields["language"],
       diarize: diarize
     )
-    log.debug("transcription.accepted bytes=\(file.count, privacy: .public)")
+    return Upload(input: input, streaming: streaming, format: format)
+  }
+
+  private static func parseStream(_ value: String?) throws -> Bool {
+    switch value?.lowercased() {
+    case nil, "false", "0":
+      return false
+    case "true", "1":
+      return true
+    default:
+      throw Failure.invalid("Set stream to true, false, 1 or 0.")
+    }
+  }
+
+  @preconcurrency public static func handle(
+    _ upload: Upload,
+    transcribe: @Sendable (Input) async throws -> MediaRecognition.Reply
+  ) async throws -> Reply {
+    guard !upload.streaming else {
+      throw Failure.invalid("Use the streaming handler for stream=true.")
+    }
+    let input = upload.input
+    log.debug("transcription.accepted bytes=\(input.audio.count, privacy: .public)")
     switch try await transcribe(input) {
-    case .text(let text) where !diarize:
-      if format == "text" {
+    case .text(let text) where !input.diarize:
+      if upload.format == "text" {
         return Reply(contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
       }
       return Reply(
         contentType: "application/json", body: try JSONEncoder().encode(Transcript(text: text)))
-    case .diarized(let transcript) where diarize:
+    case .diarized(let transcript) where input.diarize:
       return Reply(contentType: "application/json", body: try JSONEncoder().encode(transcript))
     case .rejected(let failure):
       throw failure

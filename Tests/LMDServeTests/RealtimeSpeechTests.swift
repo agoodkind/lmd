@@ -40,6 +40,20 @@ final class RealtimeSpeechTests: XCTestCase {
     expect(try transcript.receive(.delta("a"))).to(throwError())
   }
 
+  func testUploadedAudioCommitsSegmentsWithoutAReadyEvent() throws {
+    var transcript = RealtimeSpeech.Transcript(source: .upload)
+    let first = try transcript.receive(.delta("First"))
+    let second = try transcript.receive(.delta(" second."))
+    expect(first) == ["type": "transcript.text.delta", "delta": "First"]
+    expect(second) == ["type": "transcript.text.delta", "delta": " second."]
+    expect(try transcript.receive(.done)) == [
+      "type": "transcript.text.done", "text": "First second.",
+    ]
+    var rejected = RealtimeSpeech.Transcript(source: .upload)
+    let failure = MediaRecognition.Failure.invalid("Invalid recording.")
+    expect(try rejected.receive(.rejected(failure))).to(throwError(failure))
+  }
+
   func testCompletedTranscriptMatchesCommittedFragmentsExactly() throws {
     var transcript = RealtimeSpeech.Transcript()
     expect(try transcript.receive(.delta("early"))).to(throwError())
