@@ -12,9 +12,9 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 A clean preparation verified the archive and patch checksums and reproduced every intermediate tree. A second invocation of `make -f Tools/prepare-sources/prepare.mk prepare-sources` skipped preparation. Removing the generated MLX Swift LM package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-The SwiftLM test harness passed 411 selected tests at SwiftLM `5730e60` with SwiftLM patches through `0027` and MLX Swift LM patches through `0032`. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary. The HTTP verifier confirmed that all 25 protection tests, 25 prompt disk cache tests, three SpecPrefill tests and two normalized greedy tests ran without skips.
+The SwiftLM test harness passed 422 selected tests at SwiftLM `5730e60` with SwiftLM patches through `0032` and MLX Swift LM patches through `0034`. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary. The HTTP verifier confirmed that all 25 protection tests, 25 prompt disk cache tests, three SpecPrefill tests and two normalized greedy tests ran without skips.
 
-The Debug build at `5d62aa7` passed the lint gates. The LMD suite passed 712 tests and skipped 12. The three development tool tests passed. The unchanged build skipped compilation in 0.68 seconds. Ten isolated broker integration tests passed at `a74cf6b`, including model reloads, hub downloads and PDF recognition. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+The Debug build at `fb01c5f` passed the lint gates. The LMD suite passed 727 tests and skipped 12. The three development tool tests passed. The unchanged build at `5d62aa7` skipped compilation in 0.68 seconds. Nine isolated tests passed at `fb01c5f`, including 24 parallel requests, model reloads and PDF recognition. The isolated hub download test passed at `a74cf6b`. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
 Make built Debug in 359.65 seconds after MLX and SwiftLM patch changes. It rebuilt SwiftLM, Metal and seven NAX libraries. The next build skipped compilation in 0.80 seconds. The first Debug build in this checkout took 2,233.74 seconds with dependency setup and concurrent test work. Neither Debug run measures the cached Release job at `81f7358`.
 
@@ -22,7 +22,7 @@ The first PDF request timed out after 182 seconds. Two process samples showed Ap
 
 ### Inference checks
 
-MLX Swift LM passed 195 XCTest tests and 99 Swift Testing tests at `191bdfa` with patches through `0023`. With patches through `0032`, a targeted run passed 87 XCTest and 44 Swift Testing tests, including LoRA, normalized greedy selection, cache geometry and packed word comparisons against scalar indices. MLX Swift passed all eight protection tests on Metal. The test result verifier confirmed that all six protected suites ran without skips. A separate multi-token prediction run passed 86 tests and skipped the optional greedy verification benchmark. The benchmark passed separately with sequential and batched verification across block sizes 2, 4 and 8.
+MLX Swift LM passed 195 XCTest tests and 99 Swift Testing tests at `191bdfa` with patches through `0023`. With patches through `0034`, a targeted run passed 126 XCTest and 44 Swift Testing tests, including LoRA, normalized greedy selection, cache geometry and packed word comparisons against scalar indices. MLX Swift passed all eight protection tests on Metal. The test result verifier confirmed that all six protected suites ran without skips. A separate multi-token prediction run passed 86 tests and skipped the optional greedy verification benchmark. The benchmark passed separately with sequential and batched verification across block sizes 2, 4 and 8.
 
 The following checks used synthetic checkpoints or small fixtures on one M5 Max. Each row covers the stated behavior. The tests did not measure production Qwen4 throughput.
 
@@ -45,7 +45,8 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Memory | Tests covered output casts, layer casts, attention precision, patch merging and temporary allocations for one image. | Measure longer sessions, overlapping requests, expert stacks and prediction heads. |
 | Client behavior | An isolated broker served ten buffered and streaming requests across four APIs. Usage totals matched the server counts even when clients omitted usage events. | Compare long tool histories, token limits and trained model defaults. |
 | Command-line clients | Claude Code 2.1.346 and OpenCode 2.5.1 returned the requested letter from Qwen3.5 0.8B. OpenCode required an output cap and a shorter agent prompt. Codex 0.177.4+ag.14 completed a Responses turn after LMD combined its two leading developer messages. The model answered about the workspace and did not return the requested letter. | Verify instruction following and multi-turn tool calls with a trained coding model. |
-| Decisions | The broker scored a text predicate with a synthetic model. Adapter tests covered choices and ordered scores. | Verify dedicated heads, calibration and refusal behavior. |
+| Decisions | A synthetic Decision 3.0 checkpoint selected the second option in both orders, reported the probability of a true predicate and gave the middle score level the highest probability. A 64-token context rejected oversized prompts before scoring. The broker reported 1,181 input tokens and zero output tokens for all four questions together. | Verify trained decisions and generic chat refusal behavior. |
+| Clef and OpenJev | The broker scored four questions with each synthetic checkpoint and counted 917 input tokens for Clef and 633 for OpenJev. Both reported zero generated tokens. Clef chose the same label after a choice reversal with probability 0.9526. OpenJev selected the second choice in either order with probability 0.8808. With equal Clef scores, LMD selected the first label in request order. | Compare trained answers and multimodal requests. |
 | Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. At `5d62aa7` a WebSocket client streamed 77 chunks of 16 kHz mono PCM. Apple Speech returned one segment before the client sent stop. The two segments reproduced the expected sentences and matched the final reply. After a disconnect, the next session became ready in 713 ms. HTTP requests succeeded before, during and after the stream. | Verify live input with overlapping speakers. |
 | Uploaded recordings | The broker transcribed a 1,226,944-byte WAV of repeated synthetic speech. All ten streamed segments together matched the expected 419 characters and the nonstreaming response. Invalid audio and requests for streaming speaker labels returned HTTP 400 with explanations. | Verify cancellation during long recordings. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
@@ -78,6 +79,21 @@ A synthetic two-layer Qwen2 model with 512 hidden units used a 12,288-token cont
 Before the changes, the ordinary 128-token step reserved 61,952,994 bytes and peaked at 884,845,908 bytes. A diagnostic run with progress reporting waited for each chunk and peaked at 222,312,660 bytes. MLX now finishes each cache update before scheduling the next chunk and reuses eligible Metal buffers. LMD accounts for old and new history, a layer update and retained snapshots.
 
 A separate six-request sequence used one host for streamed, edited, protected and repeated prompts. Its peak of 179,256,784 bytes stayed within the 192,798,666-byte reservation.
+
+### Decision 3.0 reservations
+
+At `0c00e6f`, the broker reserved memory for the whole prompt and the largest set of buffers that Metal can retain between attention computations. The four-layer FP32 Qwen3.5 fixture had two consecutive recurrent layers followed by two full-attention layers. Each row used one fresh host and one choice question. The estimate uses the context limit. The error compares the reservation with the measured MLX peak for the actual prompt.
+
+| Context limit | Prompt tokens | Query window | Estimated bytes | Peak MLX bytes | Error |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 320 | 290 | 1 | 8,927,365 | 6,858,552 | 30.2% |
+| 320 | 290 | 512 | 19,692,101 | 13,613,028 | 44.7% |
+| 1,024 | 980 | 1 | 24,908,869 | 19,856,360 | 25.4% |
+| 1,024 | 980 | 512 | 42,699,845 | 24,472,404 | 74.5% |
+| 2,048 | 2,010 | 4 | 48,360,517 | 38,810,592 | 24.6% |
+| 4,096 | 4,030 | 512 | 164,240,453 | 133,863,948 | 22.7% |
+
+The first estimate for the 2,048-token context omitted overlapping projections and reserved 7,494,725 bytes. The highest observed peak across the original run and retries was 45,366,240 bytes. The revised estimate covered that peak and all six fresh-host measurements.
 
 ### Concurrent requests
 
@@ -209,9 +225,9 @@ The Swift factories select implementations by model type. A registration establi
 | Qwen3.8 | The factories recognize `qwen3_8` and `qwen3_8_moe`. SwiftLM selects text for Flash-Next's `qwen4_exp`. Complete Flash-Next vision support. |
 | Inkling and Bonsai | The vision factory recognizes `inkling2` and `inkling2_loop`. Both factories register `prism_hadamard_qwen35`. Verify Bonsai 2 and 2.5 variants independently. |
 | Embedding and ranking | LMD selects the embedding host for ModernBERT and XLM-RoBERTa encoders and the chat host for sequence classifiers. An isolated broker returned matching single and batched 16-element embeddings for synthetic ModernBERT, ModernBERT masked language model and XLM-RoBERTa checkpoints. Both synthetic classifiers ranked the expected document first, honored `top_n` and rejected unsupported instructions. Verify trained checkpoint quality. |
-| OCR | The vision factory registers `glm_ocr`. Verify prompts and stopping behavior. Add support for DeepSeek-OCR and DOTS-OCR. |
+| OCR | A synthetic GLM-OCR checkpoint returned `OK` without its user marker on three broker requests. The image-only and explicit recognition prompts both used 47 tokens. The custom prompt used 35. Verify trained OCR accuracy and add DeepSeek-OCR and DOTS-OCR. |
 | Additional architectures | The registries lack `flint`, `minimax_m3`, `minimax_m3_vl`, `deepseek_v4`, `deepseek_v41`, `glm5_next` and `mimo_v2`. |
-| Decisions | The broker uses a chat model to score options. Add dedicated Clef, OpenJev and Decision 3.0 scoring and refusal behavior. |
+| Decisions | The broker supports generic chat scoring and dedicated text scoring with Clef, OpenJev and Decision 3.0. Verify generic chat refusals and extend dedicated models to multimodal input. |
 
 ### Remaining implementation
 
