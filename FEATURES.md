@@ -444,6 +444,7 @@ The regular `lmd-serve` broker currently disables fan control. The standalone be
 | Layer partition planning | **WIP** |
 | Unequal worker memory budgets | **WIP** |
 | Distributed Llama inference | **WIP** |
+| Distributed Qwen2 inference with query, key and value biases | **WIP** |
 | Additional transformer and hybrid architectures | **WIP** |
 | Quantized distributed inference | **WIP** |
 | Distributed prompt processing with local decoding | **WIP** |

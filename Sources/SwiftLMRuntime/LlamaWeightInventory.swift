@@ -20,7 +20,7 @@ public struct LlamaWeightInventory: Sendable {
   private var weights: [String: Tensor] = [:]
 
   private struct Configuration: Decodable, Sendable {
-    let modelType: String
+    let modelType: PartitionArchitecture
     let numHiddenLayers: Int
     let tieWordEmbeddings: Bool
     let hiddenSize: Int64?
@@ -44,7 +44,7 @@ public struct LlamaWeightInventory: Sendable {
       guard let heads = numAttentionHeads, let kv = numKeyValueHeads else { return nil }
       guard heads > 0, kv > 0, hiddenSize > 0, hiddenSize.isMultiple(of: heads),
         heads.isMultiple(of: kv), headDim == nil || headDim == hiddenSize / heads
-      else { throw Invalid("Check the Llama attention head dimensions.") }
+      else { throw Invalid("Check the attention head dimensions.") }
       let grouped = path.hasSuffix(".k_proj") || path.hasSuffix(".v_proj")
       return [grouped ? hiddenSize / heads * kv : hiddenSize, hiddenSize]
     }
@@ -115,8 +115,8 @@ public struct LlamaWeightInventory: Sendable {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     model = try decoder.decode(Configuration.self, from: configuration)
     quantization = try LlamaQuantization(configuration: configuration)
-    guard model.modelType == "llama", model.numHiddenLayers > 0 else {
-      throw Invalid("Provide a Llama model with at least one decoder layer.")
+    guard model.numHiddenLayers > 0 else {
+      throw Invalid("Provide a checkpoint with at least one decoder layer.")
     }
   }
 
@@ -182,6 +182,19 @@ public struct LlamaWeightInventory: Sendable {
     guard let weight = weights[path + ".weight"] else {
       throw Invalid("Missing tensor \(path).weight.")
     }
+    let matrix = try matrixBytes(for: path, weight: weight)
+    let bias = weights[path + ".bias"]
+    guard model.modelType.requiresBias(for: path) else {
+      guard bias == nil else { throw Invalid("Unexpected bias for \(path).") }
+      return matrix
+    }
+    guard let bias, bias.dtype != "U32", let rows = weight.shape?.first, bias.shape == [rows] else {
+      throw Invalid("Provide a floating-point \(path).bias vector with one value per output.")
+    }
+    return try total([matrix, bias.byteCount()])
+  }
+
+  private func matrixBytes(for path: String, weight: Tensor) throws -> Int64 {
     let scales = weights[path + ".scales"]
     let biases = weights[path + ".biases"]
     let expected = try model.dimensions(path)

@@ -88,11 +88,13 @@ final class LlamaWeightInventoryTests: XCTestCase {
 extension LlamaWeightInventoryTests {
   private typealias Layout = [String: (dtype: String, shape: [Int])]
 
-  private func affineConfig(tied: Bool, key: String = "quantization") -> Data {
+  private func affineConfig(tied: Bool, key: String = "quantization", model: String = "llama")
+    -> Data
+  {
     Data(
       """
       {
-        "model_type":"llama", "num_hidden_layers":2, "tie_word_embeddings":\(tied),
+        "model_type":"\(model)", "num_hidden_layers":2, "tie_word_embeddings":\(tied),
         "hidden_size":32, "intermediate_size":32, "vocab_size":4,
         "num_attention_heads":2, "num_key_value_heads":1,
         "\(key)":{
@@ -177,6 +179,37 @@ extension LlamaWeightInventoryTests {
       layout, config: affineConfig(tied: false, key: "quantization_config"))
     let separate = try untied.request(peers: [.init(id: "one", availableBytes: 10_144)]).plan()
     expect(separate.assignments.first?.usedBytes) == 10_144
+  }
+
+  func testQwen2ChargesProjectionBiasesSeparatelyFromAffineBiases() throws {
+    let config = affineConfig(tied: true, model: "qwen2")
+    var layout = affineLayout()
+    for layer in 0...1 {
+      let prefix = "model.layers.\(layer).self_attn."
+      layout[prefix + "q_proj.bias"] = ("BF16", [32])
+      layout[prefix + "k_proj.bias"] = ("BF16", [16])
+      layout[prefix + "v_proj.bias"] = ("BF16", [16])
+    }
+    // Each layer adds 64 BF16 values to the existing affine matrices.
+    let measured = try inventory(layout, config: config)
+    let request = try measured.request(peers: [
+      .init(id: "first", availableBytes: 6_160), .init(id: "last", availableBytes: 4_304),
+    ])
+    expect(try request.plan().assignments.map(\.usedBytes)) == [6_160, 4_304]
+    let short = try measured.request(peers: [
+      .init(id: "first", availableBytes: 6_159), .init(id: "last", availableBytes: 4_304),
+    ])
+    expect(try short.plan()).to(throwError(LayerPartitionRequest.PlanningError.infeasible))
+    let peers = [LayerPartitionRequest.Peer(id: "one", availableBytes: .max)]
+    let llama = try inventory(layout, config: affineConfig(tied: true))
+    expect(try llama.request(peers: peers)).to(throwError())
+    let key = "model.layers.0.self_attn.k_proj.bias"
+    layout[key] = nil
+    let missing = try inventory(layout, config: config)
+    expect(try missing.request(peers: peers)).to(throwError())
+    layout[key] = ("BF16", [32])
+    let malformed = try inventory(layout, config: config)
+    expect(try malformed.request(peers: peers)).to(throwError())
   }
 
   func testIncompleteOrMismatchedAffineTensorsCannotProduceAPlan() throws {

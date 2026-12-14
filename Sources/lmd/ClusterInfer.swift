@@ -19,11 +19,12 @@ private let log = AppLogger.logger(category: "ClusterInfer")
 struct ClusterInfer: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "infer",
-    abstract: "Generate tokens with one persistent Llama worker per peer.",
+    abstract: "Generate Llama or Qwen2 tokens with one worker per peer.",
     discussion: """
       All workers use the coordinator's checkpoint. A worker runs locally unless
       --ssh selects it. Each remote Mac needs lmd on its SSH PATH. Use a bias-free
-      Llama checkpoint with SiLU, unscaled RoPE and floating-point or MLX affine weights.
+      Llama checkpoint or a Qwen2 checkpoint with query, key and value biases.
+      Both require SiLU, full attention, unscaled RoPE and floating-point or MLX affine weights.
 
       The default single step returns nextToken and logits. Longer runs return
       greedy token IDs and omit stop tokens from generatedTokens. Timings separate

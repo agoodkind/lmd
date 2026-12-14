@@ -12,6 +12,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+import SwiftLMCore
 
 private let log = AppLogger.logger(category: "LlamaPartition")
 
@@ -267,12 +268,12 @@ public struct LlamaPartition: Codable, Sendable {
       init(from decoder: Swift.Decoder) throws {
         let value = try decoder.singleValueContainer()
         if try value.decode(Bool.self) {
-          throw InvalidInput("Use a Llama checkpoint without bias or traditional RoPE.")
+          throw InvalidInput("Use full attention without MLP bias or traditional RoPE.")
         }
       }
     }
 
-    let modelType: String
+    let modelType: PartitionArchitecture
     let hiddenSize: Int
     let numHiddenLayers: Int
     let numAttentionHeads: Int
@@ -284,8 +285,9 @@ public struct LlamaPartition: Codable, Sendable {
     let rmsNormEps: Float
     let ropeTheta: Float
     let tieWordEmbeddings: Bool
-    let hiddenAct: String
-    let attentionBias: Disabled?
+    let hiddenAct: String?
+    let attentionBias: JSONValue?
+    let useSlidingWindow: Disabled?
     let mlpBias: Disabled?
     let ropeTraditional: Disabled?
     let ropeScaling: Unsupported?
@@ -295,9 +297,13 @@ public struct LlamaPartition: Codable, Sendable {
     var headWidth: Int { hiddenSize / numAttentionHeads }
 
     func validate() throws {
-      guard modelType == "llama", hiddenAct == "silu", ropeScaling == nil, ropeParameters == nil
+      let qwen = modelType == .qwen2
+      guard hiddenAct == "silu" || (qwen && hiddenAct == nil),
+        attentionBias == nil || attentionBias == .bool(qwen),
+        ropeScaling == nil, ropeParameters == nil
       else {
-        throw InvalidInput("Use a bias-free Llama model with SiLU and unscaled RoPE.")
+        throw InvalidInput(
+          "Use SiLU, unscaled RoPE and full attention. Only Qwen2 requires Q/K/V biases.")
       }
       let dimensions = [
         hiddenSize, numAttentionHeads, numKeyValueHeads, intermediateSize, vocabSize,
@@ -309,7 +315,7 @@ public struct LlamaPartition: Codable, Sendable {
         numAttentionHeads.isMultiple(of: numKeyValueHeads),
         headWidth.isMultiple(of: rotaryPairSize), headDim == nil || headDim == headWidth,
         rmsNormEps > 0, ropeTheta > 0
-      else { throw InvalidInput("Check the Llama dimensions, rms_norm_eps and rope_theta.") }
+      else { throw InvalidInput("Check the model dimensions, rms_norm_eps and rope_theta.") }
     }
   }
 
@@ -335,7 +341,10 @@ extension LlamaPartition {
     ) throws {
       self.config = config
       var reader = try LlamaPartitionWeights(
-        source: weights, configuration: configuration, budget: partition.availableBytes)
+        source: weights,
+        configuration: configuration,
+        architecture: config.modelType,
+        budget: partition.availableBytes)
       let width = config.hiddenSize
       let embeddingName = "model.embed_tokens"
       if partition.start == 0 {
