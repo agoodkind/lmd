@@ -12,7 +12,11 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 A clean preparation verified the archive and patch checksums and reproduced every intermediate tree. A second invocation of `make -f Tools/prepare-sources/prepare.mk prepare-sources` skipped preparation.
 
-The SwiftLM test harness passed 372 selected tests through the encoder reranking patch. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. The DFlash context limit patch requires a separate run.
+The SwiftLM test harness passed 374 selected tests after a clean archive replay. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary.
+
+The Debug build at `2c76306` passed the lint gates. The LMD suite passed 661 tests and skipped 16. Four video tests passed separately with one-frame and two-second clips. Ten integration tests passed against an isolated launchd broker with small checkpoints, including the PDF test after a retry. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+
+The first PDF request timed out after 182 seconds. Two process samples showed Apple Vision waiting for the Neural Engine compiler. A separate Chat Completions request returned both page labels in 132.93 seconds. The repeated test recognized both labels in Chat Completions, Messages and Responses in 3.59 seconds total. These measurements include rendering and HTTP. They do not isolate recognition time or demonstrate Neural Engine inference.
 
 ### Inference checks
 
