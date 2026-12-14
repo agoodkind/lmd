@@ -14,7 +14,7 @@ A clean preparation verified the archive and patch checksums and reproduced ever
 
 The SwiftLM test harness passed 411 selected tests at SwiftLM `5730e60` with SwiftLM patches through `0027` and MLX Swift LM patches through `0032`. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary. The HTTP verifier confirmed that all 25 protection tests, 25 prompt disk cache tests, three SpecPrefill tests and two normalized greedy tests ran without skips.
 
-The Debug build at `d995778` passed the lint gates. The LMD suite passed 698 tests and skipped 12. The three development tool tests passed. At `109ce31`, the unchanged build skipped compilation in 0.70 seconds. Ten isolated broker integration tests passed at `a74cf6b`, including model reloads, hub downloads and PDF recognition. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+The Debug build at `5d62aa7` passed the lint gates. The LMD suite passed 712 tests and skipped 12. The three development tool tests passed. The unchanged build skipped compilation in 0.68 seconds. Ten isolated broker integration tests passed at `a74cf6b`, including model reloads, hub downloads and PDF recognition. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
 Make built Debug in 359.65 seconds after MLX and SwiftLM patch changes. It rebuilt SwiftLM, Metal and seven NAX libraries. The next build skipped compilation in 0.80 seconds. The first Debug build in this checkout took 2,233.74 seconds with dependency setup and concurrent test work. Neither Debug run measures the cached Release job at `81f7358`.
 
@@ -46,7 +46,8 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Client behavior | An isolated broker served ten buffered and streaming requests across four APIs. Usage totals matched the server counts even when clients omitted usage events. | Compare long tool histories, token limits and trained model defaults. |
 | Command-line clients | Claude Code 2.1.346 and OpenCode 2.5.1 returned the requested letter from Qwen3.5 0.8B. OpenCode required an output cap and a shorter agent prompt. Codex 0.177.4+ag.14 completed a Responses turn after LMD combined its two leading developer messages. The model answered about the workspace and did not return the requested letter. | Verify instruction following and multi-turn tool calls with a trained coding model. |
 | Decisions | The broker scored a text predicate with a synthetic model. Adapter tests covered choices and ordered scores. | Verify dedicated heads, calibration and refusal behavior. |
-| Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. | Verify realtime transcription and audio processing. |
+| Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. At `5d62aa7` a WebSocket client streamed 77 chunks of 16 kHz mono PCM. Apple Speech returned one segment before the client sent stop. The two segments reproduced the expected sentences and matched the final reply. After a disconnect, the next session became ready in 713 ms. HTTP requests succeeded before, during and after the stream. | Verify live input with overlapping speakers. |
+| Uploaded recordings | The broker transcribed a 1,226,944-byte WAV of repeated synthetic speech. All ten streamed segments together matched the expected 419 characters and the nonstreaming response. Invalid audio and requests for streaming speaker labels returned HTTP 400 with explanations. | Verify cancellation during long recordings. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
 | Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
 
@@ -118,20 +119,24 @@ Both engines reported the expected token counts and zero cached prompt tokens fo
 
 At 4,096 tokens, the fourth prediction gave token 195 a score of 0.39916992 and token 119 a score of 0.39770508. SwiftLM chose 195. After oMLX subtracted the log of the sum of the exponentials in FP16, both scores rounded to -5.2773438 and oMLX chose 119. The same calculation in FP32 selected token 195.
 
-The 131,072-token trials generated 512 tokens per request. The power and memory readings cover the entire Mac. macOS reported nominal thermal conditions throughout all 96 trials. The engines generated different text in these trials.
+With `normalize_greedy`, all 900 request pairs matched oMLX on decoded text and token counts. LMD ran the single-request trials at `d995778`, paired requests at `fff2868` and `04c4f83`, and groups of four and eight at `5d62aa7`. The comparison reused the original oMLX trials. The later LMD builds include the batched attention optimization. The latency differences do not isolate normalization.
+
+The table compares 131,072-token prompts with 512 output tokens per request. The power and memory readings cover the entire Mac. macOS reported fair thermal conditions during the normalized LMD trial with four concurrent requests and nominal conditions for the other rows.
 
 | Engine | Requests at once | Median latency (ms) | 95th percentile (ms) | Median time to first text (ms) | Output tokens/s | Mean power (W) | Peak RAM (GiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| LMD | 1 | 4615.4 | 4915.6 | 3324.5 | 109.5 | 45.4 | 75.4 |
+| LMD raw | 1 | 4615.4 | 4915.6 | 3324.5 | 109.5 | 45.4 | 75.4 |
+| LMD normalized | 1 | 4607.9 | 4692.8 | 3336.4 | 111.5 | 54.5 | 78.2 |
 | oMLX | 1 | 4207.6 | 4260.5 | 3747.1 | 121.8 | 55.5 | 77.3 |
-| LMD | 2 | 33878.3 | 35914.4 | 20282.3 | 30.1 | 25.6 | 80.2 |
+| LMD raw | 2 | 33878.3 | 35914.4 | 20282.3 | 30.1 | 25.6 | 80.2 |
+| LMD normalized | 2 | 7379.1 | 7576.1 | 4715.6 | 139.4 | 52.8 | 82.4 |
 | oMLX | 2 | 7385.9 | 7588.6 | 5037.9 | 136.3 | 64.7 | 95.5 |
-| LMD | 4 | 35685.9 | 36164.6 | 20189.0 | 57.4 | 45.9 | 87.5 |
+| LMD raw | 4 | 35685.9 | 36164.6 | 20189.0 | 57.4 | 45.9 | 87.5 |
+| LMD normalized | 4 | 11295.0 | 11418.4 | 7363.7 | 181.1 | 65.6 | 88.8 |
 | oMLX | 4 | 10572.8 | 10723.1 | 9557.1 | 192.9 | 70.8 | 97.4 |
-| LMD | 8 | 51429.7 | 53813.7 | 33223.2 | 80.8 | 34.1 | 98.2 |
+| LMD raw | 8 | 51429.7 | 53813.7 | 33223.2 | 80.8 | 34.1 | 98.2 |
+| LMD normalized | 8 | 25414.5 | 27700.0 | 19533.7 | 157.0 | 61.4 | 98.6 |
 | oMLX | 8 | 17844.0 | 18180.2 | 16018.4 | 230.2 | 80.4 | 99.9 |
-
-At `d995778`, all 60 single-request pairs matched decoded text and token counts when LMD used `normalize_greedy`. This comparison reused the oMLX runs for all six prompt lengths and both output lengths. It excluded three initial LMD trials that overlapped with other inference and repeated those trials.
 
 ### Attention masks in concurrent requests
 
@@ -215,7 +220,7 @@ The Swift factories select implementations by model type. A registration establi
 | Decoding | Compare trained draft models, extend sparse prefill to hybrid models and add vision speculation, and measure rollback and sampling costs. |
 | Storage | Extend expert streaming to GGUF, verify conversion quality, complete cache precision controls and measure physical SSD writes. |
 | Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Measure sustained contention and extend suspension to generation outside these batches. |
-| Media | Verify overlapping speakers, long documents and sustained cancellation. Add realtime audio processing. |
+| Media | Verify overlapping speakers, longer PDFs and sustained cancellation. |
 | Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
 
 The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
