@@ -175,7 +175,9 @@ To apply a low-rank adaptation (LoRA) to the language model, run `lmd load "$MOD
 
 Check `chat.adapter_digest` for the revision. The broker includes the configuration and weight contents in the digest. Unload the model before changing adapters. Saved prompts require a matching revision.
 
-To read selected Qwen4 MoE experts from SSD, run `lmd load "$MODEL" --stream-experts --language-only --echo-load-config`. Use a local safetensors checkpoint that stacks the gate, up and down projections by expert. Select one generation slot and omit speculation, preemption, Core ML and TurboQuant. Check `memory_estimate.expert_streaming` for the expert cache and workspace budgets. The broker keeps shared weights in memory.
+To read selected experts from SSD, run `lmd load "$MODEL" --stream-experts --language-only --echo-load-config`. Choose a Qwen4 or Qwen3.5 MoE GGUF checkpoint, or Qwen4 MoE safetensors that stack the gate, up and down projections by expert. For split GGUF checkpoints, use the first shard as the model ID.
+
+Use one generation slot and omit speculation, preemption, Core ML and TurboQuant. Check `memory_estimate.expert_streaming` for the file bytes, expert cache and temporary memory budget. SwiftLM keeps the shared weights in memory. If a shard changes during inference, reload the model before retrying.
 
 For a Qwen3.5 GGUF or MLX checkpoint with an embedded prediction head, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. GGUF requires an embedded head.
 

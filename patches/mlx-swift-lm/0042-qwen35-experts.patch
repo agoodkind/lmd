@@ -1,0 +1,291 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -643,22 +643,28 @@
+     let numExperts: Int
+     let topK: Int
++    private let layerIdx: Int
++    private let streaming: Qwen4ExpertStreaming?
+
+     @ModuleInfo(key: "gate") var gate: Linear
+-    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
++    @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU?
+
+     @ModuleInfo(key: "shared_expert") var sharedExpert: Qwen3NextMLP
+     @ModuleInfo(key: "shared_expert_gate") var sharedExpertGate: Linear
+
+-    init(_ args: Qwen35TextConfiguration) {
++    init(_ args: Qwen35TextConfiguration, layerIdx: Int, streaming: Qwen4ExpertStreaming?) {
+         self.normTopkProb = args.normTopkProb
+         self.numExperts = args.numExperts
+         self.topK = args.numExpertsPerTok
++        self.layerIdx = layerIdx
++        self.streaming = streaming
+
+         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
+-        _switchMLP.wrappedValue = SwitchGLU(
+-            inputDims: args.hiddenSize,
+-            hiddenDims: args.moeIntermediateSize,
+-            numExperts: args.numExperts
+-        )
++        if streaming == nil {
++            _switchMLP.wrappedValue = SwitchGLU(
++                inputDims: args.hiddenSize,
++                hiddenDims: args.moeIntermediateSize,
++                numExperts: args.numExperts
++            )
++        }
+
+         _sharedExpert.wrappedValue = Qwen3NextMLP(
+@@ -670,4 +676,6 @@
+
+     func callAsFunction(_ x: MLXArray) -> MLXArray {
++        guard streaming == nil else { return forward(x) }
++
+         // Decode (S == 1) runs through a compiled trace: fusion merges the
+         // elementwise chains into fewer kernels, bit-identically. Prefill
+@@ -694,11 +702,16 @@
+             gates, k: topK, normalize: normTopkProb)
+
+-        let tokenCount = x.size / x.dim(-1)
+-        let flatX = x.reshaped(tokenCount, x.dim(-1))
+-        let flatIndices = inds.reshaped(tokenCount, topK)
+-        let flatScores = scores.reshaped(tokenCount, topK)
+-        let combined = switchMLP.callAndWeightedReduce(
+-            flatX, flatIndices, weights: flatScores, fuseSortedReduction: true
+-        ).reshaped(x.shape)
++        let combined: MLXArray
++        if let streaming {
++            combined = streaming.reduce(x, indices: inds, weights: scores, layer: layerIdx)
++        } else {
++            let tokenCount = x.size / x.dim(-1)
++            let flatX = x.reshaped(tokenCount, x.dim(-1))
++            let flatIndices = inds.reshaped(tokenCount, topK)
++            let flatScores = scores.reshaped(tokenCount, topK)
++            combined = switchMLP!.callAndWeightedReduce(
++                flatX, flatIndices, weights: flatScores, fuseSortedReduction: true
++            ).reshaped(x.shape)
++        }
+
+         var sharedY = sharedExpert(x)
+@@ -713,4 +726,5 @@
+ final class Qwen35DecoderLayer: Module {
+     let isLinear: Bool
++    private let streamsExperts: Bool
+
+     @ModuleInfo(key: "self_attn") var selfAttn: Qwen35Attention?
+@@ -722,5 +736,9 @@
+     @ModuleInfo(key: "mlp") var mlp: Module
+
+-    init(_ args: Qwen35TextConfiguration, layerIdx: Int, forceFullAttention: Bool = false) {
++    init(
++        _ args: Qwen35TextConfiguration, layerIdx: Int, forceFullAttention: Bool = false,
++        streaming: Qwen4ExpertStreaming? = nil
++    ) {
++        self.streamsExperts = streaming != nil
+         self.isLinear =
+             forceFullAttention
+@@ -734,5 +752,6 @@
+
+         if args.numExperts > 0 {
+-            _mlp.wrappedValue = Qwen35SparseMoeBlock(args)
++            _mlp.wrappedValue = Qwen35SparseMoeBlock(
++                args, layerIdx: layerIdx, streaming: streaming)
+         } else {
+             _mlp.wrappedValue = Qwen3NextMLP(
+@@ -765,5 +784,5 @@
+         // (two for full attention, split at the KV write). Everything else
+         // takes the general body below.
+-        if x.dim(1) == 1, ssmMask == nil {
++        if !streamsExperts, x.dim(1) == 1, ssmMask == nil {
+             if isLinear, let mambaCache = cache as? MambaCache {
+                 return decodeLinearLayer(x, cache: mambaCache)
+@@ -913,7 +932,9 @@
+     let ssmIdx: Int?
+     let faIdx: Int?
++    let expertStreaming: Qwen4ExpertStreaming?
+
+-    init(_ args: Qwen35TextConfiguration) {
++    init(_ args: Qwen35TextConfiguration, streaming: Qwen4ExpertStreaming?) {
+         precondition(args.vocabularySize > 0)
++        self.expertStreaming = streaming
+
+         _embedTokens.wrappedValue = Embedding(
+@@ -923,5 +944,5 @@
+
+         let layers = (0 ..< args.hiddenLayers).map { layerIdx in
+-            Qwen35DecoderLayer(args, layerIdx: layerIdx)
++            Qwen35DecoderLayer(args, layerIdx: layerIdx, streaming: streaming)
+         }
+         self.layers = layers
+@@ -988,10 +1009,11 @@
+         checkpointAfter: Int? = nil
+     ) -> MLXArray {
+-        if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
++        // Streamed layers read the router's selected IDs on the CPU at every step.
++        if expertStreaming == nil, applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
+             let step = decodeStep(inputs, caches)
+         {
+             return step
+         }
+-        if applyFinalNorm, let caches = cache,
++        if expertStreaming == nil, applyFinalNorm, let caches = cache,
+             let step = verifyStep(inputs, caches, checkpointAfter: checkpointAfter)
+         {
+@@ -1340,9 +1362,13 @@
+     @ModuleInfo(key: "lm_head") public var lmHead: Linear?
+
+-    public init(_ args: Qwen35TextConfiguration) {
++    public convenience init(_ args: Qwen35TextConfiguration) {
++        self.init(args, streaming: nil)
++    }
++
++    init(_ args: Qwen35TextConfiguration, streaming: Qwen4ExpertStreaming?) {
+         self.configuration = args
+         self.vocabularySize = args.vocabularySize
+         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
+-        self.model = Qwen35TextModelInner(args)
++        self.model = Qwen35TextModelInner(args, streaming: streaming)
+
+         if !args.tieWordEmbeddings {
+@@ -1550,4 +1576,5 @@
+     /// The text backbone's geometry.
+     public var configuration: Qwen35TextConfiguration { languageModel.configuration }
++    public var expertStreaming: Qwen4ExpertStreaming? { languageModel.model.expertStreaming }
+
+     public init(_ args: Qwen35Configuration) {
+@@ -1558,4 +1585,11 @@
+     }
+
++    package init(_ args: Qwen35Configuration, streaming: Qwen4ExpertStreaming) {
++        let textModel = Qwen35TextModel(args.textConfig, streaming: streaming)
++        self.vocabularySize = textModel.vocabularySize
++        self.kvHeads = textModel.kvHeads
++        _languageModel.wrappedValue = textModel
++    }
++
+     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+         languageModel(inputs, cache: cache)
+@@ -1603,4 +1637,21 @@
+ }
+
++extension Qwen35Model: CheckedExpertModel {
++    package var streamsExperts: Bool { expertStreaming != nil }
++    package var expertReadFailed: Bool {
++        guard let expertStreaming else { return false }
++        return Task.isCancelled || expertStreaming.failed
++    }
++    package func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
++
++    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
++        try checkExpertReads()
++        let output = callAsFunction(tokens, cache: cache)
++        try checkExpertReads()
++        try checkedEval(output)
++        return output
++    }
++}
++
+ extension Qwen35Model: LoRAModel {
+     public var loraLayers: [Module] {
+diff --git a/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift b/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift
+--- a/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift
++++ b/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift
+@@ -38,5 +38,5 @@
+     func testQuantizedPrefillMatchesEstablishedPathExactly() throws {
+         MLXRandom.seed(31)
+-        let block = Qwen35SparseMoeBlock(try configuration())
++        let block = Qwen35SparseMoeBlock(try configuration(), layerIdx: 0, streaming: nil)
+         quantize(model: block, groupSize: 32, bits: 4)
+         let input = MLXRandom.normal([1, 19, 64]).asType(.bfloat16)
+@@ -46,5 +46,6 @@
+         let (indices, scores) = moeRouterTopK(
+             gates, k: block.topK, normalize: block.normTopkProb)
+-        let expertOutput = weightedExpertSum(block.switchMLP(input, indices), scores)
++        let resident = try XCTUnwrap(block.switchMLP)
++        let expertOutput = weightedExpertSum(resident(input, indices), scores)
+         let sharedOutput = sigmoid(block.sharedExpertGate(input)) * block.sharedExpert(input)
+         let expected = expertOutput + sharedOutput
+@@ -54,3 +55,82 @@
+         XCTAssertTrue(allClose(actual, expected, rtol: 0, atol: 0).item(Bool.self))
+     }
++
++    func testStreamedExpertsMatchResidentRoutingAndContinuation() throws {
++        let fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen35(moe: true), merged: false)
++        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gguf")
++        defer { try? FileManager.default.removeItem(at: file) }
++        try fixture.encode().write(to: file)
++        let residentCheckpoint = try GGUFCheckpoint(url: file)
++        for normalize in [false, true] {
++            let checkpoint = try GGUFCheckpoint(url: file, streamExperts: true)
++            let store = try XCTUnwrap(checkpoint.expertStreaming)
++            var config = try JSONDecoder().decode(
++                Qwen35Configuration.self, from: checkpoint.configuration)
++            config.textConfig.normTopkProb = normalize
++            let resident = Qwen35MoEModel(config)
++            let target = Qwen35MoEModel(config, streaming: store)
++            try residentCheckpoint.load(into: resident)
++            try checkpoint.load(into: target)
++            XCTAssertNil(resident.expertStreaming)
++            XCTAssertTrue(target.expertStreaming === store)
++            XCTAssertEqual(store.metrics().bytesRead, 0)
++            XCTAssertFalse(target.modules().contains { $0 is SwitchGLU })
++
++            let reference = try resident.newCache(parameters: nil)
++            let cache = try target.newCache(parameters: nil)
++            func compare(_ ids: [Int]) throws {
++                let tokens = MLXArray(ids, [1, ids.count])
++                let expected = try resident.checkedForward(tokens, cache: reference)
++                let actual = try target.checkedForward(tokens, cache: cache)
++                XCTAssertEqual(actual.shape, expected.shape)
++                XCTAssertEqual(
++                    abs(actual - expected).max().item(Float.self), 0,
++                    "norm_topk_prob=\(normalize), tokens=\(ids)")
++                XCTAssertEqual(
++                    argMax(actual, axis: -1).asArray(Int32.self),
++                    argMax(expected, axis: -1).asArray(Int32.self))
++            }
++            try compare([1, 2, 8, 4, 6, 3, 7])
++            try compare([9])
++            let inner = target.languageModel.model
++            let proposals = MLXArray([2, 3, 5], [1, 3])
++            let expected = resident.languageModel.model.forward(
++                proposals, cache: reference, applyFinalNorm: true, checkpointAfter: 1)
++            let actual = inner.forward(
++                proposals, cache: cache, applyFinalNorm: true, checkpointAfter: 1)
++            try store.throwIfFailed()
++            XCTAssertEqual(
++                abs(actual - expected).max().item(Float.self), 0,
++                "norm_topk_prob=\(normalize), verification")
++            for layer in reference + cache {
++                if let recurrent = layer as? MambaCache {
++                    XCTAssertTrue(recurrent.restoreSpeculativeCheckpoint())
++                } else {
++                    XCTAssertEqual(layer.trim(2), 2)
++                }
++            }
++            try compare([11])
++            XCTAssertGreaterThan(resident.languageModel.model.compiledDecodeSegmentCount, 0)
++            XCTAssertGreaterThan(resident.languageModel.model.compiledVerifySegmentCount, 0)
++            XCTAssertEqual(inner.compiledDecodeSegmentCount, 0)
++            XCTAssertEqual(inner.compiledVerifySegmentCount, 0)
++            let metrics = store.metrics()
++            XCTAssertGreaterThan(metrics.bytesRead, 0)
++            XCTAssertGreaterThan(metrics.evictions, 0)
++            XCTAssertLessThanOrEqual(metrics.peakResidentBytes, store.reservation.cacheLimitBytes)
++
++            // An invalid route must stop generation before the next token changes the cache.
++            let offsets = cache.map(\.offset)
++            _ = store.reduce(
++                MLXArray.zeros([1, 1, 16]), indices: MLXArray([0, 4], [1, 1, 2]),
++                weights: MLXArray.ones([1, 1, 2]), layer: 0)
++            XCTAssertTrue(target.expertReadFailed)
++            XCTAssertThrowsError(try target.checkedForward(MLXArray([1], [1, 1]), cache: cache)) {
++                guard case Qwen4ExpertError.invalid = $0 else {
++                    return XCTFail("Expected an invalid expert route, got \($0)")
++                }
++            }
++            XCTAssertEqual(cache.map(\.offset), offsets)
++        }
++    }
+ }

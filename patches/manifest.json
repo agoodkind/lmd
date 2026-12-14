@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "f9c94b77bf797e937da2b42d71b103254be296a0",
+        "expected_tree": "1171c65d90ebab69a488ee8cd2f9811e29bb938e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "2084657788680394b03eed952f93f35ea665e98f",
+      "expected_tree": "e32dd0600651f9d6a18dc79bddfd2836ced487ea",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -255,6 +255,41 @@
           "path": "mlx-swift-lm/0040-attention-integrity.patch",
           "sha256": "013d70c9c06ba9130a1732022509859993da2a3f67d5b2effdabe33fe023a64b",
           "expected_tree": "2084657788680394b03eed952f93f35ea665e98f"
+        },
+        {
+          "path": "mlx-swift-lm/0041-gguf-experts.patch",
+          "sha256": "d1987d29f18669c237623f1dbce3b773d8c2e0a055f8fe745c108bf546231944",
+          "expected_tree": "62b6532ca19d4e189b951854d6ade129621ba07f"
+        },
+        {
+          "path": "mlx-swift-lm/0042-qwen35-experts.patch",
+          "sha256": "8ed257ab1ec565afadb68089d7f0a466d974fb55dfd3dc8a01e648c13fa31c15",
+          "expected_tree": "34d659617ef464d87b7940de706c8902143a28e1"
+        },
+        {
+          "path": "mlx-swift-lm/0043-gguf-embedding-precision.patch",
+          "sha256": "c2bf635bf32aff572d638b987af570896246261ed12974836409168688b025de",
+          "expected_tree": "5f07c9f47ac0fd99f255c5ef885e1ce606288e0e"
+        },
+        {
+          "path": "mlx-swift-lm/0044-gguf-source-revision.patch",
+          "sha256": "3a67a3f463f88bfc6694043958ba0307d602e4c56e7a4486bda6640e588c99c2",
+          "expected_tree": "25f4d55ebc2ba3c8a3834680ba3e028f377a41e2"
+        },
+        {
+          "path": "mlx-swift-lm/0045-expert-buffer-reuse.patch",
+          "sha256": "fd9eb124d8b21fba43685302be96465374d98aa4df0f275c11ccf813e1491236",
+          "expected_tree": "fa460ae023620c4452ac31343f90580514f3bc2e"
+        },
+        {
+          "path": "mlx-swift-lm/0046-qwen4-router-cast.patch",
+          "sha256": "b20f8f457a5e42833bd758cb4858dfc8360704432faaf0db15464d51235ace74",
+          "expected_tree": "e86d6b78af30be7fb2680cb437922692f1b471b8"
+        },
+        {
+          "path": "mlx-swift-lm/0047-gguf-cancel.patch",
+          "sha256": "a77a7cce84b1d77579fbb060bd8d88facefdc907e0211de87a91b1acb46f49a9",
+          "expected_tree": "e32dd0600651f9d6a18dc79bddfd2836ced487ea"
         }
       ],
       "profiles": []
@@ -269,12 +304,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "cfde50d10fdad1d53a6f45f466147a5da96377ad",
+        "expected_tree": "f4a3f60d27f5d8ce3bd8068787d1ec005ce79e80",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "d03e00a8ac9a628b39bff5bae0be5e57e7c2ff51",
+      "expected_tree": "4b070dc079436640b58884fd0760c570932d9637",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -485,6 +520,11 @@
           "path": "SwiftLM/0042-prompt-reuse.patch",
           "sha256": "92778fe86f81f0838a3dc1e7c70d05647df86429a2df81af7e284d3696e80acb",
           "expected_tree": "d03e00a8ac9a628b39bff5bae0be5e57e7c2ff51"
+        },
+        {
+          "path": "SwiftLM/0043-gguf-experts.patch",
+          "sha256": "c151e54a624718f5e786df6d337460d1bc8ad633ee0108960f93bb600e478c2f",
+          "expected_tree": "4b070dc079436640b58884fd0760c570932d9637"
         }
       ],
       "profiles": []

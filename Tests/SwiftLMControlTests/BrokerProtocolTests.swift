@@ -274,7 +274,9 @@ extension BrokerProtocolTests {
       expect(try resolve(selection, for: target)).to(throwError())
     }
     let gguf = ModelDescriptor(id: "file", displayName: "file", path: "/file.gguf", sizeBytes: 128)
-    expect(try resolve(options, for: gguf)).to(throwError())
+    let fileConfig = try resolve(options, for: gguf)
+    let flags = ["--no-vision", "--stream-experts"]
+    expect(fileConfig.chat?.swiftLMArguments(for: gguf.path)) == flags
     let vision = ModelDescriptor(
       id: "vision",
       displayName: "vision",

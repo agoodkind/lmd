@@ -222,10 +222,6 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     throws
   {
     guard options.streamExperts else { return }
-    guard !target.path.lowercased().hasSuffix(".gguf") else {
-      throw BrokerError(
-        kind: .invalidRequest, message: "Expert streaming requires a Qwen4 safetensors checkpoint.")
-    }
     guard !target.capabilities.vision || options.languageOnly else {
       throw BrokerError(
         kind: .invalidRequest, message: "Use language_only to stream experts from a vision model.")

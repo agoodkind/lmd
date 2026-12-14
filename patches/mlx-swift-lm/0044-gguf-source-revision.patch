@@ -1,0 +1,207 @@
+diff --git a/Libraries/MLXLLM/GGUFArchive.swift b/Libraries/MLXLLM/GGUFArchive.swift
+--- a/Libraries/MLXLLM/GGUFArchive.swift
++++ b/Libraries/MLXLLM/GGUFArchive.swift
+@@ -163,19 +163,19 @@
+
+     private mutating func append(url: URL, index: Int) throws {
+         try Task.checkCancellation()
+-        let handle: FileHandle?
++        let shard: GGUFExpertShard?
+         let data: Data
+         if streamExperts {
+             // Parse the shard and read its experts through the same open file.
+-            let file = try FileHandle(forReadingFrom: url)
+-            guard let size = Int(exactly: try file.seekToEnd()), size > 0,
+-                let address = mmap(nil, size, PROT_READ, MAP_PRIVATE, file.fileDescriptor, 0),
++            let file = try GGUFExpertShard(url: url)
++            let size = file.size
++            guard let address = mmap(nil, size, PROT_READ, MAP_PRIVATE, file.handle.fileDescriptor, 0),
+                 address != MAP_FAILED
+             else { throw GGUFError("Cannot map GGUF shard \(url.lastPathComponent).") }
+-            handle = file
++            shard = file
+             data = Data(bytesNoCopy: address, count: size, deallocator: .unmap)
+         } else {
+-            handle = nil
++            shard = nil
+             data = try Data(contentsOf: url, options: .alwaysMapped)
+         }
+         try data.withUnsafeBytes { bytes in
+@@ -240,8 +240,8 @@
+                     length <= data.count - reader.offset - offset
+                 else { throw GGUFError("Invalid or duplicate tensor \(name).") }
+                 let start = reader.offset + offset
+-                if let handle, name.hasSuffix("_exps.weight") {
+-                    let span = GGUFExpertSpan(handle: handle, name: name, start: start, count: length)
++                if let shard, name.hasSuffix("_exps.weight") {
++                    let span = GGUFExpertSpan(shard: shard, name: name, start: start, count: length)
+                     tensors[name] = Tensor(shape: shape, storage: storage, data: Data(), expertSpan: span)
+                 } else {
+                     tensors[name] = Tensor(
+@@ -250,5 +250,6 @@
+                 previousEnd = offset + length
+             }
+         }
++        try shard?.validate()
+     }
+ }
+diff --git a/Libraries/MLXLLM/GGUFExpertLayout.swift b/Libraries/MLXLLM/GGUFExpertLayout.swift
+--- a/Libraries/MLXLLM/GGUFExpertLayout.swift
++++ b/Libraries/MLXLLM/GGUFExpertLayout.swift
+@@ -7,10 +7,54 @@
+
+ import Darwin
+ import Foundation
++import os
+
++/// Validate the same open file before and after decoding a group of expert projections.
++final class GGUFExpertShard: Sendable {
++    let handle: FileHandle
++    let size: Int
++    private let revision: OSAllocatedUnfairLock<stat>
++
++    init(url: URL) throws {
++        let file = try FileHandle(forReadingFrom: url)
++        let initial = try Self.status(file)
++        guard let length = Int(exactly: initial.st_size), length > 0 else {
++            throw GGUFError("Invalid GGUF expert shard size.")
++        }
++        handle = file
++        size = length
++        revision = OSAllocatedUnfairLock(initialState: initial)
++    }
++
++    private static func status(_ handle: FileHandle) throws -> stat {
++        var status = stat()
++        guard fstat(handle.fileDescriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
++            throw Qwen4ExpertError.read("Cannot inspect the open GGUF expert shard.")
++        }
++        return status
++    }
++
++    func validate() throws {
++        let current = try Self.status(handle)
++        try revision.withLock { previous in
++            guard previous.st_dev == current.st_dev, previous.st_ino == current.st_ino,
++                previous.st_size == current.st_size,
++                previous.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
++                previous.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec,
++                current.st_nlink < previous.st_nlink
++                    || (previous.st_ctimespec.tv_sec == current.st_ctimespec.tv_sec
++                        && previous.st_ctimespec.tv_nsec == current.st_ctimespec.tv_nsec)
++            else { throw Qwen4ExpertError.read("The GGUF expert shard changed. Reload the model.") }
++            // Atomic replacement removes a link to the open file. Record its new change time
++            // to detect subsequent writes even when a writer restores the modification time.
++            previous = current
++        }
++    }
++}
++
+ /// The archive bounds each span against its shard before constructing the expert layout.
+ struct GGUFExpertSpan: Sendable {
+-    let handle: FileHandle
++    let shard: GGUFExpertShard
+     let name: String
+     let start: Int
+     let count: Int
+@@ -95,6 +139,15 @@
+     let up: GGUFExpertProjection
+     let down: GGUFExpertProjection
+
++    func validateSources() throws {
++        let gateFile = gate.span.shard
++        let upFile = up.span.shard
++        let downFile = down.span.shard
++        try gateFile.validate()
++        if upFile !== gateFile { try upFile.validate() }
++        if downFile !== gateFile && downFile !== upFile { try downFile.validate() }
++    }
++
+     init(
+         gate: GGUFArchive.Tensor, up: GGUFArchive.Tensor, down: GGUFArchive.Tensor,
+         fused: Bool, hidden: Int, width: Int
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+@@ -172,7 +172,7 @@
+
+     private func projection(_ spec: GGUFExpertProjection, expert: Int) throws -> Projection {
+         let data = try read(
+-            spec.span.handle, name: spec.span.name, start: spec.offset(expert), count: spec.bytes)
++            spec.span.shard.handle, name: spec.span.name, start: spec.offset(expert), count: spec.bytes)
+         try Task.checkCancellation()
+         let tensor = GGUFArchive.Tensor(shape: spec.shape, storage: spec.storage, data: data)
+         var weights = [String: MLXArray]()
+@@ -218,9 +218,11 @@
+                 expert: expert, gate: projection(spec.gate, expert: expert),
+                 up: projection(spec.up, expert: expert), down: projection(spec.down, expert: expert))
+         case .gguf(let spec):
++            try spec.validateSources()
+             entry = try Entry(
+                 expert: expert, gate: projection(spec.gate, expert: expert),
+                 up: projection(spec.up, expert: expert), down: projection(spec.down, expert: expert))
++            try spec.validateSources()
+         }
+         try Task.checkCancellation()
+         let bytes = entry.bytes
+diff --git a/Tests/MLXLMTests/GGUFExpertStreamingTests.swift b/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
+--- a/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
++++ b/Tests/MLXLMTests/GGUFExpertStreamingTests.swift
+@@ -5,6 +5,7 @@
+ //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
+ //
+
++import Darwin
+ import Foundation
+ import MLX
+ import MLXHuggingFace
+@@ -169,6 +170,49 @@
+         XCTAssertLessThanOrEqual(stream.metrics().peakResidentBytes, stream.reservation.cacheLimitBytes)
+     }
+
++    func testInPlaceExpertOverwriteAfterHitsRejectsTheNextMiss() throws {
++        let fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen4(), merged: true)
++        let original = fixture.encode()
++        for nanoseconds in [250_001_000, 250_000_000] {
++            let url = try file()
++            try original.write(to: url)
++            let writer = try FileHandle(forWritingTo: url)
++            defer { try? writer.close() }
++            func setTime(_ fraction: Int) throws {
++                let time = timespec(tv_sec: 1_700_000_000, tv_nsec: fraction)
++                guard futimens(writer.fileDescriptor, [time, time]) == 0 else {
++                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
++                }
++            }
++            try setTime(250_000_000)
++            let checkpoint = try GGUFCheckpoint(url: url, streamExperts: true)
++            let stream = try XCTUnwrap(checkpoint.expertStreaming)
++            let stack = try XCTUnwrap(checkpoint.archive.tensors["blk.0.ffn_gate_up_exps.weight"]?.expertSpan)
++            let x = MLXArray.ones([1, 1, 16])
++            let weights = MLXArray([Float(0.75), 0.25], [1, 1, 2])
++            let known = MLXArray([Int32(0), 2], [1, 1, 2])
++            for _ in 0..<2 {
++                _ = try stream.checkedReduce(x, indices: known, weights: weights, layer: 0)
++            }
++            let before = stream.metrics()
++            XCTAssertEqual(before.cacheHits, 2)
++            let start = stack.start + stack.count / 4
++            try writer.seek(toOffset: UInt64(start))
++            try writer.write(contentsOf: Data([original[start] ^ 1]))
++            // Change only the fractional seconds in one run and restore the original time in the other.
++            try setTime(nanoseconds)
++            XCTAssertEqual(try writer.seekToEnd(), UInt64(original.count))
++            _ = stream.reduce(x, indices: MLXArray([Int32(0), 1], [1, 1, 2]), weights: weights, layer: 0)
++            XCTAssertThrowsError(try stream.throwIfFailed()) { error in
++                XCTAssertTrue(error.localizedDescription.contains("shard changed"))
++            }
++            let after = stream.metrics()
++            XCTAssertEqual(after.cacheMisses, before.cacheMisses + 1)
++            XCTAssertEqual(after.bytesRead, before.bytesRead)
++            XCTAssertThrowsError(try stream.checkedReduce(x, indices: known, weights: weights, layer: 0))
++        }
++    }
++
+     func testShortReadAndInvalidStacksFailClosed() throws {
+         let url = try file()
+         var fixture = try GGUFHybridFixture(GGUFHybridFixture.qwen4(), merged: true)
