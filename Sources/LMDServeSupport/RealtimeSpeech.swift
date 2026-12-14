@@ -15,12 +15,14 @@ public enum RealtimeSpeech {
   public static let hostArgument = "--realtime-speech"
   public static let sampleRate = 16_000.0
   public static let maximumChunkBytes = 262_144
+  public static let uploadLimit = 27_262_976
   private static let maximumLanguageBytes = 64
 
   public enum Command: Codable, Equatable, Sendable {
     case audio(Data)
     case start(language: String?)
     case stop
+    case upload(AudioTranscription.Input)
   }
 
   public enum Event: Codable, Equatable, Sendable {
@@ -28,6 +30,7 @@ public enum RealtimeSpeech {
     case done
     case failure(String)
     case ready
+    case rejected(MediaRecognition.Failure)
   }
 
   public struct Invalid: Error, Sendable {
@@ -84,10 +87,21 @@ public enum RealtimeSpeech {
   public struct Transcript: Sendable {
     static let maximumTextBytes = 1_048_576
     private var text = ""
-    private var ready = false
+
+    public enum Source: Sendable {
+      case live
+      case upload
+    }
+
+    private let prefix: String
+    private var ready: Bool
     public private(set) var finished = false
 
-    public init() { log.debug("transcript.created") }
+    public init(source: Source = .live) {
+      prefix = source == .live ? "transcript" : "transcript.text"
+      ready = source == .upload
+      log.debug("transcript.created")
+    }
 
     public mutating func receive(_ event: Event) throws -> [String: String] {
       guard !finished else { throw Invalid("The transcription session has ended.") }
@@ -100,10 +114,13 @@ public enum RealtimeSpeech {
           throw Invalid("End the transcription session before the text exceeds 1 MiB.")
         }
         text.append(fragment)
-        return ["type": "transcript.delta", "delta": fragment]
+        return ["type": "\(prefix).delta", "delta": fragment]
       case .done where ready:
         finished = true
-        return ["type": "transcript.done", "text": text]
+        return ["type": "\(prefix).done", "text": text]
+      case .rejected(let failure):
+        finished = true
+        throw failure
       case .failure(let detail):
         finished = true
         throw HostFailure(detail: detail)

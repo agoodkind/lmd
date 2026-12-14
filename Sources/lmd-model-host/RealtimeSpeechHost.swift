@@ -8,6 +8,7 @@
 
 import AVFAudio
 import AppLogger
+import Darwin
 import Foundation
 import LMDServeSupport
 import Speech
@@ -22,11 +23,24 @@ func runRealtimeSpeechHost() async throws {
   defer { signposter.endInterval("speech.realtime", interval) }
   let io = RealtimePipe(input: .standardInput, output: .standardOutput)
   do {
-    guard let command = try await io.read(RealtimeSpeech.Command.self) else { return }
-    guard case .start(let language) = command else {
+    guard
+      let command = try await io.read(
+        RealtimeSpeech.Command.self, limit: RealtimeSpeech.uploadLimit)
+    else { return }
+    switch command {
+    case .start(let language):
+      try await recognizeStream(language: language, io: io)
+    case .upload(let recording):
+      do {
+        try await recognizeUpload(recording, io: io)
+      } catch let failure as Failure {
+        log.notice("speech.upload_rejected")
+        try await io.write(RealtimeSpeech.Event.rejected(failure))
+        return
+      }
+    case .audio, .stop:
       throw Failure.invalid("Start the transcription session before sending audio.")
     }
-    try await recognizeStream(language: language, io: io)
   } catch is CancellationError {
     log.notice("speech.disconnected")
     return
@@ -44,6 +58,31 @@ func runRealtimeSpeechHost() async throws {
   }
   try await io.write(RealtimeSpeech.Event.done)
   log.info("speech.finished")
+}
+
+private func recognizeUpload(_ recording: AudioTranscription.Input, io: RealtimePipe) async throws {
+  guard !recording.diarize else {
+    throw Failure.invalid("Use a nonstreaming request for speaker identification.")
+  }
+  // Cancel the file analyzer on disconnect so transcribeAudio removes the private recording.
+  signal(SIGTERM, SIG_IGN)
+  let task = Task {
+    _ = try await transcribeAudio(recording) { segment in
+      try await io.write(RealtimeSpeech.Event.delta(segment))
+    }
+  }
+  let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+  source.setEventHandler { task.cancel() }
+  source.resume()
+  defer {
+    source.cancel()
+    signal(SIGTERM, SIG_DFL)
+  }
+  try await withTaskCancellationHandler {
+    try await task.value
+  } onCancel: {
+    task.cancel()
+  }
 }
 
 private func recognizeStream(language: String?, io: RealtimePipe) async throws {
@@ -119,6 +158,8 @@ private actor RealtimeSpeechHost {
           terminal = .success(())
         case .start:
           throw Failure.invalid("Start each transcription session only once.")
+        case .upload:
+          throw Failure.invalid("Send an upload as the only command in a separate session.")
         }
       }
       return pending.popFirst()

@@ -24,7 +24,7 @@ public struct RealtimePipe: Sendable {
     case invalidFormat
   }
 
-  static let frameLimit = 1_048_576
+  public static let frameLimit = 1_048_576
   private let input: FileHandle
   private let output: FileHandle
 
@@ -34,12 +34,14 @@ public struct RealtimePipe: Sendable {
   }
 
   /// Only a clean end of input between frames returns nil.
-  public func read<Value: Decodable & Sendable>(_ type: Value.Type) async throws -> Value? {
-    try await read(type, onRead: nil)
+  public func read<Value: Decodable & Sendable>(
+    _ type: Value.Type, limit: Int = Self.frameLimit
+  ) async throws -> Value? {
+    try await read(type, limit: limit, onRead: nil)
   }
 
   func read<Value: Decodable & Sendable>(
-    _ type: Value.Type, onRead: (@Sendable () -> Void)?
+    _ type: Value.Type, limit: Int = Self.frameLimit, onRead: (@Sendable () -> Void)?
   ) async throws -> Value? {
     let interval = signposter.beginInterval("realtime.read", id: signposter.makeSignpostID())
     defer { signposter.endInterval("realtime.read", interval) }
@@ -53,7 +55,7 @@ public struct RealtimePipe: Sendable {
       } catch {
         throw Failure.invalidLength
       }
-      guard length <= Self.frameLimit else { throw Failure.invalidLength }
+      guard length <= limit else { throw Failure.invalidLength }
       let data = try await Self.receive(length, from: channel)
       guard data.count == length else { throw Failure.truncated }
       var format = PropertyListDecoder.PropertyListFormat.binary
@@ -64,14 +66,16 @@ public struct RealtimePipe: Sendable {
     }
   }
 
-  public func write<Value: Encodable & Sendable>(_ value: Value) async throws {
+  public func write<Value: Encodable & Sendable>(
+    _ value: Value, limit: Int = Self.frameLimit
+  ) async throws {
     let interval = signposter.beginInterval("realtime.write", id: signposter.makeSignpostID())
     defer { signposter.endInterval("realtime.write", interval) }
     try Task.checkCancellation()
     let encoder = PropertyListEncoder()
     encoder.outputFormat = .binary
     let payload = try encoder.encode(value)
-    guard payload.count <= Self.frameLimit else { throw Failure.invalidLength }
+    guard payload.count <= limit else { throw Failure.invalidLength }
     let frame = try ClusterFrame.prefix(for: payload.count) + payload
     let bytes = frame.withUnsafeBytes { DispatchData(bytes: $0) }
     guard fcntl(output.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {

@@ -16,7 +16,10 @@ import Speech
 private let log = AppLogger.logger(category: "SpeechHost")
 private let privateDirectoryMode = 0o700
 
-func transcribeAudio(_ input: AudioTranscription.Input) async throws -> MediaRecognition.Reply {
+func transcribeAudio(
+  _ input: AudioTranscription.Input,
+  onSegment: (@Sendable (String) async throws -> Void)? = nil
+) async throws -> MediaRecognition.Reply {
   log.info("speech.started")
   guard #available(macOS 26, *), SpeechTranscriber.isAvailable else {
     throw AudioTranscription.Failure.unavailable(
@@ -52,7 +55,8 @@ func transcribeAudio(_ input: AudioTranscription.Input) async throws -> MediaRec
   }
   let duration = Double(audio.length) / audio.processingFormat.sampleRate
   let timeline = input.diarize ? try SpeakerModels().analyze(url) : nil
-  return try await analyzeAudio(audio, with: transcriber, timeline: timeline, duration: duration)
+  return try await analyzeAudio(
+    audio, with: transcriber, timeline: timeline, duration: duration, onSegment: onSegment)
 }
 
 @available(macOS 26, *)
@@ -77,7 +81,8 @@ private func analyzeAudio(
   _ file: sending AVAudioFile,
   with transcriber: SpeechTranscriber,
   timeline: SpeakerTimeline?,
-  duration: Double
+  duration: Double,
+  onSegment: (@Sendable (String) async throws -> Void)?
 ) async throws -> MediaRecognition.Reply {
   let analyzer = SpeechAnalyzer(modules: [transcriber])
   let results = transcriber.results
@@ -90,7 +95,15 @@ private func analyzeAudio(
       if timeline != nil {
         words.append(contentsOf: try timedWords(result.text))
       } else {
-        text.append(contentsOf: result.text.characters)
+        let segment = String(result.text.characters)
+        guard !segment.isEmpty else { continue }
+        do {
+          try await onSegment?(segment)
+        } catch {
+          await analyzer.cancelAndFinishNow()
+          throw error
+        }
+        text.append(segment)
       }
     }
     try Task.checkCancellation()
