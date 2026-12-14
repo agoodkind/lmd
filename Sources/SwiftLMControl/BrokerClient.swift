@@ -40,14 +40,9 @@ public enum BrokerClientError: Error, Sendable {
 /// continuation; concurrent calls are serialized inside XPC.
 public final class BrokerClient: @unchecked Sendable {
   private let session: XPCSession
+  private let clusterReplies = ClusterReplies()
   private let pullDelegate: PullEventDelegate
   private let eventDelegate: BrokerEventDelegate
-  // XPCSession traps with `_xpc_api_misuse` if it is released while
-  // still active. We must call `cancel()` exactly once before the
-  // session deallocates; the flag guards against double-cancel from
-  // an explicit close() followed by deinit.
-  private let closedLock = NSLock()
-  private var closed = false
 
   /// Create and activate a session bound to the broker Mach service.
   ///
@@ -59,6 +54,7 @@ public final class BrokerClient: @unchecked Sendable {
     self.eventDelegate = BrokerEventDelegate()
     let pullDelegate = self.pullDelegate
     let eventDelegate = self.eventDelegate
+    let batches = clusterReplies
     // The session multiplexes one request/reply RPC stream and, for
     // pulls, a server-initiated message stream that flows back through
     // the incomingMessageHandler. The decodable-handler overload
@@ -68,11 +64,13 @@ public final class BrokerClient: @unchecked Sendable {
       self.session = try XPCSession(
         machService: serviceName,
         incomingMessageHandler: { (response: BrokerResponse) -> (any Encodable)? in
+          batches.deliver(response)
           pullDelegate.deliver(response)
           eventDelegate.deliver(response)
           return nil
         },
         cancellationHandler: { reason in
+          batches.disconnected()
           pullDelegate.cancel(reason: String(describing: reason))
           eventDelegate.cancel(reason: String(describing: reason))
         }
@@ -100,13 +98,7 @@ public final class BrokerClient: @unchecked Sendable {
   }
 
   private func cancelOnce() {
-    closedLock.lock()
-    let alreadyClosed = closed
-    closed = true
-    closedLock.unlock()
-    if alreadyClosed {
-      return
-    }
+    guard clusterReplies.disconnected() else { return }
     session.cancel(reason: "client closed")
     log.info("client.session_closed")
   }
@@ -135,6 +127,11 @@ public final class BrokerClient: @unchecked Sendable {
   }
 
   public func preload(request: ModelLoadRequest) async throws -> ModelLoadResponse {
+    if request.chat?.cluster != nil {
+      let id = UUID()
+      let data = try await clusterCall(id, request: .clusterLoad(id: id, request: request))
+      return try JSONDecoder().decode(ModelLoadResponse.self, from: data)
+    }
     let reply = try await sendForReply(.preload(request: request))
     switch reply {
     case .preloaded(let response):
@@ -160,6 +157,23 @@ public final class BrokerClient: @unchecked Sendable {
     default:
       throw BrokerClientError.unexpectedResponse(message: "expected .unloaded, got \(reply)")
     }
+  }
+
+  public func clusterInfer(model: String, prompts: [[Int32]]) async throws -> Data {
+    let id = UUID()
+    return try await clusterCall(id, request: .clusterInfer(id: id, model: model, prompts: prompts))
+  }
+
+  private func clusterCall(_ id: UUID, request: BrokerRequest) async throws -> Data {
+    try Task.checkCancellation()
+    return try await clusterReplies.request(
+      id,
+      send: { acknowledge in
+        try self.session.send(request) { (result: Result<BrokerResponse, Error>) in
+          acknowledge(result)
+        }
+      },
+      cancel: { try self.session.send(BrokerRequest.cancelCluster(id)) })
   }
 
   public func embed(model: String, inputs: [String]) async throws -> [[Float]] {
@@ -209,8 +223,7 @@ public final class BrokerClient: @unchecked Sendable {
   public func events() -> AsyncThrowingStream<BrokerEvent, Error> {
     let stream = eventDelegate.makeStream()
     do {
-      try session.send(BrokerRequest.events) {
-        [weak self] (result: Result<BrokerResponse, Error>) in
+      try sendRequest(.events) { [weak self] result in
         guard let self else { return }
         switch result {
         case .success(let response):
@@ -267,8 +280,7 @@ public final class BrokerClient: @unchecked Sendable {
       let request =
         selection.map { BrokerRequest.pullSelected(slug: slug, selection: $0) }
         ?? .pullStart(slug: slug)
-      try session.send(request) {
-        [weak self] (result: Result<BrokerResponse, Error>) in
+      try sendRequest(request) { [weak self] result in
         switch result {
         case .success(let response):
           if case .error(let err) = response {
@@ -289,10 +301,18 @@ public final class BrokerClient: @unchecked Sendable {
 
   // MARK: - Internals
 
+  private func sendRequest(
+    _ request: BrokerRequest, reply: @escaping @Sendable (Result<BrokerResponse, Error>) -> Void
+  ) throws {
+    try clusterReplies.sendWhenOpen {
+      try session.send(request) { (result: Result<BrokerResponse, Error>) in reply(result) }
+    }
+  }
+
   private func sendForReply(_ request: BrokerRequest) async throws -> BrokerResponse {
     try await withCheckedThrowingContinuation { continuation in
       do {
-        try session.send(request) { (result: Result<BrokerResponse, Error>) in
+        try sendRequest(request) { (result: Result<BrokerResponse, Error>) in
           switch result {
           case .success(let response):
             continuation.resume(returning: response)
@@ -351,7 +371,7 @@ private final class PullEventDelegate: @unchecked Sendable {
       case .error(let err):
         continuation?.finish(throwing: err)
         continuation = nil
-      case .event:
+      case .event, .clusterJSON, .clusterError:
         return
       default:
         // Reply-handler RPCs (loaded/embeddings/etc.) are delivered

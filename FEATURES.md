@@ -464,7 +464,7 @@ The regular `lmd-serve` broker currently disables fan control. The standalone be
 | Performance-based layer rebalancing | **WIP** |
 | Worker failure and cancellation handling | **WIP** |
 | Transport and serialization measurements | **WIP** |
-| Broker-managed distributed execution | **WIP** |
+| Broker-managed distributed execution over XPC with admission, cancellation and recovery | **WIP** |
 
 ## 14. HTTP API inventory
 
@@ -565,6 +565,8 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | `lmd cluster inventory` | Inspect checkpoint weights | **WIP** |
 | `lmd cluster plan` | Calculate layer assignments | **WIP** |
 | `lmd cluster infer` | Run partitioned inference | **WIP** |
+| `lmd load --cluster` | Load partitioned workers under the broker | **WIP** |
+| `lmd cluster generate` | Generate token batches with a loaded cluster | **WIP** |
 | `lmd cluster infer --ring` | Exchange activation tensors between local workers over TCP | **WIP** |
 | `lmd cluster worker` | Run an inference worker | **WIP** |
 | `lmd cluster ring` | Verify TCP Ring collectives | **WIP** |

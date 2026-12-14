@@ -605,6 +605,55 @@ final class ModelRouterTests: XCTestCase {
     expect(created().allSatisfy(\.didStop)) == true
   }
 
+  func testUnloadAllIncludesPendingAndReleasedModelsAndStopsLateStartup() async throws {
+    let model = desc("pending", 1)
+    let original = FakeModelServer(modelID: model.id, kind: .chat, sizeBytes: gb)
+    let gate = DelayedModelServerSpawner(server: original)
+    let delayed = gate.makeSpawner()
+    let immediate = makeRecordingSpawner()
+    let spawner: ModelServerSpawner = { target, kind, config in
+      if target.id == model.id, await gate.spawnCount() == 0 {
+        return try await delayed(target, kind, config)
+      }
+      return try await immediate(target, kind, config)
+    }
+    let router = ModelRouter(reserveBytes: 0, memoryProbe: abundantMemoryProbe, spawner: spawner)
+    _ = try await router.routeAndBegin(desc("released", 1))
+    await router.requestDone(modelID: "released")
+    _ = await router.releaseIdleWeights()
+    let active = try await router.routeAndBegin(desc("active", 1))
+    let config = clusterConfig
+    async let pending = router.routeAndBegin(model, loadConfig: config)
+    await gate.waitUntilStarted()
+    let ids = await router.shutdownAll()
+    expect(ids) == ["active", "pending", "released"]
+    expect(active.isRunning) == false
+    let status = await router.weightStatus()
+    expect(status.loading) == 0
+    expect(status.releasedIDs).to(beEmpty())
+
+    // Simulate an old host that completes startup after a new load of the same model.
+    let replacement: ModelServer
+    do {
+      replacement = try await router.routeAndBegin(model)
+    } catch {
+      await gate.release()
+      throw error
+    }
+    await gate.release()
+    do {
+      _ = try await pending
+      fail("A canceled load must not return a host.")
+    } catch let failure as ModelRouter.RouteError {
+      guard failure == .queueDrained(modelID: model.id) else { throw failure }
+    }
+    expect(original.didStop) == true
+    expect(replacement.isRunning) == true
+    let loaded = await router.loadedModelInfos()
+    expect(loaded.map(\.modelID)) == [model.id]
+    await router.requestDone(modelID: model.id)
+  }
+
   func testUnloadAllowsNextServerToLoad() async throws {
     let (router, created) = makeRouter()
     _ = try await router.routeAndBegin(desc("A", 10))
@@ -1375,6 +1424,201 @@ final class ModelRouterTests: XCTestCase {
     expect(recorded) == [0, 1, 2]
   }
 }
+
+// MARK: - ModelRouterTests
+
+extension ModelRouterTests {
+  private var clusterConfig: ModelLoadConfig {
+    ModelLoadConfig(chat: ChatLoadOptions(cluster: ClusterLoadOptions(plan: Data([1]))))
+  }
+
+  private func expectBackendConflict(
+    _ router: ModelRouter,
+    model: ModelDescriptor,
+    kind: SwiftLMTrace.BackendKind = .chat,
+    config: ModelLoadConfig? = nil,
+    cluster: Bool = false
+  ) async throws {
+    do {
+      _ = try await router.routeAndBegin(
+        model, kind: kind, loadConfig: config, requestID: UUID(), cluster: cluster)
+      await router.requestDone(modelID: model.id, kind: kind)
+      fail("The router admitted a request to the wrong backend.")
+    } catch let error as ModelRouter.RouteError {
+      expect(error) == .loadConfigConflict(modelID: model.id)
+    }
+  }
+
+  func testOnlyExplicitPreloadCanSwitchBetweenLocalAndClusterChat() async throws {
+    let (router, servers) = makeRouter()
+    let model = desc("A", 1)
+    try await expectBackendConflict(router, model: model, cluster: true)
+    try await expectBackendConflict(router, model: model, config: clusterConfig, cluster: true)
+    expect(servers()).to(beEmpty())
+    let local = try await router.routeAndBegin(model)
+    await router.requestDone(modelID: model.id)
+    try await expectBackendConflict(router, model: model, cluster: true)
+    expect(local.isRunning) == true
+    let cluster = try await router.routeAndBegin(model, loadConfig: clusterConfig)
+    await router.requestDone(modelID: model.id)
+    expect(local.isRunning) == false
+    try await expectBackendConflict(router, model: model)
+    try await expectBackendConflict(router, model: model, kind: .video)
+    try await expectBackendConflict(router, model: model, config: .default, cluster: true)
+    let same = try await router.routeAndBegin(model, cluster: true)
+    expect(same === cluster) == true
+    await router.requestDone(modelID: model.id)
+    let replacement = try await router.routeAndBegin(model, loadConfig: .default)
+    expect(cluster.isRunning) == false
+    expect(replacement.isRunning) == true
+    expect(servers().count) == 3
+    await router.requestDone(modelID: model.id)
+  }
+
+  func testInterruptedClusterReopensBeforeAcceptingTheNextCall() async throws {
+    let (router, servers) = makeRouter()
+    let model = desc("A", 1)
+    let first = try await router.routeAndBegin(model, loadConfig: clusterConfig)
+    await router.requestDone(modelID: model.id)
+    let id = UUID()
+    let active = try await router.routeAndBegin(model, requestID: id, cluster: true)
+    expect(active === first) == true
+    await router.clusterDone(modelID: model.id, server: active, requestID: id, interrupted: true)
+    expect(first.isRunning) == false
+    try await expectBackendConflict(router, model: model)
+    let next = try await router.routeAndBegin(model, cluster: true)
+    expect(next === first) == false
+    expect(servers().count) == 2
+    await router.clusterDone(modelID: model.id, server: active, requestID: id, interrupted: true)
+    expect(next.isRunning) == true
+    let work = await router.snapshot().loaded.first?.inFlightRequests
+    expect(work) == 1
+    await router.requestDone(modelID: model.id)
+  }
+
+  func testLocalChatCannotJoinPendingClusterPreload() async throws {
+    let model = desc("A", 1)
+    let gate = DelayedModelServerSpawner(
+      server: FakeModelServer(modelID: model.id, kind: .chat, sizeBytes: gb))
+    let router = ModelRouter(
+      reserveBytes: 0, memoryProbe: abundantMemoryProbe, spawner: gate.makeSpawner())
+    let config = clusterConfig
+    async let preload = router.routeAndBegin(model, loadConfig: config)
+    await gate.waitUntilStarted()
+    let result = OrderRecorder()
+    let local = Task {
+      do {
+        _ = try await router.routeAndBegin(model, requestID: UUID())
+        await result.append(0)
+      } catch let error as ModelRouter.RouteError {
+        await result.append(1)
+        throw error
+      }
+    }
+    do {
+      try await waitForQueueState("local chat rejection before cluster startup", router: router) {
+        await result.values().count == 1
+      }
+    } catch {
+      await gate.release()
+      throw error
+    }
+    await gate.release()
+    _ = try await preload
+    await router.requestDone(modelID: model.id)
+    guard case .failure(let error as ModelRouter.RouteError) = await local.result else {
+      fail("The router did not reject local chat during cluster startup.")
+      return
+    }
+    expect(error) == .loadConfigConflict(modelID: model.id)
+  }
+
+  func testClusterRestoreFailurePreservesBackendUntilRetry() async throws {
+    let model = desc("A", 1)
+    let original = FakeModelServer(modelID: model.id, kind: .chat, sizeBytes: gb)
+    let restored = FakeModelServer(modelID: model.id, kind: .chat, sizeBytes: gb)
+    let retry = RetryModelServerSpawner(server: restored)
+    let spawn = retry.makeSpawner()
+    let config = clusterConfig
+    let spawner: ModelServerSpawner = { target, kind, requested in
+      guard requested == config else { throw TestModelServerError.failed }
+      if original.didSpawn { return try await spawn(target, kind, requested) }
+      original.spawn()
+      return original
+    }
+    let router = ModelRouter(reserveBytes: 0, memoryProbe: abundantMemoryProbe, spawner: spawner)
+    _ = try await router.routeAndBegin(model, loadConfig: config)
+    await router.requestDone(modelID: model.id)
+    _ = await router.releaseIdleWeights()
+    try await expectBackendConflict(router, model: model)
+    do {
+      _ = try await router.routeAndBegin(model, cluster: true)
+      fail("The first cluster restore should fail.")
+    } catch let error as ModelRouter.RouteError {
+      guard error == .backendLaunchFailed(modelID: model.id) else { throw error }
+    }
+    try await expectBackendConflict(router, model: model)
+    let before = await router.weightStatus()
+    expect(before.releasedIDs) == [model.id]
+    expect(before.restoreFailures) == 1
+    let result = try await router.routeAndBegin(model, cluster: true)
+    expect(result === restored) == true
+    let after = await router.weightStatus()
+    expect(after.restores) == 1
+    await router.requestDone(modelID: model.id)
+  }
+
+  func testClusterAdmissionRechecksReleasedConfigurationAfterWaitingForMemory() async throws {
+    let router = makeQueueRouter(totalGB: 20, requestWaitTimeoutMillis: 5_000)
+    let model = desc("cluster", 12)
+    _ = try await router.routeAndBegin(model, loadConfig: clusterConfig)
+    await router.requestDone(modelID: model.id)
+    _ = await router.releaseIdleWeights()
+    _ = try await router.routeAndBegin(desc("busy", 12))
+    let waiting = Task { try await router.routeAndBegin(model, cluster: true) }
+    defer { waiting.cancel() }
+    try await waitForQueueState("cluster waiting for memory", router: router) {
+      await router.weightStatus().queued == 1
+    }
+    await router.unload(modelID: model.id)
+    await router.unload(modelID: "busy")
+    do {
+      _ = try await waiting.value
+      fail("An unloaded cluster request must not start a local chat server.")
+    } catch let error as ModelRouter.RouteError {
+      guard error == .loadConfigConflict(modelID: model.id) else { throw error }
+    }
+    let loaded = await router.loadedModelInfos()
+    expect(loaded).to(beEmpty())
+  }
+
+  func testClusterSerializesBatchesWithoutRestrictingOtherChatModels() async throws {
+    let router = makeChatRouter(chatMaxConcurrency: 4)
+    let model = desc("A", 1)
+    let server = try await router.routeAndBegin(model, loadConfig: clusterConfig)
+    await router.requestDone(modelID: model.id)
+    _ = try await router.routeAndBegin(model, cluster: true)
+    let second = Task { try await router.routeAndBegin(model, cluster: true) }
+    defer { second.cancel() }
+    try await waitForQueueState("second cluster batch waiting", router: router) {
+      await router.weightStatus().queued == 1
+    }
+    let local = desc("B", 1)
+    _ = try await router.routeAndBegin(local)
+    _ = try await router.routeAndBegin(local)
+    let status = await router.weightStatus()
+    expect(status.running) == 3
+    expect(status.queued) == 1
+    await router.requestDone(modelID: model.id)
+    let resumed = try await second.value
+    expect(resumed === server) == true
+    await router.requestDone(modelID: model.id)
+    await router.requestDone(modelID: local.id)
+    await router.requestDone(modelID: local.id)
+  }
+}
+
+// MARK: - OrderRecorder
 
 private actor OrderRecorder {
   private var recorded: [Int] = []

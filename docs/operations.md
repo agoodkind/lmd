@@ -270,6 +270,14 @@ To keep workers open across requests, run `lmd cluster infer peers.json --model 
 
 Each worker retains the final prompt from the previous line. Check `cachedTokens` for the common prefix. Exact matches process the final prompt token again. Local and SSH workers can process different prompts on separate ranks at the same time. TCP Ring processes one prompt at a time. Omit `--local-decode` in batch mode.
 
+To keep the workers available across CLI invocations, use the broker.
+
+1. Run `lmd load "$MODEL" --cluster peers.json --max-tokens 16`. Use the same SSH or Ring options as for direct inference. The broker checks the inventory against the checkpoint and waits for all workers before reporting the model as loaded.
+2. Run `lmd cluster generate "$MODEL" 1 42` or use `lmd cluster generate "$MODEL" --batch` with the same JSON lines as direct inference. Each result includes the generated token IDs, the reused prompt length and the worker timings.
+3. Run `lmd unload "$MODEL"` to stop the coordinator and workers.
+
+Use XPC for cluster settings and token batches. The broker rejects ordinary chat requests for a cluster model. A canceled batch discards the active worker sessions. The next request can restart the workers from the saved configuration.
+
 If setup reports a checkpoint mismatch, compare the weight files, model configuration and optional generation configuration across the Macs. When all workers use SSH, the coordinator reads its local checkpoint once to check the workers' digests before sending the prompt.
 
 To run only prompt processing on the selected peers, add `--local-decode` and request at least two tokens. The peers generate the first token, then a worker on this Mac restores the attention cache for every layer. Use a single floating-point precision for dense weights, scales and biases. The entire checkpoint must fit locally. Set `--local-decode-bytes` to cap the space for weights, caches and transfer buffers. Check `transferredCacheBytes`, `cacheTransferMS` and `localDecodeTiming`. If the first token ends generation, the workers skip cache transfer.

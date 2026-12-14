@@ -151,9 +151,19 @@ if args.kind == .video {
 }
 
 let chatRequests = ChatRequestRegistry()
-let chatHost: ChatHost?
+let chatHost: (any ResidentChatHost)?
 do {
-  if args.kind == .chat {
+  if let options = args.chatOptions, let cluster = options.cluster {
+    try options.validateCluster()
+    let coordinator = ClusterCoordinator(
+      model: args.modelPath, options: cluster, contextLength: args.contextLength)
+    chatHost = ClusterHost(
+      coordinator: coordinator, options: cluster, contextLength: args.contextLength
+    ) {
+      log.error("cluster.host_unavailable")
+      exit(EXIT_FAILURE)
+    }
+  } else if args.kind == .chat {
     chatHost = try ChatHost(
       modelPath: args.modelPath,
       binaryPath: args.swiftLMBinaryPath,
@@ -250,7 +260,7 @@ log.notice(
   "host.dialed model=\(args.modelPath, privacy: .public) kind=\(args.kind.rawValue, privacy: .public)"
 )
 
-Task {
+let loadHost: @Sendable () async -> Void = {
   if let embeddingHost {
     do {
       try await embeddingHost.load()
@@ -309,6 +319,11 @@ DispatchQueue.global().async {
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 let signalReap: @Sendable () -> Void = {
+  if args.chatOptions?.cluster != nil {
+    log.notice("cluster.host_stopping")
+    exitAfterShutdown(EXIT_SUCCESS)
+    return
+  }
   log.notice("host.signal_reap killing child and exiting")
   childReaper.killNow()
   exit(0)
@@ -320,4 +335,5 @@ sigintSource.setEventHandler(handler: signalReap)
 sigtermSource.resume()
 sigintSource.resume()
 
+Task { await loadHost() }
 dispatchMain()

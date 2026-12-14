@@ -2,30 +2,27 @@
 //  PendingSpawns.swift
 //  LMDServeSupport
 //
-//  Maps a per-spawn token to the model id of a child the broker just launched.
-//  The host listener claims the token when the child dials in with `hello`,
-//  binding the accepted session to the matching model. Single-use: a token is
-//  removed when claimed, so a replayed or duplicate dial-in finds nothing.
+//  The listener claims the exact server that started the child. Another load
+//  can use the same model ID before the first child sends its greeting.
 //
 
-import Foundation
+import Synchronization
 
-public actor PendingSpawns {
-  private var byToken: [String: String] = [:]
+public final class PendingSpawns<Server: Sendable>: Sendable {
+  private let byToken = Mutex<[String: Server]>([:])
 
   public init() {}
 
-  public func register(token: String, modelID: String) {
-    byToken[token] = modelID
+  public func register(token: String, server: Server) {
+    byToken.withLock { $0[token] = server }
   }
 
-  /// Returns the model id for a token and removes it. Returns nil for an
-  /// unknown or already-claimed token.
-  public func claim(token: String) -> String? {
-    byToken.removeValue(forKey: token)
+  /// Consume the greeting before the next XPC frame can report readiness.
+  public func claim(token: String) -> Server? {
+    byToken.withLock { $0.removeValue(forKey: token) }
   }
 
   public func drop(token: String) {
-    byToken.removeValue(forKey: token)
+    _ = claim(token: token)
   }
 }

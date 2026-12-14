@@ -90,6 +90,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public let memoryLimitMB: Int?
   public let defaultReasoningEffort: ReasoningEffort?
   public let reasoningEffort: ReasoningEffort?
+  public let cluster: ClusterLoadOptions?
 
   public init(
     prefillBackend: PrefillBackend? = nil,
@@ -112,7 +113,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     preemption: Bool = false,
     memoryLimitMB: Int? = nil,
     defaultReasoningEffort: ReasoningEffort? = nil,
-    reasoningEffort: ReasoningEffort? = nil
+    reasoningEffort: ReasoningEffort? = nil,
+    cluster: ClusterLoadOptions? = nil
   ) {
     self.prefillBackend = prefillBackend
     self.languageOnly = languageOnly
@@ -135,6 +137,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     self.memoryLimitMB = memoryLimitMB
     self.defaultReasoningEffort = defaultReasoningEffort
     self.reasoningEffort = reasoningEffort
+    self.cluster = cluster
   }
 
   enum CodingKeys: String, CodingKey {
@@ -160,6 +163,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case memoryLimitMB = "memory_limit_mb"
     case defaultReasoningEffort = "default_reasoning_effort"
     case reasoningEffort = "reasoning_effort"
+    case cluster
   }
 
   public init(from decoder: Decoder) throws {
@@ -186,7 +190,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       memoryLimitMB: values.decodeIfPresent(Int.self, forKey: .memoryLimitMB),
       defaultReasoningEffort: values.decodeIfPresent(
         ReasoningEffort.self, forKey: .defaultReasoningEffort),
-      reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)
+      reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort),
+      cluster: values.decodeIfPresent(ClusterLoadOptions.self, forKey: .cluster)
     )
     adapterDigest = try values.decodeIfPresent(String.self, forKey: .adapterDigest)
   }
@@ -228,7 +233,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public var requiresMemoryEstimate: Bool {
     speculation == .dflash2 || speculation == .mtp || preemption || streamExperts
       || prefillBackend == .specPrefill || activeKVDiskMB != nil || kvFormat != nil
-      || stateFormat != nil || kvBits != nil || recurrentSnapshot != nil
+      || stateFormat != nil || kvBits != nil || recurrentSnapshot != nil || cluster != nil
   }
 
   private var decodingArguments: [String] {

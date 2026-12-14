@@ -33,16 +33,8 @@ let brokerLaunchdLabel =
 
 private let log = AppLogger.logger(category: "HostListener")
 
-/// Looks up the live XPCModelServer for a model id so a dial-in binds to it.
-protocol HostServerRegistry: AnyObject, Sendable {
-  func server(forModelID modelID: String) -> XPCModelServer?
-}
-
 @discardableResult
-func startHostListener(
-  pending: PendingSpawns,
-  registry: HostServerRegistry
-) throws -> XPCListener {
+func startHostListener(pending: PendingSpawns<XPCModelServer>) throws -> XPCListener {
   let env = ProcessInfo.processInfo.environment
   guard env["XPC_SERVICE_NAME"] == brokerLaunchdLabel else {
     throw XPCListenerSkippedError(
@@ -51,41 +43,41 @@ func startHostListener(
   let listener = try XPCListener(
     service: brokerHostServiceName
   ) { request in
-    // Holds the accepted session and the bound server. The session is
-    // assigned after `accept` returns, so the message handler closure reads
-    // it from here rather than capturing the still-uninitialized binding the
-    // same `accept` call produces.
+    // Install the session before activation. XPC processes each session's frames in order.
     final class Binder: @unchecked Sendable {
       var session: XPCSession?
-      var server: XPCModelServer?
+      weak var server: XPCModelServer?
     }
     let binder = Binder()
     let (decision, session) = request.accept(
       incomingMessageHandler: { (frame: BackendFrame) -> (any Encodable)? in
         if case .hello(let token) = frame {
-          Task {
-            guard let session = binder.session,
-              let modelID = await pending.claim(token: token),
-              let server = registry.server(forModelID: modelID)
-            else {
-              log.error("host.hello_unmatched token_present=\(!token.isEmpty, privacy: .public)")
-              return
-            }
-            server.bind(session: session)
-            binder.server = server
-            log.notice("host.bound model=\(modelID, privacy: .public)")
+          guard let session = binder.session else { return nil }
+          binder.session = nil
+          guard let server = pending.claim(token: token), server.bind(session: session) else {
+            log.error("host.hello_unmatched token_present=\(!token.isEmpty, privacy: .public)")
+            session.cancel(reason: "Unknown or canceled model host")
+            return nil
           }
+          binder.server = server
+          log.notice("host.bound model=\(server.modelID, privacy: .public)")
         } else {
           binder.server?.deliver(frame)
         }
         return nil
       },
       cancellationHandler: { reason in
+        binder.session = nil
         log.notice("host.session_canceled reason=\(String(describing: reason), privacy: .public)")
       }
     )
     binder.session = session
-    try? session.activate()
+    do {
+      try session.activate()
+    } catch {
+      binder.session = nil
+      log.error("host.session_activation_failed")
+    }
     return decision
   }
   log.notice("host.listener_started service=\(brokerHostServiceName, privacy: .public)")

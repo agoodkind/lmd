@@ -10,6 +10,7 @@ import AppLogger
 import ArgumentParser
 import Foundation
 import SwiftLMBackend
+import SwiftLMCore
 import SwiftLMRuntime
 
 private let log = AppLogger.logger(category: "ClusterBatch")
@@ -119,22 +120,43 @@ extension ClusterInfer {
   }
 
   func runBatches(peers: [Peer], info: ClusterWorker.Ready, pool: ClusterWorkerPool) throws {
+    let context = clusterContextLength ?? info.contextLength
+    guard (1...info.contextLength).contains(context),
+      stopToken.allSatisfy({ $0 >= 0 && $0 < info.vocabularySize })
+    else { throw ValidationError("Check the cluster context and stop IDs.") }
+    if clusterHost {
+      let ready = ClusterReady(
+        contextLength: context, vocabularySize: info.vocabularySize, workerPIDs: pool.workerPIDs)
+      try write(ready, pool: pool)
+    }
     try ClusterBatchInput.read(pool: pool) { prompts in
       let interval = AppLogger.signposter()
       let state = interval.beginInterval("ClusterBatch", id: interval.makeSignpostID())
       defer { interval.endInterval("ClusterBatch", state) }
       // Each rank can evaluate one request at a time. Ring steps use every rank.
       let width = ring ? 1 : peers.count
-      var results: [Result] = []
+      var output = Data("[".utf8)
       for start in stride(from: 0, to: prompts.count, by: width) {
         let end = min(start + width, prompts.count)
         let group = try evaluateGroup(prompts[start..<end], peers: peers, info: info)
         for request in group {
-          results.append(try request.finish(retain: request.id == prompts.count - 1))
+          let result = try request.finish(retain: request.id == prompts.count - 1)
+          try append(result, to: &output, first: request.id == 0)
         }
       }
-      try write(results, pool: pool)
+      output.append(contentsOf: "]\n".utf8)
+      try ClusterBatchOutput.write(output, pool: pool)
     }
+  }
+
+  private func append(_ result: Result, to output: inout Data, first: Bool) throws {
+    let item = try JSONEncoder().encode(result)
+    if !first { output.append(contentsOf: ",".utf8) }
+    let trailer = 2
+    guard item.count <= ClusterLoadOptions.maximumLineBytes - output.count - trailer else {
+      throw ValidationError("Submit fewer prompts or request fewer tokens per cluster batch.")
+    }
+    output.append(item)
   }
 
   private func evaluateGroup(
@@ -147,7 +169,7 @@ extension ClusterInfer {
       let generation = try ClusterGeneration(
         prompt: prompt,
         maximum: maxTokens,
-        contextLength: info.contextLength,
+        contextLength: clusterContextLength ?? info.contextLength,
         vocabularySize: info.vocabularySize,
         stopTokens: info.stopTokens.union(stopToken),
         cachedTokens: prefix)
@@ -157,7 +179,7 @@ extension ClusterInfer {
           prefix: prefix,
           generation: generation,
           peers: peers,
-          singleStep: maxTokens == 1))
+          singleStep: !clusterHost && maxTokens == 1))
     }
     if ring {
       try runRing(requests)

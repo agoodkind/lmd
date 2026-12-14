@@ -63,6 +63,7 @@ public struct BackendRequest: Codable, Sendable, Equatable {
   /// video requests, whose endpoint is implied by their kind.
   public let endpointPath: String?
   public let cacheAction: PromptCacheAction?
+  public let clusterPrompts: [[Int32]]?
   /// Broker-supplied HTTP headers to preserve when the host proxies a chat
   /// request to the child SwiftLM server. Empty for non-chat requests.
   public let headers: [String: String]
@@ -74,6 +75,7 @@ public struct BackendRequest: Codable, Sendable, Equatable {
     stream: Bool,
     endpointPath: String? = nil,
     cacheAction: PromptCacheAction? = nil,
+    clusterPrompts: [[Int32]]? = nil,
     headers: [String: String] = [:]
   ) {
     self.requestID = requestID
@@ -82,6 +84,7 @@ public struct BackendRequest: Codable, Sendable, Equatable {
     self.stream = stream
     self.endpointPath = endpointPath
     self.cacheAction = cacheAction
+    self.clusterPrompts = clusterPrompts
     self.headers = headers
   }
 }

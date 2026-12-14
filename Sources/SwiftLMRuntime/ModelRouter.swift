@@ -652,7 +652,8 @@ public actor ModelRouter {
     _ model: ModelDescriptor,
     kind: SwiftLMTrace.BackendKind = .chat,
     loadConfig: ModelLoadConfig? = nil,
-    requestID: UUID? = nil
+    requestID: UUID? = nil,
+    cluster: Bool = false
   ) async throws -> ModelServer {
     try Task.checkCancellation()
     pendingRoutes[model.id, default: 0] += 1
@@ -683,7 +684,7 @@ public actor ModelRouter {
     while true {
       do {
         let result = try await attemptRoute(
-          model, kind: kind, loadConfig: loadConfig, deadline: deadline)
+          model, kind: kind, loadConfig: loadConfig, deadline: deadline, cluster: cluster)
         routed = result
         if Task.isCancelled {
           requestDone(modelID: model.id, kind: kind, requestID: requestID)
@@ -723,18 +724,41 @@ public actor ModelRouter {
     }
   }
 
+  /// Only an explicit chat preload may select a different backend.
+  private func validateBackend(
+    modelID: String, kind: RouteKind, requested: ModelLoadConfig?, cluster: Bool
+  ) throws {
+    if kind == .chat, requested != nil, !cluster { return }
+    let current: ModelLoadConfig?
+    switch routes[modelID] {
+    case .loaded(let entry): current = entry.loadConfig
+    case .loading(let entry): current = entry.config
+    case nil: current = releasedModels[modelID]?.config
+    }
+    if cluster {
+      guard kind == .chat, let current, current.chat?.cluster != nil,
+        requested == nil || requested?.normalized(for: .chat) == current
+      else { throw RouteError.loadConfigConflict(modelID: modelID) }
+    } else if current?.chat?.cluster != nil || requested?.chat?.cluster != nil {
+      throw RouteError.loadConfigConflict(modelID: modelID)
+    }
+  }
+
   private func attemptRoute(
     _ model: ModelDescriptor,
     kind: SwiftLMTrace.BackendKind,
     loadConfig: ModelLoadConfig?,
-    deadline: QueueDeadline
+    deadline: QueueDeadline,
+    cluster: Bool
   ) async throws -> RoutedServer {
     if powerHalted {
       throw RouteError.powerPaused(reason: powerHaltReason ?? "battery")
     }
-    pruneStoppedServers()
     try validateRouteKind(model: model, kind: kind)
-    routeAcquire: while let state = routes[model.id] {
+    routeAcquire: while true {
+      pruneStoppedServers()
+      try validateBackend(modelID: model.id, kind: kind, requested: loadConfig, cluster: cluster)
+      guard let state = routes[model.id] else { break }
       switch state {
       case .loaded(let entry):
         let decision = try await admitLoaded(
@@ -764,7 +788,7 @@ public actor ModelRouter {
       }
     }
     return try await spawnAndBegin(
-      model: model, kind: kind, requested: loadConfig, deadline: deadline)
+      model: model, kind: kind, requested: loadConfig, deadline: deadline, cluster: cluster)
   }
 
   /// Decide how to serve a request that found `model` already loaded: admit it,
@@ -843,7 +867,8 @@ public actor ModelRouter {
     model: ModelDescriptor,
     kind: RouteKind,
     requested: ModelLoadConfig?,
-    deadline: QueueDeadline
+    deadline: QueueDeadline,
+    cluster: Bool
   ) async throws -> RoutedServer {
     let saved = releasedModels[model.id]
     var loadConfig = resolvedConfig(model.id, kind: kind, requested: requested)
@@ -855,7 +880,8 @@ public actor ModelRouter {
       modelID: model.id, needing: reservation, loadConfig: loadConfig, kind: kind)
     // Another request may have created the route while memory settled.
     if routes[model.id] != nil {
-      return try await attemptRoute(model, kind: kind, loadConfig: requested, deadline: deadline)
+      return try await attemptRoute(
+        model, kind: kind, loadConfig: requested, deadline: deadline, cluster: cluster)
     }
     guard saved?.loadID == releasedModels[model.id]?.loadID else {
       throw RouteError.queueDrained(modelID: model.id)
@@ -927,6 +953,7 @@ public actor ModelRouter {
   private func concurrencyLimit(for entry: LoadedEntry, priority: RequestPriority) -> Int? {
     switch entry.kind {
     case .chat:
+      if entry.loadConfig.chat?.cluster != nil { return 1 }
       guard let options = entry.loadConfig.chat, options.preemption else {
         return chatMaxConcurrency
       }
@@ -954,6 +981,10 @@ public actor ModelRouter {
       return (modelID, entry)
     }
     for (modelID, entry) in stoppedEntries {
+      if entry.loadConfig.chat?.cluster != nil {
+        release(modelID, entry: entry)
+        continue
+      }
       removeRoute(modelID: modelID)
       log.notice(
         "router.model_pruned model=\(modelID, privacy: .public) kind=\(entry.kind.rawValue, privacy: .public) reason=server_exited"
@@ -970,6 +1001,20 @@ public actor ModelRouter {
         extras: ["reason": "server_exited"]
       )
       eventSink(.modelUnloaded(modelID: modelID, kind: entry.kind))
+    }
+  }
+
+  public func clusterDone(
+    modelID: String, server: any ModelServer, requestID: UUID, interrupted: Bool
+  ) {
+    guard case .loaded(let entry) = routes[modelID], entry.server === server,
+      entry.loadConfig.chat?.cluster != nil
+    else { return }
+    if interrupted || !server.isRunning {
+      // An interrupted coordinator can still have a partial reply on its channel.
+      release(modelID, entry: entry)
+    } else {
+      requestDone(modelID: modelID, requestID: requestID)
     }
   }
 
@@ -1388,13 +1433,15 @@ public actor ModelRouter {
     eventSink(event)
   }
 
-  public func shutdownAll() {
-    let modelIDs = Set(routes.keys).union(releasedModels.keys)
+  @discardableResult
+  public func shutdownAll() -> [String] {
+    let modelIDs = Set(routes.keys).union(releasedModels.keys).sorted()
     log.notice("router.shutdown_all count=\(modelIDs.count, privacy: .public)")
     for modelID in modelIDs {
       unload(modelID: modelID)
     }
     drainConcurrencyWaiters(modelID: Self.admissionWaiterKey, outcome: .drained)
+    return modelIDs
   }
 
   private func finishLoad(
@@ -1435,6 +1482,7 @@ public actor ModelRouter {
     switch state {
     case .loaded(var entry):
       guard entry.loadID == loading.id else {
+        if server !== entry.server { server.shutdown() }
         throw RouteError.queueDrained(modelID: model.id)
       }
       while let concurrencyLimit = concurrencyLimit(for: entry, since: deadline.firstWait),

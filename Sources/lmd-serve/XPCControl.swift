@@ -109,6 +109,7 @@ private final class SessionHandler: @unchecked Sendable {
   let queue: DispatchQueue
   private var session: XPCSession?
   private var eventTask: Task<Void, Never>?
+  private var batches: [UUID: Task<Void, Never>] = [:]
 
   init(state: BrokerState, queue: DispatchQueue) {
     self.state = state
@@ -123,10 +124,14 @@ private final class SessionHandler: @unchecked Sendable {
   /// and pull), which push frames back via `session.send` from
   /// a detached Task.
   func handle(request: BrokerRequest) -> BrokerResponse? {
-    guard state.settings.beginRequest() else {
-      return .error(BrokerError(kind: .internalError, message: "Broker is restarting"))
+    let admitted = state.settings.beginRequest()
+    if !admitted {
+      // Allow clients to cancel active cluster work during a graceful restart.
+      guard case .cancelCluster = request else {
+        return .error(BrokerError(kind: .internalError, message: "Broker is restarting"))
+      }
     }
-    defer { state.settings.endRequest() }
+    defer { if admitted { state.settings.endRequest() } }
     switch request {
     case .health:
       return .ok
@@ -143,6 +148,18 @@ private final class SessionHandler: @unchecked Sendable {
     case .unload(let request):
       return runBlockingResponse { try await self.unload(request: request) }
 
+    case let .clusterInfer(id, model, prompts):
+      return startClusterCall(id) { [state] in
+        await state.clusterReply(id: id, model: model, prompts: prompts)
+      }
+    case let .clusterLoad(id, request):
+      return startClusterCall(id) { [state] in
+        try await state.clusterLoad(id: id, request: request)
+      }
+    case .cancelCluster(let id):
+      let batch = queue.sync { batches[id] }
+      batch?.cancel()
+      return nil
     case .embed(let model, let inputs):
       return runBlockingResponse { try await self.embed(model: model, inputs: inputs) }
 
@@ -170,6 +187,8 @@ private final class SessionHandler: @unchecked Sendable {
       log.notice("xpc.session_canceled reason=\(reason, privacy: .public)")
       eventTask?.cancel()
       eventTask = nil
+      for batch in batches.values { batch.cancel() }
+      batches.removeAll()
       session = nil
     }
   }
@@ -180,13 +199,51 @@ private final class SessionHandler: @unchecked Sendable {
 
 extension SessionHandler {
 
+  private func startClusterCall(
+    _ id: UUID, operation: @escaping @Sendable () async throws -> BrokerResponse
+  ) -> BrokerResponse {
+    queue.sync {
+      guard let session, batches[id] == nil else {
+        return .error(BrokerError(kind: .invalidRequest, message: "Invalid cluster session or ID."))
+      }
+      let batch = Task { [weak self] in
+        let reply: BrokerResponse
+        do {
+          reply = try await operation()
+        } catch {
+          log.error("cluster.call_failed id=\(id.uuidString, privacy: .public)")
+          let failure =
+            (error as? BrokerError)
+            ?? BrokerError(kind: .launchFailed, message: error.localizedDescription)
+          reply = .clusterError(id, failure)
+        }
+        do {
+          try self?.queue.sync {
+            defer { self?.batches[id] = nil }
+            guard self?.session != nil else { return }
+            try session.send(reply)
+          }
+        } catch {
+          log.error("cluster.reply_failed id=\(id.uuidString, privacy: .public)")
+        }
+      }
+      batches[id] = batch
+      state.settings.continueRequest { await batch.value }
+      return .ok
+    }
+  }
+
   private func loaded() async -> BrokerResponse {
     let snap = await state.router.snapshot()
     let reading = await state.router.memoryReading()
     let reserveBytes = await state.router.reserveBytes
     return .loaded(
       brokerLoadedSnapshot(
-        state: state, snap: snap, reading: reading, reserveBytes: reserveBytes))
+        state: state,
+        snap: snap,
+        reading: reading,
+        reserveBytes: reserveBytes,
+        includeCluster: true))
   }
 
   private func preload(request: ModelLoadRequest) async -> BrokerResponse {
@@ -400,7 +457,7 @@ extension SessionHandler {
       guard let destination else {
         let payload = BrokerError(
           kind: .pullFailed,
-          message: "pull stream ended without destination"
+          message: "Missing download destination."
         )
         try session.send(BrokerResponse.error(payload))
         return

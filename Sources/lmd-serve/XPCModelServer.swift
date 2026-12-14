@@ -9,6 +9,7 @@
 //
 
 import AppLogger
+import Darwin
 import Foundation
 import LMDServeSupport
 import SwiftLMCore
@@ -27,7 +28,8 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private let modelPath: String
   private let hostBinaryPath: String
   private let hostService: String
-  private let pending: PendingSpawns
+  private let pending: PendingSpawns<XPCModelServer>
+  private let spawnToken = UUID().uuidString
   private let swiftLMBinaryPath: String?
   private let swiftLMLogPath: String?
   private let contextLength: Int?
@@ -46,6 +48,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private var readyContinuation: CheckedContinuation<Void, Error>?
   private var isReady = false
   private var exited = false
+  private var stopping = false
   private let termination = AsyncStream<Void>.makeStream()
   private var streams: [UUID: AsyncThrowingStream<BackendFrame, Error>.Continuation] = [:]
 
@@ -55,7 +58,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     kind: BackendKind,
     hostBinaryPath: String,
     hostService: String,
-    pending: PendingSpawns,
+    pending: PendingSpawns<XPCModelServer>,
     swiftLMBinaryPath: String? = nil,
     swiftLMLogPath: String? = nil,
     contextLength: Int? = nil,
@@ -96,10 +99,12 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   }
 
   // Called by the host listener when a dial-in's hello token matches.
-  func bind(session: XPCSession) {
-    lock.lock()
-    self.session = session
-    lock.unlock()
+  func bind(session: XPCSession) -> Bool {
+    withLock {
+      guard !stopping, !exited, self.session == nil else { return false }
+      self.session = session
+      return true
+    }
   }
 
   func deliver(_ frame: BackendFrame) {
@@ -150,13 +155,15 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     }
   }
 
-  func spawn() async throws {
-    let token = UUID().uuidString
+  func spawn() throws {
+    try Task.checkCancellation()
+    log.info("host.starting model=\(self.modelID, privacy: .public)")
+    let token = spawnToken
 
     let proc = Process()
     proc.terminationHandler = { [weak self, pending] _ in
       self?.hostExited()
-      Task { await pending.drop(token: token) }
+      pending.drop(token: token)
     }
     proc.executableURL = URL(fileURLWithPath: hostBinaryPath)
     // MLX loads its metallib relative to cwd; the host lives beside it.
@@ -199,34 +206,54 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
       ])
     }
     proc.arguments = arguments
+    try launch(proc)
+  }
+
+  private func launch(_ proc: Process) throws {
+    let token = spawnToken
     let stdinPipe = Pipe()
     proc.standardInput = stdinPipe
-    await pending.register(token: token, modelID: modelID)
+    let writer = stdinPipe.fileHandleForWriting
+    guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
     do {
-      try proc.run()
+      try lock.withLock {
+        try Task.checkCancellation()
+        guard !stopping else { throw CancellationError() }
+        pending.register(token: token, server: self)
+        try proc.run()
+        process = proc
+        // Keep stdin open after the greeting. The host treats EOF as a shutdown request.
+        try writer.write(contentsOf: Data((token + "\n").utf8))
+      }
     } catch {
-      await pending.drop(token: token)
+      shutdown()
       throw ModelServerError.spawnFailed(modelID: modelID, message: "\(error)")
     }
-    withLock { self.process = proc }
-    // Write the token then keep stdin open; closing it later signals exit.
-    stdinPipe.fileHandleForWriting.write(Data((token + "\n").utf8))
     log.notice(
       "host.spawned model=\(self.modelID, privacy: .public) pid=\(proc.processIdentifier, privacy: .public)"
     )
   }
 
   func waitReady() async throws {
-    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-      withLock {
-        if exited {
-          cont.resume(throwing: ModelServerError.sessionLost(modelID: modelID))
-        } else if isReady {
-          cont.resume()
-        } else {
-          readyContinuation = cont
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+        withLock {
+          if stopping {
+            cont.resume(throwing: CancellationError())
+          } else if exited {
+            cont.resume(throwing: ModelServerError.sessionLost(modelID: modelID))
+          } else if isReady {
+            cont.resume()
+          } else {
+            readyContinuation = cont
+          }
         }
       }
+      try Task.checkCancellation()
+    } onCancel: {
+      self.shutdown()
     }
   }
 
@@ -352,29 +379,39 @@ extension XPCModelServer {
 
   func beginShutdown() -> Task<Void, Never>? {
     lock.lock()
+    stopping = true
+    let ready = readyContinuation
+    readyContinuation = nil
+    let outstanding = streams
+    streams.removeAll()
     let proc = process
-    session?.cancel(reason: "evicted")
+    let connection = session
     session = nil
     process = nil
     lock.unlock()
-    guard let proc else {
+    pending.drop(token: spawnToken)
+    ready?.resume(throwing: CancellationError())
+    for stream in outstanding.values {
+      stream.finish(throwing: ModelServerError.sessionLost(modelID: modelID))
+    }
+    connection?.cancel(reason: "evicted")
+    guard let proc, proc.isRunning else {
       log.notice("host.shutdown model=\(self.modelID, privacy: .public)")
       return nil
     }
     proc.terminate()
     // Grace window: the helper's SIGTERM handler reaps its SwiftLM child and
     // exits. Only SIGKILL if it overstays. Run off the actor so teardown never
-    // blocks. Capture the pid (Sendable) and probe with signal 0 so the closure
-    // does not capture the non-Sendable Process.
+    // blocks. Check the original process before signaling its PID after the grace period.
     let pid = proc.processIdentifier
     let modelID = self.modelID
     let grace = TimeInterval(shutdownSeconds)
     return Task {
       let deadline = Date().addingTimeInterval(grace)
-      while kill(pid, 0) == 0, Date() < deadline {
+      while proc.isRunning, Date() < deadline {
         try? await Task.sleep(nanoseconds: 100_000_000)
       }
-      if kill(pid, 0) == 0 {
+      if proc.isRunning {
         kill(pid, SIGKILL)
         log.notice("host.shutdown_sigkill model=\(modelID, privacy: .public)")
       }

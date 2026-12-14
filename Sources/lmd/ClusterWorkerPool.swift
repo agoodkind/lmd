@@ -23,12 +23,21 @@ final class ClusterWorkerPool: Sendable {
   private struct State {
     var workers: [Worker] = []
     var cancellationSignal: Int32?
+    var closing = false
+    var workerFailed = false
   }
 
   private let state = Mutex(State())
 
   var cancellationSignal: Int32? { state.withLock { $0.cancellationSignal } }
-  var cancelled: Bool { cancellationSignal != nil }
+  var cancelled: Bool { state.withLock { $0.cancellationSignal != nil || $0.workerFailed } }
+  var workerPIDs: [Int32] { state.withLock { $0.workers.map(\.process.processIdentifier) } }
+
+  private let persistent: Bool
+
+  init(persistent: Bool = false) {
+    self.persistent = persistent
+  }
 
   func start(
     peer: String, sshArguments: [String]? = nil, hostfile: URL? = nil, rank: Int = 0
@@ -45,10 +54,12 @@ final class ClusterWorkerPool: Sendable {
       process.arguments = ["cluster", "worker"]
       if let hostfile {
         ClusterRing.configure(process, hostfile: hostfile, rank: rank)
-        // A failed rank can leave its neighbors blocked inside MLX.
-        process.terminationHandler = { [weak self] worker in
-          if worker.terminationStatus != 0 { self?.stopWorkers() }
-        }
+      }
+    }
+    if persistent || hostfile != nil {
+      // A failed rank can leave its neighbors blocked inside MLX.
+      process.terminationHandler = { [weak self] worker in
+        self?.workerExited(status: worker.terminationStatus)
       }
     }
     let input = Pipe()
@@ -62,7 +73,9 @@ final class ClusterWorkerPool: Sendable {
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
     try state.withLock { current in
-      guard current.cancellationSignal == nil else { throw CancellationError() }
+      guard current.cancellationSignal == nil, !current.workerFailed else {
+        throw CancellationError()
+      }
       try process.run()
       current.workers.append(Worker(process: process, channel: channel))
     }
@@ -79,6 +92,20 @@ final class ClusterWorkerPool: Sendable {
     }
     stopWorkers()
     log.info("cluster.workers_cancelled")
+  }
+
+  private func workerExited(status: Int32) {
+    let failed = state.withLock { current in
+      guard !current.closing, !current.workerFailed, current.cancellationSignal == nil,
+        persistent || status != 0
+      else { return false }
+      current.workerFailed = true
+      return true
+    }
+    if failed {
+      log.error("cluster.worker_exited status=\(status, privacy: .public)")
+      stopWorkers()
+    }
   }
 
   func stopUnconnectedRing() {
@@ -100,7 +127,10 @@ final class ClusterWorkerPool: Sendable {
   }
 
   func close() throws {
-    let workers = state.withLock { $0.workers }
+    let workers = state.withLock { current in
+      current.closing = true
+      return current.workers
+    }
     for worker in workers {
       do {
         try worker.channel.output.close()
