@@ -44,12 +44,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "e70aab64dc7d03134d2e96f9be715ab11061e1e5",
+        "expected_tree": "83f590b1227fdb0343203762d50fe4e71f3aa9b5",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "80d3127c7dc7b52b68725a2d72c0794bb4e70890",
+      "expected_tree": "6753cd5d258884450f253786feb112373352a7a1",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -90,6 +90,21 @@
           "path": "mlx-swift-lm/0008-reranker-snapshots.patch",
           "sha256": "18da81f61c0f3fb11b05161b5288c218b342303f627a876aa938eddb7f31c382",
           "expected_tree": "80d3127c7dc7b52b68725a2d72c0794bb4e70890"
+        },
+        {
+          "path": "mlx-swift-lm/0009-inference-protections.patch",
+          "sha256": "69dc1f957e8c3aa906bbcada6dc702f1b57f9605feff5109510bfd25cb1f9b1e",
+          "expected_tree": "eab3584fe182379f43b68de8cbd52fe88986dd45"
+        },
+        {
+          "path": "mlx-swift-lm/0010-gemma-video-geometry.patch",
+          "sha256": "ec7434614721274c69072348fb3f5e6c98d8e8b7e9e666f41e004b1f4050f574",
+          "expected_tree": "f87531d9228e2cb51ea97f6bd945dd1bdc784a67"
+        },
+        {
+          "path": "mlx-swift-lm/0011-max-pooling.patch",
+          "sha256": "6fa67561dfa25be3e1bdb0a050e1b97e94c75c378039e6b8f629f8dedf876ca4",
+          "expected_tree": "6753cd5d258884450f253786feb112373352a7a1"
         }
       ],
       "profiles": []
