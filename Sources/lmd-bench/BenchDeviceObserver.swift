@@ -240,7 +240,7 @@ struct DeviceCapture: Sendable {
 
 // MARK: - DeviceReport
 
-private struct DeviceReport: Encodable {
+struct DeviceReport: Encodable {
   struct Statistic: Encodable {
     let observedSeconds: Double
     let timeWeightedMean: Double
@@ -270,9 +270,11 @@ private struct DeviceReport: Encodable {
     operatingSystem = ProcessInfo.processInfo.operatingSystemVersionString
     durationSeconds = duration
     successfulPolls = capture.polls
-    samples = capture.samples
+    // A poll can finish between the stop timestamp and cancellation of the sampling task.
+    let end = min(duration, capture.failedAt ?? duration)
+    samples = capture.samples.filter { $0.elapsedSeconds <= end }
     failure = capture.failure
-    summary = Self.summarize(samples, until: capture.failedAt ?? duration)
+    summary = Self.summarize(samples, until: end)
   }
 
   // macmon timestamps the HTTP response. Use monotonic time between polls to weight the
