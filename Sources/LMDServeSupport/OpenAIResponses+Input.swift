@@ -197,6 +197,28 @@ extension OpenAIResponses {
     }
   }
 
+  // SwiftLM maps developer and system roles to the template's single system message.
+  private static func combineInstructions(_ messages: inout [JSONValue]) {
+    let prefix = messages.prefix { item in
+      guard case .object(let fields) = item else { return false }
+      return fields["role"] == .string("developer") || fields["role"] == .string("system")
+    }
+    guard prefix.count > 1 else { return }
+    var parts = [JSONValue]()
+    for case .object(let message) in prefix {
+      switch message["content"] {
+      case .string(let text):
+        parts.append(.object(["type": .string("text"), "text": .string(text)]))
+      case .array(let content):
+        parts.append(contentsOf: content)
+      default:
+        return
+      }
+    }
+    let combined = JSONValue.object(["role": .string("system"), "content": .array(parts)])
+    messages.replaceSubrange(prefix.indices, with: [combined])
+  }
+
   static func chatBody(
     _ fields: Fields, model: String, history: [JSONValue], tools: Tools
   ) throws -> Data {
@@ -210,6 +232,7 @@ extension OpenAIResponses {
       }
       messages.insert(.object(["role": .string("system"), "content": instructions]), at: 0)
     }
+    combineInstructions(&messages)
     var body: Fields = ["model": .string(model), "messages": .array(messages)]
     if let text = fields["text"], text != .null {
       body["response_format"] = try responseFormat(text)
