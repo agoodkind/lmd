@@ -90,6 +90,7 @@ preflight clean: $(PATCH_STAMP)
 # Products/Patched/inputs, while unchanged builds skip compilation.
 SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
 SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
+SWIFT_MK_FRESH_CONFIG_KEY += RELEASE_TAG=$(RELEASE_TAG)
 
 # Disable the SwiftPM compile cache for targets that run Periphery because
 # dead-code analysis requires fresh Swift index records.

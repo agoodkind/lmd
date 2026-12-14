@@ -96,9 +96,28 @@ extension DevTool {
   /// SwiftPM's convention: `debug`, `release`).
   func buildSwiftPackage(configuration: String) throws {
     Output.debug("buildSwiftPackage configuration=\(configuration)")
+    var arguments = ["toolchain", "swiftpm", "build", "--configuration", configuration]
+    if let tag = environment.values["RELEASE_TAG"] {
+      arguments += try releaseVersionArguments(tag: tag, directory: productsDirectory())
+    }
     try runSwiftMk(
-      ["toolchain", "swiftpm", "build", "--configuration", configuration],
+      arguments,
       environment: swiftPackageEnvironment())
+  }
+
+  func releaseVersionArguments(tag: String, directory: URL) throws -> [String] {
+    guard !tag.isEmpty else { throw ToolError.failure("RELEASE_TAG cannot be empty") }
+    Output.debug("releaseVersionArguments tag=\(tag)")
+    // SwiftPM tracks the linker arguments, so a new tag needs a distinct input path.
+    let digest = sha256Hex(of: Data(tag.utf8))
+    let plist = directory.appendingPathComponent("version-\(digest).plist")
+    let data = try PropertyListSerialization.data(
+      fromPropertyList: ["LMDReleaseTag": tag], format: .xml, options: 0)
+    try data.write(to: plist, options: .atomic)
+    return [
+      "--", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
+      "-Xlinker", plist.path,
+    ]
   }
 
   /// SwiftPM build of one product. Faster than `buildSwiftPackage` when the

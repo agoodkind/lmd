@@ -22,7 +22,7 @@ struct LMDCommand: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "lmd",
     abstract: "Unified CLI for the SwiftLM local-LLM toolkit.",
-    version: "0.1.0",
+    version: Bundle.main.infoDictionary?["LMDReleaseTag"] as? String ?? "development",
     subcommands: [
       LMDServeCommand.self,
       LMDTUICommand.self,

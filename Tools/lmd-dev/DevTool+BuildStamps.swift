@@ -45,7 +45,8 @@ extension DevTool {
         .trimmingCharacters(in: .whitespacesAndNewlines)
       let status = try runCaptured("git", ["status", "--porcelain"]).output
       let dependencies = try dependencyStamp()
-      let payload = "\(head)\n\(dependencies)\n\(status)"
+      let tag = environment.values["RELEASE_TAG"] ?? ""
+      let payload = "\(head)\n\(dependencies)\n\(status)\n\(tag)"
       return sha256Hex(of: Data(payload.utf8))
     } catch {
       Output.debug("release build stamp unavailable error=\(error)")
