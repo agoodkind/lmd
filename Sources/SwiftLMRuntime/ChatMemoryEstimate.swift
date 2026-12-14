@@ -115,13 +115,14 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       preemption: options?.preemption == true)
     let tokens = Int64(length ?? 0)
     let draft = try draftMetadata.map { try Model.read($0, dflash: dflash) }
-    let costs = try target.costs(
+    let targetCosts = try target.costs(
       tokens: tokens,
       step: Int64(step),
       bits: bits,
       bounded: contextLength != nil && !dflash && !sparse,
       dflash: dflash ? draft : nil,
       gguf: gguf)
+    let costs = try targetCosts.includingHistory(target, tokens: tokens, bits: bits)
     let extra =
       try sparse
       ? scoringCosts(target: target, draft: draft, tokens: tokens, step: Int64(step))
@@ -131,8 +132,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let lowerBound = length == nil || target.unknownPrecision || uncertainDraft
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
-    let snapshots = try costs.retainedBytes(
-      entries: options?.promptCacheEntries ?? 1, sparse: sparse ? target : nil, length: tokens)
+    let snapshots = try costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
     let total = try sum(
       modelBytes, allocatorPaddingBytes ?? 0, draftBytes, reservation.total, snapshots?.total ?? 0)
     log.debug("memory.estimated slots=\(slots, privacy: .public) bytes=\(total, privacy: .public)")
