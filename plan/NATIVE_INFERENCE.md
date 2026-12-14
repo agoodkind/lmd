@@ -8,11 +8,11 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 ### SwiftLM integration
 
-[SwiftLM 839844b](https://github.com/SharpAI/SwiftLM/commit/839844b4cfa546f9aa734587111e01937e8295d3) supplies tool schema forwarding, tool message names and parsing for templates that open a thinking block. LMD uses the upstream parser for cached replies, recurrent prefixes, speculative decoding and prediction heads. The serving patch preserves token counts and chosen token probabilities when the parser buffers text. MLX Swift LM exposes the cache layers that the iterator selects after TurboQuant compression.
+[SwiftLM 5730e60](https://github.com/SharpAI/SwiftLM/commit/5730e605a6bd798907aa3c5066f5ac31eeecd2bb) supplies tool schema forwarding, tool message names, DFlash prefetch sizing and parsing for templates that open a thinking block. LMD uses the upstream parser for cached replies, recurrent prefixes, speculative decoding and prediction heads. The serving patch preserves token counts and chosen token probabilities when the parser buffers text. MLX Swift LM exposes the cache layers that the iterator selects after TurboQuant compression.
 
 A clean preparation verified the archive and patch checksums and reproduced every intermediate tree. A second invocation of `make -f Tools/prepare-sources/prepare.mk prepare-sources` skipped preparation.
 
-The SwiftLM test harness passed 374 selected tests after a clean archive replay. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary.
+The SwiftLM test harness passed 399 selected tests at SwiftLM `5730e60` with patches through `0019`. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary. The HTTP verifier confirmed that all 25 protection tests ran without skips.
 
 The Debug build at `2c76306` passed the lint gates. The LMD suite passed 661 tests and skipped 16. Four video tests passed separately with one-frame and two-second clips. Ten integration tests passed against an isolated launchd broker with small checkpoints, including the PDF test after a retry. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
@@ -20,20 +20,26 @@ The first PDF request timed out after 182 seconds. Two process samples showed Ap
 
 ### Inference checks
 
+MLX Swift LM passed 195 XCTest tests and 99 Swift Testing tests at `191bdfa` with patches through `0023`. The test result verifier confirmed that all six protected suites ran without skips. A separate multi-token prediction run passed 86 tests and skipped the optional greedy verification benchmark.
+
 The following checks used synthetic checkpoints or small fixtures on one M5 Max. Each row covers the stated behavior. The tests did not measure production Qwen4 throughput.
 
 | Capability | Current evidence | Remaining work |
 | --- | --- | --- |
 | Qwen4 | Upstream Qwen4Exp implements text inference. The separate Qwen4 MoE implementation supports draft feature capture, per-request verification and multimodal inputs. | Verify trained model compatibility and long contexts. |
-| Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. | Compare trained model acceptance and throughput. |
+| Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. SwiftLM counted accepted drafts through the final emitted token when a client stop or a model stop ended a round early. | Compare trained model acceptance and throughput. |
+| Speculative sampling | Across 4,000 seeded trials, each first-token frequency differed from its target probability by less than 0.03. After acceptance, each second-token frequency differed by less than 0.05. | Measure full requests with trained drafts. |
+| Qwen4 expert streaming | The streamed and resident models chose the same tokens during prefill and two decode steps with FP32 and packed 4-bit experts. The allocator test measured 64 KiB per 48 KiB projection. | Verify broker memory reservations and checkpoint reads during generation. |
+| Gemma 4 video | The final scores for one frame matched the image scores within relative and absolute tolerances of 0.00001. Both shared and separate output weights passed. | Measure trained video accuracy. |
+| GGUF video projectors | The broker returned identical four-token replies for synthetic mixed Q4_0 and Q8_0 projectors and their floating-point equivalents. The four-frame prompts used 136 tokens for Qwen3.5 dense and MoE and 164 for Qwen4Exp. | Check a trained quantized projector with images and video. |
 | Prism | Synthetic PQ2_0 blocks, signed rotations, inverse embedding lookup and malformed metadata tests passed. | Verify trained Bonsai checkpoints. |
 | DeepStack | A synthetic dense Qwen3-VL checkpoint produced different logits when the projector supplied intermediate image features. | Verify trained projectors. The loader rejects DeepStack for Qwen3.5 and Qwen4. |
-| Compressed prompts | TurboQuant tests restored packed layers from RAM and disk. They checked 32-, 64- and 96-value attention heads and rejected mismatched configurations. | Measure compression quality, longer conversations and physical disk writes. |
+| Compressed prompts | TurboQuant tests restored packed layers from RAM and disk. They checked 32-, 64- and 96-value attention heads and rejected mismatched configurations. Restart tests rejected changes to weights, draft settings, model execution modes and compiled Core ML files. | Measure compression quality, longer conversations and physical disk writes. |
 | Memory | Tests covered output casts, layer casts, attention precision, patch merging and temporary allocations for one image. | Measure longer sessions, overlapping requests, expert stacks and prediction heads. |
 | Client behavior | An isolated broker served ten buffered and streaming requests across four APIs. Usage totals matched the server counts even when clients omitted usage events. | Compare long tool histories, token limits and trained model defaults. |
 | Decisions | The broker scored a text predicate with a synthetic model. Adapter tests covered choices and ordered scores. | Verify dedicated heads, calibration and refusal behavior. |
 | Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. | Verify realtime transcription and audio processing. |
-| Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Measure equivalent checkpoints on both reference engines. |
+| Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
 | Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
 
 ### Memory measurements
@@ -61,6 +67,25 @@ An isolated broker and a two-layer Qwen2 fixture used eight generation slots. Ea
 | 8 | 20 | 1,955 |
 
 The client divided total output tokens by total batch time, including local HTTP and excluding model loading and warmups. All timed requests reported zero cached tokens. The shared HTTP session lost a connection during repeated eight-request batches. After the model host created a separate session with enough connections for its slots, the broker completed all 234 requests including warmups. The synthetic model does not predict trained model throughput.
+
+### Standalone oMLX comparison
+
+The LMD Debug build with the benchmark changes in `fa1a3f0` and standalone oMLX 0.8.6rc1 used the same two-layer Qwen2 safetensors fixture on an M5 Max with 128 GiB of memory. The checkpoint SHA-256 was `ba3a3bb3cf78bb0066ba4f1ed1c13b8564dd2989e416e23c61ae382bcb2a6a98`. Both servers allowed eight requests at once. The benchmark used the prompt “Write A.”, temperature zero, top-p 1, top-k 0, seed 42, thinking off and `ignore_eos` on.
+
+At each concurrency level, one warmup batch preceded five measured batches. All 75 pairs matched on the 36-token prompt count, 128-token completion count and response text. The client measured latency through the final stream event and divided output tokens by elapsed batch time including the gaps between measured batches.
+
+| Engine | Concurrent requests | Median latency (ms) | 95th percentile (ms) | Median time to first text (ms) | Aggregate output tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LMD | 1 | 157.4 | 173.0 | 8.2 | 852 |
+| oMLX | 1 | 87.8 | 105.6 | 9.4 | 1,443 |
+| LMD | 2 | 231.4 | 426.2 | 17.1 | 931 |
+| oMLX | 2 | 68.5 | 90.3 | 13.0 | 3,509 |
+| LMD | 4 | 606.9 | 1,482.5 | 43.0 | 676 |
+| oMLX | 4 | 68.1 | 72.6 | 14.5 | 7,312 |
+| LMD | 8 | 475.0 | 535.0 | 46.5 | 2,045 |
+| oMLX | 8 | 102.1 | 220.8 | 25.2 | 7,779 |
+
+LMD reused 35 prompt tokens on every measured request. oMLX reused zero. The measurements do not isolate prompt processing speed or establish throughput for trained models. Each trial collected only one to four host sensor samples, too few for a sustained power comparison. Splash 1.8.0 rejected the Qwen2 architecture during model validation.
 
 ### Request priority
 
