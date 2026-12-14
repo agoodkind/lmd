@@ -1,0 +1,273 @@
+diff --git a/Libraries/MLXLMCommon/SpecPrefillDraft.swift b/Libraries/MLXLMCommon/SpecPrefillDraft.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLMCommon/SpecPrefillDraft.swift
+@@ -0,0 +1,116 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++import MLX
++
++/// A draft must pass post-RoPE queries and keys to attentionWithCacheUpdate.
++package protocol SpecPrefillDraftModel: LanguageModel {
++    var vocabularySize: Int { get }
++}
++
++private final class SpecPrefillAttentionCache: KVCacheSimple, KVCacheAttentionProtocol {
++    let promptLength: Int
++    private var query: MLXArray?
++
++    init(promptLength: Int) {
++        self.promptLength = promptLength
++        super.init()
++    }
++
++    func updateAndAttend(
++        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
++        mask: MLXFast.ScaledDotProductAttentionMaskMode
++    ) -> MLXArray {
++        if offset >= promptLength {
++            query = queries
++        }
++        let history = update(keys: keys, values: values)
++        return MLXFast.scaledDotProductAttention(
++            queries: queries, keys: history.0, values: history.1, scale: scale, mask: mask)
++    }
++
++    func record(_ scorer: SpecPrefillScorer, step: Int) throws {
++        guard offset == promptLength + step + 1, let query, let history = currentKeyValues() else {
++            throw KVCacheError(message: "The draft did not capture the expected attention step.")
++        }
++        defer { self.query = nil }
++        try scorer.record(queries: query, keys: history.keys, step: step)
++    }
++}
++
++/// Score the uncached conversation suffix with eight sampled draft steps.
++/// Call inside the draft model container. Each request owns its caches and sampler.
++public func specPrefillDraftScores(
++    model: any LanguageModel, tokens: [Int], plan: SpecPrefillPlan, contextLength: Int,
++    prefillStepSize: Int = 2048, seed: UInt64? = nil
++) throws -> [Float] {
++    try Task.checkCancellation()
++    guard let draft = model as? any SpecPrefillDraftModel else {
++        throw ModelFactoryError.invalidConfiguration("Choose a dense Qwen2, Qwen3 or Llama draft.")
++    }
++    let range = plan.scoreRange
++    let lookahead = SpecPrefillScorer.defaultLookahead
++    guard range.lowerBound >= 0, range.upperBound == tokens.count, !range.isEmpty,
++        prefillStepSize > 0, range.count <= Int(Int32.max) - lookahead,
++        contextLength >= range.count + lookahead
++    else {
++        throw ModelFactoryError.invalidConfiguration(
++            "Match the plan to the prompt and reserve eight draft positions after the scored tokens."
++        )
++    }
++    let scorer = try SpecPrefillScorer(tokenCount: range.count, lookahead: lookahead)
++    let suffix = try tokens[range].map { token -> Int32 in
++        guard token >= 0, token < draft.vocabularySize, let id = Int32(exactly: token) else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the draft vocabulary and prompt IDs.")
++        }
++        return id
++    }
++
++    // Preserve native windowed attention, but score only layers with the entire prompt.
++    var captures = [SpecPrefillAttentionCache]()
++    let cache = try draft.newCache(parameters: nil).map { layer -> any KVCache in
++        if layer is RotatingKVCache { return layer }
++        guard type(of: layer) == KVCacheSimple.self else {
++            throw KVCacheError(message: "The draft requires a standard attention cache.")
++        }
++        let capture = SpecPrefillAttentionCache(promptLength: suffix.count)
++        captures.append(capture)
++        return capture
++    }
++    guard !captures.isEmpty else {
++        throw KVCacheError(message: "Choose a draft with at least one full attention layer.")
++    }
++
++    let prompt = MLXArray(suffix)
++    let prefill = PrefillParameters(stepSize: prefillStepSize, chunking: .remainder)
++    let processed = try withError {
++        try prefill.forEachChunk(total: suffix.count, reserving: 1, maximumStepSize: 2048) {
++            chunk in
++            _ = draft(prompt[.newAxis, chunk], cache: cache)
++            eval(cache)
++        }
++    }
++    try Task.checkCancellation()
++    let sampler = TopPSampler(temperature: 0.6, topP: 0.95, seed: seed)
++    var logits = draft.nextTokenLogits(
++        .init(tokens: prompt[.newAxis, processed...]), cache: cache, state: nil
++    ).logits
++    for step in 0 ..< lookahead {
++        try Task.checkCancellation()
++        let token = sampler.sample(logits: logits[0..., -1, 0...])
++        try checkedEval(token)
++        try Task.checkCancellation()
++        logits =
++            draft.nextTokenLogits(
++                .init(tokens: token.reshaped(1, 1)), cache: cache, state: nil
++            ).logits
++        try checkedEval(logits)
++        for layer in captures {
++            try Task.checkCancellation()
++            try layer.record(scorer, step: step)
++        }
++    }
++    try Task.checkCancellation()
++    return try scorer.importance()
++}
+diff --git a/Libraries/MLXLLM/Models/SpecPrefillDraftModels.swift b/Libraries/MLXLLM/Models/SpecPrefillDraftModels.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/SpecPrefillDraftModels.swift
+@@ -0,0 +1,7 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import MLXLMCommon
++
++extension Qwen2Model: SpecPrefillDraftModel {}
++extension Qwen3Model: SpecPrefillDraftModel {}
++extension LlamaModel: SpecPrefillDraftModel {}
+diff --git a/Tests/MLXLMTests/SpecPrefillDraftTests.swift b/Tests/MLXLMTests/SpecPrefillDraftTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/SpecPrefillDraftTests.swift
+@@ -0,0 +1,135 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import XCTest
++
++final class SpecPrefillDraftTests: XCTestCase {
++    private static func configuration(_ extra: String = "") -> Data {
++        Data(
++            """
++            {
++                "hidden_size":16,"num_hidden_layers":1,"intermediate_size":32,
++                "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,
++                "rms_norm_eps":0.00001,"vocab_size":32,"max_position_embeddings":64,
++                "rope_theta":10000,"tie_word_embeddings":false\(extra)
++            }
++            """.utf8)
++    }
++
++    func testScoresMatchIndependentPostRotationQueriesForEightSteps() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let config = try JSONDecoder().decode(
++                Qwen2Configuration.self, from: Self.configuration())
++            let model = withRandomState(.init(seed: 42)) { Qwen2Model(config) }
++            let tokens = Array(0 ..< 20)
++            let plan = try XCTUnwrap(
++                SpecPrefillPlan(promptCount: 20, protectedPrefixCount: 3, threshold: 0))
++            let actual = try specPrefillDraftScores(
++                model: model, tokens: tokens, plan: plan, contextLength: 25, prefillStepSize: 4,
++                seed: 9)
++            let expected = try reference(model, tokens: Array(tokens[3...]))
++            XCTAssertEqual(actual.count, 17)
++            XCTAssertEqual(actual.count, expected.count)
++            for (score, target) in zip(actual, expected) {
++                XCTAssertEqual(score, target, accuracy: 1e-6)
++            }
++        }
++    }
++
++    // The first layer receives the normalized token embedding before the attention projection.
++    private func reference(_ model: Qwen2Model, tokens: [Int]) throws -> [Float] {
++        let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        let embedding = try XCTUnwrap(weights["model.embed_tokens.weight"])
++        let norm = try XCTUnwrap(weights["model.layers.0.input_layernorm.weight"])
++        let query = try XCTUnwrap(weights["model.layers.0.self_attn.q_proj.weight"])
++        let bias = try XCTUnwrap(weights["model.layers.0.self_attn.q_proj.bias"])
++        let cache = KVCacheSimple()
++        var logits = model(MLXArray(tokens, [1, tokens.count]), cache: [cache])
++        let keys = try XCTUnwrap(cache.currentKeyValues()?.keys)
++        try checkedEval(logits, keys)
++        let sampler = TopPSampler(temperature: 0.6, topP: 0.95, seed: 9)
++        let scorer = try SpecPrefillScorer(tokenCount: tokens.count, lookahead: 8)
++        for step in 0 ..< 8 {
++            let token = sampler.sample(logits: logits[0..., -1, 0...])
++            let input = MLXFast.rmsNorm(embedding[token], weight: norm, eps: 1e-5)
++            let raw = addMM(bias, input, query.T).reshaped(1, 2, 1, 8)
++            let rotated = MLXFast.RoPE(
++                raw, dimensions: 8, traditional: false, base: 10000, scale: 1,
++                offset: tokens.count + step)
++            try scorer.record(queries: rotated, keys: keys, step: step)
++            logits = model(token.reshaped(1, 1), cache: [cache])
++            try checkedEval(logits)
++        }
++        return try scorer.importance()
++    }
++
++    func testRequestsExcludeCachedTokensAndDoNotShareDraftState() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let decoder = JSONDecoder()
++            let config = Self.configuration()
++            let llama = try decoder.decode(LlamaConfiguration.self, from: config)
++            let qwen = try decoder.decode(Qwen3Configuration.self, from: config)
++            let models: [any LanguageModel] = withRandomState(.init(seed: 12)) {
++                [LlamaModel(llama), Qwen3Model(qwen)]
++            }
++            let plan = try XCTUnwrap(SpecPrefillPlan(promptCount: 20, cachedCount: 3, threshold: 0))
++            for model in models {
++                let suffix = Array(0 ..< 17)
++                func run(_ prefix: [Int], _ body: [Int]) throws -> [Float] {
++                    try specPrefillDraftScores(
++                        model: model, tokens: prefix + body, plan: plan, contextLength: 25,
++                        prefillStepSize: 4, seed: 11)
++                }
++                let first = try run([1, 2, 3], suffix)
++                XCTAssertEqual(first.count, suffix.count)
++                XCTAssertNotEqual(try run([4, 5, 6], Array(suffix.reversed())), first)
++                XCTAssertEqual(try run([9, 8, 7], suffix), first)
++            }
++        }
++    }
++
++    func testDraftRejectsInvalidInputsAndWindowOnlyAttention() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let decoder = JSONDecoder()
++            let qwen = Qwen2Model(
++                try decoder.decode(Qwen2Configuration.self, from: Self.configuration()))
++            let window = Self.configuration(
++                #","layer_types":["sliding_attention"],"use_sliding_window":true,"sliding_window":4"#
++            )
++            let sliding = Qwen3Model(try decoder.decode(Qwen3Configuration.self, from: window))
++            let plan = try XCTUnwrap(SpecPrefillPlan(promptCount: 2, threshold: 0))
++            for (tokens, capacity, size) in [
++                ([1, 2], 9, 1), ([1], 10, 1), ([1, 32], 10, 1), ([1, 2], 10, 0),
++            ] {
++                XCTAssertThrowsError(
++                    try specPrefillDraftScores(
++                        model: qwen, tokens: tokens, plan: plan, contextLength: capacity,
++                        prefillStepSize: size))
++            }
++            XCTAssertThrowsError(
++                try specPrefillDraftScores(
++                    model: sliding, tokens: [1, 2], plan: plan, contextLength: 10))
++        }
++    }
++
++    func testCancellationStopsScoring() async throws {
++        let task = Task {
++            let config = try JSONDecoder().decode(
++                Qwen2Configuration.self, from: Self.configuration())
++            let model = Qwen2Model(config)
++            let plan = try XCTUnwrap(SpecPrefillPlan(promptCount: 2, threshold: 0))
++            withUnsafeCurrentTask { $0?.cancel() }
++            return try specPrefillDraftScores(
++                model: model, tokens: [1, 2], plan: plan, contextLength: 10)
++        }
++        do {
++            _ = try await task.value
++            XCTFail("The draft must honor cancellation.")
++        } catch is CancellationError {
++            return
++        }
++    }
++}

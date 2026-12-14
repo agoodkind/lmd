@@ -155,6 +155,10 @@ For a Qwen3.5 GGUF or MLX checkpoint with an embedded prediction head, run `lmd 
 
 For a compatible separate Qwen prediction head or Gemma 4 assistant, run `lmd load "$MODEL" --mtp --draft-model "$ASSISTANT"`. Use the vision-language target for Gemma 4 and Gemma 4 Unified. Omit the disk cache option for MTP.
 
+For dense Qwen2, Qwen3 or Llama text checkpoints, run `lmd load "$MODEL" --spec-prefill --draft-model "$SCORER"`. Choose two local MLX checkpoints with identical tokenizers and vocabulary sizes. Omit speculative decoding, preemption, Core ML and TurboQuant.
+
+SpecPrefill scores the uncached conversation after the initial system and developer instructions. It requires more than 8,192 tokens to score and room for eight additional positions in the scoring model. Shorter prompts and inputs beyond the scorer’s capacity use ordinary prompt processing. Check `timings.specprefill_skipped_n` for the number of tokens the target omitted. Sparse processing can change the answer. LMD does not save sparse attention state for later requests.
+
 For ordinary text generation, use `--turbo-kv` to compress eligible cache layers after 8,192 tokens. Omit the context cap, speculation and Core ML prefill. For a model with a vision projector, also select `--language-only`.
 
 Run `lmd load "$MODEL" --dflash2 --parallel 2` to let two requests share draft generation and target verification. Set `--prefill-size` to control how many prompt tokens each request processes per step. The `usage.dflash` object in each chat response reports how many draft tokens the target accepted and how long verification took.

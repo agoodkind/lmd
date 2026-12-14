@@ -72,6 +72,40 @@ final class BrokerProtocolTests: XCTestCase {
       })
   }
 
+}
+
+// MARK: - Draft models and request validation
+
+extension BrokerProtocolTests {
+  func testSpecPrefillRequiresAMatchingScorerAndKeepsOrdinaryDecoding() throws {
+    let data = Data(
+      #"{"model":"target","chat":{"prefill_backend":"specprefill","draft_model":"draft"}}"#.utf8)
+    let request = try JSONDecoder().decode(ModelLoadRequest.self, from: data)
+    let target = ModelDescriptor(
+      id: "target", displayName: "target", path: "/target", sizeBytes: 64)
+    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
+    func load(_ request: ModelLoadRequest, matching: Bool = true) throws -> ModelLoadConfig {
+      try request.resolvedConfig(
+        for: target,
+        maxParallel: 2,
+        resolve: { $0 == draft.id ? draft : nil },
+        sameTokenizer: { _, _ in matching })
+    }
+    let config = try load(request)
+    expect(config.weightBytes(for: target)) == 80
+    expect(config.chat?.swiftLMArguments(for: target.path)) == ["--spec-prefill-draft", "/draft"]
+    expect(try load(request, matching: false)).to(throwError())
+    let invalid: [ChatLoadOptions] = [
+      .init(prefillBackend: .specPrefill),
+      .init(prefillBackend: .specPrefill, draftModel: "draft", speculation: .mtp),
+      .init(prefillBackend: .specPrefill, draftModel: "draft", preemption: true),
+    ]
+    for options in invalid {
+      let conflict = ModelLoadRequest(model: "target", chat: options)
+      expect(try load(conflict)).to(throwError())
+    }
+  }
+
   func testMTPAssistantUsesTargetTokenizerAndReservesBothCheckpoints() throws {
     let data = Data(
       #"{"model":"target","chat":{"speculation":"mtp","draft_model":"assistant"}}"#.utf8)

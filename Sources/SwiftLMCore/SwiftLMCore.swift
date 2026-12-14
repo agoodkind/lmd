@@ -28,6 +28,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
 
   public enum PrefillBackend: String, Codable, Sendable {
     case coreML = "coreml"
+    case specPrefill = "specprefill"
     case mlx
   }
 
@@ -130,6 +131,10 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     return min(running, Int.max - extra) + extra
   }
 
+  public var supportsSparsePrefill: Bool {
+    draftModel != nil && speculation == nil && !preemption && !streamExperts && !turboKV
+  }
+
   public var supportsExpertStreaming: Bool {
     (parallel ?? 1) == 1 && !preemption && !turboKV && prefillBackend != .coreML
       && speculation == nil && draftModel == nil
@@ -139,6 +144,11 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     guard prefillBackend == .coreML else { return nil }
     return URL(fileURLWithPath: modelPath, isDirectory: true).appendingPathComponent(
       "prefill.mlmodelc")
+  }
+
+  private var draftArgument: String {
+    if prefillBackend == .specPrefill { return "--spec-prefill-draft" }
+    return speculation == .mtp ? "--mtp-assistant-model" : "--draft-model"
   }
 
   private var decodingArguments: [String] {
@@ -162,8 +172,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       arguments += ["--prompt-cache-disk-mb", String(promptCacheDiskMB)]
     }
     if let draftModel {
-      let flag = speculation == .mtp ? "--mtp-assistant-model" : "--draft-model"
-      arguments += [flag, draftModel]
+      arguments += [draftArgument, draftModel]
     }
     if let promptCacheEntries {
       arguments += ["--prompt-cache-entries", String(promptCacheEntries)]

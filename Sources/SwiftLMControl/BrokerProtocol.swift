@@ -185,6 +185,9 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
         else {
           throw BrokerError(kind: .invalidRequest, message: "select a separate chat draft model")
         }
+        if chat.prefillBackend == .specPrefill, draft.path.lowercased().hasSuffix(".gguf") {
+          throw BrokerError(kind: .invalidRequest, message: "Select an MLX scoring model.")
+        }
         if chat.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
           throw BrokerError(kind: .invalidRequest, message: "Select an MLX MTP assistant.")
         }
@@ -257,6 +260,11 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
           message: "Use TurboQuant with MLX text generation, without speculation or a context cap.")
       }
     }
+    if options.prefillBackend == .specPrefill {
+      guard options.supportsSparsePrefill, !target.path.lowercased().hasSuffix(".gguf"),
+        !target.capabilities.vision || options.languageOnly
+      else { throw BrokerError(kind: .invalidRequest, message: "Check the SpecPrefill models.") }
+    }
     if options.prefillBackend == .coreML {
       guard options.speculation == nil, options.draftModel == nil, (options.parallel ?? 1) == 1,
         contextLength == nil, !target.capabilities.vision,
@@ -299,7 +307,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
       guard quota >= 0, quota <= Int.max / bytesPerMiB else {
         throw BrokerError(kind: .invalidRequest, message: "prompt_cache_disk_mb is out of range")
       }
-      if quota > 0, options.speculation != .dflash2,
+      if quota > 0, options.speculation != .dflash2, options.prefillBackend != .specPrefill,
         options.draftModel != nil || options.speculation != nil
       {
         throw BrokerError(

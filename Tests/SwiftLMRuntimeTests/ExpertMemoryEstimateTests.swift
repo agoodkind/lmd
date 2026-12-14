@@ -24,6 +24,36 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     return try JSONDecoder().decode(ChatMemoryEstimate.ExpertStorage.self, from: data)
   }
 
+  func testSpecPrefillBudgetsDraftLookaheadAndChecksVocabulary() throws {
+    func metadata(_ count: Int) -> Data {
+      Data(
+        """
+        {"model_type":"qwen2","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":2,
+         "num_key_value_heads":1,"vocab_size":\(count),"intermediate_size":128,
+         "dtype":"float16","max_position_embeddings":16384}
+        """.utf8)
+    }
+    let options = ChatLoadOptions(prefillBackend: .specPrefill, draftModel: "draft", prefillSize: 8)
+    func estimate(_ count: Int, limit: Int) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: metadata(128),
+        modelBytes: 1_000,
+        contextLength: limit,
+        options: options,
+        draftBytes: 500,
+        draftMetadata: metadata(count))
+    }
+    let result = try estimate(128, limit: 10_240)
+    // The draft needs one more 256-token page for its eight lookahead steps.
+    expect(result.cacheBytes) == 10_240 * 256
+    expect(result.promptSnapshotBytes) == 10_239 * 256
+    expect(result.historySnapshotBytes) == 256
+    expect(result.draftCacheBytes) == 10_496 * 256
+    expect(result.prefillBytes) > 10_240 * 2 * 8 * 4
+    expect(try estimate(129, limit: 10_240)).to(throwError())
+    expect(try estimate(128, limit: 8_193)).to(throwError())
+  }
+
   func testGGUFReservesRowDecodingForEachSlotAtTheCurrentBatchWidth() throws {
     let workspace = ChatMemoryEstimate.GGUFWorkspace(
       float32Attention: false,
