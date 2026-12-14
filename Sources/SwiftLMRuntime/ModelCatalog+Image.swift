@@ -16,7 +16,9 @@ private let log = AppLogger.logger(category: "ImageCapabilities")
 // MARK: - ModelCatalog
 
 extension ModelCatalog {
-  static let imageFamilies = ["glm4v", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2"]
+  static let imageFamilies: Set<String> = VisionMetadata.families.union([
+    "glm4v", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2",
+  ])
 
   static func imageCapabilities(
     family: String, model: Data, modelDir: String, fileManager: FileManager
@@ -28,6 +30,16 @@ extension ModelCatalog {
     let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
     let processor = directory.appendingPathComponent("processor_config.json")
     let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
+    if VisionMetadata.families.contains(family) {
+      let data =
+        fileManager.fileExists(atPath: selected.path) ? try Data(contentsOf: selected) : nil
+      guard
+        let vision = try VisionMetadata.resolve(
+          family: family, model: model, directory: directory, processor: data),
+        try imageMarkersMatch(vision.markers, directory: directory, files: fileManager)
+      else { return .textOnly }
+      return vision.capabilities
+    }
     let data = try Data(contentsOf: selected)
     log.debug("catalog.checking_image family=\(family, privacy: .public)")
     switch family {

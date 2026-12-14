@@ -242,7 +242,8 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen4 MoE, recurrent state and sparse attention | **WIP** |
 | Ornith 122B | **WIP** |
 | Flint | **WIP** |
-| Extended Inkling compatibility | **WIP** |
+| Image capability detection for Inkling 2 and Inkling 2 Loop | **WIP** |
+| Vision capability detection for Qwen3.5, Ornith and Prism checkpoints | **WIP** |
 | Ternary Bonsai 2 and 2.5 | **WIP** |
 | DeepSeek V4 and V4.1 | **WIP** |
 | GLM-5 Next | **WIP** |
