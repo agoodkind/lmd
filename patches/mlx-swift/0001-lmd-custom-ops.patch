@@ -1583,10 +1583,10 @@ index 0000000..bb23cc4
 +} // namespace mlx::core::fast
 diff --git a/Source/Cmlx/mlx/mlx/core/moe_stream_op.cpp b/Source/Cmlx/mlx/mlx/core/moe_stream_op.cpp
 new file mode 100644
-index 0000000..eca0d05
+index 0000000000000000000000000000000000000000..70c6b40318b86d5fac8b101eb117dbd83a8ef8ca
 --- /dev/null
 +++ b/Source/Cmlx/mlx/mlx/core/moe_stream_op.cpp
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,209 @@
 +// Copyright © 2026 SharpAI
 +// moe_stream_op.cpp
 +// Custom MLX Operation that combines GatherMM with SSD Streaming
@@ -1597,8 +1597,6 @@ index 0000000..eca0d05
 +#include <chrono>
 +#include <atomic>
 +#include "mlx/primitives.h"
-+#include "mlx/backend/metal/device.h"
-+#include "mlx/backend/metal/utils.h"
 +
 +// Static SSD metric trackers for aggregate logging
 +static std::atomic<size_t>   g_total_bytes_read{0};
@@ -1640,9 +1638,6 @@ index 0000000..eca0d05
 +    
 +    void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
 +        eval_impl(inputs, outputs);
-+        
-+        auto& compute_encoder = metal::get_command_encoder(stream());
-+        compute_encoder.add_temporary(outputs[0]);
 +    }
 +    
 +    void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {

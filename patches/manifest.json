@@ -24,15 +24,15 @@
       "build_patch": {
         "path": "mlx-swift/local-warning.patch",
         "sha256": "9248e1044f4b016523dfcc49678fe4ae0acd40b205c5163591fa199f3bc201bf",
-        "expected_tree": "b064f23a4aa78352e2c23e7d667130fe75427446"
+        "expected_tree": "67537504064ef6599fd72242b60abd67b8339b69"
       },
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
-      "expected_tree": "4e67bc2045ca025988dd45c2b455e6f6f1670972",
+      "expected_tree": "def4f26418ff514552ed80f481d8a8bd8bf573bb",
       "patches": [
         {
           "path": "mlx-swift/0001-lmd-custom-ops.patch",
-          "sha256": "41cea1bae8e0ab3541a9f8b0bbfff6185d8d90b44ba224c2c34e064a63bcb0b8",
-          "expected_tree": "4e67bc2045ca025988dd45c2b455e6f6f1670972"
+          "sha256": "f97ad5fb8f69c0c430224b27e63d1a4653e44843db96d02cdc04668b1122e172",
+          "expected_tree": "def4f26418ff514552ed80f481d8a8bd8bf573bb"
         }
       ],
       "profiles": []
