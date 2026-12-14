@@ -278,7 +278,8 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
       temperature: try number(tbl, "temperature"),
       topP: try number(tbl, "top_p"),
       topK: try integer(tbl, "top_k"),
-      seed: try integer(tbl, "seed")
+      seed: try integer(tbl, "seed"),
+      greedy: try policy(tbl, "normalize_greedy", enabled: .normalized, disabled: .raw)
     )
   }
 

@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "5cb13d3c1dbb3216b95759f295799202bab84f52",
+        "expected_tree": "2c9039145d14ea48e3842e361c270ab0aa6049e7",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "11f5b469782bed98655a869c119d00c3451ef9ff",
+      "expected_tree": "b79ab668d51850a906cff91c8e71c96967beb767",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -205,6 +205,11 @@
           "path": "mlx-swift-lm/0030-prefill-residency.patch",
           "sha256": "b0ccb9ee477a1e997d0d4b8894959920cf0c2877e311cc1a43ea69bc836512f6",
           "expected_tree": "11f5b469782bed98655a869c119d00c3451ef9ff"
+        },
+        {
+          "path": "mlx-swift-lm/0031-normalized-greedy.patch",
+          "sha256": "79b186a078ef241424d41207048da852f48465f2d49c020eca006b922f4d86f3",
+          "expected_tree": "b79ab668d51850a906cff91c8e71c96967beb767"
         }
       ],
       "profiles": []
@@ -219,12 +224,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "0affad2c82aed2b46443ee259f3b2771d625ad31",
+        "expected_tree": "58a7c2d599e8d462f39dd76fd372ca6538e7fc70",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "541db8c6ded0c853bd4e4d67e8f97cfae0a714b0",
+      "expected_tree": "4bd6e05dc148395748c16249a272d0993c63ff69",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -345,6 +350,11 @@
           "path": "SwiftLM/0024-turbo-precision.patch",
           "sha256": "32455a1f9b8240a1a892773f7b8fa5547b564bca84126ea4c90e23de45048ac5",
           "expected_tree": "541db8c6ded0c853bd4e4d67e8f97cfae0a714b0"
+        },
+        {
+          "path": "SwiftLM/0025-normalized-greedy.patch",
+          "sha256": "b56249715368123379a1f7e1514a886bc380a81fc4286041b0b098ddbf389cff",
+          "expected_tree": "4bd6e05dc148395748c16249a272d0993c63ff69"
         }
       ],
       "profiles": []

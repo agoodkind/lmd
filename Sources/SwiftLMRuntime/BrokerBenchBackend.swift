@@ -231,7 +231,7 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
       "stream": .bool(true),
       "stream_options": .object(["include_usage": .bool(true)]),
     ]
-    for (key, value) in variant.requestedSampling {
+    for (key, value) in variant.requestedSampling(reference: reference) {
       body[key] = value
     }
     if variant.promptCache == .cold, reference == nil {
@@ -266,7 +266,7 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
       reference: reference.map { ($0, model.id) },
       loadTimeSeconds: load?.seconds,
       loadConfig: load?.config,
-      requestedSampling: variant.requestedSampling)
+      requestedSampling: variant.requestedSampling(reference: reference))
     let start = ContinuousClock.now
     let delegate = reference.map { _ in RejectRedirects() }
     let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
@@ -387,12 +387,13 @@ private struct Snapshot: Decodable {
 // MARK: - BenchVariant
 
 extension BenchVariant {
-  var requestedSampling: [String: JSONValue] {
+  func requestedSampling(reference: BrokerBenchBackend.ReferenceEngine?) -> [String: JSONValue] {
     var fields: [String: JSONValue] = ["enable_thinking": .bool(thinking)]
     if let temperature { fields["temperature"] = .double(temperature) }
     if let topP { fields["top_p"] = .double(topP) }
     if let topK { fields["top_k"] = .int(topK) }
     if let seed { fields["seed"] = .int(seed) }
+    if reference == nil, let greedy { fields["normalize_greedy"] = .bool(greedy == .normalized) }
     return fields
   }
 }

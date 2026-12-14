@@ -76,11 +76,27 @@ public struct BenchVariant: Sendable, Equatable, Codable {
   public let topP: Double?
   public let topK: Int?
   public let seed: Int?
+  public let greedy: Greedy?
+
+  public enum Greedy: Codable, Sendable {
+    case normalized
+    case raw
+
+    public init(from decoder: Decoder) throws {
+      self = try decoder.singleValueContainer().decode(Bool.self) ? .normalized : .raw
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var value = encoder.singleValueContainer()
+      try value.encode(self == .normalized)
+    }
+  }
 
   enum CodingKeys: String, CodingKey {
     case name, promptGlob, maxInputBytes, maxTokens, thinking, temperature, topP, topK, seed
     case endToken = "ignoreEos"
     case promptCache = "coldPromptCache"
+    case greedy = "normalizeGreedy"
   }
 
   public init(from decoder: Decoder) throws {
@@ -97,7 +113,8 @@ public struct BenchVariant: Sendable, Equatable, Codable {
       temperature: fields.decodeIfPresent(Double.self, forKey: .temperature),
       topP: fields.decodeIfPresent(Double.self, forKey: .topP),
       topK: fields.decodeIfPresent(Int.self, forKey: .topK),
-      seed: fields.decodeIfPresent(Int.self, forKey: .seed)
+      seed: fields.decodeIfPresent(Int.self, forKey: .seed),
+      greedy: fields.decodeIfPresent(Greedy.self, forKey: .greedy)
     )
   }
 
@@ -112,7 +129,8 @@ public struct BenchVariant: Sendable, Equatable, Codable {
     temperature: Double? = nil,
     topP: Double? = nil,
     topK: Int? = nil,
-    seed: Int? = nil
+    seed: Int? = nil,
+    greedy: Greedy? = nil
   ) {
     self.name = name
     self.promptGlob = promptGlob
@@ -125,6 +143,7 @@ public struct BenchVariant: Sendable, Equatable, Codable {
     self.topP = topP
     self.topK = topK
     self.seed = seed
+    self.greedy = greedy
   }
 }
 
@@ -235,6 +254,9 @@ public struct BenchConfig: Sendable, Equatable {
         throw BenchControlError("top_p")
       }
       if let topK = variant.topK, topK < -1 { throw BenchControlError("top_k") }
+      if variant.greedy == .normalized, variant.temperature != 0 {
+        throw BenchControlError("temperature (normalize_greedy requires zero)")
+      }
     }
     return self
   }
@@ -305,7 +327,8 @@ public struct BenchCell: Sendable, Equatable, Encodable {
 
   /// Explicit end-token policies keep separate results for the same prompt.
   public func resultPath(under resultsDir: String) -> String {
-    let root = variant.promptCache == .cold ? "\(resultsDir)/cold" : resultsDir
+    let cacheRoot = variant.promptCache == .cold ? "\(resultsDir)/cold" : resultsDir
+    let root = variant.greedy == .normalized ? "\(cacheRoot)/normalized" : cacheRoot
     let modelSlug = BenchCell.sanitize(model.id)
     let stem = (promptFilename as NSString).deletingPathExtension
     if let endToken = variant.endToken {

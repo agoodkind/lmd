@@ -129,12 +129,15 @@ final class BenchEndTokenTests: XCTestCase {
       max_tokens = 64
       ignore_eos = true
       cold_prompt_cache = true
+      temperature = 0
+      normalize_greedy = true
       """
     let config = try loadBenchConfig(fromTOMLText: toml)
     let variant = try XCTUnwrap(config.variants.first)
     let chat = try request(XCTUnwrap(config.models.first), variant: variant)
     expect(chat["max_tokens"]) == .int(64)
     expect(chat["ignore_eos"]) == .bool(true)
+    expect(chat["normalize_greedy"]) == .bool(true)
     expect(chat["cache_salt"]) != nil
     let invalid = toml.replacingOccurrences(of: "true", with: #""true""#)
     expect(try loadBenchConfig(fromTOMLText: invalid)).to(throwError())
@@ -173,11 +176,13 @@ final class BenchEndTokenTests: XCTestCase {
     let backend = try await BrokerBenchBackend(reference: .omlx, port: 8_080, session: session)
     let model = BenchModelSpec(id: "tiny")
     try backend.loadIfNeeded(model)
-    let variant = BenchVariant(name: "cold", promptGlob: "*", promptCache: .cold)
+    let variant = BenchVariant(
+      name: "cold", promptGlob: "*", promptCache: .cold, temperature: 0, greedy: .normalized)
     let chat = try backend.chatRequest(
       model: model, variant: variant, systemPrompt: "", userContent: "A", timeout: 1)
     let fields = try JSONDecoder().decode(Fields.self, from: XCTUnwrap(chat.httpBody))
     expect(fields["cache_salt"]) == nil
+    expect(fields["normalize_greedy"]) == nil
     expect(chat.value(forHTTPHeaderField: "X-oMLX-Cache-Store")) == "off"
     let standard = try backend.chatRequest(
       model: model,
@@ -322,5 +327,27 @@ final class BenchEndTokenTests: XCTestCase {
     }
     expect(report["requested_ignore_eos"]) == .bool(true)
     expect(report["completion_tokens"]) == .int(1)
+  }
+}
+
+// MARK: - Greedy selection
+
+extension BenchEndTokenTests {
+  func testNormalizedGreedyRequiresZeroTemperatureAndSeparatesExistingResults() throws {
+    let json = """
+      {"prompts_dir":"/p","results_dir":"/r","models":[{"id":"tiny"}],
+       "variants":[{"name":"same","prompt_glob":"*","temperature":0,"normalize_greedy":true},
+                   {"name":"same","prompt_glob":"*","temperature":0}]}
+      """
+    let config = try loadBenchConfig(fromJSON: Data(json.utf8))
+    let model = try XCTUnwrap(config.models.first)
+    let requests = try config.variants.map { try request(model, variant: $0) }
+    expect(requests.map { $0["normalize_greedy"] }) == [.bool(true), nil]
+    let paths = config.variants.map { variant in
+      BenchCell(model: model, variant: variant, promptFilename: "test.txt").resultPath(under: "/r")
+    }
+    expect(paths) == ["/r/normalized/tiny/test.json", "/r/tiny/test.json"]
+    let sampled = json.replacingOccurrences(of: #""temperature":0"#, with: #""temperature":1"#)
+    expect(try loadBenchConfig(fromJSON: Data(sampled.utf8))).to(throwError())
   }
 }
