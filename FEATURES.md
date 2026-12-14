@@ -192,6 +192,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | On-demand embedding row loading and caching | **WIP** |
 | Bounded GGUF input embedding caches and temporary decoding memory estimates | **WIP** |
 | LoRA inference and adapter-specific cache isolation | **WIP** |
+| Local MLX and PEFT LoRA adapters with content-based revisions | **WIP** |
 
 The merged MLX dependency already includes low-level SSD expert reads, prefetching and TurboKV primitives. The WIP entries cover their complete integration into LMD inference.
 
@@ -528,6 +529,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd ls` | List local models | Merged |
 | `lmd status` | Inspect loaded models and memory | Merged |
 | `lmd load` | Load or estimate a model | Merged |
+| `lmd load --adapter` | Apply a local LoRA adapter during loading | **WIP** |
 | `lmd load --preemption` | Allow higher-priority requests to interrupt batched generation | **WIP** |
 | `lmd load --spec-prefill` | Select long prompt chunks with a separate scoring model | **WIP** |
 | `lmd load --stream-experts` | Read selected Qwen4 expert weights from SSD | **WIP** |

@@ -1,0 +1,87 @@
+diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift
+--- a/Libraries/MLXLLM/GGUFQwen4Weights.swift
++++ b/Libraries/MLXLLM/GGUFQwen4Weights.swift
+@@ -443,9 +443,42 @@
+             }
+         }
+         return take(array, MLXArray(order.map(Int32.init)), axis: axis)
++    }
++}
++
++#if canImport(CryptoKit)
++extension GGUFHybridWeights {
++    fileprivate func adapterShape(_ path: String) -> [Int]? {
++        guard rotation == nil, let binding = bindings.first(where: {
++            $0.destination == path || $0.destination == "language_model." + path
++        }) else { return nil }
++        return binding.shape
+     }
+ }
+
++extension GGUFModelInfo {
++    /// Match the decoder names and logical dimensions that the GGUF loader binds to MLX.
++    public static func validateAdapter(_ adapter: LocalLoRAAdapter, at url: URL) throws {
++        let checkpoint = try GGUFCheckpoint(url: url)
++        try adapter.validateProjections { index, name in
++            let path = "model.layers.\(index).\(name)"
++            if let qwen = checkpoint.hybrid as? GGUFQwen35 {
++                return qwen.weights.adapterShape(path)
++            }
++            if let qwen = checkpoint.hybrid as? GGUFQwen4 {
++                return qwen.weights.adapterShape(path)
++            }
++            if checkpoint.info.architecture == "llama",
++                name == "self_attn.q_proj" || name == "self_attn.k_proj"
++            {
++                throw GGUFError("Llama GGUF uses a different rotary row order for query and key projections.")
++            }
++            return checkpoint.tensors[path]?.shape
++        }
++    }
++}
++#endif
++
+ extension GGUFArchive.Tensor {
+     fileprivate func rows(start: Int, count: Int) throws -> Self {
+         guard shape.count == 2, start >= 0, count > 0, start <= shape[0] - count else {
+diff --git a/Tests/MLXLMTests/GGUFArchitectureTests.swift b/Tests/MLXLMTests/GGUFArchitectureTests.swift
+--- a/Tests/MLXLMTests/GGUFArchitectureTests.swift
++++ b/Tests/MLXLMTests/GGUFArchitectureTests.swift
+@@ -220,6 +220,37 @@
+         }
+     }
+
++    #if canImport(CryptoKit)
++    func testAdapterUsesDecodedGGUFProjectionShapes() throws {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: root) }
++        let file = root.appendingPathComponent("model.gguf")
++        let options = #"{"fine_tune_type":"lora","num_layers":-1,"lora_parameters":{"rank":1,"scale":1}}"#
++        try Data(options.utf8).write(to: root.appendingPathComponent("adapter_config.json"))
++        func adapter(_ name: String, output: Int = 16) throws -> LocalLoRAAdapter {
++            let path = "model.layers.0." + name
++            try MLX.save(arrays: [
++                path + ".lora_a": MLXArray.ones([16, 1]),
++                path + ".lora_b": MLXArray.ones([1, output]),
++            ], url: root.appendingPathComponent("adapters.safetensors"))
++            return try LocalLoRAAdapter.inspect(directory: root)
++        }
++        let query = try adapter("self_attn.q_proj")
++        try Checkpoint(architecture: "qwen2").binary().write(to: file)
++        try GGUFModelInfo.validateAdapter(query, at: file)
++        try Checkpoint(architecture: "qwen3").binary().write(to: file)
++        XCTAssertThrowsError(try GGUFModelInfo.validateAdapter(query, at: file))
++        try Checkpoint(architecture: "llama").binary().write(to: file)
++        XCTAssertThrowsError(try GGUFModelInfo.validateAdapter(query, at: file))
++        try GGUFModelInfo.validateAdapter(adapter("self_attn.v_proj"), at: file)
++        let hybrid = try GGUFHybridFixture(GGUFHybridFixture.qwen35(moe: false), merged: true)
++        try hybrid.encode().write(to: file)
++        XCTAssertThrowsError(try GGUFModelInfo.validateAdapter(query, at: file))
++        try GGUFModelInfo.validateAdapter(adapter("linear_attn.in_proj_qkv", output: 64), at: file)
++    }
++    #endif
++
+     func testRefusesUnrecognizedArchitecturesAndIncompatibleMetadata() throws {
+         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gguf")
+         defer { try? FileManager.default.removeItem(at: file) }

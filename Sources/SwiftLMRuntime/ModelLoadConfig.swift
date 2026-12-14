@@ -41,7 +41,8 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
   /// When true, the model is never auto-unloaded, evicted, or preempted.
   public let pinned: Bool
   public let ignoredFields: [String]
-  public let chat: ChatLoadOptions?
+  public internal(set) var chat: ChatLoadOptions?
+  public internal(set) var adapterBytes: Int64?
   public let draftBytes: Int64?
   public var memoryEstimate: ChatMemoryEstimate?
 
@@ -58,6 +59,7 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     ignoredFields: [String] = [],
     chat: ChatLoadOptions? = nil,
     draftBytes: Int64? = nil,
+    adapterBytes: Int64? = nil,
     memoryEstimate: ChatMemoryEstimate? = nil
   ) {
     self.identifier = Self.normalizedString(identifier)
@@ -72,6 +74,7 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     self.ignoredFields = ignoredFields.sorted()
     self.chat = chat
     self.draftBytes = draftBytes
+    self.adapterBytes = adapterBytes
     self.memoryEstimate = memoryEstimate
   }
 
@@ -90,7 +93,7 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
   }
 
   public func weightBytes(for model: ModelDescriptor) -> Int64 {
-    model.sizeBytes + (draftBytes ?? 0)
+    model.sizeBytes + (draftBytes ?? 0) + (adapterBytes ?? 0)
   }
 
   /// Resolved eviction priority for a model of `kind`, applying the explicit
@@ -132,6 +135,7 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
       ignoredFields: Array(Set(ignored)),
       chat: chat,
       draftBytes: draftBytes,
+      adapterBytes: adapterBytes,
       memoryEstimate: memoryEstimate
     )
   }
@@ -152,7 +156,8 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
       pinned: pinned || override.pinned,
       ignoredFields: Array(Set(ignoredFields).union(override.ignoredFields)),
       chat: override.chat ?? chat,
-      draftBytes: override.chat == nil ? draftBytes : override.draftBytes
+      draftBytes: override.chat == nil ? draftBytes : override.draftBytes,
+      adapterBytes: override.chat == nil ? adapterBytes : override.adapterBytes
     )
   }
 
@@ -184,6 +189,7 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     case ignoredFields = "ignored_fields"
     case chat
     case draftBytes = "draft_bytes"
+    case adapterBytes = "adapter_bytes"
     case memoryEstimate = "memory_estimate"
   }
 }
