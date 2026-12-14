@@ -6,6 +6,16 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A fresh replay reproduced the SwiftLM and MLX Swift LM sources and tests. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
+### SwiftLM integration
+
+[SwiftLM 839844b](https://github.com/SharpAI/SwiftLM/commit/839844b4cfa546f9aa734587111e01937e8295d3) supplies tool schema forwarding, tool message names and parsing for templates that open a thinking block. LMD uses the upstream parser for cached replies, recurrent prefixes, speculative decoding and prediction heads. The serving patch preserves token counts and chosen token probabilities when the parser buffers text. MLX Swift LM exposes the cache layers that the iterator selects after TurboQuant compression.
+
+A clean preparation verified the archive and patch checksums and reproduced every intermediate tree. A second invocation of `make -f Tools/prepare-sources/prepare.mk prepare-sources` skipped preparation.
+
+The SwiftLM test harness passed 372 selected tests through the encoder reranking patch. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. The DFlash context limit patch requires a separate run.
+
+### Inference checks
+
 The following checks used synthetic checkpoints or small fixtures on one M5 Max. Each row covers the stated behavior. The tests did not measure production Qwen4 throughput.
 
 | Capability | Current evidence | Remaining work |
@@ -20,7 +30,7 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Decisions | The broker scored a text predicate with a synthetic model. Adapter tests covered choices and ordered scores. | Verify dedicated heads, calibration and refusal behavior. |
 | Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. | Verify realtime transcription and audio processing. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Measure equivalent checkpoints on both reference engines. |
-| Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Use the ring transport for inference and measure worker scheduling. |
+| Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
 
 ### Memory measurements
 
@@ -48,6 +58,20 @@ An isolated broker and a two-layer Qwen2 fixture used eight generation slots. Ea
 
 The client divided total output tokens by total batch time, including local HTTP and excluding model loading and warmups. All timed requests reported zero cached tokens. The shared HTTP session lost a connection during repeated eight-request batches. After the model host created a separate session with enough connections for its slots, the broker completed all 234 requests including warmups. The synthetic model does not predict trained model throughput.
 
+### Request priority
+
+An isolated Debug broker ran a synthetic Qwen2 model with one generation slot, a 512-token context and preemption enabled. Each request started after the preceding request emitted text. Times use the first submission as the origin. Every reply matched the token IDs and usage counts of its uninterrupted reference.
+
+| Request priority | Output tokens | Completion with two requests | Completion with three requests |
+| --- | ---: | ---: | ---: |
+| Foreground | 16 | 36 ms | 49 ms |
+| Normal | 224 | Not in this run | 262 ms |
+| Background | 448 | 520 ms | 750 ms |
+
+### Local TCP Ring
+
+On the Debug build at `2c76306`, two and three local workers ran a four-layer synthetic Llama on CPU and Metal. Each run used a 20-token prompt. All eight combinations of device, worker count and decode location matched all 12 single-worker greedy tokens. Each nonfinal rank sent 2,032 bytes for distributed decoding or 1,284 bytes for prompt processing alone. Local decoding restored 5,120 bytes of attention state. A stop on the first prediction skipped that transfer. All 24 first-step logits matched the single-worker results within 0.00001 on both devices.
+
 ### Model registry comparison
 
 The Swift factories select implementations by model type. A registration establishes which loader the factory selects. Each checkpoint still needs an inference test.
@@ -57,7 +81,7 @@ The Swift factories select implementations by model type. A registration establi
 | Qwen3.5, Qwen3.6 and Ornith | The published Qwen3.6 35B and Ornith 122B configurations use `qwen3_5_moe`. Test their weights with the existing loader. |
 | Qwen3.8 | The factories recognize `qwen3_8` and `qwen3_8_moe`. SwiftLM selects text for Flash-Next's `qwen4_exp`. Complete Flash-Next vision support. |
 | Inkling and Bonsai | The vision factory recognizes `inkling2` and `inkling2_loop`. Both factories register `prism_hadamard_qwen35`. Verify Bonsai 2 and 2.5 variants independently. |
-| Embedding and ranking | The broker classifies `xlm-roberta` as an embedding model. Verify sequence classification through the reranking endpoint. Implement ModernBERT. |
+| Embedding and ranking | LMD selects the embedding host for ModernBERT and XLM-RoBERTa encoders and the chat host for sequence classifiers. An isolated broker returned matching single and batched 16-element embeddings for synthetic ModernBERT, ModernBERT masked language model and XLM-RoBERTa checkpoints. Both synthetic classifiers ranked the expected document first, honored `top_n` and rejected unsupported instructions. Verify trained checkpoint quality. |
 | OCR | The vision factory registers `glm_ocr`. Verify prompts and stopping behavior. Add support for DeepSeek-OCR and DOTS-OCR. |
 | Additional architectures | The registries lack `flint`, `minimax_m3`, `minimax_m3_vl`, `deepseek_v4`, `deepseek_v41`, `glm5_next` and `mimo_v2`. |
 | Decisions | The broker uses a chat model to score options. Add dedicated Clef, OpenJev and Decision 3.0 scoring and refusal behavior. |
@@ -68,7 +92,7 @@ The Swift factories select implementations by model type. A registration establi
 | --- | --- |
 | Decoding | Compare trained draft models, implement missing sparse prefill and vision speculation, and measure rollback and sampling costs. |
 | Storage | Complete weight streaming, adapter handling, conversion, cache precision controls and SSD write accounting. |
-| Scheduling | Support suspension and resumption at generation boundaries. Measure contention and time without progress. |
+| Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Measure sustained contention and extend suspension to generation outside these batches. |
 | Media | Verify overlapping speakers, long documents and sustained cancellation. Add realtime audio processing. |
 | Acceleration | Demonstrate Neural Engine execution and compare M5 kernels against the upstream Metal implementation. |
 
