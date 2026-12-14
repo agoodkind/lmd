@@ -20,8 +20,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | Automatic cleanup of orphaned model processes | Merged |
 | Configurable host, port and resource limits | Merged |
 | Typed configuration validation | Merged |
-| TOML broker defaults and live updates to idle timeouts and prompt caching | **WIP** |
-| Automatic broker restart after active HTTP and XPC requests finish | **WIP** |
+| TOML broker defaults and live updates to idle timeouts and prompt caching | Merged |
+| Automatic broker restart after active HTTP and XPC requests finish | Merged |
 | Engine readiness and detailed runtime status | **WIP** |
 | Graceful shutdown and request draining | **WIP** |
 | Idle weight release with automatic restoration of load settings | **WIP** |
@@ -105,6 +105,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Standard speculative decoding through LMD | **WIP** |
 | DFlash speculative decoding | **WIP** |
 | DFlash2 speculative decoding | **WIP** |
+| Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
 | SpecPrefill sparse prompt processing | **WIP** |
 | Automatic draft compatibility validation | **WIP** |
@@ -392,6 +393,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Per-model memory reclamation thresholds | **WIP** |
 | Foreground, normal and background request priorities | **WIP** |
 | Active generation suspension and resumption | **WIP** |
+| Memory reservations for suspended requests | **WIP** |
 | Preservation of sampling and attention state during suspension | **WIP** |
 | Priority promotion after ten seconds without progress | **WIP** |
 | Request deadlines | **WIP** |
@@ -416,7 +418,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | RAM, swap and virtual memory monitoring | Merged |
 | Time-series sensor recording | Merged |
 | Benchmark-specific fan coordination through the SMC helper | Merged |
-| Configurable benchmark fan priorities, temperature curves and activity thresholds | **WIP** |
+| Configurable benchmark fan priorities, temperature curves and activity thresholds | Merged |
 | Per-engine power and thermal performance comparisons | **WIP** |
 
 The regular `lmd-serve` broker currently disables fan control. The standalone benchmark harness has its own fan coordinator.
@@ -517,6 +519,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd ls` | List local models | Merged |
 | `lmd status` | Inspect loaded models and memory | Merged |
 | `lmd load` | Load or estimate a model | Merged |
+| `lmd load --preemption` | Allow higher-priority requests to interrupt batched generation | **WIP** |
 | `lmd unload` | Unload models | Merged |
 | `lmd pull` | Download models | Merged |
 | `lmd rm` | Delete local models | Merged |
@@ -524,6 +527,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd tui` | Open the terminal interface | Merged |
 | `lmd bench` | Run the benchmark harness | Merged |
 | `lmd bench run` | Run a benchmark configuration | Merged |
+| `lmd bench run --measure-device` | Sample host activity during benchmark trials | **WIP** |
 | `lmd bench embed` | Benchmark embeddings | Merged |
 | `lmd qa` | Exercise the terminal interface | Merged |
 | `lmd search` | Search Hugging Face | **WIP** |
@@ -540,6 +544,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd cluster inventory` | Inspect checkpoint weights | **WIP** |
 | `lmd cluster plan` | Calculate layer assignments | **WIP** |
 | `lmd cluster infer` | Run partitioned inference | **WIP** |
+| `lmd cluster infer --ring` | Exchange activation tensors between local workers over TCP | **WIP** |
 | `lmd cluster worker` | Run an inference worker | **WIP** |
 | `lmd cluster ring` | Verify TCP Ring collectives | **WIP** |
 
@@ -592,7 +597,8 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | Prompt cache storage and reuse metrics | **WIP** |
 | Active request age, phase and priority | **WIP** |
 | Memory release and restoration metrics | **WIP** |
-| SSD read and write measurements | **WIP** |
+| Host disk read and write rates | **WIP** |
+| Per-model SSD reads and writes | **WIP** |
 
 ## 18. Benchmarking
 
@@ -613,6 +619,10 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | Median and 95th percentile embedding latency | Merged |
 | Thermal and memory sampling during benchmarks | Merged |
 | Concurrent chat benchmark execution | **WIP** |
+| Warmup and measured batches for each prompt | **WIP** |
+| Median and 95th percentile chat latency | **WIP** |
+| Sampling controls and recorded model load settings | **WIP** |
+| Time-weighted host power, temperature, memory and disk activity | **WIP** |
 | Standalone oMLX comparisons | **WIP** |
 | Standalone Splash comparisons | **WIP** |
 | Model initialization and loading measurements | **WIP** |
@@ -621,7 +631,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | Generation throughput and token intervals | **WIP** |
 | Aggregate concurrent throughput | **WIP** |
 | Fixed-length generation tests | **WIP** |
-| Speculative acceptance and rollback measurements | **WIP** |
+| Draft acceptance, generation, verification and rollback measurements | **WIP** |
 | Cold, RAM, SSD and partial cache comparisons | **WIP** |
 | Long-context tests through 128K tokens | **WIP** |
 | Sustained 30-minute load tests | **WIP** |
