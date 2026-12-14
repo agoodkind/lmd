@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "b2b5f329caed66dd219b991b23de31fe38f81e3b",
+        "expected_tree": "9a289d86bfda9402214925c3a53153808478d995",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "e5039e65ae5d78da7421abb5c5ae90db5197c66f",
+      "expected_tree": "f7e37b585b1db38e3c1cb2f18504f8b7f994160e",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -300,6 +300,11 @@
           "path": "mlx-swift-lm/0049-glm4v.patch",
           "sha256": "3b4d50742d218db64dd8d7fe5bcc8d6e3ed2cb11ec0fb19d66852eda89c4abf9",
           "expected_tree": "e5039e65ae5d78da7421abb5c5ae90db5197c66f"
+        },
+        {
+          "path": "mlx-swift-lm/0050-prefixed-projector.patch",
+          "sha256": "20b74f526b378044f4b8bd58be72bcbac25974c0917efe4e5c58797620328fe6",
+          "expected_tree": "f7e37b585b1db38e3c1cb2f18504f8b7f994160e"
         }
       ],
       "profiles": []

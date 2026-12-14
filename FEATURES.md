@@ -48,7 +48,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | MLX and GGUF format filtering | **WIP** |
 | Selective quantization downloads | **WIP** |
 | Multi-file GGUF checkpoint discovery and downloads | **WIP** |
-| Vision projector discovery and downloads | **WIP** |
+| Vision projector discovery and downloads, including model-prefixed GGUF projectors | **WIP** |
 | Draft model discovery and downloads | **WIP** |
 | Automatic compatible draft selection | **WIP** |
 | Per-model inference profiles | **WIP** |
