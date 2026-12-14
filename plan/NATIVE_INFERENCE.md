@@ -20,6 +20,8 @@ The local Release smoke run at `75e3a04` took 259.64 seconds, including 171.29 s
 
 Make built Debug in 359.65 seconds after MLX and SwiftLM patch changes. It rebuilt SwiftLM, Metal and seven NAX libraries. The next build skipped compilation in 0.80 seconds. The first Debug build in this checkout took 2,233.74 seconds with dependency setup and concurrent test work. Neither Debug run measures the cached Release job at `81f7358`.
 
+The first local Debug build with separate shader cache keys took 351.56 seconds. The DeepSeek-OCR patches changed the SwiftLM executable checksum. The next Debug build reused the SwiftLM CMake library, the Tuist Metal bundle and all seven NAX libraries. All nine shader checksums matched. That build took 239.80 seconds. The runs included different source changes and concurrent tests, so their elapsed times do not isolate compilation savings. The seven tool tests covered compiler and SDK identity, changed headers, missing files, corrupted cache entries and toolchain mount paths.
+
 The first PDF request timed out after 182 seconds. Two process samples showed Apple Vision waiting for the Neural Engine compiler. A separate Chat Completions request returned both page labels in 132.93 seconds. The repeated test recognized both labels in Chat Completions, Messages and Responses in 3.59 seconds total. These measurements include rendering and HTTP. They do not isolate recognition time or demonstrate Neural Engine inference.
 
 ### Inference checks
@@ -304,7 +306,8 @@ The Swift factories select implementations by model type. A registration establi
 | Qwen3.8 | The factories recognize `qwen3_8` and `qwen3_8_moe`. SwiftLM selects text for Flash-Next's `qwen4_exp`. Complete Flash-Next vision support. |
 | Inkling and Bonsai | The vision factory recognizes `inkling2` and `inkling2_loop`. Both factories register `prism_hadamard_qwen35`. Verify Bonsai 2 and 2.5 variants independently. |
 | Embedding and ranking | LMD selects the embedding host for ModernBERT and XLM-RoBERTa encoders and the chat host for sequence classifiers. An isolated broker returned matching single and batched 16-element embeddings for synthetic ModernBERT, ModernBERT masked language model and XLM-RoBERTa checkpoints. Both synthetic classifiers ranked the expected document first, honored `top_n` and rejected unsupported instructions. Verify trained checkpoint quality. |
-| OCR | A synthetic GLM-OCR checkpoint returned `OK` without its user marker on three broker requests. The image-only and explicit recognition prompts both used 47 tokens. The custom prompt used 35. Verify trained OCR accuracy and add DeepSeek-OCR. |
+| OCR | A synthetic GLM-OCR checkpoint returned `OK` without its user marker on three broker requests. The image-only and explicit recognition prompts both used 47 tokens. The custom prompt used 35. Verify trained OCR accuracy. |
+| DeepSeek-OCR | The first-generation loader and image processor passed tests for the feature grid, model aliases and incompatible metadata. The broker returned `OK` with 41 prompt tokens for image-only and explicit prompts, and 14 for a custom prompt. All three generated two tokens. The broker rejected a 641-pixel-wide image, two images and a text-only request. The fixture fixes the expected answer. Verify trained recognition, local crops and quantized checkpoints separately. |
 | Additional architectures | The registries lack `flint`, `minimax_m3`, `minimax_m3_vl`, `deepseek_v4`, `deepseek_v41`, `glm5_next` and `mimo_v2`. |
 | Decisions | The broker supports generic chat scoring and dedicated text scoring with Clef, OpenJev and Decision 3.0. Extend dedicated models to multimodal input. |
 
