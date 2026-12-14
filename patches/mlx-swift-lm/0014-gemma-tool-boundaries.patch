@@ -1,0 +1,43 @@
+diff --git a/Tests/MLXLMTests/GemmaToolBoundaryTests.swift b/Tests/MLXLMTests/GemmaToolBoundaryTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0ab5c3215d09e54db9473b611bd5d06d702e97c
+--- /dev/null
++++ b/Tests/MLXLMTests/GemmaToolBoundaryTests.swift
+@@ -0,0 +1,37 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import MLXLMCommon
++import Testing
++
++struct GemmaToolBoundaryTests {
++    @Test(arguments: [false, true])
++    func emptyArgumentsAtTurnBoundary(closed: Bool) throws {
++        let tools: [[String: any Sendable]] = [
++            [
++                "type": "function",
++                "function": [
++                    "name": "system_status",
++                    "parameters": ["type": "object"],
++                ] as [String: any Sendable],
++            ]
++        ]
++        let processor = ToolCallProcessor(format: .gemma4, tools: tools)
++        let turn = "<turn|>\n"
++        var visible = processor.processChunk("<|tool_call>call:system_status{") ?? ""
++        if closed {
++            visible += processor.processChunk("}<tool_call|>") ?? ""
++            visible += processor.processChunk(turn) ?? ""
++            #expect(processor.toolCalls.count == 1)
++            #expect(visible == turn)
++        } else {
++            visible += processor.processChunk("}" + turn) ?? ""
++            #expect(processor.toolCalls.isEmpty)
++            #expect(visible.isEmpty)
++        }
++        processor.processEOS()
++        #expect(processor.toolCalls.count == 1)
++        let call = try #require(processor.toolCalls.first)
++        #expect(call.function.name == "system_status")
++        #expect(call.function.arguments.isEmpty)
++    }
++}
