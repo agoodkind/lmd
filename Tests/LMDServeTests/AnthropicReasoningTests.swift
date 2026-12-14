@@ -66,6 +66,31 @@ final class AnthropicReasoningTests: XCTestCase {
     }
   }
 
+  func testThinkingModesAndExplicitBudgetPreserveRequestOptions() throws {
+    func translate(_ thinking: String) throws -> Fields {
+      let input = """
+        {"model":"tiny","messages":[{"role":"user","content":"Hi"}],"max_tokens":2048,
+         "thinking":\(thinking),"cache_salt":"tenant","tool_choice":{"type":"none"}}
+        """
+      let data = try AnthropicMessages.chatBody(Data(input.utf8), countOnly: false)
+      return try JSONDecoder().decode(Fields.self, from: data)
+    }
+    let enabled = try translate(#"{"type":"enabled","budget_tokens":1024}"#)
+    expect(enabled["enable_thinking"]) == .bool(true)
+    expect(enabled["reasoning_effort"]) == .string("high")
+    expect(enabled["thinking_budget"]) == .int(1_024)
+    expect(enabled["tool_choice"]) == .string("none")
+    expect(enabled["cache_salt"]) == .string("tenant")
+    let adaptive = try translate(#"{"type":"adaptive"}"#)
+    expect(adaptive["enable_thinking"]) == .bool(true)
+    expect(adaptive["reasoning_effort"]) == .string("high")
+    expect(adaptive["thinking_budget"]) == nil
+    let disabled = try translate(#"{"type":"disabled"}"#)
+    expect(disabled["enable_thinking"]) == .bool(false)
+    expect(try translate(#"{"type":"enabled","budget_tokens":1}"#)).to(throwError())
+    expect(try translate(#"{"type":"adaptive","display":"unknown"}"#)).to(throwError())
+  }
+
   func testHiddenThinkingReplaysForGenerationAndCounting() throws {
     let completion = """
       {"id":"a","choices":[{"message":{"reasoning_content":"private text","content":"answer"},
@@ -104,6 +129,67 @@ final class AnthropicReasoningTests: XCTestCase {
       try checkReplay(signature, visible: "private text")
       for countOnly in [true, false] {
         expect(try self.replay(signature, countOnly: countOnly)).to(throwError())
+      }
+    }
+  }
+
+  func testRedactedThinkingKeepsVisibleToolHistoryForGenerationAndCounting() throws {
+    let request = """
+      {"model":"tiny","max_tokens":8,"messages":[
+        {"role":"user","content":"Read"},
+        {"role":"assistant","content":[
+          {"type":"redacted_thinking","data":"opaque-provider-data"},
+          {"type":"text","text":"Checking."},
+          {"type":"tool_use","id":"a","name":"read","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}]}
+      """
+    for countOnly in [true, false] {
+      let data = try AnthropicMessages.chatBody(Data(request.utf8), countOnly: countOnly)
+      expect(data.range(of: Data("opaque-provider-data".utf8))) == nil
+      let body = try JSONDecoder().decode(Fields.self, from: data)
+      expect(body["messages"])
+        == .array([
+          .object(["role": .string("user"), "content": .string("Read")]),
+          .object([
+            "role": .string("assistant"),
+            "content": .array([.object(["type": .string("text"), "text": .string("Checking.")])]),
+            "tool_calls": .array([
+              .object([
+                "id": .string("a"), "type": .string("function"),
+                "function": .object(["name": .string("read"), "arguments": .string("{}")]),
+              ])
+            ]),
+          ]),
+          .object([
+            "role": .string("tool"), "tool_call_id": .string("a"), "content": .string("ok"),
+          ]),
+        ])
+    }
+  }
+
+  func testRedactedThinkingRequiresAnAssistantTurnAndNonemptyStringData() throws {
+    func translate(_ role: String, _ fields: String, countOnly: Bool) throws -> Fields {
+      let request = """
+        {"model":"tiny","max_tokens":8,"messages":[
+          {"role":"\(role)","content":[{"type":"redacted_thinking"\(fields)}]},
+          {"role":"user","content":"Continue"}]}
+        """
+      let data = try AnthropicMessages.chatBody(Data(request.utf8), countOnly: countOnly)
+      return try JSONDecoder().decode(Fields.self, from: data)
+    }
+    let valid = #","data":"opaque""#
+    for countOnly in [true, false] {
+      let body = try translate("assistant", valid, countOnly: countOnly)
+      expect(body["messages"])
+        == .array([
+          .object(["role": .string("assistant"), "content": .string("")]),
+          .object(["role": .string("user"), "content": .string("Continue")]),
+        ])
+      for invalid in ["", #","data":null"#, #","data":42"#, #","data":"""#] {
+        expect(try translate("assistant", invalid, countOnly: countOnly)).to(throwError())
+      }
+      for role in ["user", "system"] {
+        expect(try translate(role, valid, countOnly: countOnly)).to(throwError())
       }
     }
   }

@@ -71,10 +71,10 @@ public enum AnthropicMessages {
     let content: JSONValue
 
     func translated(cipher: ResponseReasoning) throws -> [JSONValue] {
-      guard ["user", "assistant", "system"].contains(role) else {
+      guard role == "user" || role == "assistant" else {
         throw Invalid("Use user, assistant or system messages.")
       }
-      guard role != "system", case .array(let blocks) = content else {
+      guard case .array(let blocks) = content else {
         return [.object(["role": .string(role), "content": .string(try text(content))])]
       }
       guard !blocks.isEmpty else { throw Invalid("Provide at least one content block.") }
@@ -98,6 +98,8 @@ public enum AnthropicMessages {
           let value = try replayThinking(fields, cipher: cipher)
           let tagged = "<think>\n\(value)\n</think>\n"
           parts.append(.object(["type": .string("text"), "text": .string(tagged)]))
+        case .string("redacted_thinking") where role == "assistant":
+          try validateRedaction(fields)
         case .string("tool_use") where role == "assistant":
           calls.append(try toolCall(fields))
         case .string("tool_result") where role == "user" && parts.isEmpty:
@@ -106,13 +108,21 @@ public enum AnthropicMessages {
           throw Invalid("Unsupported content block or role. Place tool results before user text.")
         }
       }
-      if !parts.isEmpty || !calls.isEmpty {
+      if role == "assistant" || !parts.isEmpty {
         var message: Fields = ["role": .string(role)]
+        if parts.isEmpty, calls.isEmpty { message["content"] = .string("") }
         if !parts.isEmpty { message["content"] = .array(parts) }
         if !calls.isEmpty { message["tool_calls"] = .array(calls) }
         messages.append(.object(message))
       }
       return messages
+    }
+
+    // The provider encrypts this content. Omit it from the model prompt.
+    private func validateRedaction(_ fields: Fields) throws {
+      guard case .string(let data) = fields["data"], !data.isEmpty else {
+        throw Invalid("Provide nonempty string data for redacted_thinking.")
+      }
     }
 
     private func image(_ fields: Fields) throws -> JSONValue {
@@ -201,13 +211,15 @@ extension AnthropicMessages {
     }
     let cipher = ResponseReasoning(model: request.model, key: reasoningKey, purpose: .messages)
     var messages: [JSONValue] = []
-    if let system = request.system {
-      messages.append(.object(["role": .string("system"), "content": .string(try text(system))]))
-    }
     var available = ToolSet(tools: request.tools ?? [])
+    if let system = request.system,
+      let value = try available.systemText(system, allowChanges: false)
+    {
+      messages.append(.object(["role": .string("system"), "content": .string(value)]))
+    }
     for turn in request.messages {
-      if turn.role == "system", case .array(let blocks) = turn.content {
-        if let value = try available.systemText(blocks) {
+      if turn.role == "system" {
+        if let value = try available.systemText(turn.content, allowChanges: true) {
           messages.append(.object(["role": .string("system"), "content": .string(value)]))
         }
       } else {
