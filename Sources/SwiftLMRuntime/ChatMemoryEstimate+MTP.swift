@@ -27,6 +27,9 @@ extension ChatMemoryEstimate {
     activeTokens: Int? = nil,
     allocatorPaddingBytes: Int64? = nil
   ) throws -> ChatMemoryEstimate {
+    guard options?.streamExperts != true else {
+      throw EstimationError.invalid("Inspect expert tensors before estimating streamed weights.")
+    }
     guard let options, options.speculation == .mtp else {
       return try estimateOrdinary(
         metadata: metadata,

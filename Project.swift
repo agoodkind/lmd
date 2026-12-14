@@ -317,6 +317,7 @@ let project = Project(
         .target(name: "SwiftLMHostProtocol"),
         .target(name: "LMDServeSupport"),
         .external(name: "Hummingbird"),
+        .external(name: "MLXLLM"),
         .external(name: "MCP"),
         .external(name: "NIOTransportServices"),
         .external(name: "HuggingFace"),

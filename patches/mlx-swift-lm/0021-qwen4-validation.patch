@@ -1,0 +1,252 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+index 8d0c813cf268431d90e31bea3014fdbec027d790..d303238b05f62eedb01432959295dd96f0393962 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+@@ -35,6 +35,32 @@ struct ExpertTensor {
+             case shape, dtype
+             case dataOffsets = "data_offsets"
+         }
++
++        func span(name: String, capacity: Int64) throws -> Range<Int64> {
++            guard dataOffsets.count == 2, dataOffsets[0] >= 0,
++                dataOffsets[0] <= dataOffsets[1], dataOffsets[1] <= capacity
++            else { throw Qwen4ExpertError.invalid("Check the byte range of \(name).") }
++            // MLX reads the complete header even when it skips the stacked expert arrays.
++            var bytes: Int
++            switch dtype {
++            case "BOOL", "U8", "I8", "F8_E4M3", "F8_E8M0": bytes = 1
++            case "U16", "I16", "BF16", "F16": bytes = 2
++            case "U32", "I32", "F32": bytes = 4
++            case "U64", "I64", "C64": bytes = 8
++            default: throw Qwen4ExpertError.invalid("Unsupported type for \(name).")
++            }
++            for dimension in shape {
++                let (size, overflow) = bytes.multipliedReportingOverflow(by: dimension)
++                guard !overflow, dimension >= 0, dimension <= Int32.max else {
++                    throw Qwen4ExpertError.invalid("Check the dimensions of \(name).")
++                }
++                bytes = size
++            }
++            guard bytes == dataOffsets[1] - dataOffsets[0] else {
++                throw Qwen4ExpertError.invalid("The byte range does not match the shape of \(name).")
++            }
++            return dataOffsets[0] ..< dataOffsets[1]
++        }
+     }
+
+     let handle: FileHandle
+@@ -44,7 +70,7 @@ struct ExpertTensor {
+     let offset: Int64
+     let bytes: Int
+
+-    init(_ record: Header, handle: FileHandle, name: String, start: Int64, experts: Int) throws {
++    init(_ record: Header, handle: FileHandle, name: String, offset: Int64, experts: Int) throws {
+         guard record.shape.count == 3, record.shape.first == experts,
+             record.shape.allSatisfy({ $0 > 0 && $0 <= Int32.max })
+         else { throw Qwen4ExpertError.invalid("Check the stacked expert dimensions of \(name).") }
+@@ -59,13 +85,9 @@ struct ExpertTensor {
+         }
+         let elements = try ExpertLayout.multiply(record.shape[1], record.shape[2])
+         let bytes = try ExpertLayout.multiply(elements, dtype.size)
+-        let total = try ExpertLayout.multiply(bytes, experts)
+-        guard total == record.dataOffsets[1] - record.dataOffsets[0] else {
+-            throw Qwen4ExpertError.invalid("The byte range does not match the shape of \(name).")
+-        }
+         self.handle = handle
+         self.name = name
+-        self.offset = start + record.dataOffsets[0]
++        self.offset = offset
+         self.shape = Array(record.shape.dropFirst())
+         self.dtype = dtype
+         self.bytes = bytes
+@@ -103,11 +125,15 @@ struct ExpertTensor {
+                 throw Qwen4ExpertError.truncated(url.lastPathComponent)
+             }
+             let length = data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.littleEndian
+-            guard length > 0, length <= 512 * 1024 * 1024, size <= Int64.max, size >= length + 8,
++            guard length > 0, length < 100_000_000, size <= Int64.max, size >= length + 8,
+                 let bytes = try handle.read(upToCount: Int(length)), bytes.count == length,
+                 var metadata = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+             else { throw Qwen4ExpertError.invalid("Check the header of \(url.lastPathComponent).") }
+-            metadata.removeValue(forKey: "__metadata__")
++            if let fields = metadata.removeValue(forKey: "__metadata__"),
++                !(fields is NSNull), !(fields is [String: String])
++            {
++                throw Qwen4ExpertError.invalid("Check the metadata of \(url.lastPathComponent).")
++            }
+             let records = try JSONDecoder().decode(
+                 [String: Header].self, from: JSONSerialization.data(withJSONObject: metadata))
+             let start = Int64(length) + 8
+@@ -125,14 +151,18 @@ struct ExpertTensor {
+                         throw Qwen4ExpertError.invalid("Check the shard assignment for \(name).")
+                     }
+                 }
+-                let span = record.dataOffsets
+-                guard span.count == 2, span[0] >= 0, span[0] <= span[1], span[1] <= capacity else {
+-                    throw Qwen4ExpertError.invalid("Check the byte range of \(name).")
++                let span = try record.span(name: name, capacity: capacity)
++                if !span.isEmpty { ranges.append(span) }
++                if name.contains(".mlp.experts."),
++                    name.hasPrefix("model.layers.") || name.hasPrefix("model.language_model.layers.")
++                        || name.hasPrefix("language_model.model.layers.")
++                {
++                    throw Qwen4ExpertError.invalid("Use only stacked switch_mlp weights for \(name).")
+                 }
+-                if span[0] != span[1] { ranges.append(span[0] ..< span[1]) }
+                 if name.contains(".mlp.switch_mlp.") {
+                     tensors[name] = try ExpertTensor(
+-                        record, handle: handle, name: name, start: start, experts: experts)
++                        record, handle: handle, name: name, offset: start + span.lowerBound,
++                        experts: experts)
+                 }
+             }
+             var position: Int64 = 0
+diff --git a/Libraries/MLXLLM/Models/Qwen4MoE.swift b/Libraries/MLXLLM/Models/Qwen4MoE.swift
+index d912ab0d757c5b4f513a88ce4fa18acdb0e1d170..29736ad8544157cbf939c381188bbc73e1113cb2 100644
+--- a/Libraries/MLXLLM/Models/Qwen4MoE.swift
++++ b/Libraries/MLXLLM/Models/Qwen4MoE.swift
+@@ -56,31 +56,64 @@ struct Qwen4MoEConfiguration: Decodable, Sendable {
+     var rotaryDim: Int { Int(Float(headDim) * ropeParameters.partialRotaryFactor) }
+
+     func validate() throws {
+-        guard numHiddenLayers > 0, layerTypes.count == numHiddenLayers,
++        func invalid(_ reason: String) -> DecodingError {
++            .dataCorrupted(.init(codingPath: [], debugDescription: "Invalid Qwen4 MoE \(reason)."))
++        }
++        // MLX converts each shape dimension to Int32 before it allocates a tensor.
++        let dimensions = [
++            hiddenSize, numHiddenLayers, vocabSize, headDim, numAttentionHeads, numKeyValueHeads,
++            indexerNHeads, indexerHeadDim, indexerBudget, indexerCompressRatio,
++            linearNumKeyHeads, linearNumValueHeads, linearKeyHeadDim, linearValueHeadDim,
++            linearConvKernelDim, hcCount, hcLowrank, numExperts, numExpertsPerTok,
++            moeIntermediateSize, sharedExpertIntermediateSize, pleEmbedDim, pleConvKernelSize,
++            ngramSize, ngramVocabSizeBase, headsPerNgram,
++        ]
++        guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }) else {
++            throw invalid("tensor dimensions")
++        }
++        let rotation = Float(headDim) * ropeParameters.partialRotaryFactor
++        guard let rotary = Int32(exactly: rotation.rounded(.towardZero)),
++            rotary > 0, rotary.isMultiple(of: 2), rotary <= min(headDim, indexerHeadDim),
++            ropeParameters.ropeTheta.isFinite, ropeParameters.ropeTheta > 0,
++            rmsNormEps.isFinite, rmsNormEps > 0
++        else { throw invalid("rotary or normalization parameters") }
++        guard (0 ..< vocabSize).contains(eosTokenId), layerTypes.count == numHiddenLayers,
+             layerTypes.allSatisfy({
+                 ["linear_attention", "full_attention", "indexed_attention"].contains($0)
+             }),
++            Set(pleLayerIds).count == pleLayerIds.count,
+             pleLayerIds.allSatisfy({
+                 $0 > 0 && $0 <= numHiddenLayers && layerTypes[$0 - 1] == "linear_attention"
+             }),
+-            hiddenSize > 0, vocabSize > 0, hcCount > 0, hcLowrank > 0,
+-            numKeyValueHeads > 0, numAttentionHeads > 0, numAttentionHeads % numKeyValueHeads == 0,
+-            linearNumKeyHeads > 0, linearNumValueHeads > 0,
++            numAttentionHeads % numKeyValueHeads == 0,
+             linearNumValueHeads % linearNumKeyHeads == 0,
+-            linearKeyHeadDim > 0, linearValueHeadDim > 0, linearConvKernelDim > 0,
+             outputGateType == "sigmoid" || outputGateType == "silu",
+-            rotaryDim > 0, rotaryDim % 2 == 0, rotaryDim <= min(headDim, indexerHeadDim),
+-            indexerKvHeads == 1, indexerNHeads > 0, indexerCompressRatio > 0,
+-            indexerBudget >= indexerCompressRatio, indexerBudget % indexerCompressRatio == 0,
+-            numExpertsPerTok > 0, numExpertsPerTok <= numExperts,
+-            sharedExpertIntermediateSize > 0, moeIntermediateSize > 0,
+-            ngramSize > 1, ngramVocabSizeBase > 1, headsPerNgram > 0, pleConvKernelSize > 0,
+-            pleEmbedDim > 0, pleEmbedDim % ((ngramSize - 1) * headsPerNgram) == 0
+-        else {
+-            throw DecodingError.dataCorrupted(
+-                .init(
+-                    codingPath: [],
+-                    debugDescription: "Invalid Qwen4 MoE text dimensions or layer schedule."))
++            indexerKvHeads == 1, indexerBudget % indexerCompressRatio == 0,
++            numExpertsPerTok <= numExperts, ngramSize > 1, ngramVocabSizeBase > 1
++        else { throw invalid("text dimensions or layer schedule") }
++
++        func product(_ first: Int, _ second: Int) throws -> Int {
++            let (size, overflow) = first.multipliedReportingOverflow(by: second)
++            guard !overflow, size <= Int32.max else { throw invalid("projection dimensions") }
++            return size
++        }
++        let ngramHeads = try product(ngramSize - 1, headsPerNgram)
++        guard pleEmbedDim.isMultiple(of: ngramHeads) else { throw invalid("n-gram head count") }
++        _ = try product(hcCount, hiddenSize)
++        if !pleLayerIds.isEmpty {
++            _ = try product(ngramSize, pleConvKernelSize - 1)
++            let tables = try product(pleLayerIds.count, ngramHeads)
++            // Each table needs a distinct prime row count starting at ngramVocabSizeBase.
++            guard tables <= Int(Int32.max) - ngramVocabSizeBase + 1 else {
++                throw invalid("n-gram table sizes")
++            }
++        }
++        _ = try product(indexerNHeads + 1, indexerHeadDim)
++        _ = try product(2 * numAttentionHeads, headDim)
++        let keys = try product(linearNumKeyHeads, linearKeyHeadDim)
++        let values = try product(linearNumValueHeads, linearValueHeadDim)
++        guard 2 * keys + values <= Int32.max, hcCount + hcLowrank <= Int32.max else {
++            throw invalid("combined projection dimensions")
+         }
+     }
+ }
+diff --git a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+index fe1c9f65c8cb815104026b3fe27c2948749e46be..d7a4ec197216421e3739f6b19356fa3142e07bfb 100644
+--- a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
++++ b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+@@ -262,6 +262,58 @@ final class Qwen4ExpertStreamingTests: XCTestCase {
+         }
+     }
+
++    func testInspectionRejectsInvalidDimensionsBeforeBuildingProjections() throws {
++        let directory = try fixture()
++        let url = directory.appendingPathComponent("config.json")
++        let original = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
++        let changes: [[String: Any]] = [
++            ["heads_per_ngram": Int.max],
++            ["eos_token_id": 64],
++            ["ngram_size": Int32.max, "heads_per_ngram": 2],
++            ["rope_parameters": ["rope_theta": 10_000_000, "partial_rotary_factor": 1e25]],
++            ["hc_count": 1 << 28],
++            ["hc_lowrank": Int32.max],
++            ["num_attention_heads": 1 << 28],
++            ["indexer_n_heads": 1 << 28],
++            ["linear_num_value_heads": 1 << 28],
++            ["ple_layer_ids": [1], "ple_conv_kernel_size": Int32.max],
++            ["ple_layer_ids": [1], "ngram_vocab_size_base": Int32.max],
++            ["ple_layer_ids": [1, 1]],
++        ]
++        for change in changes {
++            let edited = original.merging(change) { _, value in value }
++            try JSONSerialization.data(withJSONObject: edited).write(to: url)
++            XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: directory)) { error in
++                guard case DecodingError.dataCorrupted = error else {
++                    return XCTFail("Expected a configuration error for \(change), got \(error)")
++                }
++            }
++        }
++    }
++
++    func testInspectionRejectsInvalidSharedTensorSpansAndConflictingExpertWeights() throws {
++        let router = "model.layers.0.mlp.gate.weight"
++        let directory = try fixture { $0.removeValue(forKey: router) }
++        let shard = directory.appendingPathComponent("model-2.safetensors")
++        for shape in [[2], [-1], [Int(Int32.max), Int(Int32.max), 4]] {
++            let entry: [String: Any] = ["dtype": "F32", "shape": shape, "data_offsets": [0, 4]]
++            let header = try JSONSerialization.data(withJSONObject: [router: entry])
++            var data = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
++            data.append(header)
++            data.append(Data(count: 4))
++            try data.write(to: shard)
++            XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: directory)) { error in
++                XCTAssertTrue(error.localizedDescription.contains(router))
++            }
++        }
++        let key = "model.layers.0.mlp.experts.gate_up_proj"
++        let mixed = try fixture { $0[key] = .zeros([4, 64, 32]) }
++        XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: mixed)) { error in
++            XCTAssertTrue(error.localizedDescription.contains(key))
++        }
++    }
++
+     func testIncompleteCheckpointAndOverflowFailBeforeGeneration() async throws {
+         let key = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
+         let missing = try fixture { $0.removeValue(forKey: key) }

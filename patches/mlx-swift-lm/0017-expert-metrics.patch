@@ -1,0 +1,166 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+index c9d7628c0aae9162a53b3b7b5b3681db4e95f27f..112138d2c989e438c23d8ee32a78ae284a39a6ff 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+@@ -33,8 +33,8 @@ extension Qwen4MoEModel: CheckedExpertModel {
+     }
+ }
+
+-/// The lock protects the layer caches, their MLX arrays and the counters. Each projection
+-/// finishes on the current stream before another expert can replace its buffers.
++/// Each projection finishes on the current stream before another expert can replace its buffers.
++/// Status queries never acquire the cache lock or wait for file reads and GPU work.
+ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+     private struct Projection {
+         let weight: MLXArray
+@@ -66,7 +66,8 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+         var bytes: Int64 { gate.bytes + up.bytes + down.bytes }
+     }
+
+-    private let lock = NSLock()
++    private let cacheLock = NSLock()
++    private let statusLock = NSLock()
+     private let layout: ExpertLayout
+     private let experts: Int
+     private let topK: Int
+@@ -76,7 +77,7 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+
+     public var reservation: Qwen4ExpertReservation { layout.reservation }
+     var namespaces: [String] { layout.namespaces }
+-    var failed: Bool { lock.withLock { failure != nil } }
++    var failed: Bool { statusLock.withLock { failure != nil } }
+
+     public static func inspect(directory: URL) throws -> Qwen4ExpertReservation {
+         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+@@ -90,11 +91,11 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+         cache = Array(repeating: [], count: layout.layers.count)
+     }
+
+-    public func metrics() -> Qwen4ExpertMetrics { lock.withLock { counters } }
++    public func metrics() -> Qwen4ExpertMetrics { statusLock.withLock { counters } }
+
+     public func throwIfFailed() throws {
+         try Task.checkCancellation()
+-        if let error = lock.withLock({ failure }) { throw error }
++        if let error = statusLock.withLock({ failure }) { throw error }
+     }
+
+     // Routed reads use the validated descriptor even if a different checkpoint later
+@@ -122,8 +123,10 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+                 }
+                 guard amount > 0 else { throw Qwen4ExpertError.truncated(tensor.name) }
+                 consumed += amount
+-                counters.readCount += 1
+-                counters.bytesRead += Int64(amount)
++                statusLock.withLock {
++                    counters.readCount += 1
++                    counters.bytesRead += Int64(amount)
++                }
+             }
+         }
+         return MLXArray(data, tensor.shape, dtype: tensor.dtype)
+@@ -141,13 +144,16 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+         if let index = cache[layer].firstIndex(where: { $0.expert == expert }) {
+             let hit = cache[layer].remove(at: index)
+             cache[layer].append(hit)
+-            counters.cacheHits += 1
++            statusLock.withLock { counters.cacheHits += 1 }
+             return hit
+         }
+-        counters.cacheMisses += 1
+-        if cache[layer].count == topK {
+-            counters.residentBytes -= cache[layer].removeFirst().bytes
+-            counters.evictions += 1
++        let evicted = cache[layer].count == topK ? cache[layer].removeFirst().bytes : nil
++        statusLock.withLock {
++            counters.cacheMisses += 1
++            if let evicted {
++                counters.residentBytes -= evicted
++                counters.evictions += 1
++            }
+         }
+         let spec = layout.layers[layer]
+         let entry = try Entry(
+@@ -155,9 +161,13 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+             gate: projection(spec.gate, expert: expert),
+             up: projection(spec.up, expert: expert),
+             down: projection(spec.down, expert: expert))
+-        counters.residentBytes += entry.bytes
+-        counters.peakResidentBytes = max(counters.peakResidentBytes, counters.residentBytes)
++        try Task.checkCancellation()
++        let bytes = entry.bytes
+         cache[layer].append(entry)
++        statusLock.withLock {
++            counters.residentBytes += bytes
++            counters.peakResidentBytes = max(counters.peakResidentBytes, counters.residentBytes)
++        }
+         return entry
+     }
+
+@@ -176,9 +186,9 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+     func checkedReduce(
+         _ x: MLXArray, indices: MLXArray, weights: MLXArray, layer: Int
+     ) throws -> MLXArray {
+-        try lock.withLock {
+-            if let failure { throw failure }
+-            try Task.checkCancellation()
++        try Task.checkCancellation()
++        return try cacheLock.withLock {
++            try throwIfFailed()
+             guard layout.layers.indices.contains(layer), x.ndim == 3, !x.shape.contains(0),
+                 x.dim(-1) == layout.layers[layer].down.weight.shape[0],
+                 indices.dtype == .uint32 || indices.dtype == .int32,
+@@ -234,7 +244,7 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+             return MLXArray.zeros(x.shape, dtype: x.dtype)
+         } catch {
+             let reason = (error as? Qwen4ExpertError) ?? .read(error.localizedDescription)
+-            lock.withLock {
++            statusLock.withLock {
+                 if failure == nil { failure = reason }
+             }
+             // LanguageModel cannot throw here. The checked boundaries reject this forward pass.
+diff --git a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+index bdb1a26c22665b273e0d18574d89633b490589c2..e57c4c1d489384db25a99c00c219cc77fcffd98e 100644
+--- a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
++++ b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+@@ -122,6 +122,40 @@ final class Qwen4ExpertStreamingTests: XCTestCase {
+         XCTAssertThrowsError(try route([0, 1, 2, 4]))
+     }
+
++    func testShortReadCountsPartialBytesAndEvictionWithoutCachingTheFailedExpert() throws {
++        let directory = try fixture()
++        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
++        let layout = try ExpertLayout(directory: directory, data: data)
++        let stream = Qwen4ExpertStreaming(layout: layout)
++        let inputs = MLXArray.ones([1, 1, 32])
++        let scores = MLXArray.ones([1, 1, 2]) * 0.5
++        _ = try stream.checkedReduce(
++            inputs, indices: MLXArray([0, 1], [1, 1, 2]), weights: scores, layer: 0)
++        let before = stream.metrics()
++        let gate = layout.layers[0].gate.weight
++        let partialBytes: Int64 = 8
++        let end = gate.offset + 2 * Int64(gate.bytes) + partialBytes
++        let file = try FileHandle(
++            forWritingTo: directory.appendingPathComponent("model.safetensors"))
++        try file.truncate(atOffset: UInt64(end))
++        try file.close()
++        _ = stream.reduce(
++            inputs, indices: MLXArray([2, 3], [1, 1, 2]), weights: scores, layer: 0)
++        XCTAssertThrowsError(try stream.throwIfFailed()) { error in
++            guard case Qwen4ExpertError.truncated(let name) = error else {
++                return XCTFail("Expected a short expert read, got \(error)")
++            }
++            XCTAssertEqual(name, gate.name)
++        }
++        let after = stream.metrics()
++        XCTAssertEqual(after.cacheMisses, before.cacheMisses + 1)
++        XCTAssertEqual(after.evictions, before.evictions + 1)
++        XCTAssertEqual(after.residentBytes, before.residentBytes / 2)
++        XCTAssertEqual(after.peakResidentBytes, before.peakResidentBytes)
++        XCTAssertEqual(after.bytesRead, before.bytesRead + partialBytes)
++        XCTAssertEqual(after.readCount, before.readCount + 1)
++    }
++
+     func testTruncationStopsPrefillBeforeTheFirstToken() async throws {
+         let directory = try fixture()
+         let model = try await load(directory, stream: true)

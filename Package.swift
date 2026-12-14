@@ -258,6 +258,7 @@ let package = Package(
         "SwiftLMHostProtocol",
         "LMDServeSupport",
         .product(name: "Hummingbird", package: "hummingbird"),
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MCP", package: "swift-sdk"),
         .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
         .product(name: "HuggingFace", package: "swift-huggingface"),

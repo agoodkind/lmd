@@ -132,6 +132,47 @@ final class BrokerProtocolTests: XCTestCase {
     expect(config.chat?.draftModel) == draft.path
   }
 
+  func testExpertStreamingUsesTheTextHostAndRejectsUnavailableCombinations() throws {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 128)
+    func resolve(_ options: ChatLoadOptions, for model: ModelDescriptor) throws -> ModelLoadConfig {
+      try ModelLoadRequest(model: model.id, chat: options).resolvedConfig(
+        for: model, maxParallel: 8, resolve: { _ in nil }, sameTokenizer: { _, _ in true })
+    }
+    let decoder = JSONDecoder()
+    let original = try decoder.decode(ChatLoadOptions.self, from: Data("{}".utf8))
+    expect(original.streamExperts) == false
+    let body = Data(#"{"stream_experts":true}"#.utf8)
+    let options = try decoder.decode(ChatLoadOptions.self, from: body)
+    let config = try resolve(options, for: target)
+    expect(config.chat?.swiftLMArguments(for: target.path)) == ["--no-vision", "--stream-experts"]
+    let encoded = try JSONEncoder().encode(options)
+    expect(try decoder.decode(ChatLoadOptions.self, from: encoded)) == options
+    let incompatible: [ChatLoadOptions] = [
+      .init(streamExperts: true, parallel: 2),
+      .init(streamExperts: true, preemption: true),
+      .init(prefillBackend: .coreML, streamExperts: true),
+      .init(streamExperts: true, turboKV: true),
+      .init(draftModel: "other", streamExperts: true),
+      .init(speculation: .mtp, streamExperts: true),
+      .init(speculation: .dflash2, streamExperts: true),
+    ]
+    for selection in incompatible {
+      expect(try resolve(selection, for: target)).to(throwError())
+    }
+    let gguf = ModelDescriptor(id: "file", displayName: "file", path: "/file.gguf", sizeBytes: 128)
+    expect(try resolve(options, for: gguf)).to(throwError())
+    let vision = ModelDescriptor(
+      id: "vision",
+      displayName: "vision",
+      path: "/vision",
+      sizeBytes: 128,
+      capabilities: ModelCapabilities(text: true, vision: true, video: true))
+    expect(try resolve(options, for: vision)).to(throwError())
+    let language = ChatLoadOptions(languageOnly: true, streamExperts: true)
+    let text = try resolve(language, for: vision)
+    expect(text.chat?.swiftLMArguments(for: vision.path)) == ["--no-vision", "--stream-experts"]
+  }
+
   func testLanguageOnlyLoadDisablesAutomaticVisionSelection() throws {
     let body = Data(#"{"model":"fixture","chat":{"language_only":true}}"#.utf8)
     let request = try JSONDecoder().decode(ModelLoadRequest.self, from: body)

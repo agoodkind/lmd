@@ -149,6 +149,8 @@ For local files, place the projector beside the first shard. Prefix the full mod
 
 For Qwen4 MoE text, add `--dflash2` to select the local Inco draft. Use `--draft-model` to select another compatible draft. Run `lmd search Qwen4 --draft` to find draft repositories.
 
+To read selected Qwen4 MoE experts from SSD, run `lmd load "$MODEL" --stream-experts --language-only --echo-load-config`. Use a local safetensors checkpoint that stacks the gate, up and down projections by expert. Select one generation slot and omit speculation, preemption, Core ML and TurboQuant. Check `memory_estimate.expert_streaming` for the expert cache and workspace budgets. The broker keeps shared weights in memory.
+
 For a Qwen3.5 GGUF or MLX checkpoint with an embedded prediction head, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. GGUF requires an embedded head.
 
 For a compatible separate Qwen prediction head or Gemma 4 assistant, run `lmd load "$MODEL" --mtp --draft-model "$ASSISTANT"`. Use the vision-language target for Gemma 4 and Gemma 4 Unified. Omit the disk cache option for MTP.

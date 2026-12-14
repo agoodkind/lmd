@@ -51,6 +51,9 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .long, help: "Use a prediction head or the assistant selected by --draft-model.")
   var mtp = false
 
+  @Flag(help: "Read selected Qwen4 MoE experts from a local safetensors checkpoint.")
+  var streamExperts = false
+
   @Flag(name: .customLong("turbo-kv"), help: "Compress eligible text caches with TurboQuant.")
   var turboKV = false
 
@@ -121,6 +124,7 @@ struct LMDLoadCommand: ParsableCommand {
       languageOnly: languageOnly,
       draftModel: draftModel,
       speculation: speculation,
+      streamExperts: streamExperts,
       turboKV: turboKV,
       promptCacheDiskMB: promptCacheDiskMB,
       promptCacheEntries: promptCacheEntries,
