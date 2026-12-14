@@ -27,7 +27,12 @@ final class ExpertMemoryEstimateTests: XCTestCase {
   private func adapterTarget(in folder: URL) throws -> ModelDescriptor {
     let target = folder.appendingPathComponent("target")
     try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
-    try ChatMemoryFixtures.dense.write(to: target.appendingPathComponent("config.json"))
+    let config = Data(
+      """
+      {"model_type":"llama","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":2,
+       "num_key_value_heads":1,"vocab_size":128,"intermediate_size":128,"dtype":"float16"}
+      """.utf8)
+    try config.write(to: target.appendingPathComponent("config.json"))
     let header = Data(
       """
       {
@@ -49,7 +54,9 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     let options = ChatLoadOptions(adapter: folder.path)
     let model = try adapterTarget(in: folder)
     let base = try ChatMemoryEstimate.estimate(
-      metadata: ChatMemoryFixtures.dense, modelBytes: model.sizeBytes, contextLength: 16)
+      metadata: Data(contentsOf: folder.appendingPathComponent("target/config.json")),
+      modelBytes: model.sizeBytes,
+      contextLength: 16)
     let settings = Data(#"{"lora_parameters":{"rank":1,"scale":1}}"#.utf8)
     try settings.write(to: folder.appendingPathComponent("adapter_config.json"))
     let header = Data(
@@ -81,6 +88,26 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     var fresh = ModelLoadConfig(chat: options)
     try fresh.resolveAdapter(for: model)
     expect(fresh.chat?.adapterDigest) != digest
+  }
+
+  func testDenseContextReservesRetainedAndOverlappingAttentionBuffers() throws {
+    let metadata = Data(
+      """
+      {"model_type":"qwen2","hidden_size":512,"num_hidden_layers":2,"num_attention_heads":8,
+       "num_key_value_heads":8,"vocab_size":288,"intermediate_size":1024,"dtype":"float16"}
+      """.utf8)
+    func estimate(entries: Int) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: metadata,
+        modelBytes: 11_097_058,
+        contextLength: 12_288,
+        options: ChatLoadOptions(promptCacheEntries: entries, prefillSize: 128))
+    }
+    let single = try estimate(entries: 1)
+    let double = try estimate(entries: 2)
+    // Each K/V tensor occupies 12 MiB. A second entry keeps four more tensors.
+    expect(double.totalBytes - single.totalBytes) == 50_331_648
+    expect(single.totalBytes) >= 159_316_612
   }
 
   func testSpecPrefillBudgetsDraftLookaheadAndChecksVocabulary() throws {

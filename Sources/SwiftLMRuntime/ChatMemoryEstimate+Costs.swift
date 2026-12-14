@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import Foundation
 import MLXLMCommon
 import SwiftLMCore
 
@@ -121,6 +122,29 @@ extension ChatMemoryEstimate {
     var capture: Int64 = 0
     var snapshots: SnapshotCosts?
 
+    func includingHistory(_ model: Model, tokens: Int64, bits: Int) throws -> Costs {
+      guard ["llama", "qwen2", "qwen3"].contains(model.modelType),
+        tokens >= Limits.cacheStep, !Limits.affineBits.contains(bits)
+      else { return self }
+      let count = try product(model.numHiddenLayers, Limits.pair)
+      let tensor = cache / count
+      let padding = try allocatorPadding([tensor], pageSize: Int64(getpagesize()))
+      let allocated = try sum(tensor, padding)
+      let history = try product(count, allocated)
+      // During growth, Metal reads the previous history while writing its replacement.
+      // The current layer can also need a separate K/V pair for a slice update.
+      let overlap = try sum(history - cache, history, product(Limits.pair, allocated))
+      let pair = try model.keyValuePair(bytes: Int64(bits) / Limits.bitsPerByte, bits: bits)
+      let row = try product(model.numHiddenLayers, pair)
+      let retained = try SnapshotCosts(tokens: tokens, row: row, recurrent: 0)
+      return try Costs(
+        cache: cache,
+        prefill: sum(prefill, overlap),
+        decode: sum(decode, overlap),
+        capture: capture,
+        snapshots: retained)
+    }
+
     private func workspace(slots: Int64, draft: Costs?, suspended: Int64) throws -> (
       prefill: Int64, decode: Int64
     ) {
@@ -143,11 +167,7 @@ extension ChatMemoryEstimate {
       )
     }
 
-    func retainedBytes(entries: Int, sparse: Model?, length: Int64) throws -> SnapshotCosts? {
-      if let sparse {
-        // Short requests still produce reusable dense prompt and reply snapshots.
-        return try retainedPrompts(sparse, length: Int(length), entries: entries)
-      }
+    func retainedBytes(entries: Int) throws -> SnapshotCosts? {
       guard let snapshots else { return nil }
       guard entries > 0 else { throw EstimationError.invalid("Use a positive prompt cache size.") }
       let scaled = try snapshots.scaled(by: Int64(entries))
