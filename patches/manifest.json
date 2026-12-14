@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "1171c65d90ebab69a488ee8cd2f9811e29bb938e",
+        "expected_tree": "05e34595679e5a0f8a7f3b9a0b191355a504dc50",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "e32dd0600651f9d6a18dc79bddfd2836ced487ea",
+      "expected_tree": "291fc116e15ce2459d45d8233917f170d2ad2533",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -290,6 +290,11 @@
           "path": "mlx-swift-lm/0047-gguf-cancel.patch",
           "sha256": "a77a7cce84b1d77579fbb060bd8d88facefdc907e0211de87a91b1acb46f49a9",
           "expected_tree": "e32dd0600651f9d6a18dc79bddfd2836ced487ea"
+        },
+        {
+          "path": "mlx-swift-lm/0048-deepseek-ocr.patch",
+          "sha256": "5fe5a44052e1f75e1a83d50602bf80641baa8a80e40f28401dc76ab9be2a7faa",
+          "expected_tree": "291fc116e15ce2459d45d8233917f170d2ad2533"
         }
       ],
       "profiles": []
@@ -304,12 +309,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "41688be32f4c6e23135a9f5330d4881bb3102057",
+        "expected_tree": "2b1a9b37fb2d85afb02c4f95366ce626c9e73a05",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "a57173f3aa17038b824a76eb770bf85bc8258715",
+      "expected_tree": "7971a9e108bab68081ad4bdd743a6285ddd03b31",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -530,6 +535,11 @@
           "path": "SwiftLM/0044-close-monitored-http.patch",
           "sha256": "526418458c0e1055d13170bdc43afa1ae1f3536a7c1d3f65e7b357ef86f45dd1",
           "expected_tree": "a57173f3aa17038b824a76eb770bf85bc8258715"
+        },
+        {
+          "path": "SwiftLM/0045-deepseek-ocr.patch",
+          "sha256": "405add24ea38d373edd27784d0c3d97b263d149b63cd7c13ac43dd726ef8c2c2",
+          "expected_tree": "7971a9e108bab68081ad4bdd743a6285ddd03b31"
         }
       ],
       "profiles": []

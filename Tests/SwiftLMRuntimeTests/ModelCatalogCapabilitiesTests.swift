@@ -99,6 +99,54 @@ final class ModelCatalogCapabilitiesTests: XCTestCase {
     expect(capabilities()) == .textOnly
   }
 
+  func testDeepseekOCRDistinguishesTheSharedVisionFamilyAndRejectsMismatchedProcessors() throws {
+    func capabilities() -> ModelCapabilities {
+      ModelCatalog.inferModelCapabilities(
+        modelDir: tempDir.path, kind: .chat, fileManager: .default)
+    }
+    let model = """
+      {"model_type":"deepseekocr","architectures":["DeepseekOCRForCausalLM"],
+       "tile_tag":"2D","global_view_pos":"head","image_token_index":500,
+       "bos_token_id":0,"eos_token_id":1,"candidate_resolutions":[[128,128]],
+       "language_config":{"hidden_size":16,"num_hidden_layers":2,"num_attention_heads":2,
+         "num_key_value_heads":2,"intermediate_size":32,"vocab_size":512,"bos_token_id":0,
+         "eos_token_id":1,"max_position_embeddings":512,"first_k_dense_replace":1,
+         "n_routed_experts":4,"n_shared_experts":1,"num_experts_per_tok":2,
+         "moe_intermediate_size":8,"topk_method":"greedy","use_mla":false,
+         "kv_lora_rank":null,"q_lora_rank":null,"qk_rope_head_dim":0,"qk_nope_head_dim":0,"v_head_dim":0},
+       "vision_config":{"model_type":"vision","model_name":"deeplip_b_l","image_size":128,
+         "width":{"sam_vit_b":{"width":8,"layers":2,"heads":2,"window_size":4,"prompt_embed_dim":8,
+           "global_attn_indexes":[1],"downsample_channels":[8,8]},
+           "clip-l-14-224":{"width":8,"layers":1,"heads":2,"image_size":28,"patch_size":14}}},
+       "projector_config":{"projector_type":"linear","input_dim":16,"n_embed":16}}
+      """
+    let processor = """
+      {"processor_class":"DeepseekVLV2Processor","candidate_resolutions":[[128,128]],
+       "image_token":"<image>","patch_size":16,"downsample_ratio":4,"normalize":true,
+       "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}
+      """
+    let images = ModelCapabilities(text: true, vision: true, video: false)
+    try write(filename: "preprocessor_config.json", json: processor)
+    try write(filename: "config.json", json: model)
+    expect(capabilities()) == images
+    let tokenizer = #"{"added_tokens":[{"id":500,"content":"<image>"}]}"#
+    try write(filename: "tokenizer.json", json: tokenizer)
+    let wrongMarker = model.replacingOccurrences(of: "500", with: "499")
+    try write(filename: "config.json", json: wrongMarker)
+    expect(capabilities()) == .textOnly
+    let shared = model.replacingOccurrences(of: "deepseekocr", with: "deepseek_vl_v2")
+    try write(filename: "config.json", json: shared)
+    expect(capabilities()) == images
+    let other = shared.replacingOccurrences(
+      of: "DeepseekOCRForCausalLM", with: "DeepseekVLV2ForCausalLM")
+    try write(filename: "config.json", json: other)
+    expect(capabilities()) == .textOnly
+    try write(filename: "config.json", json: model)
+    let mismatch = processor.replacingOccurrences(of: "[128,128]", with: "[256,256]")
+    try write(filename: "preprocessor_config.json", json: mismatch)
+    expect(capabilities()) == .textOnly
+  }
+
   func testDotsOcrChecksPatchSizeWhenTheProcessorDeclaresQwen() throws {
     func capabilities() -> ModelCapabilities {
       ModelCatalog.inferModelCapabilities(

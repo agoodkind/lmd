@@ -8,7 +8,6 @@
 
 import AppLogger
 import Foundation
-import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ModelCatalog")
@@ -267,7 +266,7 @@ extension ModelCatalog {
     else {
       return .textOnly
     }
-    if let family = stringValue(config["model_type"]), ["glm_ocr", "dots_ocr"].contains(family) {
+    if let family = stringValue(config["model_type"]), ocrFamilies.contains(family) {
       do {
         return try ocrCapabilities(
           family: family,
@@ -321,29 +320,6 @@ extension ModelCatalog {
   /// The video route uses the Qwen processor's default rate unless the request specifies a rate.
   static func qwenFamilySamplingFPS() -> Double {
     2.0
-  }
-
-  private static func ocrCapabilities(
-    family: String, model: Data, modelDir: String, fileManager: FileManager
-  ) throws -> ModelCapabilities {
-    let decoder = JSONDecoder()
-    decoder.allowsJSON5 = true
-    // MLXVLM prefers the preprocessor file even when both files declare a processor.
-    let directory = URL(fileURLWithPath: modelDir)
-    let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
-    let processor = directory.appendingPathComponent("processor_config.json")
-    let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
-    let data = try Data(contentsOf: selected)
-    if family == "dots_ocr" {
-      let config = try decoder.decode(DotsOcrConfiguration.self, from: model)
-      try config.validate(processor: decoder.decode(DotsOcrProcessorConfiguration.self, from: data))
-    } else {
-      _ = try decoder.decode(GlmOcrConfiguration.self, from: model)
-      let base = try decoder.decode(BaseProcessorConfiguration.self, from: data)
-      guard base.processorClass == "Glm46VProcessor" else { return .textOnly }
-      _ = try decoder.decode(GlmOcrProcessorConfiguration.self, from: data)
-    }
-    return ModelCapabilities(text: true, vision: true, video: false)
   }
 
   private static func smolVLM2VideoSamplingFPS(
