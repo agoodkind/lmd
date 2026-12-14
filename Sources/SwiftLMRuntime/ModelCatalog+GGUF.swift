@@ -82,7 +82,9 @@ extension ModelCatalog {
 
   func ggufVariant(at file: URL) -> GGUFVariant? {
     let name = file.deletingPathExtension().lastPathComponent
-    guard !name.lowercased().hasPrefix("mmproj"), isWeightFile(file) else { return nil }
+    guard !GGUFVisionCheckpoint.isProjector(file.lastPathComponent), isWeightFile(file) else {
+      return nil
+    }
     guard let split = name.wholeMatch(of: #/(.+)-([0-9]{5})-of-([0-9]{5})/#) else {
       return GGUFVariant(firstPath: file.path, partCount: 1)
     }

@@ -75,6 +75,37 @@ final class HubSelectionTests: XCTestCase {
     expect(try decoded.selectedFiles(in: paths)) == ["chat.gguf", "mmproj-f16.gguf"]
   }
 
+  func testModelPrefixedProjectorsRequireTheMatchingModel() throws {
+    let base = "Ternary-Bonsai-2.5-27B"
+    let model = base + "-PQ2_0.gguf"
+    let candidates = [base + "-mmproj-BF16.gguf", base + "-mmproj-Q8_0.gguf"]
+    let paths = [model] + candidates
+    expect(try HubSelection().selectedFiles(in: paths)) == [model]
+    for candidate in candidates {
+      let selected = HubSelection(file: model, projector: candidate)
+      expect(try selected.selectedFiles(in: paths)) == [model, candidate]
+      let alternate = "Ternary-Bonsai-2.5-27BExtra-PQ2_0.gguf"
+      let wrong = HubSelection(file: alternate, projector: candidate)
+      expect(try wrong.selectedFiles(in: paths + [alternate])).to(throwError())
+      let implicit = HubSelection(projector: candidate)
+      expect(try implicit.selectedFiles(in: [alternate, candidate])).to(throwError())
+    }
+    let incidental = ["mmprojection.gguf", "Tiny-nonmmproj-F16.gguf"]
+    let result = HubSelection.matches(
+      slug: "org/tiny", tags: [], paths: paths + incidental, format: .gguf, draftsOnly: false)
+    expect(result.first?.files) == ([model] + incidental).sorted()
+
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    for name in paths + incidental {
+      try Data("GGUF".utf8).write(to: directory.appendingPathComponent(name))
+    }
+    let catalog = ModelCatalog(roots: [directory.path])
+    let local = catalog.ggufVariants().map { URL(fileURLWithPath: $0.firstPath).lastPathComponent }
+    expect(local) == ([model] + incidental).sorted()
+  }
+
   func testProjectorRequiresExistingMatchingGGUFFilesInOneDirectory() {
     let paths = [
       first, last, projector, "mmproj.gguf", "Q8/mmproj.gguf", "Q4/model.gguf",

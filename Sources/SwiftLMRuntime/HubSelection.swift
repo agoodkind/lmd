@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXLLM
 
 private let log = AppLogger.logger(category: "HubSelection")
 
@@ -47,10 +48,9 @@ public struct HubSelection: Codable, Sendable {
   public func validate() throws {
     guard let projector else { return }
     guard format != .mlx else { throw Invalid("Use --projector only with a GGUF model.") }
-    let name = (projector as NSString).lastPathComponent.lowercased()
-    guard Self.safePairPath(projector), name.hasPrefix("mmproj"), name.hasSuffix(".gguf"),
+    guard Self.safePairPath(projector), GGUFVisionCheckpoint.isProjector(projector),
       Self.split(projector) == nil
-    else { throw Invalid("Use --projector with a single mmproj*.gguf repository path.") }
+    else { throw Invalid("Choose a single GGUF projector with an mmproj filename component.") }
     if let file {
       guard Self.isGGUFModel(file) else {
         throw Invalid("Use --file with a relative GGUF model path.")
@@ -69,6 +69,9 @@ public struct HubSelection: Codable, Sendable {
       file.split(separator: "/").dropLast() == projector.split(separator: "/").dropLast()
     else {
       throw Invalid("Choose a projector in the same repository directory as the GGUF model.")
+    }
+    guard GGUFVisionCheckpoint.isProjector(projector, for: file) else {
+      throw Invalid("Choose a projector with the same model prefix as the GGUF file.")
     }
   }
 
@@ -213,7 +216,7 @@ public struct HubSelection: Codable, Sendable {
 
   private static func isGGUFModel(_ path: String) -> Bool {
     let name = (path as NSString).lastPathComponent.lowercased()
-    return name.hasSuffix(".gguf") && !name.hasPrefix("mmproj")
+    return name.hasSuffix(".gguf") && !GGUFVisionCheckpoint.isProjector(name)
   }
 
   private static func ggufFiles(_ paths: [String]) -> [String] {

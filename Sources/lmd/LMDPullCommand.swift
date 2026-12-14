@@ -27,7 +27,7 @@ struct LMDPullCommand: ParsableCommand {
   @Option(help: "Select a GGUF file by repository path. The download includes all its shards.")
   var file: String?
 
-  @Option(help: "Download an mmproj*.gguf file by repository path from the model's directory.")
+  @Option(help: "Choose a GGUF vision projector by repository path from the model's directory.")
   var projector: String?
 
   @Option(help: "Also download an MLX draft model from this namespace/name repository.")
