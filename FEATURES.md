@@ -2,7 +2,7 @@
 
 This inventory covers the entire repository and the intended capabilities of the completed native inference plan.
 
-**WIP** marks every feature that has not merged into [main](https://github.com/agoodkind/lmd/tree/e1bd845571170627f1717de31872b3cc95a3ae06), including locally implemented features and planned work.
+**WIP** marks every feature that has not merged into [main](https://github.com/agoodkind/lmd/tree/main), including locally implemented features and planned work.
 
 ## 1. Server architecture
 
@@ -707,9 +707,9 @@ The completed inference plan excludes these capabilities.
 
 I compared the merged repository, local inference implementation, pinned dependency source archives and full implementation objective.
 
-- [Merged LMD repository](https://github.com/agoodkind/lmd/tree/e1bd845571170627f1717de31872b3cc95a3ae06)
-- [Merged broker implementation](https://github.com/agoodkind/lmd/blob/e1bd845571170627f1717de31872b3cc95a3ae06/Sources/lmd-serve/SwiftLMD.swift)
-- [Merged dependency manifest](https://github.com/agoodkind/lmd/blob/e1bd845571170627f1717de31872b3cc95a3ae06/patches/manifest.json)
+- [Merged LMD repository](https://github.com/agoodkind/lmd)
+- [Merged broker implementation](Sources/lmd-serve/SwiftLMD.swift)
+- [Merged dependency manifest](patches/manifest.json)
 - Native inference coverage tracker
 - Native inference objective
 
