@@ -44,12 +44,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "4fa01bb495af32b9b63687f911162e71ecc1c54a",
+        "expected_tree": "8e5fea235b69349d82263d339009649816309a0e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "86a7caf21bf8f1aa65a607e510420f039d5b1fa0",
+      "expected_tree": "1e0533339ebf5d9c7eca90bde2bb002b2cd94b62",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -120,6 +120,11 @@
           "path": "mlx-swift-lm/0014-gemma-tool-boundaries.patch",
           "sha256": "e77aac90647b27dd15be869010474270afa1cc06faad495a39370b24588b7381",
           "expected_tree": "86a7caf21bf8f1aa65a607e510420f039d5b1fa0"
+        },
+        {
+          "path": "mlx-swift-lm/0018-private-mtp-cache.patch",
+          "sha256": "69fa44ca72543c6a704a7aa9ef29ea70955635eec4680e8fba508dfde58ef1b6",
+          "expected_tree": "1e0533339ebf5d9c7eca90bde2bb002b2cd94b62"
         }
       ],
       "profiles": []
@@ -134,12 +139,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "15ed5abba2bb535c143e7d0eb31a6f6ced6249ec",
+        "expected_tree": "65697cfe861c0ea2332dd78569c7bea9a3dc10fd",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "9aa545dd98cb8aa4187db89cc2a750bcdf92a164",
+      "expected_tree": "a1578826c64e56423dbc72dc2f10a550d44796e6",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -205,6 +210,21 @@
           "path": "SwiftLM/0013-dflash-timings.patch",
           "sha256": "688a2c3a2b4d099007078615920bf1a1d689000a804d0448b40f7217a4d3b111",
           "expected_tree": "9aa545dd98cb8aa4187db89cc2a750bcdf92a164"
+        },
+        {
+          "path": "SwiftLM/0014-native-mtp.patch",
+          "sha256": "d88f62b2621a105c9d9b47f879c62654f28dab9bbb8c25e1db87917c2578f737",
+          "expected_tree": "35b5ab02289a95ed67344a90a05cd853e2ccce88"
+        },
+        {
+          "path": "SwiftLM/0015-mtp-context.patch",
+          "sha256": "7983d8b46e0b407975a0c73ebc81f89fae8f1568a10ab40c632b04d8b3718f39",
+          "expected_tree": "912c7bd453255ddf2091c4402d038b24d7e771ab"
+        },
+        {
+          "path": "SwiftLM/0017-stream-completion.patch",
+          "sha256": "7febd6746e3caa01e916dca8010111c3cf194cf506e71199203ebb8e39288a8b",
+          "expected_tree": "a1578826c64e56423dbc72dc2f10a550d44796e6"
         }
       ],
       "profiles": []

@@ -1,0 +1,282 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 38646c855389065e0fd16dc3a7c2a61caac59338..a1307e68022aac89f7f066f8168c714a45885fb9 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -829,6 +829,9 @@ struct MLXServer: AsyncParsableCommand {
+         if mtp && audio {
+             throw ValidationError("Audio generation does not support --mtp.")
+         }
++        if mtp && (preemption || streamExperts || turboKV || thinkingBudget != nil) {
++            throw ValidationError("Use --mtp without --preemption, --stream-experts, --turbo-kv or --thinking-budget.")
++        }
+         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
+             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
+         }
+@@ -1841,6 +1844,7 @@ struct MLXServer: AsyncParsableCommand {
+             numMtpTokens: width,
+             mtpAssistantModel: self.mtpAssistantModel,
+             mtpDrafter: mtpDrafter,
++            streamExperts: self.streamExperts,
+             defaultReasoningEffort: self.defaultReasoningEffort,
+             reasoningEffort: self.reasoningEffort
+         )
+@@ -2109,6 +2113,7 @@ struct ServerConfig: Sendable {
+     let numMtpTokens: Int
+     let mtpAssistantModel: String?
+     var mtpDrafter: MTPDrafterContainer? = nil
++    var streamExperts: Bool = false
+     var defaultReasoningEffort: ReasoningEffort? = nil
+     var reasoningEffort: ReasoningEffort? = nil
+ }
+@@ -3641,28 +3646,15 @@ func handleChatCompletion(
+                             body: .init(byteBuffer: ByteBuffer(string: body)))
+         }
+     }
+-    if let rejection = await rejectLongPrompt(
+-        promptTokens: promptTokenCount, limit: config.maxPromptTokens, slot: slot, stats: stats)
+-    {
+-        return rejection
+-    }
+-    // DFlash keeps the complete target history. Reserve space for at least one reply token.
+     let tokenLimit: Int
+-    if dflashModel != nil, dflashTargetModel != nil, let capacity = config.ctxSize {
+-        guard promptTokenCount < capacity else {
+-            await slot.finishStats(fallback: stats)
+-            slot.release()
+-            let body = """
+-                {"error":{"message":"The prompt uses \(promptTokenCount) tokens. The \(capacity)-token context must fit the prompt and at least one reply token.","type":"invalid_request_error","code":"context_length_exceeded"}}
+-                """
+-            return Response(status: .badRequest, headers: jsonHeaders(),
+-                            body: .init(byteBuffer: ByteBuffer(string: body)))
+-        }
+-        tokenLimit = min(requestedTokens, capacity - promptTokenCount)
+-        generateParams.maxTokens = tokenLimit
+-    } else {
+-        tokenLimit = requestedTokens
++    switch await generationLimit(
++        requested: requestedTokens, prompt: promptTokenCount, config: config,
++        dflash: dflashModel != nil && dflashTargetModel != nil, slot: slot, stats: stats)
++    {
++    case .reject(let response): return response
++    case .allow(let count): tokenLimit = count
+     }
++    generateParams.maxTokens = tokenLimit
+     if let guided {
+         let response = GuidedChatResponse(
+             generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
+@@ -4766,9 +4758,13 @@ func chatGenerateStream(
+             )
+         }
+     } else if let mtpDrafter {
++        // Prefill emits the first reply token. Each verification round needs one bonus position.
++        // The iterator also reduces the width to fit the remaining budget before every cache write.
++        let maximum = parameters.maxTokens.map { max(2, $0 - 1) } ?? Int.max
++        let block = min(maximum, numMTPTokens + 1)
+         iterator = try MTPSpeculativeTokenIterator(
+             input: input, mainModel: context.model, drafter: mtpDrafter,
+-            mainCache: cache, parameters: parameters, blockSize: numMTPTokens + 1,
++            mainCache: cache, parameters: parameters, blockSize: block,
+             components: components)
+     } else if mtp, let mtpModel = context.model as? (any MTPLanguageModel) {
+         iterator = try MTPTokenIterator(
+@@ -5829,7 +5825,7 @@ func handleTextCompletion(
+     let isStream = compReq.stream ?? false
+     let emitPrefillProgress = prefillProgressEnabled(in: request)
+
+-    let tokenLimit = compReq.maxTokens ?? config.maxTokens
++    let requestedTokens = compReq.maxTokens ?? config.maxTokens
+     let temperature = compReq.samplingTemperature ?? config.temp
+     let topP = compReq.topP.map(Float.init) ?? config.topP
+     let topK = max(0, compReq.topK ?? config.topK ?? 50)
+@@ -5839,7 +5835,7 @@ func handleTextCompletion(
+     let includeUsage = compReq.streamOptions?.includeUsage ?? false
+
+     var generateParams = GenerateParameters(
+-        maxTokens: tokenLimit,
++        maxTokens: requestedTokens,
+         maxKVSize: config.ctxSize,
+         kvBits: compReq.kvBits,
+         temperature: temperature,
+@@ -5862,7 +5858,6 @@ func handleTextCompletion(
+     let slot = try await GenerationSlot.acquire(
+         semaphore: semaphore, stats: stats, prefill: progress, priority: compReq.priority ?? .normal)
+     generateParams.textProgress = slot.textCounts.observer()
+-    let params = generateParams
+     await stats.requestStarted()
+
+     let genStart = Date()
+@@ -5874,12 +5869,16 @@ func handleTextCompletion(
+
+     // ── Get actual prompt token count before generate() to avoid data race ──
+     let promptTokenCount = lmInput.text.tokens.size
+-    if let rejection = await rejectLongPrompt(
+-        promptTokens: promptTokenCount, limit: config.maxPromptTokens, slot: slot, stats: stats)
++    let tokenLimit: Int
++    switch await generationLimit(
++        requested: requestedTokens, prompt: promptTokenCount, config: config,
++        slot: slot, stats: stats)
+     {
+-        return rejection
++    case .reject(let response): return response
++    case .allow(let count): tokenLimit = count
+     }
+-
++    generateParams.maxTokens = tokenLimit
++    let params = generateParams
+     let modelId = config.modelId
+     let cacheScope = await promptCache.scope(for: compReq.cacheSalt)
+     let tokens = lmInput.text.tokens.asArray(Int.self)
+@@ -6637,6 +6636,37 @@ func thinkingBudgetErrorBody(_ error: ThinkingBudgetError) -> String {
+     return json
+ }
+
++private enum GenerationLimit {
++    case allow(Int)
++    case reject(Response)
++}
++
++// MTP, DFlash and streamed experts retain state outside the target's rotating cache.
++// Use the rendered token count so media and template tokens consume the same budget as text.
++private func generationLimit(
++    requested: Int, prompt: Int, config: ServerConfig, dflash: Bool = false,
++    slot: GenerationSlot, stats: ServerStats
++) async -> GenerationLimit {
++    if let rejection = await rejectLongPrompt(
++        promptTokens: prompt, limit: config.maxPromptTokens, slot: slot, stats: stats)
++    {
++        return .reject(rejection)
++    }
++    guard config.mtp || dflash || config.streamExperts, let capacity = config.ctxSize else {
++        return .allow(requested)
++    }
++    guard prompt < capacity else {
++        await slot.finishStats(fallback: stats)
++        slot.release()
++        let body = """
++            {"error":{"message":"The prompt uses \(prompt) tokens. The \(capacity)-token context must fit the prompt and at least one reply token.","type":"invalid_request_error","code":"context_length_exceeded"}}
++            """
++        return .reject(Response(status: .badRequest, headers: jsonHeaders(),
++                                body: .init(byteBuffer: ByteBuffer(string: body))))
++    }
++    return .allow(min(requested, capacity - prompt))
++}
++
+ /// Releases the slot and returns a 400 when the prompt is over `--max-prompt-tokens`,
+ /// else nil. Runs before prefill, so a rejected prompt costs no GPU work.
+ func rejectLongPrompt(promptTokens: Int, limit: Int?, slot: GenerationSlot, stats: ServerStats) async -> Response? {
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index b88d8d13d0f057f62ce16562f3235889f4341103..c378edee83a337b629f5fc55bd2b30102416afda 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -202,7 +202,10 @@ final class NativeMTPTests: XCTestCase {
+     }
+
+     private struct Prompt: UserInputProcessor {
+-        func prepare(input: UserInput) async throws -> LMInput { LMInput(tokens: MLXArray([36, 36, 36])) }
++        var count = 3
++        func prepare(input: UserInput) async throws -> LMInput {
++            LMInput(tokens: MLXArray(Array(repeating: Int32(36), count: count)))
++        }
+     }
+
+     func testGemmaAssistantUsesTheVLMTargetAndRequestedDraftWidth() async throws {
+@@ -280,6 +283,99 @@ final class NativeMTPTests: XCTestCase {
+         }
+     }
+
++    private struct LimitEvent: Decodable {
++        struct Usage: Decodable { let prompt_tokens, completion_tokens, total_tokens: Int }
++        struct Failure: Decodable { let code: String }
++        struct Choice: Decodable { let finish_reason: String? }
++        let choices: [Choice]?
++        let usage: Usage?
++        let error: Failure?
++        let timings: Reply.Timing?
++    }
++
++    func testMTPAndStreamingExpertsRespectTheRenderedContext() async throws {
++        let directory = try checkpoint(includeHead: true)
++        let target = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let prompt = 11
++        await target.update { $0.processor = Prompt(count: prompt) }
++        let options = ["--model", directory.path]
++        let server = try MLXServer.parse(options + ["--mtp"])
++        let head = try await server.loadMTPDrafter(
++            target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
++        let slots = AsyncSemaphore(limit: 1)
++        let stats = ServerStats()
++        for mode in ["--mtp", "--stream-experts"] {
++            for remaining in [0, 1, 2, 3, 7] {
++                let command = try MLXServer.parse(options + [mode, "--ctx-size", String(prompt + remaining)])
++                let config = await command.serverConfig(loadedAsVision: false, mtpDrafter: command.mtp ? head : nil)
++                for chat in [false, true] {
++                    for streaming in [false, true] {
++                        let path = chat ? "/v1/chat/completions" : "/v1/completions"
++                        let input = chat
++                            ? #""messages":[{"role":"user","content":"A"}],"max_completion_tokens":5"#
++                            : #""prompt":"A","max_tokens":5"#
++                        let body = Data("""
++                            {\(input),"temperature":0,"stream":\(streaming),"stream_options":{"include_usage":true}}
++                            """.utf8)
++                        let request = Request(
++                            head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: path),
++                            body: .init(buffer: ByteBuffer(bytes: body)))
++                        let response: Response
++                        if chat {
++                            response = try await handleChatCompletion(
++                                request: request, bodyData: body, config: config, container: target,
++                                semaphore: slots, stats: stats, promptCache: PromptCache())
++                        } else {
++                            response = try await handleTextCompletion(
++                                request: request, bodyData: body, config: config, container: target,
++                                semaphore: slots, stats: stats)
++                        }
++                        let sink = OSAllocatedUnfairLock(initialState: Data())
++                        try await response.body.write(Collect(sink: sink))
++                        let data = sink.withLock { $0 }
++                        let snapshot = await stats.snapshot()
++                        XCTAssertEqual(snapshot.requestsActive, 0)
++                        let decoder = JSONDecoder()
++                        if remaining == 0 {
++                            XCTAssertEqual(response.status, .badRequest)
++                            let rejection = try decoder.decode(LimitEvent.self, from: data)
++                            XCTAssertEqual(rejection.error?.code, "context_length_exceeded")
++                            continue
++                        }
++                        XCTAssertEqual(response.status, .ok, String(decoding: data, as: UTF8.self))
++                        let events: [LimitEvent]
++                        if streaming {
++                            let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
++                            events = try lines.filter { $0.hasPrefix("data: {") }.map {
++                                try decoder.decode(LimitEvent.self, from: Data($0.dropFirst(6).utf8))
++                            }
++                        } else {
++                            events = [try decoder.decode(LimitEvent.self, from: data)]
++                        }
++                        XCTAssertEqual(events.compactMap { $0.choices?.first?.finish_reason }, ["length"])
++                        let usage = try XCTUnwrap(events.compactMap(\.usage).last)
++                        XCTAssertEqual(usage.prompt_tokens, prompt)
++                        XCTAssertEqual(usage.completion_tokens, min(5, remaining))
++                        XCTAssertEqual(usage.total_tokens, prompt + min(5, remaining))
++                        if command.mtp {
++                            let timing = try XCTUnwrap(events.compactMap(\.timings).last)
++                            XCTAssertEqual(timing.draft_n ?? 0, (min(5, remaining) - 1) / 2)
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    func testMTPRejectsIncompatibleGenerationModes() throws {
++        for flags in [["--preemption"], ["--turbo-kv"], ["--stream-experts"], ["--thinking-budget", "6"]] {
++            XCTAssertThrowsError(try MLXServer.parse(["--model", "target", "--mtp"] + flags)) { error in
++                XCTAssertTrue(MLXServer.message(for: error).contains(flags[0]))
++            }
++        }
++    }
++
+     func testMissingEmbeddedHeadFailsLoading() async throws {
+         let directory = try checkpoint(includeHead: false)
+         let server = try MLXServer.parse(["--model", directory.path, "--mtp"])

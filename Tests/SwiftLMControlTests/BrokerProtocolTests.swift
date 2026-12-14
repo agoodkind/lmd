@@ -72,6 +72,34 @@ final class BrokerProtocolTests: XCTestCase {
       })
   }
 
+  func testMTPAssistantUsesTargetTokenizerAndReservesBothCheckpoints() throws {
+    let data = Data(
+      #"{"model":"target","chat":{"speculation":"mtp","draft_model":"assistant"}}"#.utf8)
+    let request = try JSONDecoder().decode(ModelLoadRequest.self, from: data)
+    let draft = ModelDescriptor(
+      id: "assistant", displayName: "assistant", path: "/assistant", sizeBytes: 16)
+    func resolve(_ target: ModelDescriptor) throws -> ModelLoadConfig {
+      try request.resolvedConfig(
+        for: target,
+        maxParallel: 2,
+        resolve: { $0 == draft.id ? draft : nil },
+        sameTokenizer: { _, _ in
+          fail("MTP uses the target tokenizer.")
+          return false
+        })
+    }
+    let target = ModelDescriptor(
+      id: "target", displayName: "target", path: "/target", sizeBytes: 64)
+    let config = try resolve(target)
+    expect(config.weightBytes(for: target)) == 80
+    expect(config.chat?.swiftLMArguments(for: target.path)) == [
+      "--mtp", "--mtp-assistant-model", "/assistant",
+    ]
+    let gguf = ModelDescriptor(
+      id: "target", displayName: "target", path: "/target.gguf", sizeBytes: 64)
+    expect(try resolve(gguf)).to(throwError())
+  }
+
   func testResolvesDFlash2WithoutRequiringAStandaloneTokenizer() throws {
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
     let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)

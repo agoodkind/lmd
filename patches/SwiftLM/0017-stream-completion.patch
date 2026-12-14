@@ -1,0 +1,65 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 9bd947ed1a015a9dade814c1871260396d927ebc..907078f9a5aef59281929d28263daa9f4b9a74d5 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -5118,8 +5118,6 @@ func handleChatStreaming(
+             if includeUsage {
+                 cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: slot.timings(prompt: promptTokenCount, generated: completionTokenCount), dflash: slot.dflashUsage, reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
+             }
+-            cont.yield("data: [DONE]\r\n\r\n")
+-            cont.finish()
+             stopped = true
+         }
+         // Hands the buffered text to the client, once: at the flush threshold, on an early
+@@ -5320,8 +5318,6 @@ func handleChatStreaming(
+                         cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: slot.dflashUsage,
+                                                  reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
+                     }
+-                    cont.yield("data: [DONE]\r\n\r\n")
+-                    cont.finish()
+                     stopped = true
+                     break generationLoop
+                 } else {
+@@ -5404,8 +5400,6 @@ func handleChatStreaming(
+                         cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: slot.dflashUsage,
+                                                  reasoningTokens: info.reasoningTokenCount ?? 0, id: streamId, created: streamCreated))
+                     }
+-                    cont.yield("data: [DONE]\r\n\r\n")
+-                    cont.finish()
+                     // llama-server style: print newline then full response JSON
+                     print("")  // end the real-time token stream line
+                     let postMemSnap = MemoryUtils.snapshot()
+@@ -5449,6 +5443,7 @@ func handleChatStreaming(
+         }
+         let duration = Date().timeIntervalSince(genStart)
+         await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
++        if stopped { cont.yield("data: [DONE]\r\n\r\n") }
+         cont.finish()
+     }
+     // If the client disconnects, Hummingbird tears down the response body,
+@@ -5916,8 +5911,6 @@ private func handleTextStreaming(
+                         cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount,
+                                                  completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, text: true, id: streamId, created: streamCreated))
+                     }
+-                    cont.yield("data: [DONE]\r\n\r\n")
+-                    cont.finish()
+                     stopped = true
+                     break generationLoop
+                 } else {
+@@ -5961,8 +5954,6 @@ private func handleTextStreaming(
+                         cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount,
+                                                  completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, text: true, id: streamId, created: streamCreated))
+                     }
+-                    cont.yield("data: [DONE]\r\n\r\n")
+-                    cont.finish()
+                     stopped = true
+                     break generationLoop
+                 }
+@@ -5980,6 +5971,7 @@ private func handleTextStreaming(
+         }
+         let duration = Date().timeIntervalSince(genStart)
+         await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
++        if stopped { cont.yield("data: [DONE]\r\n\r\n") }
+         cont.finish()
+     }
+     cont.onTermination = { _ in consumerTask.cancel() }
