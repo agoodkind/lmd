@@ -1,0 +1,640 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1293,16 +1293,16 @@
+
+         // Final after the VLM→LLM fallback above; later closures capture this `let`.
+         let loadedAsVision = isVision
+-        if let readout = try await D3Readout.loadIfPresent(in: container) {
+-            guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
+-                  !turboKV, !streamExperts else {
+-                throw ValidationError("Use Decision 3.0 without generation options or adapters.")
+-            }
+-            tracker.finish()
+-            Memory.clearCache()
+-            let config = await serverConfig(loadedAsVision: false, mtpDrafter: nil)
+-            try await serve(
+-                makeRouter(), config: config, backend: .d3(container, readout),
++        if let decision = try await ScoringRoutes.Backend.decision(in: container) {
++            guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
++                  !turboKV, !streamExperts else {
++                throw ValidationError("Use decision models without generation options or adapters.")
++            }
++            tracker.finish()
++            Memory.clearCache()
++            let config = await serverConfig(loadedAsVision: false, mtpDrafter: nil)
++            try await serve(
++                makeRouter(), config: config, backend: decision,
+                 semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(),
+                 partitionPlan: partitionPlan, phase: &phase)
+             return
+diff --git a/Sources/SwiftLM/ScoringRoutes.swift b/Sources/SwiftLM/ScoringRoutes.swift
+--- a/Sources/SwiftLM/ScoringRoutes.swift
++++ b/Sources/SwiftLM/ScoringRoutes.swift
+@@ -30,6 +30,17 @@
+         case language(ModelContainer)
+         case encoder(RerankerContainer)
+         case d3(ModelContainer, D3Readout)
++        case openJev(ModelContainer, OpenJevReadout)
++
++        static func decision(in container: ModelContainer) async throws -> Self? {
++            if let readout = try await D3Readout.loadIfPresent(in: container) {
++                return .d3(container, readout)
++            }
++            if let readout = try await OpenJevReadout.loadIfPresent(in: container) {
++                return .openJev(container, readout)
++            }
++            return nil
++        }
+     }
+
+     let backend: Backend
+@@ -59,6 +70,8 @@
+                 switch backend {
+                 case .d3:
+                     throw ScoringError("model", "Use /v1/systemone for Decision 3.0.")
++                case .openJev:
++                    throw ScoringError("model", "Use /v1/systemone for OpenJev.")
+                 case .encoder(let encoder):
+                     body = try await input.scoreEncoder(
+                         encoder, prefillSize: config.prefillSize, limit: limit)
+@@ -67,6 +80,11 @@
+                         container: container, modelID: config.modelId, limit: limit)
+                     body = try await input.score(using: reranker, prefillSize: config.prefillSize)
+                 }
++            } else if case .openJev(let container, let readout) = backend {
++                guard systemOne else { throw ScoringError("model", "Use /v1/systemone for OpenJev.") }
++                let scorer = DecisionScorer(
++                    modelID: config.modelId, limit: limit, prefillSize: config.prefillSize)
++                body = try await scorer.openJevAnswers(data, container: container, readout: readout)
+             } else if case .d3(let container, let readout) = backend {
+                 guard systemOne else {
+                     throw ScoringError("model", "Use /v1/systemone for Decision 3.0.")
+@@ -84,6 +102,10 @@
+             }
+             try config.experts?.throwIfFailed()
+             return Response(status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(bytes: body)))
++        } catch is OpenJevReadout.ContextLimit {
++            let detail = ["detail": "The OpenJev prompts exceed the context or batch token limit."]
++            return Response(status: .contentTooLarge, headers: headers,
++                            body: .init(byteBuffer: ByteBuffer(bytes: try JSONEncoder().encode(detail))))
+         } catch is DecisionScorer.D3ContextLimit {
+             let detail = ["detail": "The D3 prompts exceed the context or batch token limit."]
+             return Response(status: .contentTooLarge, headers: headers,
+diff --git a/Sources/SwiftLM/OpenJev.swift b/Sources/SwiftLM/OpenJev.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SwiftLM/OpenJev.swift
+@@ -0,0 +1,318 @@
++//
++//  OpenJev.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXVLM
++
++struct OpenJevReadout: Sendable {
++    typealias Fields = DecisionScorer.Fields
++    struct ContextLimit: Error {}
++
++    private static let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
++    let readoutTemperature: Double
++    let noulTemperature: Double
++    private let letterIDs: [Int]
++    private let maximum: Int?
++    private let vocabulary: Int
++
++    private struct Metadata: Decodable {
++        struct Text: Decodable {
++            let max_position_embeddings: Int?
++        }
++        let model_type: String
++        let text_config: Text?
++        let max_position_embeddings: Int?
++    }
++
++    private static func nameHint(_ directory: URL) -> String {
++        let parent = directory.deletingLastPathComponent()
++        let repository = parent.deletingLastPathComponent().lastPathComponent
++        let prefix = "models--"
++        if parent.lastPathComponent == "snapshots", repository.hasPrefix(prefix) {
++            let name = String(repository.dropFirst(prefix.count))
++            if let separator = name.range(of: "--") {
++                return name[separator.upperBound...].lowercased()
++            }
++            if !name.isEmpty { return name.lowercased() }
++        }
++        return directory.lastPathComponent.lowercased()
++    }
++
++    static func loadIfPresent(in container: ModelContainer) async throws -> Self? {
++        try await container.perform { context in
++            guard case .directory(let directory) = context.configuration.id else { return nil }
++            let vocabulary: Int
++            if let text = context.model as? MLXLLM.Qwen35Model {
++                vocabulary = text.vocabularySize
++            } else if let vision = context.model as? MLXVLM.Qwen35, !vision.config.isHeadless {
++                vocabulary = vision.config.textConfiguration.vocabularySize
++            } else {
++                return nil
++            }
++            func hasFile(_ path: String) -> Bool {
++                let url = directory.appendingPathComponent(path).resolvingSymlinksInPath()
++                return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
++            }
++            // The checkpoint marker identifies a release. SwiftLM never imports its Python helper.
++            guard hasFile("helper/shim.py") || nameHint(directory).contains("openjev"),
++                  !(hasFile("joint_head.safetensors") && hasFile("joint_head_config.json"))
++            else { return nil }
++            let config = try JSONDecoder().decode(
++                Metadata.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
++            guard config.model_type == "qwen3_5" else { return nil }
++            let ids = try letters.map { letter in
++                guard let id = context.tokenizer.encode(text: String(letter), addSpecialTokens: false).first,
++                      (0..<vocabulary).contains(id) else {
++                    throw ScoringError("model", "The tokenizer cannot encode every OpenJev letter.")
++                }
++                return id
++            }
++            guard Set(ids).count == letters.count else {
++                throw ScoringError("model", "OpenJev requires distinct tokens for A through Z and a through z.")
++            }
++            let flash = directory.path.lowercased().contains("openjev-flash-9b")
++            return Self(
++                readoutTemperature: flash ? 1.07 : 0.85, noulTemperature: flash ? 1.074766 : 1.829074,
++                letterIDs: ids, maximum: config.text_config?.max_position_embeddings ?? config.max_position_embeddings,
++                vocabulary: vocabulary)
++        }
++    }
++
++    private struct Request: Decodable {
++        let model: String
++        let state: String
++        let questions: [String: Question]
++        let images: [String]?
++        let videos: [String]?
++    }
++
++    private struct Option {
++        let key: String
++        let description: String
++    }
++
++    private struct Question: Decodable {
++        let type: DecisionScorer.Question.Kind
++        let instructions: String
++        let criteria: JSONValue?
++        let choice_order: [String]?
++
++        func options() throws -> [Option] {
++            func text(_ value: JSONValue?) throws -> String {
++                switch value {
++                case nil, .null: return ""
++                case .string(let description): return description
++                default: throw ScoringError("criteria", "Use text or null for each OpenJev description.")
++                }
++            }
++            switch type {
++            case .choice:
++                guard case .object(let choices) = criteria, !choices.isEmpty,
++                      let order = choice_order, order.count == choices.count,
++                      Set(order) == Set(choices.keys) else {
++                    throw ScoringError("choice_order", "List each OpenJev choice key exactly once in choice_order.")
++                }
++                return try order.map { Option(key: $0, description: try text(choices[$0])) }
++            case .score:
++                guard case .array(let levels) = criteria, levels.count >= 2 else {
++                    throw ScoringError("criteria", "Provide at least two ordered OpenJev levels.")
++                }
++                return try levels.enumerated().map { index, value in
++                    Option(key: String(index), description: try text(value))
++                }
++            case .noul:
++                guard case .object(let labels) = criteria ?? .object([:]) else {
++                    throw ScoringError("criteria", "Provide an object for OpenJev noul criteria.")
++                }
++                let yes = try text(labels["true"])
++                let no = try text(labels["false"])
++                return [
++                    Option(key: "yes", description: yes.isEmpty ? "The statement is true." : yes),
++                    Option(key: "no", description: no.isEmpty ? "The statement is false." : no),
++                ]
++            }
++        }
++
++        func tokens(state: String, options: [Option], tokenizer: any Tokenizer) throws -> [Int] {
++            let suffix = type == .score ? " Rate along the ordered levels below (lowest first)." : ""
++            let rows = zip(OpenJevReadout.letters, options).map { letter, option in
++                "[\(letter)] \(option.key): \(option.description)"
++            }
++            let prompt = "State:\n\(state)\n\nQuestion: \(instructions)\(suffix)\nOptions:\n" +
++                rows.joined(separator: "\n") + "\n\nAnswer with the letter of the best option only."
++            return try tokenizer.applyChatTemplate(
++                messages: [["role": "user", "content": prompt]], tools: nil,
++                additionalContext: ["enable_thinking": false])
++        }
++
++        func answer(_ options: [Option], probabilities p: [Double], noulTemperature: Double) -> JSONValue {
++            if type == .noul {
++                let yes = min(0.9999, max(0.0001, p[0]))
++                let logOdds = log(yes / (1 - yes)) / noulTemperature
++                return .object(["type": .string("noul"), "noul": .double(1 / (1 + exp(-logOdds)))])
++            }
++            let best = OpenJevReadout.winner(p)
++            let distribution = Dictionary(uniqueKeysWithValues: zip(options.map(\.key), p.map(JSONValue.double)))
++            var result: Fields = ["type": .string(type.rawValue), "probabilities": .object(distribution)]
++            let n = Double(p.count)
++            if type == .choice {
++                result["choice"] = .string(options[best].key)
++                result["confidence"] = .double(p.count == 1 ? 1 : max(0, (n * p[best] - 1) / (n - 1)))
++            } else {
++                var expectation = 0.0
++                var spread = 0.0
++                var uniformSpread = 0.0
++                for i in p.indices {
++                    expectation += Double(i) * p[i]
++                    spread += Double(abs(i - best)) * p[i]
++                    uniformSpread += abs(Double(i) - (n - 1) / 2) / n
++                }
++                result["score"] = .double(expectation)
++                result["confidence"] = .double(max(0, 1 - spread / uniformSpread))
++                if case .array(let levels) = criteria {
++                    result["legend"] = .object(Dictionary(uniqueKeysWithValues: zip(options.map(\.key), levels)))
++                }
++            }
++            return .object(result)
++        }
++    }
++
++    private static func winner(_ p: [Double]) -> Int {
++        var best = 0
++        for index in p.indices where p[index] > p[best] { best = index }
++        return best
++    }
++
++    private struct Group {
++        let options: [Option]
++        let tokens: [Int]
++    }
++
++    private struct Plan {
++        let id: String
++        let question: Question
++        let groups: [Group]
++    }
++
++    fileprivate func evaluate(_ body: Data, context: ModelContext, scorer: DecisionScorer) throws -> Data {
++        let request = try JSONDecoder().decode(Request.self, from: body)
++        guard !request.model.isEmpty, (1...64).contains(request.questions.count) else {
++            throw ScoringError("questions", "Provide a model and 1 to 64 OpenJev questions.")
++        }
++        guard request.images?.isEmpty != false, request.videos?.isEmpty != false else {
++            throw ScoringError("state", "This OpenJev route accepts text only.")
++        }
++        let limit = min(maximum ?? Int.max, scorer.limit ?? Int.max)
++        var inputCount = 0
++        func prepare(_ question: Question, options: [Option]) throws -> Group {
++            try Task.checkCancellation()
++            let tokens = try question.tokens(state: request.state, options: options, tokenizer: context.tokenizer)
++            guard !tokens.isEmpty, tokens.allSatisfy({ (0..<vocabulary).contains($0) }) else {
++                throw ScoringError("model", "The OpenJev tokenizer returned an invalid prompt.")
++            }
++            inputCount += tokens.count
++            guard tokens.count <= limit, inputCount <= 1_048_576 else { throw ContextLimit() }
++            return Group(options: options, tokens: tokens)
++        }
++
++        let plans = try request.questions.sorted(by: { $0.key < $1.key }).map { id, question in
++            let options = try question.options()
++            let width = Self.letters.count
++            let count = (options.count + width - 1) / width
++            guard count <= width else {
++                throw ScoringError("criteria", "OpenJev requires one letter per group winner.")
++            }
++            let size = (options.count + count - 1) / count
++            let groups = try stride(from: 0, to: options.count, by: size).map { start in
++                try prepare(question, options: Array(options[start..<min(start + size, options.count)]))
++            }
++            return Plan(id: id, question: question, groups: groups)
++        }
++
++        let model = context.model
++        let prompts = plans.flatMap { $0.groups.map(\.tokens) }
++        // Keep at least one token for each option readout, including duplicate prompts.
++        var shared = prompts.count > 1 ? prompts[0].count - 1 : 0
++        for tokens in prompts.dropFirst() {
++            let end = min(shared, tokens.count - 1)
++            var index = 0
++            while index < end, prompts[0][index] == tokens[index] { index += 1 }
++            shared = index
++            if shared == 0 { break }
++        }
++        let prefix = prompts[0].prefix(shared)
++        var anchor: [KVCache] = []
++        if !prefix.isEmpty {
++            anchor = try model.newCache(parameters: nil)
++            _ = try scorer.promptLogits(tokens: Array(prefix), model: model, cache: anchor)
++            try checkedEval(anchor)
++        }
++
++        func predict(_ group: Group) throws -> [Double] {
++            try Task.checkCancellation()
++            let warm = !prefix.isEmpty && group.tokens.count > prefix.count && group.tokens.starts(with: prefix)
++            let cache: [KVCache]
++            if warm {
++                cache = anchor.map { $0.copy() }
++            } else {
++                cache = try model.newCache(parameters: nil)
++            }
++            let state = warm && model is MLXVLM.Qwen35 ? textOnlyContinuationState() : nil
++            let tail = Array(group.tokens.dropFirst(warm ? prefix.count : 0))
++            let logits = try scorer.promptLogits(tokens: tail, model: model, cache: cache, state: state)
++            guard logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) > 0, logits.dim(-1) == vocabulary else {
++                throw ScoringError("model", "Expected OpenJev vocabulary logits for one prompt.")
++            }
++            let row = logits[0, -1].asType(.float32)
++            let ids = MLXArray(Array(letterIDs.prefix(group.options.count)))
++            let selected = take(row - logSumExp(row, axis: -1), ids, axis: 0)
++            try checkedEval(selected)
++            try Task.checkCancellation()
++            let values = selected.asArray(Float.self)
++            guard values.allSatisfy(\.isFinite) else {
++                throw ScoringError("model", "OpenJev returned nonfinite option scores.")
++            }
++            return DecisionScorer.probabilities(values.map { Double($0) / readoutTemperature })
++        }
++
++        var answers: Fields = [:]
++        for plan in plans {
++            let parts = try plan.groups.map(predict)
++            var probabilities = parts[0]
++            if parts.count > 1 {
++                let winners = zip(plan.groups, parts).map { group, p in group.options[Self.winner(p)] }
++                let final = try predict(prepare(plan.question, options: winners))
++                var combined: [Double] = []
++                for (p, share) in zip(parts, final) {
++                    let best = p[Self.winner(p)]
++                    combined.append(contentsOf: p.map { share * $0 / best })
++                }
++                let sum = combined.reduce(0, +)
++                probabilities = combined.map { $0 / sum }
++            }
++            answers[plan.id] = plan.question.answer(
++                plan.groups.flatMap(\.options), probabilities: probabilities, noulTemperature: noulTemperature)
++        }
++        let response: Fields = [
++            "model": .string(request.model), "answers": .object(answers),
++            "usage": .object(["input_tokens": .int(inputCount), "output_tokens": .int(0)]),
++        ]
++        return try JSONEncoder().encode(response)
++    }
++}
++
++extension DecisionScorer {
++    func openJevAnswers(_ body: Data, container: ModelContainer, readout: OpenJevReadout) async throws -> Data {
++        try await container.perform { context in
++            try readout.evaluate(body, context: context, scorer: self)
++        }
++    }
++}
+diff --git a/tests/SwiftLMTests/OpenJevTests.swift b/tests/SwiftLMTests/OpenJevTests.swift
+new file mode 100644
+--- /dev/null
++++ b/tests/SwiftLMTests/OpenJevTests.swift
+@@ -0,0 +1,191 @@
++//
++//  OpenJevTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//  Copyright © 2026, all rights reserved.
++//
++
++import ArgumentParser
++import Foundation
++import HTTPTypes
++import Hummingbird
++import MLX
++import MLXLMCommon
++import MLXNN
++import MLXRandom
++import MLXVLM
++import NIOCore
++import XCTest
++
++@testable import SwiftLM
++
++final class OpenJevTests: XCTestCase {
++    private struct Letters: Tokenizer {
++        let bosToken: String? = nil
++        let eosToken: String? = nil
++        let unknownToken: String? = nil
++        let prompts: Set<String>
++        let collide: Bool
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            if collide && text == "a" { return [65] }
++            return text.utf8.map(Int.init)
++        }
++
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            String(decoding: tokenIds.map(UInt8.init), as: UTF8.self)
++        }
++
++        func convertTokenToId(_ token: String) -> Int? {
++            encode(text: token, addSpecialTokens: false).first
++        }
++
++        func convertIdToToken(_ id: Int) -> String? { UnicodeScalar(id).map(String.init) }
++
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            guard messages.count == 1, messages[0]["role"] as? String == "user",
++                  let text = messages[0]["content"] as? String, prompts.contains(text),
++                  additionalContext?["enable_thinking"] as? Bool == false else {
++                throw TokenizerError.missingChatTemplate
++            }
++            return [4, 5, 6, 7, 8]
++        }
++    }
++
++    private func container(
++        _ path: String, prompts: Set<String> = [], helper: Bool = false,
++        type: String = "qwen3_5", collide: Bool = false
++    ) throws -> ModelContainer {
++        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        let directory = base.appendingPathComponent(path, isDirectory: true)
++        let marker = directory.appendingPathComponent("helper/shim.py")
++        try FileManager.default.createDirectory(
++            at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
++        addTeardownBlock { try FileManager.default.removeItem(at: base) }
++        if helper { try Data().write(to: marker) }
++        let metadata = try JSONSerialization.data(withJSONObject: [
++            "model_type": type, "text_config": ["max_position_embeddings": 64],
++        ] as [String: Any])
++        try metadata.write(to: directory.appendingPathComponent("config.json"))
++        let configuration = try QwenVLMPromptCacheTests.tinyConfiguration()
++        let model = withRandomState(MLXRandom.RandomState(seed: 73)) { Qwen35(configuration) }
++        model.train(false)
++        if !prompts.isEmpty {
++            // Fit the A row to give twice the weight of each other letter after calibration.
++            let input = LMInput(tokens: MLXArray([4, 5, 6, 7, 8], [1, 5]))
++            var state = LMOutput.State()
++            state[mtpEmitFlagKey] = true
++            let output = model(input.text, cache: try model.newCache(parameters: nil), state: state)
++            let hidden = try XCTUnwrap(output.state?[mtpLastHiddenStatesKey])
++            let row = hidden[0, -1].asType(.float32)
++            let projection = MLXArray.zeros([512, 64])
++            projection[65] = row * Float(0.85 * log(2.0)) / (row * row).sum()
++            try checkedEval(projection)
++            model.update(parameters: ModuleParameters.unflattened([("language_model.lm_head.weight", projection)]))
++        }
++        return ModelContainer(context: ModelContext(
++            configuration: .init(directory: directory), model: model, processor: StandInUserInputProcessor(),
++            tokenizer: Letters(prompts: prompts, collide: collide)))
++    }
++
++    func testRecognitionChecksTheRepositoryNameAndTheActualModelType() async throws {
++        let plain = try await ScoringRoutes.Backend.decision(in: container("OpenJev/plain"))
++        XCTAssertNil(plain)
++        let other = try await ScoringRoutes.Backend.decision(in: container("OpenJev", type: "qwen3"))
++        XCTAssertNil(other)
++        let marked = try await OpenJevReadout.loadIfPresent(in: container("fine-tune", helper: true))
++        XCTAssertEqual(marked?.readoutTemperature, 0.85)
++        let flash = try await OpenJevReadout.loadIfPresent(
++            in: container("models--Org--OpenJev-Flash-9B-4bit/snapshots/revision"))
++        XCTAssertEqual(flash?.readoutTemperature, 1.07)
++        XCTAssertEqual(flash?.noulTemperature, 1.074766)
++        let organization = try await OpenJevReadout.loadIfPresent(
++            in: container("models--OpenJev--plain/snapshots/revision"))
++        XCTAssertNil(organization)
++        do {
++            _ = try await OpenJevReadout.loadIfPresent(in: container("OpenJev", collide: true))
++            XCTFail("A and a must select distinct logits.")
++        } catch let error as ScoringError {
++            XCTAssertEqual(error.field, "model")
++        }
++    }
++
++    private struct Reply: ResponseBodyWriter {
++        var data = Data()
++
++        mutating func write(_ buffer: ByteBuffer) async throws {
++            data.append(contentsOf: buffer.readableBytesView)
++        }
++
++        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {
++            struct Output: Decodable {
++                struct Answer: Decodable {
++                    let probabilities: [String: Double]?
++                    let choice: String?
++                    let confidence: Double?
++                    let score: Double?
++                    let noul: Double?
++                }
++                let answers: [String: Answer]
++                let usage: [String: Int]
++            }
++            let result = try JSONDecoder().decode(Output.self, from: data)
++            let choice = try XCTUnwrap(result.answers["choice"])
++            let shares = try XCTUnwrap(choice.probabilities)
++            XCTAssertEqual(choice.choice, "k52")
++            XCTAssertEqual(shares.count, 53)
++            XCTAssertEqual(try XCTUnwrap(shares["k52"]), 4.0 / 83, accuracy: 0.001)
++            XCTAssertEqual(try XCTUnwrap(shares["k25"]), 2.0 / 83, accuracy: 0.001)
++            XCTAssertEqual(try XCTUnwrap(shares["k0"]), 1.0 / 83, accuracy: 0.001)
++            XCTAssertEqual(shares.values.reduce(0, +), 1, accuracy: 1e-6)
++            XCTAssertEqual(try XCTUnwrap(choice.confidence), (53 * 4.0 / 83 - 1) / 52, accuracy: 0.001)
++            let score = try XCTUnwrap(result.answers["score"])
++            XCTAssertEqual(try XCTUnwrap(score.score), 1.0 / 3, accuracy: 0.002)
++            XCTAssertEqual(try XCTUnwrap(score.confidence), 1.0 / 3, accuracy: 0.002)
++            let expected = 1 / (1 + exp(-log(2.0) / 1.829074))
++            XCTAssertEqual(try XCTUnwrap(result.answers["valid"]?.noul), expected, accuracy: 0.002)
++            XCTAssertEqual(result.usage, ["input_tokens": 25, "output_tokens": 0])
++        }
++    }
++
++    func testServingScoresOrderedGroupsAndReusesThePrefixAcrossQuestions() async throws {
++        let keys = (0..<53).reversed().map { "k\($0)" }
++        let criteria = Dictionary(uniqueKeysWithValues: keys.map { ($0, NSNull()) })
++        let labels = "ABCDEFGHIJKLMNOPQRSTUVWXYZa"
++        func prompt(_ question: String, _ rows: String) -> String {
++            "State:\nticket\n\nQuestion: \(question)\nOptions:\n\(rows)\n\nAnswer with the letter of the best option only."
++        }
++        func choices(_ options: [String]) -> String {
++            prompt("Which?", zip(labels, options).map { "[\($0.0)] \($0.1): " }.joined(separator: "\n"))
++        }
++        let prompts: Set<String> = [
++            choices(Array(keys.prefix(27))), choices(Array(keys.suffix(26))), choices(["k52", "k25"]),
++            prompt("Rate. Rate along the ordered levels below (lowest first).", "[A] 0: low\n[B] 1: high"),
++            prompt("Valid?", "[A] yes: The statement is true.\n[B] no: The statement is false."),
++        ]
++        let model = try container("OpenJev", prompts: prompts)
++        let loaded = try await ScoringRoutes.Backend.decision(in: model)
++        let backend = try XCTUnwrap(loaded)
++        let server = try MLXServer.parse(["--model", "tiny"])
++        let config = await server.serverConfig(loadedAsVision: false, mtpDrafter: nil)
++        let routes = ScoringRoutes(
++            backend: backend, config: config, semaphore: AsyncSemaphore(limit: 1), stats: ServerStats())
++        let questions: [String: [String: Any]] = [
++            "choice": ["type": "choice", "instructions": "Which?", "criteria": criteria, "choice_order": keys],
++            "score": ["type": "score", "instructions": "Rate.", "criteria": ["low", "high"]],
++            "valid": ["type": "noul", "instructions": "Valid?"],
++        ]
++        let body = try JSONSerialization.data(withJSONObject: [
++            "model": "tiny", "state": "ticket", "questions": questions,
++        ] as [String: Any])
++        let response = try await routes.handle(Request(
++            head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/systemone"),
++            body: .init(buffer: ByteBuffer(bytes: body))))
++        XCTAssertEqual(response.status, .ok)
++        try await response.body.write(Reply())
++    }
++}
+diff --git a/Sources/SwiftLM/DecisionScorer.swift b/Sources/SwiftLM/DecisionScorer.swift
+--- a/Sources/SwiftLM/DecisionScorer.swift
++++ b/Sources/SwiftLM/DecisionScorer.swift
+@@ -164,17 +164,23 @@
+         return Prompt(tokens: tokens, answers: choices.map { $0.1 }, digest: digest)
+     }
+
+-    func score(_ prompt: Prompt, model: any LanguageModel) throws -> [Double] {
+-        try Task.checkCancellation()
+-        let cache = try model.newCache(parameters: nil)
+-        let input = LMInput(tokens: MLXArray(prompt.tokens))
+-        let logits: MLXArray
+-        switch try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: prefillSize)) {
+-        case .logits(let output):
+-            logits = output.logits
+-        case .tokens(let text):
+-            logits = model(text[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: nil).logits
+-        }
++    func promptLogits(
++        tokens: [Int], model: any LanguageModel, cache: [KVCache], state: LMOutput.State? = nil
++    ) throws -> MLXArray {
++        try Task.checkCancellation()
++        let input = LMInput(tokens: MLXArray(tokens))
++        switch try model.prepare(input, cache: cache, state: state, prefill: .init(stepSize: prefillSize)) {
++        case .logits(let output):
++            return output.logits
++        case .tokens(let text):
++            return model(text[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state).logits
++        }
++    }
++
++    func score(_ prompt: Prompt, model: any LanguageModel) throws -> [Double] {
++        try Task.checkCancellation()
++        let cache = try model.newCache(parameters: nil)
++        let logits = try promptLogits(tokens: prompt.tokens, model: model, cache: cache)
+         guard logits.ndim == 3, prompt.answers.allSatisfy({ $0 >= 0 && $0 < logits.dim(-1) }) else {
+             throw ScoringError("model", "This model cannot score the requested token IDs.")
+         }

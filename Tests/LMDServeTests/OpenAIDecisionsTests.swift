@@ -39,6 +39,8 @@ final class OpenAIDecisionsTests: XCTestCase {
     let body = try prepare().systemBody
     let fields = try JSONDecoder().decode(Fields.self, from: body)
     expect(fields["state"]) == .string("Ticket\n\nCheckout fails.")
+    expect(fields["question_order"])
+      == .array([.string("urgent"), .string("assign"), .string("impact")])
     expect(fields["questions"])
       == .object([
         "urgent": .object(["type": .string("noul"), "instructions": .string("Is it urgent?")]),
@@ -128,6 +130,30 @@ final class OpenAIDecisionsTests: XCTestCase {
       fail("Expected an invalid D3 confidence error.")
       return
     }
+  }
+
+  func testClefBreaksTiesInTheOriginalChoiceOrderAndPreservesConfidence() throws {
+    let reply = """
+      {"readout":"clef","answers":{
+        "impact":{"type":"score","probabilities":{"0":0.125,"1":0.875},"confidence":0.875},
+        "assign":{"type":"choice","choice":"later","probabilities":{"later":0.5,"true":0.5},
+                  "confidence":0.5},
+        "urgent":{"type":"noul","noul":0.9}},
+        "usage":{"input_tokens":75,"output_tokens":0}}
+      """
+    let decoded = try prepare().response(
+      .buffered(statusCode: 200, contentType: "application/json", body: Data(reply.utf8)))
+    guard case .buffered(200, _, let body) = decoded,
+      case .array(let answers) = try JSONDecoder().decode(Fields.self, from: body)["answers"],
+      answers.count == 3, case .object(let choice) = answers[1],
+      case .object(let score) = answers[2]
+    else {
+      fail("Expected a decision response.")
+      return
+    }
+    expect(choice["choice"]) == .bool(true)
+    expect(choice["confidence"]) == .double(0.5)
+    expect(score["confidence"]) == .double(0.875)
   }
 
   func testRejectsDuplicateChoicesAndImages() {

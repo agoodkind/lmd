@@ -239,12 +239,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "c4bf6d92a3ebf4f8ef8d4bc6487d6708ce042203",
+        "expected_tree": "77d479e94deafff7d087208efee47ac5ad8a4ec0",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "a39306a56b4847cfc3236359b5203bf036d24e5d",
+      "expected_tree": "84e88f6cf7b367cd70a04264f65aa1620fafb809",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -395,6 +395,16 @@
           "path": "SwiftLM/0030-d3-prefill.patch",
           "sha256": "ed6b92f16c5cb375381fdb8efb27b9322261bc3e2fff3f22dd1dd6694aefd591",
           "expected_tree": "a39306a56b4847cfc3236359b5203bf036d24e5d"
+        },
+        {
+          "path": "SwiftLM/0031-openjev.patch",
+          "sha256": "7147f794648f23e8502115661828fb7ce8e2660fd0cfa6594ee060df63be13be",
+          "expected_tree": "68583b3c76cdc0f05172687c64024ba533063a77"
+        },
+        {
+          "path": "SwiftLM/0032-clef-serving.patch",
+          "sha256": "c2012b764248a1320d18026898ec58395063c55f1a81ed1875a01a2e571aa808",
+          "expected_tree": "84e88f6cf7b367cd70a04264f65aa1620fafb809"
         }
       ],
       "profiles": []

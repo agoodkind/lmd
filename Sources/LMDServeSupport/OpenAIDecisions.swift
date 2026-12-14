@@ -135,6 +135,7 @@ public struct OpenAIDecisions: Sendable {
     let body: Fields = [
       "model": .string(model), "state": .string(try Self.text(request.input)),
       "questions": .object(fields),
+      "question_order": .array(questions.map { .string($0.name) }),
     ]
     systemBody = try JSONEncoder().encode(body)
     log.debug("decisions.prepared questions=\(fields.count, privacy: .public)")
@@ -182,10 +183,12 @@ extension OpenAIDecisions {
       let type: String
       let noul: Double?
       let confidence: Double?
+      let choice: String?
       let probabilities: [String: Double]?
     }
 
     enum Readout: String, Decodable {
+      case clef
       case d3 = "d3-code-readout-v1"
     }
 
@@ -280,12 +283,23 @@ extension OpenAIDecisions {
       fields["choice"] = question.options[best].value
       fields["confidence"] = rounded(max(0, (weights[best] * count - 1) / (count - 1)))
     }
-    if readout == .d3 {
-      guard let confidence = reply?.confidence, (0...1).contains(confidence) else {
-        throw Failure.invalidReply
-      }
-      fields["confidence"] = rounded(confidence)
+    if readout != nil {
+      try applyReadout(reply, to: &fields, distribution: distribution)
     }
     return .object(fields)
+  }
+
+  private static func applyReadout(
+    _ reply: Reply.Answer?,
+    to fields: inout Fields,
+    distribution: [String: Double]
+  ) throws {
+    guard let confidence = reply?.confidence, (0...1).contains(confidence) else {
+      throw Failure.invalidReply
+    }
+    fields["confidence"] = rounded(confidence)
+    guard reply?.type == "choice", let winner = reply?.choice else { return }
+    // Clef sorts option spans by key. Resolve tied scores in the caller's original choice order.
+    guard distribution[winner] == distribution.values.max() else { throw Failure.invalidReply }
   }
 }
