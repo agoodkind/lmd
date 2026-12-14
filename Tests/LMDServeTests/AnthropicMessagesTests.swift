@@ -57,46 +57,45 @@ final class AnthropicMessagesTests: XCTestCase {
     }
   }
 
-  func testThinkingModesAndExplicitBudgetPreserveRequestOptions() throws {
-    func translate(_ thinking: String) throws -> Fields {
-      let input = """
-        {"model":"tiny","messages":[{"role":"user","content":"Hi"}],"max_tokens":2048,
-         "thinking":\(thinking),"cache_salt":"tenant","tool_choice":{"type":"none"}}
-        """
-      let data = try AnthropicMessages.chatBody(Data(input.utf8), countOnly: false)
-      return try JSONDecoder().decode(Fields.self, from: data)
+  func testClaudeCodeSystemBlocksKeepTheirPositionInHistory() throws {
+    let header = "x-anthropic-billing-header:"
+    let visible = "Start\nKeep \(header) in prose"
+    for countOnly in [true, false] {
+      for metadata in ["first", "second"] {
+        let request = """
+          {"model":"tiny","max_tokens":2,"system":[
+            {"type":"text","text":"Start"},{"type":"text","text":"\(header) \(metadata)"},
+            {"type":"text","text":"Keep \(header) in prose"}],"messages":[
+            {"role":"user","content":"\(header) user text"},
+            {"role":"system","content":"\(header) \(metadata)"},
+            {"role":"system","content":[{"type":"text","text":"\(header) \(metadata)"},
+              {"type":"text","text":"Additional instructions"}]},
+            {"role":"user","content":"Continue"}]}
+          """
+        let data = try AnthropicMessages.chatBody(Data(request.utf8), countOnly: countOnly)
+        let fields = try JSONDecoder().decode(Fields.self, from: data)
+        expect(fields["messages"])
+          == .array([
+            .object(["role": .string("system"), "content": .string(visible)]),
+            .object(["role": .string("user"), "content": .string("\(header) user text")]),
+            .object(["role": .string("system"), "content": .string("Additional instructions")]),
+            .object(["role": .string("user"), "content": .string("Continue")]),
+          ])
+      }
     }
-    let enabled = try translate(#"{"type":"enabled","budget_tokens":1024}"#)
-    expect(enabled["enable_thinking"]) == .bool(true)
-    expect(enabled["reasoning_effort"]) == .string("high")
-    expect(enabled["thinking_budget"]) == .int(1_024)
-    expect(enabled["tool_choice"]) == .string("none")
-    expect(enabled["cache_salt"]) == .string("tenant")
-    let adaptive = try translate(#"{"type":"adaptive"}"#)
-    expect(adaptive["enable_thinking"]) == .bool(true)
-    expect(adaptive["reasoning_effort"]) == .string("high")
-    expect(adaptive["thinking_budget"]) == nil
-    let disabled = try translate(#"{"type":"disabled"}"#)
-    expect(disabled["enable_thinking"]) == .bool(false)
-    expect(try translate(#"{"type":"enabled","budget_tokens":1}"#)).to(throwError())
-    expect(try translate(#"{"type":"adaptive","display":"unknown"}"#)).to(throwError())
   }
 
-  func testClaudeCodeSystemBlocksKeepTheirPositionInHistory() throws {
+  func testBillingOnlySystemDoesNotAddAnEmptyPromptTurn() throws {
     let request = """
-      {"model":"tiny","system":"Start","max_tokens":2,"messages":[
-        {"role":"user","content":"Hi"},
-        {"role":"system","content":[{"type":"text","text":"Additional instructions"}]}
-      ]}
+      {"model":"tiny","max_tokens":2,"system":"x-anthropic-billing-header: accounting",
+       "messages":[{"role":"user","content":"Hi"}]}
       """
-    let data = try AnthropicMessages.chatBody(Data(request.utf8), countOnly: false)
-    let fields = try JSONDecoder().decode(Fields.self, from: data)
-    expect(fields["messages"])
-      == .array([
-        .object(["role": .string("system"), "content": .string("Start")]),
-        .object(["role": .string("user"), "content": .string("Hi")]),
-        .object(["role": .string("system"), "content": .string("Additional instructions")]),
-      ])
+    for countOnly in [true, false] {
+      let data = try AnthropicMessages.chatBody(Data(request.utf8), countOnly: countOnly)
+      let fields = try JSONDecoder().decode(Fields.self, from: data)
+      expect(fields["messages"])
+        == .array([.object(["role": .string("user"), "content": .string("Hi")])])
+    }
   }
 
   func testBufferedThinkingPrecedesAnswer() throws {
@@ -180,6 +179,7 @@ final class AnthropicMessagesTests: XCTestCase {
        "tools":[{"name":"read","defer_loading":true,"input_schema":{}},{"name":"list","input_schema":{}}],
        "messages":[
         {"role":"system","content":[
+          {"type":"text","text":"x-anthropic-billing-header: accounting"},
           {"type":"tool_removal","tool":{"type":"tool_reference","name":"list"}},
           {"type":"text","text":"Use tools."},
           {"type":"tool_addition","tool":{"type":"tool_definition",

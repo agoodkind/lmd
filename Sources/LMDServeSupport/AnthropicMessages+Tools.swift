@@ -97,10 +97,21 @@ extension AnthropicMessages {
       }
     }
 
-    mutating func systemText(_ blocks: [JSONValue]) throws -> String? {
+    mutating func systemText(_ content: JSONValue, allowChanges: Bool) throws -> String? {
+      let header = "x-anthropic-billing-header:"
+      if case .string(let value) = content { return value.hasPrefix(header) ? nil : value }
+      guard case .array(let blocks) = content else {
+        throw Invalid("Provide system text or an array of system blocks.")
+      }
       var parts: [JSONValue] = []
       for block in blocks {
-        guard case .object(let fields) = block, case .string(let kind) = fields["type"],
+        if case .object(let fields) = block, fields["type"] == .string("text"),
+          case .string(let value) = fields["text"], value.hasPrefix(header)
+        {
+          continue
+        }
+        guard allowChanges, case .object(let fields) = block,
+          case .string(let kind) = fields["type"],
           kind == "tool_addition" || kind == "tool_removal"
         else {
           parts.append(block)
