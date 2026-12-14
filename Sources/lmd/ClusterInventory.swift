@@ -16,7 +16,7 @@ private let log = AppLogger.logger(category: "ClusterInventory")
 struct ClusterInventory: ParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "inventory",
-    abstract: "Read Llama or Qwen2 safetensors headers and print planner input as JSON.",
+    abstract: "Inspect Llama, Qwen2 or dense Qwen3 weights and print planner input as JSON.",
     discussion: """
       Provide --peer in layer order. Use id=bytes to enter a weight budget after reserving
       memory for the OS and activations. Use --peers to read budgets from cluster peers

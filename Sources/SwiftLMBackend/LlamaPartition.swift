@@ -336,10 +336,7 @@ extension LlamaPartition {
       } else {
         embedding = nil
       }
-      let kvWidth = config.numKeyValueHeads * config.headWidth
-      layers = try partition.layers.map { index in
-        try reader.layer(index, width: width, kvWidth: kvWidth, inner: config.intermediateSize)
-      }
+      layers = try partition.layers.map { try reader.layer($0, config: config) }
       if partition.end == partition.layerCount {
         norm = try reader.norm("model.norm", width)
         let name = config.tieWordEmbeddings ? embeddingName : "lm_head"
@@ -389,7 +386,7 @@ extension LlamaPartition {
       -> MLXArray
     {
       let length = input.dim(1)
-      let width = config.hiddenSize
+      let width = config.queryWidth
       let heads = config.numAttentionHeads
       let groups = config.numKeyValueHeads
       let size = config.headWidth
@@ -397,23 +394,30 @@ extension LlamaPartition {
       let headsAxis = 2
       let offset = cache.offset
 
-      func project(_ matrix: LlamaPartitionWeights.Matrix, heads: Int) -> MLXArray {
-        matrix(input).reshaped(1, length, heads, size).swappedAxes(1, headsAxis)
+      func project(
+        _ matrix: LlamaPartitionWeights.Matrix, heads: Int, norm: MLXArray? = nil
+      ) -> MLXArray {
+        var projected = matrix(input).reshaped(1, length, heads, size)
+        if let norm {
+          projected = MLXFast.rmsNorm(projected, weight: norm, eps: config.rmsNormEps)
+        }
+        return projected.swappedAxes(1, headsAxis)
       }
       func rotate(_ value: MLXArray) -> MLXArray {
         MLXFast.RoPE(
           value, dimensions: size, traditional: false, base: theta, scale: 1, offset: offset)
       }
 
-      let queries = project(layer.query, heads: heads)
-      let keys = project(layer.key, heads: groups)
+      let queries = project(layer.query, heads: heads, norm: layer.queryNorm)
+      let keys = project(layer.key, heads: groups, norm: layer.keyNorm)
       let values = project(layer.value, heads: groups)
       let history = cache.update(keys: rotate(keys), values: values)
+      let inverseRoot: Float = -0.5
       let attended = MLXFast.scaledDotProductAttention(
         queries: rotate(queries),
         keys: history.0,
         values: history.1,
-        scale: 1 / sqrt(Float(size)),
+        scale: config.modelType == .qwen3 ? pow(Float(size), inverseRoot) : 1 / sqrt(Float(size)),
         mask: length == 1 ? .none : .causal
       )
       let context = attended.swappedAxes(1, headsAxis).reshaped(1, length, width)

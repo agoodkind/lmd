@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXLMCommon
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "LlamaWeightInventory")
@@ -35,6 +36,10 @@ public struct LlamaWeightInventory: Sendable {
       if path == "model.embed_tokens" || path == "lm_head" {
         return vocabSize.map { [$0, hiddenSize] }
       }
+      if modelType == .qwen3, path.hasSuffix(".q_norm") || path.hasSuffix(".k_norm") {
+        guard let headDim else { throw Invalid("Supply head_dim for Qwen3.") }
+        return [headDim]
+      }
       if path.hasSuffix("norm") { return [hiddenSize] }
       if path.contains(".mlp.") {
         return intermediateSize.map { inner in
@@ -42,6 +47,12 @@ public struct LlamaWeightInventory: Sendable {
         }
       }
       guard let heads = numAttentionHeads, let kv = numKeyValueHeads else { return nil }
+      if modelType == .qwen3, let headDim {
+        // The shared configuration check bounds both products to Int32 dimensions.
+        if path.hasSuffix(".o_proj") { return [hiddenSize, heads * headDim] }
+        let projectionHeads = path.hasSuffix(".q_proj") ? heads : kv
+        return [projectionHeads * headDim, hiddenSize]
+      }
       guard heads > 0, kv > 0, hiddenSize > 0, hiddenSize.isMultiple(of: heads),
         heads.isMultiple(of: kv), headDim == nil || headDim == hiddenSize / heads
       else { throw Invalid("Check the attention head dimensions.") }
@@ -113,7 +124,9 @@ public struct LlamaWeightInventory: Sendable {
   public init(configuration: Data) throws {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
-    model = try decoder.decode(Configuration.self, from: configuration)
+    let metadata = try PartitionArchitecture.validatedConfiguration(
+      configuration, preserving: JSONValue.self)
+    model = try decoder.decode(Configuration.self, from: metadata)
     quantization = try LlamaQuantization(configuration: configuration)
     guard model.numHiddenLayers > 0 else {
       throw Invalid("Provide a checkpoint with at least one decoder layer.")
@@ -159,11 +172,12 @@ public struct LlamaWeightInventory: Sendable {
       // Separate workers each read the shared embedding matrix.
       final.append("model.embed_tokens")
     }
-    let suffixes = [
+    var suffixes = [
       "input_layernorm", "post_attention_layernorm",
       "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
       "mlp.up_proj", "mlp.down_proj", "mlp.gate_proj",
     ]
+    if model.modelType == .qwen3 { suffixes += ["self_attn.q_norm", "self_attn.k_norm"] }
     var layers: [Int64] = []
     for index in 0..<model.numHiddenLayers {
       let names = suffixes.map { "model.layers.\(index).\($0)" }

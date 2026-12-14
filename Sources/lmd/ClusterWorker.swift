@@ -20,7 +20,7 @@ struct ClusterWorker: ParsableCommand {
   static let currentSessionVersion = 1
   static let configuration = CommandConfiguration(
     commandName: "worker",
-    abstract: "Evaluate a Llama or Qwen2 partition across generation requests.",
+    abstract: "Evaluate a Llama, Qwen2 or dense Qwen3 partition across generation requests.",
     shouldDisplay: false
   )
 

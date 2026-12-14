@@ -27,7 +27,9 @@ extension ChatMemoryEstimate {
     let input = try JSONDecoder().decode(LayerPartitionRequest.self, from: options.plan)
     try checkTransport(options, peers: input.peers)
     let directory = URL(fileURLWithPath: model.path, isDirectory: true)
-    let metadata = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    let metadata = try PartitionArchitecture.validatedConfiguration(
+      config, preserving: JSONValue.self)
     let target = try Model.read(metadata)
     try checkArchitecture(metadata, target: target)
     let length = try clusterContext(target, options: options, requested: contextLength)
@@ -112,10 +114,13 @@ extension ChatMemoryEstimate {
       let maximum = target.maxPositionEmbeddings, maximum > 0, maximum <= Int32.max,
       target.numKeyValueHeads != nil, let intermediate = target.intermediateSize,
       intermediate <= Int32.max, target.vocabSize <= Int32.max, target.hiddenSize <= Int32.max,
-      target.hiddenSize.isMultiple(of: target.numAttentionHeads),
-      target.headDim == nil || target.headDim == target.hiddenSize / target.numAttentionHeads,
       target.dimension.isMultiple(of: Limits.pair)
-    else { throw EstimationError.invalid("Check the Llama or Qwen2 partition dimensions.") }
+    else { throw EstimationError.invalid("Check the partition dimensions.") }
+    if target.modelType != "qwen3" {
+      guard target.hiddenSize.isMultiple(of: target.numAttentionHeads),
+        target.headDim == nil || target.headDim == target.hiddenSize / target.numAttentionHeads
+      else { throw EstimationError.invalid("Check the Llama or Qwen2 attention dimensions.") }
+    }
     let length = requested ?? maximum
     guard length >= options.maxTokens, length <= maximum,
       options.stopToken.allSatisfy({ $0 < target.vocabSize })
@@ -230,10 +235,13 @@ extension ChatMemoryEstimate {
       guard local > 0 else { return transport }
       let hidden = try product(target.hiddenSize, length, Limits.floatBytes)
       let keys = try product(target.heads, target.dimension, length, Limits.floatBytes)
-      // Residual, normalization, queries, rotated queries, attention output and projection.
-      let vectors: Int64 = 6
-      let keyVectors: Int64 = 3
-      let projected = try sum(product(vectors, hidden), product(keyVectors, keys))
+      let queries = try product(
+        target.numAttentionHeads, target.dimension, length, Limits.floatBytes)
+      // Residual, normalized input and output use the model width. Qwen3 can use a
+      // wider attention projection and the per-head norms add a query and key buffer.
+      let vectors: Int64 = 3
+      let normalized = try target.modelType == "qwen3" ? sum(queries, keys) : 0
+      let projected = try sum(product(vectors, sum(hidden, queries, keys)), normalized)
       let attention = try sum(projected, scores(target, length: length, context: context))
       // The gate and up projections can overlap their product and the residual.
       let projections: Int64 = 3

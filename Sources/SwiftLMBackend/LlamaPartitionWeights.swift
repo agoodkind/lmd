@@ -70,6 +70,8 @@ struct LlamaPartitionWeights {
     let index: Int
     let inputNorm: MLXArray
     let postNorm: MLXArray
+    let queryNorm: MLXArray?
+    let keyNorm: MLXArray?
     let query: Matrix
     let key: Matrix
     let value: Matrix
@@ -97,7 +99,10 @@ struct LlamaPartitionWeights {
     remainingBytes = budget
   }
 
-  mutating func layer(_ index: Int, width: Int, kvWidth: Int, inner: Int) throws -> Layer {
+  mutating func layer(_ index: Int, config: LlamaPartition.Configuration) throws -> Layer {
+    let width = config.hiddenSize
+    let kvWidth = config.numKeyValueHeads * config.headWidth
+    let inner = config.intermediateSize
     let prefix = "model.layers.\(index)"
     let attention = "\(prefix).self_attn"
     let mlp = "\(prefix).mlp"
@@ -105,10 +110,12 @@ struct LlamaPartitionWeights {
       index: index,
       inputNorm: norm("\(prefix).input_layernorm", width),
       postNorm: norm("\(prefix).post_attention_layernorm", width),
-      query: matrix("\(attention).q_proj", width, width),
+      queryNorm: architecture == .qwen3 ? norm("\(attention).q_norm", config.headWidth) : nil,
+      keyNorm: architecture == .qwen3 ? norm("\(attention).k_norm", config.headWidth) : nil,
+      query: matrix("\(attention).q_proj", config.queryWidth, width),
       key: matrix("\(attention).k_proj", kvWidth, width),
       value: matrix("\(attention).v_proj", kvWidth, width),
-      output: matrix("\(attention).o_proj", width, width),
+      output: matrix("\(attention).o_proj", width, config.queryWidth),
       gate: matrix("\(mlp).gate_proj", inner, width),
       up: matrix("\(mlp).up_proj", inner, width),
       down: matrix("\(mlp).down_proj", width, inner)
