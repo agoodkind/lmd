@@ -103,7 +103,11 @@ On first use, LMD creates `reasoning.key` in the current account’s LMD Applica
 
 ## Control request priority and duration
 
-Set `priority` to `foreground`, `normal` or `background` on a Chat Completions, Completions, Messages or Responses request. The broker defaults to `normal`. When requests compete for a model slot, the broker selects the highest priority first. It promotes a waiting request one level every ten seconds, up to `foreground`. Ties keep their arrival order. A new request cannot interrupt a running request through this setting.
+Set `priority` to `foreground`, `normal` or `background` on a Chat Completions, Completions, Messages or Responses request. The broker defaults to `normal`. When requests compete for a model slot, the broker selects the highest priority first. After ten seconds without progress, a waiting request gets foreground priority. The broker breaks ties by arrival time.
+
+Run `lmd load "$MODEL" --parallel 1 --preemption` to let a higher-priority request interrupt compatible batched generation. SwiftLM suspends work between prompt chunks, tokens or speculative verification rounds. It retains the attention cache and sampler for up to two suspended requests. The original deadline still applies. Progress resets the ten-second wait.
+
+The broker reserves additional cache memory for suspended requests. Set `--context-length` if the checkpoint omits its context window. Core ML prefill, TurboQuant and MTP cannot use this option. When a request requires decoding outside a batch, it runs until it finishes or the client or deadline cancels it.
 
 Set `timeout` to a positive number of seconds to limit the request. The deadline includes the wait for a slot and inference. Before streaming starts, an expired request returns HTTP 504. After headers, the deadline ends the stream. Check `requests.timed_out` on `GET /status` to distinguish timeouts from cancellations.
 

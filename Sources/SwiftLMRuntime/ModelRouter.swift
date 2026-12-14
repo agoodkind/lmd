@@ -99,6 +99,17 @@ private enum LoadedDecision {
   case served(RoutedServer)
 }
 
+// MARK: - QueueDeadline
+
+private final class QueueDeadline {
+  let expires: Date
+  var firstWait: ContinuousClock.Instant?
+
+  init(expires: Date) {
+    self.expires = expires
+  }
+}
+
 // MARK: - WaitOutcome
 
 private enum WaitOutcome: Sendable, Equatable {
@@ -120,9 +131,15 @@ private final class ConcurrencyWaiter {
   let priority: Int
   let continuation: CheckedContinuation<WaitOutcome, Never>
   let requestPriority = RequestPriority.current
-  let since = ContinuousClock.now
+  let since: ContinuousClock.Instant
 
-  init(id: UUID, priority: Int, continuation: CheckedContinuation<WaitOutcome, Never>) {
+  init(
+    id: UUID,
+    priority: Int,
+    since: ContinuousClock.Instant,
+    continuation: CheckedContinuation<WaitOutcome, Never>
+  ) {
+    self.since = since
     self.id = id
     self.priority = priority
     self.continuation = continuation
@@ -241,6 +258,7 @@ public actor ModelRouter {
   /// concurrency slot before the router gives up. Set from `init` and settable
   /// for tests.
   private var queueTimeoutNanos: UInt64
+  private let priorityClock: @Sendable () -> ContinuousClock.Instant
 
   @preconcurrency
   public init(
@@ -254,7 +272,8 @@ public actor ModelRouter {
     preemptCooldownMillis: UInt64 = 5_000,
     requestWaitTimeoutMillis: UInt64 = 120_000,
     maxAdmissionWaiters: Int = 256,
-    eventSink: @escaping @Sendable (RouterLifecycleEvent) -> Void = { _ in }
+    eventSink: @escaping @Sendable (RouterLifecycleEvent) -> Void = { _ in () },
+    priorityClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
   ) {
     self.reserveBytes = max(0, reserveBytes)
     self.memoryProbe = memoryProbe
@@ -263,6 +282,7 @@ public actor ModelRouter {
     self.preemptCooldownNanos = preemptCooldownMillis * Self.nanosecondsPerMillisecond
     self.queueTimeoutNanos = requestWaitTimeoutMillis * Self.nanosecondsPerMillisecond
     self.maxAdmissionWaiters = maxAdmissionWaiters
+    self.priorityClock = priorityClock
     self.spawner = spawner
     self.chatMaxConcurrency = positiveLimit(chatMaxConcurrency)
     let normalizedEmbeddingLimit = positiveLimit(embeddingMaxConcurrency)
@@ -634,8 +654,8 @@ public actor ModelRouter {
     defer { finishAdmission(model.id) }
     let effectiveLoadConfig = resolvedConfig(model.id, kind: kind, requested: loadConfig)
     let requestorPriority = effectiveLoadConfig.effectivePriority(for: loadConfigKind(kind))
-    let deadline = Date().addingTimeInterval(
-      Double(queueTimeoutNanos) / Self.nanosecondsPerSecond)
+    let timeout = Double(queueTimeoutNanos) / Self.nanosecondsPerSecond
+    let deadline = QueueDeadline(expires: Date().addingTimeInterval(timeout))
     BackendTrace.notice(
       phase: TracePhase.Router.routeBegin.rawValue,
       context: TraceContext(modelID: model.id, modelKind: kind, requestID: requestID),
@@ -668,7 +688,7 @@ public actor ModelRouter {
       } catch let error as RouteError where Self.isAdmissionFailure(error) {
         // Cannot be served right now but may be once memory frees: park in the
         // admission queue until woken or the request's deadline passes.
-        if Date() >= deadline {
+        if Date() >= deadline.expires {
           throw error
         }
         switch try await waitForAdmission(priority: requestorPriority, until: deadline) {
@@ -702,7 +722,7 @@ public actor ModelRouter {
     _ model: ModelDescriptor,
     kind: SwiftLMTrace.BackendKind,
     loadConfig: ModelLoadConfig?,
-    deadline: Date
+    deadline: QueueDeadline
   ) async throws -> RoutedServer {
     if powerHalted {
       throw RouteError.powerPaused(reason: powerHaltReason ?? "battery")
@@ -750,7 +770,7 @@ public actor ModelRouter {
     model: ModelDescriptor,
     kind: RouteKind,
     loadConfig: ModelLoadConfig?,
-    deadline: Date
+    deadline: QueueDeadline
   ) async throws -> LoadedDecision {
     if draining.contains(model.id) {
       throw RouteError.modelYielding(modelID: model.id)
@@ -763,9 +783,10 @@ public actor ModelRouter {
       unload(modelID: model.id, disposition: .unloaded)
       return .reload
     }
-    if let concurrencyLimit = concurrencyLimit(for: kind), entry.inFlight >= concurrencyLimit {
-      let slot = try await waitForConcurrencySlot(
-        modelID: model.id, timeoutNanos: remainingNanos(until: deadline))
+    if let concurrencyLimit = concurrencyLimit(for: entry, since: deadline.firstWait),
+      entry.inFlight >= concurrencyLimit
+    {
+      let slot = try await waitForConcurrencySlot(modelID: model.id, deadline: deadline)
       switch slot {
       case .retry:
         return .retry
@@ -794,7 +815,7 @@ public actor ModelRouter {
     model: ModelDescriptor,
     kind: RouteKind,
     loadConfig: ModelLoadConfig,
-    deadline: Date
+    deadline: QueueDeadline
   ) async throws -> RoutedServer {
     if loading.kind != kind {
       throw RouteError.loadConfigConflict(modelID: model.id)
@@ -818,7 +839,7 @@ public actor ModelRouter {
     model: ModelDescriptor,
     kind: RouteKind,
     loadConfig: ModelLoadConfig,
-    deadline: Date
+    deadline: QueueDeadline
   ) async throws -> RoutedServer {
     let saved = releasedModels[model.id]
     let reservation = reservationBytes(for: model, config: loadConfig)
@@ -888,10 +909,25 @@ public actor ModelRouter {
     }
   }
 
-  private func concurrencyLimit(for kind: RouteKind) -> Int? {
-    switch kind {
+  private func concurrencyLimit(
+    for entry: LoadedEntry, since: ContinuousClock.Instant?
+  ) -> Int? {
+    let priority = RequestPriority.current.effective(since: since, now: priorityClock())
+    return concurrencyLimit(for: entry, priority: priority)
+  }
+
+  private func concurrencyLimit(for entry: LoadedEntry, priority: RequestPriority) -> Int? {
+    switch entry.kind {
     case .chat:
-      return chatMaxConcurrency
+      guard let options = entry.loadConfig.chat, options.preemption else {
+        return chatMaxConcurrency
+      }
+      // Reserve admission for higher priorities even when another request waits in SwiftLM.
+      switch priority {
+      case .foreground: return options.connectionLimit
+      case .normal: return options.connectionLimit - 1
+      case .background: return options.connectionLimit - options.suspendedSlots
+      }
     case .embedding:
       // Forward concurrency is enforced by the embedding host's job queue
       // (EmbeddingJobQueue); admitting here and queueing there keeps bulk
@@ -1019,11 +1055,15 @@ public actor ModelRouter {
   /// `.retry`, since a fresh request may have taken the freed slot first.
   private func waitForConcurrencySlot(
     modelID: String,
-    timeoutNanos: UInt64,
+    deadline: QueueDeadline,
     priority: Int = 0
   ) async throws -> WaitOutcome {
     try Task.checkCancellation()
     let waiterID = UUID()
+    let timeoutNanos = remainingNanos(until: deadline.expires)
+    let retry = deadline.firstWait != nil
+    let since = deadline.firstWait ?? priorityClock()
+    deadline.firstWait = since
     let expiry = DispatchSource.makeTimerSource(queue: .global())
     expiry.schedule(deadline: .now() + .nanoseconds(Int(clamping: timeoutNanos)))
     expiry.setEventHandler { [weak self] in
@@ -1033,8 +1073,14 @@ public actor ModelRouter {
     defer { expiry.cancel() }
     let outcome = await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
-        concurrencyWaiters[modelID, default: []].append(
-          ConcurrencyWaiter(id: waiterID, priority: priority, continuation: continuation))
+        let waiter = ConcurrencyWaiter(
+          id: waiterID, priority: priority, since: since, continuation: continuation)
+        // A request can lose its slot between the wakeup and the next actor turn.
+        if retry, let index = concurrencyWaiters[modelID]?.firstIndex(where: { $0.since > since }) {
+          concurrencyWaiters[modelID]?.insert(waiter, at: index)
+        } else {
+          concurrencyWaiters[modelID, default: []].append(waiter)
+        }
       }
     } onCancel: {
       Task { await self.expireConcurrencyWaiter(modelID: modelID, waiterID: waiterID) }
@@ -1064,10 +1110,18 @@ public actor ModelRouter {
   /// Promote waiting requests before selecting the next available slot.
   private func wakeNextConcurrencyWaiter(modelID: String) {
     guard var waiters = concurrencyWaiters[modelID],
-      let selected = RequestPriority.nextIndex(
-        waiters.map { ($0.requestPriority, $0.since) }, now: .now)
+      case .loaded(let entry) = routes[modelID]
     else { return }
-    let waiter = waiters.remove(at: selected)
+    let now = priorityClock()
+    let eligible = waiters.indices.filter { index in
+      let waiter = waiters[index]
+      let priority = waiter.requestPriority.effective(since: waiter.since, now: now)
+      guard let limit = concurrencyLimit(for: entry, priority: priority) else { return true }
+      return entry.inFlight < limit
+    }
+    let candidates = eligible.map { (waiters[$0].requestPriority, waiters[$0].since) }
+    guard let selected = RequestPriority.nextIndex(candidates, now: now) else { return }
+    let waiter = waiters.remove(at: eligible[selected])
     concurrencyWaiters[modelID] = waiters.isEmpty ? nil : waiters
     waiter.continuation.resume(returning: .retry)
   }
@@ -1099,14 +1153,16 @@ public actor ModelRouter {
   /// Returns `.queueFull` when the queue
   /// is full. Reuses the concurrency waiter's timer under a reserved key so no
   /// second timer is introduced.
-  private func waitForAdmission(priority: Int, until deadline: Date) async throws -> WaitOutcome {
+  private func waitForAdmission(priority: Int, until deadline: QueueDeadline) async throws
+    -> WaitOutcome
+  {
     let parked = concurrencyWaiters[Self.admissionWaiterKey]?.count ?? 0
     if parked >= self.maxAdmissionWaiters {
       return .queueFull
     }
     return try await waitForConcurrencySlot(
       modelID: Self.admissionWaiterKey,
-      timeoutNanos: remainingNanos(until: deadline),
+      deadline: deadline,
       priority: priority)
   }
 
@@ -1338,7 +1394,7 @@ public actor ModelRouter {
     kind: RouteKind,
     loading: LoadingEntry,
     loadConfig: ModelLoadConfig,
-    deadline: Date
+    deadline: QueueDeadline
   ) async throws -> ModelServer {
     let server: ModelServer
     do {
@@ -1373,11 +1429,10 @@ public actor ModelRouter {
       guard entry.loadID == loading.id else {
         throw RouteError.queueDrained(modelID: model.id)
       }
-      while let concurrencyLimit = concurrencyLimit(for: kind),
+      while let concurrencyLimit = concurrencyLimit(for: entry, since: deadline.firstWait),
         entry.inFlight >= concurrencyLimit
       {
-        let slot = try await waitForConcurrencySlot(
-          modelID: model.id, timeoutNanos: remainingNanos(until: deadline))
+        let slot = try await waitForConcurrencySlot(modelID: model.id, deadline: deadline)
         switch slot {
         case .retry:
           break

@@ -32,17 +32,16 @@ final class RequestPriorityTests: XCTestCase {
     expect(RequestPriority.nextIndex(waiting, now: promotion)) == 0
   }
 
-  func testBackgroundWaiterAgesThroughBothRanksWithoutPassingOlderForeground() {
+  func testBackgroundWaiterTiesForegroundAfterTenSecondsWithoutPassingOlderForeground() {
     let start = ContinuousClock.now
     let first = start.advanced(by: .seconds(10))
-    let second = start.advanced(by: .seconds(20))
     let waiting: [Waiter] = [(.background, start), (.normal, start.advanced(by: .seconds(1)))]
     expect(RequestPriority.nextIndex(waiting, now: first.advanced(by: .nanoseconds(-1)))) == 1
     expect(RequestPriority.nextIndex(waiting, now: first)) == 0
-    let busy: [Waiter] = [(.background, start), (.foreground, first)]
-    expect(RequestPriority.nextIndex(busy, now: second.advanced(by: .nanoseconds(-1)))) == 1
-    expect(RequestPriority.nextIndex(busy, now: second)) == 0
+    let busy: [Waiter] = [(.background, start), (.foreground, start.advanced(by: .seconds(1)))]
+    expect(RequestPriority.nextIndex(busy, now: first.advanced(by: .nanoseconds(-1)))) == 1
+    expect(RequestPriority.nextIndex(busy, now: first)) == 0
     let older: [Waiter] = [(.foreground, start), (.background, start)]
-    expect(RequestPriority.nextIndex(older, now: second.advanced(by: .seconds(30)))) == 0
+    expect(RequestPriority.nextIndex(older, now: first.advanced(by: .seconds(30)))) == 0
   }
 }

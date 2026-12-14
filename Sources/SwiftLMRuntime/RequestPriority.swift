@@ -28,6 +28,11 @@ public enum RequestPriority: String, Sendable, Codable {
     }
   }
 
+  func effective(since: ContinuousClock.Instant?, now: ContinuousClock.Instant) -> Self {
+    guard let since, since.duration(to: now) >= .seconds(Self.promotionSeconds) else { return self }
+    return .foreground
+  }
+
   static func nextIndex(
     _ waiting: [(priority: RequestPriority, since: ContinuousClock.Instant)],
     now: ContinuousClock.Instant
@@ -35,9 +40,7 @@ public enum RequestPriority: String, Sendable, Codable {
     var selected: Int?
     var best: Int64 = -1
     for (index, waiter) in waiting.enumerated() {
-      let waited = waiter.since.duration(to: now).components.seconds
-      let promotions = max(0, waited) / promotionSeconds
-      let rank = min(foregroundRank, waiter.priority.baseRank + promotions)
+      let rank = waiter.priority.effective(since: waiter.since, now: now).baseRank
       // Keep the first waiter when several requests share the same effective priority.
       if rank > best {
         selected = index

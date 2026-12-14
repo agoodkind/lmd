@@ -10,6 +10,7 @@ import Nimble
 import SwiftLMHostProtocol
 import SwiftLMTrace
 import XCTest
+import os
 
 @testable import SwiftLMCore
 @testable import SwiftLMRuntime
@@ -947,6 +948,89 @@ final class ModelRouterTests: XCTestCase {
     await router.applyPowerThrottle(.hard)
     await router.shutdownAll()
     throw TestModelServerError.missingQueueState(description)
+  }
+
+  func testPreemptionReservesAdmissionForHigherPriorities() async throws {
+    let router = makeChatRouter(chatMaxConcurrency: 1)
+    let model = desc("A", 1)
+    let config = ModelLoadConfig(contextLength: 256, chat: ChatLoadOptions(preemption: true))
+    func admit(_ priority: RequestPriority) async throws {
+      _ = try await RequestPriority.$current.withValue(priority) {
+        try await router.routeAndBegin(model, loadConfig: config)
+      }
+    }
+    try await admit(.background)
+    try await admit(.background)
+    let queued = Task { try await admit(.background) }
+    try await waitForQueueState("third background request waiting at the broker", router: router) {
+      await router.weightStatus().queued == 1
+    }
+    try await admit(.normal)
+    try await admit(.foreground)
+    let status = await router.weightStatus()
+    expect(status.running) == 4
+    expect(status.queued) == 1
+    queued.cancel()
+    let result = await queued.result
+    guard case .failure(is CancellationError) = result else {
+      fail("The broker did not cancel the queued request.")
+      return
+    }
+    for _ in 0..<status.running { await router.requestDone(modelID: model.id) }
+  }
+
+  func testBackgroundWaiterCanUseForegroundSlotAfterTenSeconds() async throws {
+    let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+    let now: @Sendable () -> ContinuousClock.Instant = { clock.withLock { $0 } }
+    let router = ModelRouter(
+      reserveBytes: 0,
+      memoryProbe: abundantMemoryProbe,
+      spawner: makeRecordingSpawner(),
+      chatMaxConcurrency: 1,
+      priorityClock: now
+    )
+    let model = desc("A", 1)
+    let config = ModelLoadConfig(contextLength: 256, chat: ChatLoadOptions(preemption: true))
+    let order = OrderRecorder()
+    try await RequestPriority.$current.withValue(.foreground) {
+      for _ in 0..<4 {
+        _ = try await router.routeAndBegin(model, loadConfig: config)
+      }
+    }
+    async let background: Void = RequestPriority.$current.withValue(.background) {
+      try await acquireThenRecord(router: router, model: model, index: 0, order: order)
+    }
+    try await waitForQueueState("background request waiting", router: router) {
+      await router.weightStatus().queued == 1
+    }
+    clock.withLock { $0 = $0.advanced(by: .seconds(9)) }
+    async let foreground: Void = RequestPriority.$current.withValue(.foreground) {
+      try await acquireThenRecord(router: router, model: model, index: 1, order: order)
+    }
+    try await waitForQueueState("both requests waiting", router: router) {
+      await router.weightStatus().queued == 2
+    }
+    await router.requestDone(modelID: model.id)
+    try await waitForQueueState("foreground request admitted", router: router) {
+      await order.values() == [1]
+    }
+    async let later: Void = RequestPriority.$current.withValue(.foreground) {
+      try await acquireThenRecord(router: router, model: model, index: 2, order: order)
+    }
+    try await waitForQueueState("another foreground request waiting", router: router) {
+      await router.weightStatus().queued == 2
+    }
+    clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+    await router.requestDone(modelID: model.id)
+    try await waitForQueueState("promoted request admitted", router: router) {
+      await order.values() == [1, 0]
+    }
+    await router.requestDone(modelID: model.id)
+    try await waitForQueueState("last foreground request admitted", router: router) {
+      await order.values() == [1, 0, 2]
+    }
+    _ = try await (foreground, background, later)
+    for _ in 0..<4 { await router.requestDone(modelID: model.id) }
   }
 
   func testForegroundChatAcquiresSlotBeforeEarlierBackgroundChat() async throws {
