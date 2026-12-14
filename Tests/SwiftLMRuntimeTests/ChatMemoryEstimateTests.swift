@@ -188,7 +188,10 @@ final class ChatMemoryEstimateTests: XCTestCase {
     expect(estimate.cacheBytes) == 4_736
     expect(estimate.prefillBytes) == 1_088
     expect(estimate.decodeBytes) == 272
-    expect(estimate.totalBytes) == 6_824
+    // One prompt retains 16 attention rows and five recurrent checkpoints.
+    expect(estimate.promptSnapshotBytes) == 2_304
+    expect(estimate.historySnapshotBytes) == 5_120
+    expect(estimate.totalBytes) == 14_248
     expect(estimate.isLowerBound) == true
   }
 

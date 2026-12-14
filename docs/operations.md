@@ -203,7 +203,13 @@ To process the first 64 tokens of a cold prompt with Core ML on macOS 15 or late
 
 For ordinary decoding or DFlash2, use `--prompt-cache-entries` to limit prefixes in RAM and `--prompt-cache-disk-mb` to allocate disk space per model. Disk snapshots contain token IDs and model state. Use `lmd cache list` to inspect their sizes. After confirmation, `lmd cache clear "$MODEL"` deletes disk snapshots for that model. Unloading the model releases its in-memory cache.
 
-For affine disk reuse, choose a text model that initializes every layer with affine storage. For supported Qwen3.5 and Qwen4 MoE recurrent models, set a positive disk quota and add `--recurrent-snapshot int8` to compress saved recurrent state. Omit attention compression for this mode. Live recurrent state remains in FP32. Use `--recurrent-snapshot exact` or omit the option to save the original precision.
+For affine disk reuse, choose a text model that initializes every layer with affine storage.
+
+For Qwen4 MoE text generation with ordinary decoding or DFlash2, use `--nvfp4-kv` to compress attention keys and values. The model keeps the sparse index at its original precision. Select `--language-only` for a vision checkpoint. Omit other attention compression, preemption, Core ML and SpecPrefill.
+
+For Qwen3.5 and Qwen4 MoE models with recurrent layers, use `--state-format bf16` to store active recurrent state at half the default FP32 size. The model still computes each state update in FP32. Use MLX prefill and omit separate drafts except for DFlash2.
+
+To compress recurrent state on disk, set a positive disk quota and add `--recurrent-snapshot int8`. This option works with native attention and Qwen4 NVFP4. Use `--recurrent-snapshot exact` or omit the option to save the active precision.
 
 For DFlash2, set `--context-length` when estimating memory. The `prompt_snapshot_bytes` estimate covers the saved target state and the layer outputs the draft uses. The `history_snapshot_bytes` estimate adds space for earlier recurrent checkpoints and the latest complete reply page. Both estimates scale with `--prompt-cache-entries`. Active generation caches scale with `--parallel`. LMD omits both snapshot estimates when it lacks a token count.
 

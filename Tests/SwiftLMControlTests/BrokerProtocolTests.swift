@@ -18,6 +18,28 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class BrokerProtocolTests: XCTestCase {
+  func testSelectsRecurrentStorageSeparatelyFromQwen4Attention() throws {
+    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
+    func arguments(_ fields: String) throws -> [String]? {
+      let json = #"{"model":"tiny","chat":{\#(fields)}}"#
+      let request = try JSONDecoder().decode(ModelLoadRequest.self, from: Data(json.utf8))
+      let config = try request.resolvedConfig(
+        for: target,
+        maxParallel: 2,
+        resolve: { _ in nil },
+        sameTokenizer: { _, _ in false })
+      return config.chat?.swiftLMArguments(for: target.path)
+    }
+
+    let flags = #""nvfp4_kv":true,"state_format":"bf16""#
+    expect(try arguments(flags)) == ["--nvfp4-kv", "--state-format", "bf16"]
+    expect(try arguments(#""state_format":"fp32""#)) == ["--state-format", "fp32"]
+    expect(try arguments(#""state_format":"int8""#)).to(throwError())
+    for option in [#""kv_bits":4"#, #""turbo_kv":true"#, #""speculation":"mtp""#] {
+      expect(try arguments(flags + "," + option)).to(throwError())
+    }
+  }
+
   func testNativePredictionAndTurboQuantOptionsSelectDistinctSwiftLMPaths() throws {
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny.gguf", sizeBytes: 64)
     func arguments(_ json: String) throws -> [String]? {

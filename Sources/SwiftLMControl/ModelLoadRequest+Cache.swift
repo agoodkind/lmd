@@ -13,13 +13,45 @@ private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    try validateRecurrentOptions(options, for: target)
+    try validateAttentionOptions(options, for: target)
+  }
+
+  private func validateRecurrentOptions(_ options: ChatLoadOptions, for target: ModelDescriptor)
+    throws
+  {
+    if options.stateFormat == .bf16 {
+      guard options.prefillBackend == nil || options.prefillBackend == .mlx,
+        options.draftModel == nil || options.speculation == .dflash2
+      else {
+        throw BrokerError(
+          kind: .invalidRequest, message: "Use BF16 state with MLX and omit separate drafts.")
+      }
+    }
+    if options.nvfp4KV {
+      guard options.kvBits == nil, !options.turboKV, !options.preemption,
+        options.speculation == nil || options.speculation == .dflash2,
+        options.draftModel == nil || options.speculation == .dflash2,
+        options.prefillBackend == nil || options.prefillBackend == .mlx,
+        !target.capabilities.vision || options.languageOnly || options.streamExperts
+          || options.speculation == .dflash2
+      else {
+        throw BrokerError(
+          kind: .invalidRequest, message: "Use NVFP4 with Qwen4 MoE text or DFlash2.")
+      }
+    }
     if options.recurrentSnapshot == .int8 {
       guard (options.promptCacheDiskMB ?? 0) > 0, !options.turboKV, options.kvBits == nil else {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "Use INT8 snapshots with a positive disk quota and uncompressed attention.")
+          message: "Select a disk quota and omit affine or TurboQuant for INT8 snapshots.")
       }
     }
+  }
+
+  private func validateAttentionOptions(_ options: ChatLoadOptions, for target: ModelDescriptor)
+    throws
+  {
     if options.turboKV == true {
       guard options.speculation == nil, options.draftModel == nil, contextLength == nil,
         options.prefillBackend != .coreML, !target.capabilities.vision || options.languageOnly

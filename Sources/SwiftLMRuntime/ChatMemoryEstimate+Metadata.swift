@@ -50,11 +50,7 @@ extension ChatMemoryEstimate.Model {
       }
       isQwen35Root = qwen35.contains(root.modelType)
       let supported = ["llama", "qwen2", "qwen3", "qwen4_moe", "qwen4_moe_text"] + qwen35
-      if options?.recurrentSnapshot == .int8, !isQwen35Root,
-        !["qwen4_moe", "qwen4_moe_text"].contains(root.modelType)
-      {
-        throw EstimationError.invalid("INT8 snapshots require Qwen recurrent state.")
-      }
+      try validateFamily(root.modelType, options: options)
       guard supported.contains(root.modelType) else {
         throw EstimationError.unsupported(root.modelType)
       }
@@ -80,17 +76,65 @@ extension ChatMemoryEstimate.Model {
     }
   }
 
+  func cacheBits(
+    _ options: ChatLoadOptions?,
+    request: Int?,
+    bounded: Bool,
+    gguf: ChatMemoryEstimate.GGUFWorkspace?
+  ) throws -> Int {
+    if options?.nvfp4KV == true { return ChatMemoryEstimate.Limits.fourBits }
+    // A request can override a four-bit default with eight-bit affine storage.
+    let requested = request ?? options?.kvBits.map { _ in ChatMemoryEstimate.Limits.eightBits }
+    let draft = options?.speculation == .dflash2
+    return try precision(requested: requested, bounded: bounded, dflash: draft, gguf: gguf)
+  }
+
+  func loadWindow(_ options: ChatLoadOptions?) -> Int? {
+    guard let options else { return nil }
+    if options.prefillBackend == .specPrefill || options.kvBits != nil || options.nvfp4KV
+      || options.stateFormat != nil || options.recurrentSnapshot != nil
+    {
+      return maxPositionEmbeddings
+    }
+    return nil
+  }
+
+  private static func validateFamily(_ family: String, options: ChatLoadOptions?) throws {
+    guard let options else { return }
+    let indexed = ["qwen4_moe", "qwen4_moe_text"].contains(family)
+    if options.nvfp4KV, !indexed {
+      throw EstimationError.invalid("NVFP4 requires Qwen4 MoE attention.")
+    }
+    if options.recurrentSnapshot == .int8 || options.stateFormat == .bf16,
+      !indexed, !qwen35.contains(family)
+    {
+      throw EstimationError.invalid("Select a supported Qwen model with recurrent state.")
+    }
+  }
+
   private func validateCache(
     _ options: ChatLoadOptions?, envelope: ChatMemoryEstimate.Envelope
   ) throws {
-    guard let options, options.kvBits != nil || options.recurrentSnapshot == .int8 else { return }
+    guard let options else { return }
+    let recurrent = options.recurrentSnapshot == .int8 || options.stateFormat == .bf16
+    guard recurrent || options.nvfp4KV || options.kvBits != nil else { return }
+    let textOnly = options.languageOnly || options.streamExperts || options.speculation == .dflash2
+    if envelope.visionConfig != nil, !textOnly,
+      options.nvfp4KV || (recurrent && (options.promptCacheDiskMB ?? 0) > 0)
+    {
+      throw EstimationError.invalid("Select language_only for this cache on a vision model.")
+    }
     let layout = try cacheLayout(bytes: elementBytes())
-    if options.recurrentSnapshot == .int8 {
-      guard layout.fixed > 0 else {
-        throw EstimationError.invalid("INT8 snapshots require a model with recurrent state.")
-      }
+    if recurrent, layout.fixed == 0 {
+      throw EstimationError.invalid("Select a checkpoint with recurrent layers.")
+    }
+    if options.nvfp4KV {
+      guard isQwen4, layout.attention > 0,
+        dimension.isMultiple(of: ChatMemoryEstimate.Limits.nvGroup)
+      else { throw EstimationError.invalid("Use Qwen4 MoE attention with 16-element groups.") }
       return
     }
+    guard options.kvBits != nil else { return }
     guard envelope.visionConfig == nil || options.languageOnly else {
       throw EstimationError.invalid("Use language_only for affine text caches on vision models.")
     }

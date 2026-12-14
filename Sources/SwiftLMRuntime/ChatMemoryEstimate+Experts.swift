@@ -42,7 +42,7 @@ extension ChatMemoryEstimate {
     options: ChatLoadOptions,
     inspect: () throws -> ExpertStorage
   ) throws -> ChatMemoryEstimate {
-    var target = try Model.read(metadata)
+    var target = try Model.read(metadata, options: options)
     guard target.isQwen4 else {
       throw EstimationError.unsupported("Use a Qwen4 MoE text safetensors checkpoint.")
     }
@@ -59,15 +59,17 @@ extension ChatMemoryEstimate {
     let unknown = target.unknownPrecision
     // Budget FP32 activations when the checkpoint does not declare its activation precision.
     if unknown { target.dtype = "float32" }
-    let bits = try Int(target.elementBytes() * Limits.bitsPerByte)
+    let bits = try target.cacheBits(options, request: nil, bounded: false, gguf: nil)
     let costs = try target.costs(
       tokens: Int64(length),
       step: Int64(step),
       bits: bits,
       bounded: false,
-      dflash: nil)
-    let snapshots = try retainedPrompts(
-      target, length: length, entries: options.promptCacheEntries ?? 1)
+      dflash: nil,
+      stateFormat: options.stateFormat)
+    guard let snapshots = try costs.retainedBytes(entries: options.promptCacheEntries ?? 1) else {
+      throw EstimationError.invalid("Missing Qwen4 expert prompt reservation.")
+    }
     let shared = modelBytes - experts.streamedBytes
     let total = try sum(
       shared,

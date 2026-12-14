@@ -37,6 +37,11 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case eight = 8
   }
 
+  public enum StateFormat: String, Codable, Sendable {
+    case bf16
+    case fp32
+  }
+
   public enum RecurrentSnapshot: String, Codable, Sendable {
     case exact
     case int8
@@ -67,6 +72,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public let turboKV: Bool
   public let turboKVBits: TurboPrecision?
   public let kvBits: AffineBits?
+  public let nvfp4KV: Bool
+  public let stateFormat: StateFormat?
   public let recurrentSnapshot: RecurrentSnapshot?
   public let promptCacheDiskMB: Int?
   public let promptCacheEntries: Int?
@@ -87,6 +94,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     turboKV: Bool = false,
     turboKVBits: TurboPrecision? = nil,
     kvBits: AffineBits? = nil,
+    nvfp4KV: Bool = false,
+    stateFormat: StateFormat? = nil,
     recurrentSnapshot: RecurrentSnapshot? = nil,
     promptCacheDiskMB: Int? = nil,
     promptCacheEntries: Int? = nil,
@@ -106,6 +115,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     self.turboKV = turboKV || turboKVBits != nil
     self.turboKVBits = turboKVBits
     self.kvBits = kvBits
+    self.nvfp4KV = nvfp4KV
+    self.stateFormat = stateFormat
     self.recurrentSnapshot = recurrentSnapshot
     self.promptCacheDiskMB = promptCacheDiskMB
     self.promptCacheEntries = promptCacheEntries
@@ -128,6 +139,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case turboKV = "turbo_kv"
     case turboKVBits = "turbo_kv_bits"
     case kvBits = "kv_bits"
+    case nvfp4KV = "nvfp4_kv"
+    case stateFormat = "state_format"
     case recurrentSnapshot = "recurrent_snapshot"
     case promptCacheDiskMB = "prompt_cache_disk_mb"
     case promptCacheEntries = "prompt_cache_entries"
@@ -151,6 +164,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       turboKV: values.decodeIfPresent(Bool.self, forKey: .turboKV) ?? false,
       turboKVBits: values.decodeIfPresent(TurboPrecision.self, forKey: .turboKVBits),
       kvBits: values.decodeIfPresent(AffineBits.self, forKey: .kvBits),
+      nvfp4KV: values.decodeIfPresent(Bool.self, forKey: .nvfp4KV) ?? false,
+      stateFormat: values.decodeIfPresent(StateFormat.self, forKey: .stateFormat),
       recurrentSnapshot: values.decodeIfPresent(RecurrentSnapshot.self, forKey: .recurrentSnapshot),
       promptCacheDiskMB: values.decodeIfPresent(Int.self, forKey: .promptCacheDiskMB),
       promptCacheEntries: values.decodeIfPresent(Int.self, forKey: .promptCacheEntries),
@@ -206,6 +221,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     if preemption { arguments.append("--preemption") }
     if streamExperts { arguments.append("--stream-experts") }
     if let kvBits { arguments += ["--kv-bits", String(kvBits.rawValue)] }
+    if nvfp4KV { arguments.append("--nvfp4-kv") }
+    if let stateFormat { arguments += ["--state-format", stateFormat.rawValue] }
     if let recurrentSnapshot { arguments += ["--recurrent-snapshot", recurrentSnapshot.rawValue] }
     if let turboKVBits {
       arguments += ["--turbo-kv-bits", turboKVBits.argument]

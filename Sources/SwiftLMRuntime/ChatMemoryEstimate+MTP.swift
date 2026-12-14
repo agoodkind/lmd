@@ -171,7 +171,8 @@ extension ChatMemoryEstimate {
         modelBytes: weights,
         contextLength: limit,
         gguf: gguf,
-        options: ChatLoadOptions(prefillSize: limit, parallel: options.parallel),
+        options: ChatLoadOptions(
+          stateFormat: options.stateFormat, prefillSize: limit, parallel: options.parallel),
         allocatorPaddingBytes: padding)
       let headBytes = try drafter?.bytes() ?? Int64(base.kvBits) / Limits.bitsPerByte
       let tokens = Int64(limit)

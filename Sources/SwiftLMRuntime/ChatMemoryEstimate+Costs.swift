@@ -36,6 +36,17 @@ extension ChatMemoryEstimate {
     static let pair: Int64 = 2
     static let defaultGroup: Int64 = 64
     static let smallGroup: Int64 = 32
+    static let nvGroup: Int64 = 16
+    static let fusedMinimum: Int64 = 64
+
+    enum FusedHeadWidth: Int64 {
+      case width64 = 64
+      case width72 = 72
+      case width80 = 80
+      case width96 = 96
+      case width128 = 128
+    }
+
     static let fourBits = 4
     static let eightBits = 8
     static let groupSizes = [defaultGroup, smallGroup]
@@ -47,6 +58,7 @@ extension ChatMemoryEstimate {
     let index: Int64
     let fixed: Int64
     var linearWidth: Int64 = 0
+    var stateCast: Int64 = 0
   }
 
   static func reservationLength(_ requested: Int?, maximum: Int?, preemption: Bool) throws -> Int? {
@@ -100,18 +112,6 @@ extension ChatMemoryEstimate {
     let workspace = max(layers.prefill, try sum(layers.decode, scoring, queries))
     log.debug("memory.scoring_estimated bytes=\(workspace, privacy: .public)")
     return Costs(cache: layers.cache, prefill: workspace, decode: 0)
-  }
-
-  static func retainedPrompts(_ target: Model, length: Int, entries: Int) throws
-    -> SnapshotCosts
-  {
-    guard entries > 0 else { throw EstimationError.invalid("Use a positive prompt cache size.") }
-    let bytes = try target.elementBytes()
-    let layout = try target.cacheLayout(bytes: bytes)
-    let pair = try target.keyValuePair(bytes: bytes, bits: Int(bytes * Limits.bitsPerByte))
-    let row = try product(layout.attention, sum(pair, layout.index))
-    return try SnapshotCosts(tokens: Int64(length), row: row, recurrent: layout.fixed)
-      .scaled(by: Int64(entries))
   }
 
   struct Reservation {
