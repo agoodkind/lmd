@@ -374,3 +374,126 @@ extension ModelCatalogCapabilitiesTests {
     expect(capabilities()) == .textOnly
   }
 }
+
+// MARK: - ModelCatalogCapabilitiesTests
+
+extension ModelCatalogCapabilitiesTests {
+  private var qwen35Vision: String {
+    """
+    "image_token_id":248056,"vision_start_token_id":248053,"vision_end_token_id":248054,
+    "video_token_id":248057,
+    "text_config":{"model_type":"qwen3_5_text","hidden_size":5120,"num_hidden_layers":64,
+      "num_attention_heads":24,"head_dim":256,"num_key_value_heads":4,"vocab_size":248320},
+    "vision_config":{"model_type":"qwen3_5","depth":27,"hidden_size":1152,"intermediate_size":4304,
+      "out_hidden_size":5120,"num_heads":16,"num_position_embeddings":2304,
+      "patch_size":16,"spatial_merge_size":2,"temporal_patch_size":2}
+    """
+  }
+
+  private var qwenProcessor: String {
+    """
+    {"processor_class":"Qwen3VLProcessor","image_processor_type":"Qwen2VLImageProcessorFast",
+     "patch_size":16,"merge_size":2,"temporal_patch_size":2,
+     "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}
+    """
+  }
+
+  private func discover(_ model: String) throws -> ModelCapabilities {
+    try write(filename: "config.json", json: model)
+    return ModelCatalog.inferModelCapabilities(
+      modelDir: tempDir.path, kind: .chat, fileManager: .default)
+  }
+
+  func testQwen35FallbackAndOrnithRequireMatchingImageMetadata() throws {
+    let video = ModelCapabilities(text: true, vision: true, video: true, videoSamplingFPS: 2)
+    let model = """
+      {"model_type":"qwen3_5","architectures":["Qwen3_5ForConditionalGeneration"],\(qwen35Vision)}
+      """
+    expect(try self.discover(model)) == video
+    let image = model.replacingOccurrences(of: #""video_token_id":248057,"#, with: "")
+    expect(try self.discover(image)) == ModelCapabilities(text: true, vision: true, video: false)
+    for key in ["image_token_id", "vision_config", "vision_start_token_id", "vision_end_token_id"] {
+      expect(try self.discover(model.replacingOccurrences(of: key, with: "missing"))) == .textOnly
+    }
+    expect(try self.discover(model.replacingOccurrences(of: "248057", with: "248056"))) == .textOnly
+    let invalid = model.replacingOccurrences(
+      of: #""num_attention_heads":24"#, with: #""num_attention_heads":0"#)
+    expect(try self.discover(invalid)) == .textOnly
+    let headless = model.replacingOccurrences(
+      of: "Qwen3_5ForConditionalGeneration", with: "Qwen3_5Model")
+    expect(try self.discover(headless)) == .textOnly
+    let ornith = model.replacingOccurrences(of: "Qwen3_5For", with: "Qwen3_5MoeFor")
+      .replacingOccurrences(of: "qwen3_5", with: "qwen3_5_moe")
+      .replacingOccurrences(of: "5120", with: "3072")
+      .replacingOccurrences(
+        of: #""vision_config":{"model_type":"qwen3_5_moe""#,
+        with: #""vision_config":{"model_type":"qwen3_5_moe_vision""#
+      )
+      .replacingOccurrences(
+        of: #""num_hidden_layers":64"#,
+        with: """
+          "num_hidden_layers":48,"num_experts":256,"num_experts_per_tok":8,
+          "moe_intermediate_size":1024,"shared_expert_intermediate_size":1024
+          """)
+    try write(filename: "processor_config.json", json: qwenProcessor)
+    expect(try self.discover(ornith)) == video
+    let mismatch = qwenProcessor.replacingOccurrences(of: "16", with: "14")
+    try write(filename: "preprocessor_config.json", json: mismatch)
+    expect(try self.discover(ornith)) == .textOnly
+    try write(filename: "preprocessor_config.json", json: "{}")
+    expect(try self.discover(model)) == .textOnly
+    try write(filename: "preprocessor_config.json", json: qwenProcessor)
+    try write(
+      filename: "tokenizer_config.json",
+      json: #"{"added_tokens_decoder":{"248057":{"content":"<|image_pad|>"}}}"#)
+    expect(try self.discover(ornith)) == .textOnly
+  }
+
+  func testPrismNeedsItsOwnProcessorAndAValidVisionManifest() throws {
+    let model = """
+      {"model_type":"prism_hadamard_qwen35","base_model_type":"qwen3_5","schema_version":2,
+       "tensor_namespace":"mlx-vlm-qwen3_5","gdn_activation_layout":"grouped",
+       "modules":[{"path":"lm_head","block":1024,"embedding":false,"dtype":"float16"}],
+       "quantization":{"bits":2,"group_size":128,"mode":"affine"},
+       "components":{"text":true,"vision":true,"mtp":false},\(qwen35Vision)}
+      """
+    expect(try self.discover(model)) == .textOnly
+    try write(filename: "preprocessor_config.json", json: qwenProcessor)
+    expect(try self.discover(model))
+      == ModelCapabilities(text: true, vision: true, video: true, videoSamplingFPS: 2)
+    for (field, bad) in [
+      ("mlx-vlm-qwen3_5", "unrelated"), ("grouped", "other"), ("1024", "1023"),
+      ("1024", "2048"), ("lm_head", "vision_tower"),
+      (#""vision":true"#, #""vision":false"#), (#""bits":2"#, #""bits":4"#),
+    ] {
+      expect(try self.discover(model.replacingOccurrences(of: field, with: bad))) == .textOnly
+    }
+  }
+
+  func testInklingMiniAndSmallResolveTheirImageProcessorFromModelConfiguration() throws {
+    let model = """
+      {"model_type":"inkling2","architectures":["Inkling2ForConditionalGeneration"],
+       "text_config":{"hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,
+       "num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"sliding_window_size":1024,
+       "d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,"log_scaling_alpha":0.1,
+       "qk_l2_clip_threshold":22,"rel_l2_clip_threshold":8,"n_layers_per_attn_res_block":6,
+       "n_routed_experts":128,"num_experts_per_tok":8,"intermediate_size":1152},
+       "vision_config":{"native_patch_size":20,"adapter_merge_size":2,"temporal_patch_size":2}}
+      """
+    let images = ModelCapabilities(text: true, vision: true, video: false)
+    expect(try self.discover(model)) == images
+    let mini = model.replacingOccurrences(of: "inkling2", with: "inkling2_loop")
+      .replacingOccurrences(of: "Inkling2For", with: "Inkling2LoopFor")
+      .replacingOccurrences(
+        of: #""text_config":{"#,
+        with: """
+          "text_config":{"model_type":"inkling2_loop_text",
+          "loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64},
+          """)
+    expect(try self.discover(mini)) == images
+    expect(try self.discover(model.replacingOccurrences(of: "native_patch_size", with: "missing")))
+      == .textOnly
+    try write(filename: "processor_config.json", json: qwenProcessor)
+    expect(try self.discover(mini)) == .textOnly
+  }
+}
