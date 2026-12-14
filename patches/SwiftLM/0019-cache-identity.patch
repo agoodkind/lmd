@@ -1,0 +1,250 @@
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+index 3b73357fab3c715d63b2604f6efab0fb08628591..35a02633e927d5146e6621820ccd81345f04c4d2 100644
+--- a/Sources/SwiftLM/PromptCacheDisk.swift
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -1,6 +1,7 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
+
+ import CryptoKit
++import Darwin
+ import Foundation
+ import MLX
+ import MLXLLM
+@@ -174,13 +175,20 @@ struct PromptCacheDisk: Sendable {
+         var id: String { String(url.lastPathComponent.prefix(64)) }
+     }
+
+-    init(model: URL, contextSize: Int?, budget: Int64,
++    struct Execution: Sendable {
++        var vision = false
++        var streamExperts = false
++        var coreMLPrefill: URL?
++        var dflash: (weights: URL, blockSize: Int)?
++    }
++
++    init(model: URL, contextSize: Int?, budget: Int64, execution: Execution = .init(),
+          root: URL = URL.cachesDirectory.appendingPathComponent("io.goodkind.lmd/prompts")) throws {
+         let path = model.standardizedFileURL
+         let name = Self.digest(Data(path.path.utf8))
+         directory = root.appendingPathComponent(name)
+         self.budget = budget
+-        fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize)
++        fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
+         try FileManager.default.createDirectory(
+             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+         try trim()
+@@ -190,9 +198,10 @@ struct PromptCacheDisk: Sendable {
+         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+     }
+
+-    private static func modelFingerprint(path: URL, contextSize: Int?) throws -> String {
++    private static func modelFingerprint(path: URL, contextSize: Int?, execution: Execution) throws -> String {
+         let manager = FileManager.default
+-        var identity = ["swiftlm-prompt-v1", path.path, contextSize.map(String.init) ?? "default"]
++        var identity = ["swiftlm-prompt-v2", path.path, contextSize.map(String.init) ?? "default",
++                        execution.vision ? "vision" : "text", execution.streamExperts ? "stream" : "resident"]
+         var files: [URL]
+         if path.pathExtension.lowercased() == "gguf" && !path.hasDirectoryPath {
+             let filename = path.deletingPathExtension().lastPathComponent
+@@ -216,19 +225,39 @@ struct PromptCacheDisk: Sendable {
+                   files.contains(where: { $0.lastPathComponent.hasPrefix("tokenizer.") })
+             else { throw StoreError.incompleteModel }
+         }
+-        // Weights can be many GB. Use their filesystem identity and timestamps.
+-        for file in files {
++        // A writer can restore the modification time after an in-place edit.
++        // The filesystem updates the change time even when the size stays constant.
++        func appendRevision(_ file: URL, hashContents: Bool) throws {
+             let resolved = file.resolvingSymlinksInPath()
+-            let info = try manager.attributesOfItem(atPath: resolved.path)
+-            guard let size = info[.size] as? NSNumber, let inode = info[.systemFileNumber] as? NSNumber,
+-                  let modified = info[.modificationDate] as? Date
+-            else { throw StoreError.incompleteModel }
+-            identity += [file.lastPathComponent, resolved.path, inode.stringValue, size.stringValue,
+-                         String(modified.timeIntervalSince1970.bitPattern)]
+-            if !["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased()) {
++            var info = stat()
++            guard lstat(resolved.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
++                throw StoreError.incompleteModel
++            }
++            identity += [file.path, resolved.path, String(info.st_dev), String(info.st_ino), String(info.st_size),
++                         String(info.st_mtimespec.tv_sec), String(info.st_mtimespec.tv_nsec),
++                         String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
++            if hashContents {
+                 identity.append(try digest(Data(contentsOf: resolved, options: .mappedIfSafe)))
+             }
+         }
++        for file in files {
++            let weights = ["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased())
++            try appendRevision(file, hashContents: !weights)
++        }
++        if let bundle = execution.coreMLPrefill {
++            identity += ["coreml", bundle.standardizedFileURL.path]
++            for name in try manager.subpathsOfDirectory(atPath: bundle.path).sorted() {
++                let file = bundle.appendingPathComponent(name)
++                if try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true { continue }
++                try appendRevision(file, hashContents: false)
++            }
++        }
++        if let draft = execution.dflash {
++            identity += ["dflash2", String(draft.blockSize)]
++            let config = draft.weights.deletingLastPathComponent().appendingPathComponent("config.json")
++            try appendRevision(config, hashContents: true)
++            try appendRevision(draft.weights, hashContents: false)
++        }
+         return try digest(JSONEncoder().encode(identity))
+     }
+
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 1592fb01ff434068ade9024141501c15a81aec4f..df07ed2073fc61b7f51e41cfc10c44ba4c11c083 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -746,7 +746,7 @@ struct MLXServer: AsyncParsableCommand {
+     @Option(name: .long, help: "Load a separate MTP assistant. Qwen defaults to the prediction head in its target checkpoint.")
+     var mtpAssistantModel: String?
+
+-    func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> DFlashDraftModel {
++    func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> (model: DFlashDraftModel, weights: URL) {
+         guard let target else {
+             throw ValidationError("The target model does not support DFlash.")
+         }
+@@ -787,7 +787,7 @@ struct MLXServer: AsyncParsableCommand {
+             let draft = DFlashDraftModel(config)
+             let parameters = ModuleParameters.unflattened(draft.sanitize(weights: weights))
+             try draft.update(parameters: parameters, verify: config.isDFlash2 ? .all : [.allModelKeysSet, .shapeMismatch])
+-            return draft
++            return (draft, url)
+         } catch {
+             throw ValidationError("Cannot load DFlash weights from \(url.path): \(error)")
+         }
+@@ -1295,9 +1295,14 @@ struct MLXServer: AsyncParsableCommand {
+         // ── Load DFlash draft model for block-diffusion speculative decoding ──
+         let dflashModel: DFlashDraftModel?
+         let dflashBlockSizeConfig = self.dflashBlockSize
++        var cacheExecution = PromptCacheDisk.Execution(
++            vision: loadedAsVision, streamExperts: streamExperts,
++            coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) })
+         if self.dflash {
+-            let draft = try loadDFlashDraft(target: dflashTargetModel)
++            let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
+             dflashModel = draft
++            let width = max(1, min(dflashBlockSizeConfig ?? draft.blockSize, draft.blockSize))
++            cacheExecution.dflash = (weights, width)
+             DFlashKernelRegistry.provider = DFlashKernels.shared
+             DFlashDumper.setup()
+             print("[SwiftLM] Draft model loaded successfully (\(draft.blockSize) block size, DFlash mode)")
+@@ -1484,7 +1489,7 @@ struct MLXServer: AsyncParsableCommand {
+                 throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
+             }
+             disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
+-                                       budget: Int64(promptCacheDiskMB) * 1_048_576)
++                                       budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
+         } else {
+             disk = nil
+         }
+diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
+index 788389116f6edd89c541556a485231a70ab9b08c..bc4a831611c97a1ed375c8fb0e6c9ad6b13ebf0d 100644
+--- a/tests/SwiftLMTests/DFlash2Tests.swift
++++ b/tests/SwiftLMTests/DFlash2Tests.swift
+@@ -688,7 +688,8 @@ final class DFlash2Tests: XCTestCase {
+         let config = try JSONDecoder().decode(DFlashDraftConfiguration.self, from: Data(json.utf8))
+         let full = Dictionary(uniqueKeysWithValues: DFlashDraftModel(config).parameters().flattened())
+         try MLX.save(arrays: full, url: weights)
+-        let draft = try server.loadDFlashDraft(target: target)
++        let (draft, selected) = try server.loadDFlashDraft(target: target)
++        XCTAssertEqual(selected.resolvingSymlinksInPath(), weights.resolvingSymlinksInPath())
+         XCTAssertEqual(draft.blockSize, 4)
+     }
+ }
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+index e51ffe3aa3557d4a6a5494bc5b8a60694e33045a..261b042e4b2d7a2eed7493e2af29bbbc2dc46cde 100644
+--- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -19,8 +19,9 @@ final class PromptCacheDiskTests: XCTestCase {
+         return root
+     }
+
+-    private func makeCache(_ model: URL, context: Int? = nil, bytes: Int64 = 16384) throws -> PromptCache {
+-        let disk = try PromptCacheDisk(model: model, contextSize: context, budget: bytes,
++    private func makeCache(_ model: URL, context: Int? = nil, bytes: Int64 = 16384,
++                           execution: PromptCacheDisk.Execution = .init()) throws -> PromptCache {
++        let disk = try PromptCacheDisk(model: model, contextSize: context, budget: bytes, execution: execution,
+                                        root: model.appendingPathComponent("cache"))
+         return PromptCache(maxEntries: 1, disk: disk)
+     }
+@@ -295,6 +296,75 @@ final class PromptCacheDiskTests: XCTestCase {
+         }
+     }
+
++    func testInPlaceWeightRevisionWithRestoredModificationTimeMissesAfterRestart() async throws {
++        let model = try fixture()
++        let weights = model.appendingPathComponent("model.safetensors")
++        let date = Date(timeIntervalSince1970: 1_600_000_000)
++        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: weights.path)
++        let cache = try makeCache(model)
++        await cache.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++        let unchanged = try makeCache(model)
++        let hit = await unchanged.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertEqual(hit, 2)
++
++        let handle = try FileHandle(forWritingTo: weights)
++        try handle.write(contentsOf: Data("[]".utf8))
++        try handle.close()
++        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: weights.path)
++        let restarted = try makeCache(model)
++        let miss = await restarted.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertNil(miss)
++    }
++
++    func testRestartSeparatesExecutionModesAndCompiledPrefillRevisions() async throws {
++        let model = try fixture()
++        let bundle = model.appendingPathComponent("prefill.mlmodelc")
++        let directory = bundle.appendingPathComponent("weights")
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        let weight = directory.appendingPathComponent("weight.bin")
++        try Data([1]).write(to: weight)
++        let compiled = PromptCacheDisk.Execution(coreMLPrefill: bundle)
++        let cache = try makeCache(model)
++        await cache.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++        for mode in [compiled, .init(vision: true), .init(streamExperts: true)] {
++            let changed = try makeCache(model, execution: mode)
++            let miss = await changed.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++            XCTAssertNil(miss)
++        }
++        let first = try makeCache(model, execution: compiled)
++        await first.save(tokens: [1, 2], cache: [layer(2, value: 2)])
++        let unchanged = try makeCache(model, execution: compiled)
++        let hit = await unchanged.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertEqual(hit, 2)
++        try Data([2, 3]).write(to: weight)
++        let restarted = try makeCache(model, execution: compiled)
++        let miss = await restarted.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertNil(miss)
++    }
++
++    func testRestartSeparatesDraftWidthsConfigurationsAndWeights() async throws {
++        let model = try fixture()
++        let draft = try fixture()
++        let weights = draft.appendingPathComponent("model.safetensors")
++        let execution = PromptCacheDisk.Execution(dflash: (weights, 4))
++        let first = try makeCache(model, execution: execution)
++        await first.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++        let wider = try makeCache(model, execution: .init(dflash: (weights, 8)))
++        let widthMiss = await wider.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertNil(widthMiss)
++        for file in [draft.appendingPathComponent("config.json"), weights] {
++            let current = try makeCache(model, execution: execution)
++            await current.save(tokens: [1, 2], cache: [layer(2, value: 1)])
++            let unchanged = try makeCache(model, execution: execution)
++            let hit = await unchanged.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++            XCTAssertEqual(hit, 2)
++            try Data("changed".utf8).write(to: file)
++            let restarted = try makeCache(model, execution: execution)
++            let miss = await restarted.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++            XCTAssertNil(miss)
++        }
++    }
++
+     func testHybridRestoresOnlyAtCheckpointBeforeEdit() async throws {
+         let model = try fixture()
+         let original = try makeCache(model)
