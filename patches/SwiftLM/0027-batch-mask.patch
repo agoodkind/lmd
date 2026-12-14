@@ -1,0 +1,14 @@
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -29,8 +29,8 @@
+     override func makeMask(
+         n: Int, windowSize: Int?, returnArray: Bool
+     ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+-        let positions = MLXArray(Int32(0)..<Int32(n)).reshaped(1, 1, n, 1)
+-        let keys = MLXArray(Int32(0)..<Int32(keyCount))
++        let positions = MLXArray.arange(n, dtype: .int32).reshaped(1, 1, n, 1)
++        let keys = MLXArray.arange(keyCount, dtype: .int32)
+         let starts = MLXArray(offsets.map(Int32.init)).reshaped(rows.count, 1, 1, 1)
+         let sizes = MLXArray(lengths.map(Int32.init)).reshaped(rows.count, 1, 1, 1)
+         let visible = (keys .<= starts + positions) & (keys .< starts + sizes)
