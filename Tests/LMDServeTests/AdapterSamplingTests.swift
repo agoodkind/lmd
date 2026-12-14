@@ -91,6 +91,9 @@ final class AdapterSamplingTests: XCTestCase {
       expect(body["top_k"]) == .int(0)
       expect(body["ignore_eos"]) == .bool(false)
       expect(body["return_progress"]) == .bool(false)
+      let greedy = try await translate(
+        route, ["temperature": .int(0), "normalize_greedy": .bool(true)])
+      expect(greedy["normalize_greedy"]) == .bool(true)
     }
     let response = try await translate(.responses, ["stop": .string(" "), "temperature": .int(0)])
     expect(response["stop"]) == .string(" ")
@@ -101,6 +104,7 @@ final class AdapterSamplingTests: XCTestCase {
     let invalid: [(String, JSONValue)] = [
       ("return_progress", .bool(true)), ("return_progress", .string("true")),
       ("stream", .int(1)), ("ignore_eos", .int(1)), ("ignore_eos", .null),
+      ("normalize_greedy", .int(1)),
       ("temperature", .double(-0.5)), ("temperature", .int(3)), ("top_p", .int(0)),
       ("top_p", .double(1.1)), ("top_k", .double(1.5)), ("top_k", .int(-2)),
       ("min_p", .double(1.1)), ("min_p", .bool(false)), ("presence_penalty", .int(-3)),

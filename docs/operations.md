@@ -215,6 +215,8 @@ Set `cold_prompt_cache` to `true` in a variant to measure requests without promp
 
 To compare runs at a fixed output length, set `ignore_eos` to `true` and specify `max_tokens` in a JSON or TOML variant. Use a separate variant with `ignore_eos` set to `false` for a control. Compare `benchmark.requested_ignore_eos` with the actual `benchmark.completion_tokens` in each result.
 
+To compare ordinary greedy decoding with oMLX, set `temperature` to zero and `normalize_greedy` to `true` in the LMD variant. SwiftLM computes log probabilities in the model's original precision before choosing the highest score. Rounding can change which token wins a tie. Omit the setting to compare raw scores. The benchmark sends this option only to LMD.
+
 Set `temperature`, `top_p`, `top_k` and `seed` in each variant to compare sampling settings across engines. For DFlash2, compare accepted and proposed token counts alongside draft, verification and rollback times. The `draft_ms`, `verify_ms` and `replay_ms` fields use milliseconds.
 
 Inspect `benchmark.output_gap_seconds` for the median, 95th percentile and maximum delay between nonempty text or reasoning events. A single event can include several tokens. LMD omits these measurements when the stream contains fewer than two output events.

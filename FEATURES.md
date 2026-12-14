@@ -67,6 +67,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Multi-turn conversations | Merged |
 | System, user, assistant and tool messages | Merged |
 | Greedy decoding | Merged |
+| Optional log probability normalization for greedy decoding | **WIP** |
 | Temperature sampling | Merged |
 | Top-K, Top-P and Min-P sampling | Merged |
 | Repetition penalties | Merged |

@@ -25,6 +25,7 @@ enum AdapterSampling {
     case ignoreEos
     case logitBias
     case minP
+    case normalizeGreedy
     case presencePenalty
     case repetitionPenalty
     case returnProgress
@@ -45,6 +46,7 @@ enum AdapterSampling {
       (.repetitionPenalty, "repetition_penalty"), (.seed, "seed"), (.logitBias, "logit_bias"),
       (.stop, "stop"), (.stopSequences, "stop_sequences"), (.stream, "stream"),
       (.ignoreEos, "ignore_eos"), (.returnProgress, "return_progress"),
+      (.normalizeGreedy, "normalize_greedy"),
     ]
     var fields: Fields = [:]
     for (key, name) in keys where container.contains(key) {
@@ -59,6 +61,7 @@ enum AdapterSampling {
     let stream = try flag(fields, "stream")
     let progress = try flag(fields, "return_progress")
     let ignore = try flag(fields, "ignore_eos")
+    _ = try flag(fields, "normalize_greedy")
     guard !progress || (stream && !countOnly) else {
       throw Invalid("Set stream to true to use return_progress during generation.")
     }
@@ -74,6 +77,7 @@ enum AdapterSampling {
     body["stream"] = .bool(stream)
     if stream { body["stream_options"] = .object(["include_usage": .bool(true)]) }
     body["ignore_eos"] = fields["ignore_eos"]
+    body["normalize_greedy"] = fields["normalize_greedy"]
     body["return_progress"] = fields["return_progress"]
     body["stop"] = stop
     for (key, value) in samples { body[key] = value }
