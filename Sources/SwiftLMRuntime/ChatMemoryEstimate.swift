@@ -107,10 +107,13 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let target = try Model.read(metadata, options: options)
     let dflash = options?.speculation == .dflash2
     let sparse = options?.prefillBackend == .specPrefill
+    // A request can override a four-bit load with eight-bit affine storage.
+    let requested = kvBits ?? options?.kvBits.map { _ in Limits.eightBits }
     let bits = try target.precision(
-      requested: kvBits, bounded: contextLength != nil, dflash: dflash, gguf: gguf)
+      requested: requested, bounded: contextLength != nil, dflash: dflash, gguf: gguf)
     let length = try reservationLength(
-      contextLength ?? activeTokens ?? (sparse ? target.maxPositionEmbeddings : nil),
+      contextLength ?? activeTokens
+        ?? (sparse || options?.kvBits != nil ? target.maxPositionEmbeddings : nil),
       maximum: target.maxPositionEmbeddings,
       preemption: options?.preemption == true)
     let tokens = Int64(length ?? 0)
@@ -244,9 +247,7 @@ extension ChatMemoryEstimate {
     ) throws -> Costs {
       let bytes = try elementBytes(gguf: gguf)
       let layout = try cacheLayout(bytes: bytes)
-      let rows =
-        try bounded && !isQwen4
-        ? tokens : product(sum(tokens, Limits.cacheStep - 1) / Limits.cacheStep, Limits.cacheStep)
+      let rows = try bounded && !isQwen4 ? tokens : cacheRows(tokens, bits: bits)
       let pair = try keyValuePair(bytes: bytes, bits: bits)
       let cache = try sum(layout.fixed, product(rows, layout.attention, sum(pair, layout.index)))
       guard tokens > 0 else { return Costs(cache: cache, prefill: 0, decode: 0) }

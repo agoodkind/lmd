@@ -90,6 +90,49 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     expect(fresh.chat?.adapterDigest) != digest
   }
 
+  func testAffineHistoryIncludesScaleAndBiasForEachHeadGroup() throws {
+    let dense = ChatMemoryFixtures.dense
+    let four = try ChatMemoryEstimate.estimate(
+      metadata: dense, modelBytes: 1, contextLength: nil, kvBits: 4, activeTokens: 257)
+    let eight = try ChatMemoryEstimate.estimate(
+      metadata: dense, modelBytes: 1, contextLength: nil, kvBits: 8, activeTokens: 257)
+    expect(four.cacheBytes) == 40_960
+    expect(eight.cacheBytes) == 73_728
+    let loaded = try ChatMemoryEstimate.estimate(
+      metadata: dense,
+      modelBytes: 1,
+      contextLength: nil,
+      options: ChatLoadOptions(kvBits: .four, promptCacheEntries: 2),
+      activeTokens: 257)
+    expect(loaded.cacheBytes) == eight.cacheBytes
+    expect(loaded.kvBits) == 8
+    expect(four.promptSnapshotBytes) == 20_480
+    expect(eight.promptSnapshotBytes) == 36_864
+    expect(loaded.promptSnapshotBytes) == 73_728
+    let uneven = try ChatMemoryEstimate.estimate(
+      metadata: dense,
+      modelBytes: 1,
+      contextLength: nil,
+      options: ChatLoadOptions(kvBits: .four, prefillSize: 384),
+      activeTokens: 1_024)
+    // A 1,001-token prompt grows the cache by chunks of 334, 334 and 332 before decode.
+    expect(uneven.cacheBytes) >= 1_180 * 144
+    expect(uneven.promptSnapshotBytes) == 1_023 * 144
+  }
+
+  func testINT8DiskSnapshotsRequireRecurrentLayers() throws {
+    let options = ChatLoadOptions(recurrentSnapshot: .int8, promptCacheDiskMB: 1)
+    func estimate(_ metadata: Data) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: metadata, modelBytes: 1, contextLength: 512, options: options)
+    }
+    expect(try estimate(ChatMemoryFixtures.dense)).to(throwError())
+    let compressed = try estimate(ChatMemoryFixtures.hybrid)
+    let exact = try ChatMemoryEstimate.estimate(
+      metadata: ChatMemoryFixtures.hybrid, modelBytes: 1, contextLength: 512)
+    expect(compressed.cacheBytes) == exact.cacheBytes
+  }
+
   func testTurboQuantRejectsIndexedAttentionBeforeAdmission() throws {
     let options = ChatLoadOptions(turboKVBits: .twoAndHalf)
     let experimental = Data(#"{"model_type":"qwen4exp"}"#.utf8)
@@ -100,7 +143,7 @@ final class ExpertMemoryEstimateTests: XCTestCase {
       }.to(
         throwError(
           ChatMemoryEstimate.EstimationError.invalid(
-            "Disable TurboQuant for Qwen4 indexer history.")))
+            "Disable cache compression for Qwen4 indexer history.")))
     }
     let estimate = try ChatMemoryEstimate.estimate(
       metadata: ChatMemoryFixtures.dense, modelBytes: 1, contextLength: nil, options: options)

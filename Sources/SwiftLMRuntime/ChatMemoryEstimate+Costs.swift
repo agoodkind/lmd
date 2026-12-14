@@ -58,6 +58,14 @@ extension ChatMemoryEstimate {
     return tokens
   }
 
+  static func cacheRows(_ tokens: Int64, bits: Int) throws -> Int64 {
+    guard tokens > 0 else { return 0 }
+    let upper = try sum(tokens, Limits.cacheStep - 1)
+    // Affine growth starts at the previous logical offset, which can fall inside a page.
+    if Limits.affineBits.contains(bits) { return upper }
+    return try product(upper / Limits.cacheStep, Limits.cacheStep)
+  }
+
   static func incompleteDraft(_ draft: Model?, options: ChatLoadOptions?, bytes: Int64) -> Bool {
     let requested = options?.speculation != nil || options?.draftModel != nil || bytes > 0
     return (requested && (draft == nil || bytes == 0)) || draft?.unknownPrecision == true
@@ -123,9 +131,20 @@ extension ChatMemoryEstimate {
     var snapshots: SnapshotCosts?
 
     func includingHistory(_ model: Model, tokens: Int64, bits: Int) throws -> Costs {
-      guard ["llama", "qwen2", "qwen3"].contains(model.modelType),
-        tokens >= Limits.cacheStep, !Limits.affineBits.contains(bits)
-      else { return self }
+      guard ["llama", "qwen2", "qwen3"].contains(model.modelType) else { return self }
+      if Limits.affineBits.contains(bits), tokens > 1 {
+        // The allocated row count includes growth padding. Each saved row uses the
+        // same packed keys, values, scales and biases as the active affine cache.
+        let rows = try cacheRows(tokens, bits: bits)
+        let stored = try SnapshotCosts(tokens: tokens, row: cache / rows, recurrent: 0)
+        return try Costs(
+          cache: cache,
+          prefill: sum(prefill, cache),
+          decode: sum(decode, cache),
+          capture: capture,
+          snapshots: stored)
+      }
+      guard tokens >= Limits.cacheStep else { return self }
       let count = try product(model.numHiddenLayers, Limits.pair)
       let tensor = cache / count
       let padding = try allocatorPadding([tensor], pageSize: Int64(getpagesize()))

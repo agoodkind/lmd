@@ -33,6 +33,7 @@ final class ModelProfileStoreTests: XCTestCase {
 
   private struct ReasoningBody: Decodable {
     let ignoreEos: JSONValue?
+    let kvBits: Int?
     let reasoningEffort: String?
     let enableThinking: JSONValue?
     let thinkingBudget: Int?
@@ -61,6 +62,13 @@ final class ModelProfileStoreTests: XCTestCase {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     return try decoder.decode(ReasoningBody.self, from: data)
+  }
+
+  func testRequestOverridesProfileCachePrecision() throws {
+    let defaults = #"{"kv_bits":4}"#
+    expect(try self.apply(defaults).kvBits) == 4
+    expect(try self.apply(defaults, to: #"{"kv_bits":8}"#).kvBits) == 8
+    expect(try self.apply(#"{"kv_bits":5}"#)).to(throwError())
   }
 
   func testExplicitFalseOverridesAnIgnoreEOSProfileDefault() throws {

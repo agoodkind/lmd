@@ -36,6 +36,32 @@ final class BrokerProtocolTests: XCTestCase {
       let request = #"{"model":"tiny","chat":{"turbo_kv_bits":\#(bits)}}"#
       expect(try arguments(request)) == ["--turbo-kv-bits", bits]
     }
+    for bits in ["4", "8"] {
+      let request = #"{"model":"tiny","chat":{"kv_bits":\#(bits)}}"#
+      expect(try arguments(request)) == ["--kv-bits", bits]
+    }
+    for extra in [#""turbo_kv":true"#, #""preemption":true"#, #""speculation":"mtp""#] {
+      let request = #"{"model":"tiny","chat":{"kv_bits":4,\#(extra)}}"#
+      expect(try arguments(request)).to(throwError())
+    }
+    let saved = #"{"model":"tiny","chat":{"kv_bits":4,"prompt_cache_disk_mb":8}}"#
+    expect(try arguments(saved)) == ["--kv-bits", "4", "--prompt-cache-disk-mb", "8"]
+    let cappedAffine = #"{"model":"tiny","context_length":512,"chat":{"kv_bits":4}}"#
+    expect(try arguments(cappedAffine)).to(throwError())
+    let snapshot = """
+      {"model":"tiny","chat":{"recurrent_snapshot":"int8","prompt_cache_disk_mb":1}}
+      """
+    expect(try arguments(snapshot)) == [
+      "--recurrent-snapshot", "int8", "--prompt-cache-disk-mb", "1",
+    ]
+    for setting in [#""turbo_kv":true"#, #""turbo_kv_bits":4"#, #""kv_bits":8"#] {
+      let invalidSnapshot = """
+        {"model":"tiny","chat":{"recurrent_snapshot":"int8","prompt_cache_disk_mb":1,\(setting)}}
+        """
+      expect(try arguments(invalidSnapshot)).to(throwError())
+    }
+    let missingDisk = #"{"model":"tiny","chat":{"recurrent_snapshot":"int8"}}"#
+    expect(try arguments(missingDisk)).to(throwError())
     let invalid = #"{"model":"tiny","chat":{"turbo_kv_bits":2.25}}"#
     expect(try arguments(invalid)).to(throwError())
     let window = #"{"model":"tiny","context_length":512,"chat":{"turbo_kv_bits":2.5}}"#
