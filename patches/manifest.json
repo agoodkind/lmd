@@ -49,12 +49,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "3c69ebad46328c87e5706028b46f58de88c8ccdd",
+        "expected_tree": "ede837fa99dd5222df488e5ca16ff2a9560f3bbf",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "d61c96b209574249a1ae5641c028531ff061e692",
+      "expected_tree": "ddc100bb4d0de7b132fb948b12ff24e4f0354e52",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -225,6 +225,11 @@
           "path": "mlx-swift-lm/0034-glm-ocr.patch",
           "sha256": "07ff5cb66561c2a104ebdeef3ff095d7833197738bc8547594c8748516d70f67",
           "expected_tree": "d61c96b209574249a1ae5641c028531ff061e692"
+        },
+        {
+          "path": "mlx-swift-lm/0035-dots-ocr.patch",
+          "sha256": "b35bd862059c4f9f29d705a2c30926b84c5d4f12808c437ba761e4971357ecd5",
+          "expected_tree": "ddc100bb4d0de7b132fb948b12ff24e4f0354e52"
         }
       ],
       "profiles": []
@@ -239,12 +244,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "e5e019a1e1046ddcfcee9d724313fbf468032bde",
+        "expected_tree": "ce57c30b061741bbcfce8282e99256e2e50d4295",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "c1cac3661d48c0a593e27b0217d8e439f2864896",
+      "expected_tree": "07403d0f1a59f2da7497a46cf80c35c9427a6366",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -410,6 +415,11 @@
           "path": "SwiftLM/0033-chat-decisions.patch",
           "sha256": "7c5f312c532eae8008c8c2b2f7dc55355621b6fa7db556489f6d09694cd29ee3",
           "expected_tree": "c1cac3661d48c0a593e27b0217d8e439f2864896"
+        },
+        {
+          "path": "SwiftLM/0034-ocr-defaults.patch",
+          "sha256": "337b0d4b157af602b0192ce4d84de08f6e1e764b0d5c8cf26eeb2269a8790ffe",
+          "expected_tree": "07403d0f1a59f2da7497a46cf80c35c9427a6366"
         }
       ],
       "profiles": []

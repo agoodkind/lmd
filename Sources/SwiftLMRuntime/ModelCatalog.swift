@@ -267,14 +267,15 @@ extension ModelCatalog {
     else {
       return .textOnly
     }
-    if stringValue(config["model_type"]) == "glm_ocr" {
+    if let family = stringValue(config["model_type"]), ["glm_ocr", "dots_ocr"].contains(family) {
       do {
-        return try glmOcrCapabilities(
+        return try ocrCapabilities(
+          family: family,
           model: JSONSerialization.data(withJSONObject: config),
           modelDir: modelDir,
           fileManager: fileManager)
       } catch {
-        log.debug("catalog.invalid_glm_ocr_metadata path=\(modelDir, privacy: .public)")
+        log.debug("catalog.invalid_ocr_metadata path=\(modelDir, privacy: .public)")
         return .textOnly
       }
     }
@@ -322,21 +323,26 @@ extension ModelCatalog {
     2.0
   }
 
-  private static func glmOcrCapabilities(
-    model: Data, modelDir: String, fileManager: FileManager
+  private static func ocrCapabilities(
+    family: String, model: Data, modelDir: String, fileManager: FileManager
   ) throws -> ModelCapabilities {
     let decoder = JSONDecoder()
     decoder.allowsJSON5 = true
-    _ = try decoder.decode(GlmOcrConfiguration.self, from: model)
     // MLXVLM prefers the preprocessor file even when both files declare a processor.
     let directory = URL(fileURLWithPath: modelDir)
     let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
     let processor = directory.appendingPathComponent("processor_config.json")
     let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
     let data = try Data(contentsOf: selected)
-    let base = try decoder.decode(BaseProcessorConfiguration.self, from: data)
-    guard base.processorClass == "Glm46VProcessor" else { return .textOnly }
-    _ = try decoder.decode(GlmOcrProcessorConfiguration.self, from: data)
+    if family == "dots_ocr" {
+      let config = try decoder.decode(DotsOcrConfiguration.self, from: model)
+      try config.validate(processor: decoder.decode(DotsOcrProcessorConfiguration.self, from: data))
+    } else {
+      _ = try decoder.decode(GlmOcrConfiguration.self, from: model)
+      let base = try decoder.decode(BaseProcessorConfiguration.self, from: data)
+      guard base.processorClass == "Glm46VProcessor" else { return .textOnly }
+      _ = try decoder.decode(GlmOcrProcessorConfiguration.self, from: data)
+    }
     return ModelCapabilities(text: true, vision: true, video: false)
   }
 

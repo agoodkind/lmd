@@ -272,7 +272,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3.8 Flash-Next vision | **WIP** |
 | GLM-4V | **WIP** |
 | DeepSeek-OCR | **WIP** |
-| DOTS-OCR | **WIP** |
+| DOTS-OCR text and still images | **WIP** |
 | MiniMax M3 VL | **WIP** |
 | DeepStack intermediate vision features | **WIP** |
 

@@ -99,6 +99,32 @@ final class ModelCatalogCapabilitiesTests: XCTestCase {
     expect(capabilities()) == .textOnly
   }
 
+  func testDotsOcrChecksPatchSizeWhenTheProcessorDeclaresQwen() throws {
+    func capabilities() -> ModelCapabilities {
+      ModelCatalog.inferModelCapabilities(
+        modelDir: tempDir.path, kind: .chat, fileManager: .default)
+    }
+    let model = """
+      {"model_type":"dots_ocr","image_token_id":500,"eos_token_id":2,
+       "hidden_size":32,"intermediate_size":48,"num_hidden_layers":2,
+       "num_attention_heads":2,"num_key_value_heads":1,"vocab_size":512,
+       "tie_word_embeddings":false,"attention_bias":true,"rms_norm_eps":0.000001,
+       "vision_config":{"embed_dim":16,"hidden_size":32,"intermediate_size":24,
+       "num_hidden_layers":1,"num_attention_heads":2,"patch_size":4}}
+      """
+    let processor = """
+      {"processor_class":"Qwen2_5_VLProcessor","image_processor_type":"Qwen2VLImageProcessor",
+       "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"merge_size":2,"patch_size":4,
+       "temporal_patch_size":1,"min_pixels":64,"max_pixels":4096}
+      """
+    try write(filename: "config.json", json: model)
+    try write(filename: "processor_config.json", json: processor)
+    expect(capabilities()) == ModelCapabilities(text: true, vision: true, video: false)
+    let mismatch = processor.replacingOccurrences(of: #""patch_size":4"#, with: #""patch_size":8"#)
+    try write(filename: "preprocessor_config.json", json: mismatch)
+    expect(capabilities()) == .textOnly
+  }
+
   func testGlmOcrUsesTheSelectedProcessorAndAdvertisesImagesOnly() throws {
     func capabilities() -> ModelCapabilities {
       ModelCatalog.inferModelCapabilities(
