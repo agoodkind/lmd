@@ -669,8 +669,10 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | OpenAI Embeddings clients | Merged |
 | LM Studio-style model load and unload requests | Merged |
 | OpenAI Responses clients | **WIP** |
+| Least recently used eviction after response retrieval or continuation | **WIP** |
 | Consecutive developer instructions in OpenAI Responses requests | **WIP** |
 | Anthropic Messages clients | **WIP** |
+| Anthropic redacted thinking and Claude Code billing headers in replayed messages | **WIP** |
 | Claude Code | **WIP** |
 | Codex | **WIP** |
 | OpenCode | **WIP** |
