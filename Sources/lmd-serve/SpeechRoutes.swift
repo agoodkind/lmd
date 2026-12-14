@@ -29,7 +29,7 @@ func registerSpeechRoutes(on router: Router<BasicRequestContext>) {
       headers: [.contentType: "application/json"],
       body: .init(byteBuffer: ByteBuffer(data: body)))
   }
-  router.post("/v1/audio/speech") { request, _ async throws -> Response in
+  router.postWithDisconnectMonitor("/v1/audio/speech") { request, _ in
     let interval = signposter.beginInterval("speech.synthesize", id: signposter.makeSignpostID())
     defer { signposter.endInterval("speech.synthesize", interval) }
     do {

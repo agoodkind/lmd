@@ -1173,7 +1173,7 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
     try await handleEmbeddings(req: req, state: state)
   }
 
-  router.post("/v1/decisions") { req, _ async throws -> Response in
+  router.postWithDisconnectMonitor("/v1/decisions") { req, _ in
     let arrival = RequestArrival()
     return try await req.body.consumeWithCancellationOnInboundClose { source in
       let buffer = try await source.collect(upTo: maximumChatRequestBytes)
@@ -1188,7 +1188,7 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
       return renderBackendChatResult(request.response(result))
     }
   }
-  router.post("/v1/responses") { req, _ async throws -> Response in
+  router.postWithDisconnectMonitor("/v1/responses") { req, _ in
     let arrival = RequestArrival()
     return try await req.body.consumeWithCancellationOnInboundClose { source in
       let buffer = try await source.collect(upTo: maximumChatRequestBytes)
@@ -1207,19 +1207,19 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
     let id = try context.parameters.require("id")
     return renderBackendChatResult(await state.responses.delete(id))
   }
-  router.post("/v1/messages") { req, _ async throws -> Response in
+  router.postWithDisconnectMonitor("/v1/messages") { req, _ in
     try await handleChat(endpoint: .chatCompletions, req: req, state: state, messagesAPI: true)
   }
-  router.post("/v1/messages/count_tokens") { req, _ async throws -> Response in
+  router.postWithDisconnectMonitor("/v1/messages/count_tokens") { req, _ in
     try await handleChat(endpoint: .countTokens, req: req, state: state, messagesAPI: true)
   }
   for endpoint in OpenAIChatEndpoint.allCases {
-    router.post(RouterPath(endpoint.path)) { req, _ async throws -> Response in
+    router.postWithDisconnectMonitor(RouterPath(endpoint.path)) { req, _ in
       try await handleChat(endpoint: endpoint, req: req, state: state)
     }
   }
   for endpoint in [OpenAIChatEndpoint.tokenize, .detokenize] {
-    router.post(RouterPath("/v1" + endpoint.path)) { req, _ async throws -> Response in
+    router.postWithDisconnectMonitor(RouterPath("/v1" + endpoint.path)) { req, _ in
       try await handleChat(endpoint: endpoint, req: req, state: state)
     }
   }

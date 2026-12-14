@@ -179,6 +179,7 @@ final class EngineRoutesTests: XCTestCase {
               guard http.statusCode == 200 else {
                 throw UnexpectedStatus(path: url.path, expected: 200, actual: http.statusCode)
               }
+              expect(http.value(forHTTPHeaderField: "Connection")?.lowercased()) == "close"
               return try JSONDecoder().decode(Chat.self, from: data).usage.completionTokens
             }
           }
