@@ -14,37 +14,9 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class ChatMemoryEstimateTests: XCTestCase {
-  private let dense = Data(
-    """
-    {
-      "model_type":"llama", "hidden_size":64, "num_hidden_layers":2, "num_attention_heads":2,
-      "num_key_value_heads":1, "vocab_size":128, "intermediate_size":128, "torch_dtype":"float16",
-      "quantization":{"bits":4}
-    }
-    """.utf8)
-  private let hybrid = Data(
-    """
-    {
-      "model_type":"qwen4_moe", "text_config":{
-        "model_type":"qwen4_moe_text", "dtype":"bfloat16", "hidden_size":16, "vocab_size":64,
-        "num_hidden_layers":2, "num_attention_heads":2, "num_key_value_heads":1, "head_dim":8,
-        "layer_types":["linear_attention","full_attention"], "hc_count":2,
-        "indexer_head_dim":8, "indexer_n_heads":2, "indexer_compress_ratio":2, "indexer_budget":2,
-        "linear_num_value_heads":2, "linear_num_key_heads":1, "linear_conv_kernel_dim":3,
-        "linear_value_head_dim":8, "linear_key_head_dim":8,
-        "ple_layer_ids":[1], "ngram_size":3, "ple_conv_kernel_size":2
-      }
-    }
-    """.utf8)
-  private let draft = Data(
-    """
-    {
-      "model_type":"qwen3", "architectures":["DFlash2DraftModel"], "dtype":"bfloat16",
-      "hidden_size":16, "vocab_size":64, "num_hidden_layers":1, "num_attention_heads":2,
-      "num_key_value_heads":1, "head_dim":8, "block_size":4, "sliding_window":8,
-      "dflash_config":{"target_layer_ids":[0]}
-    }
-    """.utf8)
+  private let dense = ChatMemoryFixtures.dense
+  private let hybrid = ChatMemoryFixtures.hybrid
+  private let draft = ChatMemoryFixtures.draft
 
   func testMetalRoundsEachDecodedBufferBeforeSumming() throws {
     let sizes: [Int64] = [4_096, 16_385, 32_768, 32_769, 1_048_577]
@@ -309,6 +281,44 @@ extension ChatMemoryEstimateTests {
     expect(estimate.prefillBytes) == 2_016
     expect(estimate.decodeBytes) == 1_864
     expect(estimate.isLowerBound) == false
+  }
+
+  func testPreemptionUsesTheCheckpointWindowForReservationAndLaunch() throws {
+    let options = ChatLoadOptions(preemption: true)
+    let metadata = Data(
+      """
+      {"model_type":"llama","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":2,
+       "vocab_size":128,"intermediate_size":128,"max_position_embeddings":512}
+      """.utf8)
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: metadata, modelBytes: 1_000, contextLength: nil, options: options)
+    let config = ModelLoadConfig(chat: options, memoryEstimate: estimate)
+    expect(config.chatContextLength) == 512
+    expect(ModelLoadConfig(memoryEstimate: estimate).chatContextLength) == nil
+    expect(
+      try ChatMemoryEstimate.estimate(
+        metadata: self.dense, modelBytes: 1_000, contextLength: nil, options: options)
+    ).to(throwError())
+  }
+
+  func testPreemptionReservesBothSuspendedTargetsAndDraftsWithoutMoreRunningSlots() throws {
+    func estimate(_ preemption: Bool) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: hybrid,
+        modelBytes: 1_000,
+        contextLength: 9,
+        options: ChatLoadOptions(speculation: .dflash2, parallel: 2, preemption: preemption),
+        draftBytes: 500,
+        draftMetadata: draft)
+    }
+    let active = try estimate(false)
+    let enabled = try estimate(true)
+    expect(enabled.parallel) == active.parallel
+    expect(enabled.cacheBytes) == active.cacheBytes * 2
+    expect(enabled.draftCacheBytes) == active.draftCacheBytes * 2
+    // The draft retains one 16-element BF16 target feature for each of nine tokens.
+    let retained = active.cacheBytes + active.draftCacheBytes + 2 * 288
+    expect(enabled.totalBytes - active.totalBytes) == retained
   }
 
   func testDFlashRetainedStateUsesEntryCountAndUnpaddedPromptLength() throws {

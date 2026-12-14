@@ -40,6 +40,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public let promptCacheEntries: Int?
   public let prefillSize: Int?
   public let parallel: Int?
+  public let preemption: Bool
   public let memoryLimitMB: Int?
   public let defaultReasoningEffort: ReasoningEffort?
   public let reasoningEffort: ReasoningEffort?
@@ -54,6 +55,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     promptCacheEntries: Int? = nil,
     prefillSize: Int? = nil,
     parallel: Int? = nil,
+    preemption: Bool = false,
     memoryLimitMB: Int? = nil,
     defaultReasoningEffort: ReasoningEffort? = nil,
     reasoningEffort: ReasoningEffort? = nil
@@ -67,6 +69,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     self.promptCacheEntries = promptCacheEntries
     self.prefillSize = prefillSize
     self.parallel = parallel
+    self.preemption = preemption
     self.memoryLimitMB = memoryLimitMB
     self.defaultReasoningEffort = defaultReasoningEffort
     self.reasoningEffort = reasoningEffort
@@ -82,6 +85,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case promptCacheEntries = "prompt_cache_entries"
     case prefillSize = "prefill_size"
     case parallel
+    case preemption
     case memoryLimitMB = "memory_limit_mb"
     case defaultReasoningEffort = "default_reasoning_effort"
     case reasoningEffort = "reasoning_effort"
@@ -99,11 +103,26 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       promptCacheEntries: values.decodeIfPresent(Int.self, forKey: .promptCacheEntries),
       prefillSize: values.decodeIfPresent(Int.self, forKey: .prefillSize),
       parallel: values.decodeIfPresent(Int.self, forKey: .parallel),
+      preemption: values.decodeIfPresent(Bool.self, forKey: .preemption) ?? false,
       memoryLimitMB: values.decodeIfPresent(Int.self, forKey: .memoryLimitMB),
       defaultReasoningEffort: values.decodeIfPresent(
         ReasoningEffort.self, forKey: .defaultReasoningEffort),
       reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)
     )
+  }
+
+  /// A foreground request can suspend normal work that already interrupted background work.
+  public var suspendedSlots: Int {
+    let interruptingPriorities = 2
+    return preemption ? interruptingPriorities : 0
+  }
+
+  /// One additional request can wait for a running slot before it allocates a cache.
+  public var connectionLimit: Int {
+    let running = parallel ?? 1
+    guard preemption else { return running }
+    let extra = suspendedSlots + 1
+    return min(running, Int.max - extra) + extra
   }
 
   public func coreMLBundle(for modelPath: String) -> URL? {
@@ -116,6 +135,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     var arguments: [String] = []
     if speculation == .dflash2 { arguments.append("--dflash") }
     if speculation == .mtp { arguments.append("--mtp") }
+    if preemption { arguments.append("--preemption") }
     if turboKV { arguments.append("--turbo-kv") }
     return arguments
   }

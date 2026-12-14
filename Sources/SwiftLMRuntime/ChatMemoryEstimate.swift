@@ -104,7 +104,10 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let dflash = options?.speculation == .dflash2
     let bits = try target.precision(
       requested: kvBits, bounded: contextLength != nil, dflash: dflash, gguf: gguf)
-    let length = contextLength ?? activeTokens
+    let length = try reservationLength(
+      contextLength ?? activeTokens,
+      maximum: target.maxPositionEmbeddings,
+      preemption: options?.preemption == true)
     let tokens = Int64(length ?? 0)
     let draft = try draftMetadata.map { try Model.read($0, dflash: dflash) }
     let costs = try target.costs(
@@ -120,18 +123,15 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let lowerBound =
       length == nil || target.unknownPrecision
       || (needsDraft && (draft == nil || draftBytes == 0)) || draft?.unknownPrecision == true
-    let targetCache = try product(slots, costs.cache)
-    let draftCache = try product(slots, extra?.cache ?? 0)
+    let reservation = try costs.reservation(
+      slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
     let snapshots = try costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
-    let (prefill, decode) = try costs.workspace(slots: slots, draft: extra)
     let total = try sum(
       modelBytes,
       allocatorPaddingBytes ?? 0,
       draftBytes,
-      targetCache,
-      draftCache,
-      snapshots?.total ?? 0,
-      max(prefill, decode))
+      reservation.total,
+      snapshots?.total ?? 0)
     log.debug("memory.estimated slots=\(slots, privacy: .public) bytes=\(total, privacy: .public)")
     return ChatMemoryEstimate(
       modelBytes: modelBytes,
@@ -139,12 +139,12 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       outputCastBytes: gguf?.outputCasts,
       layerCastBytes: gguf?.layerCasts,
       draftBytes: draftBytes,
-      cacheBytes: targetCache,
-      draftCacheBytes: draftCache,
+      cacheBytes: reservation.target,
+      draftCacheBytes: reservation.draft,
       promptSnapshotBytes: snapshots?.prompt,
       historySnapshotBytes: snapshots?.history,
-      prefillBytes: prefill,
-      decodeBytes: decode,
+      prefillBytes: reservation.prefill,
+      decodeBytes: reservation.decode,
       totalBytes: total,
       parallel: Int(slots),
       contextLength: length,
@@ -170,6 +170,7 @@ extension ChatMemoryEstimate {
     let modelType: String
     let dtype: String?
     let torchDtype: String?
+    let maxPositionEmbeddings: Int?
     let numHiddenLayers: Int64
     let numAttentionHeads: Int64
     let numKeyValueHeads: Int64?

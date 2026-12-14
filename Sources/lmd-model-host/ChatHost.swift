@@ -77,8 +77,10 @@ actor ChatHost {
     } else {
       let configuration = URLSessionConfiguration.ephemeral
       // Keep model traffic independent of readiness and memory probes.
-      if let slots = chatOptions?.parallel, slots > configuration.httpMaximumConnectionsPerHost {
-        configuration.httpMaximumConnectionsPerHost = slots
+      if let connections = chatOptions?.connectionLimit,
+        connections > configuration.httpMaximumConnectionsPerHost
+      {
+        configuration.httpMaximumConnectionsPerHost = connections
       }
       self.session = URLSession(configuration: configuration)
     }

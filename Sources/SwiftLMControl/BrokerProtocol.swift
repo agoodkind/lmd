@@ -209,6 +209,13 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
   }
 
   private func validatePrefill(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    if options.preemption,
+      options.prefillBackend == .coreML || options.turboKV || options.speculation == .mtp
+    {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message: "Preemption requires batched generation without Core ML, TurboQuant or MTP.")
+    }
     if options.speculation == .mtp, options.draftModel != nil {
       throw BrokerError(kind: .invalidRequest, message: "Use MTP without a separate draft model.")
     }

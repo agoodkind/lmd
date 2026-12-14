@@ -77,6 +77,11 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
 
   public static let `default` = ModelLoadConfig()
 
+  public var chatContextLength: Int? {
+    guard chat?.preemption == true else { return contextLength }
+    return contextLength ?? memoryEstimate?.contextLength
+  }
+
   public func reservationBytes(for model: ModelDescriptor) -> Int64 {
     memoryEstimate?.totalBytes ?? weightBytes(for: model)
   }

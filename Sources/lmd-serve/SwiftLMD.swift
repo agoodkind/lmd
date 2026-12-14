@@ -469,7 +469,7 @@ private func chatMemoryEstimate(
       draftMetadata: config.chat?.draftModel.map(metadata)
     )
   } catch ChatMemoryEstimate.EstimationError.unsupported(let reason) {
-    if config.chat?.speculation == .dflash2 {
+    if config.chat?.speculation == .dflash2 || config.chat?.preemption == true {
       throw BrokerError(kind: .invalidRequest, message: reason)
     }
     log.info(
@@ -693,7 +693,7 @@ struct SwiftLMD {
           pending: pendingSpawns,
           swiftLMBinaryPath: kind == .chat ? binary : nil,
           swiftLMLogPath: kind == .chat ? defaultLogPath : nil,
-          contextLength: kind == .chat ? loadConfig.contextLength : nil,
+          contextLength: kind == .chat ? loadConfig.chatContextLength : nil,
           chatOptions: kind == .chat ? loadConfig.chat : nil,
           draftBytes: loadConfig.draftBytes,
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,

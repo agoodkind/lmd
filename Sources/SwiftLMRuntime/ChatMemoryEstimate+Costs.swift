@@ -46,6 +46,24 @@ extension ChatMemoryEstimate {
     var linearWidth: Int64 = 0
   }
 
+  static func reservationLength(_ requested: Int?, maximum: Int?, preemption: Bool) throws -> Int? {
+    guard preemption else { return requested }
+    guard let tokens = requested ?? maximum, tokens > 0 else {
+      throw EstimationError.invalid(
+        "Set a context length to reserve the suspended request's cache.")
+    }
+    return tokens
+  }
+
+  struct Reservation {
+    let target: Int64
+    let draft: Int64
+    let prefill: Int64
+    let decode: Int64
+
+    var total: Int64 { get throws { try sum(target, draft, max(prefill, decode)) } }
+  }
+
   struct Costs {
     let cache: Int64
     let prefill: Int64
@@ -53,13 +71,26 @@ extension ChatMemoryEstimate {
     var capture: Int64 = 0
     var snapshots: SnapshotCosts?
 
-    func workspace(slots: Int64, draft: Costs?) throws -> (prefill: Int64, decode: Int64) {
+    private func workspace(slots: Int64, draft: Costs?, suspended: Int64) throws -> (
+      prefill: Int64, decode: Int64
+    ) {
       // The draft projects target features before trimming its context window.
       let packed = slots > 1 ? capture : 0
       let projecting = try sum(packed, draft?.prefill ?? 0)
       let preparing = try product(slots, sum(capture, max(prefill, projecting)))
       let generating = try product(slots, max(decode, draft?.decode ?? 0))
-      return (preparing, generating)
+      let retained = try product(suspended, capture)
+      return (try sum(preparing, retained), try sum(generating, retained))
+    }
+
+    func reservation(slots: Int64, suspended: Int64, draft: Costs?) throws -> Reservation {
+      let resident = try sum(slots, suspended)
+      let targetCache = try product(resident, cache)
+      let draftCache = try product(resident, draft?.cache ?? 0)
+      let workspace = try workspace(slots: slots, draft: draft, suspended: suspended)
+      return Reservation(
+        target: targetCache, draft: draftCache, prefill: workspace.prefill, decode: workspace.decode
+      )
     }
 
     func retainedBytes(entries: Int) throws -> SnapshotCosts? {
