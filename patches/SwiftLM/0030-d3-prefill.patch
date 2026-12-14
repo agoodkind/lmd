@@ -1,0 +1,198 @@
+diff --git a/Sources/SwiftLM/D3Readout.swift b/Sources/SwiftLM/D3Readout.swift
+index 11d450d..afb0e56 100644
+--- a/Sources/SwiftLM/D3Readout.swift
++++ b/Sources/SwiftLM/D3Readout.swift
+@@ -150,7 +150,8 @@ struct D3Readout: Sendable {
+
+     /// Supply one complete D3 prompt. Never split a noncausal attention layer across chunks.
+     func probabilities(
+-        input: LMInput, optionCount: Int, model: any LanguageModel, limit: Int? = nil
++        input: LMInput, optionCount: Int, model: any LanguageModel, limit: Int? = nil,
++        prefill: PrefillParameters = .init()
+     ) throws -> [Double] {
+         try Task.checkCancellation()
+         guard let model = model as? MLXVLM.Qwen35, ObjectIdentifier(model) == modelID else {
+@@ -172,18 +173,18 @@ struct D3Readout: Sendable {
+             throw ScoringError("state", "The D3 prompt contains a token outside the model vocabulary.")
+         }
+         var cache = try model.newCache(parameters: nil)
+-        if attention == .noncausal {
+-            for index in cache.indices where !(cache[index] is MambaCache) {
+-                guard cache[index] is KVCacheSimple else {
+-                    throw ScoringError("model", "Expected a plain full-attention cache for D3.")
+-                }
+-                cache[index] = FullAttention()
++        let policy = FullAttention(causal: attention == .causal, step: prefill.resolvedStepSize())
++        for index in cache.indices where !(cache[index] is MambaCache) {
++            guard cache[index] is KVCacheSimple else {
++                throw ScoringError("model", "Expected a plain full-attention cache for D3.")
+             }
++            cache[index] = policy
+         }
+         var state = LMOutput.State()
+         state[mtpEmitFlagKey] = true
+         let prepared = try model.prepare(
+             input, cache: cache, state: state, prefill: .init(stepSize: count, chunking: .unchunked))
++        if let failure = policy.failure { throw failure }
+         guard case .logits(let output) = prepared,
+               let hidden = output.state?[mtpLastHiddenStatesKey], hidden.shape == [1, count, config.hiddenSize]
+         else { throw ScoringError("model", "Qwen3.5 did not return the complete D3 hidden state.") }
+@@ -200,16 +201,60 @@ struct D3Readout: Sendable {
+         return result.map(Double.init)
+     }
+
+-    /// Only full-attention layers see future tokens. Gated DeltaNet retains its recurrent cache.
+-    private final class FullAttention: BaseKVCache {
++    // Project every row together. Split only queries, preserving the key domain of each row.
++    private final class FullAttention: BaseKVCache, KVCacheAttentionProtocol {
++        private(set) var failure: Error?
++        let causal: Bool
++        let step: Int
++
++        init(causal: Bool, step: Int) {
++            self.causal = causal
++            self.step = max(1, step)
++            super.init()
++        }
++
+         override func makeMask(
+             n: Int, windowSize: Int?, returnArray: Bool
+         ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+             .none
+         }
+
+-        override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+-            (keys, values)
++        func updateAndAttend(
++            queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
++            mask: MLXFast.ScaledDotProductAttentionMaskMode
++        ) -> MLXArray {
++            // The cache protocol cannot throw. Stop evaluating layers after the first error
++            // and report it as soon as the enclosing model call returns.
++            if failure == nil {
++                do {
++                    return try attend(queries, keys, values, scale)
++                } catch {
++                    failure = error
++                }
++            }
++            return MLXArray.zeros(queries.shape, dtype: queries.dtype)
++        }
++
++        private func attend(
++            _ queries: MLXArray, _ keys: MLXArray, _ values: MLXArray, _ scale: Float
++        ) throws -> MLXArray {
++            let count = queries.dim(2)
++            var parts: [MLXArray] = []
++            for start in stride(from: 0, to: count, by: step) {
++                try Task.checkCancellation()
++                let end = start + min(step, count - start)
++                // Avoid changing to a vector kernel for a single trailing row.
++                let lower = end - start == 1 && step > 1 ? max(0, end - 2) : start
++                let visible = causal ? end : count
++                let part = MLXFast.scaledDotProductAttention(
++                    queries: queries[.ellipsis, lower..<end, 0...],
++                    keys: keys[.ellipsis, ..<visible, 0...],
++                    values: values[.ellipsis, ..<visible, 0...],
++                    scale: scale, mask: causal ? .causal : .none)
++                if step < count { try checkedEval(part) }
++                parts.append(lower == start ? part : part[.ellipsis, 1..., 0...])
++            }
++            return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+         }
+     }
+ }
+diff --git a/Sources/SwiftLM/D3SystemOne.swift b/Sources/SwiftLM/D3SystemOne.swift
+index bdd69f4..ee80bbd 100644
+--- a/Sources/SwiftLM/D3SystemOne.swift
++++ b/Sources/SwiftLM/D3SystemOne.swift
+@@ -163,7 +163,7 @@ extension DecisionScorer {
+             for prompt in prompts {
+                 let probabilities = try readout.probabilities(
+                     input: LMInput(tokens: MLXArray(prompt.tokens)), optionCount: prompt.options.count,
+-                    model: model, limit: maximum)
++                    model: model, limit: maximum, prefill: .init(stepSize: prefillSize))
+                 answers[prompt.id] = try prompt.answer(probabilities)
+             }
+             let result: Fields = [
+diff --git a/tests/SwiftLMTests/D3ReadoutTests.swift b/tests/SwiftLMTests/D3ReadoutTests.swift
+index b74461f..74a11bd 100644
+--- a/tests/SwiftLMTests/D3ReadoutTests.swift
++++ b/tests/SwiftLMTests/D3ReadoutTests.swift
+@@ -96,9 +96,8 @@ final class D3ReadoutTests: XCTestCase {
+         let tokenizer = CodeTokenizer()
+         let model: Qwen35
+
+-        init(directory: URL) throws {
++        init(directory: URL, config: Qwen35Configuration) {
+             self.directory = directory
+-            let config = try QwenVLMPromptCacheTests.tinyConfiguration()
+             model = withRandomState(MLXRandom.RandomState(seed: 41)) { Qwen35(config) }
+             model.train(false)
+         }
+@@ -121,11 +120,12 @@ final class D3ReadoutTests: XCTestCase {
+         }
+     }
+
+-    private func fixture() throws -> Fixture {
++    private func fixture(config: Qwen35Configuration? = nil) throws -> Fixture {
+         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+-        return try Fixture(directory: directory)
++        let configuration = try config ?? QwenVLMPromptCacheTests.tinyConfiguration()
++        return Fixture(directory: directory, config: configuration)
+     }
+
+     func testRequiresBothFilesAndAnExactCodeVocabulary() throws {
+@@ -280,6 +280,50 @@ final class D3ReadoutTests: XCTestCase {
+         return last.asArray(Float.self)
+     }
+
++    func testWindowedAttentionMatchesTheWholePromptForBothModes() throws {
++        let base = try QwenVLMPromptCacheTests.tinyConfiguration()
++        let data = try JSONEncoder().encode(base)
++        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
++        fields["architectures"] = ["Qwen3_5Model"]
++        fields["model_type"] = "qwen3_5"
++        var text = try XCTUnwrap(fields["text_config"] as? [String: Any])
++        text["layer_types"] = ["linear_attention", "linear_attention", "full_attention", "full_attention"]
++        fields["text_config"] = text
++        let config = try JSONDecoder().decode(
++            Qwen35Configuration.self, from: JSONSerialization.data(withJSONObject: fields))
++        let checkpoint = try fixture(config: config)
++        let model = checkpoint.model
++        let cache = try model.newCache(parameters: nil)
++        XCTAssertEqual(cache.map { $0 is MambaCache }, [true, true, false, false])
++        let tokens = (0..<21).map { ($0 * 13 + 7) % 480 }
++        let input = LMInput(tokens: MLXArray(tokens))
++        let batched = LMInput(tokens: MLXArray(tokens, [1, tokens.count]))
++        let causal = try reference(model, batched, causal: true)
++        let full = try reference(model, batched, causal: false)
++        let difference = zip(full, causal).map { $0.0 - $0.1 }
++        let norm = difference.reduce(Float.zero) { $0 + $1 * $1 }
++        XCTAssertGreaterThan(norm, 0)
++        var weights = [Float](repeating: 0, count: 255 * 64)
++        for i in difference.indices { weights[i] = 2 * difference[i] / norm }
++        try checkpoint.weights(MLXArray(weights, [255, 64]))
++
++        for (mode, expected) in [("causal", causal), ("noncausal_full_attention", full)] {
++            try checkpoint.metadata(["attention_mode": mode])
++            let head = try XCTUnwrap(checkpoint.load())
++            let single = try head.probabilities(
++                input: batched, optionCount: 2, model: model, prefill: .init(stepSize: tokens.count))
++            let score = zip(expected, difference).reduce(Float.zero) { $0 + $1.0 * $1.1 } / norm
++            XCTAssertEqual(single[0], 1 / (1 + exp(-Double(score))), accuracy: 0.0001)
++
++            for step in [1, 4] {
++                let result = try head.probabilities(
++                    input: input, optionCount: 2, model: model, prefill: .init(stepSize: step))
++                XCTAssertEqual(result[0], single[0], accuracy: 0.0001, "mode=\(mode), step=\(step)")
++                XCTAssertEqual(result[1], single[1], accuracy: 0.0001, "mode=\(mode), step=\(step)")
++            }
++        }
++    }
++
+     func testReadsFinalHiddenStateOnceAcrossTheDefaultChunkBoundary() throws {
+         let checkpoint = try fixture()
+         let model = checkpoint.model

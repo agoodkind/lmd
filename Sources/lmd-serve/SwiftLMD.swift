@@ -476,14 +476,15 @@ private func chatMemoryEstimate(
         draftMetadata: config.chat?.draftModel.map(metadata)
       )
     }
-    return try ChatMemoryEstimate.estimate(
-      metadata: metadata(descriptor.path),
-      modelBytes: descriptor.sizeBytes,
-      contextLength: config.contextLength,
-      options: config.chat,
-      draftBytes: config.draftBytes ?? 0,
-      draftMetadata: config.chat?.draftModel.map(metadata)
-    )
+    return try decisionMemory(descriptor, config: config)
+      ?? ChatMemoryEstimate.estimate(
+        metadata: metadata(descriptor.path),
+        modelBytes: descriptor.sizeBytes,
+        contextLength: config.contextLength,
+        options: config.chat,
+        draftBytes: config.draftBytes ?? 0,
+        draftMetadata: config.chat?.draftModel.map(metadata)
+      )
   } catch ChatMemoryEstimate.EstimationError.unsupported(let reason) {
     if config.chat?.speculation == .dflash2 || config.chat?.speculation == .mtp
       || config.chat?.preemption == true || config.chat?.streamExperts == true
@@ -703,6 +704,7 @@ struct SwiftLMD {
     let router = ModelRouter(
       reserveBytes: reserveBytes,
       memoryProbe: memoryProbe,
+      automaticChatEstimate: { try decisionMemory($0, config: .default) },
       spawner: { model, kind, loadConfig in
         let embeddingTuning: EmbeddingHostTuning? =
           kind == .embedding

@@ -106,6 +106,7 @@ public struct OpenAIDecisions: Sendable {
       if type == "choice" {
         let pairs = options.map { ($0.key, $0.description) }
         fields["criteria"] = .object(Dictionary(uniqueKeysWithValues: pairs))
+        fields["choice_order"] = .array(options.map { .string($0.key) })
       } else if type == "score" {
         fields["criteria"] = .array(options.map(\.description))
       }
@@ -180,9 +181,15 @@ extension OpenAIDecisions {
     struct Answer: Decodable {
       let type: String
       let noul: Double?
+      let confidence: Double?
       let probabilities: [String: Double]?
     }
 
+    enum Readout: String, Decodable {
+      case d3 = "d3-code-readout-v1"
+    }
+
+    let readout: Readout?
     let answers: [String: Answer]
     let usage: [String: Int]
   }
@@ -201,7 +208,7 @@ extension OpenAIDecisions {
       guard let tokens = reply.usage["input_tokens"], tokens >= 0, reply.usage["output_tokens"] == 0
       else { throw Failure.invalidReply }
       let answers = try questions.map { question in
-        try Self.answer(question, reply.answers[question.name])
+        try Self.answer(question, reply.answers[question.name], readout: reply.readout)
       }
       let fields: Fields = [
         "object": .string("decision"), "model": .string(model), "answers": .array(answers),
@@ -222,7 +229,9 @@ extension OpenAIDecisions {
     return .double((value * scale).rounded(.toNearestOrEven) / scale)
   }
 
-  private static func answer(_ question: Prepared, _ reply: Reply.Answer?) throws -> JSONValue {
+  private static func answer(
+    _ question: Prepared, _ reply: Reply.Answer?, readout: Reply.Readout?
+  ) throws -> JSONValue {
     var fields: Fields = ["name": .string(question.name), "type": .string(question.type)]
     if question.type == "predicate" {
       guard reply?.type == "noul", let probability = reply?.noul, (0...1).contains(probability)
@@ -270,6 +279,12 @@ extension OpenAIDecisions {
     } else {
       fields["choice"] = question.options[best].value
       fields["confidence"] = rounded(max(0, (weights[best] * count - 1) / (count - 1)))
+    }
+    if readout == .d3 {
+      guard let confidence = reply?.confidence, (0...1).contains(confidence) else {
+        throw Failure.invalidReply
+      }
+      fields["confidence"] = rounded(confidence)
     }
     return .object(fields)
   }

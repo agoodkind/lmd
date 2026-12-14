@@ -291,7 +291,8 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | XLM-RoBERTa reranking | **WIP** |
 | Jina reranking | **WIP** |
 | Qwen3 reranking | **WIP** |
-| Clef, OpenJev and Decision 3.0 | **WIP** |
+| Decision 3.0 text scoring on Qwen3.5 | **WIP** |
+| Clef and OpenJev | **WIP** |
 
 ## 8. Embeddings and scoring
 
