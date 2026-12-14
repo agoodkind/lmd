@@ -179,12 +179,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "fece6245092d70648e7aa8d4b72c96b09f6c0905",
+        "expected_tree": "320fac5955a66ed02fbada1dd96b3fed180fa381",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "161e47b418f2fe15b1dc0bc74c225265139a99b1",
+      "expected_tree": "c1d6cfb65972111e483367e48e38041a4b7a861d",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -275,6 +275,11 @@
           "path": "SwiftLM/0018-mtp-observer.patch",
           "sha256": "66c475199e4e70c5b801f9ad0deea096e1c897ee6f801edb6fd4307c5604dcd1",
           "expected_tree": "161e47b418f2fe15b1dc0bc74c225265139a99b1"
+        },
+        {
+          "path": "SwiftLM/0019-cache-identity.patch",
+          "sha256": "12505ff5da4ee70653fb96ea9c76dd68c07c1b3c04c94466c067eeff457a651c",
+          "expected_tree": "c1d6cfb65972111e483367e48e38041a4b7a861d"
         }
       ],
       "profiles": []
