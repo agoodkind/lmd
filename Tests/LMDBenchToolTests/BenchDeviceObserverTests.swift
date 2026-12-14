@@ -105,6 +105,24 @@ final class BenchDeviceObserverTests: XCTestCase {
     expect(device.failure) == nil
   }
 
+  func testPollCompletingAfterStopCannotExtendTheLastReading() throws {
+    let stop = 1.043593209
+    let late = 1.043593417
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    var capture = DeviceCapture()
+    let first = try decoder.decode(DeviceFrame.self, from: Self.sample(0))
+    let last = try decoder.decode(DeviceFrame.self, from: Self.sample(3))
+    capture.record(first, elapsed: 0, thermal: "nominal")
+    capture.record(last, elapsed: late, thermal: "fair")
+
+    let report = DeviceReport(cell: cell, duration: stop, capture: capture)
+    expect(report.samples.map(\.elapsedSeconds)) == [0]
+    expect(report.durationSeconds) == stop
+    expect(report.summary["estimatedSystemWatts"]?.observedSeconds) == stop
+    expect(report.summary["estimatedSystemWatts"]?.timeWeightedMean) == 16
+  }
+
   func testMissingRequiredFieldsReportFailureWithoutInventingValues() async throws {
     let directory = try outputDirectory()
     let source = DeviceSampleSource(
