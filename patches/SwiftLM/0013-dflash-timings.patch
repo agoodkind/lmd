@@ -1,0 +1,85 @@
+diff --git a/Sources/DFlash/DFlashBatcher+Row.swift b/Sources/DFlash/DFlashBatcher+Row.swift
+index 19e448fd7297b959e221cea8252f4c362b3cc8d6..b165187971ac04689134dfd39a85b647a5b58704 100644
+--- a/Sources/DFlash/DFlashBatcher+Row.swift
++++ b/Sources/DFlash/DFlashBatcher+Row.swift
+@@ -220,6 +220,7 @@ extension DFlashBatcher {
+         private func publishUsage() {
+             reportUsage?(DFlashUsage(
+                 proposedTokens: proposed, acceptedTokens: accepted, verifyCycles: cycles,
++                draftMs: Double(draftNs) / 1_000_000, replayMs: Double(replayNs) / 1_000_000,
+                 verifyMs: Double(verifyNs) / 1_000_000,
+                 elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000))
+         }
+diff --git a/Sources/DFlash/DFlashRuntime.swift b/Sources/DFlash/DFlashRuntime.swift
+index 7c1d98d8e019779df9ae6d36157b20619c3565ab..59e939e4bd7b041af6c840eb7b4430a895713942 100644
+--- a/Sources/DFlash/DFlashRuntime.swift
++++ b/Sources/DFlash/DFlashRuntime.swift
+@@ -97,6 +97,8 @@ public struct DFlashUsage: Codable, Equatable, Sendable {
+     public let proposedTokens: Int
+     public let acceptedTokens: Int
+     public let verifyCycles: Int
++    public let draftMs: Double
++    public let replayMs: Double
+     public let verifyMs: Double
+     public let elapsedMs: Double
+
+@@ -104,6 +106,8 @@ public struct DFlashUsage: Codable, Equatable, Sendable {
+         case proposedTokens = "proposed_tokens"
+         case acceptedTokens = "accepted_tokens"
+         case verifyCycles = "verify_cycles"
++        case draftMs = "draft_ms"
++        case replayMs = "replay_ms"
+         case verifyMs = "verify_ms"
+         case elapsedMs = "elapsed_ms"
+     }
+@@ -560,7 +564,7 @@ public enum DFlashRuntime {
+         let firstTokenID = Int(stagedFirst.item(Int.self))
+         var stopped = stopTokenSet.contains(firstTokenID)
+         reportUsage?(DFlashUsage(
+-            proposedTokens: 0, acceptedTokens: 0, verifyCycles: 0, verifyMs: 0,
++            proposedTokens: 0, acceptedTokens: 0, verifyCycles: 0, draftMs: 0, replayMs: 0, verifyMs: 0,
+             elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000))
+         if !stopped {
+             yield(.token(
+@@ -737,7 +741,8 @@ public enum DFlashRuntime {
+             acceptedFromDraft += max(0, visible.count - 1)
+             reportUsage?(DFlashUsage(
+                 proposedTokens: proposedTokens, acceptedTokens: acceptedFromDraft,
+-                verifyCycles: cyclesCompleted, verifyMs: Double(verifyNsTotal) / 1_000_000,
++                verifyCycles: cyclesCompleted, draftMs: Double(draftNsTotal) / 1_000_000,
++                replayMs: Double(replayNsTotal) / 1_000_000, verifyMs: Double(verifyNsTotal) / 1_000_000,
+                 elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000))
+
+             // ── Emit tokens ───────────────────────────────────
+@@ -764,7 +769,8 @@ public enum DFlashRuntime {
+         let elapsedNanos = Int(DispatchTime.now().uptimeNanoseconds) - Int(startNanos)
+         reportUsage?(DFlashUsage(
+             proposedTokens: proposedTokens, acceptedTokens: acceptedFromDraft,
+-            verifyCycles: cyclesCompleted, verifyMs: Double(verifyNsTotal) / 1_000_000,
++            verifyCycles: cyclesCompleted, draftMs: Double(draftNsTotal) / 1_000_000,
++            replayMs: Double(replayNsTotal) / 1_000_000, verifyMs: Double(verifyNsTotal) / 1_000_000,
+             elapsedMs: Double(elapsedNanos) / 1_000_000))
+         let acceptanceRatio = proposedTokens > 0
+             ? Double(acceptedFromDraft) / Double(proposedTokens)
+diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
+index b7aab0140d1a3be2fdea22e6a5514aa3b9126b93..6ec10fd9e15dff1219e2d64ff617b78679c88b82 100644
+--- a/tests/SwiftLMTests/DFlash2Tests.swift
++++ b/tests/SwiftLMTests/DFlash2Tests.swift
+@@ -639,6 +639,8 @@ final class DFlash2Tests: XCTestCase {
+         XCTAssertEqual(usage.proposedTokens, 3)
+         XCTAssertEqual(usage.verifyCycles, 1)
+         XCTAssertEqual(usage.elapsedMs, summary.elapsedUs / 1000, accuracy: 1e-6)
++        XCTAssertEqual(usage.draftMs, summary.phaseTimingsUs.draft / 1000, accuracy: 1e-6)
++        XCTAssertEqual(usage.replayMs, summary.phaseTimingsUs.replay / 1000, accuracy: 1e-6)
+         XCTAssertEqual(usage.verifyMs, summary.phaseTimingsUs.verify / 1000, accuracy: 1e-6)
+         struct Usage: Decodable { let dflash: DFlashUsage? }
+         struct Chunk: Decodable { let usage: Usage }
+@@ -750,6 +752,8 @@ extension DFlash2Tests {
+         XCTAssertEqual(reported.acceptedTokens, summary.acceptedFromDraft)
+         XCTAssertEqual(reported.verifyCycles, summary.cyclesCompleted)
+         XCTAssertLessThanOrEqual(reported.acceptedTokens, reported.proposedTokens)
++        XCTAssertEqual(reported.draftMs, summary.phaseTimingsUs.draft / 1000, accuracy: 1e-6)
++        XCTAssertEqual(reported.replayMs, summary.phaseTimingsUs.replay / 1000, accuracy: 1e-6)
+         XCTAssertLessThanOrEqual(reported.verifyMs, reported.elapsedMs)
+         if expected.isEmpty {
+             XCTAssertEqual(reported.verifyCycles, 0)
