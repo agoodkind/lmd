@@ -56,6 +56,36 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
 | Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
 
+### Prompt restoration
+
+At `c4e1f2c`, the isolated broker reused 532 of 533 prompt tokens from RAM and disk at both four-bit and eight-bit affine precision. Changing the precision forced a miss. The two precisions produced different continuations. An edit reused 487 of 504 tokens.
+
+The broker ran the same 188-token prompt on a two-layer synthetic Qwen4 MoE checkpoint with 32 components per attention head. Each configuration started cold and restored 187 tokens from RAM and again after the model host restarted. All 24 replies matched in text and length at 12 generated tokens.
+
+| Attention | Active recurrent state | Saved recurrent state | Snapshot bytes |
+| --- | --- | --- | ---: |
+| FP32 | FP32 | Exact | 62,139 |
+| FP32 | BF16 | Exact | 61,918 |
+| NVFP4 | FP32 | Exact | 21,163 |
+| NVFP4 | BF16 | Exact | 20,934 |
+| NVFP4 | BF16 | INT8 | 21,057 |
+| BF16 | FP32 | Exact | 38,233 |
+| INT8 | FP32 | Exact | 27,907 |
+| INT8 | BF16 | INT8 | 27,797 |
+
+File sizes include metadata and scales. The INT8 representation increased the size of the small BF16 recurrent snapshot. The synthetic prompts test restoration and do not establish accuracy on trained checkpoints.
+
+After the binary update, the broker reused the NVFP4 snapshot that `6f6f704` wrote with BF16 recurrent state.
+
+The four-layer Qwen2 fixture used two KV heads of width 64. Both BF16 and signed INT8 restored 4,114 of 4,115 prompt tokens from RAM and after a model reload. Each edited prompt reused 3,936 of 4,109 tokens. The following counts measure writes that macOS attributed to the SwiftLM process during one request in each condition. They include all process writes.
+
+| Attention | Cold bytes | RAM hit bytes | Disk hit bytes |
+| --- | ---: | ---: | ---: |
+| BF16 | 8,724,480 | 8,462,336 | 8,445,952 |
+| INT8 | 4,595,712 | 4,513,792 | 4,530,176 |
+
+For NVFP4 with BF16 recurrent state, a 507-token prompt allowed five of the 12 requested output tokens. SwiftLM rejected a 512-token prompt because the checkpoint limits the combined sequence to 512 tokens.
+
 ### Memory measurements
 
 The isolated broker used 32-token prompt chunks and one slot. The table compares the revised estimate before loading with the highest MLX allocation across two runs on the M5 Max. Each run used a fresh model host. Values use MiB rounded to the nearest whole number.

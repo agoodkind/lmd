@@ -31,7 +31,10 @@ final class BrokerProtocolTests: XCTestCase {
       return config.chat?.swiftLMArguments(for: target.path)
     }
 
-    let flags = #""nvfp4_kv":true,"state_format":"bf16""#
+    expect(try arguments(#""kv_format":"int8""#)) == ["--int8-kv"]
+    expect(try arguments(#""kv_format":"bf16""#)) == ["--bf16-kv"]
+    expect(try arguments(#""kv_format":"fp32""#)).to(throwError())
+    let flags = #""kv_format":"nvfp4","state_format":"bf16""#
     expect(try arguments(flags)) == ["--nvfp4-kv", "--state-format", "bf16"]
     expect(try arguments(#""state_format":"fp32""#)) == ["--state-format", "fp32"]
     expect(try arguments(#""state_format":"int8""#)).to(throwError())

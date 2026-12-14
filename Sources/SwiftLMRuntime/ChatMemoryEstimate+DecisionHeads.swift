@@ -114,7 +114,7 @@ extension ChatMemoryEstimate {
     guard options.speculation == nil, options.draftModel == nil, options.adapter == nil,
       !options.turboKV, !options.streamExperts,
       options.kvBits == nil, options.recurrentSnapshot != .int8,
-      options.stateFormat != .bf16, !options.nvfp4KV,
+      options.stateFormat != .bf16, options.kvFormat == nil,
       options.prefillBackend == nil || options.prefillBackend == .mlx
     else {
       throw EstimationError.invalid("Use decision models without generation options or adapters.")

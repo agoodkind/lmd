@@ -205,11 +205,13 @@ For ordinary decoding or DFlash2, use `--prompt-cache-entries` to limit prefixes
 
 For affine disk reuse, choose a text model that initializes every layer with affine storage.
 
-For Qwen4 MoE text generation with ordinary decoding or DFlash2, use `--nvfp4-kv` to compress attention keys and values. The model keeps the sparse index at its original precision. Select `--language-only` for a vision checkpoint. Omit other attention compression, preemption, Core ML and SpecPrefill.
+For Qwen2, Qwen3, Qwen3.5 or Qwen4 MoE text models with full attention, use `--kv-format bf16` or `--kv-format int8`. INT8 uses a separate scale for each key and value vector. Qwen4 MoE also supports `--kv-format nvfp4` and keeps the sparse index at its original precision.
+
+Use ordinary decoding or Qwen4 DFlash2 with these formats. Select `--language-only` for a vision checkpoint. Omit other attention compression, preemption, Core ML and SpecPrefill. The context limit applies to the combined prompt and reply.
 
 For Qwen3.5 and Qwen4 MoE models with recurrent layers, use `--state-format bf16` to store active recurrent state at half the default FP32 size. The model still computes each state update in FP32. Use MLX prefill and omit separate drafts except for DFlash2.
 
-To compress recurrent state on disk, set a positive disk quota and add `--recurrent-snapshot int8`. This option works with native attention and Qwen4 NVFP4. Use `--recurrent-snapshot exact` or omit the option to save the active precision.
+To compress recurrent state on disk, set a positive disk quota and add `--recurrent-snapshot int8`. Use native attention or `--kv-format`. For a vision checkpoint with ordinary decoding, select `--language-only`. Use `--recurrent-snapshot exact` or omit the option to save the active precision.
 
 For DFlash2, set `--context-length` when estimating memory. The `prompt_snapshot_bytes` estimate covers the saved target state and the layer outputs the draft uses. The `history_snapshot_bytes` estimate adds space for earlier recurrent checkpoints and the latest complete reply page. Both estimates scale with `--prompt-cache-entries`. Active generation caches scale with `--parallel`. LMD omits both snapshot estimates when it lacks a token count.
 

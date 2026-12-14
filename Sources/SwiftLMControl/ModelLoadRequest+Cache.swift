@@ -28,7 +28,7 @@ extension ModelLoadRequest {
           kind: .invalidRequest, message: "Use BF16 state with MLX and omit separate drafts.")
       }
     }
-    if options.nvfp4KV {
+    if options.kvFormat != nil {
       guard options.kvBits == nil, !options.turboKV, !options.preemption,
         options.speculation == nil || options.speculation == .dflash2,
         options.draftModel == nil || options.speculation == .dflash2,
@@ -37,7 +37,8 @@ extension ModelLoadRequest {
           || options.speculation == .dflash2
       else {
         throw BrokerError(
-          kind: .invalidRequest, message: "Use NVFP4 with Qwen4 MoE text or DFlash2.")
+          kind: .invalidRequest,
+          message: "Select one attention format with MLX text decoding or Qwen4 DFlash2.")
       }
     }
     if options.recurrentSnapshot == .int8 {

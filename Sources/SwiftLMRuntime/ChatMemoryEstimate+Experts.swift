@@ -66,7 +66,7 @@ extension ChatMemoryEstimate {
       bits: bits,
       bounded: false,
       dflash: nil,
-      stateFormat: options.stateFormat)
+      options: options)
     guard let snapshots = try costs.retainedBytes(entries: options.promptCacheEntries ?? 1) else {
       throw EstimationError.invalid("Missing Qwen4 expert prompt reservation.")
     }

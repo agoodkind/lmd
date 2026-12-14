@@ -122,7 +122,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       bounded: contextLength != nil && !dflash && !sparse,
       dflash: dflash ? draft : nil,
       gguf: gguf,
-      stateFormat: options?.stateFormat)
+      options: options)
     let costs = try targetCosts.includingHistory(target, tokens: tokens, bits: bits)
     let extra =
       try sparse
@@ -242,12 +242,14 @@ extension ChatMemoryEstimate {
       bounded: Bool,
       dflash: Model?,
       gguf: GGUFWorkspace? = nil,
-      stateFormat: ChatLoadOptions.StateFormat? = nil
+      options: ChatLoadOptions? = nil
     ) throws -> Costs {
       let bytes = try elementBytes(gguf: gguf)
-      let layout = try cacheLayout(bytes: bytes, stateFormat: stateFormat)
-      let rows = try bounded && !isQwen4 ? tokens : cacheRows(tokens, bits: bits)
-      let pair = try keyValuePair(bytes: bytes, bits: bits)
+      var layout = try cacheLayout(bytes: bytes, stateFormat: options?.stateFormat)
+      layout.kvFormat = options?.kvFormat
+      let rotating = bounded && !isQwen4 && layout.kvFormat == nil
+      let rows = try rotating ? tokens : cacheRows(tokens, bits: bits)
+      let pair = try keyValuePair(bytes: bytes, bits: bits, format: layout.kvFormat)
       let cache = try sum(layout.fixed, product(rows, layout.attention, sum(pair, layout.index)))
       guard tokens > 0 else { return Costs(cache: cache, prefill: 0, decode: 0) }
       let chunk = min(step, tokens)
@@ -260,7 +262,7 @@ extension ChatMemoryEstimate {
       var capture: Int64 = 0
       var replay: Int64 = 0
       var snapshots: SnapshotCosts?
-      if dflash == nil, isQwen4 || (isQwen35 && layout.fixed > 0) {
+      if dflash == nil, isQwen4 || (isQwen35 && layout.fixed > 0) || layout.kvFormat != nil {
         let line = try product(layout.attention, sum(pair, layout.index))
         snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
       }
@@ -286,9 +288,15 @@ extension ChatMemoryEstimate {
         snapshots: snapshots)
     }
 
-    func keyValuePair(bytes: Int64, bits: Int) throws -> Int64 {
+    func keyValuePair(
+      bytes: Int64, bits: Int, format: ChatLoadOptions.KVFormat? = nil
+    ) throws -> Int64 {
       let elements = try product(Limits.pair, heads, dimension)
-      if isQwen4, bits == Limits.fourBits {
+      switch format {
+      case .bf16: return try product(elements, Limits.halfBytes)
+      case .int8: return try sum(elements, product(Limits.pair, heads, Limits.floatBytes))
+      case nil: break
+      case .nvfp4:
         // NVFP4 stores two values per byte and one E4M3 scale per 16 values.
         return try sum(elements / Limits.pair, elements / Limits.nvGroup)
       }
@@ -399,8 +407,12 @@ extension ChatMemoryEstimate {
     }
 
     private func packedWorkspace(
-      length: Int64, history: Int64, bytes: Int64, bits: Int
+      length: Int64, history: Int64, bytes: Int64, bits: Int, format: ChatLoadOptions.KVFormat?
     ) throws -> Int64 {
+      if format == .bf16 || format == .int8 {
+        let precision = format == .int8 ? Limits.floatBytes : bytes
+        return try product(Limits.pair, heads, dimension, history, precision)
+      }
       guard Limits.affineBits.contains(bits) else { return 0 }
       // MLX dequantizes a full K/V pair for fused prefill. Short final chunks and
       // other head widths use quantized matmul and materialize attention scores.
@@ -422,7 +434,7 @@ extension ChatMemoryEstimate {
       let fullWidth = try product(sum(queryHeads, product(Limits.pair, heads)), dimension)
       let width = max(layout.linearWidth, layout.attention > 0 ? fullWidth : 0)
       let temporary = try packedWorkspace(
-        length: length, history: history, bytes: bytes, bits: bits)
+        length: length, history: history, bytes: bytes, bits: bits, format: layout.kvFormat)
       let projections = try sum(product(length, width, bytes), max(temporary, layout.stateCast))
       let outputBytes = gguf?.float32Output == true ? Limits.floatBytes : bytes
       let logits = try sum(product(length, vocabSize, outputBytes), gguf?.outputCasts ?? 0)

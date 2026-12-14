@@ -59,6 +59,7 @@ extension ChatMemoryEstimate {
     let fixed: Int64
     var linearWidth: Int64 = 0
     var stateCast: Int64 = 0
+    var kvFormat: ChatLoadOptions.KVFormat?
   }
 
   static func reservationLength(_ requested: Int?, maximum: Int?, preemption: Bool) throws -> Int? {
@@ -132,6 +133,13 @@ extension ChatMemoryEstimate {
 
     func includingHistory(_ model: Model, tokens: Int64, bits: Int) throws -> Costs {
       guard ["llama", "qwen2", "qwen3"].contains(model.modelType) else { return self }
+      if let snapshots {
+        return try Costs(
+          cache: cache,
+          prefill: sum(prefill, cache),
+          decode: sum(decode, cache),
+          snapshots: snapshots)
+      }
       if Limits.affineBits.contains(bits), tokens > 1 {
         // The allocated row count includes growth padding. Each saved row uses the
         // same packed keys, values, scales and biases as the active affine cache.
