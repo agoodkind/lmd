@@ -264,6 +264,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Pixtral and Mistral 3 | Merged |
 | LFM2-VL and LFM3-VL | Merged |
 | GLM-OCR | Merged |
+| GLM-OCR image capability detection in the broker catalog | **WIP** |
 | Muse Glimmer | Merged |
 | Inkling2 and Inkling2 Loop | Merged |
 | Granite Docling | Merged |
