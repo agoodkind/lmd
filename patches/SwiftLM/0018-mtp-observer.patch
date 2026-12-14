@@ -1,0 +1,267 @@
+diff --git a/Sources/SwiftLM/GenerationTimings.swift b/Sources/SwiftLM/GenerationTimings.swift
+index 762a78111fab10e164e1a245621ba2c6b7a297b8..07441d8b0a5f5fa0db0bf24a2600863e31674223 100644
+--- a/Sources/SwiftLM/GenerationTimings.swift
++++ b/Sources/SwiftLM/GenerationTimings.swift
+@@ -46,10 +46,12 @@ extension GenerationSlot {
+     func timings(prompt: Int, generated: Int, info: GenerateCompletionInfo? = nil) -> GenerationTimings {
+         let first = textCounts.firstEmission
+         let draft = dflashUsage
++        // Client stops use the last consumed fragment. Final usage excludes the model's stop token.
++        let mtp = textCounts.drafts(generated: generated, finished: info != nil)
+         return GenerationTimings(
+             prompt: prompt, cached: cachedPromptTokens, generated: generated,
+             elapsed: textCounts.started.duration(to: .now), first: first,
+-            proposed: draft?.proposedTokens ?? info?.proposedDraftTokens,
+-            accepted: draft?.acceptedTokens ?? info?.acceptedDraftTokens)
++            proposed: draft?.proposedTokens ?? mtp?.proposed ?? info?.proposedDraftTokens,
++            accepted: draft?.acceptedTokens ?? mtp?.accepted ?? info?.acceptedDraftTokens)
+     }
+ }
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 907078f9a5aef59281929d28263daa9f4b9a74d5..1592fb01ff434068ade9024141501c15a81aec4f 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -5108,15 +5108,12 @@ func handleChatStreaming(
+                                         id: streamId, created: streamCreated))
+                 }
+             }
++            let timings = slot.timings(prompt: promptTokenCount, generated: completionTokenCount)
+             cont.yield(sseChunk(modelId: modelId, reasoningContent: nil, content: nil,
+                                 finishReason: hasToolCalls ? "tool_calls" : "stop",
+-                                id: streamId, created: streamCreated))
+-            // Stopping here means `.info` never arrives, so usage is the chunk
+-            // count: a slight undercount if the decoder buffered any tokens.
+-
+-
++                                timings: timings, id: streamId, created: streamCreated))
+             if includeUsage {
+-                cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: slot.timings(prompt: promptTokenCount, generated: completionTokenCount), dflash: slot.dflashUsage, reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
++                cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: slot.dflashUsage, reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
+             }
+             stopped = true
+         }
+diff --git a/Sources/SwiftLM/TextChunkUsage.swift b/Sources/SwiftLM/TextChunkUsage.swift
+index ac1aedc8280039ff3ee3265e0f3c957bad0124fa..e4a757e3665408e2835dcf0b050ebcc410be36a4 100644
+--- a/Sources/SwiftLM/TextChunkUsage.swift
++++ b/Sources/SwiftLM/TextChunkUsage.swift
+@@ -12,14 +12,34 @@ import os
+ /// The producer can decode ahead of the HTTP consumer. Pair each text fragment
+ /// with the token counts it had when the decoder emitted it.
+ final class TextChunkUsage: Sendable {
++    struct Drafts: Sendable {
++        let proposed: Int
++        let accepted: Int
++    }
++
+     struct Counts: Sendable {
+         let generated: Int
+         let reasoning: Int
++        let drafts: Drafts?
++    }
++
++    private struct Round {
++        let totals: SpeculativeDecodingTelemetry
++        let acceptedBefore: Int
++
++        func drafts(through generated: Int) -> Drafts {
++            // Each round emits accepted drafts before the target's correction or bonus.
++            let emitted = max(0, generated - totals.emittedTokenCount)
++            let accepted = min(totals.acceptedDraftTokenCount, acceptedBefore + emitted)
++            return Drafts(proposed: totals.draftTokenCount, accepted: accepted)
++        }
+     }
+
+     private struct State {
+         var pending = ArraySlice<Counts>()
+         var first: (elapsed: Duration, generated: Int)?
++        var verified: Round?
++        var consumed: Drafts?
+     }
+
+     let started = ContinuousClock.now
+@@ -27,6 +47,12 @@ final class TextChunkUsage: Sendable {
+
+     var firstEmission: (elapsed: Duration, generated: Int)? { state.withLock { $0.first } }
+
++    func drafts(generated: Int, finished: Bool) -> Drafts? {
++        state.withLock {
++            finished ? $0.verified?.drafts(through: generated) : $0.consumed
++        }
++    }
++
+     func emitted(generated: Int) {
+         state.withLock {
+             if $0.first == nil { $0.first = (started.duration(to: .now), generated) }
+@@ -34,15 +60,27 @@ final class TextChunkUsage: Sendable {
+     }
+
+     func observer(reasoning: ReasoningTokenCounter? = nil) -> TextTokenProgress {
+-        TextTokenProgress(reasoning: reasoning) { [self] generated, reasoning in
++        var progress = TextTokenProgress(reasoning: reasoning) { [self] generated, reasoning in
+             state.withLock {
+                 if $0.first == nil { $0.first = (started.duration(to: .now), generated) }
+-                $0.pending.append(Counts(generated: generated, reasoning: reasoning))
++                let drafts = $0.verified?.drafts(through: generated)
++                $0.pending.append(Counts(generated: generated, reasoning: reasoning, drafts: drafts))
+             }
+         }
++        progress.didVerifyMTPRound = { [self] telemetry in
++            state.withLock {
++                let previous = $0.verified?.totals.acceptedDraftTokenCount ?? 0
++                $0.verified = Round(totals: telemetry, acceptedBefore: previous)
++            }
++        }
++        return progress
+     }
+
+     func next() -> Counts? {
+-        state.withLock { $0.pending.popFirst() }
++        state.withLock {
++            let counts = $0.pending.popFirst()
++            $0.consumed = counts?.drafts
++            return counts
++        }
+     }
+ }
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index c378edee83a337b629f5fc55bd2b30102416afda..cf6a328dc297eda5bba1c6c49d4fb7656aa87fdc 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -284,7 +284,10 @@ final class NativeMTPTests: XCTestCase {
+     }
+
+     private struct LimitEvent: Decodable {
+-        struct Usage: Decodable { let prompt_tokens, completion_tokens, total_tokens: Int }
++        struct Usage: Decodable {
++            let prompt_tokens, completion_tokens, total_tokens: Int
++            let timings: Reply.Timing?
++        }
+         struct Failure: Decodable { let code: String }
+         struct Choice: Decodable { let finish_reason: String? }
+         let choices: [Choice]?
+@@ -306,7 +309,7 @@ final class NativeMTPTests: XCTestCase {
+         let slots = AsyncSemaphore(limit: 1)
+         let stats = ServerStats()
+         for mode in ["--mtp", "--stream-experts"] {
+-            for remaining in [0, 1, 2, 3, 7] {
++            for (remaining, stopping) in [(0, false), (1, false), (2, false), (3, false), (7, false), (7, true)] {
+                 let command = try MLXServer.parse(options + [mode, "--ctx-size", String(prompt + remaining)])
+                 let config = await command.serverConfig(loadedAsVision: false, mtpDrafter: command.mtp ? head : nil)
+                 for chat in [false, true] {
+@@ -315,8 +318,9 @@ final class NativeMTPTests: XCTestCase {
+                         let input = chat
+                             ? #""messages":[{"role":"user","content":"A"}],"max_completion_tokens":5"#
+                             : #""prompt":"A","max_tokens":5"#
++                        let stop = stopping ? #","stop":["AA"]"# : ""
+                         let body = Data("""
+-                            {\(input),"temperature":0,"stream":\(streaming),"stream_options":{"include_usage":true}}
++                            {\(input)\(stop),"temperature":0,"stream":\(streaming),"stream_options":{"include_usage":true}}
+                             """.utf8)
+                         let request = Request(
+                             head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: path),
+@@ -353,14 +357,23 @@ final class NativeMTPTests: XCTestCase {
+                         } else {
+                             events = [try decoder.decode(LimitEvent.self, from: data)]
+                         }
+-                        XCTAssertEqual(events.compactMap { $0.choices?.first?.finish_reason }, ["length"])
++                        let finishes = events.filter { $0.choices?.first?.finish_reason != nil }
++                        XCTAssertEqual(finishes.compactMap { $0.choices?.first?.finish_reason }, [stopping ? "stop" : "length"])
+                         let usage = try XCTUnwrap(events.compactMap(\.usage).last)
++                        let generated = stopping ? 2 : min(5, remaining)
+                         XCTAssertEqual(usage.prompt_tokens, prompt)
+-                        XCTAssertEqual(usage.completion_tokens, min(5, remaining))
+-                        XCTAssertEqual(usage.total_tokens, prompt + min(5, remaining))
+-                        if command.mtp {
+-                            let timing = try XCTUnwrap(events.compactMap(\.timings).last)
+-                            XCTAssertEqual(timing.draft_n ?? 0, (min(5, remaining) - 1) / 2)
++                        XCTAssertEqual(usage.completion_tokens, generated)
++                        XCTAssertEqual(usage.total_tokens, prompt + generated)
++                        // The first proposal supplies the second A. A two-token limit
++                        // instead leaves room only for a target step after prefill.
++                        let drafts = stopping ? 1 : (generated - 1) / 2
++                        let expected: Int? = command.mtp && drafts > 0 ? drafts : nil
++                        let timings = events.filter { $0.usage != nil || $0.choices?.first?.finish_reason != nil }
++                        for event in timings {
++                            let timing = try XCTUnwrap(event.timings ?? event.usage?.timings)
++                            XCTAssertEqual(timing.predicted_n, generated)
++                            XCTAssertEqual(timing.draft_n, expected)
++                            XCTAssertEqual(timing.draft_n_accepted, expected)
+                         }
+                     }
+                 }
+@@ -368,6 +381,75 @@ final class NativeMTPTests: XCTestCase {
+         }
+     }
+
++    func testBufferedJSONStopReportsOnlyTheConsumedVerificationRounds() async throws {
++        // A correction follows the only accepted draft.
++        try await assertBufferedStop(accepted: 1, generated: 3)
++        // The client stops after the first of three accepted drafts.
++        try await assertBufferedStop(accepted: 3, generated: 2)
++    }
++
++    private func assertBufferedStop(accepted: Int, generated: Int) async throws {
++        let slots = AsyncSemaphore(limit: 1)
++        await slots.wait()
++        let slot = GenerationSlot(semaphore: slots)
++        var progress = slot.textCounts.observer()
++        let verified = try XCTUnwrap(progress.didVerifyMTPRound)
++        let (stream, output) = AsyncStream<Generation>.makeStream()
++        progress.record(1)
++        verified(.init(roundCount: 1, draftTokenCount: 3, acceptedDraftTokenCount: accepted, emittedTokenCount: 1))
++        for token in 2...generated { progress.record(token) }
++        progress.willEmitText()
++        output.yield(.chunk("{}STOP", tokenId: generated))
++        // The producer verifies a later round before HTTP consumes the first fragment.
++        let boundary = accepted + 2
++        for token in (generated + 1)..<(boundary + 1) { progress.record(token) }
++        verified(.init(roundCount: 2, draftTokenCount: 6, acceptedDraftTokenCount: accepted + 2,
++                       emittedTokenCount: boundary))
++        progress.record(boundary + 1)
++        progress.willEmitText()
++        output.yield(.chunk("later", tokenId: boundary + 1))
++        output.finish()
++
++        let stats = ServerStats()
++        await stats.requestStarted()
++        let response = handleChatStreaming(
++            startGeneration: { (stream, nil) }, modelId: "test", stopSequences: ["STOP"],
++            includeUsage: true, promptTokenCount: 11, jsonMode: true, tokenEcho: false,
++            slot: slot, stats: stats, genStart: Date(), prefillStart: Date(), emitPrefillProgress: false)
++        let sink = OSAllocatedUnfairLock(initialState: Data())
++        try await response.body.write(Collect(sink: sink))
++        let lines = String(decoding: sink.withLock { $0 }, as: UTF8.self).split(whereSeparator: \.isNewline)
++        let events = try lines.filter { $0.hasPrefix("data: {") }.map {
++            try JSONDecoder().decode(LimitEvent.self, from: Data($0.dropFirst(6).utf8))
++        }
++        let finish = try XCTUnwrap(events.first { $0.choices?.first?.finish_reason == "stop" })
++        let usage = try XCTUnwrap(events.first { $0.usage != nil })
++        XCTAssertEqual(usage.usage?.completion_tokens, generated)
++        for timing in [finish.timings, usage.usage?.timings] {
++            XCTAssertEqual(timing?.predicted_n, generated)
++            XCTAssertEqual(timing?.draft_n, 3)
++            XCTAssertEqual(timing?.draft_n_accepted, 1)
++        }
++    }
++
++    func testModelStopExcludesTheStopTokenAndUnemittedDrafts() async throws {
++        let slots = AsyncSemaphore(limit: 1)
++        await slots.wait()
++        let slot = GenerationSlot(semaphore: slots)
++        let verified = try XCTUnwrap(slot.textCounts.observer().didVerifyMTPRound)
++        verified(.init(roundCount: 1, draftTokenCount: 3, acceptedDraftTokenCount: 1, emittedTokenCount: 1))
++        verified(.init(roundCount: 2, draftTokenCount: 6, acceptedDraftTokenCount: 4, emittedTokenCount: 3))
++        // The target accepted three more drafts. The second one ends generation.
++        let info = GenerateCompletionInfo(
++            promptTokenCount: 11, generationTokenCount: 4, promptTime: 0, generationTime: 0,
++            proposedDraftTokens: 6, acceptedDraftTokens: 4)
++        let timings = slot.timings(prompt: 11, generated: info.generationTokenCount, info: info)
++        let result = try JSONDecoder().decode(Reply.Timing.self, from: JSONEncoder().encode(timings))
++        XCTAssertEqual(result.predicted_n, 4)
++        XCTAssertEqual(result.draft_n, 6)
++        XCTAssertEqual(result.draft_n_accepted, 2)
++    }
++
+     func testMTPRejectsIncompatibleGenerationModes() throws {
+         for flags in [["--preemption"], ["--turbo-kv"], ["--stream-experts"], ["--thinking-budget", "6"]] {
+             XCTAssertThrowsError(try MLXServer.parse(["--model", "target", "--mtp"] + flags)) { error in

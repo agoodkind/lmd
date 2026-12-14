@@ -1,0 +1,42 @@
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index bf81237b6935314d042660c420ae7681078dea65..af44a94b10063abaa58a98a3cc4969fe2fe5d0d5 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -151,6 +151,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+
+     public var promptPrefillTime: TimeInterval = 0.0
+     private var telemetry = SpeculativeDecodingTelemetry()
++    private let didVerifyRound: (@Sendable (SpeculativeDecodingTelemetry) -> Void)?
+     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
+         telemetry.roundCount > 0 ? telemetry : nil
+     }
+@@ -249,6 +250,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         self.y = input.text
+         self.mainModel = mainModel
+         self.drafter = drafter
++        self.didVerifyRound = parameters.textProgress?.didVerifyMTPRound
+
+         self.mainCacheStorage = mainCacheStorage
+         self.mainState = mainState
+@@ -814,6 +816,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             targetVerified: numDraft + 1,
+             draftModelCalls: 1
+         )
++        didVerifyRound?(telemetry)
+
+         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+             var currentDrafterState = drafterState
+diff --git a/Libraries/MLXLMCommon/TokenLoopHandler.swift b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+index 6cea82f3c44d158f44b10ebb13c93a26ad6bbb24..070030c25236ba26b596ce39bc7413c59013814f 100644
+--- a/Libraries/MLXLMCommon/TokenLoopHandler.swift
++++ b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+@@ -71,6 +71,9 @@ extension TokenLoopHandler {
+
+ /// Counts accepted tokens even when a decoder buffers text or emits several fragments at once.
+ public struct TextTokenProgress: Sendable {
++    /// The target verifies an entire round before the decoder emits any of its text.
++    public var didVerifyMTPRound: (@Sendable (SpeculativeDecodingTelemetry) -> Void)?
++
+     private var generated = 0
+     private var reasoning: ReasoningTokenCounter?
+     private let publish: @Sendable (Int, Int) -> Void
