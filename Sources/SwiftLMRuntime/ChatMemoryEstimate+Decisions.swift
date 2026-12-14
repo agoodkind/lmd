@@ -110,7 +110,7 @@ extension ChatMemoryEstimate {
 
   // Metal keeps inputs and sibling buffers alive until the command completes. Each
   // synchronous attention query window ends one such interval in the D3 forward pass.
-  private struct DecisionWorkspace {
+  struct DecisionWorkspace {
     let model: Model
     let hidden: Int64
     let queries: Int64
