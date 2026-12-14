@@ -234,6 +234,9 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
     for (key, value) in variant.requestedSampling {
       body[key] = value
     }
+    if variant.promptCache == .cold, reference == nil {
+      body["cache_salt"] = .string(UUID().uuidString)
+    }
     if let endToken = variant.endToken {
       body["ignore_eos"] = .bool(endToken == .ignore)
     }
@@ -245,6 +248,9 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
     request.httpBody = try JSONEncoder().encode(body)
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    if reference == .omlx, variant.promptCache == .cold {
+      request.setValue("off", forHTTPHeaderField: "X-oMLX-Cache-Store")
+    }
     return request
   }
 
@@ -256,6 +262,7 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
     let load = lock.withLock { loadedModels[model.id] }
     var stream = BenchChatStream(
       endToken: variant.endToken,
+      coldPromptCache: variant.promptCache == .cold,
       reference: reference.map { ($0, model.id) },
       loadTimeSeconds: load?.seconds,
       loadConfig: load?.config,
@@ -297,7 +304,11 @@ public final class BrokerBenchBackend: MeasuredBenchBackend, @unchecked Sendable
     }
   }
 
-  // MARK: - Errors
+}
+
+// MARK: - Errors
+
+extension BrokerBenchBackend {
 
   public enum BrokerError: Error, CustomStringConvertible {
     case badURL

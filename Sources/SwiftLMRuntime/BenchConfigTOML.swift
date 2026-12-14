@@ -273,7 +273,8 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
       maxInputBytes: optionalInt(tbl, "max_input_bytes") ?? BenchVariant.defaultMaxInputBytes,
       maxTokens: optionalInt(tbl, "max_tokens") ?? BenchVariant.defaultMaxTokens,
       thinking: optionalBool(tbl, "thinking") ?? false,
-      endToken: try endTokenPolicy(tbl),
+      endToken: try policy(tbl, "ignore_eos", enabled: .ignore, disabled: .stop),
+      promptCache: try policy(tbl, "cold_prompt_cache", enabled: .cold, disabled: .reuse),
       temperature: try number(tbl, "temperature"),
       topP: try number(tbl, "top_p"),
       topK: try integer(tbl, "top_k"),
@@ -319,13 +320,14 @@ private func number(_ table: [String: TOMLValue], _ key: String) throws -> Doubl
   return result
 }
 
-private func endTokenPolicy(_ table: [String: TOMLValue]) throws -> BenchVariant.EndToken? {
-  guard let value = table["ignore_eos"] else { return nil }
-  guard case .bool(let ignore) = value else {
-    throw BenchConfigTOMLError.typeMismatch(
-      key: "ignore_eos", expected: "bool", got: value.typeName)
+private func policy<Value>(
+  _ table: [String: TOMLValue], _ key: String, enabled: Value, disabled: Value
+) throws -> Value? {
+  guard let value = table[key] else { return nil }
+  guard case .bool(let result) = value else {
+    throw BenchConfigTOMLError.typeMismatch(key: key, expected: "bool", got: value.typeName)
   }
-  return ignore ? .ignore : .stop
+  return result ? enabled : disabled
 }
 
 private func requireString(_ tbl: [String: TOMLValue], _ key: String) throws -> String {

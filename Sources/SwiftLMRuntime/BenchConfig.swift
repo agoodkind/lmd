@@ -56,6 +56,22 @@ public struct BenchVariant: Sendable, Equatable, Codable {
   /// Enable SwiftLM's `--thinking` flag for this variant.
   public let thinking: Bool
   public let endToken: EndToken?
+  public let promptCache: PromptCache?
+
+  public enum PromptCache: Codable, Sendable {
+    case cold
+    case reuse
+
+    public init(from decoder: Decoder) throws {
+      self = try decoder.singleValueContainer().decode(Bool.self) ? .cold : .reuse
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var value = encoder.singleValueContainer()
+      try value.encode(self == .cold)
+    }
+  }
+
   public let temperature: Double?
   public let topP: Double?
   public let topK: Int?
@@ -64,6 +80,7 @@ public struct BenchVariant: Sendable, Equatable, Codable {
   enum CodingKeys: String, CodingKey {
     case name, promptGlob, maxInputBytes, maxTokens, thinking, temperature, topP, topK, seed
     case endToken = "ignoreEos"
+    case promptCache = "coldPromptCache"
   }
 
   public init(from decoder: Decoder) throws {
@@ -76,6 +93,7 @@ public struct BenchVariant: Sendable, Equatable, Codable {
       maxTokens: fields.decodeIfPresent(Int.self, forKey: .maxTokens) ?? Self.defaultMaxTokens,
       thinking: fields.decodeIfPresent(Bool.self, forKey: .thinking) ?? false,
       endToken: fields.decodeIfPresent(EndToken.self, forKey: .endToken),
+      promptCache: fields.decodeIfPresent(PromptCache.self, forKey: .promptCache),
       temperature: fields.decodeIfPresent(Double.self, forKey: .temperature),
       topP: fields.decodeIfPresent(Double.self, forKey: .topP),
       topK: fields.decodeIfPresent(Int.self, forKey: .topK),
@@ -90,6 +108,7 @@ public struct BenchVariant: Sendable, Equatable, Codable {
     maxTokens: Int = BenchVariant.defaultMaxTokens,
     thinking: Bool = false,
     endToken: EndToken? = nil,
+    promptCache: PromptCache? = nil,
     temperature: Double? = nil,
     topP: Double? = nil,
     topK: Int? = nil,
@@ -101,6 +120,7 @@ public struct BenchVariant: Sendable, Equatable, Codable {
     self.maxTokens = maxTokens
     self.thinking = thinking
     self.endToken = endToken
+    self.promptCache = promptCache
     self.temperature = temperature
     self.topP = topP
     self.topK = topK
@@ -285,15 +305,16 @@ public struct BenchCell: Sendable, Equatable, Encodable {
 
   /// Explicit end-token policies keep separate results for the same prompt.
   public func resultPath(under resultsDir: String) -> String {
+    let root = variant.promptCache == .cold ? "\(resultsDir)/cold" : resultsDir
     let modelSlug = BenchCell.sanitize(model.id)
     let stem = (promptFilename as NSString).deletingPathExtension
     if let endToken = variant.endToken {
       let name = BenchCell.sanitize(variant.name)
       let cap = model.maxTokensOverride ?? variant.maxTokens
       let directory = "\(name)-ignore_eos-\(endToken == .ignore)-\(cap)"
-      return "\(resultsDir)/\(modelSlug)/\(directory)/\(stem).json"
+      return "\(root)/\(modelSlug)/\(directory)/\(stem).json"
     }
-    return "\(resultsDir)/\(modelSlug)/\(stem).json"
+    return "\(root)/\(modelSlug)/\(stem).json"
   }
 
   /// Convert a model id (which may contain `/`) into a filesystem-safe slug.
