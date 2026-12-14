@@ -186,6 +186,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | General model weight conversion | **WIP** |
 | Quantized checkpoint quality comparisons | **WIP** |
 | SSD expert streaming | **WIP** |
+| Bounded expert cache for stacked Qwen4 MoE safetensors | **WIP** |
+| Expert read counts, cache hits and evictions | **WIP** |
 | On-demand embedding row loading and caching | **WIP** |
 | LoRA inference and adapter-specific cache isolation | **WIP** |
 
@@ -524,6 +526,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd status` | Inspect loaded models and memory | Merged |
 | `lmd load` | Load or estimate a model | Merged |
 | `lmd load --preemption` | Allow higher-priority requests to interrupt batched generation | **WIP** |
+| `lmd load --stream-experts` | Read selected Qwen4 expert weights from SSD | **WIP** |
 | `lmd unload` | Unload models | Merged |
 | `lmd pull` | Download models | Merged |
 | `lmd rm` | Delete local models | Merged |

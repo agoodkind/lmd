@@ -1,0 +1,1042 @@
+diff --git a/Libraries/MLXLMCommon/ModelConfiguration.swift b/Libraries/MLXLMCommon/ModelConfiguration.swift
+index b75925aa3da67d2bcdb88160e70345992a73cdbd..56e00eb8b8a4816a6cc1891f5e0085f2ad14c73f 100644
+--- a/Libraries/MLXLMCommon/ModelConfiguration.swift
++++ b/Libraries/MLXLMCommon/ModelConfiguration.swift
+@@ -52,6 +52,7 @@ public struct ModelConfiguration: Sendable {
+
+     /// Request memory-mapped lazy weight loading when streaming experts from SSD.
+     public var lazyLoad: Bool = false
++    public var streamExperts: Bool = false
+
+     /// A display-friendly name for the model.
+     ///
+@@ -241,7 +242,8 @@ public struct ModelConfiguration: Sendable {
+             messageGenerator: messageGenerator,
+             generationConfig: generationConfig,
+             weightFileSelection: weightFileSelection,
+-            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage)
++            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage,
++            streamExperts: streamExperts)
+     }
+
+     /// Validated, canonical repository-relative model directory.
+@@ -298,6 +300,7 @@ extension ModelConfiguration: Equatable {
+             && lhs.excludedComponents == rhs.excludedComponents
+             && lhs.generationConfig == rhs.generationConfig
+             && lhs.embeddingStorage == rhs.embeddingStorage
++            && lhs.streamExperts == rhs.streamExperts
+             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
+     }
+
+diff --git a/Libraries/MLXLMCommon/Downloader.swift b/Libraries/MLXLMCommon/Downloader.swift
+index 9c73c4efc3aecd92934b1a3698c6bfc9b060b49f..6d5e251e9a0a4c023b9fd10494188f08460f27cb 100644
+--- a/Libraries/MLXLMCommon/Downloader.swift
++++ b/Libraries/MLXLMCommon/Downloader.swift
+@@ -93,6 +93,7 @@ public struct ResolvedModelConfiguration: Sendable {
+
+     /// Storage for supported frozen, lookup-only embedding tables.
+     public var embeddingStorage: EmbeddingStoragePolicy
++    public var streamExperts: Bool
+
+     public init(
+         modelDirectory: URL,
+@@ -108,7 +109,8 @@ public struct ResolvedModelConfiguration: Sendable {
+         generationConfig: GenerationConfigFile? = nil,
+         weightFileSelection: WeightFileSelection = .automatic,
+         excludedComponents: Set<ModelComponent> = [],
+-        embeddingStorage: EmbeddingStoragePolicy = .automatic
++        embeddingStorage: EmbeddingStoragePolicy = .automatic,
++        streamExperts: Bool = false
+     ) {
+         self.modelDirectory = modelDirectory
+         self.tokenizerDirectory = tokenizerDirectory
+@@ -124,6 +126,7 @@ public struct ResolvedModelConfiguration: Sendable {
+         self.weightFileSelection = weightFileSelection
+         self.excludedComponents = excludedComponents
+         self.embeddingStorage = embeddingStorage
++        self.streamExperts = streamExperts
+     }
+ }
+
+diff --git a/Libraries/MLXLMCommon/ModelContainer.swift b/Libraries/MLXLMCommon/ModelContainer.swift
+index 0c97048df9c7f376c772ee1c76be8e6a33960a81..ca28b521eeb72f70a29af3f5027eca83b00b9c07 100644
+--- a/Libraries/MLXLMCommon/ModelContainer.swift
++++ b/Libraries/MLXLMCommon/ModelContainer.swift
+@@ -307,6 +307,9 @@ public final class ModelContainer: ModelMemoryReporting {
+     @discardableResult
+     public func setStreamExperts(_ stream: Bool) async -> Bool {
+         await context.read { ctx in
++            if let model = ctx.model as? any CheckedExpertModel {
++                return model.streamsExperts == stream
++            }
+             if let streamable = Self.findStreamable(in: ctx.model) {
+                 streamable.streamExperts = stream
+                 return true
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+index 5aceeb469407258715714abaf2b6e9b60d3d94aa..74def6da21587432b81914d7a5398f6211b449e7 100644
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -1299,6 +1299,7 @@ extension LanguageModel {
+ ///
+ /// Note: this uses `asyncEval()` and there may be an async evaluation running after a call to `next()`.
+ public struct TokenIterator: TokenIteratorProtocol {
++    private var expertModel: (any CheckedExpertModel)? { model as? any CheckedExpertModel }
+     let model: any LanguageModel
+
+     /// Per-call model state (e.g. M-RoPE rope deltas), seeded from the
+@@ -1524,6 +1525,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+             break
+         }
+
++        try expertModel?.checkExpertReads()
+         try kvCachePlan.applyAndValidate(to: cacheStorage)
+     }
+
+@@ -1643,6 +1645,8 @@ public struct TokenIterator: TokenIteratorProtocol {
+
+             // compute the next state and async eval the next token
+             let token = step(previous: previousY)
++            // The server checks the failure again before publishing the completion.
++            if expertModel?.expertReadFailed == true { return nil }
+             y = .init(tokens: token)
+             // A step's cache update feeds the next token, so evaluating the token
+             // settles it. Caches can also hold state outside that graph, so the
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+index 8958cc7823cfa21ec823f06e23c5bd479be3dc86..c1bea295b74c7999ad9a47ac85b4e257f853f7c3 100644
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -788,8 +788,16 @@ public final class LLMModelFactory: GenericModelFactory {
+
+         let model: LanguageModel
+         do {
+-            model = try await typeRegistry.createModel(
+-                configuration: configData, modelType: baseConfig.modelType)
++            if configuration.streamExperts {
++                guard gguf == nil, configuration.weightFileSelection == .automatic else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Expert streaming requires the checkpoint's safetensors files.")
++                }
++                model = try Qwen4MoEModel.streaming(configData, directory: modelDirectory)
++            } else {
++                model = try await typeRegistry.createModel(
++                    configuration: configData, modelType: baseConfig.modelType)
++            }
+         } catch let error as DecodingError {
+             throw ModelFactoryError.configurationDecodingError(
+                 configurationURL.lastPathComponent, configuration.name, error)
+@@ -877,7 +885,7 @@ public final class LLMModelFactory: GenericModelFactory {
+             configuration.tokenizerDirectory == modelDirectory
+             ? nil
+             : .directory(configuration.tokenizerDirectory)
+-        let modelConfig = ModelConfiguration(
++        var modelConfig = ModelConfiguration(
+             directory: modelDirectory,
+             tokenizerSource: tokenizerSource,
+             defaultPrompt: configuration.defaultPrompt,
+@@ -889,6 +897,7 @@ public final class LLMModelFactory: GenericModelFactory {
+             messageGenerator: mutableConfiguration.messageGenerator,
+             generationConfig: mutableConfiguration.generationConfig,
+             embeddingStorage: configuration.embeddingStorage)
++        modelConfig.streamExperts = configuration.streamExperts
+
+         let processor = LLMUserInputProcessor(
+             tokenizer: tokenizer, configuration: modelConfig,
+diff --git a/Libraries/MLXLLM/Models/Qwen4MoE.swift b/Libraries/MLXLLM/Models/Qwen4MoE.swift
+index 18e2e4230d858634468e8760f5c99dae62e03be8..d912ab0d757c5b4f513a88ce4fa18acdb0e1d170 100644
+--- a/Libraries/MLXLLM/Models/Qwen4MoE.swift
++++ b/Libraries/MLXLLM/Models/Qwen4MoE.swift
+@@ -133,17 +133,23 @@ private final class Qwen4Residual: Module {
+
+ private final class Qwen4Experts: Module, UnaryLayer {
+     @ModuleInfo var gate: Linear
+-    @ModuleInfo(key: "switch_mlp") var experts: SwitchGLU
++    @ModuleInfo(key: "switch_mlp") var experts: SwitchGLU?
++    let streaming: Qwen4ExpertStreaming?
++    let layer: Int
+     @ModuleInfo(key: "shared_expert") var shared: Qwen3NextMLP
+     @ModuleInfo(key: "shared_expert_gate") var sharedGate: Linear
+     let count: Int
+
+-    init(_ config: Qwen4MoEConfiguration) {
++    init(_ config: Qwen4MoEConfiguration, layer: Int, streaming: Qwen4ExpertStreaming?) {
++        self.streaming = streaming
++        self.layer = layer
+         count = config.numExpertsPerTok
+         _gate.wrappedValue = Linear(config.hiddenSize, config.numExperts, bias: false)
+-        _experts.wrappedValue = SwitchGLU(
+-            inputDims: config.hiddenSize, hiddenDims: config.moeIntermediateSize,
+-            numExperts: config.numExperts)
++        if streaming == nil {
++            _experts.wrappedValue = SwitchGLU(
++                inputDims: config.hiddenSize, hiddenDims: config.moeIntermediateSize,
++                numExperts: config.numExperts)
++        }
+         _shared.wrappedValue = Qwen3NextMLP(
+             dimensions: config.hiddenSize, hiddenDimensions: config.sharedExpertIntermediateSize)
+         _sharedGate.wrappedValue = Linear(config.hiddenSize, 1, bias: false)
+@@ -153,7 +159,12 @@ private final class Qwen4Experts: Module, UnaryLayer {
+         let scores = gate(x.asType(.float32))
+         let indices = argPartition(-scores, kth: count - 1, axis: -1)[.ellipsis, ..<count]
+         let weights = softmax(takeAlong(scores, indices, axis: -1), axis: -1, precise: true)
+-        let routed = (experts(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
++        let routed: MLXArray
++        if let streaming {
++            routed = streaming.reduce(x, indices: indices, weights: weights, layer: layer)
++        } else {
++            routed = (experts!(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
++        }
+         return routed.asType(x.dtype) + sigmoid(sharedGate(x)) * shared(x)
+     }
+ }
+@@ -166,10 +177,10 @@ final class Qwen4Layer: Module {
+     let ple: Qwen4PLE?
+     private let mlp: Qwen4Experts
+
+-    init(_ config: Qwen4MoEConfiguration, layer: Int) {
++    init(_ config: Qwen4MoEConfiguration, layer: Int, streaming: Qwen4ExpertStreaming? = nil) {
+         _attentionMix.wrappedValue = Qwen4Residual(config)
+         _expertMix.wrappedValue = Qwen4Residual(config)
+-        mlp = Qwen4Experts(config)
++        mlp = Qwen4Experts(config, layer: layer, streaming: streaming)
+         ple = config.pleLayerIds.firstIndex(of: layer + 1).map { Qwen4PLE(config, index: $0) }
+         if config.layerTypes[layer] == "linear_attention" {
+             _linear.wrappedValue = Qwen4DeltaNet(config)
+@@ -281,11 +292,11 @@ final class Qwen4Text: Module {
+     let layers: [Qwen4Layer]
+     let count: Int
+
+-    init(_ args: Qwen4MoEConfiguration) {
++    init(_ args: Qwen4MoEConfiguration, streaming: Qwen4ExpertStreaming? = nil) {
+         count = args.hcCount
+         _embedding.wrappedValue = Embedding(
+             embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
+-        layers = args.layerTypes.indices.map { Qwen4Layer(args, layer: $0) }
++        layers = args.layerTypes.indices.map { Qwen4Layer(args, layer: $0, streaming: streaming) }
+         _mixer.wrappedValue = Qwen4Residual(args, final: true)
+     }
+
+@@ -361,7 +372,18 @@ public final class Qwen4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
+     public let kvHeads: [Int]
+     public var loraLayers: [Module] { model.layers }
+
++    public let expertStreaming: Qwen4ExpertStreaming?
++
+     package static func create(_ data: Data) throws -> any LanguageModel {
++        Qwen4MoEModel(try configuration(data))
++    }
++
++    static func streaming(_ data: Data, directory: URL) throws -> Qwen4MoEModel {
++        let layout = try ExpertLayout(directory: directory, data: data)
++        return Qwen4MoEModel(layout.configuration, streaming: Qwen4ExpertStreaming(layout: layout))
++    }
++
++    static func configuration(_ data: Data) throws -> Qwen4MoEConfiguration {
+         struct Root: Decodable {
+             let textConfig: Qwen4MoEConfiguration?
+         }
+@@ -371,13 +393,14 @@ public final class Qwen4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
+             try decoder.decode(Root.self, from: data).textConfig
+             ?? decoder.decode(Qwen4MoEConfiguration.self, from: data)
+         try config.validate()
+-        return Qwen4MoEModel(config)
++        return config
+     }
+
+-    init(_ config: Qwen4MoEConfiguration) {
++    init(_ config: Qwen4MoEConfiguration, streaming: Qwen4ExpertStreaming? = nil) {
++        expertStreaming = streaming
+         vocabularySize = config.vocabSize
+         kvHeads = Array(repeating: config.numKeyValueHeads, count: config.numHiddenLayers)
+-        model = Qwen4Text(config)
++        model = Qwen4Text(config, streaming: streaming)
+         if !config.tieWordEmbeddings {
+             _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
+         }
+diff --git a/Libraries/MLXLLM/Models/Qwen4MoECheckpoint.swift b/Libraries/MLXLLM/Models/Qwen4MoECheckpoint.swift
+index 4b4f46a4839dd86917f2bbb460c5c449a2ea957c..2683f40826ab7ae6e9f0380dcac2d991e58678db 100644
+--- a/Libraries/MLXLLM/Models/Qwen4MoECheckpoint.swift
++++ b/Libraries/MLXLLM/Models/Qwen4MoECheckpoint.swift
+@@ -18,6 +18,7 @@ private enum Qwen4CheckpointError: Error {
+ extension Qwen4MoEModel {
+     public var excludedCheckpointNamespaces: [String] {
+         ["mtp", "model.mtp", "model.visual", "model.vision_tower", "visual", "vision_tower"]
++            + (expertStreaming?.namespaces ?? [])
+     }
+
+     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index 0335febe6445ef66134c71c010f9c78800b8d769..087f781a85db0050818dc55c04d8385193242b15 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -434,6 +434,9 @@ public final class VLMModelFactory: GenericModelFactory {
+         configuration: ResolvedModelConfiguration,
+         tokenizerLoader: any TokenizerLoader
+     ) async throws -> sending ModelContext {
++        guard !configuration.streamExperts else {
++            throw VLMError.processing("Load the Qwen4 text model to stream experts.")
++        }
+         let modelDirectory = configuration.modelDirectory
+         if modelDirectory.isFileURL, !modelDirectory.hasDirectoryPath,
+             modelDirectory.pathExtension.lowercased() == "gguf"
+diff --git a/Libraries/MLXLMCommon/CheckedExpertModel.swift b/Libraries/MLXLMCommon/CheckedExpertModel.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..5372abad37bde2686e039c063fce060219ca3efc
+--- /dev/null
++++ b/Libraries/MLXLMCommon/CheckedExpertModel.swift
+@@ -0,0 +1,8 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++/// Forward passes cannot throw. Check storage errors before returning generated tokens.
++package protocol CheckedExpertModel: AnyObject {
++    var streamsExperts: Bool { get }
++    var expertReadFailed: Bool { get }
++    func checkExpertReads() throws
++}
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8253350a3d3ee73876e3d14b14b6482d70c6c79
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+@@ -0,0 +1,291 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Darwin
++import Foundation
++import MLX
++import MLXLMCommon
++
++public struct Qwen4ExpertReservation: Codable, Sendable, Equatable {
++    public let streamedBytes: Int64
++    public let cacheLimitBytes: Int64
++    public let workspaceBytes: Int64
++}
++
++public enum Qwen4ExpertError: LocalizedError, Sendable {
++    case invalid(String)
++    case truncated(String)
++    case read(String)
++
++    public var errorDescription: String? {
++        switch self {
++        case .invalid(let reason): "Invalid Qwen4 expert checkpoint. \(reason)"
++        case .truncated(let name): "Incomplete Qwen4 expert read for \(name)."
++        case .read(let reason): "Qwen4 expert read failed. \(reason)"
++        }
++    }
++}
++
++// One open file per shard. Validate the index and read expert bytes on the same descriptor.
++struct ExpertTensor {
++    struct Header: Decodable {
++        let shape: [Int]
++        let dtype: String
++        let dataOffsets: [Int64]
++        enum CodingKeys: String, CodingKey {
++            case shape, dtype
++            case dataOffsets = "data_offsets"
++        }
++    }
++
++    let handle: FileHandle
++    let name: String
++    let shape: [Int]
++    let dtype: DType
++    let offset: Int64
++    let bytes: Int
++
++    init(_ record: Header, handle: FileHandle, name: String, start: Int64, experts: Int) throws {
++        guard record.shape.count == 3, record.shape.first == experts,
++            record.shape.allSatisfy({ $0 > 0 && $0 <= Int32.max })
++        else { throw Qwen4ExpertError.invalid("Check the stacked expert dimensions of \(name).") }
++        let dtype: DType
++        switch record.dtype {
++        case "BF16": dtype = .bfloat16
++        case "F16": dtype = .float16
++        case "F32": dtype = .float32
++        case "U32": dtype = .uint32
++        case "U8": dtype = .uint8
++        default: throw Qwen4ExpertError.invalid("Unsupported type for \(name).")
++        }
++        let elements = try ExpertLayout.multiply(record.shape[1], record.shape[2])
++        let bytes = try ExpertLayout.multiply(elements, dtype.size)
++        let total = try ExpertLayout.multiply(bytes, experts)
++        guard total == record.dataOffsets[1] - record.dataOffsets[0] else {
++            throw Qwen4ExpertError.invalid("The byte range does not match the shape of \(name).")
++        }
++        self.handle = handle
++        self.name = name
++        self.offset = start + record.dataOffsets[0]
++        self.shape = Array(record.shape.dropFirst())
++        self.dtype = dtype
++        self.bytes = bytes
++    }
++
++    static func collect(directory: URL, experts: Int) throws -> [String: ExpertTensor] {
++        struct Index: Decodable {
++            let weightMap: [String: String]
++            enum CodingKeys: String, CodingKey { case weightMap = "weight_map" }
++        }
++        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
++        var index: [String: String]?
++        if FileManager.default.fileExists(atPath: indexURL.path) {
++            let decoded = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
++            guard !decoded.weightMap.isEmpty else {
++                throw Qwen4ExpertError.invalid("The safetensors index is empty.")
++            }
++            for file in Set(decoded.weightMap.values) {
++                guard !file.hasPrefix("/"), !file.split(separator: "/").contains(".."),
++                    file.hasSuffix(".safetensors"),
++                    FileManager.default.fileExists(
++                        atPath: directory.appendingPathComponent(file).path)
++                else { throw Qwen4ExpertError.invalid("Check the indexed shard \(file).") }
++            }
++            index = decoded.weightMap
++        }
++        var tensors = [String: ExpertTensor]()
++        var names = Set<String>()
++        for url in try safetensorWeightURLs(in: directory) {
++            try Task.checkCancellation()
++            let handle = try FileHandle(forReadingFrom: url)
++            let size = try handle.seekToEnd()
++            try handle.seek(toOffset: 0)
++            guard let data = try handle.read(upToCount: 8), data.count == 8 else {
++                throw Qwen4ExpertError.truncated(url.lastPathComponent)
++            }
++            let length = data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.littleEndian
++            guard length > 0, length <= 512 * 1024 * 1024, size <= Int64.max, size >= length + 8,
++                let bytes = try handle.read(upToCount: Int(length)), bytes.count == length,
++                var metadata = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
++            else { throw Qwen4ExpertError.invalid("Check the header of \(url.lastPathComponent).") }
++            metadata.removeValue(forKey: "__metadata__")
++            let records = try JSONDecoder().decode(
++                [String: Header].self, from: JSONSerialization.data(withJSONObject: metadata))
++            let start = Int64(length) + 8
++            let capacity = Int64(size) - start
++            var ranges = [Range<Int64>]()
++            for (name, record) in records {
++                guard names.insert(name).inserted else {
++                    throw Qwen4ExpertError.invalid("Duplicate tensor \(name).")
++                }
++                if let index {
++                    guard let file = index[name],
++                        directory.appendingPathComponent(file).standardizedFileURL
++                            == url.standardizedFileURL
++                    else {
++                        throw Qwen4ExpertError.invalid("Check the shard assignment for \(name).")
++                    }
++                }
++                let span = record.dataOffsets
++                guard span.count == 2, span[0] >= 0, span[0] <= span[1], span[1] <= capacity else {
++                    throw Qwen4ExpertError.invalid("Check the byte range of \(name).")
++                }
++                if span[0] != span[1] { ranges.append(span[0] ..< span[1]) }
++                if name.contains(".mlp.switch_mlp.") {
++                    tensors[name] = try ExpertTensor(
++                        record, handle: handle, name: name, start: start, experts: experts)
++                }
++            }
++            var position: Int64 = 0
++            for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
++                guard position == range.lowerBound else {
++                    throw Qwen4ExpertError.invalid(
++                        "Overlapping or missing bytes in \(url.lastPathComponent).")
++                }
++                position = range.upperBound
++            }
++            guard position == capacity else {
++                throw Qwen4ExpertError.invalid("Incorrect file size for \(url.lastPathComponent).")
++            }
++        }
++        if let index, names != Set(index.keys) {
++            throw Qwen4ExpertError.invalid("The index references missing tensors.")
++        }
++        return tensors
++    }
++}
++
++struct ExpertProjection {
++    let weight: ExpertTensor
++    let scales: ExpertTensor?
++    let biases: ExpertTensor?
++    let quantization: BaseConfiguration.Quantization?
++
++    init(
++        _ path: String, input: Int, output: Int, tensors: inout [String: ExpertTensor],
++        settings: BaseConfiguration.PerLayerQuantization?
++    ) throws {
++        guard let weight = tensors.removeValue(forKey: path + ".weight") else {
++            throw Qwen4ExpertError.invalid("Missing stacked projection \(path).")
++        }
++        self.weight = weight
++        self.scales = tensors.removeValue(forKey: path + ".scales")
++        self.biases = tensors.removeValue(forKey: path + ".biases")
++        if weight.dtype.isFloatingPoint {
++            guard weight.shape == [output, input], scales == nil, biases == nil else {
++                throw Qwen4ExpertError.invalid("Check floating-point projection \(path).")
++            }
++            quantization = nil
++            return
++        }
++        guard let config = settings?.quantization(layer: path),
++            weight.dtype == .uint32, let scales, config.groupSize > 0,
++            input.isMultiple(of: config.groupSize), (2 ... 8).contains(config.bits)
++        else { throw Qwen4ExpertError.invalid("Check quantization settings for \(path).") }
++        let packed = try ExpertLayout.multiply(input, config.bits)
++        guard packed.isMultiple(of: 32), weight.shape == [output, packed / 32],
++            scales.shape == [output, input / config.groupSize]
++        else {
++            throw Qwen4ExpertError.invalid("Check packed weight and scale dimensions for \(path).")
++        }
++        let valid: Bool
++        switch config.mode {
++        case .affine:
++            valid =
++                [32, 64, 128].contains(config.groupSize) && config.bits != 7
++                && scales.dtype.isFloatingPoint && biases?.dtype == scales.dtype
++                && biases?.shape == scales.shape
++        case .mxfp4, .mxfp8, .nvfp4:
++            valid =
++                biases == nil && scales.dtype == .uint8
++                && config.bits == (config.mode == .mxfp8 ? 8 : 4)
++                && config.groupSize == (config.mode == .nvfp4 ? 16 : 32)
++        @unknown default:
++            valid = false
++        }
++        guard valid else { throw Qwen4ExpertError.invalid("Unsupported quantization for \(path).") }
++        quantization = config
++    }
++}
++
++struct ExpertLayout {
++    struct Layer {
++        let gate: ExpertProjection
++        let up: ExpertProjection
++        let down: ExpertProjection
++    }
++
++    static let chunkTokens = 32
++    let configuration: Qwen4MoEConfiguration
++    let layers: [Layer]
++    let namespaces: [String]
++    let reservation: Qwen4ExpertReservation
++
++    static func multiply(_ lhs: Int, _ rhs: Int) throws -> Int {
++        let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
++        guard !overflow, value > 0 else { throw Qwen4ExpertError.invalid("Expert size overflow.") }
++        return value
++    }
++
++    static func add(_ lhs: Int, _ rhs: Int) throws -> Int {
++        let (value, overflow) = lhs.addingReportingOverflow(rhs)
++        guard !overflow, value > 0 else { throw Qwen4ExpertError.invalid("Expert size overflow.") }
++        return value
++    }
++
++    init(directory: URL, data: Data) throws {
++        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: data)
++        guard ["qwen4_moe", "qwen4_moe_text"].contains(base.modelType) else {
++            throw Qwen4ExpertError.invalid("Use a Qwen4 MoE safetensors checkpoint.")
++        }
++        let config = try Qwen4MoEModel.configuration(data)
++        self.configuration = config
++        var tensors = try ExpertTensor.collect(directory: directory, experts: config.numExperts)
++        var layers = [Layer]()
++        var namespaces = [String]()
++        var cache = 0
++        var streamed = 0
++        var maximumRead = 0
++        let page = Int(getpagesize())
++        let hidden = config.hiddenSize
++        let intermediate = config.moeIntermediateSize
++        for layer in 0 ..< config.numHiddenLayers {
++            let key = "model.layers.\(layer).mlp.switch_mlp"
++            namespaces.append(key)
++            let gate = try ExpertProjection(
++                key + ".gate_proj", input: hidden, output: intermediate, tensors: &tensors,
++                settings: base.perLayerQuantization)
++            let up = try ExpertProjection(
++                key + ".up_proj", input: hidden, output: intermediate, tensors: &tensors,
++                settings: base.perLayerQuantization)
++            let down = try ExpertProjection(
++                key + ".down_proj", input: intermediate, output: hidden, tensors: &tensors,
++                settings: base.perLayerQuantization)
++            var allocation = 0
++            for projection in [gate, up, down] {
++                for tensor in [projection.weight, projection.scales, projection.biases].compactMap({
++                    $0
++                }) {
++                    maximumRead = max(maximumRead, tensor.bytes)
++                    let total = try Self.multiply(tensor.bytes, config.numExperts)
++                    streamed = try Self.add(streamed, total)
++                    let pages = try Self.add(tensor.bytes, page - 1) / page
++                    allocation = try Self.add(allocation, Self.multiply(pages, page))
++                }
++            }
++            layers.append(Layer(gate: gate, up: up, down: down))
++            cache = try Self.add(cache, Self.multiply(allocation, config.numExpertsPerTok))
++        }
++        guard tensors.isEmpty else {
++            throw Qwen4ExpertError.invalid("Unexpected expert tensors: \(tensors.keys.sorted()).")
++        }
++        let routes = try Self.multiply(Self.chunkTokens, config.numExpertsPerTok)
++        let elements = try Self.multiply(Self.add(hidden, intermediate), 3)
++        let activation = try Self.multiply(Self.multiply(routes, elements), MemoryLayout<Float>.size)
++        let workspace = try Self.add(maximumRead, activation)
++        self.layers = layers
++        self.namespaces = namespaces
++        reservation = Qwen4ExpertReservation(
++            streamedBytes: Int64(streamed), cacheLimitBytes: Int64(cache),
++            workspaceBytes: Int64(workspace))
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9d7628c0aae9162a53b3b7b5b3681db4e95f27f
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+@@ -0,0 +1,244 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Darwin
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++public struct Qwen4ExpertMetrics: Codable, Sendable {
++    public fileprivate(set) var bytesRead: Int64 = 0
++    public fileprivate(set) var readCount: Int64 = 0
++    public fileprivate(set) var cacheHits: Int64 = 0
++    public fileprivate(set) var cacheMisses: Int64 = 0
++    public fileprivate(set) var residentBytes: Int64 = 0
++    public fileprivate(set) var peakResidentBytes: Int64 = 0
++    public fileprivate(set) var evictions: Int64 = 0
++}
++
++extension Qwen4MoEModel: CheckedExpertModel {
++    package var streamsExperts: Bool { expertStreaming != nil }
++    package var expertReadFailed: Bool {
++        guard let expertStreaming else { return false }
++        return Task.isCancelled || expertStreaming.failed
++    }
++    package func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
++
++    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
++        try checkExpertReads()
++        let output = callAsFunction(tokens, cache: cache)
++        try checkExpertReads()
++        try checkedEval(output)
++        return output
++    }
++}
++
++/// The lock protects the layer caches, their MLX arrays and the counters. Each projection
++/// finishes on the current stream before another expert can replace its buffers.
++public final class Qwen4ExpertStreaming: @unchecked Sendable {
++    private struct Projection {
++        let weight: MLXArray
++        let scales: MLXArray?
++        let biases: MLXArray?
++        let quantization: BaseConfiguration.Quantization?
++
++        func callAsFunction(_ input: MLXArray) -> MLXArray {
++            if let quantization, let scales {
++                return quantizedMM(
++                    input, weight, scales: scales, biases: biases,
++                    groupSize: quantization.groupSize, bits: quantization.bits,
++                    mode: quantization.mode)
++            }
++            return matmul(input, weight.T)
++        }
++
++        var bytes: Int64 {
++            Int64(weight.nbytes) + Int64(scales?.nbytes ?? 0) + Int64(biases?.nbytes ?? 0)
++        }
++    }
++
++    private struct Entry {
++        let expert: Int
++        let gate: Projection
++        let up: Projection
++        let down: Projection
++
++        var bytes: Int64 { gate.bytes + up.bytes + down.bytes }
++    }
++
++    private let lock = NSLock()
++    private let layout: ExpertLayout
++    private let experts: Int
++    private let topK: Int
++    private var cache: [[Entry]]
++    private var counters = Qwen4ExpertMetrics()
++    private var failure: Qwen4ExpertError?
++
++    public var reservation: Qwen4ExpertReservation { layout.reservation }
++    var namespaces: [String] { layout.namespaces }
++    var failed: Bool { lock.withLock { failure != nil } }
++
++    public static func inspect(directory: URL) throws -> Qwen4ExpertReservation {
++        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
++        return try ExpertLayout(directory: directory, data: data).reservation
++    }
++
++    init(layout: ExpertLayout) {
++        self.layout = layout
++        experts = layout.configuration.numExperts
++        topK = layout.configuration.numExpertsPerTok
++        cache = Array(repeating: [], count: layout.layers.count)
++    }
++
++    public func metrics() -> Qwen4ExpertMetrics { lock.withLock { counters } }
++
++    public func throwIfFailed() throws {
++        try Task.checkCancellation()
++        if let error = lock.withLock({ failure }) { throw error }
++    }
++
++    // Routed reads use the validated descriptor even if a different checkpoint later
++    // appears at the same path. A short read must never publish a partial weight.
++    private func read(_ tensor: ExpertTensor, expert: Int) throws -> MLXArray {
++        try Task.checkCancellation()
++        let count = tensor.bytes
++        let start = tensor.offset + Int64(expert) * Int64(count)
++        var data = Data(count: count)
++        try data.withUnsafeMutableBytes { destination in
++            guard let address = destination.baseAddress else {
++                throw Qwen4ExpertError.invalid("Empty tensor \(tensor.name).")
++            }
++            var consumed = 0
++            while consumed < count {
++                try Task.checkCancellation()
++                let length = min(4 * 1024 * 1024, count - consumed)
++                let amount = pread(
++                    tensor.handle.fileDescriptor, address.advanced(by: consumed), length,
++                    start + Int64(consumed))
++                if amount < 0 {
++                    if errno == EINTR { continue }
++                    throw Qwen4ExpertError.read(
++                        "\(tensor.name): \(String(cString: strerror(errno)))")
++                }
++                guard amount > 0 else { throw Qwen4ExpertError.truncated(tensor.name) }
++                consumed += amount
++                counters.readCount += 1
++                counters.bytesRead += Int64(amount)
++            }
++        }
++        return MLXArray(data, tensor.shape, dtype: tensor.dtype)
++    }
++
++    private func projection(_ spec: ExpertProjection, expert: Int) throws -> Projection {
++        try Projection(
++            weight: read(spec.weight, expert: expert),
++            scales: spec.scales.map { try read($0, expert: expert) },
++            biases: spec.biases.map { try read($0, expert: expert) },
++            quantization: spec.quantization)
++    }
++
++    private func entry(layer: Int, expert: Int) throws -> Entry {
++        if let index = cache[layer].firstIndex(where: { $0.expert == expert }) {
++            let hit = cache[layer].remove(at: index)
++            cache[layer].append(hit)
++            counters.cacheHits += 1
++            return hit
++        }
++        counters.cacheMisses += 1
++        if cache[layer].count == topK {
++            counters.residentBytes -= cache[layer].removeFirst().bytes
++            counters.evictions += 1
++        }
++        let spec = layout.layers[layer]
++        let entry = try Entry(
++            expert: expert,
++            gate: projection(spec.gate, expert: expert),
++            up: projection(spec.up, expert: expert),
++            down: projection(spec.down, expert: expert))
++        counters.residentBytes += entry.bytes
++        counters.peakResidentBytes = max(counters.peakResidentBytes, counters.residentBytes)
++        cache[layer].append(entry)
++        return entry
++    }
++
++    private func project(
++        layer: Int, expert: Int, inputs: MLXArray, tokens: [Int]
++    ) throws -> MLXArray {
++        try Task.checkCancellation()
++        let selected = try entry(layer: layer, expert: expert)
++        let rows = inputs[MLXArray(tokens)]
++        let output = selected.down(compiledSiluProduct(selected.gate(rows), selected.up(rows)))
++        try checkedEval(output)
++        try Task.checkCancellation()
++        return output
++    }
++
++    func checkedReduce(
++        _ x: MLXArray, indices: MLXArray, weights: MLXArray, layer: Int
++    ) throws -> MLXArray {
++        try lock.withLock {
++            if let failure { throw failure }
++            try Task.checkCancellation()
++            guard layout.layers.indices.contains(layer), x.ndim == 3, !x.shape.contains(0),
++                x.dim(-1) == layout.layers[layer].down.weight.shape[0],
++                indices.dtype == .uint32 || indices.dtype == .int32,
++                indices.shape == [x.dim(0), x.dim(1), topK], weights.shape == indices.shape
++            else { throw Qwen4ExpertError.invalid("Check the routed activation dimensions.") }
++            let width = x.dim(-1)
++            let inputs = x.reshaped(-1, width)
++            let choices = indices.reshaped(-1, topK)
++            let scores = weights.reshaped(-1, topK)
++            var outputs = [MLXArray]()
++            for start in stride(from: 0, to: inputs.dim(0), by: ExpertLayout.chunkTokens) {
++                try Task.checkCancellation()
++                let end = min(inputs.dim(0), start + ExpertLayout.chunkTokens)
++                let choice = choices[start ..< end]
++                try checkedEval(choice)
++                let ids = choice.asArray(Int32.self)
++                var groups = [Int: [Int]]()
++                for (index, id) in ids.enumerated() {
++                    guard id >= 0, Int(id) < experts else {
++                        throw Qwen4ExpertError.invalid("The router selected an unknown expert.")
++                    }
++                    groups[Int(id), default: []].append(index)
++                }
++                var inverse = [Int](repeating: 0, count: ids.count)
++                var next = 0
++                var parts = [MLXArray]()
++                for expert in groups.keys.sorted() {
++                    guard let positions = groups[expert] else { continue }
++                    for position in positions {
++                        inverse[position] = next
++                        next += 1
++                    }
++                    let tokens = positions.map { start + $0 / topK }
++                    let output = try project(
++                        layer: layer, expert: expert, inputs: inputs, tokens: tokens)
++                    parts.append(output)
++                }
++                let routed = concatenated(parts, axis: 0)[MLXArray(inverse)]
++                    .reshaped(end - start, topK, width)
++                let output = (routed * scores[start ..< end, 0..., .newAxis]).sum(axis: -2)
++                try checkedEval(output)
++                outputs.append(output)
++            }
++            return concatenated(outputs, axis: 0).reshaped(x.shape)
++        }
++    }
++
++    func reduce(_ x: MLXArray, indices: MLXArray, weights: MLXArray, layer: Int) -> MLXArray {
++        do {
++            return try checkedReduce(x, indices: indices, weights: weights, layer: layer)
++        } catch is CancellationError {
++            // The cancelled task discards the forward pass. Do not poison the next request.
++            return MLXArray.zeros(x.shape, dtype: x.dtype)
++        } catch {
++            let reason = (error as? Qwen4ExpertError) ?? .read(error.localizedDescription)
++            lock.withLock {
++                if failure == nil { failure = reason }
++            }
++            // LanguageModel cannot throw here. The checked boundaries reject this forward pass.
++            return MLXArray.zeros(x.shape, dtype: x.dtype)
++        }
++    }
++}
+diff --git a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdb1a26c22665b273e0d18574d89633b490589c2
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+@@ -0,0 +1,195 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import MLXScriptedLM
++import XCTest
++
++@testable import MLXLLM
++
++final class Qwen4ExpertStreamingTests: XCTestCase {
++    private struct Loader: MLXLMCommon.TokenizerLoader {
++        func load(from directory: URL) async throws -> any Tokenizer {
++            PseudoWordTokenizer(vocabularySize: 64)
++        }
++    }
++
++    private func fixture(
++        quantize: Bool = false, edit: (inout [String: MLXArray]) -> Void = { _ in }
++    ) throws -> URL {
++        let quantization = quantize ? #","quantization":{"group_size":32,"bits":4}"# : ""
++        let data = Data(
++            """
++            {
++                "model_type":"qwen4_moe_text","hidden_size":32,"num_hidden_layers":2,
++                "layer_types":["linear_attention","full_attention"],"vocab_size":64,
++                "eos_token_id":0,"rms_norm_eps":1e-6,"tie_word_embeddings":false,
++                "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.75},
++                "head_dim":8,"num_attention_heads":4,"num_key_value_heads":1,
++                "indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":8,
++                "indexer_budget":2,"indexer_compress_ratio":2,
++                "linear_num_key_heads":1,"linear_num_value_heads":2,
++                "linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":3,
++                "output_gate_type":"sigmoid","hc_count":2,"hc_lowrank":4,
++                "num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":32,
++                "shared_expert_intermediate_size":32,"ple_layer_ids":[],
++                "ple_embed_dim":8,"ple_conv_kernel_size":2,"ngram_size":3,
++                "ngram_vocab_size_base":11,"heads_per_ngram":1\(quantization)
++            }
++            """.utf8)
++        let model = try withRandomState(MLXRandom.RandomState(seed: 7)) {
++            try Qwen4MoEModel.create(data)
++        }
++        var arrays = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        if quantize {
++            for (name, value) in arrays where name.contains(".switch_mlp.") {
++                let (weights, scales, biases) = quantized(value, groupSize: 32, bits: 4)
++                arrays[name] = weights
++                let prefix = String(name.dropLast("weight".count))
++                arrays[prefix + "scales"] = scales
++                arrays[prefix + "biases"] = biases
++            }
++        }
++        edit(&arrays)
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try data.write(to: directory.appendingPathComponent("config.json"))
++        try save(arrays: arrays, url: directory.appendingPathComponent("model.safetensors"))
++        return directory
++    }
++
++    private func load(_ url: URL, stream: Bool) async throws -> Qwen4MoEModel {
++        var config = ModelConfiguration(directory: url)
++        config.streamExperts = stream
++        let context = try await LLMModelFactory.shared._load(
++            configuration: config.resolved(modelDirectory: url, tokenizerDirectory: url),
++            tokenizerLoader: Loader())
++        XCTAssertEqual(context.configuration.streamExperts, stream)
++        return try XCTUnwrap(context.model as? Qwen4MoEModel)
++    }
++
++    func testStreamedFloatAndPackedExpertsMatchResidentPrefillAndDecode() async throws {
++        for packed in [false, true] {
++            let url = try fixture(quantize: packed)
++            let reservation = try Qwen4ExpertStreaming.inspect(directory: url)
++            let target = try await load(url, stream: true)
++            let stream = try XCTUnwrap(target.expertStreaming)
++            XCTAssertEqual(stream.reservation, reservation)
++            XCTAssertEqual(stream.metrics().bytesRead, 0)
++            XCTAssertFalse(
++                target.parameters().flattened().contains { $0.0.contains(".switch_mlp.") })
++            let resident = try await load(url, stream: false)
++            let referenceCache = try resident.newCache(parameters: nil)
++            let streamCache = try target.newCache(parameters: nil)
++            for tokens in [[1, 3, 4, 2, 5], [7], [9]] {
++                let ids = MLXArray(tokens, [1, tokens.count])
++                let expected = try resident.checkedForward(ids, cache: referenceCache)
++                let actual = try target.checkedForward(ids, cache: streamCache)
++                XCTAssertTrue(allClose(actual, expected, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++            }
++            let measured = stream.metrics()
++            XCTAssertGreaterThan(measured.bytesRead, 0)
++            XCTAssertLessThanOrEqual(measured.peakResidentBytes, reservation.cacheLimitBytes)
++            XCTAssertLessThan(measured.peakResidentBytes, reservation.streamedBytes)
++        }
++    }
++
++    func testRepeatedRoutesReadOnlyMissesAndBoundResidentWeights() async throws {
++        let url = try fixture()
++        let target = try await load(url, stream: true)
++        let stream = try XCTUnwrap(target.expertStreaming)
++        func route(_ ids: [Int]) throws -> MLXArray {
++            try stream.checkedReduce(
++                MLXArray.ones([1, 2, 32]), indices: MLXArray(ids, [1, 2, 2]),
++                weights: MLXArray.ones([1, 2, 2]) * 0.5, layer: 0)
++        }
++        let first = try route([0, 1, 1, 0])
++        let cold = stream.metrics()
++        XCTAssertEqual(cold.readCount, 6)
++        XCTAssertEqual(cold.bytesRead, 6 * 32 * 32 * 4)
++        XCTAssertEqual(cold.cacheMisses, 2)
++        let second = try route([0, 1, 1, 0])
++        XCTAssertTrue(arrayEqual(first, second).item(Bool.self))
++        XCTAssertEqual(stream.metrics().cacheHits, 2)
++        XCTAssertEqual(stream.metrics().bytesRead, cold.bytesRead)
++        _ = try route([0, 1, 2, 3])
++        XCTAssertEqual(stream.metrics().evictions, 2)
++        XCTAssertEqual(stream.metrics().peakResidentBytes, cold.residentBytes)
++        XCTAssertThrowsError(try route([0, 1, 2, 4]))
++    }
++
++    func testTruncationStopsPrefillBeforeTheFirstToken() async throws {
++        let directory = try fixture()
++        let model = try await load(directory, stream: true)
++        let file = try FileHandle(
++            forWritingTo: directory.appendingPathComponent("model.safetensors"))
++        try file.truncate(atOffset: 0)
++        try file.close()
++        XCTAssertThrowsError(
++            try TokenIterator(
++                input: LMInput(tokens: MLXArray([2, 1])), model: model,
++                parameters: GenerateParameters(maxTokens: 3, temperature: 0))
++        ) { error in
++            guard case Qwen4ExpertError.truncated = error else {
++                return XCTFail("Expected a short expert read, got \(error)")
++            }
++        }
++        let stream = try XCTUnwrap(model.expertStreaming)
++        XCTAssertThrowsError(try stream.throwIfFailed())
++        XCTAssertEqual(stream.metrics().residentBytes, 0)
++    }
++
++    func testCancelledReadDoesNotPoisonTheFollowingRequest() async throws {
++        let model = try await load(fixture(), stream: true)
++        let stream = try XCTUnwrap(model.expertStreaming)
++        let task = Task {
++            withUnsafeCurrentTask { $0?.cancel() }
++            _ = try stream.checkedReduce(
++                MLXArray.ones([1, 1, 32]), indices: MLXArray([0, 1], [1, 1, 2]),
++                weights: MLXArray.ones([1, 1, 2]) * 0.5, layer: 0)
++        }
++        let result = await task.result
++        guard case .failure(is CancellationError) = result else {
++            return XCTFail("Expected cancellation.")
++        }
++        XCTAssertEqual(stream.metrics().bytesRead, 0)
++        _ = try model.checkedForward(MLXArray([1, 2], [1, 2]), cache: nil)
++        XCTAssertGreaterThan(stream.metrics().bytesRead, 0)
++    }
++
++    func testInspectionRejectsOtherModelsBeforeDecodingQwen4Fields() throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try Data(#"{"model_type":"llama"}"#.utf8).write(
++            to: directory.appendingPathComponent("config.json"))
++        XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: directory)) { error in
++            guard case Qwen4ExpertError.invalid(let message) = error else {
++                return XCTFail("Expected a model type error, got \(error)")
++            }
++            XCTAssertTrue(message.contains("Qwen4 MoE"))
++        }
++    }
++
++    func testIncompleteCheckpointAndOverflowFailBeforeGeneration() async throws {
++        let key = "model.layers.0.mlp.switch_mlp.gate_proj.weight"
++        let missing = try fixture { $0.removeValue(forKey: key) }
++        XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: missing))
++        let wrong = try fixture { $0[key] = .zeros([4, 32, 1]) }
++        XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: wrong))
++        XCTAssertThrowsError(try ExpertLayout.multiply(Int.max, 2))
++        XCTAssertThrowsError(try ExpertLayout.add(Int.max, 1))
++        let incomplete = try fixture { $0.removeValue(forKey: "model.layers.0.mlp.gate.weight") }
++        do {
++            _ = try await load(incomplete, stream: true)
++            XCTFail("Missing router weight did not fail strict checkpoint loading.")
++        } catch {
++            XCTAssertTrue(String(describing: error).contains("gate"))
++        }
++    }
++}

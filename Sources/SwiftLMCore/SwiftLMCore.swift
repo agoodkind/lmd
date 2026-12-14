@@ -35,6 +35,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public let languageOnly: Bool
   public var draftModel: String?
   public let speculation: Speculation?
+  public let streamExperts: Bool
   public let turboKV: Bool
   public let promptCacheDiskMB: Int?
   public let promptCacheEntries: Int?
@@ -50,6 +51,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     languageOnly: Bool = false,
     draftModel: String? = nil,
     speculation: Speculation? = nil,
+    streamExperts: Bool = false,
     turboKV: Bool = false,
     promptCacheDiskMB: Int? = nil,
     promptCacheEntries: Int? = nil,
@@ -64,6 +66,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     self.languageOnly = languageOnly
     self.draftModel = draftModel
     self.speculation = speculation
+    self.streamExperts = streamExperts
     self.turboKV = turboKV
     self.promptCacheDiskMB = promptCacheDiskMB
     self.promptCacheEntries = promptCacheEntries
@@ -80,6 +83,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case languageOnly = "language_only"
     case draftModel = "draft_model"
     case speculation
+    case streamExperts = "stream_experts"
     case turboKV = "turbo_kv"
     case promptCacheDiskMB = "prompt_cache_disk_mb"
     case promptCacheEntries = "prompt_cache_entries"
@@ -98,6 +102,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       languageOnly: values.decodeIfPresent(Bool.self, forKey: .languageOnly) ?? false,
       draftModel: values.decodeIfPresent(String.self, forKey: .draftModel),
       speculation: values.decodeIfPresent(Speculation.self, forKey: .speculation),
+      streamExperts: values.decodeIfPresent(Bool.self, forKey: .streamExperts) ?? false,
       turboKV: values.decodeIfPresent(Bool.self, forKey: .turboKV) ?? false,
       promptCacheDiskMB: values.decodeIfPresent(Int.self, forKey: .promptCacheDiskMB),
       promptCacheEntries: values.decodeIfPresent(Int.self, forKey: .promptCacheEntries),
@@ -125,6 +130,11 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     return min(running, Int.max - extra) + extra
   }
 
+  public var supportsExpertStreaming: Bool {
+    (parallel ?? 1) == 1 && !preemption && !turboKV && prefillBackend != .coreML
+      && speculation == nil && draftModel == nil
+  }
+
   public func coreMLBundle(for modelPath: String) -> URL? {
     guard prefillBackend == .coreML else { return nil }
     return URL(fileURLWithPath: modelPath, isDirectory: true).appendingPathComponent(
@@ -136,13 +146,14 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     if speculation == .dflash2 { arguments.append("--dflash") }
     if speculation == .mtp { arguments.append("--mtp") }
     if preemption { arguments.append("--preemption") }
+    if streamExperts { arguments.append("--stream-experts") }
     if turboKV { arguments.append("--turbo-kv") }
     return arguments
   }
 
   public func swiftLMArguments(for modelPath: String) -> [String] {
     var arguments: [String] = []
-    if languageOnly { arguments.append("--no-vision") }
+    if languageOnly || streamExperts { arguments.append("--no-vision") }
     if let bundle = coreMLBundle(for: modelPath) {
       arguments += ["--coreml-prefill", bundle.path]
     }

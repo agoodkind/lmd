@@ -321,6 +321,7 @@ let project = Project(
         .target(name: "LMDServeSupport"),
         .external(name: "Hummingbird"),
         .external(name: "ServiceLifecycle"),
+        .external(name: "MLXLLM"),
         .external(name: "MCP"),
         .external(name: "NIOTransportServices"),
         .external(name: "HuggingFace"),

@@ -33,6 +33,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
   public let contextLength: Int?
   public let kvBits: Int
   public let isLowerBound: Bool
+  public internal(set) var expertStreaming: ExpertStorage?
 
   private enum CodingKeys: String, CodingKey {
     case allocatorPaddingBytes = "allocator_padding_bytes"
@@ -41,6 +42,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     case decodeBytes = "decode_bytes"
     case draftBytes = "draft_bytes"
     case draftCacheBytes = "draft_cache_bytes"
+    case expertStreaming = "expert_streaming"
     case isLowerBound = "is_lower_bound"
     case kvBits = "kv_bits"
     case layerCastBytes = "layer_cast_bytes"
@@ -166,9 +168,9 @@ extension ChatMemoryEstimate {
     let textConfig: Model?
   }
 
-  private struct Model: Decodable {
+  struct Model: Decodable {
     let modelType: String
-    let dtype: String?
+    var dtype: String?
     let torchDtype: String?
     let maxPositionEmbeddings: Int?
     let numHiddenLayers: Int64
@@ -340,7 +342,7 @@ extension ChatMemoryEstimate {
         snapshots: snapshots)
     }
 
-    private func keyValuePair(bytes: Int64, bits: Int) throws -> Int64 {
+    func keyValuePair(bytes: Int64, bits: Int) throws -> Int64 {
       let elements = try product(Limits.pair, heads, dimension)
       guard Limits.affineBits.contains(bits) else { return try product(elements, bytes) }
       guard let group = Limits.groupSizes.first(where: { dimension.isMultiple(of: $0) }) else {
@@ -369,7 +371,7 @@ extension ChatMemoryEstimate {
       return numHiddenLayers - numHiddenLayers / interval
     }
 
-    private func cacheLayout(bytes: Int64) throws -> Layout {
+    func cacheLayout(bytes: Int64) throws -> Layout {
       let plain = Layout(attention: numHiddenLayers, index: 0, fixed: 0)
       guard isQwen35 || isQwen4 else { return plain }
       let recurrent = try recurrentLayers()

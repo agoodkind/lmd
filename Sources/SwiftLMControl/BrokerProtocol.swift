@@ -215,6 +215,26 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     ).normalized(for: target.kind)
   }
 
+  private func validateExpertStreaming(_ options: ChatLoadOptions, for target: ModelDescriptor)
+    throws
+  {
+    guard options.streamExperts else { return }
+    guard !target.path.lowercased().hasSuffix(".gguf") else {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Expert streaming requires a Qwen4 safetensors checkpoint.")
+    }
+    guard !target.capabilities.vision || options.languageOnly else {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Use language_only to stream experts from a vision model.")
+    }
+    guard options.supportsExpertStreaming else {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message:
+          "Use one MLX slot without speculation, preemption or TurboQuant for expert streaming.")
+    }
+  }
+
   private func validatePrefill(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
     if options.preemption,
       options.prefillBackend == .coreML || options.turboKV || options.speculation == .mtp
@@ -269,6 +289,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     if let prefillSize = options.prefillSize, prefillSize < 1 {
       throw BrokerError(kind: .invalidRequest, message: "prefill_size must be positive")
     }
+    try validateExpertStreaming(options, for: target)
     try validatePrefill(options, for: target)
     if options.speculation == .standard, options.draftModel == nil {
       throw BrokerError(kind: .invalidRequest, message: "standard speculation needs draft_model")

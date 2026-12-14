@@ -519,7 +519,9 @@ public actor ModelRouter {
         continue
       }
       let memory = entry.server.reportedMemory
-      let footprint = memory?.footprintBytes ?? entry.server.sizeBytes
+      let footprint =
+        memory?.footprintBytes ?? entry.loadConfig.memoryEstimate?.residentExpertWeights
+        ?? entry.server.sizeBytes
       total = Int64(clamping: Int128(total) + Int128(footprint))
       candidates.append(
         EvictionCandidate(

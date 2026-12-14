@@ -18,6 +18,7 @@ import Foundation
 import HTTPTypes
 import Hummingbird
 import LMDServeSupport
+import MLXLLM
 import ServiceLifecycle
 import SwiftLMControl
 import SwiftLMCore
@@ -428,6 +429,17 @@ func canLoadModel(
   )
 }
 
+private func streamedMemoryEstimate(
+  _ target: ModelDescriptor, metadata: Data, contextLength: Int?, options: ChatLoadOptions
+) throws -> ChatMemoryEstimate {
+  let directory = URL(fileURLWithPath: target.path, isDirectory: true)
+  return try ChatMemoryEstimate.estimateStreaming(
+    metadata: metadata, modelBytes: target.sizeBytes, contextLength: contextLength, options: options
+  ) {
+    try ChatMemoryEstimate.ExpertStorage(Qwen4ExpertStreaming.inspect(directory: directory))
+  }
+}
+
 private func chatMemoryEstimate(
   for descriptor: ModelDescriptor, config: ModelLoadConfig
 ) throws -> ChatMemoryEstimate? {
@@ -448,6 +460,13 @@ private func chatMemoryEstimate(
     return try Data(contentsOf: url)
   }
   do {
+    if let options = config.chat, options.streamExperts {
+      return try streamedMemoryEstimate(
+        descriptor,
+        metadata: metadata(descriptor.path),
+        contextLength: config.contextLength,
+        options: options)
+    }
     if descriptor.path.lowercased().hasSuffix(".gguf") {
       return try ChatMemoryEstimate.estimate(
         ggufAt: URL(fileURLWithPath: descriptor.path),
@@ -467,7 +486,7 @@ private func chatMemoryEstimate(
     )
   } catch ChatMemoryEstimate.EstimationError.unsupported(let reason) {
     if config.chat?.speculation == .dflash2 || config.chat?.speculation == .mtp
-      || config.chat?.preemption == true
+      || config.chat?.preemption == true || config.chat?.streamExperts == true
     {
       throw BrokerError(kind: .invalidRequest, message: reason)
     }
@@ -475,6 +494,8 @@ private func chatMemoryEstimate(
       "chat.estimate_weights_only model=\(descriptor.id, privacy: .public) reason=\(reason, privacy: .public)"
     )
     return nil
+  } catch let error as Qwen4ExpertError {
+    throw BrokerError(kind: .invalidRequest, message: error.localizedDescription)
   } catch let error as ChatMemoryEstimate.EstimationError {
     throw BrokerError(kind: .invalidRequest, message: error.description)
   } catch {
