@@ -1,0 +1,457 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1333,8 +1333,8 @@
+                 ) { progress in
+                     tracker.printProgress(progress)
+                 }
+-            } catch where gguf == nil && !self.vision && !self.mtp && !architecture.isDeepseekOCR
+-                && isVLMCheckpointMismatch(error) {
++            } catch where gguf == nil && !self.vision && !self.mtp
++                && !architecture.isDeepseekOCR && !architecture.isGlm4V && isVLMCheckpointMismatch(error) {
+                 // Vision was only auto-detected, and the vision side of the checkpoint
+                 // doesn't match the VLM code (e.g. a preprocessor_config.json without
+                 // image_mean). The text model can still serve, so fall back rather than
+@@ -1374,6 +1374,17 @@
+
+         // Final after the VLM→LLM fallback above; later closures capture this `let`.
+         let loadedAsVision = isVision
++        let glm4vLimit: Int?
++        if architecture.isGlm4V {
++            glm4vLimit = try await container.perform { context -> Int in
++                guard let model = context.model as? MLXVLM.Glm4V else {
++                    throw ValidationError("Load the dense GLM-4V image model for this checkpoint.")
++                }
++                return model.glm4v.maxPositionEmbeddings
++            }
++        } else {
++            glm4vLimit = nil
++        }
+         let deepseekOCRLimit: Int?
+         if architecture.isDeepseekOCR {
+             deepseekOCRLimit = try await container.perform { context -> Int in
+@@ -1655,7 +1666,7 @@
+         let config = await serverConfig(
+             loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
+             target: container, sparse: sparse, modelType: architecture.modelType,
+-            deepseekOCRLimit: deepseekOCRLimit)
++            deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit)
+
+         let parallelSlots = self.parallel
+         let corsOrigin = self.cors
+@@ -1848,17 +1859,22 @@
+     }
+
+     func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
+-        if architecture.isDeepseekOCR {
+-            guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
+-                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil, !calibrate else {
+-                throw ValidationError("DeepSeek-OCR requires vision with ordinary image generation.")
++        if architecture.modelType == "glm4v_moe" || (architecture.modelType == "glm4v" && !architecture.isGlm4V) {
++            throw ValidationError("Select a dense Glm4vForConditionalGeneration image checkpoint.")
++        }
++        if architecture.isDeepseekOCR || architecture.isGlm4V {
++            let family = architecture.isGlm4V ? "GLM-4V" : "DeepSeek-OCR"
++            guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
++                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil,
++                  !calibrate || architecture.isGlm4V else {
++                throw ValidationError("\(family) requires vision with ordinary image generation.")
+             }
+             guard !turboKV, kvBits == nil, attentionFormat == nil, activeKVDiskMB == nil,
+                   promptCacheDiskMB == 0, stateFormat == .fp32 else {
+-                throw ValidationError("DeepSeek-OCR requires its native cache without disk snapshots.")
+-            }
+-            if let ctxSize, ctxSize < 1 {
+-                throw ValidationError("Set a positive --ctx-size for DeepSeek-OCR.")
++                throw ValidationError("\(family) requires its native cache without disk snapshots.")
++            }
++            if let ctxSize, ctxSize < 1 {
++                throw ValidationError("Set a positive --ctx-size for \(family).")
+             }
+             return true
+         }
+@@ -1981,8 +1997,9 @@
+     func serverConfig(
+         loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
+         target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
+-        deepseekOCRLimit: Int? = nil
+-    ) async -> ServerConfig {
++        deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil
++    ) async -> ServerConfig {
++        let visionLimit = deepseekOCRLimit ?? glm4vLimit
+         let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
+         switch modelType {
+         case "glm_ocr": defaults = (4096, 0, 1.1)
+@@ -1999,7 +2016,7 @@
+         return ServerConfig(
+             modelId: model,
+             maxTokens: self.maxTokens ?? defaults.maxTokens,
+-            ctxSize: deepseekOCRLimit.map { min($0, self.ctxSize ?? $0) } ?? sparse?.targetLimit ?? self.ctxSize,
++            ctxSize: visionLimit.map { min($0, self.ctxSize ?? $0) } ?? sparse?.targetLimit ?? self.ctxSize,
+             temp: self.temp ?? defaults.temperature,
+             topP: self.topP,
+             topK: self.topK,
+@@ -2012,6 +2029,7 @@
+             tokenEcho: !self.noTokenEcho,
+             isVision: loadedAsVision,
+             deepseekOCR: deepseekOCRLimit != nil,
++            glm4v: glm4vLimit != nil,
+             prefillSize: self.prefillSize,
+             turboKV: self.turboKV,
+             turboKVPrecision: self.turboKVBits ?? .three,
+@@ -2294,6 +2312,8 @@
+     let tokenEcho: Bool
+     let isVision: Bool
+     var deepseekOCR = false
++    var glm4v = false
++    var fullVisionContext: Bool { deepseekOCR || glm4v }
+     let prefillSize: Int
+     let turboKV: Bool
+     var turboKVPrecision: TurboKVPrecision = .three
+@@ -2313,7 +2333,8 @@
+     // Qwen4 indexes every past key. Enforce the context limit before generation
+     // without asking MLX to replace either attention cache with a rotating window.
+     var rotatingCapacity: Int? {
+-        deepseekOCR || indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
++        if fullVisionContext { return nil }
++        return indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
+     }
+
+     var defaultReasoningEffort: ReasoningEffort? = nil
+@@ -3727,8 +3748,8 @@
+         chatReq = generate ? decoded.applyingKVDefault(config) : decoded
+         try chatReq.validateSampling(generation: generate)
+         if generate { try chatReq.validateAttentionFormat(config) }
+-        if config.deepseekOCR, chatReq.kvBits != nil {
+-            throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for DeepSeek-OCR.")
++        if config.fullVisionContext, chatReq.kvBits != nil {
++            throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
+         }
+         if generate, config.activeDisk != nil {
+             if chatReq.kvBits != nil {
+@@ -3777,7 +3798,7 @@
+     do {
+         guided = try await GuidedChat.prepare(
+             chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
+-            contextLimit: config.attentionFormat == nil && !config.deepseekOCR ? config.ctxSize : nil,
++            contextLimit: config.attentionFormat == nil && !config.fullVisionContext ? config.ctxSize : nil,
+             speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
+             turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
+     } catch let error as DecodingError {
+@@ -3797,7 +3818,7 @@
+     let minP = chatReq.minP.map(Float.init) ?? config.minP ?? 0.0
+     let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
+     let stopSequences = chatReq.stop?.values ?? []
+-    let modelStops = chatReq.ignoreEOS == true ? [] : implicitStops
++    let modelStops = chatReq.ignoreEOS == true || config.glm4v ? [] : implicitStops
+     let includeUsage = chatReq.streamOptions?.includeUsage ?? false
+
+     // ── chat_template_kwargs cannot replace what the server hands the template itself ──
+@@ -3861,6 +3882,8 @@
+         offeredTools = try chatReq.offeredTools()
+         if config.deepseekOCR {
+             chatMessages = [try chatReq.ocrMessage()]
++        } else if config.glm4v {
++            chatMessages = try chatReq.glm4vMessages()
+         } else {
+             chatMessages = chatReq.messages.map { $0.toChatMessage() }
+         }
+@@ -3905,7 +3928,7 @@
+         lmInput = try await stats.preparing(slot) {
+             try await container.prepare(input: userInput)
+         }
+-    } catch let error as MLXVLM.VLMError where config.deepseekOCR {
++    } catch let error as MLXVLM.VLMError where config.fullVisionContext {
+         slot.release()
+         return invalidRequestResponse(ChatConstraint.invalid(.messages, error.localizedDescription))
+     } catch let error as DecodingError {
+@@ -3951,7 +3974,7 @@
+     }
+     generateParams.maxTokens = tokenLimit
+     if var guided {
+-        if config.attentionFormat != nil || config.deepseekOCR { guided.maximum = tokenLimit }
++        if config.attentionFormat != nil || config.fullVisionContext { guided.maximum = tokenLimit }
+         let response = GuidedChatResponse(
+             generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
+             model: config.modelId, slot: slot, stats: stats, started: genStart,
+@@ -6151,6 +6174,9 @@
+             .applyingKVDefault(config)
+         try compReq.validateSampling()
+         try compReq.validateAttentionFormat(config)
++        if config.glm4v, compReq.kvBits != nil {
++            throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
++        }
+         if config.activeDisk != nil, compReq.kvBits != nil {
+             throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for active disk KV storage.")
+         }
+@@ -6204,8 +6230,15 @@
+     let genStart = Date()
+
+     let userInput = UserInput(prompt: compReq.prompt)
+-    let lmInput = try await stats.preparing(slot) {
+-        try await container.prepare(input: userInput)
++    let lmInput: LMInput
++    do {
++        lmInput = try await stats.preparing(slot) {
++            try await container.prepare(input: userInput)
++        }
++    } catch let error as MLXVLM.VLMError where config.glm4v {
++        slot.release()
++        return invalidRequestResponse(.dataCorrupted(.init(
++            codingPath: [TextCompletionRequest.CodingKeys.prompt], debugDescription: error.localizedDescription)))
+     }
+
+     // ── Get actual prompt token count before generate() to avoid data race ──
+@@ -7045,7 +7078,7 @@
+     {
+         return .reject(rejection)
+     }
+-    guard config.mtp || dflash || config.streamExperts || config.indexedAttention || config.deepseekOCR
++    guard config.mtp || dflash || config.streamExperts || config.indexedAttention || config.fullVisionContext
+             || config.sparse != nil || config.attentionFormat != nil || config.activeDisk != nil,
+           let capacity = config.ctxSize else {
+         return .allow(requested)
+@@ -7325,6 +7358,7 @@
+             guard let content = content else { return "" }
+             switch content {
+             case .string(let s): return s
++            case .invalid: return ""
+             case .parts(let parts):
+                 return parts.compactMap { part in
+                     if part.type == "text" { return part.text }
+@@ -7439,6 +7473,7 @@
+     enum MessageContent: Decodable {
+         case string(String)
+         case parts([ContentPart])
++        case invalid
+
+         init(from decoder: Swift.Decoder) throws {
+             let svc = try decoder.singleValueContainer()
+@@ -7447,7 +7482,7 @@
+             } else if let parts = try? svc.decode([ContentPart].self) {
+                 self = .parts(parts)
+             } else {
+-                self = .string("")
++                self = .invalid
+             }
+         }
+     }
+@@ -7458,6 +7493,11 @@
+         let imageUrl: ImageUrlContent?
+         let inputAudio: InputAudioContent?
+
++        var validImageOrText: Bool {
++            if type == "text" { return text != nil && imageUrl == nil && inputAudio == nil }
++            return type == "image_url" && imageUrl?.url.isEmpty == false && inputAudio == nil && text == nil
++        }
++
+         enum CodingKeys: String, CodingKey {
+             case type, text
+             case imageUrl = "image_url"
+@@ -7563,6 +7603,29 @@
+
+     }
+
++    func glm4vMessages() throws -> [Chat.Message] {
++        var imageCount = 0
++        for message in messages {
++            if case .invalid = message.content {
++                throw ChatConstraint.invalid(.messages, "Provide text or content parts for GLM-4V.")
++            }
++            guard case .parts(let parts) = message.content else { continue }
++            guard !parts.isEmpty, parts.allSatisfy(\.validImageOrText) else {
++                throw ChatConstraint.invalid(.messages, "GLM-4V supports text and image_url parts only.")
++            }
++            let count = parts.count { $0.type == "image_url" }
++            imageCount += count
++            guard imageCount <= 1, count == 0 || message.role == "user" else {
++                throw ChatConstraint.invalid(.messages, "GLM-4V accepts at most one image in a user message.")
++            }
++        }
++        let turns = messages.map { $0.toChatMessage() }
++        guard turns.reduce(0, { $0 + $1.images.count }) == imageCount else {
++            throw ChatConstraint.invalid(.messages, "Provide a readable image for GLM-4V.")
++        }
++        return turns
++    }
++
+     func ocrMessage() throws -> Chat.Message {
+         guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
+             throw ChatConstraint.invalid(.tools, "DeepSeek-OCR does not support tools.")
+@@ -7574,11 +7637,7 @@
+         }
+         // Check the original parts before extracting images. Extraction omits invalid data URLs.
+         guard parts.count(where: { $0.type == "image_url" }) == 1,
+-              parts.allSatisfy({ part in
+-                  if part.type == "text" { return part.text != nil && part.imageUrl == nil && part.inputAudio == nil }
+-                  return part.type == "image_url" && part.imageUrl?.url.isEmpty == false
+-                      && part.inputAudio == nil && part.text == nil
+-              }) else {
++              parts.allSatisfy(\.validImageOrText) else {
+             throw ChatConstraint.invalid(.messages, "Send one image_url and optional text for DeepSeek-OCR.")
+         }
+         let images = message.extractImages()
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -6,6 +6,7 @@
+     public let processorClass: String?
+     public let supportsVision: Bool
+     public let isDeepseekOCR: Bool
++    public let isGlm4V: Bool
+
+     public init(
+         modelType: String?, processorClass: String?, supportsVision: Bool, architectures: [String]? = nil
+@@ -14,7 +15,9 @@
+         self.processorClass = processorClass
+         let ocr = (modelType == "deepseekocr" || modelType == "deepseek_vl_v2")
+             && architectures == ["DeepseekOCRForCausalLM"]
+-        self.isDeepseekOCR = ocr
+-        self.supportsVision = supportsVision || ocr
++        let glm4v = modelType == "glm4v" && architectures == ["Glm4vForConditionalGeneration"]
++        self.isDeepseekOCR = ocr
++        self.isGlm4V = glm4v
++        self.supportsVision = supportsVision || ocr || glm4v
+     }
+ }
+diff --git a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+--- a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
++++ b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+@@ -93,42 +93,107 @@
+         }
+     }
+
+-    func testDeepseekOCRSelectionRequiresTheFirstGenerationArchitecture() async throws {
+-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+-        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+-        try Data("{processor_class: 'DeepseekVLV2Processor',}".utf8)
+-            .write(to: directory.appendingPathComponent("preprocessor_config.json"))
+-        func inspect(_ type: String, _ architecture: String) async throws -> ModelArchitectureInfo {
+-            let config = directory.appendingPathComponent("config.json")
+-            try Data("""
+-                {"model_type":"\(type)","architectures":["\(architecture)"],"vision_config":{}}
+-                """.utf8).write(to: config)
+-            return try await ModelArchitectureProbe.inspect(configuration: .init(directory: directory))
+-        }
+-        let args = ["--model", directory.path]
+-        for type in ["deepseek_vl_v2", "deepseekocr"] {
+-            let info = try await inspect(type, "DeepseekOCRForCausalLM")
+-            XCTAssertTrue(info.isDeepseekOCR)
+-            XCTAssertEqual(info.processorClass, "DeepseekVLV2Processor")
+-            XCTAssertTrue(try MLXServer.parse(args).autoSelectVision(for: info))
+-            for flags in [["--no-vision"], ["--audio"], ["--draft-model", "draft"], ["--turbo-kv"]] {
++    func testDenseGlm4VSelectsVisionWithoutOCRDefaultsOrRotatingImageKeys() async throws {
++        let args = ["--model", "tiny"]
++        let command = try MLXServer.parse(args)
++        for processor in ["Glm4vProcessor", "Glm46VProcessor"] {
++            let info = ModelArchitectureInfo(
++                modelType: "glm4v", processorClass: processor, supportsVision: false,
++                architectures: ["Glm4vForConditionalGeneration"])
++            XCTAssertTrue(info.supportsVision)
++            XCTAssertTrue(try command.autoSelectVision(for: info))
++            for flags in [["--no-vision"], ["--audio"], ["--draft-model", "draft"]] {
+                 XCTAssertThrowsError(try MLXServer.parse(args + flags).autoSelectVision(for: info))
+             }
+         }
+-        for (type, architecture) in [
+-            ("deepseek_vl_v2", "DeepseekVLV2ForCausalLM"),
+-            ("deepseek_vl_v2", "DeepseekOCR2ForCausalLM"),
+-            ("deepseekocr_2", "DeepseekOCRForCausalLM"),
+-        ] {
+-            let info = try await inspect(type, architecture)
+-            XCTAssertFalse(info.isDeepseekOCR)
+-            let config = try await configuration(type)
+-            XCTAssertFalse(config.deepseekOCR)
+-            XCTAssertEqual(config.maxTokens, 2048)
++        for type in ["glm4v_moe", "glm4v"] {
++            let moe = ModelArchitectureInfo(
++                modelType: type, processorClass: "Glm46VMoEProcessor", supportsVision: true,
++                architectures: ["Glm4vMoeForConditionalGeneration"])
++            XCTAssertThrowsError(try command.autoSelectVision(for: moe))
++        }
++        let config = await command.serverConfig(
++            loadedAsVision: true, mtpDrafter: nil, modelType: "glm4v", glm4vLimit: 8192)
++        XCTAssertTrue(config.glm4v)
++        XCTAssertFalse(config.deepseekOCR)
++        XCTAssertEqual(config.temp, 0.6)
++        XCTAssertNil(config.repeatPenalty)
++        XCTAssertEqual(config.maxTokens, 2048)
++        XCTAssertEqual(config.ctxSize, 8192)
++        XCTAssertNil(config.rotatingCapacity)
++        let custom = try MLXServer.parse(args + ["--ctx-size", "4096", "--temp", "0.25"])
++        let bounded = await custom.serverConfig(
++            loadedAsVision: true, mtpDrafter: nil, modelType: "glm4v", glm4vLimit: 8192)
++        XCTAssertEqual(bounded.temp, 0.25)
++        XCTAssertEqual(bounded.ctxSize, 4096)
++        XCTAssertNil(bounded.rotatingCapacity)
++        let ocr = try await configuration("glm_ocr")
++        XCTAssertFalse(ocr.glm4v)
++        XCTAssertEqual(ocr.repeatPenalty, 1.1)
++    }
++
++    func testGlm4VRetainsTextHistoryAndRejectsInvalidOrUnsupportedMedia() throws {
++        func request(_ messages: String) throws -> ChatCompletionRequest {
++            try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
++                {"messages":[\(messages)]}
++                """.utf8))
++        }
++        let image = #"{"type":"image_url","image_url":{"url":"file:///page.png"}}"#
++        let page = #"{"role":"user","content":[\#(image),{"type":"text","text":"Read."}]}"#
++        let text = #"{"role":"user","content":"Explain."}"#
++        let reply = #"{"role":"assistant","content":"Text."}"#
++        let turns = try request("\(page),\(reply),\(text)").glm4vMessages()
++        XCTAssertEqual(turns.map(\.content), ["Read.", "Text.", "Explain."])
++        XCTAssertEqual(turns.map { $0.images.count }, [1, 0, 0])
++        XCTAssertEqual(try request(text).glm4vMessages().first?.content, "Explain.")
++        XCTAssertThrowsError(try request("\(page),\(reply),\(page)").glm4vMessages())
++        for part in [
++            #"{"type":"video_url","video_url":{"url":"file:///clip.mov"}}"#,
++            #"{"type":"input_audio"}"#,
++            #"{"type":"image_url","image_url":{"url":"data:image/png;base64,invalid"}}"#,
++            #"{"type":"image_url","image_url":42}"#,
++        ] {
++            let message = #"{"role":"user","content":[{"type":"text","text":"Read."},\#(part)]}"#
++            XCTAssertThrowsError(try request(message).glm4vMessages())
+         }
+     }
+
++    func testDeepseekOCRSelectionRequiresTheFirstGenerationArchitecture() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try Data("{processor_class: 'DeepseekVLV2Processor',}".utf8)
++            .write(to: directory.appendingPathComponent("preprocessor_config.json"))
++        func inspect(_ type: String, _ architecture: String) async throws -> ModelArchitectureInfo {
++            let config = directory.appendingPathComponent("config.json")
++            try Data("""
++                {"model_type":"\(type)","architectures":["\(architecture)"],"vision_config":{}}
++                """.utf8).write(to: config)
++            return try await ModelArchitectureProbe.inspect(configuration: .init(directory: directory))
++        }
++        let args = ["--model", directory.path]
++        for type in ["deepseek_vl_v2", "deepseekocr"] {
++            let info = try await inspect(type, "DeepseekOCRForCausalLM")
++            XCTAssertTrue(info.isDeepseekOCR)
++            XCTAssertEqual(info.processorClass, "DeepseekVLV2Processor")
++            XCTAssertTrue(try MLXServer.parse(args).autoSelectVision(for: info))
++            for flags in [["--no-vision"], ["--audio"], ["--draft-model", "draft"], ["--turbo-kv"]] {
++                XCTAssertThrowsError(try MLXServer.parse(args + flags).autoSelectVision(for: info))
++            }
++        }
++        for (type, architecture) in [
++            ("deepseek_vl_v2", "DeepseekVLV2ForCausalLM"),
++            ("deepseek_vl_v2", "DeepseekOCR2ForCausalLM"),
++            ("deepseekocr_2", "DeepseekOCRForCausalLM"),
++        ] {
++            let info = try await inspect(type, architecture)
++            XCTAssertFalse(info.isDeepseekOCR)
++            let config = try await configuration(type)
++            XCTAssertFalse(config.deepseekOCR)
++            XCTAssertEqual(config.maxTokens, 2048)
++        }
++    }
++
+     func testDeepseekOCRUsesTheModelWindowWithoutRotatingImageKeys() async throws {
+         for type in ["deepseek_vl_v2", "deepseekocr"] {
+             let ordinary = try MLXServer.parse(["--model", "tiny"])

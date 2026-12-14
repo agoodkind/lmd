@@ -331,3 +331,46 @@ final class ModelCatalogCapabilitiesTests: XCTestCase {
     """
   }
 }
+
+// MARK: - ModelCatalogCapabilitiesTests
+
+extension ModelCatalogCapabilitiesTests {
+  func testDenseGLM4VRequiresCompatibleProcessorAndImageMarkers() throws {
+    let model = """
+      {"model_type":"glm4v","architectures":["Glm4vForConditionalGeneration"],
+       "image_token_id":500,"video_token_id":501,"image_start_token_id":502,"image_end_token_id":503,
+       "text_config":{"model_type":"glm4v_text","hidden_size":32,"intermediate_size":64,
+         "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"vocab_size":512,
+         "rms_norm_eps":0.00001,"attention_bias":true,"hidden_act":"silu","max_position_embeddings":128,
+         "eos_token_id":[2,3],"rope_parameters":{"rope_type":"default","rope_theta":500000,
+           "partial_rotary_factor":0.5,"mrope_section":[2,1,1]}},
+       "vision_config":{"model_type":"glm4v_vision","hidden_size":16,"depth":1,"num_heads":2,
+         "attention_bias":false,"hidden_act":"silu","rms_norm_eps":0.00001,"image_size":28,
+         "intermediate_size":48,"out_hidden_size":32,"patch_size":14,
+         "spatial_merge_size":2,"temporal_patch_size":2}}
+      """
+    let processor = """
+      {"processor_class":"Glm46VProcessor","image_processor_type":"Glm46VImageProcessor",
+       "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"merge_size":2,
+       "patch_size":14,"temporal_patch_size":2,"size":{"shortest_edge":1568,"longest_edge":12544}}
+      """
+    func capabilities() -> ModelCapabilities {
+      ModelCatalog.inferModelCapabilities(
+        modelDir: tempDir.path, kind: .chat, fileManager: .default)
+    }
+    try write(filename: "config.json", json: model)
+    try write(filename: "preprocessor_config.json", json: processor)
+    expect(capabilities()) == ModelCapabilities(text: true, vision: true, video: false)
+    try write(
+      filename: "tokenizer_config.json",
+      json: #"{"added_tokens_decoder":{"503":{"content":"<|begin_of_image|>"}}}"#)
+    expect(capabilities()) == .textOnly
+    try write(
+      filename: "tokenizer_config.json",
+      json: #"{"added_tokens_decoder":{"502":{"content":"<|begin_of_image|>"}}}"#)
+    expect(capabilities()) == ModelCapabilities(text: true, vision: true, video: false)
+    let other = processor.replacingOccurrences(of: "Glm46VProcessor", with: "Glm4vProcessor")
+    try write(filename: "preprocessor_config.json", json: other)
+    expect(capabilities()) == .textOnly
+  }
+}

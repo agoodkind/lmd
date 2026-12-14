@@ -271,7 +271,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Granite Docling | Merged |
 | Qwen4 multimodal inference | **WIP** |
 | Qwen3.8 Flash-Next vision | **WIP** |
-| GLM-4V | **WIP** |
+| Dense GLM-4V text and single-image conversations | **WIP** |
 | DeepSeek-OCR v1 with floating-point weights and one image up to 640 × 640 pixels | **WIP** |
 | DOTS-OCR text and still images | **WIP** |
 | MiniMax M3 VL | **WIP** |

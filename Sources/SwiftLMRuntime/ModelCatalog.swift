@@ -266,15 +266,15 @@ extension ModelCatalog {
     else {
       return .textOnly
     }
-    if let family = stringValue(config["model_type"]), ocrFamilies.contains(family) {
+    if let family = stringValue(config["model_type"]), imageFamilies.contains(family) {
       do {
-        return try ocrCapabilities(
+        return try imageCapabilities(
           family: family,
           model: JSONSerialization.data(withJSONObject: config),
           modelDir: modelDir,
           fileManager: fileManager)
       } catch {
-        log.debug("catalog.invalid_ocr_metadata path=\(modelDir, privacy: .public)")
+        log.debug("catalog.invalid_image_metadata path=\(modelDir, privacy: .public)")
         return .textOnly
       }
     }
