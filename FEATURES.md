@@ -694,6 +694,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | SwiftLM binary caching | Merged |
 | Metal library caching | Merged |
 | NAX kernel caching | Merged |
+| Metal and NAX cache reuse after SwiftLM and MLX Swift LM changes | **WIP** |
 | Compiler and build-setting cache invalidation | Merged |
 | Dependency regression protection tests | Merged |
 | SwiftLint, Swift formatting and complexity checks | Merged |
