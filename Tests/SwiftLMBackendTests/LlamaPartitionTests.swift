@@ -249,3 +249,115 @@ final class LlamaPartitionTests: XCTestCase {
     }
   }
 }
+
+// MARK: - LlamaPartitionTests
+
+extension LlamaPartitionTests {
+  private func qwen3Configuration(affine: Bool = false) -> Data {
+    let packing = affine ? #","quantization":{"group_size":32,"bits":4}"# : ""
+    return Data(
+      """
+      {
+        "model_type":"qwen3","hidden_size":32,"num_hidden_layers":2,
+        "num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,
+        "intermediate_size":64,"vocab_size":32,"rms_norm_eps":0.000001,
+        "eos_token_id":[2,5],"tie_word_embeddings":\(affine),"rope_theta":50000,
+        "use_sliding_window":false,"layer_types":["full_attention","full_attention"]\(packing)
+      }
+      """.utf8)
+  }
+
+  private func checkQwen3(
+    _ result: LlamaPartition.Payload, tokens: [Int32], reference: Qwen3Model
+  ) throws {
+    guard case .logits(let logits) = result else {
+      fail("The last Qwen3 partition must return logits.")
+      return
+    }
+    let cache = try reference.newCache(parameters: nil)
+    var expected: [Float] = []
+    for token in tokens {
+      expected = reference(MLXArray([token], [1, 1]), cache: cache)[0, -1].asArray(Float.self)
+    }
+    expect(logits.count) == expected.count
+    for (value, target) in zip(logits, expected) {
+      expect(value).to(beCloseTo(target, within: 0.0001))
+    }
+  }
+
+  func testQwen3RanksMatchReferenceAcrossPromptEditsAndReplay() throws {
+    try Device.withDefaultDevice(.cpu) {
+      for affine in [false, true] {
+        let data = qwen3Configuration(affine: affine)
+        let config = try JSONDecoder().decode(Qwen3Configuration.self, from: data)
+        let reference = withRandomState(.init(seed: 53)) { Qwen3Model(config) }
+        let scales = MLXArray((1...16).map { Float($0) / 16 })
+        let norms = [
+          "model.layers.0.self_attn.q_norm.weight": scales,
+          "model.layers.0.self_attn.k_norm.weight": 1 + scales,
+        ]
+        reference.update(parameters: ModuleParameters.unflattened(norms))
+        if affine { MLXNN.quantize(model: reference, groupSize: 32, bits: 4, mode: .affine) }
+        let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened())
+        let sessions = try (0..<2).map { index in
+          let rank = try LlamaPartition.Rank(
+            partition: .init(layers: index..<(index + 1), layerCount: 2, availableBytes: .max),
+            configuration: data,
+            weights: weights)
+          expect(rank.stopTokens) == Set<Int32>([2, 5])
+          expect(rank.contextLength) == 32_768
+          return LlamaPartition.Sessions(rank: rank)
+        }
+        let original: [Int32] = [21, 3, 8, 11, 4]
+        let reordered: [Int32] = [21, 3, 4, 8, 11]
+        for (prompt, offset) in [(original, 0), (reordered, 2), (reordered, 4)] {
+          let suffix = Array(prompt.dropFirst(offset))
+          var input = LlamaPartition.Payload.tokens(suffix)
+          for worker in sessions {
+            expect(try worker.begin(id: 0, tokens: prompt)) == offset
+            input = try worker.step(id: 0, prefill: true).forward(input, position: offset)
+          }
+          try checkQwen3(input, tokens: prompt, reference: reference)
+          input = .tokens([19])
+          for worker in sessions {
+            let operation = try worker.step(id: 0, prefill: false)
+            input = try operation.forward(input, position: prompt.count)
+            try worker.finish(id: 0)
+          }
+          try checkQwen3(input, tokens: prompt + [19], reference: reference)
+        }
+      }
+    }
+  }
+
+  func testQwen3RequiresBothHeadNormsAndBiasFreeProjectionWeights() throws {
+    try Device.withDefaultDevice(.cpu) {
+      let data = qwen3Configuration()
+      let config = try JSONDecoder().decode(Qwen3Configuration.self, from: data)
+      let model = withRandomState(.init(seed: 37)) { Qwen3Model(config) }
+      let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+      let bytes = weights.values.reduce(Int64(0)) { $0 + Int64($1.nbytes) }
+      func rank(_ values: [String: MLXArray], budget: Int64) throws -> LlamaPartition.Rank {
+        try LlamaPartition.Rank(
+          partition: .init(layers: 0..<2, layerCount: 2, availableBytes: budget),
+          configuration: data,
+          weights: values,
+          generationConfiguration: Data(#"{"eos_token_id":9}"#.utf8))
+      }
+      let loaded = try rank(weights, budget: bytes)
+      expect(loaded.stopTokens) == Set<Int32>([9])
+      let transfer = try loaded.makeSession().prepareTransfer(
+        checkpoint: Data(repeating: 4, count: 32), promptLength: 3, decodeSteps: nil)
+      expect(transfer.shape) == [1, 2, 3, 16]
+      expect(try rank(weights, budget: bytes - 1)).to(throwError())
+      let invalid: [(String, MLXArray?)] = [
+        ("q_norm.weight", nil), ("k_norm.weight", .ones([8])), ("q_proj.bias", .zeros([64])),
+      ]
+      for (key, matrix) in invalid {
+        var edited = weights
+        edited["model.layers.1.self_attn." + key] = matrix
+        expect(try rank(edited, budget: .max)).to(throwError())
+      }
+    }
+  }
+}

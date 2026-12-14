@@ -33,7 +33,9 @@ extension LlamaPartition {
     ) throws {
       let decoder = JSONDecoder()
       decoder.keyDecodingStrategy = .convertFromSnakeCase
-      let config = try decoder.decode(Configuration.self, from: configuration)
+      let metadata = try PartitionArchitecture.validatedConfiguration(
+        configuration, preserving: JSONValue.self)
+      let config = try decoder.decode(Configuration.self, from: metadata)
       try config.validate()
       guard partition.start >= 0, partition.start < partition.end,
         partition.end <= partition.layerCount, partition.layerCount == config.numHiddenLayers
@@ -115,7 +117,8 @@ extension LlamaPartition {
     let ropeParameters: Unsupported?
     let headDim: Int?
 
-    var headWidth: Int { hiddenSize / numAttentionHeads }
+    var headWidth: Int { headDim ?? hiddenSize / numAttentionHeads }
+    var queryWidth: Int { numAttentionHeads * headWidth }
 
     func validate() throws {
       let qwen = modelType == .qwen2
@@ -132,11 +135,14 @@ extension LlamaPartition {
       ]
       let rotaryPairSize = 2
       guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }),
-        hiddenSize.isMultiple(of: numAttentionHeads),
         numAttentionHeads.isMultiple(of: numKeyValueHeads),
-        headWidth.isMultiple(of: rotaryPairSize), headDim == nil || headDim == headWidth,
-        rmsNormEps > 0, ropeTheta > 0
+        headWidth.isMultiple(of: rotaryPairSize), rmsNormEps > 0, ropeTheta > 0
       else { throw InvalidInput("Check the model dimensions, rms_norm_eps and rope_theta.") }
+      if modelType != .qwen3 {
+        guard hiddenSize.isMultiple(of: numAttentionHeads),
+          headWidth == hiddenSize / numAttentionHeads
+        else { throw InvalidInput("Check the Llama or Qwen2 attention dimensions.") }
+      }
     }
   }
 }

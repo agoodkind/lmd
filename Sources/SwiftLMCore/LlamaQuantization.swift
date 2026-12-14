@@ -16,6 +16,100 @@ private let log = AppLogger.logger(category: "LlamaQuantization")
 public enum PartitionArchitecture: String, Decodable, Sendable {
   case llama
   case qwen2
+  case qwen3
+
+  private struct Family: Decodable {
+    let modelType: PartitionArchitecture
+  }
+
+  /// Fill only the Qwen3 defaults that MLXLLM accepts when the checkpoint omits them.
+  /// The worker hashes the original configuration bytes for checkpoint identity.
+  public static func validatedConfiguration<Field: Codable>(
+    _ data: Data, preserving _: Field.Type
+  ) throws -> Data {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    guard try decoder.decode(Family.self, from: data).modelType == .qwen3 else { return data }
+    let config = try decoder.decode(Qwen3.self, from: data)
+    try config.validate()
+    // Preserve the original key spelling, including layer paths in per-layer quantization.
+    let raw = JSONDecoder()
+    var fields = try raw.decode([String: Field?].self, from: data)
+    let defaults = Data(
+      """
+      {"rope_theta":1000000,"max_position_embeddings":32768,
+       "hidden_act":"silu","tie_word_embeddings":false}
+      """.utf8)
+    let settings = try raw.decode([String: Field].self, from: defaults)
+    var changed = false
+    for (key, value) in settings where fields[key].flatMap(\.self) == nil {
+      fields[key] = value
+      changed = true
+    }
+    guard changed else { return data }
+    return try JSONEncoder().encode(fields)
+  }
+
+  private struct Qwen3: Decodable {
+    let architectures: [String]?
+    let layerTypes: [String]?
+    let numHiddenLayers: Int
+    let numAttentionHeads: Int
+    let numKeyValueHeads: Int
+    let headDim: Int
+    let hiddenSize: Int
+    let intermediateSize: Int
+    let vocabSize: Int
+    let partialRotaryFactor: Float?
+    let numExperts: Int?
+    let numExpertsPerTok: Int?
+    let moeIntermediateSize: Int?
+    let hiddenAct: String?
+    let attentionBias: Disabled?
+    let mlpBias: Disabled?
+    let useSlidingWindow: Disabled?
+    let ropeTraditional: Disabled?
+    let ropeScaling: Unsupported?
+    let ropeParameters: Unsupported?
+
+    func validate() throws {
+      guard architectures == nil || architectures == ["Qwen3ForCausalLM"],
+        numExperts == nil, numExpertsPerTok == nil, moeIntermediateSize == nil,
+        hiddenAct == nil || hiddenAct == "silu", ropeScaling == nil, ropeParameters == nil,
+        partialRotaryFactor == nil || partialRotaryFactor == 1
+      else { throw Invalid("Use a dense Qwen3 language model with SiLU and unscaled RoPE.") }
+      if let layerTypes {
+        guard layerTypes.count == numHiddenLayers, layerTypes.allSatisfy({ $0 == "full_attention" })
+        else { throw Invalid("Provide one full_attention entry per Qwen3 layer.") }
+      }
+      let dimensions = [
+        numHiddenLayers, numAttentionHeads, numKeyValueHeads, headDim, hiddenSize,
+        intermediateSize, vocabSize,
+      ]
+      let rotaryPair = 2
+      guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }),
+        numAttentionHeads.isMultiple(of: numKeyValueHeads), headDim.isMultiple(of: rotaryPair),
+        numAttentionHeads <= Int(Int32.max) / headDim
+      else { throw Invalid("Check the Qwen3 layer and attention dimensions.") }
+    }
+  }
+
+  private struct Unsupported: Decodable {}
+
+  private struct Disabled: Decodable {
+    init(from decoder: Decoder) throws {
+      let value = try decoder.singleValueContainer()
+      if try value.decode(Bool.self) {
+        throw Invalid("Use full Qwen3 attention without projection biases or traditional RoPE.")
+      }
+    }
+  }
+
+  private struct Invalid: LocalizedError {
+    let errorDescription: String?
+
+    init(_ message: String) { errorDescription = message }
+  }
 
   /// Qwen2 adds one bias per output channel before the rotary position transform.
   public func requiresBias(for path: String) -> Bool {

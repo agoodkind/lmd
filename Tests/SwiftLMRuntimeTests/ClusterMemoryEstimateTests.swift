@@ -20,14 +20,16 @@ final class ClusterMemoryEstimateTests: XCTestCase {
     let dataOffsets: [Int]
   }
 
-  private func checkpoint() throws -> ModelDescriptor {
+  private func checkpoint(qwen3: Bool = false) throws -> ModelDescriptor {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    let family = qwen3 ? "qwen3" : "llama"
+    let width = qwen3 ? 16 : 8
     let metadata = """
       {
-        "model_type":"llama","hidden_size":16,"num_hidden_layers":2,
-        "num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":32,
+        "model_type":"\(family)","hidden_size":16,"num_hidden_layers":2,
+        "num_attention_heads":2,"num_key_value_heads":1,"head_dim":\(width),"intermediate_size":32,
         "vocab_size":24,"max_position_embeddings":2048,"rms_norm_eps":0.00001,
         "rope_theta":10000,"tie_word_embeddings":true,"hidden_act":"silu"
       }
@@ -46,10 +48,14 @@ final class ClusterMemoryEstimateTests: XCTestCase {
       let root = "model.layers.\(index)."
       add(root + "input_layernorm", [16])
       add(root + "post_attention_layernorm", [16])
-      add(root + "self_attn.q_proj", [16, 16])
-      add(root + "self_attn.k_proj", [8, 16])
-      add(root + "self_attn.v_proj", [8, 16])
-      add(root + "self_attn.o_proj", [16, 16])
+      if qwen3 {
+        add(root + "self_attn.q_norm", [width])
+        add(root + "self_attn.k_norm", [width])
+      }
+      add(root + "self_attn.q_proj", [2 * width, 16])
+      add(root + "self_attn.k_proj", [width, 16])
+      add(root + "self_attn.v_proj", [width, 16])
+      add(root + "self_attn.o_proj", [16, 2 * width])
       add(root + "mlp.gate_proj", [32, 16])
       add(root + "mlp.up_proj", [32, 16])
       add(root + "mlp.down_proj", [16, 32])
@@ -129,6 +135,20 @@ final class ClusterMemoryEstimateTests: XCTestCase {
       model: model, options: .init(plan: plan(single: true)), contextLength: nil)
     expect(single.modelBytes) == 20_288
     expect(single.contextLength) == 2_048
+  }
+
+  func testQwen3ReservesWiderQueriesAndExplicitKeyValueHeads() throws {
+    let model = try checkpoint(qwen3: true)
+    // Each layer adds 768 projection weights and two 16-element head norms.
+    let layout = try plan(layer: 12_544, single: true)
+    let estimate = try ChatMemoryEstimate.estimateCluster(
+      model: model, options: .init(plan: layout, cpu: true), contextLength: 128)
+    expect(estimate.modelBytes) == 26_688
+    expect(estimate.cacheBytes) == 65_536
+    expect(estimate.promptSnapshotBytes) == 65_536
+    let reference = try ChatMemoryEstimate.estimateCluster(
+      model: checkpoint(), options: .init(plan: plan(single: true), cpu: true), contextLength: 128)
+    expect(estimate.prefillBytes) > reference.prefillBytes
   }
 
   func testSSHPlacementReservesOnlyLocalWeightsAndAttentionState() throws {

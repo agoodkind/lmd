@@ -298,6 +298,8 @@ For a two-layer synthetic Qwen2 checkpoint, the planner accepted worker budgets 
 
 The four-layer Qwen2 fixture used seven prompts in three batches. On CPU and Metal, each two-worker and three-worker configuration used local processes, SSH loopback and TCP Ring. The SSH cases used one SSH worker with the isolated binary. All 84 responses matched eight greedy token IDs from individual cold runs. All ranks agreed on the reused lengths of 0, 5, 3, 0, 6, 7 and 7 tokens.
 
+A second four-layer fixture used dense Qwen3 with a hidden width of 64 and four attention heads of width 32. The CPU and Metal runs repeated the same seven prompts and all six worker configurations. All 84 replies matched the corresponding single-worker token IDs. The CPU tests also compared the partition scores with MLXLLM for floating-point and four-bit affine projections after prompt edits and exact replay.
+
 With two local workers on CPU, interrupting the coordinator while it waited for input, read a partial line or waited for a slow output reader took 118, 125 and 123 ms respectively. Each process returned status 130 for the requested interrupt.
 
 An isolated XPC broker repeated the seven prompts with two workers on local CPU, Metal with one SSH worker and Metal over TCP Ring. All 21 replies matched the single-worker token IDs and reused the expected prefixes. Both HTTP load routes rejected the cluster settings. The HTTP model listing omitted the private launch configuration.

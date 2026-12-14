@@ -247,6 +247,28 @@ extension LlamaWeightInventoryTests {
     try reject(mismatch)
   }
 
+  func testQwen3RejectsIncompatibleAttentionMetadataBeforePlanning() {
+    let fields = [
+      #""head_dim":8,"attention_bias":true"#,
+      #""head_dim":8,"use_sliding_window":true,"sliding_window":128"#,
+      #""head_dim":8,"layer_types":["full_attention","sliding_attention"]"#,
+      #""head_dim":8,"num_experts":4"#,
+      #""head_dim":8,"rope_scaling":{"type":"linear","factor":2}"#,
+      #""head_dim":8,"rope_parameters":{"rope_theta":2000}"#,
+      #""head_dim":8,"partial_rotary_factor":0.5"#,
+      #""head_dim":7"#,
+      #""head_dim":2147483646"#,
+      #""hidden_act":"silu""#,
+    ]
+    for field in fields {
+      let metadata = """
+        {"model_type":"qwen3","num_hidden_layers":2,"hidden_size":32,"num_attention_heads":4,
+        "num_key_value_heads":2,"intermediate_size":64,"vocab_size":32,\(field)}
+        """
+      expect(try LlamaWeightInventory(configuration: Data(metadata.utf8))).to(throwError())
+    }
+  }
+
   func testRejectsUnsupportedOrConflictingQuantizationBeforePlanning() {
     for fields in [
       #""quantization":{"group_size":16,"bits":4}"#,
