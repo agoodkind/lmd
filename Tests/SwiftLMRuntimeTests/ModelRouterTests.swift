@@ -265,14 +265,7 @@ final class ModelRouterTests: XCTestCase {
   func testIdleReleaseRejectsStaleTimestampAndRestoresSettings() async throws {
     let (router, _) = makeRouter()
     let model = desc("A", 1)
-    let metadata = Data(
-      """
-      {"model_type":"qwen2","hidden_size":64,"intermediate_size":128,
-       "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,
-       "vocab_size":288,"torch_dtype":"float16"}
-      """.utf8)
-    let estimate = try ChatMemoryEstimate.estimate(
-      metadata: metadata, modelBytes: model.sizeBytes, contextLength: 512)
+    let estimate = try chatEstimate(for: model)
     let config = ModelLoadConfig(
       identifier: "alias",
       contextLength: 512,
@@ -438,16 +431,20 @@ final class ModelRouterTests: XCTestCase {
     expect(created()[1].didStop) == false
   }
 
-  func testCacheReservationCanRejectWeightsThatFit() async throws {
+  private func chatEstimate(for model: ModelDescriptor) throws -> ChatMemoryEstimate {
     let metadata = Data(
       """
       {"model_type":"qwen2","hidden_size":64,"intermediate_size":128,
        "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,
        "vocab_size":288,"torch_dtype":"float16"}
       """.utf8)
+    return try ChatMemoryEstimate.estimate(
+      metadata: metadata, modelBytes: model.sizeBytes, contextLength: 512)
+  }
+
+  func testCacheReservationCanRejectWeightsThatFit() async throws {
     let target = desc("tiny", 1)
-    let estimate = try ChatMemoryEstimate.estimate(
-      metadata: metadata, modelBytes: target.sizeBytes, contextLength: 512)
+    let estimate = try chatEstimate(for: target)
     let config = ModelLoadConfig(contextLength: 512, memoryEstimate: estimate)
     let (router, created) = makeRouter(model: MemoryModel(totalGB: 1))
     await router.setQueueTimeoutNanos(0)
@@ -459,6 +456,87 @@ final class ModelRouterTests: XCTestCase {
       expect(needing) == estimate.totalBytes
     }
     expect(created().isEmpty) == true
+  }
+
+  func testAutomaticChatEstimateRejectsWeightsThatFitWithoutTheCache() async throws {
+    let target = desc("tiny", 1)
+    let estimate = try chatEstimate(for: target)
+    let created = FakesBox()
+    let router = ModelRouter(
+      reserveBytes: 0,
+      memoryProbe: MemoryModel(totalGB: 1).probe(),
+      automaticChatEstimate: { _ in estimate },
+      spawner: makeRecordingSpawner(created: created),
+      requestWaitTimeoutMillis: 0
+    )
+    do {
+      _ = try await router.routeAndBegin(target)
+      fail("The router admitted an automatic chat load without reserving its cache.")
+    } catch let error as ModelRouter.RouteError {
+      guard case .insufficientHeadroom(_, let needing, _) = error else { throw error }
+      expect(needing) == estimate.totalBytes
+    }
+    expect(created.getAll()).to(beEmpty())
+  }
+
+  func testAutomaticChatEstimatePersistsAcrossReuseAndWeightRelease() async throws {
+    let model = desc("tiny", 1)
+    let estimate = try chatEstimate(for: model)
+    let requests = OSAllocatedUnfairLock(initialState: [String]())
+    let configs = OSAllocatedUnfairLock(initialState: [ModelLoadConfig]())
+    let spawn = makeRecordingSpawner()
+    let router = ModelRouter(
+      reserveBytes: 0,
+      memoryProbe: abundantMemoryProbe,
+      automaticChatEstimate: { target in
+        requests.withLock { $0.append(target.id) }
+        return estimate
+      },
+      spawner: { target, kind, config in
+        configs.withLock { $0.append(config) }
+        return try await spawn(target, kind, config)
+      }
+    )
+    let first = try await router.routeAndBegin(model)
+    let second = try await router.routeAndBegin(model)
+    expect(second === first) == true
+    await router.requestDone(modelID: model.id)
+    await router.requestDone(modelID: model.id)
+    let released = await router.releaseIdleWeights()
+    expect(released?.releasedIDs) == [model.id]
+    _ = try await router.routeAndBegin(model)
+    let restored = await router.loadedModelInfos().first
+    let expected = ModelLoadConfig(memoryEstimate: estimate)
+    expect(restored?.loadConfig) == expected
+    expect(configs.withLock { $0 }) == [expected, expected]
+    expect(requests.withLock { $0 }) == [model.id]
+  }
+
+  func testExplicitAndReleasedSettingsSkipAutomaticChatEstimation() async throws {
+    let model = desc("configured", 1)
+    let config = ModelLoadConfig(contextLength: 512, pinned: true)
+    let router = ModelRouter(
+      reserveBytes: 0,
+      memoryProbe: abundantMemoryProbe,
+      automaticChatEstimate: { _ in throw TestModelServerError.failed },
+      spawner: makeRecordingSpawner()
+    )
+    _ = try await router.routeAndBegin(model, loadConfig: config)
+    await router.requestDone(modelID: model.id)
+    _ = await router.releaseIdleWeights()
+    _ = try await router.routeAndBegin(model)
+    let restored = await router.loadedModelInfos().first
+    expect(restored?.loadConfig) == config
+    _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embedding", 1))
+    _ = try await router.routeVideoAndBegin(desc("video", 1))
+    do {
+      _ = try await router.routeAndBegin(desc("automatic", 1))
+      fail("The router ignored an automatic chat estimation error.")
+    } catch {
+      guard case TestModelServerError.failed = error else { throw error }
+      let entries = await router.loadedModelInfos()
+      expect(entries.count) == 3
+    }
   }
 
   func testRefusesWhenEvictingAllIdleStillInsufficient() async throws {

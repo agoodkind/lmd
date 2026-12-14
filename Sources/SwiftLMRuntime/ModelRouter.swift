@@ -188,6 +188,7 @@ public actor ModelRouter {
   /// client that kept it hot backs off instead of immediately re-contending.
   public let preemptCooldownNanos: UInt64
   public let spawner: ModelServerSpawner
+  private let automaticChatEstimate: (@Sendable (ModelDescriptor) throws -> ChatMemoryEstimate?)?
 
   /// Nanoseconds per millisecond, for converting the injected millisecond knobs.
   private static let nanosecondsPerMillisecond: UInt64 = 1_000_000
@@ -264,6 +265,7 @@ public actor ModelRouter {
   public init(
     reserveBytes: Int64,
     memoryProbe: @escaping MemoryProbe,
+    automaticChatEstimate: (@Sendable (ModelDescriptor) throws -> ChatMemoryEstimate?)? = nil,
     spawner: @escaping ModelServerSpawner,
     chatMaxConcurrency: Int? = nil,
     embeddingMaxConcurrency: Int? = nil,
@@ -276,6 +278,7 @@ public actor ModelRouter {
   ) {
     self.reserveBytes = max(0, reserveBytes)
     self.memoryProbe = memoryProbe
+    self.automaticChatEstimate = automaticChatEstimate
     self.settleAttempts = max(1, settleAttempts)
     self.settleIntervalNanos = settleIntervalMillis * Self.nanosecondsPerMillisecond
     self.preemptCooldownNanos = preemptCooldownMillis * Self.nanosecondsPerMillisecond
@@ -729,7 +732,6 @@ public actor ModelRouter {
     }
     pruneStoppedServers()
     try validateRouteKind(model: model, kind: kind)
-    let effectiveLoadConfig = resolvedConfig(model.id, kind: kind, requested: loadConfig)
     routeAcquire: while let state = routes[model.id] {
       switch state {
       case .loaded(let entry):
@@ -748,7 +750,7 @@ public actor ModelRouter {
           continue routeAcquire
         }
       case .loading(let loading):
-        if loadConfig != nil, loading.config != effectiveLoadConfig {
+        if let loadConfig, loading.config != loadConfig.normalized(for: loadConfigKind(kind)) {
           throw RouteError.loadConfigConflict(modelID: model.id)
         }
         return try await awaitLoading(
@@ -760,7 +762,7 @@ public actor ModelRouter {
       }
     }
     return try await spawnAndBegin(
-      model: model, kind: kind, loadConfig: effectiveLoadConfig, deadline: deadline)
+      model: model, kind: kind, requested: loadConfig, deadline: deadline)
   }
 
   /// Decide how to serve a request that found `model` already loaded: admit it,
@@ -838,16 +840,20 @@ public actor ModelRouter {
   private func spawnAndBegin(
     model: ModelDescriptor,
     kind: RouteKind,
-    loadConfig: ModelLoadConfig,
+    requested: ModelLoadConfig?,
     deadline: QueueDeadline
   ) async throws -> RoutedServer {
     let saved = releasedModels[model.id]
+    var loadConfig = resolvedConfig(model.id, kind: kind, requested: requested)
+    if kind == .chat, requested == nil, saved == nil, loadConfig.memoryEstimate == nil {
+      loadConfig.memoryEstimate = try automaticChatEstimate?(model)
+    }
     let reservation = reservationBytes(for: model, config: loadConfig)
     try await ensureHeadroom(
       modelID: model.id, needing: reservation, loadConfig: loadConfig, kind: kind)
     // Another request may have created the route while memory settled.
     if routes[model.id] != nil {
-      return try await attemptRoute(model, kind: kind, loadConfig: loadConfig, deadline: deadline)
+      return try await attemptRoute(model, kind: kind, loadConfig: requested, deadline: deadline)
     }
     guard saved?.loadID == releasedModels[model.id]?.loadID else {
       throw RouteError.queueDrained(modelID: model.id)
@@ -855,7 +861,7 @@ public actor ModelRouter {
     if let saved, saved.kind != kind || saved.config != loadConfig {
       unload(modelID: model.id)
     }
-    let loadTask = Task {
+    let loadTask = Task { [loadConfig] in
       try await spawner(model, kind, loadConfig)
     }
     let loading = LoadingEntry(

@@ -45,6 +45,7 @@ final class OpenAIDecisionsTests: XCTestCase {
         "assign": .object([
           "type": .string("choice"), "instructions": .string("Assign?"),
           "criteria": .object(["true": .null, "later": .string("Defer")]),
+          "choice_order": .array([.string("true"), .string("later")]),
         ]),
         "impact": .object([
           "type": .string("score"), "instructions": .string("Rate impact."),
@@ -96,6 +97,37 @@ final class OpenAIDecisionsTests: XCTestCase {
           ]),
         ]),
       ])
+  }
+
+  func testD3PreservesReadoutConfidenceAndRejectsOutOfRangeScores() throws {
+    let reply = """
+      {"readout":"d3-code-readout-v1","answers":{
+        "impact":{"type":"score","probabilities":{"0":0.125,"1":0.875},"confidence":0.456436},
+        "assign":{"type":"choice","probabilities":{"later":0.2,"true":0.8},"confidence":0.278072},
+        "urgent":{"type":"noul","noul":0.9}},
+        "usage":{"input_tokens":75,"output_tokens":0}}
+      """
+    let request = try prepare()
+    func decode(_ json: String) -> BackendChatResult {
+      request.response(
+        .buffered(statusCode: 200, contentType: "application/json", body: Data(json.utf8)))
+    }
+
+    guard case .buffered(200, _, let data) = decode(reply),
+      case .array(let answers) = try JSONDecoder().decode(Fields.self, from: data)["answers"],
+      answers.count == 3,
+      case .object(let choice) = answers[1], case .object(let score) = answers[2]
+    else {
+      fail("Expected D3 choice and score answers.")
+      return
+    }
+    expect(choice["confidence"]) == .double(0.2781)
+    expect(score["confidence"]) == .double(0.4564)
+    let invalid = reply.replacingOccurrences(of: "0.278072", with: "1.01")
+    guard case .buffered(502, _, _) = decode(invalid) else {
+      fail("Expected an invalid D3 confidence error.")
+      return
+    }
   }
 
   func testRejectsDuplicateChoicesAndImages() {

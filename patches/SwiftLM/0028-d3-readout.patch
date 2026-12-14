@@ -1,0 +1,423 @@
+diff --git a/Sources/SwiftLM/D3Readout.swift b/Sources/SwiftLM/D3Readout.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SwiftLM/D3Readout.swift
+@@ -0,0 +1,194 @@
++//
++//  D3Readout.swift
++//  SwiftLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXVLM
++
++/// Decision 3.0 assigns a code to each option in prompt order. Each row scores one code.
++struct D3Readout: Sendable {
++    private static let rowCount = 255
++    private static let configurationFile = "decision_config.json"
++    private static let weightFile = "readout.safetensors"
++
++    private enum Attention: String, Decodable {
++        case causal
++        case noncausal = "noncausal_full_attention"
++    }
++
++    private struct Configuration: Decodable {
++        let codes: [String]
++        let tokenIDs: [Int]
++        let attention: Attention
++        let dtype: DType
++        let temperature: Float
++
++        enum CodingKeys: String, CodingKey {
++            case formatID = "format_id"
++            case version = "format_version"
++            case attention = "attention_mode"
++            case readout = "readout_dtype"
++            case tokenIDs = "token_ids"
++            case codes, temperature, pooling, prompt
++        }
++
++        init(from decoder: Decoder) throws {
++            let fields = try decoder.container(keyedBy: CodingKeys.self)
++            guard try fields.decode(String.self, forKey: .formatID) == "d3-code-readout-v1",
++                  try fields.decode(Int.self, forKey: .version) == 1,
++                  try (!fields.contains(.prompt) || fields.decode(String.self, forKey: .prompt) == "d3"),
++                  try (!fields.contains(.pooling) || fields.decode(String.self, forKey: .pooling) == "last")
++            else { throw ScoringError("model", "Expected a D3 v1 checkpoint with last-token pooling.") }
++            codes = try fields.decode([String].self, forKey: .codes)
++            tokenIDs = try fields.decode([Int].self, forKey: .tokenIDs)
++            attention = fields.contains(.attention) ? try fields.decode(Attention.self, forKey: .attention) : .causal
++            let precision = fields.contains(.readout) ? try fields.decode(String.self, forKey: .readout) : "float32"
++            switch precision {
++            case "float32": dtype = .float32
++            case "bfloat16": dtype = .bfloat16
++            default: throw ScoringError("model", "Use float32 or bfloat16 for the D3 readout.")
++            }
++            temperature = fields.contains(.temperature) ? try fields.decode(Float.self, forKey: .temperature) : 1
++            guard temperature.isFinite, temperature > 0 else {
++                throw ScoringError("model", "D3 requires a finite positive temperature.")
++            }
++        }
++    }
++
++    let codes: [String]
++    private let modelID: ObjectIdentifier
++    private let attention: Attention
++    private let dtype: DType
++    private let temperature: Float
++    // ModelContainer serializes the forward pass. Keep immutable bytes across calls to perform.
++    private let weights: Data
++
++    static func loadIfPresent(
++        directory: URL, model: any LanguageModel, tokenizer: any Tokenizer
++    ) throws -> D3Readout? {
++        let configURL = directory.appendingPathComponent(configurationFile)
++        let weightURL = directory.appendingPathComponent(weightFile)
++        let files = FileManager.default
++        guard files.fileExists(atPath: configURL.path) || files.fileExists(atPath: weightURL.path) else {
++            return nil
++        }
++        guard let model = model as? MLXVLM.Qwen35 else {
++            throw ScoringError("model", "Decision 3.0 requires the Qwen3.5 vision backbone.")
++        }
++        let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: configURL))
++        let expected = try answerCodes(tokenizer)
++        guard !expected.isEmpty, expected.map({ $0.code }) == config.codes, expected.map({ $0.id }) == config.tokenIDs,
++              config.tokenIDs.allSatisfy({ (0..<model.config.textConfiguration.vocabularySize).contains($0) })
++        else { throw ScoringError("model", "The D3 answer codes do not match this tokenizer.") }
++
++        let hiddenSize = model.config.textConfiguration.hiddenSize
++        guard let weight = try loadArrays(url: weightURL)["weight"], weight.dtype.isFloatingPoint,
++              weight.shape == [rowCount, hiddenSize] else {
++            throw ScoringError("model", "D3 requires a floating-point weight of shape [255, \(hiddenSize)].")
++        }
++        let projection = weight.asType(config.dtype)
++        let finite = all(isFinite(projection))
++        try checkedEval(finite)
++        guard finite.item(Bool.self) else {
++            throw ScoringError("model", "The D3 readout contains nonfinite weights.")
++        }
++        return D3Readout(
++            codes: config.codes, modelID: ObjectIdentifier(model), attention: config.attention,
++            dtype: config.dtype, temperature: config.temperature, weights: projection.asData(access: .copy).data)
++    }
++
++    private static func answerCodes(_ tokenizer: any Tokenizer) throws -> [(code: String, id: Int)] {
++        let prefixIDs = try tokenizer.applyChatTemplate(
++            messages: [["role": "user", "content": "Choose an option."]],
++            tools: nil, additionalContext: ["enable_thinking": false])
++        let prefix = tokenizer.decode(tokenIds: prefixIDs, skipSpecialTokens: false)
++        guard !prefixIDs.isEmpty, tokenizer.encode(text: prefix, addSpecialTokens: false) == prefixIDs else {
++            throw ScoringError("model", "Cannot reconstruct the D3 assistant prefix for this tokenizer.")
++        }
++        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init)
++        var seen = Set<Int>()
++        var codes: [(code: String, id: Int)] = []
++        for code in letters + letters.flatMap({ first in letters.map { first + $0 } }) {
++            try Task.checkCancellation()
++            let ids = tokenizer.encode(text: code, addSpecialTokens: false)
++            guard ids.count == 1, let id = ids.first, !seen.contains(id),
++                  tokenizer.encode(text: prefix + code, addSpecialTokens: false) == prefixIDs + ids
++            else { continue }
++            seen.insert(id)
++            codes.append((code, id))
++            if codes.count == rowCount { break }
++        }
++        return codes
++    }
++
++    /// Supply one complete D3 prompt. Never split a noncausal attention layer across chunks.
++    func probabilities(
++        input: LMInput, optionCount: Int, model: any LanguageModel, limit: Int? = nil
++    ) throws -> [Double] {
++        try Task.checkCancellation()
++        guard let model = model as? MLXVLM.Qwen35, ObjectIdentifier(model) == modelID else {
++            throw ScoringError("model", "Use the Qwen3.5 backbone that loaded this D3 readout.")
++        }
++        guard optionCount > 0, optionCount <= codes.count else {
++            throw ScoringError("criteria", "Provide one option per available D3 code, up to \(codes.count).")
++        }
++        let tokens = input.text.tokens
++        let config = model.config.textConfiguration
++        guard input.audio == nil, input.text.mask == nil, tokens.dtype.isInteger,
++              tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1),
++              tokens.dim(-1) > 0, tokens.dim(-1) <= min(limit ?? Int.max, config.maxPositionEmbeddings)
++        else { throw ScoringError("state", "Provide one unpadded D3 prompt within the model context.") }
++        let count = tokens.dim(-1)
++        let valid = all((tokens .>= 0) & (tokens .< config.vocabularySize))
++        try checkedEval(valid)
++        guard valid.item(Bool.self) else {
++            throw ScoringError("state", "The D3 prompt contains a token outside the model vocabulary.")
++        }
++        var cache = try model.newCache(parameters: nil)
++        if attention == .noncausal {
++            for index in cache.indices where !(cache[index] is MambaCache) {
++                guard cache[index] is KVCacheSimple else {
++                    throw ScoringError("model", "Expected a plain full-attention cache for D3.")
++                }
++                cache[index] = FullAttention()
++            }
++        }
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        let prepared = try model.prepare(
++            input, cache: cache, state: state, prefill: .init(stepSize: count, chunking: .unchunked))
++        guard case .logits(let output) = prepared,
++              let hidden = output.state?[mtpLastHiddenStatesKey], hidden.shape == [1, count, config.hiddenSize]
++        else { throw ScoringError("model", "Qwen3.5 did not return the complete D3 hidden state.") }
++        try Task.checkCancellation()
++        let readout = MLXArray(weights, [Self.rowCount, config.hiddenSize], dtype: dtype)
++        let scores = matmul(hidden[0, -1].asType(dtype), readout.transposed()).asType(.float32)
++        let probabilities = softmax(scores[..<optionCount] / temperature, axis: -1)
++        try checkedEval(probabilities)
++        try Task.checkCancellation()
++        let result = probabilities.asArray(Float.self)
++        guard result.allSatisfy(\.isFinite) else {
++            throw ScoringError("model", "D3 returned nonfinite option probabilities.")
++        }
++        return result.map(Double.init)
++    }
++
++    /// Only full-attention layers see future tokens. Gated DeltaNet retains its recurrent cache.
++    private final class FullAttention: BaseKVCache {
++        override func makeMask(
++            n: Int, windowSize: Int?, returnArray: Bool
++        ) -> MLXFast.ScaledDotProductAttentionMaskMode {
++            .none
++        }
++
++        override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++            (keys, values)
++        }
++    }
++}
+diff --git a/tests/SwiftLMTests/D3ReadoutTests.swift b/tests/SwiftLMTests/D3ReadoutTests.swift
+new file mode 100644
+--- /dev/null
++++ b/tests/SwiftLMTests/D3ReadoutTests.swift
+@@ -0,0 +1,190 @@
++//
++//  D3ReadoutTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//  Copyright © 2026, all rights reserved.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXRandom
++import MLXVLM
++import XCTest
++
++@testable import SwiftLM
++
++final class D3ReadoutTests: XCTestCase {
++    private struct CodeTokenizer: Tokenizer {
++        let bosToken: String? = nil
++        let eosToken: String? = nil
++        let unknownToken: String? = nil
++        let codes: [String]
++        let prefix = "Choose an option.\n"
++
++        init() {
++            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init)
++            // B merges into the assistant prefix. C aliases A. Neither earns a readout row.
++            let pairs = letters.flatMap { first in letters.map { first + $0 } }
++            codes = Array((["A"] + Array(letters.dropFirst(3)) + pairs).prefix(255))
++        }
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            if text == prefix { return [1] }
++            if text == prefix + "B" { return [2] }
++            if text.hasPrefix(prefix) {
++                return [1] + encode(text: String(text.dropFirst(prefix.count)), addSpecialTokens: false)
++            }
++            if text == "B" { return [3] }
++            if text == "C" { return [128] }
++            if let index = codes.firstIndex(of: text) { return [128 + index] }
++            return text.utf8.map(Int.init)
++        }
++
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            tokenIds.compactMap(convertIdToToken).joined()
++        }
++
++        func convertTokenToId(_ token: String) -> Int? {
++            let ids = encode(text: token, addSpecialTokens: false)
++            return ids.count == 1 ? ids.first : nil
++        }
++
++        func convertIdToToken(_ id: Int) -> String? {
++            if id == 1 { return prefix }
++            return codes.indices.contains(id - 128) ? codes[id - 128] : nil
++        }
++
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            guard messages.count == 1, messages[0]["role"] as? String == "user",
++                  messages[0]["content"] as? String == "Choose an option.",
++                  additionalContext?["enable_thinking"] as? Bool == false else {
++                throw TokenizerError.missingChatTemplate
++            }
++            return [1]
++        }
++    }
++
++    private struct Fixture {
++        let directory: URL
++        let tokenizer = CodeTokenizer()
++        let model: Qwen35
++
++        init(directory: URL) throws {
++            self.directory = directory
++            let config = try QwenVLMPromptCacheTests.tinyConfiguration()
++            model = withRandomState(MLXRandom.RandomState(seed: 41)) { Qwen35(config) }
++            model.train(false)
++        }
++
++        func metadata(_ overrides: [String: Any] = [:]) throws {
++            let fields: [String: Any] = [
++                "format_id": "d3-code-readout-v1", "format_version": 1, "codes": tokenizer.codes,
++                "token_ids": Array(128..<383), "temperature": 2,
++            ]
++            let bytes = try JSONSerialization.data(withJSONObject: fields.merging(overrides) { _, new in new })
++            try bytes.write(to: directory.appendingPathComponent("decision_config.json"))
++        }
++
++        func weights(_ weight: MLXArray) throws {
++            try save(arrays: ["weight": weight], url: directory.appendingPathComponent("readout.safetensors"))
++        }
++
++        func load() throws -> D3Readout? {
++            try D3Readout.loadIfPresent(directory: directory, model: model, tokenizer: tokenizer)
++        }
++    }
++
++    private func fixture() throws -> Fixture {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        return try Fixture(directory: directory)
++    }
++
++    func testRequiresBothFilesAndAnExactCodeVocabulary() throws {
++        let checkpoint = try fixture()
++        XCTAssertNil(try checkpoint.load())
++        try checkpoint.metadata()
++        XCTAssertThrowsError(try checkpoint.load())
++        try checkpoint.weights(MLXArray.zeros([254, 64]))
++        XCTAssertThrowsError(try checkpoint.load())
++        try checkpoint.weights(MLXArray.zeros([255, 63]))
++        XCTAssertThrowsError(try checkpoint.load())
++        try checkpoint.weights(MLXArray.zeros([255, 64]))
++        XCTAssertEqual(try checkpoint.load()?.codes, checkpoint.tokenizer.codes)
++        let invalid: [[String: Any]] = [
++            ["format_id": "other"], ["format_version": 2], ["prompt": "other"], ["pooling": "mean"],
++            ["temperature": 0], ["attention_mode": "bidirectional"], ["readout_dtype": "float16"],
++            ["codes": Array(checkpoint.tokenizer.codes.reversed())], ["token_ids": Array(129..<384)],
++        ]
++        for fields in invalid {
++            try checkpoint.metadata(fields)
++            XCTAssertThrowsError(try checkpoint.load(), "\(fields.keys)")
++        }
++    }
++
++    /// Compare unmasked attention with an independent explicit mask allowing every key.
++    private final class AllVisible: BaseKVCache {
++        override func makeMask(
++            n: Int, windowSize: Int?, returnArray: Bool
++        ) -> MLXFast.ScaledDotProductAttentionMaskMode {
++            .array(MLXArray.ones([n, n], dtype: .bool))
++        }
++
++        override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++            (keys, values)
++        }
++    }
++
++    private func reference(_ model: Qwen35, _ input: LMInput, causal: Bool) throws -> [Float] {
++        var cache = try model.newCache(parameters: nil)
++        if !causal {
++            for i in cache.indices where cache[i] is KVCacheSimple { cache[i] = AllVisible() }
++        }
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        let output = model(input.text, cache: cache, state: state)
++        let hidden = try XCTUnwrap(output.state?[mtpLastHiddenStatesKey])
++        let last = hidden[0, -1].asType(.float32)
++        try checkedEval(last)
++        return last.asArray(Float.self)
++    }
++
++    func testReadsFinalHiddenStateOnceAcrossTheDefaultChunkBoundary() throws {
++        let checkpoint = try fixture()
++        let model = checkpoint.model
++        let tokens = (0..<521).map { Int32(($0 * 13 + 7) % 480) }
++        let input = LMInput(tokens: MLXArray(tokens, [1, tokens.count]))
++        let causal = try reference(model, input, causal: true)
++        let full = try reference(model, input, causal: false)
++        let differences = zip(full, causal).map { abs($0.0 - $0.1) }
++        let column = try XCTUnwrap(differences.indices.max { differences[$0] < differences[$1] })
++        XCTAssertGreaterThan(differences[column], 0.001)
++        var weights = [Float](repeating: 0, count: 255 * 64)
++        weights[column] = 1
++        weights[64 + column] = -1
++        try checkpoint.weights(MLXArray(weights, [255, 64]))
++
++        for (mode, hidden) in [("causal", causal), ("noncausal_full_attention", full)] {
++            try checkpoint.metadata(["attention_mode": mode])
++            let head = try XCTUnwrap(checkpoint.load())
++            let result = try head.probabilities(input: input, optionCount: 2, model: model)
++            let expected = 1 / (1 + exp(-Double(hidden[column])))
++            XCTAssertEqual(result.count, 2)
++            XCTAssertEqual(result[0], expected, accuracy: 0.0001)
++            XCTAssertEqual(result[1], 1 - expected, accuracy: 0.0001)
++            XCTAssertThrowsError(try head.probabilities(input: input, optionCount: 256, model: model))
++            XCTAssertThrowsError(try head.probabilities(input: input, optionCount: 2, model: model, limit: 520))
++        }
++        try checkpoint.metadata(["readout_dtype": "bfloat16"])
++        let head = try XCTUnwrap(checkpoint.load())
++        let result = try head.probabilities(input: input, optionCount: 2, model: model)
++        let value = MLXArray(causal[column]).asType(.bfloat16).asType(.float32).item(Float.self)
++        XCTAssertEqual(result[0], 1 / (1 + exp(-Double(value))), accuracy: 0.0001)
++    }
++}
+diff --git a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
+--- a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
++++ b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
+@@ -16,7 +16,7 @@
+
+     private let imStart = 7
+
+-    private func tinyConfiguration() throws -> Qwen35Configuration {
++    static func tinyConfiguration() throws -> Qwen35Configuration {
+         let json = """
+             {"model_type": "qwen3_5_vl", "image_token_id": 500, "video_token_id": 501,
+              "vision_start_token_id": 502, "vision_end_token_id": 503, "vocab_size": 512,
+@@ -36,7 +36,7 @@
+     }
+
+     private func makeTinyModel() throws -> Qwen35 {
+-        let config = try tinyConfiguration()
++        let config = try Self.tinyConfiguration()
+         let model = withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen35(config) }
+         // The default decay forgets the recurrent state within a few tokens, which would
+         // hide a wrong restore. Make the linear layers remember.
+@@ -132,6 +132,6 @@
+                 "modules": [{"path": "model.embed_tokens", "block": 32, "embedding": true}]
+             }
+             """.utf8))
+-        let subclass = try PrismHadamardQwen35(tinyConfiguration(), manifest: manifest)
++        let subclass = try PrismHadamardQwen35(Self.tinyConfiguration(), manifest: manifest)
+         XCTAssertFalse(isQwenHybridVLM(subclass), "an unverified subclass must keep skipping")
+     }
