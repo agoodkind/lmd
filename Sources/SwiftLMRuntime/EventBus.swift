@@ -100,6 +100,7 @@ public actor EventBus {
   private var ring: [BrokerEvent] = []
   private let ringCap: Int
   private var subscribers: [UUID: AsyncStream<BrokerEvent>.Continuation] = [:]
+  private var closed = false
 
   public init(ringCap: Int = 1_024) {
     self.ringCap = max(64, ringCap)
@@ -120,6 +121,7 @@ public actor EventBus {
   /// Subscribe. Returns a stream that yields every future event plus a
   /// prefix of up to `backfillCount` buffered past events.
   public func subscribe(backfillCount: Int = 0) -> AsyncStream<BrokerEvent> {
+    guard !closed else { return AsyncStream { $0.finish() } }
     let id = UUID()
     let backlog = backfillCount > 0 ? Array(ring.suffix(backfillCount)) : []
 
@@ -137,7 +139,17 @@ public actor EventBus {
   }
 
   private func register(id: UUID, cont: AsyncStream<BrokerEvent>.Continuation) {
+    guard !closed else {
+      cont.finish()
+      return
+    }
     subscribers[id] = cont
+  }
+
+  public func finishSubscriptions() {
+    closed = true
+    for continuation in subscribers.values { continuation.finish() }
+    subscribers.removeAll()
   }
 
   private func deregister(id: UUID) {

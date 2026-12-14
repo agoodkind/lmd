@@ -9,8 +9,8 @@
       launchctl kickstart -k gui/$(id -u)/io.goodkind.lmd.serve
 
     lmd-serve is the single daemon that owns:
-      - OpenAI-compatible broker on LMD_HOST:LMD_PORT
-      - Sensor sampling (JSONL under LMD_DATA_DIR/memory.jsonl)
+      - OpenAI-compatible broker at the address from config.toml
+      - Sensor sampling in the configured data directory
       - Fan control is disabled during the current moratorium; macOS owns fans
     This replaces the former swiftlmd + swiftmon pair.
 -->
@@ -41,60 +41,10 @@
     </dict>
 
     <!--
-        The broker fails fast at startup unless every key below is defined; see
-        docs/configuration.md for the reference. There are no silent code
-        defaults, so a missing key is a named startup error, not a guess.
+        See docs/configuration.md for broker configuration.
     -->
     <key>EnvironmentVariables</key>
     <dict>
-        <key>LMD_HOST</key>
-        <string>localhost</string>
-        <key>LMD_PORT</key>
-        <string>5400</string>
-        <key>LMD_RESERVE_GB</key>
-        <string>20</string>
-        <key>LMD_SWIFTLM_BINARY</key>
-        <string>{{LMD_SWIFTLM_BINARY_PATH}}</string>
-        <key>LMD_CHAT_MAX_CONCURRENCY</key>
-        <string>4</string>
-        <key>LMD_EMBEDDING_MAX_CONCURRENCY</key>
-        <string>1</string>
-        <key>LMD_EMBED_BATCH_TOKEN_BUDGET</key>
-        <string></string>
-        <key>LMD_EMBED_BATCH_MAX_ROWS</key>
-        <string>256</string>
-        <key>LMD_EMBED_PRIORITY_MAX_INPUTS</key>
-        <string>2</string>
-        <key>LMD_EMBED_PRIORITY_MAX_TOKENS</key>
-        <string>2048</string>
-        <key>LMD_EMBED_SLICE_MAX_TOKENS</key>
-        <string>512</string>
-        <key>LMD_EMBED_PRIORITY_LANE</key>
-        <string>true</string>
-        <key>LMD_BATTERY_THROTTLE_PCT</key>
-        <string>20</string>
-        <key>LMD_BATTERY_MILD_PCT</key>
-        <string>35</string>
-        <key>LMD_BATTERY_RESUME_PCT</key>
-        <string>80</string>
-        <key>LMD_BATTERY_HIGHPOWER_OVERRIDE</key>
-        <string>true</string>
-        <key>LMD_DISABLE_XPC</key>
-        <string>0</string>
-        <key>LMD_IDLE_MINUTES</key>
-        <string>15</string>
-        <key>LMD_EMBEDDING_IDLE_MINUTES</key>
-        <string>60</string>
-        <key>LMD_DATA_DIR</key>
-        <string>/Users/agoodkind/Library/Application Support/io.goodkind.lmd</string>
-        <key>LMD_SAMPLE_INTERVAL</key>
-        <string>15</string>
-        <key>LMD_PROMPT_CACHE_MAX_TOKENS</key>
-        <string></string>
-        <key>LMD_PROMPT_CACHE_ENABLED</key>
-        <string>true</string>
-        <key>LMD_MLX_CACHE_LIMIT_GB</key>
-        <string></string>
         <key>LMD_TRACE_DISABLE_MLX_SNAPSHOT</key>
         <string>0</string>
         <key>PATH</key>

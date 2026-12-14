@@ -155,7 +155,7 @@ let project = Project(
     ),
     frameworkTarget(
       "BrokerConfigKeys",
-      dependencies: []
+      dependencies: [.target(name: "AppLogger"), .external(name: "TOMLDecoder")]
     ),
     frameworkTarget(
       "SwiftLMTrace",
@@ -194,6 +194,7 @@ let project = Project(
       "SwiftLMRuntime",
       dependencies: [
         .target(name: "AppLogger"),
+        .target(name: "BrokerConfigKeys"),
         .target(name: "SwiftLMCore"),
         .target(name: "SwiftLMTrace"),
         .target(name: "SwiftLMHostProtocol"),
@@ -245,6 +246,7 @@ let project = Project(
       sources: ["Sources/lmd-bench/**/*.swift"],
       dependencies: [
         .target(name: "AppLogger"),
+        .target(name: "BrokerConfigKeys"),
         .target(name: "SwiftLMBackend"),
         .target(name: "SwiftLMRuntime"),
         .target(name: "SwiftLMMonitor"),
@@ -285,6 +287,7 @@ let project = Project(
       dependencies: [
         .external(name: "ArgumentParser"),
         .target(name: "AppLogger"),
+        .target(name: "LMDServeSupport"),
         .target(name: "SwiftLMCore"),
         .target(name: "SwiftLMRuntime"),
         .target(name: "SwiftLMControl"),
@@ -309,6 +312,7 @@ let project = Project(
         .target(name: "SwiftLMHostProtocol"),
         .target(name: "LMDServeSupport"),
         .external(name: "Hummingbird"),
+        .external(name: "ServiceLifecycle"),
         .external(name: "NIOTransportServices"),
         .external(name: "HuggingFace"),
       ],

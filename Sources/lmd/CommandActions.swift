@@ -13,6 +13,7 @@
 import AppLogger
 import ArgumentParser
 import Foundation
+import LMDServeSupport
 import SwiftLMControl
 import SwiftLMCore
 import SwiftLMRuntime
@@ -33,7 +34,6 @@ private let spawnFailureExitCode: Int32 = 126
 private let embeddingPreviewElementCount = 8
 private let pullSlugComponentCount = 2
 private let bytesPerGigabyte = 1_073_741_824.0
-private let benchBrokerPort = 5_400
 private let catalogNameColumnCap = 45
 private let catalogSlugColumnCap = 50
 private let catalogKindColumnWidth = 12
@@ -295,7 +295,8 @@ func runBenchFromConfig(configPath: String) async throws {
     throw ExitCode(badInputExitCode)
   }
 
-  let backend = BrokerBenchBackend(brokerHost: "localhost", brokerPort: benchBrokerPort)
+  let broker = try loadBrokerConfig(from: LMDConfigFile.read())
+  let backend = BrokerBenchBackend(brokerHost: broker.host, brokerPort: broker.port)
   let orchestrator = BenchOrchestrator(
     config: config,
     backend: backend

@@ -262,7 +262,7 @@ extension DevTool {
 
     // Bundle the SwiftLM chat binary and its metallib into a swiftlm/ subdirectory
     // so its default.metallib does not collide with lmd's own beside the binaries.
-    let swiftLMBinaryPath = try installSwiftLM(from: sourceDirectory, to: binDirectory)
+    try installSwiftLM(from: sourceDirectory, to: binDirectory)
 
     let agentDirectory = homeDirectory().appendingPathComponent("Library/LaunchAgents")
     try fileManager.createDirectory(at: agentDirectory, withIntermediateDirectories: true)
@@ -272,15 +272,13 @@ extension DevTool {
     let rendered =
       template
       .replacingOccurrences(of: "{{LMD_SERVE_PATH}}", with: servePath)
-      .replacingOccurrences(of: "{{LMD_SWIFTLM_BINARY_PATH}}", with: swiftLMBinaryPath)
     try rendered.write(to: agentPlistURL(), atomically: true, encoding: .utf8)
     try writeLine("  wrote \(agentPlistURL().path)")
     try startServe()
   }
 
-  /// Copy the staged SwiftLM binary and its metallib into `<bin>/swiftlm/` and
-  /// return the installed binary path for the plist's `LMD_SWIFTLM_BINARY`.
-  func installSwiftLM(from sourceDirectory: URL, to binDirectory: URL) throws -> String {
+  /// Install SwiftLM and its Metal library beside the broker.
+  func installSwiftLM(from sourceDirectory: URL, to binDirectory: URL) throws {
     Output.debug("installSwiftLM")
     let staged = sourceDirectory.appendingPathComponent("swiftlm")
     guard fileManager.fileExists(atPath: staged.path) else {
@@ -290,7 +288,6 @@ extension DevTool {
     try copyReplacingItem(at: staged, to: destination)
     let binary = destination.appendingPathComponent("SwiftLM")
     try writeLine("  installed \(binary.path)")
-    return binary.path
   }
 
   func uninstall() throws {
