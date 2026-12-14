@@ -282,6 +282,7 @@ let project = Project(
         .target(name: "SwiftLMHostProtocol"),
         .target(name: "BrokerConfigKeys"),
         .external(name: "Hummingbird"),
+        .external(name: "AsyncAlgorithms"),
         .external(name: "MLXLMCommon"),
       ]
     ),
@@ -405,6 +406,7 @@ let project = Project(
         .target(name: "LMDServeSupport"),
         .target(name: "SwiftLMCore"),
         .target(name: "BrokerConfigKeys"),
+        .external(name: "Hummingbird"),
       ]
     ),
     testTarget(
