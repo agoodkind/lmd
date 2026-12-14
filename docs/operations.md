@@ -43,7 +43,7 @@ Choose a model ID from the list. Use `GET /v1/models/{id}` to inspect its input 
 - Set `defer_loading` on a Messages tool to omit its definition until a tool result includes a `tool_reference` with its `tool_name`. Include the same history when counting tokens.
 - Request `GET /v1/audio/voices` to list local voices. Send a voice ID in `voice`, the text in `input` and `"model":"apple-tts"` to `POST /v1/audio/speech`. The response contains mono WAV audio. Limit the input to 4,096 characters.
 - Send multipart audio to `POST /v1/audio/transcriptions` with `model=apple-speech` and a `file` field. Apple Speech requires installed language assets. To receive text as Apple Speech commits each segment, add `stream=true`. Append each `transcript.text.delta` value and read the full text from `transcript.text.done`. For speaker labels, omit streaming and set `response_format=diarized_json`. Install the compiled FluidInference models `pyannote_segmentation.mlmodelc` and `wespeaker_v2.mlmodelc` in `~/Library/Application Support/io.goodkind.lmd/diarization/`. Labels distinguish speakers within one recording.
-- Use `apple-vision-ocr` to read text from images or PDF pages.
+- Use `apple-vision-ocr` to read text from images or PDF pages. For GLM-OCR or DOTS-OCR, send still images to Chat Completions. Omit user text for the default recognition prompt or supply a custom instruction.
 
 ## Transcribe live audio
 
