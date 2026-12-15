@@ -265,6 +265,15 @@ extension ChatMemoryEstimate {
       guard block > 0 else { throw EstimationError.invalid("Use a positive draft block size.") }
       var prefill = try workspace(
         length: chunk, history: tokens, layout: layout, gguf: gguf, bits: bits)
+      // MLX can use vector attention for up to eight query rows.
+      let vectorRows: Int64 = 8
+      if isQwen35, gguf == nil, layout.attention > 0, chunk > vectorRows,
+        layout.kvFormat == nil, !Limits.affineBits.contains(bits)
+      {
+        let scores = try unfusedAttention(
+          self, tokens: tokens, step: chunk, layers: layout.attention)
+        prefill = max(prefill, scores)
+      }
       if options?.streamExperts == true {
         prefill = try sum(prefill, expertOutputBytes(tokens: chunk, width: hiddenSize))
       } else if gguf == nil, options?.activeKVDiskMB == nil, let affine = try AffineLlama(self) {
@@ -320,23 +329,6 @@ extension ChatMemoryEstimate {
       return try sum(
         product(elements / Limits.bitsPerByte, Int64(bits)),
         product(elements / group, Limits.pair, bytes))
-    }
-
-    private func recurrentLayers() throws -> Int64 {
-      if let layerTypes {
-        let allowed =
-          ["linear_attention", "full_attention"] + (isQwen4 ? ["indexed_attention"] : [])
-        guard layerTypes.count == numHiddenLayers, layerTypes.allSatisfy(allowed.contains) else {
-          throw EstimationError.invalid("Invalid hybrid layer schedule.")
-        }
-        return Int64(layerTypes.count { $0 == "linear_attention" })
-      }
-      let interval = fullAttentionInterval ?? Limits.fullAttentionInterval
-      guard isQwen35, interval > 0 else {
-        throw EstimationError.invalid(
-          "Supply layer_types or a positive Qwen3.5 attention interval.")
-      }
-      return numHiddenLayers - numHiddenLayers / interval
     }
 
     func cacheLayout(bytes: Int64, stateFormat: ChatLoadOptions.StateFormat? = nil) throws -> Layout

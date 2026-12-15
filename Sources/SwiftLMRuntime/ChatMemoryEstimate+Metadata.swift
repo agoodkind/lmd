@@ -89,6 +89,23 @@ extension ChatMemoryEstimate.Model {
     }
   }
 
+  func recurrentLayers() throws -> Int64 {
+    if let layerTypes {
+      let allowed =
+        ["linear_attention", "full_attention"] + (isQwen4 ? ["indexed_attention"] : [])
+      guard layerTypes.count == numHiddenLayers, layerTypes.allSatisfy(allowed.contains) else {
+        throw EstimationError.invalid("Invalid hybrid layer schedule.")
+      }
+      return Int64(layerTypes.count { $0 == "linear_attention" })
+    }
+    let interval = fullAttentionInterval ?? ChatMemoryEstimate.Limits.fullAttentionInterval
+    guard isQwen35, interval > 0 else {
+      throw EstimationError.invalid(
+        "Supply layer_types or a positive Qwen3.5 attention interval.")
+    }
+    return numHiddenLayers - numHiddenLayers / interval
+  }
+
   func cacheBits(
     _ options: ChatLoadOptions?,
     request: Int?,

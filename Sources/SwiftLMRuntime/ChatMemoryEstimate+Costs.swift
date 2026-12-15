@@ -118,8 +118,8 @@ extension ChatMemoryEstimate {
     let workspace = try max(
       layers.prefill,
       sum(layers.decode, scoring, queries),
-      sparseAttention(target, tokens: tokens, step: step),
-      sparseAttention(draft, tokens: count, step: draftStep))
+      unfusedAttention(target, tokens: tokens, step: step),
+      unfusedAttention(draft, tokens: count, step: draftStep))
     log.debug("memory.scoring_estimated bytes=\(workspace, privacy: .public)")
     var cache = layers.cache
     // KVCacheSimple appends pages at the previous offset when a chunk exceeds capacity.
@@ -133,14 +133,18 @@ extension ChatMemoryEstimate {
     return Costs(cache: cache, prefill: workspace, decode: 0)
   }
 
-  private static func sparseAttention(_ model: Model, tokens: Int64, step: Int64) throws -> Int64 {
+  static func unfusedAttention(
+    _ model: Model, tokens: Int64, step: Int64, layers: Int64 = 1
+  ) throws -> Int64 {
     guard Limits.FusedHeadWidth(rawValue: model.dimension) == nil else { return 0 }
     // Short final chunks can use unfused attention even when Metal fuses a full step.
     let rows = min(step, tokens)
     let bytes = try model.elementBytes()
     let scores = try product(model.numAttentionHeads, bytes)
     let mask = Int64(MemoryLayout<Bool>.stride)
-    let matrices = try product(rows, tokens, sum(scores, mask))
+    // Metal can retain each layer's scores, masked scores and probabilities until completion.
+    let buffers: Int64 = 3
+    let matrices = try product(rows, tokens, layers, sum(product(scores, buffers), mask))
     let inputs = try product(rows, model.hiddenSize, bytes)
     let projections = try product(
       rows, model.dimension, sum(model.numAttentionHeads, model.heads), Limits.pair, bytes)

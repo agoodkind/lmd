@@ -74,6 +74,25 @@ final class DFlashMemoryTests: XCTestCase {
     expect(automatic.prefillBytes) > full.prefillBytes
   }
 
+  func testHybridReservationsCoverMeasuredColdPromptPeaks() throws {
+    // The 8-bit Qwen3.5 0.8B target and 4-bit scorer share the same text dimensions.
+    let ordinary = try ChatMemoryEstimate.estimate(
+      metadata: target,
+      modelBytes: 1_027_974_615,
+      contextLength: 10_240,
+      options: .init(languageOnly: true, prefillSize: 512))
+    let sparse = try ChatMemoryEstimate.estimate(
+      metadata: target,
+      modelBytes: ordinary.modelBytes,
+      contextLength: 10_240,
+      options: .init(
+        prefillBackend: .specPrefill, languageOnly: true, draftModel: "scorer", prefillSize: 512),
+      draftBytes: 652_027_143,
+      draftMetadata: target)
+    expect(ordinary.totalBytes) >= 2_391_753_290
+    expect(sparse.totalBytes) >= 2_694_051_272
+  }
+
   func testDraftCanUseLastDecoderLayer() throws {
     let last = draft.replacingOccurrences(of: "[3,7,11,15,19]", with: "[3,7,11,15,23]")
     let estimate = try estimate(length: 2_048, metadata: last)
