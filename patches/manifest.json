@@ -394,12 +394,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "9af5a7bf974a36fb598dcfa335c9c94957c27252",
+        "expected_tree": "fa6ae5235d4ea5670422f0bb04d806164ee0b9e8",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "8940f3e5a0692d11c2966785d82739a866967b98",
+      "expected_tree": "76e0aa3c34f31afc68f106e73592c064b18c4fa4",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -715,6 +715,11 @@
           "path": "SwiftLM/0063-mtp-image-validation.patch",
           "sha256": "b9abd3a0054503e09dfbd3bd531052c4166771e9f6ea65615fcdb5dfb67bb9b9",
           "expected_tree": "8940f3e5a0692d11c2966785d82739a866967b98"
+        },
+        {
+          "path": "SwiftLM/0064-ordinary-suspension.patch",
+          "sha256": "f0b5d489a36f3eed02457e9f0daac59ee33dd97bfe541a6e9ec71a401a86deb0",
+          "expected_tree": "76e0aa3c34f31afc68f106e73592c064b18c4fa4"
         }
       ],
       "profiles": []

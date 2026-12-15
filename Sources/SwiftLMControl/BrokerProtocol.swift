@@ -240,7 +240,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     {
       throw BrokerError(
         kind: .invalidRequest,
-        message: "Preemption requires batched generation without Core ML, TurboQuant or MTP.")
+        message: "Use preemption without Core ML, TurboQuant or MTP.")
     }
     if options.speculation == .mtp, options.draftModel != nil,
       target.path.lowercased().hasSuffix(".gguf")
