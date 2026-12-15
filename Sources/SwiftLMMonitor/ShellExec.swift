@@ -25,12 +25,14 @@ public func runCaptureStdout(_ path: String, arguments: [String]) -> String {
   let pipe = Pipe()
   p.standardOutput = pipe
   p.standardError = FileHandle(forWritingAtPath: "/dev/null")
+  let finished = DispatchSemaphore(value: 0)
+  p.terminationHandler = { _ in finished.signal() }
   do {
     try p.run()
   } catch {
     return ""
   }
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
-  p.waitUntilExit()
+  finished.wait()
   return String(data: data, encoding: .utf8) ?? ""
 }
