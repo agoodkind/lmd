@@ -20,7 +20,7 @@ extension ChatMemoryEstimate {
   ) throws -> Self {
     let interval = signposter.beginInterval("ClusterEstimate", id: signposter.makeSignpostID())
     defer { signposter.endInterval("ClusterEstimate", interval) }
-    guard model.kind == .chat, model.capabilities == .textOnly,
+    guard model.kind == .chat, model.capabilities.text,
       !model.path.lowercased().hasSuffix(".gguf")
     else { throw EstimationError.invalid("Select an MLX text checkpoint for the cluster.") }
     try ChatLoadOptions(cluster: options).validateCluster()
@@ -31,6 +31,9 @@ extension ChatMemoryEstimate {
     let metadata = try PartitionArchitecture.validatedConfiguration(
       config, preserving: JSONValue.self)
     let target = try Model.read(metadata)
+    guard model.capabilities == .textOnly || target.isQwen35 else {
+      throw EstimationError.invalid("Select an MLX text checkpoint for the cluster.")
+    }
     try checkArchitecture(metadata, target: target)
     let length = try clusterContext(target, options: options, requested: contextLength)
     guard input.layerBytes.count == target.numHiddenLayers else {
@@ -43,8 +46,32 @@ extension ChatMemoryEstimate {
       measured.lastOverheadBytes == input.lastOverheadBytes
     else { throw EstimationError.invalid("Regenerate the inventory for this checkpoint.") }
     let plan = try measured.plan()
-    let placement = try Placement(plan: plan, options: options)
-    return try placement.estimate(target: target, context: length)
+    let placement = try Placement(plan: plan, options: options, target: target)
+    return try placement.estimate(target: target, context: length, inventory: inventory)
+  }
+
+  /// Read only the headers. One local worker owns all text layers and one tied embedding.
+  public static func localDecodeBytes(directory: URL, cpu: Bool, cacheBytes: Int64) throws -> Int64
+  {
+    guard cacheBytes > 0 else {
+      throw EstimationError.invalid("Provide a positive cache and restore buffer size.")
+    }
+    let interval = signposter.beginInterval("LocalDecodeEstimate", id: signposter.makeSignpostID())
+    defer { signposter.endInterval("LocalDecodeEstimate", interval) }
+    let config = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    let inventory = try clusterInventory(directory: directory, configuration: config)
+    let request = try inventory.request(peers: [.init(id: "local-decode", availableBytes: .max)])
+    let layers = try request.layerBytes.reduce(0) { try sum($0, $1) }
+    let weights = try sum(request.firstOverheadBytes, layers, request.lastOverheadBytes)
+    var loading = ClusterLoading()
+    try loading.addRank(inventory.qwenTensorSizes(), weightBytes: weights, cpu: cpu)
+    return try sum(weights, loading.padding ?? 0, max(cacheBytes, loading.projectionCopies))
+  }
+
+  public static func clusterBufferBytes(_ bytes: Int64, cpu: Bool) throws -> Int64 {
+    guard bytes >= 0 else { throw EstimationError.invalid("Use a nonnegative buffer size.") }
+    guard !cpu else { return bytes }
+    return try sum(bytes, allocatorPadding([bytes], pageSize: Int64(getpagesize())))
   }
 
   private static func checkTransport(
@@ -103,7 +130,7 @@ extension ChatMemoryEstimate {
       config.ropeScaling == nil, config.ropeParameters == nil,
       config.ropeTheta > 0, config.rmsNormEps > 0
     else {
-      throw EstimationError.invalid("Use full attention with SiLU and unscaled RoPE.")
+      throw EstimationError.invalid("Use SiLU and default rotary embeddings for cluster inference.")
     }
   }
 
@@ -116,7 +143,7 @@ extension ChatMemoryEstimate {
       intermediate <= Int32.max, target.vocabSize <= Int32.max, target.hiddenSize <= Int32.max,
       target.dimension.isMultiple(of: Limits.pair)
     else { throw EstimationError.invalid("Check the partition dimensions.") }
-    if target.modelType != "qwen3" {
+    if target.modelType != "qwen3", !target.isQwen35 {
       guard target.hiddenSize.isMultiple(of: target.numAttentionHeads),
         target.headDim == nil || target.headDim == target.hiddenSize / target.numAttentionHeads
       else { throw EstimationError.invalid("Check the Llama or Qwen2 attention dimensions.") }
@@ -175,59 +202,126 @@ extension ChatMemoryEstimate {
 // MARK: - ChatMemoryEstimate
 
 extension ChatMemoryEstimate {
+  private struct ClusterRank {
+    let assignment: LayerPartitionRequest.Assignment
+    let attention: Int64
+    let recurrent: Int64
+
+    init(_ assignment: LayerPartitionRequest.Assignment, schedule: [String]?) {
+      self.assignment = assignment
+      let range = assignment.startLayer..<assignment.endLayerExclusive
+      recurrent = Int64(schedule?[range].count { $0 == "linear_attention" } ?? 0)
+      attention = Int64(range.count) - recurrent
+    }
+
+    func select(_ sizes: [String: Int64], model: Model) -> [String: Int64] {
+      let first = assignment.startLayer == 0
+      let last = assignment.endLayerExclusive == model.numHiddenLayers
+      let tied = model.tieWordEmbeddings == .bool(true)
+      let range = assignment.startLayer..<assignment.endLayerExclusive
+      return sizes.filter { name, _ in
+        if name.hasPrefix("model.embed_tokens.") { return first || (last && tied) }
+        if name.hasPrefix("model.norm.") { return last }
+        if name.hasPrefix("lm_head.") { return last && !tied }
+        guard name.hasPrefix("model.layers."),
+          let layer = name.dropFirst("model.layers.".count).split(separator: ".").first,
+          let index = Int(layer)
+        else { return false }
+        return range.contains(index)
+      }
+    }
+  }
+
+  struct ClusterLoading {
+    private(set) var padding: Int64?
+    private(set) var projectionCopies: Int64 = 0
+
+    mutating func addRank(_ sizes: [String: Int64], weightBytes: Int64, cpu: Bool) throws {
+      let page = Int64(getpagesize())
+      if !cpu {
+        let bytes = try qwenWeightBytes(sizes, pageSize: page)
+        padding = try sum(padding ?? 0, max(0, bytes - weightBytes))
+      }
+      // Each worker keeps its original weights until it finishes preparing all layers.
+      var sources: [Int64] = []
+      let suffix = "linear_attn.in_proj_qkv.scales"
+      for key in sizes.keys where key.hasSuffix(suffix) {
+        let prefix = String(key.dropLast(suffix.count)) + "linear_attn.in_proj_"
+        let names = ["qkv", "z", "b", "a"].map { prefix + $0 }
+        guard names.allSatisfy({ sizes[$0 + ".scales"] != nil }) else { continue }
+        for name in names {
+          sources += [".weight", ".scales", ".biases"].compactMap { sizes[name + $0] }
+        }
+      }
+      let extra = try cpu ? 0 : allocatorPadding(sources, pageSize: page)
+      let bytes = try sources.reduce(extra) { try sum($0, $1) }
+      // The coordinator waits for each worker to finish setup before starting the next.
+      projectionCopies = max(projectionCopies, bytes)
+    }
+  }
+
+  private struct ClusterCache {
+    let active: Int64
+    let retained: Int64
+    let growth: Int64
+  }
+
   private struct Placement {
     let workers: Int64
-    let local: Int64
-    let layers: Int64
+    let ranks: [ClusterRank]
     let weights: Int64
     let projectsLogits: Bool
     let options: ClusterLoadOptions
+    var local: Int64 { Int64(ranks.count) }
 
-    init(plan: LayerPartitionRequest.Plan, options: ClusterLoadOptions) throws {
+    init(plan: LayerPartitionRequest.Plan, options: ClusterLoadOptions, target: Model) throws {
       let remote = Set(options.ssh)
-      let ranks = plan.assignments.filter { !remote.contains($0.peer) }
+      let schedule = target.isQwen35 ? target.layerTypes : nil
+      if target.isQwen35, schedule?.count != Int(target.numHiddenLayers) {
+        throw EstimationError.invalid("Provide an attention schedule for every Qwen3.5 layer.")
+      }
       self.options = options
       workers = Int64(plan.assignments.count)
-      local = Int64(ranks.count)
-      layers = try ranks.reduce(0) { count, rank in
-        try sum(count, Int64(rank.endLayerExclusive - rank.startLayer))
-      }
-      weights = try ranks.reduce(0) { try sum($0, $1.usedBytes) }
+      ranks = plan.assignments.filter { !remote.contains($0.peer) }
+        .map { ClusterRank($0, schedule: schedule) }
+      weights = try ranks.reduce(0) { try sum($0, $1.assignment.usedBytes) }
       projectsLogits = plan.assignments.last.map { !remote.contains($0.peer) } ?? false
     }
 
-    func estimate(target: Model, context: Int64) throws -> ChatMemoryEstimate {
+    func estimate(target: Model, context: Int64, inventory: LlamaWeightInventory) throws
+      -> ChatMemoryEstimate
+    {
       let sessions = options.ring ? 1 : min(workers, Int64(options.maximumBatchSize))
       // Mixed weights can promote projections to FP32 despite a half-precision config.
       let bits = Int(Limits.floatBytes * Limits.bitsPerByte)
-      let pair = try target.keyValuePair(bytes: Limits.floatBytes, bits: bits)
-      // A resumed prompt grows from its exact prefix, adding whole blocks for the suffix.
-      let rows =
-        try context <= Limits.cacheStep ? Limits.cacheStep : sum(context, Limits.cacheStep - 1)
-      let tensor = try product(rows, pair / Limits.pair)
-      let padding = try options.cpu ? 0 : allocatorPadding([tensor], pageSize: Int64(getpagesize()))
-      let perLayer = try product(Limits.pair, sum(tensor, padding))
-      let retained = try product(layers, perLayer)
-      let active = try product(sessions, retained)
-      // Only one forward runs per rank. Growth can overlap the previous buffers for
-      // the active sequence with a separate slice update on the current layer.
-      let growth = try sum(context > Limits.cacheStep ? retained : 0, product(local, perLayer))
+      let cache = try cacheBytes(target, context: context, sessions: sessions, bits: bits)
       let prefill = try workspace(target, length: context, context: context)
       let decode = try workspace(target, length: 1, context: context)
-      let total = try sum(weights, active, retained, growth, max(prefill, decode))
+      var loading = ClusterLoading()
+      if target.isQwen35, !ranks.isEmpty {
+        let sizes = try inventory.qwenTensorSizes()
+        for rank in ranks {
+          try loading.addRank(
+            rank.select(sizes, model: target),
+            weightBytes: rank.assignment.usedBytes,
+            cpu: options.cpu)
+        }
+      }
+      let inference = try sum(cache.active, cache.retained, cache.growth, max(prefill, decode))
+      let total = try sum(weights, loading.padding ?? 0, max(inference, loading.projectionCopies))
       log.debug("cluster.memory_estimated bytes=\(total, privacy: .public)")
       return try ChatMemoryEstimate(
         modelBytes: weights,
-        allocatorPaddingBytes: nil,
+        allocatorPaddingBytes: loading.padding,
         outputCastBytes: nil,
         layerCastBytes: nil,
         draftBytes: 0,
-        cacheBytes: active,
+        cacheBytes: cache.active,
         draftCacheBytes: 0,
-        promptSnapshotBytes: retained,
+        promptSnapshotBytes: cache.retained,
         historySnapshotBytes: nil,
-        prefillBytes: sum(growth, prefill),
-        decodeBytes: sum(growth, decode),
+        prefillBytes: sum(cache.growth, prefill),
+        decodeBytes: sum(cache.growth, decode),
         totalBytes: total,
         parallel: Int(sessions),
         contextLength: Int(context),
@@ -235,19 +329,58 @@ extension ChatMemoryEstimate {
         isLowerBound: false)
     }
 
+    private func cacheBytes(_ target: Model, context: Int64, sessions: Int64, bits: Int) throws
+      -> ClusterCache
+    {
+      let attention = ranks.reduce(0) { $0 + $1.attention }
+      let recurrent = ranks.reduce(0) { $0 + $1.recurrent }
+      let kv = try attention > 0 ? attentionBytes(target, context: context, bits: bits) : 0
+      let history = try product(kv, attention)
+      let state = try recurrent > 0 ? product(recurrent, stateBytes(target)) : 0
+      // GDN snapshots cover both sides of the final prompt token. Decoding updates
+      // a third state. Attention layers can use the same K/V prefix at either boundary.
+      let snapshots = try sum(history, product(Limits.pair, state))
+      let active = try product(sessions, sum(snapshots, state))
+      // Only ranks with attention can grow their cache during a forward pass.
+      let updating = Int64(ranks.count { $0.attention > 0 })
+      let growth = try sum(context > Limits.cacheStep ? history : 0, product(updating, kv))
+      return ClusterCache(active: active, retained: snapshots, growth: growth)
+    }
+
+    private func attentionBytes(_ target: Model, context: Int64, bits: Int) throws -> Int64 {
+      let pair = try target.keyValuePair(bytes: Limits.floatBytes, bits: bits)
+      // A resumed prompt grows from its exact prefix, adding whole blocks for the suffix.
+      let rows =
+        try context <= Limits.cacheStep ? Limits.cacheStep : sum(context, Limits.cacheStep - 1)
+      let tensor = try product(rows, pair / Limits.pair)
+      return try product(Limits.pair, clusterBufferBytes(tensor, cpu: options.cpu))
+    }
+
+    private func stateBytes(_ target: Model) throws -> Int64 {
+      let layout = try target.cacheLayout(bytes: Limits.floatBytes)
+      guard let heads = target.linearNumValueHeads, let key = target.linearKeyHeadDim,
+        let value = target.linearValueHeadDim, target.numHiddenLayers > layout.attention
+      else { throw EstimationError.invalid("Check the Qwen3.5 recurrent state dimensions.") }
+      let bytes = layout.fixed / (target.numHiddenLayers - layout.attention)
+      guard !options.cpu else { return bytes }
+      // The convolution history and recurrent matrix occupy separate Metal buffers.
+      let matrix = try product(heads, key, value, Limits.floatBytes)
+      let sizes = [matrix, bytes - matrix]
+      return try sum(bytes, allocatorPadding(sizes, pageSize: Int64(getpagesize())))
+    }
+
     private func workspace(_ target: Model, length: Int64, context: Int64) throws -> Int64 {
       let transport = try protocolBytes(target, length: length)
       guard local > 0 else { return transport }
       let hidden = try product(target.hiddenSize, length, Limits.floatBytes)
-      let keys = try product(target.heads, target.dimension, length, Limits.floatBytes)
-      let queries = try product(
-        target.numAttentionHeads, target.dimension, length, Limits.floatBytes)
-      // Residual, normalized input and output use the model width. Qwen3 can use a
-      // wider attention projection and the per-head norms add a query and key buffer.
-      let vectors: Int64 = 3
-      let normalized = try target.modelType == "qwen3" ? sum(queries, keys) : 0
-      let projected = try sum(product(vectors, sum(hidden, queries, keys)), normalized)
-      let attention = try sum(projected, scores(target, length: length, context: context))
+      var attention: Int64 = 0
+      var recurrent: Int64 = 0
+      if ranks.contains(where: { $0.attention > 0 }) {
+        attention = try attentionWork(target, length: length, context: context, hidden: hidden)
+      }
+      if ranks.contains(where: { $0.recurrent > 0 }) {
+        recurrent = try recurrentWork(target, length: length, hidden: hidden)
+      }
       // The gate and up projections can overlap their product and the residual.
       let projections: Int64 = 3
       let feedForward = try sum(
@@ -256,7 +389,39 @@ extension ChatMemoryEstimate {
       // Only the final rank projects the last hidden state onto the vocabulary.
       let logits =
         try projectsLogits ? product(target.vocabSize, Limits.floatBytes, Limits.pair) : 0
-      return try sum(transport, product(local, max(attention, feedForward)), logits)
+      return try ranks.reduce(sum(transport, logits)) { total, rank in
+        let peak = max(
+          feedForward, rank.attention > 0 ? attention : 0, rank.recurrent > 0 ? recurrent : 0)
+        return try sum(total, peak)
+      }
+    }
+
+    private func attentionWork(_ target: Model, length: Int64, context: Int64, hidden: Int64) throws
+      -> Int64
+    {
+      let keys = try product(target.heads, target.dimension, length, Limits.floatBytes)
+      let queries = try product(
+        target.numAttentionHeads, target.dimension, length, Limits.floatBytes)
+      // Qwen normalizes Q and K. Qwen3.5 also projects a gate alongside Q.
+      let vectors: Int64 = 3
+      let normalized = try target.modelType == "qwen3" || target.isQwen35 ? sum(queries, keys) : 0
+      let gate = try target.isQwen35 ? product(Limits.pair, queries) : 0
+      let projected = try sum(product(vectors, sum(hidden, queries, keys)), normalized, gate)
+      return try sum(projected, scores(target, length: length, context: context))
+    }
+
+    private func recurrentWork(_ target: Model, length: Int64, hidden: Int64) throws -> Int64 {
+      let layout = try target.cacheLayout(bytes: Limits.floatBytes)
+      guard let heads = target.linearNumValueHeads, let key = target.linearKeyHeadDim,
+        let value = target.linearValueHeadDim
+      else { throw EstimationError.invalid("Check the gated delta projections.") }
+      let rows = try product(length, Limits.floatBytes)
+      let projected = try product(rows, layout.linearWidth)
+      // The convolution input and output overlap the normalized Q/K and gated values.
+      let repeated = try product(rows, heads, sum(product(Limits.pair, key), value))
+      let vectors = try product(Limits.pair, sum(hidden, projected, repeated))
+      // The ops implementation can allocate a decayed state and an update before adding them.
+      return try sum(vectors, product(Limits.pair, stateBytes(target)))
     }
 
     private func scores(_ target: Model, length: Int64, context: Int64) throws -> Int64 {

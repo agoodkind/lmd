@@ -52,7 +52,7 @@ extension LlamaPartition {
       self.partition = partition
       digest = Data(SHA256.hash(data: configuration))
       model = try Decoder(
-        config: config, configuration: configuration, weights: weights, partition: partition)
+        config: config, configuration: metadata, weights: weights, partition: partition)
     }
 
     public func makeSession() -> Session {
@@ -138,7 +138,7 @@ extension LlamaPartition {
         numAttentionHeads.isMultiple(of: numKeyValueHeads),
         headWidth.isMultiple(of: rotaryPairSize), rmsNormEps > 0, ropeTheta > 0
       else { throw InvalidInput("Check the model dimensions, rms_norm_eps and rope_theta.") }
-      if modelType != .qwen3 {
+      if modelType != .qwen3, modelType != .qwen35 {
         guard hiddenSize.isMultiple(of: numAttentionHeads),
           headWidth == hiddenSize / numAttentionHeads
         else { throw InvalidInput("Check the Llama or Qwen2 attention dimensions.") }

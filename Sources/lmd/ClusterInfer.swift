@@ -19,12 +19,13 @@ private let log = AppLogger.logger(category: "ClusterInfer")
 struct ClusterInfer: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "infer",
-    abstract: "Generate Llama, Qwen2 or dense Qwen3 tokens with one worker per peer.",
+    abstract: "Generate Llama, Qwen2, dense Qwen3 or dense Qwen3.5 tokens across workers.",
     discussion: """
       All workers use the coordinator's checkpoint. A worker runs locally unless
       --ssh selects it. Each remote Mac needs lmd on its SSH PATH. Use a bias-free
       Llama or dense Qwen3 checkpoint, or a Qwen2 checkpoint with query, key and value biases.
-      Use SiLU, full attention, unscaled RoPE and floating-point or MLX affine weights.
+      Dense Qwen3.5 workers use the text layers and retain recurrent prompt states.
+      Use SiLU, default rotary embeddings and floating-point or MLX affine weights.
 
       The default single step returns nextToken and logits. Longer runs return
       greedy token IDs and omit stop tokens from generatedTokens. Timings separate
@@ -382,14 +383,24 @@ extension ClusterInfer {
   private func restore(
     peers: [Peer], info: ClusterWorker.Ready, pool: ClusterWorkerPool
   ) throws -> LocalDecoder {
-    let tensorsPerLayer: Int128 = 2
     guard let layout = info.cache, layout.offset == tokens.count,
-      layout.layerCount == peers.last?.timing.endLayerExclusive,
-      let total = Int64(
-        exactly: Int128(layout.tensorBytes) * Int128(layout.layerCount) * tensorsPerLayer)
+      layout.layerCount == peers.last?.timing.endLayerExclusive
     else { throw ValidationError("Missing or invalid prompt cache layout.") }
+    let total = try layout.totalBytes
     let available = AvailableMemory.read().availableBytes
     let budget = min(available, localDecodeBytes ?? available)
+    if layout.hasRecurrentLayers {
+      let positions = layout.offset + min(info.contextLength - layout.offset, maxTokens - 1)
+      let cache = try layout.restoreBytes(positions: positions) { size in
+        try ChatMemoryEstimate.clusterBufferBytes(size, cpu: cpu)
+      }
+      let directory = URL(fileURLWithPath: model, isDirectory: true)
+      let required = try ChatMemoryEstimate.localDecodeBytes(
+        directory: directory, cpu: cpu, cacheBytes: cache)
+      guard required <= budget else {
+        throw ValidationError("Local decode needs \(required) bytes. The budget is \(budget).")
+      }
+    }
     let layers = 0..<layout.layerCount
     let partition = LlamaPartition(
       layers: layers, layerCount: layout.layerCount, availableBytes: budget)

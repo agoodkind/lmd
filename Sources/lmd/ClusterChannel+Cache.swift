@@ -36,8 +36,9 @@ extension ClusterChannel {
     for layer in layers {
       let header = try receiveHeader(layout, layer: layer)
       try destination.send(header)
-      try destination.sendFrame(receiveTensor(bytes: layout.tensorBytes))
-      try destination.sendFrame(receiveTensor(bytes: layout.tensorBytes))
+      let sizes = try layout.byteCounts(layer: layer)
+      try destination.sendFrame(receiveTensor(bytes: sizes.first))
+      try destination.sendFrame(receiveTensor(bytes: sizes.second))
     }
     log.info("cluster.cache_transferred layers=\(layers.count, privacy: .public)")
   }
@@ -45,11 +46,11 @@ extension ClusterChannel {
   func restoreCache(_ layout: LlamaPartitionCache, into session: LlamaPartition.Session) throws {
     for layer in 0..<layout.layerCount {
       let header = try receiveHeader(layout, layer: layer)
+      let sizes = try layout.byteCounts(layer: layer)
       try session.restoreCache(
         header,
-        keys: receiveTensor(bytes: layout.tensorBytes),
-        values: receiveTensor(bytes: layout.tensorBytes)
-      )
+        keys: receiveTensor(bytes: sizes.first),
+        values: receiveTensor(bytes: sizes.second))
     }
     try send(true)
     log.info("cluster.cache_restored layers=\(layout.layerCount, privacy: .public)")

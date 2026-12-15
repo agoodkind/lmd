@@ -39,8 +39,10 @@ VideoHost
 
 # SwiftLMCore
 ChildProcessIdentity
+Qwen35PartitionConfiguration
 
 # SwiftLMBackend
+HybridPartition
 SwiftLMServer
 MLXVLMVideoBackend
 

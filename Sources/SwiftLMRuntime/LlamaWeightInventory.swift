@@ -18,6 +18,7 @@ public struct LlamaWeightInventory: Sendable {
   private static let maximumHeaderBytes = 100_000_000
   private let model: Configuration
   private let quantization: LlamaQuantization
+  private let hybrid: Qwen35PartitionConfiguration?
   private var weights: [String: Tensor] = [:]
 
   private struct Configuration: Decodable, Sendable {
@@ -127,7 +128,12 @@ public struct LlamaWeightInventory: Sendable {
     let metadata = try PartitionArchitecture.validatedConfiguration(
       configuration, preserving: JSONValue.self)
     model = try decoder.decode(Configuration.self, from: metadata)
-    quantization = try LlamaQuantization(configuration: configuration)
+    quantization = try LlamaQuantization(configuration: metadata)
+    if model.modelType == .qwen35 {
+      hybrid = try Qwen35PartitionConfiguration(configuration: metadata)
+    } else {
+      hybrid = nil
+    }
     guard model.numHiddenLayers > 0 else {
       throw Invalid("Provide a checkpoint with at least one decoder layer.")
     }
@@ -145,10 +151,13 @@ public struct LlamaWeightInventory: Sendable {
 
   public mutating func add(header: Data, payloadBytes: UInt64) throws {
     let fields = try JSONDecoder().decode([String: HeaderValue].self, from: header)
-    let tensors = fields.compactMapValues(\.tensor)
+    var tensors = [String: Tensor]()
     var entries: [(String, Range<Int64>)] = []
-    for (name, tensor) in tensors {
-      guard weights[name] == nil else { throw Invalid("Duplicate weight \(name).") }
+    for (path, tensor) in fields.compactMapValues(\.tensor) {
+      let name = hybrid == nil ? path : Qwen35PartitionConfiguration.textPath(path)
+      guard weights[name] == nil, tensors.updateValue(tensor, forKey: name) == nil else {
+        throw Invalid("Duplicate weight \(name).")
+      }
       entries.append((name, try tensor.range()))
     }
     var offset: Int64 = 0
@@ -180,8 +189,12 @@ public struct LlamaWeightInventory: Sendable {
     if model.modelType == .qwen3 { suffixes += ["self_attn.q_norm", "self_attn.k_norm"] }
     var layers: [Int64] = []
     for index in 0..<model.numHiddenLayers {
-      let names = suffixes.map { "model.layers.\(index).\($0)" }
-      layers.append(try sum(names))
+      if let hybrid {
+        layers.append(try hybridLayerBytes(index, shapes: hybrid.layerShapes(index)))
+      } else {
+        let names = suffixes.map { "model.layers.\(index).\($0)" }
+        layers.append(try sum(names))
+      }
     }
     return LayerPartitionRequest(
       peers: peers,
@@ -192,11 +205,12 @@ public struct LlamaWeightInventory: Sendable {
   }
 
   // A projection and its two affine parameters can occupy different shards.
-  private func bytes(for path: String) throws -> Int64 {
+  private func bytes(for path: String, shape: [Int64]? = nil) throws -> Int64 {
     guard let weight = weights[path + ".weight"] else {
       throw Invalid("Missing tensor \(path).weight.")
     }
-    let matrix = try matrixBytes(for: path, weight: weight)
+    let expected = try shape ?? model.dimensions(path)
+    let matrix = try matrixBytes(for: path, weight: weight, expected: expected)
     let bias = weights[path + ".bias"]
     guard model.modelType.requiresBias(for: path) else {
       guard bias == nil else { throw Invalid("Unexpected bias for \(path).") }
@@ -208,10 +222,12 @@ public struct LlamaWeightInventory: Sendable {
     return try total([matrix, bias.byteCount()])
   }
 
-  private func matrixBytes(for path: String, weight: Tensor) throws -> Int64 {
+  private func matrixBytes(for path: String, weight: Tensor, expected: [Int64]?) throws -> Int64 {
+    guard weights[path + ".global_scale"] == nil else {
+      throw Invalid("Remove the unsupported global scale for \(path).")
+    }
     let scales = weights[path + ".scales"]
     let biases = weights[path + ".biases"]
-    let expected = try model.dimensions(path)
     if weight.dtype != "U32" {
       guard scales == nil, biases == nil, expected == nil || expected == weight.shape else {
         throw Invalid(
@@ -234,7 +250,7 @@ public struct LlamaWeightInventory: Sendable {
   }
 
   private func sum(_ names: [String]) throws -> Int64 {
-    try total(names.map(bytes(for:)))
+    try total(names.map { try bytes(for: $0) })
   }
 
   private func total(_ sizes: [Int64]) throws -> Int64 {
@@ -245,5 +261,40 @@ public struct LlamaWeightInventory: Sendable {
       total = next
     }
     return total
+  }
+}
+
+// MARK: - LlamaWeightInventory
+
+extension LlamaWeightInventory {
+  func qwenTensorSizes() throws -> [String: Int64] {
+    let text = weights.filter { name, _ in
+      name.hasPrefix("model.layers.") || name.hasPrefix("model.embed_tokens.")
+        || name == "model.norm.weight" || (!model.tieWordEmbeddings && name.hasPrefix("lm_head."))
+    }
+    return try text.mapValues { try $0.byteCount() }
+  }
+
+  private func hybridLayerBytes(_ index: Int, shapes: [String: [Int]]) throws -> Int64 {
+    let sizes = try shapes.map { suffix, dimensions in
+      let key = "model.layers.\(index).\(suffix)"
+      let expected = dimensions.map(Int64.init)
+      guard let tensor = weights[key] else { throw Invalid("Missing tensor \(key).") }
+      if suffix.hasSuffix(".weight") {
+        let path = String(key.dropLast(".weight".count))
+        // MLX transposes the last two axes of raw PyTorch convolutions.
+        if suffix == "linear_attn.conv1d.weight", tensor.shape != expected {
+          var raw = expected
+          raw.swapAt(1, expected.index(before: expected.endIndex))
+          return try bytes(for: path, shape: raw)
+        }
+        return try bytes(for: path, shape: expected)
+      }
+      guard tensor.dtype != "U32", tensor.shape == expected else {
+        throw Invalid("Provide a floating-point \(key) with shape \(expected).")
+      }
+      return try tensor.byteCount()
+    }
+    return try total(sizes)
   }
 }

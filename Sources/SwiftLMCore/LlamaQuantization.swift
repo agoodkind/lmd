@@ -17,19 +17,27 @@ public enum PartitionArchitecture: String, Decodable, Sendable {
   case llama
   case qwen2
   case qwen3
+  case qwen35 = "qwen3_5_text"
 
   private struct Family: Decodable {
-    let modelType: PartitionArchitecture
+    let modelType: String
   }
 
-  /// Fill only the Qwen3 defaults that MLXLLM accepts when the checkpoint omits them.
+  /// Normalize the text settings and module paths before partitioning.
   /// The worker hashes the original configuration bytes for checkpoint identity.
   public static func validatedConfiguration<Field: Codable>(
     _ data: Data, preserving _: Field.Type
   ) throws -> Data {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
-    guard try decoder.decode(Family.self, from: data).modelType == .qwen3 else { return data }
+    let type = try decoder.decode(Family.self, from: data).modelType
+    if type == "qwen3_5" || type == qwen35.rawValue {
+      return try Qwen35PartitionConfiguration.normalize(data, preserving: Field.self)
+    }
+    guard let architecture = Self(rawValue: type) else {
+      throw Invalid("Select a supported partition architecture.")
+    }
+    guard architecture == .qwen3 else { return data }
     let config = try decoder.decode(Qwen3.self, from: data)
     try config.validate()
     // Preserve the original key spelling, including layer paths in per-layer quantization.

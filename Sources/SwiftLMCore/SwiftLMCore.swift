@@ -229,7 +229,7 @@ extension ChatLoadOptions {
   public var usesVisionMTP: Bool { speculation == .mtp && mtpTarget == .vision }
 
   var loadsTextOnly: Bool {
-    if languageOnly || streamExperts { return true }
+    if languageOnly || streamExperts || cluster != nil { return true }
     if speculation == .mtp { return mtpTarget == .text }
     return usesDFlash || draftModel != nil
   }

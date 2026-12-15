@@ -16,7 +16,7 @@ private let log = AppLogger.logger(category: "ClusterCommand")
 struct LMDClusterCommand: ParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "cluster",
-    abstract: "Plan model placement and run Llama, Qwen2 or dense Qwen3 inference across Macs.",
+    abstract: "Plan and run Llama, Qwen2, dense Qwen3 or dense Qwen3.5 inference across Macs.",
     subcommands: [
       ClusterDiscovery.Advertise.self, ClusterDiscovery.Peers.self, ClusterInventory.self,
       Plan.self, ClusterInfer.self, ClusterGenerate.self, ClusterWorker.self, ClusterRing.self,

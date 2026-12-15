@@ -20,7 +20,7 @@ struct ClusterWorker: ParsableCommand {
   static let currentSessionVersion = 1
   static let configuration = CommandConfiguration(
     commandName: "worker",
-    abstract: "Evaluate a Llama, Qwen2 or dense Qwen3 partition across generation requests.",
+    abstract: "Evaluate Llama, Qwen2, dense Qwen3 or dense Qwen3.5 partitions.",
     shouldDisplay: false
   )
 
@@ -95,7 +95,13 @@ struct ClusterWorker: ParsableCommand {
           checkpoint: digest, promptLength: transfer.promptLength, decodeSteps: transfer.decodeSteps
         )
       }
-      if let layout { _ = try ClusterFrame.prefix(for: layout.tensorBytes) }
+      if let layout {
+        for layer in request.partition.layers {
+          let sizes = try layout.byteCounts(layer: layer)
+          _ = try ClusterFrame.prefix(for: sizes.first)
+          _ = try ClusterFrame.prefix(for: sizes.second)
+        }
+      }
       try channel.send(
         Ready(
           checkpoint: digest,

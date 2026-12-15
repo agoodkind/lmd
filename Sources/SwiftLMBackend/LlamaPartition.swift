@@ -9,6 +9,7 @@
 import AppLogger
 import Foundation
 import MLX
+import MLXLLM
 import MLXLMCommon
 import MLXNN
 
@@ -62,7 +63,8 @@ public struct LlamaPartition: Codable, Sendable {
 
     private var partition: LlamaPartition { rank.partition }
     private var model: Decoder { rank.model }
-    private var caches: [Int: KVCacheSimple] = [:]
+    private var caches: [Int: KVCache] = [:]
+    private var recurrent = RecurrentPrompts()
     private var transfer: LlamaPartitionCache?
     private var restoring = false
 
@@ -93,9 +95,11 @@ public struct LlamaPartition: Codable, Sendable {
       let signposter = AppLogger.signposter()
       let interval = signposter.beginInterval("LlamaPrefix", id: signposter.makeSignpostID())
       defer { signposter.endInterval("LlamaPrefix", interval) }
-      for layer in partition.layers {
-        guard let history = source.caches[layer], history.offset == source.position,
-          let tensors = history.currentKeyValues()
+      try recurrent.restore(
+        source.recurrent, length: source.promptLength, prefix: prefixLength, caches: &caches)
+      for layer in partition.layers where caches[layer] == nil {
+        guard let history = source.caches[layer] as? KVCacheSimple,
+          history.offset == source.position, let tensors = history.currentKeyValues()
         else { throw InvalidInput("Missing prompt cache for layer \(layer).") }
         try Task.checkCancellation()
         let copy = KVCacheSimple()
@@ -125,7 +129,7 @@ public struct LlamaPartition: Codable, Sendable {
       defer { signposter.endInterval("LlamaPartition", interval) }
       let embedded = try model.embed(input, start: partition.start, digest: rank.digest)
       try validate(position: position, length: embedded.dim(1), suffix: suffix)
-      let hidden = evaluateLayers(embedded)
+      let hidden = try evaluateLayers(embedded, prompt: position == 0 || suffix)
       if position == 0 || suffix { promptLength = self.position }
       if partition.end == partition.layerCount {
         return .logits(try model.logits(hidden))
@@ -149,7 +153,8 @@ public struct LlamaPartition: Codable, Sendable {
       send: (MLXArray) throws -> Void
     ) throws -> [Float]? {
       try validate(position: position, length: length, suffix: false)
-      let result = try process(tokens: tokens, length: length, receive: receive, send: send)
+      let result = try process(
+        tokens: tokens, length: length, receive: receive, send: send, prompt: position == 0)
       if position == 0 { promptLength = self.position }
       return result
     }
@@ -163,7 +168,8 @@ public struct LlamaPartition: Codable, Sendable {
       send: (MLXArray) throws -> Void
     ) throws -> [Float]? {
       try validate(position: position, length: length, suffix: true)
-      let result = try process(tokens: tokens, length: length, receive: receive, send: send)
+      let result = try process(
+        tokens: tokens, length: length, receive: receive, send: send, prompt: true)
       promptLength = self.position
       return result
     }
@@ -172,7 +178,8 @@ public struct LlamaPartition: Codable, Sendable {
       tokens: [Int32]?,
       length: Int,
       receive: ([Int]) throws -> MLXArray,
-      send: (MLXArray) throws -> Void
+      send: (MLXArray) throws -> Void,
+      prompt: Bool
     ) throws -> [Float]? {
       let signposter = AppLogger.signposter()
       let interval = signposter.beginInterval("LlamaTensorStep", id: signposter.makeSignpostID())
@@ -190,7 +197,7 @@ public struct LlamaPartition: Codable, Sendable {
         guard input.shape == shape else { throw InvalidInput("Invalid activation dimensions.") }
         _ = try LlamaPartitionCache.Precision(input.dtype)
       }
-      let hidden = evaluateLayers(input)
+      let hidden = try evaluateLayers(input, prompt: prompt)
       if partition.end == partition.layerCount { return try model.logits(hidden) }
       try checkedEval(hidden)
       try send(hidden)
@@ -213,12 +220,16 @@ public struct LlamaPartition: Codable, Sendable {
       }
     }
 
-    private func evaluateLayers(_ input: MLXArray) -> MLXArray {
+    private func evaluateLayers(_ input: MLXArray, prompt: Bool) throws -> MLXArray {
       var hidden = input
-      for layer in model.layers {
-        let cache = caches[layer.index] ?? KVCacheSimple()
-        caches[layer.index] = cache
-        hidden = model.block(hidden, layer: layer, cache: cache)
+      if let hybrid = model.hybrid {
+        hidden = try recurrent.forward(input, layers: hybrid, caches: &caches, prompt: prompt)
+      } else {
+        for layer in model.layers {
+          let cache = caches[layer.index] as? KVCacheSimple ?? KVCacheSimple()
+          caches[layer.index] = cache
+          hidden = model.block(hidden, layer: layer, cache: cache)
+        }
       }
       position += input.dim(1)
       log.debug("cluster.cache_updated position=\(self.position, privacy: .public)")
@@ -230,8 +241,7 @@ public struct LlamaPartition: Codable, Sendable {
       checkpoint: Data, promptLength: Int, decodeSteps: Int?
     ) throws -> LlamaPartitionCache {
       guard position == 0, transfer == nil, promptLength > 0, promptLength <= contextLength,
-        let dtype = model.layers.first?.inputNorm.dtype,
-        model.weights.values.allSatisfy({ $0.dtype == .uint32 || $0.dtype == dtype })
+        model.transferCompatible
       else {
         throw InvalidInput(
           "Cache transfer requires a fresh session, valid prompt and uniform floating precision.")
@@ -242,7 +252,8 @@ public struct LlamaPartition: Codable, Sendable {
         layers: partition.layerCount,
         heads: model.config.numKeyValueHeads,
         width: model.config.headWidth,
-        dtype: dtype
+        dtype: model.precision,
+        hybrid: model.hybrid?.text
       )
       if let decodeSteps {
         guard partition.layers == 0..<partition.layerCount, decodeSteps > 0 else {
@@ -250,11 +261,7 @@ public struct LlamaPartition: Codable, Sendable {
         }
         let positions = promptLength + min(contextLength - promptLength, decodeSteps)
         try layout.validateBudget(
-          available: partition.availableBytes,
-          weights: model.weights,
-          positions: positions,
-          step: KVCacheSimple().step
-        )
+          available: partition.availableBytes, weightBytes: model.weightBytes, positions: positions)
         restoring = true
       }
       transfer = layout
@@ -263,17 +270,9 @@ public struct LlamaPartition: Codable, Sendable {
 
     public func exportCache(layer: Int) throws -> (keys: Data, values: Data) {
       guard let transfer, partition.layers.contains(layer), transfer.offset == position,
-        let cache = caches[layer], cache.offset == position
+        let cache = caches[layer]
       else { throw InvalidInput("Missing prompt cache for layer \(layer).") }
-      let tensors = cache.state
-      let pairCount = 2
-      guard tensors.count == pairCount,
-        tensors.allSatisfy({ tensor in
-          tensor.shape == transfer.shape && tensor.dtype == transfer.precision.dtype
-            && tensor.nbytes == transfer.tensorBytes
-        })
-      else { throw InvalidInput("Invalid attention cache dimensions in layer \(layer).") }
-      return (tensors[0].asData().data, tensors[1].asData().data)
+      return try transfer.export(layer: layer, cache: cache)
     }
 
     public func restoreCache(
@@ -283,20 +282,7 @@ public struct LlamaPartition: Codable, Sendable {
         throw InvalidInput("This session cannot accept a prompt cache.")
       }
       try transfer.validate(header, layer: caches.count)
-      guard keys.count == transfer.tensorBytes, values.count == transfer.tensorBytes else {
-        throw InvalidInput("The attention cache payload does not match its dimensions.")
-      }
-      let cache = KVCacheSimple()
-      let dtype = transfer.precision.dtype
-      let history = cache.update(
-        keys: MLXArray(keys, transfer.shape, dtype: dtype),
-        values: MLXArray(values, transfer.shape, dtype: dtype)
-      )
-      MLX.eval(history.0, history.1)
-      guard cache.offset == transfer.offset else {
-        throw InvalidInput("The restored cache offset does not match the prompt.")
-      }
-      caches[header.layer] = cache
+      caches[header.layer] = try transfer.restore(layer: header.layer, first: keys, second: values)
       if caches.count == partition.layerCount {
         position = transfer.offset
         promptLength = transfer.offset
@@ -311,7 +297,10 @@ public struct LlamaPartition: Codable, Sendable {
 extension LlamaPartition {
   struct Decoder {
     let config: Configuration
-    let weights: [String: MLXArray]
+    let precision: DType
+    let transferCompatible: Bool
+    let weightBytes: Int64
+    let hybrid: HybridLayers?
     let layers: [LlamaPartitionWeights.Layer]
     let embedding: LlamaPartitionWeights.Matrix?
     let norm: MLXArray?
@@ -324,8 +313,11 @@ extension LlamaPartition {
       partition: LlamaPartition
     ) throws {
       self.config = config
+      let source =
+        try config.modelType == .qwen35
+        ? Qwen35PartitionBlock.prepareWeights(weights, tied: config.tieWordEmbeddings) : weights
       var reader = try LlamaPartitionWeights(
-        source: weights,
+        source: source,
         configuration: configuration,
         architecture: config.modelType,
         budget: partition.availableBytes)
@@ -336,7 +328,14 @@ extension LlamaPartition {
       } else {
         embedding = nil
       }
-      layers = try partition.layers.map { try reader.layer($0, config: config) }
+      if config.modelType == .qwen35 {
+        layers = []
+        hybrid = try HybridLayers(
+          configuration: configuration, range: partition.layers, reader: &reader)
+      } else {
+        hybrid = nil
+        layers = try partition.layers.map { try reader.layer($0, config: config) }
+      }
       if partition.end == partition.layerCount {
         norm = try reader.norm("model.norm", width)
         let name = config.tieWordEmbeddings ? embeddingName : "lm_head"
@@ -345,7 +344,16 @@ extension LlamaPartition {
         norm = nil
         head = nil
       }
-      self.weights = reader.selected
+      let inputKey = "model.layers.\(partition.start).input_layernorm.weight"
+      guard let inputNorm = reader.selected[inputKey] else {
+        throw InvalidInput("Missing input normalization on the first assigned layer.")
+      }
+      precision = inputNorm.dtype
+      weightBytes = partition.availableBytes - reader.remainingBytes
+      transferCompatible = reader.selected.allSatisfy { name, value in
+        value.dtype == .uint32 || value.dtype == inputNorm.dtype
+          || name.hasSuffix(".A_log") || name.hasSuffix(".dt_bias")
+      }
     }
 
     func embed(_ input: Payload, start: Int, digest: Data) throws -> MLXArray {
@@ -360,12 +368,11 @@ extension LlamaPartition {
         let stride = width * MemoryLayout<Float>.size
         let length = data.count / stride
         guard nextLayer == start, hash == digest, data.count.isMultiple(of: stride),
-          length > 0, length <= config.maxPositionEmbeddings,
-          let layer = layers.first
+          length > 0, length <= config.maxPositionEmbeddings
         else {
           throw InvalidInput("Check the activation shape, layer range and model configuration.")
         }
-        let dtype = precision?.dtype ?? layer.inputNorm.dtype
+        let dtype = precision?.dtype ?? self.precision
         return MLXArray(data, [1, length, width], type: Float.self).asType(dtype)
       default:
         throw InvalidInput(

@@ -9,6 +9,8 @@
 import AppLogger
 import Foundation
 import MLX
+import MLXLLM
+import MLXNN
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "LlamaPartitionWeights")
@@ -84,7 +86,7 @@ struct LlamaPartitionWeights {
   private let source: [String: MLXArray]
   private let quantization: LlamaQuantization
   private let architecture: PartitionArchitecture
-  private var remainingBytes: Int64
+  private(set) var remainingBytes: Int64
   private(set) var selected: [String: MLXArray] = [:]
 
   init(
@@ -181,5 +183,63 @@ struct LlamaPartitionWeights {
     selected[key] = value
     log.debug("cluster.weight_selected bytes=\(value.nbytes, privacy: .public)")
     return value
+  }
+}
+
+// MARK: - LlamaPartitionWeights
+
+extension LlamaPartitionWeights {
+  mutating func hybridLayer(
+    _ index: Int, metadata: Qwen35PartitionConfiguration, text: Qwen35TextConfiguration
+  ) throws -> Qwen35PartitionBlock {
+    let prefix = "model.layers.\(index)."
+    let shapes = try metadata.layerShapes(index)
+    var values: [String: MLXArray] = [:]
+    var replacements: [(String, Module)] = []
+    for (key, shape) in shapes {
+      let path = prefix + key
+      let matrixRank = 2
+      if shape.count == matrixRank, key.hasSuffix(".weight") {
+        let name = String(key.dropLast(".weight".count))
+        switch try matrix(prefix + name, shape[0], shape[1]) {
+        case .dense(let weight, _):
+          values[key] = weight
+        case .affine(let packed, _):
+          values[key] = packed.weight
+          values[name + ".scales"] = packed.scales
+          values[name + ".biases"] = packed.biases
+          replacements.append((name, packed.linear()))
+        }
+      } else {
+        if key.hasSuffix(".weight") {
+          let name = String(path.dropLast(".weight".count))
+          try validateDense(name)
+          guard source[name + ".bias"] == nil else { throw Invalid("Unexpected Qwen3.5 bias.") }
+        }
+        values[key] = try tensor(path, shape: shape)
+      }
+    }
+    // Validate the assigned weights and budget before constructing the layer.
+    let block = try Qwen35PartitionBlock(text, index: index)
+    if !replacements.isEmpty {
+      let modules = ModuleChildren.unflattened(replacements)
+      try block.module.update(modules: modules, verify: .noUnusedKeys)
+    }
+    try block.module.update(parameters: ModuleParameters.unflattened(values), verify: .all)
+    try block.prepare()
+    return block
+  }
+}
+
+// MARK: - LlamaPartitionWeights.Affine
+
+extension LlamaPartitionWeights.Affine {
+  func linear() -> QuantizedLinear {
+    QuantizedLinear(
+      weight: weight,
+      scales: scales,
+      biases: biases,
+      groupSize: settings.groupSize,
+      bits: settings.bits)
   }
 }

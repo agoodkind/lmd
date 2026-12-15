@@ -42,6 +42,10 @@ extension LlamaPartition {
         let limit = min(previous.tokens.count, tokens.count - 1)
         var common = 0
         while common < limit, previous.tokens[common] == tokens[common] { common += 1 }
+        // Every rank must resume at the same token, including ranks with only attention layers.
+        if rank.model.hybrid?.hasRecurrentLayers == true, common < previous.tokens.count - 1 {
+          common = 0
+        }
         session = try rank.fork(previous.session, prefixLength: common)
       } else {
         session = rank.makeSession()
