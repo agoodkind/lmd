@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A fresh replay reproduced the SwiftLM and MLX Swift LM sources and tests. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `c9a4ba9` verified the cached archives and reproduced the prepared dependency sources and tests in 7.44 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -77,6 +77,8 @@ Latency includes the complete HTTP response. Throughput divides all output token
 | SmolLM | Standard draft | 128 | 430 / 855 | 1.515 | 1.585 | 87.89 | 999,037,696 |
 
 Neither draft improved throughput on this prompt. MTP exceeded its reservation by 515,527,508 bytes at 512 output tokens. MLX Swift LM patch `0053` now computes vocabulary scores only for the final group of prompt positions and keeps all hidden states for the draft. A separate direct iterator test matched all 128 and 512 token IDs between ordinary and MTP generation. With the same end-token suppression as the broker, the 512-token run accepted 249 of 261 proposals and reproduced the broker reply.
+
+A synthetic target repeated its previous token with probability 0.75. The draft always proposed zero. With 64 seeds and 64 tokens per seed, DFlash and DFlash2 each matched all 4,096 ordinary token IDs. Each accepted 1,764 of 6,804 proposals, including 292 blocks with partial acceptance. The observed repeat rates were 75.7% after zero and 74.2% after one.
 
 ### Prompt restoration
 
@@ -335,19 +337,21 @@ The Swift factories select implementations by model type. A registration establi
 | --- | --- |
 | Qwen3.5, Qwen3.6 and Ornith | The published Qwen3.6 35B and Ornith 122B configurations use `qwen3_5_moe`. Catalog tests recognized Qwen3.5 dense and Ornith vision metadata and rejected incomplete towers and mismatched markers. The large-model restriction defers trained checkpoint execution. |
 | Qwen3.8 | The factories recognize `qwen3_8` and `qwen3_8_moe`. SwiftLM selects text for Flash-Next's `qwen4_exp`. Complete Flash-Next vision support. |
-| Inkling and Bonsai | The catalog recognized the Inkling 2 image processor from model metadata when a separate processor file was absent. Prism tests required a compatible processor, vision component and valid Hadamard manifest. The large-model restriction defers trained Bonsai 2 and 2.5 verification. |
+| Flint | The broker used a synthetic text model with one global attention layer and one 16-token sliding window. The default settings, explicit sampling overrides and a 34-token prompt all produced `OK`. A one-token limit produced `O`. The broker rejected invalid temperature, top-p, top-k and output limits, an oversized prompt and an image. Verify trained output separately. |
+| Inkling 2 | Nine checkpoint tests passed, including mixed-precision attention, on-demand vision loading and duplicate tensor rejection. The oMLX fused projections and mlx-lm split NVFP4 experts reproduced the original model scores on a small fixture. MLX tests also verified quantization of selected projections in layers 1 and 5 without replacing skipped layers. |
+| Inkling and Bonsai vision | The catalog recognized the Inkling 2 image processor from model metadata when a separate processor file was absent. Prism tests required a compatible processor, vision component and valid Hadamard manifest. The large-model restriction defers trained Bonsai 2 and 2.5 verification. |
 | Embedding and ranking | LMD selects the embedding host for ModernBERT and XLM-RoBERTa encoders and the chat host for sequence classifiers. An isolated broker returned matching single and batched 16-element embeddings for synthetic ModernBERT, ModernBERT masked language model and XLM-RoBERTa checkpoints. Both synthetic classifiers ranked the expected document first, honored `top_n` and rejected unsupported instructions. Verify trained checkpoint quality. |
 | OCR | A synthetic GLM-OCR checkpoint returned `OK` without its user marker on three broker requests. The image-only and explicit recognition prompts both used 47 tokens. The custom prompt used 35. Verify trained OCR accuracy. |
 | Dense GLM-4V | The broker returned `OK` for a text request, a single image and a follow-up with 21, 27 and 56 prompt tokens respectively. It rejected video and multiple images. With a three-token prefill step, full and chunked generation both selected token 452. The largest score difference was 0.000395 on the M5 GPU, 0.000000417 with TF32 off and 0.000000477 on CPU. The fixture tested prompt processing and continuation. Verify trained checkpoints and MoE variants separately. |
 | DeepSeek-OCR | The first-generation loader and image processor passed tests for the feature grid, model aliases and incompatible metadata. The broker returned `OK` with 41 prompt tokens for image-only and explicit prompts, and 14 for a custom prompt. All three generated two tokens. The broker rejected a 641-pixel-wide image, two images and a text-only request. The fixture fixes the expected answer. Verify trained recognition, local crops and quantized checkpoints separately. |
-| Additional architectures | The registries lack `flint`, `minimax_m3`, `minimax_m3_vl`, `deepseek_v4`, `deepseek_v41`, `glm5_next` and `mimo_v2`. |
+| Additional architectures | The registries lack `minimax_m3`, `minimax_m3_vl`, `deepseek_v4`, `deepseek_v41`, `glm5_next` and `mimo_v2`. |
 | Decisions | The broker supports generic chat scoring and dedicated text scoring with Clef, OpenJev and Decision 3.0. Extend dedicated models to multimodal input. |
 
 ### Remaining implementation
 
 | Area | Next verification or change |
 | --- | --- |
-| Decoding | Compare trained draft models, extend sparse prefill to hybrid models and add vision speculation, and measure rollback and sampling costs. |
+| Decoding | Compare trained DFlash and DFlash2 drafts, extend sparse prefill to hybrid models, add vision speculation and measure rollback costs. |
 | Storage | Verify conversion and lossy cache quality on trained checkpoints. Measure sustained disk use after eviction and under memory pressure. |
 | Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Extend suspension to generation outside these batches. |
 | Media | Verify overlapping speakers, longer PDFs and sustained cancellation. |
