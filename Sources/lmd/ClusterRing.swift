@@ -139,6 +139,7 @@ struct ClusterRing: ParsableCommand {
 
   private final class Completion: Sendable {
     let finished = DispatchSemaphore(value: 0)
+    let exits = DispatchGroup()
     let interruption = Mutex<Int32?>(nil)
   }
 
@@ -168,7 +169,7 @@ struct ClusterRing: ParsableCommand {
       for worker in workers where worker.isRunning {
         kill(worker.processIdentifier, SIGKILL)
       }
-      for worker in workers { worker.waitUntilExit() }
+      completion.exits.wait()
     }
     let deadline = DispatchTime.now() + .seconds(timeoutSeconds)
     for rank in 0..<rankCount {
@@ -178,8 +179,7 @@ struct ClusterRing: ParsableCommand {
       configure(process, hostfile: hostfile, rank: rank)
       let output = Pipe()
       process.standardOutput = output
-      process.terminationHandler = { _ in completion.finished.signal() }
-      try process.run()
+      try completion.exits.launchWorker(process) { _ in completion.finished.signal() }
       workers.append(process)
       outputs.append(output)
     }

@@ -28,6 +28,7 @@ final class ClusterWorkerPool: Sendable {
   }
 
   private let state = Mutex(State())
+  private let exits = DispatchGroup()
 
   var cancellationSignal: Int32? { state.withLock { $0.cancellationSignal } }
   var cancelled: Bool { state.withLock { $0.cancellationSignal != nil || $0.workerFailed } }
@@ -56,12 +57,7 @@ final class ClusterWorkerPool: Sendable {
         ClusterRing.configure(process, hostfile: hostfile, rank: rank)
       }
     }
-    if persistent || hostfile != nil {
-      // A failed rank can leave its neighbors blocked inside MLX.
-      process.terminationHandler = { [weak self] worker in
-        self?.workerExited(status: worker.terminationStatus)
-      }
-    }
+    let monitor = persistent || hostfile != nil
     let input = Pipe()
     let output = Pipe()
     process.standardInput = input
@@ -76,7 +72,10 @@ final class ClusterWorkerPool: Sendable {
       guard current.cancellationSignal == nil, !current.workerFailed else {
         throw CancellationError()
       }
-      try process.run()
+      try exits.launchWorker(process) { [weak self] worker in
+        // A failed rank can leave its neighbors blocked inside MLX.
+        if monitor { self?.workerExited(status: worker.terminationStatus) }
+      }
       current.workers.append(Worker(process: process, channel: channel))
     }
     log.info(
@@ -122,8 +121,7 @@ final class ClusterWorkerPool: Sendable {
   }
 
   func waitForExit() {
-    let workers = state.withLock { $0.workers }
-    for worker in workers { worker.process.waitUntilExit() }
+    exits.wait()
   }
 
   func close() throws {
@@ -145,5 +143,26 @@ final class ClusterWorkerPool: Sendable {
       throw ValidationError("A cluster worker exited with an error.")
     }
     log.info("cluster.workers_closed")
+  }
+}
+
+// MARK: - DispatchGroup
+
+extension DispatchGroup {
+  /// A worker can exit before the launch call returns.
+  func launchWorker(_ process: Process, onExit: @escaping @Sendable (Process) -> Void) throws {
+    enter()
+    process.terminationHandler = { [self] worker in
+      defer { leave() }
+      onExit(worker)
+    }
+    do {
+      try process.run()
+    } catch {
+      process.terminationHandler = nil
+      leave()
+      log.error("cluster.worker_launch_failed error=\(String(describing: error), privacy: .public)")
+      throw error
+    }
   }
 }

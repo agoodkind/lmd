@@ -16,6 +16,26 @@ import Synchronization
 import XCTest
 
 final class CLICompatibilityTests: XCTestCase {
+  func testClusterInferReturnsAfterAWorkerRejectsItsCheckpoint() throws {
+    let binary = try resolveBinary("lmd")
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    let plan = directory.appendingPathComponent("peers.json")
+    let request = """
+      {"peers":[{"id":"local","availableBytes":1024}],"layerBytes":[1],
+       "firstOverheadBytes":0,"lastOverheadBytes":0}
+      """
+    try Data(request.utf8).write(to: plan)
+    try Data("{}".utf8).write(to: directory.appendingPathComponent("config.json"))
+    let result = try run(
+      binary: binary,
+      arguments: ["cluster", "infer", plan.path, "--model", directory.path, "--cpu", "1"])
+    expect(result.status) != 0
+    expect(result.output).to(contain("Provide model*.safetensors weights"))
+    expect(result.output).to(contain("Worker local exited during setup."))
+  }
+
   func testClusterTerminationReapsWorkerDuringRingSetup() throws {
     let binary = try resolveBinary("lmd")
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -44,7 +64,7 @@ final class CLICompatibilityTests: XCTestCase {
     defer {
       if process.isRunning {
         kill(process.processIdentifier, SIGKILL)
-        process.waitUntilExit()
+        _ = exited.wait(timeout: .now() + 5)
       }
     }
     let opened = DispatchSemaphore(value: 0)
@@ -166,8 +186,13 @@ final class CLICompatibilityTests: XCTestCase {
     let pipe = Pipe()
     process.standardOutput = pipe
     process.standardError = pipe
+    let exited = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in exited.signal() }
     try process.run()
-    process.waitUntilExit()
+    guard exited.wait(timeout: .now() + 10) == .success else {
+      if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+      throw POSIXError(.ETIMEDOUT)
+    }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     let output = String(data: data, encoding: .utf8) ?? ""
     return (process.terminationStatus, output)
