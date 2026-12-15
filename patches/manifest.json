@@ -369,12 +369,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "435a37688a79178a09520edc1f1ece5228020988",
+        "expected_tree": "3bfd95acb6974ab9b886314c3d01bf33d4c8ebf6",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "dde57abee380abc06ac35cc415b3fc14ac1592a6",
+      "expected_tree": "9686c03a373e0adb5dec734d4bfa21a5bccbd3b7",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -630,6 +630,11 @@
           "path": "SwiftLM/0051-generation-limits.patch",
           "sha256": "502a30d59ec5294d1114bcb716b1629c3c9fcf417e69c8225f58c65f9846c5d8",
           "expected_tree": "dde57abee380abc06ac35cc415b3fc14ac1592a6"
+        },
+        {
+          "path": "SwiftLM/0052-dflash-cancel.patch",
+          "sha256": "15b01419a01fb3110e6d22d237195253cb35ed3e03bc234ac9207df3c6ea8ed5",
+          "expected_tree": "9686c03a373e0adb5dec734d4bfa21a5bccbd3b7"
         }
       ],
       "profiles": []
