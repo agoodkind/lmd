@@ -212,6 +212,10 @@ final class HostServerStore: @unchecked Sendable {
     return byModelID[modelID]?.server
   }
 
+  func effectiveModel(_ model: ModelDescriptor) -> ModelDescriptor {
+    lock.withLock { byModelID[model.id]?.model ?? model }
+  }
+
   // A host can remain in memory after the CLI deletes its model directory.
   func descriptor(for key: String) -> ModelDescriptor? {
     lock.lock()
@@ -340,7 +344,7 @@ private func modelEntry(
     created: Int(Date().timeIntervalSince1970),
     owned_by: model.slug?.split(separator: "/").first.map(String.init) ?? "local",
     kind: model.kind.rawValue,
-    capabilities: model.capabilities,
+    capabilities: state.hostServers.effectiveModel(model).capabilities,
     reasoning: reasoning.map { profile?.reasoning(for: $0) ?? $0 }
   )
 }
@@ -717,6 +721,7 @@ struct SwiftLMD {
             modelID: model.id
           )
           : nil
+        let chatOptions = kind == .chat ? loadConfig.chat : nil
         let server = XPCModelServer(
           descriptor: model,
           weightBytes: loadConfig.weightBytes(for: model),
@@ -728,12 +733,12 @@ struct SwiftLMD {
           swiftLMLogPath: kind == .chat ? defaultLogPath : nil,
           contextLength: kind == .chat ? loadConfig.chatContextLength : nil,
           promptLimit: kind == .chat ? config.effectivePromptCacheMaxTokens : nil,
-          chatOptions: kind == .chat ? loadConfig.chat : nil,
+          chatOptions: chatOptions,
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,
           embeddingTuning: embeddingTuning,
           shutdownSeconds: config.hostShutdownSeconds
         )
-        try hostServers.register(model: model, server: server)
+        try hostServers.register(model: model.loaded(with: chatOptions), server: server)
         do {
           try server.spawn()
           try await server.waitReady()
@@ -1924,7 +1929,10 @@ private func routeParsedChat(
     return unknownChatModel(logContext)
   }
   let prepared = prepareChatRequest(
-    ingress: effective, bodyData: effective.bodyData, json: effective.json, model: descriptor)
+    ingress: effective,
+    bodyData: effective.bodyData,
+    json: effective.json,
+    model: state.hostServers.effectiveModel(descriptor))
   let result = try await dispatchPreparedChat(prepared, state: state, logContext: logContext)
   let observed = await state.usage.observe(result, modelID: ingress.modelID)
   return canonicalizeBackendChatResult(observed, requestedModelID: ingress.modelID)

@@ -74,7 +74,7 @@ public struct ModelDescriptor: Hashable, Sendable {
   /// Whether this model is routed to chat (SwiftLM) or embeddings (MLX).
   public let kind: ModelKind
   /// Modalities the model advertises through structured metadata.
-  public let capabilities: ModelCapabilities
+  public private(set) var capabilities: ModelCapabilities
 
   public init(
     id: String,
@@ -92,5 +92,12 @@ public struct ModelDescriptor: Hashable, Sendable {
     self.slug = slug
     self.kind = kind
     self.capabilities = capabilities
+  }
+
+  public func loaded(with options: ChatLoadOptions?) -> Self {
+    guard let options, options.languageOnly || options.streamExperts else { return self }
+    var loaded = self
+    loaded.capabilities = .textOnly
+    return loaded
   }
 }

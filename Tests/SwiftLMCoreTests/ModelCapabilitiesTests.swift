@@ -25,6 +25,19 @@ final class ModelCapabilitiesTests: XCTestCase {
     expect(descriptor.capabilities.video) == false
   }
 
+  func testTextOnlyLoadsPreserveCatalogCapabilities() {
+    let media = ModelCapabilities(vision: true, video: true, videoSamplingFPS: 2)
+    let model = ModelDescriptor(id: "qwen", displayName: "Qwen", path: "/qwen", capabilities: media)
+    let sparse = ChatLoadOptions(
+      prefillBackend: .specPrefill, languageOnly: true, draftModel: "/scorer")
+    expect(model.loaded(with: sparse).capabilities) == .textOnly
+    expect(model.loaded(with: .init(languageOnly: true)).capabilities) == .textOnly
+    expect(model.loaded(with: .init(streamExperts: true)).capabilities) == .textOnly
+    expect(model.loaded(with: .init(prefillSize: 512)).capabilities) == media
+    expect(model.loaded(with: nil).capabilities) == media
+    expect(model.capabilities) == media
+  }
+
   func testCapabilitiesEncodeStableJSONKeys() throws {
     let capabilities = ModelCapabilities(text: true, vision: true, video: true)
     let data = try JSONEncoder().encode(capabilities)
