@@ -185,19 +185,28 @@ private final class QueueClock: Sendable {
 // MARK: - ReclaimGate
 
 private final class ReclaimGate: Sendable {
-  private let entered = OSAllocatedUnfairLock(initialState: false)
-  private let gate = AsyncStream<Void>.makeStream()
+  // Keep the admission suspended after cancellation until the test releases it.
+  private let pending = OSAllocatedUnfairLock(initialState: [CheckedContinuation<Void, Never>]?([]))
 
-  var started: Bool { entered.withLock { $0 } }
+  var started: Bool { pending.withLock { $0?.isEmpty != true } }
 
   func wait() async {
-    entered.withLock { $0 = true }
-    var iterator = gate.stream.makeAsyncIterator()
-    _ = await iterator.next()
+    await withCheckedContinuation { continuation in
+      let released = pending.withLock { waiters in
+        guard waiters != nil else { return true }
+        waiters?.append(continuation)
+        return false
+      }
+      if released { continuation.resume() }
+    }
   }
 
   func release() {
-    gate.continuation.finish()
+    let waiting = pending.withLock { waiters in
+      defer { waiters = nil }
+      return waiters ?? []
+    }
+    for waiter in waiting { waiter.resume() }
   }
 }
 
@@ -914,6 +923,66 @@ final class ModelRouterTests: XCTestCase {
     await router.embeddingRequestDone(modelID: embedding.id)
   }
 
+  func testVictimCanFinishBeforeTheCanceledAdmissionResumes() async throws {
+    let (router, created) = makePreemptRouter(totalGB: 80, preemptCooldownMillis: 60_000)
+    let gate = ReclaimGate()
+    var clock = QueueClock().timing
+    clock.waitForReclaim = { _ in await gate.wait() }
+    await router.setWaitClock(clock)
+    let embedding = embeddingDesc("embed", 40)
+    let resident = try await router.routeEmbeddingAndBegin(embedding)
+    let model = desc("chat", 50)
+    let chat = Task { try await router.routeAndBegin(model) }
+    defer {
+      chat.cancel()
+      gate.release()
+    }
+    try await waitForQueueState("chat waiting for reclaim", router: router) { gate.started }
+    chat.cancel()
+    await router.embeddingRequestDone(modelID: embedding.id)
+    expect(created.getAll().first?.didStop) == false
+    gate.release()
+    guard case .failure(is CancellationError) = await chat.result else {
+      fail("The canceled admission did not return CancellationError.")
+      return
+    }
+    let reused = try await router.routeEmbeddingAndBegin(embedding)
+    expect(reused === resident) == true
+    await router.embeddingRequestDone(modelID: embedding.id)
+  }
+
+  func testHardThrottleStopsReclaimBeforeEvictionOrLaunch() async throws {
+    for finishEmbedding in [false, true] {
+      let (router, created) = makePreemptRouter(totalGB: 80, preemptCooldownMillis: 60_000)
+      let gate = ReclaimGate()
+      var clock = QueueClock().timing
+      clock.waitForReclaim = { _ in await gate.wait() }
+      await router.setWaitClock(clock)
+      _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
+      let model = desc("chat", 50)
+      let chat = Task { try await router.routeAndBegin(model) }
+      defer {
+        chat.cancel()
+        gate.release()
+      }
+      try await waitForQueueState("chat waiting for reclaim", router: router) { gate.started }
+      await router.applyPowerThrottle(.hard, haltReason: "low_power_mode")
+      if finishEmbedding {
+        await router.embeddingRequestDone(modelID: "embed")
+        await router.applyPowerThrottle(.none)
+      }
+      gate.release()
+      guard case .failure(let error as ModelRouter.RouteError) = await chat.result else {
+        fail("The router continued the admission after a hard throttle.")
+        return
+      }
+      expect(error) == .powerPaused(reason: "low_power_mode")
+      expect(created.getAll().map(\.modelID)) == ["embed"]
+      expect(created.getAll().first?.didStop) == false
+      if !finishEmbedding { await router.embeddingRequestDone(modelID: "embed") }
+    }
+  }
+
   func testCancelingOneDrainKeepsTheOtherAdmissionWaitingForTheSameVictim() async throws {
     let (router, created) = makePreemptRouter(totalGB: 80, preemptCooldownMillis: 60_000)
     let first = ReclaimGate()
@@ -957,6 +1026,61 @@ final class ModelRouterTests: XCTestCase {
     second.release()
     _ = try await continuing.value
     expect(created.getAll().map(\.modelID)) == ["embed", "second"]
+    await router.requestDone(modelID: secondModel.id)
+  }
+
+  func testOverlappingDrainsRespectPendingLoadReservations() async throws {
+    let memory = MemoryModel(totalGB: 80)
+    let probe = memory.probe()
+    let first = ReclaimGate()
+    let second = ReclaimGate()
+    let loading = ReclaimGate()
+    let spawner = makeRecordingSpawner(memory: memory)
+    let router = ModelRouter(
+      reserveBytes: 0,
+      memoryProbe: probe,
+      spawner: { model, kind, config in
+        if model.id == "first" { await loading.wait() }
+        return try await spawner(model, kind, config)
+      },
+      settleAttempts: 1)
+    var clock = QueueClock().timing
+    clock.waitForReclaim = { _ in
+      if first.started {
+        await second.wait()
+      } else {
+        await first.wait()
+      }
+    }
+    await router.setWaitClock(clock)
+    _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
+    let firstModel = desc("first", 50)
+    let secondModel = desc("second", 50)
+    let earlier = Task { try await router.routeAndBegin(firstModel) }
+    defer {
+      earlier.cancel()
+      first.release()
+      loading.release()
+    }
+    try await waitForQueueState("first drain started", router: router) { first.started }
+    let later = Task { try await router.routeAndBegin(secondModel) }
+    defer {
+      later.cancel()
+      second.release()
+    }
+    try await waitForQueueState("second drain started", router: router) { second.started }
+    first.release()
+    try await waitForQueueState("first model loading", router: router) { loading.started }
+    second.release()
+    try await waitForQueued(1, router: router)
+    let status = await router.weightStatus()
+    expect(status.loading) == 1
+    expect(probe().availableBytes) == 80 * gb
+    loading.release()
+    _ = try await earlier.value
+    expect(probe().availableBytes) == 30 * gb
+    await router.unload(modelID: firstModel.id)
+    _ = try await later.value
     await router.requestDone(modelID: secondModel.id)
   }
 
