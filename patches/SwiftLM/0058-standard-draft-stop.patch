@@ -1,0 +1,39 @@
+--- a/tests/SwiftLMTests/ChatToolForwardingTests.swift
++++ b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+@@ -142,6 +142,7 @@
+     private struct Outcome {
+         var toolCalls: [(name: String, args: [String: Any])] = []
+         var finishReason: String?
++        var timings: [String: Any]?
+         var content = ""
+         var reasoning = ""
+     }
+@@ -212,6 +213,7 @@
+         let message = try XCTUnwrap(choice["message"] as? [String: Any])
+         var outcome = Outcome()
+         outcome.finishReason = choice["finish_reason"] as? String
++        outcome.timings = json["timings"] as? [String: Any]
+         outcome.content = message["content"] as? String ?? ""
+         outcome.reasoning = message["reasoning_content"] as? String ?? ""
+         for raw in message["tool_calls"] as? [[String: Any]] ?? [] {
+@@ -286,6 +288,20 @@
+         let main = makeContainer(output: qwenCall, format: .qwen35)
+         let draft = await makeContainer(output: qwenCall, format: .qwen35).extractDraftModel()
+         assertTypedCall(try await run(body(stream: false), container: main, draft: draft, stream: false), "speculative")
++    }
++
++    func testStandardDraftAcceptanceEndsAtTheClientStop() async throws {
++        // The first round accepts A and B and adds C. The second accepts ! and D.
++        let target = makeContainer(output: "ABC!D", format: .qwen35)
++        let draft = await makeContainer(output: "ABC!D", format: .qwen35).extractDraftModel()
++        let result = try await run(
++            body(stream: false, stop: #""stop":["!"],"#), container: target, draft: draft, stream: false)
++        XCTAssertEqual(result.finishReason, "stop")
++        XCTAssertEqual(result.content, "ABC")
++        let timings = try XCTUnwrap(result.timings)
++        XCTAssertEqual(timings["predicted_n"] as? Int, 4)
++        XCTAssertEqual(timings["draft_n"] as? Int, 4)
++        XCTAssertEqual(timings["draft_n_accepted"] as? Int, 3)
+     }
+
+     func testFlintPreservesTemplateHistoryAndParsesFramedToolArguments() async throws {

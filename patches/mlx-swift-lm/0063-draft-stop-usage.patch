@@ -1,0 +1,75 @@
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+index f81eb52..cac24a9 100644
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -1820,6 +1820,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+     // Internal metrics
+     public var promptPrefillTime: TimeInterval = 0.0
+     private var telemetry = SpeculativeDecodingTelemetry()
++    private let didVerifyRound: (@Sendable (SpeculativeDecodingTelemetry) -> Void)?
+     public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
+         telemetry.roundCount > 0 ? telemetry : nil
+     }
+@@ -1948,6 +1949,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+         self.maxTokens = parameters.maxTokens
+         self.reasoningCounter = parameters.reasoningCounter
+         self.numDraftTokens = numDraftTokens
++        self.didVerifyRound = parameters.textProgress?.didVerifyMTPRound
+
+         self.promptPrefillTime = try measure {
+             try prepare(input: input, prefill: parameters.prefill)
+@@ -2107,6 +2109,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+             accepted: accepted,
+             targetVerified: numDraft + 1
+         )
++        didVerifyRound?(telemetry)
+
+         // Rewind caches for rejected tokens. Committing a staged round keeps what `y` carried
+         // plus the accepted prefix and the correction token, drops the rejected tail without the
+diff --git a/Tests/MLXLMTests/SpeculativeDecodingTests.swift b/Tests/MLXLMTests/SpeculativeDecodingTests.swift
+index eeeed9e..9625749 100644
+--- a/Tests/MLXLMTests/SpeculativeDecodingTests.swift
++++ b/Tests/MLXLMTests/SpeculativeDecodingTests.swift
+@@ -196,6 +196,42 @@ struct SpeculativeDecodingTests {
+         #expect(speculativeTelemetry.acceptanceRate <= 1)
+     }
+
++    @Test(arguments: [5, 8])
++    func draftProgressReportsEachRoundBeforeItsFirstToken(limit: Int) async throws {
++        let tokenizer = PseudoWordTokenizer(vocabularySize: 100)
++        let processor = TestInputProcessor(
++            tokenizer: tokenizer,
++            configuration: ModelConfiguration(id: "draft-progress", eosTokenIds: [59]),
++            messageGenerator: DefaultMessageGenerator())
++        let context = ModelContext(
++            configuration: processor.configuration,
++            model: StableTransitionLanguageModel(vocabularySize: 100),
++            processor: processor, tokenizer: tokenizer)
++        let (events, observer) = AsyncStream<SpeculativeDecodingTelemetry>.makeStream()
++        var progress = TextTokenProgress { _, _ in }
++        progress.didVerifyMTPRound = { observer.yield($0) }
++        var parameters = GenerateParameters(maxTokens: limit, temperature: 0)
++        parameters.textProgress = progress
++
++        // The target emits three drafts and a bonus. The next round ends after 92
++        // at the output limit or when the target recognizes 59 as the stop token.
++        var tokens = [Int]()
++        for await generation in try generateTokens(
++            input: LMInput(tokens: MLXArray([7])), parameters: parameters, context: context,
++            draftModel: StableTransitionLanguageModel(vocabularySize: 100), numDraftTokens: 3)
++        {
++            if let token = generation.token { tokens.append(token) }
++        }
++        observer.finish()
++        var rounds = [SpeculativeDecodingTelemetry]()
++        for await round in events { rounds.append(round) }
++        #expect(tokens == [24, 51, 88, 35, 92])
++        #expect(rounds.map(\.emittedTokenCount) == [0, 4])
++        let verified = limit == 5 ? [3, 4] : [3, 6]
++        #expect(rounds.map(\.draftTokenCount) == verified)
++        #expect(rounds.map(\.acceptedDraftTokenCount) == verified)
++    }
++
+     @Test func `Speculative telemetry emitted count matches generated tokens`() async throws {
+         let input = UserInput(prompt: "Input text")
+         let modelInput = try await processor.prepare(input: input)

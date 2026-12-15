@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "4ef424a62ec21a4a04bf6c66ae2b670df92104c1",
+        "expected_tree": "a3520805fa605e64609503f5934c9479cfc60aae",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "f0c545a88b2715535719447e62f7d26fda18b64e",
+      "expected_tree": "6c58dfbcc5e0a3494c2e64107f7dc6767c03dd7f",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -370,6 +370,11 @@
           "path": "mlx-swift-lm/0062-hybrid-cancellation.patch",
           "sha256": "bcafc540887b59c5af7e902bf39a07fe246247a51b766b8d242411b556a64a22",
           "expected_tree": "f0c545a88b2715535719447e62f7d26fda18b64e"
+        },
+        {
+          "path": "mlx-swift-lm/0063-draft-stop-usage.patch",
+          "sha256": "490afcf898036a71cbeef752bc44e98273ecd22ee09638c2e2f35fb15f9e9bc8",
+          "expected_tree": "6c58dfbcc5e0a3494c2e64107f7dc6767c03dd7f"
         }
       ],
       "profiles": []
@@ -384,12 +389,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "8b001c63b6009c9680b9c16a020377e0dc11f73c",
+        "expected_tree": "ba11c138353bad2f34c6cd1e8d983ff9e44dd3c7",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "0c6619081c8fad5e27d7ea7606931a1b3e3ae16d",
+      "expected_tree": "c32c83015417e9f2efe123a3511305265acb9422",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -670,6 +675,26 @@
           "path": "SwiftLM/0056-sparse-window-validation.patch",
           "sha256": "98e73f145320eaaea3b91b219ef111b09c4a28185af076940b058c43d10ae721",
           "expected_tree": "0c6619081c8fad5e27d7ea7606931a1b3e3ae16d"
+        },
+        {
+          "path": "SwiftLM/0057-dflash-stop-usage.patch",
+          "sha256": "cca229b68e801fedb1fa3bf71c8db60bef19de361c9ad205a4b2c787b8f862ec",
+          "expected_tree": "daf03f81f407b8e18a91b7c9a208bbc2807ca68b"
+        },
+        {
+          "path": "SwiftLM/0058-standard-draft-stop.patch",
+          "sha256": "19ed25c257105f43c1c459ab790cd00d58dd0ff7222c78fc32d324098d2cafc5",
+          "expected_tree": "9ab97922fb9962a078a1c40512f4d615c52670e5"
+        },
+        {
+          "path": "SwiftLM/0059-buffered-tool-stop.patch",
+          "sha256": "8a081c303987f8aa5b9effbd4433bb803065ee8d5d6d6246b921d2ca89058781",
+          "expected_tree": "20f11723280193d61fbdafa7d42fce112bf47531"
+        },
+        {
+          "path": "SwiftLM/0060-batch-stop-usage.patch",
+          "sha256": "cc6f57313733bb89fde7dea155fdf7f9cc153b0804ef9ea22f1b6cea6160337d",
+          "expected_tree": "c32c83015417e9f2efe123a3511305265acb9422"
         }
       ],
       "profiles": []

@@ -1,0 +1,75 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -5885,7 +5885,9 @@ func handleChatStreaming(
+                     let timings = await slot.finalTimings(prompt: promptTokenCount, generated: completionTokenCount)
+                     if slot.activeAttention != nil, await slot.rejectFailedRead(cont) { return }
+                     cont.yield(sseChunk(
+-                        modelId: modelId, reasoningContent: nil, content: nil, finishReason: "stop",
++                        modelId: modelId, reasoningContent: nil, content: nil,
++                        finishReason: hasToolCalls ? "tool_calls" : "stop",
+-                        stopSequence: clientStops.contains(matched) ? matched : nil, timings: timings, id: streamId, created: streamCreated))
++                        stopSequence: !hasToolCalls && clientStops.contains(matched) ? matched : nil,
++                        timings: timings, id: streamId, created: streamCreated))
+                     if includeUsage {
+                         cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: timings.dflash,
+@@ -6055,6 +6057,7 @@ func handleChatNonStreaming(
+     var completionTokenCount = 0
+     var reasoningTokens = 0
+     var collectedToolCalls: [ToolCallResponse] = []
++    var textBeforeTools = ""
+     var tcIndex = 0
+     var generationStopReason: GenerateStopReason = .stop
+     var completionInfo: GenerateCompletionInfo?
+@@ -6103,6 +6106,9 @@ func handleChatNonStreaming(
+             // See the matching comment in `handleChatStreaming`: ruled out by `tool_choice`.
+             print("[SwiftLM] Dropped tool call: tool=\(tc.function.name) is not allowed by tool_choice")
+         case .toolCall(let tc):
++            // A stop string cannot span a tool call.
++            textBeforeTools += fullText
++            fullText = ""
+             guard collectedToolCalls.count < maximumCalls else { continue }
+             let argsJson = serializeToolCallArgs(tc.function.arguments)
+             collectedToolCalls.append(ToolCallResponse(
+@@ -6151,6 +6157,8 @@ func handleChatNonStreaming(
+         finishReason = "stop"
+     }
+
++    fullText = textBeforeTools + fullText
++
+     // ── Thinking: extract <think>…</think> into reasoning_content ──
+     var reasoningContent: String? = nil
+     var responseContent = fullText
+diff --git a/tests/SwiftLMTests/StreamingToolCallOrderingTests.swift b/tests/SwiftLMTests/StreamingToolCallOrderingTests.swift
+index ad33af1..e0502b2 100644
+--- a/tests/SwiftLMTests/StreamingToolCallOrderingTests.swift
++++ b/tests/SwiftLMTests/StreamingToolCallOrderingTests.swift
+@@ -106,6 +106,28 @@ final class StreamingToolCallOrderingTests: XCTestCase {
+         XCTAssertEqual(finishReason, "tool_calls")
+     }
+
++    func testBufferedStopCannotMatchAcrossToolCall() async throws {
++        for (suffix, expected, count) in [("|im_end|> done", "Checking <|im_end|> done", 5),
++                                           ("after<|im_end|>ignored", "Checking <after", 2)] {
++            let stream = makeStream([
++                .chunk("Checking <", tokenId: 0),
++                .toolCall(weatherCall()),
++                .chunk(suffix, tokenId: 1),
++                .info(completionInfo()),
++            ])
++            let response = try await handleChatNonStreaming(
++                stream: stream, modelId: "test-model", stopSequences: ["<|im_end|>"],
++                promptTokenCount: 4, tokenEcho: false, slot: await acquiredSlot(),
++                stats: ServerStats(), genStart: Date(), prefillStart: Date())
++            let body = try await collectJSON(from: response)
++            let choice = try XCTUnwrap((body["choices"] as? [[String: Any]])?.first)
++            let message = try XCTUnwrap(choice["message"] as? [String: Any])
++            XCTAssertEqual(message["content"] as? String, expected)
++            XCTAssertEqual(choice["finish_reason"] as? String, "tool_calls")
++            XCTAssertEqual((body["usage"] as? [String: Any])?["completion_tokens"] as? Int, count)
++        }
++    }
++
+     func testRealStopSequenceAfterToolCallStillStopsAndTrimsRemainder() async throws {
+         let stream = makeStream([
+             .chunk("Checking <", tokenId: 0),
