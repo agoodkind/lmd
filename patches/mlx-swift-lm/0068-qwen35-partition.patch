@@ -1,0 +1,283 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index bbacf42..8ce33e1 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -1519,2 +1519,6 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
++        Self.sanitize(weights: weights, tied: configuration.tieWordEmbeddings)
++    }
++
++    static func sanitize(weights: [String: MLXArray], tied: Bool) -> [String: MLXArray] {
+         let hasUnsanitizedConv1d = weights.contains { key, value in
+@@ -1530,4 +1534,3 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+
+-        weights = filterLMHeadWeights(
+-            from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
++        weights = filterLMHeadWeights(from: weights, tiedWordEmbeddings: tied)
+
+diff --git a/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift b/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift
+new file mode 100644
+index 0000000..4064987
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift
+@@ -0,0 +1,106 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import MLX
++import MLXLMCommon
++import MLXNN
++
++/// One dense Qwen3.5 decoder layer at its original position in the checkpoint.
++public final class Qwen35PartitionBlock {
++    private let layer: Qwen35DecoderLayer
++
++    public var module: Module { layer }
++    public var isLinear: Bool { layer.isLinear }
++
++    public init(_ configuration: Qwen35TextConfiguration, index: Int) throws {
++        guard configuration.numExperts == 0,
++            configuration.resolvedLayerTypes.indices.contains(index)
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Choose an existing layer in a dense Qwen3.5 checkpoint.")
++        }
++        if configuration.resolvedLayerTypes[index] == "linear_attention" {
++            guard configuration.linearNumKeyHeads > 0, configuration.linearNumValueHeads > 0,
++                configuration.linearNumValueHeads.isMultiple(of: configuration.linearNumKeyHeads),
++                configuration.linearConvKernelDim > 1
++            else {
++                throw ModelFactoryError.invalidConfiguration("Invalid Qwen3.5 recurrent dimensions.")
++            }
++        }
++        layer = Qwen35DecoderLayer(configuration, layerIdx: index)
++    }
++
++    /// Normalize the full set of tensor names before selecting layers for a worker.
++    public static func prepareWeights(_ weights: [String: MLXArray], tied: Bool) throws
++        -> [String: MLXArray]
++    {
++        let checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
++            ModelCheckpoint(weights: weights), layout: .text, tiedWordEmbeddings: tied)
++        var rawLayout: Bool?
++        for (name, tensor) in checkpoint.weights where name.contains("conv1d.weight") {
++            guard name.hasSuffix(".linear_attn.conv1d.weight"), tensor.ndim == 3,
++                (tensor.dim(1) == 1) != (tensor.dim(2) == 1)
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Invalid convolution shape for \(name).")
++            }
++            let raw = tensor.dim(1) == 1
++            if let rawLayout, rawLayout != raw {
++                throw ModelFactoryError.invalidConfiguration("Mixed Qwen3.5 convolution layouts.")
++            }
++            rawLayout = raw
++        }
++        return Qwen35TextModel.sanitize(weights: checkpoint.weights, tied: tied)
++    }
++
++    /// Call after loading this layer's weights into the module.
++    public func prepare() throws {
++        layer.train(false)
++        _ = try layer.linearAttn?.prepareFusedInputProjection()
++    }
++
++    public func newCache() -> KVCache {
++        if isLinear { return MambaCache() }
++        return KVCacheSimple()
++    }
++
++    public func callAsFunction(_ hidden: MLXArray, cache: KVCache) -> MLXArray {
++        forward(hidden, cache: cache, checkpointAfter: nil)
++    }
++
++    /// Preserve the recurrent state needed to replay the final prompt token.
++    public func prefill(_ hidden: MLXArray, cache: KVCache) throws -> (
++        output: MLXArray, beforeLast: KVCache?
++    ) {
++        guard hidden.ndim == 3, hidden.dim(0) == 1, hidden.dim(1) > 0 else {
++            throw ModelFactoryError.invalidConfiguration("Provide one nonempty Qwen3.5 prompt.")
++        }
++        guard isLinear else { return (self(hidden, cache: cache), nil) }
++        guard let recurrent = cache as? MambaCache else {
++            throw ModelFactoryError.invalidConfiguration("Use a recurrent cache for this layer.")
++        }
++        let split = hidden.dim(1) - 1
++        if split == 0 {
++            let previous = recurrent.state.isEmpty ? nil : recurrent.copy()
++            return (self(hidden, cache: recurrent), previous)
++        }
++        let snapshot = MambaCache()
++        recurrent.copyContents(to: snapshot)
++        let output = forward(hidden, cache: snapshot, checkpointAfter: split)
++        // A contiguous convolution slice can still retain the entire prompt allocation.
++        recurrent.state = snapshot.copyForCheckpoint().state
++        guard snapshot.restoreSpeculativeCheckpoint() else {
++            throw ModelFactoryError.invalidConfiguration(
++                "The recurrent layer missed its checkpoint.")
++        }
++        return (output, snapshot.copyForCheckpoint())
++    }
++
++    private func forward(_ hidden: MLXArray, cache: KVCache, checkpointAfter: Int?) -> MLXArray {
++        layer(
++            hidden,
++            attentionMask: isLinear ? .none : createAttentionMask(h: hidden, cache: cache),
++            ssmMask: isLinear ? createSSMMask(h: hidden, cache: cache as? MambaCache) : nil,
++            cache: cache,
++            checkpointAfter: checkpointAfter)
++    }
++}
+diff --git a/Libraries/MLXLMCommon/GatedDelta.swift b/Libraries/MLXLMCommon/GatedDelta.swift
+index 872c3bf..916dd7f 100644
+--- a/Libraries/MLXLMCommon/GatedDelta.swift
++++ b/Libraries/MLXLMCommon/GatedDelta.swift
+@@ -411,3 +411,5 @@ public func gatedDeltaUpdate(
+     }
+-    if useKernel, GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0 {
++    if useKernel, Device.defaultDevice().deviceType == .gpu, Dk % 32 == 0,
++        GatedDeltaKernelManager.shared.kernel != nil
++    {
+         return gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
+diff --git a/Tests/MLXLMTests/Qwen35PartitionBlockTests.swift b/Tests/MLXLMTests/Qwen35PartitionBlockTests.swift
+new file mode 100644
+index 0000000..a6b210c
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen35PartitionBlockTests.swift
+@@ -0,0 +1,137 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++
++final class Qwen35PartitionBlockTests: XCTestCase {
++    private func configuration() throws -> Qwen35TextConfiguration {
++        let json = """
++            {
++                "model_type": "qwen3_5_text", "vocab_size": 64, "hidden_size": 64,
++                "num_hidden_layers": 2, "intermediate_size": 128, "tie_word_embeddings": true,
++                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
++                "linear_num_value_heads": 2, "linear_num_key_heads": 1,
++                "linear_key_head_dim": 32, "linear_value_head_dim": 32,
++                "linear_conv_kernel_dim": 4, "full_attention_interval": 2
++            }
++            """
++        return try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
++    }
++
++    private func compare(
++        _ actual: MLXArray, _ expected: MLXArray,
++        file: StaticString = #filePath, line: UInt = #line
++    ) {
++        XCTAssertEqual(actual.shape, expected.shape, file: file, line: line)
++        XCTAssertTrue(
++            allClose(actual, expected, rtol: 1e-4, atol: 1e-4).item(Bool.self),
++            file: file, line: line)
++    }
++
++    func testSeparateBlocksMatchPromptAndDecodeOnCPU() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let config = try configuration()
++            let reference = withRandomState(MLXRandom.RandomState(seed: 37)) {
++                Qwen35TextModel(config)
++            }
++            reference.train(false)
++            let original = try reference.newCache(parameters: nil)
++            let blocks = try reference.model.layers.enumerated().map { index, layer in
++                let block = try Qwen35PartitionBlock(config, index: index)
++                try block.module.update(parameters: layer.parameters(), verify: [.all])
++                try block.prepare()
++                return block
++            }
++            let caches = blocks.map { $0.newCache() }
++            XCTAssertEqual(blocks.map(\.isLinear), [true, false])
++            for tokens in [[5, 9, 2, 6, 10], [15], [12]] {
++                let input = MLXArray(tokens).reshaped(1, tokens.count)
++                let expected = reference(input, cache: original)
++                var hidden = reference.model.embedTokens(input)
++                for (index, block) in blocks.enumerated() {
++                    if tokens.count > 1 {
++                        let prompt = try block.prefill(hidden, cache: caches[index])
++                        XCTAssertEqual(prompt.beforeLast != nil, block.isLinear)
++                        hidden = prompt.output
++                    } else {
++                        hidden = block(hidden, cache: caches[index])
++                    }
++                    let actual = caches[index].state
++                    let target = original[index].state
++                    XCTAssertEqual(actual.count, target.count)
++                    for (value, other) in zip(actual, target) { compare(value, other) }
++                }
++                compare(
++                    reference.model.embedTokens.asLinear(reference.model.norm(hidden)), expected)
++            }
++        }
++    }
++
++    func testReplayingTheLastTokenRestoresTheFullRecurrentState() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let config = try configuration()
++            let layer = try withRandomState(MLXRandom.RandomState(seed: 77)) {
++                try Qwen35PartitionBlock(config, index: 0)
++            }
++            try layer.prepare()
++            let live = layer.newCache()
++            let input = MLXArray(0 ..< 384).asType(.float32).reshaped(1, 6, 64) / 384
++            let first = try layer.prefill(input[0..., ..<1, 0...], cache: live)
++            XCTAssertNil(first.beforeLast)
++            for range in [1 ..< 5, 5 ..< 6] {
++                let prompt = try layer.prefill(input[0..., range, 0...], cache: live)
++                let saved = try XCTUnwrap(prompt.beforeLast)
++                let expected = live.state
++                XCTAssertEqual(expected.count, 2)
++                let last = range.upperBound - 1
++                let replay = layer(input[0..., last ..< range.upperBound, 0...], cache: saved)
++                compare(replay, prompt.output[0..., (-1)..., 0...])
++                XCTAssertEqual(saved.state.count, expected.count)
++                for (actual, target) in zip(saved.state, expected) { compare(actual, target) }
++                _ = layer(input[0..., ..<1, 0...], cache: saved)
++                for (actual, target) in zip(live.state, expected) { compare(actual, target) }
++            }
++        }
++    }
++
++    func testCheckpointUsesTextAliasesAndRawConvolutionConvention() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let conv = "model.layers.0.linear_attn.conv1d.weight"
++            let weights: [String: MLXArray] = [
++                "language_model." + conv: .zeros([128, 1, 4]),
++                "language_model.model.norm.weight": .zeros([64]),
++                "lm_head.weight": .ones([64, 64]),
++                "mtp.norm.weight": .ones([64]),
++                "vision_tower.norm.weight": .ones([64]),
++            ]
++            let prepared = try Qwen35PartitionBlock.prepareWeights(weights, tied: true)
++            XCTAssertEqual(Set(prepared.keys), [conv, "model.norm.weight"])
++            XCTAssertEqual(prepared[conv]?.shape, [128, 4, 1])
++            compare(try XCTUnwrap(prepared["model.norm.weight"]), MLXArray.ones([64]))
++            let again = try Qwen35PartitionBlock.prepareWeights(prepared, tied: true)
++            compare(try XCTUnwrap(again["model.norm.weight"]), MLXArray.ones([64]))
++        }
++    }
++
++    func testRejectsAnUnassignedLayerAndMalformedConvolution() throws {
++        let config = try configuration()
++        XCTAssertThrowsError(try Qwen35PartitionBlock(config, index: -1))
++        XCTAssertThrowsError(try Qwen35PartitionBlock(config, index: config.hiddenLayers))
++        let key = "model.layers.0.linear_attn.conv1d.weight"
++        XCTAssertThrowsError(
++            try Qwen35PartitionBlock.prepareWeights([key: .zeros([128, 4])], tied: true))
++        XCTAssertThrowsError(
++            try Qwen35PartitionBlock.prepareWeights([key + ".extra": .zeros([4])], tied: true))
++        XCTAssertThrowsError(
++            try Qwen35PartitionBlock.prepareWeights(
++                [
++                    key: .zeros([128, 4, 1]),
++                    "model.layers.1.linear_attn.conv1d.weight": .zeros([128, 1, 4]),
++                ], tied: true))
++    }
++}
