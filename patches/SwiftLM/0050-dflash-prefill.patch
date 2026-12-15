@@ -1,0 +1,243 @@
+diff --git a/Sources/DFlash/DFlashRuntime.swift b/Sources/DFlash/DFlashRuntime.swift
+--- a/Sources/DFlash/DFlashRuntime.swift
++++ b/Sources/DFlash/DFlashRuntime.swift
+@@ -54,4 +54,23 @@
+ }
+
++/// Targets that can update their caches and capture features independently of the vocabulary head.
++public protocol DFlashPromptTarget: DFlashTargetModel {
++    func dflashHiddenStates(
++        inputIDs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray])
++
++    func dflashPromptInput(_ hidden: MLXArray) -> MLXArray
++}
++
++extension DFlashPromptTarget {
++    public func dflashForwardWithCapture(
++        inputIDs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        let (hidden, features) = dflashHiddenStates(
++            inputIDs: inputIDs, cache: cache, captureLayerIDs: captureLayerIDs)
++        return (dflashLmHeadLogits(hidden), features)
++    }
++}
++
+ // MARK: - DFlash Generation Event
+
+@@ -182,4 +201,31 @@
+ public enum DFlashRuntime {
+
++    static func promptChunk(
++        target: any DFlashTargetModel, ids: MLXArray, cache: [KVCache],
++        captures: Set<Int>, final: Bool, dump: Bool
++    ) -> (MLXArray?, [Int: MLXArray]) {
++        guard !dump, let model = target as? any DFlashPromptTarget else {
++            let (scores, features) = target.dflashForwardWithCapture(
++                inputIDs: ids, cache: cache, captureLayerIDs: captures)
++            return (scores, features)
++        }
++        let (hidden, features) = model.dflashHiddenStates(
++            inputIDs: ids, cache: cache, captureLayerIDs: captures)
++        // Finish the recurrent updates before the head converts its weights to the activation type.
++        eval(hidden, cache, Array(features.values))
++        guard final else { return (nil, features) }
++        let logits = model.dflashLmHeadLogits(model.dflashPromptInput(hidden))
++        return (contiguous(logits[0..., (-1)..., 0...]), features)
++    }
++
++    static func replayOutput(
++        target: any DFlashTargetModel, ids: MLXArray, cache: [KVCache], dump: Bool
++    ) -> MLXArray {
++        if !dump, let model = target as? any DFlashPromptTarget {
++            return model.dflashHiddenStates(inputIDs: ids, cache: cache, captureLayerIDs: []).0
++        }
++        return target.dflashForwardWithCapture(inputIDs: ids, cache: cache, captureLayerIDs: []).0
++    }
++
+     // MARK: - Token Utilities
+
+@@ -514,12 +560,8 @@
+             let chunkIDs = promptArray[0..., chunkStart ..< chunkEnd]
+
+-            let (chunkLogits, chunkHidden) = targetModel.dflashForwardWithCapture(
+-                inputIDs: chunkIDs,
+-                cache: targetCache,
+-                captureLayerIDs: captureLayerIDs
+-            )
+-
+-            // Batched asyncEval: enqueue everything without blocking
+-            asyncEval(chunkLogits)
++            let (chunkLogits, chunkHidden) = promptChunk(
++                target: targetModel, ids: chunkIDs, cache: targetCache, captures: captureLayerIDs,
++                final: chunkEnd == promptLen, dump: DFlashDumper.isEnabled)
++            if let chunkLogits { asyncEval(chunkLogits) }
+             for (_, v) in chunkHidden { asyncEval(v) }
+
+@@ -540,5 +582,5 @@
+             prefillLogits = chunkLogits
+
+-            if DFlashDumper.isEnabled {
++            if DFlashDumper.isEnabled, let chunkLogits {
+                 DFlashDumper.save("swift_target_hidden", targetHidden!)
+                 DFlashDumper.save("swift_prefill_logits", chunkLogits)
+@@ -769,7 +811,6 @@
+                     targetCache, prefixLen: prefixLen, committed: verifyTokenIDs[..<commitCount]
+                 ) { ids in
+-                    targetModel.dflashForwardWithCapture(
+-                        inputIDs: ids, cache: targetCache, captureLayerIDs: []
+-                    ).0
++                    replayOutput(
++                        target: targetModel, ids: ids, cache: targetCache, dump: DFlashDumper.isEnabled)
+                 }
+             } else {
+diff --git a/Sources/SwiftLM/Qwen35+DFlash.swift b/Sources/SwiftLM/Qwen35+DFlash.swift
+--- a/Sources/SwiftLM/Qwen35+DFlash.swift
++++ b/Sources/SwiftLM/Qwen35+DFlash.swift
+@@ -14,5 +14,5 @@
+ // MARK: - Qwen35TextModel + DFlashTargetModel
+
+-extension Qwen35TextModel: DFlashTargetModel {
++extension Qwen35TextModel: DFlashPromptTarget {
+     public func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray {
+         model.embedTokens(tokens)
+@@ -26,5 +26,5 @@
+     }
+
+-    public func dflashForwardWithCapture(
++    public func dflashHiddenStates(
+         inputIDs: MLXArray,
+         cache: [KVCache],
+@@ -38,7 +38,11 @@
+             inputIDs, cache: cacheOpt, captureLayerIDs: layers)
+         let states = Dictionary(uniqueKeysWithValues: captured.map { ($0.key + 1, $0.value) })
+-        return (dflashLmHeadLogits(hiddenStates), states)
++        return (hiddenStates, states)
+     }
+
++    public func dflashPromptInput(_ hidden: MLXArray) -> MLXArray {
++        promptProjectionInput(hidden)
++    }
++
+     public var dflashIsHybridGDN: Bool { false }
+ }
+@@ -46,5 +50,5 @@
+ // MARK: - Qwen35Model + DFlashTargetModel
+
+-extension Qwen35Model: DFlashTargetModel {
++extension Qwen35Model: DFlashPromptTarget {
+     public func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray {
+         languageModel.dflashEmbedTokens(tokens)
+@@ -55,12 +59,16 @@
+     }
+
+-    public func dflashForwardWithCapture(
++    public func dflashHiddenStates(
+         inputIDs: MLXArray,
+         cache: [KVCache],
+         captureLayerIDs: Set<Int>
+     ) -> (MLXArray, [Int: MLXArray]) {
+-        languageModel.dflashForwardWithCapture(inputIDs: inputIDs, cache: cache, captureLayerIDs: captureLayerIDs)
++        languageModel.dflashHiddenStates(inputIDs: inputIDs, cache: cache, captureLayerIDs: captureLayerIDs)
+     }
+
++    public func dflashPromptInput(_ hidden: MLXArray) -> MLXArray {
++        languageModel.promptProjectionInput(hidden)
++    }
++
+     public var dflashIsHybridGDN: Bool { languageModel.dflashIsHybridGDN }
+ }
+diff --git a/tests/SwiftLMTests/Qwen35DFlashTests.swift b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+--- a/tests/SwiftLMTests/Qwen35DFlashTests.swift
++++ b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+@@ -8,5 +8,5 @@
+
+ import ArgumentParser
+-import DFlash
++@testable import DFlash
+ import Foundation
+ import MLX
+@@ -51,4 +51,83 @@
+     }
+
++    private func assertMatchingCaches(
++        _ actual: [KVCache], _ reference: [KVCache], line: UInt = #line
++    ) {
++        XCTAssertEqual(actual.count, reference.count, line: line)
++        for (left, right) in zip(actual, reference) {
++            XCTAssertEqual(left.offset, right.offset, line: line)
++            XCTAssertEqual(left.state.count, right.state.count, line: line)
++            for (a, b) in zip(left.state, right.state) {
++                XCTAssertTrue(arrayEqual(a, b).item(Bool.self), line: line)
++            }
++        }
++    }
++
++    func testPrefillAndReplayRetainFeaturesAndHybridCacheWithoutFullLogits() throws {
++        let data = Data("""
++            {"model_type":"qwen3_5_text","vocab_size":512,"hidden_size":64,
++             "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
++             "intermediate_size":128,"head_dim":32,"full_attention_interval":2,
++             "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":4,
++             "linear_key_head_dim":32,"linear_value_head_dim":32,
++             "tie_word_embeddings":false,"max_position_embeddings":512}
++            """.utf8)
++        let decoder = JSONDecoder()
++        let text = try decoder.decode(Qwen35TextConfiguration.self, from: data)
++        let config = try decoder.decode(Qwen35Configuration.self, from: data)
++        let targets: [any DFlashTargetModel] = withRandomState(MLXRandom.RandomState(seed: 50)) {
++            [Qwen35TextModel(text), Qwen35Model(config)]
++        }
++        for target in targets {
++            let layers: Set<Int> = [1]
++            let actual = try DFlashRuntime.makeTargetCache(targetModel: target)
++            let reference = try DFlashRuntime.makeTargetCache(targetModel: target)
++            XCTAssertTrue(DFlashRuntime.needsReplayAfterPartialAcceptance(actual))
++            for count in [33, 193] {
++                let ids = MLXArray(0 ..< count).reshaped(1, count)
++                let final = count == 193
++                let (full, expected) = DFlashRuntime.promptChunk(
++                    target: target, ids: ids, cache: reference, captures: layers,
++                    final: final, dump: true)
++                let (scores, features) = DFlashRuntime.promptChunk(
++                    target: target, ids: ids, cache: actual, captures: layers,
++                    final: final, dump: false)
++                let logits = try XCTUnwrap(full)
++                XCTAssertEqual(logits.shape, [1, count, 512])
++                if final {
++                    let tail = try XCTUnwrap(scores)
++                    XCTAssertEqual(tail.shape, [1, 1, 512])
++                    XCTAssertTrue(arrayEqual(tail, logits[0..., (-1)..., 0...]).item(Bool.self))
++                } else {
++                    XCTAssertNil(scores)
++                }
++                let saved = try XCTUnwrap(features[1])
++                XCTAssertEqual(saved.shape, [1, count, 64])
++                XCTAssertTrue(try arrayEqual(saved, XCTUnwrap(expected[1])).item(Bool.self))
++                assertMatchingCaches(actual, reference)
++            }
++
++            let prefix = 33 + 193
++            DFlashRuntime.armTargetRollback(targetCache: actual, prefixLen: prefix)
++            let block = MLXArray([5, 7, 4, 2], [1, 4])
++            let (verify, _) = target.dflashForwardWithCapture(
++                inputIDs: block, cache: actual, captureLayerIDs: layers)
++            eval(verify)
++            XCTAssertEqual(verify.shape, [1, 4, 512])
++            let committed = block[0, ..<2]
++            DFlashRuntime.replayCommittedTokens(actual, prefixLen: prefix, committed: committed) { ids in
++                let hidden = DFlashRuntime.replayOutput(
++                    target: target, ids: ids, cache: actual, dump: false)
++                XCTAssertEqual(hidden.shape, [1, 2, 64])
++                return hidden
++            }
++            let original = DFlashRuntime.replayOutput(
++                target: target, ids: committed.reshaped(1, 2), cache: reference, dump: true)
++            eval(original)
++            XCTAssertEqual(original.shape, [1, 2, 512])
++            assertMatchingCaches(actual, reference)
++        }
++    }
++
+     func testServerLimitsDFlashToTheTargetContext() async throws {
+         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

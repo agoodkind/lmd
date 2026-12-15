@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "50c3e02b432e93c3ea226a9d7ff7250ff897adb2",
+        "expected_tree": "c4921463b1f7b45768778d4775d2eef36632e843",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "49a07c244d3fb44d917b7db47d5eb4d23e9ef0da",
+      "expected_tree": "56198505ba6548437fdeef3bd04da63f892e9f97",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -345,6 +345,11 @@
           "path": "mlx-swift-lm/0057-qwen35-context.patch",
           "sha256": "94a05f35050e5be8aa00b2d217113b2d0b9af7a3cdd18e6cfe3785d6257dac67",
           "expected_tree": "49a07c244d3fb44d917b7db47d5eb4d23e9ef0da"
+        },
+        {
+          "path": "mlx-swift-lm/0058-dflash-prefill.patch",
+          "sha256": "8a531ef90a120d162da570a9e37e8c16c09eab74f753e56e6cccbbcc639e61e4",
+          "expected_tree": "56198505ba6548437fdeef3bd04da63f892e9f97"
         }
       ],
       "profiles": []
@@ -359,12 +364,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "84cec13ca2f8258e7c82f328f18809f96e2ced33",
+        "expected_tree": "ae53c1ab60b13e9a45df3ae5d3ae43c541b6adf5",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "dabae116e0915eaa24a927069a65d3fa3afda92b",
+      "expected_tree": "a73d478043509d76a0b0e7165f7413b856be9af2",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -610,6 +615,11 @@
           "path": "SwiftLM/0049-dflash-validation.patch",
           "sha256": "271fcf02629a741a0c219c6e6bb1d9f52aec93fcd56b0dd908e7c97e67b7b643",
           "expected_tree": "dabae116e0915eaa24a927069a65d3fa3afda92b"
+        },
+        {
+          "path": "SwiftLM/0050-dflash-prefill.patch",
+          "sha256": "5c54b93ed0f309c15453f034d4cfa9ad74db30837dbcaf7a111d99a5f6ef27fb",
+          "expected_tree": "a73d478043509d76a0b0e7165f7413b856be9af2"
         }
       ],
       "profiles": []
