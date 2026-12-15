@@ -350,6 +350,8 @@ extension LlamaPartition {
       }
       precision = inputNorm.dtype
       weightBytes = partition.availableBytes - reader.remainingBytes
+      // Lazy checkpoint tensors retain their entire mapped shard until MLX evaluates them.
+      try checkedEval(Array(reader.selected.values))
       transferCompatible = reader.selected.allSatisfy { name, value in
         value.dtype == .uint32 || value.dtype == inputNorm.dtype
           || name.hasSuffix(".A_log") || name.hasSuffix(".dt_bias")

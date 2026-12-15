@@ -115,6 +115,36 @@ final class Qwen35PartitionTests: XCTestCase {
     }
   }
 
+  func testReadyWorkerReleasesTheSharedShardBeforeReceivingAPrompt() throws {
+    final class Shard: Sendable {}
+    try Device.withDefaultDevice(.cpu) {
+      let fixture = try Fixture(affine: false)
+      let encoded = try MLX.saveToData(arrays: fixture.weights)
+      weak var retained: Shard?
+      func load() throws -> LlamaPartition.Session {
+        let owner = Shard()
+        retained = owner
+        let bytes = UnsafeMutableRawPointer.allocate(byteCount: encoded.count, alignment: 16)
+        encoded.copyBytes(to: bytes.assumingMemoryBound(to: UInt8.self), count: encoded.count)
+        let data = Data(
+          bytesNoCopy: bytes,
+          count: encoded.count,
+          deallocator: .custom { [owner] pointer, _ in
+            withExtendedLifetime(owner) { pointer.deallocate() }
+          })
+        let tensors = try MLX.loadArrays(data: data)
+        return try fixture.worker(0..<1, using: tensors)
+      }
+      let session = try autoreleasepool { try load() }
+      expect(retained) == nil
+      expect(session.position) == 0
+      guard case .activations = try session.forward(.tokens([3, 5]), position: 0) else {
+        fail("The first worker must return the hidden states.")
+        return
+      }
+    }
+  }
+
   func testFirstRankChargesOnlyItsAssignedTensors() throws {
     try Device.withDefaultDevice(.cpu) {
       let fixture = try Fixture(affine: true)
