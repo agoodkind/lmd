@@ -82,7 +82,7 @@ extension ModelCatalog {
 
   func ggufVariant(at file: URL) -> GGUFVariant? {
     let name = file.deletingPathExtension().lastPathComponent
-    guard !GGUFVisionCheckpoint.isProjector(file.lastPathComponent), isWeightFile(file) else {
+    guard !GGUFVisionCheckpoint.isProjector(file.lastPathComponent), Self.isWeightFile(file) else {
       return nil
     }
     guard let split = name.wholeMatch(of: #/(.+)-([0-9]{5})-of-([0-9]{5})/#) else {
@@ -92,14 +92,14 @@ extension ModelCatalog {
     for index in 1..<count {
       let number = String(format: "%05d", index + 1)
       let part = "\(split.1)-\(number)-of-\(split.3).\(file.pathExtension)"
-      guard isWeightFile(file.deletingLastPathComponent().appendingPathComponent(part)) else {
+      guard Self.isWeightFile(file.deletingLastPathComponent().appendingPathComponent(part)) else {
         return nil
       }
     }
     return GGUFVariant(firstPath: file.path, partCount: count)
   }
 
-  private func isWeightFile(_ file: URL) -> Bool {
+  static func isWeightFile(_ file: URL) -> Bool {
     let resolved = file.resolvingSymlinksInPath()
     do {
       let values = try resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])

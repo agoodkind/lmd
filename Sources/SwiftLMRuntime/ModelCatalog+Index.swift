@@ -19,6 +19,20 @@ extension ModelCatalog {
     model.id == id || model.slug == id || model.path == id || model.displayName == id
   }
 
+  /// SwiftLM selects the first existing file, even if that file cannot load.
+  public static func hasDFlashWeights(in path: String, fileManager: FileManager = .default) -> Bool
+  {
+    guard !path.lowercased().hasSuffix(".gguf") else { return false }
+    let directory = URL(fileURLWithPath: path, isDirectory: true)
+    for name in ["weights.safetensors", "model.safetensors"] {
+      let file = directory.appendingPathComponent(name)
+      if fileManager.fileExists(atPath: file.path) {
+        return isWeightFile(file) && fileManager.isReadableFile(atPath: file.path)
+      }
+    }
+    return false
+  }
+
   private func isAvailable(_ model: ModelDescriptor) -> Bool {
     if model.path.lowercased().hasSuffix(".gguf") {
       return ggufVariant(at: URL(fileURLWithPath: model.path)) != nil

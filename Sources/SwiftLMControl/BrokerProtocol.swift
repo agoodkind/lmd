@@ -197,8 +197,10 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
         if chat.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
           throw BrokerError(kind: .invalidRequest, message: "Select an MLX MTP assistant.")
         }
-        if chat.speculation == .dflash, draft.path.lowercased().hasSuffix(".gguf") {
-          throw BrokerError(kind: .invalidRequest, message: "Select a safetensors DFlash draft.")
+        if chat.speculation == .dflash, !ModelCatalog.hasDFlashWeights(in: draft.path) {
+          throw BrokerError(
+            kind: .invalidRequest,
+            message: "DFlash needs readable weights.safetensors or model.safetensors.")
         }
         // DFlash and MTP reuse the target tokenizer.
         guard

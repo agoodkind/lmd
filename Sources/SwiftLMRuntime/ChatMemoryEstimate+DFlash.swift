@@ -52,6 +52,7 @@ extension ChatMemoryEstimate {
 
     let architectures: [String]
     let modelType: String
+    let hiddenAct: String?
     let numTargetLayers: Int64
     let dflashConfig: Features
     let ropeTheta: Float?
@@ -65,7 +66,7 @@ extension ChatMemoryEstimate {
 
     func validate() throws {
       guard architectures == ["DFlashDraftModel"], modelType == "qwen3", textConfig == nil,
-        quantization == nil, quantizationConfig == nil,
+        hiddenAct == nil || hiddenAct == "silu", quantization == nil, quantizationConfig == nil,
         dflashConfig.causalHead == nil || dflashConfig.causalHead == .bool(false),
         isCausal == nil || isCausal == .bool(false)
       else { throw EstimationError.invalid("Select a full-attention Qwen3 DFlash draft.") }
