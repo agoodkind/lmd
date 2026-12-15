@@ -21,6 +21,7 @@ public enum SwiftLMCore {
 /// The broker resolves a local draft identifier to its directory before launching SwiftLM.
 public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public enum Speculation: String, Codable, Sendable {
+    case dflash
     case dflash2
     case mtp
     case standard
@@ -230,15 +231,17 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     return speculation == .mtp ? "--mtp-assistant-model" : "--draft-model"
   }
 
+  public var usesDFlash: Bool { speculation == .dflash || speculation == .dflash2 }
+
   public var requiresMemoryEstimate: Bool {
-    speculation == .dflash2 || speculation == .mtp || preemption || streamExperts
+    usesDFlash || speculation == .mtp || preemption || streamExperts
       || prefillBackend == .specPrefill || activeKVDiskMB != nil || kvFormat != nil
       || stateFormat != nil || kvBits != nil || recurrentSnapshot != nil || cluster != nil
   }
 
   private var decodingArguments: [String] {
     var arguments: [String] = []
-    if speculation == .dflash2 { arguments.append("--dflash") }
+    if usesDFlash { arguments.append("--dflash") }
     if speculation == .mtp { arguments.append("--mtp") }
     if preemption { arguments.append("--preemption") }
     if streamExperts { arguments.append("--stream-experts") }

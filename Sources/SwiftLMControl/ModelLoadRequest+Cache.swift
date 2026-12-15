@@ -13,6 +13,13 @@ private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    if options.speculation == .dflash {
+      guard options.draftModel != nil, !options.preemption, options.promptCacheEntries == nil else {
+        throw BrokerError(
+          kind: .invalidRequest,
+          message: "DFlash requires draft_model without preemption or prompt cache entries.")
+      }
+    }
     if let quota = options.activeKVDiskMB {
       try validateActiveStorage(quota, options: options, target: target)
     }

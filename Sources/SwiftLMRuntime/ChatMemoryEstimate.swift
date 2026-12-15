@@ -106,7 +106,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
         "Use nonnegative weight sizes and positive token and slot counts.")
     }
     let target = try Model.read(metadata, options: options)
-    let dflash = options?.speculation == .dflash2
+    let dflash = options?.usesDFlash == true
     let sparse = options?.prefillBackend == .specPrefill
     let bits = try target.cacheBits(
       options, request: kvBits, bounded: contextLength != nil, gguf: gguf)
@@ -115,7 +115,9 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       maximum: target.maxPositionEmbeddings,
       preemption: options?.preemption == true)
     let tokens = Int64(length ?? 0)
-    let draft = try draftMetadata.map { try Model.read($0, dflash: dflash) }
+    let selection = DraftSelection(options: options, metadata: draftMetadata, bytes: draftBytes)
+    let (draft, extra) = try selection.prepare(
+      target: target, tokens: tokens, step: Int64(step), bounded: contextLength != nil)
     let targetCosts = try target.costs(
       tokens: tokens,
       step: Int64(step),
@@ -127,15 +129,12 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let diskStep = options?.activeKVDiskMB == nil ? nil : Int64(step)
     let costs = try targetCosts.includingHistory(
       target, tokens: tokens, bits: bits, diskStep: diskStep)
-    let extra =
-      try sparse
-      ? scoringCosts(target: target, draft: draft, tokens: tokens, step: Int64(step))
-      : draft?.draftCosts(
-        tokens: tokens, step: Int64(step), bounded: contextLength != nil, dflash: dflash)
     let uncertainDraft = incompleteDraft(draft, options: options, bytes: draftBytes)
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
-    let snapshots = try costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
+    let snapshots =
+      try options?.speculation == .dflash
+      ? nil : costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
     let total = try sum(
       modelBytes, allocatorPaddingBytes ?? 0, draftBytes, reservation.total, snapshots?.total ?? 0)
     log.debug("memory.estimated slots=\(slots, privacy: .public) bytes=\(total, privacy: .public)")

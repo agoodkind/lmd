@@ -32,6 +32,11 @@ extension ChatMemoryEstimate {
     {
       throw EstimationError.invalid("SpecPrefill requires a separate MLX scoring model.")
     }
+    if options?.speculation == .dflash,
+      options?.draftModel == nil || modelBytes <= 0 || kvBits != nil
+    {
+      throw EstimationError.invalid("Select an explicit DFlash draft and native target cache.")
+    }
     guard options?.streamExperts != true else {
       throw EstimationError.invalid("Inspect expert tensors before estimating streamed weights.")
     }

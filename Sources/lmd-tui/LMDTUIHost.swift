@@ -128,7 +128,11 @@ private func chatDetails(
   if let path = options?.draftModel {
     let draft = catalog.first { $0.path == path }
     details.draftModel = draft?.displayName ?? URL(fileURLWithPath: path).lastPathComponent
-    details.speculation = options?.speculation == .dflash2 ? "DFlash2" : "standard"
+    if options?.speculation == .dflash {
+      details.speculation = "DFlash"
+    } else {
+      details.speculation = options?.speculation == .dflash2 ? "DFlash2" : "standard"
+    }
   }
   return details
 }

@@ -82,7 +82,8 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
 
   public var chatContextLength: Int? {
     guard
-      chat?.preemption == true || chat?.speculation == .mtp || chat?.streamExperts == true
+      chat?.preemption == true || chat?.speculation == .mtp || chat?.speculation == .dflash
+        || chat?.streamExperts == true
         || chat?.prefillBackend == .specPrefill || chat?.kvFormat != nil
         || chat?.stateFormat != nil || chat?.recurrentSnapshot != nil || chat?.activeKVDiskMB != nil
     else { return contextLength }

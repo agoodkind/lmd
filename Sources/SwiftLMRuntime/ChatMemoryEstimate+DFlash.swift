@@ -1,0 +1,136 @@
+//
+//  ChatMemoryEstimate+DFlash.swift
+//  SwiftLMRuntime
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import MLXLMCommon
+import SwiftLMCore
+
+private let log = AppLogger.logger(category: "DFlashMemoryEstimate")
+
+extension ChatMemoryEstimate {
+  struct DraftSelection {
+    let options: ChatLoadOptions?
+    let metadata: Data?
+    let bytes: Int64
+
+    func prepare(target: Model, tokens: Int64, step: Int64, bounded: Bool) throws
+      -> (Model?, Costs?)
+    {
+      let second = options?.speculation == .dflash2
+      let draft = try metadata.map { try Model.read($0, dflash: second) }
+      if options?.speculation == .dflash {
+        guard let draft, let metadata, bytes > 0, tokens > 0 else {
+          throw EstimationError.invalid("Provide the DFlash draft metadata and weight size.")
+        }
+        try validateDFlash(target: target, draft: draft, metadata: metadata, tokens: tokens)
+        return try (draft, dflashCosts(draft, tokens: tokens, target: target))
+      }
+      let extra =
+        try options?.prefillBackend == .specPrefill
+        ? scoringCosts(target: target, draft: draft, tokens: tokens, step: step)
+        : draft?.draftCosts(tokens: tokens, step: step, bounded: bounded, dflash: second)
+      return (draft, extra)
+    }
+  }
+
+  private struct DraftMetadata: Decodable {
+    struct Features: Decodable {
+      let maskTokenId: Int64
+      let causalHead: JSONValue?
+    }
+
+    struct Rotary: Decodable {
+      let ropeTheta: Float
+      let ropeType: String?
+    }
+
+    let architectures: [String]
+    let modelType: String
+    let numTargetLayers: Int64
+    let dflashConfig: Features
+    let ropeTheta: Float?
+    let ropeParameters: Rotary?
+    let ropeScaling: JSONValue?
+    let rmsNormEps: Float
+    let isCausal: JSONValue?
+    let textConfig: JSONValue?
+    let quantization: JSONValue?
+    let quantizationConfig: JSONValue?
+
+    func validate() throws {
+      guard architectures == ["DFlashDraftModel"], modelType == "qwen3", textConfig == nil,
+        quantization == nil, quantizationConfig == nil,
+        dflashConfig.causalHead == nil || dflashConfig.causalHead == .bool(false),
+        isCausal == nil || isCausal == .bool(false)
+      else { throw EstimationError.invalid("Select a full-attention Qwen3 DFlash draft.") }
+      let theta = ropeTheta ?? ropeParameters?.ropeTheta
+      guard let theta, theta.isFinite, theta > 0, rmsNormEps.isFinite, rmsNormEps > 0,
+        ropeScaling == nil, (ropeParameters?.ropeType ?? "default") == "default",
+        ropeParameters == nil || ropeParameters?.ropeTheta == theta
+      else { throw EstimationError.invalid("Check the DFlash rotary and normalization settings.") }
+    }
+  }
+
+  private static func validateDFlash(
+    target: Model, draft: Model, metadata: Data, tokens: Int64
+  ) throws {
+    guard ["qwen3_5", "qwen3_5_text"].contains(target.modelType) else {
+      throw EstimationError.invalid("DFlash needs a dense Qwen3.5 target and a local draft.")
+    }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let settings = try decoder.decode(DraftMetadata.self, from: metadata)
+    try settings.validate()
+    guard let limit = target.maxPositionEmbeddings, let draftLimit = draft.maxPositionEmbeddings,
+      tokens <= limit, tokens <= draftLimit, let block = draft.blockSize, block > 1,
+      block <= draftLimit, draft.hiddenSize == target.hiddenSize,
+      draft.vocabSize == target.vocabSize,
+      settings.numTargetLayers == target.numHiddenLayers,
+      (0..<target.vocabSize).contains(settings.dflashConfig.maskTokenId)
+    else { throw EstimationError.invalid("Check DFlash target dimensions, mask and context.") }
+    guard let captures = draft.dflashConfig?.targetLayerIds, !captures.isEmpty,
+      Set(captures).count == captures.count,
+      captures.allSatisfy({ $0 >= 0 && $0 < target.numHiddenLayers })
+    else { throw EstimationError.invalid("Check DFlash target layer IDs.") }
+    guard let width = draft.headDim, width.isMultiple(of: Limits.pair),
+      draft.numKeyValueHeads != nil, draft.intermediateSize != nil,
+      draft.slidingWindow == nil, draft.useSlidingWindow != .bool(true),
+      let types = draft.layerTypes, types.count == draft.numHiddenLayers,
+      types.allSatisfy({ $0 == "full_attention" })
+    else { throw EstimationError.invalid("Check DFlash attention dimensions and layer types.") }
+  }
+
+  private static func dflashCosts(_ draft: Model, tokens: Int64, target: Model) throws -> Costs {
+    guard let block = draft.blockSize, let inner = draft.intermediateSize else {
+      throw EstimationError.invalid("Supply DFlash block and feed-forward dimensions.")
+    }
+    let targetType = target.dtype ?? target.torchDtype
+    let draftType = draft.dtype ?? draft.torchDtype
+    let native = try draft.elementBytes()
+    let bytes = draftType != nil && draftType == targetType ? native : Limits.floatBytes
+    let pair = try draft.keyValuePair(bytes: bytes, bits: Int(bytes * Limits.bitsPerByte))
+    // DFlashRuntime keeps 64 initial context rows and the most recent 1,024 rows.
+    // The first forward projects the entire prompt before applying those limits.
+    let initial: Int64 = 64
+    let recent: Int64 = 1_024
+    let rows = min(tokens, initial + recent)
+    let cache = try product(rows, draft.numHiddenLayers, pair)
+    let projected = try product(tokens, sum(product(draft.hiddenSize, bytes), pair))
+    // Noise rows join the retained context for attention but never enter the persistent cache.
+    let columns = try sum(rows, block)
+    let scores = try product(Limits.pair, block, columns, draft.numAttentionHeads, bytes)
+    let queries = try product(block, draft.numAttentionHeads, draft.dimension, bytes)
+    let attention = try sum(scores, queries, product(columns, pair))
+    let feedForward = try product(Limits.pair, block, inner, bytes)
+    let logits = try product(block - 1, draft.vocabSize, Limits.floatBytes)
+    log.debug("dflash.estimated rows=\(rows, privacy: .public)")
+    return try Costs(
+      cache: cache, prefill: sum(projected, attention), decode: max(logits, attention, feedForward))
+  }
+}

@@ -197,9 +197,12 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
         if chat.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
           throw BrokerError(kind: .invalidRequest, message: "Select an MLX MTP assistant.")
         }
-        // MTP assistants use the target tokenizer and may omit their own tokenizer.
+        if chat.speculation == .dflash, draft.path.lowercased().hasSuffix(".gguf") {
+          throw BrokerError(kind: .invalidRequest, message: "Select a safetensors DFlash draft.")
+        }
+        // DFlash and MTP reuse the target tokenizer.
         guard
-          chat.speculation == .dflash2 || chat.speculation == .mtp
+          chat.usesDFlash || chat.speculation == .mtp
             || sameTokenizer(target.path, draft.path)
         else {
           throw BrokerError(
@@ -305,7 +308,8 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
         options.draftModel != nil || options.speculation != nil
       {
         throw BrokerError(
-          kind: .invalidRequest, message: "Disable disk caching for MTP or standard speculation.")
+          kind: .invalidRequest,
+          message: "Disable disk caching for DFlash, MTP or standard speculation.")
       }
     }
     if let memoryLimitMB = options.memoryLimitMB,

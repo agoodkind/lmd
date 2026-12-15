@@ -1,0 +1,615 @@
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -105,6 +105,7 @@
+         "baichuan_m1": create(BaichuanM1Configuration.self, BaichuanM1Model.init),
+         "exaone4": create(Exaone4Configuration.self, Exaone4Model.init),
+         "gpt_oss": create(GPTOSSConfiguration.self, GPTOSSModel.init),
++        "flint": create(FlintConfiguration.self, FlintModel.init),
+         "lille-130m": create(Lille130mConfiguration.self, Lille130mModel.init),
+         "olmoe": create(OlmoEConfiguration.self, OlmoEModel.init),
+         "olmo2": create(Olmo2Configuration.self, Olmo2Model.init),
+diff --git a/Libraries/MLXLLM/Models/Flint.swift b/Libraries/MLXLLM/Models/Flint.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/Flint.swift
+@@ -0,0 +1,295 @@
++//
++//  Flint.swift
++//  MLXLLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++// RecursiveSI's Flint serving kit 0.1.4 defines the routing, sink and projection conventions.
++final class FlintAttention: Module {
++    @ModuleInfo(key: "q_proj") var query: Linear
++    @ModuleInfo(key: "k_proj") var key: Linear
++    @ModuleInfo(key: "v_proj") var value: Linear
++    @ModuleInfo(key: "o_proj") var output: Linear
++    @ModuleInfo(key: "q_norm") var queryNorm: RMSNorm
++    @ModuleInfo(key: "k_norm") var keyNorm: RMSNorm
++    @ParameterInfo(key: "softmax_offset") var sinks: MLXArray
++
++    private let rotary: RoPE?
++    private let headDim: Int
++    private let scale: Float
++
++    init(_ config: FlintConfiguration, sliding: Bool) {
++        headDim = config.headDim
++        scale = 1 / sqrt(Float(config.headDim))
++        let input = config.hiddenSize
++        let queryWidth = config.heads * config.headDim
++        let kvWidth = config.kvHeads * config.headDim
++        _query.wrappedValue = Linear(input, queryWidth, bias: false)
++        _key.wrappedValue = Linear(input, kvWidth, bias: false)
++        _value.wrappedValue = Linear(input, kvWidth, bias: false)
++        _output.wrappedValue = Linear(queryWidth, input, bias: false)
++        _queryNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.epsilon)
++        _keyNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.epsilon)
++        _sinks.wrappedValue = MLXArray.zeros([config.heads])
++        rotary = sliding ? RoPE(dimensions: config.headDim, traditional: false, base: config.theta) : nil
++    }
++
++    func callAsFunction(
++        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
++    ) -> MLXArray {
++        let batch = x.dim(0)
++        let length = x.dim(1)
++        func heads(_ projected: MLXArray) -> MLXArray {
++            projected.reshaped(batch, length, -1, headDim)
++        }
++        var q = queryNorm(heads(query(x))).swappedAxes(1, 2)
++        var k = keyNorm(heads(key(x))).swappedAxes(1, 2)
++        var v = heads(value(x)).swappedAxes(1, 2)
++        if let rotary {
++            let position = cache?.ropeOffset
++            q = applyRotaryPosition(rotary, to: q, offset: position)
++            k = applyRotaryPosition(rotary, to: k, offset: position)
++        }
++        // The learned offset contributes to the softmax denominator without a K/V row.
++        let attention: MLXArray
++        if let compressed = cache as? QuantizedKVCacheProtocol {
++            let packed = compressed.updateQuantized(keys: k, values: v)
++            attention = quantizedScaledDotProductAttention(
++                queries: q, quantizedKeys: packed.0, quantizedValues: packed.1,
++                scale: scale, mask: mask, groupSize: compressed.groupSize,
++                bits: compressed.bits, mode: compressed.mode, sinks: sinks)
++        } else {
++            if let cache { (k, v) = cache.update(keys: k, values: v) }
++            attention = MLXFast.scaledDotProductAttention(
++                queries: q, keys: k, values: v, scale: scale, mask: mask,
++                sinks: sinks.asType(q.dtype))
++        }
++        return output(attention.swappedAxes(1, 2).reshaped(batch, length, -1))
++    }
++}
++
++final class FlintExperts: Module, UnaryLayer {
++    @ModuleInfo var gate: Linear
++    @ParameterInfo(key: "expert_bias") var selectionBias: MLXArray
++    @ModuleInfo(key: "switch_mlp") var routed: SwitchGLU
++    @ModuleInfo(key: "shared_expert") var shared: Qwen3MoEMLP
++    private let selected: Int
++
++    init(_ config: FlintConfiguration) {
++        selected = config.selected
++        _gate.wrappedValue = Linear(config.hiddenSize, config.experts, bias: false)
++        _selectionBias.wrappedValue = MLXArray.zeros([config.experts])
++        _routed.wrappedValue = SwitchGLU(
++            inputDims: config.hiddenSize, hiddenDims: config.expertWidth, numExperts: config.experts)
++        _shared.wrappedValue = Qwen3MoEMLP(
++            dimensions: config.hiddenSize, hiddenDimensions: config.sharedWidth)
++    }
++
++    func callAsFunction(_ input: MLXArray) -> MLXArray {
++        let scores = sigmoid(gate(input).asType(.float32))
++        // Bias changes the selected expert IDs. The original probabilities determine their weights.
++        let ranking = scores + selectionBias.asType(.float32)
++        let cutoff = ranking.dim(-1) - selected
++        let ids = argPartition(ranking, kth: cutoff, axis: -1)[.ellipsis, cutoff...]
++        let chosen = takeAlong(scores, ids, axis: -1)
++        let weights = chosen / (chosen.sum(axis: -1, keepDims: true) + 1e-20)
++        let values = routed(input, ids).asType(.float32)
++        return weightedExpertSum(values, weights).asType(input.dtype) + shared(input)
++    }
++}
++
++private final class FlintLayer: Module {
++    @ModuleInfo(key: "self_attn") var attention: FlintAttention
++    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
++    @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
++    let mlp: any UnaryLayer
++
++    init(_ config: FlintConfiguration, layer: Int) {
++        _attention.wrappedValue = FlintAttention(config, sliding: config.layerTypes[layer] == .sliding)
++        _inputNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++        _postNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++        if config.denseLayers.contains(layer) {
++            mlp = Qwen3MoEMLP(dimensions: config.hiddenSize, hiddenDimensions: config.intermediateSize)
++        } else {
++            mlp = FlintExperts(config)
++        }
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
++    ) -> MLXArray {
++        let state = input + attention(inputNorm(input), mask: mask, cache: cache)
++        return state + mlp(postNorm(state))
++    }
++}
++
++private final class FlintDecoder: Module {
++    @ModuleInfo(key: "embed_tokens") var embedding: Embedding
++    let layers: [FlintLayer]
++    let norm: RMSNorm
++    let config: FlintConfiguration
++
++    init(_ config: FlintConfiguration) {
++        self.config = config
++        _embedding.wrappedValue = Embedding(
++            embeddingCount: config.vocabularySize, dimensions: config.hiddenSize)
++        layers = config.layerTypes.indices.map { FlintLayer(config, layer: $0) }
++        norm = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++    }
++
++    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++        var hidden = embedding(inputs)
++        // Compute each mask before any layer advances its cache.
++        let full = config.layerTypes.firstIndex(of: .full).map {
++            createAttentionMask(h: hidden, cache: cache?[$0])
++        }
++        let local = config.layerTypes.firstIndex(of: .sliding).map {
++            createAttentionMask(h: hidden, cache: cache?[$0], windowSize: config.window)
++        }
++        for (i, layer) in layers.enumerated() {
++            let mask = config.layerTypes[i] == .sliding ? local : full
++            hidden = layer(hidden, mask: mask ?? .none, cache: cache?[i])
++        }
++        return norm(hidden)
++    }
++}
++
++public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
++    private let model: FlintDecoder
++    @ModuleInfo(key: "lm_head") var lmHead: Linear
++    public let configuration: FlintConfiguration
++    public let kvHeads: [Int]
++    public var vocabularySize: Int { configuration.vocabularySize }
++    public var loraLayers: [Module] { model.layers }
++    public var inputOnlyEmbeddings: [Embedding] { [model.embedding] }
++    public var toolCallFormat: ToolCallFormat? { .glm4 }
++    public var reasoningConfig: ReasoningConfig? {
++        ReasoningConfig(startDelimiter: "<think>", endDelimiter: "</think>", promptStrategy: .none)
++    }
++
++    public init(_ configuration: FlintConfiguration) {
++        self.configuration = configuration
++        kvHeads = Array(repeating: configuration.kvHeads, count: configuration.layerCount)
++        model = FlintDecoder(configuration)
++        _lmHead.wrappedValue = Linear(
++            configuration.hiddenSize, configuration.vocabularySize, bias: false)
++    }
++
++    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++        lmHead(model(inputs, cache: cache).asType(.float32))
++    }
++
++    public func nextTokenLogits(
++        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
++    ) -> LMOutput {
++        let last = model(input.tokens, cache: cache)[0..., (-1)..., 0...]
++        return LMOutput(logits: lmHead(last.asType(.float32)))
++    }
++
++    public func newCache(parameters: GenerateParameters? = nil) throws -> [KVCache] {
++        if let parameters {
++            let cache = try parameters.resolvedKVCacheConfiguration()
++            switch cache?.strategy.storage {
++            case nil, .fullPrecision, .affine: break
++            default:
++                throw ModelFactoryError.invalidConfiguration("Use native or affine KV for Flint attention sinks.")
++            }
++            guard parameters.activeAttention == nil, parameters.attentionFormat == nil,
++                parameters.recurrentState == .fp32
++            else { throw ModelFactoryError.invalidConfiguration("Unsupported Flint cache settings.") }
++        }
++        return try configuration.layerTypes.map { kind in
++            try makeHybridAttentionKVCache(
++                parameters: parameters, slidingWindow: configuration.window,
++                usesSlidingWindow: kind == .sliding, start: .deferred)
++        }
++    }
++
++    public func validate(tokenizer: any Tokenizer) throws {
++        let stops = ["<|end_of_text|>", "<|user|>", "<|observation|>", "<|developer|>"]
++        let tokenIDs = stops.compactMap { tokenizer.singleTokenID(for: $0) }
++        guard tokenizer.singleTokenID(for: "<|begin_of_text|>") == configuration.bos,
++            tokenizer.eosTokenId == configuration.pad, tokenIDs.first == configuration.pad,
++            Set(tokenIDs).count == stops.count, Set(tokenIDs) == Set(configuration.eos)
++        else { throw ModelFactoryError.invalidConfiguration("Check Flint BOS, PAD and stop tokens.") }
++        let delimiters = [
++            "<|system|>", "<|assistant|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
++            "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
++            "<tools>", "</tools>", "<tool_response>", "</tool_response>",
++        ]
++        for delimiter in delimiters + stops + ["<|begin_of_text|>"] {
++            guard let token = tokenizer.singleTokenID(for: delimiter), token >= 0,
++                token < vocabularySize, tokenizer.encode(text: delimiter, addSpecialTokens: false) == [token]
++            else { throw ModelFactoryError.invalidConfiguration("Check Flint tokenizer marker \(delimiter).") }
++        }
++    }
++}
++
++extension FlintModel {
++    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        var prepared = try checkpoint.mapNames { source in
++            let wrapper = "language_model."
++            let name = source.hasPrefix(wrapper) ? String(source.dropFirst(wrapper.count)) : source
++            if name.hasSuffix(".mlp.gate.expert_bias") {
++                return String(name.dropLast("gate.expert_bias".count)) + "expert_bias"
++            }
++            return name
++        }
++        for layer in configuration.layerTypes.indices {
++            try Task.checkCancellation()
++            let prefix = "model.layers.\(layer)"
++            guard let sinks = prepared.weights["\(prefix).self_attn.softmax_offset"],
++                sinks.shape == [configuration.heads], sinks.dtype.isFloatingPoint
++            else { throw ModelFactoryError.invalidConfiguration("Expected one Flint sink per head in \(prefix).") }
++            if configuration.denseLayers.contains(layer) { continue }
++            let mlp = prefix + ".mlp"
++            let bias = mlp + ".expert_bias"
++            if let correction = prepared.weights[bias] {
++                guard correction.shape == [configuration.experts], correction.dtype.isFloatingPoint else {
++                    throw ModelFactoryError.invalidConfiguration("Check the router correction in \(mlp).")
++                }
++            } else {
++                prepared.weights[bias] = MLXArray.zeros([configuration.experts])
++            }
++            for projection in ["gate_proj", "up_proj", "down_proj"] {
++                try stack(projection, mlp: mlp, weights: &prepared.weights)
++            }
++        }
++        return prepared
++    }
++
++    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
++        try prepareCheckpoint(ModelCheckpoint(weights: weights)).weights
++    }
++
++    private func stack(_ projection: String, mlp: String, weights: inout [String: MLXArray]) throws {
++        let native = "\(mlp).switch_mlp.\(projection).weight"
++        let pieces = "\(mlp).experts."
++        // MLX already handles packed SwitchGLU weights, scales and biases for native checkpoints.
++        if weights[native] != nil {
++            guard weights["\(pieces)0.\(projection).weight"] == nil else {
++                throw ModelFactoryError.invalidConfiguration("Duplicate Flint experts for \(native).")
++            }
++            return
++        }
++        let hidden = configuration.hiddenSize
++        let width = configuration.expertWidth
++        let expected = projection == "down_proj" ? [hidden, width] : [width, hidden]
++        var matrices: [MLXArray] = []
++        for expert in 0 ..< configuration.experts {
++            let name = "\(pieces)\(expert).\(projection).weight"
++            guard let matrix = weights.removeValue(forKey: name),
++                matrix.shape == expected, matrix.dtype.isFloatingPoint,
++                matrices.isEmpty || matrices.first?.dtype == matrix.dtype
++            else { throw ModelFactoryError.invalidConfiguration("Missing or incompatible Flint tensor \(name).") }
++            matrices.append(matrix)
++        }
++        weights[native] = stacked(matrices)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/FlintConfiguration.swift b/Libraries/MLXLLM/Models/FlintConfiguration.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/FlintConfiguration.swift
+@@ -0,0 +1,117 @@
++//
++//  FlintConfiguration.swift
++//  MLXLLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Foundation
++import MLXLMCommon
++
++/// RecursiveSI/flint, revision 2a247be0c0aec895ccb0ac7ca92229ec6df37288.
++public struct FlintConfiguration: Codable, Sendable, ModelConfigurationValidating {
++    enum Attention: String, Codable, Sendable {
++        case full = "full_attention"
++        case sliding = "sliding_attention"
++    }
++
++    let modelType: String
++    let architectures: [String]
++    let hiddenSize: Int
++    let intermediateSize: Int
++    let layerCount: Int
++    let heads: Int
++    let kvHeads: Int
++    let headDim: Int
++    let epsilon: Float
++    let vocabularySize: Int
++    let bos: Int
++    let eos: [Int]
++    let pad: Int
++    let attentionBias: Bool
++    let activation: String
++    let softmaxType: String
++    let layerTypes: [Attention]
++    let noRoPE: [Int]
++    let theta: Float
++    let ropeScaling: [String: JSONValue]?
++    let ropeParameters: [String: JSONValue]?
++    let usesWindow: Bool
++    let window: Int
++    public let maxPositionEmbeddings: Int
++    let denseLayers: [Int]
++    let expertStep: Int
++    let experts: Int
++    let selected: Int
++    let expertWidth: Int
++    let sharedWidth: Int
++    let scoreFunction: String
++    let normalizeScores: Bool
++    let tied: Bool
++
++    enum CodingKeys: String, CodingKey {
++        case modelType = "model_type"
++        case architectures
++        case hiddenSize = "hidden_size"
++        case intermediateSize = "intermediate_size"
++        case layerCount = "num_hidden_layers"
++        case heads = "num_attention_heads"
++        case kvHeads = "num_key_value_heads"
++        case headDim = "head_dim"
++        case epsilon = "rms_norm_eps"
++        case vocabularySize = "vocab_size"
++        case bos = "bos_token_id"
++        case eos = "eos_token_id"
++        case pad = "pad_token_id"
++        case attentionBias = "attention_bias"
++        case activation = "hidden_act"
++        case softmaxType = "softmax_type"
++        case layerTypes = "layer_types"
++        case noRoPE = "no_rope_layer_indices"
++        case theta = "rope_theta"
++        case ropeScaling = "rope_scaling"
++        case ropeParameters = "rope_parameters"
++        case usesWindow = "use_sliding_window"
++        case window = "sliding_window"
++        case maxPositionEmbeddings = "max_position_embeddings"
++        case denseLayers = "mlp_only_layers"
++        case expertStep = "decoder_sparse_step"
++        case experts = "num_experts"
++        case selected = "num_experts_per_tok"
++        case expertWidth = "moe_intermediate_size"
++        case sharedWidth = "shared_expert_intermediate_size"
++        case scoreFunction = "router_score_function"
++        case normalizeScores = "norm_topk_prob"
++        case tied = "tie_word_embeddings"
++    }
++
++    public func validateModelConfiguration() throws {
++        guard modelType == "flint", architectures == ["FlintForCausalLM"],
++            activation == "silu", !attentionBias, !tied, softmaxType == "learnable",
++            scoreFunction == "sigmoid", normalizeScores, expertStep == 1
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Select Flint with learned attention sinks, normalized sigmoid routing and an untied head.")
++        }
++        let dimensions = [
++            hiddenSize, intermediateSize, layerCount, heads, kvHeads, headDim,
++            vocabularySize, window, maxPositionEmbeddings, experts, selected, expertWidth, sharedWidth,
++        ]
++        guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }),
++            heads.isMultiple(of: kvHeads), headDim.isMultiple(of: 2),
++            heads <= Int(Int32.max) / headDim, selected <= experts,
++            hiddenSize <= Int.max / experts / expertWidth / MemoryLayout<Float>.size,
++            epsilon.isFinite, epsilon > 0, theta.isFinite, theta > 0
++        else { throw ModelFactoryError.invalidConfiguration("Check Flint model dimensions and scales.") }
++        let fullLayers = layerTypes.indices.filter { layerTypes[$0] == .full }
++        guard layerTypes.count == layerCount, usesWindow, ropeScaling == nil, ropeParameters == nil,
++            noRoPE.sorted() == fullLayers, Set(denseLayers).count == denseLayers.count,
++            denseLayers.allSatisfy(layerTypes.indices.contains)
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check Flint's dense layers and use unscaled rotary positions on sliding layers only.")
++        }
++        guard !eos.isEmpty, ([bos, pad] + eos).allSatisfy({ (0 ..< vocabularySize).contains($0) })
++        else { throw ModelFactoryError.invalidConfiguration("Check Flint special token IDs.") }
++    }
++}
+diff --git a/Tests/MLXLMTests/FlintTests.swift b/Tests/MLXLMTests/FlintTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/FlintTests.swift
+@@ -0,0 +1,177 @@
++//
++//  FlintTests.swift
++//  MLXLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++
++final class FlintTests: XCTestCase {
++    private let metadata = Data("""
++        {
++            "model_type":"flint","architectures":["FlintForCausalLM"],
++            "vocab_size":32,"hidden_size":4,"intermediate_size":8,"num_hidden_layers":2,
++            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":2,"rms_norm_eps":1e-6,
++            "attention_bias":false,"softmax_type":"learnable","hidden_act":"silu",
++            "layer_types":["full_attention","sliding_attention"],"no_rope_layer_indices":[0],
++            "rope_theta":10000,"use_sliding_window":true,"sliding_window":2,
++            "max_position_embeddings":64,"mlp_only_layers":[0],"decoder_sparse_step":1,
++            "num_experts":3,"num_experts_per_tok":2,"moe_intermediate_size":2,
++            "shared_expert_intermediate_size":2,"router_score_function":"sigmoid",
++            "norm_topk_prob":true,"tie_word_embeddings":false,
++            "bos_token_id":0,"eos_token_id":[1,3,5,18],"pad_token_id":1
++        }
++        """.utf8)
++
++    private func configuration() throws -> FlintConfiguration {
++        let config = try JSONDecoder().decode(FlintConfiguration.self, from: metadata)
++        try config.validateModelConfiguration()
++        return config
++    }
++
++    func testAttentionUsesDifferentSinkMassAndRotatesOnlyInsideTheLocalWindow() throws {
++        let config = try configuration()
++        let input = MLXArray([1, 1, 0, 0, 1, 2, 0, 0, 1, 4, 0, 0], [1, 3, 4]).asType(.float32)
++        let projection = MLXArray([1, 0, 0, 0, 0, 0, 0, 0], [2, 4]).asType(.float32)
++        for sliding in [false, true] {
++            let attention = FlintAttention(config, sliding: sliding)
++            let weights: [String: MLXArray] = [
++                "q_proj.weight": concatenated([projection, projection]),
++                "k_proj.weight": projection,
++                "v_proj.weight": MLXArray([0, 1, 0, 0, 0, 0, 0, 0], [2, 4]).asType(.float32),
++                "o_proj.weight": MLXArray.eye(4),
++                "q_norm.weight": MLXArray.ones([2]), "k_norm.weight": MLXArray.ones([2]),
++                "softmax_offset": MLXArray([Float(0), log(Float(3))]),
++            ]
++            try attention.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++            let mask = createAttentionMask(h: input, cache: nil, windowSize: sliding ? 2 : nil)
++            let result = attention(input, mask: mask, cache: nil)
++            // Both normalized queries see keys [1, 0]. The prior local key rotates by one radian.
++            let score = sqrt(Float(2)) / (1 + 2 * config.epsilon)
++            let current = exp(score)
++            let prior = exp(score * cos(Float(1)))
++            let numerator = sliding ? 2 * prior + 4 * current : 7 * current
++            let mass = sliding ? prior + current : 3 * current
++            let final = result[0, 2].asArray(Float.self)
++            let tolerance: Float = MatmulPrecision.tolerance(float32: 1e-5, reduced: 5e-3)
++            XCTAssertEqual(final[0], numerator / (mass + 1), accuracy: tolerance)
++            XCTAssertEqual(final[2], numerator / (mass + 3), accuracy: tolerance)
++        }
++    }
++
++    func testBiasChangesSelectionWithoutChangingNormalizedProbabilitiesOrSharedOutput() throws {
++        let block = FlintExperts(try configuration())
++        let odds = log(Float(3))
++        var weights = Dictionary(uniqueKeysWithValues: block.parameters().flattened())
++            .mapValues { MLXArray.ones($0.shape) }
++        weights["gate.weight"] = MLXArray(
++            [odds, 0, 0, 0, 0, 0, 0, 0, -odds, 0, 0, 0], [3, 4])
++        weights["expert_bias"] = MLXArray([Float(0), 0, 0.75])
++        weights["switch_mlp.down_proj.weight"] =
++            MLXArray([Float(1), 2, 3], [3, 1, 1]) * MLXArray.ones([3, 4, 2])
++        try block.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++        let output = block(MLXArray([Float(1), 0, 0, 0], [1, 1, 4]))
++        // Selected experts 0 and 2 contribute (0.75 * 1 + 0.25 * 3) times the shared output.
++        let expected = Float(5) / (1 + exp(Float(-1)))
++        for value in output.asArray(Float.self) {
++            XCTAssertEqual(value, expected, accuracy: 1e-5)
++        }
++    }
++
++    private struct Tokens: Tokenizer, TokenizerLoader {
++        let pieces = [
++            "<|begin_of_text|>", "<|end_of_text|>", "<|system|>", "<|user|>", "<|assistant|>",
++            "<|observation|>", "<think>", "</think>", "<tools>", "</tools>", "<tool_call>",
++            "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
++            "<tool_response>", "</tool_response>", "<|developer|>",
++        ]
++        var bosToken: String? { pieces[0] }
++        var invalidEOS = false
++        var eosToken: String? { pieces[invalidEOS ? 0 : 1] }
++        var unknownToken: String? { nil }
++        func convertTokenToId(_ token: String) -> Int? { pieces.firstIndex(of: token) }
++        func convertIdToToken(_ id: Int) -> String? { pieces.indices.contains(id) ? pieces[id] : nil }
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            convertTokenToId(text).map { [$0] } ?? []
++        }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            tokenIds.compactMap(convertIdToToken).joined()
++        }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] { throw TokenizerError.missingChatTemplate }
++        func load(from directory: URL) async throws -> any Tokenizer { self }
++    }
++
++    private func checkpoint(_ model: FlintModel) throws -> [String: MLXArray] {
++        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++            .mapValues { $0.asType(.bfloat16) }
++        let mlp = "model.layers.1.mlp"
++        weights["\(mlp).expert_bias"] = nil
++        for projection in ["gate_proj", "up_proj", "down_proj"] {
++            let full = try XCTUnwrap(weights.removeValue(forKey: "\(mlp).switch_mlp.\(projection).weight"))
++            for index in 0 ..< full.dim(0) {
++                weights["\(mlp).experts.\(index).\(projection).weight"] = full[index]
++            }
++        }
++        return weights
++    }
++
++    func testOfficialTensorLayoutLoadsThroughFactoryAndReusesTheMixedCache() async throws {
++        let config = try configuration()
++        let model = withRandomState(MLXRandom.RandomState(seed: 23)) { FlintModel(config) }
++        let weights = try checkpoint(model)
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: root) }
++        try metadata.write(to: root.appendingPathComponent("config.json"))
++        try MLX.save(arrays: weights, url: root.appendingPathComponent("model.safetensors"))
++        let context = try await LLMModelFactory.shared.load(from: root, using: Tokens())
++        let loaded = try XCTUnwrap(context.model as? FlintModel)
++        XCTAssertEqual(context.configuration.eosTokenIds, [1, 3, 5, 18])
++        XCTAssertEqual(context.configuration.toolCallFormat, .glm4)
++        XCTAssertEqual(context.configuration.reasoningConfig?.promptStrategy, ReasoningPromptStrategy.none)
++        let restored = Dictionary(uniqueKeysWithValues: loaded.parameters().flattened())
++        for index in 0 ..< 3 {
++            let packed = try XCTUnwrap(restored["model.layers.1.mlp.switch_mlp.gate_proj.weight"])
++            let expected = try XCTUnwrap(weights["model.layers.1.mlp.experts.\(index).gate_proj.weight"])
++            XCTAssertTrue(arrayEqual(packed[index], expected).item(Bool.self))
++        }
++        let cache = try loaded.newCache()
++        XCTAssertTrue(cache[0] is KVCacheSimple)
++        XCTAssertTrue(cache[1] is RotatingKVCache)
++        XCTAssertEqual(cache[1].maxSize, 2)
++        let ids = MLXArray([1, 2, 3, 4], [1, 4])
++        let all = loaded(ids, cache: nil)
++        XCTAssertEqual(all.shape, [1, 4, 32])
++        XCTAssertEqual(all.dtype, .float32)
++        let streamed = concatenated((0 ..< 4).map { index in
++            loaded(ids[0..., index ..< (index + 1)], cache: cache)
++        }, axis: 1)
++        XCTAssertEqual(cache.map(\.offset), [4, 4])
++        XCTAssertTrue(allClose(all, streamed, rtol: 0.03, atol: 0.03).item(Bool.self))
++    }
++
++    func testMissingExpertAndMalformedSinkRejectBeforeInference() throws {
++        let model = FlintModel(try configuration())
++        XCTAssertThrowsError(try model.validate(tokenizer: Tokens(invalidEOS: true)))
++        var missing = try checkpoint(model)
++        missing["model.layers.1.mlp.experts.2.up_proj.weight"] = nil
++        XCTAssertThrowsError(try model.sanitize(weights: missing))
++        var malformed = try checkpoint(model)
++        malformed["model.layers.0.self_attn.softmax_offset"] = MLXArray.zeros([1])
++        XCTAssertThrowsError(try model.sanitize(weights: malformed))
++        let invalid = String(decoding: metadata, as: UTF8.self)
++            .replacingOccurrences(of: #""no_rope_layer_indices":[0]"#, with: #""no_rope_layer_indices":[1]"#)
++        let config = try JSONDecoder().decode(FlintConfiguration.self, from: Data(invalid.utf8))
++        XCTAssertThrowsError(try config.validateModelConfiguration())
++    }
++}

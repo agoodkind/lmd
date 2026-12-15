@@ -29,6 +29,9 @@ extension ChatMemoryEstimate {
     if options?.speculation == .mtp, info.mtpLayers != 1 {
       throw EstimationError.invalid("MTP requires a GGUF checkpoint with a prediction head.")
     }
+    guard options?.speculation != .dflash || info.architecture == "qwen35" else {
+      throw EstimationError.unsupported("DFlash requires a dense Qwen3.5 target.")
+    }
     guard options?.speculation != .dflash2 || info.architecture == "qwen4exp" else {
       throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
     }
