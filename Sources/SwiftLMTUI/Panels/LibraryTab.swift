@@ -28,6 +28,7 @@ public struct LibraryEntry: Sendable, Equatable {
     public var prefillBackend: String?
     public var contextLength: Int?
     public var draftModel: String?
+    public var draftLabel = "draft"
     public var speculation: String?
     public var promptCacheDiskMB: Int?
     public var promptCacheEntries: Int?
@@ -80,7 +81,7 @@ public struct LibraryEntry: Sendable, Equatable {
       if let contextLength { append("context", "\(contextLength) tokens") }
       if let memoryLimitMB { append("MLX threshold", "\(memoryLimitMB) MiB") }
       if let speculation { append("speculation", speculation) }
-      if let draftModel { append("draft", draftModel) }
+      if let draftModel { append(draftLabel, draftModel) }
       return rows
     }
   }

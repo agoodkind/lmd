@@ -226,9 +226,26 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       "prefill.mlmodelc")
   }
 
-  private var draftArgument: String {
-    if prefillBackend == .specPrefill { return "--spec-prefill-draft" }
-    return speculation == .mtp ? "--mtp-assistant-model" : "--draft-model"
+  public var prefillDisplayName: String? {
+    prefillBackend == .specPrefill ? "SpecPrefill" : prefillBackend?.rawValue
+  }
+
+  public var speculationDisplayName: String? {
+    switch speculation {
+    case .dflash: "DFlash"
+    case .dflash2: "DFlash2"
+    case .mtp: "MTP"
+    case .standard, nil:
+      draftModel != nil && prefillBackend != .specPrefill ? "standard" : nil
+    }
+  }
+
+  public var draftModelLabel: String { draftOption.label }
+
+  private var draftOption: (argument: String, label: String) {
+    if prefillBackend == .specPrefill { return ("--spec-prefill-draft", "scoring model") }
+    if speculation == .mtp { return ("--mtp-assistant-model", "assistant") }
+    return ("--draft-model", "draft")
   }
 
   public var usesDFlash: Bool { speculation == .dflash || speculation == .dflash2 }
@@ -268,7 +285,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     arguments += decodingArguments
     arguments += diskArguments
     if let draftModel {
-      arguments += [draftArgument, draftModel]
+      arguments += [draftOption.argument, draftModel]
     }
     if let promptCacheEntries {
       arguments += ["--prompt-cache-entries", String(promptCacheEntries)]

@@ -116,23 +116,17 @@ private func chatDetails(
   details.peakBytes = loaded.memory?.allocator?.peakBytes
   details.parallel = options?.parallel ?? estimate?.parallel
   details.prefillSize = options?.prefillSize
-  details.prefillBackend = options?.prefillBackend?.rawValue
+  details.prefillBackend = options?.prefillDisplayName
   details.contextLength = config.contextLength
   details.promptCacheDiskMB = options?.promptCacheDiskMB
   details.promptCacheEntries = options?.promptCacheEntries
   details.memoryLimitMB = options?.memoryLimitMB
   details.kvBits = options?.kvBits?.rawValue ?? estimate?.kvBits
-  if options?.speculation == .mtp {
-    details.speculation = "MTP"
-  }
-  if let path = options?.draftModel {
+  details.speculation = options?.speculationDisplayName
+  if let options, let path = options.draftModel {
     let draft = catalog.first { $0.path == path }
+    details.draftLabel = options.draftModelLabel
     details.draftModel = draft?.displayName ?? URL(fileURLWithPath: path).lastPathComponent
-    if options?.speculation == .dflash {
-      details.speculation = "DFlash"
-    } else {
-      details.speculation = options?.speculation == .dflash2 ? "DFlash2" : "standard"
-    }
   }
   return details
 }

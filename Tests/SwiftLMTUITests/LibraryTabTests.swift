@@ -89,6 +89,18 @@ final class LibraryTabTests: XCTestCase {
     expect(combined.contains("no models found")) == true
   }
 
+  func testPrefillDetailsShowScoringModelWithoutSpeculation() {
+    var settings = LibraryEntry.ChatDetails()
+    settings.prefillBackend = "SpecPrefill"
+    settings.draftModel = "Tiny scorer"
+    settings.draftLabel = "scoring model"
+    let rows = settings.lines(width: 80).joined(separator: "\n")
+    expect(rows).to(contain("scoring model"))
+    expect(rows).to(contain("Tiny scorer"))
+    expect(rows).toNot(contain("draft"))
+    expect(rows).toNot(contain("speculation"))
+  }
+
   func testSelectedLoadedChatDetailsTrackRefreshAndSelection() {
     let tab = LibraryTab()
     var entries = fixtureEntries()
