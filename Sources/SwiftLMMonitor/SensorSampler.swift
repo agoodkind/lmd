@@ -138,34 +138,6 @@ public final class SensorSampler: @unchecked Sendable {
     return result.value
   }
 
-  // MARK: - Signed battery reader (ioreg-backed)
-
-  private func readBatteryWattsSigned() -> Double? {
-    let text = runCommandCaptureOut("/usr/sbin/ioreg", args: ["-rn", "AppleSmartBattery"])
-    if text.isEmpty { return nil }
-    var mA: Int64?
-    var mV: Int64?
-    for raw in text.split(separator: "\n") {
-      let line = String(raw)
-      if line.contains("\"InstantAmperage\""),
-        let r = line.range(of: #"=\s*(\d+)"#, options: .regularExpression)
-      {
-        let s = String(line[r]).replacingOccurrences(of: "=", with: "").trimmingCharacters(
-          in: .whitespaces)
-        if let n = UInt64(s) { mA = Int64(bitPattern: n) }
-      }
-      if line.contains("\"Voltage\""), !line.contains("Pack"), !line.contains("Cell"),
-        let r = line.range(of: #"=\s*(\d+)"#, options: .regularExpression)
-      {
-        let s = String(line[r]).replacingOccurrences(of: "=", with: "").trimmingCharacters(
-          in: .whitespaces)
-        mV = Int64(s)
-      }
-    }
-    guard let a = mA, let v = mV else { return nil }
-    return (Double(a) * Double(v)) / 1_000_000
-  }
-
   // MARK: - One sample pass
 
   private func sampleOnce() {
@@ -221,6 +193,7 @@ public final class SensorSampler: @unchecked Sendable {
     let load1 = loadFields.count >= 2 ? (Double(loadFields[1]) ?? 0) : 0
 
     let battery = Battery.read()
+    let batteryWatts = Battery.signedWatts() ?? 0
 
     let mac = fetchMacmon()
     let cpuTemp = ((mac?["temp"] as? [String: Any])?["cpu_temp_avg"] as? Double) ?? 0
@@ -254,7 +227,7 @@ public final class SensorSampler: @unchecked Sendable {
       "load1": load1,
       "batt_pct": battery.percent,
       "ac_state": battery.acState,
-      "batt_watts_signed": readBatteryWattsSigned() ?? 0,
+      "batt_watts_signed": batteryWatts,
       "power_source": battery.source,
       "cpu_temp_c": cpuTemp,
       "gpu_temp_c": gpuTemp,
@@ -270,7 +243,7 @@ public final class SensorSampler: @unchecked Sendable {
     writeSample(sample)
 
     log.debug(
-      "monitor.sampled cpu_c=\(cpuTemp, privacy: .public) gpu_c=\(gpuTemp, privacy: .public) batt_w=\(self.readBatteryWattsSigned() ?? 0, privacy: .public)"
+      "monitor.sampled cpu_c=\(cpuTemp, privacy: .public) gpu_c=\(gpuTemp, privacy: .public) batt_w=\(batteryWatts, privacy: .public)"
     )
   }
 
