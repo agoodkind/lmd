@@ -132,15 +132,17 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let uncertainDraft = incompleteDraft(draft, options: options, bytes: draftBytes)
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
-    let snapshots =
-      try options?.speculation == .dflash
-      ? nil : costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
+    // Text completions can save prompt state even when chat uses a draft.
+    let snapshots = try costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
+    let padding =
+      try allocatorPaddingBytes
+      ?? affinePadding(target: target, bytes: modelBytes, draft: draft, draftBytes: draftBytes)
     let total = try sum(
-      modelBytes, allocatorPaddingBytes ?? 0, draftBytes, reservation.total, snapshots?.total ?? 0)
+      modelBytes, padding ?? 0, draftBytes, reservation.total, snapshots?.total ?? 0)
     log.debug("memory.estimated slots=\(slots, privacy: .public) bytes=\(total, privacy: .public)")
     return ChatMemoryEstimate(
       modelBytes: modelBytes,
-      allocatorPaddingBytes: allocatorPaddingBytes,
+      allocatorPaddingBytes: padding,
       outputCastBytes: gguf?.outputCasts,
       layerCastBytes: gguf?.layerCasts,
       draftBytes: draftBytes,
@@ -166,6 +168,8 @@ extension ChatMemoryEstimate {
     let modelType: String
     var dtype: String?
     let torchDtype: String?
+    let quantization: JSONValue?
+    let tieWordEmbeddings: JSONValue?
     let maxPositionEmbeddings: Int?
     let numHiddenLayers: Int64
     let numAttentionHeads: Int64
@@ -199,9 +203,7 @@ extension ChatMemoryEstimate {
     let maxWindowLayers: Int64?
     let dflashConfig: Drafter?
 
-    struct Drafter: Decodable {
-      let targetLayerIds: [Int64]
-    }
+    struct Drafter: Decodable { let targetLayerIds: [Int64] }
 
     var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
     var dimension: Int64 {
@@ -265,29 +267,30 @@ extension ChatMemoryEstimate {
         length: chunk, history: tokens, layout: layout, gguf: gguf, bits: bits)
       if options?.streamExperts == true {
         prefill = try sum(prefill, expertOutputBytes(tokens: chunk, width: hiddenSize))
+      } else if gguf == nil, options?.activeKVDiskMB == nil, let affine = try AffineLlama(self) {
+        prefill = try max(prefill, affine.prefill(rows: chunk))
       }
       let decode = try workspace(
         length: block, history: tokens, layout: layout, gguf: gguf, bits: bits)
       var capture: Int64 = 0
       var replay: Int64 = 0
-      var snapshots: SnapshotCosts?
-      if dflash == nil, isQwen4 || isQwen35 || layout.kvFormat != nil {
-        let line = try product(layout.attention, sum(pair, layout.index))
-        snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
-      }
+      var featureRow: Int64 = 0
       if let dflash, let count = dflash.dflashConfig?.targetLayerIds.count {
         guard count > 0, dflash.hiddenSize == hiddenSize, dflash.vocabSize == vocabSize else {
           throw EstimationError.invalid("DFlash2 and target model dimensions do not match.")
         }
-        let featureRow = try product(Int64(count), hiddenSize, bytes)
+        featureRow = try product(Int64(count), hiddenSize, bytes)
         capture = try product(tokens, featureRow)
-        // A snapshot can cover all but the last token. Cache entries and active slots
-        // are independent. The saved keys, values and features use unpadded lengths.
-        let attentionRow = try product(layout.attention, sum(pair, layout.index))
-        snapshots = try SnapshotCosts(
-          tokens: tokens, row: sum(attentionRow, featureRow), recurrent: layout.fixed)
         let linear = numHiddenLayers - layout.attention
         replay = try sum(layout.fixed, product(block, linear, hiddenSize, hcCount ?? 1, bytes))
+      }
+      // Cache entries use unpadded lengths and share storage across active slots.
+      // Only DFlash2 saves the draft features with the target state.
+      var snapshots: SnapshotCosts?
+      if isQwen4 || isQwen35 || layout.kvFormat != nil {
+        let line = try sum(
+          product(layout.attention, sum(pair, layout.index)), isQwen4 ? featureRow : 0)
+        snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
       }
       return try Costs(
         cache: cache,
@@ -474,15 +477,17 @@ extension ChatMemoryEstimate {
 
     func draftCosts(tokens: Int64, step: Int64, bounded: Bool, dflash: Bool) throws -> Costs {
       let bytes = try elementBytes()
-      let native = Int(bytes * Limits.bitsPerByte)
+      let bits = Int(bytes * Limits.bitsPerByte)
       guard dflash else {
-        return try costs(tokens: tokens, step: step, bits: native, bounded: bounded, dflash: nil)
+        let base = try costs(tokens: tokens, step: step, bits: bits, bounded: bounded, dflash: nil)
+        guard try AffineLlama(self) != nil else { return base }
+        return try base.includingHistory(self, tokens: tokens, bits: bits, diskStep: nil)
       }
       guard let slidingWindow, slidingWindow > 0, let blockSize, blockSize > 1 else {
         throw EstimationError.invalid("DFlash2 requires its attention window and block size.")
       }
       guard tokens > 0 else { return Costs(cache: 0, prefill: 0, decode: 0) }
-      let pair = try keyValuePair(bytes: bytes, bits: native)
+      let pair = try keyValuePair(bytes: bytes, bits: bits)
       let cache = try product(min(slidingWindow, tokens), numHiddenLayers, pair)
       // The first draft projects all captured prompt features before trimming each cache.
       let prefill = try product(tokens, sum(product(hiddenSize, bytes), pair))

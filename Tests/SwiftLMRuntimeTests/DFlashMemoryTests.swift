@@ -45,7 +45,7 @@ final class DFlashMemoryTests: XCTestCase {
       draftMetadata: Data((metadata ?? draft).utf8))
   }
 
-  func testFullAttentionDraftRetainsInitialAndRecentKeysWithoutPromptSnapshots() throws {
+  func testFullAttentionDraftRetainsInitialAndRecentKeysAndTextCompletionSnapshots() throws {
     let short = try estimate(length: 512)
     let full = try estimate(length: 2_048)
     let parallel = try estimate(length: 2_048, slots: 2)
@@ -56,12 +56,17 @@ final class DFlashMemoryTests: XCTestCase {
     expect(full.draftBytes) == 173_050_824
     expect(full.parallel) == 1
     expect(full.isLowerBound) == false
-    expect(full.promptSnapshotBytes) == nil
-    expect(full.historySnapshotBytes) == nil
+    // Text completions use the target without the draft's captured features.
+    let ordinary = try ChatMemoryEstimate.estimate(
+      metadata: target, modelBytes: full.modelBytes, contextLength: 2_048)
+    let prompt = try XCTUnwrap(ordinary.promptSnapshotBytes)
+    let history = try XCTUnwrap(ordinary.historySnapshotBytes)
+    expect(full.promptSnapshotBytes) == prompt
+    expect(full.historySnapshotBytes) == history
     expect(full.prefillBytes) > 2_048 * row
     expect(full.decodeBytes) >= 15 * 248_320 * 4
     expect(parallel.draftCacheBytes) == 2 * full.draftCacheBytes
-    let shared = full.modelBytes + full.draftBytes
+    let shared = full.modelBytes + full.draftBytes + prompt + history
     expect(parallel.totalBytes - shared) == 2 * (full.totalBytes - shared)
     let automatic = try estimate(length: nil)
     expect(automatic.contextLength) == 262_144
@@ -78,6 +83,8 @@ final class DFlashMemoryTests: XCTestCase {
   func testIncompatibleDraftMetadataFailsBeforeAdmission() throws {
     for (old, replacement) in [
       ("DFlashDraftModel", "DFlash2DraftModel"),
+      (#""dtype":"bfloat16""#, #""dtype":"bfloat16","hidden_act":"gelu""#),
+      (#""rope_type":"default""#, #""rope_type":"yarn""#),
       (#""hidden_size":1024"#, #""hidden_size":2048"#),
       (#""vocab_size":248320"#, #""vocab_size":248319"#),
       (#""num_target_layers":24"#, #""num_target_layers":25"#),
