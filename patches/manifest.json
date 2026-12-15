@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "e0aa726516560920ba1202fad62f8c07585c6f7b",
+        "expected_tree": "a73f021f55c245cabd1f0c7b8670b43240585766",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "864d060f084f996ffb9086bfa6b2d8010d0988f1",
+      "expected_tree": "5fcc02d8b4a3911849519f66a94a898836fd2d96",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -385,6 +385,11 @@
           "path": "mlx-swift-lm/0065-guided-permit.patch",
           "sha256": "d16bd7d9d86eb8632468c4c87e8c0c1ecd99b2743e2f4a87d6ffb4f11dd1dd4f",
           "expected_tree": "864d060f084f996ffb9086bfa6b2d8010d0988f1"
+        },
+        {
+          "path": "mlx-swift-lm/0066-ranked-choices.patch",
+          "sha256": "dc068e8c2f44d603637b632ed20f07e61bb5ebf257dd9cc7ed2cbfa20e28e1c4",
+          "expected_tree": "5fcc02d8b4a3911849519f66a94a898836fd2d96"
         }
       ],
       "profiles": []
@@ -399,12 +404,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "83a4c50fd619ef50b9caf8c003218a648c6e3759",
+        "expected_tree": "ad08e8ac1a35a0458ba47d788e14f5ad2f7a694b",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "7d6432142fb509d9756018020488a1d01563056d",
+      "expected_tree": "c2b52d146d2f14e6076574eb3bde3dd04879362f",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -730,6 +735,16 @@
           "path": "SwiftLM/0065-guided-suspension.patch",
           "sha256": "63fc9de21fedc7208ccfff45ce301453908aeed244ffa66bc29afac2ff5da38e",
           "expected_tree": "7d6432142fb509d9756018020488a1d01563056d"
+        },
+        {
+          "path": "SwiftLM/0066-top-logprobs.patch",
+          "sha256": "058b5a38c5e6691fc13bc42d783f1c4b159753d7e640650268e067427dbfd86f",
+          "expected_tree": "814f68e00ca12935011780c635b514a71383f354"
+        },
+        {
+          "path": "SwiftLM/0067-visible-logprobs.patch",
+          "sha256": "bfde62cd67374367612e5bfd9a9f10de84fb187c78c0272a5baef06a2d2a565f",
+          "expected_tree": "c2b52d146d2f14e6076574eb3bde3dd04879362f"
         }
       ],
       "profiles": []

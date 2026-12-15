@@ -1,0 +1,82 @@
+diff --git a/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift b/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift
+index 73972ee..7ac3bee 100644
+--- a/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift
++++ b/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift
+@@ -178,7 +178,7 @@ public enum TokenizerVocabExtractor {
+     /// `WhitespaceTokenBias` (in MLXLMCommon) inlines an identical helper so
+     /// the bias's whitespace classification agrees with what this extractor
+     /// reports as a token's "real bytes".
+-    static func tokenToBytes(_ token: String) -> [UInt8] {
++    public static func tokenToBytes(_ token: String) -> [UInt8] {
+         // SentencePiece byte-fallback: <0x00> through <0xFF>
+         if token.count == 6,
+             token.hasPrefix("<0x"),
+diff --git a/Libraries/MLXLMCommon/TokenLoopHandler.swift b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+index 070030c..84e25b3 100644
+--- a/Libraries/MLXLMCommon/TokenLoopHandler.swift
++++ b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+@@ -74,6 +74,9 @@ public struct TextTokenProgress: Sendable {
+     /// The target verifies an entire round before the decoder emits any of its text.
+     public var didVerifyMTPRound: (@Sendable (SpeculativeDecodingTelemetry) -> Void)?
+
++    /// Report each token's probabilities before the decoder buffers or emits its text.
++    public var didSampleLogProbabilities: (@Sendable (GenerateTokenLogProbabilities) -> Void)?
++
+     private var generated = 0
+     private var reasoning: ReasoningTokenCounter?
+     private let publish: @Sendable (Int, Int) -> Void
+@@ -139,7 +142,9 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+     ) -> TokenLoopDisposition {
+         textProgress?.record(token)
+         currentToken = token
+-        currentLogProbability = logProbabilities?.materialize().chosen.logProbability
++        let probabilities = logProbabilities?.materialize()
++        currentLogProbability = probabilities?.chosen.logProbability
++        if let probabilities { textProgress?.didSampleLogProbabilities?(probabilities) }
+         return process(token, emit: emit)
+     }
+
+diff --git a/Tests/MLXLMTests/TokenLoopHandlerTests.swift b/Tests/MLXLMTests/TokenLoopHandlerTests.swift
+index 4429112..5ab2f0f 100644
+--- a/Tests/MLXLMTests/TokenLoopHandlerTests.swift
++++ b/Tests/MLXLMTests/TokenLoopHandlerTests.swift
+@@ -172,6 +172,39 @@ final class TokenLoopHandlerTests: XCTestCase {
+         XCTAssertNil(extra)
+     }
+
++    func testRankedProbabilitiesPrecedeBufferedText() async {
++        let (reports, sink) = AsyncStream<[Int]>.makeStream()
++        var progress = TextTokenProgress { total, _ in sink.yield([total]) }
++        progress.didSampleLogProbabilities = { values in
++            sink.yield([values.chosen.token] + values.topLogProbabilities.map(\.token))
++        }
++        let tokenizer = ByteTokenizer()
++        var handler = TextToolTokenLoopHandler(
++            tokenizer: tokenizer, format: .json, textProgress: progress)
++        var chunks = [String]()
++        for token in tokenizer.encode(text: "é") {
++            var scores = [Float](repeating: -100, count: 256)
++            scores[65] = 2
++            scores[token] = 1
++            let values = DeferredTokenLogProbabilities(
++                logProbabilities: logSoftmax(MLXArray(scores, [1, 256])),
++                token: MLXArray([Int32(token)]), topK: 2)
++            _ = handler.onToken(token, logProbabilities: values) { event in
++                if case .chunk(let text, let id, let probability) = event {
++                    chunks.append(text)
++                    XCTAssertEqual(id, 0xA9)
++                    XCTAssertEqual(probability ?? .nan, -log1p(exp(Float(1))), accuracy: 1e-5)
++                }
++                return true
++            }
++        }
++        sink.finish()
++        var events = [[Int]]()
++        for await entry in reports { events.append(entry) }
++        XCTAssertEqual(chunks, ["é"])
++        XCTAssertEqual(events, [[0xC3, 65, 0xC3], [0xA9, 65, 0xA9], [2]])
++    }
++
+     func testCompositionPreservesTextAndToolCalls() async {
+         let text =
+             #"start<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>end"#
