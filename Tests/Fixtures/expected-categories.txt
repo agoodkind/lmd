@@ -53,6 +53,7 @@ NVMistralBiDirectionalModel
 BenchConfig
 BenchOrchestrator
 BrokerBenchBackend
+ClusterRebalance
 FanCoordinator
 LiveFanSMCController
 ModelCatalog

@@ -11,6 +11,68 @@ import SwiftLMRuntime
 import XCTest
 
 final class ClusterPipelineTests: XCTestCase {
+  func testExchangeReportsTheLastRankImmediatelyAndCompletesInStageOrder() throws {
+    var pipeline = try ClusterPipeline(ranks: 2, requests: 2)
+    let first = try XCTUnwrap(pipeline.next().first)
+    try pipeline.complete(first, finished: false)
+    let stages = try pipeline.next()
+    let operations: [@Sendable () throws -> ClusterPipeline.Stage] = stages.map { stage in
+      { stage }
+    }
+    var pending: [@Sendable () -> Void] = []
+    var replies: [ClusterPipeline.Stage] = []
+    try ClusterPipeline.exchange(
+      operations,
+      schedule: { operation in
+        pending.append(operation)
+        if pending.count == stages.count {
+          for run in pending.reversed() { run() }
+        }
+      },
+      receive: { index, reply in
+        expect(reply) == stages[index]
+        replies.append(reply)
+      })
+    expect(replies.map(\.rank)) == [1, 0]
+    for stage in stages {
+      try pipeline.complete(stage, finished: stage.rank == 1)
+    }
+    expect(try pipeline.next().map(\.request)) == [1]
+  }
+
+  func testExchangeRejectsABadPredictionBeforeWaitingForABlockedRank() throws {
+    var generation = try ClusterGeneration(
+      prompt: [0], maximum: 2, contextLength: 8, vocabularySize: 8, stopTokens: [])
+    let operations: [@Sendable () throws -> Int32] = [{ 1 }, { 8 }]
+    var blocked: (@Sendable () -> Void)?
+    expect(
+      try ClusterPipeline.exchange(
+        operations,
+        schedule: { operation in
+          if blocked == nil {
+            blocked = operation
+          } else {
+            operation()
+          }
+        },
+        receive: { _, token in try generation.accept(token) })
+    ).to(throwError())
+    blocked?()
+    expect(generation.generatedTokens).to(beEmpty())
+  }
+
+  func testSingleExchangeRunsInline() throws {
+    var value = 0
+    try ClusterPipeline.exchange(
+      [{ @Sendable in 17 }],
+      schedule: { operation in
+        fail("A single rank must run on the caller.")
+        operation()
+      },
+      receive: { _, reply in value = reply })
+    expect(value) == 17
+  }
+
   func testLaterRanksOverlapNewRequestsAndDrainAfterDifferentTokenCounts() throws {
     var pipeline = try ClusterPipeline(ranks: 3, requests: 2)
     let waves = [

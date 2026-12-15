@@ -92,6 +92,21 @@ final class ClusterTransportTests: XCTestCase {
     ).to(throwError())
   }
 
+  func testWorkerCountsTheBatchCommandOnceInDecodeTime() throws {
+    var transport = try probe([1, 1, 1, 9, 9, 9])
+    let worker = ClusterTransport.CodingTimes(
+      encodingMS: 5, stepDecodingMS: 4, commandDecodingMS: 3)
+    let transfer = ClusterTransport.Transfer(
+      encodingMS: 1 + 2 + worker.encodingMS, decodingMS: 6 + worker.decodingMS)
+    transport.record(prompt: false, transfer: transfer, overheadMS: 30)
+    expect(transport.decode.encodingMS) == 8
+    expect(transport.decode.decodingMS) == 13
+    expect(transport.decode.transferAndSchedulingMS) == 9
+    let single = ClusterTransport.CodingTimes(
+      encodingMS: 5, stepDecodingMS: 4, commandDecodingMS: 0)
+    expect(single.decodingMS) == 4
+  }
+
   func testPlacementSeparatesJSONWorkAndChannelTimeFromCompute() throws {
     let request = LayerPartitionRequest(
       peers: [.init(id: "one", availableBytes: 4), .init(id: "two", availableBytes: 4)],

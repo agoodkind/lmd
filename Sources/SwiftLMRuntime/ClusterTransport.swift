@@ -83,6 +83,16 @@ public struct ClusterTransport: Codable, Sendable {
   public private(set) var prompt = Transfer()
   public private(set) var decode = Transfer()
 
+  public struct CodingTimes: Codable, Sendable {
+    public let encodingMS: Double
+    public let decodingMS: Double
+
+    public init(encodingMS: Double, stepDecodingMS: Double, commandDecodingMS: Double) {
+      self.encodingMS = encodingMS
+      decodingMS = commandDecodingMS + stepDecodingMS
+    }
+  }
+
   public struct Transfer: Codable, Sendable {
     public private(set) var sentBytes = 0
     public private(set) var receivedBytes = 0

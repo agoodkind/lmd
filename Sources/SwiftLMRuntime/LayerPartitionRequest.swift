@@ -29,6 +29,7 @@ public struct LayerPartitionRequest: Codable, Sendable {
 
   public struct Plan: Encodable, Sendable {
     public let assignments: [Assignment]
+    public internal(set) var rebalance: ClusterRebalance?
   }
 
   public struct Assignment: Encodable, Sendable {
@@ -73,8 +74,14 @@ public struct LayerPartitionRequest: Codable, Sendable {
   /// Minimize peak memory use by default. Prior measurements select the smallest predicted
   /// peak decode time while keeping each peer within its memory budget.
   public func plan(using timings: [ClusterTiming]? = nil) throws -> Plan {
+    guard let timings else { return try plan(costs: nil) }
+    var profile = DecodeProfile()
+    try profile.add(timings, for: self)
+    return try plan(costs: profile.costs())
+  }
+
+  func plan(costs: [DecodeCost]?) throws -> Plan {
     try validate()
-    if let timings { try validate(timings) }
     let totals = cumulativeBytes()
     var peaks = [0: Usage(used: 0, budget: 1, predictedMS: nil)]
     var choices: [[Int: Assignment]] = []
@@ -96,7 +103,7 @@ public struct LayerPartitionRequest: Codable, Sendable {
           let usage = Usage(
             used: Int64(bytes),
             budget: peer.availableBytes,
-            predictedMS: timings?[index].predictedMS(layers: end - start)
+            predictedMS: costs?[index].predictedMS(layers: end - start)
           )
           let peak = usage.exceeds(previous) ? usage : previous
           if let existing = nextPeaks[end], !existing.exceeds(peak) { continue }
@@ -126,26 +133,6 @@ public struct LayerPartitionRequest: Codable, Sendable {
       "cluster.layers_assigned peers=\(peers.count, privacy: .public) layers=\(layerBytes.count, privacy: .public)"
     )
     return Plan(assignments: assignments.reversed())
-  }
-
-  private func validate(_ timings: [ClusterTiming]) throws {
-    let mismatch = PlanningError.invalid(
-      "Use timing data for the same peers, order and layer count.")
-    guard timings.count == peers.count else { throw mismatch }
-    var next = 0
-    for (timing, peer) in zip(timings, peers) {
-      guard timing.peer == peer.id, timing.startLayer == next, timing.endLayerExclusive > next,
-        timing.endLayerExclusive <= layerBytes.count
-      else { throw mismatch }
-      guard timing.decodeSteps > 0, timing.decodeComputeMS > 0, timing.decodeOverheadMS >= 0,
-        timing.predictedMS(layers: layerBytes.count).isFinite
-      else {
-        throw PlanningError.invalid(
-          "Rebalancing requires a run with at least one step after the prompt.")
-      }
-      next = timing.endLayerExclusive
-    }
-    guard next == layerBytes.count else { throw mismatch }
   }
 
   // Total bytes across Macs can exceed Int64 even when each assignment fits.

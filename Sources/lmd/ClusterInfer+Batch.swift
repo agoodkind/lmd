@@ -16,7 +16,7 @@ import SwiftLMRuntime
 private let log = AppLogger.logger(category: "ClusterBatch")
 
 extension ClusterInfer {
-  struct Peer {
+  struct Peer: Sendable {
     let channel: ClusterChannel
     var timing: ClusterTiming
 
@@ -35,15 +35,7 @@ extension ClusterInfer {
       let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
       var transfer: ClusterTransport.Transfer?
       if timing.transport != nil {
-        guard let worker = try channel.receive(ClusterWorker.CodingTimes.self) else {
-          throw ValidationError("Worker \(timing.peer) did not return JSON timings.")
-        }
-        transfer = ClusterTransport.Transfer(
-          sentBytes: sent.bytes,
-          receivedBytes: received.bytes,
-          encodingMS: sent.elapsedMS + worker.encodingMS,
-          decodingMS: received.elapsedMS + worker.decodingMS
-        )
+        transfer = try channel.transfer(sent: sent, received: received)
       }
       timing.record(
         prompt: prompt,
@@ -113,13 +105,11 @@ extension ClusterInfer {
     }
   }
 
-  private struct Pending {
-    let stage: ClusterPipeline.Stage
-    let start: ContinuousClock.Instant
-    let sent: ClusterChannel.Coding
-  }
+  private typealias Exchange = @Sendable () throws -> (peer: Peer, payload: LlamaPartition.Payload)
 
-  func runBatches(peers: [Peer], info: ClusterWorker.Ready, pool: ClusterWorkerPool) throws {
+  func runBatches(
+    peers: [Peer], info: ClusterWorker.Ready, pool: ClusterWorkerPool, rebalance: ClusterRebalance?
+  ) throws {
     let context = clusterContextLength ?? info.contextLength
     guard (1...info.contextLength).contains(context),
       stopToken.allSatisfy({ $0 >= 0 && $0 < info.vocabularySize })
@@ -140,7 +130,8 @@ extension ClusterInfer {
         let end = min(start + width, prompts.count)
         let group = try evaluateGroup(prompts[start..<end], peers: peers, info: info)
         for request in group {
-          let result = try request.finish(retain: request.id == prompts.count - 1)
+          var result = try request.finish(retain: request.id == prompts.count - 1)
+          result.rebalance = rebalance
           try append(result, to: &output, first: request.id == 0)
         }
       }
@@ -212,8 +203,8 @@ extension ClusterInfer {
       for request in requests where !request.finished {
         try Task.checkCancellation()
         let command = ClusterWorker.Command.step(id: request.id, prefill: request.prefill)
-        for peer in request.peers { try peer.channel.send(command) }
-        let output = try evaluateRing(&request.peers, generation: request.generation)
+        let output = try evaluateRing(
+          &request.peers, generation: request.generation, command: command)
         try request.accept(output)
       }
     }
@@ -225,35 +216,40 @@ extension ClusterInfer {
       try Task.checkCancellation()
       let stages = try pipeline.next()
       guard !stages.isEmpty else { return }
-      // Start independent ranks before waiting for any reply.
-      let pending = try stages.map { try send($0, request: requests[$0.request]) }
-      for operation in pending {
-        let stage = operation.stage
+      let operations = stages.map { exchange($0, request: requests[$0.request]) }
+      try ClusterPipeline.exchange(operations) { index, reply in
+        let stage = stages[index]
         let request = requests[stage.request]
-        let result = try request.peers[stage.rank].receive(
-          start: operation.start, sent: operation.sent, prompt: request.prefill)
+        request.peers[stage.rank] = reply.peer
         if stage.rank == ranks - 1 {
-          try request.accept(result)
+          try request.accept(reply.payload)
         } else {
-          request.payload = result
+          guard case .activations = reply.payload else {
+            throw ValidationError("An intermediate worker must return activations.")
+          }
+          request.payload = reply.payload
         }
-        try pipeline.complete(stage, finished: request.finished)
+      }
+      for stage in stages {
+        try pipeline.complete(stage, finished: requests[stage.request].finished)
       }
     }
   }
 
-  private func send(_ stage: ClusterPipeline.Stage, request: Request) throws -> Pending {
-    let channel = request.peers[stage.rank].channel
-    let start = ContinuousClock.now
-    let header = try channel.send(
-      ClusterWorker.Command.step(id: request.id, prefill: request.prefill))
-    let body = try channel.send(
-      ClusterWorker.Step(
-        input: request.payload,
-        position: request.generation.position,
-        returnLogits: request.singleStep))
-    let sent = ClusterChannel.Coding(
-      bytes: header.bytes + body.bytes, elapsedMS: header.elapsedMS + body.elapsedMS)
-    return Pending(stage: stage, start: start, sent: sent)
+  private func exchange(_ stage: ClusterPipeline.Stage, request: Request) -> Exchange {
+    let target = request.peers[stage.rank]
+    let prefill = request.prefill
+    let command = ClusterWorker.Command.step(id: request.id, prefill: prefill)
+    let step = ClusterWorker.Step(
+      input: request.payload,
+      position: request.generation.position,
+      returnLogits: request.singleStep)
+    return {
+      var peer = target
+      let start = ContinuousClock.now
+      let sent = try peer.channel.sendStep(step, command: command)
+      let payload = try peer.receive(start: start, sent: sent, prompt: prefill)
+      return (peer, payload)
+    }
   }
 }

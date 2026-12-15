@@ -32,8 +32,8 @@ struct ClusterInfer: AsyncParsableCommand {
       Reserve memory for the attention cache, activations and the operating system.
 
       With --ring, at least two local workers exchange activation tensors over
-      loopback TCP. Overhead measures MLX send time. Each rank reports its
-      connection time and the bytes it sent, including precision headers.
+      loopback TCP. Each rank reports send time and receive wait separately.
+      Receive wait includes earlier ranks' work. Byte counts include precision headers.
 
       With --local-decode, peers process the prompt and predict the first token.
       If generation continues, a local worker restores their attention caches.
@@ -43,6 +43,8 @@ struct ClusterInfer: AsyncParsableCommand {
       frames before inference. The report gives median round-trip times in ms
       and payload throughput in Mbps. Prompt and decode totals separate JSON
       encoding and decoding at both ends from worker compute and transfer time.
+      With --ring, the echo probes measure the coordinator channel. Inspect
+      ringPrompt and ringDecode for activation transfers between ranks.
 
       Example
       lmd cluster infer peers.json --model /Models/TinyLlama --max-tokens 16 --ssh studio 1 42
@@ -97,15 +99,11 @@ struct ClusterInfer: AsyncParsableCommand {
   @Option(help: "Also stop on this token ID. Repeat to specify more IDs.")
   var stopToken: [Int32] = []
 
-  @Option(help: "Use decode timings from a previous infer result to balance worker times.")
+  @Option(help: "Balance worker times using an infer result or a file of batch results.")
   var rebalanceFrom: String?
 
   @Argument(help: "Provide the prompt as integer token IDs.")
   var tokens: [Int32] = []
-
-  private struct Previous: Decodable {
-    let timings: [ClusterTiming]
-  }
 
   struct Result: Encodable {
     let nextToken: Int32?
@@ -118,6 +116,7 @@ struct ClusterInfer: AsyncParsableCommand {
     let transferredCacheBytes: Int64?
     let cacheTransferMS: Double?
     var cachedTokens: Int?
+    var rebalance: ClusterRebalance?
   }
 
   func run() async throws {
@@ -162,8 +161,8 @@ struct ClusterInfer: AsyncParsableCommand {
     let result: Result?
     do {
       if ring {
-        guard ssh.isEmpty, !measureTransport else {
-          throw ValidationError("Use --ring with local peers and omit --measure-transport.")
+        guard ssh.isEmpty else {
+          throw ValidationError("Use --ring with local peers.")
         }
         result = try ClusterRing.withHostfile(size: plan.assignments.count) { hostfile in
           try execute(plan, using: pool, hostfile: hostfile)
@@ -211,22 +210,9 @@ struct ClusterInfer: AsyncParsableCommand {
     }
     let data = try Data(contentsOf: URL(fileURLWithPath: input))
     let request = try JSONDecoder().decode(LayerPartitionRequest.self, from: data)
-    var timings: [ClusterTiming]?
-    if let rebalanceFrom {
-      let previous = try Data(contentsOf: URL(fileURLWithPath: rebalanceFrom))
-      let samples = try JSONDecoder().decode(Previous.self, from: previous).timings
-      for sample in samples {
-        guard (sample.ringSetupMS != nil) == ring else {
-          throw ValidationError("Use the same TCP Ring setting when rebalancing.")
-        }
-        if let path = sample.transport?.path, (path == .ssh) != ssh.contains(sample.peer) {
-          throw ValidationError(
-            "Use the same local or SSH worker for \(sample.peer) when rebalancing.")
-        }
-      }
-      timings = samples
-    }
-    return try request.plan(using: timings)
+    guard let rebalanceFrom else { return try request.plan() }
+    let previous = try Data(contentsOf: URL(fileURLWithPath: rebalanceFrom), options: .mappedIfSafe)
+    return try request.rebalanced(using: previous, ring: ring, sshPeers: Set(ssh))
   }
 
   private func remoteArguments(for plan: LayerPartitionRequest.Plan) throws -> [String: [String]] {
@@ -293,7 +279,8 @@ struct ClusterInfer: AsyncParsableCommand {
       let setup = (ContinuousClock.now - start) / .milliseconds(1)
       let link =
         measureTransport ? try channel.measure(path: arguments == nil ? .local : .ssh) : nil
-      let timing = ClusterTiming(assignment: assignment, setupMS: setup, transport: link)
+      var timing = ClusterTiming(assignment: assignment, setupMS: setup, transport: link)
+      timing.workerPath = arguments == nil ? .local : .ssh
       peers.append(Peer(channel: channel, timing: timing))
     }
     guard let modelInfo else { throw ValidationError("At least one worker must start.") }
@@ -304,10 +291,12 @@ struct ClusterInfer: AsyncParsableCommand {
     }
     if ring { try connectRing(&peers, pool: pool) }
     if batch {
-      try runBatches(peers: peers, info: modelInfo, pool: pool)
+      try runBatches(peers: peers, info: modelInfo, pool: pool, rebalance: plan.rebalance)
       return nil
     }
-    return try decode(peers: peers, info: modelInfo, pool: pool)
+    var result = try decode(peers: peers, info: modelInfo, pool: pool)
+    result.rebalance = plan.rebalance
+    return result
   }
 
 }
@@ -330,34 +319,58 @@ extension ClusterInfer {
     }
   }
 
-  func evaluateRing(_ peers: inout [Peer], generation: ClusterGeneration) throws
-    -> LlamaPartition.Payload
-  {
-    for (index, peer) in peers.enumerated() {
-      try peer.channel.send(
-        ClusterRingLink.Step(
-          position: generation.position,
-          length: generation.input.count,
-          tokens: index == 0 ? generation.input : nil,
-          returnLogits: !clusterHost && maxTokens == 1))
+  private typealias RingRead = @Sendable () throws -> (ClusterTiming, LlamaPartition.Payload?)
+
+  func evaluateRing(
+    _ peers: inout [Peer], generation: ClusterGeneration, command: ClusterWorker.Command? = nil
+  ) throws -> LlamaPartition.Payload {
+    let prompt = generation.generatedTokens.isEmpty
+    // Start every rank before waiting for a neighbor to send its activation.
+    let reads: [RingRead] = try peers.enumerated().map { index, peer in
+      let step = ClusterRingLink.Step(
+        position: generation.position,
+        length: generation.input.count,
+        tokens: index == 0 ? generation.input : nil,
+        returnLogits: !clusterHost && maxTokens == 1)
+      let start = ContinuousClock.now
+      let sent = try peer.channel.sendStep(step, command: command)
+      return { try Self.readRing(peer, start: start, sent: sent, prompt: prompt) }
     }
-    for index in peers.indices {
-      guard let reply = try peers[index].channel.receive(ClusterRingLink.Reply.self) else {
-        throw ValidationError("TCP Ring rank \(index) disconnected during inference.")
-      }
-      peers[index].timing.recordRing(
-        prompt: generation.generatedTokens.isEmpty,
-        computeMS: reply.computeMS,
-        sendMS: reply.sendMS,
-        sentBytes: reply.sentBytes)
-      if let output = reply.output {
-        guard index == peers.count - 1 else {
-          throw ValidationError("Only the final rank can return a prediction.")
-        }
-        return output
+    var prediction: LlamaPartition.Payload?
+    try ClusterPipeline.exchange(reads) { index, result in
+      peers[index].timing = result.0
+      if index == peers.count - 1 {
+        prediction = result.1
+      } else if result.1 != nil {
+        throw ValidationError("Only the final rank can return a prediction.")
       }
     }
-    throw ValidationError("The final TCP Ring rank did not return a prediction.")
+    guard let prediction else {
+      throw ValidationError("The final TCP Ring rank did not return a prediction.")
+    }
+    return prediction
+  }
+
+  private static func readRing(
+    _ peer: Peer, start: ContinuousClock.Instant, sent: ClusterChannel.Coding, prompt: Bool
+  ) throws -> (ClusterTiming, LlamaPartition.Payload?) {
+    guard let (reply, coding) = try peer.channel.receiveTimed(ClusterRingLink.Reply.self) else {
+      throw ValidationError("TCP Ring worker \(peer.timing.peer) disconnected during inference.")
+    }
+    let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
+    var timing = peer.timing
+    let transfer = try timing.transport.map { _ in
+      try peer.channel.transfer(sent: sent, received: coding)
+    }
+    timing.recordRing(
+      prompt: prompt,
+      computeMS: reply.computeMS,
+      sendMS: reply.sendMS,
+      sentBytes: reply.sentBytes,
+      receiveWaitMS: reply.receiveWaitMS,
+      receivedBytes: reply.receivedBytes,
+      control: transfer.map { ($0, elapsed) })
+    return (timing, reply.output)
   }
 
   private struct LocalDecoder {
@@ -395,8 +408,9 @@ extension ClusterInfer {
     }
     let setup = (ContinuousClock.now - start) / .milliseconds(1)
     let transport = measureTransport ? try channel.measure(path: .local) : nil
-    let timing = ClusterTiming(
+    var timing = ClusterTiming(
       peer: "local-decode", layers: layers, setupMS: setup, transport: transport)
+    timing.workerPath = .local
     let transfer = ContinuousClock.now
     for peer in peers {
       let range = peer.timing.startLayer..<peer.timing.endLayerExclusive

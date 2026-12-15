@@ -34,6 +34,25 @@ struct ClusterChannel {
     return Coding(bytes: data.count, elapsedMS: elapsed)
   }
 
+  func sendStep(_ step: some Encodable, command: ClusterWorker.Command?) throws -> Coding {
+    let header = try command.map { try send($0) }
+    let body = try send(step)
+    return Coding(
+      bytes: (header?.bytes ?? 0) + body.bytes,
+      elapsedMS: (header?.elapsedMS ?? 0) + body.elapsedMS)
+  }
+
+  func transfer(sent: Coding, received: Coding) throws -> ClusterTransport.Transfer {
+    guard let worker = try receive(ClusterWorker.CodingTimes.self) else {
+      throw ValidationError("The cluster worker did not return JSON timings.")
+    }
+    return ClusterTransport.Transfer(
+      sentBytes: sent.bytes,
+      receivedBytes: received.bytes,
+      encodingMS: sent.elapsedMS + worker.encodingMS,
+      decodingMS: received.elapsedMS + worker.decodingMS)
+  }
+
   func sendFrame(_ data: Data) throws {
     let prefix = try ClusterFrame.prefix(for: data.count)
     try output.write(contentsOf: prefix)

@@ -32,6 +32,8 @@ struct ClusterRingLink {
     let computeMS: Double
     let sendMS: Double
     let sentBytes: Int
+    let receiveWaitMS: Double
+    let receivedBytes: Int
   }
 
   private let rank: Rank
@@ -49,20 +51,29 @@ struct ClusterRingLink {
     log.info("cluster.ring_joined rank=\(rank.index, privacy: .public)")
   }
 
-  func evaluate(_ operation: LlamaPartition.WorkerStep, channel: ClusterChannel) throws -> Bool {
-    guard let step = try channel.receive(Step.self) else { return false }
+  func evaluate(
+    _ operation: LlamaPartition.WorkerStep,
+    channel: ClusterChannel,
+    measured: Bool,
+    commandDecodingMS: Double
+  ) throws -> Bool {
+    guard let (step, coding) = try channel.receiveTimed(Step.self) else { return false }
     var start = ContinuousClock.now
     var sentBytes = 0
     var sendMS = 0.0
+    var receivedBytes = 0
+    var receiveWaitMS = 0.0
     let scores = try operation.forward(
       tokens: step.tokens,
       length: step.length,
       position: step.position,
       receive: { shape in
-        let input = try receive(shape)
-        // Downstream ranks wait for every earlier partition before they can compute.
+        let waiting = ContinuousClock.now
+        let incoming = try receive(shape)
         start = .now
-        return input
+        receiveWaitMS = (start - waiting) / .milliseconds(1)
+        receivedBytes = incoming.bytes
+        return incoming.input
       },
       send: { output in
         let sending = ContinuousClock.now
@@ -74,8 +85,21 @@ struct ClusterRingLink {
       return .tokens([try ClusterWorker.bestToken(logits)])
     }
     let computeMS = (ContinuousClock.now - start) / .milliseconds(1) - sendMS
-    try channel.send(
-      Reply(output: output, computeMS: computeMS, sendMS: sendMS, sentBytes: sentBytes))
+    let sent = try channel.send(
+      Reply(
+        output: output,
+        computeMS: computeMS,
+        sendMS: sendMS,
+        sentBytes: sentBytes,
+        receiveWaitMS: receiveWaitMS,
+        receivedBytes: receivedBytes))
+    if measured {
+      try channel.send(
+        ClusterWorker.CodingTimes(
+          encodingMS: sent.elapsedMS,
+          stepDecodingMS: coding.elapsedMS,
+          commandDecodingMS: commandDecodingMS))
+    }
     return true
   }
 
@@ -93,14 +117,15 @@ struct ClusterRingLink {
     return count
   }
 
-  private func receive(_ shape: [Int]) throws -> MLXArray {
+  private func receive(_ shape: [Int]) throws -> (input: MLXArray, bytes: Int) {
     guard rank.index > 0 else { throw ValidationError("Rank zero requires token IDs.") }
     let header = try read([1], dtype: .int32)
     let index = Int(header.item(Int32.self))
     guard Self.precisions.indices.contains(index) else {
       throw ValidationError("Unsupported TCP Ring activation precision.")
     }
-    return try read(shape, dtype: Self.precisions[index])
+    let input = try read(shape, dtype: Self.precisions[index])
+    return (input, header.nbytes + input.nbytes)
   }
 
   private func read(_ shape: [Int], dtype: DType) throws -> MLXArray {

@@ -7,6 +7,8 @@
 //
 
 import AppLogger
+import Dispatch
+import Synchronization
 
 private let log = AppLogger.logger(category: "ClusterPipeline")
 
@@ -59,6 +61,37 @@ public struct ClusterPipeline: Sendable {
     outstanding = wave[...]
     log.debug("cluster.wave_started stages=\(wave.count, privacy: .public)")
     return wave
+  }
+
+  /// Handle each reply on the calling thread as soon as its worker finishes.
+  /// Complete the stages in rank order after every reply passes validation.
+  @preconcurrency
+  public static func exchange<Reply: Sendable>(
+    _ operations: [@Sendable () throws -> Reply],
+    schedule: (@escaping @Sendable () -> Void) -> Void = { operation in
+      DispatchQueue.global().async(execute: operation)
+    },
+    receive: (Int, Reply) throws -> Void
+  ) throws {
+    guard operations.count > 1 else {
+      if let operation = operations.first { try receive(0, operation()) }
+      return
+    }
+    let completed = Mutex<[(Int, Result<Reply, Error>)]>([])
+    let replyAvailable = DispatchSemaphore(value: 0)
+    for (index, operation) in operations.enumerated() {
+      schedule {
+        let result = Result { try operation() }
+        completed.withLock { $0.append((index, result)) }
+        replyAvailable.signal()
+      }
+    }
+    for offset in operations.indices {
+      replyAvailable.wait()
+      // The coordinator stops workers on other channels as soon as an exchange throws.
+      let (index, result) = completed.withLock { $0[offset] }
+      try receive(index, result.get())
+    }
   }
 
   public mutating func complete(_ stage: Stage, finished: Bool) throws {

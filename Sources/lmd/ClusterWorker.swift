@@ -77,10 +77,7 @@ struct ClusterWorker: ParsableCommand {
     let computeMS: Double
   }
 
-  struct CodingTimes: Codable {
-    let encodingMS: Double
-    let decodingMS: Double
-  }
+  typealias CodingTimes = ClusterTransport.CodingTimes
 
   func run() throws {
     let signposter = AppLogger.signposter()
@@ -137,13 +134,20 @@ struct ClusterWorker: ParsableCommand {
     link: ClusterRingLink?
   ) throws {
     let sessions = LlamaPartition.Sessions(rank: rank)
-    while let command = try channel.receive(Command.self) {
+    while let (command, coding) = try channel.receiveTimed(Command.self) {
       switch command {
       case let .begin(id, tokens):
         try channel.send(sessions.begin(id: id, tokens: tokens))
       case let .step(id, prefill):
         let operation = try sessions.step(id: id, prefill: prefill)
-        guard try evaluate(operation, channel: channel, measured: measured, link: link) else {
+        guard
+          try evaluate(
+            operation,
+            channel: channel,
+            measured: measured,
+            link: link,
+            commandDecodingMS: coding.elapsedMS)
+        else {
           throw ValidationError("Supply a worker step after the step command.")
         }
       case let .finish(id, retain):
@@ -157,9 +161,13 @@ struct ClusterWorker: ParsableCommand {
     _ operation: LlamaPartition.WorkerStep,
     channel: ClusterChannel,
     measured: Bool,
-    link: ClusterRingLink?
+    link: ClusterRingLink?,
+    commandDecodingMS: Double = 0
   ) throws -> Bool {
-    if let link { return try link.evaluate(operation, channel: channel) }
+    if let link {
+      return try link.evaluate(
+        operation, channel: channel, measured: measured, commandDecodingMS: commandDecodingMS)
+    }
     guard let (step, received) = try channel.receiveTimed(Step.self) else { return false }
     let start = ContinuousClock.now
     let result = try operation.forward(step.input, position: step.position)
@@ -172,7 +180,11 @@ struct ClusterWorker: ParsableCommand {
     let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
     let sent = try channel.send(Reply(output: output, computeMS: elapsed))
     if measured {
-      try channel.send(CodingTimes(encodingMS: sent.elapsedMS, decodingMS: received.elapsedMS))
+      try channel.send(
+        CodingTimes(
+          encodingMS: sent.elapsedMS,
+          stepDecodingMS: received.elapsedMS,
+          commandDecodingMS: commandDecodingMS))
     }
     return true
   }
