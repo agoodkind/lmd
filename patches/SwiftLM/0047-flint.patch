@@ -1,0 +1,512 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -49,7 +49,19 @@
+     /// Carried purely so template diagnostics can name the offending checkpoint; the
+     /// on-disk directory is a snapshot hash and means nothing to the person reading it.
+     let modelId: String
+-    init(modelId: String = "this model") { self.modelId = modelId }
++    let flint: Bool
++
++    init(modelId: String = "this model", flint: Bool = false) {
++        self.modelId = modelId
++        self.flint = flint
++    }
++
++    func compatibleTemplate(_ source: String) -> String {
++        let template = QwenChatTemplate.compatible(source)
++        guard flint else { return template }
++        // Swift Jinja drops the backslash on hexadecimal escapes. Flint strips a literal NUL.
++        return template.replacingOccurrences(of: #""\x00""#, with: "\"\u{0}\"")
++    }
+
+     func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+         let tokenizerDirectory = Self.tokenizerDirectory(in: directory)
+@@ -59,8 +71,11 @@
+         guard var config = try await files.tokenizerConfig else {
+             throw Tokenizers.TokenizerError.missingConfig
+         }
+-        if let template = config.chatTemplate.string(), var fields = config.dictionary() {
+-            let compatible = QwenChatTemplate.compatible(template)
++        if flint, config.chatTemplate.string()?.isEmpty != false {
++            throw ValidationError("Load the Flint checkpoint with its chat template.")
++        }
++        if let template = config.chatTemplate.string(), var fields = config.dictionary() {
++            let compatible = compatibleTemplate(template)
+             if compatible != template {
+                 fields["chat_template"] = .init(compatible)
+                 config = Config(fields)
+@@ -647,11 +662,11 @@
+     @Option(name: .long, help: "Context window size (KV cache). When set, uses sliding window cache")
+     var ctxSize: Int?
+
+-    @Option(name: .long, help: "Default sampling temperature (0.6, or 0 for GLM-OCR, dots.ocr and DeepSeek-OCR)")
+-    var temp: Float?
+-
+-    @Option(name: .long, help: "Default top-p nucleus sampling (overridable per-request)")
+-    var topP: Float = 1.0
++    @Option(name: .long, help: "Default temperature (1 for Flint, 0 for OCR, 0.6 otherwise)")
++    var temp: Float?
++
++    @Option(name: .long, help: "Default top-p nucleus sampling (0.95 for Flint, 1 otherwise)")
++    var topP: Float?
+
+     @Option(name: .long, help: "Default top-k sampling (overridable per-request)")
+     var topK: Int?
+@@ -1365,7 +1380,7 @@
+             print("[SwiftLM] Loading LLM (large language model)...")
+             container = try await LLMModelFactory.shared.loadContainer(
+                 from: downloader,
+-                using: TransformersTokenizerLoader(modelId: resolvedModelId),
++                using: TransformersTokenizerLoader(modelId: resolvedModelId, flint: architecture.modelType == "flint"),
+                 configuration: modelConfig
+             ) { progress in
+                 tracker.printProgress(progress)
+@@ -1859,6 +1874,18 @@
+     }
+
+     func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
++        if architecture.modelType == "flint" {
++            guard !vision, !audio, !streamExperts, !preemption, !mtp, !dflash, draftModel == nil,
++                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil else {
++                throw ValidationError("Use ordinary MLX text generation for Flint.")
++            }
++            guard !turboKV, attentionFormat == nil, activeKVDiskMB == nil,
++                  stateFormat == .fp32, recurrentSnapshot == .exact else {
++                throw ValidationError("Flint supports native KV and affine KV on full-attention layers.")
++            }
++            if let ctxSize, ctxSize <= 0 { throw ValidationError("Set a positive --ctx-size for Flint.") }
++            return false
++        }
+         if architecture.modelType == "glm4v_moe" || (architecture.modelType == "glm4v" && !architecture.isGlm4V) {
+             throw ValidationError("Select a dense Glm4vForConditionalGeneration image checkpoint.")
+         }
+@@ -1999,9 +2026,21 @@
+         target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
+         deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil
+     ) async -> ServerConfig {
+-        let visionLimit = deepseekOCRLimit ?? glm4vLimit
+-        let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
+-        switch modelType {
++        let flint = modelType == "flint"
++        let generation: GenerationConfigFile?
++        let modelLimit: Int?
++        if flint, let target {
++            generation = await target.configuration.generationConfig
++            modelLimit = await target.perform { context in
++                (context.model as? FlintModel)?.configuration.maxPositionEmbeddings
++            }
++        } else {
++            generation = nil
++            modelLimit = deepseekOCRLimit ?? glm4vLimit
++        }
++        let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
++        switch modelType {
++        case "flint": defaults = (2048, generation?.temperature ?? 1, generation?.repetitionPenalty)
+         case "glm_ocr": defaults = (4096, 0, 1.1)
+         case "dots_ocr": defaults = (8192, 0, nil)
+         case _ where deepseekOCRLimit != nil: defaults = (8192, 0, nil)
+@@ -2016,13 +2055,13 @@
+         return ServerConfig(
+             modelId: model,
+             maxTokens: self.maxTokens ?? defaults.maxTokens,
+-            ctxSize: visionLimit.map { min($0, self.ctxSize ?? $0) } ?? sparse?.targetLimit ?? self.ctxSize,
+-            temp: self.temp ?? defaults.temperature,
+-            topP: self.topP,
+-            topK: self.topK,
+-            minP: self.minP,
+-            repeatPenalty: self.repeatPenalty ?? defaults.repeatPenalty,
+-            thinking: self.thinking,
++            ctxSize: modelLimit.map { min($0, self.ctxSize ?? $0) } ?? sparse?.targetLimit ?? self.ctxSize,
++            temp: self.temp ?? defaults.temperature,
++            topP: self.topP ?? generation?.topP ?? (flint ? 0.95 : 1),
++            topK: self.topK ?? generation?.topK ?? (flint ? 20 : nil),
++            minP: self.minP ?? generation?.minP,
++            repeatPenalty: self.repeatPenalty ?? defaults.repeatPenalty,
++            thinking: flint || self.thinking,
+             thinkingBudget: self.thinkingBudget,
+             maxPromptTokens: self.maxPromptTokens,
+             promptCacheEntries: self.promptCacheEntries,
+@@ -2030,6 +2069,7 @@
+             isVision: loadedAsVision,
+             deepseekOCR: deepseekOCRLimit != nil,
+             glm4v: glm4vLimit != nil,
++            flint: flint,
+             prefillSize: self.prefillSize,
+             turboKV: self.turboKV,
+             turboKVPrecision: self.turboKVBits ?? .three,
+@@ -2313,6 +2353,7 @@
+     let isVision: Bool
+     var deepseekOCR = false
+     var glm4v = false
++    var flint = false
+     var fullVisionContext: Bool { deepseekOCR || glm4v }
+     let prefillSize: Int
+     let turboKV: Bool
+@@ -2333,6 +2374,6 @@
+     // Qwen4 indexes every past key. Enforce the context limit before generation
+     // without asking MLX to replace either attention cache with a rotating window.
+     var rotatingCapacity: Int? {
+-        if fullVisionContext { return nil }
++        if fullVisionContext || flint { return nil }
+         return indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
+     }
+@@ -3748,6 +3789,7 @@
+         chatReq = generate ? decoded.applyingKVDefault(config) : decoded
+         try chatReq.validateSampling(generation: generate)
+         if generate { try chatReq.validateAttentionFormat(config) }
++        if config.flint { try chatReq.validateFlintText() }
+         if config.fullVisionContext, chatReq.kvBits != nil {
+             throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
+         }
+@@ -3784,7 +3826,7 @@
+                 codingPath: [ChatCompletionRequest.CodingKeys.messages],
+                 debugDescription: "Load the GGUF with a matching vision projector before sending images."))
+         }
+-        try await validateKVCompression(chatReq.kvBits, container: container, contextLength: config.ctxSize)
++        try await validateKVCompression(chatReq.kvBits, container: container, contextLength: config.flint ? nil : config.ctxSize)
+     } catch let error as DecodingError {
+         return invalidRequestResponse(error)
+     }
+@@ -3798,9 +3840,10 @@
+     do {
+         guided = try await GuidedChat.prepare(
+             chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
+-            contextLimit: config.attentionFormat == nil && !config.fullVisionContext ? config.ctxSize : nil,
+-            speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
+-            turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
++            contextLimit: config.attentionFormat == nil && !config.fullVisionContext && !config.flint ? config.ctxSize : nil,
++            speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
++            turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat,
++            samplingDefaults: config.flint ? config : nil)
+     } catch let error as DecodingError {
+         return invalidRequestResponse(error)
+     }
+@@ -3813,12 +3856,10 @@
+         return Response(status: .badRequest, headers: jsonHeaders(),
+                         body: .init(byteBuffer: ByteBuffer(string: errorJSON(reason))))
+     }
+-    let topP = chatReq.topP.map(Float.init) ?? config.topP
+-    let topK = max(0, chatReq.topK ?? config.topK ?? 50)
+-    let minP = chatReq.minP.map(Float.init) ?? config.minP ?? 0.0
+-    let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
+-    let stopSequences = chatReq.stop?.values ?? []
+-    let modelStops = chatReq.ignoreEOS == true || config.glm4v ? [] : implicitStops
++    let (topP, topK, minP) = chatReq.samplingFilters(in: config)
++    let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
++    let stopSequences = chatReq.stop?.values ?? []
++    let modelStops = chatReq.ignoreEOS == true || config.glm4v || config.flint ? [] : implicitStops
+     let includeUsage = chatReq.streamOptions?.includeUsage ?? false
+
+     // ── chat_template_kwargs cannot replace what the server hands the template itself ──
+@@ -3921,8 +3962,14 @@
+        await container.configuration.toolCallFormat == .gemma4 {
+         enableThinking = true
+     }
+-    let userInput = UserInput(chat: chatMessages, tools: toolSpecs,
+-                              additionalContext: reasoning.context(enabled: enableThinking))
++    let templateContext = reasoning.context(enabled: enableThinking)
++    let userInput: UserInput
++    if config.flint {
++        userInput = UserInput(
++            messages: chatReq.flintMessages(chatMessages), tools: toolSpecs, additionalContext: templateContext)
++    } else {
++        userInput = UserInput(chat: chatMessages, tools: toolSpecs, additionalContext: templateContext)
++    }
+     let lmInput: LMInput
+     do {
+         lmInput = try await stats.preparing(slot) {
+@@ -3974,7 +4021,7 @@
+     }
+     generateParams.maxTokens = tokenLimit
+     if var guided {
+-        if config.attentionFormat != nil || config.fullVisionContext { guided.maximum = tokenLimit }
++        if config.attentionFormat != nil || config.fullVisionContext || config.flint { guided.maximum = tokenLimit }
+         let response = GuidedChatResponse(
+             generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
+             model: config.modelId, slot: slot, stats: stats, started: genStart,
+@@ -6183,7 +6230,7 @@
+         preparation = try await config.sparse?.reservePreparation()
+         try await compReq.validateNormalizedGreedy(config: config, container: container)
+         suppressed = try await compReq.suppression(in: container)
+-        try await validateKVCompression(compReq.kvBits, container: container, contextLength: config.ctxSize)
++        try await validateKVCompression(compReq.kvBits, container: container, contextLength: config.flint ? nil : config.ctxSize)
+     } catch let error as DecodingError {
+         return invalidRequestResponse(error)
+     }
+@@ -6191,8 +6238,6 @@
+     let emitPrefillProgress = prefillProgressEnabled(in: request)
+
+     let (requestedTokens, temperature, repeatPenalty) = compReq.generationSettings(in: config)
+-    let topP = compReq.topP.map(Float.init) ?? config.topP
+-    let topK = max(0, compReq.topK ?? config.topK ?? 50)
+-    let minP = compReq.minP.map(Float.init) ?? config.minP ?? 0.0
++    let (topP, topK, minP) = compReq.samplingFilters(in: config)
+     let stopSequences = compReq.stop?.values ?? []
+     let includeUsage = compReq.streamOptions?.includeUsage ?? false
+@@ -7079,7 +7124,7 @@
+         return .reject(rejection)
+     }
+     guard config.mtp || dflash || config.streamExperts || config.indexedAttention || config.fullVisionContext
+-            || config.sparse != nil || config.attentionFormat != nil || config.activeDisk != nil,
++            || config.sparse != nil || config.attentionFormat != nil || config.activeDisk != nil || config.flint,
+           let capacity = config.ctxSize else {
+         return .allow(requested)
+     }
+@@ -7603,6 +7648,31 @@
+
+     }
+
++    func validateFlintText() throws {
++        for message in messages {
++            if case .invalid = message.content {
++                throw ChatConstraint.invalid(.messages, "Provide text content for Flint.")
++            }
++            if case .parts(let parts) = message.content,
++               !parts.allSatisfy({ $0.type == "text" && $0.validImageOrText }) {
++                throw ChatConstraint.invalid(.messages, "Flint supports text input only.")
++            }
++        }
++    }
++
++    func flintMessages(_ chat: [Chat.Message]) -> [[String: any Sendable]] {
++        // Flint's template has separate developer and reasoning fields.
++        var rendered = DefaultMessageGenerator().generate(messages: chat)
++        for (index, source) in messages.enumerated() {
++            if source.role == "developer" { rendered[index]["role"] = "developer" }
++            if source.role == "assistant", let prior = source.reasoning_content ?? source.reasoning {
++                rendered[index]["reasoning_content"] = prior
++                rendered[index]["content"] = source.textContent
++            }
++        }
++        return rendered
++    }
++
+     func glm4vMessages() throws -> [Chat.Message] {
+         var imageCount = 0
+         for message in messages {
+diff --git a/Sources/SwiftLM/SamplingRequest.swift b/Sources/SwiftLM/SamplingRequest.swift
+--- a/Sources/SwiftLM/SamplingRequest.swift
++++ b/Sources/SwiftLM/SamplingRequest.swift
+@@ -112,6 +112,15 @@
+         )
+     }
+
++    func samplingFilters(in config: ServerConfig?) -> (topP: Float, topK: Int, minP: Float) {
++        let fallback = config == nil ? 0 : 50
++        return (
++            topP.map(Float.init) ?? config?.topP ?? 1,
++            max(0, topK ?? config?.topK ?? fallback),
++            minP.map(Float.init) ?? config?.minP ?? 0
++        )
++    }
++
+     var samplingTemperature: Float? {
+         temperature.map { $0 == 0 ? 0 : max(0.01, Float($0)) }
+     }
+@@ -131,6 +140,7 @@
+             ids.formUnion(handler.additionalStopTokenIDs)
+             let vocabulary: Int?
+             switch context.model {
++            case let model as FlintModel: vocabulary = model.vocabularySize
+             case let model as Qwen2Model: vocabulary = model.vocabularySize
+             case let model as Qwen3Model: vocabulary = model.vocabularySize
+             case let model as LlamaModel: vocabulary = model.vocabularySize
+diff --git a/Sources/SwiftLM/GuidedChat.swift b/Sources/SwiftLM/GuidedChat.swift
+--- a/Sources/SwiftLM/GuidedChat.swift
++++ b/Sources/SwiftLM/GuidedChat.swift
+@@ -133,7 +133,8 @@
+     static func prepare(
+         _ request: ChatCompletionRequest, reasoning: ChatReasoning, container: ModelContainer,
+         maximum: Int, contextLimit: Int?, speculative: Bool, turboKV: Bool,
+-        recurrentState: RecurrentStatePrecision = .fp32, attentionFormat: AttentionCacheFormat? = nil
++        recurrentState: RecurrentStatePrecision = .fp32, attentionFormat: AttentionCacheFormat? = nil,
++        samplingDefaults: ServerConfig? = nil
+     ) async throws -> GuidedChat? {
+         guard let output = try ChatConstraint.select(request) else { return nil }
+         if request.normalizeGreedy == true {
+@@ -150,10 +151,8 @@
+               reasoning.budget == nil, reasoning.enabled != true else {
+             throw ResponseFormat.invalid("Constrained output cannot combine stop sequences, logprobs or thinking.")
+         }
+-        let temperature = request.samplingTemperature ?? 0
+-        let topP = Float(request.topP ?? 1)
+-        let minP = Float(request.minP ?? 0)
+-        let topK = max(0, request.topK ?? 0)
++        let temperature = request.samplingTemperature ?? samplingDefaults?.temp ?? 0
++        let (topP, topK, minP) = request.samplingFilters(in: samplingDefaults)
+         guard temperature.isFinite, temperature >= 0, topP > 0, topP <= 1,
+               minP >= 0, minP <= 1, topK >= 0, request.repetitionPenalty ?? 1 == 1,
+               request.frequencyPenalty ?? 0 == 0, request.presencePenalty ?? 0 == 0 else {
+diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+--- a/tests/SwiftLMTests/ChatToolForwardingTests.swift
++++ b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+@@ -1,4 +1,5 @@
+ import XCTest
++import ArgumentParser
+ import Foundation
+ import Hummingbird
+ import HTTPTypes
+@@ -149,12 +150,13 @@
+
+     private func makeContainer(
+         output: String, format: ToolCallFormat, promptSuffix: String = "",
+-        reasoning: ReasoningConfig? = nil, cacheMode: CacheMode = .simple, log: MessageLog = MessageLog()
++        reasoning: ReasoningConfig? = nil, cacheMode: CacheMode = .simple, log: MessageLog = MessageLog(),
++        additionalEOS: Set<Int> = []
+     ) -> ModelContainer {
+         let tokenizer = ByteTokenizer(promptSuffix: promptSuffix, log: log)
+         let promptLength = 6 + promptSuffix.utf8.count
+         let configuration = ModelConfiguration(
+-            id: "test-model", eosTokenIds: [Self.eosTokenID], toolCallFormat: format,
++            id: "test-model", eosTokenIds: additionalEOS.union([Self.eosTokenID]), toolCallFormat: format,
+             reasoningConfig: reasoning)
+         return ModelContainer(
+             context: ModelContext(
+@@ -182,13 +184,13 @@
+
+     private func run(
+         _ bodyJSON: String, container: ModelContainer, promptCache: PromptCache = PromptCache(),
+-        draft: DraftModelRef? = nil, stream: Bool
++        draft: DraftModelRef? = nil, stream: Bool, settings: ServerConfig? = nil
+     ) async throws -> Outcome {
+         let request = Request(
+             head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
+             body: .init(buffer: ByteBuffer()))
+         let response = try await handleChatCompletion(
+-            request: request, bodyData: Data(bodyJSON.utf8), config: config, container: container,
++            request: request, bodyData: Data(bodyJSON.utf8), config: settings ?? config, container: container,
+             semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: promptCache,
+             draftModelRef: draft, numDraftTokens: 2)
+         XCTAssertEqual(response.status, .ok)
+@@ -286,6 +288,44 @@
+         assertTypedCall(try await run(body(stream: false), container: main, draft: draft, stream: false), "speculative")
+     }
+
++    func testFlintPreservesTemplateHistoryAndParsesFramedToolArguments() async throws {
++        let command = try MLXServer.parse(["--model", "tiny"])
++        let config = await command.serverConfig(loadedAsVision: false, mtpDrafter: nil, modelType: "flint")
++        let messages = """
++            [{"role":"developer","content":"Keep the name."},
++             {"role":"assistant","content":"Hello","reasoning_content":"Prior"},
++             {"role":"user","content":"Read the file."}]
++            """
++        let output = "<think>Plan</think><tool_call>read_file<arg_key>path</arg_key>"
++            + "<arg_value>README.md</arg_value></tool_call>"
++        for stream in [false, true] {
++            let log = MessageLog()
++            let container = makeContainer(output: output, format: .glm4, reasoning: thinkTags, log: log)
++            let result = try await run(
++                body(stream: stream, messages: messages), container: container, stream: stream, settings: config)
++            let history = try XCTUnwrap(log.all.first)
++            XCTAssertEqual(history.first?["role"] as? String, "developer")
++            XCTAssertEqual(history[1]["reasoning_content"] as? String, "Prior")
++            XCTAssertEqual(history[1]["content"] as? String, "Hello")
++            XCTAssertEqual(result.reasoning.trimmingCharacters(in: .whitespacesAndNewlines), "Plan")
++            XCTAssertEqual(result.finishReason, "tool_calls")
++            XCTAssertEqual(result.toolCalls.first?.name, "read_file")
++            XCTAssertEqual(result.toolCalls.first?.args["path"] as? String, "README.md")
++        }
++    }
++
++    func testFlintHonorsConfiguredStopIDsAndTheRemainingLogicalWindow() async throws {
++        for (capacity, expected, finish) in [(8, "AB", "length"), (64, "ABC", "stop")] {
++            let command = try MLXServer.parse(["--model", "tiny", "--ctx-size", String(capacity)])
++            let settings = await command.serverConfig(
++                loadedAsVision: false, mtpDrafter: nil, modelType: "flint")
++            let container = makeContainer(output: "ABCZmore", format: .glm4, additionalEOS: [90])
++            let result = try await run(body(stream: false), container: container, stream: false, settings: settings)
++            XCTAssertEqual(result.content, expected)
++            XCTAssertEqual(result.finishReason, finish)
++        }
++    }
++
+     func testMarkerlessNamedJSONCallIsFoundForGLM4() async throws {
+         let container = makeContainer(output: "read_file\n{\"path\": \"README.md\", \"offset\": 3}", format: .glm4)
+         let outcome = try await run(body(stream: false), container: container, stream: false)
+diff --git a/tests/SwiftLMTests/FlintServingTests.swift b/tests/SwiftLMTests/FlintServingTests.swift
+new file mode 100644
+--- /dev/null
++++ b/tests/SwiftLMTests/FlintServingTests.swift
+@@ -0,0 +1,81 @@
++//
++//  FlintServingTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import ArgumentParser
++import Foundation
++import Jinja
++import struct MLXInferenceCore.ModelArchitectureInfo
++import XCTest
++
++@testable import SwiftLM
++
++final class FlintServingTests: XCTestCase {
++    private func config(_ flags: [String] = [], type: String = "flint") async throws -> ServerConfig {
++        let command = try MLXServer.parse(["--model", "/models/flint"] + flags)
++        return await command.serverConfig(loadedAsVision: false, mtpDrafter: nil, modelType: type)
++    }
++
++    func testFlintSamplingDefaultsAndExplicitOverrides() async throws {
++        let defaults = try await config()
++        XCTAssertEqual(defaults.temp, 1)
++        XCTAssertEqual(defaults.topP, 0.95)
++        XCTAssertEqual(defaults.topK, 20)
++        XCTAssertEqual(defaults.maxTokens, 2048)
++        let ordinary = try await config(type: "llama")
++        XCTAssertEqual(ordinary.temp, 0.6)
++        XCTAssertEqual(ordinary.topP, 1)
++        XCTAssertNil(ordinary.topK)
++        XCTAssertFalse(ordinary.thinking)
++        let cli = try await config([
++            "--temp", "0.6", "--top-p", "1", "--top-k", "0", "--ctx-size", "64",
++        ])
++        XCTAssertEqual(cli.temp, 0.6)
++        XCTAssertEqual(cli.topP, 1)
++        XCTAssertEqual(cli.topK, 0)
++        XCTAssertEqual(cli.ctxSize, 64)
++        XCTAssertNil(cli.rotatingCapacity)
++        let chat = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
++            {"messages":[{"role":"user","content":"Hi"}],"temperature":0,"top_k":0,"top_p":1}
++            """.utf8))
++        let text = try JSONDecoder().decode(TextCompletionRequest.self, from: Data("""
++            {"prompt":"Hi","temperature":0,"top_k":0,"top_p":1}
++            """.utf8))
++        let requests: [any SamplingRequest] = [chat, text]
++        for request in requests {
++            XCTAssertEqual(request.generationSettings(in: defaults).temperature, 0)
++            XCTAssertEqual(request.samplingFilters(in: defaults).topP, 1)
++            XCTAssertEqual(request.samplingFilters(in: defaults).topK, 0)
++        }
++    }
++
++    func testFlintRejectsUnsupportedExecutionModesAndMedia() throws {
++        let info = ModelArchitectureInfo(modelType: "flint", processorClass: nil, supportsVision: false)
++        let args = ["--model", "tiny"]
++        XCTAssertFalse(try MLXServer.parse(args).autoSelectVision(for: info))
++        for flags in [
++            ["--vision"], ["--audio"], ["--mtp"], ["--stream-experts"], ["--turbo-kv"],
++            ["--bf16-kv"], ["--int8-kv"], ["--nvfp4-kv"], ["--active-kv-disk-mb", "8"],
++        ] {
++            XCTAssertThrowsError(try MLXServer.parse(args + flags).autoSelectVision(for: info))
++        }
++        for kind in ["image_url", "input_audio", "video_url"] {
++            let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
++                {"messages":[{"role":"user","content":[{"type":"\(kind)"}]}]}
++                """.utf8))
++            XCTAssertThrowsError(try request.validateFlintText())
++        }
++    }
++
++    func testFlintTemplateStripsNullBytesAndKeepsLiteralHexadecimalText() throws {
++        let source = #"{{ content | replace("\x00", "") }}"#
++        XCTAssertEqual(TransformersTokenizerLoader().compatibleTemplate(source), source)
++        let loader = TransformersTokenizerLoader(flint: true)
++        let template = try Template(loader.compatibleTemplate(source))
++        let output = try template.render(["content": .string("A\u{0}x00B")])
++        XCTAssertEqual(output, "Ax00B")
++    }
++}

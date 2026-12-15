@@ -105,7 +105,8 @@ extension ChatMemoryEstimate.Model {
 
   func loadWindow(_ options: ChatLoadOptions?) -> Int? {
     guard let options else { return nil }
-    if options.prefillBackend == .specPrefill || options.kvBits != nil || options.kvFormat != nil
+    if options.speculation == .dflash || options.prefillBackend == .specPrefill
+      || options.kvBits != nil || options.kvFormat != nil
       || options.stateFormat != nil || options.recurrentSnapshot != nil
       || options.activeKVDiskMB != nil
     {

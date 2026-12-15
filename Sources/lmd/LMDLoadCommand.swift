@@ -49,6 +49,9 @@ struct LMDLoadCommand: ParsableCommand {
   @OptionGroup(title: "Persistent cluster")
   var clusterOptions: ClusterLoadArguments
 
+  @Flag(name: .customLong("dflash"), help: "Use a Qwen3.5 DFlash draft selected by --draft-model.")
+  var dflash = false
+
   @Flag(name: .customLong("dflash2"), help: "Use a compatible local DFlash2 draft for Qwen4.")
   var dflash2 = false
 
@@ -99,7 +102,7 @@ struct LMDLoadCommand: ParsableCommand {
     help: "Disk cache per model in MiB. Zero disables it.")
   var promptCacheDiskMB: Int?
 
-  @Option(help: "Local ID of a standard draft, DFlash2 override or MTP assistant.")
+  @Option(help: "Local ID of a standard or DFlash draft, DFlash2 override or MTP assistant.")
   var draftModel: String?
 
   @Option(help: "Number of prompt prefixes to retain in memory.")
@@ -196,8 +199,11 @@ struct LMDLoadCommand: ParsableCommand {
     if specPrefill, draftModel == nil {
       throw ValidationError("Select a local scoring model with --draft-model.")
     }
-    if mtp, dflash2 {
-      throw ValidationError("Choose either --mtp or --dflash2.")
+    if [mtp, dflash, dflash2].count(where: { $0 }) > 1 {
+      throw ValidationError("Select one of --mtp, --dflash or --dflash2.")
+    }
+    if dflash, draftModel == nil {
+      throw ValidationError("Select a local DFlash draft with --draft-model.")
     }
     guard defaultReasoningEffort == nil || reasoningEffort == nil else {
       throw ValidationError("Choose either --default-reasoning-effort or --reasoning-effort.")
@@ -206,6 +212,7 @@ struct LMDLoadCommand: ParsableCommand {
 
   mutating func run() throws {
     var speculation: ChatLoadOptions.Speculation?
+    if dflash { speculation = .dflash }
     if dflash2 { speculation = .dflash2 }
     if mtp { speculation = .mtp }
     let options = ChatLoadOptions(

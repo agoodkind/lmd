@@ -1,0 +1,110 @@
+//
+//  DFlashMemoryTests.swift
+//  SwiftLMRuntimeTests
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
+//  Copyright © 2026, all rights reserved.
+//
+
+import Foundation
+import Nimble
+import SwiftLMCore
+import SwiftLMRuntime
+import XCTest
+
+final class DFlashMemoryTests: XCTestCase {
+  // Qwen3.5-0.8B and Moonlight556/Qwen3.5-0.8B-DFlash.
+  private let target = Data(
+    """
+    {"model_type":"qwen3_5","text_config":{
+      "model_type":"qwen3_5_text","dtype":"bfloat16","hidden_size":1024,"vocab_size":248320,
+      "num_hidden_layers":24,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":256,
+      "max_position_embeddings":262144,"intermediate_size":3584,"full_attention_interval":4,
+      "linear_num_value_heads":16,"linear_num_key_heads":16,"linear_conv_kernel_dim":4,
+      "linear_value_head_dim":128,"linear_key_head_dim":128}}
+    """.utf8)
+  private let draft = """
+    {"architectures":["DFlashDraftModel"],"model_type":"qwen3","dtype":"bfloat16",
+     "num_hidden_layers":5,"hidden_size":1024,"vocab_size":248320,"num_target_layers":24,
+     "num_attention_heads":8,"num_key_value_heads":2,"head_dim":256,"intermediate_size":3584,
+     "max_position_embeddings":262144,"block_size":16,"rms_norm_eps":1e-6,
+     "rope_parameters":{"rope_type":"default","rope_theta":10000000},
+     "layer_types":["full_attention","full_attention","full_attention","full_attention","full_attention"],
+     "dflash_config":{"causal_head":false,"target_layer_ids":[3,7,11,15,19],"mask_token_id":248077}}
+    """
+
+  private func estimate(
+    length: Int?, slots: Int = 1, metadata: String? = nil
+  ) throws -> ChatMemoryEstimate {
+    try ChatMemoryEstimate.estimate(
+      metadata: target,
+      modelBytes: 625_229_487,
+      contextLength: length,
+      options: .init(draftModel: "/math", speculation: .dflash, parallel: slots),
+      draftBytes: 173_050_824,
+      draftMetadata: Data((metadata ?? draft).utf8))
+  }
+
+  func testFullAttentionDraftRetainsInitialAndRecentKeysWithoutPromptSnapshots() throws {
+    let short = try estimate(length: 512)
+    let full = try estimate(length: 2_048)
+    let parallel = try estimate(length: 2_048, slots: 2)
+    // Each token needs a BF16 key and value for two heads of width 256 in five layers.
+    let row: Int64 = 10_240
+    expect(short.draftCacheBytes) == 512 * row
+    expect(full.draftCacheBytes) == 1_088 * row
+    expect(full.draftBytes) == 173_050_824
+    expect(full.parallel) == 1
+    expect(full.isLowerBound) == false
+    expect(full.promptSnapshotBytes) == nil
+    expect(full.historySnapshotBytes) == nil
+    expect(full.prefillBytes) > 2_048 * row
+    expect(full.decodeBytes) >= 15 * 248_320 * 4
+    expect(parallel.draftCacheBytes) == 2 * full.draftCacheBytes
+    let shared = full.modelBytes + full.draftBytes
+    expect(parallel.totalBytes - shared) == 2 * (full.totalBytes - shared)
+    let automatic = try estimate(length: nil)
+    expect(automatic.contextLength) == 262_144
+    expect(automatic.draftCacheBytes) == full.draftCacheBytes
+    expect(automatic.prefillBytes) > full.prefillBytes
+  }
+
+  func testDraftCanUseLastDecoderLayer() throws {
+    let last = draft.replacingOccurrences(of: "[3,7,11,15,19]", with: "[3,7,11,15,23]")
+    let estimate = try estimate(length: 2_048, metadata: last)
+    expect(estimate.draftCacheBytes) > 0
+  }
+
+  func testIncompatibleDraftMetadataFailsBeforeAdmission() throws {
+    for (old, replacement) in [
+      ("DFlashDraftModel", "DFlash2DraftModel"),
+      (#""hidden_size":1024"#, #""hidden_size":2048"#),
+      (#""vocab_size":248320"#, #""vocab_size":248319"#),
+      (#""num_target_layers":24"#, #""num_target_layers":25"#),
+      (#""causal_head":false"#, #""causal_head":true"#),
+      ("[3,7,11,15,19]", "[3,7,11,15,24]"),
+      ("[3,7,11,15,19]", "[3,7,11,15,15]"),
+      ("248077", "248320"),
+      ("full_attention", "sliding_attention"),
+      (#""block_size":16"#, #""block_size":1"#),
+      ("262144", "1024"),
+    ] {
+      let changed = draft.replacingOccurrences(of: old, with: replacement)
+      expect(try self.estimate(length: 2_048, metadata: changed)).to(throwError())
+    }
+    let options = ChatLoadOptions(draftModel: "/math", speculation: .dflash)
+    expect(
+      try ChatMemoryEstimate.estimate(
+        metadata: self.target, modelBytes: 1, contextLength: 1, options: options)
+    ).to(throwError())
+    expect(
+      try ChatMemoryEstimate.estimate(
+        metadata: ChatMemoryFixtures.hybrid,
+        modelBytes: 1,
+        contextLength: 512,
+        options: options,
+        draftBytes: 1,
+        draftMetadata: Data(self.draft.utf8))
+    ).to(throwError())
+  }
+}
