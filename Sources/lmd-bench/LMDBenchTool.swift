@@ -187,13 +187,6 @@ final class MemoryMonitor {
     f.formatOptions = [.withInternetDateTime]
     return f
   }()
-  private let session: URLSession = {
-    let c = URLSessionConfiguration.ephemeral
-    c.timeoutIntervalForRequest = 2
-    c.timeoutIntervalForResource = 2
-    c.httpMaximumConnectionsPerHost = 1
-    return URLSession(configuration: c)
-  }()
 
   init(fanController: FanController) {
     self.fanController = fanController
@@ -261,24 +254,6 @@ final class MemoryMonitor {
       }
       Thread.sleep(forTimeInterval: intervalSeconds)
     }
-  }
-
-  private func fetchMacmon() -> [String: Any]? {
-    guard let url = URL(string: "http://localhost:\(macmonPort)/json") else { return nil }
-    let sem = DispatchSemaphore(value: 0)
-    var result: [String: Any]?
-    var req = URLRequest(url: url, timeoutInterval: 1.5)
-    req.httpMethod = "GET"
-    let task = session.dataTask(with: req) { data, _, _ in
-      defer { sem.signal() }
-      guard let d = data,
-        let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
-      else { return }
-      result = obj
-    }
-    task.resume()
-    _ = sem.wait(timeout: .now() + 2)
-    return result
   }
 
   private func sampleOnce() {

@@ -5,20 +5,7 @@
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-04-19.
 //  Copyright © 2026, all rights reserved.
 //
-//  Samples the host's macmon + battery + vm_stat + swap + loadavg once
-//  per call and appends one JSONL record to a rolling data file.
-//
-//  Runs as an embedded Task inside `lmd-serve` (the broker). This used
-//  to be a standalone daemon (`swiftmon`) but that was an extra moving
-//  part that only existed because the broker did not exist yet. Now
-//  that the broker runs 24/7 anyway, it owns the sampler too. One
-//  fewer LaunchAgent. One fewer binary. Same data artifact on disk.
-//
-//  Data artifact per Rule 0 of the logging policy: samples go into
-//  `memory.jsonl`. The sampler also emits a `monitor.sampled` event
-//  through `os.Logger` per run so operators can see sampling activity
-//  via `log stream --subsystem io.goodkind.lmd`.
-//
+//  The broker records one sample per interval in memory.jsonl.
 
 import AppLogger
 import Foundation
@@ -120,24 +107,6 @@ public final class SensorSampler: @unchecked Sendable {
     }
   }
 
-  private func fetchMacmon() -> [String: Any]? {
-    guard let url = URL(string: "http://localhost:\(config.macmonPort)/json") else { return nil }
-    let sem = DispatchSemaphore(value: 0)
-    let result = SensorSamplerMutableBox<[String: Any]?>(nil)
-    var req = URLRequest(url: url, timeoutInterval: 1.5)
-    req.httpMethod = "GET"
-    let task = URLSession.shared.dataTask(with: req) { data, _, _ in
-      defer { sem.signal() }
-      guard let d = data,
-        let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
-      else { return }
-      result.value = obj
-    }
-    task.resume()
-    _ = sem.wait(timeout: .now() + 2)
-    return result.value
-  }
-
   // MARK: - Signed battery reader (ioreg-backed)
 
   private func readBatteryWattsSigned() -> Double? {
@@ -169,108 +138,51 @@ public final class SensorSampler: @unchecked Sendable {
   // MARK: - One sample pass
 
   private func sampleOnce() {
-    let ts = isoFmt.string(from: Date())
-
-    let vmOut = runCommandCaptureOut("/usr/bin/vm_stat", args: [])
-    func vmField(_ name: String) -> Int64 {
-      for line in vmOut.split(separator: "\n") {
-        if line.contains(name) {
-          let nums = line.split(separator: ":").last.map(String.init) ?? ""
-          let digits = nums.filter(\.isNumber)
-          return Int64(digits) ?? 0
-        }
-      }
-      return 0
-    }
-    let pageouts = vmField("Pageouts")
-    let pageins = vmField("Pageins")
-    let comps = vmField("Compressions")
-    let decomps = vmField("Decompressions")
-    let pgCompressed = vmField("Pages stored in compressor")
-    let pgFree = vmField("Pages free")
-    let pgActive = vmField("Pages active")
-    let pgInactive = vmField("Pages inactive")
-    let pgWired = vmField("Pages wired down")
-
-    let swapOut = runCommandCaptureOut("/usr/sbin/sysctl", args: ["-n", "vm.swapusage"])
-    var swapUsed = "0"
-    var swapTotal = "0"
-    let swapFields = swapOut.split(separator: " ").map(String.init)
-    for (i, f) in swapFields.enumerated() {
-      if f == "used", i + 2 < swapFields.count { swapUsed = swapFields[i + 2] }
-      if f == "total", i + 2 < swapFields.count { swapTotal = swapFields[i + 2] }
-    }
-
-    let pressureOut = runCommandCaptureOut("/usr/bin/memory_pressure", args: [])
-    var pressureFree = 0
-    for line in pressureOut.split(separator: "\n") {
-      if line.contains("System-wide memory free percentage") {
-        let digits = line.filter(\.isNumber)
-        pressureFree = Int(digits) ?? 0
-        break
-      }
-    }
-
-    var swapFiles = 0
-    if let contents = try? FileManager.default.contentsOfDirectory(atPath: "/private/var/vm") {
-      swapFiles = contents.filter { $0.hasPrefix("swapfile") }.count
-    }
-
-    let loadOut = runCommandCaptureOut("/usr/sbin/sysctl", args: ["-n", "vm.loadavg"])
-    let loadFields = loadOut.split(separator: " ").map(String.init)
-    let load1 = loadFields.count >= 2 ? (Double(loadFields[1]) ?? 0) : 0
-
+    let timestamp = isoFmt.string(from: Date())
+    let vm = VMStat.read()
+    let swap = SwapUsage.read()
+    let pressure = MemoryPressure.freePercent()
+    let swapFiles = SwapFiles.count()
+    let load = LoadAverage.oneMinute()
     let battery = Battery.read()
-
-    let mac = fetchMacmon()
-    let cpuTemp = ((mac?["temp"] as? [String: Any])?["cpu_temp_avg"] as? Double) ?? 0
-    let gpuTemp = ((mac?["temp"] as? [String: Any])?["gpu_temp_avg"] as? Double) ?? 0
-    let cpuPct = ((mac?["cpu_usage_pct"] as? Double) ?? 0) * 100
-    let gpuPct = ((mac?["gpu_usage"] as? [Any])?.last as? Double).map { $0 * 100 } ?? 0
-    let cpuPower = (mac?["cpu_power"] as? Double) ?? 0
-    let gpuPower = (mac?["gpu_power"] as? Double) ?? 0
-    let sysPower = (mac?["sys_power"] as? Double) ?? 0
-    let anePower = (mac?["ane_power"] as? Double) ?? 0
-    let ramUsageGb: Double =
-      ((mac?["memory"] as? [String: Any])?["ram_usage"] as? Double)
-      .map { $0 / 1_073_741_824 } ?? 0
+    let mac = MacmonClient(port: config.macmonPort).fetch()
 
     let sample: [String: Any] = [
-      "ts": ts,
+      "ts": timestamp,
       "source": "lmd-serve",
-      "pageouts": pageouts,
-      "pageins": pageins,
-      "compressions": comps,
-      "decompressions": decomps,
-      "pages_compressed": pgCompressed,
-      "pages_free": pgFree,
-      "pages_active": pgActive,
-      "pages_inactive": pgInactive,
-      "pages_wired": pgWired,
-      "swap_used": swapUsed,
-      "swap_total": swapTotal,
-      "pressure_free_pct": pressureFree,
+      "pageouts": vm.pageouts,
+      "pageins": vm.pageins,
+      "compressions": vm.compressions,
+      "decompressions": vm.decompressions,
+      "pages_compressed": vm.pagesCompressed,
+      "pages_free": vm.pagesFree,
+      "pages_active": vm.pagesActive,
+      "pages_inactive": vm.pagesInactive,
+      "pages_wired": vm.pagesWired,
+      "swap_used": swap.used,
+      "swap_total": swap.total,
+      "pressure_free_pct": pressure,
       "swap_files": swapFiles,
-      "load1": load1,
+      "load1": load,
       "batt_pct": battery.percent,
       "ac_state": battery.acState,
       "batt_watts_signed": readBatteryWattsSigned() ?? 0,
       "power_source": battery.source,
-      "cpu_temp_c": cpuTemp,
-      "gpu_temp_c": gpuTemp,
-      "cpu_pct": cpuPct,
-      "gpu_pct": gpuPct,
-      "cpu_power_w": cpuPower,
-      "gpu_power_w": gpuPower,
-      "ane_power_w": anePower,
-      "sys_power_w": sysPower,
-      "ram_used_gb": ramUsageGb,
+      "cpu_temp_c": mac.cpuTempC,
+      "gpu_temp_c": mac.gpuTempC,
+      "cpu_pct": mac.cpuPercent,
+      "gpu_pct": mac.gpuPercent,
+      "cpu_power_w": mac.cpuPowerW,
+      "gpu_power_w": mac.gpuPowerW,
+      "ane_power_w": mac.anePowerW,
+      "sys_power_w": mac.systemPowerW,
+      "ram_used_gb": mac.ramUsedGB,
     ]
 
     writeSample(sample)
 
     log.debug(
-      "monitor.sampled cpu_c=\(cpuTemp, privacy: .public) gpu_c=\(gpuTemp, privacy: .public) batt_w=\(self.readBatteryWattsSigned() ?? 0, privacy: .public)"
+      "monitor.sampled cpu_c=\(mac.cpuTempC, privacy: .public) gpu_c=\(mac.gpuTempC, privacy: .public) batt_w=\(self.readBatteryWattsSigned() ?? 0, privacy: .public)"
     )
   }
 
