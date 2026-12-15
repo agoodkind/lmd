@@ -265,14 +265,15 @@ extension ChatMemoryEstimate {
       guard block > 0 else { throw EstimationError.invalid("Use a positive draft block size.") }
       var prefill = try workspace(
         length: chunk, history: tokens, layout: layout, gguf: gguf, bits: bits)
-      // MLX can use vector attention for up to eight query rows.
+      // Signed INT8 expands its history before the same attention call as BF16.
+      let affineCache = layout.kvFormat == nil && Limits.affineBits.contains(bits)
       let vectorRows: Int64 = 8
-      if isQwen35, gguf == nil, layout.attention > 0, chunk > vectorRows,
-        layout.kvFormat == nil, !Limits.affineBits.contains(bits)
-      {
+      if isQwen35, gguf == nil, layout.attention > 0, chunk > vectorRows, !affineCache {
         let scores = try unfusedAttention(
           self, tokens: tokens, step: chunk, layers: layout.attention)
-        prefill = max(prefill, scores)
+        let expanded = try packedWorkspace(
+          length: chunk, history: tokens, bytes: bytes, bits: bits, format: layout.kvFormat)
+        prefill = max(prefill, try sum(scores, expanded))
       }
       if options?.streamExperts == true {
         prefill = try sum(prefill, expertOutputBytes(tokens: chunk, width: hiddenSize))

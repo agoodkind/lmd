@@ -91,6 +91,18 @@ final class DFlashMemoryTests: XCTestCase {
       draftMetadata: target)
     expect(ordinary.totalBytes) >= 2_391_753_290
     expect(sparse.totalBytes) >= 2_694_051_272
+    func stored(_ format: ChatLoadOptions.KVFormat) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: target,
+        modelBytes: ordinary.modelBytes,
+        contextLength: 10_240,
+        options: .init(languageOnly: true, kvFormat: format, prefillSize: 512))
+    }
+    let signed = try stored(.int8)
+    expect(try stored(.bf16).totalBytes) >= 2_364_490_968
+    expect(signed.totalBytes) >= 2_286_339_178
+    expect(signed.cacheBytes) < ordinary.cacheBytes
+    expect(signed.prefillBytes) > ordinary.prefillBytes
   }
 
   func testDraftCanUseLastDecoderLayer() throws {
