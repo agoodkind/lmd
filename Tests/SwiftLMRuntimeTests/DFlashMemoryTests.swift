@@ -45,14 +45,14 @@ final class DFlashMemoryTests: XCTestCase {
       draftMetadata: Data((metadata ?? draft).utf8))
   }
 
-  func testFullAttentionDraftRetainsInitialAndRecentKeysAndTextCompletionSnapshots() throws {
+  func testFullAttentionDraftRetainsAllKeysAndTextCompletionSnapshots() throws {
     let short = try estimate(length: 512)
     let full = try estimate(length: 2_048)
     let parallel = try estimate(length: 2_048, slots: 2)
     // Each token needs a BF16 key and value for two heads of width 256 in five layers.
     let row: Int64 = 10_240
     expect(short.draftCacheBytes) == 512 * row
-    expect(full.draftCacheBytes) == 1_088 * row
+    expect(full.draftCacheBytes) == 2_048 * row
     expect(full.draftBytes) == 173_050_824
     expect(full.parallel) == 1
     expect(full.isLowerBound) == false
@@ -70,7 +70,7 @@ final class DFlashMemoryTests: XCTestCase {
     expect(parallel.totalBytes - shared) == 2 * (full.totalBytes - shared)
     let automatic = try estimate(length: nil)
     expect(automatic.contextLength) == 262_144
-    expect(automatic.draftCacheBytes) == full.draftCacheBytes
+    expect(automatic.draftCacheBytes) == 262_144 * row
     expect(automatic.prefillBytes) > full.prefillBytes
   }
 

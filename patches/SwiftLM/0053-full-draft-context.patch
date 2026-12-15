@@ -1,0 +1,109 @@
+diff --git a/Sources/DFlash/DFlashDraftModel.swift b/Sources/DFlash/DFlashDraftModel.swift
+--- a/Sources/DFlash/DFlashDraftModel.swift
++++ b/Sources/DFlash/DFlashDraftModel.swift
+@@ -476,8 +476,14 @@
+     @ModuleInfo(key: "hidden_norm") var hiddenNorm: RMSNorm
+     public let blockSize: Int
+     public let maskTokenID: Int
++    let fullContextLength: Int?
+
+-    public init(_ args: DFlashDraftConfiguration) {
++    public convenience init(_ args: DFlashDraftConfiguration) {
++        self.init(args, fullContextLength: nil)
++    }
++
++    package init(_ args: DFlashDraftConfiguration, fullContextLength: Int?) {
++        self.fullContextLength = fullContextLength
+         self.args = args
+         self.modelType = args.isDFlash2 ? "dflash2" : "dflash_qwen3"
+         if args.isDFlash2, let draft = args.dflashConfig,
+diff --git a/Sources/DFlash/DFlashDraftBackend.swift b/Sources/DFlash/DFlashDraftBackend.swift
+--- a/Sources/DFlash/DFlashDraftBackend.swift
++++ b/Sources/DFlash/DFlashDraftBackend.swift
+@@ -24,6 +24,9 @@
+             if let window = layer.selfAttn.window {
+                 return ContextOnlyDraftKVCache(sinkSize: 0, windowSize: window)
+             }
++            if let length = draftModel.fullContextLength {
++                return ContextOnlyDraftKVCache(sinkSize: 0, windowSize: length)
++            }
+             return ContextOnlyDraftKVCache(sinkSize: sinkSize, windowSize: windowSize)
+         }
+     }
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -876,7 +876,9 @@
+         }
+         do {
+             let weights = try loadArrays(url: url)
+-            let draft = DFlashDraftModel(config)
++            // Full-attention Qwen3.5 drafts attend to every committed token in the request.
++            let context = qwen35.map { ctxSize ?? $0.maxPositionEmbeddings }
++            let draft = DFlashDraftModel(config, fullContextLength: context)
+             let tensors = draft.sanitize(weights: weights)
+             if qwen35 != nil {
+                 let expected = Set(draft.parameters().flattened().map { $0.0 })
+diff --git a/tests/SwiftLMTests/Qwen35DFlashTests.swift b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+--- a/tests/SwiftLMTests/Qwen35DFlashTests.swift
++++ b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+@@ -146,8 +146,7 @@
+         XCTAssertEqual(limited.ctxSize, 64)
+     }
+
+-    func testLoaderRejectsIncompatibleMetadataBeforeUsingSameShapeDraftWeights() throws {
+-        let metadata = """
++    private let draftConfig = """
+             {"architectures":["DFlashDraftModel"],"model_type":"qwen3","num_target_layers":4,
+              "num_hidden_layers":1,"layer_types":["full_attention"],"vocab_size":32,
+              "hidden_size":16,"intermediate_size":32,"num_attention_heads":2,
+@@ -156,6 +155,49 @@
+              "rope_parameters":{"rope_type":"default","rope_theta":10000000},
+              "dflash_config":{"mask_token_id":31,"target_layer_ids":[3,0],"causal_head":false}}
+             """
++
++    func testLoadedDraftRetainsOlderKeysAndValuesAcrossTheFullContext() throws {
++        let decoder = JSONDecoder()
++        let old = #""max_position_embeddings":128"#
++        let new = #""max_position_embeddings":2048"#
++        let target = String(decoding: targetConfig, as: UTF8.self)
++            .replacingOccurrences(of: old, with: new)
++        let metadata = Data(draftConfig.replacingOccurrences(of: old, with: new).utf8)
++        let config = try decoder.decode(DFlashDraftConfiguration.self, from: metadata)
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try metadata.write(to: directory.appendingPathComponent("config.json"))
++        let plain = DFlashDraftModel(config)
++        let weights = Dictionary(uniqueKeysWithValues: plain.parameters().flattened())
++        try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++        let args = ["--model", "fixture", "--dflash", "--draft-model", directory.path]
++        let text = Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: Data(target.utf8)))
++        let wrapped = Qwen35Model(try decoder.decode(Qwen35Configuration.self, from: Data(target.utf8)))
++        let automatic = try MLXServer.parse(args).loadDFlashDraft(target: text).model
++        let bounded = try MLXServer.parse(args + ["--ctx-size", "1536"]).loadDFlashDraft(target: wrapped).model
++        let backend = DFlashDraftBackend()
++        for (draft, length) in [(automatic, 2048), (bounded, 1536)] {
++            let cache = try XCTUnwrap(backend.makeCache(draftModel: draft).first)
++            XCTAssertEqual(cache.windowSize, length)
++            for range in [0 ..< 1100, 1100 ..< length] {
++                let rows = MLXArray(range).reshaped(1, 1, range.count, 1)
++                cache.appendContext(contextKeys: rows, contextValues: rows + 1, numPositions: range.count)
++                XCTAssertEqual(cache.offset, range.upperBound)
++                XCTAssertEqual(cache.cacheLength, range.upperBound)
++                let (keys, values) = cache.fetch()
++                XCTAssertEqual(try XCTUnwrap(keys).asArray(Int.self), Array(0 ..< range.upperBound))
++                XCTAssertEqual(try XCTUnwrap(values).asArray(Int.self), Array(1 ... range.upperBound))
++            }
++        }
++        let custom = try XCTUnwrap(backend.makeCache(draftModel: plain, sinkSize: 3, windowSize: 5).first)
++        let rows = MLXArray(0 ..< 12).reshaped(1, 1, 12, 1)
++        custom.appendContext(contextKeys: rows, contextValues: rows, numPositions: 12)
++        XCTAssertEqual(try XCTUnwrap(custom.keys).asArray(Int.self), [0, 1, 2, 7, 8, 9, 10, 11])
++    }
++
++    func testLoaderRejectsIncompatibleMetadataBeforeUsingSameShapeDraftWeights() throws {
++        let metadata = draftConfig
+         let decoder = JSONDecoder()
+         let text = Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: targetConfig))
+         let wrapped = Qwen35Model(try decoder.decode(Qwen35Configuration.self, from: targetConfig))

@@ -161,21 +161,17 @@ extension ChatMemoryEstimate {
     let native = try draft.elementBytes()
     let bytes = draftType != nil && draftType == targetType ? native : Limits.floatBytes
     let pair = try draft.keyValuePair(bytes: bytes, bits: Int(bytes * Limits.bitsPerByte))
-    // DFlashRuntime keeps 64 initial context rows and the most recent 1,024 rows.
-    // The first forward projects the entire prompt before applying those limits.
-    let initial: Int64 = 64
-    let recent: Int64 = 1_024
-    let rows = min(tokens, initial + recent)
-    let cache = try product(rows, draft.numHiddenLayers, pair)
+    // Each full-attention layer retains every committed key and value.
+    let cache = try product(tokens, draft.numHiddenLayers, pair)
     let projected = try product(tokens, sum(product(draft.hiddenSize, bytes), pair))
     // Noise rows join the retained context for attention but never enter the persistent cache.
-    let columns = try sum(rows, block)
+    let columns = try sum(tokens, block)
     let scores = try product(Limits.pair, block, columns, draft.numAttentionHeads, bytes)
     let queries = try product(block, draft.numAttentionHeads, draft.dimension, bytes)
     let attention = try sum(scores, queries, product(columns, pair))
     let feedForward = try product(Limits.pair, block, inner, bytes)
     let logits = try product(block - 1, draft.vocabSize, Limits.floatBytes)
-    log.debug("dflash.estimated rows=\(rows, privacy: .public)")
+    log.debug("dflash.estimated cache_bytes=\(cache, privacy: .public)")
     return try Costs(
       cache: cache, prefill: sum(projected, attention), decode: max(logits, attention, feedForward))
   }
