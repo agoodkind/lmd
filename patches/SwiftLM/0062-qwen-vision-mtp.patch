@@ -1,0 +1,106 @@
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index cf6a328..30a235b 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -72,7 +72,8 @@ final class NativeMTPTests: XCTestCase {
+                 at: tokenizer.appendingPathComponent(name), to: directory.appendingPathComponent(name))
+         }
+         let config = Data("""
+-            {"model_type":"qwen3_5","vision_config":{
++            {"model_type":"qwen3_5","image_token_id":220,"video_token_id":221,
++             "vision_start_token_id":222,"vision_end_token_id":223,"vision_config":{
+              "model_type":"qwen3_5_vit","depth":1,"hidden_size":16,"intermediate_size":32,
+              "out_hidden_size":16,"num_heads":2,"patch_size":2,"spatial_merge_size":1,
+              "temporal_patch_size":1,"num_position_embeddings":16},"text_config":{
+@@ -179,6 +180,91 @@ final class NativeMTPTests: XCTestCase {
+         } catch is ValidationError {}
+     }
+
++    private func imageTarget(_ config: MLXVLM.Qwen35Configuration) throws -> MLXVLM.Qwen35 {
++        let model = MLXVLM.Qwen35(config)
++        var weights = [String: MLXArray]()
++        for (key, tensor) in model.parameters().flattened() {
++            var values = [Float](repeating: 0, count: tensor.size)
++            switch key {
++            case "vision_tower.patch_embed.proj.weight":
++                // The first two channels read the same pixel with opposite signs.
++                values[0] = 1
++                values[tensor.size / tensor.dim(0)] = -1
++            case "vision_tower.merger.linear_fc1.weight":
++                values[0] = 1
++                values[tensor.dim(1) + 1] = 1
++            case "vision_tower.merger.linear_fc2.weight":
++                // The difference between the two activations preserves the sign.
++                for row in 0..<tensor.dim(0) {
++                    values[row * tensor.dim(1)] = 1
++                    values[row * tensor.dim(1) + 1] = -1
++                }
++            case "language_model.model.embed_tokens.weight":
++                // The tied projection selects A for positive features and B for negative ones.
++                for column in 0..<tensor.dim(1) {
++                    values[36 * tensor.dim(1) + column] = 1
++                    values[37 * tensor.dim(1) + column] = -1
++                }
++            default:
++                if key.contains("norm") && key.hasSuffix(".weight") {
++                    weights[key] = .ones(tensor.shape)
++                    continue
++                }
++            }
++            weights[key] = MLXArray(values, tensor.shape)
++        }
++        try model.update(parameters: .unflattened(weights), verify: .all)
++        return model
++    }
++
++    func testQwenVisionMTPMatchesGreedyIDsForOppositeImages() async throws {
++        let directory = try checkpoint(includeHead: true)
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
++        let tokenizer = try await TransformersTokenizerLoader().load(from: directory)
++        let context = ModelContext(
++            configuration: .init(directory: directory), model: try imageTarget(config),
++            processor: StandInUserInputProcessor(), tokenizer: tokenizer)
++        let head = try await MTPDrafterModelFactory.visionLanguage.load(
++            from: directory, using: TransformersTokenizerLoader())
++        let prompt = [config.visionStartTokenId] + Array(repeating: config.imageTokenId, count: 4)
++
++        func generate(_ input: LMInput, predict: Bool) async throws -> [Int] {
++            let usage = TextChunkUsage()
++            var parameters = GenerateParameters(maxTokens: 7, temperature: 0)
++            parameters.textProgress = usage.observer()
++            let stream = try chatGenerateStream(
++                input: input, parameters: parameters, context: context, mtpDrafter: predict ? head.model : nil)
++            var ids = [Int]()
++            var completion: GenerateCompletionInfo?
++            for await event in stream {
++                if case .chunk(_, let id, _) = event { ids.append(try XCTUnwrap(id)) }
++                if case .info(let info) = event { completion = info }
++            }
++            let info = try XCTUnwrap(completion)
++            XCTAssertEqual(info.promptTokenCount, prompt.count)
++            XCTAssertEqual(info.generationTokenCount, ids.count)
++            let drafts = usage.drafts(generated: ids.count, finished: true)
++            if predict {
++                XCTAssertEqual(drafts?.proposed, 3)
++                XCTAssertEqual(drafts?.accepted, 3)
++            } else {
++                XCTAssertNil(drafts)
++            }
++            return ids
++        }
++
++        for (sign, expected) in [(Float(1), 36), (Float(-1), 37)] {
++            let image = LMInput.ProcessedImage(
++                pixels: MLXArray.ones([4, 3 * 2 * 2]) * sign, frames: [THW(1, 2, 2)])
++            let input = LMInput(text: .init(tokens: MLXArray(prompt, [1, prompt.count])), image: image)
++            let ordinary = try await generate(input, predict: false)
++            let predicted = try await generate(input, predict: true)
++            XCTAssertEqual(ordinary, Array(repeating: expected, count: 7))
++            XCTAssertEqual(predicted, ordinary)
++        }
++    }
++
+     func testUnsupportedTargetAndMismatchedAssistantFailBeforeGeneration() async throws {
+         let directory = try checkpoint(includeHead: true)
+         let other = try checkpoint(includeHead: true, vocabulary: 256)
