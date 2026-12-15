@@ -105,9 +105,11 @@ func run(_ tool: String, _ arguments: [String], in directory: URL = root) throws
   }
   let pipe = Pipe()
   task.standardOutput = pipe
+  let finished = DispatchSemaphore(value: 0)
+  task.terminationHandler = { _ in finished.signal() }
   try task.run()
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
-  task.waitUntilExit()
+  finished.wait()
   guard task.terminationStatus == 0 else {
     Output.error("dependency.command_failed tool=\(tool) status=\(task.terminationStatus)")
     throw Failure("\(tool) \(arguments.joined(separator: " ")) failed in \(directory.path)")
