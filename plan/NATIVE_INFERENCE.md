@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `c9a4ba9` verified the cached archives and reproduced the prepared dependency sources and tests in 7.44 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `0e97690` verified the cached archives and reproduced the prepared dependency sources and tests in 11.45 seconds. Make skipped preparation on the unchanged repeat in 0.02 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -169,6 +169,22 @@ A synthetic two-layer Qwen2 model with 512 hidden units used a 12,288-token cont
 Before the changes, the ordinary 128-token step reserved 61,952,994 bytes and peaked at 884,845,908 bytes. A diagnostic run with progress reporting waited for each chunk and peaked at 222,312,660 bytes. MLX now finishes each cache update before scheduling the next chunk and reuses eligible Metal buffers. LMD accounts for old and new history, a layer update and retained snapshots.
 
 A separate six-request sequence used one host for streamed, edited, protected and repeated prompts. Its peak of 179,256,784 bytes stayed within the 192,798,666-byte reservation.
+
+### Trained model reservations
+
+The isolated broker used a fresh host and a 2,048-token context for each request. LMD ran the SwiftPM Debug executables and the Release SwiftLM binary with patches through SwiftLM `0051` and MLX Swift LM `0059`. The table compares the estimate before loading with the peak MLX allocation. Each reply matched the reference text and completion count.
+
+| Model | Mode | Prompt | Reply | Estimated bytes | Peak MLX bytes | Margin |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5 0.8B | DFlash | 1,024 | 128 | 3,350,273,378 | 2,843,294,276 | 17.8% |
+| Qwen3.5 0.8B | MTP | 1,024 | 128 | 4,771,808,512 | 4,065,154,596 | 17.4% |
+| Qwen3.5 0.8B | MTP | 2,047 | 1 | 4,771,808,512 | 4,012,205,468 | 18.9% |
+| SmolLM 360M | Ordinary | 1,024 | 128 | 1,180,770,176 | 917,878,912 | 28.6% |
+| SmolLM 360M | Standard draft | 1,024 | 128 | 1,309,114,880 | 999,037,696 | 31.0% |
+
+LMD selected [Moonlight556’s Qwen3.5 draft](https://huggingface.co/Moonlight556/Qwen3.5-0.8B-DFlash/tree/0c2dde05fc9f75dfd259b4eb0028bf04fed3abd5) without an override. DFlash accepted 54 of 1,058 proposals. Before SwiftLM limited the vocabulary projection to the prompt tail, both the one-token and 128-token replies peaked at 4,367,496,676 bytes.
+
+The broker previously estimated 3,071 tokens for a prompt that the model counted as 2,047. SwiftLM now checks the rendered token count before generation. MTP generated one token for that prompt and rejected prompts of 2,048 and 2,049 tokens. The token count endpoint reported all three lengths.
 
 ### Decision 3.0 reservations
 
