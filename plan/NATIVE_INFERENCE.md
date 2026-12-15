@@ -33,7 +33,7 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Capability | Current evidence | Remaining work |
 | --- | --- | --- |
 | Qwen4 | Upstream Qwen4Exp implements text inference. The separate Qwen4 MoE implementation supports draft feature capture, per-request verification and multimodal inputs. | Verify trained model compatibility and long contexts. |
-| Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. SwiftLM counted accepted drafts through the final emitted token when a client stop or a model stop ended a round early. A synthetic Qwen3.5 broker test matched ordinary output for eight tokens in buffered and streaming chat and text. MTP accepted three proposals per request. With 20 prompt tokens and a 128-token context, each longer request generated 108 tokens and accepted 53 proposals. | Compare trained model acceptance and throughput. |
+| Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. SwiftLM counted accepted drafts through the final emitted token when a client stop or a model stop ended a round early. A synthetic Qwen3.5 broker test matched ordinary output for eight tokens in buffered and streaming chat and text. MTP accepted three proposals per request. With 20 prompt tokens and a 128-token context, each longer request generated 108 tokens and accepted 53 proposals. | Verify sampled distributions with a trained prediction head. |
 | Speculative sampling | Across 4,000 seeded trials, each first-token frequency differed from its target probability by less than 0.03. After acceptance, each second-token frequency differed by less than 0.05. | Measure full requests with trained drafts. |
 | SpecPrefill | A synthetic Qwen2 target skipped 6,848 of 8,748 prompt tokens. Buffered and streaming requests returned identical replies. A separate 8,360-token prompt retained the long system instruction. SwiftLM tests verified that queued chat and text requests canceled while scoring continued. | Compare trained model accuracy and throughput with ordinary prefill. |
 | Qwen4 safetensors expert streaming | The streamed and resident models chose the same tokens during prefill and two decode steps with FP32 and packed 4-bit experts. The allocator test measured 64 KiB per 48 KiB projection. With SwiftLM patch `0020`, the broker returned identical eight-token chat and text replies in both modes. The expert cache peaked at its 49,152-byte reservation after 44 evictions. A streamed 12-token prompt generated 116 tokens at a 128-token context limit. | Measure physical disk reads on larger checkpoints. |
@@ -58,6 +58,25 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Uploaded recordings | The broker transcribed a 1,226,944-byte WAV of repeated synthetic speech. All ten streamed segments together matched the expected 419 characters and the nonstreaming response. Invalid audio and requests for streaming speaker labels returned HTTP 400 with explanations. | Verify cancellation during long recordings. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
 | Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
+
+### Trained speculative decoding
+
+The isolated broker ran LMD Debug at `976f1f4` on an M5 Max with 128 GiB of memory. Each request used a cold prompt cache, a 2,048-token context, greedy decoding, seed 13 and `ignore_eos`. The 1,024-token prompt asked for a Python function that computes Fibonacci numbers. After one warmup, each configuration ran five times in sequence. Each speculative reply matched the ordinary reply text and completion count.
+
+The Qwen runs used the same [Qwen3.5 0.8B MTP Q4_K_M checkpoint](https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/tree/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c) with and without the prediction head. The SmolLM runs paired [360M Instruct 4-bit](https://huggingface.co/mlx-community/SmolLM-360M-Instruct-4bit/tree/1fb1b2e594df1a66f1a08d820d3fb730d405a479) with [135M Instruct 4-bit](https://huggingface.co/mlx-community/SmolLM-135M-Instruct-4bit/tree/642e06afe3fab57fd6cc518637c471af0a569e1e).
+
+Latency includes the complete HTTP response. Throughput divides all output tokens by the sum of request durations. The 95th percentile uses the slowest of five requests.
+
+| Target | Mode | Output tokens | Accepted / proposed | Median (s) | p95 (s) | Tokens/s | Peak MLX bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5 | Ordinary | 128 | N/A | 1.747 | 1.752 | 73.99 | 2,719,762,260 |
+| Qwen3.5 | MTP | 128 | 305 / 325 | 1.755 | 1.787 | 73.01 | 5,287,335,924 |
+| Qwen3.5 | Ordinary | 512 | N/A | 5.882 | 6.128 | 86.47 | 2,719,762,264 |
+| Qwen3.5 | MTP | 512 | 1,245 / 1,305 | 6.043 | 6.087 | 84.87 | 5,287,336,020 |
+| SmolLM | Ordinary | 128 | N/A | 0.845 | 0.856 | 163.14 | 1,011,168,288 |
+| SmolLM | Standard draft | 128 | 430 / 855 | 1.515 | 1.585 | 87.89 | 999,037,696 |
+
+Neither draft improved throughput on this prompt. MTP exceeded its reservation by 515,527,508 bytes at 512 output tokens. MLX Swift LM patch `0053` now computes vocabulary scores only for the final group of prompt positions and keeps all hidden states for the draft. A separate direct iterator test matched all 128 and 512 token IDs between ordinary and MTP generation. With the same end-token suppression as the broker, the 512-token run accepted 249 of 261 proposals and reproduced the broker reply.
 
 ### Prompt restoration
 
