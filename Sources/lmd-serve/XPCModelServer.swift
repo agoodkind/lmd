@@ -33,6 +33,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private let swiftLMBinaryPath: String?
   private let swiftLMLogPath: String?
   private let contextLength: Int?
+  private let cappedModelType: String?
   private let promptLimit: Int?
   private let chatOptions: ChatLoadOptions?
   // Sampling rate forwarded to a video host so it samples frames at the rate the
@@ -80,6 +81,11 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     self.swiftLMBinaryPath = swiftLMBinaryPath
     self.swiftLMLogPath = swiftLMLogPath
     self.contextLength = contextLength
+    if kind == .chat, contextLength != nil, chatOptions?.cluster == nil {
+      cappedModelType = Self.readModelType(at: descriptor.path)
+    } else {
+      cappedModelType = nil
+    }
     self.promptLimit = promptLimit
     self.videoSamplingFPS = videoSamplingFPS
     self.embeddingTuning = embeddingTuning
@@ -290,6 +296,32 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
 // MARK: - XPCModelServer
 
 extension XPCModelServer {
+  private static func readModelType(at path: String) -> String? {
+    struct Configuration: Decodable {
+      let modelType: String
+    }
+    let directory = URL(fileURLWithPath: path)
+    guard directory.hasDirectoryPath else { return nil }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    do {
+      let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+      return try decoder.decode(Configuration.self, from: data).modelType
+    } catch {
+      log.debug("host.cache_model_type_unavailable")
+      return nil
+    }
+  }
+
+  func cachePolicy(for request: PreparedChatRequest) -> RequestActivity.CachePolicy? {
+    guard kind == .chat else { return nil }
+    return RequestActivity.CachePolicy(
+      request: request,
+      options: chatOptions,
+      contextLength: contextLength,
+      modelType: cappedModelType)
+  }
+
   func send(_ request: BackendRequest) -> AsyncThrowingStream<BackendFrame, Error> {
     AsyncThrowingStream { continuation in
       let id = request.requestID

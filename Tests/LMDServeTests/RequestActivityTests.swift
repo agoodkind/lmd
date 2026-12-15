@@ -8,10 +8,12 @@
 
 import Foundation
 import Nimble
+import SwiftLMCore
 import Synchronization
 import XCTest
 
 @testable import LMDServeSupport
+@testable import SwiftLMRuntime
 
 final class RequestActivityTests: XCTestCase {
   private typealias Events = AsyncThrowingStream<BackendStreamEvent, Error>
@@ -29,7 +31,10 @@ final class RequestActivityTests: XCTestCase {
   }
 
   private func observe(
-    _ activity: RequestActivity, events: Events, lifetime: BackendLifetimeToken? = nil
+    _ activity: RequestActivity,
+    events: Events,
+    lifetime: BackendLifetimeToken? = nil,
+    requestID: UUID? = nil
   ) throws -> Events {
     let result = BackendChatResult.streaming(
       statusCode: 200,
@@ -37,7 +42,7 @@ final class RequestActivityTests: XCTestCase {
       events: events,
       appendDoneFrame: true,
       lifetimeToken: lifetime)
-    let observed = activity.observe(id: submit(activity), result: result)
+    let observed = activity.observe(id: requestID ?? submit(activity), result: result)
     guard case let .streaming(200, "text/event-stream", stream, true, token) = observed,
       token === lifetime
     else { throw FixtureError.unexpectedResponse }
@@ -83,6 +88,114 @@ final class RequestActivityTests: XCTestCase {
     expect(activity.beginRelease()) == false
   }
 
+  private struct CacheStatus: Decodable {
+    let mode: String?
+    let turboKVBits: Double?
+
+    private enum CodingKeys: String, CodingKey {
+      case mode = "cache_mode"
+      case turboKVBits = "turbo_kv_bits"
+    }
+
+    init(from decoder: Decoder) throws {
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      // Missing fields are valid. An explicit null must fail decoding.
+      mode = values.contains(.mode) ? try values.decode(String.self, forKey: .mode) : nil
+      turboKVBits =
+        values.contains(.turboKVBits) ? try values.decode(Double.self, forKey: .turboKVBits) : nil
+    }
+  }
+
+  private func cacheStatus(
+    _ options: ChatLoadOptions?,
+    endpoint: OpenAIChatEndpoint = .chatCompletions,
+    contextLength: Int? = nil,
+    modelType: String? = nil,
+    fields: String = "",
+    profile: ModelProfile? = nil
+  ) throws -> CacheStatus {
+    let body = Data(#"{"model":"tiny"\#(fields)}"#.utf8)
+    var ingress = try parseChatIngress(endpoint: endpoint, bodyData: body)
+    if let profile { ingress = try ingress.applying(profile) }
+    let request = prepareChatRequest(
+      ingress: ingress,
+      bodyData: ingress.bodyData,
+      json: ingress.json,
+      model: ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny"))
+    let policy = RequestActivity.CachePolicy(
+      request: request, options: options, contextLength: contextLength, modelType: modelType)
+    let activity = RequestActivity()
+    let id = submit(activity)
+    expect(activity.snapshot().activeRequests.first?.cacheMode) == nil
+    activity.update(id: id, phase: "prefill", cache: policy)
+    activity.update(id: id, phase: "streaming")
+    let active = try XCTUnwrap(activity.snapshot().activeRequests.first)
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    let data = try encoder.encode(active)
+    return try JSONDecoder().decode(CacheStatus.self, from: data)
+  }
+
+  func testCacheModeUsesRequestThenProfileThenLoadedDefault() throws {
+    let profile = try ModelProfile(
+      modelID: "tiny", name: "local", data: Data(#"{"kv_bits":8}"#.utf8))
+    let options = ChatLoadOptions(kvBits: .four)
+    let loaded = try cacheStatus(options)
+    expect(loaded.mode) == "affine4"
+    for endpoint in [OpenAIChatEndpoint.chatCompletions, .completions] {
+      let profiled = try cacheStatus(options, endpoint: endpoint, profile: profile)
+      expect(profiled.mode) == "affine8"
+      let explicit = try cacheStatus(
+        options, endpoint: endpoint, fields: #","kv_bits":4"#, profile: profile)
+      expect(explicit.mode) == "affine4"
+    }
+  }
+
+  func testFlintAllowsAffineOverridesWithACappedContext() throws {
+    for endpoint in [OpenAIChatEndpoint.chatCompletions, .completions] {
+      let flint = try cacheStatus(
+        nil, endpoint: endpoint, contextLength: 512, modelType: "flint", fields: #","kv_bits":8"#)
+      expect(flint.mode) == "affine8"
+      let rotating = try cacheStatus(
+        nil, endpoint: endpoint, contextLength: 512, modelType: "qwen3", fields: #","kv_bits":8"#)
+      expect(rotating.mode) == nil
+    }
+  }
+
+  func testCacheModeReportsTheTurboQuantPolicyOnlyWhenEligible() throws {
+    let options = ChatLoadOptions(turboKVBits: .twoAndHalf)
+    let turbo = try cacheStatus(options)
+    expect(turbo.mode) == "turboquant"
+    expect(turbo.turboKVBits) == 2.5
+    let defaults = try cacheStatus(ChatLoadOptions(turboKV: true))
+    expect(defaults.turboKVBits) == 3
+    let capped = try cacheStatus(options, contextLength: 512)
+    expect(capped.mode) == "native"
+    expect(capped.turboKVBits) == nil
+    let overridden = try cacheStatus(options, fields: #","kv_bits":8"#)
+    expect(overridden.mode) == "affine8"
+    expect(overridden.turboKVBits) == nil
+  }
+
+  func testCacheModeDistinguishesActiveStorageFromPromptSnapshots() throws {
+    for format in [ChatLoadOptions.KVFormat.bf16, .int8, .nvfp4] {
+      let stored = try cacheStatus(ChatLoadOptions(kvFormat: format), contextLength: 512)
+      expect(stored.mode) == format.rawValue
+    }
+    let disk = try cacheStatus(ChatLoadOptions(activeKVDiskMB: 8))
+    expect(disk.mode) == "active_disk"
+    let snapshots = try cacheStatus(ChatLoadOptions(promptCacheDiskMB: 8))
+    expect(snapshots.mode) == "native"
+    let count = try cacheStatus(nil, endpoint: .countTokens)
+    expect(count.mode) == nil
+    let conflict = try cacheStatus(nil, contextLength: 512, fields: #","kv_bits":4"#)
+    expect(conflict.mode) == nil
+    let invalid = try cacheStatus(nil, fields: #","kv_bits":"4""#)
+    expect(invalid.mode) == nil
+    let cluster = try cacheStatus(ChatLoadOptions(cluster: .init(plan: Data())))
+    expect(cluster.mode) == nil
+  }
+
   func testSnapshotMeasuresAgeFromAdmission() {
     let start = ContinuousClock.now
     let clock = Mutex(start)
@@ -94,6 +207,43 @@ final class RequestActivityTests: XCTestCase {
     activity.update(id: id, phase: "prefill")
     clock.withLock { $0 += .microseconds(250) }
     expect(activity.snapshot().activeRequests.first?.ageMilliseconds) == 525.25
+  }
+
+}
+
+// MARK: - Stream progress
+
+extension RequestActivityTests {
+  func testPrefillWaitsForGeneratedOutputWithoutProgressEvents() async throws {
+    for choice in [
+      #"{"delta":{"content":"猫"}}"#,
+      #"{"text":"hello"}"#,
+      #"{"delta":{"reasoning_content":"thinking"}}"#,
+      #"{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup"}}]}}"#,
+    ] {
+      let activity = RequestActivity()
+      let id = submit(activity)
+      activity.update(id: id, phase: "prefill")
+      let (events, producer) = Events.makeStream()
+      let stream = try observe(activity, events: events, requestID: id)
+      var iterator = stream.makeAsyncIterator()
+      expect(activity.snapshot().activeRequests.first?.phase) == "prefill"
+
+      let role = #"data: {"choices":[{"delta":{"role":"assistant","content":"","tool_calls":[]}}]}"#
+      let bytes = Data("data: {\"choices\":[\(choice)]}\r\n\r\n".utf8)
+      for part in [Data(": connected\r\n\r\n".utf8), Data((role + "\n\n").utf8), bytes.prefix(12)] {
+        producer.yield(.rawBytes(part))
+        _ = try await iterator.next()
+        expect(activity.snapshot().activeRequests.first?.phase) == "prefill"
+      }
+      producer.yield(.rawBytes(bytes.dropFirst(12)))
+      _ = try await iterator.next()
+      let snapshot = activity.snapshot().activeRequests.first
+      expect(snapshot?.phase) == "streaming"
+      expect(snapshot?.generatedTokens) == nil
+      producer.finish()
+      _ = try await iterator.next()
+    }
   }
 
   func testStreamReportsMeasuredCountsFromSplitFrames() async throws {
@@ -112,19 +262,22 @@ final class RequestActivityTests: XCTestCase {
     producer.yield(.rawBytes(Data("\r\n\r\n".utf8)))
     _ = try await iterator.next()
     let prefillSnapshot = activity.snapshot().activeRequests.first
+    expect(prefillSnapshot?.phase) == "prefill"
     expect(prefillSnapshot?.processedPromptTokens) == 12
     expect(prefillSnapshot?.promptTokens) == 18
     expect(prefillSnapshot?.cachedPromptTokens) == 8
     expect(prefillSnapshot?.generatedTokens) == nil
 
-    let content = #"data: {"choices":[{"delta":{"content":"猫"}}]}"#
-    producer.yield(.rawBytes(Data((content + "\n\n").utf8)))
+    let full = #"data: {"prompt_progress":{"total":18,"cache":8,"processed":18,"time_ms":2}}"#
+    producer.yield(.rawBytes(Data((full + "\n\n").utf8)))
     _ = try await iterator.next()
+    expect(activity.snapshot().activeRequests.first?.phase) == "prefill"
     expect(activity.snapshot().activeRequests.first?.generatedTokens) == nil
 
     let generation = #"data: {"generation_progress":{"generated":4}}"#
     producer.yield(.rawBytes(Data((generation + "\n\n" + generation + "\n\n").utf8)))
     _ = try await iterator.next()
+    expect(activity.snapshot().activeRequests.first?.phase) == "streaming"
     expect(activity.snapshot().activeRequests.first?.generatedTokens) == 4
 
     let finish =

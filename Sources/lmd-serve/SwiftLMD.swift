@@ -2303,7 +2303,8 @@ private func xpcChatResult(
   )
 
   do {
-    state.activity.update(id: logContext.requestID, phase: "prefill")
+    let cache = (server as? XPCModelServer)?.cachePolicy(for: prepared)
+    state.activity.update(id: logContext.requestID, phase: "prefill", cache: cache)
     let result = try await completeChatWithModelServer(
       server: server,
       request: prepared,

@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import SwiftLMCore
 import Synchronization
 
 private let log = AppLogger.logger(category: "RequestActivity")
@@ -38,6 +39,8 @@ public final class RequestActivity: Sendable {
     public internal(set) var promptTokens: Int?
     public internal(set) var processedPromptTokens: Int?
     public internal(set) var cachedPromptTokens: Int?
+    public internal(set) var cacheMode: String?
+    public internal(set) var turboKVBits: ChatLoadOptions.TurboPrecision?
     public internal(set) var generatedTokens: Int?
   }
 
@@ -88,10 +91,14 @@ public final class RequestActivity: Sendable {
     }
   }
 
-  public func update(id: UUID, phase: String) {
+  public func update(id: UUID, phase: String, cache: CachePolicy? = nil) {
     state.withLock { value in
       guard value.active[id] != nil else { return }
       value.active[id]?.request.phase = phase
+      if let cache {
+        value.active[id]?.request.cacheMode = cache.mode
+        value.active[id]?.request.turboKVBits = cache.turboKVBits
+      }
       log.debug(
         "request.updated id=\(id.uuidString, privacy: .public) phase=\(phase, privacy: .public)"
       )
@@ -153,7 +160,12 @@ public final class RequestActivity: Sendable {
       end(id: id, outcome: Self.classify(status: status))
       return result
     case let .streaming(status, contentType, events, appendDoneFrame, lifetime):
-      update(id: id, phase: "streaming")
+      let eventStream = contentType.lowercased().hasPrefix("text/event-stream")
+      state.withLock { value in
+        // SwiftLM can send headers and a connection comment before the first forward pass.
+        if eventStream, value.active[id]?.request.phase == "prefill" { return }
+        value.active[id]?.request.phase = "streaming"
+      }
       let observed = Events { sink in
         let task = Task {
           var progress = StreamProgress()
@@ -195,6 +207,7 @@ public final class RequestActivity: Sendable {
   private func record(id: UUID, counts: TokenCounts) {
     let updated = state.withLock { value in
       guard value.active[id] != nil else { return false }
+      value.active[id]?.request.phase = counts.hasOutput ? "streaming" : "prefill"
       value.active[id]?.request.promptTokens = counts.prompt
       value.active[id]?.request.processedPromptTokens = counts.processed
       value.active[id]?.request.cachedPromptTokens = counts.cached
@@ -211,6 +224,50 @@ public final class RequestActivity: Sendable {
     if status >= firstErrorStatus || error != nil { return .failed }
     return .completed
   }
+
+  /// The selected attention policy can apply to only some layers or prompt lengths.
+  public struct CachePolicy: Sendable {
+    let mode: String
+    let turboKVBits: ChatLoadOptions.TurboPrecision?
+
+    public init?(
+      request: PreparedChatRequest,
+      options: ChatLoadOptions?,
+      contextLength: Int?,
+      modelType: String? = nil
+    ) {
+      guard request.endpoint.generatesText, options?.cluster == nil else { return nil }
+      let affine: ChatLoadOptions.AffineBits?
+      if let value = request.json["kv_bits"], !(value is NSNull) {
+        guard let bits = value as? Int, let precision = ChatLoadOptions.AffineBits(rawValue: bits)
+        else { return nil }
+        affine = precision
+      } else {
+        affine = options?.kvBits
+      }
+      if let affine {
+        // Flint limits generation without turning full attention into a rotating cache.
+        guard contextLength == nil || modelType == "flint",
+          options?.activeKVDiskMB == nil, options?.kvFormat == nil,
+          options?.prefillBackend != .coreML, options?.prefillBackend != .specPrefill,
+          options?.usesDFlash != true
+        else { return nil }
+        mode = "affine\(affine.rawValue)"
+      } else if let format = options?.kvFormat {
+        mode = format.rawValue
+      } else if options?.activeKVDiskMB != nil {
+        mode = "active_disk"
+      } else if options?.turboKV == true, contextLength == nil {
+        // SwiftLM delays TurboQuant until the attention history exceeds its threshold.
+        mode = "turboquant"
+        turboKVBits = options?.turboKVBits ?? .three
+        return
+      } else {
+        mode = "native"
+      }
+      turboKVBits = nil
+    }
+  }
 }
 
 // MARK: - TokenCounts
@@ -220,8 +277,12 @@ private struct TokenCounts: Equatable {
   var processed: Int?
   var cached: Int?
   var generated: Int?
+  var emitted = false
+
+  var hasOutput: Bool { emitted || (generated ?? 0) > 0 }
 
   mutating func record(_ frame: ProgressFrame) {
+    if !hasOutput, frame.choices?.contains(where: \.hasOutput) == true { emitted = true }
     if let progress = frame.promptProgress,
       progress.cache >= 0, progress.cache <= progress.processed,
       progress.processed <= progress.total,
@@ -267,8 +328,23 @@ private struct ProgressFrame: Decodable {
     let generated: Int
   }
 
+  struct ToolCall: Decodable {}
+
+  struct Delta: Decodable {
+    let content: String?
+    let reasoningContent: String?
+    let toolCalls: [ToolCall]?
+  }
+
   struct Choice: Decodable {
+    let delta: Delta?
+    let text: String?
     let finishReason: String?
+
+    var hasOutput: Bool {
+      text?.isEmpty == false || delta?.content?.isEmpty == false
+        || delta?.reasoningContent?.isEmpty == false || delta?.toolCalls?.isEmpty == false
+    }
   }
 
   struct Usage: Decodable {
@@ -300,6 +376,7 @@ private struct StreamProgress {
   private static let newline: UInt8 = 10
   private static let lineLimit = 1_048_576
   private static let prefix = Data("data:".utf8)
+  private static let choices = Data(#""choices""#.utf8)
   private static let progressKeys = ["prompt_progress", "generation_progress", "usage", "timings"]
     .map { Data("\"\($0)\"".utf8) }
 
@@ -317,6 +394,8 @@ private struct StreamProgress {
     switch event {
     case .finish(_, _, _, _, let usage?):
       counts.record(prompt: usage.promptTokens, generated: usage.completionTokens)
+    case .content(_, _, _, let content) where !content.isEmpty:
+      counts.emitted = true
     case .rawBytes(let bytes):
       var remaining = bytes
       while let end = remaining.firstIndex(of: Self.newline) {
@@ -347,7 +426,8 @@ private struct StreamProgress {
       skipLine = false
     }
     guard !skipLine, line.starts(with: Self.prefix),
-      Self.progressKeys.contains(where: { line.contains($0) })
+      (!counts.hasOutput && line.contains(Self.choices))
+        || Self.progressKeys.contains(where: { line.contains($0) })
     else { return }
     do {
       let frame = try decoder.decode(ProgressFrame.self, from: line.dropFirst(Self.prefix.count))
