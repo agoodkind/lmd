@@ -18,11 +18,14 @@ extension ChatMemoryEstimate.Model {
     return try elementBytes(gguf: gguf)
   }
 
-  var slidingAttention: Bool {
-    guard modelType == "qwen3", useSlidingWindow == .bool(true) else { return false }
-    if let layerTypes { return layerTypes.contains("sliding_attention") }
+  var slidingAttention: Bool { slidingLayers > 0 }
+
+  var slidingLayers: Int64 {
+    guard modelType == "qwen3", useSlidingWindow == .bool(true) else { return 0 }
+    if let layerTypes { return Int64(layerTypes.count { $0 == "sliding_attention" }) }
+    guard slidingWindow != nil else { return 0 }
     let defaultFullLayers: Int64 = 28
-    return slidingWindow != nil && numHiddenLayers > (maxWindowLayers ?? defaultFullLayers)
+    return max(0, numHiddenLayers - max(0, maxWindowLayers ?? defaultFullLayers))
   }
 }
 

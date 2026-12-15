@@ -1,0 +1,145 @@
+--- a/Sources/SwiftLM/SpecPrefill.swift
++++ b/Sources/SwiftLM/SpecPrefill.swift
+@@ -11,10 +11,12 @@
+     struct Metadata: Decodable {
+         let vocab_size: Int
+         let max_position_embeddings: Int
++        let usesSlidingWindow: Bool
+
+         private enum Key: String, CodingKey {
+             case model_type, text_config, vocab_size, max_position_embeddings
+             case num_hidden_layers, num_attention_heads
++            case use_sliding_window, sliding_window, layer_types, max_window_layers
+         }
+
+         init(from decoder: Decoder) throws {
+@@ -50,6 +52,7 @@
+             default:
+                 throw ValidationError("Choose a Qwen2, Qwen3, Qwen3.5, Qwen3.8 or Llama text checkpoint.")
+             }
++            usesSlidingWindow = try type == "qwen3" && Self.qwen3UsesSlidingWindow(root)
+             vocab_size = try fields.decode(Int.self, forKey: .vocab_size)
+             max_position_embeddings = try fields.decode(Int.self, forKey: .max_position_embeddings)
+             guard vocab_size > 0, max_position_embeddings > 0, max_position_embeddings <= Int32.max else {
+@@ -57,6 +60,32 @@
+             }
+         }
+
++        private static func qwen3UsesSlidingWindow(_ fields: KeyedDecodingContainer<Key>) throws -> Bool {
++            guard try fields.decodeIfPresent(Bool.self, forKey: .use_sliding_window) == true else { return false }
++            let layers = try fields.decode(Int.self, forKey: .num_hidden_layers)
++            let window = try fields.decodeIfPresent(Int.self, forKey: .sliding_window)
++            let full: Int
++            if let types = try fields.decodeIfPresent([String].self, forKey: .layer_types) {
++                guard types.count == layers, types.allSatisfy({ $0 == "full_attention" || $0 == "sliding_attention" }) else {
++                    throw ValidationError("Provide one full_attention or sliding_attention entry per Qwen3 layer.")
++                }
++                full = types.count { $0 == "full_attention" }
++            } else if window != nil {
++                // Qwen3 counts full-attention layers from the bottom when layer_types is absent.
++                full = try fields.decodeIfPresent(Int.self, forKey: .max_window_layers) ?? 28
++            } else {
++                return false
++            }
++            guard full > 0 else {
++                throw ValidationError("SpecPrefill needs at least one full-attention layer in each checkpoint.")
++            }
++            guard full < layers else { return false }
++            guard let window, window > 0 else {
++                throw ValidationError("Set a positive sliding_window for Qwen3 sliding attention.")
++            }
++            return true
++        }
++
+         static func load(_ url: URL) throws -> Self {
+             try JSONDecoder().decode(Self.self, from: Data(contentsOf: url.appendingPathComponent("config.json")))
+         }
+@@ -95,6 +124,9 @@
+
+         init(target: URL, scorer: URL, limit: Int?) throws {
+             let main = try Metadata.load(target)
++            guard !main.usesSlidingWindow else {
++                throw ValidationError("Choose a Qwen3 target without sliding attention for SpecPrefill.")
++            }
+             let other = try Metadata.load(scorer)
+             let length = limit ?? main.max_position_embeddings
+             guard length > 0 else { throw ValidationError("Specify a positive SpecPrefill context length.") }
+--- a/tests/SwiftLMTests/SpecPrefillServingTests.swift
++++ b/tests/SwiftLMTests/SpecPrefillServingTests.swift
+@@ -249,23 +249,62 @@
+         XCTAssertThrowsError(try metadata(malformed, root: "qwen3_5"))
+     }
+
+-    func testHybridCheckpointsCheckTheTokenizerVocabularyAndContextBeforeLoadingWeights() throws {
++    private func checkpointDirectories() throws -> (target: URL, draft: URL) {
+         let manager = FileManager.default
+         let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         let target = root.appendingPathComponent("target")
+         let draft = root.appendingPathComponent("draft")
+         try manager.createDirectory(at: target, withIntermediateDirectories: true)
+-        defer { try? manager.removeItem(at: root) }
++        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+         try manager.createDirectory(at: draft, withIntermediateDirectories: false)
++        for directory in [target, draft] {
++            try Data("{}".utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
++        }
++        return (target, draft)
++    }
++
++    func testQwen3WindowsRequireFullAttentionInTheScorerAndEveryTargetLayer() throws {
++        let (target, draft) = try checkpointDirectories()
++        func set(_ directory: URL, _ schedule: String, enabled: Bool = true, layers: Int = 2) throws {
++            let config = """
++                {"model_type":"qwen3","vocab_size":32,"max_position_embeddings":16384,
++                 "hidden_size":64,"intermediate_size":128,"head_dim":32,"rms_norm_eps":0.00001,
++                 "num_attention_heads":2,"num_key_value_heads":1,"num_hidden_layers":\(layers),
++                 "use_sliding_window":\(enabled),"sliding_window":128\(schedule)}
++                """
++            let data = Data(config.utf8)
++            _ = try JSONDecoder().decode(Qwen3Configuration.self, from: data)
++            try data.write(to: directory.appendingPathComponent("config.json"))
++        }
++        func pair() throws -> SpecPrefill.Checkpoints {
++            try SpecPrefill.Checkpoints(target: target, scorer: draft, limit: nil)
++        }
++        let mixed = #","layer_types":["full_attention","sliding_attention"],"max_window_layers":0"#
++        let sliding = #","layer_types":["sliding_attention","sliding_attention"]"#
++        try set(target, sliding, enabled: false)
++        try set(draft, mixed)
++        XCTAssertEqual(try pair().capacity, 16384)
++        try set(target, mixed)
++        XCTAssertThrowsError(try pair())
++        try set(target, "", layers: 29)
++        XCTAssertThrowsError(try pair())
++        try set(target, "", layers: 28)
++        try set(draft, #","max_window_layers":1"#)
++        XCTAssertEqual(try pair().targetLimit, 16384)
++        try set(draft, #","max_window_layers":0"#)
++        XCTAssertThrowsError(try pair())
++        try set(draft, sliding)
++        XCTAssertThrowsError(try pair())
++    }
++
++    func testHybridCheckpointsCheckTheTokenizerVocabularyAndContextBeforeLoadingWeights() throws {
++        let (target, draft) = try checkpointDirectories()
+         let nested = #"{"model_type":"qwen3_5","text_config":\#(hybrid)}"#
+         try Data(nested.utf8).write(to: target.appendingPathComponent("config.json"))
+         let config = draft.appendingPathComponent("config.json")
+         let scorer = hybrid.replacingOccurrences(of: "16384", with: "12288")
+         try Data(scorer.utf8).write(to: config)
+-        let tokenizer = Data("{}".utf8)
+-        try tokenizer.write(to: target.appendingPathComponent("tokenizer.json"))
+         let draftTokenizer = draft.appendingPathComponent("tokenizer.json")
+-        try tokenizer.write(to: draftTokenizer)
+         func pair(_ limit: Int? = nil) throws -> SpecPrefill.Checkpoints {
+             try SpecPrefill.Checkpoints(target: target, scorer: draft, limit: limit)
+         }
+@@ -276,7 +315,7 @@
+         XCTAssertThrowsError(try pair(8193))
+         try Data("[]".utf8).write(to: draftTokenizer)
+         XCTAssertThrowsError(try pair())
+-        try tokenizer.write(to: draftTokenizer)
++        try Data("{}".utf8).write(to: draftTokenizer)
+         let mismatch = scorer.replacingOccurrences(of: #""vocab_size":32"#, with: #""vocab_size":33"#)
+         try Data(mismatch.utf8).write(to: config)
+         XCTAssertThrowsError(try pair())

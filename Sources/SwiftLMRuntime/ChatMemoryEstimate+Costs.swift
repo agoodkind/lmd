@@ -88,12 +88,15 @@ extension ChatMemoryEstimate {
     -> Costs
   {
     guard let draft else { throw EstimationError.invalid("Select a SpecPrefill scoring model.") }
-    let supported = ["llama", "qwen2", "qwen3"]
-    guard supported.contains(target.modelType), supported.contains(draft.modelType),
+    let bytes = try draft.elementBytes()
+    let layersWithKeys = try draft.cacheLayout(bytes: bytes).attention
+    let attention = layersWithKeys - draft.slidingLayers
+    guard !target.slidingAttention, attention > 0,
+      try target.cacheLayout(bytes: target.elementBytes()).attention > 0,
       target.vocabSize == draft.vocabSize,
       let maximum = target.maxPositionEmbeddings, tokens > 0, tokens <= maximum,
-      let draftMaximum = draft.maxPositionEmbeddings,
-      draftMaximum > SpecPrefillScorer.defaultLookahead
+      maximum <= Int32.max, let draftMaximum = draft.maxPositionEmbeddings,
+      draftMaximum > SpecPrefillScorer.defaultLookahead, draftMaximum <= Int32.max
     else {
       throw EstimationError.invalid(
         "Check SpecPrefill model types, vocabulary sizes and context lengths.")
@@ -103,16 +106,45 @@ extension ChatMemoryEstimate {
     guard try SpecPrefillPlan(promptCount: Int(count)) != nil else {
       throw EstimationError.invalid("Choose longer contexts for SpecPrefill and draft scoring.")
     }
+    let positions = try sum(count, lookahead)
+    let maximumDraftStep: Int64 = 2_048
+    let draftStep = min(step, maximumDraftStep)
     let layers = try draft.draftCosts(
-      tokens: sum(count, lookahead), step: step, bounded: false, dflash: false)
+      tokens: positions, step: draftStep, bounded: false, dflash: false)
     let scoring = try SpecPrefillScorer.maximumWorkspaceBytes(
       tokenCount: Int(count), queryHeads: Int(draft.numAttentionHeads))
-    // The scorer reads every layer's final query after the draft computes the logits.
-    let queries = try product(
-      draft.numHiddenLayers, draft.numAttentionHeads, draft.dimension, draft.elementBytes())
-    let workspace = max(layers.prefill, try sum(layers.decode, scoring, queries))
+    // Only full attention layers retain a query for the scorer.
+    let queries = try product(attention, draft.numAttentionHeads, draft.dimension, bytes)
+    let workspace = try max(
+      layers.prefill,
+      sum(layers.decode, scoring, queries),
+      sparseAttention(target, tokens: tokens, step: step),
+      sparseAttention(draft, tokens: count, step: draftStep))
     log.debug("memory.scoring_estimated bytes=\(workspace, privacy: .public)")
-    return Costs(cache: layers.cache, prefill: workspace, decode: 0)
+    var cache = layers.cache
+    // KVCacheSimple appends pages at the previous offset when a chunk exceeds capacity.
+    if !draftStep.isMultiple(of: Limits.cacheStep), !Limits.cacheStep.isMultiple(of: draftStep) {
+      let bits = Int(bytes * Limits.bitsPerByte)
+      let rounded = try cacheRows(positions, bits: bits)
+      let padding = try sum(positions, Limits.cacheStep - 1) - rounded
+      let pair = try draft.keyValuePair(bytes: bytes, bits: bits)
+      cache = try sum(cache, product(padding, attention, pair))
+    }
+    return Costs(cache: cache, prefill: workspace, decode: 0)
+  }
+
+  private static func sparseAttention(_ model: Model, tokens: Int64, step: Int64) throws -> Int64 {
+    guard Limits.FusedHeadWidth(rawValue: model.dimension) == nil else { return 0 }
+    // Short final chunks can use unfused attention even when Metal fuses a full step.
+    let rows = min(step, tokens)
+    let bytes = try model.elementBytes()
+    let scores = try product(model.numAttentionHeads, bytes)
+    let mask = Int64(MemoryLayout<Bool>.stride)
+    let matrices = try product(rows, tokens, sum(scores, mask))
+    let inputs = try product(rows, model.hiddenSize, bytes)
+    let projections = try product(
+      rows, model.dimension, sum(model.numAttentionHeads, model.heads), Limits.pair, bytes)
+    return try sum(inputs, projections, matrices)
   }
 
   struct Reservation {

@@ -384,12 +384,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "d865194e9778beb27e6c6e0d758e2fd14f5afd73",
+        "expected_tree": "8b001c63b6009c9680b9c16a020377e0dc11f73c",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "0649f619b05d4f54daa724cc3c0df2da22629793",
+      "expected_tree": "0c6619081c8fad5e27d7ea7606931a1b3e3ae16d",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -665,6 +665,11 @@
           "path": "SwiftLM/0055-hybrid-specprefill.patch",
           "sha256": "d1b2abd0de9ec44157e46253b8edadd8a30204fa13b179e2aa497bc5c7f4ad58",
           "expected_tree": "0649f619b05d4f54daa724cc3c0df2da22629793"
+        },
+        {
+          "path": "SwiftLM/0056-sparse-window-validation.patch",
+          "sha256": "98e73f145320eaaea3b91b219ef111b09c4a28185af076940b058c43d10ae721",
+          "expected_tree": "0c6619081c8fad5e27d7ea7606931a1b3e3ae16d"
         }
       ],
       "profiles": []

@@ -24,7 +24,10 @@ extension ChatMemoryEstimate {
       -> (Model?, Costs?)
     {
       let second = options?.speculation == .dflash2
-      let draft = try metadata.map { try Model.read($0, dflash: second) }
+      let scoring = options?.prefillBackend == .specPrefill
+      let draft = try metadata.map { data in
+        try Model.read(data, dflash: second, options: scoring ? options : nil)
+      }
       if options?.speculation == .dflash {
         guard let draft, let metadata, bytes > 0, tokens > 0 else {
           throw EstimationError.invalid("Provide the DFlash draft metadata and weight size.")
@@ -34,7 +37,7 @@ extension ChatMemoryEstimate {
         return try (draft, dflashCosts(draft, tokens: tokens, target: target))
       }
       let extra =
-        try options?.prefillBackend == .specPrefill
+        try scoring
         ? scoringCosts(target: target, draft: draft, tokens: tokens, step: step)
         : draft?.draftCosts(tokens: tokens, step: step, bounded: bounded, dflash: second)
       return (draft, extra)

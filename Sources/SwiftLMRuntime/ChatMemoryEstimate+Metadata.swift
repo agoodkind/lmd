@@ -62,6 +62,9 @@ extension ChatMemoryEstimate.Model {
       guard supported.contains(model.modelType), !dflash || !model.isQwen35 else {
         throw EstimationError.unsupported(model.modelType)
       }
+      if options?.prefillBackend == .specPrefill {
+        try model.validateSpecPrefill(root: root.modelType, nested: envelope.textConfig != nil)
+      }
       try model.validate()
       try model.validateCache(options, envelope: envelope)
       if dflash, model.dflashConfig == nil {
@@ -73,6 +76,16 @@ extension ChatMemoryEstimate.Model {
       throw EstimationError.unsupported("Incomplete Qwen3.5 text dimensions.")
     } catch let error as DecodingError {
       throw EstimationError.invalid("Cannot decode model metadata. \(error)")
+    }
+  }
+
+  private func validateSpecPrefill(root: String, nested: Bool) throws {
+    if ["qwen2", "qwen3", "llama"].contains(root), !nested { return }
+    guard Self.qwen35.contains(root), !root.hasSuffix("_moe_text"),
+      !nested || !root.hasSuffix("_text"),
+      isQwen35, root.hasPrefix("qwen3_5") == modelType.hasPrefix("qwen3_5")
+    else {
+      throw EstimationError.invalid("Check the SpecPrefill checkpoint and text model types.")
     }
   }
 
