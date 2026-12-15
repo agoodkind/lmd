@@ -10,7 +10,7 @@ import Foundation
 
 /// Namespace for sensor sampling primitives.
 ///
-/// Exposes wrappers for `pmset`, `vm_stat`, `memory_pressure`, and
+/// Reads IOKit power sources and wraps `vm_stat`, `memory_pressure`, and
 /// `macmon`. Produces `Sample` values that clients can serialize or feed
 /// to fan controllers. Does not make orchestration decisions.
 public enum SwiftLMMonitor {

@@ -166,32 +166,6 @@ public final class SensorSampler: @unchecked Sendable {
     return (Double(a) * Double(v)) / 1_000_000
   }
 
-  // MARK: - Battery
-
-  private func readBattery() -> (pct: Int, ac: String, source: String) {
-    let text = runCommandCaptureOut("/usr/bin/pmset", args: ["-g", "batt"])
-    if text.isEmpty { return (0, "unknown", "unknown") }
-    var pct = 0
-    var ac = "battery"
-    var source = "unknown"
-    let lines = text.split(separator: "\n").map(String.init)
-    if let first = lines.first, let range = first.range(of: "'[^']+'", options: .regularExpression)
-    {
-      source = String(first[range]).trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-    }
-    if let match = text.range(of: #"(\d+)%"#, options: .regularExpression) {
-      let m = String(text[match]).trimmingCharacters(in: CharacterSet(charactersIn: "%"))
-      pct = Int(m) ?? 0
-    }
-    let isCharging = text.range(of: #";\s*charging"#, options: .regularExpression) != nil
-    if isCharging {
-      ac = "charging"
-    } else if text.contains("AC Power") || text.contains("AC attached") {
-      ac = "ac_not_charging"
-    }
-    return (pct, ac, source)
-  }
-
   // MARK: - One sample pass
 
   private func sampleOnce() {
@@ -246,7 +220,7 @@ public final class SensorSampler: @unchecked Sendable {
     let loadFields = loadOut.split(separator: " ").map(String.init)
     let load1 = loadFields.count >= 2 ? (Double(loadFields[1]) ?? 0) : 0
 
-    let (battPct, acState, source) = readBattery()
+    let battery = Battery.read()
 
     let mac = fetchMacmon()
     let cpuTemp = ((mac?["temp"] as? [String: Any])?["cpu_temp_avg"] as? Double) ?? 0
@@ -278,10 +252,10 @@ public final class SensorSampler: @unchecked Sendable {
       "pressure_free_pct": pressureFree,
       "swap_files": swapFiles,
       "load1": load1,
-      "batt_pct": battPct,
-      "ac_state": acState,
+      "batt_pct": battery.percent,
+      "ac_state": battery.acState,
       "batt_watts_signed": readBatteryWattsSigned() ?? 0,
-      "power_source": source,
+      "power_source": battery.source,
       "cpu_temp_c": cpuTemp,
       "gpu_temp_c": gpuTemp,
       "cpu_pct": cpuPct,

@@ -281,32 +281,6 @@ final class MemoryMonitor {
     return result
   }
 
-  private func readBattery() -> (pct: Int, ac: String, source: String) {
-    let text = runCommandCaptureOut("/usr/bin/pmset", args: ["-g", "batt"])
-    if text.isEmpty { return (0, "unknown", "unknown") }
-    var pct = 0
-    var ac = "battery"
-    var source = "unknown"
-    let lines = text.split(separator: "\n").map(String.init)
-    if let first = lines.first, let range = first.range(of: "'[^']+'", options: .regularExpression)
-    {
-      source = String(first[range]).trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-    }
-    if let match = text.range(of: #"(\d+)%"#, options: .regularExpression) {
-      let m = String(text[match]).trimmingCharacters(in: CharacterSet(charactersIn: "%"))
-      pct = Int(m) ?? 0
-    }
-    // "discharging" contains "charging" as a substring, so match the
-    // specific "; charging" token with a regex instead.
-    let isCharging = text.range(of: #";\s*charging"#, options: .regularExpression) != nil
-    if isCharging {
-      ac = "charging"
-    } else if text.contains("AC Power") || text.contains("AC attached") {
-      ac = "ac_not_charging"
-    }
-    return (pct, ac, source)
-  }
-
   private func sampleOnce() {
     let ts = isoFmt.string(from: Date())
 
@@ -438,21 +412,6 @@ final class MemoryMonitor {
         try? fh.close()
       }
     }
-  }
-
-  private func runCommandCaptureOut(_ path: String, args: [String]) -> String {
-    let p = Process()
-    p.launchPath = path
-    p.arguments = args
-    let outPipe = Pipe()
-    p.standardOutput = outPipe
-    p.standardError = FileHandle(forWritingAtPath: "/dev/null")
-    do { try p.run() } catch { return "" }
-    // Drain stdout while process runs so we never block on a full pipe buffer.
-    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    try? outPipe.fileHandleForReading.close()
-    return String(data: data, encoding: .utf8) ?? ""
   }
 }
 
