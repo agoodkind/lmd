@@ -22,6 +22,8 @@ extension ChatMemoryEstimate {
     let group: Int64
     let weightsPerByte: Int64
     let affine: Bool
+    let attentionBias: Bool
+    let mlpBias: Bool
     let pageSize = Int64(getpagesize())
     private let threadgroups: Int64 = 512
 
@@ -42,7 +44,8 @@ extension ChatMemoryEstimate {
     }
 
     init?(_ model: Model) throws {
-      guard model.modelType == "llama", model.tieWordEmbeddings == .bool(true),
+      guard model.modelType == "llama",
+        model.tieWordEmbeddings == nil || model.tieWordEmbeddings == .bool(true),
         case .object(let settings) = model.quantization,
         Self.uniformMatrices(settings),
         case .int(let bits) = settings["bits"], Limits.affineBits.contains(bits),
@@ -66,6 +69,8 @@ extension ChatMemoryEstimate {
         model.hiddenSize.isMultiple(of: group), intermediate.isMultiple(of: group),
         try product(model.dimension, model.numAttentionHeads) == model.hiddenSize
       else { return nil }
+      attentionBias = model.attentionBias == .bool(true)
+      mlpBias = model.mlpBias == .bool(true)
       hidden = model.hiddenSize
       kv = try product(model.dimension, model.heads)
       inner = intermediate
@@ -88,7 +93,16 @@ extension ChatMemoryEstimate {
 
     func weightExcess(over directory: Int64) throws -> Int64 {
       let norm = try allocated(product(hidden, Limits.halfBytes))
+      // Linear biases remain separate from the quantization scales and biases.
+      let attention =
+        try attentionBias
+        ? product(Limits.pair, sum(norm, allocated(product(kv, Limits.halfBytes)))) : 0
+      let feedForward =
+        try mlpBias
+        ? sum(norm, product(Limits.pair, allocated(product(inner, Limits.halfBytes)))) : 0
       let layer = try sum(
+        attention,
+        feedForward,
         product(Limits.pair, matrix(hidden, hidden)),
         product(Limits.pair, matrix(kv, hidden)),
         product(Limits.pair, matrix(inner, hidden)),

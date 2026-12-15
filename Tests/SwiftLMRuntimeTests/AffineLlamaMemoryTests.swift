@@ -99,6 +99,31 @@ final class AffineLlamaMemoryTests: XCTestCase {
     expect(mixed.allocatorPaddingBytes) == nil
   }
 
+  func testProjectionBiasStorageIsIndependentOfQuantizationBiases() throws {
+    let source = try XCTUnwrap(String(data: draft, encoding: .utf8))
+    let eightBit = source.replacingOccurrences(of: #""bits":4"#, with: #""bits":8"#)
+    let biased = eightBit.replacingOccurrences(
+      of: #""model_type":"llama""#,
+      with: #""model_type":"llama","attention_bias":true,"mlp_bias":true"#)
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: Data(biased.utf8), modelBytes: 1_000, contextLength: 512)
+    // Four attention projections and three feed-forward projections retain their BF16 biases.
+    let biases: Int64 = 30 * 2 * (3 * 576 + 2 * 192 + 2 * 1_536)
+    let padding = try XCTUnwrap(estimate.allocatorPaddingBytes)
+    expect(estimate.modelBytes + padding) == 152_855_168 + biases
+  }
+
+  func testLlamaDefaultsToTiedEmbeddings() throws {
+    let source = try XCTUnwrap(String(data: draft, encoding: .utf8))
+    func estimate(_ replacement: String) throws -> ChatMemoryEstimate {
+      let json = source.replacingOccurrences(of: #""tie_word_embeddings":true,"#, with: replacement)
+      return try ChatMemoryEstimate.estimate(
+        metadata: Data(json.utf8), modelBytes: 1_000, contextLength: 512)
+    }
+    expect(try estimate("")) == (try estimate(#""tie_word_embeddings":true,"#))
+    expect(try estimate(#""tie_word_embeddings":false,"#).allocatorPaddingBytes) == nil
+  }
+
   func testLargerDraftKeepsPreviousHistoryDuringPrefill() throws {
     func estimate(entries: Int) throws -> ChatMemoryEstimate {
       try ChatMemoryEstimate.estimate(

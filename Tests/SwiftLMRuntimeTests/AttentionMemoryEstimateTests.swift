@@ -125,6 +125,24 @@ final class AttentionMemoryEstimateTests: XCTestCase {
     expect(try estimate("qwen2", .nvfp4)).to(throwError())
   }
 
+  func testStoredQwen3AttentionReservesUnfusedScores() throws {
+    let metadata = Data(
+      """
+      {"model_type":"qwen3","dtype":"bfloat16","hidden_size":1024,"num_hidden_layers":1,
+      "num_attention_heads":8,"num_key_value_heads":1,"head_dim":256,"vocab_size":32000,
+      "intermediate_size":3584,"max_position_embeddings":16384}
+      """.utf8)
+    let scores: Int64 = 256 * 8 * 16_128 * 2
+    for format in [ChatLoadOptions.KVFormat.bf16, .int8] {
+      let result = try ChatMemoryEstimate.estimate(
+        metadata: metadata,
+        modelBytes: 1_000,
+        contextLength: 16_384,
+        options: .init(kvFormat: format, prefillSize: 256))
+      expect(result.prefillBytes) >= scores
+    }
+  }
+
   func testQwen4SignedAttentionKeepsTheIndexAndSeparatesRecurrentPrecision() throws {
     let result = try ChatMemoryEstimate.estimate(
       metadata: ChatMemoryFixtures.hybrid,

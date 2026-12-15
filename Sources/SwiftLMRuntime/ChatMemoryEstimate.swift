@@ -170,6 +170,8 @@ extension ChatMemoryEstimate {
     let torchDtype: String?
     let quantization: JSONValue?
     let tieWordEmbeddings: JSONValue?
+    let attentionBias: JSONValue?
+    let mlpBias: JSONValue?
     let maxPositionEmbeddings: Int?
     let numHiddenLayers: Int64
     let numAttentionHeads: Int64
@@ -268,7 +270,10 @@ extension ChatMemoryEstimate {
       // Signed INT8 expands its history before the same attention call as BF16.
       let affineCache = layout.kvFormat == nil && Limits.affineBits.contains(bits)
       let vectorRows: Int64 = 8
-      if isQwen35, gguf == nil, layout.attention > 0, chunk > vectorRows, !affineCache {
+      let dense = modelType == "qwen2" || modelType == "qwen3"
+      if isQwen35 || (dense && layout.kvFormat != nil), gguf == nil, layout.attention > 0,
+        chunk > vectorRows, !affineCache
+      {
         let scores = try unfusedAttention(
           self, tokens: tokens, step: chunk, layers: layout.attention)
         let expanded = try packedWorkspace(
