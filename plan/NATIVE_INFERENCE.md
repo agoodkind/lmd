@@ -4,17 +4,19 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `0e97690` verified the cached archives and reproduced the prepared dependency sources and tests in 11.45 seconds. Make skipped preparation on the unchanged repeat in 0.02 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `a7a9b2e` verified the cached archives and reproduced the prepared dependency sources and tests in 11.04 seconds. Make skipped preparation on the unchanged repeat in 0.02 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
 [SwiftLM 5730e60](https://github.com/SharpAI/SwiftLM/commit/5730e605a6bd798907aa3c5066f5ac31eeecd2bb) supplies tool schema forwarding, tool message names, DFlash prefetch sizing and parsing for templates that open a thinking block. LMD uses the upstream parser for cached replies, recurrent prefixes, speculative decoding and prediction heads. The serving patch preserves token counts and chosen token probabilities when the parser buffers text. MLX Swift LM exposes the cache layers that the iterator selects after TurboQuant compression.
 
-A clean preparation verified the archive and patch checksums and reproduced every intermediate tree. A second invocation of `make -f Tools/prepare-sources/prepare.mk prepare-sources` skipped preparation. Removing the generated MLX Swift LM package manifest triggered a rebuild that reproduced the same file byte for byte. A clean source export at `75e3a04` reconstructed all 71 feature patches from verified cached archives in 18.59 seconds. The unchanged preparation took 0.01 seconds. The reconstructed SwiftLM and MLX Swift LM sources and tests matched the build checkout byte for byte.
+The preparation script checked each intermediate source tree. Removing a generated package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-The SwiftLM test harness passed 427 selected tests at SwiftLM `5730e60` with SwiftLM patches through `0034` and MLX Swift LM patches through `0035`. These tests include typed tool arguments, named tool selection, rejection of undeclared tools, token probabilities after a thinking block and compressed cache restoration. DFlash tests checked the remaining context for each request and compared draft, verification and rollback times with the generation summary. The HTTP verifier confirmed that all 25 protection tests, 25 prompt disk cache tests, three SpecPrefill tests and two normalized greedy tests ran without skips.
+SwiftLM passed 490 selected tests with patches through `0054` and MLX Swift LM patches through `0059`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting.
 
-The Debug build at `75e3a04` passed the lint gates. The LMD suite passed 729 tests and skipped 12. The four development tool tests passed. The unchanged build at `5d62aa7` skipped compilation in 0.68 seconds. Nine isolated tests passed at `fb01c5f`, including 24 parallel requests, model reloads and PDF recognition. The isolated hub download test passed at `a74cf6b`. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+At `a7a9b2e`, LMD passed 820 tests and skipped 12. Ten integration tests from that group passed against an isolated launchd broker at `ee83dfc`. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+
+On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. The local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels. Its unchanged repeat finished in 1.20 seconds without recompiling. The full hybrid build still needs verification on this revision.
 
 The local Release smoke run at `75e3a04` took 259.64 seconds, including 171.29 seconds for SwiftPM compilation. The run reused SwiftLM, the Debug Metal bundle and all seven NAX libraries. The unchanged repeat skipped compilation and passed in 2.47 seconds. Switching back to Debug rebuilt the selected configuration and passed smoke in 115.93 seconds. Release video smoke received a nonempty response from Qwen3.5 0.8B Q4_K_M with a Q8_0 projector. The [runner 5 build](https://github.com/agoodkind/lmd/actions/runs/49072789425/job/150950294597) at `81f7358` took 279 seconds for its Release step with populated caches. The local smoke timings include different work on different hardware.
 
@@ -23,6 +25,8 @@ Make built Debug in 359.65 seconds after MLX and SwiftLM patch changes. It rebui
 The first local Debug build with separate shader cache keys took 351.56 seconds. The DeepSeek-OCR patches changed the SwiftLM executable checksum. The next Debug build reused the SwiftLM CMake library, the Tuist Metal bundle and all seven NAX libraries. All nine shader checksums matched. That build took 239.80 seconds. The runs included different source changes and concurrent tests, so their elapsed times do not isolate compilation savings. The seven tool tests covered compiler and SDK identity, changed headers, missing files, corrupted cache entries and toolchain mount paths.
 
 The first PDF request timed out after 182 seconds. Two process samples showed Apple Vision waiting for the Neural Engine compiler. A separate Chat Completions request returned both page labels in 132.93 seconds. The repeated test recognized both labels in Chat Completions, Messages and Responses in 3.59 seconds total. These measurements include rendering and HTTP. They do not isolate recognition time or demonstrate Neural Engine inference.
+
+After a one-page warmup, the broker handled five requests for the same 32-page PDF. Apple Vision read the rendered pages. Each page contained a word, a number and a branching diagram. On every run, the output matched all 16 selectable labels and all 16 raster labels in page order without omissions or duplicates. The check scored the labels only. Median HTTP latency was 5.864 seconds and the 95th percentile was 7.707 seconds. The broker rejected a malformed PDF with HTTP 400 and a 65-page PDF over the page limit with HTTP 413.
 
 ### Inference checks
 
@@ -50,6 +54,7 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Memory | Tests covered output casts, layer casts, attention precision, patch merging and temporary allocations for one image. | Measure longer sessions, overlapping requests, expert stacks and prediction heads. |
 | Client behavior | An isolated broker served ten buffered and streaming requests across four APIs. Usage totals matched the server counts even when clients omitted usage events. | Compare long tool histories, token limits and trained model defaults. |
 | Command-line clients | Claude Code 2.1.346 and OpenCode 2.5.1 returned the requested letter from Qwen3.5 0.8B. OpenCode required an output cap and a shorter agent prompt. Codex 0.177.4+ag.14 completed a Responses turn after LMD combined its two leading developer messages. The model answered about the workspace and did not return the requested letter. | Verify instruction following and multi-turn tool calls with a trained coding model. |
+| MCP tool calls | LMD connected to the TypeScript MCP SDK 1.32.2 examples over stdio and Streamable HTTP. Qwen3.5 0.8B requested a greeting for Ada under automatic and named selection. The client executed the call, returned its result with the call ID and received `Hello, Ada!` in both conversations. The model requested integer values 1 and 100, and the counter returned both results. The broker refused unauthenticated discovery and execution of a tool outside the allowlist. | Extend constrained tool arguments beyond paired integer bounds. |
 | Decisions | A synthetic Decision 3.0 checkpoint selected the second option in both orders, reported the probability of a true predicate and gave the middle score level the highest probability. A 64-token context rejected oversized prompts before scoring. The broker reported 1,181 input tokens and zero output tokens for all four questions together. | Verify trained decisions and generic chat refusal behavior. |
 | Clef and OpenJev | The broker scored four questions with each synthetic checkpoint and counted 917 input tokens for Clef and 633 for OpenJev. Both reported zero generated tokens. Clef chose the same label after a choice reversal with probability 0.9526. OpenJev selected the second choice in either order with probability 0.8808. With equal Clef scores, LMD selected the first label in request order. | Compare trained answers and multimodal requests. |
 | Generic chat decisions | A synthetic Qwen3.5 checkpoint with low total answer probability returned four refusals. A second checkpoint selected the expected label after a choice reversal and scored the predicate and ordered levels. With 27 options it selected the second winner across groups of 14 and 13 and reported 664 input tokens. | Verify trained model behavior across templates. |
@@ -79,6 +84,25 @@ Latency includes the complete HTTP response. Throughput divides all output token
 Neither draft improved throughput on this prompt. MTP exceeded its reservation by 515,527,508 bytes at 512 output tokens. MLX Swift LM patch `0053` now computes vocabulary scores only for the final group of prompt positions and keeps all hidden states for the draft. A separate direct iterator test matched all 128 and 512 token IDs between ordinary and MTP generation. With the same end-token suppression as the broker, the 512-token run accepted 249 of 261 proposals and reproduced the broker reply.
 
 A synthetic target repeated its previous token with probability 0.75. The draft always proposed zero. With 64 seeds and 64 tokens per seed, DFlash and DFlash2 each matched all 4,096 ordinary token IDs. Each accepted 1,764 of 6,804 proposals, including 292 blocks with partial acceptance. The observed repeat rates were 75.7% after zero and 74.2% after one.
+
+### Full-context draft comparison
+
+The broker repeated the cold-cache Fibonacci comparison with 1,024 prompt tokens. The 128-token runs used `ee83dfc` and the 512-token runs used `a7a9b2e`. The Qwen3.5 0.8B Q4_K_M target used the same checkpoint within each pair. The DFlash pair used the text weights without the embedded prediction head. Each configuration ran one warmup and five measured requests. Every speculative reply matched the corresponding ordinary reply and completion count.
+
+| Checkpoint | Mode | Output tokens | Accepted / proposed | Median (s) | p95 (s) | Tokens/s | Peak MLX bytes | Chip power (W) | GPU peak (°C) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Text | Ordinary | 128 | N/A | 1.560 | 1.600 | 82.41 | 2,517,075,892 | 36.5 | 70.9 |
+| Text | DFlash | 128 | 270 / 5,290 | 2.271 | 2.318 | 56.33 | 2,848,795,312 | 54.2 | 75.2 |
+| MTP | Ordinary | 128 | N/A | 1.710 | 4.667 | 56.01 | 2,719,762,148 | 31.7 | 67.2 |
+| MTP | MTP | 128 | 305 / 325 | 1.605 | 1.639 | 79.54 | 4,065,155,376 | 25.7 | 64.9 |
+| Text | Ordinary | 512 | N/A | 5.197 | 5.576 | 96.85 | 2,517,075,792 | 59.0 | 76.7 |
+| Text | DFlash | 512 | 1,345 / 17,985 | 7.055 | 7.164 | 73.14 | 2,851,482,864 | 56.0 | 75.8 |
+| MTP | Ordinary | 512 | N/A | 5.746 | 5.845 | 89.15 | 2,719,762,248 | 48.9 | 69.3 |
+| MTP | MTP | 512 | 1,245 / 1,305 | 5.832 | 5.853 | 87.98 | 4,065,154,988 | 46.5 | 67.3 |
+
+DFlash increased median latency at both lengths. MTP reduced median latency by 6.1% at 128 tokens and increased it by 1.5% at 512 tokens. One ordinary 128-token request on the MTP checkpoint spent 2.240 seconds processing the prompt and 2.253 seconds generating the reply. That request lowered the aggregate throughput of the control. The measurements include it.
+
+The client repeated one 128-token text control request and one 512-token warmup after it detected competing work. Power values use the median of 10 to 30 distinct system samples per configuration. Temperature values use the highest sampled GPU average. Both include other processes.
 
 ### Prompt restoration
 
@@ -301,6 +325,8 @@ A separate run compared cache predictions with build tools idle. Each configurat
 
 ### Request priority
 
+The broker uses monotonic time for queue deadlines and cooldowns. Router tests delayed timeout callbacks until a slot or memory became available. Expired requests yielded the slot and could not start another load. Other tests canceled an admission during memory reclamation, paused admissions under hard power throttling and checked overlapping 50 GB reservations against 80 GB of available memory.
+
 An isolated Debug broker ran a synthetic Qwen2 model with one generation slot, a 512-token context and preemption enabled. Each request started after the preceding request emitted text. Times use the first submission as the origin. Every reply matched the token IDs and usage counts of its uninterrupted reference.
 
 | Request priority | Output tokens | Completion with two requests | Completion with three requests |
@@ -367,10 +393,10 @@ The Swift factories select implementations by model type. A registration establi
 
 | Area | Next verification or change |
 | --- | --- |
-| Decoding | Compare trained DFlash and DFlash2 drafts, extend sparse prefill to hybrid models, add vision speculation and measure rollback costs. |
+| Decoding | Test trained DFlash on more prompts, extend sparse prefill to hybrid models, add vision speculation and measure rollback costs. |
 | Storage | Verify conversion and lossy cache quality on trained checkpoints. Measure sustained disk use after eviction and under memory pressure. |
 | Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Extend suspension to generation outside these batches. |
-| Media | Verify overlapping speakers, longer PDFs and sustained cancellation. |
+| Media | Verify overlapping speakers and sustained cancellation. |
 | Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
 
 The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
