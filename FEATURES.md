@@ -104,7 +104,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | FP16 and BF16 Metal compiler workaround | Merged |
 | MLX allocator reuse and memory controls | Merged |
 | Standard speculative decoding through LMD | **WIP** |
-| DFlash speculative decoding | **WIP** |
+| DFlash speculative decoding with an explicit Qwen3.5 draft | **WIP** |
 | DFlash2 speculative decoding | **WIP** |
 | Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
@@ -241,7 +241,8 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3.8 27B and Flash-Next compatibility | **WIP** |
 | Qwen4 MoE, recurrent state and sparse attention | **WIP** |
 | Ornith 122B | **WIP** |
-| Flint | **WIP** |
+| Flint text generation with global and sliding attention | **WIP** |
+| Inkling 2 mixed-precision and fused checkpoint loading | **WIP** |
 | Image capability detection for Inkling 2 and Inkling 2 Loop | **WIP** |
 | Vision capability detection for Qwen3.5, Ornith and Prism checkpoints | **WIP** |
 | Ternary Bonsai 2 and 2.5 | **WIP** |
