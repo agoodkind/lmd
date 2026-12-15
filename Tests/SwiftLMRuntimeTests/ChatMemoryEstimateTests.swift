@@ -146,7 +146,7 @@ final class ChatMemoryEstimateTests: XCTestCase {
     let estimate = try ChatMemoryEstimate.estimate(
       metadata: hybrid, modelBytes: 0, contextLength: 257, options: ChatLoadOptions(prefillSize: 4))
     expect(estimate.cacheBytes) == 33_608
-    expect(estimate.prefillBytes) == 4_736
+    expect(estimate.prefillBytes) == 4_736 + 840
     expect(estimate.decodeBytes) == 1_184
   }
 
@@ -186,12 +186,12 @@ final class ChatMemoryEstimateTests: XCTestCase {
     // Each recurrent layer needs 128 convolution bytes and 512 FP32 state bytes.
     // Each full-attention layer uses 17 rows of 32 bytes per slot.
     expect(estimate.cacheBytes) == 4_736
-    expect(estimate.prefillBytes) == 1_088
+    expect(estimate.prefillBytes) == 1_088 + 2 * 1_280
     expect(estimate.decodeBytes) == 272
     // One prompt retains 16 attention rows and five recurrent checkpoints.
     expect(estimate.promptSnapshotBytes) == 2_304
     expect(estimate.historySnapshotBytes) == 5_120
-    expect(estimate.totalBytes) == 14_248
+    expect(estimate.totalBytes) == 14_248 + 2 * 1_280
     expect(estimate.isLowerBound) == true
   }
 
@@ -210,7 +210,7 @@ final class ChatMemoryEstimateTests: XCTestCase {
       options: ChatLoadOptions(prefillSize: 4),
       activeTokens: 257)
     expect(estimate.cacheBytes) == 18_304
-    expect(estimate.prefillBytes) == 1_152
+    expect(estimate.prefillBytes) == 1_152 + 1_920
     expect(estimate.decodeBytes) == 288
     expect(estimate.isLowerBound) == false
     let minimum = try ChatMemoryEstimate.estimate(
@@ -293,6 +293,25 @@ extension ChatMemoryEstimateTests {
       try ChatMemoryEstimate.estimate(
         metadata: self.dense, modelBytes: 1_000, contextLength: nil, options: options)
     ).to(throwError())
+  }
+
+  func testPreemptibleHybridPrefillReservesCheckpointsPerRequest() throws {
+    let metadata = qwen35("qwen3_5", fields: #""full_attention_interval":4"#)
+    func estimate(_ enabled: Bool) throws -> ChatMemoryEstimate {
+      let options = ChatLoadOptions(promptCacheEntries: 3, parallel: 2, preemption: enabled)
+      return try ChatMemoryEstimate.estimate(
+        metadata: metadata, modelBytes: 1_000, contextLength: 32_768, options: options)
+    }
+    let ordinary = try estimate(false)
+    let preemptible = try estimate(true)
+    // Each of three recurrent layers stores two convolution rows and two FP32 matrices.
+    let checkpoints: Int64 = 4 * 3 * (128 + 512)
+    // Two slots can prepare prompts while two more requests wait with their own state.
+    expect(preemptible.prefillBytes - ordinary.prefillBytes) == 2 * checkpoints
+    expect(preemptible.decodeBytes - ordinary.decodeBytes) == 2 * checkpoints
+    expect(preemptible.cacheBytes) == 2 * ordinary.cacheBytes
+    expect(preemptible.historySnapshotBytes) == ordinary.historySnapshotBytes
+    expect(preemptible.totalBytes - ordinary.totalBytes) == ordinary.cacheBytes + 2 * checkpoints
   }
 
   func testPreemptionReservesBothSuspendedTargetsAndDraftsWithoutMoreRunningSlots() throws {

@@ -28,6 +28,7 @@ extension ChatMemoryEstimate {
 
   enum Limits {
     static let cacheStep: Int64 = 256
+    static let checkpoints: Int64 = 4
     static let fullAttentionInterval: Int64 = 4
     static let defaultPrefill = 512
     static let halfBytes: Int64 = 2
@@ -221,8 +222,10 @@ extension ChatMemoryEstimate {
       let packed = slots > 1 ? capture : 0
       let projecting = try sum(packed, draft?.prefill ?? 0)
       let preparing = try product(slots, sum(capture, max(prefill, projecting)))
+      // A paused prefill can outlive the prompt cache entry that supplied its checkpoints.
+      let pending = draft == nil ? snapshots?.checkpointBytes ?? 0 : 0
       let generating = try product(slots, max(decode, draft?.decode ?? 0))
-      let retained = try product(suspended, capture)
+      let retained = try product(suspended, sum(capture, pending))
       return (try sum(preparing, retained), try sum(generating, retained))
     }
 
@@ -251,11 +254,23 @@ extension ChatMemoryEstimate {
   struct SnapshotCosts {
     let prompt: Int64
     let history: Int64
+    let checkpointBytes: Int64
     var total: Int64 { get throws { try sum(prompt, history) } }
 
-    private init(prompt: Int64, history: Int64) {
+    // A cold prompt can save an anchor at the second turn and a checkpoint every 2,048
+    // tokens after that. Inherited states already count against the prompt cache.
+    static func temporaryBytes(tokens: Int64, recurrent: Int64) throws -> Int64 {
+      let first: Int64 = 3
+      let interval: Int64 = 2_048
+      guard tokens >= first else { return 0 }
+      let count = min(Limits.checkpoints, 1 + (tokens - first) / interval)
+      return try product(count, recurrent)
+    }
+
+    private init(prompt: Int64, history: Int64, checkpointBytes: Int64 = 0) {
       self.prompt = prompt
       self.history = history
+      self.checkpointBytes = checkpointBytes
     }
 
     init(tokens: Int64, row: Int64, recurrent: Int64) throws {
@@ -264,20 +279,22 @@ extension ChatMemoryEstimate {
         return
       }
       // SwiftLM keeps up to four earlier recurrent states and one complete reply page.
-      let checkpoints: Int64 = 4
       let page: Int64 = 32
       let promptBytes = try sum(recurrent, product(tokens - 1, row))
       let lastPromptPosition = tokens - 1
-      let earlier = try product(min(checkpoints, lastPromptPosition - 1), recurrent)
+      let earlier = try product(min(Limits.checkpoints, lastPromptPosition - 1), recurrent)
       let end = tokens - tokens % page
       let reply = try end > 0 ? sum(recurrent, recurrent, product(end, row)) : 0
       // The reply shares all prompt rows. Reserve only the additional bytes.
       let extra = max(0, reply - promptBytes)
-      self.init(prompt: promptBytes, history: try sum(earlier, extra))
+      self.init(prompt: promptBytes, history: try sum(earlier, extra), checkpointBytes: earlier)
     }
 
     func scaled(by entries: Int64) throws -> Self {
-      try Self(prompt: product(entries, prompt), history: product(entries, history))
+      try Self(
+        prompt: product(entries, prompt),
+        history: product(entries, history),
+        checkpointBytes: product(entries, checkpointBytes))
     }
   }
 

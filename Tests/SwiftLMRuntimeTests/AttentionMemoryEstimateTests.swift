@@ -166,7 +166,8 @@ final class AttentionMemoryEstimateTests: XCTestCase {
     // One recurrent layer has two 8-by-8 matrices. BF16 saves two bytes per entry.
     expect(full.cacheBytes - reduced.cacheBytes) == 2 * 8 * 8 * 2
     // Each slot expands the current matrix to FP32 during the update.
-    expect(reduced.prefillBytes - full.prefillBytes) == 2 * 8 * 8 * 4
+    // The temporary checkpoint also saves two bytes per recurrent element during prefill.
+    expect(reduced.prefillBytes - full.prefillBytes) == 2 * 8 * 8 * (4 - 2)
     expect(reduced.decodeBytes - full.decodeBytes) == 2 * 8 * 8 * 4
     let state: Int64 = 840 - 256
     expect(reduced.promptSnapshotBytes) == 2 * (256 * 64 + state)

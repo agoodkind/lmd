@@ -212,9 +212,6 @@ extension ChatMemoryEstimate {
       if modelType == "qwen2" { return hiddenSize / numAttentionHeads }
       return headDim ?? hiddenSize / numAttentionHeads
     }
-    var isQwen4: Bool { modelType == "qwen4_moe" || modelType == "qwen4_moe_text" }
-    var isQwen35: Bool { Self.qwen35.contains(modelType) }
-    var unknownPrecision: Bool { dtype == nil && torchDtype == nil }
 
     func elementBytes(gguf: GGUFWorkspace? = nil) throws -> Int64 {
       switch dtype ?? torchDtype {
@@ -306,6 +303,10 @@ extension ChatMemoryEstimate {
         let line = try sum(
           product(layout.attention, sum(pair, layout.index)), isQwen4 ? featureRow : 0)
         snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
+        if options?.speculation == nil, options?.draftModel == nil, options?.turboKV != true {
+          let pending = try SnapshotCosts.temporaryBytes(tokens: tokens, recurrent: layout.fixed)
+          prefill = try sum(prefill, pending)
+        }
       }
       return try Costs(
         cache: cache,

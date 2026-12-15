@@ -35,6 +35,10 @@ extension ChatMemoryEstimate.Model {
     "qwen3_8", "qwen3_8_text", "qwen3_8_moe", "qwen3_8_moe_text",
   ]
 
+  var isQwen4: Bool { modelType == "qwen4_moe" || modelType == "qwen4_moe_text" }
+  var isQwen35: Bool { Self.qwen35.contains(modelType) }
+  var unknownPrecision: Bool { dtype == nil && torchDtype == nil }
+
   static func read(
     _ data: Data, dflash: Bool = false, options: ChatLoadOptions? = nil
   ) throws -> Self {
