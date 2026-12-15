@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `a7a9b2e` verified the cached archives and reproduced the prepared dependency sources and tests in 11.04 seconds. Make skipped preparation on the unchanged repeat in 0.02 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `1dddea6` verified the cached archives and reproduced the prepared dependency sources and tests in 8.79 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -12,9 +12,9 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 The preparation script checked each intermediate source tree. Removing a generated package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-SwiftLM passed 490 selected tests with patches through `0054` and MLX Swift LM patches through `0059`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting.
+SwiftLM passed 520 selected tests with patches through `0061` and MLX Swift LM patches through `0063`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. MLX Swift LM passed 25 XCTest cases and 18 Swift Testing cases for sparse prefill, draft verification and early termination.
 
-At `a7a9b2e`, LMD passed 820 tests and skipped 12. Ten integration tests from that group passed against an isolated launchd broker at `ee83dfc`. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+LMD passed 824 tests and skipped 12 with the broker and memory changes through `1dddea6`. The build used SwiftLM patches through `0060` and MLX Swift LM patches through `0063`. Ten of the skipped tests passed separately against an isolated launchd broker. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
 On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. The local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels. Its unchanged repeat finished in 1.20 seconds without recompiling. The full hybrid build still needs verification on this revision.
 
@@ -39,7 +39,7 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Qwen4 | Upstream Qwen4Exp implements text inference. The separate Qwen4 MoE implementation supports draft feature capture, per-request verification and multimodal inputs. | Verify trained model compatibility and long contexts. |
 | Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. SwiftLM counted accepted drafts through the final emitted token when a client stop or a model stop ended a round early. A synthetic Qwen3.5 broker test matched ordinary output for eight tokens in buffered and streaming chat and text. MTP accepted three proposals per request. With 20 prompt tokens and a 128-token context, each longer request generated 108 tokens and accepted 53 proposals. | Verify sampled distributions with a trained prediction head. |
 | Speculative sampling | Across 4,000 seeded trials, each first-token frequency differed from its target probability by less than 0.03. After acceptance, each second-token frequency differed by less than 0.05. | Measure full requests with trained drafts. |
-| SpecPrefill | A synthetic Qwen2 target skipped 6,848 of 8,748 prompt tokens. Buffered and streaming requests returned identical replies. A separate 8,360-token prompt retained the long system instruction. SwiftLM tests verified that queued chat and text requests canceled while scoring continued. | Compare trained model accuracy and throughput with ordinary prefill. |
+| SpecPrefill | A synthetic Qwen2 target skipped 6,848 of 8,748 prompt tokens. Buffered and streaming requests returned identical replies. A separate 8,360-token prompt retained the long system instruction. SwiftLM tests verified that queued chat and text requests canceled while scoring continued. | Measure longer prompts with a smaller compatible scorer. |
 | Qwen4 safetensors expert streaming | The streamed and resident models chose the same tokens during prefill and two decode steps with FP32 and packed 4-bit experts. The allocator test measured 64 KiB per 48 KiB projection. With SwiftLM patch `0020`, the broker returned identical eight-token chat and text replies in both modes. The expert cache peaked at its 49,152-byte reservation after 44 evictions. A streamed 12-token prompt generated 116 tokens at a 128-token context limit. | Measure physical disk reads on larger checkpoints. |
 | GGUF expert streaming | MLX Swift LM matched resident prefill and decode logits within tolerance and selected the same greedy tokens with merged, separate and mixed-precision expert projections. The split-shard test also stayed within the expert cache budget. A separate test rejected an in-place overwrite at the next cache miss. The isolated broker generated 12 tokens for each of four Qwen4 and Qwen3.5 MoE fixtures in both modes. Reply text, completion counts and reported log probabilities matched for every pair. | Measure sustained throughput and physical reads on trained checkpoints. |
 | Gemma 4 video | The final scores for one frame matched the image scores within relative and absolute tolerances of 0.00001. Both shared and separate output weights passed. | Measure trained video accuracy. |
@@ -103,6 +103,30 @@ The broker repeated the cold-cache Fibonacci comparison with 1,024 prompt tokens
 DFlash increased median latency at both lengths. MTP reduced median latency by 6.1% at 128 tokens and increased it by 1.5% at 512 tokens. One ordinary 128-token request on the MTP checkpoint spent 2.240 seconds processing the prompt and 2.253 seconds generating the reply. That request lowered the aggregate throughput of the control. The measurements include it.
 
 The client repeated one 128-token text control request and one 512-token warmup after it detected competing work. Power values use the median of 10 to 30 distinct system samples per configuration. Temperature values use the highest sampled GPU average. Both include other processes.
+
+### Hybrid SpecPrefill
+
+LMD Debug at `b35a105` ran SwiftLM Release on an M5 Max with 128 GiB of memory. Both modes used the [Qwen3.5 0.8B 8-bit target](https://huggingface.co/mlx-community/Qwen3.5-0.8B-8bit/tree/87e768fbfa03994095f3d14527c80c5ae70c5758). SpecPrefill used the [4-bit checkpoint](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit/tree/da28692b5f139cb0ec58a356b437486b7dac7462) to score the prompt. The isolated broker used a 10,240-token context, 512-token prefill steps, greedy decoding and seed 13. Each group ran one warmup and five sequential requests with distinct cache salts. Every request started with a cold prompt cache.
+
+Both modes retrieved the passphrase from the middle of the prompt on all five trials. Both produced identical 128-token replies to a separate writing prompt with `ignore_eos`. SpecPrefill skipped 6,944 tokens per request. Scoring with a second model of the same size took longer overall than ordinary prefill on both prompts.
+
+| Task | Mode | Input tokens | Output tokens | Median (s) | p95 (s) | Tokens/s | Peak MLX bytes | Chip power (W) | GPU peak (°C) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Retrieval | Ordinary | 8,702 | 1 | 1.616 | 1.684 | 0.62 | 2,391,753,290 | 23.7 | 81.5 |
+| Retrieval | SpecPrefill | 8,702 | 1 | 1.805 | 1.966 | 0.55 | 2,694,050,374 | 29.4 | 77.3 |
+| Writing | Ordinary | 8,703 | 128 | 2.256 | 2.361 | 56.01 | 2,391,753,290 | 24.6 | 79.6 |
+| Writing | SpecPrefill | 8,703 | 128 | 2.681 | 2.711 | 48.31 | 2,694,051,272 | 23.5 | 94.5 |
+
+Latency covers the entire HTTP response. The slowest trial supplies p95. Throughput divides all generated tokens by total request time. Each process retained its MLX peak across both tasks. Chip power reports the median of system samples before, during and after each request. GPU temperature reports the maximum. The samples include other processes.
+
+In a separate conversation, buffered and streaming replies repeated the system passphrase. After a prompt edit, SwiftLM restored 25 dense prefix tokens and skipped 6,912 of 8,640 tokens. The sparse cache did not replace the dense prefix.
+
+A separate direct MLX run used the 4-bit scorer with 8,680 zero token IDs and 512-token prefill steps. The difference between peak and active memory after each chunk rose from 145,997,896 bytes at 8,192 tokens to 730,546,518 bytes after the final 488 rows. MLX can allocate attention scores, masked scores and probabilities separately on shorter chunks. The initial estimate reserved 1,671,726,551 bytes for ordinary prefill and 2,472,266,462 bytes for SpecPrefill. Fresh hosts with the revised reservations at `1dddea6` used SwiftLM through `0060` and MLX Swift LM through `0063`. Both modes matched the original replies.
+
+| Mode | Revised reservation (bytes) | Peak MLX bytes | Margin |
+| --- | ---: | ---: | ---: |
+| Ordinary | 2,964,096,471 | 2,362,393,806 | 25.5% |
+| SpecPrefill | 3,765,690,078 | 2,694,050,934 | 39.8% |
 
 ### Prompt restoration
 
@@ -393,7 +417,7 @@ The Swift factories select implementations by model type. A registration establi
 
 | Area | Next verification or change |
 | --- | --- |
-| Decoding | Test trained DFlash on more prompts, extend sparse prefill to hybrid models, add vision speculation and measure rollback costs. |
+| Decoding | Test trained DFlash on more prompts, add vision speculation and measure rollback costs. |
 | Storage | Verify conversion and lossy cache quality on trained checkpoints. Measure sustained disk use after eviction and under memory pressure. |
 | Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Extend suspension to generation outside these batches. |
 | Media | Verify overlapping speakers and sustained cancellation. |
