@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "3f6cadf449aeb39796ae3c42ebb1ea56a6993403",
+        "expected_tree": "e0aa726516560920ba1202fad62f8c07585c6f7b",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "d31bedc82a96a35d4951bcba21151f53d32a0f2d",
+      "expected_tree": "864d060f084f996ffb9086bfa6b2d8010d0988f1",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -380,6 +380,11 @@
           "path": "mlx-swift-lm/0064-generation-permit.patch",
           "sha256": "a8ed7146e11e38b03592ca247b6b83cabdaa40db60a1ffc9df7836718bd893cb",
           "expected_tree": "d31bedc82a96a35d4951bcba21151f53d32a0f2d"
+        },
+        {
+          "path": "mlx-swift-lm/0065-guided-permit.patch",
+          "sha256": "d16bd7d9d86eb8632468c4c87e8c0c1ecd99b2743e2f4a87d6ffb4f11dd1dd4f",
+          "expected_tree": "864d060f084f996ffb9086bfa6b2d8010d0988f1"
         }
       ],
       "profiles": []
@@ -394,12 +399,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "fa6ae5235d4ea5670422f0bb04d806164ee0b9e8",
+        "expected_tree": "83a4c50fd619ef50b9caf8c003218a648c6e3759",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "76e0aa3c34f31afc68f106e73592c064b18c4fa4",
+      "expected_tree": "7d6432142fb509d9756018020488a1d01563056d",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -720,6 +725,11 @@
           "path": "SwiftLM/0064-ordinary-suspension.patch",
           "sha256": "f0b5d489a36f3eed02457e9f0daac59ee33dd97bfe541a6e9ec71a401a86deb0",
           "expected_tree": "76e0aa3c34f31afc68f106e73592c064b18c4fa4"
+        },
+        {
+          "path": "SwiftLM/0065-guided-suspension.patch",
+          "sha256": "63fc9de21fedc7208ccfff45ce301453908aeed244ffa66bc29afac2ff5da38e",
+          "expected_tree": "7d6432142fb509d9756018020488a1d01563056d"
         }
       ],
       "profiles": []

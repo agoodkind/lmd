@@ -1,0 +1,224 @@
+diff --git a/Sources/SwiftLM/GuidedChat.swift b/Sources/SwiftLM/GuidedChat.swift
+index 315ed62..508ba85 100644
+--- a/Sources/SwiftLM/GuidedChat.swift
++++ b/Sources/SwiftLM/GuidedChat.swift
+@@ -183,30 +183,53 @@ struct GuidedChat: Sendable {
+     func generate(
+         input: LMInput, container: ModelContainer, prefill: PrefillParameters,
+         firstEmission: (@Sendable (Int) -> Void)? = nil,
++        beforeNextToken: (@Sendable () async -> Void)? = nil,
+         emit: @escaping @Sendable (String) -> Void
+     ) async throws -> Result {
+-        try await container.perform { context in
+-            var text = ""
+-            do {
+-                let count = try GuidedGenerationLoop.run(
++        if let beforeNextToken {
++            // The async loop releases the container before it waits for the next token.
++            return try await collect(emit: emit) { publish in
++                try await GuidedGenerationLoop.run(
++                    input: input, container: container, constraint: constraint,
++                    maxTokens: maximum, vocabSize: vocabulary.tokenizer.vocabSize, kvCache: cache,
++                    recurrentState: parameters.recurrentState, attentionFormat: parameters.attentionFormat,
++                    whitespaceBias: vocabulary.whitespaceBias, whitespaceTokenIDs: vocabulary.whitespaceIDs,
++                    logitSampler: parameters.sampler(), prefill: prefill, firstEmission: firstEmission,
++                    beforeNextToken: beforeNextToken, emit: publish)
++            }
++        }
++        return try await container.perform { context in
++            try await collect(emit: emit) { publish in
++                try GuidedGenerationLoop.run(
+                     input: input, context: context, constraint: constraint,
+                     maxTokens: maximum, vocabSize: vocabulary.tokenizer.vocabSize, kvCache: cache,
+                     recurrentState: parameters.recurrentState, attentionFormat: parameters.attentionFormat,
+                     whitespaceBias: vocabulary.whitespaceBias, whitespaceTokenIDs: vocabulary.whitespaceIDs,
+-                    logitSampler: parameters.sampler(), prefill: prefill, firstEmission: firstEmission
+-                ) { delta in
+-                    text += delta
+-                    if !output.callsTool, !delta.isEmpty { emit(delta) }
+-                    return !Task.isCancelled
+-                }
+-                try Task.checkCancellation()
+-                let call = try output.finish(text)
+-                return Result(content: call == nil ? text : "", count: count,
+-                              reason: call == nil ? "stop" : "tool_calls", call: call)
+-            } catch GuidedGenerationError.incompleteOutput {
+-                return Result(content: output.callsTool ? "" : text, count: maximum,
+-                              reason: "length", call: nil)
++                    logitSampler: parameters.sampler(), prefill: prefill, firstEmission: firstEmission,
++                    emit: publish)
+             }
+         }
+     }
++
++    private func collect(
++        emit: @escaping @Sendable (String) -> Void,
++        run: ((String) -> Bool) async throws -> Int
++    ) async throws -> Result {
++        var text = ""
++        do {
++            let count = try await run { delta in
++                text += delta
++                if !output.callsTool, !delta.isEmpty { emit(delta) }
++                return !Task.isCancelled
++            }
++            try Task.checkCancellation()
++            let call = try output.finish(text)
++            return Result(content: call == nil ? text : "", count: count,
++                          reason: call == nil ? "stop" : "tool_calls", call: call)
++        } catch GuidedGenerationError.incompleteOutput {
++            try Task.checkCancellation()
++            return Result(content: output.callsTool ? "" : text, count: maximum,
++                          reason: "length", call: nil)
++        }
++    }
+ }
+diff --git a/Sources/SwiftLM/GuidedChatResponse.swift b/Sources/SwiftLM/GuidedChatResponse.swift
+index 8f09290..279ef19 100644
+--- a/Sources/SwiftLM/GuidedChatResponse.swift
++++ b/Sources/SwiftLM/GuidedChatResponse.swift
+@@ -6,6 +6,7 @@
+ //  Copyright © 2026, all rights reserved.
+ //
+
++import DFlash
+ import Foundation
+ import Hummingbird
+ import MLXLMCommon
+@@ -20,7 +21,6 @@ struct GuidedChatResponse: Sendable {
+     let slot: GenerationSlot
+     let stats: ServerStats
+     let started: Date
+-    // GuidedChat.generate uses the target container for the entire constrained response.
+     let preparation: GenerationSlot?
+
+     private var promptCount: Int { input.text.tokens.size }
+@@ -37,7 +37,8 @@ struct GuidedChatResponse: Sendable {
+         let result: GuidedChat.Result
+         do {
+             result = try await generation.generate(
+-                input: input, container: container, prefill: prefill, firstEmission: firstEmission
++                input: input, container: container, prefill: prefill, firstEmission: firstEmission,
++                beforeNextToken: slot.permit?.beforeNextToken()
+             ) { _ in }
+         } catch {
+             await slot.finishStats(fallback: stats, tokens: 0, duration: Date().timeIntervalSince(started))
+@@ -73,7 +74,8 @@ struct GuidedChatResponse: Sendable {
+             }
+             do {
+                 let result = try await generation.generate(
+-                    input: input, container: container, prefill: prefill, firstEmission: firstEmission
++                    input: input, container: container, prefill: prefill, firstEmission: firstEmission,
++                    beforeNextToken: slot.permit?.beforeNextToken()
+                 ) { delta in
+                     slot.prefill.finish()
+                     sink.yield(sseChunk(modelId: model, reasoningContent: nil, content: delta, finishReason: nil))
+diff --git a/tests/SwiftLMTests/GuidedChatTests.swift b/tests/SwiftLMTests/GuidedChatTests.swift
+index 06629c0..4a075f0 100644
+--- a/tests/SwiftLMTests/GuidedChatTests.swift
++++ b/tests/SwiftLMTests/GuidedChatTests.swift
+@@ -7,6 +7,7 @@
+ //
+
+ import ArgumentParser
++import DFlash
+ import Foundation
+ import Hummingbird
+ import HTTPTypes
+@@ -269,6 +270,96 @@ final class GuidedChatTests: XCTestCase {
+         }
+     }
+
++    func testGuidedRequestYieldsAfterOneTokenAndResumesOrCancels() async throws {
++        let command = try MLXServer.parse(["--model", "tiny", "--preemption"])
++        let config = await command.serverConfig(loadedAsVision: false, mtpDrafter: nil)
++        let body = Data(#"{"messages":[],"guided_grammar":"root ::= \"vvv\""}"#.utf8)
++        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: body)
++        let reasoning = try ChatReasoning(request, config: config)
++        let container = ModelContainer(context: ModelContext(
++            configuration: .init(id: "tiny"), model: FixedScores(),
++            processor: OriginalPrompt(), tokenizer: Vocab(candidate: "v")))
++
++        for (streaming, cancel) in [(true, false), (false, false), (false, true)] {
++            let stats = ServerStats()
++            let now = ContinuousClock.now
++            let slots = AsyncSemaphore(limit: 1, preemption: true, now: { now })
++            func enqueue(_ permit: BatchPermit) async -> Task<Bool, Never> {
++                let queued = AsyncStream<Void>.makeStream()
++                let task = Task { await slots.wait(permit) { queued.continuation.finish() } }
++                for await _ in queued.stream {}
++                return task
++            }
++            func response(_ permit: BatchPermit) async throws -> GuidedChatResponse {
++                let generation = try await GuidedChat.prepare(
++                    request, reasoning: reasoning, container: container, maximum: 8,
++                    contextLimit: nil, speculative: false, turboKV: false)
++                await stats.requestStarted()
++                return GuidedChatResponse(
++                    generation: try XCTUnwrap(generation), container: container,
++                    input: LMInput(tokens: MLXArray([0, 0, 0])), prefill: .init(), model: "tiny",
++                    slot: GenerationSlot(semaphore: slots, permit: permit), stats: stats,
++                    started: Date(), preparation: nil)
++            }
++
++            // Queue the background request first to guarantee it one token before suspension.
++            let low = try XCTUnwrap(slots.permit(priority: .background))
++            let high = try XCTUnwrap(slots.permit(priority: .foreground))
++            await slots.wait()
++            let waiting = await enqueue(low)
++            await slots.signal()
++            let admitted = await waiting.value
++            XCTAssertTrue(admitted)
++            let background = try await response(low)
++            let urgent = await enqueue(high)
++            let reader = Task {
++                let reply: Response
++                if streaming {
++                    reply = background.streaming(includeUsage: true)
++                } else {
++                    reply = try await background.buffered()
++                }
++                let bytes = Bytes()
++                try await reply.body.write(Writer(bytes: bytes))
++                return bytes.data
++            }
++            let granted = await urgent.value
++            XCTAssertTrue(granted)
++            let suspended = await stats.snapshot()
++            XCTAssertEqual(suspended.requestsActive, 1)
++            XCTAssertEqual(background.slot.textCounts.firstEmission?.generated, 1)
++            if cancel {
++                reader.cancel()
++                do {
++                    _ = try await reader.value
++                    XCTFail("The suspended request ignored cancellation.")
++                } catch is CancellationError {}
++            }
++            let foreground = try await response(high)
++            let completed = try await foreground.buffered()
++            XCTAssertEqual(completed.status, .ok)
++            if !cancel {
++                let data = try await reader.value
++                let decoder = JSONDecoder()
++                if streaming {
++                    let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
++                    let events = try lines.filter { $0.hasPrefix("data: {") }.map {
++                        try decoder.decode(Envelope.self, from: Data($0.dropFirst(6).utf8))
++                    }
++                    XCTAssertEqual(events.compactMap { $0.choices.first?.delta?.content }.joined(), "vvv")
++                    XCTAssertEqual(events.last?.usage?["completion_tokens"], .int(3))
++                } else {
++                    let event = try decoder.decode(Envelope.self, from: data)
++                    XCTAssertEqual(event.choices.first?.message?.content, "vvv")
++                    XCTAssertEqual(event.usage?["completion_tokens"], .int(3))
++                }
++            }
++            let final = await stats.snapshot()
++            XCTAssertEqual(final.requestsActive, 0)
++            XCTAssertEqual(final.tokensGenerated, cancel ? 3 : 6)
++        }
++    }
++
+     func testJSONObjectsAcceptOtherKeysButRejectPlainText() async throws {
+         let data = try await run(format: #"{"type":"json_object"}"#, stream: false)
+         let response = try JSONDecoder().decode(Envelope.self, from: data)
