@@ -29,6 +29,7 @@ extension ChatMemoryEstimate {
 
 extension ChatMemoryEstimate.Model {
   private typealias EstimationError = ChatMemoryEstimate.EstimationError
+  private typealias Limits = ChatMemoryEstimate.Limits
 
   static let qwen35 = [
     "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
@@ -38,6 +39,21 @@ extension ChatMemoryEstimate.Model {
   var isQwen4: Bool { modelType == "qwen4_moe" || modelType == "qwen4_moe_text" }
   var isQwen35: Bool { Self.qwen35.contains(modelType) }
   var unknownPrecision: Bool { dtype == nil && torchDtype == nil }
+
+  var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
+  var dimension: Int64 {
+    if modelType == "qwen2" { return hiddenSize / numAttentionHeads }
+    return headDim ?? hiddenSize / numAttentionHeads
+  }
+
+  func elementBytes(gguf: ChatMemoryEstimate.GGUFWorkspace? = nil) throws -> Int64 {
+    switch dtype ?? torchDtype {
+    case nil: gguf?.float32Attention == true ? Limits.floatBytes : Limits.halfBytes
+    case "float16", "bfloat16", "half": Limits.halfBytes
+    case "float32": Limits.floatBytes
+    default: throw EstimationError.unsupported("Unknown activation data type.")
+    }
+  }
 
   static func read(
     _ data: Data, dflash: Bool = false, options: ChatLoadOptions? = nil

@@ -178,7 +178,8 @@ extension ChatMemoryEstimate {
         gguf: gguf,
         options: ChatLoadOptions(
           stateFormat: options.stateFormat, prefillSize: limit, parallel: options.parallel),
-        allocatorPaddingBytes: padding)
+        allocatorPaddingBytes: padding,
+        promptCaching: false)
       let headBytes = try drafter?.bytes() ?? Int64(base.kvBits) / Limits.bitsPerByte
       let tokens = Int64(limit)
       let width = prediction.headDim ?? prediction.hiddenSize / prediction.attentionHeads

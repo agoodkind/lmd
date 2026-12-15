@@ -94,13 +94,13 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     draftMetadata: Data? = nil,
     kvBits: Int? = nil,
     activeTokens: Int? = nil,
-    allocatorPaddingBytes: Int64? = nil
+    allocatorPaddingBytes: Int64? = nil,
+    promptCaching: Bool = true
   ) throws -> ChatMemoryEstimate {
     let slots = Int64(options?.parallel ?? 1)
     let step = options?.prefillSize ?? Limits.defaultPrefill
-    guard modelBytes >= 0, draftBytes >= 0, slots > 0, step > 0,
-      (allocatorPaddingBytes ?? 0) >= 0,
-      (contextLength ?? 1) > 0, (activeTokens ?? 1) > 0
+    guard modelBytes >= 0, draftBytes >= 0, (allocatorPaddingBytes ?? 0) >= 0,
+      slots > 0, step > 0, (contextLength ?? 1) > 0, (activeTokens ?? 1) > 0
     else {
       throw EstimationError.invalid(
         "Use nonnegative weight sizes and positive token and slot counts.")
@@ -125,7 +125,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       bounded: contextLength != nil && !dflash && !sparse,
       dflash: dflash ? draft : nil,
       gguf: gguf,
-      options: options)
+      options: options,
+      promptCaching: promptCaching && (draft == nil || sparse || dflash))
     let diskStep = options?.activeKVDiskMB == nil ? nil : Int64(step)
     let costs = try targetCosts.includingHistory(
       target, tokens: tokens, bits: bits, diskStep: diskStep)
@@ -207,21 +208,6 @@ extension ChatMemoryEstimate {
 
     struct Drafter: Decodable { let targetLayerIds: [Int64] }
 
-    var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
-    var dimension: Int64 {
-      if modelType == "qwen2" { return hiddenSize / numAttentionHeads }
-      return headDim ?? hiddenSize / numAttentionHeads
-    }
-
-    func elementBytes(gguf: GGUFWorkspace? = nil) throws -> Int64 {
-      switch dtype ?? torchDtype {
-      case nil: gguf?.float32Attention == true ? Limits.floatBytes : Limits.halfBytes
-      case "float16", "bfloat16", "half": Limits.halfBytes
-      case "float32": Limits.floatBytes
-      default: throw EstimationError.unsupported("Unknown activation data type.")
-      }
-    }
-
     func precision(requested: Int?, bounded: Bool, dflash: Bool, gguf: GGUFWorkspace?) throws -> Int
     {
       if dflash, !isQwen4 {
@@ -249,7 +235,8 @@ extension ChatMemoryEstimate {
       bounded: Bool,
       dflash: Model?,
       gguf: GGUFWorkspace? = nil,
-      options: ChatLoadOptions? = nil
+      options: ChatLoadOptions? = nil,
+      promptCaching: Bool = true
     ) throws -> Costs {
       let bytes = try elementBytes(gguf: gguf)
       var layout = try cacheLayout(bytes: bytes, stateFormat: options?.stateFormat)
@@ -298,22 +285,18 @@ extension ChatMemoryEstimate {
       }
       // Cache entries use unpadded lengths and share storage across active slots.
       // Only DFlash2 saves the draft features with the target state.
-      var snapshots: SnapshotCosts?
+      var costs = try Costs(
+        cache: cache, prefill: prefill, decode: sum(decode, replay), capture: capture)
       if isQwen4 || isQwen35 || layout.kvFormat != nil {
         let line = try sum(
           product(layout.attention, sum(pair, layout.index)), isQwen4 ? featureRow : 0)
-        snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
-        if options?.speculation == nil, options?.draftModel == nil, options?.turboKV != true {
-          let pending = try SnapshotCosts.temporaryBytes(tokens: tokens, recurrent: layout.fixed)
-          prefill = try sum(prefill, pending)
+        costs.snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
+        if promptCaching {
+          try costs.stageCheckpoints(tokens: tokens, step: step, layout: layout, options: options)
         }
       }
-      return try Costs(
-        cache: cache,
-        prefill: gguf?.image?.prefillBytes(text: prefill) ?? prefill,
-        decode: sum(decode, replay),
-        capture: capture,
-        snapshots: snapshots)
+      if let image = gguf?.image { costs.prefill = try image.prefillBytes(text: costs.prefill) }
+      return costs
     }
 
     func keyValuePair(
@@ -478,7 +461,13 @@ extension ChatMemoryEstimate {
       let bytes = try elementBytes()
       let bits = Int(bytes * Limits.bitsPerByte)
       guard dflash else {
-        let base = try costs(tokens: tokens, step: step, bits: bits, bounded: bounded, dflash: nil)
+        let base = try costs(
+          tokens: tokens,
+          step: step,
+          bits: bits,
+          bounded: bounded,
+          dflash: nil,
+          promptCaching: false)
         guard try QuantizedLlama(self) != nil else { return base }
         return try base.includingHistory(self, tokens: tokens, bits: bits, diskStep: nil)
       }

@@ -272,7 +272,8 @@ extension ChatMemoryEstimateTests {
       draftBytes: 500,
       draftMetadata: draft)
     expect(estimate.draftCacheBytes) == 256
-    expect(estimate.prefillBytes) == 2_016
+    // Text prefill needs 1,728 bytes and an 840-byte checkpoint without the draft cache.
+    expect(estimate.prefillBytes) == 2_312
     expect(estimate.decodeBytes) == 1_864
     expect(estimate.isLowerBound) == false
   }
@@ -380,7 +381,7 @@ extension ChatMemoryEstimateTests {
     // Nine tokens retain 288 bytes of captures per request. Draft projection needs 576 bytes.
     expect(try estimate(1, 1)) == 864
     expect(try estimate(2, 1)) == 2_304
-    expect(try estimate(2, 9)) == 4_032
+    expect(try estimate(2, 9)) == 4_624
   }
 
   func testUnsupportedFamilyTakesPrecedenceOverUnrelatedTextMetadata() {

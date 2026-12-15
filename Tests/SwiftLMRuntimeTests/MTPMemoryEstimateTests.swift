@@ -70,6 +70,21 @@ final class MTPMemoryEstimateTests: XCTestCase {
     expect(try self.estimate(target).contextLength) == 512
   }
 
+  func testPredictionHeadDoesNotReserveReusablePromptCheckpoints() throws {
+    let source = try XCTUnwrap(String(data: qwen("qwen3_5", layers: 1), encoding: .utf8))
+    let hybrid = source.replacingOccurrences(
+      of: #""num_hidden_layers":1"#, with: #""num_hidden_layers":2"#)
+    let text = hybrid.replacingOccurrences(
+      of: #"["full_attention"]"#, with: #"["linear_attention","full_attention"]"#)
+    let longer = text.replacingOccurrences(
+      of: #""linear_conv_kernel_dim":2"#, with: #""linear_conv_kernel_dim":4"#)
+    let result = try estimate(Data(text.utf8), context: 128)
+    let reference = try estimate(Data(longer.utf8), context: 128)
+    expect(result.promptSnapshotBytes) == nil
+    expect(reference.cacheBytes) > result.cacheBytes
+    expect(result.prefillBytes) == reference.prefillBytes
+  }
+
   func testVisionMTPReservesPixelsAndTheEncoderForEachSlot() throws {
     let source = qwen("qwen3_5", layers: 1)
     let target = ModelDescriptor(

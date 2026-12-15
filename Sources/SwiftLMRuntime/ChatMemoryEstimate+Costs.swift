@@ -163,10 +163,28 @@ extension ChatMemoryEstimate {
 
   struct Costs {
     let cache: Int64
-    let prefill: Int64
+    var prefill: Int64
     let decode: Int64
     var capture: Int64 = 0
     var snapshots: SnapshotCosts?
+    var textPrefill: Int64 = 0
+    var pausedCheckpoints: Int64 = 0
+
+    mutating func stageCheckpoints(
+      tokens: Int64, step: Int64, layout: Layout, options: ChatLoadOptions?
+    ) throws {
+      guard let snapshots, options?.turboKV != true else { return }
+      // Indexed attention reserves the last context position for a reply token.
+      let maxPrompt = layout.index > 0 ? tokens - 1 : tokens
+      let canPause = options?.preemption == true && maxPrompt > step
+      let staged = try snapshots.prefill(prefill, tokens, layout, canPause)
+      if options?.usesDFlash == true {
+        textPrefill = staged
+      } else {
+        prefill = staged
+      }
+      if canPause { pausedCheckpoints = snapshots.checkpointBytes }
+    }
 
     func includingHistory(_ model: Model, tokens: Int64, bits: Int, diskStep: Int64?) throws
       -> Costs
@@ -221,11 +239,13 @@ extension ChatMemoryEstimate {
       // The draft projects target features before trimming its context window.
       let packed = slots > 1 ? capture : 0
       let projecting = try sum(packed, draft?.prefill ?? 0)
-      let preparing = try product(slots, sum(capture, max(prefill, projecting)))
-      // A paused prefill can outlive the prompt cache entry that supplied its checkpoints.
-      let pending = draft == nil ? snapshots?.checkpointBytes ?? 0 : 0
+      // DFlash serves ordinary text completions without allocating a draft cache.
+      // Compare both routes after accounting for the draft bytes in the reservation.
+      let draftCache = draft?.cache ?? 0
+      let chat = try sum(capture, max(prefill, projecting))
+      let preparing = try product(slots, max(chat, textPrefill - draftCache))
       let generating = try product(slots, max(decode, draft?.decode ?? 0))
-      let retained = try product(suspended, sum(capture, pending))
+      let retained = try product(suspended, max(capture, pausedCheckpoints - draftCache))
       return (try sum(preparing, retained), try sum(generating, retained))
     }
 
@@ -259,12 +279,16 @@ extension ChatMemoryEstimate {
 
     // A cold prompt can save an anchor at the second turn and a checkpoint every 2,048
     // tokens after that. Inherited states already count against the prompt cache.
-    static func temporaryBytes(tokens: Int64, recurrent: Int64) throws -> Int64 {
+    func prefill(
+      _ workspace: Int64, _ tokens: Int64, _ layout: Layout, _ canPause: Bool
+    ) throws -> Int64 {
+      // A second request can evict inherited checkpoints when the model becomes available.
+      if canPause { return try sum(workspace, checkpointBytes) }
       let first: Int64 = 3
       let interval: Int64 = 2_048
-      guard tokens >= first else { return 0 }
+      guard tokens >= first else { return workspace }
       let count = min(Limits.checkpoints, 1 + (tokens - first) / interval)
-      return try product(count, recurrent)
+      return try sum(workspace, product(count, layout.fixed))
     }
 
     private init(prompt: Int64, history: Int64, checkpointBytes: Int64 = 0) {

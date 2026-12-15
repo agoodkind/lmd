@@ -155,6 +155,22 @@ final class AttentionMemoryEstimateTests: XCTestCase {
     expect(result.promptSnapshotBytes) == fixed + 256 * row
   }
 
+  func testPreemptibleSlotsCanRetainInheritedCheckpointsAfterEviction() throws {
+    func estimate(_ enabled: Bool) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: ChatMemoryFixtures.hybrid,
+        modelBytes: 1_000,
+        contextLength: 1_024,
+        options: .init(parallel: 2, preemption: enabled))
+    }
+    let ordinary = try estimate(false)
+    let preemptible = try estimate(true)
+    // Each active prompt can inherit four states instead of creating one cold anchor.
+    // Each of two paused prompts can also retain four states after eviction.
+    let additional: Int64 = (2 * 3 + 2 * 4) * 840
+    expect(preemptible.prefillBytes - ordinary.prefillBytes) == additional
+  }
+
   func testRecurrentStatePrecisionPreservesConvolutionAndAttentionHistory() throws {
     let full = try ChatMemoryEstimate.estimate(
       metadata: ChatMemoryFixtures.hybrid, modelBytes: 1, contextLength: 257)

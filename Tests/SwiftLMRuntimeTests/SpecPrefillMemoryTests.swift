@@ -67,6 +67,36 @@ final class SpecPrefillMemoryTests: XCTestCase {
     expect(try estimate(target: 2, scorer: 0)).to(throwError())
   }
 
+  func testOnlyTheSpecPrefillTargetStagesRecurrentCheckpoints() throws {
+    let hybrid = Data(
+      """
+      {"model_type":"qwen3_5","hidden_size":64,"num_hidden_layers":2,
+       "num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,
+       "vocab_size":288,"intermediate_size":128,"dtype":"bfloat16",
+       "max_position_embeddings":16384,"full_attention_interval":2,
+       "linear_num_key_heads":1,"linear_num_value_heads":2,
+       "linear_key_head_dim":256,"linear_value_head_dim":256,"linear_conv_kernel_dim":4}
+      """.utf8)
+    let dense = Data(
+      """
+      {"model_type":"qwen3_5_text","hidden_size":128,"num_hidden_layers":1,"num_attention_heads":2,
+       "num_key_value_heads":1,"vocab_size":288,"intermediate_size":128,
+       "dtype":"bfloat16","max_position_embeddings":16384,"full_attention_interval":1}
+      """.utf8)
+    func estimate(_ target: Data, _ scorer: Data) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: target,
+        modelBytes: 1_000,
+        contextLength: 10_240,
+        options: .init(prefillBackend: .specPrefill, draftModel: "scorer", prefillSize: 8),
+        draftBytes: 500,
+        draftMetadata: scorer)
+    }
+    let states: Int64 = 4 * 2 * 256 * 256 * 4
+    expect(try estimate(hybrid, dense).prefillBytes) > states
+    expect(try estimate(dense, hybrid).prefillBytes) < states
+  }
+
   func testSpecPrefillReservesHybridHistoryAndRequiresAttentionInBothModels() throws {
     func metadata(_ family: String, interval: Int) -> Data {
       Data(

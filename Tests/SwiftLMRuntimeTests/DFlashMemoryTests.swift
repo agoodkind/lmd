@@ -63,7 +63,12 @@ final class DFlashMemoryTests: XCTestCase {
     let history = try XCTUnwrap(ordinary.historySnapshotBytes)
     expect(full.promptSnapshotBytes) == prompt
     expect(full.historySnapshotBytes) == history
-    expect(full.prefillBytes) > 2_048 * row
+    // At 512 tokens the text checkpoint costs more than the draft cache and captures.
+    let shortText = try ChatMemoryEstimate.estimate(
+      metadata: target, modelBytes: short.modelBytes, contextLength: 512)
+    expect(short.prefillBytes + short.draftCacheBytes) == shortText.prefillBytes
+    // At 2,048 tokens the draft captures and target attention need more memory.
+    expect(full.prefillBytes) == 335_544_320
     expect(full.decodeBytes) >= 15 * 248_320 * 4
     expect(parallel.draftCacheBytes) == 2 * full.draftCacheBytes
     let shared = full.modelBytes + full.draftBytes + prompt + history
@@ -72,6 +77,28 @@ final class DFlashMemoryTests: XCTestCase {
     expect(automatic.contextLength) == 262_144
     expect(automatic.draftCacheBytes) == 262_144 * row
     expect(automatic.prefillBytes) > full.prefillBytes
+  }
+
+  func testDFlashPreemptionReservesTextCheckpointsOnlyAcrossPrefillSteps() throws {
+    func estimate(step: Int) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: ChatMemoryFixtures.hybrid,
+        modelBytes: 1_000,
+        contextLength: 9,
+        options: ChatLoadOptions(
+          speculation: .dflash2, prefillSize: step, parallel: 2, preemption: true),
+        draftBytes: 500,
+        draftMetadata: ChatMemoryFixtures.draft)
+    }
+    // A nine-token context permits eight prompt tokens and one reply token.
+    let single = try estimate(step: 8)
+    expect(single.prefillBytes) == 4_816
+    expect(single.decodeBytes) == 4_304
+    let chunked = try estimate(step: 4)
+    // Two active requests need 768 bytes each. All four can retain four 840-byte states.
+    expect(chunked.draftCacheBytes) == 1_024
+    expect(chunked.prefillBytes + chunked.draftCacheBytes) == 14_976
+    expect(chunked.decodeBytes) == 9_936
   }
 
   func testHybridReservationsCoverMeasuredColdPromptPeaks() throws {
