@@ -1,0 +1,145 @@
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+index cac24a9..f776194 100644
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -3425,6 +3425,8 @@ private struct RecordingGeneratedTokens: GeneratedTokenCollector {
+ ///
+ /// The task owns the iterator and handler until generation finishes. Await its
+ /// value after cancelling or stopping consumption to wait for MLX cleanup.
++/// The loop awaits `beforeNextToken` before the first token and each subsequent
++/// token until the iterator exhausts its output budget.
+ public func generateLoopTask<Handler: TokenLoopHandler>(
+     promptTokenCount: Int,
+     modelConfiguration: ModelConfiguration,
+@@ -3432,6 +3434,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
+     iterator: consuming any TokenIteratorProtocol,
+     wiredMemoryTicket: WiredMemoryTicket? = nil,
+     includeStopToken: Bool = false,
++    beforeNextToken: (@Sendable () async -> Void)? = nil,
+     handler: consuming Handler
+ ) -> (AsyncStream<Handler.Output>, Task<Void, Never>) {
+     generateLoopTask(
+@@ -3442,6 +3445,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
+         wiredMemoryTicket: wiredMemoryTicket,
+         includeStopToken: includeStopToken,
+         tokenCollector: IgnoringGeneratedTokens(),
++        beforeNextToken: beforeNextToken,
+         handler: handler)
+ }
+
+@@ -3456,6 +3460,7 @@ private func generateLoopTask<
+     includeStopToken: Bool = false,
+     tokenCollector: consuming Collector,
+     steering: SteeringControl? = nil,
++    beforeNextToken: (@Sendable () async -> Void)? = nil,
+     handler: consuming Handler
+ ) -> (AsyncStream<Handler.Output>, Task<Collector.Result, Never>) {
+     let (stream, continuation) = AsyncStream<Handler.Output>.makeStream()
+@@ -3469,7 +3474,7 @@ private func generateLoopTask<
+     // onto a separate queue for each generation.
+     let task = Task {
+         let worker = GenerationWorker()
+-        let performIteration = { @Sendable in
++        let performIteration = { @Sendable (_: isolated GenerationWorker) async -> Collector.Result in
+             var iterator = iterator.consume()
+             var handler = handler.consume()
+             var tokenCollector = tokenCollector
+@@ -3502,6 +3507,11 @@ private func generateLoopTask<
+                     stopReason = steering.isInterrupted ? .interrupted : .steered
+                     break
+                 }
++                if let beforeNextToken {
++                    if let limit = iterator.maxTokens, iterator.tokenCount >= limit { break }
++                    await beforeNextToken()
++                    guard !Task.isCancelled else { break }
++                }
+                 guard let token = autoreleasepool(invoking: { iterator.next() }) else { break }
+                 tokenCollector.record(token)
+
+@@ -3639,10 +3649,10 @@ private func generateLoopTask<
+
+         if let ticket = wiredMemoryTicket {
+             return await WiredMemoryTicket.withWiredLimit(ticket) {
+-                await worker.run(performIteration)
++                await performIteration(worker)
+             }
+         } else {
+-            return await worker.run(performIteration)
++            return await performIteration(worker)
+         }
+     }
+
+diff --git a/Libraries/MLXLMCommon/Utilities/GenerationWorker.swift b/Libraries/MLXLMCommon/Utilities/GenerationWorker.swift
+index eca5530..87efb5d 100644
+--- a/Libraries/MLXLMCommon/Utilities/GenerationWorker.swift
++++ b/Libraries/MLXLMCommon/Utilities/GenerationWorker.swift
+@@ -10,9 +10,4 @@ actor GenerationWorker {
+     nonisolated var unownedExecutor: UnownedSerialExecutor {
+         queue.asUnownedSerialExecutor()
+     }
+-
+-    // Keep the body synchronous so all evaluation and cleanup stay on this executor.
+-    func run<R: Sendable>(_ body: @Sendable () -> R) -> R {
+-        body()
+-    }
+ }
+diff --git a/Tests/MLXLMTests/GenerationExecutionTests.swift b/Tests/MLXLMTests/GenerationExecutionTests.swift
+index c9c70f2..31f2991 100644
+--- a/Tests/MLXLMTests/GenerationExecutionTests.swift
++++ b/Tests/MLXLMTests/GenerationExecutionTests.swift
+@@ -164,6 +164,55 @@ final class GenerationExecutionTests: XCTestCase {
+         withExtendedLifetime((firstStream, secondStream)) {}
+     }
+
++    func testGenerationResumesOrCancelsAtTheSecondTokenBoundary() async {
++        await MLX.Stream.withNewDefaultStream(device: .cpu) {
++            let expectedStream = MLX.Stream.defaultStream
++            for cancel in [false, true] {
++                let (waits, entered) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
++                let iterator = Iterator(
++                    maxTokens: 2,
++                    onNext: {
++                        XCTAssertFalse(Task.isCancelled)
++                        XCTAssertEqual(Context.value, 123)
++                        XCTAssertEqual(MLX.Stream.defaultStream, expectedStream)
++                    },
++                    onFinalize: {
++                        XCTAssertEqual(Task.isCancelled, cancel)
++                        XCTAssertEqual(Context.value, 123)
++                        XCTAssertEqual(MLX.Stream.defaultStream, expectedStream)
++                        entered.finish()
++                    })
++                let (stream, task) = Context.$value.withValue(123) {
++                    generateLoopTask(
++                        promptTokenCount: 1, modelConfiguration: .init(id: "test"),
++                        tokenizer: PseudoWordTokenizer(), iterator: iterator,
++                        beforeNextToken: {
++                            await withCheckedContinuation { entered.yield($0) }
++                        },
++                        handler: RawTokenLoopHandler())
++                }
++
++                var boundaries = 0
++                for await wait in waits {
++                    boundaries += 1
++                    if cancel && boundaries == 2 { task.cancel() }
++                    wait.resume()
++                }
++                await task.value
++                var tokens = [Int]()
++                var completion: GenerateCompletionInfo?
++                for await event in stream {
++                    if let token = event.token { tokens.append(token) }
++                    if let info = event.info { completion = info }
++                }
++                XCTAssertEqual(boundaries, 2)
++                XCTAssertEqual(tokens, cancel ? [42] : [42, 42])
++                XCTAssertEqual(completion?.generationTokenCount, tokens.count)
++                XCTAssertEqual(completion?.stopReason, cancel ? .cancelled : .length)
++            }
++        }
++    }
++
+     func testCancellationDuringNextStillFinalizesBeforeTaskCompletes() async {
+         let entered = expectation(description: "entered next")
+         let resume = DispatchSemaphore(value: 0)
