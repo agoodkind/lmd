@@ -465,9 +465,9 @@ The regular `lmd-serve` broker currently disables fan control. The standalone be
 | Persistent workers across token batches | **WIP** |
 | Shared prompt prefixes on every rank | **WIP** |
 | Concurrent pipeline execution over local and SSH connections | **WIP** |
-| Performance-based layer rebalancing | **WIP** |
+| Layer rebalancing from individual or batched decode timings | **WIP** |
 | Worker failure and cancellation handling | **WIP** |
-| Transport and serialization measurements | **WIP** |
+| Worker computation, JSON processing, TCP Ring transfers and placement timing | **WIP** |
 | Broker-managed distributed execution over XPC with admission, cancellation and recovery | **WIP** |
 
 ## 14. HTTP API inventory

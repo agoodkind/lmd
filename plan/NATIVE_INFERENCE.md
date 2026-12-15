@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `6766f4c` verified the cached archives and reproduced the prepared dependency sources and tests in 7.38 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `08d6fec` verified the cached archives and reproduced the prepared dependency sources and tests in 7.97 seconds. Make skipped preparation on the unchanged repeat in 0.02 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -14,9 +14,9 @@ The preparation script checked each intermediate source tree. Removing a generat
 
 SwiftLM passed 544 selected tests with patches through `0068` and MLX Swift LM patches through `0067`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0067`, MLX Swift LM passed 29 XCTest cases and 42 Swift Testing cases. The tests covered sampled prompt processing across chunk boundaries, model replacement and cancellation.
 
-At `6766f4c`, LMD passed 859 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+At `08d6fec`, LMD passed 871 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
-On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. Local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. The final Debug build with tests took 129.62 seconds, including 44.81 seconds of SwiftPM compilation. The unchanged repeat skipped compilation in 0.91 seconds. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode 27.3 reported a CoreDevice plug-in error and an outdated CoreSimulator installation. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels on an unchanged repeat in 0.87 seconds. The full hybrid build still needs verification.
+On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. Local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. At `08d6fec`, the Debug build with tests took 220.10 seconds, including 83.90 seconds of SwiftPM compilation. The unchanged repeat skipped compilation in 1.01 seconds. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode 27.3 reported a CoreDevice plug-in error and an outdated CoreSimulator installation. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels on an unchanged repeat in 0.87 seconds. The full hybrid build still needs verification.
 
 The isolated `Interactive` broker used Darwin to inspect orphaned helpers and native macOS APIs to sample battery and memory. The sampler appended six records in 82 seconds with all 29 fields. Battery power changed from 6.49 to 4.80 watts, and page-in counts increased across all six samples. One sample reported zeros for the separate macmon readings. The terminal tests verified window resizing and restoration after SIGTERM.
 
@@ -550,6 +550,41 @@ The CLI canceled a pending load while an SSH peer withheld its readiness message
 
 At token eight, CPU and Metal selected different tokens in both single-worker and distributed runs. When the CPU processed the prefix again, IDs 85 and 117 both scored 0.41796875. Metal scored ID 117 about 0.00049 higher than ID 85.
 
+### Worker timing and rebalancing
+
+At `08d6fec`, the Debug CLI used the four-layer Qwen3 fixture with two or three workers on one M5 Max. Each run submitted seven prompts in three batches over local processes, SSH loopback or TCP Ring. Each request generated eight tokens. All 168 replies before and after planning matched the cold single-worker references for the same device. All hosts reused the expected prompt prefixes. Three additional runs through the isolated XPC broker matched all 21 replies.
+
+The planner used 49 decode steps from seven requests for each placement. The median planning time across 12 placements was 0.089 ms. Ten placements kept the original layer counts. On Metal, TCP Ring changed from 2/1/1 layers to 1/2/1 and SSH changed to 1/1/2. A separate TCP Ring run restored 6,144 bytes of attention state before seven local decode steps. The planner rejected that report because the prompt workers did not decode any tokens.
+
+The timing test kept three workers running for one warmup and five measured passes per configuration. Each pass timed the three batches from writing each request to reading its complete reply. Worker startup and model loading preceded the measurements. Each pass generated 56 tokens. The table reports the median and nearest-rank p95 of the five pass durations and aggregate output tokens per second. The second series reversed the order of the two placements for each transport.
+
+| Device | Transport | Layers | Series | Median (ms) | p95 (ms) | Tokens/s |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| CPU | Local | 2/1/1 | 1 | 191.0 | 206.6 | 289.1 |
+| CPU | TCP Ring | 2/1/1 | 1 | 274.6 | 281.0 | 203.5 |
+| CPU | SSH loopback | 2/1/1 | 1 | 230.9 | 235.7 | 241.5 |
+| Metal | Local | 2/1/1 | 1 | 209.3 | 211.1 | 267.6 |
+| Metal | TCP Ring | 2/1/1 | 1 | 318.3 | 330.8 | 175.9 |
+| Metal | TCP Ring | 1/2/1 | 1 | 305.0 | 307.4 | 183.4 |
+| Metal | SSH loopback | 2/1/1 | 1 | 570.0 | 605.4 | 103.8 |
+| Metal | SSH loopback | 1/1/2 | 1 | 305.3 | 322.8 | 181.0 |
+| Metal | SSH loopback | 2/1/1 | 2 | 325.6 | 351.5 | 171.6 |
+| Metal | SSH loopback | 1/1/2 | 2 | 318.9 | 336.4 | 176.2 |
+| Metal | TCP Ring | 2/1/1 | 2 | 486.0 | 664.1 | 105.7 |
+| Metal | TCP Ring | 1/2/1 | 2 | 388.5 | 437.9 | 139.5 |
+
+All 420 measured replies matched the cold output tokens. On each measured pass the workers reused 5, 5, 3, 0, 6, 7 and 7 prompt tokens. The two series varied substantially even at the same placement. These short synthetic runs do not isolate the effect of changing the layer counts.
+
+The CPU measurements below sum each component across all three workers and all seven replies, then take the median across five passes. All values use milliseconds. The channel column includes coordinator transport and scheduling. Worker intervals overlap. The TCP Ring receive wait also includes computation on earlier ranks, so adding the columns would overstate elapsed time.
+
+| Transport | Worker computation | JSON encoding and decoding | Channel | Activation send | Receive wait |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local | 261.83 | 7.00 | 3.68 | N/A | N/A |
+| SSH loopback | 312.99 | 9.44 | 13.21 | N/A | N/A |
+| TCP Ring | 250.61 | 3.99 | 4.54 | 9.80 | 319.79 |
+
+The TCP Ring workers sent 16,064 activation bytes per measured pass including precision headers. Incoming byte counts matched outgoing counts on both links. On an interrupt, the coordinator exited in 52 ms while idle, 53 ms with a partial input line and 54 ms with a blocked output reader.
+
 ### Model registry comparison
 
 The Swift factories select implementations by model type. A registration establishes which loader the factory selects. Each checkpoint still needs an inference test.
@@ -577,6 +612,7 @@ The Swift factories select implementations by model type. A registration establi
 | Scheduling | Both launchd templates use `Interactive` at `7b3d90c`. Verify sustained contention with trained models and longer prompts. |
 | Media | Verify overlapping speakers and sustained cancellation. |
 | Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
+| Distributed inference | Extend partitioning to hybrid models. Preserve each recurrent state at a common prompt boundary across workers. |
 
 The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
 

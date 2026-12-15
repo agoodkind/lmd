@@ -265,7 +265,7 @@ Inspect `benchmark.output_gap_seconds` for the median, 95th percentile and maxim
 
 ## Run Llama, Qwen2 or Qwen3 workers
 
-Run `lmd cluster infer peers.json --model "$MODEL" --ring --max-tokens 12 1 42` with at least two local workers. Replace `1 42` with the prompt token IDs. Each worker sends its output tensor to the next worker over loopback TCP. The final worker returns the prediction to the coordinator. Check `ringSetupMS` and `ringSentBytes` for each worker. Omit `--ssh` and `--measure-transport` with `--ring`.
+Run `lmd cluster infer peers.json --model "$MODEL" --ring --max-tokens 12 1 42` with at least two local workers. Replace `1 42` with the prompt token IDs. Each worker sends its output tensor to the next worker over loopback TCP. The final worker returns the prediction to the coordinator. Omit `--ssh` with `--ring`.
 
 Run `lmd cluster ring` to check MLX communication on this Mac. Three local processes verify each sum and report the time in nanoseconds. This command does not load a model or measure network performance between Macs.
 
@@ -273,8 +273,12 @@ Run `lmd cluster ring` to check MLX communication on this Mac. Three local proce
 2. Set `MODEL` to the checkpoint directory on the coordinator. Reserve memory for the operating system, activations and attention cache. Set `LOCAL_BYTES` and `REMOTE_BYTES` to the remaining weight budgets.
 3. Run `lmd cluster inventory --model "$MODEL" --peer "local=$LOCAL_BYTES" --peer "studio=$REMOTE_BYTES" > peers.json`. Replace `studio` with a configured SSH host. Check the layer assignments with `lmd cluster plan peers.json`. If the model shares its input and output weights, each endpoint needs a copy when the first and last layers run on different workers.
 4. Run `lmd cluster infer peers.json --model "$MODEL" --max-tokens 16 --ssh studio 1 42 > result.json`. Replace `1 42` with prompt token IDs. If `studio` stores the checkpoint in a different directory, add `--peer-model studio=/Volumes/Models/TinyLlama`. Each peer runs locally unless an explicit `--ssh` option selects it. Remote workers require an established SSH host key, noninteractive authentication and `lmd` on the remote SSH command path. Use `--ssh-executable` with an absolute path without spaces to select a specific binary on every SSH peer. Add `--ssh-config "$SSH_CONFIG"` to use a separate OpenSSH configuration file for all remote workers.
-5. Use `--measure-transport` to measure round-trip latency and payload throughput on each worker connection. Inspect `generatedTokens` and `timings` in the result. The measurements include scheduling. The worker reports model computation and JSON processing separately.
-6. Use `--rebalance-from result.json` for another run with the same peer order and connection types. This requires decode timings from the prompt workers. Write the new output to a different file.
+5. Add `--measure-transport` to measure round-trip latency and payload throughput between the coordinator and each worker. Under `timings`, check `transport.prompt` and `transport.decode` for the JSON encoding and decoding time at both ends. The remaining time includes transfer and scheduling.
+6. Add `--rebalance-from result.json` to another run with the same peers in the same order and the same connection types. Supply a single inference result or the output from `--batch`. Save the new output to a different file.
+
+Check `rebalance.planningMS` for the time the coordinator spent selecting a layer assignment. LMD weights each request by its decode step count. A request that stops during prompt processing does not contribute a decode sample. `previousPeakMS` and `selectedPeakMS` predict the slowest worker’s time per decode step under each assignment. Compare actual runs before drawing conclusions about latency.
+
+With `--ring`, check `ringSetupMS` for connection time and `ringSentBytes` for total activation bytes. Inspect `ringPrompt` and `ringDecode` for each phase. Each worker reports the bytes it sent and received, including precision headers. `receiveWaitMS` includes time waiting for earlier workers to compute. LMD excludes that wait from the placement estimate. The coordinator probes its own control channel when `--measure-transport` is active.
 
 To keep workers open across requests, run `lmd cluster infer peers.json --model "$MODEL" --max-tokens 16 --batch`. Enter one JSON array of prompts per line. For example, enter `[[1,42,7],[1,42,9]]` and then `[[1,42,9,12]]`. Each response line lists results in input order. End standard input to close the workers.
 
