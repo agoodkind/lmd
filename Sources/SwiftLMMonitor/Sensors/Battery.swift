@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import IOKit
 import IOKit.ps
 import SystemConfiguration
 
@@ -63,49 +64,28 @@ public enum Battery {
     return min(max(current, 0), maximum) * fullCharge / maximum
   }
 
-  /// Authoritative signed battery power in watts.
-  ///
-  /// Positive = energy entering the battery (charging).
-  /// Negative = energy leaving the battery (discharging).
-  /// `nil` if ioreg didn't expose the required fields.
-  ///
-  /// Sourced from AppleSmartBattery.InstantAmperage × Voltage. This is
-  /// the only reading we trust for direction. The charging flag can lag
-  /// instantaneous current and SMC's PPBR sign convention varies.
+  /// Positive watts indicate charging. Negative watts indicate discharging.
+  /// The charging flag can lag the instantaneous current.
   public static func signedWatts() -> Double? {
-    parseSignedWatts(runCaptureStdout("/usr/sbin/ioreg", arguments: ["-rn", "AppleSmartBattery"]))
+    let service = IOServiceGetMatchingService(
+      kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+    guard service != IO_OBJECT_NULL else { return nil }
+    defer { IOObjectRelease(service) }
+
+    var properties: Unmanaged<CFMutableDictionary>?
+    guard IORegistryEntryCreateCFProperties(service, &properties, nil, 0) == KERN_SUCCESS,
+      let snapshot = properties?.takeRetainedValue()
+    else { return nil }
+    return signedWatts(from: snapshot as NSDictionary)
   }
 
-  /// Parse ioreg AppleSmartBattery output for signed battery power.
-  /// Exposed for tests.
-  public static func parseSignedWatts(_ text: String) -> Double? {
-    var amperageMilliAmps: Int64?
-    var voltageMilliVolts: Int64?
-    for raw in text.split(separator: "\n") {
-      let line = String(raw)
-      if line.contains("\"InstantAmperage\""),
-        let r = line.range(of: #"=\s*(\d+)"#, options: .regularExpression)
-      {
-        let s = String(line[r])
-          .replacingOccurrences(of: "=", with: "")
-          .trimmingCharacters(in: .whitespaces)
-        if let n = UInt64(s) {
-          amperageMilliAmps = Int64(bitPattern: n)
-        }
-      }
-      if line.contains("\"Voltage\""),
-        !line.contains("Pack"),
-        !line.contains("Cell"),
-        let r = line.range(of: #"=\s*(\d+)"#, options: .regularExpression)
-      {
-        let s = String(line[r])
-          .replacingOccurrences(of: "=", with: "")
-          .trimmingCharacters(in: .whitespaces)
-        voltageMilliVolts = Int64(s)
-      }
-    }
-    guard let mA = amperageMilliAmps, let mV = voltageMilliVolts else { return nil }
-    return (Double(mA) * Double(mV)) / 1_000_000
+  static func signedWatts(from properties: NSDictionary) -> Double? {
+    guard let current = properties["InstantAmperage"] as? NSNumber,
+      let voltage = properties["Voltage"] as? NSNumber
+    else { return nil }
+    // Read the current as a signed value even when the registry uses unsigned storage.
+    let microwattsPerWatt = 1_000_000.0
+    return Double(current.int64Value) * voltage.doubleValue / microwattsPerWatt
   }
 
   /// Read the active energy mode for the current power source.
