@@ -168,6 +168,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     for target: ModelDescriptor,
     maxParallel: Int,
     resolve: (String) -> ModelDescriptor?,
+    draftCandidates: (() -> [ModelDescriptor])? = nil,
     sameTokenizer: (String, String) -> Bool
   ) throws -> ModelLoadConfig {
     var options = chat
@@ -180,27 +181,14 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
           kind: .invalidRequest,
           message: "Choose either default_reasoning_effort or reasoning_effort.")
       }
-      let automaticID = "incoai/Qwen4-35B-A3B-DFlash2"
-      let draftID = chat.draftModel ?? (chat.speculation == .dflash2 ? automaticID : nil)
-      if let id = draftID {
-        guard let draft = resolve(id) else {
-          throw BrokerError(kind: .modelNotFound, message: "unknown draft model \(id)")
-        }
-        guard draft.kind == .chat, draft.id != target.id,
-          draft.sizeBytes > 0, draft.sizeBytes <= Int64.max - target.sizeBytes
-        else {
-          throw BrokerError(kind: .invalidRequest, message: "select a separate chat draft model")
-        }
+      if let draft = try selectDraft(
+        for: target, options: chat, resolve: resolve, candidates: draftCandidates)
+      {
         if chat.prefillBackend == .specPrefill, draft.path.lowercased().hasSuffix(".gguf") {
           throw BrokerError(kind: .invalidRequest, message: "Select an MLX scoring model.")
         }
         if chat.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
           throw BrokerError(kind: .invalidRequest, message: "Select an MLX MTP assistant.")
-        }
-        if chat.speculation == .dflash, !ModelCatalog.hasDFlashWeights(in: draft.path) {
-          throw BrokerError(
-            kind: .invalidRequest,
-            message: "DFlash needs readable weights.safetensors or model.safetensors.")
         }
         // DFlash and MTP reuse the target tokenizer.
         guard

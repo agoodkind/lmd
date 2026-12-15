@@ -537,6 +537,7 @@ func performModelLoad(
     for: descriptor,
     maxParallel: state.config.chatMaxConcurrency,
     resolve: state.resolve(id:),
+    draftCandidates: { state.catalog.withLock { $0.refresh() } },
     sameTokenizer: sameTokenizer
   )
   loadConfig.memoryEstimate = try chatMemoryEstimate(for: descriptor, config: loadConfig)

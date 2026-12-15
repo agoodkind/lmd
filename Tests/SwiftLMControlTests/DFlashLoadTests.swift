@@ -66,6 +66,75 @@ final class DFlashLoadTests: XCTestCase {
     expect(override.chat?.draftModel) == "/local/math"
   }
 
+  private let targetConfig = """
+    {"model_type":"qwen3_5_text","hidden_size":16,"vocab_size":32,"num_hidden_layers":4,
+     "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"max_position_embeddings":256}
+    """
+
+  private let draftConfig = """
+    {"architectures":["DFlashDraftModel"],"model_type":"qwen3","num_target_layers":4,
+     "num_hidden_layers":1,"layer_types":["full_attention"],"vocab_size":32,
+     "hidden_size":16,"intermediate_size":32,"num_attention_heads":2,
+     "num_key_value_heads":1,"head_dim":8,"max_position_embeddings":128,
+     "block_size":4,"hidden_act":"silu","rms_norm_eps":0.000001,"rope_theta":10000000,
+     "dflash_config":{"mask_token_id":31,"target_layer_ids":[3,0],"causal_head":false}}
+    """
+
+  func testDFlashSelectsOnlyCompatibleLocalDraftUnlessOverridden() throws {
+    let root = try draftDirectory()
+    func install(_ name: String, _ settings: String, file: String = "model.safetensors") throws {
+      let path = root.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+      try Data(settings.utf8).write(to: path.appendingPathComponent("config.json"))
+      try Data([1]).write(to: path.appendingPathComponent(file))
+    }
+    try install("target", targetConfig)
+    try install("unrelated", draftConfig)
+    try install("shards", draftConfig, file: "model-00001-of-00002.safetensors")
+    try install("wide", draftConfig.replacingOccurrences(of: "16", with: "64"))
+    try install("bad-layer", draftConfig.replacingOccurrences(of: "[3,0]", with: "[4,0]"))
+    try install("short", draftConfig.replacingOccurrences(of: "128", with: "64"))
+    let sliding = draftConfig.replacingOccurrences(of: "full_attention", with: "sliding_attention")
+    try install("sliding", sliding)
+
+    func load(length: Int? = 128, override: String? = nil) throws -> ModelLoadConfig {
+      var index = ModelCatalog.Index(catalog: ModelCatalog(roots: [root.path]))
+      let target = try XCTUnwrap(index.resolve(id: "target"))
+      let request = ModelLoadRequest(
+        model: target.id,
+        contextLength: length,
+        chat: .init(draftModel: override, speculation: .dflash))
+      return try request.resolvedConfig(
+        for: target,
+        maxParallel: 1,
+        resolve: { index.resolve(id: $0) },
+        draftCandidates: {
+          if override != nil { fail("An explicit draft bypasses automatic selection.") }
+          return index.models
+        },
+        sameTokenizer: { _, _ in
+          fail("DFlash uses the target tokenizer.")
+          return false
+        })
+    }
+    let config = try load()
+    expect(config.chat?.draftModel) == root.appendingPathComponent("unrelated").path
+    expect(config.draftBytes) > 0
+    expect(try load(length: nil)).to(
+      throwError { (error: BrokerError) in
+        expect(error.kind) == .modelNotFound
+      })
+    try install("second", draftConfig, file: "weights.safetensors")
+    expect(try load()).to(
+      throwError { (error: BrokerError) in
+        expect(error.kind) == .invalidRequest
+        expect(error.message).to(contain("--draft-model"))
+      })
+    let selected = try load(override: "second")
+    expect(selected.chat?.draftModel) == root.appendingPathComponent("second").path
+    expect(try load(override: "absent")).to(throwError())
+  }
+
   func testDFlashRequiresASafetensorsDraftAndCompatibleExecutionOptions() throws {
     let directory = try draftDirectory()
     try Data([1]).write(to: directory.appendingPathComponent("weights.safetensors"))

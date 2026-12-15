@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXLLM
 import MLXLMCommon
 import SwiftLMCore
 
@@ -28,6 +29,7 @@ extension ChatMemoryEstimate {
         guard let draft, let metadata, bytes > 0, tokens > 0 else {
           throw EstimationError.invalid("Provide the DFlash draft metadata and weight size.")
         }
+        try validateDFlashTarget(target)
         try validateDFlash(target: target, draft: draft, metadata: metadata, tokens: tokens)
         return try (draft, dflashCosts(draft, tokens: tokens, target: target))
       }
@@ -37,6 +39,46 @@ extension ChatMemoryEstimate {
         : draft?.draftCosts(tokens: tokens, step: step, bounded: bounded, dflash: second)
       return (draft, extra)
     }
+  }
+
+  /// Read the target geometry once for the catalog search, including GGUF targets.
+  public static func compatibleDFlashDrafts(
+    for target: ModelDescriptor, contextLength: Int?, candidates: [ModelDescriptor]
+  ) throws -> [ModelDescriptor] {
+    func configuration(_ model: ModelDescriptor) throws -> Data {
+      let directory = URL(fileURLWithPath: model.path, isDirectory: true)
+      return try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    }
+    let metadata: Data
+    if target.path.lowercased().hasSuffix(".gguf") {
+      let url = URL(fileURLWithPath: target.path)
+      metadata = try GGUFModelInfo.inspect(url: url, includeVision: false).configuration
+    } else {
+      metadata = try configuration(target)
+    }
+    let model = try Model.read(metadata)
+    try validateDFlashTarget(model)
+    guard let length = contextLength ?? model.maxPositionEmbeddings, length > 0 else {
+      throw EstimationError.invalid("Set a positive DFlash context length.")
+    }
+    var matches: [ModelDescriptor] = []
+    for candidate in candidates {
+      guard ModelCatalog.hasDFlashWeights(in: candidate.path) else { continue }
+      do {
+        let data = try configuration(candidate)
+        let draft = try Model.read(data)
+        try validateDFlash(target: model, draft: draft, metadata: data, tokens: Int64(length))
+        _ = try draft.elementBytes()
+      } catch {
+        let kind = String(describing: type(of: error))
+        log.debug(
+          "dflash.incompatible model=\(candidate.id, privacy: .public) error=\(kind, privacy: .public)"
+        )
+        continue
+      }
+      matches.append(candidate)
+    }
+    return matches
   }
 
   private struct DraftMetadata: Decodable {
@@ -78,12 +120,15 @@ extension ChatMemoryEstimate {
     }
   }
 
-  private static func validateDFlash(
-    target: Model, draft: Model, metadata: Data, tokens: Int64
-  ) throws {
+  private static func validateDFlashTarget(_ target: Model) throws {
     guard ["qwen3_5", "qwen3_5_text"].contains(target.modelType) else {
       throw EstimationError.invalid("DFlash needs a dense Qwen3.5 target and a local draft.")
     }
+  }
+
+  private static func validateDFlash(
+    target: Model, draft: Model, metadata: Data, tokens: Int64
+  ) throws {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let settings = try decoder.decode(DraftMetadata.self, from: metadata)

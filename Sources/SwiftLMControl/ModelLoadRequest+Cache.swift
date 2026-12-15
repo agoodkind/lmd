@@ -8,16 +8,69 @@
 
 import AppLogger
 import SwiftLMCore
+import SwiftLMRuntime
 
 private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
-  func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
-    if options.speculation == .dflash {
-      guard options.draftModel != nil, !options.preemption, options.promptCacheEntries == nil else {
+  func selectDraft(
+    for target: ModelDescriptor,
+    options: ChatLoadOptions,
+    resolve: (String) -> ModelDescriptor?,
+    candidates: (() -> [ModelDescriptor])?
+  ) throws -> ModelDescriptor? {
+    func separate(_ model: ModelDescriptor) -> Bool {
+      model.kind == .chat && model.id != target.id
+        && model.sizeBytes > 0 && model.sizeBytes <= Int64.max - target.sizeBytes
+    }
+    let automaticID = "incoai/Qwen4-35B-A3B-DFlash2"
+    if let id = options.draftModel ?? (options.speculation == .dflash2 ? automaticID : nil) {
+      guard let draft = resolve(id) else {
+        throw BrokerError(kind: .modelNotFound, message: "unknown draft model \(id)")
+      }
+      guard separate(draft) else {
+        throw BrokerError(kind: .invalidRequest, message: "select a separate chat draft model")
+      }
+      if options.speculation == .dflash, !ModelCatalog.hasDFlashWeights(in: draft.path) {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "DFlash requires draft_model without preemption or prompt cache entries.")
+          message: "DFlash needs readable weights.safetensors or model.safetensors.")
+      }
+      return draft
+    }
+    guard options.speculation == .dflash else { return nil }
+    guard let candidates else {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Select a local DFlash draft with --draft-model.")
+    }
+    let drafts: [ModelDescriptor]
+    do {
+      drafts = try ChatMemoryEstimate.compatibleDFlashDrafts(
+        for: target, contextLength: contextLength, candidates: candidates().filter(separate))
+    } catch {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Cannot inspect the DFlash target. \(error)")
+    }
+    guard let draft = drafts.first else {
+      throw BrokerError(
+        kind: .modelNotFound,
+        message: "Install a compatible Qwen3.5 DFlash draft or select one with --draft-model.")
+    }
+    guard drafts.count == 1 else {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message: "Several local DFlash drafts match. Select one with --draft-model.")
+    }
+    return draft
+  }
+
+  func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    if options.speculation == .dflash {
+      guard !options.preemption, options.promptCacheEntries == nil, options.stateFormat != .bf16
+      else {
+        throw BrokerError(
+          kind: .invalidRequest,
+          message: "Use DFlash without preemption, BF16 state or prompt cache entries.")
       }
     }
     if let quota = options.activeKVDiskMB {

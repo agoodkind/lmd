@@ -49,7 +49,7 @@ struct LMDLoadCommand: ParsableCommand {
   @OptionGroup(title: "Persistent cluster")
   var clusterOptions: ClusterLoadArguments
 
-  @Flag(name: .customLong("dflash"), help: "Use a Qwen3.5 DFlash draft selected by --draft-model.")
+  @Flag(name: .customLong("dflash"), help: "Use the sole compatible local Qwen3.5 DFlash draft.")
   var dflash = false
 
   @Flag(name: .customLong("dflash2"), help: "Use a compatible local DFlash2 draft for Qwen4.")
@@ -201,9 +201,6 @@ struct LMDLoadCommand: ParsableCommand {
     }
     if [mtp, dflash, dflash2].count(where: { $0 }) > 1 {
       throw ValidationError("Select one of --mtp, --dflash or --dflash2.")
-    }
-    if dflash, draftModel == nil {
-      throw ValidationError("Select a local DFlash draft with --draft-model.")
     }
     guard defaultReasoningEffort == nil || reasoningEffort == nil else {
       throw ValidationError("Choose either --default-reasoning-effort or --reasoning-effort.")

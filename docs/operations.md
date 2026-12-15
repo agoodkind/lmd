@@ -171,7 +171,7 @@ For a fixed format, use `--mode mxfp4`, `--mode mxfp8` or `--mode nvfp4` and omi
 3. Run the same command without `--estimate-only` to load the model. Inspect the active settings in the TUI library.
 4. Run `lmd unload "$MODEL"` to release the model.
 
-For dense Qwen3.5 text, run `lmd load "$MODEL" --dflash --draft-model "$DRAFT"`. Select a local full-attention DFlash draft with the same hidden width and vocabulary size as the target. Omit preemption and prompt cache options.
+For dense Qwen3.5 text, run `lmd load "$MODEL" --dflash`. LMD selects a local full-attention draft when exactly one matches the target and context. If several match, add `--draft-model "$DRAFT"` to choose one. Omit preemption and prompt cache options.
 
 For Qwen4 MoE text, add `--dflash2` to select the local Inco draft. Use `--draft-model` to select another compatible draft. Run `lmd search Qwen4 --draft` to find draft repositories.
 

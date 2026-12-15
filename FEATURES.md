@@ -104,7 +104,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | FP16 and BF16 Metal compiler workaround | Merged |
 | MLX allocator reuse and memory controls | Merged |
 | Standard speculative decoding through LMD | **WIP** |
-| DFlash speculative decoding with an explicit Qwen3.5 draft | **WIP** |
+| Automatic and explicit local DFlash draft selection for Qwen3.5 | **WIP** |
 | DFlash2 speculative decoding | **WIP** |
 | Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
