@@ -192,7 +192,11 @@ extension ChatMemoryEstimate {
         Int64(prediction.hiddenSize), max(headBytes, Int64(base.kvBits) / Limits.bitsPerByte))
       let captured = try product(tokens, slots, row)
       let shifted = try product(tokens, slots, sum(product(Limits.pair, row), pair))
-      let prefill = try sum(captured, max(base.prefillBytes, shifted))
+      var prefill = try sum(captured, max(base.prefillBytes, shifted))
+      if options.usesVisionMTP {
+        let image = try visionMTPWorkspace(metadata: target, tokens: tokens)
+        prefill = try product(slots, image.prefillBytes(text: prefill / slots))
+      }
       let decode = try sum(product(Limits.pair, base.decodeBytes), product(slots, row))
       let buffers = Reservation(
         target: base.cacheBytes, draft: cache, prefill: prefill, decode: decode)

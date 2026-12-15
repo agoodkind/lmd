@@ -123,6 +123,50 @@ final class BrokerProtocolTests: XCTestCase {
     expect(try arguments(capped)).to(throwError())
   }
 
+  func testMTPVisionUsesLocalWeightsAndCatalogCapabilitiesAfterHostEncoding() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    let vision = ModelCapabilities(vision: true)
+    let target = ModelDescriptor(
+      id: "target", displayName: "target", path: directory.path, capabilities: vision)
+    let assistant = ModelDescriptor(id: "head", displayName: "head", path: "/head", sizeBytes: 1)
+    func arguments(_ model: ModelDescriptor, _ fields: String) throws -> [String] {
+      let json = #"{"model":"target","chat":{\#(fields)}}"#
+      let request = try JSONDecoder().decode(ModelLoadRequest.self, from: Data(json.utf8))
+      let config = try request.resolvedConfig(
+        for: model, maxParallel: 1, resolve: { _ in assistant }, sameTokenizer: { _, _ in false })
+      let chat = try XCTUnwrap(config.chat)
+      let encoded = try JSONEncoder().encode(chat)
+      let host = try JSONDecoder().decode(ChatLoadOptions.self, from: encoded)
+      expect(host) == chat
+      let flags = host.swiftLMArguments(for: model.path)
+      if host.speculation == .mtp {
+        expect(model.loaded(with: host).capabilities.vision) == flags.contains("--vision")
+      } else {
+        let payload = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        expect(payload).notTo(contain("mtp_target"))
+      }
+      return flags
+    }
+    let mtp = #""speculation":"mtp""#
+    let forced = mtp + #","mtp_target":"vision""#
+    try Data([1]).write(to: directory.appendingPathComponent("model.npz"))
+    expect(try arguments(target, forced)) == ["--mtp"]
+    try Data([1]).write(to: directory.appendingPathComponent("model-00001-of-00001.safetensors"))
+    expect(try arguments(target, mtp)) == ["--vision", "--mtp"]
+    expect(try arguments(target, mtp + #","draft_model":"head","mtp_target":"text""#)) == [
+      "--vision", "--mtp", "--mtp-assistant-model", "/head",
+    ]
+    expect(try arguments(target, forced + #","language_only":true"#)) == ["--no-vision", "--mtp"]
+    expect(try arguments(target, #""mtp_target":"vision""#)).to(beEmpty())
+    let text = ModelDescriptor(id: "target", displayName: "target", path: directory.path)
+    expect(try arguments(text, forced)) == ["--mtp"]
+    let gguf = ModelDescriptor(
+      id: "target", displayName: "target", path: "/target.gguf", capabilities: vision)
+    expect(try arguments(gguf, forced)) == ["--mtp"]
+  }
+
   func testChatOptionsResolveLocalDraftAndReserveBothModels() throws {
     let body = """
       {"model":"tiny","pinned":false,"estimate_only":true,"echo_load_config":true,

@@ -19,6 +19,13 @@ extension ModelCatalog {
     model.id == id || model.slug == id || model.path == id || model.displayName == id
   }
 
+  public static func hasSafetensors(in path: String) throws -> Bool {
+    let directory = URL(fileURLWithPath: path, isDirectory: true)
+    let files = try FileManager.default.contentsOfDirectory(
+      at: directory, includingPropertiesForKeys: nil)
+    return files.contains { $0.pathExtension == "safetensors" && isWeightFile($0) }
+  }
+
   /// SwiftLM selects the first existing file, even if that file cannot load.
   public static func hasDFlashWeights(in path: String, fileManager: FileManager = .default) -> Bool
   {

@@ -69,8 +69,14 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     }
   }
 
+  private enum MTPTarget: String, Codable, Sendable {
+    case text
+    case vision
+  }
+
   public let prefillBackend: PrefillBackend?
   public let languageOnly: Bool
+  private var mtpTarget: MTPTarget?
   public var adapter: String?
   public var adapterDigest: String?
   public var draftModel: String?
@@ -144,6 +150,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   enum CodingKeys: String, CodingKey {
     case prefillBackend = "prefill_backend"
     case languageOnly = "language_only"
+    case mtpTarget = "mtp_target"
     case adapter
     case adapterDigest = "adapter_digest"
     case draftModel = "draft_model"
@@ -195,6 +202,36 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       cluster: values.decodeIfPresent(ClusterLoadOptions.self, forKey: .cluster)
     )
     adapterDigest = try values.decodeIfPresent(String.self, forKey: .adapterDigest)
+    mtpTarget = try values.decodeIfPresent(MTPTarget.self, forKey: .mtpTarget)
+  }
+}
+
+// MARK: - Chat model execution
+
+extension ChatLoadOptions {
+  /// The broker replaces any client value before it sends the options to the model host.
+  public mutating func resolveMTPVision(
+    for target: ModelDescriptor, hasSafetensors: (String) throws -> Bool
+  ) rethrows {
+    guard speculation == .mtp else {
+      mtpTarget = nil
+      return
+    }
+    guard !languageOnly, target.capabilities.vision, !target.path.lowercased().hasSuffix(".gguf"),
+      try hasSafetensors(target.path)
+    else {
+      mtpTarget = .text
+      return
+    }
+    mtpTarget = .vision
+  }
+
+  public var usesVisionMTP: Bool { speculation == .mtp && mtpTarget == .vision }
+
+  var loadsTextOnly: Bool {
+    if languageOnly || streamExperts { return true }
+    if speculation == .mtp { return mtpTarget == .text }
+    return usesDFlash || draftModel != nil
   }
 
   /// A foreground request can suspend normal work that already interrupted background work.
@@ -276,7 +313,11 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
 
   public func swiftLMArguments(for modelPath: String) -> [String] {
     var arguments: [String] = []
-    if languageOnly || streamExperts { arguments.append("--no-vision") }
+    if languageOnly || streamExperts {
+      arguments.append("--no-vision")
+    } else if usesVisionMTP {
+      arguments.append("--vision")
+    }
     if let adapter { arguments += ["--adapter", adapter] }
     if let adapterDigest { arguments += ["--adapter-digest", adapterDigest] }
     if let bundle = coreMLBundle(for: modelPath) {

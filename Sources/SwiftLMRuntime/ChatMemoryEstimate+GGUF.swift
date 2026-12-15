@@ -128,14 +128,35 @@ extension ChatMemoryEstimate {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let config = try decoder.decode(Vision.self, from: vision)
     let pixels = try decoder.decode(Processor.self, from: processor).maxPixels
-    let patch = try product(config.patchSize, config.patchSize)
-    let group = try product(config.spatialMergeSize, config.spatialMergeSize)
-    guard patch > 0, group > 0, config.numHeads > 0 else {
-      throw EstimationError.invalid("Invalid GGUF image grid or head count.")
-    }
     // Qwen3VLProcessor caps a single image at 1,280 merged tokens by default.
     let imageBudget: Int64 = 1_280
-    let tokens = min(Int64(contextLength), imageBudget, pixels / patch / group)
+    return try imageWorkspace(
+      config: config, tokens: min(Int64(contextLength), imageBudget), pixels: pixels)
+  }
+
+  static func visionMTPWorkspace(metadata: Data, tokens: Int64) throws -> ImageWorkspace {
+    struct Configuration: Decodable {
+      let visionConfig: Vision
+    }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let config = try decoder.decode(Configuration.self, from: metadata)
+    // Multiple images can share the context. Reserve their combined patch grid.
+    return try imageWorkspace(config: config.visionConfig, tokens: tokens, pixels: nil)
+  }
+
+  private static func imageWorkspace(config: Vision, tokens limit: Int64, pixels: Int64?) throws
+    -> ImageWorkspace
+  {
+    guard config.patchSize > 0, config.spatialMergeSize > 0, config.numHeads > 0,
+      config.inChannels > 0, config.temporalPatchSize > 0, config.hiddenSize > 0,
+      config.intermediateSize > 0, config.outHiddenSize > 0, (pixels ?? 1) > 0
+    else {
+      throw EstimationError.invalid("Check the image grid and vision encoder dimensions.")
+    }
+    let patch = try product(config.patchSize, config.patchSize)
+    let group = try product(config.spatialMergeSize, config.spatialMergeSize)
+    let tokens = pixels.map { min(limit, $0 / patch / group) } ?? limit
     let patches = try product(tokens, group)
     let input = try product(
       patches, patch, config.inChannels, config.temporalPatchSize, Int64(MemoryLayout<Float>.size))

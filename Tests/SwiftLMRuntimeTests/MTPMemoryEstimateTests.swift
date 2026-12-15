@@ -70,6 +70,35 @@ final class MTPMemoryEstimateTests: XCTestCase {
     expect(try self.estimate(target).contextLength) == 512
   }
 
+  func testVisionMTPReservesPixelsAndTheEncoderForEachSlot() throws {
+    let source = qwen("qwen3_5", layers: 1)
+    let target = ModelDescriptor(
+      id: "vision",
+      displayName: "Vision",
+      path: "/vision",
+      capabilities: ModelCapabilities(vision: true))
+    var options = ChatLoadOptions(speculation: .mtp, parallel: 2)
+    options.resolveMTPVision(for: target) { _ in true }
+    func predict(_ data: Data) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: data, modelBytes: 1_000, contextLength: 64, options: options)
+    }
+    expect(try predict(source)).to(throwError())
+    let text = try XCTUnwrap(String(data: source, encoding: .utf8))
+    let vision = Data(
+      """
+      {"vision_config":{"patch_size":2,"spatial_merge_size":2,"temporal_patch_size":2,
+      "in_channels":3,"hidden_size":64,"num_heads":1,"intermediate_size":128,
+      "out_hidden_size":16},\(text.dropFirst())
+      """.utf8)
+    // Each slot retains 256 pixel patches and one residual plus four attention projections.
+    let input: Int64 = 256 * 2 * 2 * 3 * 2 * 4
+    let encoder: Int64 = 256 * 64 * 2 * 5
+    expect(try predict(vision).prefillBytes) == 2 * (input + encoder)
+    options = ChatLoadOptions(languageOnly: true, speculation: .mtp, parallel: 2)
+    expect(try predict(vision)) == (try predict(source))
+  }
+
   func testGemmaAssistantSharesOnlyTheTargetsOwningLayers() throws {
     for family in ["gemma4", "gemma4_unified"] {
       let target = gemma(family)

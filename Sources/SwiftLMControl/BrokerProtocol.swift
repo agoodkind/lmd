@@ -175,6 +175,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     var draftBytes: Int64?
     if let chat {
       try validate(chat, for: target, maxParallel: maxParallel)
+      try options?.resolveMTPVision(for: target, hasSafetensors: ModelCatalog.hasSafetensors)
       if chat.cluster != nil { try chat.validateCluster() }
       guard chat.defaultReasoningEffort == nil || chat.reasoningEffort == nil else {
         throw BrokerError(

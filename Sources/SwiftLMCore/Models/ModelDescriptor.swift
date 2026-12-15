@@ -95,7 +95,7 @@ public struct ModelDescriptor: Hashable, Sendable {
   }
 
   public func loaded(with options: ChatLoadOptions?) -> Self {
-    guard let options, options.languageOnly || options.streamExperts else { return self }
+    guard options?.loadsTextOnly == true else { return self }
     var loaded = self
     loaded.capabilities = .textOnly
     return loaded
