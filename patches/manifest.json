@@ -389,12 +389,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "901977b2d6a78ffc3ad33bcde1eb2efedf2e77b3",
+        "expected_tree": "9af5a7bf974a36fb598dcfa335c9c94957c27252",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "9396b58552d8f2e7fe6dc979618f12be90e8833e",
+      "expected_tree": "8940f3e5a0692d11c2966785d82739a866967b98",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -705,6 +705,11 @@
           "path": "SwiftLM/0062-qwen-vision-mtp.patch",
           "sha256": "831a81f66ccf35ecf21561f86a50d2ab67eb8ade56815a55de067e0e88587d1a",
           "expected_tree": "9396b58552d8f2e7fe6dc979618f12be90e8833e"
+        },
+        {
+          "path": "SwiftLM/0063-mtp-image-validation.patch",
+          "sha256": "b9abd3a0054503e09dfbd3bd531052c4166771e9f6ea65615fcdb5dfb67bb9b9",
+          "expected_tree": "8940f3e5a0692d11c2966785d82739a866967b98"
         }
       ],
       "profiles": []
