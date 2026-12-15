@@ -1,0 +1,332 @@
+diff --git a/Libraries/MLXLLM/LLMModel.swift b/Libraries/MLXLLM/LLMModel.swift
+index 6f47f77..7656c0e 100644
+--- a/Libraries/MLXLLM/LLMModel.swift
++++ b/Libraries/MLXLLM/LLMModel.swift
+@@ -5,2 +5,3 @@ import MLX
+ import MLXLMCommon
++import os
+
+@@ -63,16 +64,12 @@ extension LLMModel {
+
+-        var processed = 0
++        var chunks = PrefillParameters.Chunks(
++            prefill, total: total, reserving: prefill.chunking == .remainder ? stepSize : 1)
++        if let deferred = prefill.deferredTextChunks, chunks.hasNext {
++            deferred.withLock { [chunks] in $0 = chunks }
++            return .tokens(y)
++        }
+         try withPreparedCache(cache, lengths: y.sequenceLengths) {
+-            // A queued chunk can retain the entire preceding attention history until
+-            // Metal finishes. Complete each cache update before constructing the next.
+-            var state: LMOutput.State? = state
+-            processed = try prefill.forEachChunk(
+-                total: total, reserving: prefill.chunking == .remainder ? stepSize : 1
+-            ) { range in
+-                let input = y[.newAxis, range]
+-                let output = self(input, cache: cache.isEmpty ? nil : cache, state: state)
+-                try active?.check()
+-                state = output.state
+-                eval(cache)
+-                activePrefillProgressHook?(range.upperBound, total)
++            var state = state
++            while chunks.hasNext {
++                try chunks.advanceText(y, model: self, cache: cache, state: &state, active: active)
+             }
+@@ -81,3 +78,3 @@ extension LLMModel {
+         try active?.check()
+-        return .tokens(y[processed...])
++        return .tokens(y[chunks.processed...])
+     }
+@@ -89,2 +86,105 @@ extension LLMModel {
+
++private extension PrefillParameters.Chunks {
++    mutating func advanceText(
++        _ text: LMInput.Text, model: any LanguageModel, cache: [KVCache],
++        state: inout LMOutput.State?, active: ActiveAttentionStore? = nil
++    ) throws {
++        try advance { range in
++            let output = model(
++                text[.newAxis, range], cache: cache.isEmpty ? nil : cache, state: state)
++            try active?.check()
++            state = output.state
++            // Finish all cache writes before another request can use the model.
++            eval(cache)
++            activePrefillProgressHook?(range.upperBound, text.tokens.size)
++        }
++    }
++}
++
++extension TokenIterator {
++    /// Await permission outside the model container before each text prefill step.
++    /// Models with custom preparation run it under the first permit.
++    public init(
++        input: LMInput, container: ModelContainer, modelID: ObjectIdentifier,
++        cache: [KVCache]? = nil, state: LMOutput.State? = nil,
++        parameters: GenerateParameters, components: GenerationComponents = .init(),
++        beforeNextChunk: @Sendable () async -> Void
++    ) async throws {
++        var pending = TextPreparation.start(input, cache, state)
++        while true {
++            try Task.checkCancellation()
++            await beforeNextChunk()
++            try Task.checkCancellation()
++            let result = try await container.perform(nonSendable: pending) { context, request in
++                try Task.checkCancellation()
++                guard ObjectIdentifier(context.model) == modelID else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "The model changed during prompt preparation. Restart the request.")
++                }
++                return try SendableBox(request.advance(
++                    model: context.model, parameters: parameters, components: components))
++            }
++            pending = result.consume()
++            try Task.checkCancellation()
++            if case .ready(let iterator) = pending {
++                self = iterator
++                return
++            }
++        }
++    }
++}
++
++private enum TextPreparation {
++    case start(LMInput, [KVCache]?, LMOutput.State?)
++    case processing(LMInput, TokenIterator, PrefillParameters.Chunks, LMOutput.State?)
++    case ready(TokenIterator)
++
++    func advance(
++        model: any LanguageModel, parameters: GenerateParameters, components: GenerationComponents
++    ) throws -> Self {
++        let input: LMInput
++        var iterator: TokenIterator
++        var chunks: PrefillParameters.Chunks
++        var state: LMOutput.State?
++        switch self {
++        case .start(let original, let cache, let initial):
++            var options = parameters
++            if model is any LLMModel, !model.capabilities.contains(.blockDiffusion),
++                original.image == nil, original.video == nil, original.audio == nil,
++                original.multimodalTokenTypes == nil, original.text.mask == nil,
++                original.text.tokens.ndim == 1, parameters.activeAttention == nil,
++                cache?.contains(where: { $0 is SpecPrefillCache }) != true
++            {
++                options.prefill.deferredTextChunks = OSAllocatedUnfairLock(initialState: nil)
++            }
++            iterator = try TokenIterator(
++                input: original, model: model, cache: cache, state: initial,
++                parameters: options, components: components)
++            guard let schedule = options.prefill.deferredTextChunks?.withLock({ $0 }) else {
++                return .ready(iterator)
++            }
++            chunks = schedule
++            input = original
++            state = initial
++        case .processing(let original, let current, let schedule, let previous):
++            input = original
++            iterator = current
++            chunks = schedule
++            state = previous
++        case .ready:
++            return self
++        }
++        let start = Date.timeIntervalSinceReferenceDate
++        if chunks.hasNext {
++            try chunks.advanceText(input.text, model: model, cache: iterator.cache, state: &state)
++            iterator.promptPrefillTime += Date.timeIntervalSinceReferenceDate - start
++            return .processing(input, iterator, chunks, state)
++        }
++        try iterator.finishPreparation(
++            input: input, result: .tokens(input.text[chunks.processed...]), prefill: parameters.prefill)
++        iterator.promptPrefillTime += Date.timeIntervalSinceReferenceDate - start
++        return .ready(iterator)
++    }
++}
++
+ public func validateActiveAttentionModel(_ model: any LanguageModel) throws {
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+index f776194..08ae10c 100644
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -5,2 +5,3 @@ import MLX
+ import MLXNN
++import os
+
+@@ -1540,5 +1541,12 @@ public struct TokenIterator: TokenIteratorProtocol {
+         }
+-        let inputLength = input.text.cacheSequenceLength
++        let result = try model.prepare(input, cache: cache, state: state, prefill: prefill)
++        if prefill.deferredTextChunks?.withLock({ $0 != nil }) == true { return }
++        try finishPreparation(input: input, result: result, prefill: prefill)
++    }
+
+-        switch try model.prepare(input, cache: cache, state: state, prefill: prefill) {
++    package mutating func finishPreparation(
++        input: LMInput, result: PrepareResult, prefill: PrefillParameters
++    ) throws {
++        let inputLength = input.text.cacheSequenceLength
++        switch result {
+         case .tokens(let tokens):
+diff --git a/Libraries/MLXLMCommon/PrefillParameters.swift b/Libraries/MLXLMCommon/PrefillParameters.swift
+index 4faacea..8cd2420 100644
+--- a/Libraries/MLXLMCommon/PrefillParameters.swift
++++ b/Libraries/MLXLMCommon/PrefillParameters.swift
+@@ -4,2 +4,3 @@ import Foundation
+ import MLX
++import os
+
+@@ -57,2 +58,5 @@ public struct PrefillParameters: Sendable {
+
++    // Only the default text path supplies a schedule. Custom models finish their own preparation.
++    package var deferredTextChunks: OSAllocatedUnfairLock<Chunks?>?
++
+     /// Strategy dividing the prompt into prefill forwards.
+@@ -151,15 +155,37 @@ public struct PrefillParameters: Sendable {
+     ) throws -> Int {
+-        guard
+-            let chunkLength = chunkLength(
+-                forChunking: total - reserving,
+-                defaultStepSize: defaultStepSize, maximumStepSize: maximumStepSize)
+-        else {
+-            return 0
++        var chunks = Chunks(
++            self, total: total, reserving: reserving, defaultStepSize: defaultStepSize,
++            maximumStepSize: maximumStepSize)
++        while chunks.hasNext { try chunks.advance(body) }
++        return chunks.processed
++    }
++
++    package struct Chunks: Sendable {
++        private let total: Int
++        private let reserving: Int
++        private let chunkLength: Int?
++        private let checksCancellation: Bool
++        private let progress: (@Sendable (Int, Int) -> Void)?
++        package private(set) var processed = 0
++
++        package init(
++            _ parameters: PrefillParameters, total: Int, reserving: Int,
++            defaultStepSize: Int = PrefillParameters.defaultStepSize, maximumStepSize: Int? = nil
++        ) {
++            self.total = total
++            self.reserving = reserving
++            self.chunkLength = parameters.chunkLength(
++                forChunking: total - reserving, defaultStepSize: defaultStepSize,
++                maximumStepSize: maximumStepSize)
++            self.checksCancellation = parameters.checksCancellation
++            self.progress = parameters.progress
+         }
+-        let slack = min(reserving, 1)
+-        var processed = 0
+-        while total - processed > reserving {
++
++        package var hasNext: Bool { chunkLength != nil && total - processed > reserving }
++
++        package mutating func advance(_ body: (Range<Int>) throws -> Void) throws {
++            guard hasNext, let chunkLength else { return }
+             if checksCancellation { try Task.checkCancellation() }
+             try autoreleasepool {
+-                let n = min(chunkLength, total - processed - slack)
++                let n = min(chunkLength, total - processed - min(reserving, 1))
+                 try body(processed ..< processed + n)
+@@ -170,3 +196,2 @@ public struct PrefillParameters: Sendable {
+         }
+-        return processed
+     }
+diff --git a/Tests/MLXLMTests/PrefillParametersTests.swift b/Tests/MLXLMTests/PrefillParametersTests.swift
+index a7e240b..dfca6a2 100644
+--- a/Tests/MLXLMTests/PrefillParametersTests.swift
++++ b/Tests/MLXLMTests/PrefillParametersTests.swift
+@@ -217,2 +217,93 @@ struct PrefillParametersTests {
+
++    private static func container(_ model: LlamaModel) -> ModelContainer {
++        let processor = TestInputProcessor()
++        return ModelContainer(context: ModelContext(
++            configuration: processor.configuration, model: model,
++            processor: processor, tokenizer: processor.tokenizer))
++    }
++
++    @Test(arguments: [
++        PrefillParameters.Chunking.balanced, .remainder, .unchunked,
++    ])
++    func resumablePrefillMatchesSeededHistory(_ chunking: PrefillParameters.Chunking) async throws {
++        let model = Self.makeModel()
++        let container = Self.container(model)
++        let modelID = ObjectIdentifier(model)
++        let original = try model.newCache(parameters: nil)
++        let resumed = try model.newCache(parameters: nil)
++        for cache in [original, resumed] {
++            _ = try TokenIterator(
++                input: Self.prompt(3), model: model, cache: cache,
++                parameters: GenerateParameters(temperature: 0))
++            eval(cache)
++        }
++        let log = ProgressLog()
++        let steps = ProgressLog()
++        let parameters = GenerateParameters(
++            maxTokens: 6, temperature: 0.8, topK: 10, logProbabilities: 2,
++            repetitionPenalty: 1.2, frequencyPenalty: 0.7,
++            prefill: .init(
++                stepSize: 7, chunking: chunking,
++                progress: { done, total in log.events.append([done, total]) },
++                prefix: { log.events.append([$0]) }),
++            seed: 777)
++        var reference = try TokenIterator(
++            input: Self.prompt(25), model: model, cache: original, parameters: parameters)
++        let expected = log.events
++        log.events = []
++        var candidate = try await TokenIterator(
++            input: Self.prompt(25), container: container, modelID: modelID, cache: resumed,
++            parameters: parameters
++        ) {
++            // The next request must be able to acquire the same container while this one waits.
++            await container.perform { context in
++                #expect(ObjectIdentifier(context.model) == modelID)
++            }
++            steps.events.append(log.events.last ?? [])
++        }
++        #expect(log.events == expected)
++        #expect(expected.first == [3])
++        #expect(steps.events == [[]] + Array(expected.dropFirst().dropLast()))
++        #expect(resumed.allSatisfy { $0.offset == 28 })
++        for _ in 0 ..< 6 {
++            let token = reference.next()
++            let actual = candidate.next()
++            #expect(token != nil && actual == token)
++            #expect(
++                reference.lastLogProbabilities?.materialize().chosen
++                    == candidate.lastLogProbabilities?.materialize().chosen)
++        }
++        #expect(candidate.cache.map(\.offset) == reference.cache.map(\.offset))
++    }
++
++    @Test(arguments: [false, true])
++    func interruptedPromptStopsBeforeTheNextChunk(replace: Bool) async throws {
++        let task = Task {
++            let log = ProgressLog()
++            let (model, parameters, cache) = try Self.recordingPrefill(log)
++            let container = Self.container(model)
++            do {
++                _ = try await TokenIterator(
++                    input: Self.prompt(25), container: container, modelID: ObjectIdentifier(model),
++                    cache: cache, parameters: parameters
++                ) {
++                    guard !log.events.isEmpty else { return }
++                    if replace {
++                        await container.update { $0.model = Self.makeModel() }
++                    } else {
++                        withUnsafeCurrentTask { $0?.cancel() }
++                    }
++                }
++                Issue.record("The interrupted prompt completed.")
++            } catch is CancellationError {
++                #expect(!replace)
++            } catch ModelFactoryError.invalidConfiguration {
++                #expect(replace)
++            }
++            #expect(log.events == [[0], [8, 25]])
++            #expect(cache.allSatisfy { $0.offset == 8 })
++        }
++        try await task.value
++    }
++
+     @Test("a checkpoint pauses prefill, which still reports as one")

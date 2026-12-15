@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "a73f021f55c245cabd1f0c7b8670b43240585766",
+        "expected_tree": "ab03f83ca0041acb664cd74bb782213ff84534e9",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "5fcc02d8b4a3911849519f66a94a898836fd2d96",
+      "expected_tree": "73d7ae13efd6ac77da37e4675fa9e451af2e89ba",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -390,6 +390,11 @@
           "path": "mlx-swift-lm/0066-ranked-choices.patch",
           "sha256": "dc068e8c2f44d603637b632ed20f07e61bb5ebf257dd9cc7ed2cbfa20e28e1c4",
           "expected_tree": "5fcc02d8b4a3911849519f66a94a898836fd2d96"
+        },
+        {
+          "path": "mlx-swift-lm/0067-prompt-suspension.patch",
+          "sha256": "7d87b5f495efe38685c0a186d021311c3fd89c5a54ba06e46058f4421f7782da",
+          "expected_tree": "73d7ae13efd6ac77da37e4675fa9e451af2e89ba"
         }
       ],
       "profiles": []
@@ -404,12 +409,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "ad08e8ac1a35a0458ba47d788e14f5ad2f7a694b",
+        "expected_tree": "508c67111ac626da159410a2360dfdd8f3a08b5a",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "c2b52d146d2f14e6076574eb3bde3dd04879362f",
+      "expected_tree": "55b13af499ac9397a0f63427291c210763591540",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -745,6 +750,11 @@
           "path": "SwiftLM/0067-visible-logprobs.patch",
           "sha256": "bfde62cd67374367612e5bfd9a9f10de84fb187c78c0272a5baef06a2d2a565f",
           "expected_tree": "c2b52d146d2f14e6076574eb3bde3dd04879362f"
+        },
+        {
+          "path": "SwiftLM/0068-prompt-suspension.patch",
+          "sha256": "98e8027c58009021c3f6bc91ba18f1b8905434c20a2aa23e1f75c6b148427100",
+          "expected_tree": "55b13af499ac9397a0f63427291c210763591540"
         }
       ],
       "profiles": []
