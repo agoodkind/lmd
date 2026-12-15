@@ -1,0 +1,72 @@
+//
+//  ChatMemoryEstimate+Vision.swift
+//  SwiftLMRuntime
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import SwiftLMCore
+
+private let log = AppLogger.logger(category: "VisionMemoryEstimate")
+
+extension ChatMemoryEstimate {
+  public static func estimateMLX(
+    model: ModelDescriptor, config: ModelLoadConfig, metadata: Data, draftMetadata: Data?
+  ) throws -> Self {
+    guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
+    let vision = try usesQwenVision(model.loaded(with: config.chat), metadata: metadata)
+    let padding = try vision ? visionWeightPadding(model: model) : nil
+    return try estimate(
+      metadata: metadata,
+      modelBytes: model.sizeBytes,
+      contextLength: config.contextLength,
+      gguf: nil,
+      options: config.chat,
+      draftBytes: config.draftBytes ?? 0,
+      draftMetadata: draftMetadata,
+      allocatorPaddingBytes: padding,
+      vision: vision)
+  }
+
+  private static func usesQwenVision(_ model: ModelDescriptor, metadata: Data) throws -> Bool {
+    guard model.capabilities.vision else { return false }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let root = try decoder.decode(Discriminator.self, from: metadata)
+    return Model.qwen35.contains(root.modelType)
+  }
+
+  private static func visionWeightPadding(model: ModelDescriptor) throws -> Int64? {
+    let directory = URL(fileURLWithPath: model.path, isDirectory: true)
+    let sizes = try safetensorSizes(in: directory)
+    guard !sizes.isEmpty else { return nil }
+    let resident = try qwenWeightBytes(sizes, pageSize: Int64(getpagesize()))
+    log.debug("vision.resident_weights bytes=\(resident, privacy: .public)")
+    // The catalog counts the entire directory, including tokenizer and configuration files.
+    return max(0, resident - model.sizeBytes)
+  }
+
+  static func qwenWeightBytes(_ sizes: [String: Int64], pageSize: Int64) throws -> Int64 {
+    let payload = try sizes.values.reduce(0) { try sum($0, $1) }
+    var padding = try allocatorPadding(Array(sizes.values), pageSize: pageSize)
+    let suffix = "linear_attn.in_proj_qkv.scales"
+    for key in sizes.keys where key.hasSuffix(suffix) {
+      let prefix = String(key.dropLast(suffix.count)) + "linear_attn.in_proj_"
+      let names = ["qkv", "z", "b", "a"].map { prefix + $0 }
+      // MLX can combine the four projections and replace their original buffers with views.
+      // Reserve the larger allocation when the checkpoint also supports separate projections.
+      for field in [".weight", ".scales", ".biases"] {
+        let parts = names.compactMap { sizes[$0 + field] }
+        guard parts.count == names.count else { continue }
+        let bytes = try parts.reduce(0) { try sum($0, $1) }
+        let separate = try allocatorPadding(parts, pageSize: pageSize)
+        let combined = try allocatorPadding([bytes], pageSize: pageSize)
+        padding = try sum(padding, max(0, combined - separate))
+      }
+    }
+    return try sum(payload, padding)
+  }
+}

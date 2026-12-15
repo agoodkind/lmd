@@ -95,15 +95,15 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     kvBits: Int? = nil,
     activeTokens: Int? = nil,
     allocatorPaddingBytes: Int64? = nil,
-    promptCaching: Bool = true
+    promptCaching: Bool = true,
+    vision: Bool = false
   ) throws -> ChatMemoryEstimate {
     let slots = Int64(options?.parallel ?? 1)
     let step = options?.prefillSize ?? Limits.defaultPrefill
     guard modelBytes >= 0, draftBytes >= 0, (allocatorPaddingBytes ?? 0) >= 0,
       slots > 0, step > 0, (contextLength ?? 1) > 0, (activeTokens ?? 1) > 0
     else {
-      throw EstimationError.invalid(
-        "Use nonnegative weight sizes and positive token and slot counts.")
+      throw EstimationError.invalid("Use nonnegative sizes and positive token and slot counts.")
     }
     let target = try Model.read(metadata, options: options)
     let dflash = options?.usesDFlash == true
@@ -114,7 +114,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       contextLength ?? activeTokens ?? target.loadWindow(options),
       maximum: target.maxPositionEmbeddings,
       preemption: options?.preemption == true)
-    let tokens = Int64(length ?? 0)
+    // Budget the first image without imposing a context limit on an unbounded model.
+    let tokens = length.map(Int64.init) ?? (vision ? ImageWorkspace.defaultTokens : 0)
     let selection = DraftSelection(options: options, metadata: draftMetadata, bytes: draftBytes)
     let (draft, extra) = try selection.prepare(
       target: target, tokens: tokens, step: Int64(step), bounded: contextLength != nil)
@@ -126,7 +127,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       dflash: dflash ? draft : nil,
       gguf: gguf,
       options: options,
-      promptCaching: promptCaching && (draft == nil || sparse || dflash))
+      promptCaching: promptCaching && (draft == nil || sparse || dflash),
+      image: vision ? qwenImageWorkspace(metadata: metadata, tokens: tokens) : gguf?.image)
     let diskStep = options?.activeKVDiskMB == nil ? nil : Int64(step)
     let costs = try targetCosts.includingHistory(
       target, tokens: tokens, bits: bits, diskStep: diskStep)
@@ -236,7 +238,8 @@ extension ChatMemoryEstimate {
       dflash: Model?,
       gguf: GGUFWorkspace? = nil,
       options: ChatLoadOptions? = nil,
-      promptCaching: Bool = true
+      promptCaching: Bool = true,
+      image: ImageWorkspace? = nil
     ) throws -> Costs {
       let bytes = try elementBytes(gguf: gguf)
       var layout = try cacheLayout(bytes: bytes, stateFormat: options?.stateFormat)
@@ -295,7 +298,7 @@ extension ChatMemoryEstimate {
           try costs.stageCheckpoints(tokens: tokens, step: step, layout: layout, options: options)
         }
       }
-      if let image = gguf?.image { costs.prefill = try image.prefillBytes(text: costs.prefill) }
+      if let image { costs.prefill = try image.prefillBytes(text: costs.prefill) }
       return costs
     }
 

@@ -57,6 +57,7 @@ FanCoordinator
 LiveFanSMCController
 ModelCatalog
 ModelRouter
+VisionMemoryEstimate
 
 # SwiftLMTrace
 BackendTrace

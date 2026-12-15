@@ -25,7 +25,8 @@ extension ChatMemoryEstimate {
     draftMetadata: Data? = nil,
     kvBits: Int? = nil,
     activeTokens: Int? = nil,
-    allocatorPaddingBytes: Int64? = nil
+    allocatorPaddingBytes: Int64? = nil,
+    vision: Bool = false
   ) throws -> ChatMemoryEstimate {
     if options?.prefillBackend == .specPrefill,
       draftBytes <= 0 || kvBits != nil || gguf != nil || options?.speculation != nil
@@ -51,7 +52,8 @@ extension ChatMemoryEstimate {
         draftMetadata: draftMetadata,
         kvBits: kvBits,
         activeTokens: activeTokens,
-        allocatorPaddingBytes: allocatorPaddingBytes)
+        allocatorPaddingBytes: allocatorPaddingBytes,
+        vision: vision)
     }
 
     let external = options.draftModel != nil
@@ -195,7 +197,7 @@ extension ChatMemoryEstimate {
       let shifted = try product(tokens, slots, sum(product(Limits.pair, row), pair))
       var prefill = try sum(captured, max(base.prefillBytes, shifted))
       if options.usesVisionMTP {
-        let image = try visionMTPWorkspace(metadata: target, tokens: tokens)
+        let image = try qwenImageWorkspace(metadata: target, tokens: tokens)
         prefill = try product(slots, image.prefillBytes(text: prefill / slots))
       }
       let decode = try sum(product(Limits.pair, base.decodeBytes), product(slots, row))

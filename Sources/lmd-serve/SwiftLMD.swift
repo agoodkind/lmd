@@ -482,14 +482,11 @@ private func chatMemoryEstimate(
         options: options)
     }
     return try decisionMemory(descriptor, config: config)
-      ?? ChatMemoryEstimate.estimate(
+      ?? ChatMemoryEstimate.estimateMLX(
+        model: descriptor,
+        config: config,
         metadata: metadata(descriptor.path),
-        modelBytes: descriptor.sizeBytes,
-        contextLength: config.contextLength,
-        options: config.chat,
-        draftBytes: config.draftBytes ?? 0,
-        draftMetadata: config.chat?.draftModel.map(metadata)
-      )
+        draftMetadata: config.chat?.draftModel.map(metadata))
   } catch ChatMemoryEstimate.EstimationError.unsupported(let reason) {
     if config.chat?.requiresMemoryEstimate == true {
       throw BrokerError(kind: .invalidRequest, message: reason)
@@ -709,7 +706,12 @@ struct SwiftLMD {
     let router = ModelRouter(
       reserveBytes: reserveBytes,
       memoryProbe: memoryProbe,
-      automaticChatEstimate: { try decisionMemory($0, config: .default) },
+      automaticChatEstimate: { model in
+        if model.capabilities.vision, !model.path.lowercased().hasSuffix(".gguf") {
+          return try chatMemoryEstimate(for: model, config: .default)
+        }
+        return try decisionMemory(model, config: .default)
+      },
       spawner: { model, kind, loadConfig in
         let embeddingTuning: EmbeddingHostTuning? =
           kind == .embedding

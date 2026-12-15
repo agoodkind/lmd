@@ -91,6 +91,8 @@ extension ChatMemoryEstimate {
   }
 
   struct ImageWorkspace {
+    // Qwen3VLProcessor defaults to 1,280 merged tokens per image.
+    static let defaultTokens: Int64 = 1_280
     let input: Int64
     let vision: Int64
     let merged: Int64
@@ -105,7 +107,7 @@ extension ChatMemoryEstimate {
     let patchSize: Int64
     let spatialMergeSize: Int64
     let temporalPatchSize: Int64
-    let inChannels: Int64
+    var inChannels: Int64?
     let hiddenSize: Int64
     let intermediateSize: Int64
     let numHeads: Int64
@@ -128,28 +130,30 @@ extension ChatMemoryEstimate {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let config = try decoder.decode(Vision.self, from: vision)
     let pixels = try decoder.decode(Processor.self, from: processor).maxPixels
-    // Qwen3VLProcessor caps a single image at 1,280 merged tokens by default.
-    let imageBudget: Int64 = 1_280
-    return try imageWorkspace(
-      config: config, tokens: min(Int64(contextLength), imageBudget), pixels: pixels)
+    let limit = min(Int64(contextLength), ImageWorkspace.defaultTokens)
+    return try imageWorkspace(config: config, tokens: limit, pixels: pixels)
   }
 
-  static func visionMTPWorkspace(metadata: Data, tokens: Int64) throws -> ImageWorkspace {
+  static func qwenImageWorkspace(metadata: Data, tokens: Int64) throws -> ImageWorkspace {
     struct Configuration: Decodable {
       let visionConfig: Vision
     }
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
-    let config = try decoder.decode(Configuration.self, from: metadata)
+    var vision = try decoder.decode(Configuration.self, from: metadata).visionConfig
+    // Qwen3VLConfiguration uses RGB when the checkpoint omits in_channels.
+    let rgbChannels: Int64 = 3
+    if vision.inChannels == nil { vision.inChannels = rgbChannels }
     // Multiple images can share the context. Reserve their combined patch grid.
-    return try imageWorkspace(config: config.visionConfig, tokens: tokens, pixels: nil)
+    return try imageWorkspace(config: vision, tokens: tokens, pixels: nil)
   }
 
   private static func imageWorkspace(config: Vision, tokens limit: Int64, pixels: Int64?) throws
     -> ImageWorkspace
   {
     guard config.patchSize > 0, config.spatialMergeSize > 0, config.numHeads > 0,
-      config.inChannels > 0, config.temporalPatchSize > 0, config.hiddenSize > 0,
+      let channels = config.inChannels, channels > 0,
+      config.temporalPatchSize > 0, config.hiddenSize > 0,
       config.intermediateSize > 0, config.outHiddenSize > 0, (pixels ?? 1) > 0
     else {
       throw EstimationError.invalid("Check the image grid and vision encoder dimensions.")
@@ -159,7 +163,7 @@ extension ChatMemoryEstimate {
     let tokens = pixels.map { min(limit, $0 / patch / group) } ?? limit
     let patches = try product(tokens, group)
     let input = try product(
-      patches, patch, config.inChannels, config.temporalPatchSize, Int64(MemoryLayout<Float>.size))
+      patches, patch, channels, config.temporalPatchSize, Int64(MemoryLayout<Float>.size))
     // The vision tower processes all patches before SwiftLM chunks the text.
     let half = Int64(MemoryLayout<Float16>.size)
     let residual = try product(patches, config.hiddenSize, half)
