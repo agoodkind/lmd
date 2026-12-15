@@ -52,6 +52,53 @@ final class AffineLlamaMemoryTests: XCTestCase {
     expect(speculative.totalBytes) == 1_309_114_880
   }
 
+  func testConvertedSmolLMWeightsAndColdPromptPeaks() throws {
+    func estimate(
+      _ mode: String, bits: Int, group: Int, bytes: Int64, extra: String = ""
+    ) throws -> ChatMemoryEstimate {
+      let source = try XCTUnwrap(String(data: draft, encoding: .utf8))
+      let settings = """
+        "mode":"\(mode)","bits":\(bits),"group_size":\(group),"model.norm":false,
+        "model.layers.0.input_layernorm":false,"model.layers.0.post_attention_layernorm":false,
+        "model.layers.0.self_attn.rope":false\(extra)
+        """
+      let json = source.replacingOccurrences(of: #""bits":4,"group_size":64"#, with: settings)
+      return try ChatMemoryEstimate.estimate(
+        metadata: Data(json.utf8),
+        modelBytes: bytes,
+        contextLength: 512,
+        options: .init(prefillSize: 128))
+    }
+    func check(_ result: ChatMemoryEstimate, resident: Int64, peak: Int64) {
+      expect(result.allocatorPaddingBytes) == resident - result.modelBytes
+      expect(result.totalBytes) >= peak
+    }
+    try check(
+      estimate("affine", bits: 4, group: 64, bytes: 79_223_311),
+      resident: 81_158_784,
+      peak: 178_938_824)
+    try check(
+      estimate("affine", bits: 8, group: 64, bytes: 146_463_954),
+      resident: 152_855_168,
+      peak: 277_472_240)
+    try check(
+      estimate("mxfp4", bits: 4, group: 32, bytes: 74_983_469),
+      resident: 76_462_720,
+      peak: 228_375_552)
+    try check(
+      estimate("mxfp8", bits: 8, group: 32, bytes: 142_223_910),
+      resident: 148_159_104,
+      peak: 285_293_552)
+    try check(
+      estimate("nvfp4", bits: 4, group: 16, bytes: 79_185_929),
+      resident: 81_880_704,
+      peak: 183_134_152)
+    let mixed = try estimate(
+      "mxfp4", bits: 4, group: 32, bytes: 74_983_469, extra: #","model.layers.0.mlp.up_proj":false"#
+    )
+    expect(mixed.allocatorPaddingBytes) == nil
+  }
+
   func testLargerDraftKeepsPreviousHistoryDuringPrefill() throws {
     func estimate(entries: Int) throws -> ChatMemoryEstimate {
       try ChatMemoryEstimate.estimate(

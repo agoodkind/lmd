@@ -1,5 +1,5 @@
 //
-//  ChatMemoryEstimate+AffineLlama.swift
+//  ChatMemoryEstimate+QuantizedLlama.swift
 //  SwiftLMRuntime
 //
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
@@ -10,33 +10,59 @@ import AppLogger
 import Foundation
 import MLXLMCommon
 
-private let log = AppLogger.logger(category: "AffineLlamaMemory")
+private let log = AppLogger.logger(category: "QuantizedLlamaMemory")
 
 extension ChatMemoryEstimate {
-  struct AffineLlama {
+  struct QuantizedLlama {
     let hidden: Int64
     let kv: Int64
     let inner: Int64
     let layers: Int64
     let vocabulary: Int64
     let group: Int64
+    let weightsPerByte: Int64
+    let affine: Bool
     let pageSize = Int64(getpagesize())
     private let threadgroups: Int64 = 512
 
+    private static func uniformMatrices(_ settings: [String: JSONValue]) -> Bool {
+      for (name, value) in settings {
+        if ["bits", "group_size", "groupSize", "mode"].contains(name) { continue }
+        // The converter explicitly skips normalization and rotary embeddings.
+        guard value == .bool(false) else { return false }
+        if name == "model.norm" { continue }
+        let module = name.replacingOccurrences(of: "_", with: "").lowercased()
+        guard
+          module.wholeMatch(
+            of: /model\.layers\.[0-9]+\.(inputlayernorm|postattentionlayernorm|selfattn\.rope)/
+          ) != nil
+        else { return false }
+      }
+      return true
+    }
+
     init?(_ model: Model) throws {
-      // Per-layer overrides and a separate vocabulary head change the matrix inventory.
       guard model.modelType == "llama", model.tieWordEmbeddings == .bool(true),
         case .object(let settings) = model.quantization,
-        settings.keys.allSatisfy(["bits", "group_size", "groupSize", "mode"].contains),
-        settings["bits"] == .int(Limits.fourBits),
-        settings["mode"] == nil || settings["mode"] == .string("affine"),
+        Self.uniformMatrices(settings),
+        case .int(let bits) = settings["bits"], Limits.affineBits.contains(bits),
         case .int(let size) = settings["group_size"] ?? settings["groupSize"],
         let intermediate = model.intermediateSize, !model.unknownPrecision
       else { return nil }
       let largeGroup: Int64 = 128
-      let supportedGroups = Limits.groupSizes + [largeGroup]
       group = Int64(size)
-      guard supportedGroups.contains(group), try model.elementBytes() == Limits.halfBytes,
+      weightsPerByte = Limits.bitsPerByte / Int64(bits)
+      switch settings["mode"] {
+      case nil, .string("affine"):
+        guard (Limits.groupSizes + [largeGroup]).contains(group) else { return nil }
+        affine = true
+      case .string("mxfp4") where bits == Limits.fourBits && group == Limits.smallGroup,
+        .string("mxfp8") where bits == Limits.eightBits && group == Limits.smallGroup,
+        .string("nvfp4") where bits == Limits.fourBits && group == Limits.nvGroup:
+        affine = false
+      default: return nil
+      }
+      guard try model.elementBytes() == Limits.halfBytes,
         model.hiddenSize.isMultiple(of: group), intermediate.isMultiple(of: group),
         try product(model.dimension, model.numAttentionHeads) == model.hiddenSize
       else { return nil }
@@ -47,10 +73,11 @@ extension ChatMemoryEstimate {
       vocabulary = model.vocabSize
     }
 
-    // Each affine row has two weights per byte plus one scale and bias per group.
+    // Affine groups store separate half-precision scales and biases. MX and NV use a byte scale.
     private func matrix(_ rows: Int64, _ columns: Int64) throws -> Int64 {
       let elements = try product(rows, columns)
-      let packed = try allocated(elements / Limits.pair)
+      let packed = try allocated(elements / weightsPerByte)
+      guard affine else { return try sum(packed, allocated(elements / group)) }
       let scales = try allocated(product(elements / group, Limits.halfBytes))
       return try sum(packed, product(Limits.pair, scales))
     }
@@ -85,7 +112,7 @@ extension ChatMemoryEstimate {
         peak = try max(peak, chunk(length))
         length += tile
       }
-      log.debug("memory.affine_llama_prefill bytes=\(peak, privacy: .public)")
+      log.debug("memory.quantized_llama_prefill bytes=\(peak, privacy: .public)")
       return peak
     }
 
@@ -117,19 +144,20 @@ extension ChatMemoryEstimate {
       guard rows >= minimumRows else { return 0 }
       let tile: Int64 = 32
       let tiles = try product(sum(rows, tile - 1) / tile, sum(output, tile - 1) / tile)
-      var count = min(threadgroups / tiles, input / group)
-      while count > 1, !input.isMultiple(of: count * group) { count -= 1 }
+      let alignment = max(group, tile)
+      var count = min(threadgroups / tiles, input / alignment)
+      while count > 1, !input.isMultiple(of: count * alignment) { count -= 1 }
 
       let naxTile: Int64 = 64
-      let alignment = max(group, naxTile)
-      if output.isMultiple(of: naxTile), input.isMultiple(of: Limits.pair * alignment) {
+      let naxAlignment = max(group, naxTile)
+      if output.isMultiple(of: naxTile), input.isMultiple(of: Limits.pair * naxAlignment) {
         let groups = try product(sum(rows, naxTile - 1) / naxTile, output / naxTile)
         let maximumGroups: Int64 = 256
         let minimumWidth: Int64 = 256
         let maximumSplits: Int64 = 4
         var split: Int64 = 1
         while split < maximumSplits, groups <= maximumGroups / (split * Limits.pair),
-          input.isMultiple(of: split * Limits.pair * alignment),
+          input.isMultiple(of: split * Limits.pair * naxAlignment),
           input / (split * Limits.pair) >= minimumWidth
         {
           split *= Limits.pair
@@ -141,11 +169,11 @@ extension ChatMemoryEstimate {
     }
   }
 
-  static func affinePadding(target: Model, bytes: Int64, draft: Model?, draftBytes: Int64) throws
+  static func llamaPadding(target: Model, bytes: Int64, draft: Model?, draftBytes: Int64) throws
     -> Int64?
   {
-    let main = try AffineLlama(target)?.weightExcess(over: bytes)
-    let extra = try draft.flatMap { try AffineLlama($0)?.weightExcess(over: draftBytes) }
+    let main = try QuantizedLlama(target)?.weightExcess(over: bytes)
+    let extra = try draft.flatMap { try QuantizedLlama($0)?.weightExcess(over: draftBytes) }
     guard main != nil || extra != nil else { return nil }
     return try sum(main ?? 0, extra ?? 0)
   }

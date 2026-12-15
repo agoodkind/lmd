@@ -136,7 +136,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let snapshots = try costs.retainedBytes(entries: options?.promptCacheEntries ?? 1)
     let padding =
       try allocatorPaddingBytes
-      ?? affinePadding(target: target, bytes: modelBytes, draft: draft, draftBytes: draftBytes)
+      ?? llamaPadding(target: target, bytes: modelBytes, draft: draft, draftBytes: draftBytes)
     let total = try sum(
       modelBytes, padding ?? 0, draftBytes, reservation.total, snapshots?.total ?? 0)
     log.debug("memory.estimated slots=\(slots, privacy: .public) bytes=\(total, privacy: .public)")
@@ -277,8 +277,8 @@ extension ChatMemoryEstimate {
       }
       if options?.streamExperts == true {
         prefill = try sum(prefill, expertOutputBytes(tokens: chunk, width: hiddenSize))
-      } else if gguf == nil, options?.activeKVDiskMB == nil, let affine = try AffineLlama(self) {
-        prefill = try max(prefill, affine.prefill(rows: chunk))
+      } else if gguf == nil, options?.activeKVDiskMB == nil, let llama = try QuantizedLlama(self) {
+        prefill = try max(prefill, llama.prefill(rows: chunk))
       }
       let decode = try workspace(
         length: block, history: tokens, layout: layout, gguf: gguf, bits: bits)
@@ -473,7 +473,7 @@ extension ChatMemoryEstimate {
       let bits = Int(bytes * Limits.bitsPerByte)
       guard dflash else {
         let base = try costs(tokens: tokens, step: step, bits: bits, bounded: bounded, dflash: nil)
-        guard try AffineLlama(self) != nil else { return base }
+        guard try QuantizedLlama(self) != nil else { return base }
         return try base.includingHistory(self, tokens: tokens, bits: bits, diskStep: nil)
       }
       guard let slidingWindow, slidingWindow > 0, let blockSize, blockSize > 1 else {
