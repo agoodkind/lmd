@@ -8,24 +8,59 @@
 
 import AppLogger
 import Foundation
+import IOKit.ps
+import SystemConfiguration
 
 private let log = AppLogger.logger(category: "BatterySensor")
 
 // MARK: - Battery
 
-/// Battery and power-adapter state parsed from `pmset -g batt`.
+/// Battery and power-adapter state from the current IOKit power source snapshot.
 public struct BatterySnapshot: Sendable, Equatable {
   /// Charge percentage in 0...100.
   public let percent: Int
   /// `"charging"`, `"ac_not_charging"`, `"battery"`, or `"unknown"`.
   public let acState: String
-  /// Reported power source name (e.g. `"AC Power"`, `"Battery"`).
+  /// Reported power source name (e.g. `"AC Power"`, `"Battery Power"`).
   public let source: String
 }
 
 public enum Battery {
   public static func read() -> BatterySnapshot {
-    parse(runCaptureStdout("/usr/bin/pmset", arguments: ["-g", "batt"]))
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+      let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String?,
+      let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef]
+    else {
+      log.error("battery.power_sources_unavailable")
+      return BatterySnapshot(percent: 0, acState: "unknown", source: "unknown")
+    }
+    let descriptions = sources.compactMap { item in
+      IOPSGetPowerSourceDescription(info, item)?.takeUnretainedValue() as NSDictionary?
+    }
+    return snapshot(source: source, descriptions: descriptions)
+  }
+
+  static func snapshot(source: String, descriptions: [NSDictionary]) -> BatterySnapshot {
+    let battery = descriptions.first { item in
+      item[kIOPSTypeKey] as? String == kIOPSInternalBatteryType
+        && item[kIOPSIsPresentKey] as? Bool != false
+    }
+    let onAC = source == kIOPMACPowerKey
+    let charging = battery?[kIOPSIsChargingKey] as? Bool == true
+    let finishing = battery?[kIOPSIsFinishingChargeKey] as? Bool == true
+    var state = "battery"
+    if onAC {
+      state = charging && !finishing ? "charging" : "ac_not_charging"
+    }
+    return BatterySnapshot(percent: percent(battery), acState: state, source: source)
+  }
+
+  private static func percent(_ battery: NSDictionary?) -> Int {
+    guard let current = battery?[kIOPSCurrentCapacityKey] as? Int,
+      let maximum = battery?[kIOPSMaxCapacityKey] as? Int, maximum > 0
+    else { return 0 }
+    let fullCharge = 100
+    return min(max(current, 0), maximum) * fullCharge / maximum
   }
 
   /// Authoritative signed battery power in watts.
@@ -35,8 +70,8 @@ public enum Battery {
   /// `nil` if ioreg didn't expose the required fields.
   ///
   /// Sourced from AppleSmartBattery.InstantAmperage × Voltage. This is
-  /// the only reading we trust for direction; pmset's "charging" label
-  /// lags instantaneous flow and SMC's PPBR sign convention varies.
+  /// the only reading we trust for direction. The charging flag can lag
+  /// instantaneous current and SMC's PPBR sign convention varies.
   public static func signedWatts() -> Double? {
     parseSignedWatts(runCaptureStdout("/usr/sbin/ioreg", arguments: ["-rn", "AppleSmartBattery"]))
   }
@@ -73,62 +108,19 @@ public enum Battery {
     return (Double(mA) * Double(mV)) / 1_000_000
   }
 
-  /// True when the active macOS Energy Mode is High Power.
-  ///
-  /// Reads `pmset -g`, whose "Currently in use" block reports the `powermode`
-  /// value for the active power source. Macs without High Power support omit the
-  /// line, which reads as not-high-power.
+  /// Read the active energy mode for the current power source.
   public static func highPowerModeActive() -> Bool {
-    parseHighPowerMode(runCaptureStdout("/usr/bin/pmset", arguments: ["-g"]))
+    let key = "State:/IOKit/PowerManagement/CurrentSettings" as CFString
+    guard let settings = SCDynamicStoreCopyValue(nil, key) as? NSDictionary else {
+      log.error("battery.power_settings_unavailable")
+      return false
+    }
+    return isHighPowerMode(settings)
   }
 
-  /// Parse `pmset -g` output for High Power energy mode. Exposed for tests.
-  ///
-  /// The `powermode` value is `2` for High Power and `0` for Automatic. The
-  /// line appears once in `pmset -g` (the currently-in-use settings), so the
-  /// first match is authoritative. A missing line returns `false`.
-  public static func parseHighPowerMode(_ text: String) -> Bool {
-    let highPowerModeValue = 2
-    for raw in text.split(separator: "\n") {
-      let line = String(raw)
-      guard line.contains("powermode") else {
-        continue
-      }
-      guard let match = line.range(of: #"powermode\s+(\d+)"#, options: .regularExpression)
-      else {
-        continue
-      }
-      let digits = String(line[match]).filter(\.isNumber)
-      return Int(digits) == highPowerModeValue
-    }
-    return false
-  }
-
-  /// Parse `pmset -g batt` output. Exposed for tests.
-  public static func parse(_ text: String) -> BatterySnapshot {
-    if text.isEmpty {
-      return BatterySnapshot(percent: 0, acState: "unknown", source: "unknown")
-    }
-    var source = "unknown"
-    if let first = text.split(separator: "\n").first,
-      let range = first.range(of: "'[^']+'", options: .regularExpression)
-    {
-      source = String(first[range]).trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-    }
-    var percent = 0
-    if let match = text.range(of: #"(\d+)%"#, options: .regularExpression) {
-      let s = String(text[match]).trimmingCharacters(in: CharacterSet(charactersIn: "%"))
-      percent = Int(s) ?? 0
-    }
-    var acState = "battery"
-    // "discharging" contains "charging" as a substring, so check that
-    // specific token first. Otherwise look for ";\s*charging".
-    let isCharging = text.range(of: #";\s*charging"#, options: .regularExpression) != nil
-    if isCharging {
-      acState = "charging"
-    } else if text.contains("AC Power") || text.contains("AC attached") {
-      acState = "ac_not_charging"
-    }
-    return BatterySnapshot(percent: percent, acState: acState, source: source)
+  static func isHighPowerMode(_ settings: NSDictionary) -> Bool {
+    // macOS stores the active energy mode under the historical LowPowerMode key.
+    let highPowerMode = 2
+    return settings["LowPowerMode"] as? Int == highPowerMode
   }
 }
