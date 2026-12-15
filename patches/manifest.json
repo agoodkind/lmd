@@ -414,12 +414,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "508c67111ac626da159410a2360dfdd8f3a08b5a",
+        "expected_tree": "bd87c4205cd12dbd70d6186183d4837cf3a957d5",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "55b13af499ac9397a0f63427291c210763591540",
+      "expected_tree": "674266decde4fc233cd07cbdce67236ac1ca161e",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -760,6 +760,11 @@
           "path": "SwiftLM/0068-prompt-suspension.patch",
           "sha256": "98e8027c58009021c3f6bc91ba18f1b8905434c20a2aa23e1f75c6b148427100",
           "expected_tree": "55b13af499ac9397a0f63427291c210763591540"
+        },
+        {
+          "path": "SwiftLM/0069-dflash-phase-timing.patch",
+          "sha256": "1c1e27aff76e6a593dd8358ca8efcd83b3380db3cb79293bbc8516994d26e79d",
+          "expected_tree": "674266decde4fc233cd07cbdce67236ac1ca161e"
         }
       ],
       "profiles": []

@@ -1,0 +1,142 @@
+diff --git a/Sources/DFlash/DFlashBatcher+Row.swift b/Sources/DFlash/DFlashBatcher+Row.swift
+index b165187..5a5e214 100644
+--- a/Sources/DFlash/DFlashBatcher+Row.swift
++++ b/Sources/DFlash/DFlashBatcher+Row.swift
+@@ -192,7 +192,11 @@ extension DFlashBatcher {
+             reply?.recorder.record(cache: targetCache, features: features, start: position)
+             position += committed
+-            replayNs += DFlashRuntime.restoreTargetCacheAfterAcceptance(
++            let replayStart = DispatchTime.now().uptimeNanoseconds
++            DFlashRuntime.restoreTargetCacheAfterAcceptance(
+                 targetCache, targetLen: position, acceptanceLength: committed - 1, draftedTokens: ids.size - 1)
+             eval(features, targetCache)
++            if committed < ids.size {
++                replayNs += Int(DispatchTime.now().uptimeNanoseconds - replayStart)
++            }
+             guard !cancelled else {
+                 // Cancellation can also arrive while recording an already committed page.
+diff --git a/Sources/DFlash/DFlashRuntime.swift b/Sources/DFlash/DFlashRuntime.swift
+index 4574aa5..d76152f 100644
+--- a/Sources/DFlash/DFlashRuntime.swift
++++ b/Sources/DFlash/DFlashRuntime.swift
+@@ -384,5 +384,5 @@ public enum DFlashRuntime {
+         draftedTokens: Int
+     ) -> Int {
+-        let fullyAccepted = draftedTokens > 0 && acceptanceLength == draftedTokens
++        let fullyAccepted = acceptanceLength == draftedTokens
+         var replayNs: Int = 0
+
+@@ -524,5 +524,5 @@ public enum DFlashRuntime {
+     /// used both from the async `generate()` (via Continuation) and the
+     /// synchronous `generateSync()` (buffering into an array).
+-    private static func generateStreaming(
++    static func generateStreaming(
+         targetModel: any DFlashTargetModel,
+         draftModel: DFlashDraftModel,
+@@ -537,4 +537,5 @@ public enum DFlashRuntime {
+         includeStopToken: Bool,
+         reportUsage: ((DFlashUsage) -> Void)?,
++        draftClock: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+         yield: (DFlashEvent) -> Void
+     ) throws {
+@@ -667,4 +668,14 @@ public enum DFlashRuntime {
+         var replayNsTotal: Int = 0
+
++        // Measure host submission time. The draft backend schedules GPU work asynchronously.
++        func submitDraft(anchor: MLXArray, hidden: MLXArray, length: Int) -> MLXArray {
++            let start = draftClock()
++            defer { draftNsTotal += Int(draftClock() - start) }
++            return draftBackend.draftGreedy(
++                targetModel: targetModel, draftModel: draftModel, draftCache: draftCache,
++                stagedFirst: anchor, targetHidden: hidden, blockLen: length,
++                maskTokenTail: maskTokenTail, suppressTokenMask: suppressTokenMask)
++        }
++
+         // Prefetch state: the draft for the NEXT cycle can be overlapped
+         // with the current cycle's rollback.
+@@ -692,16 +703,5 @@ public enum DFlashRuntime {
+                     prefetchedDraft = nil
+                     prefetchedBlockLen = nil
+-                    let draftStart = Int(DispatchTime.now().uptimeNanoseconds)
+-                    drafted = draftBackend.draftGreedy(
+-                        targetModel: targetModel,
+-                        draftModel: draftModel,
+-                        draftCache: draftCache,
+-                        stagedFirst: stagedFirst,
+-                        targetHidden: targetHidden!,
+-                        blockLen: blockLen,
+-                        maskTokenTail: maskTokenTail,
+-                        suppressTokenMask: suppressTokenMask
+-                    )
+-                    draftNsTotal += Int(DispatchTime.now().uptimeNanoseconds) - draftStart
++                    drafted = submitDraft(anchor: stagedFirst, hidden: targetHidden!, length: blockLen)
+                 }
+                 if DFlashDumper.isEnabled {
+@@ -797,16 +797,7 @@ public enum DFlashRuntime {
+             let nextBlockLen = max(1, min(effectiveBlockTokens, nextRemaining))
+             if !hitStop && !nextStagedIsStop && nextBlockLen > 1 && nextRemaining > 0, let stagedFirstNext {
+-                prefetchedDraft = draftBackend.draftGreedy(
+-                    targetModel: targetModel,
+-                    draftModel: draftModel,
+-                    draftCache: draftCache,
+-                    stagedFirst: stagedFirstNext,
+-                    targetHidden: committedHidden,
+-                    blockLen: nextBlockLen,
+-                    maskTokenTail: maskTokenTail,
+-                    suppressTokenMask: suppressTokenMask
+-                )
++                prefetchedDraft = submitDraft(
++                    anchor: stagedFirstNext, hidden: committedHidden, length: nextBlockLen)
+                 prefetchedBlockLen = nextBlockLen
+-                asyncEval(prefetchedDraft!)
+             } else {
+                 prefetchedDraft = nil
+diff --git a/tests/SwiftLMTests/DFlashRecurrentRollbackTests.swift b/tests/SwiftLMTests/DFlashRecurrentRollbackTests.swift
+index 8e43577..2d2beac 100644
+--- a/tests/SwiftLMTests/DFlashRecurrentRollbackTests.swift
++++ b/tests/SwiftLMTests/DFlashRecurrentRollbackTests.swift
+@@ -39,4 +39,15 @@ final class DFlashRecurrentRollbackTests: XCTestCase {
+     }
+
++    func testAnchorWithoutDraftsKeepsVerifiedState() {
++        let cache = MambaSnapshotCache()
++        cache[1] = MLXArray([1] as [Float])
++        DFlashRuntime.armTargetRollback(targetCache: [cache], prefixLen: 10)
++        cache[1] = MLXArray([5] as [Float])
++        DFlashRuntime.restoreTargetCacheAfterAcceptance(
++            [cache], targetLen: 11, acceptanceLength: 0, draftedTokens: 0)
++        XCTAssertEqual(cache[1]?.asArray(Float.self), [5])
++        XCTAssertFalse(cache.isArmed)
++    }
++
+     func testArmCheckpointsPlainRecurrentCaches() {
+         let cache = recurrent(1)
+diff --git a/tests/SwiftLMTests/DFlashRuntimeTests.swift b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+index 5f0d0b4..a4315ee 100644
+--- a/tests/SwiftLMTests/DFlashRuntimeTests.swift
++++ b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+@@ -272,13 +272,16 @@ final class DFlashRuntimeTests: XCTestCase {
+         )
+
+-        let events = try DFlashRuntime.generateSync(
+-            targetModel: target,
+-            draftModel: draft,
+-            promptTokens: [1, 2, 3],
+-            maxNewTokens: 8,
+-            blockTokens: 6,
+-            stopTokenIDs: [Self.stopToken]
+-        )
++        var events: [DFlashEvent] = []
++        var usage: DFlashUsage?
++        try DFlashRuntime.generateStreaming(
++            targetModel: target, draftModel: draft, promptTokens: [1, 2, 3],
++            maxNewTokens: 8, blockTokens: 6, stopTokenIDs: [Self.stopToken],
++            suppressTokenIDs: nil, draftSinkSize: 64, draftWindowSize: 1024,
++            parameters: nil, includeStopToken: true, reportUsage: { usage = $0 },
++            draftClock: { UInt64(target.draftBlockLengths.count) * 1_000_000 },
++            yield: { events.append($0) })
+         let (tokens, summary) = extractTokensAndSummary(events)
++        XCTAssertEqual(usage?.draftMs, 3)
++        XCTAssertEqual(summary?.phaseTimingsUs.draft, 3_000)
+
+         XCTAssertEqual(tokens, [10, 11, 12, 13, 14, 15, 16, 17])
