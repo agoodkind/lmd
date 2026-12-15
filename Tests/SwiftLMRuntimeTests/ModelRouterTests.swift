@@ -167,14 +167,37 @@ private final class QueueClock: Sendable {
 
   @discardableResult
   func advance(by interval: Duration) -> Int {
-    let ready = state.withLock { current in
+    let ready = elapse(by: interval)
+    for fire in ready { fire() }
+    return ready.count
+  }
+
+  func elapse(by interval: Duration) -> [@Sendable () -> Void] {
+    state.withLock { current in
       current.now = current.now.advanced(by: interval)
       let due = current.alarms.filter { $0.value.deadline <= current.now }
       for id in due.keys { current.alarms[id] = nil }
-      return due
+      return due.values.map(\.fire)
     }
-    for alarm in ready.values { alarm.fire() }
-    return ready.count
+  }
+}
+
+// MARK: - ReclaimGate
+
+private final class ReclaimGate: Sendable {
+  private let entered = OSAllocatedUnfairLock(initialState: false)
+  private let gate = AsyncStream<Void>.makeStream()
+
+  var started: Bool { entered.withLock { $0 } }
+
+  func wait() async {
+    entered.withLock { $0 = true }
+    var iterator = gate.stream.makeAsyncIterator()
+    _ = await iterator.next()
+  }
+
+  func release() {
+    gate.continuation.finish()
   }
 }
 
@@ -835,25 +858,18 @@ final class ModelRouterTests: XCTestCase {
 
     let chatModel = desc("chat", 50)
     _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
-    let draining = OSAllocatedUnfairLock(initialState: false)
-    let gate = AsyncStream<Void>.makeStream()
+    let gate = ReclaimGate()
     var clock = QueueClock().timing
-    clock.waitForReclaim = { _ in
-      draining.withLock { $0 = true }
-      var iterator = gate.stream.makeAsyncIterator()
-      _ = await iterator.next()
-    }
+    clock.waitForReclaim = { _ in await gate.wait() }
     await router.setWaitClock(clock)
     let chat = Task { try await router.routeAndBegin(chatModel) }
     defer {
-      gate.continuation.finish()
+      gate.release()
       chat.cancel()
     }
-    try await waitForQueueState("embedding draining", router: router) {
-      draining.withLock { $0 }
-    }
+    try await waitForQueueState("embedding draining", router: router) { gate.started }
     await router.embeddingRequestDone(modelID: "embed")
-    gate.continuation.finish()
+    gate.release()
     _ = try await chat.value
 
     let snap = await router.snapshot()
@@ -863,6 +879,85 @@ final class ModelRouterTests: XCTestCase {
       .modelPreempted(modelID: "embed", kind: .embedding),
       .modelSpawned(modelID: "chat", kind: .chat),
     ]
+  }
+
+  func testCancelingDrainRestoresTheBusyEmbeddingAndItsQueuedRequest() async throws {
+    let (router, created) = makePreemptRouter(totalGB: 80, preemptCooldownMillis: 60_000)
+    let gate = ReclaimGate()
+    var clock = QueueClock().timing
+    clock.waitForReclaim = { _ in await gate.wait() }
+    await router.setWaitClock(clock)
+    let embedding = embeddingDesc("embed", 40)
+    let resident = try await router.routeEmbeddingAndBegin(embedding)
+    let model = desc("chat", 50)
+    let chat = Task { try await router.routeAndBegin(model) }
+    defer {
+      chat.cancel()
+      gate.release()
+    }
+    try await waitForQueueState("chat waiting for reclaim", router: router) { gate.started }
+    let retry = Task { try await router.routeEmbeddingAndBegin(embedding) }
+    defer { retry.cancel() }
+    try await waitForQueued(1, router: router)
+    chat.cancel()
+    gate.release()
+    guard case .failure(is CancellationError) = await chat.result else {
+      fail("The router did not cancel the admission during reclaim.")
+      return
+    }
+    try await waitForQueued(0, router: router)
+    let admitted = try await retry.value
+    expect(admitted === resident) == true
+    expect(created.getAll().map(\.modelID)) == ["embed"]
+    expect(created.getAll().first?.didStop) == false
+    await router.embeddingRequestDone(modelID: embedding.id)
+    await router.embeddingRequestDone(modelID: embedding.id)
+  }
+
+  func testCancelingOneDrainKeepsTheOtherAdmissionWaitingForTheSameVictim() async throws {
+    let (router, created) = makePreemptRouter(totalGB: 80, preemptCooldownMillis: 60_000)
+    let first = ReclaimGate()
+    let second = ReclaimGate()
+    var clock = QueueClock().timing
+    clock.waitForReclaim = { _ in
+      if first.started {
+        await second.wait()
+      } else {
+        await first.wait()
+      }
+    }
+    await router.setWaitClock(clock)
+    _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
+    let firstModel = desc("first", 50)
+    let secondModel = desc("second", 50)
+    let canceled = Task { try await router.routeAndBegin(firstModel) }
+    defer {
+      canceled.cancel()
+      first.release()
+    }
+    try await waitForQueueState("first drain started", router: router) { first.started }
+    let continuing = Task { try await router.routeAndBegin(secondModel) }
+    defer {
+      continuing.cancel()
+      second.release()
+    }
+    try await waitForQueueState("second drain started", router: router) { second.started }
+    canceled.cancel()
+    first.release()
+    guard case .failure(is CancellationError) = await canceled.result else {
+      fail("The first admission did not cancel.")
+      return
+    }
+    expect(created.getAll().first?.didStop) == false
+    await router.embeddingRequestDone(modelID: "embed")
+    guard created.getAll().first?.didStop == true else {
+      fail("The second admission lost its drain when the first canceled.")
+      return
+    }
+    second.release()
+    _ = try await continuing.value
+    expect(created.getAll().map(\.modelID)) == ["embed", "second"]
+    await router.requestDone(modelID: secondModel.id)
   }
 
   func testReloadCooldownRefusesPreemptedModelWhileContended() async throws {
@@ -1341,6 +1436,86 @@ final class ModelRouterTests: XCTestCase {
     expect(first === second) == true
     let snapshot = await router.snapshot()
     expect(snapshot.loaded.first?.inFlightRequests) == 2
+  }
+
+  func testExpiredWaiterHandsTheSlotToTheNextRequestBeforeItsAlarmRuns() async throws {
+    let router = makeChatRouter(chatMaxConcurrency: 1)
+    let clock = QueueClock()
+    await router.setWaitClock(clock.timing)
+    await router.setQueueTimeoutNanos(50_000_000)
+    let model = desc("A", 1)
+    _ = try await router.routeAndBegin(model)
+    let expired = Task { try await router.routeAndBegin(model) }
+    defer { expired.cancel() }
+    try await waitForQueued(1, router: router)
+    let delayed = clock.elapse(by: .milliseconds(50))
+    expect(delayed.count) == 1
+    let next = Task { try await router.routeAndBegin(model) }
+    defer { next.cancel() }
+    try await waitForQueued(2, router: router)
+    await router.requestDone(modelID: model.id)
+    try await waitForQueued(0, router: router)
+    guard case .failure(let error as ModelRouter.RouteError) = await expired.result else {
+      fail("The expired request used the free slot.")
+      return
+    }
+    expect(error) == .concurrencyLimitExceeded(modelID: model.id, limit: 1)
+    _ = try await next.value
+    let last = Task { try await router.routeAndBegin(model) }
+    defer { last.cancel() }
+    try await waitForQueued(1, router: router)
+    for fire in delayed { fire() }
+    await router.requestDone(modelID: model.id)
+    _ = try await last.value
+    await router.requestDone(modelID: model.id)
+  }
+
+  func testMemoryReleaseCannotAdmitAnExpiredRequestBeforeItsAlarmRuns() async throws {
+    let router = makeQueueRouter(totalGB: 80, requestWaitTimeoutMillis: 200)
+    let clock = QueueClock()
+    await router.setWaitClock(clock.timing)
+    _ = try await router.routeAndBegin(desc("busy", 50))
+    let model = desc("queued", 50)
+    let request = Task { try await router.routeAndBegin(model) }
+    defer { request.cancel() }
+    try await waitForQueued(1, router: router)
+    let delayed = clock.elapse(by: .milliseconds(200))
+    expect(delayed.count) == 1
+    await router.unload(modelID: "busy")
+    guard case .failure(let error as ModelRouter.RouteError) = await request.result,
+      case .insufficientHeadroom = error
+    else {
+      fail("The router admitted the request after its memory wait expired.")
+      return
+    }
+    for fire in delayed { fire() }
+    let status = await router.weightStatus()
+    expect(status.running) == 0
+    expect(status.queued) == 0
+  }
+
+  func testZeroQueueBudgetAllowsImmediateAdmissionWithoutParking() async throws {
+    let router = makeChatRouter(chatMaxConcurrency: 1)
+    var clock = QueueClock().timing
+    clock.schedule = { _, fire in
+      XCTFail("A zero queue budget must not schedule a timer.")
+      fire()
+      return { () }
+    }
+    await router.setWaitClock(clock)
+    await router.setQueueTimeoutNanos(0)
+    let model = desc("A", 1)
+    _ = try await router.routeAndBegin(model)
+    do {
+      _ = try await router.routeAndBegin(model)
+      fail("The router admitted the second request without a free slot.")
+    } catch let error as ModelRouter.RouteError {
+      guard case .concurrencyLimitExceeded = error else { throw error }
+      expect(error) == .concurrencyLimitExceeded(modelID: model.id, limit: 1)
+    }
+    await router.requestDone(modelID: model.id)
+    _ = try await router.routeAndBegin(model)
+    await router.requestDone(modelID: model.id)
   }
 
   func testChatQueueTimeoutSurfacesConcurrencyLimit() async throws {

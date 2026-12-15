@@ -242,10 +242,9 @@ public actor ModelRouter {
   /// Each model has an independent priority queue. Ties preserve arrival order.
   private var concurrencyWaiters: [String: [ConcurrencyWaiter]] = [:]
 
-  /// Models currently being preempted. While a model id is in this set its new
-  /// requests are refused so its in-flight count can drain to zero, and the
-  /// request-done path reclaims each one the moment it reaches zero in-flight.
-  private var draining: Set<String> = []
+  /// Concurrent admissions may need the same victim. Only the last owner can
+  /// reopen its route when an admission stops waiting for memory.
+  private var draining: [String: Set<UUID>] = [:]
 
   /// When each model was last preempted, used to gate contended reloads during
   /// the cooldown window.
@@ -356,6 +355,7 @@ public actor ModelRouter {
     loadConfig: ModelLoadConfig,
     kind: RouteKind
   ) async throws {
+    try Task.checkCancellation()
     try enforceReloadCooldown(modelID: modelID, needing: needing)
     let requestorPriority = loadConfig.effectivePriority(for: loadConfigKind(kind))
     var reading = memoryProbe()
@@ -387,31 +387,40 @@ public actor ModelRouter {
     // Block new requests to busy lower-priority victims so their in-flight count
     // can drain; the request-done path preempts each one the moment it reaches
     // zero. The settle window below is the drain budget.
+    let owner = UUID()
+    defer { finishDrain(plan.busy, owner: owner) }
     for id in plan.busy {
-      draining.insert(id)
+      draining[id, default: []].insert(owner)
       log.notice("router.preempt_drain_begin model=\(id, privacy: .public)")
     }
 
-    reading = await settleAndRead(needing: needing)
+    reading = try await settleAndRead(needing: needing)
     deficit = headroomDeficit(reading: reading, needing: needing)
     if deficit > 0 {
       // The drain window elapsed without freeing enough; force-stop any victim
       // still serving requests, then re-measure.
-      for id in plan.busy where draining.contains(id) {
+      for id in plan.busy where draining[id]?.contains(owner) == true {
         log.notice("router.preempt_drain_timeout model=\(id, privacy: .public)")
         unload(modelID: id, disposition: .preempted)
       }
-      reading = await settleAndRead(needing: needing)
+      reading = try await settleAndRead(needing: needing)
       deficit = HeadroomPolicy.bytesToFree(
         availableBytes: reading.availableBytes, needing: needing, reserveBytes: reserveBytes)
-    }
-    for id in plan.busy {
-      draining.remove(id)
     }
     if deficit > 0 {
       throw RouteError.insufficientHeadroom(
         modelID: modelID, needing: needing, availableBytes: reading.availableBytes)
     }
+  }
+
+  private func finishDrain(_ victims: [String], owner: UUID) {
+    var reopened = false
+    for id in victims {
+      guard draining[id]?.remove(owner) != nil, draining[id]?.isEmpty == true else { continue }
+      draining[id] = nil
+      reopened = true
+    }
+    if reopened { wakeAdmissionWaiters() }
   }
 
   /// Refuse a contended reload of a model still inside its preemption cooldown.
@@ -440,7 +449,7 @@ public actor ModelRouter {
 
   /// Re-read memory after eviction, waiting out the brief OS page-reclaim lag.
   /// Returns as soon as the reserve is restored, or after the last attempt.
-  private func settleAndRead(needing: Int64) async -> MemoryReading {
+  private func settleAndRead(needing: Int64) async throws -> MemoryReading {
     var reading = memoryProbe()
     var attempt = 0
     while attempt < settleAttempts {
@@ -448,7 +457,8 @@ public actor ModelRouter {
       if deficit == 0 {
         return reading
       }
-      await waitClock.waitForReclaim(.nanoseconds(settleIntervalNanos))
+      try await waitClock.waitForReclaim(.nanoseconds(settleIntervalNanos))
+      try Task.checkCancellation()
       reading = memoryProbe()
       attempt += 1
     }
@@ -797,7 +807,7 @@ public actor ModelRouter {
     loadConfig: ModelLoadConfig?,
     deadline: QueueDeadline
   ) async throws -> LoadedDecision {
-    if draining.contains(model.id) {
+    if draining[model.id] != nil {
       throw RouteError.modelYielding(modelID: model.id)
     }
     let effectiveLoadConfig = (loadConfig ?? .default).normalized(for: loadConfigKind(kind))
@@ -875,6 +885,7 @@ public actor ModelRouter {
     let reservation = reservationBytes(for: model, config: loadConfig)
     try await ensureHeadroom(
       modelID: model.id, needing: reservation, loadConfig: loadConfig, kind: kind)
+    try Task.checkCancellation()
     // Another request may have created the route while memory settled.
     if routes[model.id] != nil {
       return try await attemptRoute(
@@ -1033,7 +1044,7 @@ public actor ModelRouter {
     if entry.inFlight > 0 { entry.inFlight -= 1 }
     entry.lastUsed = Date()
     routes[modelID] = .loaded(entry)
-    if entry.inFlight == 0, draining.contains(modelID) {
+    if entry.inFlight == 0, draining[modelID] != nil {
       // A victim being preempted has finished its last in-flight request, so
       // reclaim it now rather than waiting for the force-evict at the timeout.
       unload(modelID: modelID, disposition: .preempted)
@@ -1100,8 +1111,8 @@ public actor ModelRouter {
       @Sendable (ContinuousClock.Instant, @escaping @Sendable () -> Void) -> () -> Void
 
     var now: @Sendable () -> ContinuousClock.Instant = { .now }
-    var waitForReclaim: @Sendable (Duration) async -> Void = { interval in
-      _ = await wait(until: .now.advanced(by: interval))
+    var waitForReclaim: @Sendable (Duration) async throws -> Void = { interval in
+      try await ContinuousClock().sleep(for: interval)
     }
     var schedule: Scheduler = { deadline, fire in
       let task = Task {
@@ -1137,6 +1148,7 @@ public actor ModelRouter {
     priority: Int = 0
   ) async throws -> WaitOutcome {
     try Task.checkCancellation()
+    guard waitClock.now() < deadline.expires else { return .timedOut }
     let waiterID = UUID()
     let retry = deadline.firstWait != nil
     let since = deadline.firstWait ?? priorityClock()
@@ -1160,11 +1172,13 @@ public actor ModelRouter {
     } onCancel: {
       Task { await self.expireConcurrencyWaiter(modelID: modelID, waiterID: waiterID) }
     }
-    if Task.isCancelled {
+    // A slot can open after expiry but before the timer task runs on this actor.
+    if Task.isCancelled || (outcome == .retry && waitClock.now() >= deadline.expires) {
       if outcome == .retry, modelID != Self.admissionWaiterKey {
         wakeNextConcurrencyWaiter(modelID: modelID)
       }
-      throw CancellationError()
+      try Task.checkCancellation()
+      return .timedOut
     }
     return outcome
   }
@@ -1369,7 +1383,7 @@ public actor ModelRouter {
   @discardableResult
   private func removeRoute(modelID: String) -> RouteState? {
     drainConcurrencyWaiters(modelID: modelID, outcome: .drained)
-    draining.remove(modelID)
+    draining[modelID] = nil
     guard let state = routes.removeValue(forKey: modelID) else {
       return nil
     }
@@ -1630,7 +1644,7 @@ extension ModelRouter {
   }
 
   public func releaseIfIdle(modelID: String, lastUsed: Date) -> Bool {
-    guard !Task.isCancelled, !powerHalted, !draining.contains(modelID),
+    guard !Task.isCancelled, !powerHalted, draining[modelID] == nil,
       pendingRoutes[modelID] == nil,
       concurrencyWaiters[modelID] == nil, case .loaded(let entry) = routes[modelID],
       entry.inFlight == 0, entry.lastUsed == lastUsed, !entry.loadConfig.isPinned,
