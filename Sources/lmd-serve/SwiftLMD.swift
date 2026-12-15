@@ -874,6 +874,8 @@ func reapOrphanedModelProcesses() {
   listing.arguments = ["-axo", "pid=,ppid=,comm="]
   let pipe = Pipe()
   listing.standardOutput = pipe
+  let finished = DispatchSemaphore(value: 0)
+  listing.terminationHandler = { _ in finished.signal() }
   do {
     try listing.run()
   } catch {
@@ -881,7 +883,11 @@ func reapOrphanedModelProcesses() {
     return
   }
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
-  listing.waitUntilExit()
+  finished.wait()
+  guard listing.terminationStatus == 0 else {
+    log.error("reaper.ps_failed status=\(listing.terminationStatus, privacy: .public)")
+    return
+  }
   guard let text = String(data: data, encoding: .utf8) else {
     return
   }
