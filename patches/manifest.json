@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "0e4005809a0a2305f0ec4903dd40b0c6a2d853a5",
+        "expected_tree": "4ef424a62ec21a4a04bf6c66ae2b670df92104c1",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "9b1ff5779e17ed0c85267331e411ecea59b7ecc2",
+      "expected_tree": "f0c545a88b2715535719447e62f7d26fda18b64e",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -355,6 +355,21 @@
           "path": "mlx-swift-lm/0059-mtp-prompt-history.patch",
           "sha256": "ef5f3c6eed416003c980ad2065ffa24aad6555f8ad11e72884f089b35240edab",
           "expected_tree": "9b1ff5779e17ed0c85267331e411ecea59b7ecc2"
+        },
+        {
+          "path": "mlx-swift-lm/0060-hybrid-target.patch",
+          "sha256": "051584952f36a0408376fa9b6e9bdfb47f2fcd24381d299ff5e7d2b25a9c83a8",
+          "expected_tree": "b0deff1eaf76e6a04a419cb04acd9e1544342952"
+        },
+        {
+          "path": "mlx-swift-lm/0061-hybrid-scorer.patch",
+          "sha256": "0983ea5386f9d40f5e9607d4695e57052dfd8e16fb82624c7d345cdc5d43b119",
+          "expected_tree": "322327904b30dcef1ffa7a8e26944970042e7396"
+        },
+        {
+          "path": "mlx-swift-lm/0062-hybrid-cancellation.patch",
+          "sha256": "bcafc540887b59c5af7e902bf39a07fe246247a51b766b8d242411b556a64a22",
+          "expected_tree": "f0c545a88b2715535719447e62f7d26fda18b64e"
         }
       ],
       "profiles": []
@@ -369,12 +384,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "693833703e2ef384a3fec7e4737e279ecdea1433",
+        "expected_tree": "d865194e9778beb27e6c6e0d758e2fd14f5afd73",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "aba3764afa7e1619b77566bee727c9a69fb5443c",
+      "expected_tree": "0649f619b05d4f54daa724cc3c0df2da22629793",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -645,6 +660,11 @@
           "path": "SwiftLM/0054-mcp-schema.patch",
           "sha256": "00f783569d5cdcc734cef7d84b37b23fc9dd9c909b8a4957649b74688e1fe109",
           "expected_tree": "aba3764afa7e1619b77566bee727c9a69fb5443c"
+        },
+        {
+          "path": "SwiftLM/0055-hybrid-specprefill.patch",
+          "sha256": "d1b2abd0de9ec44157e46253b8edadd8a30204fa13b179e2aa497bc5c7f4ad58",
+          "expected_tree": "0649f619b05d4f54daa724cc3c0df2da22629793"
         }
       ],
       "profiles": []

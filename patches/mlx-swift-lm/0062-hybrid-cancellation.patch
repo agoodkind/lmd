@@ -1,0 +1,159 @@
+diff --git a/Libraries/MLXLLM/LLMModel.swift b/Libraries/MLXLLM/LLMModel.swift
+index 9754498..6f47f77 100644
+--- a/Libraries/MLXLLM/LLMModel.swift
++++ b/Libraries/MLXLLM/LLMModel.swift
+@@ -39,17 +39,21 @@ extension LLMModel {
+                 throw ModelFactoryError.invalidConfiguration("Provide one unpadded text sequence for active SSD attention.")
+             }
+         }
+-        let stepSize = prefill.resolvedStepSize()
+-        let y = input.text
+-        let total = y.tokens.size
+-        try GGUFRowEmbedding.validatePrompt(y.tokens, model: self, prefill: prefill)
++        try GGUFRowEmbedding.validatePrompt(input.text.tokens, model: self, prefill: prefill)
+         // Qwen3.5 can start with a recurrent layer.
+-        if let sparse = cache.first(where: { $0 is SpecPrefillCache }) as? SpecPrefillCache,
+-            let final = try sparse.preparePrompt(
++        if let sparse = cache.first(where: { $0 is SpecPrefillCache }) as? SpecPrefillCache {
++            return try sparse.preparePrompt(
+                 input, model: self, cache: cache, state: state, prefill: prefill)
+-        {
+-            return .tokens(final)
+         }
++        return try prepareAll(input.text, cache: cache, state: state, prefill: prefill, active: active)
++    }
++
++    func prepareAll(
++        _ y: LMInput.Text, cache: [KVCache], state: LMOutput.State?,
++        prefill: PrefillParameters, active: ActiveAttentionStore? = nil
++    ) throws -> PrepareResult {
++        let stepSize = prefill.resolvedStepSize()
++        let total = y.tokens.size
+
+         // A prompt that fits in one chunk is handed to the iterator whole,
+         // keeping short prompts bitwise-identical to the pre-chunking path.
+diff --git a/Libraries/MLXLLM/SpecPrefillCache.swift b/Libraries/MLXLLM/SpecPrefillCache.swift
+index 14ed3f2..a500029 100644
+--- a/Libraries/MLXLLM/SpecPrefillCache.swift
++++ b/Libraries/MLXLLM/SpecPrefillCache.swift
+@@ -146,11 +146,10 @@ public final class SpecPrefillCache: BaseKVCache {
+         return clone
+     }
+
+-    /// Return nil for full retention to keep the ordinary model's exact chunk boundaries.
+     func preparePrompt(
+         _ input: LMInput, model: any LLMModel, cache: [KVCache], state: LMOutput.State?,
+         prefill: PrefillParameters
+-    ) throws -> LMInput.Text? {
++    ) throws -> PrepareResult {
+         try Task.checkCancellation()
+         let text = input.text
+         let total = plan.tokenCount - plan.prefix
+@@ -169,7 +168,7 @@ public final class SpecPrefillCache: BaseKVCache {
+         else { throw Failure("Use one fresh SpecPrefill cache with its original text prompt.") }
+         let kickoff = plan.tokenCount - 1
+         let retained = plan.runs.reduce(0) { $0 + $1.count }
+-        guard retained < total - 1 else { return nil }
++        let fullRetention = retained == total - 1
+
+         let layers = cache.compactMap { $0 as? SpecPrefillCache }
+         let recurrent = cache.compactMap { $0 as? MambaCache }
+@@ -182,7 +181,7 @@ public final class SpecPrefillCache: BaseKVCache {
+         }
+         var complete = false
+         defer {
+-            if !complete, !recurrent.isEmpty {
++            if !complete, fullRetention || !recurrent.isEmpty {
+                 for (saved, layer) in zip(snapshots, recurrent) { saved.copyContents(to: layer) }
+                 for layer in layers {
+                     layer.storage.trim(layer.offset - plan.prefix)
+@@ -191,6 +190,15 @@ public final class SpecPrefillCache: BaseKVCache {
+                 }
+             }
+         }
++        if fullRetention {
++            // Use the ordinary chunk boundaries and check for cancellation after the last chunk.
++            var pass = prefill
++            pass.checksCancellation = true
++            let result = try model.prepareAll(text, cache: cache, state: state, prefill: pass)
++            try Task.checkCancellation()
++            complete = true
++            return result
++        }
+         var processed = 0
+         for run in plan.runs {
+             try Task.checkCancellation()
+@@ -216,6 +224,6 @@ public final class SpecPrefillCache: BaseKVCache {
+         // TokenIterator processes the last token once, then appends generated positions.
+         for layer in layers { layer.skipped = kickoff - layer.offset }
+         complete = true
+-        return text[(total - 1)...]
++        return .tokens(text[(total - 1)...])
+     }
+ }
+diff --git a/Tests/MLXLMTests/SpecPrefillCacheTests.swift b/Tests/MLXLMTests/SpecPrefillCacheTests.swift
+index 1c6bce3..3922f83 100644
+--- a/Tests/MLXLMTests/SpecPrefillCacheTests.swift
++++ b/Tests/MLXLMTests/SpecPrefillCacheTests.swift
+@@ -184,6 +184,44 @@ final class SpecPrefillCacheTests: XCTestCase {
+         XCTAssertEqual(position, 8)
+     }
+
++    @MainActor
++    private func cancelPrefill(
++        _ model: any LanguageModel, suffix: LMInput, cache: [KVCache], after positions: Int
++    ) async throws {
++        try await Task { @MainActor in
++            let prefill = PrefillParameters(stepSize: 2, progress: { processed, _ in
++                if processed == positions { withUnsafeCurrentTask { $0?.cancel() } }
++            })
++            do {
++                _ = try model.prepare(suffix, cache: cache, state: nil, prefill: prefill)
++                XCTFail("SpecPrefill ignored cancellation.")
++            } catch is CancellationError {}
++        }.value
++    }
++
++    @MainActor
++    func testFullRetentionCancellationRestoresPrefixAndRetryMatchesOrdinaryLogits() async throws {
++        let models = try [XCTUnwrap(hybrid().first), XCTUnwrap(Self.models().first)]
++        let ids = Array(2 ..< 9)
++        for model in models {
++            let prefix = try model.newCache(parameters: nil)
++            _ = model(MLXArray([1, 2], [1, 2]), cache: prefix)
++            eval(prefix)
++            let sparse = try SpecPrefillCache.make(
++                for: model, tokenCount: 9, retaining: [2 ..< 8],
++                parameters: .init(), cachedPrefix: prefix)
++            for positions in [2, 6] {
++                try await cancelPrefill(
++                    model, suffix: LMInput(tokens: MLXArray(ids)), cache: sparse, after: positions)
++                try equalHybridState(sparse, prefix)
++            }
++            let reference = try finish(model, ids, prefix, step: 2)
++            let retried = try finish(model, ids, sparse, step: 2)
++            XCTAssertTrue(arrayEqual(retried, reference).item(Bool.self))
++            try equalHybridState(sparse, prefix)
++        }
++    }
++
+     @MainActor
+     func testCancelingHybridPromptRestoresAllLayersAndAllowsRetry() async throws {
+         let model = try XCTUnwrap(hybrid().first)
+@@ -194,15 +232,7 @@ final class SpecPrefillCacheTests: XCTestCase {
+             for: model, tokenCount: 9, retaining: [3 ..< 8],
+             parameters: .init(), cachedPrefix: prefix)
+         let suffix = LMInput(tokens: MLXArray(2 ..< 9))
+-        try await Task { @MainActor in
+-            let prefill = PrefillParameters(stepSize: 2, progress: { _, _ in
+-                withUnsafeCurrentTask { $0?.cancel() }
+-            })
+-            do {
+-                _ = try model.prepare(suffix, cache: sparse, state: nil, prefill: prefill)
+-                XCTFail("Sparse prefill ignored cancellation.")
+-            } catch is CancellationError {}
+-        }.value
++        try await cancelPrefill(model, suffix: suffix, cache: sparse, after: 3)
+         try equalHybridState(sparse, prefix)
+         guard case .scalar(let position) = sparse[1].ropeOffset else { return XCTFail() }
+         XCTAssertEqual(position, 2)
