@@ -9,13 +9,8 @@
 //  binary via `Process()` attached to a pseudo-terminal, waits for it to paint
 //  its top-bar marker, sends SIGINT, and asserts a clean exit.
 //
-//  The pseudo-terminal matters: the TUI sizes itself by shelling out to
-//  `stty size` (see `SwiftLMTUI.Screen.currentSize`), which needs a real
-//  terminal with a window size. A plain pipe has neither, so the first paint
-//  never lands and the binary appears to hang after alt-screen init. Running
-//  the child against a PTY slave with a fixed window makes the launch
-//  deterministic everywhere, including a headless CI host with no controlling
-//  terminal.
+//  Screen.currentSize reads the terminal dimensions with TIOCGWINSZ.
+//  A pseudo-terminal provides a fixed window size on headless CI hosts.
 //
 //  Does NOT assert layout (that's the SwiftLMTUITests snapshot suite).
 //  Catches:

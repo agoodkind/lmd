@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import Darwin
 import Foundation
 
 private let log = AppLogger.logger(category: "Screen")
@@ -53,29 +54,23 @@ public enum Screen {
   public static func currentSize(fallback: (rows: Int, cols: Int) = (rows: 40, cols: 120)) -> (
     rows: Int, cols: Int
   ) {
-    // `stty size` prints "rows cols" to stdout. We pin its stdin to /dev/tty
-    // explicitly because callers routinely put inherited stdin into raw or
-    // non-blocking mode, which breaks stty's ioctl probing.
-    let task = Process()
-    task.launchPath = "/bin/stty"
-    task.arguments = ["size"]
-    let pipe = Pipe()
-    task.standardOutput = pipe
-    task.standardError = FileHandle(forWritingAtPath: "/dev/null")
-    if let tty = FileHandle(forReadingAtPath: "/dev/tty") {
-      task.standardInput = tty
+    let terminal = Darwin.open("/dev/tty", O_RDONLY | O_NOCTTY | O_CLOEXEC)
+    guard terminal >= 0 else {
+      // A process without a controlling terminal can still inherit a PTY on standard input.
+      return currentSize(fileDescriptor: STDIN_FILENO, fallback: fallback)
     }
-    do {
-      try task.run()
-      task.waitUntilExit()
-    } catch {
-      return fallback
-    }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    guard let s = String(data: data, encoding: .utf8) else { return fallback }
-    let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
-    guard parts.count == 2, let r = Int(parts[0]), let c = Int(parts[1]) else { return fallback }
-    return (r, c)
+    defer { Darwin.close(terminal) }
+    return currentSize(fileDescriptor: terminal, fallback: fallback)
+  }
+
+  static func currentSize(
+    fileDescriptor: Int32, fallback: (rows: Int, cols: Int)
+  ) -> (rows: Int, cols: Int) {
+    var size = winsize()
+    guard Darwin.ioctl(fileDescriptor, UInt(TIOCGWINSZ), &size) == 0,
+      size.ws_row > 0, size.ws_col > 0
+    else { return fallback }
+    return (Int(size.ws_row), Int(size.ws_col))
   }
 
   // MARK: - Write primitives
