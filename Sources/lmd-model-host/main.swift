@@ -169,7 +169,8 @@ do {
       binaryPath: args.swiftLMBinaryPath,
       logPath: args.swiftLMLogPath,
       contextLength: args.contextLength,
-      chatOptions: args.chatOptions
+      chatOptions: args.chatOptions,
+      promptLimit: args.promptLimit
     ) { pid in childReaper.update(pid) }
   } else {
     chatHost = nil

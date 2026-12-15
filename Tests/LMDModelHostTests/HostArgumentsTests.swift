@@ -61,12 +61,23 @@ final class HostArgumentsTests: XCTestCase {
       "--swiftlm-binary", "/usr/local/bin/SwiftLM",
       "--swiftlm-log-path", "/tmp/swiftlm.log",
       "--context-length", "8192",
+      "--max-prompt-tokens", "4096",
     ])
     expect(args?.modelPath) == "/models/qwen"
     expect(args?.kind) == .chat
     expect(args?.swiftLMBinaryPath) == "/usr/local/bin/SwiftLM"
     expect(args?.swiftLMLogPath) == "/tmp/swiftlm.log"
     expect(args?.contextLength) == 8_192
+    expect(args?.promptLimit) == 4_096
+  }
+
+  func testRejectsInvalidPromptLimits() {
+    for value in ["", "0", "-1", "bad"] {
+      let arguments = [
+        "--model", "/m", "--kind", "chat", "--host-service", "svc", "--max-prompt-tokens", value,
+      ]
+      expect(HostArguments.parse(arguments)) == nil
+    }
   }
 
   func testParsesEmbeddingTuningFlags() {

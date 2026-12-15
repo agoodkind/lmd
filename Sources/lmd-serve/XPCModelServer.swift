@@ -33,6 +33,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
   private let swiftLMBinaryPath: String?
   private let swiftLMLogPath: String?
   private let contextLength: Int?
+  private let promptLimit: Int?
   private let chatOptions: ChatLoadOptions?
   // Sampling rate forwarded to a video host so it samples frames at the rate the
   // model's preprocessor expects. nil for non-video kinds.
@@ -62,6 +63,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     swiftLMBinaryPath: String? = nil,
     swiftLMLogPath: String? = nil,
     contextLength: Int? = nil,
+    promptLimit: Int? = nil,
     chatOptions: ChatLoadOptions? = nil,
     videoSamplingFPS: Double? = nil,
     embeddingTuning: EmbeddingHostTuning? = nil,
@@ -78,6 +80,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     self.swiftLMBinaryPath = swiftLMBinaryPath
     self.swiftLMLogPath = swiftLMLogPath
     self.contextLength = contextLength
+    self.promptLimit = promptLimit
     self.videoSamplingFPS = videoSamplingFPS
     self.embeddingTuning = embeddingTuning
     self.shutdownSeconds = shutdownSeconds
@@ -192,6 +195,9 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     }
     if let contextLength {
       arguments.append(contentsOf: ["--context-length", String(contextLength)])
+    }
+    if let promptLimit {
+      arguments += ["--max-prompt-tokens", String(promptLimit)]
     }
     if let embeddingTuning {
       arguments.append(contentsOf: [

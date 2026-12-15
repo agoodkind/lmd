@@ -32,19 +32,32 @@ public struct SwiftLMServerConfig: Sendable {
   public let logFilePath: String?
   /// Time to wait for `/v1/models` to answer 200..499.
   public let readyTimeout: TimeInterval
+  public let promptLimit: Int?
 
   public init(
     binaryPath: String,
     host: String = "localhost",
     port: Int = 5_413,
     logFilePath: String? = nil,
-    readyTimeout: TimeInterval = 300
+    readyTimeout: TimeInterval = 300,
+    promptLimit: Int? = nil
   ) {
     self.binaryPath = binaryPath
     self.host = host
     self.port = port
     self.logFilePath = logFilePath
     self.readyTimeout = readyTimeout
+    self.promptLimit = promptLimit
+  }
+
+  func contextArguments(size: Int?) -> [String] {
+    var arguments: [String] = []
+    if let size { arguments += ["--ctx-size", String(size)] }
+    // SwiftLM counts rendered tokens before prefill, including chat templates and media.
+    if let limit = [size, promptLimit].compactMap(\.self).min() {
+      arguments += ["--generation-prompt-limit", String(limit)]
+    }
+    return arguments
   }
 }
 
@@ -132,10 +145,7 @@ public final class SwiftLMServer {
     if thinking {
       args.append("--thinking")
     }
-    if let ctx = contextSize {
-      args.append("--ctx-size")
-      args.append("\(ctx)")
-    }
+    args += config.contextArguments(size: contextSize)
     if let chatOptions {
       args += chatOptions.swiftLMArguments(for: model)
     }

@@ -727,6 +727,7 @@ struct SwiftLMD {
           swiftLMBinaryPath: kind == .chat ? binary : nil,
           swiftLMLogPath: kind == .chat ? defaultLogPath : nil,
           contextLength: kind == .chat ? loadConfig.chatContextLength : nil,
+          promptLimit: kind == .chat ? config.effectivePromptCacheMaxTokens : nil,
           chatOptions: kind == .chat ? loadConfig.chat : nil,
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,
           embeddingTuning: embeddingTuning,
@@ -1589,57 +1590,6 @@ private func safeErrorFields(_ error: Error) -> SafeErrorFields {
   )
 }
 
-private func estimatedPromptCharacters(in value: Any) -> Int {
-  switch value {
-  case let string as String:
-    return string.count
-  case let array as [Any]:
-    return array.reduce(0) { partial, item in
-      partial + estimatedPromptCharacters(in: item)
-    }
-  case let dictionary as [String: Any]:
-    if let type = dictionary["type"] as? String,
-      type == "image_url" || type == "input_audio"
-    {
-      return 0
-    }
-    return dictionary.reduce(0) { partial, item in
-      partial + estimatedPromptCharacters(in: item.value)
-    }
-  default:
-    return 0
-  }
-}
-
-private func estimatedPromptTokens(for request: PreparedChatRequest) -> Int {
-  let characters: Int
-  switch request.endpoint {
-  case .chatCompletions:
-    characters = estimatedPromptCharacters(in: request.json["messages"] ?? [])
-  case .completions:
-    characters = estimatedPromptCharacters(in: request.json["prompt"] ?? "")
-  case .countTokens, .applyTemplate, .tokenize, .detokenize, .judgments, .rerank, .systemOne:
-    return 0
-  }
-  return max(1, (characters / 4) + 32)
-}
-
-private func chatRequestBudgetError(
-  prepared: PreparedChatRequest,
-  loadConfig: ModelLoadConfig,
-  promptCacheMaxTokens: Int?
-) -> String? {
-  let estimatedTokens = estimatedPromptTokens(for: prepared)
-  if let contextLength = loadConfig.contextLength, estimatedTokens > contextLength {
-    return "estimated prompt tokens \(estimatedTokens) exceed context_length \(contextLength)"
-  }
-  if let promptCacheLimit = promptCacheMaxTokens, estimatedTokens > promptCacheLimit {
-    return
-      "estimated prompt tokens \(estimatedTokens) exceed prompt cache limit \(promptCacheLimit)"
-  }
-  return nil
-}
-
 private func elapsedMilliseconds(since start: Date) -> Int {
   max(0, Int((Date().timeIntervalSince(start) * 1_000).rounded()))
 }
@@ -2329,45 +2279,6 @@ private func xpcChatResult(
           "upstream_port": "none",
           "upstream_path": prepared.endpoint.path,
         ])
-    )
-  }
-  let loadedInfo = await state.router.loadedModelInfos().first {
-    $0.modelID == prepared.model.id && $0.kind == .chat
-  }
-  let effectiveLoadConfig = loadedInfo?.loadConfig ?? .default
-  if let budgetError = chatRequestBudgetError(
-    prepared: prepared,
-    loadConfig: effectiveLoadConfig,
-    promptCacheMaxTokens: state.config.effectivePromptCacheMaxTokens
-  ) {
-    await requestDoneToken.finish()
-    logChatRequestFailed(
-      logContext,
-      upstreamPort: nil,
-      upstreamPath: prepared.endpoint.path,
-      statusCode: 413,
-      stage: "budget",
-      errorType: "context_length_exceeded",
-      errorMessage: budgetError
-    )
-    BackendTrace.notice(
-      phase: TracePhase.Broker.requestFailed.rawValue,
-      context: routedContext,
-      snapshot: .current(),
-      extras: chatTraceExtras(
-        for: logContext,
-        additional: [
-          "upstream_port": "none",
-          "upstream_path": prepared.endpoint.path,
-          "stage": "budget",
-          "status_code": "413",
-          "error_type": "context_length_exceeded",
-        ])
-    )
-    return backendErrorResult(
-      statusCode: 413,
-      message: budgetError,
-      type: "context_length_exceeded"
     )
   }
   logChatRequestRouted(logContext, upstreamPort: nil, upstreamPath: prepared.endpoint.path)

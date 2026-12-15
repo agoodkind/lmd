@@ -21,6 +21,7 @@ struct HostArguments: Equatable {
   let swiftLMLogPath: String?
   /// Optional context length forwarded to the SwiftLM child for chat hosts.
   let contextLength: Int?
+  let promptLimit: Int?
   let chatOptions: ChatLoadOptions?
   /// Frame rate the model's preprocessor expects when given pre-sampled video
   /// frames. The broker knows this from the model descriptor's capabilities and
@@ -61,6 +62,11 @@ struct HostArguments: Equatable {
         return nil
       }
     }
+    var parsedLimit: Int?
+    if let raw = options["--max-prompt-tokens"] {
+      guard parsedKind == .chat, let limit = Int(raw), limit > 0 else { return nil }
+      parsedLimit = limit
+    }
     return HostArguments(
       modelPath: model,
       kind: parsedKind,
@@ -68,6 +74,7 @@ struct HostArguments: Equatable {
       swiftLMBinaryPath: options["--swiftlm-binary"],
       swiftLMLogPath: options["--swiftlm-log-path"],
       contextLength: options["--context-length"].flatMap(Int.init),
+      promptLimit: parsedLimit,
       chatOptions: chat,
       videoSamplingFPS: options["--video-sampling-fps"].flatMap(Double.init),
       mlxCacheLimitBytes: options["--mlx-cache-limit-bytes"].flatMap(Int.init),

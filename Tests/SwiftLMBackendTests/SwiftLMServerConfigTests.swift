@@ -36,6 +36,21 @@ final class SwiftLMServerConfigTests: XCTestCase {
     expect(c.readyTimeout) == 120
   }
 
+  func testRenderedPromptLimitUsesTheSmallerBudgetWithoutShorteningTheContext() {
+    let automatic = SwiftLMServerConfig(binaryPath: "/server")
+    expect(automatic.contextArguments(size: nil)).to(beEmpty())
+    expect(automatic.contextArguments(size: 2_048)) == [
+      "--ctx-size", "2048", "--generation-prompt-limit", "2048",
+    ]
+
+    let explicit = SwiftLMServerConfig(binaryPath: "/server", promptLimit: 4_096)
+    expect(explicit.contextArguments(size: nil)) == ["--generation-prompt-limit", "4096"]
+    expect(explicit.contextArguments(size: 2_048)) == automatic.contextArguments(size: 2_048)
+    expect(explicit.contextArguments(size: 8_192)) == [
+      "--ctx-size", "8192", "--generation-prompt-limit", "4096",
+    ]
+  }
+
   func testStartThrowsWhenBinaryMissing() {
     let server = SwiftLMServer(
       model: "/tmp/nonexistent",

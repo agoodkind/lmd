@@ -47,6 +47,7 @@ actor ChatHost {
   private let binaryPath: String
   private let logPath: String?
   private let contextLength: Int?
+  private let promptLimit: Int?
   private let chatOptions: ChatLoadOptions?
   private let session: URLSession
   private var server: SwiftLMServer?
@@ -61,6 +62,7 @@ actor ChatHost {
     logPath: String?,
     contextLength: Int?,
     chatOptions: ChatLoadOptions?,
+    promptLimit: Int? = nil,
     upstream: (port: Int, session: URLSession)? = nil,
     onChildPIDChange: @escaping @Sendable (pid_t) -> Void = { _ in }
   ) throws {
@@ -71,6 +73,7 @@ actor ChatHost {
     self.binaryPath = binaryPath
     self.logPath = logPath
     self.contextLength = contextLength
+    self.promptLimit = promptLimit
     self.chatOptions = chatOptions
     if let upstream {
       self.session = upstream.session
@@ -93,7 +96,8 @@ actor ChatHost {
     let config = SwiftLMServerConfig(
       binaryPath: binaryPath,
       port: childPort,
-      logFilePath: logPath
+      logFilePath: logPath,
+      promptLimit: promptLimit
     )
     let childServer = SwiftLMServer(
       model: modelPath,
