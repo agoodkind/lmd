@@ -260,6 +260,26 @@ extension ChatMemoryEstimate {
     }
   }
 
+  // Metal retains inputs to pending commands until completion. Each earlier layer can
+  // still own its attention inputs and the gate and up projections of its feed-forward block.
+  static func queuedClusterProjections(
+    _ target: Model, length: Int64, earlier: ArraySlice<String>
+  ) throws -> Int64 {
+    guard !earlier.isEmpty else { return 0 }
+    let bytes = try target.unknownPrecision ? Limits.floatBytes : target.elementBytes()
+    let layout = try target.cacheLayout(bytes: bytes)
+    let recurrent = Int64(earlier.count { $0 == "linear_attention" })
+    let attention = Int64(earlier.count) - recurrent
+    let heads = try sum(target.numAttentionHeads, target.heads)
+    let full = try product(Limits.pair, heads, target.dimension)
+    let feed = try product(Limits.pair, target.intermediateSize ?? 0)
+    let width = try sum(
+      product(recurrent, layout.linearWidth),
+      product(attention, full),
+      product(Int64(earlier.count), feed))
+    return try product(length, bytes, width)
+  }
+
   private struct ClusterCache {
     let active: Int64
     let retained: Int64
@@ -308,7 +328,9 @@ extension ChatMemoryEstimate {
         }
       }
       let inference = try sum(cache.active, cache.retained, cache.growth, max(prefill, decode))
-      let total = try sum(weights, loading.padding ?? 0, max(inference, loading.projectionCopies))
+      let overhead = try workerOverhead()
+      let total = try sum(
+        weights, loading.padding ?? 0, overhead, max(inference, loading.projectionCopies))
       log.debug("cluster.memory_estimated bytes=\(total, privacy: .public)")
       return try ChatMemoryEstimate(
         modelBytes: weights,
@@ -326,7 +348,19 @@ extension ChatMemoryEstimate {
         parallel: Int(sessions),
         contextLength: Int(context),
         kvBits: bits,
-        isLowerBound: false)
+        isLowerBound: false,
+        clusterOverheadBytes: overhead)
+    }
+
+    private func workerOverhead() throws -> Int64 {
+      // Small-model footprint samples on the M5 Max include the runtime and Metal libraries.
+      let cpuMiB: Int64 = 16
+      let metalMiB: Int64 = 160
+      let runtimeMiB = options.cpu ? cpuMiB : metalMiB
+      // MLX Ring allocates two 8 MiB collective buffers in each direction per rank.
+      let collectiveMiB: Int64 = 32
+      let bytesPerMiB: Int64 = 1_048_576
+      return try product(local, runtimeMiB + (options.ring ? collectiveMiB : 0), bytesPerMiB)
     }
 
     private func cacheBytes(_ target: Model, context: Int64, sessions: Int64, bits: Int) throws
@@ -392,7 +426,13 @@ extension ChatMemoryEstimate {
       return try ranks.reduce(sum(transport, logits)) { total, rank in
         let peak = max(
           feedForward, rank.attention > 0 ? attention : 0, rank.recurrent > 0 ? recurrent : 0)
-        return try sum(total, peak)
+        guard !options.cpu, target.isQwen35, let schedule = target.layerTypes else {
+          return try sum(total, peak)
+        }
+        let end = rank.assignment.endLayerExclusive - 1
+        let earlier = schedule[rank.assignment.startLayer..<end]
+        let pending = try queuedClusterProjections(target, length: length, earlier: earlier)
+        return try sum(total, peak, pending)
       }
     }
 

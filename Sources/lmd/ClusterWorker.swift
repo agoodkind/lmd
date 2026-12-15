@@ -90,6 +90,8 @@ struct ClusterWorker: ParsableCommand {
     try request.validateVersions()
     try Device.withDefaultDevice(request.cpu ? .cpu : .gpu) {
       let (session, digest) = try openSession(request)
+      // Each rank can recycle the original projections after MLX combines their weights.
+      if !request.cpu { Memory.clearCache() }
       let layout = try request.transfer.map { transfer in
         try session.prepareTransfer(
           checkpoint: digest, promptLength: transfer.promptLength, decodeSteps: transfer.decodeSteps

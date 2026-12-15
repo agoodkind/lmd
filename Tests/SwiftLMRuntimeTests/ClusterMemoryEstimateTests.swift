@@ -130,7 +130,10 @@ final class ClusterMemoryEstimateTests: XCTestCase {
     expect(ring.cacheBytes) == 32_768
     expect(ring.promptSnapshotBytes) == local.promptSnapshotBytes
     expect(local.prefillBytes) > ring.prefillBytes
-    expect(local.totalBytes) == local.modelBytes + 98_304 + local.prefillBytes
+    let runtime: Int64 = 2 * 16 * 1_048_576
+    expect(local.clusterOverheadBytes) == runtime
+    expect(ring.clusterOverheadBytes) == runtime + 2 * 32 * 1_048_576
+    expect(local.totalBytes) == local.modelBytes + runtime + 98_304 + local.prefillBytes
     let single = try ChatMemoryEstimate.estimateCluster(
       model: model, options: .init(plan: plan(single: true)), contextLength: nil)
     expect(single.modelBytes) == 20_288
@@ -156,11 +159,13 @@ final class ClusterMemoryEstimateTests: XCTestCase {
     let data = try plan()
     let mixed = try ChatMemoryEstimate.estimateCluster(
       model: model, options: .init(plan: data, ssh: ["last"]), contextLength: 128)
+    expect(mixed.clusterOverheadBytes) == 160 * 1_048_576
     expect(mixed.modelBytes) == 10_880
     expect(mixed.cacheBytes) == 32_768
     expect(mixed.promptSnapshotBytes) == 16_384
     let remote = try ChatMemoryEstimate.estimateCluster(
       model: model, options: .init(plan: data, ssh: ["first", "last"]), contextLength: 128)
+    expect(remote.clusterOverheadBytes) == 0
     expect(remote.modelBytes) == 0
     expect(remote.cacheBytes) == 0
     expect(remote.promptSnapshotBytes) == 0

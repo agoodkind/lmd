@@ -102,7 +102,26 @@ final class HybridClusterMemoryTests: XCTestCase {
     expect(ring.cacheBytes) == 3 * state + attention
     expect(ring.promptSnapshotBytes) == local.promptSnapshotBytes
     let retained = try XCTUnwrap(local.promptSnapshotBytes)
-    expect(local.totalBytes) == local.modelBytes + local.cacheBytes + retained + local.prefillBytes
+    let overhead = try XCTUnwrap(local.clusterOverheadBytes)
+    let allocations = local.modelBytes + local.cacheBytes + retained + local.prefillBytes
+    expect(local.totalBytes) == allocations + overhead
+  }
+
+  func testMetalCountsOnlyEarlierProjectionsOnTheSameRank() throws {
+    let fixture = try checkpoint()
+    let directory = URL(fileURLWithPath: fixture.model.path)
+    let metadata = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    let target = try ChatMemoryEstimate.Model.read(metadata)
+    let attention = "full_attention"
+    let linear = "linear_attention"
+    func bytes(_ layers: [String]) throws -> Int64 {
+      try ChatMemoryEstimate.queuedClusterProjections(target, length: 128, earlier: layers[...])
+    }
+    // Q, gate, K and V use 384 channels. GDN uses 196. Both layers project 256 MLP channels.
+    expect(try bytes([])) == 0
+    expect(try bytes([attention])) == 128 * 4 * (384 + 256)
+    expect(try bytes([linear])) == 128 * 4 * (196 + 256)
+    expect(try bytes([linear, attention])) == 128 * 4 * (196 + 384 + 512)
   }
 
   func testOnlyLocalLayersReserveHistoryAndProjectionBuffers() throws {
@@ -179,6 +198,7 @@ final class HybridClusterMemoryTests: XCTestCase {
     expect(local.allocatorPaddingBytes) == 2 * padding
     let retained = try XCTUnwrap(local.promptSnapshotBytes)
     let bytes = local.modelBytes + local.cacheBytes + retained + local.prefillBytes
-    expect(local.totalBytes) == bytes + 2 * padding
+    let overhead = try XCTUnwrap(local.clusterOverheadBytes)
+    expect(local.totalBytes) == bytes + 2 * padding + overhead
   }
 }
