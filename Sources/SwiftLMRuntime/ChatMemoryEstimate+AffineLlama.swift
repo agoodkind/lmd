@@ -9,7 +9,6 @@
 import AppLogger
 import Foundation
 import MLXLMCommon
-import SwiftLMCore
 
 private let log = AppLogger.logger(category: "AffineLlamaMemory")
 
