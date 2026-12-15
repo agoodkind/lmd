@@ -87,7 +87,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Enforced reasoning limits | **WIP** |
 | Encrypted reasoning replay | **WIP** |
 | End-of-sequence suppression | **WIP** |
-| Per-token log probabilities | **WIP** |
+| Log probabilities for chosen tokens and ranked alternatives in Chat Completions | **WIP** |
 | Exact reasoning and generated token accounting | **WIP** |
 | Prompt processing and generation progress events | **WIP** |
 | Extended context scaling | **WIP** |
@@ -103,7 +103,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Ahead-of-time compilation of seven NAX kernels | Merged |
 | FP16 and BF16 Metal compiler workaround | Merged |
 | MLX allocator reuse and memory controls | Merged |
-| Standard speculative decoding through LMD | **WIP** |
+| Standard speculative decoding for chat and text completions | **WIP** |
 | Automatic and explicit local DFlash draft selection for Qwen3.5 | **WIP** |
 | DFlash2 speculative decoding | **WIP** |
 | Per-request context limits during DFlash verification | **WIP** |
@@ -112,14 +112,14 @@ This inventory covers the entire repository and the intended capabilities of the
 | Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
 | Target and assistant memory reservations for MTP | **WIP** |
 | SpecPrefill sparse prompt processing | **WIP** |
-| SpecPrefill scoring for dense Qwen2, Qwen3 and Llama text models | **WIP** |
+| SpecPrefill targets and scorers for Qwen2, Qwen3, Qwen3.5, Qwen3.8 and Llama text models | **WIP** |
 | Automatic draft compatibility validation | **WIP** |
 | Batched draft generation and target verification | **WIP** |
 | Partial acceptance and cache rollback | **WIP** |
 | Continuous batching | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |
-| Multimodal speculative decoding | **WIP** |
+| Multi-token prediction for Qwen3.5 vision models | **WIP** |
 | Configurable prompt processing chunks | **WIP** |
 | Core ML prompt encoder export | **WIP** |
 | Core ML prompt processing with MLX generation | **WIP** |
@@ -541,7 +541,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | `lmd status` | Inspect loaded models and memory | Merged |
 | `lmd load` | Load or estimate a model | Merged |
 | `lmd load --adapter` | Apply a local LoRA adapter during loading | **WIP** |
-| `lmd load --preemption` | Allow higher-priority requests to interrupt batched generation | **WIP** |
+| `lmd load --preemption` | Allow higher-priority requests to interrupt batched, ordinary or constrained decoding | **WIP** |
 | `lmd load --spec-prefill` | Select long prompt chunks with a separate scoring model | **WIP** |
 | `lmd load --stream-experts` | Read selected Qwen4 expert weights from SSD | **WIP** |
 | `lmd unload` | Unload models | Merged |

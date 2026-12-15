@@ -66,6 +66,8 @@ Set `temperature` to zero for greedy decoding. For sampling, use a positive temp
 
 Set `ignore_eos` to `true` to suppress the model's end tokens. Specify an output limit. Client stop strings still apply. Messages reports a matching string in `stop_sequence`. Omit `ignore_eos` for structured output and for tool choices other than `auto`.
 
+Set `logprobs` to `true` on a Chat Completions request to receive the chosen tokens and their log probabilities. Set `top_logprobs` from 0 through 20 to include ranked alternatives for each token. Use the `bytes` arrays to reconstruct characters that span multiple tokens. The response omits scores for hidden tool calls and tokens that the stop string removes or cuts short.
+
 Set both `stream` and `return_progress` to `true` to receive `prompt_progress` before the first output token. Check `processed` against `total`. The processed count includes `cache`, the number of tokens the model reused. The `time_ms` field measures elapsed prompt processing time. Messages sends progress in `ping` events. Responses uses `response.in_progress`.
 
 Chat Completions and Completions also report `generation_progress.generated` when SwiftLM provides a cumulative count. Use `GET /status` to inspect the age and phase of active requests. A request only reports token counts that the model host has supplied.
@@ -120,9 +122,9 @@ On first use, LMD creates `reasoning.key` in the current account’s LMD Applica
 
 Set `priority` to `foreground`, `normal` or `background` on a Chat Completions, Completions, Messages or Responses request. The broker defaults to `normal`. When requests compete for a model slot, the broker selects the highest priority first. After ten seconds without progress, a waiting request gets foreground priority. The broker breaks ties by arrival time.
 
-Run `lmd load "$MODEL" --parallel 1 --preemption` to let a higher-priority request interrupt compatible batched generation. SwiftLM suspends work between prompt chunks, tokens or speculative verification rounds. It retains the attention cache and sampler for up to two suspended requests. The original deadline still applies. Progress resets the ten-second wait.
+Run `lmd load "$MODEL" --parallel 1 --preemption` to let a higher-priority request interrupt generation. Within a batch, SwiftLM can pause between prompt chunks, tokens or speculative verification rounds. Outside a batch, it can pause ordinary text decoding between tokens and constrained decoding between grammar decisions. It retains the cache and sampling state for up to two suspended requests. The original deadline still applies. Progress resets the ten-second wait.
 
-The broker reserves additional cache memory for suspended requests. Set `--context-length` if the checkpoint omits its context window. Core ML prefill, TurboQuant and MTP cannot use this option. When a request requires decoding outside a batch, it runs until it finishes or the client or deadline cancels it.
+The broker reserves additional cache memory for suspended requests. Set `--context-length` if the checkpoint omits its context window. Omit preemption for Core ML prefill, TurboQuant and multi-token prediction (MTP).
 
 Set `timeout` to a positive number of seconds to limit the request. The deadline includes the wait for a slot and inference. Before streaming starts, an expired request returns HTTP 504. After headers, the deadline ends the stream. Check `requests.timed_out` on `GET /status` to distinguish timeouts from cancellations.
 
@@ -187,9 +189,9 @@ Use one generation slot and omit speculation, preemption, Core ML and TurboQuant
 
 For a Qwen3.5 GGUF or MLX checkpoint with an embedded prediction head, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. GGUF requires an embedded head.
 
-For a compatible separate Qwen prediction head or Gemma 4 assistant, run `lmd load "$MODEL" --mtp --draft-model "$ASSISTANT"`. Use the vision-language target for Gemma 4 and Gemma 4 Unified. Omit the disk cache option for MTP.
+For a compatible separate Qwen prediction head or Gemma 4 assistant, run `lmd load "$MODEL" --mtp --draft-model "$ASSISTANT"`. LMD enables image input for compatible Qwen3.5 vision checkpoints in safetensors format. Add `--language-only` for text requests that do not need the vision encoder. Use the vision-language target for Gemma 4 and Gemma 4 Unified. Omit the disk cache option for MTP.
 
-For dense Qwen2, Qwen3 or Llama text checkpoints, run `lmd load "$MODEL" --spec-prefill --draft-model "$SCORER"`. Choose two local MLX checkpoints with identical tokenizers and vocabulary sizes. Omit speculative decoding, preemption, Core ML and TurboQuant.
+Run `lmd load "$MODEL" --spec-prefill --draft-model "$SCORER"` for Qwen2, Qwen3, Qwen3.5, Qwen3.8 or Llama text models. Choose two local MLX checkpoints with identical tokenizers and vocabulary sizes. Each needs at least one full-attention layer. For Qwen3, only the scorer can use a mix of full and sliding attention. Add `--language-only` if the target also supports vision. Omit speculative decoding, preemption, Core ML and TurboQuant.
 
 SpecPrefill scores the uncached conversation after the initial system and developer instructions. It requires more than 8,192 tokens to score and room for eight additional positions in the scoring model. Shorter prompts and inputs beyond the scorer’s capacity use ordinary prompt processing. Check `timings.specprefill_skipped_n` for the number of tokens the target omitted. Sparse processing can change the answer. LMD does not save sparse attention state for later requests.
 
