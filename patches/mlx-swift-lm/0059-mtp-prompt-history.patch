@@ -1,0 +1,67 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -1006,7 +1006,8 @@
+         _ inputs: MLXArray,
+         cache: [KVCache?]? = nil,
+         applyFinalNorm: Bool,
+-        checkpointAfter: Int? = nil
++        checkpointAfter: Int? = nil,
++        commitPromptHistory: Bool = false
+     ) -> MLXArray {
+         // Streamed layers read the router's selected IDs on the CPU at every step.
+         if expertStreaming == nil, applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
+@@ -1043,6 +1044,11 @@
+             hiddenStates = layer(
+                 hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
+                 checkpointAfter: checkpointAfter)
++            // MTP processes the full prompt at once. Materialize each short convolution
++            // history before the next layer so its lazy slice releases the full input.
++            if commitPromptHistory, let history = (cacheArray?[i] as? MambaCache)?[0] {
++                hiddenStates = MLX.depends(input: hiddenStates, dependencies: [history])
++            }
+         }
+
+         return applyFinalNorm ? norm(hiddenStates) : hiddenStates
+@@ -1402,6 +1408,7 @@
+         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
+     ) -> LMOutput {
+         let emitDrafterState = state?[mtpEmitFlagKey] ?? false
++        let projectPrompt = lastTokenOnly && emitDrafterState && state?[mtpPromptProjectionKey] == true
+         let hiddenStates: MLXArray
+         if emitDrafterState {
+             // The final norm inside `forward` is the same `norm` applied to
+@@ -1409,14 +1416,15 @@
+             // verification step run through the compiled segments.
+             hiddenStates = model.forward(
+                 input.tokens, cache: cache, applyFinalNorm: true,
+-                checkpointAfter: state?[mtpCacheCheckpointIndexKey])
++                checkpointAfter: state?[mtpCacheCheckpointIndexKey],
++                commitPromptHistory: projectPrompt)
+         } else {
+             hiddenStates = model(input.tokens, cache: cache)
+         }
+
+         let projection: Module = lmHead ?? model.embedTokens
+         let projectionInput: MLXArray
+-        if lastTokenOnly && emitDrafterState && state?[mtpPromptProjectionKey] == true {
++        if projectPrompt {
+             projectionInput = promptProjectionInput(hiddenStates)
+         } else if lastTokenOnly && !emitDrafterState {
+             projectionInput = quantizedVocabularyProjectionInput(
+diff --git a/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift b/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift
+--- a/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift
++++ b/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift
+@@ -200,6 +200,12 @@
+             input: LMInput(tokens: prompt.tokens[0]), mainModel: target, drafter: drafter,
+             parameters: GenerateParameters(maxTokens: 8, temperature: 0), blockSize: 2)
+         XCTAssertEqual(iterator.next(), first)
++        // Query the buffer before the next decode can force lazy cache updates.
++        let recurrent = try XCTUnwrap(iterator.mainCache.first as? MambaCache)
++        let history = try XCTUnwrap(recurrent[0])
++        let bytes = try MLX.withError { Memory.bufferSize([history]) }
++        XCTAssertEqual(history.dim(1), config.textConfig.linearConvKernelDim - 1)
++        XCTAssertLessThan(bytes, prompt.tokens.size * history.dim(-1) * history.itemSize)
+         XCTAssertNotNil(iterator.next())
+         XCTAssertGreaterThan(iterator.proposedCount, 0)
+         XCTAssertNil(iterator.passthroughReason)
