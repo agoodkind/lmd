@@ -383,6 +383,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | MCP stdio transport | **WIP** |
 | MCP Streamable HTTP transport | **WIP** |
 | Authenticated MCP tool execution | **WIP** |
+| Required MCP calls with Draft 7 schemas and bounded integer arguments | **WIP** |
 
 ## 11. Memory management and scheduling
 

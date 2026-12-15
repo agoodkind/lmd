@@ -35,6 +35,7 @@ Choose a model ID from the list. Use `GET /v1/models/{id}` to inspect its input 
 - For Responses custom tools, use `{"type":"custom"}` and set `format.type` to `text` or `grammar`. The grammar guides the model through the prompt. LMD does not enforce it. Return a `custom_tool_call_output` with the original `call_id`.
 - For constrained JSON, send `response_format` with `json_schema` or `json_object` to Chat Completions. For Responses, use `text.format`. For Messages, supply a JSON schema in `output_config.format` or `output_format`. Alternatively, set one field in `structured_outputs` to `json`, `choice`, `regex` or `grammar`. For example, `{"structured_outputs":{"choice":["yes","no"]}}` limits the answer to those strings. Use `guided_grammar` for a standalone EBNF grammar.
 - To require a function call, include its definition in `tools`. Set `tool_choice` to `required` or specify a function by name. Messages accepts `{"type":"any"}` or `{"type":"tool","name":"read"}`. The model proposes a call. The client controls execution.
+- For bounded integer arguments in required calls, set both `minimum` and `maximum`. SwiftLM compiles the range into exact choices. Keep the total across selected tools at or below 1,024 choices. For example, a range of 1 through 100 uses 100 choices.
 - Use standard decoding with uncompressed caches for constrained output or required function calls. Omit thinking, stop sequences, log probabilities and penalties. Set a positive temperature for sampling. A token limit can interrupt generation. Check the finish reason before parsing the result.
 - Count prompt tokens with `POST /v1/chat/completions/count_tokens` or `POST /v1/messages/count_tokens`. Use the same messages and tools as the generation request.
 - Set `store` to `false` in a Responses request to skip in-memory retention. The broker forgets stored responses on restart.
@@ -144,6 +145,7 @@ Remove encryption before sending the PDF. LMD reads the text and renders an imag
 3. Set `exposeTools` to `true` to include tool definitions in authenticated chat requests or `false` to use only the MCP endpoints. Restart the broker.
 4. Send the token in the `Authorization: Bearer` header. Check `GET /v1/mcp/servers` and `GET /v1/mcp/tools` for the available tools.
 5. Review any tool call the model proposes. To execute it, send `tool_name` and an `arguments` object to `POST /v1/mcp/execute`. Use the exact `server__tool` identifier from the tool list.
+6. To continue a Chat Completions conversation, append the assistant message containing the call. Add a `tool` message with the result in `content` and the call’s `id` in `tool_call_id`. Send the updated messages with `tool_choice` set to `auto`.
 
 ## Load a GGUF model with vision
 
