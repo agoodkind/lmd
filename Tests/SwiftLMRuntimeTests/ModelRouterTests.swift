@@ -139,6 +139,45 @@ private final class MemoryModel: @unchecked Sendable {
   }
 }
 
+// MARK: - QueueClock
+
+private final class QueueClock: Sendable {
+  private struct Alarm: Sendable {
+    let deadline: ContinuousClock.Instant
+    let fire: @Sendable () -> Void
+  }
+
+  private struct State: Sendable {
+    var now = ContinuousClock.now
+    var alarms: [UUID: Alarm] = [:]
+  }
+
+  private let state = OSAllocatedUnfairLock(initialState: State())
+
+  var timing: ModelRouter.WaitClock {
+    ModelRouter.WaitClock(
+      now: { self.state.withLock { $0.now } },
+      waitForReclaim: { self.advance(by: $0) },
+      schedule: { deadline, fire in
+        let id = UUID()
+        self.state.withLock { $0.alarms[id] = Alarm(deadline: deadline, fire: fire) }
+        return { self.state.withLock { $0.alarms[id] = nil } }
+      })
+  }
+
+  @discardableResult
+  func advance(by interval: Duration) -> Int {
+    let ready = state.withLock { current in
+      current.now = current.now.advanced(by: interval)
+      let due = current.alarms.filter { $0.value.deadline <= current.now }
+      for id in due.keys { current.alarms[id] = nil }
+      return due
+    }
+    for alarm in ready.values { alarm.fire() }
+    return ready.count
+  }
+}
+
 final class ModelRouterTests: XCTestCase {
   private let gb: Int64 = 1_073_741_824
 
@@ -546,7 +585,7 @@ final class ModelRouterTests: XCTestCase {
     // evicted.
     _ = try await router.routeAndBegin(desc("A", 40))
     do {
-      _ = try await router.routeAndBegin(desc("B", 30))
+      _ = try await expiredRoute(router, model: desc("B", 30)).get()
       fail("expected insufficientHeadroom")
     } catch let err as ModelRouter.RouteError {
       guard case .insufficientHeadroom = err else {
@@ -585,7 +624,7 @@ final class ModelRouterTests: XCTestCase {
     let memory = MemoryModel(totalGB: 20)
     let (router, _) = makeRouter(reserveGB: 0, model: memory)
     do {
-      _ = try await router.routeAndBegin(desc("Huge", 50))
+      _ = try await expiredRoute(router, model: desc("Huge", 50)).get()
       fail("expected error")
     } catch let err as ModelRouter.RouteError {
       if case .insufficientHeadroom = err {
@@ -775,8 +814,7 @@ final class ModelRouterTests: XCTestCase {
     let (router, created) = makePreemptRouter(
       totalGB: 80, preemptCooldownMillis: 60_000, events: events)
 
-    // The embedding stays busy: no embeddingRequestDone call releases it, so the
-    // drain window elapses and the chat load force-evicts it.
+    await router.setWaitClock(QueueClock().timing)
     _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
     _ = try await router.routeAndBegin(desc("chat", 50))
 
@@ -797,14 +835,26 @@ final class ModelRouterTests: XCTestCase {
 
     let chatModel = desc("chat", 50)
     _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
-    async let chat = router.routeAndBegin(chatModel)
-    // Let the chat load mark the embedding as draining, then complete the
-    // embedding's in-flight request so it is reclaimed cleanly during the window.
-    for _ in 0..<50 {
-      await Task.yield()
+    let draining = OSAllocatedUnfairLock(initialState: false)
+    let gate = AsyncStream<Void>.makeStream()
+    var clock = QueueClock().timing
+    clock.waitForReclaim = { _ in
+      draining.withLock { $0 = true }
+      var iterator = gate.stream.makeAsyncIterator()
+      _ = await iterator.next()
+    }
+    await router.setWaitClock(clock)
+    let chat = Task { try await router.routeAndBegin(chatModel) }
+    defer {
+      gate.continuation.finish()
+      chat.cancel()
+    }
+    try await waitForQueueState("embedding draining", router: router) {
+      draining.withLock { $0 }
     }
     await router.embeddingRequestDone(modelID: "embed")
-    _ = try await chat
+    gate.continuation.finish()
+    _ = try await chat.value
 
     let snap = await router.snapshot()
     expect(snap.loaded.map(\.modelID)) == ["chat"]
@@ -819,13 +869,14 @@ final class ModelRouterTests: XCTestCase {
     let (router, _) = makePreemptRouter(totalGB: 80, preemptCooldownMillis: 60_000)
 
     _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
+    await router.setWaitClock(QueueClock().timing)
     _ = try await router.routeAndBegin(desc("chat", 50))  // preempts the busy embedding
 
     // Chat (50 GB) is resident on 80 GB, so reloading embed (40 GB) still needs
     // room the higher-priority chat holds; the cooldown refuses it.
     var refusedWithYielding = false
     do {
-      _ = try await router.routeEmbeddingAndBegin(embeddingDesc("embed", 40))
+      _ = try await expiredRoute(router, model: embeddingDesc("embed", 40), kind: .embedding).get()
       fail("expected modelYielding during the reload cooldown")
     } catch let err as ModelRouter.RouteError {
       if case .modelYielding = err {
@@ -846,7 +897,7 @@ final class ModelRouterTests: XCTestCase {
 
     var refusedWithHeadroom = false
     do {
-      _ = try await router.routeAndBegin(desc("B", 50))
+      _ = try await expiredRoute(router, model: desc("B", 50)).get()
       fail("expected insufficientHeadroom because the pinned model cannot be evicted")
     } catch let err as ModelRouter.RouteError {
       if case .insufficientHeadroom = err {
@@ -938,13 +989,33 @@ final class ModelRouterTests: XCTestCase {
     )
   }
 
+  private func waitForQueued(_ count: Int, router: ModelRouter) async throws {
+    try await waitForQueueState("\(count) queued requests", router: router) {
+      await router.weightStatus().queued == count
+    }
+  }
+
+  private func expiredRoute(
+    _ router: ModelRouter, model: ModelDescriptor, kind: SwiftLMTrace.BackendKind = .chat
+  ) async throws -> Result<ModelServer, Error> {
+    let clock = QueueClock()
+    await router.setWaitClock(clock.timing)
+    let request = Task { try await router.routeAndBegin(model, kind: kind) }
+    defer { request.cancel() }
+    try await waitForQueued(1, router: router)
+    let fired = clock.advance(by: .seconds(1))
+    expect(fired) == 1
+    try await waitForQueued(0, router: router)
+    return await request.result
+  }
+
   func testContendedLoadParksUntilMemoryFrees() async throws {
     let router = makeQueueRouter(totalGB: 80, requestWaitTimeoutMillis: 5_000)
     // A busy chat model holds 50 GB and nothing lower-priority can be evicted.
     _ = try await router.routeAndBegin(desc("A", 50))
     let bModel = desc("B", 50)
     async let second: ModelServer = router.routeAndBegin(bModel)
-    try await Task.sleep(nanoseconds: 30_000_000)
+    try await waitForQueued(1, router: router)
     var snap = await router.snapshot()
     expect(snap.loaded.map(\.modelID)) == ["A"]  // B is parked, not loaded
 
@@ -956,22 +1027,34 @@ final class ModelRouterTests: XCTestCase {
 
   func testHigherPriorityWaiterAdmittedFirstWhenRoomFrees() async throws {
     let router = makeQueueRouter(totalGB: 80, requestWaitTimeoutMillis: 300)
+    let clock = QueueClock()
+    await router.setWaitClock(clock.timing)
     // A busy 40 GB chat model blocks both waiters until it is unloaded.
     _ = try await router.routeAndBegin(desc("hog", 40))
     let embedModel = embeddingDesc("embed", 50)
     let vipModel = desc("vip", 50)
     async let embedTask: ModelServer = router.routeEmbeddingAndBegin(embedModel)
-    try await Task.sleep(nanoseconds: 30_000_000)
+    try await waitForQueued(1, router: router)
+    let early = clock.advance(by: .milliseconds(200))
+    expect(early) == 0
     async let vipTask: ModelServer = router.routeAndBegin(vipModel)
-    try await Task.sleep(nanoseconds: 30_000_000)
+    try await waitForQueued(2, router: router)
 
     // Freed room fits only one 50 GB load; the high-priority chat wins it.
     await router.unload(modelID: "hog")
+    try await waitForQueueState("chat loaded and embedding parked again", router: router) {
+      guard await router.weightStatus().queued == 1 else { return false }
+      return await router.snapshot().loaded.contains { $0.modelID == "vip" }
+    }
     _ = try await vipTask
     let snap = await router.snapshot()
     expect(snap.loaded.contains { $0.modelID == "vip" }) == true
     expect(snap.loaded.contains { $0.modelID == "embed" }) == false
 
+    // The retry must retain the original 300 ms budget.
+    let expired = clock.advance(by: .milliseconds(100))
+    expect(expired) == 1
+    try await waitForQueued(0, router: router)
     var embedTimedOut = false
     do {
       _ = try await embedTask
@@ -990,7 +1073,7 @@ final class ModelRouterTests: XCTestCase {
     let router = makeQueueRouter(totalGB: 20, requestWaitTimeoutMillis: 100)
     var timedOut = false
     do {
-      _ = try await router.routeAndBegin(desc("huge", 50))
+      _ = try await expiredRoute(router, model: desc("huge", 50)).get()
       fail("expected insufficientHeadroom after the wait budget expired")
     } catch let err as ModelRouter.RouteError {
       if case .insufficientHeadroom = err {
@@ -1026,7 +1109,7 @@ final class ModelRouterTests: XCTestCase {
           }
         })
     }
-    try await Task.sleep(nanoseconds: 50_000_000)
+    try await waitForQueued(parkedTasks.count, router: router)
 
     do {
       _ = try await router.routeAndBegin(desc("overflow", 50))
@@ -1239,7 +1322,7 @@ final class ModelRouterTests: XCTestCase {
     _ = try await router.routeAndBegin(model)  // holds the only slot
 
     async let second = router.routeAndBegin(model)
-    for _ in 0..<20 { await Task.yield() }
+    try await waitForQueued(1, router: router)
     var snapshot = await router.snapshot()
     expect(snapshot.loaded.first?.inFlightRequests) == 1
 
@@ -1266,7 +1349,7 @@ final class ModelRouterTests: XCTestCase {
     let model = desc("A", 10)
     _ = try await router.routeAndBegin(model)  // never released
 
-    let result = await Task { try await router.routeAndBegin(model) }.result
+    let result = try await expiredRoute(router, model: model)
     switch result {
     case .failure(let error as ModelRouter.RouteError):
       guard case .concurrencyLimitExceeded = error else {
@@ -1301,7 +1384,7 @@ final class ModelRouterTests: XCTestCase {
     let snapshot = await router.snapshot()
     expect(snapshot.loaded.first?.inFlightRequests) == 4
 
-    let result = await Task { try await router.routeAndBegin(model) }.result
+    let result = try await expiredRoute(router, model: model)
     switch result {
     case .failure(let error as ModelRouter.RouteError):
       guard case .concurrencyLimitExceeded = error else {
@@ -1320,7 +1403,7 @@ final class ModelRouterTests: XCTestCase {
     let model = desc("A", 10)
     _ = try await router.routeAndBegin(model)
     let second = Task { try await router.routeAndBegin(model) }
-    try await Task.sleep(nanoseconds: 50_000_000)  // let the second request queue
+    try await waitForQueued(1, router: router)
     await router.unload(modelID: model.id)
 
     let result = await second.result
@@ -1343,7 +1426,7 @@ final class ModelRouterTests: XCTestCase {
     let model = desc("A", 10)
     _ = try await router.routeAndBegin(model)
     let second = Task { try await router.routeAndBegin(model) }
-    try await Task.sleep(nanoseconds: 50_000_000)
+    try await waitForQueued(1, router: router)
     await router.applyPowerThrottle(.hard, haltReason: "low_power_mode")
 
     let result = await second.result
@@ -1366,7 +1449,7 @@ final class ModelRouterTests: XCTestCase {
     _ = try await router.routeAndBegin(desc("A", 50))
     let waitingModel = desc("B", 50)
     let second = Task { try await router.routeAndBegin(waitingModel) }
-    try await Task.sleep(nanoseconds: 30_000_000)
+    try await waitForQueued(1, router: router)
     await router.applyPowerThrottle(.hard, haltReason: "low_power_mode")
 
     let result = await second.result
@@ -1393,19 +1476,21 @@ final class ModelRouterTests: XCTestCase {
     let w0 = Task {
       try await acquireThenRecord(router: router, model: model, index: 0, order: order)
     }
-    try await Task.sleep(nanoseconds: 20_000_000)
+    try await waitForQueued(1, router: router)
     let w1 = Task {
       try await acquireThenRecord(router: router, model: model, index: 1, order: order)
     }
-    try await Task.sleep(nanoseconds: 20_000_000)
+    try await waitForQueued(2, router: router)
     let w2 = Task {
       try await acquireThenRecord(router: router, model: model, index: 2, order: order)
     }
-    try await Task.sleep(nanoseconds: 20_000_000)
+    try await waitForQueued(3, router: router)
 
-    for _ in 0..<3 {
+    for count in 1...3 {
       await router.requestDone(modelID: model.id)
-      try await Task.sleep(nanoseconds: 20_000_000)
+      try await waitForQueueState("chat waiter admitted", router: router) {
+        await order.values().count == count
+      }
     }
     let w0Result = await w0.result
     let w1Result = await w1.result

@@ -102,10 +102,10 @@ private enum LoadedDecision {
 // MARK: - QueueDeadline
 
 private final class QueueDeadline {
-  let expires: Date
+  let expires: ContinuousClock.Instant
   var firstWait: ContinuousClock.Instant?
 
-  init(expires: Date) {
+  init(expires: ContinuousClock.Instant) {
     self.expires = expires
   }
 }
@@ -179,9 +179,7 @@ public actor ModelRouter {
   /// Reads live system memory on demand. Injected so admission stays pure and
   /// testable.
   public let memoryProbe: MemoryProbe
-  /// How many times the post-eviction re-measure re-reads memory before giving
-  /// up, and how long it waits between reads. Production waits out the brief OS
-  /// page-reclaim lag; tests set both small so they do not actually sleep.
+  /// The router checks for reclaimed memory after each eviction.
   public let settleAttempts: Int
   public let settleIntervalNanos: UInt64
   /// How long a just-preempted model is refused a contended reload, so the
@@ -192,8 +190,6 @@ public actor ModelRouter {
 
   /// Nanoseconds per millisecond, for converting the injected millisecond knobs.
   private static let nanosecondsPerMillisecond: UInt64 = 1_000_000
-  /// Nanoseconds per second, for converting an elapsed-seconds interval.
-  private static let nanosecondsPerSecond: Double = 1_000_000_000
   /// Reserved waiter key for memory-admission waiters, distinct from any model id.
   private static let admissionWaiterKey = "\u{0}admission"
   /// Most admission waiters parked at once before new ones are refused immediately.
@@ -253,12 +249,13 @@ public actor ModelRouter {
 
   /// When each model was last preempted, used to gate contended reloads during
   /// the cooldown window.
-  private var preemptedAt: [String: Date] = [:]
+  private var preemptedAt: [String: ContinuousClock.Instant] = [:]
 
   /// The whole-request wait budget: how long a request may park for memory or a
   /// concurrency slot before the router gives up. Set from `init` and settable
   /// for tests.
   private var queueTimeoutNanos: UInt64
+  private var waitClock = WaitClock()
   private let priorityClock: @Sendable () -> ContinuousClock.Instant
 
   @preconcurrency
@@ -424,15 +421,15 @@ public actor ModelRouter {
     guard let stamp = preemptedAt[modelID] else {
       return
     }
-    let elapsedNanos = UInt64(max(0, Date().timeIntervalSince(stamp)) * Self.nanosecondsPerSecond)
-    if elapsedNanos >= preemptCooldownNanos {
+    let elapsed = stamp.duration(to: waitClock.now())
+    if elapsed >= .nanoseconds(preemptCooldownNanos) {
       preemptedAt[modelID] = nil
       return
     }
     let reading = memoryProbe()
     let deficit = headroomDeficit(reading: reading, needing: needing)
     if deficit > 0 {
-      let elapsedMillis = elapsedNanos / Self.nanosecondsPerMillisecond
+      let elapsedMillis = Int(elapsed / .milliseconds(1))
       log.notice(
         "router.reload_cooldown model=\(modelID, privacy: .public) elapsed_ms=\(elapsedMillis, privacy: .public)"
       )
@@ -451,7 +448,7 @@ public actor ModelRouter {
       if deficit == 0 {
         return reading
       }
-      try? await Task.sleep(nanoseconds: settleIntervalNanos)
+      await waitClock.waitForReclaim(.nanoseconds(settleIntervalNanos))
       reading = memoryProbe()
       attempt += 1
     }
@@ -660,8 +657,8 @@ public actor ModelRouter {
     defer { finishAdmission(model.id) }
     let effectiveLoadConfig = resolvedConfig(model.id, kind: kind, requested: loadConfig)
     let requestorPriority = effectiveLoadConfig.effectivePriority(for: loadConfigKind(kind))
-    let timeout = Double(queueTimeoutNanos) / Self.nanosecondsPerSecond
-    let deadline = QueueDeadline(expires: Date().addingTimeInterval(timeout))
+    let expiry = waitClock.now().advanced(by: .nanoseconds(queueTimeoutNanos))
+    let deadline = QueueDeadline(expires: expiry)
     BackendTrace.notice(
       phase: TracePhase.Router.routeBegin.rawValue,
       context: TraceContext(modelID: model.id, modelKind: kind, requestID: requestID),
@@ -694,7 +691,7 @@ public actor ModelRouter {
       } catch let error as RouteError where Self.isAdmissionFailure(error) {
         // Cannot be served right now but may be once memory frees: park in the
         // admission queue until woken or the request's deadline passes.
-        if Date() >= deadline.expires {
+        if waitClock.now() >= deadline.expires {
           throw error
         }
         switch try await waitForAdmission(priority: requestorPriority, until: deadline) {
@@ -1098,8 +1095,36 @@ public actor ModelRouter {
 
   // MARK: - Concurrency queue
 
-  /// Set the queue wait timeout. Intended for tests, which use a short value so
-  /// the timeout path does not stall the suite.
+  struct WaitClock: Sendable {
+    typealias Scheduler =
+      @Sendable (ContinuousClock.Instant, @escaping @Sendable () -> Void) -> () -> Void
+
+    var now: @Sendable () -> ContinuousClock.Instant = { .now }
+    var waitForReclaim: @Sendable (Duration) async -> Void = { interval in
+      _ = await wait(until: .now.advanced(by: interval))
+    }
+    var schedule: Scheduler = { deadline, fire in
+      let task = Task {
+        if await wait(until: deadline) { fire() }
+      }
+      return { task.cancel() }
+    }
+
+    private static func wait(until deadline: ContinuousClock.Instant) async -> Bool {
+      do {
+        try await ContinuousClock().sleep(until: deadline)
+        return !Task.isCancelled
+      } catch {
+        return false
+      }
+    }
+  }
+
+  func setWaitClock(_ clock: WaitClock) {
+    waitClock = clock
+  }
+
+  /// Set the wait budget for subsequent requests.
   public func setQueueTimeoutNanos(_ nanos: UInt64) {
     queueTimeoutNanos = nanos
   }
@@ -1113,17 +1138,14 @@ public actor ModelRouter {
   ) async throws -> WaitOutcome {
     try Task.checkCancellation()
     let waiterID = UUID()
-    let timeoutNanos = remainingNanos(until: deadline.expires)
     let retry = deadline.firstWait != nil
     let since = deadline.firstWait ?? priorityClock()
     deadline.firstWait = since
-    let expiry = DispatchSource.makeTimerSource(queue: .global())
-    expiry.schedule(deadline: .now() + .nanoseconds(Int(clamping: timeoutNanos)))
-    expiry.setEventHandler { [weak self] in
-      Task { await self?.expireConcurrencyWaiter(modelID: modelID, waiterID: waiterID) }
+    let cancelTimer = waitClock.schedule(deadline.expires) { [weak self] in
+      guard let self else { return }
+      Task { await self.expireConcurrencyWaiter(modelID: modelID, waiterID: waiterID) }
     }
-    expiry.resume()
-    defer { expiry.cancel() }
+    defer { cancelTimer() }
     let outcome = await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
         let waiter = ConcurrencyWaiter(
@@ -1194,11 +1216,6 @@ public actor ModelRouter {
   }
 
   // MARK: - Admission queue
-
-  /// Remaining nanoseconds until `deadline`, clamped at zero.
-  private func remainingNanos(until deadline: Date) -> UInt64 {
-    UInt64(max(0, deadline.timeIntervalSinceNow) * Self.nanosecondsPerSecond)
-  }
 
   /// Park a load that cannot be admitted yet until memory frees or the request's
   /// deadline passes. Returns a typed outcome so the caller can propagate a
@@ -1416,7 +1433,7 @@ public actor ModelRouter {
       event = .modelEvicted(modelID: modelID, kind: entry.kind)
       tracePhase = TracePhase.Router.modelEvicted.rawValue
     case .preempted:
-      preemptedAt[modelID] = Date()
+      preemptedAt[modelID] = waitClock.now()
       reason = "preempted"
       event = .modelPreempted(modelID: modelID, kind: entry.kind)
       tracePhase = TracePhase.Router.modelEvicted.rawValue
