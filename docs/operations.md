@@ -70,7 +70,9 @@ Set `logprobs` to `true` on a Chat Completions request to receive the chosen tok
 
 Set both `stream` and `return_progress` to `true` to receive `prompt_progress` before the first output token. Check `processed` against `total`. The processed count includes `cache`, the number of tokens the model reused. The `time_ms` field measures elapsed prompt processing time. Messages sends progress in `ping` events. Responses uses `response.in_progress`.
 
-Chat Completions and Completions also report `generation_progress.generated` when SwiftLM provides a cumulative count. Use `GET /status` to inspect the age and phase of active requests. A request only reports token counts that the model host has supplied.
+Chat Completions and Completions also report `generation_progress.generated` when SwiftLM provides a cumulative count. Inspect `active_requests` in `GET /status` for request age, phase and token counts. A connection notice alone does not end the `prefill` phase. The first output or a positive generation count changes the phase to `streaming`.
+
+Check `cache_mode` for the attention cache policy after the broker selects a chat host. A request’s `kv_bits` overrides the profile and model defaults. For `turboquant`, `turbo_kv_bits` reports the selected precision even before a prompt qualifies for compression. The broker omits the policy when it cannot determine it.
 
 For Chat Completions and text completions, set `stream_options.include_usage` to `true` to receive final token counts. Messages reports new input in `input_tokens` and reused input in `cache_read_input_tokens`. Responses includes both in `input_tokens` and reports reuse in `input_tokens_details.cached_tokens`.
 
@@ -122,7 +124,7 @@ On first use, LMD creates `reasoning.key` in the current account’s LMD Applica
 
 Set `priority` to `foreground`, `normal` or `background` on a Chat Completions, Completions, Messages or Responses request. The broker defaults to `normal`. When requests compete for a model slot, the broker selects the highest priority first. After ten seconds without progress, a waiting request gets foreground priority. The broker breaks ties by arrival time.
 
-Run `lmd load "$MODEL" --parallel 1 --preemption` to let a higher-priority request interrupt generation. Within a batch, SwiftLM can pause between prompt chunks, tokens or speculative verification rounds. Outside a batch, it can pause ordinary text decoding between tokens and constrained decoding between grammar decisions. It retains the cache and sampling state for up to two suspended requests. The original deadline still applies. Progress resets the ten-second wait.
+Run `lmd load "$MODEL" --parallel 1 --preemption` to let a higher-priority request interrupt generation. SwiftLM can pause ordinary text generation between prompt chunks or output tokens. Batches can also pause between speculative verification rounds. Constrained decoding can pause between grammar decisions. SwiftLM retains the cache and sampling state for up to two suspended requests. The original deadline still applies. Progress resets the ten-second wait.
 
 The broker reserves additional cache memory for suspended requests. Set `--context-length` if the checkpoint omits its context window. Omit preemption for Core ML prefill, TurboQuant and multi-token prediction (MTP).
 
@@ -200,6 +202,8 @@ Use `--kv-bits 4` or `--kv-bits 8` for affine attention caches during ordinary t
 For ordinary text generation, use `--turbo-kv` for three bits or select 2, 2.5, 3, 3.5, 4, 6 or 8 with `--turbo-kv-bits`. SwiftLM compresses eligible cache layers after 8,192 tokens. Fractional widths use the lower bit count for keys and the higher count for values. Boundary layers use eight-bit affine quantization. Omit the context cap, speculation and Core ML prefill. For a model with a vision projector, also select `--language-only`. Omit TurboQuant for Qwen4 models that require uncompressed indexer history.
 
 Run `lmd load "$MODEL" --dflash2 --parallel 2` to let two requests share draft generation and target verification. Set `--prefill-size` to control how many prompt tokens each request processes per step. The `usage.dflash` object in each chat response reports how many draft tokens the target accepted and how long verification took.
+
+For Qwen3.5 vision models in safetensors format, set `--context-length` to reserve image space across the full context. For ordinary decoding without a context limit, LMD uses the processor’s default budget for one image and marks the estimate as a lower bound. LMD counts shared weights once and estimates the combined image grid for each slot. `allocator_padding_bytes` reports how much the Metal weight allocations exceed the catalog size.
 
 GGUF estimates include decoded weights, Metal buffer padding, per-slot attention caches and temporary workspace. A lower bound can exclude temporary allocations during loading or inference. The broker keeps the last measured peak for each chat model until it restarts. With matching weight sizes, context length and chat options, `reservation_bytes` uses the larger of the estimate and that peak. `--memory-limit-mb` sets the MLX reclamation threshold during loading and inference. Memory use can exceed that value.
 

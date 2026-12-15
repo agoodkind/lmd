@@ -410,13 +410,13 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Historical peak-based reservation adjustments | **WIP** |
 | Per-model memory reclamation thresholds | **WIP** |
 | Foreground, normal and background request priorities | **WIP** |
-| Active generation suspension and resumption | **WIP** |
+| Prompt and generation suspension and resumption | **WIP** |
 | Memory reservations for suspended requests | **WIP** |
 | Preservation of sampling and attention state during suspension | **WIP** |
 | Priority promotion after ten seconds without progress | **WIP** |
 | Request deadlines | **WIP** |
 | Cancellation during loading, prefill, generation and suspension | **WIP** |
-| Per-request phase and progress inspection | **WIP** |
+| Per-request phase, progress and cache policy inspection | **WIP** |
 
 ## 12. Power and thermal management
 
@@ -541,7 +541,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | `lmd status` | Inspect loaded models and memory | Merged |
 | `lmd load` | Load or estimate a model | Merged |
 | `lmd load --adapter` | Apply a local LoRA adapter during loading | **WIP** |
-| `lmd load --preemption` | Allow higher-priority requests to interrupt batched, ordinary or constrained decoding | **WIP** |
+| `lmd load --preemption` | Allow higher-priority requests to interrupt prompt processing and generation | **WIP** |
 | `lmd load --spec-prefill` | Select long prompt chunks with a separate scoring model | **WIP** |
 | `lmd load --stream-experts` | Read selected Qwen4 expert weights from SSD | **WIP** |
 | `lmd unload` | Unload models | Merged |

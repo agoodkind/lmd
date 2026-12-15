@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `125c9c4` verified the cached archives and reproduced the prepared dependency sources and tests in 7.23 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `6766f4c` verified the cached archives and reproduced the prepared dependency sources and tests in 7.38 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -12,11 +12,13 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 The preparation script checked each intermediate source tree. Removing a generated package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-SwiftLM passed 541 selected tests with patches through `0067` and MLX Swift LM patches through `0066`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0064`, MLX Swift LM passed 17 XCTest cases and 18 Swift Testing cases for generation, cancellation and speculative decoding. The earlier sparse prefill and draft run through `0063` passed 25 XCTest cases and 18 Swift Testing cases. With patch `0066`, MLX Swift LM passed 18 XCTest cases and 19 Swift Testing cases covering token handling, guided generation, model replacement and cancellation.
+SwiftLM passed 544 selected tests with patches through `0068` and MLX Swift LM patches through `0067`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0067`, MLX Swift LM passed 29 XCTest cases and 42 Swift Testing cases. The tests covered sampled prompt processing across chunk boundaries, model replacement and cancellation.
 
-At `125c9c4`, LMD passed 830 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker at the same revision. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+At `6766f4c`, LMD passed 859 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
-On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. The local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels. Its unchanged repeat finished in 0.87 seconds without recompiling. The full hybrid build still needs verification on this revision.
+On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. Local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. The final Debug build with tests took 129.62 seconds, including 44.81 seconds of SwiftPM compilation. The unchanged repeat skipped compilation in 0.91 seconds. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode 27.3 reported a CoreDevice plug-in error and an outdated CoreSimulator installation. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels on an unchanged repeat in 0.87 seconds. The full hybrid build still needs verification.
+
+The isolated `Interactive` broker used Darwin to inspect orphaned helpers and native macOS APIs to sample battery and memory. The sampler appended six records in 82 seconds with all 29 fields. Battery power changed from 6.49 to 4.80 watts, and page-in counts increased across all six samples. One sample reported zeros for the separate macmon readings. The terminal tests verified window resizing and restoration after SIGTERM.
 
 The local Release smoke run at `75e3a04` took 259.64 seconds, including 171.29 seconds for SwiftPM compilation. The run reused SwiftLM, the Debug Metal bundle and all seven NAX libraries. The unchanged repeat skipped compilation and passed in 2.47 seconds. Switching back to Debug rebuilt the selected configuration and passed smoke in 115.93 seconds. Release video smoke received a nonempty response from Qwen3.5 0.8B Q4_K_M with a Q8_0 projector. The [runner 5 build](https://github.com/agoodkind/lmd/actions/runs/49072789425/job/150950294597) at `81f7358` took 279 seconds for its Release step with populated caches. The local smoke timings include different work on different hardware.
 
@@ -104,6 +106,18 @@ The broker paired the 8-bit Qwen3.5 0.8B target with a prediction head from the 
 A 32 × 32 blue frame and a prompt asking for objects of the same color used 102 input tokens. With a 1,024-token context, greedy decoding and seed 13, ordinary decoding and MTP produced the same 32-token reply in buffered and streaming requests. The reply identified blue. At `df3a7b1`, MTP accepted 14 of 16 proposals per request. MLX peaked at 1,477,345,464 bytes against a reservation of 1,626,026,138 bytes. SwiftLM rejected unreadable image data and refused the valid image after a text-only reload.
 
 A synthetic SwiftLM test kept the prompt tokens fixed and reversed the sign of the image input. Each image produced a different seven-token sequence. MTP matched ordinary decoding and accepted three proposals for each image.
+
+At `6766f4c`, the broker also processed a red image and a blue image together in both orders. With a 1,024-token context, 512-token prompt chunks and seed 13, all eight buffered and streaming requests identified both colors in order. Each used 169 prompt tokens and three output tokens. MTP accepted four of eight proposals. SwiftLM reported a port conflict during the first load. The retry used a new port.
+
+LMD counts Metal allocation rounding for the fused recurrent projections once per model and the image workspace once per slot. Each row reports the highest MLX allocation for that load. The percentage compares the reservation minus the peak with the peak.
+
+| Load | Reservation (bytes) | Peak (bytes) | Margin |
+| --- | ---: | ---: | ---: |
+| Ordinary, before correction | 1,464,772,055 | 1,525,278,240 | -3.97% |
+| Ordinary, after correction | 1,540,526,784 | 1,525,275,496 | 1.00% |
+| MTP, after correction | 1,674,517,891 | 1,624,555,603 | 3.08% |
+
+A separate request loaded the model automatically without a context limit. The broker reserved 1,553,633,984 bytes and MLX peaked at 1,514,031,417 bytes. The estimate uses the processor’s default 1,280-token image budget. It remains a lower bound for longer prompts.
 
 ### Full-context draft comparison
 
@@ -470,7 +484,7 @@ The isolated broker repeated the ASCII fixture test with log probabilities, a 51
 
 A separate client disconnected the background stream after receiving the first foreground text. The foreground reply and a subsequent background request each matched all 448 reference tokens and usage counts. The broker reported two active requests before cancellation and zero after the retry.
 
-Two longer runs with the isolated launchd job’s `Background` setting stopped making progress. The 30-minute run stalled after 61 replies. A 90-second retry stalled after 223 replies. SwiftLM accepted new TCP connections but did not return HTTP responses on either run. During the second stall, the broker reported one foreground request at 312 tokens, another in prefill and two lower priorities at 18 tokens each. SwiftLM also stopped answering the static model listing, which does not use a generation permit.
+Before the launchd templates switched to `Interactive`, two longer runs with the isolated launchd job’s `Background` setting stopped making progress. The 30-minute run stalled after 61 replies. A 90-second retry stalled after 223 replies. SwiftLM accepted new TCP connections but did not return HTTP responses on either run. During the second stall, the broker reported one foreground request at 312 tokens, another in prefill and two lower priorities at 18 tokens each. SwiftLM also stopped answering the static model listing, which does not use a generation permit.
 
 With only the temporary test job’s process type set to `Interactive`, a two-minute run verified 964 replies. The longest progress gaps were 10,001.2 ms for normal priority and 10,000.5 ms for background priority. This run does not identify the cause of the stalls.
 
@@ -484,11 +498,37 @@ At `125c9c4`, the temporary `Interactive` job completed 30 minutes with the same
 
 For the 14,411 foreground requests that started and finished during contention, median latency was 245 milliseconds and p95 was 272 milliseconds. Median chip power was 33.4 W and the highest sampled GPU temperature was 88.6 °C. The process reported a peak footprint of 170,476,312 bytes. One of 58 samples detected concurrent production inference on the same Mac. The workload and launchd process type differ from the earlier batched run.
 
+### Suspension during prompt processing
+
+With SwiftLM patch `0068`, ordinary text requests can pause between prompt chunks. The isolated `Interactive` broker used one slot, a 512-token context and two tokens per chunk. Chat Completions requested log probabilities to exercise ordinary generation. Foreground decoding began after the background request processed 12 of 459 prompt tokens. In a second trial the client canceled the background stream at 16 prompt tokens. The resumed request and the retry each matched all 24 reference token IDs and usage counts.
+
+At `0c3f91d`, Chat Completions and Completions reported the selected cache policy during prompt processing and streaming. The tests covered affine 4-bit, a request override to 8-bit, INT8 and TurboQuant at 2.5 bits. The short TurboQuant request checked policy selection before the compression threshold.
+
+Two foreground clients then submitted short prompts for 65 seconds. The normal and background clients had processed 8 and 10 tokens of their respective 459-token prompts when contention began. All four clients requested 32 output tokens with log probabilities. All 3,288 replies matched their uninterrupted prompt progress, token IDs and usage. The table counts tokens only during contention and includes replies that finished within the next 967.4 milliseconds.
+
+| Priority | Verified replies | Prompt tokens | Output tokens | Longest gap between progress events (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Foreground | 3,286 | 75,532 | 105,113 | 126.1 |
+| Normal | 1 | 12 | 0 | 10,001.1 |
+| Background | 1 | 12 | 0 | 10,004.5 |
+
+The lower priorities each processed six more prompt chunks before foreground submissions stopped. Neither emitted text during contention. For the 3,283 foreground requests that started and finished within the interval, median completion latency was 35 milliseconds and p95 was 48 milliseconds.
+
+With 128-token chunks, the normal and background requests had both processed 448 of 459 tokens when the 65-second interval began. All 5,006 replies matched their references. The first normal request produced text 14.1 seconds after submission and finished during contention. The background request produced text after 20.0 seconds. The final requests finished within another 42.7 milliseconds after foreground submissions stopped.
+
+| Priority | Verified replies | Prompt tokens | Output tokens | Longest gap between progress events (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Foreground | 5,003 | 115,023 | 160,036 | 63.1 |
+| Normal | 2 | 11 | 32 | 10,002.3 |
+| Background | 1 | 11 | 6 | 10,003.5 |
+
+The 5,000 foreground requests that started and finished during this interval had a median completion latency of 24 milliseconds and a p95 of 30 milliseconds. The initial prompt positions differed between the two runs.
+
 ### Constrained generation
 
 The guided decoder releases model access before it waits for its next token. It retains the grammar, cache, sampler and final row of scores. After a wait, the decoder rejects a replacement model before sampling or reusing the original cache. Tests at `8863c19` covered resumption with buffered and streamed output and cancellation during a buffered response.
 
-At `125c9c4`, the isolated broker used one generation slot and the default `Background` job. The background request had to generate 448 copies of the letter B. After the first background text arrived, a foreground request generated 16 copies of the letter A. The foreground response finished 42.1 milliseconds after the first background text. The background response finished 805.0 milliseconds after that first text. Both outputs and usage counts matched their uninterrupted references.
+At `125c9c4`, the isolated broker used one generation slot and a `Background` job. The background request had to generate 448 copies of the letter B. After the first background text arrived, a foreground request generated 16 copies of the letter A. The foreground response finished 42.1 milliseconds after the first background text. The background response finished 805.0 milliseconds after that first text. Both outputs and usage counts matched their uninterrupted references.
 
 ### Local TCP Ring
 
@@ -532,9 +572,9 @@ The Swift factories select implementations by model type. A registration establi
 
 | Area | Next verification or change |
 | --- | --- |
-| Decoding | Test trained DFlash on more prompts, verify multiple images with prediction heads and measure rollback costs. |
+| Decoding | Test trained DFlash on more prompts and measure rollback costs. |
 | Storage | Compare more prompts across cache formats. Measure sustained disk use after eviction and under memory pressure. |
-| Scheduling | Verify suspension during prompt preparation and resolve the stalls in longer runs under the default launchd job. |
+| Scheduling | Both launchd templates use `Interactive` at `7b3d90c`. Verify sustained contention with trained models and longer prompts. |
 | Media | Verify overlapping speakers and sustained cancellation. |
 | Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
 
