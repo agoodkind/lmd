@@ -1,0 +1,84 @@
+diff --git a/Libraries/MLXVLM/Models/Inkling2.swift b/Libraries/MLXVLM/Models/Inkling2.swift
+--- a/Libraries/MLXVLM/Models/Inkling2.swift
++++ b/Libraries/MLXVLM/Models/Inkling2.swift
+@@ -2100,14 +2100,9 @@
+     /// Converts Thinking Machines' layout, strips the `model.` scope and sets each expert layer to
+     /// its checkpoint's quantization.
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        var checkpoint = try Inkling2Checkpoint.convertingOriginalLayout(checkpoint)
+-        var weights = [String: MLXArray](minimumCapacity: checkpoint.weights.count)
+-        for (key, value) in checkpoint.weights {
+-            var key = key
+-            if key.hasPrefix("model.") { key = String(key.dropFirst("model.".count)) }
+-            weights[key] = value
+-        }
+-
++        let checkpoint = try Inkling2Checkpoint.convertingOriginalLayout(checkpoint)
++            .mapNames(using: .init([.replacePrefix("model", with: "")]))
++        let weights = checkpoint.weights
+         let text = config.textConfiguration
+         for layer in 0 ..< text.hiddenLayers {
+             let path = "language_model.layers.\(layer).mlp.experts"
+@@ -2125,7 +2120,6 @@
+                     modules: ModuleChildren(values: ["experts": .value(experts)]), verify: .none)
+             }
+         }
+-        checkpoint.weights = weights
+         return checkpoint
+     }
+ }
+diff --git a/Tests/MLXLMTests/Inkling2Tests.swift b/Tests/MLXLMTests/Inkling2Tests.swift
+--- a/Tests/MLXLMTests/Inkling2Tests.swift
++++ b/Tests/MLXLMTests/Inkling2Tests.swift
+@@ -1543,6 +1543,51 @@
+         }
+     }
+
++    @Test("Inkling 2 loads mixed precision attention under the model prefix")
++    func mixedPrecisionAttention() throws {
++        let config = try JSONDecoder().decode(
++            Inkling2Configuration.self, from: Data(Inkling2ModelTests.tinyJSON.utf8))
++        let source = Inkling2(config)
++        let path = "language_model.layers.0.self_attn"
++        quantize(model: source) { layer, _ in
++            switch layer {
++            case "\(path).q_proj": return (64, 6, .affine)
++            case "\(path).k_proj": return (64, 8, .affine)
++            case "\(path).v_proj": return (64, 4, .affine)
++            default: return nil
++            }
++        }
++        let weights = Dictionary(
++            uniqueKeysWithValues: source.parameters().flattened().map { ("model.\($0)", $1) })
++        let settings = BaseConfiguration.PerLayerQuantization(
++            quantization: .init(groupSize: 64, bits: 4),
++            perLayerQuantization: [
++                "model.\(path).q_proj": .quantize(.init(groupSize: 64, bits: 6)),
++                "model.\(path).k_proj": .quantize(.init(groupSize: 64, bits: 8)),
++            ])
++        let model = Inkling2(config)
++        let checkpoint = try model.prepareCheckpoint(
++            ModelCheckpoint(weights: weights, perLayerQuantization: settings))
++        try applyCheckpoint(checkpoint, to: model)
++        let modules = Dictionary(uniqueKeysWithValues: model.namedModules())
++        #expect((modules["\(path).q_proj"] as? QuantizedLinear)?.bits == 6)
++        #expect((modules["\(path).k_proj"] as? QuantizedLinear)?.bits == 8)
++        #expect((modules["\(path).v_proj"] as? QuantizedLinear)?.bits == 4)
++    }
++
++    @Test("Inkling 2 rejects duplicate tensors after removing the model prefix")
++    func duplicateTensors() throws {
++        let config = try JSONDecoder().decode(
++            Inkling2Configuration.self, from: Data(Inkling2ModelTests.tinyJSON.utf8))
++        let checkpoint = ModelCheckpoint(weights: [
++            "model.language_model.norm.weight": MLXArray(1),
++            "language_model.norm.weight": MLXArray(2),
++        ])
++        #expect(throws: ModelCheckpoint.MappingError.self) {
++            try Inkling2(config).prepareCheckpoint(checkpoint)
++        }
++    }
++
+     @Test("The drafter folds the head of Thinking Machines' layout")
+     func drafterReadsOriginalHead() throws {
+         let configuration = try JSONDecoder().decode(
