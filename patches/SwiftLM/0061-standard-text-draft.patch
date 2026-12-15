@@ -1,0 +1,136 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index f8b649d..f62e6e9 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1885,7 +1885,9 @@ struct MLXServer: AsyncParsableCommand {
+                     let bodyData = try await collectBody(request)
+                     return try await handleTextCompletion(
+                         request: request, bodyData: bodyData, config: config, container: container, semaphore: semaphore, stats: stats,
+-                        promptCache: promptCache, batcher: batcher, coreMLPrefill: coreMLPrefill, channel: context.channel
++                        promptCache: promptCache, batcher: batcher, speculativeBatcher: speculativeBatcher,
++                        coreMLPrefill: coreMLPrefill, draftModelRef: draftModelRef,
++                        numDraftTokens: numDraftTokensConfig, channel: context.channel
+                     )
+                 }
+             } catch {
+@@ -6277,7 +6279,10 @@ func handleTextCompletion(
+     stats: ServerStats,
+     promptCache: PromptCache = PromptCache(),
+     batcher: ContinuousBatcher? = nil,
++    speculativeBatcher: SpeculativeBatcher? = nil,
+     coreMLPrefill: CoreMLPrefill? = nil,
++    draftModelRef: DraftModelRef? = nil,
++    numDraftTokens: Int = 4,
+     channel: (any Channel)? = nil
+ ) async throws -> Response {
+     if config.deepseekOCR {
+@@ -6299,7 +6304,8 @@ func handleTextCompletion(
+             throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for active disk KV storage.")
+         }
+         preparation = try await config.sparse?.reservePreparation()
+-        try await compReq.validateNormalizedGreedy(config: config, container: container)
++        try await compReq.validateNormalizedGreedy(
++            config: config, container: container, speculative: draftModelRef != nil || speculativeBatcher != nil)
+         suppressed = try await compReq.suppression(in: container)
+         try await validateKVCompression(compReq.kvBits, container: container, contextLength: config.flint ? nil : config.ctxSize)
+     } catch let error as DecodingError {
+@@ -6374,15 +6380,23 @@ func handleTextCompletion(
+     let tokens = lmInput.text.tokens.asArray(Int.self)
+     let startGeneration: () async throws -> PreparedGeneration = {
+         defer { preparation?.release() }
+-        if config.activeDisk == nil, let batcher, !params.usesHistoryPenalty, params.kvBits == nil, !emitPrefillProgress,
+-           let stream = try await batcher.generate(
+-                tokens: tokens, input: lmInput, limit: tokenLimit, parameters: params,
+-                slot: slot, scope: cacheScope) {
+-            return (stream, nil)
++        if config.activeDisk == nil, !params.usesHistoryPenalty, params.kvBits == nil, !emitPrefillProgress {
++            if let speculativeBatcher,
++               let stream = try await speculativeBatcher.generate(
++                    tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
++                return (stream, nil)
++            }
++            if draftModelRef == nil, let batcher,
++               let stream = try await batcher.generate(
++                    tokens: tokens, input: lmInput, limit: tokenLimit, parameters: params,
++                    slot: slot, scope: cacheScope) {
++                return (stream, nil)
++            }
+         }
+         return try await cachedGeneration(
+             container: container, config: config, params: params, lmInput: lmInput, promptTokens: tokens,
+-            promptCache: promptCache, cacheScope: cacheScope, slot: slot, coreMLPrefill: coreMLPrefill)
++            promptCache: promptCache, cacheScope: cacheScope, slot: slot, coreMLPrefill: coreMLPrefill,
++            draftModelRef: draftModelRef, numDraftTokens: numDraftTokens)
+     }
+
+     if isStream {
+diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+index 0566d73..23e593b 100644
+--- a/tests/SwiftLMTests/ChatToolForwardingTests.swift
++++ b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+@@ -304,6 +304,65 @@ final class ChatToolForwardingTests: XCTestCase {
+         XCTAssertEqual(timings["draft_n_accepted"] as? Int, 3)
+     }
+
++    func testTextCompletionsCountStandardDraftsThroughClientAndModelStops() async throws {
++        struct Event: Decodable {
++            struct Choice: Decodable {
++                let text: String
++                let finish_reason: String?
++            }
++            let choices: [Choice]
++            let timings: [String: Double]?
++        }
++        let target = makeContainer(output: "ABC!", format: .qwen35)
++        let draft = await makeContainer(output: "ABC!", format: .qwen35).extractDraftModel()
++        let cache = PromptCache()
++        for stream in [false, true] {
++            let request = Request(
++                head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/completions"),
++                body: .init(buffer: ByteBuffer()))
++            let stop = stream ? "" : #","stop":["!"]"#
++            let data = Data(#"{"prompt":"test","max_tokens":8,"stream":\#(stream)\#(stop)}"#.utf8)
++            let response = try await handleTextCompletion(
++                request: request, bodyData: data, config: config, container: target,
++                semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: cache,
++                draftModelRef: draft, numDraftTokens: 2)
++            XCTAssertEqual(response.status, .ok)
++            let sink = BodySink()
++            try await response.body.write(CollectingWriter(sink: sink))
++            let decoder = JSONDecoder()
++            let events: [Event]
++            if stream {
++                let lines = String(decoding: sink.data, as: UTF8.self).split(whereSeparator: \.isNewline)
++                XCTAssertEqual(lines.last, "data: [DONE]")
++                events = try lines.filter { $0.hasPrefix("data: {") }.map {
++                    try decoder.decode(Event.self, from: Data($0.dropFirst(6).utf8))
++                }
++            } else {
++                events = [try decoder.decode(Event.self, from: sink.data)]
++            }
++            XCTAssertEqual(events.flatMap(\.choices).map(\.text).joined(), stream ? "ABC!" : "ABC")
++            XCTAssertEqual(events.last?.choices.first?.finish_reason, "stop")
++            // The target accepts A and B, adds C, then verifies ! and EOS.
++            let timings = try XCTUnwrap(events.last?.timings)
++            XCTAssertEqual(timings["predicted_n"], 4)
++            XCTAssertEqual(timings["draft_n"], 4)
++            XCTAssertEqual(timings["draft_n_accepted"], 3)
++        }
++    }
++
++    func testTextCompletionsRejectNormalizedGreedyWithAStandardDraft() async throws {
++        let target = makeContainer(output: "A", format: .qwen35)
++        let draft = await makeContainer(output: "A", format: .qwen35).extractDraftModel()
++        let request = Request(
++            head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/completions"),
++            body: .init(buffer: ByteBuffer()))
++        let response = try await handleTextCompletion(
++            request: request, bodyData: Data(#"{"prompt":"test","normalize_greedy":true}"#.utf8),
++            config: config, container: target, semaphore: AsyncSemaphore(limit: 1),
++            stats: ServerStats(), draftModelRef: draft)
++        XCTAssertEqual(response.status, .badRequest)
++    }
++
+     func testFlintPreservesTemplateHistoryAndParsesFramedToolArguments() async throws {
+         let command = try MLXServer.parse(["--model", "tiny"])
+         let config = await command.serverConfig(loadedAsVision: false, mtpDrafter: nil, modelType: "flint")
