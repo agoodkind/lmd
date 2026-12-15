@@ -691,11 +691,9 @@ struct SwiftLMD {
     let hostBinaryPath = resolveSiblingBinaryPath("lmd-model-host")
     slog("host binary: \(hostBinaryPath)")
 
-    // Reap model subprocesses orphaned by a previous broker that crashed or was
-    // killed without draining its helpers. They reparent to launchd (ppid==1)
-    // and hold GB. A live broker's own helpers have this broker as parent, so
-    // ppid==1 never matches them.
-    if !config.disableXPC { reapOrphanedModelProcesses() }
+    if !config.disableXPC {
+      reapOrphanedModelProcesses(executables: [binary, hostBinaryPath])
+    }
 
     // Shared spawn collaborators. Created here so the embedding spawner closure
     // can capture them before `BrokerState` exists, then injected into the
@@ -844,7 +842,7 @@ struct SwiftLMD {
     let xpcListener: XPCListener?
     if config.disableXPC {
       xpcListener = nil
-      log.info("xpc.disabled reason=environment")
+      log.info("xpc.disabled reason=configuration")
     } else {
       do {
         xpcListener = try startXPCControl(state: state)
@@ -865,7 +863,7 @@ struct SwiftLMD {
     let hostListener: XPCListener?
     if config.disableXPC {
       hostListener = nil
-      log.info("host.disabled reason=environment")
+      log.info("host.disabled reason=configuration")
     } else {
       do {
         hostListener = try startHostListener(pending: state.pendingSpawns)
@@ -986,8 +984,12 @@ private struct BrokerRestartMiddleware: RouterMiddleware {
 
 // MARK: - Orphan reaper
 
-func reapOrphanedModelProcesses() {
+func reapOrphanedModelProcesses(executables: [String]) {
+  let paths = Set(executables.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
   OrphanedModelProcesses.visitAll { pid, path in
+    guard paths.contains(path), let child = ChildProcessIdentity(pid, parent: 1),
+      child.orphanedModelName(executables: paths) != nil
+    else { return }
     guard kill(pid, SIGKILL) == 0 else {
       let code = errno
       if code != ESRCH {

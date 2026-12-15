@@ -25,7 +25,7 @@ final class ClusterCoordinator: ClusterConnection {
   private let channel: ClusterPipe
   private let queue = DispatchQueue(label: "io.goodkind.lmd.cluster.coordinator")
   private let exited = DispatchGroup()
-  private let workers = Mutex<[Worker]>([])
+  private let workers = Mutex<[ChildProcessIdentity]>([])
   private let closed = Mutex(false)
 
   init(model: String, options: ClusterLoadOptions, contextLength: Int?) {
@@ -73,7 +73,9 @@ final class ClusterCoordinator: ClusterConnection {
       let readinessSeconds = 300
       let line = try channel.readLine(deadline: ContinuousClock.now + .seconds(readinessSeconds))
       let ready = try JSONDecoder().decode(ClusterReady.self, from: line)
-      let identities = ready.workerPIDs.compactMap { Worker($0, parent: process.processIdentifier) }
+      let identities = ready.workerPIDs.compactMap { pid in
+        ChildProcessIdentity(pid, parent: process.processIdentifier)
+      }
       guard !identities.isEmpty, identities.count == ready.workerPIDs.count,
         Set(ready.workerPIDs).count == identities.count, process.isRunning
       else { throw ClusterHostError("The coordinator did not report live cluster workers.") }
@@ -172,7 +174,7 @@ final class ClusterCoordinator: ClusterConnection {
     defer { signposter.endInterval("cluster.stop", interval) }
     var ranks = workers.withLock { $0 }
     if process.isRunning {
-      if ranks.isEmpty { ranks = Worker.children(of: process.processIdentifier) }
+      if ranks.isEmpty { ranks = ChildProcessIdentity.children(of: process.processIdentifier) }
       process.terminate()
     }
     channel.close()
@@ -181,7 +183,7 @@ final class ClusterCoordinator: ClusterConnection {
     if exited.wait(timeout: .now() + .seconds(graceSeconds)) == .timedOut {
       log.error("cluster.coordinator_timeout")
       if process.isRunning {
-        if ranks.isEmpty { ranks = Worker.children(of: process.processIdentifier) }
+        if ranks.isEmpty { ranks = ChildProcessIdentity.children(of: process.processIdentifier) }
         kill(process.processIdentifier, SIGKILL)
       }
     }
@@ -192,43 +194,5 @@ final class ClusterCoordinator: ClusterConnection {
       log.error("cluster.coordinator_reap_failed")
     }
     log.info("cluster.coordinator_stopped")
-  }
-}
-
-// MARK: - ClusterCoordinator
-
-extension ClusterCoordinator {
-  // Verify the original worker's start time before sampling or stopping a reused PID.
-  private struct Worker: Sendable {
-    let pid: pid_t
-    let seconds: UInt64
-    let microseconds: UInt64
-
-    init?(_ pid: pid_t, parent: pid_t? = nil) {
-      guard pid > 0 else { return nil }
-      var info = proc_bsdinfo()
-      let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-      guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-        parent == nil || parent == pid_t(info.pbi_ppid)
-      else { return nil }
-      self.pid = pid
-      seconds = info.pbi_start_tvsec
-      microseconds = info.pbi_start_tvusec
-    }
-
-    func isCurrent(parent: pid_t? = nil) -> Bool {
-      guard let current = Worker(pid, parent: parent) else { return false }
-      return seconds == current.seconds && microseconds == current.microseconds
-    }
-
-    // A stalled rank may require termination before the readiness message arrives.
-    static func children(of parent: pid_t) -> [Self] {
-      let count = proc_listchildpids(parent, nil, 0)
-      guard count > 0 else { return [] }
-      var pids = [pid_t](repeating: 0, count: Int(count))
-      let size = Int32(pids.count * MemoryLayout<pid_t>.stride)
-      guard proc_listchildpids(parent, &pids, size) > 0 else { return [] }
-      return pids.compactMap { Worker($0, parent: parent) }
-    }
   }
 }

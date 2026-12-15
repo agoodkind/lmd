@@ -37,6 +37,9 @@ ChatHost
 EmbeddingHost
 VideoHost
 
+# SwiftLMCore
+ChildProcessIdentity
+
 # SwiftLMBackend
 SwiftLMServer
 MLXVLMVideoBackend
