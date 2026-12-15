@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `43d253e` verified the cached archives and reproduced the prepared dependency sources and tests in 7.37 seconds. Make skipped preparation on the unchanged repeat in 0.02 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `7a65fc3` verified the cached archives and reproduced the prepared dependency sources and tests in 6.81 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -12,11 +12,11 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 The preparation script checked each intermediate source tree. Removing a generated package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-SwiftLM passed 522 selected tests with patches through `0063` and MLX Swift LM patches through `0063`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. MLX Swift LM passed 25 XCTest cases and 18 Swift Testing cases for sparse prefill, draft verification and early termination.
+SwiftLM passed 523 selected tests with patches through `0064` and MLX Swift LM patches through `0064`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0064`, MLX Swift LM passed 17 XCTest cases and 18 Swift Testing cases for generation, cancellation and speculative decoding. The earlier sparse prefill and draft run through `0063` passed 25 XCTest cases and 18 Swift Testing cases.
 
-At `43d253e`, LMD passed 827 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker at the same revision. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+At `7a65fc3`, LMD passed 830 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker at the same revision. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
-On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. The local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels. Its unchanged repeat finished in 0.93 seconds without recompiling. The full hybrid build still needs verification on this revision.
+On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. The local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. SwiftPM built the Debug executables and SwiftLM built its Release binary, CMake Metal library and seven NAX libraries. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels. Its unchanged repeat finished in 3.03 seconds without recompiling. The full hybrid build still needs verification on this revision.
 
 The local Release smoke run at `75e3a04` took 259.64 seconds, including 171.29 seconds for SwiftPM compilation. The run reused SwiftLM, the Debug Metal bundle and all seven NAX libraries. The unchanged repeat skipped compilation and passed in 2.47 seconds. Switching back to Debug rebuilt the selected configuration and passed smoke in 115.93 seconds. Release video smoke received a nonempty response from Qwen3.5 0.8B Q4_K_M with a Q8_0 projector. The [runner 5 build](https://github.com/agoodkind/lmd/actions/runs/49072789425/job/150950294597) at `81f7358` took 279 seconds for its Release step with populated caches. The local smoke timings include different work on different hardware.
 
@@ -455,6 +455,20 @@ All 2,849 requests matched their uninterrupted reference token IDs and usage. Th
 
 Foreground requests that started and finished during contention had a median latency of 1,302 ms and a 95th percentile of 1,370 ms. Normal and background requests each finished after foreground submissions stopped.
 
+### Suspension during ordinary text decoding
+
+A request for token log probabilities bypasses continuous batching. With one generation slot at `43d253e`, the background request finished before the foreground request could emit text. At `7a65fc3`, an ordinary text generator checks its permit before requesting the next token. While the generator waits, a higher-priority request can use the model. Cancellation ends the wait and the server waits for the generator to finish before releasing the slot.
+
+The isolated broker repeated the ASCII fixture test with log probabilities, a 512-token context, one generation slot and preemption enabled. Two foreground clients competed with one normal and one background request for 35 seconds. All 85 replies matched the 448 token IDs and usage of their uninterrupted references. The final requests finished 1.808 seconds after foreground submissions ended.
+
+| Priority | Verified replies | Tokens during contention | Longest progress gap (ms) |
+| --- | ---: | ---: | ---: |
+| Foreground | 83 | 36,445 | 531.6 |
+| Normal | 1 | 3 | 10,002.5 |
+| Background | 1 | 3 | 10,001.6 |
+
+A separate client disconnected the background stream after receiving the first foreground text. The foreground reply and a subsequent background request each matched all 448 reference tokens and usage counts. The broker reported two active requests before cancellation and zero after the retry.
+
 ### Local TCP Ring
 
 On the Debug build at `2c76306`, two and three local workers ran a four-layer synthetic Llama on CPU and Metal. Each run used a 20-token prompt. All eight combinations of device, worker count and decode location matched all 12 single-worker greedy tokens. Each nonfinal rank sent 2,032 bytes for distributed decoding or 1,284 bytes for prompt processing alone. Local decoding restored 5,120 bytes of attention state. A stop on the first prediction skipped that transfer. All 24 first-step logits matched the single-worker results within 0.00001 on both devices.
@@ -499,7 +513,7 @@ The Swift factories select implementations by model type. A registration establi
 | --- | --- |
 | Decoding | Test trained DFlash on more prompts, verify multiple images with prediction heads and measure rollback costs. |
 | Storage | Compare more prompts across cache formats. Measure sustained disk use after eviction and under memory pressure. |
-| Scheduling | SwiftLM tests verified that ordinary and speculative batches resumed with the same seeded tokens. A DFlash2 test checked verification state after suspension. Simulated time tested nested priority changes. Extend suspension to generation outside these batches. |
+| Scheduling | Ordinary text decoding, continuous batches and speculative batches can suspend between generation steps. Extend suspension to prompt preparation and constrained decoding. |
 | Media | Verify overlapping speakers and sustained cancellation. |
 | Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
 
