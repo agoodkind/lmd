@@ -153,6 +153,27 @@ final class ModelServerRequestsTests: XCTestCase {
     }
   }
 
+  func testEmbeddingDisconnectCancelsThePendingFrameReader() async throws {
+    try await checkCancellationBeforeHeaders { server in
+      try await embedWithModelServer(server: server, inputs: ["pending"], requestID: UUID())
+    }
+  }
+
+  func testEarlyEmbeddingDisconnectSkipsSubmission() async throws {
+    let server = FakeModelServer(modelID: "tiny", sizeBytes: 1) { _ in [] }
+    let task = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try await embedWithModelServer(server: server, inputs: ["canceled"], requestID: UUID())
+    }
+    do {
+      _ = try await task.value
+      fail("A canceled embedding must stop before submission.")
+    } catch {
+      guard error is CancellationError else { throw error }
+    }
+    expect(server.lastRequest == nil) == true
+  }
+
   func testVideoCancellationBeforeHeadersClosesStreamingAndBufferedFrameReaders() async throws {
     for wantsStream in [true, false] {
       let request = routeRequest(model: videoModel(), wantsStream: wantsStream)
@@ -366,8 +387,8 @@ final class ModelServerRequestsTests: XCTestCase {
   }
 }
 
-private func checkCancellationBeforeHeaders(
-  _ send: @escaping @Sendable (FakeModelServer) async throws -> BackendChatResult
+private func checkCancellationBeforeHeaders<Reply: Sendable>(
+  _ send: @escaping @Sendable (FakeModelServer) async throws -> Reply
 ) async throws {
   let pending = AsyncThrowingStream<BackendFrame, Error>.makeStream()
   let sent = AsyncStream<Void>.makeStream()

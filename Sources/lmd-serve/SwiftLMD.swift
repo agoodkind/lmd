@@ -1172,8 +1172,11 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
   registerPromptCacheRoutes(on: router, state: state)
   state.mcp?.register(on: router)
 
-  router.post("/v1/embeddings") { req, _ async throws -> Response in
-    try await handleEmbeddings(req: req, state: state)
+  router.postWithDisconnectMonitor("/v1/embeddings") { req, _ in
+    try await req.body.consumeWithCancellationOnInboundClose { source in
+      let buffer = try await source.collect(upTo: OpenAIEmbeddingRequest.maximumBodyBytes)
+      return try await handleEmbeddings(bodyData: Data(buffer: buffer), state: state)
+    }
   }
 
   router.postWithDisconnectMonitor("/v1/decisions") { req, _ in
@@ -1313,9 +1316,8 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
 
 // MARK: - Embeddings
 
-func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response {
-  let bodyBuffer = try await req.body.collect(upTo: OpenAIEmbeddingRequest.maximumBodyBytes)
-  let bodyData = Data(buffer: bodyBuffer)
+func handleEmbeddings(bodyData: Data, state: BrokerState) async throws -> Response {
+  try Task.checkCancellation()
   let embedding: OpenAIEmbeddingRequest
   do {
     embedding = try JSONDecoder().decode(OpenAIEmbeddingRequest.self, from: bodyData)
@@ -1330,7 +1332,6 @@ func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response
     return errorResponse(
       status: .badRequest, message: "Specify an embedding model.", type: "invalid_request_error")
   }
-  let inputs = embedding.items
 
   guard let descriptor = state.resolve(id: modelField) else {
     return errorResponse(
@@ -1356,146 +1357,161 @@ func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response
   }
   var outcome = RequestActivity.Outcome.failed
   defer { state.activity.end(id: requestID, outcome: Task.isCancelled ? .cancelled : outcome) }
-  let requestIDString = requestID.uuidString
-  let receivedContext = TraceContext(
-    modelID: descriptor.id,
-    modelKind: .embedding,
-    requestID: requestID
-  )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestReceived.rawValue,
-    context: receivedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "input_count": "\(inputs.count)"]
-  )
   log.notice(
-    "embedding.request_started request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public)"
+    "embedding.request_started request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public)"
   )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestStarted.rawValue,
-    context: receivedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "input_count": "\(inputs.count)"]
-  )
+  let call = EmbeddingCall(
+    bodyData: bodyData, embedding: embedding, descriptor: descriptor, requestID: requestID)
+  let response = try await call.run(in: state)
+  if response.status == .ok { outcome = .completed }
+  return response
+}
 
-  let server: ModelServer
-  do {
-    server = try await state.router.routeEmbeddingAndBegin(descriptor)
-  } catch let err as ModelRouter.RouteError {
-    log.error(
-      "embedding.request_failed request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) stage=route err=\(String(describing: err), privacy: .public)"
-    )
-    BackendTrace.notice(
-      phase: TracePhase.Broker.requestFailed.rawValue,
-      context: receivedContext,
-      snapshot: .current(),
-      extras: [
-        "transport": "http",
-        "stage": "route",
-        "error": String(describing: err),
-      ]
-    )
-    let payload = embeddingRouteErrorPayload(err)
-    let status: HTTPResponse.Status
-    switch payload.statusCode {
-    case httpStatusBadRequest:
-      status = .badRequest
-    case httpStatusConflict:
-      status = .conflict
-    case httpStatusTooManyRequests:
-      status = .tooManyRequests
-    default:
-      status = .serviceUnavailable
-    }
-    return errorResponse(status: status, message: payload.message, type: payload.type)
+private func embeddingRouteFailure(_ err: ModelRouter.RouteError) -> Response {
+  let payload = embeddingRouteErrorPayload(err)
+  let status: HTTPResponse.Status
+  switch payload.statusCode {
+  case httpStatusBadRequest:
+    status = .badRequest
+  case httpStatusConflict:
+    status = .conflict
+  case httpStatusTooManyRequests:
+    status = .tooManyRequests
+  default:
+    status = .serviceUnavailable
   }
+  return errorResponse(status: status, message: payload.message, type: payload.type)
+}
 
-  state.activity.update(id: requestID, phase: "embedding")
-  let routerInfo = await state.router.embeddingLoadInfo(modelID: descriptor.id)
-  let routedContext = TraceContext(
-    modelID: descriptor.id,
-    modelKind: .embedding,
-    loadID: routerInfo?.loadID,
-    backendObjectID: routerInfo?.backendObjectID,
-    requestID: requestID
-  )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestRouted.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http"]
-  )
-  let requestDoneToken = BackendLifetimeToken {
-    await state.router.embeddingRequestDone(modelID: descriptor.id)
-  }
+// MARK: - EmbeddingCall
 
-  let embedResult: EmbeddingServerResult
-  do {
-    embedResult = try await embedWithModelServer(
-      server: server,
-      body: bodyData,
+private struct EmbeddingCall: Sendable {
+  let bodyData: Data
+  let embedding: OpenAIEmbeddingRequest
+  let descriptor: ModelDescriptor
+  let requestID: UUID
+
+  func run(in state: BrokerState) async throws -> Response {
+    let receivedContext = TraceContext(
+      modelID: descriptor.id,
+      modelKind: .embedding,
       requestID: requestID
     )
-  } catch {
-    await requestDoneToken.finish()
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestReceived.rawValue,
+      context: receivedContext,
+      snapshot: .current(),
+      extras: ["transport": "http", "input_count": "\(embedding.items.count)"]
+    )
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestStarted.rawValue,
+      context: receivedContext,
+      snapshot: .current(),
+      extras: ["transport": "http", "input_count": "\(embedding.items.count)"]
+    )
+
+    let server: ModelServer
+    do {
+      try Task.checkCancellation()
+      server = try await state.router.routeEmbeddingAndBegin(descriptor)
+    } catch let err as ModelRouter.RouteError {
+      reportFailure(err, stage: "route", context: receivedContext)
+      return embeddingRouteFailure(err)
+    }
+    return try await execute(server: server, state: state)
+  }
+
+  private func reportFailure(_ error: Error, stage: String, context: TraceContext) {
     log.error(
-      "embedding.request_failed request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) stage=embed err=\(String(describing: error), privacy: .public)"
+      "embedding.request_failed request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public) stage=\(stage, privacy: .public) err=\(String(describing: error), privacy: .public)"
     )
     BackendTrace.notice(
       phase: TracePhase.Broker.requestFailed.rawValue,
+      context: context,
+      snapshot: .current(),
+      extras: ["transport": "http", "stage": stage, "error": String(describing: error)]
+    )
+  }
+
+  private func execute(server: ModelServer, state: BrokerState) async throws -> Response {
+    state.activity.update(id: requestID, phase: "embedding")
+    let routerInfo = await state.router.embeddingLoadInfo(modelID: descriptor.id)
+    let routedContext = TraceContext(
+      modelID: descriptor.id,
+      modelKind: .embedding,
+      loadID: routerInfo?.loadID,
+      backendObjectID: routerInfo?.backendObjectID,
+      requestID: requestID
+    )
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestRouted.rawValue,
       context: routedContext,
       snapshot: .current(),
-      extras: [
-        "transport": "http",
-        "stage": "embed",
-        "error": String(describing: error),
-      ]
+      extras: ["transport": "http"]
     )
-    return embeddingFailureResponse(error)
-  }
-  let vectors = embedResult.vectors
-  // Battery throttle: pace before releasing the slot so consecutive embeds leave
-  // a GPU-idle gap. The sleep runs in this handler task, not the router actor, so
-  // chat and other routing are never blocked while a request is paced.
-  let embeddingPacingNanos = await state.router.embeddingPacing()
-  if embeddingPacingNanos > 0 {
-    try? await Task.sleep(nanoseconds: embeddingPacingNanos)
-  }
-  await requestDoneToken.finish()
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestDoneAck.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "vectors": "\(vectors.count)"]
-  )
-  log.notice(
-    "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectors.count, privacy: .public)"
-  )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestCompleted.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "vectors": "\(vectors.count)"]
-  )
+    let requestDoneToken = BackendLifetimeToken {
+      await state.router.embeddingRequestDone(modelID: descriptor.id)
+    }
 
-  let data: Data
-  do {
-    data = try embedResult.responseData(modelID: openAIModelId(descriptor), request: embedding)
-  } catch {
-    return embeddingFailureResponse(error)
+    let embedResult: EmbeddingServerResult
+    do {
+      embedResult = try await embedWithModelServer(
+        server: server,
+        body: bodyData,
+        requestID: requestID
+      )
+    } catch {
+      await requestDoneToken.finish()
+      try Task.checkCancellation()
+      reportFailure(error, stage: "embed", context: routedContext)
+      return embeddingFailureResponse(error)
+    }
+    // Apply battery pacing before releasing the embedding slot.
+    let embeddingPacingNanos = await state.router.embeddingPacing()
+    if embeddingPacingNanos > 0 {
+      try? await Task.sleep(nanoseconds: embeddingPacingNanos)
+    }
+    await requestDoneToken.finish()
+    try Task.checkCancellation()
+    return finish(embedResult, context: routedContext)
   }
-  outcome = .completed
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestResponseSent.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "bytes": "\(data.count)"]
-  )
-  return Response(
-    status: .ok,
-    headers: [.contentType: "application/json"],
-    body: .init(byteBuffer: ByteBuffer(data: data))
-  )
+
+  private func finish(_ embedResult: EmbeddingServerResult, context: TraceContext) -> Response {
+    let vectors = embedResult.vectors
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestDoneAck.rawValue,
+      context: context,
+      snapshot: .current(),
+      extras: ["transport": "http", "vectors": "\(vectors.count)"]
+    )
+    log.notice(
+      "embedding.request_completed request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public) vectors=\(vectors.count, privacy: .public)"
+    )
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestCompleted.rawValue,
+      context: context,
+      snapshot: .current(),
+      extras: ["transport": "http", "vectors": "\(vectors.count)"]
+    )
+
+    let data: Data
+    do {
+      data = try embedResult.responseData(modelID: openAIModelId(descriptor), request: embedding)
+    } catch {
+      return embeddingFailureResponse(error)
+    }
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestResponseSent.rawValue,
+      context: context,
+      snapshot: .current(),
+      extras: ["transport": "http", "bytes": "\(data.count)"]
+    )
+    return Response(
+      status: .ok,
+      headers: [.contentType: "application/json"],
+      body: .init(byteBuffer: ByteBuffer(data: data))
+    )
+  }
 }
 
 // MARK: - Chat ingress

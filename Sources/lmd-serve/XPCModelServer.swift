@@ -342,11 +342,9 @@ extension XPCModelServer {
         continuation.finish(throwing: error)
         return
       }
-      if request.kind == .chat || request.kind == .video {
-        continuation.onTermination = { [weak self] reason in
-          guard case .cancelled = reason else { return }
-          self?.cancelChat(id, connection: connection)
-        }
+      continuation.onTermination = { [weak self] reason in
+        guard case .cancelled = reason else { return }
+        self?.cancelRequest(id, connection: connection)
       }
       do {
         try connection.send(HostInbound.request(request))
@@ -360,16 +358,16 @@ extension XPCModelServer {
     }
   }
 
-  private func cancelChat(_ id: UUID, connection: XPCSession) {
+  private func cancelRequest(_ id: UUID, connection: XPCSession) {
     // A terminal host frame may already have removed the stream.
     let stream = withLock { streams.removeValue(forKey: id) }
     guard stream != nil else { return }
     do {
       try connection.send(HostInbound.control(.cancel(id)))
-      log.debug("chat.cancel_sent request=\(id, privacy: .public)")
+      log.debug("host.cancel_sent request=\(id, privacy: .public)")
     } catch {
       log.error(
-        "chat.cancel_failed request=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+        "host.cancel_failed request=\(id, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
       )
     }
   }

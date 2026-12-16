@@ -217,13 +217,8 @@ do {
               .failed(requestID: request.requestID, message: "embedding host not initialized"))
             return nil
           }
-          Task {
-            defer { box.sendMetricsSnapshot() }
-            let frames = await embeddingHost.frames(for: request)
-            for frame in frames {
-              box.send(frame)
-            }
-          }
+          chatRequests.start(
+            request, host: embeddingHost, send: box.send, complete: box.sendMetricsSnapshot)
         case .video:
           guard let videoHost else {
             box.send(

@@ -137,7 +137,9 @@ public func embedWithModelServer(
   )
   var decoded: [[Float]]?
   var promptTokens: Int?
+  try Task.checkCancellation()
   for try await frame in server.send(request) {
+    try Task.checkCancellation()
     switch frame {
     case .vectors(_, let dims, let payload):
       decoded = try VectorBlob.decode(dims: dims, payload: payload)
@@ -157,6 +159,7 @@ public func embedWithModelServer(
       break
     }
   }
+  try Task.checkCancellation()
   guard let decoded else {
     throw ModelServerEmbeddingError.noVectorsReturned
   }
