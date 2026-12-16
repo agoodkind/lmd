@@ -1,0 +1,658 @@
+diff --git a/Sources/DFlash/DFlash2.swift b/Sources/DFlash/DFlash2.swift
+index acfb4d0..beeae56 100644
+--- a/Sources/DFlash/DFlash2.swift
++++ b/Sources/DFlash/DFlash2.swift
+@@ -73,11 +73,14 @@ final class DFlashCandidateSelector: Module {
+     let topK: Int
+     let multiplier: Float
+     let softcap: Float?
++    let capAfterCorrection: Bool
+
+-    init(width: Int, vocabulary: Int, rank: Int, topK: Int, multiplier: Float, softcap: Float?) {
++    init(width: Int, vocabulary: Int, rank: Int, topK: Int, multiplier: Float, softcap: Float?,
++         capAfterCorrection: Bool = false) {
+         self.topK = topK
+         self.multiplier = multiplier
+         self.softcap = softcap
++        self.capAfterCorrection = capAfterCorrection
+         _predecessors.wrappedValue = MLXArray.zeros([vocabulary, rank])
+         _successors.wrappedValue = MLXArray.zeros([vocabulary, rank])
+         _projection.wrappedValue = Linear(width, rank, bias: false)
+@@ -91,7 +94,7 @@ final class DFlashCandidateSelector: Module {
+         let ids = argPartition(-allowed, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+         let candidates = takeAlong(allowed, ids, axis: -1)
+         var unary = candidates * multiplier
+-        if let softcap {
++        if let softcap, !capAfterCorrection {
+             unary = tanh(unary / softcap) * softcap
+             unary = MLX.where(candidates .== -Float.infinity, -Float.infinity, unary)
+         }
+@@ -102,7 +105,12 @@ final class DFlashCandidateSelector: Module {
+         for slot in 0 ..< hidden.dim(1) {
+             let state = predecessors[previous] * features[0..., slot]
+             let edges = (keys[0..., slot] * state.expandedDimensions(axis: 1)).sum(axis: -1)
+-            let winner = argMax(unary[0..., slot] + edges, axis: -1, keepDims: true)
++            var corrected = unary[0..., slot] + edges
++            if let softcap, capAfterCorrection {
++                let capped = tanh(corrected / softcap) * softcap
++                corrected = MLX.where(candidates[0..., slot] .== -Float.infinity, -Float.infinity, capped)
++            }
++            let winner = argMax(corrected, axis: -1, keepDims: true)
+             previous = takeAlong(ids[0..., slot], winner, axis: -1).squeezed(axis: -1)
+             selected.append(previous)
+         }
+diff --git a/Sources/DFlash/DFlashDraftModel.swift b/Sources/DFlash/DFlashDraftModel.swift
+index 7bece5b..aa8072d 100644
+--- a/Sources/DFlash/DFlashDraftModel.swift
++++ b/Sources/DFlash/DFlashDraftModel.swift
+@@ -87,6 +87,26 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+
+     public func acceptsTarget(
+         width: Int, vocabulary: Int, layers: Int, contextLength: Int? = nil
++    ) -> Bool {
++        acceptsGeometry(width: width, vocabulary: vocabulary, layers: layers,
++                        contextLength: contextLength, finalVisit: false)
++    }
++
++    package func inklingSelection(width: Int, vocabulary: Int, visits: Int, context: Int)
++        -> (mask: Int, captures: [Int], topK: Int, cap: Float, block: Int)?
++    {
++        guard isQwen35DFlash2, let settings = dflashConfig,
++              let mask = settings.maskTokenId, let captures = settings.targetLayerIds,
++              let topK = settings.selectorTopK, let cap = settings.finalLogitSoftcapping,
++              settings.selectorSoftcapMode == "after_correction",
++              acceptsGeometry(width: width, vocabulary: vocabulary, layers: visits,
++                              contextLength: context, finalVisit: true)
++        else { return nil }
++        return (mask, captures, topK, cap, blockSize)
++    }
++
++    private func acceptsGeometry(
++        width: Int, vocabulary: Int, layers: Int, contextLength: Int?, finalVisit: Bool
+     ) -> Bool {
+         guard width == hiddenSize, vocabulary == vocabularySize, layers > 0,
+             let targets = dflashConfig?.targetLayerIds, !targets.isEmpty
+@@ -96,7 +116,7 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+         if isDFlash2, !isQwen35DFlash2 { return targets.allSatisfy { $0 >= 0 && $0 < layers - 1 } }
+         guard architectures == [isDFlash2 ? "DFlash2DraftModel" : "DFlashDraftModel"], modelType == "qwen3",
+             numTargetLayers == layers, Set(targets).count == targets.count,
+-            targets.allSatisfy({ $0 >= 0 && $0 < layers }),
++            targets.allSatisfy({ $0 >= 0 && ($0 < layers || (finalVisit && $0 == layers)) }),
+             let mask = dflashConfig?.maskTokenId, mask >= 0, mask < vocabulary,
+             isCausal != true, dflashConfig?.causalHead != true,
+             hiddenAct == nil || hiddenAct == "silu", ropeScaling == nil,
+@@ -117,7 +137,8 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+                   !attentionBias, !tieWordEmbeddings, useSlidingWindow == true,
+                   dflashConfig?.convKernelSize == 2,
+                   dflashConfig?.outputMultiplier == nil || dflashConfig?.outputMultiplier == 1,
+-                  dflashConfig?.finalLogitSoftcapping == nil else { return false }
++                  finalVisit || (dflashConfig?.finalLogitSoftcapping == nil
++                      && dflashConfig?.selectorSoftcapMode != "after_correction") else { return false }
+             return true
+         }
+         return slidingWindow == nil && useSlidingWindow != true
+@@ -182,6 +203,7 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+         var selectorTopK: Int?
+         var outputMultiplier: Float?
+         var finalLogitSoftcapping: Float?
++        var selectorSoftcapMode: String?
+
+         enum CodingKeys: String, CodingKey {
+             case blockSize = "block_size"
+@@ -194,6 +216,7 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+             case selectorTopK = "selector_top_k"
+             case outputMultiplier = "output_multiplier"
+             case finalLogitSoftcapping = "final_logit_softcapping"
++            case selectorSoftcapMode = "selector_softcap_mode"
+         }
+
+         func agrees(with flat: Self) -> Bool {
+@@ -203,7 +226,7 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+             }
+             return matches(\.blockSize) && matches(\.targetLayerIds) && matches(\.maskTokenId)
+                 && matches(\.convKernelSize) && matches(\.convGroupSize)
+-                && matches(\.selectorRank) && matches(\.selectorTopK)
++                && matches(\.selectorRank) && matches(\.selectorTopK) && matches(\.selectorSoftcapMode)
+                 && matches(\.causalHead) && matches(\.outputMultiplier) && matches(\.finalLogitSoftcapping)
+         }
+     }
+@@ -625,7 +648,8 @@ public final class DFlashDraftModel: Module {
+             _selector.wrappedValue = DFlashCandidateSelector(
+                 width: args.hiddenSize, vocabulary: args.vocabularySize, rank: rank,
+                 topK: topK, multiplier: draft.outputMultiplier ?? 1,
+-                softcap: draft.finalLogitSoftcapping)
++                softcap: draft.finalLogitSoftcapping,
++                capAfterCorrection: draft.selectorSoftcapMode == "after_correction")
+         }
+
+         self.layers = (0 ..< args.numHiddenLayers).map { _ in
+diff --git a/Sources/DFlash/DFlashRuntime.swift b/Sources/DFlash/DFlashRuntime.swift
+index 0af5b1e..47b01fb 100644
+--- a/Sources/DFlash/DFlashRuntime.swift
++++ b/Sources/DFlash/DFlashRuntime.swift
+@@ -433,6 +433,15 @@ public enum DFlashRuntime {
+                     precondition(trimmed == count, "DFlash lost a sliding cache row")
+                     replayNs += Int(DispatchTime.now().uptimeNanoseconds) - startNs
+                 }
++            } else if let visit = cache as? CacheList, visit.offset > targetLen {
++                // A wrapped sliding cache can restore a bounded suffix even though
++                // isTrimmable rejects a rewind of the entire prefix.
++                let count = visit.offset - targetLen
++                precondition(visit.maxTrimCount >= count, "Insufficient DFlash visit history")
++                let startNs = Int(DispatchTime.now().uptimeNanoseconds)
++                let trimmed = visit.trim(count)
++                precondition(trimmed == count, "DFlash could not restore the visit prefix")
++                replayNs += Int(DispatchTime.now().uptimeNanoseconds) - startNs
+             } else if cache.isTrimmable {
+                 let offset = cache.offset
+                 if offset > targetLen {
+diff --git a/Sources/SwiftLM/Inkling2+DFlash.swift b/Sources/SwiftLM/Inkling2+DFlash.swift
+new file mode 100644
+index 0000000..c5770f3
+--- /dev/null
++++ b/Sources/SwiftLM/Inkling2+DFlash.swift
+@@ -0,0 +1,124 @@
++import ArgumentParser
++import DFlash
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import MLXVLM
++
++/// Inkling visits, unlike decoder layer outputs, include the input to each pass of
++/// the loop and one extra slot for the final normalized state.
++final class Inkling2DFlashTarget: Module, DFlashPreparedTarget {
++    let target: Inkling2
++    private var prompt: DFlashPreparedPrompt?
++
++    init(_ target: Inkling2) {
++        self.target = target
++        super.init()
++    }
++
++    var dflashIsHybridGDN: Bool { false }
++
++    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        try target.newCache(parameters: parameters)
++    }
++
++    func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        try target.prepare(input, cache: cache, state: state, prefill: prefill)
++    }
++
++    func callAsFunction(
++        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
++    ) -> LMOutput {
++        target(input, cache: cache, state: state)
++    }
++
++    func validate(
++        _ config: DFlashDraftConfiguration, metadata: Data, tokenizer: any Tokenizer, context: Int?
++    ) throws {
++        let profile = try Inkling2DraftProfile(target.config)
++        try profile.validateMiniDraft(metadata)
++        let limit = context ?? profile.maximum
++        let text = target.config.textConfiguration
++        guard limit <= profile.maximum,
++              let draft = config.inklingSelection(
++                  width: text.hiddenSize, vocabulary: text.vocabularySize,
++                  visits: profile.visits, context: limit),
++              profile.accepts(mask: draft.mask, captures: draft.captures, topK: draft.topK,
++                              cap: draft.cap, block: draft.block),
++              config.acceptsTokenizer(tokenizer),
++              let symbol = tokenizer.convertIdToToken(draft.mask),
++              tokenizer.encode(text: symbol, addSpecialTokens: false) == [draft.mask],
++              !profile.matchesMini || symbol == Inkling2DraftProfile.maskLabel
++        else {
++            throw ValidationError("Check the Inkling DFlash2 visits, score cap, mask, dimensions and context.")
++        }
++    }
++
++    private func state(_ visits: [Int]) -> LMOutput.State {
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        state[mtpTargetLayerIdsKey] = visits
++        return state
++    }
++
++    private func indexed(_ features: MLXArray, visits: [Int]) -> [Int: MLXArray] {
++        let width = target.config.textConfiguration.hiddenSize
++        return Dictionary(uniqueKeysWithValues: visits.enumerated().map { index, visit in
++            let start = index * width
++            return (visit + 1, features[.ellipsis, start..<(start + width)])
++        })
++    }
++
++    func request(
++        _ input: LMInput, layers: [Int], blockSize: Int, prefill: PrefillParameters
++    ) throws -> Inkling2DFlashTarget {
++        try Task.checkCancellation()
++        let profile = try Inkling2DraftProfile(target.config)
++        guard !layers.isEmpty, layers == layers.sorted(), Set(layers).count == layers.count,
++              layers.allSatisfy({ (0...profile.visits).contains($0) }),
++              input.audio == nil, input.video == nil, input.text.tokens.size > 0,
++              input.text.tokens.size == input.text.tokens.dim(-1),
++              input.text.tokens.size <= profile.maximum else {
++            throw ValidationError("Supply a single Inkling text or image prompt within the model context.")
++        }
++        let start = DispatchTime.now().uptimeNanoseconds
++        let cache = try target.draftCache(blockSize: blockSize)
++        let prepared = try target.prepare(input, cache: cache, state: state(layers), prefill: prefill)
++        let width = layers.count * target.config.textConfiguration.hiddenSize
++        guard case .logits(let output) = prepared, let captures = output.state?[mtpLastHiddenStatesKey],
++              captures.shape == [1, input.text.tokens.size, width] else {
++            throw ValidationError("Inkling returned incomplete draft features.")
++        }
++        for case let visit as CacheList in cache { visit.offset = visit[0].offset }
++        eval(output.logits, cache, captures)
++        try Task.checkCancellation()
++        let result = Inkling2DFlashTarget(target)
++        result.prompt = (cache, output.logits, indexed(captures, visits: layers), start)
++        return result
++    }
++
++    func takePreparedPrompt() throws -> DFlashPreparedPrompt {
++        guard let prompt else { throw ValidationError("Prepare a fresh Inkling DFlash2 prompt.") }
++        self.prompt = nil
++        return prompt
++    }
++
++    func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray { target.draftEmbeddings(tokens) }
++    func dflashLmHeadLogits(_ hiddenStates: MLXArray) -> MLXArray { target.draftScores(hiddenStates) }
++
++    func dflashForwardWithCapture(
++        inputIDs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        let visits = captureLayerIDs.map { $0 - 1 }.sorted()
++        let result = target(.init(tokens: inputIDs), cache: cache, state: state(visits))
++        // Each convolution cache records one complete verification window for partial rewinds.
++        for case let visit as CacheList in cache { visit.offset = visit[0].offset }
++        guard let features = result.state?[mtpLastHiddenStatesKey] else {
++            preconditionFailure("Inkling must return the requested visit states.")
++        }
++        return (result.logits, indexed(features, visits: visits))
++    }
++}
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 007833c..92d003d 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -884,8 +884,16 @@ struct MLXServer: AsyncParsableCommand {
+         let family = try (qwen35?.numExperts ?? 0) > 0 ? Self.moeDraftFamily(target) : nil
+         let selected = draftModel ?? automatic ?? family?.automaticReference(for: model)
+         let flint = (target as? FlintModel)?.configuration
+-        guard let reference = DFlashDraftRegistry.resolveDraftRef(
+-            modelRef: model, draftRef: selected, flint: flint),
++        let inkling = target as? Inkling2DFlashTarget
++        let reference: String?
++        if let inkling, draftModel == nil {
++            let profile = try Inkling2DraftProfile(inkling.target.config)
++            reference = profile.matchesMini ? Inkling2DraftProfile.draft : nil
++        } else {
++            reference = DFlashDraftRegistry.resolveDraftRef(
++                modelRef: model, draftRef: selected, flint: flint)
++        }
++        guard let reference,
+             !reference.isEmpty
+         else {
+             throw ValidationError("Specify a local DFlash draft for \(model) with --draft-model.")
+@@ -920,6 +928,12 @@ struct MLXServer: AsyncParsableCommand {
+         } else if reference == Qwen4ExpConfiguration.dflash2Draft {
+             throw ValidationError("The Flash-Next draft requires a Qwen3.8-Flash-Next text target.")
+         }
++        if let inkling {
++            guard let tokenizer else { throw ValidationError("Use the Inkling target tokenizer.") }
++            try inkling.validate(config, metadata: metadata, tokenizer: tokenizer, context: ctxSize)
++        } else if reference == Inkling2DraftProfile.draft {
++            throw ValidationError("Select an Inkling-2 loop target for the Inkling DFlash2 draft.")
++        }
+         if let adapter = target as? Qwen35VisionDFlashTarget {
+             guard vision, !adapter.target.config.isHeadless,
+                 qwen35?.numExperts == 0 || (config.isQwen35DFlash2 && family != nil) else {
+@@ -927,14 +941,15 @@ struct MLXServer: AsyncParsableCommand {
+             }
+         }
+         if config.isQwen35DFlash2 {
+-            guard flint != nil || flashNext != nil || family != nil || qwen35?.numExperts == 0 else {
+-                throw ValidationError("Noncausal DFlash2 requires a compatible Qwen or Flint target.")
++            guard flint != nil || inkling != nil || flashNext != nil || family != nil
++                || qwen35?.numExperts == 0 else {
++                throw ValidationError("Noncausal DFlash2 requires a compatible Qwen, Flint or Inkling target.")
+             }
+             guard stateFormat == .fp32, attentionFormat == nil, !turboKV, kvBits == nil,
+                   recurrentSnapshot == .exact, promptCacheDiskMB == 0, promptCacheEntries == 1 else {
+                 throw ValidationError("Use native KV and FP32 recurrent state without prompt snapshots for serial DFlash2.")
+             }
+-            if flint == nil, flashNext == nil {
++            if flint == nil, flashNext == nil, inkling == nil {
+                 guard let tokenizer, family.map({ config.acceptsMoEDraft($0, tokenizer: tokenizer) })
+                     ?? config.acceptsTokenizer(tokenizer) else {
+                     throw ValidationError("The target tokenizer does not match the DFlash2 mask token.")
+@@ -978,7 +993,7 @@ struct MLXServer: AsyncParsableCommand {
+             let mask = try needsMask ? DFlashDraftModel.MaskEmbedding(directory: directory) : nil
+             let draft = DFlashDraftModel(config, fullContextLength: context, maskEmbedding: mask)
+             let tensors = draft.sanitize(weights: weights)
+-            if qwen35 != nil || flint != nil || flashNext != nil {
++            if qwen35 != nil || flint != nil || flashNext != nil || inkling != nil {
+                 let expected = Set(draft.parameters().flattened().map { $0.0 })
+                 guard expected == Set(tensors.keys) else {
+                     throw ValidationError("Match the DFlash weight keys to the configured projections and biases.")
+@@ -1498,7 +1513,7 @@ struct MLXServer: AsyncParsableCommand {
+             ) { progress in
+                 tracker.printProgress(progress)
+             }
+-        } else if isVision {
++        } else if isVision || (dflash && architecture.modelType == "inkling2_loop") {
+             print("[SwiftLM] Loading VLM (vision-language model)...")
+             do {
+                 container = try await VLMModelFactory.shared.loadContainer(
+@@ -1508,7 +1523,7 @@ struct MLXServer: AsyncParsableCommand {
+                 ) { progress in
+                     tracker.printProgress(progress)
+                 }
+-            } catch where gguf == nil && !self.vision && !self.mtp
++            } catch where gguf == nil && !self.vision && !self.mtp && !self.dflash
+                 && !architecture.isDeepseekOCR && !architecture.isGlm4V && isVLMCheckpointMismatch(error) {
+                 // Vision was only auto-detected, and the vision side of the checkpoint
+                 // doesn't match the VLM code (e.g. a preprocessor_config.json without
+@@ -1658,6 +1673,7 @@ struct MLXServer: AsyncParsableCommand {
+
+         // ── Check if target model supports DFlash ──
+         let dflashTargetModel: (any DFlashTargetModel)? = await container.perform { context -> (any DFlashTargetModel)? in
++            if let inkling = context.model as? Inkling2 { return Inkling2DFlashTarget(inkling) }
+             if let vision = context.model as? MLXVLM.Qwen35 {
+                 return Qwen35VisionDFlashTarget(vision)
+             }
+@@ -2091,6 +2107,17 @@ struct MLXServer: AsyncParsableCommand {
+         }
+     }
+     func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
++        if architecture.modelType == "inkling2_loop", dflash {
++            guard !vision || architecture.supportsVision, !audio, !mtp, !preemption,
++                  !streamExperts, parallel == 1, adapter == nil, coreMLPrefillPath == nil,
++                  exportPrefill == nil, specPrefillDraft == nil, stateFormat == .fp32,
++                  attentionFormat == nil, !turboKV, kvBits == nil, activeKVDiskMB == nil,
++                  recurrentSnapshot == .exact, promptCacheEntries == 1, promptCacheDiskMB == 0,
++                  (ctxSize ?? 1) > 0, prefillSize > 0 else {
++                throw ValidationError("Use one native Inkling DFlash2 slot without adapters, compression or snapshots.")
++            }
++            return vision
++        }
+         if let family = Self.indexedTextFamily(architecture.modelType) {
+             let compatible: Bool
+             switch architecture.modelType {
+@@ -2336,6 +2363,7 @@ struct MLXServer: AsyncParsableCommand {
+             modelLimit = await target.perform { context in
+                 Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
+                     ?? (context.model as? Qwen4ExpModel)?.dflash2ContextLength
++                    ?? (context.model as? Inkling2)?.config.textConfiguration.modelMaxLength
+             }
+         } else {
+             generation = nil
+@@ -4217,6 +4245,9 @@ func handleChatCompletion(
+                 debugDescription: "Load the GGUF with a matching vision projector before sending images."))
+         }
+         if config.mtp, !config.isVision { try chatReq.validateTextOnly(for: "This MTP model") }
++        if dflashTargetModel is Inkling2DFlashTarget, dflashModel != nil, !config.isVision {
++            try chatReq.validateTextOnly(for: "Inkling text DFlash2")
++        }
+         if !config.isVision, !config.fullVisionContext, chatReq.messages.contains(where: { $0.hasImagePart }) {
+             // Omni can load a vision model with --audio alone.
+             let acceptsImages = await container.perform { $0.model is any VLMModel }
+@@ -4556,7 +4587,11 @@ func handleChatCompletion(
+             }
+         } else {
+             let requestTarget: any DFlashTargetModel
+-            if let vision = targetModel as? Qwen35VisionDFlashTarget {
++            if let inkling = targetModel as? Inkling2DFlashTarget {
++                requestTarget = try inkling.request(
++                    lmInput, layers: dflashDraft.targetLayerIDs,
++                    blockSize: dflashDraft.blockSize, prefill: params.prefill)
++            } else if let vision = targetModel as? Qwen35VisionDFlashTarget {
+                 requestTarget = try vision.request(
+                     lmInput, layers: dflashDraft.targetLayerIDs, prefill: params.prefill)
+             } else {
+diff --git a/tests/SwiftLMTests/InklingDFlashTests.swift b/tests/SwiftLMTests/InklingDFlashTests.swift
+new file mode 100644
+index 0000000..7d2c535
+--- /dev/null
++++ b/tests/SwiftLMTests/InklingDFlashTests.swift
+@@ -0,0 +1,235 @@
++import ArgumentParser
++@testable import DFlash
++import Foundation
++import MLX
++import MLXInferenceCore
++import MLXLMCommon
++import MLXNN
++import MLXVLM
++import XCTest
++
++@testable import SwiftLM
++
++final class InklingDFlashTests: XCTestCase {
++    private let targetJSON = """
++        {"model_type":"inkling2_loop","architectures":["Inkling2LoopForConditionalGeneration"],
++         "text_config":{"model_type":"inkling2_loop_text","model_max_length":128,"dtype":"float32",
++         "hidden_size":64,"num_hidden_layers":6,"vocab_size":50,"unpadded_vocab_size":48,
++         "num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"sliding_window_size":8,
++         "local_layer_ids":[0,1,2,4],"d_rel":8,"rel_extent":16,"log_scaling_n_floor":4,
++         "log_scaling_alpha":0.1,"rms_norm_eps":1e-6,"qk_l2_clip_threshold":22.6,"rel_l2_clip_threshold":8,
++         "sconv_kernel_size":4,"n_layers_per_attn_res_block":2,"n_routed_experts":4,
++         "num_experts_per_tok":2,"intermediate_size":32,"route_scale":2,"final_logit_softcapping":30,
++         "loop_config":{"core_start":2,"core_end":4,"num_passes":2,"gate_rank":8,"is_varloop":false}}}
++        """
++    private let draftJSON = """
++        {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":8,
++         "num_hidden_layers":1,"layer_types":["sliding_attention"],"vocab_size":50,"dtype":"float32",
++         "hidden_size":64,"intermediate_size":128,"num_attention_heads":2,"num_key_value_heads":1,
++         "head_dim":16,"max_position_embeddings":128,"is_causal":false,"sliding_window":4,
++         "use_sliding_window":true,"rope_parameters":{"rope_type":"default","rope_theta":10000},
++         "rms_norm_eps":1e-6,"dflash_config":{"block_size":4,"mask_token_id":31,
++         "target_layer_ids":[0,3,6,8],"conv_kernel_size":2,"conv_group_size":16,
++         "selector_rank":8,"selector_top_k":4,"selector_softcap_mode":"after_correction",
++         "final_logit_softcapping":30}}
++        """
++
++    private func model() throws -> Inkling2 {
++        let config = try JSONDecoder().decode(Inkling2Configuration.self, from: Data(targetJSON.utf8))
++        let result = withRandomState(MLXRandom.RandomState(seed: 57)) { Inkling2(config) }
++        result.train(false)
++        return result
++    }
++
++    private func draft() throws -> DFlashDraftModel {
++        let config = try JSONDecoder().decode(DFlashDraftConfiguration.self, from: Data(draftJSON.utf8))
++        return withRandomState(MLXRandom.RandomState(seed: 58)) { DFlashDraftModel(config) }
++    }
++
++    func testExplicitInklingDraftValidatesVisitsCapVocabAndOptions() async throws {
++        let adapter = Inkling2DFlashTarget(try model())
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        let file = directory.appendingPathComponent("config.json")
++        try Data(draftJSON.utf8).write(to: file)
++        let weights = Dictionary(uniqueKeysWithValues: try draft().parameters().flattened())
++        try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++            .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
++        let tokenizer = try await TransformersTokenizerLoader().load(from: fixture)
++        let args = ["--model", "tiny", "--dflash", "--draft-model", directory.path]
++        let command = try MLXServer.parse(args)
++        let loaded = try command.loadDFlashDraft(target: adapter, tokenizer: tokenizer).model
++        XCTAssertEqual(loaded.targetLayerIDs, [0, 3, 6, 8])
++        XCTAssertEqual(loaded.selector?.capAfterCorrection, true)
++        XCTAssertFalse(loaded.args.acceptsTarget(width: 64, vocabulary: 50, layers: 8))
++        let automatic = try MLXServer.parse(["--model", "Inkling-2-Mini", "--dflash"])
++        XCTAssertThrowsError(try automatic.loadDFlashDraft(target: adapter, tokenizer: tokenizer))
++        let info = ModelArchitectureInfo(
++            modelType: "inkling2_loop", processorClass: "Inkling2Processor", supportsVision: true)
++        XCTAssertTrue(try MLXServer.parse(args + ["--vision"]).autoSelectVision(for: info))
++        XCTAssertFalse(try MLXServer.parse(args + ["--no-vision"]).autoSelectVision(for: info))
++        for flags in [["--parallel", "2"], ["--kv-bits", "4"], ["--preemption"], ["--mtp"]] {
++            XCTAssertThrowsError(try MLXServer.parse(args + flags).autoSelectVision(for: info))
++        }
++        for (key, value) in [
++            ("[0,3,6,8]", "[0,3,6,7]"), ("[0,3,6,8]", "[0,3,6,9]"),
++            ("[0,3,6,8]", "[0,6,3,8]"), ("after_correction", "before_correction"),
++            (#""mask_token_id":31"#, #""mask_token_id":48"#),
++            (#""num_target_layers":8"#, #""num_target_layers":6"#),
++            (#""final_logit_softcapping":30"#, #""final_logit_softcapping":20"#),
++            (#""selector_top_k":4"#, #""selector_top_k":49"#),
++            (#""block_size":4"#, #""block_size":65"#),
++            (#""vocab_size":50"#, #""vocab_size":48"#),
++        ] {
++            try Data(draftJSON.replacingOccurrences(of: key, with: value).utf8).write(to: file)
++            XCTAssertThrowsError(try command.loadDFlashDraft(target: adapter, tokenizer: tokenizer), value)
++        }
++    }
++
++    func testSelectorAddsCorrectionBeforeCappingAndPreservesSuppression() throws {
++        // Raw scores 30 and 24 become 30 and 28. Capping first would instead favor token 1.
++        for after in [false, true] {
++            let selector = DFlashCandidateSelector(
++                width: 1, vocabulary: 2, rank: 1, topK: 2, multiplier: 1, softcap: 30,
++                capAfterCorrection: after)
++            try selector.update(parameters: ModuleParameters.unflattened([
++                "predecessor_codebook": MLXArray.ones([2, 1]),
++                "successor_codebook": MLXArray([Float(0), 4], [2, 1]),
++                "hidden_projection.weight": MLXArray.ones([1, 1]),
++            ]), verify: .all)
++            func select(_ mask: MLXArray?) -> Int {
++                selector(hidden: MLXArray.ones([1, 1, 1]),
++                         logits: MLXArray([Float(30), 24], [1, 1, 2]),
++                         anchor: MLXArray([0]), suppress: mask).item(Int.self)
++            }
++            XCTAssertEqual(select(nil), after ? 0 : 1)
++            XCTAssertEqual(select(MLXArray([true, false])), 1)
++        }
++    }
++
++    func testPreparedVisitFeaturesAndRepeatedRejectionMatchOrdinaryCaches() throws {
++        let ordinary = try model()
++        let adapter = Inkling2DFlashTarget(ordinary)
++        let prefix = MLXArray((0..<13).map(Int32.init), [1, 13])
++        let visits = [0, 3, 6, 8]
++        let prepared = try adapter.request(
++            LMInput(tokens: prefix), layers: visits, blockSize: 4, prefill: .init(stepSize: 5))
++        let prompt = try prepared.takePreparedPrompt()
++        XCTAssertThrowsError(try prepared.takePreparedPrompt())
++        XCTAssertEqual(prompt.cache.count, 8)
++        XCTAssertEqual(prompt.logits.shape, [1, 1, 48])
++        XCTAssertEqual(Set(prompt.features.keys), [1, 4, 7, 9])
++        let reference = try ordinary.newCache(parameters: nil)
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        state[mtpTargetLayerIdsKey] = visits
++        let result = try ordinary.prepare(
++            LMInput(tokens: prefix), cache: reference, state: state, prefill: .init(stepSize: 5))
++        guard case .logits(let expected) = result else { return XCTFail("Missing ordinary Inkling logits.") }
++        let features = try XCTUnwrap(expected.state?[mtpLastHiddenStatesKey])
++        let actual = extractContextFeatureFromDict(
++            capturedDict: prompt.features, targetLayerIDs: visits)
++        XCTAssertTrue(allClose(actual, features, rtol: 0.001, atol: 0.001).item(Bool.self))
++        XCTAssertTrue(allClose(prompt.logits, expected.logits, rtol: 0.001, atol: 0.001).item(Bool.self))
++        let initial = try XCTUnwrap(prompt.features[1])
++        XCTAssertTrue(arrayEqual(initial, adapter.dflashEmbedTokens(prefix)).item(Bool.self))
++        let final = try XCTUnwrap(prompt.features[9])
++        let raw = adapter.dflashLmHeadLogits(final[0..., (-1)..., 0...])
++        XCTAssertTrue(allClose(tanh(raw / 30) * 30, prompt.logits, rtol: 0.001, atol: 0.001).item(Bool.self))
++        var offset = 13
++        for accepted in [1, 0, 3, 2, 1] {
++            let ids = MLXArray((offset..<offset + 4).map(Int32.init), [1, 4])
++            let verified = prepared.dflashForwardWithCapture(
++                inputIDs: ids, cache: prompt.cache, captureLayerIDs: [1, 4, 7, 9])
++            eval(verified.0, prompt.cache)
++            let retained = accepted + 1
++            let baseline = ordinary(ids[0..., ..<retained], cache: reference)
++            eval(baseline, reference)
++            offset += retained
++            _ = DFlashRuntime.restoreTargetCacheAfterAcceptance(
++                prompt.cache, targetLen: offset, acceptanceLength: accepted, draftedTokens: 3)
++            XCTAssertTrue(allClose(
++                verified.0[0..., ..<retained, 0...], baseline, rtol: 0.01, atol: 0.01).item(Bool.self))
++            for (i, layer) in prompt.cache.enumerated() {
++                let saved = try XCTUnwrap(layer as? CacheList)
++                let ordinaryLayer = try XCTUnwrap(reference[i] as? CacheList)
++                XCTAssertEqual(saved.offset, offset)
++                XCTAssertEqual(saved[0].offset, offset)
++                XCTAssertEqual(saved[1].offset, offset)
++                let lhs = try XCTUnwrap(saved[0].currentKeyValues())
++                let rhs = try XCTUnwrap(ordinaryLayer[0].currentKeyValues())
++                let count = min(offset, saved[0].maxSize ?? offset)
++                for (a, b) in [(lhs.keys, rhs.keys), (lhs.values, rhs.values)] {
++                    XCTAssertTrue(allClose(
++                        a[.ellipsis, (-count)..., 0...], b[.ellipsis, (-count)..., 0...],
++                        rtol: 0.01, atol: 0.01).item(Bool.self))
++                }
++                XCTAssertEqual(saved[1].state.count, 4)
++                for (a, b) in zip(saved[1].state, ordinaryLayer[1].state) {
++                    XCTAssertTrue(allClose(a, b, rtol: 0.01, atol: 0.01).item(Bool.self))
++                }
++            }
++        }
++    }
++
++    func testSerialGreedyAcceptedRejectedAndPartialDraftsIgnorePaddedRows() throws {
++        let draft = try draft()
++        var weights = Dictionary(uniqueKeysWithValues: draft.parameters().flattened())
++            .mapValues { MLXArray.zeros($0.shape) }
++        weights["norm.weight"] = MLXArray.ones([64])
++        try draft.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++        for mode in ["accept", "reject", "partial"] {
++            let target = try model()
++            var parameters = Dictionary(uniqueKeysWithValues: target.parameters().flattened())
++            for (name, value) in parameters {
++                if name.hasSuffix(".global_scale") { continue }
++                parameters[name] = MLXArray.zeros(value.shape, dtype: value.dtype)
++            }
++            var embeddings = [Float](repeating: 0, count: 50 * 64)
++            for i in 0..<50 { embeddings[i * 64] = 1 }
++            if mode == "reject" { embeddings[31 * 64] = -1 }
++            if mode == "partial" { embeddings[7 * 64] = -1 }
++            var head = [Float](repeating: 0, count: embeddings.count)
++            head[7 * 64] = 1
++            head[8 * 64] = -1
++            head[48 * 64] = 100
++            head[49 * 64] = -100
++            parameters["language_model.embed_tokens.weight"] = MLXArray(embeddings, [50, 64])
++            parameters["language_model.embed_norm.weight"] = MLXArray.ones([64])
++            parameters["language_model.norm.weight"] = MLXArray.ones([64])
++            parameters["lm_head.weight"] = MLXArray(head, [50, 64])
++            try target.update(parameters: ModuleParameters.unflattened(parameters), verify: .all)
++            let prompt = Array(1...7)
++            var input = MLXArray(prompt, [1, prompt.count])
++            let cache = try target.newCache(parameters: nil)
++            var expected = [Int]()
++            for _ in 0..<12 {
++                let logits = target(input, cache: cache)
++                XCTAssertEqual(logits.dim(-1), 48)
++                let token = argMax(logits[0, -1], axis: -1).item(Int.self)
++                expected.append(token)
++                input = MLXArray([token], [1, 1])
++            }
++            let adapter = Inkling2DFlashTarget(target)
++            let noise = adapter.dflashEmbedTokens(MLXArray([31], [1, 1]))
++            let raw = adapter.dflashLmHeadLogits(noise)
++            XCTAssertEqual(raw.dim(-1), 48)
++            let prepared = try adapter.request(
++                LMInput(tokens: MLXArray(prompt)), layers: draft.targetLayerIDs,
++                blockSize: draft.blockSize, prefill: .init(stepSize: 5))
++            let events = try DFlashRuntime.generateSync(
++                targetModel: prepared, draftModel: draft, promptTokens: prompt, maxNewTokens: 12)
++            guard case .summary(let summary)? = events.last else { return XCTFail("Missing DFlash usage.") }
++            XCTAssertEqual(summary.generatedTokenIDs, expected, mode)
++            XCTAssertGreaterThan(summary.proposedTokens, 0)
++            if mode == "accept" { XCTAssertEqual(summary.proposedTokens, summary.acceptedFromDraft) }
++            if mode == "reject" { XCTAssertEqual(summary.acceptedFromDraft, 0) }
++            if mode == "partial" {
++                XCTAssertGreaterThan(summary.acceptedFromDraft, 0)
++                XCTAssertLessThan(summary.acceptedFromDraft, summary.proposedTokens)
++            }
++        }
++    }
++}

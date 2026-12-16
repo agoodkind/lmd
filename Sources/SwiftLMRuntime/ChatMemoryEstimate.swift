@@ -8,7 +8,9 @@
 
 import AppLogger
 import Foundation
+import MLXLLM
 import MLXLMCommon
+import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ChatMemoryEstimate")
@@ -127,7 +129,11 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     let tokens = length.map(Int64.init) ?? (vision ? ImageWorkspace.defaultTokens : 0)
     let drafts = DraftSelection(options: options, metadata: draftMetadata, bytes: draftBytes)
     let (draft, extra) = try drafts.prepare(
-      target: target, tokens: tokens, step: Int64(step), bounded: contextLength != nil)
+      target: target,
+      targetMetadata: metadata,
+      tokens: tokens,
+      step: Int64(step),
+      bounded: contextLength != nil)
     let costs = try selection.costs(
       tokens: tokens, step: Int64(step), bits: bits, draft: draft, promptCaching: promptCaching)
     let uncertainDraft = incompleteDraft(draft, options: options, bytes: draftBytes)
@@ -173,7 +179,7 @@ extension ChatMemoryEstimate {
     let tieWordEmbeddings: JSONValue?
     let attentionBias: JSONValue?
     let mlpBias: JSONValue?
-    let maxPositionEmbeddings: Int?
+    var maxPositionEmbeddings: Int?
     let numHiddenLayers: Int64
     let numAttentionHeads: Int64
     let numKeyValueHeads: Int64?
@@ -207,14 +213,15 @@ extension ChatMemoryEstimate {
     let useSlidingWindow: JSONValue?
     let maxWindowLayers: Int64?
     let dflashConfig: Drafter?
+    var flintConfiguration: FlintConfiguration?
+    var inklingConfiguration: Inkling2DraftProfile?
 
-    struct Drafter: Decodable { let targetLayerIds: [Int64] }
     struct Rope: Decodable { let partialRotaryFactor: Float? }
 
     func precision(requested: Int?, bounded: Bool, dflash: Bool, gguf: GGUFWorkspace?) throws -> Int
     {
-      if dflash, !isQwen4, !isDenseDFlashTarget {
-        throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE or dense Qwen3.5 target.")
+      if dflash, !isQwen4, !isSerialDFlashTarget {
+        throw EstimationError.unsupported("Select a compatible Qwen, Flint or Inkling target.")
       }
       let native = try Int(elementBytes(gguf: gguf) * Limits.bitsPerByte)
       guard let requested, requested != native else { return native }
@@ -244,8 +251,8 @@ extension ChatMemoryEstimate {
     ) throws -> Costs {
       let bytes = try elementBytes(gguf: gguf)
       var layout = try cacheLayout(bytes: bytes, stateFormat: options?.stateFormat)
-      layout.kvFormat = options?.kvFormat
-      let serialBlock = isDenseDFlashTarget ? dflash?.blockSize : nil
+      layout.configure(options)
+      let serialBlock = isSerialDFlashTarget ? dflash?.blockSize : nil
       let rotating = bounded && !hasIndexer && layout.kvFormat == nil
       let rows = try targetRows(
         tokens: tokens, bits: bits, rotating: rotating, step: step, dflashBlock: serialBlock)

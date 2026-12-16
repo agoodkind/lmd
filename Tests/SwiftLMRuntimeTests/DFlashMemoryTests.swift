@@ -342,6 +342,68 @@ extension DFlashMemoryTests {
     expect(try self.slidingEstimate(target: publishedTarget, draft: invalid)).to(throwError())
   }
 
+  func testMoEDFlash2SelectsOnlyMatchingDraftsAndReservesSerialState() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("config.json")
+    try Data([1]).write(to: directory.appendingPathComponent("model.safetensors"))
+    for ornith in [false, true] {
+      let (target, draft) = Self.moePair(ornith: ornith)
+      let width = ornith ? 3_072 : 2_048
+      try Data(target.utf8).write(to: file)
+      func descriptor(_ id: String) -> ModelDescriptor {
+        ModelDescriptor(id: id, displayName: id, path: directory.path, sizeBytes: 1)
+      }
+      let id = ornith ? "Qwen/Qwen3.5-122B-A10B" : "mlx-community/Qwen3.6-35B-A3B-4bit"
+      let expected = ornith ? "incoai/Ornith-1.5-122B-DFlash2" : "incoai/Qwen3.6-35B-A3B-DFlash2"
+      expect(try ChatMemoryEstimate.defaultDFlash2Draft(for: descriptor(id))) == expected
+      expect(try ChatMemoryEstimate.supportsDFlashVision(descriptor(id))) == true
+      if ornith {
+        expect(try ChatMemoryEstimate.defaultDFlash2Draft(for: descriptor("custom"))) == expected
+      } else {
+        for ambiguous in ["custom", "Qwen3.5-35B-A3B", "Qwen3.6-35B-A3Bigger"] {
+          expect(try ChatMemoryEstimate.defaultDFlash2Draft(for: descriptor(ambiguous))).to(
+            throwError())
+        }
+      }
+
+      let active = try slidingEstimate(length: 4_096, target: target, draft: draft)
+      let paused = try slidingEstimate(
+        length: 4_096,
+        target: target,
+        draft: draft,
+        options: .init(draftModel: "/override", speculation: .dflash2, preemption: true))
+      expect(active.draftCacheBytes) == 2_048 * 6 * 2 * 8 * 128 * 2
+      expect(paused.draftCacheBytes) == 3 * active.draftCacheBytes
+      expect(paused.cacheBytes) == 3 * active.cacheBytes
+      expect(paused.prefillBytes - active.prefillBytes) >= Int64(2 * 4_096 * 8 * width * 2)
+      for (field, replacement) in [
+        ("248077", "248076"), ("[1,", "[0,"), ("10000000", "1000000"),
+        (#""selector_rank":256"#, #""selector_rank":128"#),
+      ] {
+        let invalid = draft.replacingOccurrences(of: field, with: replacement)
+        expect(try self.slidingEstimate(target: target, draft: invalid)).to(throwError())
+      }
+      let (flat, _) = Self.moePair(ornith: ornith, nested: false)
+      for layout in [flat, target] {
+        let gguf = layout.replacingOccurrences(of: "qwen3_5_moe_text", with: "qwen3_5_moe")
+        expect(try self.slidingEstimate(target: gguf, draft: draft)).toNot(throwError())
+      }
+      for wrong in Self.invalidMoETargets(target, flat: flat) {
+        try Data(wrong.utf8).write(to: file)
+        expect(try ChatMemoryEstimate.defaultDFlash2Draft(for: descriptor(id))).to(throwError())
+        expect(try self.slidingEstimate(target: wrong, draft: draft)).to(throwError())
+      }
+      expect(
+        try self.slidingEstimate(
+          target: target,
+          draft: draft,
+          options: .init(draftModel: "/override", speculation: .dflash2, kvFormat: .int8))
+      ).to(throwError())
+    }
+  }
+
   func testDFlash2RejectsIncompatibleSerialDraftSettings() throws {
     for (key, value) in [
       ("DFlash2DraftModel", "DFlashDraftModel"),
@@ -373,7 +435,7 @@ extension DFlashMemoryTests {
 
   func testSerialDFlash2RejectsCacheOverridesBeforeSelectingPrecision() throws {
     let expected = ChatMemoryEstimate.EstimationError.invalid(
-      "Use Qwen3.8 DFlash2 with native caches and without prompt snapshots.")
+      "Use serial DFlash2 with native caches and without prompt snapshots.")
     for options in [
       ChatLoadOptions(speculation: .dflash2, stateFormat: .bf16),
       .init(speculation: .dflash2, kvFormat: .int8),

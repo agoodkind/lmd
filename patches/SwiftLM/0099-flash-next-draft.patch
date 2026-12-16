@@ -1,0 +1,347 @@
+diff --git a/Sources/DFlash/DFlashDraftModel.swift b/Sources/DFlash/DFlashDraftModel.swift
+index 323f90e..7bece5b 100644
+--- a/Sources/DFlash/DFlashDraftModel.swift
++++ b/Sources/DFlash/DFlashDraftModel.swift
+@@ -42,8 +42,17 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+     public var isQwen35DFlash2: Bool { isDFlash2 && isCausal == false }
+
+     package func acceptsMoEDraft(_ family: Qwen35MoEDraft, tokenizer: any Tokenizer) -> Bool {
++        acceptsQwenDraft(.moe(family), tokenizer: tokenizer)
++    }
++
++    package func acceptsFlashNext(tokenizer: any Tokenizer, context: Int) -> Bool {
++        acceptsTarget(width: 2560, vocabulary: 248320, layers: 48, contextLength: context)
++            && acceptsQwenDraft(.flashNext, tokenizer: tokenizer)
++    }
++
++    private func acceptsQwenDraft(_ profile: QwenDFlash2Profile, tokenizer: any Tokenizer) -> Bool {
+         guard isQwen35DFlash2, let features = dflashConfig,
+-            family.matches(
++            profile.matches(
+                 width: hiddenSize, targetLayers: numTargetLayers, vocabulary: vocabularySize,
+                 layers: numHiddenLayers, intermediate: intermediateSize,
+                 heads: numAttentionHeads, kvHeads: numKeyValueHeads, headDim: headDim,
+@@ -52,9 +61,11 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+                 group: features.convGroupSize, kernel: features.convKernelSize,
+                 rank: features.selectorRank, topK: features.selectorTopK)
+         else { return false }
+-        // Tokenizers omit the unused row. GGUF converters can spell it as a padding token.
+-        if let token = tokenizer.convertIdToToken(248077),
+-            token != "[PAD248077]" || tokenizer.convertTokenToId(token) != 248077 { return false }
++        // GGUF converters can spell the otherwise unused embedding row as a padding token.
++        if let token = tokenizer.convertIdToToken(248077) {
++            guard case .moe = profile, token == "[PAD248077]",
++                tokenizer.convertTokenToId(token) == 248077 else { return false }
++        }
+         let markers = [
+             248044: "<|endoftext|>", 248045: "<|im_start|>", 248046: "<|im_end|>",
+             248068: "<think>", 248069: "</think>",
+diff --git a/Sources/DFlash/DFlashDraftRegistry.swift b/Sources/DFlash/DFlashDraftRegistry.swift
+index ce1d901..a86f37b 100644
+--- a/Sources/DFlash/DFlashDraftRegistry.swift
++++ b/Sources/DFlash/DFlashDraftRegistry.swift
+@@ -18,6 +18,7 @@ public enum DFlashDraftRegistry {
+         "flint": FlintConfiguration.dflash2Draft,
+         "Qwen4-35B-A3B": "RadixArk/Qwen4-35B-A3B-Dflash2",
+         "Qwen3.8-27B": "incoai/Qwen3.8-27B-DFlash2",
++        "Qwen3.8-Flash-Next": Qwen4ExpConfiguration.dflash2Draft,
+         "Qwen3.5-4B": "z-lab/Qwen3.5-4B-DFlash",
+         "Qwen3.5-9B": "z-lab/Qwen3.5-9B-DFlash",
+         "Qwen3.5-27B": "z-lab/Qwen3.5-27B-DFlash",
+diff --git a/Sources/SwiftLM/Qwen4Exp+DFlash.swift b/Sources/SwiftLM/Qwen4Exp+DFlash.swift
+new file mode 100644
+index 0000000..718da48
+--- /dev/null
++++ b/Sources/SwiftLM/Qwen4Exp+DFlash.swift
+@@ -0,0 +1,54 @@
++import DFlash
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++
++/// Serial verification uses checkpointable recurrent state without changing ordinary text caches.
++final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
++    let target: Qwen4ExpModel
++
++    init(_ target: Qwen4ExpModel) {
++        self.target = target
++        super.init()
++    }
++
++    var dflashIsHybridGDN: Bool { false }
++
++    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        try target.newDFlashCache()
++    }
++
++    func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        try target.prepare(input, cache: cache, state: state, prefill: prefill)
++    }
++
++    func callAsFunction(
++        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
++    ) -> LMOutput {
++        target(input, cache: cache, state: state)
++    }
++
++    func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray {
++        target.embedTokens(tokens)
++    }
++
++    func dflashLmHeadLogits(_ hiddenStates: MLXArray) -> MLXArray {
++        target.projectLogits(hiddenStates)
++    }
++
++    func dflashPromptInput(_ hidden: MLXArray) -> MLXArray {
++        hidden[0..., (-1)..., 0...]
++    }
++
++    func dflashHiddenStates(
++        inputIDs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        // DFlash reserves key zero for the embedding. Training indices start at decoder layer zero.
++        let (hidden, completed) = target.draftFeatures(
++            inputIDs, cache: cache, layers: Set(captureLayerIDs.map { $0 - 1 }))
++        return (hidden, Dictionary(uniqueKeysWithValues: completed.map { ($0.key + 1, $0.value) }))
++    }
++}
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 1c60175..007833c 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -870,9 +870,19 @@ struct MLXServer: AsyncParsableCommand {
+         guard let target else {
+             throw ValidationError("The target model does not support DFlash.")
+         }
++        let flashNext = target as? Qwen4ExpDFlashTarget
++        if let flashNext {
++            guard flashNext.target.dflash2ContextLength != nil,
++                !vision, !audio, !streamExperts, !preemption, parallel == 1,
++                !mtp, adapter == nil, coreMLPrefillPath == nil, specPrefillDraft == nil,
++                activeKVDiskMB == nil else {
++                throw ValidationError("Use the released Flash-Next text model and one native MLX slot for DFlash2.")
++            }
++        }
++        let automatic = flashNext == nil ? nil : Qwen4ExpConfiguration.dflash2Draft
+         let qwen35 = Self.qwen35DraftTarget(target)
+         let family = try (qwen35?.numExperts ?? 0) > 0 ? Self.moeDraftFamily(target) : nil
+-        let selected = draftModel ?? family?.automaticReference(for: model)
++        let selected = draftModel ?? automatic ?? family?.automaticReference(for: model)
+         let flint = (target as? FlintModel)?.configuration
+         guard let reference = DFlashDraftRegistry.resolveDraftRef(
+             modelRef: model, draftRef: selected, flint: flint),
+@@ -901,6 +911,15 @@ struct MLXServer: AsyncParsableCommand {
+         } else if reference == FlintConfiguration.dflash2Draft {
+             throw ValidationError("The Flint DFlash2 draft requires a Flint target.")
+         }
++        if let flashNext {
++            guard let limit = flashNext.target.dflash2ContextLength, (ctxSize ?? limit) <= limit,
++                let tokenizer, config.acceptsFlashNext(tokenizer: tokenizer, context: ctxSize ?? limit)
++            else {
++                throw ValidationError("Check the Flash-Next DFlash2 capture layers, mask, dimensions and context.")
++            }
++        } else if reference == Qwen4ExpConfiguration.dflash2Draft {
++            throw ValidationError("The Flash-Next draft requires a Qwen3.8-Flash-Next text target.")
++        }
+         if let adapter = target as? Qwen35VisionDFlashTarget {
+             guard vision, !adapter.target.config.isHeadless,
+                 qwen35?.numExperts == 0 || (config.isQwen35DFlash2 && family != nil) else {
+@@ -908,14 +927,14 @@ struct MLXServer: AsyncParsableCommand {
+             }
+         }
+         if config.isQwen35DFlash2 {
+-            guard flint != nil || family != nil || qwen35?.numExperts == 0 else {
++            guard flint != nil || flashNext != nil || family != nil || qwen35?.numExperts == 0 else {
+                 throw ValidationError("Noncausal DFlash2 requires a compatible Qwen or Flint target.")
+             }
+             guard stateFormat == .fp32, attentionFormat == nil, !turboKV, kvBits == nil,
+                   recurrentSnapshot == .exact, promptCacheDiskMB == 0, promptCacheEntries == 1 else {
+                 throw ValidationError("Use native KV and FP32 recurrent state without prompt snapshots for serial DFlash2.")
+             }
+-            if flint == nil {
++            if flint == nil, flashNext == nil {
+                 guard let tokenizer, family.map({ config.acceptsMoEDraft($0, tokenizer: tokenizer) })
+                     ?? config.acceptsTokenizer(tokenizer) else {
+                     throw ValidationError("The target tokenizer does not match the DFlash2 mask token.")
+@@ -959,7 +978,7 @@ struct MLXServer: AsyncParsableCommand {
+             let mask = try needsMask ? DFlashDraftModel.MaskEmbedding(directory: directory) : nil
+             let draft = DFlashDraftModel(config, fullContextLength: context, maskEmbedding: mask)
+             let tensors = draft.sanitize(weights: weights)
+-            if qwen35 != nil || flint != nil {
++            if qwen35 != nil || flint != nil || flashNext != nil {
+                 let expected = Set(draft.parameters().flattened().map { $0.0 })
+                 guard expected == Set(tensors.keys) else {
+                     throw ValidationError("Match the DFlash weight keys to the configured projections and biases.")
+@@ -1642,6 +1661,9 @@ struct MLXServer: AsyncParsableCommand {
+             if let vision = context.model as? MLXVLM.Qwen35 {
+                 return Qwen35VisionDFlashTarget(vision)
+             }
++            if let flashNext = context.model as? Qwen4ExpModel {
++                return Qwen4ExpDFlashTarget(flashNext)
++            }
+             return context.model as? any DFlashTargetModel
+         }
+
+@@ -2313,6 +2335,7 @@ struct MLXServer: AsyncParsableCommand {
+             generation = nil
+             modelLimit = await target.perform { context in
+                 Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
++                    ?? (context.model as? Qwen4ExpModel)?.dflash2ContextLength
+             }
+         } else {
+             generation = nil
+diff --git a/tests/SwiftLMTests/FlashNextRoutingTests.swift b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+index aa7ad40..0a7991e 100644
+--- a/tests/SwiftLMTests/FlashNextRoutingTests.swift
++++ b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+@@ -1,7 +1,10 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
+
+ import ArgumentParser
++@testable import DFlash
+ import Foundation
++import MLX
++import MLXLLM
+ import MLXInferenceCore
+ import MLXLMCommon
+ import XCTest
+@@ -52,6 +55,136 @@ final class FlashNextRoutingTests: XCTestCase {
+             "63":{"content":"<|vision_end|>","special":true}}}
+         """
+
++    private struct DraftTokenizer: MLXLMCommon.Tokenizer {
++        var tokens = [
++            248044: "<|endoftext|>", 248045: "<|im_start|>", 248046: "<|im_end|>",
++            248068: "<think>", 248069: "</think>",
++        ]
++        func convertIdToToken(_ id: Int) -> String? { tokens[id] }
++        func convertTokenToId(_ token: String) -> Int? { tokens.first { $0.value == token }?.key }
++        var bosToken: String? { nil }
++        var eosToken: String? { "<|im_end|>" }
++        var unknownToken: String? { nil }
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] { [] }
++    }
++
++    func testFlashNextDraftRequiresThePublishedCaptureOrderAndMask() throws {
++        let name = "mlx-community/Qwen3.8-Flash-Next-4bit"
++        XCTAssertEqual(DFlashDraftRegistry.resolveDraftRef(modelRef: name), "incoai/Qwen3.8-Flash-Next-DFlash2")
++        XCTAssertEqual(DFlashDraftRegistry.resolveDraftRef(modelRef: name, draftRef: "local"), "local")
++        let settings = """
++        {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":48,
++         "num_hidden_layers":5,"layer_types":["sliding_attention","sliding_attention",
++         "sliding_attention","sliding_attention","sliding_attention"],"vocab_size":248320,
++         "hidden_size":2560,"intermediate_size":7680,"num_attention_heads":32,
++         "num_key_value_heads":8,"head_dim":128,"max_position_embeddings":262144,
++         "is_causal":false,"sliding_window":2048,"use_sliding_window":true,
++         "rope_parameters":{"rope_type":"default","rope_theta":10000},
++         "dflash_config":{"block_size":8,"mask_token_id":248077,"target_layer_ids":[5,15,25,35,45],
++          "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}
++        """
++        func read(_ json: String) throws -> DFlashDraftConfiguration {
++            try JSONDecoder().decode(DFlashDraftConfiguration.self, from: Data(json.utf8))
++        }
++        let draft = try read(settings)
++        var tokenizer = DraftTokenizer()
++        XCTAssertTrue(draft.acceptsFlashNext(tokenizer: tokenizer, context: 262144))
++        XCTAssertFalse(draft.acceptsFlashNext(tokenizer: tokenizer, context: 262145))
++        for (key, value) in [("5,15", "15,5"), ("248077", "248070"), ("10000", "10000000")] {
++            let changed = try read(settings.replacingOccurrences(of: key, with: value))
++            XCTAssertFalse(changed.acceptsFlashNext(tokenizer: tokenizer, context: 4096))
++        }
++        tokenizer.tokens[248077] = "unexpected"
++        XCTAssertFalse(draft.acceptsFlashNext(tokenizer: tokenizer, context: 4096))
++    }
++
++    func testSerialFlashNextRollsBackBothIndexChildrenAndAllPLESlots() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let decoder = JSONDecoder()
++            let four = config.replacingOccurrences(of: #""hc_count":2"#, with: #""hc_count":4"#)
++            let text = try decoder.decode(Qwen4ExpConfiguration.self, from: Data(four.utf8))
++            let settings = """
++            {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":2,
++             "num_hidden_layers":1,"layer_types":["sliding_attention"],"vocab_size":64,
++             "hidden_size":16,"intermediate_size":32,"num_attention_heads":2,
++             "num_key_value_heads":1,"head_dim":8,"max_position_embeddings":128,
++             "is_causal":false,"sliding_window":4,"use_sliding_window":true,
++             "rope_parameters":{"rope_type":"default","rope_theta":10000},
++             "dflash_config":{"block_size":4,"mask_token_id":63,"target_layer_ids":[1,0],
++              "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
++            """
++            let draftConfig = try decoder.decode(DFlashDraftConfiguration.self, from: Data(settings.utf8))
++            let (model, draft) = withRandomState(MLXRandom.RandomState(seed: 93)) {
++                (Qwen4ExpModel(text), DFlashDraftModel(draftConfig))
++            }
++            let target = Qwen4ExpDFlashTarget(model)
++            let cache = try DFlashRuntime.makeTargetCache(targetModel: target)
++            let direct = try model.newCache(parameters: nil)
++            let prompt = [3, 6, 9, 12, 17]
++            let ids = MLXArray(prompt.map(UInt32.init), [1, prompt.count])
++            let (hidden, captures) = target.dflashHiddenStates(
++                inputIDs: ids, cache: cache, captureLayerIDs: [1, 2])
++            let ordinary = model(ids, cache: direct)
++            XCTAssertTrue(arrayEqual(model.projectLogits(hidden), ordinary).item(Bool.self))
++            let joined = extractContextFeatureFromDict(capturedDict: captures, targetLayerIDs: [1, 0])
++            XCTAssertEqual(joined.shape, [1, 5, 32])
++            let second = try XCTUnwrap(captures[2])
++            XCTAssertTrue(arrayEqual(joined[0..., 0..., ..<16], second).item(Bool.self))
++            XCTAssertFalse(arrayEqual(second, hidden).item(Bool.self))
++            XCTAssertTrue(DFlashRuntime.needsReplayAfterPartialAcceptance(cache))
++            XCTAssertEqual(cache[0].state.count, 4)
++            let list = try XCTUnwrap(cache[1] as? CacheList)
++            let count = prompt.count
++            DFlashRuntime.armTargetRollback(targetCache: cache, prefixLen: count)
++            let block = MLXArray([23, 24, 25, 26] as [UInt32])
++            let (checked, _) = target.dflashForwardWithCapture(
++                inputIDs: block.reshaped(1, 4), cache: cache, captureLayerIDs: [1, 2])
++            eval(checked, cache)
++            XCTAssertEqual(list.offset, count + 4)
++            // Rejection removes a completed two-token pool. The replacement must pool different keys.
++            DFlashRuntime.replayCommittedTokens(cache, prefixLen: count, committed: block[..<2]) {
++                DFlashRuntime.replayOutput(target: target, ids: $0, cache: cache, dump: false)
++            }
++            eval(model(block[..<2].reshaped(1, 2), cache: direct))
++            XCTAssertEqual(cache[0].offset, count + 2)
++            XCTAssertEqual(list.offset, count + 2)
++            XCTAssertEqual(list[0].offset, count + 2)
++            XCTAssertEqual(list[1].offset, count + 2)
++            for (actual, reference) in zip(cache, direct) {
++                XCTAssertEqual(actual.state.count, reference.state.count)
++                for (a, b) in zip(actual.state, reference.state) {
++                    XCTAssertTrue(arrayEqual(a, b).item(Bool.self))
++                }
++            }
++            let next = MLXArray([UInt32(48)], [1, 1])
++            let replay = target.dflashForwardWithCapture(inputIDs: next, cache: cache, captureLayerIDs: [])
++            XCTAssertTrue(arrayEqual(replay.0, model(next, cache: direct)).item(Bool.self))
++
++            let reference = try model.newCache(parameters: nil)
++            var input = ids
++            var expected = [Int]()
++            for _ in 0..<12 {
++                let logits = model(input, cache: reference)
++                let id = argMax(logits[0, -1, 0...], axis: -1).item(Int.self)
++                expected.append(id)
++                input = MLXArray([UInt32(id)], [1, 1])
++            }
++            let events = try DFlashRuntime.generateSync(
++                targetModel: target, draftModel: draft, promptTokens: prompt, maxNewTokens: expected.count)
++            guard case .summary(let summary)? = events.last else { return XCTFail("Missing usage.") }
++            XCTAssertEqual(summary.generatedTokenIDs, expected)
++            XCTAssertGreaterThan(summary.proposedTokens, summary.acceptedFromDraft)
++            XCTAssertGreaterThan(summary.cyclesCompleted, 1)
++            let command = try MLXServer.parse(["--model", "tiny", "--dflash", "--draft-model", "override"])
++            XCTAssertThrowsError(try command.loadDFlashDraft(target: target))
++        }
++    }
++
+     func testVisionRequiresMatchingTowerProcessorAndTokenIDs() async throws {
+         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

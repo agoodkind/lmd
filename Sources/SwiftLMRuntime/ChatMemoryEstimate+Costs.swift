@@ -102,6 +102,13 @@ extension ChatMemoryEstimate {
           promptCaching: promptCaching && draft == nil)
       }
       let dflash = options?.usesDFlash == true
+      if model.modelType == "flint", let draft {
+        return try model.flintCosts(tokens: tokens, step: step, draft: draft, bits: bits)
+      }
+      if let inkling = model.inklingConfiguration, let draft {
+        return try InklingBudget(inkling, model: model).costs(
+          tokens: tokens, step: step, draft: draft, vision: options?.usesVisionDFlash == true)
+      }
       let sparse = options?.prefillBackend == .specPrefill
       let tower = try visionMetadata.map { try qwenImageWorkspace(metadata: $0, tokens: tokens) }
       let image = tower ?? gguf?.image
@@ -132,6 +139,12 @@ extension ChatMemoryEstimate {
     var linearWidth: Int64 = 0
     var stateCast: Int64 = 0
     var kvFormat: ChatLoadOptions.KVFormat?
+    private(set) var verification = false
+
+    mutating func configure(_ options: ChatLoadOptions?) {
+      kvFormat = options?.kvFormat
+      verification = options?.speculation == .dflash2
+    }
 
     func cacheBytes(
       _ model: Model, pair: Int64, rows: Int64, tokens: Int64, step: Int64, vision: Bool = false
@@ -139,7 +152,7 @@ extension ChatMemoryEstimate {
       var capacity = rows
       var extra: Int64 = 0
       if model.isFlashNext {
-        capacity = try indexerRows(tokens: tokens, step: step, ratio: 1, aligned: rows)
+        capacity = try max(rows, indexerRows(tokens: tokens, step: step, ratio: 1, aligned: rows))
         extra = try flashNextIndexBytes(
           model, tokens: tokens, step: step, rows: capacity, vision: vision)
       }
@@ -165,6 +178,10 @@ extension ChatMemoryEstimate {
       else { throw EstimationError.invalid("Check the Flash-Next indexer dimensions.") }
       guard tokens > budget else { return 0 }
       let aligned = try cacheRows(tokens / ratio, bits: Int(bytes * Limits.bitsPerByte))
+      // A rejected block can leave the next pooled append inside a 256-row page.
+      if verification, tokens / ratio > Limits.cacheStep {
+        return try product(sum(tokens / ratio, Limits.cacheStep - 1), index)
+      }
       let pooled = try indexerRows(tokens: tokens, step: step, ratio: ratio, aligned: aligned)
       return try product(pooled, index)
     }

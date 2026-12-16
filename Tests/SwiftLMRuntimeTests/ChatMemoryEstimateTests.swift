@@ -112,7 +112,7 @@ final class ChatMemoryEstimateTests: XCTestCase {
     }.to(
       throwError(
         ChatMemoryEstimate.EstimationError.unsupported(
-          "DFlash2 requires a Qwen4 MoE or dense Qwen3.5 target.")))
+          "Select a compatible Qwen4 or Qwen3.5 family target.")))
   }
 
   private func ggufFile(halfEmbedding: Bool = false, halfQuery: Bool = false) throws -> URL {

@@ -66,6 +66,12 @@ extension ChatMemoryEstimate.Model {
     var isQwen35Root = false
     do {
       let root = try decoder.decode(ChatMemoryEstimate.Discriminator.self, from: data)
+      if !dflash, let options, options.speculation == .dflash2,
+        let target = try serialTarget(
+          root.modelType, data: data, options: options, decoder: decoder)
+      {
+        return target
+      }
       if options?.turboKV == true || options?.kvBits != nil,
         ["qwen4_moe", "qwen4_moe_text", "qwen4exp", "qwen4_exp"].contains(root.modelType)
       {
@@ -92,7 +98,7 @@ extension ChatMemoryEstimate.Model {
         try model.validateSpecPrefill(root: root.modelType, nested: envelope.textConfig != nil)
       }
       try model.validate()
-      if flashNext { try model.validateFlashNext(data) }
+      if flashNext { try model.validateFlashNext(data, options: options) }
       try model.validateCache(options, envelope: envelope)
       if dflash, model.dflashConfig == nil {
         throw EstimationError.invalid("DFlash2 requires dflash_config.")
@@ -106,16 +112,43 @@ extension ChatMemoryEstimate.Model {
     }
   }
 
-  private func validateFlashNext(_ data: Data) throws {
+  private static func serialTarget(
+    _ type: String, data: Data, options: ChatLoadOptions, decoder: JSONDecoder
+  ) throws -> Self? {
+    switch type {
+    case "inkling2_loop":
+      return try readInklingDraftTarget(data, options: options, decoder: decoder)
+    case "flint":
+      var target = try decoder.decode(Self.self, from: data)
+      target.flintConfiguration = try ChatMemoryEstimate.flintTarget(data)
+      try target.validateFlintDraftOptions(options)
+      return target
+    default:
+      return nil
+    }
+  }
+
+  private func validateFlashNext(_ data: Data, options: ChatLoadOptions?) throws {
     // The native decoder expands an absent schedule and multiplies the n-gram head counts.
     guard let layerTypes, layerTypes.count == numHiddenLayers, let ngramSize, ngramSize > 1,
       let headsPerNgram, headsPerNgram > 0, (ngramSize - 1) <= Int64.max / headsPerNgram
     else { throw EstimationError.invalid("Check the Flash-Next layer and n-gram settings.") }
+    let config: Qwen4ExpConfiguration
     do {
-      let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
+      config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
       try config.validateModelConfiguration()
     } catch {
       throw EstimationError.invalid("Check the Flash-Next text configuration. \(error)")
+    }
+    if let options, options.usesDFlash {
+      guard options.speculation == .dflash2, config.dflash2ContextLength != nil,
+        (options.parallel ?? 1) == 1, !options.preemption, !options.streamExperts,
+        !options.usesVisionDFlash, options.cluster == nil,
+        options.prefillBackend == nil || options.prefillBackend == .mlx
+      else {
+        throw EstimationError.invalid(
+          "Use the released Flash-Next text model with one native MLX slot for DFlash2.")
+      }
     }
   }
 
@@ -154,20 +187,26 @@ extension ChatMemoryEstimate.Model {
   ) throws -> Int {
     let draft = options?.speculation == .dflash2
     if let options, options.usesVisionDFlash {
-      guard request == nil, isDenseDFlashTarget, options.supportsVisionDFlash,
+      guard request == nil, isSerialDFlashTarget, options.supportsVisionDFlash,
         options.draftModel != nil
       else {
         throw EstimationError.invalid(
-          "Use a dense Qwen vision target, a DFlash draft and one native MLX slot.")
+          "Use a compatible vision target, a DFlash draft and one native MLX slot.")
       }
-    } else if draft, isDenseDFlashTarget, let options {
+    } else if draft, isSerialDFlashTarget, let options {
       guard request == nil, options.kvBits == nil, !options.turboKV, options.kvFormat == nil,
         options.stateFormat != .bf16, options.recurrentSnapshot == nil,
         options.promptCacheEntries == nil, (options.promptCacheDiskMB ?? 0) == 0,
         options.activeKVDiskMB == nil
       else {
+        let family =
+          switch modelType {
+          case "flint": "Flint"
+          case "inkling2_loop_text": "Inkling"
+          default: "Qwen3.8"
+          }
         throw EstimationError.invalid(
-          "Use Qwen3.8 DFlash2 with native caches and without prompt snapshots.")
+          "Use \(family) DFlash2 with native caches and without prompt snapshots.")
       }
     }
     if options?.activeKVDiskMB != nil {
@@ -192,7 +231,7 @@ extension ChatMemoryEstimate.Model {
 
   func loadWindow(_ options: ChatLoadOptions?) -> Int? {
     guard let options else { return nil }
-    if (options.usesDFlash && isDenseDFlashTarget) || options.prefillBackend == .specPrefill
+    if (options.usesDFlash && isSerialDFlashTarget) || options.prefillBackend == .specPrefill
       || options.kvBits != nil || options.kvFormat != nil
       || options.stateFormat != nil || options.recurrentSnapshot != nil
       || options.activeKVDiskMB != nil

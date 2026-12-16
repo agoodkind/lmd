@@ -1,0 +1,233 @@
+diff --git a/Libraries/MLXLLM/Models/Flint.swift b/Libraries/MLXLLM/Models/Flint.swift
+index e81f18c..21d42aa 100644
+--- a/Libraries/MLXLLM/Models/Flint.swift
++++ b/Libraries/MLXLLM/Models/Flint.swift
+@@ -143,8 +143,11 @@ private final class FlintDecoder: Module {
+         norm = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
+     }
+
+-    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++    func callAsFunction(
++        _ inputs: MLXArray, cache: [KVCache]?, capture: Set<Int> = []
++    ) -> (MLXArray, [Int: MLXArray]) {
+         var hidden = embedding(inputs)
++        var captured: [Int: MLXArray] = [:]
+         // Compute each mask before any layer advances its cache.
+         let full = config.layerTypes.firstIndex(of: .full).map {
+             createAttentionMask(h: hidden, cache: cache?[$0])
+@@ -157,8 +160,9 @@ private final class FlintDecoder: Module {
+         for (i, layer) in layers.enumerated() {
+             let mask = config.layerTypes[i] == .sliding ? local : full
+             hidden = layer(hidden, mask: mask ?? .none, cache: cache?[i])
++            if capture.contains(i) { captured[i] = hidden }
+         }
+-        return norm(hidden)
++        return (norm(hidden), captured)
+     }
+ }
+
+@@ -184,14 +188,27 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, Input
+     }
+
+     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+-        lmHead(model(inputs, cache: cache).asType(.float32))
++        projectLogits(model(inputs, cache: cache).0)
++    }
++
++    /// Each index refers to the output of a completed decoder layer, before the final norm.
++    public func callCapturing(
++        _ inputs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        model(inputs, cache: cache, capture: captureLayerIDs)
++    }
++
++    public func embedTokens(_ tokens: MLXArray) -> MLXArray { model.embedding(tokens) }
++
++    public func projectLogits(_ hidden: MLXArray) -> MLXArray {
++        lmHead(hidden.asType(.float32))
+     }
+
+     public func nextTokenLogits(
+         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+     ) -> LMOutput {
+-        let last = model(input.tokens, cache: cache)[0..., (-1)..., 0...]
+-        return LMOutput(logits: lmHead(last.asType(.float32)))
++        let last = model(input.tokens, cache: cache).0[0..., (-1)..., 0...]
++        return LMOutput(logits: projectLogits(last))
+     }
+
+     public func newCache(parameters: GenerateParameters? = nil) throws -> [KVCache] {
+@@ -213,6 +230,19 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, Input
+         }
+     }
+
++    /// Keep rejected proposals outside the attention window until the verifier commits a prefix.
++    public func speculativeCache(rewindCapacity: Int) throws -> [KVCache] {
++        guard rewindCapacity >= 0, rewindCapacity <= Int(Int32.max) - configuration.window else {
++            throw ModelFactoryError.invalidConfiguration("Check the Flint verification window.")
++        }
++        return configuration.layerTypes.map { kind -> KVCache in
++            switch kind {
++            case .full: KVCacheSimple()
++            case .sliding: RotatingKVCache(maxSize: configuration.window, rewindCapacity: rewindCapacity)
++            }
++        }
++    }
++
+     public func validate(tokenizer: any Tokenizer) throws {
+         let stops = ["<|end_of_text|>", "<|user|>", "<|observation|>", "<|developer|>"]
+         let tokenIDs = stops.compactMap { tokenizer.singleTokenID(for: $0) }
+diff --git a/Libraries/MLXLLM/Models/FlintConfiguration.swift b/Libraries/MLXLLM/Models/FlintConfiguration.swift
+index 2c054f1..88aec69 100644
+--- a/Libraries/MLXLLM/Models/FlintConfiguration.swift
++++ b/Libraries/MLXLLM/Models/FlintConfiguration.swift
+@@ -17,14 +17,14 @@ public struct FlintConfiguration: Codable, Sendable, ModelConfigurationValidatin
+
+     let modelType: String
+     let architectures: [String]
+-    let hiddenSize: Int
++    public let hiddenSize: Int
+     let intermediateSize: Int
+-    let layerCount: Int
++    public let layerCount: Int
+     let heads: Int
+     let kvHeads: Int
+     let headDim: Int
+     let epsilon: Float
+-    let vocabularySize: Int
++    public let vocabularySize: Int
+     let bos: Int
+     let eos: [Int]
+     let pad: Int
+@@ -114,4 +114,5 @@ public struct FlintConfiguration: Codable, Sendable, ModelConfigurationValidatin
+         guard !eos.isEmpty, ([bos, pad] + eos).allSatisfy({ (0 ..< vocabularySize).contains($0) })
+         else { throw ModelFactoryError.invalidConfiguration("Check Flint special token IDs.") }
+     }
++
+ }
+diff --git a/Libraries/MLXLLM/Models/FlintDFlash.swift b/Libraries/MLXLLM/Models/FlintDFlash.swift
+new file mode 100644
+index 0000000..afb320d
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/FlintDFlash.swift
+@@ -0,0 +1,66 @@
++import Foundation
++
++extension FlintConfiguration {
++    public static let dflash2Draft = "incoai/Flint-DFlash2"
++    public static let dflash2Mask = "<|reserved_150019|>"
++
++    // RecursiveSI/flint at 2a247be. The global attention layers omit rotary positions.
++    public var matchesReleasedDraft: Bool {
++        let full = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 48]
++        return modelType == "flint" && architectures == ["FlintForCausalLM"]
++            && hiddenSize == 2048 && vocabularySize == 150144 && layerCount == 49
++            && heads == 32 && kvHeads == 4 && headDim == 128 && maxPositionEmbeddings == 262144
++            && experts == 256 && selected == 6 && expertWidth == 512 && sharedWidth == 1024
++            && intermediateSize == 6144 && denseLayers.sorted() == [0, 1]
++            && window == 513 && theta == 10000 && epsilon == 1e-6 && noRoPE.sorted() == full
++            && bos == 150000 && pad == 150001 && eos.sorted() == [150001, 150003, 150005, 150018]
++    }
++
++    /// The released pair uses a trained block width and rotary frequency. Weight shapes
++    /// alone cannot distinguish a different block width or frequency.
++    public func acceptsDFlash2(mask: Int, layers: [Int], blockSize: Int, metadata: Data) throws -> Bool {
++        guard !layers.isEmpty, layers == layers.sorted(), Set(layers).count == layers.count,
++            layers.allSatisfy(layerTypes.indices.contains), (0 ..< vocabularySize).contains(mask),
++            blockSize > 1, blockSize - 1 <= Int(Int32.max) - window
++        else { return false }
++        guard hiddenSize == 2048, vocabularySize == 150144, layerCount == 49 else { return true }
++        guard matchesReleasedDraft, mask == 150019, layers == [5, 15, 26, 36, 46], blockSize == 8 else {
++            return false
++        }
++        let decoder = JSONDecoder()
++        decoder.keyDecodingStrategy = .convertFromSnakeCase
++        let draft = try decoder.decode(FlintDraftLayout.self, from: metadata)
++        return draft.matchesRelease
++    }
++}
++
++// incoai/Flint-DFlash2 at 39b0a7f, in addition to the common noncausal DFlash2 validation.
++private struct FlintDraftLayout: Decodable {
++    struct Rotary: Decodable { let ropeTheta: Float }
++    struct Features: Decodable {
++        let convGroupSize: Int
++        let selectorRank: Int
++        let selectorTopK: Int
++    }
++
++    let ropeTheta: Float?
++    let ropeParameters: Rotary?
++    let maxPositionEmbeddings: Int
++    let numHiddenLayers: Int
++    let numAttentionHeads: Int
++    let numKeyValueHeads: Int
++    let headDim: Int
++    let slidingWindow: Int
++    let intermediateSize: Int
++    let rmsNormEps: Float
++    let dflashConfig: Features
++
++    var matchesRelease: Bool {
++        (ropeTheta ?? ropeParameters?.ropeTheta) == 10000
++            && numHiddenLayers == 5 && numAttentionHeads == 32 && numKeyValueHeads == 8
++            && headDim == 128 && intermediateSize == 6144 && rmsNormEps == 1e-6
++            && maxPositionEmbeddings == 262144 && slidingWindow == 2048
++            && dflashConfig.convGroupSize == 16 && dflashConfig.selectorRank == 256
++            && dflashConfig.selectorTopK == 16
++    }
++}
+diff --git a/Tests/MLXLMTests/FlintTests.swift b/Tests/MLXLMTests/FlintTests.swift
+index 7b1bc1b..83f1309 100644
+--- a/Tests/MLXLMTests/FlintTests.swift
++++ b/Tests/MLXLMTests/FlintTests.swift
+@@ -196,6 +196,49 @@ final class FlintTests: XCTestCase {
+         XCTAssertEqual(suffix[0, 1, 0].item(Float.self), streamed[0, 8, 0].item(Float.self))
+     }
+
++    func testDFlashCapturesCompletedLayersAndProjectsTheNormalizedTailInFloat32() throws {
++        let stages = [5, 15, 26, 36, 46]
++        let layers = (0..<49).map { $0 == 0 ? "full_attention" : "sliding_attention" }
++        let schedule = String(decoding: try JSONEncoder().encode(layers), as: UTF8.self)
++        let dense = String(decoding: try JSONEncoder().encode(Array(layers.indices)), as: UTF8.self)
++        let settings = String(decoding: metadata, as: UTF8.self)
++            .replacingOccurrences(of: #""num_hidden_layers":2"#, with: #""num_hidden_layers":49"#)
++            .replacingOccurrences(of: #"["full_attention","sliding_attention"]"#, with: schedule)
++            .replacingOccurrences(of: #""mlp_only_layers":[0]"#, with: "\"mlp_only_layers\":" + dense)
++        let config = try JSONDecoder().decode(FlintConfiguration.self, from: Data(settings.utf8))
++        try config.validateModelConfiguration()
++        let model = withRandomState(MLXRandom.RandomState(seed: 150)) { FlintModel(config) }
++        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++            .mapValues { MLXArray.zeros($0.shape, dtype: .bfloat16) }
++        let first = MLXArray([Float(1), 0, 0, 0], [1, 4]).asType(.bfloat16)
++        let rows = broadcast(first, to: [32, 4])
++        weights["model.embed_tokens.weight"] = rows
++        weights["lm_head.weight"] = rows
++        weights["model.norm.weight"] = MLXArray.ones([4], dtype: .bfloat16)
++        // One token and one zero sink each get half the attention mass. With only the
++        // first coordinate active its BF16 RMS normalization is 2, adding 1 per layer.
++        for i in layers.indices {
++            let prefix = "model.layers.\(i)."
++            weights[prefix + "input_layernorm.weight"] = MLXArray.ones([4], dtype: .bfloat16)
++            weights[prefix + "self_attn.v_proj.weight"] = concatenated([first, first], axis: 0)
++            weights[prefix + "self_attn.o_proj.weight"] = first.transposed() * first
++        }
++        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++        let ids = MLXArray([2], [1, 1])
++        let (hidden, outputs) = model.callCapturing(
++            ids, cache: try model.newCache(), captureLayerIDs: Set(stages))
++        XCTAssertEqual(Set(outputs.keys), Set(stages))
++        for index in stages {
++            let state = try XCTUnwrap(outputs[index])
++            XCTAssertEqual(state[0, 0, 0].item(Float.self), Float(index + 2))
++        }
++        let logits = model.projectLogits(hidden)
++        XCTAssertEqual(logits.dtype, .float32)
++        XCTAssertEqual(logits[0, 0, 0].item(Float.self), 2)
++        let ordinary = model.nextTokenLogits(.init(tokens: ids), cache: try model.newCache(), state: nil)
++        XCTAssertTrue(arrayEqual(logits, ordinary.logits).item(Bool.self))
++    }
++
+     func testMissingExpertAndMalformedSinkRejectBeforeInference() throws {
+         let model = FlintModel(try configuration())
+         XCTAssertThrowsError(try model.validate(tokenizer: Tokens(invalidEOS: true)))

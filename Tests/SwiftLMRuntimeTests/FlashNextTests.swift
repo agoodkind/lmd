@@ -130,6 +130,79 @@ final class FlashNextTests: XCTestCase {
     expect(pair.totalBytes) == vision.totalBytes * 2 - vision.modelBytes
   }
 
+  private var released: String {
+    let period = #""linear_attention","linear_attention","linear_attention","full_attention""#
+    let schedule = Array(repeating: period, count: 12).joined(separator: ",")
+    return """
+      {"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text",
+       "hidden_size":2560,"num_hidden_layers":48,"num_attention_heads":24,
+       "dtype":"bfloat16","vocab_size":248320,"num_key_value_heads":2,"head_dim":256,
+       "max_position_embeddings":262144,"num_experts":512,"num_experts_per_tok":10,
+       "moe_intermediate_size":640,"shared_expert_intermediate_size":640,
+       "layer_types":[\(schedule)],"linear_num_value_heads":48,"linear_num_key_heads":16,
+       "linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,
+       "indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,
+       "indexer_budget":2048,"indexer_compress_ratio":4,"hc_count":4,"hc_lowrank":320,
+       "output_gate_type":"sigmoid","ple_layer_ids":[2],"ple_embed_dim":2560,
+       "ple_conv_kernel_size":4,"ngram_size":3,"ngram_vocab_size_base":20000000,
+       "heads_per_ngram":8,"rms_norm_eps":1e-6,"eos_token_id":248044,
+       "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}}}
+      """
+  }
+
+  func testFlashNextDFlash2ReservesRolledBackPoolsAndRecurrentHistory() throws {
+    let draft = """
+      {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","dtype":"bfloat16",
+       "hidden_size":2560,"vocab_size":248320,"num_target_layers":48,"is_causal":false,
+       "num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+       "intermediate_size":7680,"max_position_embeddings":262144,"rms_norm_eps":1e-6,
+       "rope_parameters":{"rope_type":"default","rope_theta":10000},
+       "layer_types":["sliding_attention","sliding_attention","sliding_attention",
+                      "sliding_attention","sliding_attention"],
+       "use_sliding_window":true,"sliding_window":2048,"dflash_config":{"mask_token_id":248077,
+       "target_layer_ids":[5,15,25,35,45],"block_size":8,"conv_group_size":16,
+       "conv_kernel_size":2,"selector_rank":256,"selector_top_k":16}}
+      """
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    try Data(released.utf8).write(to: directory.appendingPathComponent("config.json"))
+    let target = ModelDescriptor(id: "custom", displayName: "custom", path: directory.path)
+    expect(try ChatMemoryEstimate.defaultDFlash2Draft(for: target))
+      == "incoai/Qwen3.8-Flash-Next-DFlash2"
+    func estimate(
+      _ draft: String,
+      model: String? = nil,
+      options: ChatLoadOptions = .init(draftModel: "/draft", speculation: .dflash2)
+    ) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: Data((model ?? released).utf8),
+        modelBytes: 4_096,
+        contextLength: 4_096,
+        options: options,
+        draftBytes: 2_048,
+        draftMetadata: Data(draft.utf8))
+    }
+    let result = try estimate(draft)
+    let delta: Int64 = 48 * 128 * 128 * 4
+    let convolution: Int64 = (2 * 16 + 48) * 128 * 3 * 2
+    let history: Int64 = 3 * 3 * 2_560 * 4 * 2 + 2 * 4
+    let fixed = 36 * (delta + convolution) + history
+    let raw: Int64 = (4_096 + 255) * (2 * 2 * 256 + 128) * 2
+    let pooled: Int64 = (1_024 + 255) * 128 * 2
+    expect(result.cacheBytes) == fixed + 12 * (raw + pooled)
+    expect(result.draftCacheBytes) == 2_048 * 5 * 2 * 8 * 128 * 2
+    expect(result.decodeBytes) > fixed
+    expect(result.prefillBytes) >= 4_096 * 5 * 2_560 * 2
+    for (key, bad) in [("248077", "248070"), ("10000", "10000000"), ("[5,15", "[4,14")] {
+      expect(try estimate(draft.replacingOccurrences(of: key, with: bad))).to(throwError())
+    }
+    expect(try estimate(draft, model: self.model)).to(throwError())
+    expect(try estimate(draft, options: .init(speculation: .dflash2, parallel: 2))).to(throwError())
+    expect(try estimate(draft, options: .init(speculation: .dflash2, preemption: true))).to(
+      throwError())
+  }
+
   func testRejectsIncompatibleNestedModelsAndCacheFormats() throws {
     let metadata = Data(model.utf8)
     func estimate(_ data: Data, options: ChatLoadOptions? = nil) throws -> ChatMemoryEstimate {

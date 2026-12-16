@@ -1,0 +1,248 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35MoEDraft.swift b/Libraries/MLXLLM/Models/Qwen35MoEDraft.swift
+index 12af8fb..a82c4d8 100644
+--- a/Libraries/MLXLLM/Models/Qwen35MoEDraft.swift
++++ b/Libraries/MLXLLM/Models/Qwen35MoEDraft.swift
+@@ -51,6 +51,12 @@ public enum Qwen35MoEDraft: Sendable {
+         else { return nil }
+         return identifier
+     }
++}
++
++/// Both serial Qwen draft families use the same embedding-only mask and grouped convolution.
++public enum QwenDFlash2Profile: Sendable {
++    case moe(Qwen35MoEDraft)
++    case flashNext
+
+     public func matches<I: BinaryInteger>(
+         width: I, targetLayers: I, vocabulary: I, layers: I, intermediate: I?,
+@@ -58,18 +64,19 @@ public enum Qwen35MoEDraft: Sendable {
+         theta: Float?, block: I?, mask: I?, captures: [I]?, group: I?, kernel: I?,
+         rank: I?, topK: I?
+     ) -> Bool {
+-        guard vocabulary == 248_320, layers == 6, heads == 32, kvHeads == 8,
+-            headDim == 128, window == 2048,
+-            theta == 10_000_000, mask == 248_077, group == 16, kernel == 2,
+-            rank == 256, topK == 16
++        guard vocabulary == 248_320, heads == 32, kvHeads == 8, headDim == 128, window == 2048,
++            mask == 248_077, group == 16, kernel == 2, rank == 256, topK == 16
+         else { return false }
+         switch self {
+-        case .qwen36:
+-            return width == 2048 && targetLayers == 40 && block == 8 && intermediate == 6144
+-                && captures == [1, 6, 11, 16, 22, 27, 32, 37]
+-        case .ornith:
+-            return width == 3072 && targetLayers == 48 && block == 16 && intermediate == 9216
+-                && captures == [1, 7, 14, 20, 26, 32, 39, 45]
++        case .moe(.qwen36):
++            return layers == 6 && theta == 10_000_000 && width == 2048 && targetLayers == 40
++                && block == 8 && intermediate == 6144 && captures == [1, 6, 11, 16, 22, 27, 32, 37]
++        case .moe(.ornith):
++            return layers == 6 && theta == 10_000_000 && width == 3072 && targetLayers == 48
++                && block == 16 && intermediate == 9216 && captures == [1, 7, 14, 20, 26, 32, 39, 45]
++        case .flashNext:
++            return layers == 5 && theta == 10_000 && width == 2560 && targetLayers == 48
++                && block == 8 && intermediate == 7680 && captures == [5, 15, 25, 35, 45]
+         }
+     }
+ }
+diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+index 027d2a3..a333981 100644
+--- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+@@ -29,7 +29,38 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
+     }
+ }
+
++extension Qwen4ExpConfiguration {
++    public static let dflash2Draft = "incoai/Qwen3.8-Flash-Next-DFlash2"
++
++    /// Only the released Flash-Next layout has a trained completed-layer draft.
++    public var dflash2ContextLength: Int? {
++        guard modelType == "qwen4_exp", text.modelType == "qwen4_exp_text",
++            text.hiddenSize == 2560, text.hiddenLayers == 48, text.vocabularySize == 248_320,
++            text.hcCount == 4, text.hcLowrank == 320, text.pleLayerIds == [2],
++            text.pleEmbedDim == 2560, text.pleConvKernelSize == 4,
++            text.ngramSize == 3, text.headsPerNgram == 8, text.ngramVocabSizeBase == 20_000_000,
++            text.seed == 1234, text.eosTokenId == 248_044,
++            text.attentionHeads == 24, text.kvHeads == 2, text.headDim == 256,
++            text.indexerBudget == 2048, text.indexerCompressRatio == 4,
++            text.indexerHeadDim == 128, text.indexerHeads == 4, text.indexerKVHeads == 1,
++            text.linearNumKeyHeads == 16, text.linearNumValueHeads == 48,
++            text.linearKeyHeadDim == 128, text.linearValueHeadDim == 128,
++            text.linearConvKernelDim == 4, text.numExperts == 512, text.numExpertsPerTok == 10,
++            text.moeIntermediateSize == 640, text.sharedExpertIntermediateSize == 640,
++            text.ropeTheta == 10_000_000, text.partialRotaryFactor == 0.25,
++            text.outputGateType == "sigmoid", text.hiddenAct == "silu", !text.tieWordEmbeddings,
++            text.maxPositionEmbeddings == 262_144, text.layerTypes.count == 48,
++            text.layerTypes.enumerated().allSatisfy({ index, kind in
++                kind == ((index + 1).isMultiple(of: 4) ? "full_attention" : "linear_attention")
++            })
++        else { return nil }
++        return text.maxPositionEmbeddings
++    }
++}
++
+ struct Qwen4ExpTextConfiguration: Codable, Sendable {
++    var modelType: String?
++    var maxPositionEmbeddings: Int?
+     var hiddenSize: Int
+     var hiddenLayers: Int
+     var attentionHeads: Int
+@@ -75,6 +106,8 @@ struct Qwen4ExpTextConfiguration: Codable, Sendable {
+     var eosTokenId: Int = 0
+
+     enum CodingKeys: String, CodingKey {
++        case modelType = "model_type"
++        case maxPositionEmbeddings = "max_position_embeddings"
+         case hiddenSize = "hidden_size"
+         case hiddenLayers = "num_hidden_layers"
+         case attentionHeads = "num_attention_heads"
+@@ -116,6 +149,8 @@ struct Qwen4ExpTextConfiguration: Codable, Sendable {
+
+     init(from decoder: Decoder) throws {
+         let c = try decoder.container(keyedBy: CodingKeys.self)
++        modelType = try c.decodeIfPresent(String.self, forKey: .modelType)
++        maxPositionEmbeddings = try c.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings)
+         hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
+         hiddenLayers = try c.decode(Int.self, forKey: .hiddenLayers)
+         attentionHeads = try c.decode(Int.self, forKey: .attentionHeads)
+@@ -1146,7 +1181,8 @@ private final class Qwen4ExpModelInner: Module {
+     }
+
+     func callAsFunction(
+-        _ ids: MLXArray, cache: [KVCache]?, embeddings: MLXArray? = nil, rotary: Qwen4Rotary? = nil
++        _ ids: MLXArray, cache: [KVCache]?, embeddings: MLXArray? = nil, rotary: Qwen4Rotary? = nil,
++        completed: ((Int, MLXArray) -> Void)? = nil
+     ) -> MLXArray {
+         var h = embeddings ?? embedTokens(ids)
+
+@@ -1159,6 +1195,7 @@ private final class Qwen4ExpModelInner: Module {
+         h = tiled(h, repetitions: [1, 1, hc])
+         for (i, layer) in layers.enumerated() {
+             h = layer(h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary)
++            completed?(i, h)
+         }
+         return hyperConnectionMixer(h).mixed
+     }
+@@ -1170,12 +1207,14 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+     public var kvCacheStart: KVCacheStart { .deferred }
+
+     let configuration: Qwen4ExpTextConfiguration
++    public let dflash2ContextLength: Int?
+     @ModuleInfo(key: "model") private var model: Qwen4ExpModelInner
+     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
+
+     public init(_ args: Qwen4ExpConfiguration) {
+         let text = args.text
+         configuration = text
++        dflash2ContextLength = args.dflash2ContextLength
+         vocabularySize = text.vocabularySize
+         kvHeads = Array(repeating: text.kvHeads, count: text.hiddenLayers)
+         _model.wrappedValue = Qwen4ExpModelInner(text)
+@@ -1188,14 +1227,52 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+     }
+
+     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+-        let out = model(inputs, cache: cache)
+-        if let lmHead {
+-            return lmHead(out)
+-        }
+-        return model.embedTokens.asLinear(out)
++        projectLogits(hiddenStates(inputs, cache: cache))
+     }
+
+-    package func embedTokens(_ ids: MLXArray) -> MLXArray { model.embedTokens(ids) }
++    func hiddenStates(
++        _ ids: MLXArray, cache: [KVCache]?, completed: ((Int, MLXArray) -> Void)? = nil
++    ) -> MLXArray {
++        model(ids, cache: cache, completed: completed)
++    }
++
++    public func embedTokens(_ ids: MLXArray) -> MLXArray { model.embedTokens(ids) }
++
++    public func projectLogits(_ hidden: MLXArray) -> MLXArray {
++        lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
++    }
++
++    public func newDFlashCache() throws -> [KVCache] {
++        try newCache(parameters: nil).map { entry -> KVCache in
++            guard let arrays = entry as? ArraysCache else { return entry }
++            // MambaCache checkpoints every slot, including PLE convolution and token history.
++            let checkpoint = MambaCache()
++            arrays.copyContents(to: checkpoint)
++            return checkpoint
++        }
++    }
++
++    public func draftFeatures(
++        _ ids: MLXArray, cache: [KVCache], layers: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        var features = [Int: MLXArray]()
++        let hidden = hiddenStates(ids, cache: cache) { index, streams in
++            guard layers.contains(index) else { return }
++            // The draft reads the raw stream mean after the MLP residual and before the final mixer.
++            features[index] = streams.reshaped(
++                ids.dim(0), ids.dim(1), self.configuration.hcCount, -1
++            ).mean(axis: -2)
++        }
++        for entry in cache {
++            if let list = entry as? CacheList {
++                // Serial replay trims the list as a unit, including partially pooled index blocks.
++                list.offset = list[0].offset
++            } else if let recurrent = entry as? MambaCache {
++                recurrent.offset += ids.dim(1)
++            }
++        }
++        return (hidden, features)
++    }
+
+     package func multimodalLogits(
+         ids: MLXArray, embeddings: MLXArray, cosine: MLXArray, sine: MLXArray,
+diff --git a/Tests/MLXLMTests/Qwen4ExpTests.swift b/Tests/MLXLMTests/Qwen4ExpTests.swift
+index 5981d16..8d96234 100644
+--- a/Tests/MLXLMTests/Qwen4ExpTests.swift
++++ b/Tests/MLXLMTests/Qwen4ExpTests.swift
+@@ -197,6 +197,43 @@ final class Qwen4ExpTests: XCTestCase {
+         XCTAssertEqual(text.partialRotaryFactor, 0.25)
+         XCTAssertEqual(text.outputGateType, "sigmoid")
+         XCTAssertEqual(text.pleLayerIds, [2])
++        XCTAssertEqual(configuration.dflash2ContextLength, 262_144)
++        var different = configuration
++        different.text.hcCount = 2
++        XCTAssertNil(different.dflash2ContextLength)
++        different = configuration
++        different.text.pleLayerIds = [1]
++        XCTAssertNil(different.dflash2ContextLength)
++        for (original, replacement) in [
++            ("20000000", "20000001"), (#""eos_token_id": 248044"#, #""eos_token_id": 248046"#),
++            (#""ngram_size": 3"#, #""ngram_size": 3, "seed": 4321"#),
++        ] {
++            let changed = json.replacingOccurrences(of: original, with: replacement)
++            let unsupported = try JSONDecoder.json5().decode(
++                Qwen4ExpConfiguration.self, from: Data(changed.utf8))
++            XCTAssertNil(unsupported.dflash2ContextLength, replacement)
++        }
++    }
++
++    func testDFlashUsesMeansOfCompletedLayerStreams() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let model = try referenceModel()
++            let ids = referenceTokens[0 ..< 1, ..<9]
++            var outputs: [Int: MLXArray] = [:]
++            _ = try model.hiddenStates(ids, cache: model.newCache(parameters: nil)) {
++                outputs[$0] = $1
++            }
++            let (_, captures) = try model.draftFeatures(
++                ids, cache: model.newDFlashCache(), layers: [1, 3])
++            XCTAssertEqual(Set(captures.keys), [1, 3])
++            for index in [1, 3] {
++                let streams = try XCTUnwrap(outputs[index]).split(parts: 4, axis: -1)
++                let expected = (streams[0] + streams[1] + streams[2] + streams[3]) / Float(4)
++                let actual = try XCTUnwrap(captures[index])
++                XCTAssertTrue(allClose(actual, expected, rtol: 0, atol: 1e-6).item(Bool.self))
++                XCTAssertFalse(arrayEqual(actual, streams[0]).item(Bool.self))
++            }
++        }
+     }
+
+     func testConfigurationRejectsLayoutsThePortCannotRun() throws {

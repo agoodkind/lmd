@@ -25,9 +25,11 @@ extension ChatMemoryEstimate {
     if options?.speculation == .mtp, info.mtpLayers != 1 {
       throw EstimationError.invalid("MTP requires a GGUF checkpoint with a prediction head.")
     }
-    if visionDFlash, info.architecture != "qwen35" || info.projectorURL == nil {
+    if visionDFlash,
+      !["qwen35", "qwen35moe"].contains(info.architecture) || info.projectorURL == nil
+    {
       throw EstimationError.invalid(
-        "Use a dense Qwen3.5 GGUF with a matching projector or select language_only for DFlash.")
+        "Use a Qwen3.5 GGUF with a matching projector or select language_only for DFlash.")
     }
     if visionMTP, !["qwen35", "qwen35moe"].contains(info.architecture) || info.projectorURL == nil {
       throw EstimationError.invalid(
@@ -36,9 +38,11 @@ extension ChatMemoryEstimate {
     guard options?.speculation != .dflash || info.architecture == "qwen35" else {
       throw EstimationError.unsupported("DFlash requires a dense Qwen3.5 target.")
     }
-    guard options?.speculation != .dflash2 || ["qwen4exp", "qwen35"].contains(info.architecture)
+    guard
+      options?.speculation != .dflash2
+        || ["qwen4exp", "qwen35", "qwen35moe"].contains(info.architecture)
     else {
-      throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE or dense Qwen3.5 target.")
+      throw EstimationError.unsupported("Select a compatible Qwen4 or Qwen3.5 family target.")
     }
     return info
   }

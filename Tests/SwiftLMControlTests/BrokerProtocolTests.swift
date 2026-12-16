@@ -261,7 +261,8 @@ extension BrokerProtocolTests {
 
   func testDiskCacheRequiresDFlash2ForAnExplicitDraft() throws {
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
-    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
+    let local = try draftDirectory(["draft"]).appendingPathComponent("draft")
+    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: local.path, sizeBytes: 16)
     func resolve(_ options: ChatLoadOptions) throws -> ModelLoadConfig {
       try ModelLoadRequest(model: target.id, chat: options).resolvedConfig(
         for: target, maxParallel: 2, resolve: { _ in draft }, sameTokenizer: { _, _ in true })

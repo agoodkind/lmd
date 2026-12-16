@@ -8,6 +8,8 @@
 
 import AppLogger
 import Foundation
+import MLXLLM
+import MLXLMCommon
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ModelCatalogIndex")
@@ -38,6 +40,30 @@ extension ModelCatalog {
       }
     }
     return false
+  }
+
+  /// The target geometry selects the mask even when the draft uses a local alias.
+  public static func validateDFlash2Mask(
+    in directory: String, for target: ModelDescriptor, configuration: Data? = nil
+  ) throws {
+    let gguf = try configuration ?? ChatMemoryEstimate.configuration(target)
+    guard try ChatMemoryEstimate.Model.read(gguf).moeDraft(gguf) == .ornith else { return }
+    let file = URL(fileURLWithPath: directory).appendingPathComponent("mask_embedding.safetensors")
+    let width = 3_072
+    let bytes = width * MemoryLayout<UInt16>.stride
+    let invalid = ChatMemoryEstimate.EstimationError.invalid(
+      "Provide mask_embedding.safetensors with one BF16 mask_embedding vector of 3,072 elements.")
+    guard isWeightFile(file), FileManager.default.isReadableFile(atPath: file.path) else {
+      throw invalid
+    }
+    let header = try ChatMemoryEstimate.safetensorHeader(file)
+    var tensors = try JSONDecoder().decode([String: [String: JSONValue]].self, from: header.data)
+    tensors.removeValue(forKey: "__metadata__")
+    guard header.payloadBytes == UInt64(bytes), tensors.count == 1,
+      let row = tensors["mask_embedding"], row["dtype"] == .string("BF16"),
+      row["shape"] == .array([.int(width)]),
+      row["data_offsets"] == .array([.int(0), .int(bytes)])
+    else { throw invalid }
   }
 
   private func isAvailable(_ model: ModelDescriptor) -> Bool {

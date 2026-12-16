@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import Foundation
 import SwiftLMCore
 import SwiftLMRuntime
 
@@ -43,7 +44,8 @@ extension ModelLoadRequest {
     for target: ModelDescriptor,
     options: ChatLoadOptions,
     resolve: (String) -> ModelDescriptor?,
-    candidates: (() -> [ModelDescriptor])?
+    candidates: (() -> [ModelDescriptor])?,
+    ggufConfiguration: ((ModelDescriptor) throws -> Data)? = nil
   ) throws -> ModelDescriptor? {
     func separate(_ model: ModelDescriptor) -> Bool {
       model.kind == .chat && model.id != target.id
@@ -56,11 +58,8 @@ extension ModelLoadRequest {
       guard separate(draft) else {
         throw BrokerError(kind: .invalidRequest, message: "select a separate chat draft model")
       }
-      if options.speculation == .dflash, !ModelCatalog.hasDFlashWeights(in: draft.path) {
-        throw BrokerError(
-          kind: .invalidRequest,
-          message: "DFlash needs readable weights.safetensors or model.safetensors.")
-      }
+      try validateDraft(
+        draft, for: target, options: options, ggufConfiguration: ggufConfiguration)
       return draft
     }
     guard options.speculation == .dflash else { return nil }
@@ -87,6 +86,31 @@ extension ModelLoadRequest {
         message: "Several local DFlash drafts match. Select one with --draft-model.")
     }
     return draft
+  }
+
+  private func validateDraft(
+    _ draft: ModelDescriptor,
+    for target: ModelDescriptor,
+    options: ChatLoadOptions,
+    ggufConfiguration: ((ModelDescriptor) throws -> Data)?
+  ) throws {
+    if options.usesDFlash, !ModelCatalog.hasDFlashWeights(in: draft.path) {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message: "DFlash needs readable weights.safetensors or model.safetensors.")
+    }
+    guard options.speculation == .dflash2, target.path.lowercased().hasSuffix(".gguf") else {
+      return
+    }
+    do {
+      try ModelCatalog.validateDFlash2Mask(
+        in: draft.path, for: target, configuration: ggufConfiguration?(target))
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Check the GGUF target and DFlash2 mask. \(error)")
+    }
   }
 
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {

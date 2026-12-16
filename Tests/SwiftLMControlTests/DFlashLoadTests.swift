@@ -8,28 +8,39 @@
 
 import Foundation
 import Nimble
-import SwiftLMControl
 import SwiftLMCore
 import SwiftLMRuntime
 import XCTest
+
+@testable import SwiftLMControl
+
+extension XCTestCase {
+  func draftDirectory(_ names: [String] = []) throws -> URL {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    for name in names {
+      let draft = directory.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: draft, withIntermediateDirectories: true)
+      try Data([1]).write(to: draft.appendingPathComponent("model.safetensors"))
+    }
+    return directory
+  }
+}
+
+// MARK: - DFlashLoadTests
 
 final class DFlashLoadTests: XCTestCase {
   private let model = ModelDescriptor(
     id: "target", displayName: "target", path: "/target.gguf", sizeBytes: 532_517_120)
 
-  private func draftDirectory() throws -> URL {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
-    return directory
-  }
-
-  private func resolve(_ options: ChatLoadOptions, path: String) throws
-    -> ModelLoadConfig
-  {
+  private func resolve(
+    _ options: ChatLoadOptions, path: String, target: ModelDescriptor? = nil
+  ) throws -> ModelLoadConfig {
     let draft = ModelDescriptor(id: "math", displayName: "math", path: path, sizeBytes: 173_050_824)
-    return try ModelLoadRequest(model: model.id, chat: options).resolvedConfig(
-      for: model,
+    let selected = target ?? model
+    return try ModelLoadRequest(model: selected.id, chat: options).resolvedConfig(
+      for: selected,
       maxParallel: 2,
       resolve: { $0 == draft.id ? draft : nil },
       sameTokenizer: { _, _ in
@@ -44,6 +55,13 @@ final class DFlashLoadTests: XCTestCase {
     let directory = try draftDirectory()
     let shard = directory.appendingPathComponent("model-00001-of-00002.safetensors")
     try Data([1]).write(to: shard)
+    let second = ChatLoadOptions(draftModel: "math", speculation: .dflash2)
+    let text = ModelDescriptor(id: "text", displayName: "text", path: "/text", sizeBytes: 64)
+    expect(try self.resolve(second, path: directory.path, target: text)).to(
+      throwError { (error: BrokerError) in
+        expect(error.kind) == .invalidRequest
+        expect(error.message).to(contain("model.safetensors"))
+      })
     expect(try self.resolve(options, path: directory.path)).to(
       throwError { (error: BrokerError) in
         expect(error.kind) == .invalidRequest
@@ -58,12 +76,66 @@ final class DFlashLoadTests: XCTestCase {
     let preferred = directory.appendingPathComponent("weights.safetensors")
     try Data().write(to: preferred)
     expect(try self.resolve(options, path: directory.path)).to(throwError())
+    expect(try self.resolve(second, path: directory.path, target: text)).to(throwError())
     try Data([1]).write(to: preferred)
     expect(try self.resolve(options, path: directory.path).draftBytes) == 173_050_824
-    let second = ChatLoadOptions(draftModel: "math", speculation: .dflash2)
-    let override = try resolve(second, path: "/local/math")
+    let override = try resolve(second, path: directory.path, target: text)
     expect(override.chat?.speculation) == .dflash2
-    expect(override.chat?.draftModel) == "/local/math"
+    expect(override.chat?.draftModel) == directory.path
+    expect(override.draftBytes) == 173_050_824
+  }
+
+  func testLocalOrnithOverrideRequiresItsExactMaskOnlyForTheGGUFTarget() throws {
+    let root = try draftDirectory(["local"])
+    let path = root.appendingPathComponent("local")
+    let file = path.appendingPathComponent("mask_embedding.safetensors")
+    let draft = ModelDescriptor(
+      id: "alias", displayName: "alias", path: path.path, sizeBytes: 9_000)
+    let options = ChatLoadOptions(draftModel: draft.id, speculation: .dflash2)
+    let request = ModelLoadRequest(model: model.id, chat: options)
+    let target = """
+      {"model_type":"qwen3_5_moe","hidden_size":3072,"num_hidden_layers":48,"num_attention_heads":32,
+       "vocab_size":248320,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+       "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":1024,
+       "shared_expert_intermediate_size":1024,"linear_num_value_heads":64,"linear_num_key_heads":16,
+       "linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,
+       "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}}
+      """
+    func select(_ metadata: String) throws -> ModelDescriptor? {
+      let configuration: (ModelDescriptor) -> Data = { _ in Data(metadata.utf8) }
+      return try request.selectDraft(
+        for: self.model,
+        options: options,
+        resolve: { $0 == draft.id ? draft : nil },
+        candidates: nil,
+        ggufConfiguration: configuration)
+    }
+    expect(try select(self.targetConfig)) == draft
+    expect(try select(target)).to(
+      throwError { (error: BrokerError) in
+        expect(error.kind) == .invalidRequest
+        expect(error.message).to(contain("mask_embedding.safetensors"))
+      })
+    let header = """
+      {"__metadata__":{"format":"pt"},
+       "mask_embedding":{"dtype":"BF16","shape":[3072],"data_offsets":[0,6144]}}
+      """
+    func write(_ json: String, bytes: Int = 6_144) throws {
+      let fields = Data(json.utf8)
+      let prefix = withUnsafeBytes(of: UInt64(fields.count).littleEndian) { Data($0) }
+      try (prefix + fields + Data(count: bytes)).write(to: file)
+    }
+    for (from, to) in [
+      ("BF16", "F16"), ("[3072]", "[1,3072]"), ("[0,6144]", "[1,6144]"),
+      ("mask_embedding", "other"), ("__metadata__", "extra"),
+    ] {
+      try write(header.replacingOccurrences(of: from, with: to))
+      expect(try select(target)).to(throwError(), description: to)
+    }
+    try write(header, bytes: 6_143)
+    expect(try select(target)).to(throwError())
+    try write(header)
+    expect(try select(target)) == draft
   }
 
   private let targetConfig = """
@@ -144,7 +216,8 @@ final class DFlashLoadTests: XCTestCase {
     try Data(metadata.utf8).write(to: directory.appendingPathComponent("config.json"))
     let target = ModelDescriptor(
       id: "tiny", displayName: "tiny", path: directory.path, sizeBytes: 64)
-    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
+    let local = try draftDirectory(["draft"]).appendingPathComponent("draft")
+    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: local.path, sizeBytes: 16)
     let options = ChatLoadOptions(speculation: .dflash2, promptCacheDiskMB: 64)
     let request = ModelLoadRequest(model: target.id, chat: options)
     let config = try request.resolvedConfig(
@@ -154,7 +227,7 @@ final class DFlashLoadTests: XCTestCase {
       sameTokenizer: { _, _ in false }
     )
     expect(config.chat?.swiftLMArguments(for: target.path)) == [
-      "--dflash", "--prompt-cache-disk-mb", "64", "--draft-model", "/draft",
+      "--dflash", "--prompt-cache-disk-mb", "64", "--draft-model", draft.path,
     ]
     expect(config.weightBytes(for: target)) == 80
   }
@@ -168,6 +241,7 @@ final class DFlashLoadTests: XCTestCase {
       """
     let file = directory.appendingPathComponent("config.json")
     try Data(metadata.utf8).write(to: file)
+    let drafts = try draftDirectory(["incoai/Qwen3.8-27B-DFlash2", "override", "small"])
     func load(_ id: String, slug: String? = nil, override: String? = nil) throws -> ModelLoadConfig
     {
       let target = ModelDescriptor(
@@ -178,7 +252,8 @@ final class DFlashLoadTests: XCTestCase {
         for: target,
         maxParallel: 1,
         resolve: { id in
-          ModelDescriptor(id: id, displayName: id, path: "/draft/" + id, sizeBytes: 40)
+          let path = drafts.appendingPathComponent(id).path
+          return ModelDescriptor(id: id, displayName: id, path: path, sizeBytes: 40)
         },
         sameTokenizer: { _, _ in
           fail("DFlash2 uses the target tokenizer.")
@@ -186,13 +261,13 @@ final class DFlashLoadTests: XCTestCase {
         })
     }
     let converted = "mlx-community/Qwen3.8-27B-8bit"
+    let selected = drafts.appendingPathComponent("incoai/Qwen3.8-27B-DFlash2").path
     let automatic = try load(converted)
     expect(automatic.chat?.swiftLMArguments(for: directory.path)) == [
-      "--dflash", "--preemption", "--draft-model", "/draft/incoai/Qwen3.8-27B-DFlash2",
+      "--dflash", "--preemption", "--draft-model", selected,
     ]
     expect(automatic.chat?.speculation) == .dflash2
     expect(automatic.draftBytes) == 40
-    let selected = "/draft/incoai/Qwen3.8-27B-DFlash2"
     expect(try load("snapshot", slug: "Qwen/Qwen3.8-27B").chat?.draftModel) == selected
     for ambiguous in ["custom", "Qwen/Qwen3.5-27B", "Qwen/Qwen3.8-27Bigger"] {
       expect(try load(ambiguous)).to(
@@ -200,7 +275,8 @@ final class DFlashLoadTests: XCTestCase {
           expect(error.kind) == .invalidRequest
           expect(error.message).to(contain("--draft-model"))
         })
-      expect(try load(ambiguous, override: "override").chat?.draftModel) == "/draft/override"
+      expect(try load(ambiguous, override: "override").chat?.draftModel)
+        == drafts.appendingPathComponent("override").path
     }
     for (original, declared) in [("qwen3_5_text", "qwen3_8_text"), (#""qwen3_5""#, #""qwen3_8""#)] {
       let typed = metadata.replacingOccurrences(of: original, with: declared)
@@ -209,7 +285,8 @@ final class DFlashLoadTests: XCTestCase {
     }
     try Data(targetConfig.utf8).write(to: file)
     expect(try load(converted)).to(throwError())
-    expect(try load("custom", override: "small").chat?.draftModel) == "/draft/small"
+    expect(try load("custom", override: "small").chat?.draftModel)
+      == drafts.appendingPathComponent("small").path
   }
 
   func testDFlashForwardsPreemptionToSwiftLM() throws {

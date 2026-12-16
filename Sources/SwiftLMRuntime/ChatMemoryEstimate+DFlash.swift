@@ -10,14 +10,35 @@ import AppLogger
 import Foundation
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "DFlashMemoryEstimate")
 
 extension ChatMemoryEstimate.Model {
+  struct Drafter: Decodable { let targetLayerIds: [Int64] }
+
   var isDenseDFlashTarget: Bool {
     ["qwen3_5", "qwen3_5_text", "qwen3_8", "qwen3_8_text"].contains(modelType)
       && (numExperts ?? 0) == 0
+  }
+
+  var isSerialDFlashTarget: Bool {
+    isDenseDFlashTarget || modelType == "flint" || isMoEDFlashTarget || isFlashNext
+      || inklingConfiguration != nil
+  }
+
+  private var isMoEDFlashTarget: Bool {
+    ["qwen3_5_moe", "qwen3_5_moe_text"].contains(modelType)
+  }
+
+  func moeDraft(_ data: Data) throws -> Qwen35MoEDraft? {
+    let qwen36Layers: Int64 = 40
+    let ornithLayers: Int64 = 48
+    guard isMoEDFlashTarget,
+      numHiddenLayers == qwen36Layers || numHiddenLayers == ornithLayers
+    else { return nil }
+    return try Qwen35MoEDraft(target: data)
   }
 
   var hasQwen27BGeometry: Bool {
@@ -32,7 +53,7 @@ extension ChatMemoryEstimate.Model {
 // MARK: - ChatMemoryEstimate
 
 extension ChatMemoryEstimate {
-  private static func configuration(_ model: ModelDescriptor) throws -> Data {
+  static func configuration(_ model: ModelDescriptor) throws -> Data {
     let url = URL(fileURLWithPath: model.path)
     if url.pathExtension.lowercased() == "gguf" {
       return try GGUFModelInfo.inspect(url: url, includeVision: false).configuration
@@ -44,15 +65,22 @@ extension ChatMemoryEstimate {
     // The catalog checks the tower, processor and tokenizer or the GGUF projector.
     let url = URL(fileURLWithPath: target.path)
     if url.pathExtension.lowercased() == "gguf" {
-      return try GGUFModelInfo.inspect(url: url, includeVision: false).architecture == "qwen35"
+      let info = try GGUFModelInfo.inspect(url: url, includeVision: false)
+      if info.architecture == "qwen35" { return true }
+      guard info.architecture == "qwen35moe" else { return false }
+      return try Model.read(info.configuration).moeDraft(info.configuration) != nil
     }
     guard try ModelCatalog.hasSafetensors(in: target.path) else { return false }
     let data = try configuration(target)
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let root = try decoder.decode(Discriminator.self, from: data)
-    guard ["qwen3_5", "qwen3_8"].contains(root.modelType) else { return false }
-    return try Model.read(data).isDenseDFlashTarget
+    if root.modelType == "inkling2_loop" {
+      return try inklingProfile(data).configuration.visionConfiguration != nil
+    }
+    guard ["qwen3_5", "qwen3_8", "qwen3_5_moe"].contains(root.modelType) else { return false }
+    let model = try Model.read(data)
+    return try model.isDenseDFlashTarget || model.moeDraft(data) != nil
   }
 
   struct DFlashVision {
@@ -78,12 +106,36 @@ extension ChatMemoryEstimate {
 
   public static func defaultDFlash2Draft(for target: ModelDescriptor) throws -> String {
     let metadata = try configuration(target)
-    let model = try Model.read(metadata)
-    if model.isQwen4 { return "incoai/Qwen4-35B-A3B-DFlash2" }
-    // Qwen3.5 and Qwen3.8 share the same 27B geometry and can share the same model type.
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let root = try decoder.decode(Discriminator.self, from: metadata)
+    if root.modelType == "inkling2_loop" {
+      guard try inklingProfile(metadata).matchesMini else {
+        throw EstimationError.invalid("Choose an explicit compatible Inkling DFlash2 draft.")
+      }
+      return Inkling2DraftProfile.draft
+    }
+    if root.modelType == "flint" {
+      guard try flintTarget(metadata).matchesReleasedDraft else {
+        throw EstimationError.invalid("Select a compatible Flint DFlash2 draft with --draft-model.")
+      }
+      return FlintConfiguration.dflash2Draft
+    }
+    let model = try Model.read(metadata)
+    if model.isQwen4 { return "incoai/Qwen4-35B-A3B-DFlash2" }
+    if model.isFlashNext {
+      let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: metadata)
+      guard config.dflash2ContextLength != nil else {
+        throw EstimationError.invalid("Select the released Flash-Next text checkpoint for DFlash2.")
+      }
+      return Qwen4ExpConfiguration.dflash2Draft
+    }
+    if let family = try model.moeDraft(metadata),
+      let draft = family.automaticReference(for: target.slug ?? target.id)
+    {
+      return draft
+    }
+    // Qwen3.5 and Qwen3.8 share the same 27B geometry and can share the same model type.
     let declared = ["qwen3_8", "qwen3_8_text"]
     let name = ((target.slug ?? target.id) as NSString).lastPathComponent.lowercased()
     let canonical =
@@ -102,7 +154,9 @@ extension ChatMemoryEstimate {
     let metadata: Data?
     let bytes: Int64
 
-    func prepare(target: Model, tokens: Int64, step: Int64, bounded: Bool) throws
+    func prepare(
+      target: Model, targetMetadata: Data, tokens: Int64, step: Int64, bounded: Bool
+    ) throws
       -> (Model?, Costs?)
     {
       let second = options?.speculation == .dflash2
@@ -110,12 +164,17 @@ extension ChatMemoryEstimate {
       let draft = try metadata.map { data in
         try Model.read(data, dflash: second, options: scoring ? options : nil)
       }
-      if options?.speculation == .dflash || (second && target.isDenseDFlashTarget) {
+      if options?.speculation == .dflash || (second && target.isSerialDFlashTarget) {
         guard var draft, let metadata, bytes > 0, tokens > 0 else {
           throw EstimationError.invalid("Provide the DFlash draft metadata and weight size.")
         }
         let settings = try validateDFlash(
-          target: target, draft: draft, metadata: metadata, tokens: tokens, second: second)
+          target: target,
+          draft: draft,
+          metadata: metadata,
+          tokens: tokens,
+          second: second,
+          family: second ? target.moeDraft(targetMetadata) : nil)
         if second { draft.blockSize = settings.dflashConfig.blockSize }
         let costs = try dflashCosts(
           draft, tokens: tokens, target: target, selector: second ? settings.dflashConfig : nil)
@@ -169,6 +228,7 @@ extension ChatMemoryEstimate {
       let selectorRank: Int64?
       let selectorTopK: Int64?
       let finalLogitSoftcapping: JSONValue?
+      let selectorSoftcapMode: String?
       let outputMultiplier: Double?
     }
 
@@ -192,6 +252,8 @@ extension ChatMemoryEstimate {
     let quantizationConfig: JSONValue?
 
     func validateSliding(target: Model, draft: Model, captures: [Int64], metadata: Data) throws {
+      try validateSelector(target: target, captures: captures)
+      try target.inklingConfiguration?.validateMiniDraft(metadata)
       let maximum = Int64(Int32.max)
       let kernelWidth: Int64 = 2
       let coefficientCount = kernelWidth * Limits.pair
@@ -199,7 +261,7 @@ extension ChatMemoryEstimate {
       let features = dflashConfig
       guard isCausal == .bool(false),
         draft.tieWordEmbeddings == nil || draft.tieWordEmbeddings == .bool(false),
-        features.finalLogitSoftcapping == nil, (features.outputMultiplier ?? 1) == 1,
+        (features.outputMultiplier ?? 1) == 1,
         draft.attentionBias == nil || draft.attentionBias == .bool(false),
         draft.useSlidingWindow == .bool(true), let window = draft.slidingWindow, window > 0,
         let group = features.convGroupSize, group > 0, draft.hiddenSize.isMultiple(of: group),
@@ -219,7 +281,7 @@ extension ChatMemoryEstimate {
       let keys = [
         "block_size", "conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k",
         "mask_token_id", "target_layer_ids", "causal_head", "output_multiplier",
-        "final_logit_softcapping",
+        "final_logit_softcapping", "selector_softcap_mode",
       ]
       guard case .object(let nested)? = fields["dflash_config"],
         fields["quantization"] == nil, fields["quantization_config"] == nil,
@@ -228,6 +290,52 @@ extension ChatMemoryEstimate {
       else {
         throw EstimationError.invalid("Remove conflicting DFlash2 settings outside dflash_config.")
       }
+    }
+
+    func matches(_ profile: QwenDFlash2Profile, draft: Model, captures: [Int64]) -> Bool {
+      profile.matches(
+        width: draft.hiddenSize,
+        targetLayers: numTargetLayers,
+        vocabulary: draft.vocabSize,
+        layers: draft.numHiddenLayers,
+        intermediate: draft.intermediateSize,
+        heads: draft.numAttentionHeads,
+        kvHeads: draft.numKeyValueHeads,
+        headDim: draft.headDim,
+        window: draft.slidingWindow,
+        theta: ropeTheta ?? ropeParameters?.ropeTheta,
+        block: dflashConfig.blockSize,
+        mask: dflashConfig.maskTokenId,
+        captures: captures,
+        group: dflashConfig.convGroupSize,
+        kernel: dflashConfig.convKernelSize,
+        rank: dflashConfig.selectorRank,
+        topK: dflashConfig.selectorTopK)
+    }
+
+    private func validateSelector(target: Model, captures: [Int64]) throws {
+      let features = dflashConfig
+      guard let inkling = target.inklingConfiguration else {
+        guard features.finalLogitSoftcapping == nil,
+          features.selectorSoftcapMode != "after_correction"
+        else { throw EstimationError.invalid("Unexpected DFlash2 selector cap.") }
+        return
+      }
+      let cap: Float
+      switch features.finalLogitSoftcapping {
+      case .int(let value): cap = Float(value)
+      case .double(let value): cap = Float(value)
+      default: throw EstimationError.invalid("Provide the Inkling DFlash2 selector cap.")
+      }
+      guard features.selectorSoftcapMode == "after_correction",
+        let block = features.blockSize, let top = features.selectorTopK,
+        inkling.accepts(
+          mask: Int(features.maskTokenId),
+          captures: captures.map { Int($0) },
+          topK: Int(top),
+          cap: cap,
+          block: Int(block))
+      else { throw EstimationError.invalid("Check Inkling DFlash2 visit IDs, mask and score cap.") }
     }
 
     func validate(second: Bool) throws {
@@ -252,9 +360,19 @@ extension ChatMemoryEstimate {
   }
 
   private static func validateDFlash(
-    target: Model, draft: Model, metadata: Data, tokens: Int64, second: Bool
+    target: Model,
+    draft: Model,
+    metadata: Data,
+    tokens: Int64,
+    second: Bool,
+    family: Qwen35MoEDraft? = nil
   ) throws -> DraftMetadata {
-    try validateDFlashTarget(target)
+    let profile: QwenDFlash2Profile? = target.isFlashNext ? .flashNext : family.map { .moe($0) }
+    let visits = target.inklingConfiguration.map { Int64($0.visits) }
+    if !second || (profile == nil && target.modelType != "flint" && visits == nil) {
+      try validateDFlashTarget(target)
+    }
+    let layers = visits ?? target.numHiddenLayers
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let settings = try decoder.decode(DraftMetadata.self, from: metadata)
@@ -264,12 +382,12 @@ extension ChatMemoryEstimate {
       tokens <= limit, tokens <= draftLimit, let block = size, block > 1,
       block <= draftLimit, draft.hiddenSize == target.hiddenSize,
       draft.vocabSize == target.vocabSize,
-      settings.numTargetLayers == target.numHiddenLayers,
+      settings.numTargetLayers == layers,
       (0..<target.vocabSize).contains(settings.dflashConfig.maskTokenId)
     else { throw EstimationError.invalid("Check DFlash target dimensions, mask and context.") }
     guard let captures = draft.dflashConfig?.targetLayerIds, !captures.isEmpty,
       Set(captures).count == captures.count,
-      captures.allSatisfy({ $0 >= 0 && $0 < target.numHiddenLayers })
+      captures.allSatisfy({ $0 >= 0 && ($0 < layers || $0 == visits) })
     else { throw EstimationError.invalid("Check DFlash target layer IDs.") }
     guard let width = draft.headDim, width.isMultiple(of: Limits.pair),
       draft.numKeyValueHeads != nil, draft.intermediateSize != nil,
@@ -279,6 +397,19 @@ extension ChatMemoryEstimate {
     if second {
       try settings.validateSliding(
         target: target, draft: draft, captures: captures, metadata: metadata)
+      if let profile {
+        guard settings.matches(profile, draft: draft, captures: captures) else {
+          throw EstimationError.invalid("Select the matching Qwen DFlash2 draft.")
+        }
+      } else if target.modelType == "flint" {
+        guard let flint = target.flintConfiguration,
+          try flint.acceptsDFlash2(
+            mask: Int(settings.dflashConfig.maskTokenId),
+            layers: captures.map { Int($0) },
+            blockSize: Int(block),
+            metadata: metadata)
+        else { throw EstimationError.invalid("Check the Flint DFlash2 mask and capture layers.") }
+      }
     } else if draft.slidingWindow != nil || draft.useSlidingWindow == .bool(true) {
       throw EstimationError.invalid("Use full attention for DFlash.")
     }
