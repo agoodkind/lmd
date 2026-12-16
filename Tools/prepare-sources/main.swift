@@ -275,8 +275,21 @@ func prepare() throws {
       output: staged.appendingPathComponent(paths[index]))
   }
   try key.write(to: staged.appendingPathComponent("inputs"), atomically: true, encoding: .utf8)
-  if files.fileExists(atPath: destination.path) { try files.removeItem(at: destination) }
-  try files.moveItem(at: staged, to: destination)
+  guard files.fileExists(atPath: destination.path) else {
+    try files.moveItem(at: staged, to: destination)
+    return
+  }
+
+  // A file that Finder creates during recursive cleanup can interrupt replacement.
+  // Remove the old tree with the other temporary files after installing the new one.
+  let previous = scratch.appendingPathComponent("Previous")
+  try files.moveItem(at: destination, to: previous)
+  do {
+    try files.moveItem(at: staged, to: destination)
+  } catch {
+    try files.moveItem(at: previous, to: destination)
+    throw error
+  }
 }
 
 do {
