@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "a9802652223021da391363f0b7c8ca7df642a627",
+        "expected_tree": "ad963c45f99acf25726781247c289918e50240a3",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "adb0790a8591e3f85a66ee6389ffcbdbaf1457c4",
+      "expected_tree": "664a5476bc40eda6be540e0be36a068a09755963",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -480,6 +480,11 @@
           "path": "mlx-swift-lm/0082-deepseek-v4-flash.patch",
           "sha256": "19cbf32ad3213c63d98d383b90c80341344dcd2598f49a850cf801d781ac3d8e",
           "expected_tree": "adb0790a8591e3f85a66ee6389ffcbdbaf1457c4"
+        },
+        {
+          "path": "mlx-swift-lm/0083-kv-cache-page-growth.patch",
+          "sha256": "fa11d6b9ed1891cc25da37637002a1ff9b4f81a01df6cff8d05101ff59a954d2",
+          "expected_tree": "664a5476bc40eda6be540e0be36a068a09755963"
         }
       ],
       "profiles": []
