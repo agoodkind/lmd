@@ -1,0 +1,383 @@
+diff --git a/Sources/SwiftLM/ChatDecisions.swift b/Sources/SwiftLM/ChatDecisions.swift
+index fcac14a..fd7aaca 100644
+--- a/Sources/SwiftLM/ChatDecisions.swift
++++ b/Sources/SwiftLM/ChatDecisions.swift
+@@ -14,6 +14,91 @@ import MLXVLM
+ extension DecisionScorer {
+     private static let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
++    private struct ChatInput {
++        let state: String
++        let parts: [[String: String]]
++        let images: DecisionImages
++        let vision: MLXVLM.Qwen35Configuration?
++        let maximum: Int
++
++        init(_ request: SystemRequest, context: ModelContext, limit: Int?) throws {
++            guard !request.model.isEmpty, case .string(let text) = request.state else {
++                throw ScoringError("state", "Provide a model and text state for chat decisions.")
++            }
++            state = text
++            let urls = try (request.images ?? []).map { item -> String in
++                guard case .string(let url) = item else {
++                    throw ScoringError("images", "Provide one inline data URL per image.")
++                }
++                return url
++            }
++            vision = (context.model as? MLXVLM.Qwen35)?.config
++            if urls.isEmpty {
++                guard request.input_parts == nil else {
++                    throw ScoringError("input_parts", "Provide images for the ordered content parts.")
++                }
++                parts = []
++                maximum = limit ?? Int.max
++            } else {
++                guard let vision, vision.imageTokenIndex == vision.imageTokenId,
++                      vision.videoTokenIndex == vision.videoTokenId else {
++                    throw ScoringError("images", "Use a compatible Qwen3.5 vision model for image decisions.")
++                }
++                let markers = Set([vision.visionStartTokenId, vision.visionEndTokenId,
++                                   vision.imageTokenId, vision.videoTokenId])
++                guard markers.count == 4,
++                      markers.allSatisfy({ (0..<vision.textConfiguration.vocabularySize).contains($0) }) else {
++                    throw ScoringError("model", "Check the image and video token IDs in the model configuration.")
++                }
++                let ordered = request.input_parts ?? (Array(repeating: JSONValue.null, count: urls.count)
++                    + (text == "(see image)" ? [] : [.string(text)]))
++                guard ordered.count(where: { $0 == .null }) == urls.count else {
++                    throw ScoringError("input_parts", "Include one image marker per image.")
++                }
++                parts = try ordered.map { part in
++                    switch part {
++                    case .null: return ["type": "image"]
++                    case .string(let value): return ["type": "text", "text": value]
++                    default: throw ScoringError("input_parts", "Use text or null for each input part.")
++                    }
++                }
++                let texts = parts.compactMap { $0["text"] }
++                guard text == (texts.isEmpty ? "(see image)" : texts.joined(separator: "\n\n")) else {
++                    throw ScoringError("input_parts", "Match the ordered text parts to the decision state.")
++                }
++                maximum = min(limit ?? Int.max, vision.textConfiguration.maxPositionEmbeddings, 1_048_576)
++            }
++            images = try DecisionImages(urls, context: context, limit: maximum)
++        }
++
++        func expand(_ tokens: [Int], remaining: Int) throws -> [Int] {
++            guard let vision else { return tokens }
++            let start = vision.visionStartTokenId
++            let pad = vision.imageTokenId
++            let end = vision.visionEndTokenId
++            let reserved: Set<Int> = [start, pad, end, vision.videoTokenId]
++            var count = 0
++            var index = 0
++            while index < tokens.count {
++                if reserved.contains(tokens[index]) {
++                    guard tokens[index] == start, index + 2 < tokens.count,
++                          tokens[index + 1] == pad, tokens[index + 2] == end else {
++                        throw ScoringError("images", "The template must enclose each image in one vision block.")
++                    }
++                    count += 1
++                    index += 3
++                } else {
++                    index += 1
++                }
++            }
++            guard count == images.counts.count else {
++                throw ScoringError("images", "Match each vision block to exactly one image.")
++            }
++            guard count > 0 else { return tokens }
++            return try images.expand(tokens, imageTokenID: pad, limit: min(maximum, remaining))
++        }
++    }
++
+     private struct ChatOption {
+         let key: String
+         let label: String
+@@ -68,16 +153,24 @@ extension DecisionScorer {
+             }
+         }
+
+-        func prompt(state: String, group: [ChatOption], context: ModelContext) throws -> [Int] {
++        func prompt(input: ChatInput, group: [ChatOption], context: ModelContext) throws -> [Int] {
+             let lines = zip(DecisionScorer.letters, group).map { letter, option in
+                 let label = "\(letter). \(option.label)"
+                 return option.description.isEmpty ? label : "\(label): \(option.description)"
+             }
+-            let user = "\(state)\n\nQuestion: \(instructions)\nOptions:\n" +
++            let question = "\n\nQuestion: \(instructions)\nOptions:\n" +
+                 lines.joined(separator: "\n") + "\n\nReply with the letter of the best option only."
++            let user: any Sendable
++            if input.parts.isEmpty {
++                user = input.state + question
++            } else {
++                user = input.parts + [["type": "text", "text": question]]
++            }
+             // Continue the assistant's last message, preserving the template's role and reasoning headers.
+             let marker = "CONTINUE_FINAL_MESSAGE_TAG"
+-            let tag = user.contains(marker) ? UUID().uuidString : marker
++            let collision = input.state.contains(marker) || question.contains(marker)
++                || input.parts.contains { $0["text"]?.contains(marker) == true }
++            let tag = collision ? UUID().uuidString : marker
+             let answer = "Answer:"
+             let tokenizer = context.tokenizer
+             let complete = try tokenizer.applyChatTemplate(
+@@ -120,9 +213,10 @@ extension DecisionScorer {
+     }
+
+     private func chatProbabilities(
+-        tokens: [Int], spellings: ArraySlice<[Int]>, requireAnswer: Bool, model: any LanguageModel
++        tokens: [Int], spellings: ArraySlice<[Int]>, requireAnswer: Bool, model: any LanguageModel,
++        image: LMInput.ProcessedImage?
+     ) throws -> [Double] {
+-        let logits = try promptLogits(tokens: tokens, model: model, cache: scoringCache(model))
++        let logits = try promptLogits(tokens: tokens, model: model, cache: scoringCache(model), image: image)
+         let ids = spellings.flatMap { $0 }
+         let values = try Self.letterLogProbabilities(logits, ids: ids)
+         var offset = 0
+@@ -140,10 +234,6 @@ extension DecisionScorer {
+     }
+
+     func chatDecisions(_ request: SystemRequest, context: ModelContext) throws -> Fields {
+-        guard !request.model.isEmpty, case .string(let state) = request.state,
+-              request.images?.isEmpty != false, request.videos?.isEmpty != false else {
+-            throw ScoringError("state", "Provide a model and text input for chat decisions.")
+-        }
+         guard let order = request.question_order, (1...200).contains(order.count),
+               order.count == request.questions.count, Set(order) == Set(request.questions.keys) else {
+             throw ScoringError("question_order", "List each requested question once, in input order.")
+@@ -154,20 +244,22 @@ extension DecisionScorer {
+             }
+             return try ChatQuestion(name: name, question: question)
+         }
++        let input = try ChatInput(request, context: context, limit: limit)
+         let spellings = try Self.letterIDs(context.tokenizer)
+         var inputCount = 0
+         var answers: Fields = [:]
+         for question in questions {
+             func read(_ options: [ChatOption], requireAnswer: Bool) throws -> [Double] {
+                 try Task.checkCancellation()
+-                let tokens = try question.prompt(state: state, group: options, context: context)
++                let prompt = try question.prompt(input: input, group: options, context: context)
++                let tokens = try input.expand(prompt, remaining: 1_048_576 - inputCount)
+                 inputCount += tokens.count
+                 guard !tokens.isEmpty, tokens.count <= (limit ?? Int.max), inputCount <= 1_048_576 else {
+                     throw ScoringError("state", "The decision prompts exceed the context or batch token limit.")
+                 }
+                 return try chatProbabilities(
+                     tokens: tokens, spellings: spellings.prefix(options.count), requireAnswer: requireAnswer,
+-                    model: context.model)
++                    model: context.model, image: input.images.processed)
+             }
+             let groups = Self.optionGroups(question.options, width: spellings.count)
+             // The model may reject a whole group. Only the final answer needs half the probability mass.
+diff --git a/Sources/SwiftLM/DecisionScorer.swift b/Sources/SwiftLM/DecisionScorer.swift
+index be02bb9..7fc841d 100644
+--- a/Sources/SwiftLM/DecisionScorer.swift
++++ b/Sources/SwiftLM/DecisionScorer.swift
+@@ -175,14 +175,16 @@ struct DecisionScorer: Sendable {
+     }
+
+     func promptLogits(
+-        tokens: [Int], model: any LanguageModel, cache: [KVCache], state: LMOutput.State? = nil
++        tokens: [Int], model: any LanguageModel, cache: [KVCache], state: LMOutput.State? = nil,
++        image: LMInput.ProcessedImage? = nil
+     ) throws -> MLXArray {
+         try Task.checkCancellation()
+-        let input = LMInput(tokens: MLXArray(tokens))
++        let input = LMInput(text: .init(tokens: MLXArray(tokens)), image: image)
+         switch try model.prepare(input, cache: cache, state: state, prefill: .init(stepSize: prefillSize)) {
+         case .logits(let output):
+             return output.logits
+         case .tokens(let text):
++            guard image == nil else { throw ScoringError("images", "The model did not prepare the supplied images.") }
+             return model(text[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state).logits
+         }
+     }
+diff --git a/Sources/SwiftLM/SystemOne.swift b/Sources/SwiftLM/SystemOne.swift
+index 7544fa9..4c129ff 100644
+--- a/Sources/SwiftLM/SystemOne.swift
++++ b/Sources/SwiftLM/SystemOne.swift
+@@ -17,6 +17,9 @@ extension DecisionScorer {
+         let question_order: [String]?
+         let images: [JSONValue]?
+         let videos: [JSONValue]?
++        let input_parts: [JSONValue]?
++        let audio: JSONValue?
++        let audios: [JSONValue]?
+         let questions: [String: Question]
+     }
+
+@@ -92,7 +95,13 @@ extension DecisionScorer {
+
+     func systemAnswers(_ data: Data, context: ModelContext) throws -> Fields {
+         let request = try JSONDecoder().decode(SystemRequest.self, from: data)
++        guard request.videos?.isEmpty != false, request.audio == nil, request.audios?.isEmpty != false else {
++            throw ScoringError("state", "Chat decisions accept text and still images.")
++        }
+         if request.decisions_api == true { return try chatDecisions(request, context: context) }
++        guard request.images?.isEmpty != false, request.input_parts == nil else {
++            throw ScoringError("images", "Use the Decisions API to score images with a chat model.")
++        }
+         guard !request.model.isEmpty, Self.valid(request.state),
+               (1...64).contains(request.questions.count) else {
+             throw ScoringError("questions", "Provide a model, state and 1 to 64 questions.")
+diff --git a/tests/SwiftLMTests/ChatDecisionImageTests.swift b/tests/SwiftLMTests/ChatDecisionImageTests.swift
+new file mode 100644
+index 0000000..4978157
+--- /dev/null
++++ b/tests/SwiftLMTests/ChatDecisionImageTests.swift
+@@ -0,0 +1,153 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import MLXRandom
++import MLXVLM
++import XCTest
++
++@testable import SwiftLM
++
++final class ChatDecisionImageTests: XCTestCase {
++    private struct Tokens: Tokenizer {
++        let bosToken: String? = nil
++        let eosToken: String? = nil
++        let unknownToken: String? = nil
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            XCTAssertFalse(addSpecialTokens)
++            return text.unicodeScalars.map { Int($0.value) }
++        }
++
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            tokenIds.compactMap(convertIdToToken).joined()
++        }
++
++        func convertTokenToId(_ token: String) -> Int? {
++            token.unicodeScalars.count == 1 ? token.unicodeScalars.first.map { Int($0.value) } : nil
++        }
++        func convertIdToToken(_ id: Int) -> String? { UnicodeScalar(id).map(String.init) }
++
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            let parts = try XCTUnwrap(messages.first?["content"] as? [[String: String]])
++            let answer = try XCTUnwrap(messages.last?["content"] as? String)
++            var ids = [4]
++            for part in parts {
++                if part["type"] == "image" {
++                    ids += [502, 500, 503]
++                } else {
++                    let text = try XCTUnwrap(part["text"])
++                    if text.hasPrefix("\n\nQuestion: ") {
++                        XCTAssertTrue(text.contains("A. light\nB. dark"))
++                        ids.append(5)
++                    } else {
++                        ids += encode(text: text, addSpecialTokens: false)
++                    }
++                }
++            }
++            return ids + encode(text: answer, addSpecialTokens: false)
++        }
++    }
++
++    private func body(_ url: String, parts: [JSONValue], chat: Bool = true, state: String? = nil) throws -> Data {
++        let question: JSONValue = .object([
++            "type": .string("choice"), "instructions": .string("Which shade?"),
++            "criteria": .object(["dark": .null, "light": .null]),
++            "choice_order": .array([.string("light"), .string("dark")]),
++        ])
++        let texts = parts.compactMap { part -> String? in
++            if case .string(let value) = part { return value }
++            return nil
++        }
++        let text = state ?? (texts.isEmpty ? "(see image)" : texts.joined(separator: "\n\n"))
++        let request: [String: JSONValue] = [
++            "model": .string("tiny"), "state": .string(text), "decisions_api": .bool(chat),
++            "images": .array([.string(url)]), "input_parts": .array(parts),
++            "questions": .object(["shade": question]), "question_order": .array([.string("shade")]),
++        ]
++        return try JSONEncoder().encode(request)
++    }
++
++    private let parts: [JSONValue] = [.string("before"), .null, .string("after")]
++
++    func testImageLogitsAndUsageFollowOrderedExpandedInput() async throws {
++        struct Reply: Decodable {
++            struct Answer: Decodable { let choice: String }
++            let answers: [String: Answer]
++            let usage: [String: Int]
++        }
++        let config = try QwenVLMPromptCacheTests.tinyConfiguration()
++        let model = withRandomState(MLXRandom.RandomState(seed: 12)) { Qwen35(config) }
++        model.train(false)
++        let processor = try D3MediaFixture.processor(Tokens())
++        var ids = [4] + "before".utf8.map(Int.init) + [502]
++        ids += Array(repeating: 500, count: 64) + [503]
++        ids += "after".utf8.map(Int.init) + [5] + "Answer:".utf8.map(Int.init)
++        func unitRow(_ white: Bool) throws -> MLXArray {
++            let square = D3MediaFixture.square(white, side: 256)
++            let (pixels, grid) = try processor.preprocess(images: [square], processing: nil)
++            let input = LMInput(
++                text: .init(tokens: MLXArray(ids)), image: .init(pixels: pixels, frames: [grid]))
++            var state = LMOutput.State()
++            state[mtpEmitFlagKey] = true
++            guard case .logits(let output) = try model.prepare(
++                input, cache: model.newCache(parameters: nil), state: state, prefill: .init(stepSize: 32)
++            ) else { throw TokenizerError.missingChatTemplate }
++            let hidden = try XCTUnwrap(output.state?[mtpLastHiddenStatesKey])
++            let row = hidden[0, -1].asType(.float32)
++            return row / sqrt((row * row).sum())
++        }
++        // Align the two answer logits with opposite sides of the observed image difference.
++        let difference = try unitRow(true) - unitRow(false)
++        let magnitude = (difference * difference).sum().item(Float.self)
++        XCTAssertGreaterThan(magnitude, 1e-8)
++        let projection = difference * (4 / magnitude)
++        let table = MLXArray.zeros([512, 64])
++        table[65] = projection
++        table[66] = -projection
++        try model.update(parameters: .unflattened(["language_model.lm_head.weight": table]), verify: [.shapeMismatch])
++        let host = ModelContainer(context: ModelContext(
++            configuration: .init(id: "tiny"), model: model, processor: processor, tokenizer: Tokens()))
++        for white in [false, true] {
++            let data = try body(D3MediaFixture.png(white), parts: parts)
++            let scorer = DecisionScorer(modelID: "tiny", limit: ids.count, prefillSize: 32)
++            let reply = try await scorer.run(data, systemOne: true, container: host)
++            let decoded = try JSONDecoder().decode(Reply.self, from: reply)
++            XCTAssertEqual(decoded.answers["shade"]?.choice, white ? "light" : "dark")
++            XCTAssertEqual(decoded.usage, ["input_tokens": ids.count, "output_tokens": 0])
++        }
++        let small = DecisionScorer(modelID: "tiny", limit: ids.count - 1, prefillSize: 32)
++        do {
++            _ = try await small.run(body(D3MediaFixture.png(true), parts: parts), systemOne: true, container: host)
++            XCTFail("The expanded image exceeded the prompt limit.")
++        } catch is DecisionImages.ContextLimit {}
++    }
++
++    func testUnmatchedImagesAndRawSystemOneMediaFailBeforeScoring() throws {
++        let context = try ModelContext(
++            configuration: .init(id: "tiny"), model: Qwen35(QwenVLMPromptCacheTests.tinyConfiguration()),
++            processor: D3MediaFixture.processor(Tokens()), tokenizer: Tokens())
++        let scorer = DecisionScorer(modelID: "tiny", limit: 4096, prefillSize: 32)
++        let url = try D3MediaFixture.png(false)
++        for invalid in [[JSONValue.string("missing")], [.null, .null], [.null, .int(1)],
++                        [.null, .string("\u{01f4}")], [.null, .string("\u{01f6}\u{01f4}\u{01f7}")]] {
++            let data = try body(url, parts: invalid)
++            XCTAssertThrowsError(try scorer.systemAnswers(data, context: context)) { error in
++                XCTAssertTrue(error is ScoringError)
++            }
++        }
++        let missingText = try body(url, parts: [.null], state: "before")
++        XCTAssertThrowsError(try scorer.systemAnswers(missingText, context: context)) { error in
++            XCTAssertEqual((error as? ScoringError)?.field, "input_parts")
++        }
++        let raw = try body(url, parts: parts, chat: false)
++        XCTAssertThrowsError(try scorer.systemAnswers(raw, context: context)) { error in
++            XCTAssertEqual((error as? ScoringError)?.field, "images")
++        }
++    }
++}

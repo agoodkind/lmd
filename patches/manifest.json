@@ -554,12 +554,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "a22cbe8d515bd19dbb8ef48a1367e67c49ccd1a5",
+        "expected_tree": "46782d2e0e2af3312678b9816621954c90b63b0a",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "6dedb7f865789b6d679e80859907bb106015cebe",
+      "expected_tree": "ea2b42cc10a890bcceca5f7cfb859ebf39f7498b",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1020,6 +1020,11 @@
           "path": "SwiftLM/0092-openjev-images.patch",
           "sha256": "9739cf22cc40ce5d7f9758f0d58e2fcc58eb1e824f8e4687cdf894250812a06d",
           "expected_tree": "6dedb7f865789b6d679e80859907bb106015cebe"
+        },
+        {
+          "path": "SwiftLM/0093-chat-decision-images.patch",
+          "sha256": "a1f0cc249a44decc216251d48e9cd88af286dc28c0a6b5d4e1f72e55e69a2bfb",
+          "expected_tree": "ea2b42cc10a890bcceca5f7cfb859ebf39f7498b"
         }
       ],
       "profiles": []
