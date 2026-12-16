@@ -48,9 +48,11 @@ extension ChatMemoryEstimate {
           throw EstimationError.invalid("Provide the converted \(family.rawValue) weight shards.")
         }
         sizes = Array(tensors.values)
+      case .v41, .v41Text:
+        sizes = try deepSeekV41Sizes(directory, metadata: metadata)
       }
       let payload = try sizes.reduce(0) { try sum($0, $1) }
-      if family.isMiniMax { weightBytes = payload }
+      if family.isMiniMax || family == .v41 || family == .v41Text { weightBytes = payload }
       let extra = try allocatorPadding(sizes, pageSize: Int64(getpagesize()))
       padding = max(0, try sum(payload, extra) - weightBytes)
     } else {

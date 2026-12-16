@@ -20,9 +20,11 @@ extension ChatMemoryEstimate {
     case miMo = "mimo_v2"
     case miniMax = "minimax_m3"
     case miniMaxVL = "minimax_m3_vl"
+    case v41 = "deepseek_v41"
+    case v41Text = "deepseek_v41_text"
 
     var isMiniMax: Bool { self == .miniMax || self == .miniMaxVL }
-    var usesIndexedText: Bool { self == .deepSeek || isMiniMax }
+    var usesIndexedText: Bool { self == .deepSeek || isMiniMax || self == .v41 || self == .v41Text }
   }
 
   static func isMiMoV2(_ data: Data) -> Bool { convertedText(data) == .miMo }

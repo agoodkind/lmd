@@ -26,6 +26,7 @@ extension ChatMemoryEstimate {
   static func indexedText(_ metadata: Data, floatWeights: Bool) throws -> (any IndexedText)? {
     switch convertedText(metadata) {
     case .miniMax, .miniMaxVL: try MiniMaxM3(metadata, floatWeights: floatWeights)
+    case .v41, .v41Text: try DeepSeekV41(metadata, floatWeights: floatWeights)
     case .deepSeek: try DeepSeekV4(metadata)
     case .miMo, nil: nil
     }
