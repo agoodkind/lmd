@@ -228,7 +228,7 @@ final class HostServerStore: @unchecked Sendable {
 
   func beginShutdown() -> [Task<Void, Never>] {
     lock.lock()
-    let servers = Array(byModelID.values)
+    let servers = byModelID.values.map(\.server)
     lock.unlock()
     return servers.compactMap { $0.beginShutdown() }
   }
@@ -864,7 +864,7 @@ struct SwiftLMD {
     let sampler = SensorSampler(
       config: .init(
         baseDir: dataDir,
-        intervalSeconds: sampleInterval,
+        intervalSeconds: config.sampleInterval,
         macmonPort: config.macmonPort,
         macmonBinary: config.macmonBinary
       ))

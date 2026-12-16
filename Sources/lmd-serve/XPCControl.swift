@@ -174,7 +174,11 @@ private final class SessionHandler: @unchecked Sendable {
     }
   }
 
-  // MARK: - Reply-bearing handlers
+}
+
+// MARK: - SessionHandler
+
+extension SessionHandler {
 
   private func loaded() async -> BrokerResponse {
     let snap = await state.router.snapshot()
