@@ -1,0 +1,130 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 4d06707..ab5c2b2 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -3977,6 +3977,14 @@ func handleChatCompletion(
+                 debugDescription: "Load the GGUF with a matching vision projector before sending images."))
+         }
+         if config.mtp, !config.isVision { try chatReq.validateTextOnly(for: "This MTP model") }
++        if !config.isVision, !config.fullVisionContext, chatReq.messages.contains(where: { $0.hasImagePart }) {
++            // Omni can load a vision model with --audio alone.
++            let acceptsImages = await container.perform { $0.model is any VLMModel }
++            guard acceptsImages else {
++                throw ChatConstraint.invalid(
++                    .messages, "This model accepts text only. Load a vision model before sending images.")
++            }
++        }
+         try await validateKVCompression(chatReq.kvBits, container: container, contextLength: config.flint ? nil : config.ctxSize)
+     } catch let error as DecodingError {
+         return invalidRequestResponse(error)
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index 6682685..44c85e3 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -285,12 +285,74 @@ final class NativeMTPTests: XCTestCase {
+         return model
+     }
+
+-    func testMTPValidatesImagesBeforeCountingPromptTokens() async throws {
+-        struct ImageCounter: UserInputProcessor {
+-            func prepare(input: UserInput) async throws -> LMInput {
+-                LMInput(tokens: MLXArray(Array(repeating: Int32(36), count: 1 + input.images.count)))
+-            }
++    private struct ImageCounter: UserInputProcessor {
++        func prepare(input: UserInput) async throws -> LMInput {
++            LMInput(tokens: MLXArray(Array(repeating: Int32(36), count: 1 + input.images.count)))
+         }
++    }
++
++    private func checkParts(
++        _ parts: String, target: ModelContainer, config: ServerConfig, expected: Int?,
++        path: String = "/v1/chat/completions/count_tokens"
++    ) async throws {
++        let data = Data(#"{"messages":[{"role":"user","content":[\#(parts)]}],"max_tokens":1}"#.utf8)
++        let request = Request(
++            head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: path),
++            body: .init(buffer: ByteBuffer(bytes: data)))
++        let stats = ServerStats()
++        let response = try await handleChatCompletion(
++            request: request, bodyData: data, config: config, container: target,
++            semaphore: AsyncSemaphore(limit: 1), stats: stats, promptCache: PromptCache())
++        let sink = OSAllocatedUnfairLock(initialState: Data())
++        try await response.body.write(Collect(sink: sink))
++        let body = sink.withLock { $0 }
++        if let expected {
++            XCTAssertEqual(response.status, .ok)
++            XCTAssertEqual(try JSONDecoder().decode([String: Int].self, from: body)["input_tokens"], expected)
++        } else {
++            let snapshot = await stats.snapshot()
++            XCTAssertEqual(snapshot.requestsTotal, 0)
++            XCTAssertEqual(response.status, .badRequest)
++            let error = try JSONDecoder().decode([String: [String: String]].self, from: body)
++            XCTAssertEqual(error["error"]?["type"], "invalid_request_error")
++            XCTAssertEqual(error["error"]?["param"], "messages")
++        }
++    }
++
++    func testTextLoadsRejectImagesBeforeStartingWorkAndVisionLoadsKeepThem() async throws {
++        let plain = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++            .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
++        let multimodal = try checkpoint(includeHead: false)
++        let text = #"{"type":"text","text":"A"}"#
++        let image = #"{"type":"image_url","image_url":{"url":"file:///image.png"}}"#
++        let mixed = image + "," + text
++        for directory in [plain, multimodal] {
++            let target = try await LLMModelFactory.shared.loadContainer(
++                from: directory, using: TransformersTokenizerLoader())
++            let server = try MLXServer.parse(["--model", directory.path, "--no-vision"])
++            let config = await server.serverConfig(loadedAsVision: false, mtpDrafter: nil, target: target)
++            try await checkParts(mixed, target: target, config: config, expected: nil, path: "/v1/chat/completions")
++            try await checkParts(image, target: target, config: config, expected: nil)
++            await target.update { $0.processor = ImageCounter() }
++            try await checkParts(text, target: target, config: config, expected: 1)
++        }
++        let vision = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.self, from: Data(contentsOf: multimodal.appendingPathComponent("config.json")))
++        let tokenizer = try await TransformersTokenizerLoader().load(from: multimodal)
++        let target = ModelContainer(context: ModelContext(
++            configuration: .init(directory: multimodal), model: MLXVLM.Qwen35(vision),
++            processor: ImageCounter(), tokenizer: tokenizer))
++        for flag in ["--vision", "--audio"] {
++            if flag == "--audio" {
++                await target.update { $0.processor = OmniUserInputProcessor(vlmProcessor: ImageCounter()) }
++            }
++            let server = try MLXServer.parse(["--model", multimodal.path, flag])
++            let config = await server.serverConfig(loadedAsVision: server.vision, mtpDrafter: nil, target: target)
++            try await checkParts(mixed, target: target, config: config, expected: 2)
++        }
++    }
++
++    func testMTPValidatesImagesBeforeCountingPromptTokens() async throws {
+         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+             .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
+         let target = try await LLMModelFactory.shared.loadContainer(
+@@ -299,25 +361,7 @@ final class NativeMTPTests: XCTestCase {
+         let server = try MLXServer.parse(["--model", directory.path, "--mtp"])
+         func count(_ parts: String, vision: Bool, expected: Int?) async throws {
+             let config = await server.serverConfig(loadedAsVision: vision, mtpDrafter: nil)
+-            let data = Data(#"{"messages":[{"role":"user","content":[\#(parts)]}]}"#.utf8)
+-            let request = Request(
+-                head: HTTPRequest(method: .post, scheme: "http", authority: "localhost",
+-                                  path: "/v1/chat/completions/count_tokens"),
+-                body: .init(buffer: ByteBuffer(bytes: data)))
+-            let response = try await handleChatCompletion(
+-                request: request, bodyData: data, config: config, container: target,
+-                semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: PromptCache())
+-            let sink = OSAllocatedUnfairLock(initialState: Data())
+-            try await response.body.write(Collect(sink: sink))
+-            let body = sink.withLock { $0 }
+-            if let expected {
+-                XCTAssertEqual(response.status, .ok)
+-                XCTAssertEqual(try JSONDecoder().decode([String: Int].self, from: body)["input_tokens"], expected)
+-            } else {
+-                XCTAssertEqual(response.status, .badRequest)
+-                let error = try JSONDecoder().decode([String: [String: String]].self, from: body)
+-                XCTAssertEqual(error["error"]?["param"], "messages")
+-            }
++            try await checkParts(parts, target: target, config: config, expected: expected)
+         }
+         func image(_ url: String) -> String {
+             #"{"type":"image_url","image_url":{"url":"\#(url)"}}"#

@@ -459,12 +459,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "ddd68d6b10b2ab95d77f45a86ac67c9c2468e144",
+        "expected_tree": "0a7eb297bf59c8435066025f3049ea78e2b54cef",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "ef021f40e595c5bff93a9e2166d65667b04e1915",
+      "expected_tree": "b4fdd85b9dbbd422d67534c5297606698e2d0cb2",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -860,6 +860,11 @@
           "path": "SwiftLM/0079-mimo-expert-streaming.patch",
           "sha256": "5ad5f50faea7056565fe6bc65df8b8a02065732c08f9debb795f593606c0f073",
           "expected_tree": "ef021f40e595c5bff93a9e2166d65667b04e1915"
+        },
+        {
+          "path": "SwiftLM/0080-text-image-validation.patch",
+          "sha256": "a203218f073004a79f7c773cad67b5847b89fed7cbd40088ff4592c7a76dcebb",
+          "expected_tree": "b4fdd85b9dbbd422d67534c5297606698e2d0cb2"
         }
       ],
       "profiles": []
