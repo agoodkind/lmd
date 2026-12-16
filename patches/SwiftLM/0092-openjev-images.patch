@@ -1,0 +1,572 @@
+diff --git a/Sources/SwiftLM/OpenJev.swift b/Sources/SwiftLM/OpenJev.swift
+index fe1cd26..bbabcaa 100644
+--- a/Sources/SwiftLM/OpenJev.swift
++++ b/Sources/SwiftLM/OpenJev.swift
+@@ -88,7 +88,7 @@ struct OpenJevReadout: Sendable {
+
+     private struct Request: Decodable {
+         let model: String
+-        let state: String
++        let state: JSONValue
+         let questions: [String: Question]
+         let images: [String]?
+         let videos: [String]?
+@@ -101,7 +101,7 @@ struct OpenJevReadout: Sendable {
+
+     private struct Question: Decodable {
+         let type: DecisionScorer.Question.Kind
+-        let instructions: String
++        let instructions: JSONValue
+         let criteria: JSONValue?
+         let choice_order: [String]?
+
+@@ -141,15 +141,20 @@ struct OpenJevReadout: Sendable {
+             }
+         }
+
+-        func tokens(state: String, options: [Option], tokenizer: any Tokenizer) throws -> [Int] {
++        func tokens(state: OpenJevState, options: [Option], tokenizer: any Tokenizer) throws -> [Int] {
+             let suffix = type == .score ? " Rate along the ordered levels below (lowest first)." : ""
+-            let rows = zip(OpenJevReadout.letters, options).map { letter, option in
+-                "[\(letter)] \(option.key): \(option.description)"
++            let entries = zip(OpenJevReadout.letters, options).map { letter, option in
++                (letter: letter, key: option.key, description: option.description)
++            }
++            let prompt = try state.prompt(instructions: instructions, suffix: suffix, options: entries)
++            let content: any Sendable
++            if state.image != nil {
++                content = [["type": "image"], ["type": "text", "text": prompt]]
++            } else {
++                content = prompt
+             }
+-            let prompt = "State:\n\(state)\n\nQuestion: \(instructions)\(suffix)\nOptions:\n" +
+-                rows.joined(separator: "\n") + "\n\nAnswer with the letter of the best option only."
+             return try tokenizer.applyChatTemplate(
+-                messages: [["role": "user", "content": prompt]], tools: nil,
++                messages: [["role": "user", "content": content]], tools: nil,
+                 additionalContext: ["enable_thinking": false])
+         }
+
+@@ -180,19 +185,38 @@ struct OpenJevReadout: Sendable {
+         guard !request.model.isEmpty, (1...64).contains(request.questions.count) else {
+             throw ScoringError("questions", "Provide a model and 1 to 64 OpenJev questions.")
+         }
+-        guard request.images?.isEmpty != false, request.videos?.isEmpty != false else {
+-            throw ScoringError("state", "This OpenJev route accepts text only.")
++        guard request.videos?.isEmpty != false else {
++            throw ScoringError("videos", "OpenJev accepts text and one image.")
+         }
++        let state = try OpenJevState(request.state, images: request.images)
+         let limit = min(maximum ?? Int.max, scorer.limit ?? Int.max)
++        let batchLimit = 1_048_576
++        let images = try DecisionImages(
++            state.image.map { [$0] } ?? [], context: context, limit: min(limit, batchLimit))
++        let vision = context.model as? MLXVLM.Qwen35
+         var inputCount = 0
+         func prepare(_ question: Question, options: [Option]) throws -> Group {
+             try Task.checkCancellation()
+-            let tokens = try question.tokens(state: request.state, options: options, tokenizer: context.tokenizer)
++            var tokens = try question.tokens(state: state, options: options, tokenizer: context.tokenizer)
+             guard !tokens.isEmpty, tokens.allSatisfy({ (0..<vocabulary).contains($0) }) else {
+                 throw ScoringError("model", "The OpenJev tokenizer returned an invalid prompt.")
+             }
++            let remaining = min(limit, batchLimit - inputCount)
++            guard tokens.count <= remaining else { throw ContextLimit() }
++            if images.processed != nil, let config = vision?.config {
++                let marker = config.imageTokenId
++                guard marker == config.imageTokenIndex,
++                      let index = tokens.firstIndex(of: marker), index > 0, index + 1 < tokens.count,
++                      tokens[index - 1] == config.visionStartTokenId,
++                      tokens[index + 1] == config.visionEndTokenId,
++                      tokens.count(where: { $0 == config.visionStartTokenId }) == 1,
++                      tokens.count(where: { $0 == config.visionEndTokenId }) == 1,
++                      !tokens.contains(config.videoTokenId) else {
++                    throw ScoringError("images", "Use a Qwen3.5 template with a single framed image.")
++                }
++                tokens = try images.expand(tokens, imageTokenID: marker, limit: remaining)
++            }
+             inputCount += tokens.count
+-            guard tokens.count <= limit, inputCount <= 1_048_576 else { throw ContextLimit() }
+             return Group(options: options, tokens: tokens)
+         }
+
+@@ -209,6 +233,14 @@ struct OpenJevReadout: Sendable {
+         }
+
+         let model = context.model
++        func visual(_ tokens: [Int], cache: [KVCache]) throws -> LMOutput {
++            try Task.checkCancellation()
++            let input = LMInput(text: .init(tokens: MLXArray(tokens)), image: images.processed)
++            guard case .logits(let output) = try model.prepare(
++                input, cache: cache, state: nil, prefill: .init(stepSize: scorer.prefillSize))
++            else { throw ScoringError("model", "Expected Qwen3.5 vision output.") }
++            return output
++        }
+         let prompts = plans.flatMap { $0.groups.map(\.tokens) }
+         // Keep at least one token for each option readout, including duplicate prompts.
+         var shared = prompts.count > 1 ? prompts[0].count - 1 : 0
+@@ -219,11 +251,25 @@ struct OpenJevReadout: Sendable {
+             shared = index
+             if shared == 0 { break }
+         }
++        // A shared image prefix must include the closing marker and its rotary position delta.
++        if images.processed != nil, let vision,
++           !prompts[0].prefix(shared).contains(vision.config.visionEndTokenId) {
++            shared = 0
++        }
+         let prefix = prompts[0].prefix(shared)
+         var anchor: [KVCache] = []
++        var continuation: LMOutput.State?
+         if !prefix.isEmpty {
+-            anchor = try model.newCache(parameters: nil)
+-            _ = try scorer.promptLogits(tokens: Array(prefix), model: model, cache: anchor)
++            anchor = try scorer.scoringCache(model)
++            if images.processed != nil {
++                guard let position = try visual(Array(prefix), cache: anchor).state else {
++                    throw ScoringError("model", "Missing OpenJev image continuation state.")
++                }
++                continuation = position
++            } else {
++                _ = try scorer.promptLogits(tokens: Array(prefix), model: model, cache: anchor)
++                if vision != nil { continuation = textOnlyContinuationState() }
++            }
+             try checkedEval(anchor)
+         }
+
+@@ -234,11 +280,16 @@ struct OpenJevReadout: Sendable {
+             if warm {
+                 cache = anchor.map { $0.copy() }
+             } else {
+-                cache = try model.newCache(parameters: nil)
++                cache = try scorer.scoringCache(model)
+             }
+-            let state = warm && model is MLXVLM.Qwen35 ? textOnlyContinuationState() : nil
+             let tail = Array(group.tokens.dropFirst(warm ? prefix.count : 0))
+-            let logits = try scorer.promptLogits(tokens: tail, model: model, cache: cache, state: state)
++            let logits: MLXArray
++            if !warm, images.processed != nil {
++                logits = try visual(tail, cache: cache).logits
++            } else {
++                logits = try scorer.promptLogits(
++                    tokens: tail, model: model, cache: cache, state: warm ? continuation : nil)
++            }
+             guard logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) > 0, logits.dim(-1) == vocabulary else {
+                 throw ScoringError("model", "Expected OpenJev vocabulary logits for one prompt.")
+             }
+diff --git a/Sources/SwiftLM/OpenJevState.swift b/Sources/SwiftLM/OpenJevState.swift
+new file mode 100644
+index 0000000..5d83b01
+--- /dev/null
++++ b/Sources/SwiftLM/OpenJevState.swift
+@@ -0,0 +1,133 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import Foundation
++import MLXLMCommon
++
++/// Separate the screenshot before rendering state fields into the OpenJev prompt.
++struct OpenJevState {
++    private static let history = ["previous_actions", "history", "recent_actions"]
++    let image: String?
++    let text: String
++    private let fields: [String: JSONValue]
++
++    init(_ state: JSONValue, images: [String]?) throws {
++        var urls = images ?? []
++        switch state {
++        case .string(let source):
++            text = source
++            fields = [:]
++        case .object(var object):
++            let originalCount = object.count
++            for key in ["screenshot", "image"] {
++                guard case .string(let value) = object[key],
++                      value.hasPrefix("data:image") || value.count > 2000 else { continue }
++                urls.append(value.hasPrefix("data:image") ? value : "data:image/png;base64," + value)
++                object.removeValue(forKey: key)
++            }
++            fields = object
++            text = object.isEmpty && originalCount > 0
++                ? "(see screenshot)" : try Self.render(.object(object))
++        default:
++            throw ScoringError("state", "Provide OpenJev text or an object with optional screenshot data.")
++        }
++        guard urls.count <= 1 else {
++            throw ScoringError("images", "Provide at most one image for OpenJev.")
++        }
++        image = urls.first
++    }
++
++    private static func present(_ value: JSONValue) -> Bool {
++        switch value {
++        case .null: false
++        case .bool(let flag): flag
++        case .int(let number): number != 0
++        case .double(let number): number != 0
++        case .string(let string): !string.isEmpty
++        case .array(let list): !list.isEmpty
++        case .object(let object): !object.isEmpty
++        }
++    }
++
++    private static func render(_ value: JSONValue, literal: Bool = false) throws -> String {
++        switch value {
++        case .array(let list):
++            return try "[" + list.map { try render($0, literal: literal) }.joined(separator: ", ") + "]"
++        case .object(let object):
++            let entries = try object.sorted(by: { $0.key < $1.key }).map { key, field in
++                try render(.string(key), literal: literal) + ": " + render(field, literal: literal)
++            }
++            return "{" + entries.joined(separator: ", ") + "}"
++        case .null where literal:
++            return "None"
++        case .bool(let flag) where literal:
++            return flag ? "True" : "False"
++        case .string(let string) where literal:
++            let quote = string.contains("'") && !string.contains("\"") ? "\"" : "'"
++            let escaped = string.replacingOccurrences(of: "\\", with: "\\\\")
++                .replacingOccurrences(of: quote, with: "\\" + quote)
++                .replacingOccurrences(of: "\n", with: "\\n")
++                .replacingOccurrences(of: "\r", with: "\\r")
++                .replacingOccurrences(of: "\t", with: "\\t")
++            return quote + escaped + quote
++        default:
++            let encoder = JSONEncoder()
++            encoder.outputFormatting = .withoutEscapingSlashes
++            return String(decoding: try encoder.encode(value), as: UTF8.self)
++        }
++    }
++
++    private static func plain(_ value: JSONValue, literal: Bool = false) throws -> String {
++        if case .string(let string) = value { return string }
++        return try render(value, literal: literal)
++    }
++
++    private func task(_ instructions: JSONValue) throws -> String? {
++        if let task = fields["task"], Self.present(task) { return try Self.plain(task, literal: true) }
++        let source: JSONValue
++        if case .string(let raw) = instructions, raw.hasPrefix("{") {
++            let decoder = JSONDecoder()
++            decoder.allowsJSON5 = true
++            do {
++                source = try decoder.decode(JSONValue.self, from: Data(raw.utf8))
++            } catch is DecodingError {
++                // A plain question that starts with a brace can still use the state layout.
++                return nil
++            }
++        } else {
++            source = instructions
++        }
++        guard case .object(let fields) = source, let goal = fields["goal"], Self.present(goal) else {
++            return nil
++        }
++        return try Self.plain(goal)
++    }
++
++    func prompt(
++        instructions: JSONValue, suffix: String,
++        options: [(letter: Character, key: String, description: String)]
++    ) throws -> String {
++        guard instructions != .null else { throw ScoringError("instructions", "Provide OpenJev instructions.") }
++        let question = try Self.plain(instructions, literal: true) + suffix
++        if image != nil, let task = try task(instructions) {
++            let recent = Self.history.compactMap { fields[$0] }.first(where: Self.present)
++            let items: [JSONValue]
++            if case .array(let entries) = recent { items = entries }
++            else { items = recent.map { [$0] } ?? [] }
++            let history = try items.map { try "- " + Self.plain($0) }.joined(separator: "\n")
++            var head = "Task: \(task)\nPrevious actions:\n\(history.isEmpty ? "- (none)" : history)\n"
++            let extra = fields.filter { $0.key != "task" && !Self.history.contains($0.key) }
++            if !extra.isEmpty { head += "Context: \(try Self.render(.object(extra)))\n" }
++            let shown = fields["task"] != nil
++                ? "The screenshot shows the current page with candidate elements marked by red letters."
++                : "The screenshot shows the current page; candidate elements:"
++            let marks = options.map {
++                "[\($0.letter)] \($0.description.isEmpty ? $0.key : $0.description)"
++            }.joined(separator: "\n")
++            return "\(head)\n\(shown)\n\(marks)\n\n\(question) Answer with the letter only."
++        }
++        let lead = image == nil ? "" : "The screenshot shows the current screen.\n"
++        let rows = options.map { "[\($0.letter)] \($0.key): \($0.description)" }.joined(separator: "\n")
++        return "\(lead)State:\n\(text)\n\nQuestion: \(question)\nOptions:\n\(rows)" +
++            "\n\nAnswer with the letter of the best option only."
++    }
++}
+diff --git a/tests/SwiftLMTests/OpenJevTests.swift b/tests/SwiftLMTests/OpenJevTests.swift
+index 49d8093..328e2f0 100644
+--- a/tests/SwiftLMTests/OpenJevTests.swift
++++ b/tests/SwiftLMTests/OpenJevTests.swift
+@@ -48,17 +48,26 @@ final class OpenJevTests: XCTestCase {
+             additionalContext: [String: any Sendable]?
+         ) throws -> [Int] {
+             guard messages.count == 1, messages[0]["role"] as? String == "user",
+-                  let text = messages[0]["content"] as? String, prompts.contains(text),
+                   additionalContext?["enable_thinking"] as? Bool == false else {
+                 throw TokenizerError.missingChatTemplate
+             }
++            if let parts = messages[0]["content"] as? [[String: String]],
++               parts.count == 2, parts[0] == ["type": "image"], parts[1]["type"] == "text",
++               let prompt = parts[1]["text"], prompts.contains(prompt) {
++                let suffix = prompt.contains("Second?") ? 7 : 6
++                let ids = [4, 502, 500, 503, 5, suffix]
++                return prompt.contains("<|image_pad|>") ? ids + [500] : ids
++            }
++            guard let text = messages[0]["content"] as? String, prompts.contains(text) else {
++                throw TokenizerError.missingChatTemplate
++            }
+             return [4, 5, 6, 7, 8]
+         }
+     }
+
+     private func container(
+         _ path: String, prompts: Set<String> = [], helper: Bool = false,
+-        type: String = "qwen3_5", collide: Bool = false
++        type: String = "qwen3_5", collide: Bool = false, vision: Bool = false
+     ) throws -> ModelContainer {
+         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         let directory = base.appendingPathComponent(path, isDirectory: true)
+@@ -68,13 +77,13 @@ final class OpenJevTests: XCTestCase {
+         addTeardownBlock { try FileManager.default.removeItem(at: base) }
+         if helper { try Data().write(to: marker) }
+         let metadata = try JSONSerialization.data(withJSONObject: [
+-            "model_type": type, "text_config": ["max_position_embeddings": 64],
++            "model_type": type, "text_config": ["max_position_embeddings": vision ? 128 : 64],
+         ] as [String: Any])
+         try metadata.write(to: directory.appendingPathComponent("config.json"))
+         let configuration = try QwenVLMPromptCacheTests.tinyConfiguration()
+         let model = withRandomState(MLXRandom.RandomState(seed: 73)) { Qwen35(configuration) }
+         model.train(false)
+-        if !prompts.isEmpty {
++        if !prompts.isEmpty && !vision {
+             // Fit the A row to give twice the weight of each other letter after calibration.
+             let input = LMInput(tokens: MLXArray([4, 5, 6, 7, 8], [1, 5]))
+             var state = LMOutput.State()
+@@ -87,9 +96,16 @@ final class OpenJevTests: XCTestCase {
+             try checkedEval(projection)
+             model.update(parameters: ModuleParameters.unflattened([("language_model.lm_head.weight", projection)]))
+         }
++        let tokenizer = Letters(prompts: prompts, collide: collide)
++        let processor: any UserInputProcessor
++        if vision {
++            processor = try D3MediaFixture.processor(tokenizer)
++        } else {
++            processor = StandInUserInputProcessor()
++        }
+         return ModelContainer(context: ModelContext(
+-            configuration: .init(directory: directory), model: model, processor: StandInUserInputProcessor(),
+-            tokenizer: Letters(prompts: prompts, collide: collide)))
++            configuration: .init(directory: directory), model: model, processor: processor,
++            tokenizer: tokenizer))
+     }
+
+     func testRecognitionChecksTheRepositoryNameAndTheActualModelType() async throws {
+@@ -188,4 +204,209 @@ final class OpenJevTests: XCTestCase {
+         XCTAssertEqual(response.status, .ok)
+         try await response.body.write(Reply())
+     }
++
++    func testOpenJevUsesTheTaskAndHistoryWithoutEmbeddingBase64Text() throws {
++        let raw = String(repeating: "A", count: 2004)
++        let fields: [String: JSONValue] = [
++            "screenshot": .string(raw), "task": .string("Choose a link"),
++            "history": .string("old"), "previous_actions": .array([.string("first"), .int(2)]),
++            "page": .string("Inbox"),
++        ]
++        let state = try OpenJevState(.object(fields), images: nil)
++        XCTAssertEqual(state.image, "data:image/png;base64," + raw)
++        let options: [(letter: Character, key: String, description: String)] = [
++            ("A", "x", "Open"), ("B", "y", ""),
++        ]
++        let prompt = try state.prompt(instructions: .string("Click?"), suffix: "", options: options)
++        XCTAssertEqual(prompt, """
++            Task: Choose a link
++            Previous actions:
++            - first
++            - 2
++            Context: {"page": "Inbox"}
++
++            The screenshot shows the current page with candidate elements marked by red letters.
++            [A] Open
++            [B] y
++
++            Click? Answer with the letter only.
++            """)
++        let goal = try OpenJevState(.object(["image": .string("data:image/png;base64,AA==")]), images: [])
++        let fromObject = try goal.prompt(
++            instructions: .object(["goal": .string("Continue")]), suffix: "", options: options)
++        XCTAssertEqual(fromObject, """
++            Task: Continue
++            Previous actions:
++            - (none)
++
++            The screenshot shows the current page; candidate elements:
++            [A] Open
++            [B] y
++
++            {'goal': 'Continue'} Answer with the letter only.
++            """)
++        let fromLiteral = try goal.prompt(
++            instructions: .string("{'goal': 'Continue'}"), suffix: "", options: options)
++        XCTAssertEqual(fromLiteral, fromObject)
++        XCTAssertEqual(goal.text, "(see screenshot)")
++        let short = try OpenJevState(.object(["image": .string(String(raw.prefix(2000)))]), images: nil)
++        XCTAssertNil(short.image)
++        XCTAssertThrowsError(try OpenJevState(.object(fields), images: ["data:image/png;base64,AA=="]))
++        var duplicate = fields
++        duplicate["image"] = .string(raw)
++        XCTAssertThrowsError(try OpenJevState(.object(duplicate), images: nil))
++        XCTAssertThrowsError(try OpenJevState(.string("x"), images: ["a", "b"]))
++    }
++
++    private struct VisualReply: Decodable {
++        struct Answer: Decodable { let probabilities: [String: Double] }
++        let answers: [String: Answer]
++        let usage: [String: Int]
++    }
++
++    private func visualBody(_ url: String, key: String, second: Bool = false) throws -> Data {
++        var fields: [String: JSONValue] = ["task": .string("Choose a link")]
++        var body: [String: JSONValue] = ["model": .string("tiny")]
++        if key == "images" {
++            body["images"] = .array([.string(url)])
++        } else {
++            fields[key] = .string(url)
++        }
++        body["state"] = .object(fields)
++        func choice(_ prompt: String) -> JSONValue {
++            .object([
++                "instructions": .string(prompt), "type": .string("choice"),
++                "criteria": .object(["x": .string("Open"), "y": .null]),
++                "choice_order": .array([.string("x"), .string("y")]),
++            ])
++        }
++        var questions = ["one": choice("First?")]
++        if second { questions["two"] = choice("Second?") }
++        body["questions"] = .object(questions)
++        return try JSONEncoder().encode(body)
++    }
++
++    private var visualPrompts: Set<String> {
++        Set(["First?", "Second?"].map { question in
++            """
++            Task: Choose a link
++            Previous actions:
++            - (none)
++
++            The screenshot shows the current page with candidate elements marked by red letters.
++            [A] Open
++            [B] y
++
++            \(question) Answer with the letter only.
++            """
++        })
++    }
++
++    func testOpenJevVisionScoresMatchIndependentImageForwardsAndReuseThePositionState() async throws {
++        let host = try container("OpenJev", prompts: visualPrompts, vision: true)
++        let loaded = try await OpenJevReadout.loadIfPresent(in: host)
++        let readout = try XCTUnwrap(loaded)
++        let scorer = DecisionScorer(modelID: "tiny", limit: 69, prefillSize: 16)
++        func score(_ url: String, _ key: String, second: Bool = false) async throws -> VisualReply {
++            let body = try visualBody(url, key: key, second: second)
++            let data = try await scorer.openJevAnswers(body, container: host, readout: readout)
++            return try JSONDecoder().decode(VisualReply.self, from: data)
++        }
++        var seen = [Double]()
++        for white in [false, true] {
++            let url = try D3MediaFixture.png(white)
++            let expected = try await host.perform { context -> [Double] in
++                let processor = try XCTUnwrap(context.processor as? Qwen3VLProcessor)
++                let square = D3MediaFixture.square(white, side: 256)
++                let (pixels, grid) = try processor.preprocess(images: [square], processing: nil)
++                return try [6, 7].map { last in
++                    let ids = [4, 502] + Array(repeating: 500, count: 64) + [503, 5, last]
++                    let input = LMInput(
++                        text: .init(tokens: MLXArray(ids)), image: .init(pixels: pixels, frames: [grid]))
++                    let cache = try context.model.newCache(parameters: nil)
++                    guard case .logits(let output) = try context.model.prepare(
++                        input, cache: cache, state: nil, prefill: .init(stepSize: 16))
++                    else { throw TokenizerError.missingChatTemplate }
++                    let row = output.logits[0, -1].asType(.float32)
++                    let margin = (row[65] - row[66]).item(Float.self)
++                    return 1 / (1 + exp(-Double(margin) / 0.85))
++                }
++            }
++            let shared = try await score(url, "screenshot", second: true)
++            XCTAssertEqual(shared.usage, ["input_tokens": 138, "output_tokens": 0])
++            for (i, name) in ["one", "two"].enumerated() {
++                let probability = try XCTUnwrap(shared.answers[name]?.probabilities["x"])
++                XCTAssertEqual(probability, expected[i], accuracy: 0.001)
++                seen.append(probability)
++            }
++            let single = try await score(url, white ? "image" : "images")
++            XCTAssertEqual(single.usage, ["input_tokens": 69, "output_tokens": 0])
++            XCTAssertEqual(try XCTUnwrap(single.answers["one"]?.probabilities["x"]), expected[0], accuracy: 0.001)
++        }
++        XCTAssertGreaterThan(abs(seen[0] - seen[2]), 0.00001)
++    }
++
++    func testGroupedImageChoicesChargeBothGroupsAndTheWinnerPrompt() async throws {
++        let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZa")
++        let prompts = Set([27, 26, 2].map { count in
++            let rows = letters.prefix(count).map { "[\($0)] Candidate" }.joined(separator: "\n")
++            return """
++                Task: Choose a link
++                Previous actions:
++                - (none)
++
++                The screenshot shows the current page with candidate elements marked by red letters.
++                \(rows)
++
++                Click? Answer with the letter only.
++                """
++        })
++        let host = try container("OpenJev", prompts: prompts, vision: true)
++        let loaded = try await OpenJevReadout.loadIfPresent(in: host)
++        let readout = try XCTUnwrap(loaded)
++        let keys = (0..<53).map { "item\($0)" }
++        let criteria = Dictionary(uniqueKeysWithValues: keys.map { ($0, JSONValue.string("Candidate")) })
++        let body: [String: JSONValue] = [
++            "model": .string("tiny"),
++            "state": .object(["task": .string("Choose a link"), "image": .string(try D3MediaFixture.png(true))]),
++            "questions": .object(["pick": .object([
++                "type": .string("choice"), "instructions": .string("Click?"),
++                "choice_order": .array(keys.map(JSONValue.string)), "criteria": .object(criteria),
++            ])]),
++        ]
++        let scorer = DecisionScorer(modelID: "tiny", limit: 69, prefillSize: 128)
++        let data = try await scorer.openJevAnswers(JSONEncoder().encode(body), container: host, readout: readout)
++        let result = try JSONDecoder().decode(VisualReply.self, from: data)
++        let probabilities = try XCTUnwrap(result.answers["pick"]?.probabilities)
++        XCTAssertEqual(probabilities.count, keys.count)
++        XCTAssertEqual(probabilities.values.reduce(0, +), 1, accuracy: 1e-6)
++        XCTAssertEqual(result.usage, ["input_tokens": 3 * 69, "output_tokens": 0])
++    }
++
++    func testOpenJevVisionRejectsInvalidMediaAndOversizedExpandedPrompts() async throws {
++        let host = try container("OpenJev", prompts: visualPrompts, vision: true)
++        let decision = try await ScoringRoutes.Backend.decision(in: host)
++        let backend = try XCTUnwrap(decision)
++        let server = try MLXServer.parse(["--model", "tiny", "--ctx-size", "68"])
++        let config = await server.serverConfig(loadedAsVision: true, mtpDrafter: nil)
++        let routes = ScoringRoutes(
++            backend: backend, config: config, semaphore: AsyncSemaphore(limit: 1), stats: ServerStats())
++        func post(_ body: Data) async throws -> HTTPResponse.Status {
++            let response = try await routes.handle(Request(
++                head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/systemone"),
++                body: .init(buffer: ByteBuffer(bytes: body))))
++            return response.status
++        }
++        let png = try D3MediaFixture.png(true)
++        let tooLong = try await post(visualBody(png, key: "image"))
++        XCTAssertEqual(tooLong, .contentTooLarge)
++        for invalid in ["file:///screen.png", "https://localhost/image", "data:image/png;base64,AA=="] {
++            let result = try await post(visualBody(invalid, key: "images"))
++            XCTAssertEqual(result, .unprocessableContent)
++        }
++        let video = Data(
++            #"{"model":"tiny","state":"ok","questions":{"q":{"type":"noul","instructions":"?"}},"videos":["v"]}"#.utf8)
++        let unsupported = try await post(video)
++        XCTAssertEqual(unsupported, .unprocessableContent)
++    }
+ }
