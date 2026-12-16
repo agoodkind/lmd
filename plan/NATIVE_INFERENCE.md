@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean export of `6807947` verified the cached archives and reproduced the prepared dependency sources and tests in 8.35 seconds. Make skipped preparation on the unchanged repeat in 0.02 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean export of `df19e75` verified all 194 patches against the cached archives and reproduced the source and test trees in 11.27 seconds. Make skipped preparation in 0.02 seconds on the next run. The cleanup step could not remove a hidden Finder file in a temporary directory. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -16,7 +16,11 @@ SwiftLM passed 560 selected tests with patches through `0073` and MLX Swift LM p
 
 MLX Swift LM patch `0068` exposes individual Qwen3.5 layers and uses MLX operations on CPU for layouts that require a custom Metal kernel on GPU. Thirteen tests passed for gated delta computation, convolution, prompt replay, weight conversion and partitioned decoding.
 
-At `6807947`, LMD passed 914 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+At `df19e75`, LMD passed 964 unit tests and skipped 12 tests. Ten of the skipped tests passed separately against an isolated `Interactive` launchd broker. They covered HTTP, XPC, embedding batches, parallel chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+
+[MLX 0.33](https://github.com/ml-explore/mlx/commit/e9ad52966ef065e11da2574b5895c614915d1354) fixes the gated delta chunk choice across different prompt lengths. LMD adapts two C calls and regenerates the Metal and CPU sources. Combining Qwen3.5 projections changed the output width from 6,144 and 2,048 columns to 8,224 after adding two gates. Metal selected a different multiplication kernel. The trained 8-bit model changed token 57 in a 64-token reply. With fusion limited to single rows, all 64 tokens matched in the warmup and four alternating pairs. The text and vision regressions also matched each projection bit for bit at one and 128 rows.
+
+The Debug build took 585.63 seconds with the updated catalog at `df19e75`. SwiftLM Release compilation took 193.99 seconds. Make reused the CMake Metal library and all seven NAX kernels. The unchanged repeat skipped compilation in 0.53 seconds.
 
 On macOS 27.3, Make built Debug at `3c5d3b7` in 388.64 seconds. The build used Xcode 27.3 for the Metal library and reused the SwiftLM Release binary and seven NAX libraries. The unchanged repeat skipped compilation in 0.49 seconds. A separate SwiftLM build took 732.83 seconds including lint, dependency resolution, compilation and fresh Metal and NAX builds. At `4a9a817`, the full Debug build took 527.02 seconds. It recompiled SwiftLM Release in 191.72 seconds, reused the Metal and NAX libraries and skipped compilation on the unchanged repeat in 0.53 seconds. At `ac2c313`, the full Debug build took 733.82 seconds and the unchanged repeat skipped compilation in 0.70 seconds. SwiftLM Release compilation took 273.51 seconds. Make reused the Metal libraries and all seven NAX kernels.
 
@@ -63,13 +67,15 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Command-line clients | Claude Code 2.1.346 and OpenCode 2.5.1 returned the requested letter from Qwen3.5 0.8B. OpenCode required an output cap and a shorter agent prompt. Codex 0.177.4+ag.14 completed a Responses turn after LMD combined its two leading developer messages. The model answered about the workspace and did not return the requested letter. | Verify instruction following and multi-turn tool calls with a trained coding model. |
 | Tool calls in command-line clients | At `55a6772`, Claude Code 2.1.348, Codex 0.178.0 and OpenCode 2.5.1 each read a local file. A synthetic Qwen2 checkpoint returned `TOOLPASS` only after the client supplied both the matching call ID and the expected file contents. | Compare longer tool histories on a trained model. |
 | MCP tool calls | LMD connected to the TypeScript MCP SDK 1.32.2 examples over stdio and Streamable HTTP. Qwen3.5 0.8B requested a greeting for Ada under automatic and named selection. The client executed the call, returned its result with the call ID and received `Hello, Ada!` in both conversations. The model requested integer values 1 and 100, and the counter returned both results. The broker refused unauthenticated discovery and execution of a tool outside the allowlist. | Extend constrained tool arguments beyond paired integer bounds. |
-| Decisions | A synthetic Decision 3.0 checkpoint selected the second option in both orders, reported the probability of a true predicate and gave the middle score level the highest probability. A 64-token context rejected oversized prompts before scoring. The broker reported 1,181 input tokens and zero output tokens for all four questions together. | Verify trained decisions and generic chat refusal behavior. |
-| Clef and OpenJev | The broker scored four questions with each synthetic checkpoint and counted 917 input tokens for Clef and 633 for OpenJev. Both reported zero generated tokens. Clef chose the same label after a choice reversal with probability 0.9526. OpenJev selected the second choice in either order with probability 0.8808. With equal Clef scores, LMD selected the first label in request order. | Compare trained answers and multimodal requests. |
+| Decisions | A synthetic Decision 3.0 checkpoint selected the second option in both orders, reported the probability of a true predicate and gave the middle score level the highest probability. A 64-token context rejected oversized prompts before scoring. The broker reported 1,181 input tokens and zero output tokens for all four questions together. | Verify trained decision accuracy. |
+| Clef and OpenJev | The broker scored four questions with each synthetic checkpoint and counted 917 input tokens for Clef and 633 for OpenJev. Both reported zero generated tokens. Clef chose the same label after a choice reversal with probability 0.9526. OpenJev selected the second choice in either order with probability 0.8808. With equal Clef scores, LMD selected the first label in request order. | Compare trained answers. |
 | Generic chat decisions | A synthetic Qwen3.5 checkpoint with low total answer probability returned four refusals. A second checkpoint selected the expected label after a choice reversal and scored the predicate and ordered levels. With 27 options it selected the second winner across groups of 14 and 13 and reported 664 input tokens. | Verify trained model behavior across templates. |
+| Multimodal decisions | At `df19e75`, the broker passed 11 Decision 3.0 checks, nine Clef checks, ten OpenJev checks and ten generic Qwen3.5 checks. These included image choices, video pairs for Decision 3.0, expanded token counts, context rejection and invalid inputs. | Verify trained checkpoints. |
+| LiquidAI D1 | Small LFM2-VL and LFM3-VL checkpoints matched native choice, score and predicate probabilities for text and images on both endpoints. Both accepted 512 tokens and rejected 513. The largest probability change between dark and bright inputs was 0.2383 for LFM2-VL and 0.0481 for LFM3-VL. | Verify trained models and Omni inputs separately. |
 | DOTS-OCR | The isolated broker returned `OK` and stopped after two tokens on four synthetic requests. Image-only and explicit recognition prompts used 97 tokens, a custom prompt used 35 and a two-page prompt used 107. | Verify OCR accuracy on a trained checkpoint. |
 | Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. At `5d62aa7` a WebSocket client streamed 77 chunks of 16 kHz mono PCM. Apple Speech returned one segment before the client sent stop. The two segments reproduced the expected sentences and matched the final reply. After a disconnect, the next session became ready in 713 ms. HTTP requests succeeded before, during and after the stream. | Verify live input with overlapping speakers. |
 | Voice selection and realtime transcription | The broker rejected an unknown voice and produced distinct 22,050 Hz mono WAV files for Samantha and Daniel. The decoder verified every sample. A WebSocket client sent 136 chunks from a 33.76-second recording. All six updates arrived before the client stopped the stream. Apple Speech substituted one of 72 words. | Verify additional languages and voices. |
-| Speaker identification | Across six labeled clips, overlapping analysis windows increased correct speaker assignments from 66 to 72 of 72 words when Samantha and Daniel took turns. With 4.7 seconds of overlap, Apple Speech recognized 56 of 72 words. LMD assigned 46 to the correct speaker. The transcript did not report simultaneous speech in any of the 235 overlapping 20 ms intervals. | Measure overlapping voice activity independently from the single-speaker transcript segments. |
+| Speaker identification | The broker attributed all 72 words correctly across six labeled clips when Samantha and Daniel took turns. During 4.7 seconds of overlapping speech, it detected both speakers in 232 of 235 reference intervals of 20 ms each without reporting overlap outside those intervals. Apple Speech recognized 56 of 72 words. Using the preceding voice to resolve ties during continuous speech improved attribution from 46 to 55 of those 56 words. | Apple Speech omitted all 14 words of Daniel’s overlapping sentence. The activity intervals identify simultaneous speakers independently of the transcript. |
 | Uploaded recordings | The broker transcribed a 1,226,944-byte WAV of repeated synthetic speech. All ten streamed segments together matched the expected 419 characters and the nonstreaming response. Invalid audio and requests for streaming speaker labels returned HTTP 400 with explanations. | Verify cancellation during long recordings. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
 | Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
@@ -154,6 +160,12 @@ The 509-token timing test ran one warmup and five measured 128-token replies per
 | --- | ---: | ---: | ---: |
 | Ordinary | 1.386 | 1.420 | 92.13 |
 | MTP | 1.837 | 1.852 | 69.53 |
+
+### Vision with DFlash
+
+The broker ran the trained Qwen3.5 0.8B Q4_K_M model, Q8_0 projector and Moonlight556 draft with a 1,024-token context, 512-token prefill steps and 16-token draft blocks. Each of 13 prompts ran once with streaming and once without it. Ordinary and speculative decoding returned the same text and token counts for all 26 pairs. Prompts contained 102 to 989 tokens. The target accepted 418 of 3,458 proposals. Direct comparison on nine histories matched all 288 output IDs.
+
+With a 509-token history, evaluating the vocabulary projection at each verification step reduced peak MLX memory from 18,658,182,316 to 2,767,768,284 bytes. The full set of 26 requests peaked at 3,229,816,883 bytes against a 3,728,709,990-byte reservation.
 
 ### Full-context draft comparison
 
@@ -422,6 +434,25 @@ Before the changes, the ordinary 128-token step reserved 61,952,994 bytes and pe
 
 A separate six-request sequence used one host for streamed, edited, protected and repeated prompts. Its peak of 179,256,784 bytes stayed within the 192,798,666-byte reservation.
 
+### Converted checkpoint reservations
+
+The broker at `df19e75` used one slot. DeepSeek V4 Flash ran a 4-token prompt and two 129-token prompts per load. MiniMax M3 ran two text, two single-image and two ordered image-pair requests per load. The table gives the highest MLX peak for each prefill step across six DeepSeek loads and seven MiniMax loads. Error equals the reservation minus the peak.
+
+| Fixture | Prefill step | Reserved bytes | Peak bytes | Error in bytes |
+| --- | ---: | ---: | ---: | ---: |
+| DeepSeek V4 Flash | 4 | 710,384 | 490,608 | +219,776 |
+| DeepSeek V4 Flash | 16 | 1,139,444 | 955,256 | +184,188 |
+| DeepSeek V4 Flash | 32 | 1,864,772 | 1,484,188 | +380,584 |
+| DeepSeek V4 Flash | 64 | 1,864,772 | 1,550,816 | +313,956 |
+| DeepSeek V4 Flash | 128 | 2,394,788 | 1,649,560 | +745,228 |
+| MiniMax M3 vision | 1 | 280,108 | 176,237 | +103,871 |
+| MiniMax M3 vision | 3 | 292,972 | 186,620 | +106,352 |
+| MiniMax M3 vision | 4 | 299,404 | 185,227 | +114,177 |
+| MiniMax M3 vision | 16 | 376,588 | 168,411 | +208,177 |
+| MiniMax M3 vision | 32 | 479,500 | 168,089 | +311,411 |
+
+At `331b176`, DeepSeek reserved 636,964 bytes at step 16 and peaked at 955,128 bytes. The estimator now includes both residual mixes and the intermediate buffers that remain active across layers. MiniMax peaked at 492,849 bytes at step one against a reservation of 280,108 bytes. The GPU test reproduced pending cache writes when SwiftLM reported prompt progress. Each media chunk now waits for its cache writes before the next chunk starts.
+
 ### Trained model reservations
 
 The isolated broker used a fresh host and a 2,048-token context for each request. LMD ran the SwiftPM Debug executables and the Release SwiftLM binary with patches through SwiftLM `0051` and MLX Swift LM `0059`. The table compares the estimate before loading with the peak MLX allocation. Each reply matched the reference text and completion count.
@@ -487,20 +518,28 @@ LMD reused 35 prompt tokens on every measured request. oMLX reused zero. The mea
 
 ### Trained 8-bit comparison
 
-LMD Debug at `6807947` with SwiftLM Release and standalone oMLX 0.8.6rc1 ran the Qwen3.5 0.8B 8-bit checkpoint from revision `87e768f`. The M5 Max had 40 GPU cores and 128 GiB of memory and ran macOS 27.3. Both engines used one client, the same 1,024-token prompt, temperature zero, top-p 1, top-k 0, seed 42 and thinking off. LMD used normalized greedy selection, one text slot, a 1,536-token context and 512-token prefill steps.
+LMD Debug with SwiftLM Release and standalone oMLX 0.8.6rc1 ran the Qwen3.5 0.8B 8-bit checkpoint at `87e768f` on an M5 Max with 40 GPU cores, 128 GiB of memory and macOS 27.3. LMD used `6807947` for the 1,024-token input and `35d8112` for the longer inputs. Each engine used one client, identical prompts, temperature zero, top-p 1, top-k 0, seed 42 and thinking off. LMD used normalized greedy selection, one text slot, 512-token prefill steps and 512 context positions beyond the input length.
 
 Neither request set `ignore_eos`. In a separate trial with that option, oMLX selected an end token and continued generating after it. SwiftLM excluded the token before selection. That trial used a shorter requested answer and does not appear in this comparison.
 
-Each output limit had one warmup and five measured replies. All ten pairs matched on decoded text, prompt count and completion count. Both engines reported zero cached prompt tokens. The monitor checked for competing builds and production inference every 100 ms. It rejected runs with competing work or gaps over 300 ms.
+Each combination used one warmup and five measured replies. All 30 pairs matched on decoded text, prompt count and completion count. Neither engine reused prompt tokens. The workload monitor sampled compiler processes and production inference every 100 ms. The comparison excludes trials with concurrent work or gaps over 300 ms.
 
-| Engine | Output tokens | Median (ms) | p95 (ms) | Median to first text (ms) | Output tokens/s | Host power (W) | Peak GPU temperature (°C) | Sensor samples |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| LMD | 128 | 472.2 | 535.0 | 98.1 | 264.0 | 54.6 | 69.8 | 3 |
-| LMD | 512 | 1682.4 | 1815.6 | 107.4 | 298.5 | 125.5 | 81.1 | 9 |
-| oMLX | 128 | 408.6 | 466.8 | 54.6 | 303.5 | 58.6 | 75.1 | 3 |
-| oMLX | 512 | 1420.4 | 1786.5 | 53.8 | 330.9 | 124.4 | 83.3 | 8 |
+| Engine | Input tokens | Output tokens | Median (ms) | p95 (ms) | Median to first text (ms) | Output tokens/s | Host power (W) | GPU peak (°C) | Sensor samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| LMD | 1,024 | 128 | 472.2 | 535.0 | 98.1 | 264.0 | 54.6 | 69.8 | 3 |
+| oMLX | 1,024 | 128 | 408.6 | 466.8 | 54.6 | 303.5 | 58.6 | 75.1 | 3 |
+| LMD | 1,024 | 512 | 1682.4 | 1815.6 | 107.4 | 298.5 | 125.5 | 81.1 | 9 |
+| oMLX | 1,024 | 512 | 1420.4 | 1786.5 | 53.8 | 330.9 | 124.4 | 83.3 | 8 |
+| LMD | 4,096 | 128 | 757.4 | 786.1 | 369.4 | 169.1 | 62.8 | 75.8 | 4 |
+| oMLX | 4,096 | 128 | 522.0 | 553.2 | 172.8 | 244.4 | 58.5 | 76.9 | 3 |
+| LMD | 4,096 | 512 | 1984.1 | 2127.1 | 417.1 | 252.9 | 108.9 | 79.6 | 10 |
+| oMLX | 4,096 | 512 | 1731.7 | 1782.5 | 184.7 | 303.2 | 120.8 | 83.8 | 9 |
+| LMD | 8,192 | 128 | 1182.7 | 1205.3 | 740.2 | 108.3 | 109.5 | 78.1 | 6 |
+| oMLX | 8,192 | 128 | 789.7 | 824.4 | 360.0 | 162.8 | 90.4 | 86.8 | 4 |
+| LMD | 8,192 | 512 | 2752.0 | 2896.6 | 831.7 | 189.9 | 104.3 | 81.2 | 13 |
+| oMLX | 8,192 | 512 | 2311.2 | 3000.6 | 418.6 | 207.5 | 112.5 | 88.9 | 12 |
 
-Throughput includes gaps between batches. Power measures the entire Mac and averages readings by duration. These short trials do not establish sustained power use. macOS reported nominal thermal conditions throughout. Across both output lengths, the sampled process footprint peaked at 2.23 GiB for SwiftLM and 2.56 GiB for oMLX. The process counters exclude the LMD broker and model host.
+Throughput includes gaps between batches. Power measures the entire Mac and weights readings by duration. macOS reported nominal thermal conditions throughout these short trials. Across both output lengths and all three prompt lengths, the sampled process footprint peaked at 2.48 GiB for SwiftLM and 3.19 GiB for oMLX. Process counters exclude the broker and model host.
 
 Splash 1.8.0 rejected the Qwen3.5 0.8B Q4_K_M checkpoint during architecture validation. The large-model restriction defers performance measurements on the supported checkpoints.
 
@@ -559,16 +598,18 @@ Instruments recorded hardware activity during 80 predictions after three warmups
 
 Core ML assigned 81 layer records to `ANE_RUNTIME` in the probe’s execution schedule. The compiler reported two failures before the loop began. The Neural Engine recorded 4.646 milliseconds of prediction activity inside the loop. Hardware events omit the process ID and model. The control run and timing support mixed execution without identifying which layers ran on the Neural Engine. Concurrent compilation prevents a latency comparison from these traces.
 
-A separate run compared cache predictions with build tools idle. Each configuration used three warmups and 100 timed calls on the same input. The error column divides the Euclidean distance from the CPU cache by the length of the CPU cache vector. Core ML can use the CPU in both accelerator modes.
+SwiftLM at `7815126` exported two synthetic Qwen2 models. Each device selection ran in a separate process. The probe verified identical model and input checksums, timed the first prediction separately, ran three warmups and measured 12 seconds of predictions. The workload monitor did not detect competing builds or production inference.
 
-| Hidden width | Layers | Prefix tokens | Compute units | Median (ms) | 95th percentile (ms) | Relative error |
-| ---: | ---: | ---: | --- | ---: | ---: | ---: |
-| 512 | 2 | 256 | CPU | 1.087 | 1.242 | Reference |
-| 512 | 2 | 256 | CPU and GPU | 0.538 | 1.079 | 0.52% |
-| 512 | 2 | 256 | CPU and Neural Engine | 1.926 | 1.979 | 1.15% |
-| 768 | 4 | 512 | CPU | 10.535 | 10.856 | Reference |
-| 768 | 4 | 512 | CPU and GPU | 1.443 | 2.329 | 0.81% |
-| 768 | 4 | 512 | CPU and Neural Engine | 20.964 | 23.057 | 1.61% |
+| Width | Layers | Prefix tokens | Core ML selection | Calls | First (ms) | Median (ms) | p95 (ms) | Relative error | Peak process MiB | Mac power (W) | Peak GPU °C |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 2 | 256 | CPU | 10,783 | 2.884 | 1.087 | 1.250 | Reference | 14.69 | 60.22 | 65.8 |
+| 512 | 2 | 256 | CPU and GPU | 24,374 | 834.905 | 0.468 | 0.584 | 0.52% | 159.42 | 75.99 | 74.8 |
+| 512 | 2 | 256 | CPU and Neural Engine | 5,494 | 3.317 | 1.964 | 3.252 | 1.15% | 32.75 | 52.92 | 70.5 |
+| 768 | 4 | 512 | CPU | 1,044 | 16.120 | 11.398 | 12.432 | Reference | 35.63 | 61.15 | 75.3 |
+| 768 | 4 | 512 | CPU and GPU | 7,826 | 288.253 | 1.478 | 1.867 | 0.81% | 250.49 | 109.64 | 96.1 |
+| 768 | 4 | 512 | CPU and Neural Engine | 523 | 27.500 | 22.360 | 26.366 | 1.61% | 108.86 | 55.15 | 76.3 |
+
+Relative error divides the Euclidean distance from the CPU cache by the length of that cache vector. Process memory includes model loading and predictions. The power sensor measures the whole Mac. Core ML can also use the CPU in either accelerator mode. The 512-token compute plan preferred the Neural Engine for 134 operations.
 
 ### Request priority
 
@@ -810,13 +851,13 @@ The Swift factories select implementations by model type. A registration establi
 | Inkling 2 | Nine checkpoint tests passed, including mixed-precision attention, on-demand vision loading and duplicate tensor rejection. The oMLX fused projections and mlx-lm split NVFP4 experts reproduced the original model scores on a small fixture. MLX tests also verified quantization of selected projections in layers 1 and 5 without replacing skipped layers. |
 | Inkling and Bonsai vision | The catalog recognized the Inkling 2 image processor from model metadata when a separate processor file was absent. Prism tests required a compatible processor, vision component and valid Hadamard manifest. The large-model restriction defers trained Bonsai 2 and 2.5 verification. |
 | Embedding and ranking | LMD selects the embedding host for ModernBERT and XLM-RoBERTa encoders and the chat host for sequence classifiers. An isolated broker returned matching single and batched 16-element embeddings for synthetic ModernBERT, ModernBERT masked language model and XLM-RoBERTa checkpoints. Both synthetic classifiers ranked the expected document first, honored `top_n` and rejected unsupported instructions. Verify trained checkpoint quality. |
-| OCR | A synthetic GLM-OCR checkpoint returned `OK` without its user marker on three broker requests. The image-only and explicit recognition prompts both used 47 tokens. The custom prompt used 35. Verify trained OCR accuracy. |
+| GLM-OCR | The broker read all 28 labels exactly with [GLM-OCR 4-bit](https://huggingface.co/mlx-community/GLM-OCR-4bit/tree/97f587506984cc92fa69b2694b4128e53db6b081). The 28 requests covered four image fixtures and three raster PDFs with four trials each. The first image took 3,839.5 ms. Median repeat latency across individual fixtures ranged from 107.4 to 114.8 ms for images and 402.5 to 411.1 ms for raster PDFs. Four selectable PDF controls returned the expected text. Four malformed PDFs returned HTTP 400. |
 | Dense GLM-4V | The broker returned `OK` for a text request, a single image and a follow-up with 21, 27 and 56 prompt tokens respectively. It rejected video and multiple images. With a three-token prefill step, full and chunked generation both selected token 452. The largest score difference was 0.000395 on the M5 GPU, 0.000000417 with TF32 off and 0.000000477 on CPU. The fixture tested prompt processing and continuation. Verify trained checkpoints and MoE variants separately. |
 | DeepSeek-OCR | The first-generation loader and image processor passed tests for the feature grid, model aliases and incompatible metadata. The broker returned `OK` with 41 prompt tokens for image-only and explicit prompts, and 14 for a custom prompt. All three generated two tokens. The broker rejected a 641-pixel-wide image, two images and a text-only request. The fixture fixes the expected answer. Verify trained recognition, local crops and quantized checkpoints separately. |
 | Kimi K2 | The native Swift conversion matched [Moonshot’s tokenizer](https://huggingface.co/moonshotai/Kimi-K2-Instruct/tree/fd1984e2b7a3350dbf7305fe73a4ede25c14de50) and tiktoken 0.14.0 for 18 inputs, including two chat templates and all 256 reserved IDs. The `kimi_k2` loader uses the DeepSeek V3 decoder for converted text weights. |
 | MiMo V2 | The converted `mimo_v2` loader passed synthetic attention, sink and mixed MXFP4 and affine weight checks across a sliding window. LMD tested full and sliding key and value dimensions, Metal padding and the memory for active experts. The large-model restriction defers trained inference. |
-| Additional architectures | The registries lack `minimax_m3`, `minimax_m3_vl`, `deepseek_v4`, `deepseek_v41` and `glm5_next`. |
-| Decisions | The broker supports generic chat scoring and dedicated text scoring with Clef, OpenJev and Decision 3.0. Extend dedicated models to multimodal input. |
+| DeepSeek V4 and V4.1 | A converted V4 Flash fixture matched all 16 reference output IDs across four-token and 129-token prompts. V4 Pro tests covered the published compression schedules, grouped projections and legacy expert layouts. V4.1 tests covered local and compressed attention, the Engram token map and tool calls. The large-model restriction defers trained inference. |
+| MiniMax M3 and GLM5 Next | MiniMax M3 text matched 16 output IDs across the same prompt lengths as V4. Each vision model matched 48 reference IDs across two text controls, red and blue images and both two-image orders. Changing either color or order changed the reply. The broker counted 4, 10 and 16 input tokens for text, one image and two images. |
 
 ### Remaining implementation
 
@@ -824,8 +865,8 @@ The Swift factories select implementations by model type. A registration establi
 | --- | --- |
 | Decoding | Compare longer sampled replies across model families. |
 | Storage | Compare more prompts across cache formats. Measure sustained disk use after eviction and under memory pressure. |
-| Media | Improve speaker assignment during overlapping speech and verify cancellation on longer clips. |
-| Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
+| Media | Verify cancellation on longer clips and transcribe simultaneous words from two voices. |
+| Acceleration | Compare M5 kernels with the upstream Metal implementation. |
 | Distributed inference | Measure sustained hybrid batches with larger context windows and uneven budgets. |
 
 The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
