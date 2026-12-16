@@ -38,6 +38,7 @@ extension ChatMemoryEstimate {
     var vocabulary: Int { get }
     var bytes: Int64 { get }
     var uncertain: Bool { get }
+    var generatedWeightBytes: Int64 { get throws }
 
     func cacheBytes(_ tokens: Int64, step: Int64) throws -> Int64
     func workspace(tokens: Int64, rows: Int64) throws -> Int64
@@ -115,7 +116,8 @@ extension ChatMemoryEstimate {
     // A paused iterator retains its token IDs and the last vocabulary row.
     let ids = try product(tokens, Int64(MemoryLayout<Int>.stride + MemoryLayout<Int32>.stride))
     let logits = try product(Int64(model.vocabulary), Limits.floatBytes)
-    let retained = try product(suspended, sum(ids, logits, pixels))
+    // All slots use the same generated weights. The checkpoint size excludes them.
+    let retained = try sum(model.generatedWeightBytes, product(suspended, sum(ids, logits, pixels)))
     let prefill = try sum(buffers.prefill, retained)
     let decode = try sum(buffers.decode, retained)
     let total = try sum(modelBytes, padding ?? 0, buffers.total, retained)
@@ -154,4 +156,10 @@ extension ChatMemoryEstimate {
       throw EstimationError.invalid("Use ordinary MLX text decoding with indexed caches.")
     }
   }
+}
+
+// MARK: - ChatMemoryEstimate.IndexedText
+
+extension ChatMemoryEstimate.IndexedText {
+  var generatedWeightBytes: Int64 { 0 }
 }

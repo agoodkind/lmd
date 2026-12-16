@@ -111,7 +111,10 @@ final class DeepSeekMemoryTests: XCTestCase {
     let active = try estimate(length: 64, options: .init(prefillSize: 8))
     let parallel = try estimate(length: 64, options: .init(prefillSize: 8, parallel: 2))
     expect(parallel.cacheBytes) == 2 * active.cacheBytes
-    expect(parallel.totalBytes - active.modelBytes) == 2 * (active.totalBytes - active.modelBytes)
+    let frequencies: Int64 = 3 * (4 / 2) * 4
+    let shared = active.modelBytes + frequencies
+    expect(active.modelBytes) == 1_000
+    expect(parallel.totalBytes - shared) == 2 * (active.totalBytes - shared)
     let paused = try estimate(length: 64, options: .init(prefillSize: 8, preemption: true))
     expect(paused.cacheBytes) == 3 * active.cacheBytes
     expect(paused.totalBytes) > active.totalBytes + 2 * active.cacheBytes
@@ -124,6 +127,65 @@ final class DeepSeekMemoryTests: XCTestCase {
     expect(experts.prefillBytes) > active.prefillBytes
     let streams = fixture.replacingOccurrences(of: #""hc_mult":2"#, with: #""hc_mult":4"#)
     expect(try self.estimate(settings: streams).prefillBytes) > (try estimate().prefillBytes)
+  }
+
+  func testFlashCoversMeasuredPeaksBeforeAndAfterAttentionTiling() throws {
+    let settings = """
+      {
+      "model_type":"deepseek_v4","architectures":["DeepseekV4ForCausalLM"],"hidden_size":32,
+      "num_hidden_layers":3,"vocab_size":64,"num_attention_heads":2,"num_key_value_heads":1,
+      "head_dim":32,"qk_rope_head_dim":8,"q_lora_rank":32,"o_lora_rank":32,"o_groups":2,
+      "sliding_window":4,"compress_ratios":[0,4,128,0],"num_nextn_predict_layers":1,
+      "rope_theta":10000,"compress_rope_theta":160000,
+      "rope_scaling":{"type":"yarn","beta_fast":32,"beta_slow":1,"factor":16,
+       "original_max_position_embeddings":65536},
+      "index_n_heads":1,"index_head_dim":32,"index_topk":2,"max_position_embeddings":512,
+      "hc_mult":4,"hc_sinkhorn_iters":4,"hc_eps":0.000001,"rms_norm_eps":0.000001,
+      "hidden_act":"silu","swiglu_limit":10,"moe_intermediate_size":32,"n_routed_experts":4,
+      "n_shared_experts":1,"num_experts_per_tok":2,"num_hash_layers":1,
+      "scoring_func":"sqrtsoftplus","topk_method":"noaux_tc","norm_topk_prob":true,
+      "routed_scaling_factor":1.5,"attention_bias":false,"tie_word_embeddings":false,
+      "quantization":{"group_size":32,"mode":"affine","bits":4,
+       "model.layers.1.ffn.switch_mlp.gate_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.0.ffn.switch_mlp.gate_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.0.ffn.switch_mlp.up_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.0.ffn.switch_mlp.down_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.1.ffn.switch_mlp.up_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.1.ffn.switch_mlp.down_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.2.ffn.switch_mlp.gate_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.2.ffn.switch_mlp.up_proj":{"group_size":32,"bits":4,"mode":"mxfp4"},
+       "model.layers.2.ffn.switch_mlp.down_proj":{"group_size":32,"bits":4,"mode":"mxfp4"}},
+      "dtype":"float32","eos_token_id":0,"bos_token_id":1}
+      """
+    // The broker recorded these allocator peaks for the mixed affine and MXFP4 checkpoint.
+    let peaks: [(step: Int, bytes: Int64)] = [
+      (4, 488_032), (16, 955_128), (32, 1_356_640), (64, 1_410_960), (128, 1_867_928),
+    ]
+    for peak in peaks {
+      let result = try estimate(
+        length: 256,
+        options: .init(languageOnly: true, prefillSize: peak.step, parallel: 1),
+        settings: settings,
+        weights: 295_380)
+      expect(result.cacheBytes) == 55_808
+      expect(result.totalBytes) >= peak.bytes
+    }
+  }
+
+  func testRepeatedLayersShareAnEvaluationOnlyForShortForwards() throws {
+    let layers = fixture.replacingOccurrences(
+      of: #""num_hidden_layers":3"#, with: #""num_hidden_layers":4"#)
+    let extra = layers.replacingOccurrences(of: "[0,4,128,0]", with: "[0,4,4,128,0]")
+    func extraWorkspace(step: Int) throws -> Int64 {
+      let options = ChatLoadOptions(prefillSize: step)
+      let first = try estimate(length: 512, options: options)
+      let second = try estimate(length: 512, options: options, settings: extra)
+      let addedCache = second.cacheBytes - first.cacheBytes
+      let frequencies: Int64 = (4 / 2) * 4
+      return second.prefillBytes - first.prefillBytes - addedCache - frequencies
+    }
+    expect(try extraWorkspace(step: 16)) > 0
+    expect(try extraWorkspace(step: 512)) == 0
   }
 
   func testFlashRejectsInvalidMetadataAndCheckedArithmeticOverflow() {

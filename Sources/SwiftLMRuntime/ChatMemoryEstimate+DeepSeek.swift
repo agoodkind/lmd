@@ -19,6 +19,13 @@ extension ChatMemoryEstimate {
     private let indexed: Int64 = 4
     private let tileRows: Int64 = 32
 
+    var generatedWeightBytes: Int64 {
+      get throws {
+        // Each layer builds one shared FP32 frequency vector for its rotary pairs.
+        try product(Int64(config.layers), Int64(config.rotaryDim) / Limits.pair, Limits.floatBytes)
+      }
+    }
+
     init(_ metadata: Data, floatWeights: Bool) throws {
       do {
         config = try JSONDecoder().decode(DeepseekV4Configuration.self, from: metadata)
@@ -62,15 +69,51 @@ extension ChatMemoryEstimate {
     }
 
     func workspace(tokens: Int64, rows: Int64) throws -> Int64 {
-      let residual = try normalization(rows: rows)
-      let experts = try feedForward(rows: rows)
-      let logits = try product(rows, Int64(config.vocabulary), Limits.floatBytes)
-      var peak = max(experts, logits)
+      // A prompt that fits in one tile runs the whole model. Decode can see the full history.
+      let short = min(rows, tileRows)
+      let complete = try untiled(tokens: rows == 1 ? tokens : short, rows: short, cacheOnly: false)
+      guard rows > 1, tokens > short else { return complete }
+      // Balanced prefill reserves the last token for sampling and evaluates only cache writes
+      // on earlier chunks. Even a large step can leave one short chunk after a long prefix.
+      let prefix = try untiled(tokens: tokens, rows: short, cacheOnly: true)
+      let compact = max(complete, prefix)
+      guard rows > tileRows else { return compact }
+
+      // Larger forwards evaluate each attention tile. The output projection, expert block
+      // and next layer's input projections can overlap until the next evaluation.
+      var peak = try readout(rows: rows)
       for ratio in Set(config.ratios.prefix(config.layers)) {
         let work = try attention(tokens: tokens, rows: rows, ratio: Int64(ratio))
         peak = max(peak, work)
       }
-      return try sum(residual, peak)
+      return try max(compact, sum(layerWork(rows: rows), peak))
+    }
+
+    private func untiled(tokens: Int64, rows: Int64, cacheOnly: Bool) throws -> Int64 {
+      let layers = config.ratios.prefix(config.layers)
+      // Every preceding layer computes both sublayers. The last cache depends on the
+      // attention input but does not depend on the last expert block or the output head.
+      let blocks = Int64(cacheOnly ? layers.count - 1 : layers.count)
+      let tail = try cacheOnly ? normalization(rows: rows) : readout(rows: rows)
+      var total = try sum(product(blocks, layerWork(rows: rows)), tail)
+      for ratio in layers {
+        total = try sum(total, attention(tokens: tokens, rows: rows, ratio: Int64(ratio)))
+      }
+      return total
+    }
+
+    private func layerWork(rows: Int64) throws -> Int64 {
+      // Attention and feed-forward each normalize and recombine all residual streams.
+      try sum(product(Limits.pair, normalization(rows: rows)), feedForward(rows: rows))
+    }
+
+    private func readout(rows: Int64) throws -> Int64 {
+      // The output head normalizes the flattened streams and weights them before collapsing.
+      let hidden = Int64(config.hiddenSize)
+      let streams = try product(Int64(config.streams), hidden)
+      let states = try product(rows, Limits.pair, streams, Limits.floatBytes)
+      let outputs = try product(rows, sum(hidden, Int64(config.vocabulary)), Limits.floatBytes)
+      return try sum(states, outputs)
     }
 
     private func normalization(rows: Int64) throws -> Int64 {
@@ -150,7 +193,7 @@ extension ChatMemoryEstimate {
       let scores = try product(elements, scoreBuffers, Limits.floatBytes)
       let cast = try product(pooled, width, Limits.floatBytes)
       let queries = try product(tile, heads, width, Limits.floatBytes)
-      let ranked = try product(tile, pooled, scoreBuffers, Limits.floatBytes)
+      let ranked = try product(elements / heads, scoreBuffers, Limits.floatBytes)
       let gathered = try product(tile, Int64(config.indexTopK), Int64(config.headDim), bytes)
       return try sum(scores, cast, queries, ranked, gathered)
     }
