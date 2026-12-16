@@ -454,12 +454,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "74d18e11f6ff9b010e08b27ecd84a25f78d3ca6a",
+        "expected_tree": "2abb3cc95ec4f8a55ecd78848420bc050cf6b6fb",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "01d3c2c4b34448baa5f956b12c3e506d18fb60a7",
+      "expected_tree": "2d4c100ebb8b276c71a4a5bc03c09e18929f9287",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -845,6 +845,11 @@
           "path": "SwiftLM/0077-flash-next-routing.patch",
           "sha256": "18d5850b4f662fe3b3215ebc1edf3c4a87a49addabe9e2c8756a353a37acfc93",
           "expected_tree": "01d3c2c4b34448baa5f956b12c3e506d18fb60a7"
+        },
+        {
+          "path": "SwiftLM/0078-qwen35-dflash2.patch",
+          "sha256": "2fa6872c74e63bbb2887d5359bb710210edc558615daca3f38afed3a024bfbdb",
+          "expected_tree": "2d4c100ebb8b276c71a4a5bc03c09e18929f9287"
         }
       ],
       "profiles": []

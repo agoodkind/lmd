@@ -13,6 +13,20 @@ import SwiftLMRuntime
 private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
+  private func requestedDraft(for target: ModelDescriptor, options: ChatLoadOptions) throws
+    -> String?
+  {
+    guard options.speculation == .dflash2, options.draftModel == nil else {
+      return options.draftModel
+    }
+    do {
+      return try ChatMemoryEstimate.defaultDFlash2Draft(for: target)
+    } catch {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Cannot select the DFlash2 draft. \(error)")
+    }
+  }
+
   func selectDraft(
     for target: ModelDescriptor,
     options: ChatLoadOptions,
@@ -23,8 +37,7 @@ extension ModelLoadRequest {
       model.kind == .chat && model.id != target.id
         && model.sizeBytes > 0 && model.sizeBytes <= Int64.max - target.sizeBytes
     }
-    let automaticID = "incoai/Qwen4-35B-A3B-DFlash2"
-    if let id = options.draftModel ?? (options.speculation == .dflash2 ? automaticID : nil) {
+    if let id = try requestedDraft(for: target, options: options) {
       guard let draft = resolve(id) else {
         throw BrokerError(kind: .modelNotFound, message: "unknown draft model \(id)")
       }

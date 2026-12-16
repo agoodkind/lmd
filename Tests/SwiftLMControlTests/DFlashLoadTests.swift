@@ -135,6 +135,83 @@ final class DFlashLoadTests: XCTestCase {
     expect(try load(override: "absent")).to(throwError())
   }
 
+  func testResolvesDFlash2WithoutRequiringAStandaloneTokenizer() throws {
+    let directory = try draftDirectory()
+    let metadata = """
+      {"model_type":"qwen4_moe_text","hidden_size":16,"vocab_size":32,
+       "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1}
+      """
+    try Data(metadata.utf8).write(to: directory.appendingPathComponent("config.json"))
+    let target = ModelDescriptor(
+      id: "tiny", displayName: "tiny", path: directory.path, sizeBytes: 64)
+    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
+    let options = ChatLoadOptions(speculation: .dflash2, promptCacheDiskMB: 64)
+    let request = ModelLoadRequest(model: target.id, chat: options)
+    let config = try request.resolvedConfig(
+      for: target,
+      maxParallel: 2,
+      resolve: { $0 == "incoai/Qwen4-35B-A3B-DFlash2" ? draft : nil },
+      sameTokenizer: { _, _ in false }
+    )
+    expect(config.chat?.swiftLMArguments(for: target.path)) == [
+      "--dflash", "--prompt-cache-disk-mb", "64", "--draft-model", "/draft",
+    ]
+    expect(config.weightBytes(for: target)) == 80
+  }
+
+  func testDFlash2RequiresQwen38IdentityAndGeometryUnlessOverridden() throws {
+    let directory = try draftDirectory()
+    let metadata = """
+      {"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","hidden_size":5120,
+       "vocab_size":248320,"num_hidden_layers":64,"num_attention_heads":24,
+       "num_key_value_heads":4,"head_dim":256,"max_position_embeddings":262144}}
+      """
+    let file = directory.appendingPathComponent("config.json")
+    try Data(metadata.utf8).write(to: file)
+    func load(_ id: String, slug: String? = nil, override: String? = nil) throws -> ModelLoadConfig
+    {
+      let target = ModelDescriptor(
+        id: id, displayName: "custom", path: directory.path, sizeBytes: 100, slug: slug)
+      let options = ChatLoadOptions(
+        draftModel: override, speculation: .dflash2, preemption: true)
+      return try ModelLoadRequest(model: target.id, chat: options).resolvedConfig(
+        for: target,
+        maxParallel: 1,
+        resolve: { id in
+          ModelDescriptor(id: id, displayName: id, path: "/draft/" + id, sizeBytes: 40)
+        },
+        sameTokenizer: { _, _ in
+          fail("DFlash2 uses the target tokenizer.")
+          return false
+        })
+    }
+    let converted = "mlx-community/Qwen3.8-27B-8bit"
+    let automatic = try load(converted)
+    expect(automatic.chat?.swiftLMArguments(for: directory.path)) == [
+      "--dflash", "--preemption", "--draft-model", "/draft/incoai/Qwen3.8-27B-DFlash2",
+    ]
+    expect(automatic.chat?.speculation) == .dflash2
+    expect(automatic.draftBytes) == 40
+    let selected = "/draft/incoai/Qwen3.8-27B-DFlash2"
+    expect(try load("snapshot", slug: "Qwen/Qwen3.8-27B").chat?.draftModel) == selected
+    for ambiguous in ["custom", "Qwen/Qwen3.5-27B", "Qwen/Qwen3.8-27Bigger"] {
+      expect(try load(ambiguous)).to(
+        throwError { (error: BrokerError) in
+          expect(error.kind) == .invalidRequest
+          expect(error.message).to(contain("--draft-model"))
+        })
+      expect(try load(ambiguous, override: "override").chat?.draftModel) == "/draft/override"
+    }
+    for (original, declared) in [("qwen3_5_text", "qwen3_8_text"), (#""qwen3_5""#, #""qwen3_8""#)] {
+      let typed = metadata.replacingOccurrences(of: original, with: declared)
+      try Data(typed.utf8).write(to: file)
+      expect(try load("custom").chat?.draftModel) == selected
+    }
+    try Data(targetConfig.utf8).write(to: file)
+    expect(try load(converted)).to(throwError())
+    expect(try load("custom", override: "small").chat?.draftModel) == "/draft/small"
+  }
+
   func testDFlashForwardsPreemptionToSwiftLM() throws {
     let directory = try draftDirectory()
     try Data([1]).write(to: directory.appendingPathComponent("weights.safetensors"))

@@ -111,7 +111,8 @@ final class ChatMemoryEstimateTests: XCTestCase {
         ggufAt: file, contextLength: 17, options: ChatLoadOptions(speculation: .dflash2))
     }.to(
       throwError(
-        ChatMemoryEstimate.EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")))
+        ChatMemoryEstimate.EstimationError.unsupported(
+          "DFlash2 requires a Qwen4 MoE or dense Qwen3.5 target.")))
   }
 
   private func ggufFile(halfEmbedding: Bool = false, halfQuery: Bool = false) throws -> URL {
@@ -232,7 +233,7 @@ final class ChatMemoryEstimateTests: XCTestCase {
     }
   }
 
-  func testQwen35RequiresRealDimensionsAndDoesNotEnableDFlash2() {
+  func testQwen35RequiresRealDimensionsAndDFlash2Weights() {
     let incomplete = Data(#"{"model_type":"qwen3_5","num_hidden_layers":12}"#.utf8)
     expect {
       try ChatMemoryEstimate.estimate(metadata: incomplete, modelBytes: 1, contextLength: 1)
@@ -245,6 +246,8 @@ final class ChatMemoryEstimateTests: XCTestCase {
           metadata: self.qwen35("qwen3_5", fields: fields), modelBytes: 1, contextLength: 1)
       }.to(throwError())
     }
+    let missing = ChatMemoryEstimate.EstimationError.invalid(
+      "Provide the DFlash draft metadata and weight size.")
     expect {
       try ChatMemoryEstimate.estimate(
         metadata: self.qwen35("qwen3_5", fields: #""full_attention_interval":4"#),
@@ -253,9 +256,7 @@ final class ChatMemoryEstimateTests: XCTestCase {
         options: ChatLoadOptions(speculation: .dflash2),
         draftMetadata: self.draft
       )
-    }.to(
-      throwError(
-        ChatMemoryEstimate.EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")))
+    }.to(throwError(missing))
   }
 
 }

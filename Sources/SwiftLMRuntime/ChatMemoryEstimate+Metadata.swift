@@ -152,6 +152,17 @@ extension ChatMemoryEstimate.Model {
     bounded: Bool,
     gguf: ChatMemoryEstimate.GGUFWorkspace?
   ) throws -> Int {
+    let draft = options?.speculation == .dflash2
+    if draft, isDenseDFlashTarget, let options {
+      guard request == nil, options.kvBits == nil, !options.turboKV, options.kvFormat == nil,
+        options.stateFormat != .bf16, options.recurrentSnapshot == nil,
+        options.promptCacheEntries == nil, (options.promptCacheDiskMB ?? 0) == 0,
+        options.activeKVDiskMB == nil
+      else {
+        throw EstimationError.invalid(
+          "Use Qwen3.8 DFlash2 with native caches and without prompt snapshots.")
+      }
+    }
     if options?.activeKVDiskMB != nil {
       let bytes = try activeElementBytes(gguf: gguf)
       return Int(bytes * ChatMemoryEstimate.Limits.bitsPerByte)
@@ -169,13 +180,12 @@ extension ChatMemoryEstimate.Model {
     }
     // A request can override a four-bit default with eight-bit affine storage.
     let requested = request ?? options?.kvBits.map { _ in ChatMemoryEstimate.Limits.eightBits }
-    let draft = options?.speculation == .dflash2
     return try precision(requested: requested, bounded: bounded, dflash: draft, gguf: gguf)
   }
 
   func loadWindow(_ options: ChatLoadOptions?) -> Int? {
     guard let options else { return nil }
-    if options.speculation == .dflash || options.prefillBackend == .specPrefill
+    if (options.usesDFlash && isDenseDFlashTarget) || options.prefillBackend == .specPrefill
       || options.kvBits != nil || options.kvFormat != nil
       || options.stateFormat != nil || options.recurrentSnapshot != nil
       || options.activeKVDiskMB != nil

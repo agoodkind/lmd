@@ -200,7 +200,7 @@ extension ChatMemoryEstimate {
     let pleConvKernelSize: Int64?
     let ngramSize: Int64?
     let headsPerNgram: Int64?
-    let blockSize: Int64?
+    var blockSize: Int64?
     let slidingWindow: Int64?
     let useSlidingWindow: JSONValue?
     let maxWindowLayers: Int64?
@@ -211,8 +211,8 @@ extension ChatMemoryEstimate {
 
     func precision(requested: Int?, bounded: Bool, dflash: Bool, gguf: GGUFWorkspace?) throws -> Int
     {
-      if dflash, !isQwen4 {
-        throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
+      if dflash, !isQwen4, !isDenseDFlashTarget {
+        throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE or dense Qwen3.5 target.")
       }
       let native = try Int(elementBytes(gguf: gguf) * Limits.bitsPerByte)
       guard let requested, requested != native else { return native }
@@ -243,7 +243,7 @@ extension ChatMemoryEstimate {
       let bytes = try elementBytes(gguf: gguf)
       var layout = try cacheLayout(bytes: bytes, stateFormat: options?.stateFormat)
       layout.kvFormat = options?.kvFormat
-      let serialBlock = options?.speculation == .dflash ? dflash?.blockSize : nil
+      let serialBlock = isDenseDFlashTarget ? dflash?.blockSize : nil
       let rotating = bounded && !hasIndexer && layout.kvFormat == nil
       let rows = try targetRows(
         tokens: tokens, bits: bits, rotating: rotating, step: step, dflashBlock: serialBlock)
@@ -289,7 +289,7 @@ extension ChatMemoryEstimate {
         replay = try sum(layout.fixed, product(block, linear, hiddenSize, hcCount ?? 1, bytes))
       }
       // Cache entries use unpadded lengths and share storage across active slots.
-      // Only DFlash2 saves the draft features with the target state.
+      // Only Qwen4 DFlash2 saves the draft features with the target state.
       var costs = try Costs(
         cache: cache, prefill: prefill, decode: sum(decode, replay), capture: capture)
       if isQwen4 || isQwen35 || layout.kvFormat != nil {

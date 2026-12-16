@@ -32,8 +32,9 @@ extension ChatMemoryEstimate {
     guard options?.speculation != .dflash || info.architecture == "qwen35" else {
       throw EstimationError.unsupported("DFlash requires a dense Qwen3.5 target.")
     }
-    guard options?.speculation != .dflash2 || info.architecture == "qwen4exp" else {
-      throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
+    guard options?.speculation != .dflash2 || ["qwen4exp", "qwen35"].contains(info.architecture)
+    else {
+      throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE or dense Qwen3.5 target.")
     }
     return info
   }

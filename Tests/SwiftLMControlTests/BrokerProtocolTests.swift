@@ -259,23 +259,6 @@ extension BrokerProtocolTests {
     expect(try resolve(gguf)).to(throwError())
   }
 
-  func testResolvesDFlash2WithoutRequiringAStandaloneTokenizer() throws {
-    let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
-    let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)
-    let options = ChatLoadOptions(speculation: .dflash2, promptCacheDiskMB: 64)
-    let request = ModelLoadRequest(model: target.id, chat: options)
-    let config = try request.resolvedConfig(
-      for: target,
-      maxParallel: 2,
-      resolve: { $0 == "incoai/Qwen4-35B-A3B-DFlash2" ? draft : nil },
-      sameTokenizer: { _, _ in false }
-    )
-    expect(config.chat?.swiftLMArguments(for: target.path)) == [
-      "--dflash", "--prompt-cache-disk-mb", "64", "--draft-model", "/draft",
-    ]
-    expect(config.weightBytes(for: target)) == 80
-  }
-
   func testDiskCacheRequiresDFlash2ForAnExplicitDraft() throws {
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
     let draft = ModelDescriptor(id: "draft", displayName: "draft", path: "/draft", sizeBytes: 16)

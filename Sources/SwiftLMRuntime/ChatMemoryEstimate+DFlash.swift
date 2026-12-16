@@ -14,7 +14,53 @@ import SwiftLMCore
 
 private let log = AppLogger.logger(category: "DFlashMemoryEstimate")
 
+extension ChatMemoryEstimate.Model {
+  var isDenseDFlashTarget: Bool {
+    ["qwen3_5", "qwen3_5_text", "qwen3_8", "qwen3_8_text"].contains(modelType)
+      && (numExperts ?? 0) == 0
+  }
+
+  var hasQwen27BGeometry: Bool {
+    let layers: Int64 = 64
+    let width: Int64 = 5_120
+    let vocabulary: Int64 = 248_320
+    return isDenseDFlashTarget && numHiddenLayers == layers && hiddenSize == width
+      && vocabSize == vocabulary
+  }
+}
+
+// MARK: - ChatMemoryEstimate
+
 extension ChatMemoryEstimate {
+  private static func configuration(_ model: ModelDescriptor) throws -> Data {
+    let url = URL(fileURLWithPath: model.path)
+    if url.pathExtension.lowercased() == "gguf" {
+      return try GGUFModelInfo.inspect(url: url, includeVision: false).configuration
+    }
+    return try Data(contentsOf: url.appendingPathComponent("config.json"))
+  }
+
+  public static func defaultDFlash2Draft(for target: ModelDescriptor) throws -> String {
+    let metadata = try configuration(target)
+    let model = try Model.read(metadata)
+    if model.isQwen4 { return "incoai/Qwen4-35B-A3B-DFlash2" }
+    // Qwen3.5 and Qwen3.8 share the same 27B geometry and can share the same model type.
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let root = try decoder.decode(Discriminator.self, from: metadata)
+    let declared = ["qwen3_8", "qwen3_8_text"]
+    let name = ((target.slug ?? target.id) as NSString).lastPathComponent.lowercased()
+    let canonical =
+      name == "qwen3.8-27b" || name.hasPrefix("qwen3.8-27b-")
+      || name == "qwen3.8-27b.gguf"
+    guard model.hasQwen27BGeometry,
+      declared.contains(root.modelType) || declared.contains(model.modelType) || canonical
+    else {
+      throw EstimationError.invalid("Select a compatible DFlash2 draft with --draft-model.")
+    }
+    return "incoai/Qwen3.8-27B-DFlash2"
+  }
+
   struct DraftSelection {
     let options: ChatLoadOptions?
     let metadata: Data?
@@ -28,13 +74,16 @@ extension ChatMemoryEstimate {
       let draft = try metadata.map { data in
         try Model.read(data, dflash: second, options: scoring ? options : nil)
       }
-      if options?.speculation == .dflash {
-        guard let draft, let metadata, bytes > 0, tokens > 0 else {
+      if options?.speculation == .dflash || (second && target.isDenseDFlashTarget) {
+        guard var draft, let metadata, bytes > 0, tokens > 0 else {
           throw EstimationError.invalid("Provide the DFlash draft metadata and weight size.")
         }
-        try validateDFlashTarget(target)
-        try validateDFlash(target: target, draft: draft, metadata: metadata, tokens: tokens)
-        return try (draft, dflashCosts(draft, tokens: tokens, target: target))
+        let settings = try validateDFlash(
+          target: target, draft: draft, metadata: metadata, tokens: tokens, second: second)
+        if second { draft.blockSize = settings.dflashConfig.blockSize }
+        let costs = try dflashCosts(
+          draft, tokens: tokens, target: target, selector: second ? settings.dflashConfig : nil)
+        return (draft, costs)
       }
       let extra =
         try scoring
@@ -48,18 +97,7 @@ extension ChatMemoryEstimate {
   public static func compatibleDFlashDrafts(
     for target: ModelDescriptor, contextLength: Int?, candidates: [ModelDescriptor]
   ) throws -> [ModelDescriptor] {
-    func configuration(_ model: ModelDescriptor) throws -> Data {
-      let directory = URL(fileURLWithPath: model.path, isDirectory: true)
-      return try Data(contentsOf: directory.appendingPathComponent("config.json"))
-    }
-    let metadata: Data
-    if target.path.lowercased().hasSuffix(".gguf") {
-      let url = URL(fileURLWithPath: target.path)
-      metadata = try GGUFModelInfo.inspect(url: url, includeVision: false).configuration
-    } else {
-      metadata = try configuration(target)
-    }
-    let model = try Model.read(metadata)
+    let model = try Model.read(configuration(target))
     try validateDFlashTarget(model)
     guard let length = contextLength ?? model.maxPositionEmbeddings, length > 0 else {
       throw EstimationError.invalid("Set a positive DFlash context length.")
@@ -70,7 +108,8 @@ extension ChatMemoryEstimate {
       do {
         let data = try configuration(candidate)
         let draft = try Model.read(data)
-        try validateDFlash(target: model, draft: draft, metadata: data, tokens: Int64(length))
+        _ = try validateDFlash(
+          target: model, draft: draft, metadata: data, tokens: Int64(length), second: false)
         _ = try draft.elementBytes()
       } catch {
         let kind = String(describing: type(of: error))
@@ -88,6 +127,13 @@ extension ChatMemoryEstimate {
     struct Features: Decodable {
       let maskTokenId: Int64
       let causalHead: JSONValue?
+      let blockSize: Int64?
+      let convGroupSize: Int64?
+      let convKernelSize: Int64?
+      let selectorRank: Int64?
+      let selectorTopK: Int64?
+      let finalLogitSoftcapping: JSONValue?
+      let outputMultiplier: Double?
     }
 
     struct Rotary: Decodable {
@@ -109,12 +155,52 @@ extension ChatMemoryEstimate {
     let quantization: JSONValue?
     let quantizationConfig: JSONValue?
 
-    func validate() throws {
-      guard architectures == ["DFlashDraftModel"], modelType == "qwen3", textConfig == nil,
+    func validateSliding(target: Model, draft: Model, captures: [Int64], metadata: Data) throws {
+      let maximum = Int64(Int32.max)
+      let kernelWidth: Int64 = 2
+      let coefficientCount = kernelWidth * Limits.pair
+      let qwen38Mask: Int64 = 248_070
+      let features = dflashConfig
+      guard isCausal == .bool(false),
+        draft.tieWordEmbeddings == nil || draft.tieWordEmbeddings == .bool(false),
+        features.finalLogitSoftcapping == nil, (features.outputMultiplier ?? 1) == 1,
+        draft.attentionBias == nil || draft.attentionBias == .bool(false),
+        draft.useSlidingWindow == .bool(true), let window = draft.slidingWindow, window > 0,
+        let group = features.convGroupSize, group > 0, draft.hiddenSize.isMultiple(of: group),
+        features.convKernelSize == kernelWidth, let rank = features.selectorRank, rank > 0,
+        let count = features.selectorTopK, count > 0, count <= draft.vocabSize,
+        window <= maximum, rank <= maximum, draft.vocabSize <= maximum,
+        let limit = draft.maxPositionEmbeddings, limit <= Int32.max,
+        let inner = draft.intermediateSize, inner <= maximum,
+        draft.numAttentionHeads <= maximum / draft.dimension,
+        draft.hiddenSize <= maximum / Int64(captures.count),
+        draft.hiddenSize / group <= maximum / coefficientCount,
+        !target.hasQwen27BGeometry || features.maskTokenId == qwen38Mask
+      else {
+        throw EstimationError.invalid("Check the DFlash2 window, convolution, selector and mask.")
+      }
+      let fields = try JSONDecoder().decode([String: JSONValue].self, from: metadata)
+      let keys = [
+        "block_size", "conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k",
+        "mask_token_id", "target_layer_ids", "causal_head", "output_multiplier",
+        "final_logit_softcapping",
+      ]
+      guard case .object(let nested)? = fields["dflash_config"],
+        fields["quantization"] == nil, fields["quantization_config"] == nil,
+        fields["text_config"] == nil,
+        keys.allSatisfy({ fields[$0] == nil || fields[$0] == .null || fields[$0] == nested[$0] })
+      else {
+        throw EstimationError.invalid("Remove conflicting DFlash2 settings outside dflash_config.")
+      }
+    }
+
+    func validate(second: Bool) throws {
+      let expected = second ? "DFlash2DraftModel" : "DFlashDraftModel"
+      guard architectures == [expected], modelType == "qwen3", textConfig == nil,
         hiddenAct == nil || hiddenAct == "silu", quantization == nil, quantizationConfig == nil,
         dflashConfig.causalHead == nil || dflashConfig.causalHead == .bool(false),
         isCausal == nil || isCausal == .bool(false)
-      else { throw EstimationError.invalid("Select a full-attention Qwen3 DFlash draft.") }
+      else { throw EstimationError.invalid("Select a compatible Qwen3 \(expected) draft.") }
       let theta = ropeTheta ?? ropeParameters?.ropeTheta
       guard let theta, theta.isFinite, theta > 0, rmsNormEps.isFinite, rmsNormEps > 0,
         ropeScaling == nil, (ropeParameters?.ropeType ?? "default") == "default",
@@ -124,20 +210,22 @@ extension ChatMemoryEstimate {
   }
 
   private static func validateDFlashTarget(_ target: Model) throws {
-    guard ["qwen3_5", "qwen3_5_text"].contains(target.modelType) else {
+    guard target.isDenseDFlashTarget else {
       throw EstimationError.invalid("DFlash needs a dense Qwen3.5 target and a local draft.")
     }
   }
 
   private static func validateDFlash(
-    target: Model, draft: Model, metadata: Data, tokens: Int64
-  ) throws {
+    target: Model, draft: Model, metadata: Data, tokens: Int64, second: Bool
+  ) throws -> DraftMetadata {
+    try validateDFlashTarget(target)
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let settings = try decoder.decode(DraftMetadata.self, from: metadata)
-    try settings.validate()
+    try settings.validate(second: second)
+    let size = second ? settings.dflashConfig.blockSize : draft.blockSize
     guard let limit = target.maxPositionEmbeddings, let draftLimit = draft.maxPositionEmbeddings,
-      tokens <= limit, tokens <= draftLimit, let block = draft.blockSize, block > 1,
+      tokens <= limit, tokens <= draftLimit, let block = size, block > 1,
       block <= draftLimit, draft.hiddenSize == target.hiddenSize,
       draft.vocabSize == target.vocabSize,
       settings.numTargetLayers == target.numHiddenLayers,
@@ -149,13 +237,21 @@ extension ChatMemoryEstimate {
     else { throw EstimationError.invalid("Check DFlash target layer IDs.") }
     guard let width = draft.headDim, width.isMultiple(of: Limits.pair),
       draft.numKeyValueHeads != nil, draft.intermediateSize != nil,
-      draft.slidingWindow == nil, draft.useSlidingWindow != .bool(true),
       let types = draft.layerTypes, types.count == draft.numHiddenLayers,
-      types.allSatisfy({ $0 == "full_attention" })
+      types.allSatisfy({ $0 == (second ? "sliding_attention" : "full_attention") })
     else { throw EstimationError.invalid("Check DFlash attention dimensions and layer types.") }
+    if second {
+      try settings.validateSliding(
+        target: target, draft: draft, captures: captures, metadata: metadata)
+    } else if draft.slidingWindow != nil || draft.useSlidingWindow == .bool(true) {
+      throw EstimationError.invalid("Use full attention for DFlash.")
+    }
+    return settings
   }
 
-  private static func dflashCosts(_ draft: Model, tokens: Int64, target: Model) throws -> Costs {
+  private static func dflashCosts(
+    _ draft: Model, tokens: Int64, target: Model, selector: DraftMetadata.Features?
+  ) throws -> Costs {
     guard let block = draft.blockSize, let inner = draft.intermediateSize else {
       throw EstimationError.invalid("Supply DFlash block and feed-forward dimensions.")
     }
@@ -164,16 +260,29 @@ extension ChatMemoryEstimate {
     let native = try draft.elementBytes()
     let bytes = draftType != nil && draftType == targetType ? native : Limits.floatBytes
     let pair = try draft.keyValuePair(bytes: bytes, bits: Int(bytes * Limits.bitsPerByte))
-    // Each full-attention layer retains every committed key and value.
-    let cache = try product(tokens, draft.numHiddenLayers, pair)
+    // The first projection reads every feature row before trimming the draft cache.
+    let retained = min(tokens, draft.slidingWindow ?? tokens)
+    let cache = try product(retained, draft.numHiddenLayers, pair)
     let projected = try product(tokens, sum(product(draft.hiddenSize, bytes), pair))
     // Noise rows join the retained context for attention but never enter the persistent cache.
-    let columns = try sum(tokens, block)
+    let columns = try sum(retained, block)
     let scores = try product(Limits.pair, block, columns, draft.numAttentionHeads, bytes)
     let queries = try product(block, draft.numAttentionHeads, draft.dimension, bytes)
     let attention = try sum(scores, queries, product(columns, pair))
     let feedForward = try product(Limits.pair, block, inner, bytes)
-    let logits = try product(block - 1, draft.vocabSize, Limits.floatBytes)
+    var logits = try product(block - 1, draft.vocabSize, Limits.floatBytes)
+    var coefficients: Int64 = 0
+    if let selector, let rank = selector.selectorRank, let count = selector.selectorTopK,
+      let group = selector.convGroupSize, let kernel = selector.convKernelSize
+    {
+      let proposals = block - 1
+      // argPartition materializes a vocabulary-wide index row before selecting the top candidates.
+      let indices = try product(proposals, draft.vocabSize, Int64(MemoryLayout<UInt32>.stride))
+      let queryBytes = try product(proposals, rank, Limits.floatBytes)
+      let candidates = try product(proposals, count, sum(rank, Limits.pair), Limits.floatBytes)
+      logits = try sum(logits, indices, queryBytes, candidates)
+      coefficients = try product(block, Limits.pair, kernel, draft.hiddenSize / group, bytes)
+    }
     // Swift stores prompt and reply IDs within one context. MLX also keeps the prompt tensor.
     let hostIDs = try product(tokens, Int64(MemoryLayout<Int>.stride))
     let suppressed = try product(draft.vocabSize, Int64(MemoryLayout<Bool>.stride))
@@ -183,8 +292,8 @@ extension ChatMemoryEstimate {
     log.debug("dflash.estimated cache_bytes=\(cache, privacy: .public)")
     return try Costs(
       cache: cache,
-      prefill: sum(projected, attention),
-      decode: max(logits, attention, feedForward),
+      prefill: sum(projected, attention, coefficients),
+      decode: max(logits, sum(max(attention, feedForward), coefficients)),
       pausedInputs: sum(hostIDs, suppressed, deviceIDs))
   }
 }

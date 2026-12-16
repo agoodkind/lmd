@@ -52,7 +52,8 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .customLong("dflash"), help: "Use the sole compatible local Qwen3.5 DFlash draft.")
   var dflash = false
 
-  @Flag(name: .customLong("dflash2"), help: "Use a compatible local DFlash2 draft for Qwen4.")
+  @Flag(
+    name: .customLong("dflash2"), help: "Use a local DFlash2 draft for Qwen3.8 27B or Qwen4.")
   var dflash2 = false
 
   @Flag(name: .long, help: "Use a prediction head or the assistant selected by --draft-model.")

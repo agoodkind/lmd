@@ -172,6 +172,154 @@ final class DFlashMemoryTests: XCTestCase {
     expect(signed.prefillBytes) > ordinary.prefillBytes
   }
 
+  private let smallTarget = """
+    {"model_type":"qwen3_8_text","dtype":"bfloat16","hidden_size":16,"vocab_size":1024,
+     "num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,
+     "max_position_embeddings":512,"intermediate_size":32,"full_attention_interval":4,
+     "linear_num_value_heads":1,"linear_num_key_heads":1,"linear_conv_kernel_dim":2,
+     "linear_value_head_dim":4,"linear_key_head_dim":4}
+    """
+
+  private let sliding = """
+    {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","dtype":"bfloat16",
+     "hidden_size":16,"vocab_size":1024,"num_target_layers":4,"is_causal":false,
+     "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,
+     "max_position_embeddings":512,"intermediate_size":32,"rms_norm_eps":1e-6,
+     "rope_parameters":{"rope_type":"default","rope_theta":10000000},
+     "layer_types":["sliding_attention","sliding_attention"],"use_sliding_window":true,
+     "sliding_window":8,"dflash_config":{"mask_token_id":1000,"target_layer_ids":[1,3],
+     "block_size":4,"conv_group_size":4,"conv_kernel_size":2,"selector_rank":4,"selector_top_k":2}}
+    """
+
+  private func slidingEstimate(
+    length: Int? = 16,
+    target: String? = nil,
+    draft: String? = nil,
+    options: ChatLoadOptions = .init(draftModel: "/draft", speculation: .dflash2)
+  ) throws -> ChatMemoryEstimate {
+    try ChatMemoryEstimate.estimate(
+      metadata: Data((target ?? smallTarget).utf8),
+      modelBytes: 8_192,
+      contextLength: length,
+      options: options,
+      draftBytes: 4_096,
+      draftMetadata: Data((draft ?? sliding).utf8))
+  }
+
+}
+
+// MARK: - DFlashMemoryTests
+
+extension DFlashMemoryTests {
+  func testDFlash2SlidingWindowKeepsTargetReplayAndSuspendedInputs() throws {
+    let active = try slidingEstimate()
+    let options = ChatLoadOptions(
+      draftModel: "/draft", speculation: .dflash2, preemption: true)
+    let paused = try slidingEstimate(options: options)
+    // Two draft layers each retain eight BF16 key and value pairs of width eight.
+    expect(active.draftCacheBytes) == 512
+    let short = try slidingEstimate(length: 4)
+    expect(short.draftCacheBytes) == 256
+    expect(paused.draftCacheBytes) == 3 * active.draftCacheBytes
+    expect(paused.cacheBytes) == 3 * active.cacheBytes
+    // Each proposal keeps every FP32 score and UInt32 index until the top-two gather.
+    let scoresAndIndices: Int64 = 3 * 1_024 * (4 + 4)
+    let queriesAndCandidates: Int64 = 3 * (4 + 2 * (4 + 2)) * 4
+    expect(active.decodeBytes) == scoresAndIndices + queriesAndCandidates
+    let retained: Int64 = 16 * 2 * 16 * 2 + 16 * 8 + 1_024 + (16 + 3 + 4) * 4
+    let suspended = active.cacheBytes + active.draftCacheBytes + retained
+    expect(paused.totalBytes - active.totalBytes) == 2 * suspended
+    let full = try slidingEstimate(length: nil)
+    expect(full.contextLength) == 512
+    expect(full.draftCacheBytes) == active.draftCacheBytes
+    // Three recurrent layers use 88 bytes each. Verification can append inside a page.
+    expect(full.cacheBytes) == 3 * 88 + (512 + 255) * 32
+    expect(full.prefillBytes) > active.prefillBytes
+    let launch = ModelLoadConfig(
+      chat: .init(draftModel: "/draft", speculation: .dflash2), memoryEstimate: full)
+    expect(launch.chatContextLength) == 512
+    let flat = sliding.replacingOccurrences(
+      of: #""is_causal":false"#, with: #""is_causal":false,"block_size":4"#)
+    let repeated = try slidingEstimate(draft: flat)
+    expect(repeated) == active
+  }
+
+  func testQwen38PublishedDraftWindowAndMask() throws {
+    let publishedTarget = """
+      {"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","dtype":"bfloat16",
+       "hidden_size":5120,"vocab_size":248320,"num_hidden_layers":64,"num_attention_heads":24,
+       "num_key_value_heads":4,"head_dim":256,"max_position_embeddings":262144,
+       "intermediate_size":17408,"full_attention_interval":4,"linear_num_value_heads":48,
+       "linear_num_key_heads":16,"linear_conv_kernel_dim":4,"linear_value_head_dim":128,
+       "linear_key_head_dim":128}}
+      """
+    let publishedDraft = """
+      {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","dtype":"bfloat16",
+       "hidden_size":5120,"vocab_size":248320,"num_target_layers":64,"is_causal":false,
+       "attention_bias":false,"tie_word_embeddings":false,"hidden_act":"silu",
+       "num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+       "max_position_embeddings":262144,"intermediate_size":17408,"rms_norm_eps":1e-6,
+       "rope_parameters":{"rope_type":"default","rope_theta":10000000},
+       "layer_types":["sliding_attention","sliding_attention","sliding_attention",
+                      "sliding_attention","sliding_attention"],
+       "use_sliding_window":true,"sliding_window":2048,"dflash_config":{"mask_token_id":248070,
+       "target_layer_ids":[5,19,33,47,61],"block_size":8,"conv_group_size":16,
+       "conv_kernel_size":2,"selector_rank":256,"selector_top_k":16}}
+      """
+    let result = try slidingEstimate(length: 4_096, target: publishedTarget, draft: publishedDraft)
+    let bytesPerToken: Int64 = 5 * 2 * 8 * 128 * 2
+    expect(result.draftCacheBytes) == 2_048 * bytesPerToken
+    expect(result.isLowerBound) == false
+    let invalid = publishedDraft.replacingOccurrences(of: "248070", with: "248077")
+    expect(try self.slidingEstimate(target: publishedTarget, draft: invalid)).to(throwError())
+  }
+
+  func testDFlash2RejectsIncompatibleSerialDraftSettings() throws {
+    for (key, value) in [
+      ("DFlash2DraftModel", "DFlashDraftModel"),
+      (#""is_causal":false"#, #""is_causal":true"#),
+      (#""is_causal":false"#, #""is_causal":false,"block_size":8"#),
+      (#""is_causal":false"#, #""is_causal":false,"attention_bias":true"#),
+      (#""is_causal":false"#, #""is_causal":false,"selector_top_k":4"#),
+      (#""is_causal":false"#, #""is_causal":false,"quantization":{"bits":4}"#),
+      (#""hidden_size":16"#, #""hidden_size":32"#),
+      (#""vocab_size":1024"#, #""vocab_size":1025"#),
+      (#""num_target_layers":4"#, #""num_target_layers":3"#),
+      ("[1,3]", "[3,3]"), ("[1,3]", "[1,4]"), (#""mask_token_id":1000"#, #""mask_token_id":1024"#),
+      ("sliding_attention", "full_attention"), ("true", "false"),
+      (#""sliding_window":8"#, #""sliding_window":0"#),
+      (#""block_size":4,"#, ""), (#""block_size":4"#, #""block_size":1"#),
+      (#""conv_group_size":4"#, #""conv_group_size":3"#),
+      (#""conv_kernel_size":2"#, #""conv_kernel_size":3"#),
+      (#""selector_rank":4"#, #""selector_rank":0"#),
+      (#""selector_top_k":2"#, #""selector_top_k":1025"#),
+      (#""selector_top_k":2"#, #""selector_top_k":2,"output_multiplier":2"#),
+      ("512", "15"),
+    ] {
+      let changed = sliding.replacingOccurrences(of: key, with: value)
+      expect(try self.slidingEstimate(draft: changed)).to(throwError(), description: key)
+    }
+    let short = smallTarget.replacingOccurrences(of: "512", with: "15")
+    expect(try self.slidingEstimate(target: short)).to(throwError())
+  }
+
+  func testSerialDFlash2RejectsCacheOverridesBeforeSelectingPrecision() throws {
+    let expected = ChatMemoryEstimate.EstimationError.invalid(
+      "Use Qwen3.8 DFlash2 with native caches and without prompt snapshots.")
+    for options in [
+      ChatLoadOptions(speculation: .dflash2, stateFormat: .bf16),
+      .init(speculation: .dflash2, kvFormat: .int8),
+      .init(speculation: .dflash2, kvFormat: .bf16),
+      .init(speculation: .dflash2, turboKV: true),
+      .init(speculation: .dflash2, turboKVBits: .three),
+      .init(speculation: .dflash2, activeKVDiskMB: 1),
+      .init(speculation: .dflash2, promptCacheEntries: 2),
+      .init(speculation: .dflash2, promptCacheDiskMB: 1),
+    ] {
+      expect(try self.slidingEstimate(options: options)).to(throwError(expected))
+    }
+  }
+
   func testDraftCanUseLastDecoderLayer() throws {
     let last = draft.replacingOccurrences(of: "[3,7,11,15,19]", with: "[3,7,11,15,23]")
     let estimate = try estimate(length: 2_048, metadata: last)
