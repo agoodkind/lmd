@@ -40,7 +40,10 @@ extension ModelCatalog {
         let vision = try VisionMetadata.resolve(
           family: family, model: model, directory: directory, processor: data),
         try imageMarkersMatch(
-          vision.markers, directory: directory, files: fileManager, requireAll: flashNext)
+          vision.markers,
+          directory: directory,
+          files: fileManager,
+          requireAll: flashNext || family == "qwen3_8")
       else { return .textOnly }
       return vision.capabilities
     }

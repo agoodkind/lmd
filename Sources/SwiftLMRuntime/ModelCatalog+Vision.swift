@@ -17,7 +17,7 @@ private let log = AppLogger.logger(category: "VisionMetadata")
 extension ModelCatalog {
   struct VisionMetadata {
     static let families = Inkling2ProcessorLoadingResolver.modelTypes.union([
-      "qwen3_5", "qwen3_5_moe", "prism_hadamard_qwen35", "qwen4_exp",
+      "qwen3_5", "qwen3_5_moe", "qwen3_8", "prism_hadamard_qwen35", "qwen4_exp",
     ])
     let markers: [String: Int]
     let capabilities: ModelCapabilities
@@ -151,6 +151,10 @@ extension ModelCatalog {
           configuration: context.configurationData, processor: processor)
         return qwenCapabilities(fields)
       }
+      var processors = ["Qwen3VLProcessor", "Qwen3_5VLProcessor", "Qwen3_5_VLProcessor"]
+      if context.modelType == "qwen3_8" {
+        processors += ["Qwen3_8VLProcessor", "Qwen3_8_VLProcessor"]
+      }
       let config = try decoder.decode(Qwen35Configuration.self, from: context.configurationData)
       guard !config.isHeadless, try validQwenFamily(fields, config: config, context: context),
         fields.imageTokenId == config.imageTokenIndex,
@@ -158,8 +162,7 @@ extension ModelCatalog {
         validTower(config.visionConfiguration, width: config.textConfiguration.hiddenSize),
         let selected = try settings(
           processor, context: context, resolver: Qwen35ProcessorLoadingResolver(), decoder: decoder),
-        ["Qwen3VLProcessor", "Qwen3_5VLProcessor", "Qwen3_5_VLProcessor"].contains(
-          selected.processorType)
+        processors.contains(selected.processorType)
       else { return nil }
       let imageSettings = try decoder.decode(
         Qwen3VLProcessorConfiguration.self, from: selected.data)
@@ -205,10 +208,14 @@ extension ModelCatalog {
           && text.numExpertsPerTok > 0 && text.numExpertsPerTok <= text.numExperts
           && text.moeIntermediateSize > 0 && text.sharedExpertIntermediateSize > 0
       }
+      if context.modelType == "qwen3_8", text.modelType == "qwen3_8_text" {
+        return fields.architectures == ["Qwen3_8ForConditionalGeneration"]
+          && text.numExperts == 0 && ["qwen3_8", "qwen3_8_vision"].contains(tower)
+      }
       guard text.modelType == "qwen3_5_text", text.numExperts == 0,
         ["qwen3_5", "qwen3_5_vision"].contains(tower)
       else { return false }
-      if context.modelType == "qwen3_5" {
+      if context.modelType == "qwen3_5" || context.modelType == "qwen3_8" {
         return fields.architectures == ["Qwen3_5ForConditionalGeneration"]
       }
       guard fields.components?.text == true, fields.components?.vision == true else { return false }

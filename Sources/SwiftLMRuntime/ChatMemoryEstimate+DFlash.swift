@@ -40,6 +40,42 @@ extension ChatMemoryEstimate {
     return try Data(contentsOf: url.appendingPathComponent("config.json"))
   }
 
+  public static func supportsDFlashVision(_ target: ModelDescriptor) throws -> Bool {
+    // The catalog checks the tower, processor and tokenizer or the GGUF projector.
+    let url = URL(fileURLWithPath: target.path)
+    if url.pathExtension.lowercased() == "gguf" {
+      return try GGUFModelInfo.inspect(url: url, includeVision: false).architecture == "qwen35"
+    }
+    guard try ModelCatalog.hasSafetensors(in: target.path) else { return false }
+    let data = try configuration(target)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let root = try decoder.decode(Discriminator.self, from: data)
+    guard ["qwen3_5", "qwen3_8"].contains(root.modelType) else { return false }
+    return try Model.read(data).isDenseDFlashTarget
+  }
+
+  struct DFlashVision {
+    let image: ImageWorkspace
+    let tokens: Int64
+    let step: Int64
+
+    // The caller can retain the pixels during generation. The target keeps one rotary delta.
+    var retained: Int64 {
+      get throws { try sum(image.input, Int64(MemoryLayout<Int32>.stride)) }
+    }
+
+    func prefill(text: Int64, capture: Int64, projecting: Int64) throws -> Int64 {
+      let axes: Int64 = 3
+      let positions = try product(tokens, axes, Int64(MemoryLayout<Int32>.stride))
+      // Joining the chunk features creates one extra buffer before the draft projection.
+      let join = tokens > step ? capture : 0
+      let target = try sum(image.merged, positions, max(text, join))
+      let draft = try sum(capture, max(target, projecting))
+      return try sum(retained, max(image.vision, draft))
+    }
+  }
+
   public static func defaultDFlash2Draft(for target: ModelDescriptor) throws -> String {
     let metadata = try configuration(target)
     let model = try Model.read(metadata)

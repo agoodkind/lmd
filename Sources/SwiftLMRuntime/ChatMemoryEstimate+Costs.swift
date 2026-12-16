@@ -73,7 +73,7 @@ extension ChatMemoryEstimate {
       self.gguf = gguf
       self.options = options
       bounded = context != nil
-      visionMetadata = vision ? metadata : nil
+      visionMetadata = vision || (options?.usesVisionDFlash == true && gguf == nil) ? metadata : nil
       if isMiMoV2(metadata) {
         guard gguf == nil, !vision else {
           throw EstimationError.invalid("Use a converted MiMo V2 text checkpoint.")
@@ -101,8 +101,10 @@ extension ChatMemoryEstimate {
       }
       let dflash = options?.usesDFlash == true
       let sparse = options?.prefillBackend == .specPrefill
-      let image = try visionMetadata.map { try qwenImageWorkspace(metadata: $0, tokens: tokens) }
-      let costs = try model.costs(
+      let tower = try visionMetadata.map { try qwenImageWorkspace(metadata: $0, tokens: tokens) }
+      let image = tower ?? gguf?.image
+      let media = options?.usesVisionDFlash == true
+      var costs = try model.costs(
         tokens: tokens,
         step: step,
         bits: bits,
@@ -111,7 +113,11 @@ extension ChatMemoryEstimate {
         gguf: gguf,
         options: options,
         promptCaching: promptCaching && (draft == nil || sparse || dflash),
-        image: image ?? gguf?.image)
+        image: media ? nil : image)
+      if media {
+        guard let image else { throw EstimationError.invalid("Provide a DFlash vision tower.") }
+        costs.dflashVision = DFlashVision(image: image, tokens: tokens, step: step)
+      }
       let diskStep = options?.activeKVDiskMB == nil ? nil : step
       return try costs.includingHistory(model, tokens: tokens, bits: bits, diskStep: diskStep)
     }
@@ -295,6 +301,7 @@ extension ChatMemoryEstimate {
     var prefill: Int64
     let decode: Int64
     var capture: Int64 = 0
+    var dflashVision: DFlashVision?
     var snapshots: SnapshotCosts?
     var textPrefill: Int64 = 0
     var pausedCheckpoints: Int64 = 0
@@ -372,9 +379,12 @@ extension ChatMemoryEstimate {
       // DFlash serves ordinary text completions without allocating a draft cache.
       // Compare both routes after accounting for the draft bytes in the reservation.
       let draftCache = draft?.cache ?? 0
-      let chat = try sum(capture, max(prefill, projecting))
+      let chat =
+        try dflashVision?.prefill(text: prefill, capture: capture, projecting: projecting)
+        ?? sum(capture, max(prefill, projecting))
       let preparing = try product(slots, max(chat, textPrefill - draftCache))
-      let generating = try product(slots, max(decode, draft?.decode ?? 0))
+      let generating = try sum(
+        product(slots, max(decode, draft?.decode ?? 0)), dflashVision?.retained ?? 0)
       // A committed verification block replaces the prompt features within the same context.
       let pausedChat = try sum(capture, draft?.pausedInputs ?? 0)
       let retained = try product(suspended, max(pausedChat, pausedCheckpoints - draftCache))

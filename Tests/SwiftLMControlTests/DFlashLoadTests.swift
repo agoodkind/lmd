@@ -222,6 +222,115 @@ final class DFlashLoadTests: XCTestCase {
     ]
   }
 
+}
+
+// MARK: - DFlashLoadTests
+
+extension DFlashLoadTests {
+  private func visionTarget() throws -> ModelDescriptor {
+    let directory = try draftDirectory()
+    let config = """
+      {"model_type":"qwen3_5","architectures":["Qwen3_5ForConditionalGeneration"],
+       "image_token_id":248056,"vision_start_token_id":248053,"vision_end_token_id":248054,
+       "video_token_id":248057,"text_config":{"model_type":"qwen3_5_text","hidden_size":5120,
+       "vocab_size":248320,"num_hidden_layers":64,"num_attention_heads":24,
+       "num_key_value_heads":4,"head_dim":256,"max_position_embeddings":262144},
+       "vision_config":{"model_type":"qwen3_5","depth":27,"hidden_size":1152,
+       "intermediate_size":4304,"out_hidden_size":5120,"num_heads":16,
+       "num_position_embeddings":2304,"patch_size":16,"spatial_merge_size":2,
+       "temporal_patch_size":2}}
+      """
+    try Data(config.utf8).write(to: directory.appendingPathComponent("config.json"))
+    try Data([1]).write(to: directory.appendingPathComponent("model.safetensors"))
+    return ModelDescriptor(
+      id: "mlx-community/Qwen3.8-27B-8bit",
+      displayName: "Vision",
+      path: directory.path,
+      sizeBytes: 100,
+      capabilities: ModelCatalog.inferModelCapabilities(
+        modelDir: directory.path, kind: .chat, fileManager: .default))
+  }
+
+  func testQwen38VisionAliasRequiresProcessorAndTokenizerMarkers() throws {
+    let target = try visionTarget()
+    let path = URL(fileURLWithPath: target.path)
+    let file = path.appendingPathComponent("config.json")
+    let source = try String(contentsOf: file, encoding: .utf8)
+    let alias = source.replacingOccurrences(of: "qwen3_5", with: "qwen3_8")
+      .replacingOccurrences(of: "Qwen3_5", with: "Qwen3_8")
+    try Data(alias.utf8).write(to: file)
+    func discover() -> ModelCapabilities {
+      ModelCatalog.inferModelCapabilities(
+        modelDir: target.path, kind: .chat, fileManager: .default)
+    }
+    let processor = """
+      {"processor_class":"Qwen3_8VLProcessor","image_processor_type":"Qwen2VLImageProcessorFast",
+       "patch_size":16,"merge_size":2,"temporal_patch_size":2,
+       "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}
+      """
+    let markers = """
+      {"added_tokens_decoder":{"248053":{"content":"<|vision_start|>"},
+       "248054":{"content":"<|vision_end|>"},"248056":{"content":"<|image_pad|>"},
+       "248057":{"content":"<|video_pad|>"}}}
+      """
+    let tokenizer = path.appendingPathComponent("tokenizer_config.json")
+    try Data(markers.utf8).write(to: tokenizer)
+    expect(discover()) == .textOnly
+    try Data(processor.utf8).write(to: path.appendingPathComponent("preprocessor_config.json"))
+    expect(discover().video) == true
+    let incompatible = alias.replacingOccurrences(of: "1152", with: "1153")
+    try Data(incompatible.utf8).write(to: file)
+    expect(discover()) == .textOnly
+    try Data(alias.utf8).write(to: file)
+    try Data("{}".utf8).write(to: tokenizer)
+    expect(discover()) == .textOnly
+  }
+
+  func testDenseDFlashPreservesVisionAcrossBrokerAndHostUnlessLanguageOnly() throws {
+    let target = try visionTarget()
+    let directory = try draftDirectory()
+    try Data([1]).write(to: directory.appendingPathComponent("weights.safetensors"))
+    let draft = ModelDescriptor(
+      id: "incoai/Qwen3.8-27B-DFlash2", displayName: "draft", path: directory.path, sizeBytes: 40)
+    func resolve(_ settings: ChatLoadOptions) throws -> ChatLoadOptions {
+      let config = try ModelLoadRequest(model: target.id, chat: settings).resolvedConfig(
+        for: target,
+        maxParallel: 2,
+        resolve: { $0 == draft.id || $0 == "math" ? draft : nil },
+        sameTokenizer: { _, _ in false })
+      let data = try JSONEncoder().encode(XCTUnwrap(config.chat))
+      return try JSONDecoder().decode(ChatLoadOptions.self, from: data)
+    }
+    let automatic = try resolve(.init(speculation: .dflash2))
+    expect(automatic.swiftLMArguments(for: target.path)) == [
+      "--vision", "--dflash", "--draft-model", directory.path,
+    ]
+    expect(target.loaded(with: automatic).capabilities.video) == true
+    let explicit = try resolve(
+      .init(draftModel: "math", speculation: .dflash, promptCacheEntries: 1))
+    expect(explicit.swiftLMArguments(for: target.path)) == [
+      "--vision", "--dflash", "--draft-model", directory.path, "--prompt-cache-entries", "1",
+    ]
+    let text = try resolve(.init(languageOnly: true, speculation: .dflash2, preemption: true))
+    expect(text.swiftLMArguments(for: target.path)) == [
+      "--no-vision", "--dflash", "--preemption", "--draft-model", directory.path,
+    ]
+    expect(target.loaded(with: text).capabilities) == .textOnly
+    for settings in [
+      ChatLoadOptions(speculation: .dflash2, preemption: true),
+      .init(speculation: .dflash2, parallel: 2), .init(speculation: .dflash2, kvFormat: .int8),
+      .init(speculation: .dflash2, stateFormat: .bf16),
+      .init(speculation: .dflash2, promptCacheEntries: 2),
+      .init(speculation: .dflash2, promptCacheDiskMB: 1),
+      .init(draftModel: "math", speculation: .dflash, preemption: true),
+    ] {
+      expect(try resolve(settings)).to(
+        throwError { (error: BrokerError) in
+          expect(error.kind) == .invalidRequest
+        })
+    }
+  }
+
   func testDFlashRequiresASafetensorsDraftAndCompatibleExecutionOptions() throws {
     let directory = try draftDirectory()
     try Data([1]).write(to: directory.appendingPathComponent("weights.safetensors"))

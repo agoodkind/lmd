@@ -13,6 +13,18 @@ import SwiftLMRuntime
 private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
+  func visionOptions(for target: ModelDescriptor) throws -> ChatLoadOptions? {
+    guard var chat else { return nil }
+    try chat.resolveMTPVision(for: target, hasSafetensors: ModelCatalog.hasSafetensors)
+    do {
+      try chat.resolveDFlashVision(for: target, compatible: ChatMemoryEstimate.supportsDFlashVision)
+    } catch {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Cannot inspect the DFlash vision target. \(error)")
+    }
+    return chat
+  }
+
   private func requestedDraft(for target: ModelDescriptor, options: ChatLoadOptions) throws
     -> String?
   {
@@ -78,7 +90,14 @@ extension ModelLoadRequest {
   }
 
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
-    if options.speculation == .dflash {
+    if options.usesVisionDFlash {
+      guard options.supportsVisionDFlash else {
+        throw BrokerError(
+          kind: .invalidRequest,
+          message: "Use one MLX vision slot with native KV, FP32 state and one prompt entry. "
+            + "Disable snapshots and preemption or select language_only.")
+      }
+    } else if options.speculation == .dflash {
       guard options.promptCacheEntries == nil, options.stateFormat != .bf16 else {
         throw BrokerError(
           kind: .invalidRequest,

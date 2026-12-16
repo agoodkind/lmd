@@ -171,29 +171,28 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     draftCandidates: (() -> [ModelDescriptor])? = nil,
     sameTokenizer: (String, String) -> Bool
   ) throws -> ModelLoadConfig {
-    var options = chat
+    var options = try visionOptions(for: target)
     var draftBytes: Int64?
-    if let chat {
-      try validate(chat, for: target, maxParallel: maxParallel)
-      try options?.resolveMTPVision(for: target, hasSafetensors: ModelCatalog.hasSafetensors)
-      if chat.cluster != nil { try chat.validateCluster() }
-      guard chat.defaultReasoningEffort == nil || chat.reasoningEffort == nil else {
+    if let resolved = options {
+      try validate(resolved, for: target, maxParallel: maxParallel)
+      if resolved.cluster != nil { try resolved.validateCluster() }
+      guard resolved.defaultReasoningEffort == nil || resolved.reasoningEffort == nil else {
         throw BrokerError(
           kind: .invalidRequest,
           message: "Choose either default_reasoning_effort or reasoning_effort.")
       }
       if let draft = try selectDraft(
-        for: target, options: chat, resolve: resolve, candidates: draftCandidates)
+        for: target, options: resolved, resolve: resolve, candidates: draftCandidates)
       {
-        if chat.prefillBackend == .specPrefill, draft.path.lowercased().hasSuffix(".gguf") {
+        if resolved.prefillBackend == .specPrefill, draft.path.lowercased().hasSuffix(".gguf") {
           throw BrokerError(kind: .invalidRequest, message: "Select an MLX scoring model.")
         }
-        if chat.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
+        if resolved.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
           throw BrokerError(kind: .invalidRequest, message: "Select an MLX MTP assistant.")
         }
         // DFlash and MTP reuse the target tokenizer.
         guard
-          chat.usesDFlash || chat.speculation == .mtp
+          resolved.usesDFlash || resolved.speculation == .mtp
             || sameTokenizer(target.path, draft.path)
         else {
           throw BrokerError(

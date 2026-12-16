@@ -16,14 +16,18 @@ private let log = AppLogger.logger(category: "GGUFMemoryEstimate")
 extension ChatMemoryEstimate {
   private static func inspectGGUF(_ url: URL, options: ChatLoadOptions?) throws -> GGUFModelInfo {
     let visionMTP = options?.usesVisionMTP == true
-    let includeVision =
-      options?.languageOnly != true && options?.draftModel == nil
-      && (options?.speculation == nil || visionMTP)
+    let visionDFlash = options?.usesVisionDFlash == true
+    let ordinary = options?.speculation == nil && options?.draftModel == nil
+    let includeVision = options?.languageOnly != true && (ordinary || visionDFlash || visionMTP)
     let streaming = options?.streamExperts == true
     let info = try GGUFModelInfo.inspect(
       url: url, includeVision: includeVision && !streaming, streamExperts: streaming)
     if options?.speculation == .mtp, info.mtpLayers != 1 {
       throw EstimationError.invalid("MTP requires a GGUF checkpoint with a prediction head.")
+    }
+    if visionDFlash, info.architecture != "qwen35" || info.projectorURL == nil {
+      throw EstimationError.invalid(
+        "Use a dense Qwen3.5 GGUF with a matching projector or select language_only for DFlash.")
     }
     if visionMTP, !["qwen35", "qwen35moe"].contains(info.architecture) || info.projectorURL == nil {
       throw EstimationError.invalid(
@@ -47,7 +51,7 @@ extension ChatMemoryEstimate {
     draftMetadata: Data? = nil
   ) throws -> ChatMemoryEstimate {
     let info = try inspectGGUF(url, options: options)
-    let visionMTP = options?.usesVisionMTP == true
+    let multipleImages = options?.usesVisionMTP == true || options?.usesVisionDFlash == true
     let pageSize = Int64(getpagesize())
     let padding = try allocatorPadding(info.decodedBufferSizes, pageSize: pageSize)
     func castBytes(_ sizes: [Int64]) throws -> Int64 {
@@ -58,8 +62,8 @@ extension ChatMemoryEstimate {
     let image = try imageWorkspace(
       vision: info.visionConfiguration,
       processor: info.processorConfiguration,
-      contextLength: contextLength ?? (visionMTP ? info.contextLength : nil),
-      multipleImages: visionMTP,
+      contextLength: contextLength ?? (multipleImages ? info.contextLength : nil),
+      multipleImages: multipleImages,
       encoderBytes: info.float32Vision ? Limits.floatBytes : Limits.halfBytes,
       embeddingBytes: info.float32Attention ? Limits.floatBytes : Limits.halfBytes)
     log.debug("memory.gguf_inspected bytes=\(info.weightBytes, privacy: .public)")
@@ -150,7 +154,7 @@ extension ChatMemoryEstimate {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let config = try decoder.decode(Vision.self, from: vision)
-    // MTP can use the entire bounded context for images across multiple turns.
+    // Multiple images can use the entire context across turns.
     let pixels = try decoder.decode(Processor.self, from: processor).maxPixels
     guard pixels > 0 else {
       throw EstimationError.invalid("Check the image processor pixel limit.")

@@ -9,8 +9,9 @@
 import Foundation
 import Nimble
 import SwiftLMCore
-import SwiftLMRuntime
 import XCTest
+
+@testable import SwiftLMRuntime
 
 final class DFlashMemoryTests: XCTestCase {
   // Qwen3.5-0.8B and Moonlight556/Qwen3.5-0.8B-DFlash.
@@ -242,6 +243,73 @@ extension DFlashMemoryTests {
       of: #""is_causal":false"#, with: #""is_causal":false,"block_size":4"#)
     let repeated = try slidingEstimate(draft: flat)
     expect(repeated) == active
+  }
+
+  func testDFlash2VisionReservesTheLargerOfEncoderAndMergedTargetWork() throws {
+    let model = ModelDescriptor(
+      id: "vision",
+      displayName: "Vision",
+      path: "/vision",
+      capabilities: ModelCapabilities(vision: true))
+    var options = ChatLoadOptions(
+      draftModel: "/draft", speculation: .dflash2, stateFormat: .fp32, promptCacheEntries: 1)
+    options.resolveDFlashVision(for: model) { _ in true }
+    expect(try self.slidingEstimate(options: options)).to(throwError())
+    let metadata = """
+      {"model_type":"qwen3_8","text_config":\(smallTarget),
+       "vision_config":{"patch_size":2,"spatial_merge_size":2,"temporal_patch_size":2,
+       "hidden_size":64,"num_heads":1,"intermediate_size":128,"out_hidden_size":16}}
+      """
+    let media = try slidingEstimate(target: metadata, options: options)
+    let text = try slidingEstimate()
+    let patches: Int64 = 16 * 4
+    let pixels = patches * 2 * 2 * 3 * 2 * 4
+    let encoder = patches * 64 * 2 * 5
+    let delta: Int64 = 4
+    expect(media.prefillBytes) == pixels + delta + encoder
+    expect(media.decodeBytes) == pixels + delta + text.decodeBytes
+    expect(media.cacheBytes) == text.cacheBytes
+    expect(media.draftCacheBytes) == text.draftCacheBytes
+    expect(media.promptSnapshotBytes) == text.promptSnapshotBytes
+    let small = metadata.replacingOccurrences(
+      of: #""spatial_merge_size":2"#, with: #""spatial_merge_size":1"#)
+    let merged = try slidingEstimate(target: small, options: options)
+    let embeddings: Int64 = 16 * 16 * 2
+    let positions: Int64 = 16 * 3 * 4
+    expect(merged.prefillBytes) == pixels / 4 + delta + embeddings + positions + text.prefillBytes
+  }
+
+  func testGGUFDFlashReservesTheChunkJoinBeforeProjectingTheDraft() throws {
+    let model = ModelDescriptor(
+      id: "vision",
+      displayName: "Vision",
+      path: "/vision.gguf",
+      capabilities: ModelCapabilities(vision: true))
+    var options = ChatLoadOptions(draftModel: "/math", speculation: .dflash, prefillSize: 1)
+    options.resolveDFlashVision(for: model) { _ in true }
+    let tokens: Int64 = 2_048
+    let pixels = tokens * 2 * 2 * 3 * 2 * 4
+    let merged = tokens * 1_024 * 2
+    let image = ChatMemoryEstimate.ImageWorkspace(
+      input: pixels, vision: merged + tokens * 64 * 2, merged: merged)
+    let workspace = ChatMemoryEstimate.GGUFWorkspace(
+      float32Attention: false, float32Output: false, outputCasts: 0, layerCasts: 0, image: image
+    ) { _ in 0 }
+    let result = try ChatMemoryEstimate.estimate(
+      metadata: target,
+      modelBytes: 625_229_487,
+      contextLength: Int(tokens),
+      gguf: workspace,
+      options: options,
+      draftBytes: 173_050_824,
+      draftMetadata: Data(draft.utf8))
+    let positions = tokens * 3 * 4
+    let capture = tokens * 5 * 1_024 * 2
+    // The join reads the per-chunk features while writing one contiguous tensor.
+    expect(result.prefillBytes) == pixels + 4 + positions + merged + 2 * capture
+    let text = try estimate(length: Int(tokens), step: 1)
+    expect(result.decodeBytes) == pixels + 4 + text.decodeBytes
+    expect(result.draftCacheBytes) == text.draftCacheBytes
   }
 
   func testQwen38PublishedDraftWindowAndMask() throws {

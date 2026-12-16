@@ -69,14 +69,15 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     }
   }
 
-  private enum MTPTarget: String, Codable, Sendable {
+  private enum SpeculativeTarget: String, Codable, Sendable {
     case text
     case vision
   }
 
   public let prefillBackend: PrefillBackend?
   public let languageOnly: Bool
-  private var mtpTarget: MTPTarget?
+  private var mtpTarget: SpeculativeTarget?
+  private var dflashTarget: SpeculativeTarget?
   public var adapter: String?
   public var adapterDigest: String?
   public var draftModel: String?
@@ -151,6 +152,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case prefillBackend = "prefill_backend"
     case languageOnly = "language_only"
     case mtpTarget = "mtp_target"
+    case dflashTarget = "dflash_target"
     case adapter
     case adapterDigest = "adapter_digest"
     case draftModel = "draft_model"
@@ -202,7 +204,8 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       cluster: values.decodeIfPresent(ClusterLoadOptions.self, forKey: .cluster)
     )
     adapterDigest = try values.decodeIfPresent(String.self, forKey: .adapterDigest)
-    mtpTarget = try values.decodeIfPresent(MTPTarget.self, forKey: .mtpTarget)
+    mtpTarget = try values.decodeIfPresent(SpeculativeTarget.self, forKey: .mtpTarget)
+    dflashTarget = try values.decodeIfPresent(SpeculativeTarget.self, forKey: .dflashTarget)
   }
 }
 
@@ -229,10 +232,31 @@ extension ChatLoadOptions {
 
   public var usesVisionMTP: Bool { speculation == .mtp && mtpTarget == .vision }
 
+  public mutating func resolveDFlashVision(
+    for target: ModelDescriptor, compatible: (ModelDescriptor) throws -> Bool
+  ) rethrows {
+    dflashTarget = nil
+    guard usesDFlash, !languageOnly, target.capabilities.vision, try compatible(target) else {
+      return
+    }
+    dflashTarget = .vision
+  }
+
+  public var usesVisionDFlash: Bool { usesDFlash && !languageOnly && dflashTarget == .vision }
+
+  public var supportsVisionDFlash: Bool {
+    (parallel ?? 1) == 1 && !preemption && !streamExperts && cluster == nil
+      && (prefillBackend == nil || prefillBackend == .mlx)
+      && !turboKV && kvBits == nil && kvFormat == nil && stateFormat != .bf16
+      && recurrentSnapshot != .int8 && activeKVDiskMB == nil
+      && (promptCacheDiskMB ?? 0) == 0 && (promptCacheEntries ?? 1) == 1
+  }
+
   var loadsTextOnly: Bool {
     if languageOnly || streamExperts || cluster != nil { return true }
     if speculation == .mtp { return mtpTarget == .text }
-    return usesDFlash || draftModel != nil
+    if usesDFlash { return !usesVisionDFlash }
+    return draftModel != nil
   }
 
   /// A foreground request can suspend normal work that already interrupted background work.
@@ -316,7 +340,7 @@ extension ChatLoadOptions {
     var arguments: [String] = []
     if languageOnly || streamExperts {
       arguments.append("--no-vision")
-    } else if usesVisionMTP {
+    } else if usesVisionMTP || usesVisionDFlash {
       arguments.append("--vision")
     }
     if let adapter { arguments += ["--adapter", adapter] }

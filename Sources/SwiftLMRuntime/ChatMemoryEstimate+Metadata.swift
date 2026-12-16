@@ -153,7 +153,14 @@ extension ChatMemoryEstimate.Model {
     gguf: ChatMemoryEstimate.GGUFWorkspace?
   ) throws -> Int {
     let draft = options?.speculation == .dflash2
-    if draft, isDenseDFlashTarget, let options {
+    if let options, options.usesVisionDFlash {
+      guard request == nil, isDenseDFlashTarget, options.supportsVisionDFlash,
+        options.draftModel != nil
+      else {
+        throw EstimationError.invalid(
+          "Use a dense Qwen vision target, a DFlash draft and one native MLX slot.")
+      }
+    } else if draft, isDenseDFlashTarget, let options {
       guard request == nil, options.kvBits == nil, !options.turboKV, options.kvFormat == nil,
         options.stateFormat != .bf16, options.recurrentSnapshot == nil,
         options.promptCacheEntries == nil, (options.promptCacheDiskMB ?? 0) == 0,
