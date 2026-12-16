@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "d8983e1e270569d0dfba01d2009456998e6dc783",
+        "expected_tree": "4ff4d90fbb933a934cf91e25f5e371c8f327041e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "1f8a8c8ee3a8d5a5e5070991df9a1bfe261aa191",
+      "expected_tree": "6d94ada6a1d52f2871249900f33f20e61942bb91",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -420,6 +420,11 @@
           "path": "mlx-swift-lm/0072-gguf-vision-verification.patch",
           "sha256": "18831d8a816f0cb15f52ae81cf0589dcd694814036ee4dcc8e2526bbd5f72629",
           "expected_tree": "1f8a8c8ee3a8d5a5e5070991df9a1bfe261aa191"
+        },
+        {
+          "path": "mlx-swift-lm/0073-kimi-k2.patch",
+          "sha256": "9ea30f41402677afd94d8d48311aca804e15dda52a1569f790e11689c0ddfd7e",
+          "expected_tree": "6d94ada6a1d52f2871249900f33f20e61942bb91"
         }
       ],
       "profiles": []
@@ -434,12 +439,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "4167ceecf92a6918db4bac1852d11ce533a7f2b4",
+        "expected_tree": "1f4bb26f48dc97454405a8e8a31d31c5ef967ede",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "340ffc4bf56a1c7e5630efb493e692d0ae64be49",
+      "expected_tree": "6590caf27554877c67452a1fd3485e8a5c668ef8",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -805,6 +810,11 @@
           "path": "SwiftLM/0073-gguf-vision-mtp.patch",
           "sha256": "9d5d15f41ec3fbc05bcff5d85e1851a8597f39043e38cc68f4d81a00a5c86d12",
           "expected_tree": "340ffc4bf56a1c7e5630efb493e692d0ae64be49"
+        },
+        {
+          "path": "SwiftLM/0074-kimi-k2-tests.patch",
+          "sha256": "b1758a843fd5a2398fba64e1a4532fc1f505f37d0cc9dbc4da5ab382c5db1cf9",
+          "expected_tree": "6590caf27554877c67452a1fd3485e8a5c668ef8"
         }
       ],
       "profiles": []

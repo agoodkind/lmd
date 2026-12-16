@@ -1,0 +1,158 @@
+diff --git a/tests/SwiftLMTests/KimiK2Tests.swift b/tests/SwiftLMTests/KimiK2Tests.swift
+new file mode 100644
+index 0000000..b4a94b6
+--- /dev/null
++++ b/tests/SwiftLMTests/KimiK2Tests.swift
+@@ -0,0 +1,145 @@
++//
++//  KimiK2Tests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++//
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import SwiftLM
++
++final class KimiK2Tests: XCTestCase {
++    private func checkpoint() throws -> (URL, DeepseekV3Model) {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        let config = Data("""
++            {
++              "model_type":"kimi_k2","architectures":["DeepseekV3ForCausalLM"],
++              "vocab_size":513,"hidden_size":64,"intermediate_size":128,
++              "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,
++              "q_lora_rank":64,"kv_lora_rank":64,"qk_nope_head_dim":32,"qk_rope_head_dim":16,
++              "v_head_dim":32,"attention_bias":false,"rms_norm_eps":0.000001,
++              "n_shared_experts":1,"n_routed_experts":4,"moe_intermediate_size":64,
++              "n_group":1,"topk_group":1,"num_experts_per_tok":2,"norm_topk_prob":true,
++              "routed_scaling_factor":2.827,"first_k_dense_replace":1,"moe_layer_freq":1,
++              "max_position_embeddings":131072,"rope_theta":50000,
++              "rope_scaling":{"type":"yarn","factor":32.0,"mscale":1.0,"mscale_all_dim":1.0,
++                "beta_fast":1.0,"beta_slow":1.0,"original_max_position_embeddings":4096},
++              "eos_token_id":259,"quantization":{"group_size":64,"bits":4}
++            }
++            """.utf8)
++        try config.write(to: directory.appendingPathComponent("config.json"))
++        let settings = try JSONDecoder().decode(DeepseekV3Configuration.self, from: config)
++        let reference = withRandomState(MLXRandom.RandomState(seed: 28)) { DeepseekV3Model(settings) }
++        MLXNN.quantize(model: reference, groupSize: 64, bits: 4)
++        let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened())
++        try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++        try writeTokenizer(to: directory)
++        return (directory, reference)
++    }
++
++    func testKimiK2LoadsRankTokenizerAndQuantizedDeepSeekWeights() async throws {
++        let (directory, reference) = try checkpoint()
++        let loaded = try await LLMModelFactory.shared.load(
++            from: directory, using: TransformersTokenizerLoader())
++        let input = try await loaded.processor.prepare(input: UserInput(prompt: "Hi"))
++        XCTAssertEqual(input.text.tokens.asArray(Int.self), [258, 256, 259, 260])
++        XCTAssertEqual(loaded.tokenizer.decode(tokenIds: [256]), "Hi")
++        XCTAssertEqual(loaded.tokenizer.encode(text: "é", addSpecialTokens: false), [195, 169])
++        for id in 264 ... 512 {
++            let marker = "<|reserved_token_\(id)|>"
++            XCTAssertEqual(loaded.tokenizer.convertTokenToId(marker), id)
++            XCTAssertEqual(loaded.tokenizer.decode(tokenIds: [id], skipSpecialTokens: false), marker)
++        }
++        let marker = "<|reserved_token_264|>"
++        XCTAssertEqual(loaded.tokenizer.encode(text: marker, addSpecialTokens: false), [264])
++        let ids = input.text.tokens.reshaped(1, -1)
++        let expected = reference(ids, cache: nil)
++        let actual = loaded.model(ids, cache: nil)
++        XCTAssertEqual(actual.shape, expected.shape)
++        XCTAssertEqual(actual.asArray(Float.self), expected.asArray(Float.self))
++        let tokenizer = directory.appendingPathComponent("tokenizer.json")
++        XCTAssertFalse(FileManager.default.fileExists(atPath: tokenizer.path))
++    }
++
++    private func reject(_ directory: URL, reason: String) async throws {
++        do {
++            _ = try await LLMModelFactory.shared.load(
++                from: directory, using: TransformersTokenizerLoader())
++            XCTFail("Kimi K2 accepted invalid tokenizer data.")
++        } catch ModelFactoryError.invalidConfiguration(let message) {
++            XCTAssertTrue(message.contains(reason), message)
++        }
++    }
++
++    func testKimiK2RejectsInvalidReservedIDsAndDuplicateContent() async throws {
++        let (directory, _) = try checkpoint()
++        let file = directory.appendingPathComponent("tokenizer_config.json")
++        var fields = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
++        let original = try XCTUnwrap(fields["added_tokens_decoder"] as? [String: [String: Any]])
++        for key in ["bad", "0257", "256", "513"] {
++            var entries = original
++            entries[key] = ["content": "<|extra|>", "special": true]
++            fields["added_tokens_decoder"] = entries
++            try JSONSerialization.data(withJSONObject: fields).write(to: file)
++            try await reject(directory, reason: "added token ID")
++        }
++        for content in ["", "[BOS]", "Hi", "<|reserved_token_265|>"] {
++            var entries = original
++            entries["264"] = ["content": content, "special": true]
++            fields["added_tokens_decoder"] = entries
++            try JSONSerialization.data(withJSONObject: fields).write(to: file)
++            try await reject(directory, reason: "added token")
++        }
++    }
++
++    func testKimiK2RejectsDuplicateRanksAndImpossibleMerges() async throws {
++        let (directory, _) = try checkpoint()
++        let file = directory.appendingPathComponent("tiktoken.model")
++        let original = try String(contentsOf: file, encoding: .utf8)
++        let bytes = original.split(separator: "\n").dropLast().joined(separator: "\n")
++        for (piece, rank, reason) in [
++            ("Hi", 255, "consecutive ranks"), ("H", 256, "byte rank"),
++            ("xyz", 256, "cannot merge"),
++        ] {
++            let line = "\(Data(piece.utf8).base64EncodedString()) \(rank)"
++            try Data((bytes + "\n" + line).utf8).write(to: file)
++            try await reject(directory, reason: reason)
++        }
++        try Data(bytes.utf8).write(to: file)
++        try await reject(directory, reason: "256 reserved IDs")
++    }
++
++    private func writeTokenizer(to directory: URL) throws {
++        var ranks = (0 ... 255).map { "\(Data([UInt8($0)]).base64EncodedString()) \($0)" }
++        ranks.append("\(Data("Hi".utf8).base64EncodedString()) 256")
++        try Data(ranks.joined(separator: "\n").utf8).write(
++            to: directory.appendingPathComponent("tiktoken.model"))
++        let markers = ["[BOS]", "<|im_user|>", "<|im_end|>", "<|im_assistant|>", "[EOS]", "[UNK]", "[PAD]"]
++        var added = [String: [String: Any]]()
++        for (index, marker) in markers.enumerated() {
++            added[String(257 + index)] = [
++                "content": marker, "normalized": false, "special": true,
++                "lstrip": false, "rstrip": false, "single_word": false,
++            ]
++        }
++        let fields: [String: Any] = [
++            "tokenizer_class": "TikTokenTokenizer", "added_tokens_decoder": added,
++            "bos_token": "[BOS]", "eos_token": "[EOS]", "unk_token": "[UNK]", "pad_token": "[PAD]",
++        ]
++        try JSONSerialization.data(withJSONObject: fields).write(
++            to: directory.appendingPathComponent("tokenizer_config.json"))
++        let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++            .deletingLastPathComponent().appendingPathComponent("fixtures/kimi_k2/chat_template.jinja")
++        try FileManager.default.copyItem(
++            at: template, to: directory.appendingPathComponent("chat_template.jinja"))
++    }
++}
+diff --git a/tests/fixtures/kimi_k2/chat_template.jinja b/tests/fixtures/kimi_k2/chat_template.jinja
+new file mode 100644
+index 0000000..f3565ec
+--- /dev/null
++++ b/tests/fixtures/kimi_k2/chat_template.jinja
+@@ -0,0 +1 @@
++<|im_user|>{{ messages[0]['content'] }}<|im_end|><|im_assistant|>{{- '' -}}
