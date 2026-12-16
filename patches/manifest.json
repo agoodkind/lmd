@@ -439,12 +439,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "1f4bb26f48dc97454405a8e8a31d31c5ef967ede",
+        "expected_tree": "2017f48127fa21b48b3eb7c0d7e67c907904afc9",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "6590caf27554877c67452a1fd3485e8a5c668ef8",
+      "expected_tree": "ecefed8cbe4de675498a70abfb052087363ccefe",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -815,6 +815,16 @@
           "path": "SwiftLM/0074-kimi-k2-tests.patch",
           "sha256": "b1758a843fd5a2398fba64e1a4532fc1f505f37d0cc9dbc4da5ab382c5db1cf9",
           "expected_tree": "6590caf27554877c67452a1fd3485e8a5c668ef8"
+        },
+        {
+          "path": "SwiftLM/0075-prompt-cache-typed-blocks.patch",
+          "sha256": "1078b6ce29138a550c4fa4f24dbce3141081a827af5d5105840c76b62041292c",
+          "expected_tree": "de1a9168eb5b8a5502452f867d1b33c9b7623823"
+        },
+        {
+          "path": "SwiftLM/0076-prompt-cache-typed-ram.patch",
+          "sha256": "5ea2023510ae5d74aa0bd151daa4d0356427bccf155b87152d348ea85fb06991",
+          "expected_tree": "ecefed8cbe4de675498a70abfb052087363ccefe"
         }
       ],
       "profiles": []

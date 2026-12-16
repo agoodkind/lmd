@@ -1,0 +1,481 @@
+diff --git a/Sources/SwiftLM/PromptCacheBlocks.swift b/Sources/SwiftLM/PromptCacheBlocks.swift
+index b249322..e76b014 100644
+--- a/Sources/SwiftLM/PromptCacheBlocks.swift
++++ b/Sources/SwiftLM/PromptCacheBlocks.swift
+@@ -64,21 +64,29 @@ final class PromptCacheBlock {
+     init(_ layers: [[MLXArray]], range: Range<Int>) {
+         self.layers = layers.map { arrays in
+             arrays.map { tensor in
+-                let slice = tensor[.ellipsis, range, 0...]
+-                return MLXArray(data: slice.asData(access: .noCopyIfContiguous))
++                let slice = tensor[0..., 0..., range]
++                return withExtendedLifetime(slice) {
++                    MLXArray(data: slice.asData(access: .noCopyIfContiguous))
++                }
+             }
+         }
+     }
+
+     var bytes: Int { layers.flatMap { $0 }.reduce(0) { $0 + $1.nbytes } }
+
+-    func compatible(with states: [[MLXArray]]) -> Bool {
++    // Equal token IDs can produce different attention bytes after recomputation or quantization.
++    func matches(_ states: [[MLXArray]], range: Range<Int>) -> Bool {
+         guard layers.count == states.count else { return false }
+         for (layer, state) in zip(layers, states) {
+             guard layer.count == state.count else { return false }
+-            for (old, new) in zip(layer, state) {
+-                guard old.dtype == new.dtype, old.shape.prefix(2) == new.shape.prefix(2),
+-                      old.dim(3) == new.dim(3) else { return false }
++            for (old, tensor) in zip(layer, state) {
++                let new = tensor[0..., 0..., range]
++                guard old.dtype == new.dtype, old.shape == new.shape else { return false }
++                let equal = withExtendedLifetime((old, new)) {
++                    old.asData(access: .noCopyIfContiguous).data
++                        == new.asData(access: .noCopyIfContiguous).data
++                }
++                guard equal else { return false }
+             }
+         }
+         return true
+@@ -132,6 +140,24 @@ enum CompressedPromptLayer {
+         }
+     }
+
++    // TurboQuant stores its calibration vector after the four token tensors.
++    var tokenTensorCount: Int {
++        switch self {
++        case .turbo: return 4
++        case .affine: return 6
++        case .stored(let layer): return layer.arrayCount
++        }
++    }
++
++    func metadata(_ saved: [String], length: Int) -> [String] {
++        var result = saved
++        switch self {
++        case .affine: result[1] = String(length)
++        case .turbo, .stored: result[0] = String(length)
++        }
++        return result
++    }
++
+     func accepts(_ state: [MLXArray], metadata: [String], length: Int) -> Bool {
+         guard length > 0, let first = state.first, first.ndim == 4, first.dim(1) > 0 else { return false }
+         let shape = [1, first.dim(1), length]
+@@ -170,34 +196,66 @@ enum CompressedPromptLayer {
+ extension PromptCache.CachedState {
+     mutating func shareBlocks(with entries: [Self], cache: [KVCache]) {
+         let width = PromptCacheBlock.size
+-        guard tokens.count >= width, !cache.isEmpty, cache.count == states.count,
+-              cache.allSatisfy({ type(of: $0) == KVCacheSimple.self }),
+-              states.allSatisfy({ arrays in
+-                  arrays.count == 2 && arrays.allSatisfy { $0.ndim == 4 && $0.dim(2) == tokens.count }
+-              }) else { return }
+-        var shared = 0
+-        for entry in entries where entry.digest == digest {
+-            guard let first = entry.blocks.first, first.compatible(with: states) else { continue }
+-            let common = zip(entry.tokens, tokens).prefix { $0 == $1 }.count / width
+-            if common > shared {
+-                blocks = Array(entry.blocks.prefix(common))
+-                shared = common
++        guard tokens.count >= width, cache.count == states.count, blocks.isEmpty else { return }
++        var rows = [[MLXArray]](repeating: [], count: cache.count)
++        for (i, layer) in cache.enumerated() where !layer.recurrentPromptState {
++            if let format = CompressedPromptLayer(layer) {
++                guard format.accepts(states[i], metadata: metaStates[i], length: tokens.count) else { return }
++                rows[i] = Array(states[i].prefix(format.tokenTensorCount))
++            } else if type(of: layer) == KVCacheSimple.self, states[i].count == 2,
++                      states[i].allSatisfy({ $0.ndim == 4 && $0.dim(2) == tokens.count }) {
++                rows[i] = states[i]
++            } else {
++                // A rotating layer can have a different token order or an incomplete prefix.
++                return
+             }
+         }
+-        for start in stride(from: shared * width, to: tokens.count, by: width) {
+-            blocks.append(PromptCacheBlock(states, range: start ..< min(start + width, tokens.count)))
++        guard rows.contains(where: { !$0.isEmpty }) else { return }
++        let candidates = entries.compactMap { entry -> ArraySlice<PromptCacheBlock>? in
++            guard !entry.blocks.isEmpty, entry.digest == digest, entry.visionDelta == visionDelta,
++                  entry.compatible(with: cache) else { return nil }
++            let common = zip(entry.tokens, tokens).prefix { $0 == $1 }.count / width
++            return entry.blocks.prefix(common)
+         }
+-        states = []
++        for start in stride(from: 0, to: tokens.count, by: width) {
++            let range = start ..< min(start + width, tokens.count)
++            let index = blocks.count
++            var seen = Set<ObjectIdentifier>()
++            var shared: PromptCacheBlock?
++            for prefix in candidates where index < prefix.count {
++                let block = prefix[index]
++                if seen.insert(ObjectIdentifier(block)).inserted, block.matches(rows, range: range) {
++                    shared = block
++                    break
++                }
++            }
++            blocks.append(shared ?? PromptCacheBlock(rows, range: range))
++        }
++        // Keep only recurrent layers and calibration vectors in the branch's private arrays.
++        states = states.indices.map { Array(states[$0].dropFirst(rows[$0].count)) }
+     }
+
+-    func restoredLayers(length: Int) -> [[MLXArray]] {
+-        guard let first = blocks.first else { return states }
++    private func restoredLayer(_ layer: Int, length: Int) -> [MLXArray] {
++        guard let first = blocks.first else { return states[layer] }
+         let count = (length + PromptCacheBlock.size - 1) / PromptCacheBlock.size
+-        return first.layers.indices.map { layer in
+-            first.layers[layer].indices.map { part in
+-                let arrays = blocks.prefix(count).map { $0.layers[layer][part] }
+-                let joined = concatenated(arrays, axis: 2)
+-                return joined[.ellipsis, ..<length, 0...]
++        let rows = first.layers[layer].indices.map { part in
++            let arrays = blocks.prefix(count).map { $0.layers[layer][part] }
++            return concatenated(arrays, axis: 2)[0..., 0..., ..<length]
++        }
++        return rows + states[layer]
++    }
++
++    func restoreLayers(into cache: [KVCache], length: Int) {
++        for i in cache.indices {
++            var layer = cache[i]
++            layer.state = restoredLayer(i, length: length).map(detachedArray)
++            // ArraysCache rejects metadata assignments. Its state belongs to a single boundary.
++            if layer.recurrentPromptState { continue }
++            if !blocks.isEmpty, let format = CompressedPromptLayer(layer) {
++                layer.metaState = format.metadata(metaStates[i], length: length)
++            } else {
++                layer.metaState = metaStates[i]
++                if length < tokens.count, blocks.isEmpty { layer.trim(tokens.count - length) }
+             }
+         }
+     }
+@@ -208,8 +266,15 @@ extension PromptCache.CachedState {
+             guard classes[i] == ObjectIdentifier(type(of: layer)) else { return false }
+             if layer.recurrentPromptState, (layer as? ArraysCache)?.recurrentState != stateFormat { return false }
+             if layer is TurboQuantKVCache || layer is QuantizedKVCache || layer is StoredAttentionCache {
+-                guard let format = CompressedPromptLayer(layer),
+-                      format.accepts(states[i], metadata: metaStates[i], length: tokens.count) else { return false }
++                guard let format = CompressedPromptLayer(layer) else { return false }
++                if let first = blocks.first {
++                    let size = PromptCacheBlock.size
++                    let metadata = format.metadata(metaStates[i], length: size)
++                    guard format.accepts(first.layers[i] + states[i], metadata: metadata, length: size)
++                    else { return false }
++                } else if !format.accepts(states[i], metadata: metaStates[i], length: tokens.count) {
++                    return false
++                }
+             }
+             // Keep and capacity affect token history. The allocation step comes from the snapshot.
+             if layer is RotatingKVCache, metaStates[i].prefix(2) != layer.metaState.prefix(2) { return false }
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 0392349..8d95eed 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -3320,15 +3320,7 @@ actor PromptCache {
+         enforceLimit()
+         let promptMatch = min(cached.tokens.count, matchLen)
+         let excess = cached.tokens.count - promptMatch
+-        let restored = cached.restoredLayers(length: promptMatch)
+-        for i in cache.indices {
+-            var layer = cache[i]
+-            layer.state = restored[i].map(detachedArray)
+-            layer.metaState = cached.metaStates[i]
+-        }
+-        if excess > 0 && cached.blocks.isEmpty {
+-            for layer in cache { layer.trim(excess) }
+-        }
++        cached.restoreLayers(into: cache, length: promptMatch)
+         if matchLen > promptMatch, let reply = cached.reply {
+             guard reply.append(to: cache, count: matchLen - promptMatch) else {
+                 restoredCount = promptMatch
+@@ -3420,9 +3412,10 @@ actor PromptCache {
+             tokens: newTokens, cache: cache, digest: scope?.digest, exceeding: best?.length ?? 0,
+             search: &search, limit: limit, score: { hybridResumePoint($0, cache: cache, shared: $1)?.length }),
+            let point = hybridResumePoint(found.state, cache: cache, shared: found.shared) {
+-            let candidate = found.state
++            var candidate = found.state
+             fromDisk = true
+             diskHits += 1
++            if maxEntries > 1 { candidate.shareBlocks(with: entries, cache: cache) }
+             entries.append(candidate)
+             best = (entries.count - 1, point.length, point.checkpoint)
+         }
+@@ -3433,22 +3426,12 @@ actor PromptCache {
+         let cached = entries.remove(at: index)
+         entries.insert(cached, at: 0)
+         enforceLimit()
+-        for (i, layer) in cache.enumerated() {
+-            var layer = layer
+-            layer.state = cached.states[i].map(detachedArray)
+-            // ArraysCache's metaState setter traps; it carries no metadata to restore.
+-            if !layer.recurrentPromptState { layer.metaState = cached.metaStates[i] }
+-        }
++        cached.restoreLayers(into: cache, length: min(length, cached.tokens.count))
+         if let checkpoint {
+-            // Recurrent layers jump back to the checkpoint; attention layers drop the
+-            // positions after it (`hybridResumePoint` checked they can).
+             for (i, state) in checkpoint.layers {
+                 var layer = cache[i]
+                 layer.state = state.map(detachedArray)
+             }
+-            for layer in cache where !layer.recurrentPromptState {
+-                layer.trim(cached.tokens.count - length)
+-            }
+         }
+         if length > cached.tokens.count, let reply = cached.reply {
+             guard reply.append(to: cache, count: length - cached.tokens.count) else {
+diff --git a/tests/SwiftLMTests/PromptCacheBlockTests.swift b/tests/SwiftLMTests/PromptCacheBlockTests.swift
+new file mode 100644
+index 0000000..11fbc62
+--- /dev/null
++++ b/tests/SwiftLMTests/PromptCacheBlockTests.swift
+@@ -0,0 +1,246 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class PromptCacheBlockTests: XCTestCase {
++    private let prefix = Array(0..<PromptCacheBlock.size)
++
++    private func attention(_ format: AttentionCacheFormat?, tokens: [Int] = [], scale: Float = 1) throws -> KVCache {
++        let layer: KVCache
++        if let format {
++            layer = try StoredAttentionCache.make(kvHeads: 1, headDim: 16, format: format)
++        } else {
++            layer = KVCacheSimple()
++        }
++        if !tokens.isEmpty {
++            let rows = MLXArray(tokens).asType(.float32).reshaped(1, 1, -1, 1)
++            let values = (rows + MLXArray.arange(16).asType(.float32) + Float(1)) * scale
++            _ = layer.update(keys: values, values: -values)
++        }
++        return layer
++    }
++
++    private func assertSameState(_ actual: KVCache, _ expected: KVCache) {
++        XCTAssertEqual(actual.offset, expected.offset)
++        XCTAssertEqual(actual.metaState, expected.metaState)
++        XCTAssertEqual(actual.state.count, expected.state.count)
++        for (value, reference) in zip(actual.state, expected.state) {
++            XCTAssertEqual(value.shape, reference.shape)
++            XCTAssertEqual(value.dtype, reference.dtype)
++            XCTAssertEqual(value.asData(access: .copy).data, reference.asData(access: .copy).data)
++        }
++    }
++
++    func testHybridAttentionSharesRowsButKeepsBranchCheckpointsAfterEviction() async throws {
++        let formats: [AttentionCacheFormat?] = [nil, .bf16, .int8, .nvfp4]
++        for format in formats {
++            let store = PromptCache(maxEntries: 2)
++            let history = MLXArray.ones([1, 3, 8], dtype: .float16)
++            let delta = MLXArray.ones([1, 2, 4, 4])
++            let recurrentBytes = history.nbytes + delta.nbytes
++            for branch in [1, 2] {
++                let tokens = prefix + [branch, 5]
++                let recurrent = MambaCache()
++                let end = delta * Float(branch)
++                recurrent.state = [history, end]
++                let checkpoint = RecurrentCheckpoint(position: tokens.count - 1, layers: [0: [-history, -end]])
++                let layer = try attention(format, tokens: tokens)
++                await store.save(tokens: tokens, cache: [recurrent, layer],
++                                 allowRecurrent: true, checkpoints: [checkpoint])
++            }
++            let shared = try await store.report()
++            let blockBytes = try attention(format, tokens: prefix).state.reduce(0) { $0 + $1.nbytes }
++            let entryBytes = (prefix.count + 2) * (blockBytes / prefix.count) + 2 * recurrentBytes
++            XCTAssertEqual(shared.entries, 2)
++            XCTAssertEqual(shared.sharedBlocks, 1)
++            XCTAssertEqual(shared.sharedBytes, blockBytes)
++            XCTAssertEqual(shared.retainedCheckpointBytes, 2 * recurrentBytes)
++            XCTAssertEqual(shared.retainedTensorBytes, 2 * entryBytes - blockBytes)
++
++            func check(_ branch: Int, checkpoint: Bool) async throws {
++                let tokens = prefix + [branch, 5]
++                let count = checkpoint ? tokens.count - 1 : tokens.count
++                let recurrent = MambaCache()
++                let layer = try attention(format)
++                let hit = await store.restoreExactPrefix(newTokens: tokens, limit: count, into: [recurrent, layer])
++                XCTAssertEqual(hit, count)
++                assertSameState(layer, try attention(format, tokens: Array(tokens.prefix(count))))
++                let expected = Float(checkpoint ? -branch : branch)
++                XCTAssertEqual(try XCTUnwrap(recurrent.state.last).max().item(Float.self), expected)
++            }
++            for branch in [1, 2] {
++                try await check(branch, checkpoint: false)
++                try await check(branch, checkpoint: true)
++            }
++            await store.evict(keepMostRecent: true)
++            let retained = try await store.report()
++            XCTAssertEqual(retained.entries, 1)
++            XCTAssertEqual(retained.sharedBlocks, 0)
++            XCTAssertEqual(retained.sharedBytes, 0)
++            XCTAssertEqual(retained.retainedTensorBytes, entryBytes)
++            try await check(2, checkpoint: true)
++            let miss = await store.restoreExactPrefix(
++                newTokens: prefix + [1, 5], limit: prefix.count + 2, into: [MambaCache(), try attention(format)])
++            XCTAssertNil(miss)
++        }
++    }
++
++    func testRecomputedRowsAndChangedInt8ScalesDoNotReplaceMatchingTokenIDs() async throws {
++        let formats: [AttentionCacheFormat?] = [nil, .int8]
++        for format in formats {
++            let store = PromptCache(maxEntries: 3)
++            func tokens(_ branch: Int) -> [Int] { prefix + Array(repeating: branch, count: 32) }
++            for branch in [1, 2, 3] {
++                // Scaling by two preserves the INT8 codes and changes the per-row scales.
++                let layer = try attention(format, tokens: tokens(branch), scale: branch == 2 ? 2 : 1)
++                await store.save(tokens: tokens(branch), cache: [layer])
++                let report = try await store.report()
++                XCTAssertEqual(report.sharedBlocks, branch == 3 ? 1 : 0)
++            }
++            for branch in [1, 2, 3] {
++                let target = try attention(format)
++                let hit = await store.restore(newTokens: tokens(branch), into: [target])
++                XCTAssertEqual(hit, tokens(branch).count)
++                assertSameState(target, try attention(format, tokens: tokens(branch), scale: branch == 2 ? 2 : 1))
++            }
++        }
++    }
++
++    private func disk(_ mode: RecurrentSnapshot) throws -> PromptCacheDisk {
++        let model = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: model) }
++        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
++            try Data("{}".utf8).write(to: model.appendingPathComponent(name))
++        }
++        return try PromptCacheDisk(
++            model: model, contextSize: nil, budget: 1_048_576,
++            execution: .init(recurrentSnapshot: mode, attentionFormat: .int8),
++            root: model.appendingPathComponent(mode.rawValue))
++    }
++
++    func testTwoSharedInt8BlocksRestoreTheFirstPrivateRowAfterDiskPromotionAndEviction() async throws {
++        let store = PromptCache(maxEntries: 2, disk: try disk(.exact))
++        let common = Array(0..<256)
++        let branches = [common + Array(256..<291), common + Array(291..<326)]
++        func packed(_ ids: [Int]) throws -> StoredAttentionCache {
++            let layer = try StoredAttentionCache.make(kvHeads: 1, headDim: 16, format: .int8)
++            // Encode each row in two columns. The peak of 127 fixes its scale exactly.
++            let codes = ids.flatMap { [127, $0 % 127, $0 / 127] + Array(1...13) }
++            let rows = MLXArray(ids.map { Float($0 + 1) / 1024 }, [1, 1, ids.count, 1])
++            let keys = MLXArray(codes).asType(.float32).reshaped(1, 1, -1, 16) * rows
++            _ = layer.update(keys: keys, values: -keys * Float(2))
++            return layer
++        }
++        for tokens in branches {
++            await store.save(tokens: tokens, cache: [try packed(tokens)])
++        }
++        await store.evict(keepMostRecent: false)
++        for tokens in branches {
++            let hit = await store.restore(newTokens: tokens, into: [try attention(.int8)])
++            XCTAssertEqual(hit, 291)
++        }
++        let promoted = try await store.report()
++        XCTAssertEqual(promoted.diskHits, 2)
++        XCTAssertEqual(promoted.sharedBlocks, 2)
++        XCTAssertEqual(promoted.sharedBytes, 256 * 2 * (16 + 4))
++
++        func check(_ tokens: [Int]) async throws {
++            let ids = Array(tokens.prefix(257))
++            let target = try StoredAttentionCache.make(kvHeads: 1, headDim: 16, format: .int8)
++            let hit = await store.restore(newTokens: ids, into: [target])
++            XCTAssertEqual(hit, 257)
++            let reference = try packed(ids)
++            assertSameState(target, reference)
++            let next = MLXArray.ones([1, 1, 1, 16]) / Float(64)
++            func step(_ layer: StoredAttentionCache) -> MLXArray {
++                layer.updateAndAttend(queries: next, keys: next, values: -next, scale: 0.25, mask: .none)
++            }
++            XCTAssertTrue(arrayEqual(step(target), step(reference)).item(Bool.self))
++            assertSameState(target, reference)
++        }
++        for tokens in branches { try await check(tokens) }
++        await store.evict(keepMostRecent: true)
++        try await check(branches[1])
++        let retained = try await store.report()
++        XCTAssertEqual(retained.diskHits, 2)
++        XCTAssertEqual(retained.entries, 1)
++        XCTAssertEqual(retained.sharedBlocks, 0)
++        XCTAssertEqual(retained.retainedTensorBytes, 291 * 2 * (16 + 4))
++    }
++
++    func testHybridDiskHitsShareRamAfterRestoringExactOrLossyRecurrentState() async throws {
++        for mode in [RecurrentSnapshot.exact, .int8] {
++            let store = PromptCache(maxEntries: 2, disk: try disk(mode))
++            for branch in [1, 2] {
++                let tokens = prefix + [branch]
++                let live = MambaCache()
++                let state = MLXArray([Float(branch), 0.25], [1, 1, 1, 2])
++                live.state = [MLXArray.ones([1, 1, 2]), state]
++                await store.save(tokens: tokens, cache: [live, try attention(.int8, tokens: tokens)],
++                                 allowRecurrent: true)
++            }
++            await store.evict(keepMostRecent: false)
++            for branch in [1, 2, 1] {
++                let tokens = prefix + [branch]
++                let live = MambaCache()
++                let target = try attention(.int8)
++                let hit = await store.restoreExactPrefix(newTokens: tokens, limit: tokens.count, into: [live, target])
++                XCTAssertEqual(hit, tokens.count)
++                assertSameState(target, try attention(.int8, tokens: tokens))
++                let restored = try XCTUnwrap(live.state.last).asArray(Float.self)
++                let scale = Float(branch) / 127
++                let rounded = (0.25 / scale).rounded() * scale
++                XCTAssertEqual(restored[0], Float(branch), accuracy: 1e-6)
++                XCTAssertEqual(restored[1], mode == .exact ? 0.25 : rounded, accuracy: 1e-6)
++            }
++            let report = try await store.report()
++            XCTAssertEqual(report.diskHits, 2)
++            XCTAssertEqual(report.sharedBlocks, 1)
++            XCTAssertEqual(report.sharedBytes, prefix.count * 2 * (16 + 4))
++        }
++    }
++
++    func testTurboCalibrationStaysPrivateAndPartialRestoreResizesBothPackedFormats() async throws {
++        let store = PromptCache(maxEntries: 2)
++        func layers(_ tokens: [Int], calibration: Float) -> [KVCache] {
++            let turbo = TurboQuantKVCache(bits: 3)
++            let codes = MLXArray.zeros([1, 1, tokens.count, 6], dtype: .uint32)
++            let norms = MLXArray(tokens).asType(.float32).reshaped(1, 1, -1) + Float(1)
++            turbo.state = [codes, norms, codes, norms, MLXArray.ones([64]) * calibration]
++            var metadata = turbo.metaState
++            metadata[5] = "64"
++            turbo.metaState = metadata
++            let boundary = QuantizedKVCache(groupSize: 64, bits: 8)
++            let rows = norms.expandedDimensions(axis: -1) + MLXArray.arange(64).asType(.float32)
++            _ = boundary.updateQuantized(keys: rows, values: -rows)
++            return [turbo, boundary]
++        }
++        for branch in [1, 2] {
++            let tokens = prefix + Array(repeating: branch, count: 32)
++            await store.save(tokens: tokens, cache: layers(tokens, calibration: Float(branch)))
++        }
++        let report = try await store.report()
++        XCTAssertEqual(report.sharedBlocks, 1)
++        let perToken = 2 * (6 * 4 + 4) + 2 * (64 + 4 + 4)
++        XCTAssertEqual(report.sharedBytes, prefix.count * perToken)
++        XCTAssertEqual(report.retainedTensorBytes, (prefix.count + 64) * perToken + 2 * 64 * 4)
++        let wrongSeed = await store.restore(
++            newTokens: prefix, into: [TurboQuantKVCache(bits: 3, seed: 43), QuantizedKVCache()])
++        XCTAssertNil(wrongSeed)
++        for branch in [1, 2] {
++            let tokens = prefix + [branch]
++            let target: [KVCache] = [TurboQuantKVCache(bits: 3), QuantizedKVCache(groupSize: 64, bits: 8)]
++            let hit = await store.restore(newTokens: tokens, into: target)
++            XCTAssertEqual(hit, tokens.count)
++            for (actual, expected) in zip(target, layers(tokens, calibration: Float(branch))) {
++                assertSameState(actual, expected)
++            }
++        }
++    }
++}
