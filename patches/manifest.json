@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "64a38d3cac9c11cc591f8cd3a4d28f278aa43eee",
+        "expected_tree": "ef71d5a876cb5fa7916c598b241d21346ed6cf1d",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "28ae1c8c0239aeef2b14e12bee8d7d36903e567b",
+      "expected_tree": "ef842077acdbfddf1c8e6ac65af463aba4e470b0",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -520,6 +520,11 @@
           "path": "mlx-swift-lm/0090-deepseek-v4-pro.patch",
           "sha256": "c2fef2fd565b44d3a6d31eed6faae9e76abb1b45252238d18f6af9e5acde7b4e",
           "expected_tree": "28ae1c8c0239aeef2b14e12bee8d7d36903e567b"
+        },
+        {
+          "path": "mlx-swift-lm/0091-chunked-cache-offsets.patch",
+          "sha256": "d4db67a0b5c0788100290332d52c7327a8854ed9bdbdad3e7809bce1e8fd4073",
+          "expected_tree": "ef842077acdbfddf1c8e6ac65af463aba4e470b0"
         }
       ],
       "profiles": []
