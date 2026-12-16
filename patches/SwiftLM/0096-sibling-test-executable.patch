@@ -1,0 +1,60 @@
+diff --git a/tests/SwiftBuddyTests/AudioTests.swift b/tests/SwiftBuddyTests/AudioTests.swift
+index bd64e074bdb2e04087a704ee02147f3ed1f1adfd..17cd48cc1147ff7032495a9eab2be54fa3068f4d 100644
+--- a/tests/SwiftBuddyTests/AudioTests.swift
++++ b/tests/SwiftBuddyTests/AudioTests.swift
+@@ -7,21 +7,11 @@ final class AudioTests: XCTestCase {
+         let process = Process()
+         
+-        let projectRoot = URL(fileURLWithPath: #file)
+-            .deletingLastPathComponent() // SwiftBuddyTests
+-            .deletingLastPathComponent() // Tests
+-            .deletingLastPathComponent() // SwiftLM
+-            
+-        let debugExecutableURL = projectRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/SwiftLM")
+-        let releaseExecutableURL = projectRoot.appendingPathComponent(".build/release/SwiftLM")
+-        
+-        let executableURL = FileManager.default.fileExists(atPath: debugExecutableURL.path) 
+-                            ? debugExecutableURL 
+-                            : releaseExecutableURL
+-        
+-        guard FileManager.default.fileExists(atPath: executableURL.path) else {
+-            XCTFail("Could not find SwiftLM executable at \(debugExecutableURL.path)")
++        let executableURL = Bundle(for: AudioTests.self).bundleURL
++            .deletingLastPathComponent()
++            .appendingPathComponent("SwiftLM")
++        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
++            XCTFail("Build the SwiftLM executable at \(executableURL.path).")
+             return
+         }
+-        
+         process.executableURL = executableURL
+         process.arguments = ["--model", "mlx-community/Qwen2-VL-2B-Instruct-4bit", "--audio"]
+diff --git a/tests/SwiftBuddyTests/VLMTests.swift b/tests/SwiftBuddyTests/VLMTests.swift
+index 0e4c82918d3357971405eb23690c38ae658293b6..5895fe169a2453d362d9bf2e51c6ed669fda579d 100644
+--- a/tests/SwiftBuddyTests/VLMTests.swift
++++ b/tests/SwiftBuddyTests/VLMTests.swift
+@@ -38,20 +38,11 @@ final class VLMTests: XCTestCase {
+     ) async throws -> String {
+         let process = Process()
+-        let projectRoot = URL(fileURLWithPath: #file)
++        let executableURL = Bundle(for: VLMTests.self).bundleURL
+             .deletingLastPathComponent()
+-            .deletingLastPathComponent()
+-            .deletingLastPathComponent()
+-
+-        let debugExecutableURL = projectRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/SwiftLM")
+-        let releaseExecutableURL = projectRoot.appendingPathComponent(".build/release/SwiftLM")
+-        let executableURL = FileManager.default.fileExists(atPath: debugExecutableURL.path)
+-            ? debugExecutableURL
+-            : releaseExecutableURL
+-
+-        guard FileManager.default.fileExists(atPath: executableURL.path) else {
+-            XCTFail("Could not find SwiftLM executable at \(debugExecutableURL.path)")
++            .appendingPathComponent("SwiftLM")
++        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
++            XCTFail("Build the SwiftLM executable at \(executableURL.path).")
+             return ""
+         }
+-
+         process.executableURL = executableURL
+         process.arguments = arguments

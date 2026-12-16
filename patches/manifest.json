@@ -604,12 +604,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "b62de63fe8962db6aa2414a384b4877e770452de",
+        "expected_tree": "5f668584205a01c370359fbeec3c0ca5808387db",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "adfaef19e2957eb88256040e2d10d1ac07fbd3ec",
+      "expected_tree": "2bef796c963e5eb494d7c3a65c05e115e6616193",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1085,6 +1085,11 @@
           "path": "SwiftLM/0095-finite-logprob-json.patch",
           "sha256": "998bbfda2a96f0314a0fd79abe03c905571efad5e1dd0cddfec4a689cd491e58",
           "expected_tree": "adfaef19e2957eb88256040e2d10d1ac07fbd3ec"
+        },
+        {
+          "path": "SwiftLM/0096-sibling-test-executable.patch",
+          "sha256": "f8260f4a45791ca96793f8699284af115883e17b48a637a2d59de839c0922414",
+          "expected_tree": "2bef796c963e5eb494d7c3a65c05e115e6616193"
         }
       ],
       "profiles": []
