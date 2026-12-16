@@ -59,12 +59,18 @@ extension ChatMemoryEstimate {
   ) throws -> ChatMemoryEstimate? {
     let head = try JSONDecoder().decode(Decision.self, from: decision)
     guard head.formatID == "d3-code-readout-v1" else { return nil }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    guard try decoder.decode(Discriminator.self, from: metadata).modelType == "qwen3_5",
+      try decoder.decode(Envelope.self, from: metadata).visionConfig != nil
+    else { throw EstimationError.invalid("Decision 3.0 requires a Qwen3.5 vision backbone.") }
     var target = try Model.read(metadata)
     guard target.modelType == "qwen3_5_text" || target.modelType == "qwen3_5",
       let maximum = target.maxPositionEmbeddings, maximum > 0,
       let intermediate = target.intermediateSize, intermediate > 0
     else { throw EstimationError.invalid("Check the Decision 3.0 text dimensions.") }
-    let length = min(contextLength ?? maximum, maximum)
+    let batchLimit = 1_048_576
+    let length = min(contextLength ?? maximum, maximum, batchLimit)
     let step = options?.prefillSize ?? Limits.defaultPrefill
     let slots = options?.parallel ?? 1
     guard length > 0, step > 0, slots > 0, modelBytes > 0 else {
@@ -86,9 +92,14 @@ extension ChatMemoryEstimate {
     let projection = try product(codes, target.hiddenSize, precision)
     let workspace = try DecisionWorkspace(
       target: target, bytes: bytes, intermediate: intermediate)
-    let work = try workspace.peak(tokens: active, window: Int64(step), layout: layout)
+    // D3 groups narrow FP32 heads into at least thirteen query rows on Metal.
+    let headWidth: Int64 = 32
+    let matrixRows: Int64 = 13
+    let minimum = bytes == Limits.floatBytes && target.dimension == headWidth ? matrixRows : 1
+    let work = try workspace.peak(tokens: active, window: max(minimum, Int64(step)), layout: layout)
     // SwiftLM serializes scoring across all requests for this model.
-    let prefill = try sum(projection, max(work, projection))
+    let scoring = try decisionPrefill(metadata: metadata, tokens: active, bytes: bytes, text: work)
+    let prefill = try sum(projection, max(scoring, projection))
     let total = try sum(modelBytes, cache, prefill)
     log.debug("decision.estimated bytes=\(total, privacy: .public)")
     return ChatMemoryEstimate(

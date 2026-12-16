@@ -1,0 +1,808 @@
+diff --git a/Sources/SwiftLM/D3Media.swift b/Sources/SwiftLM/D3Media.swift
+new file mode 100644
+index 0000000..ae4bbf4
+--- /dev/null
++++ b/Sources/SwiftLM/D3Media.swift
+@@ -0,0 +1,111 @@
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXVLM
++
++struct D3Media {
++    private let images: DecisionImages
++    private let video: D3Video
++    private let videoTokens: [[Int]]
++    private let imageID: Int
++    private let videoID: Int
++    private let limit: Int
++
++    init(
++        images urls: [String], videos: [String], context: ModelContext,
++        config: Qwen35Configuration, limit: Int
++    ) async throws {
++        self.limit = limit
++        imageID = config.imageTokenId
++        videoID = config.videoTokenId
++        do {
++            images = try DecisionImages(
++                urls, context: context, limit: limit,
++                processing: .init(minPixels: 65_536, maxPixels: 1_638_400))
++            video = try await D3Video(
++                videos, context: context, limit: limit - images.counts.reduce(0, +))
++        } catch is DecisionImages.ContextLimit {
++            throw DecisionScorer.D3ContextLimit()
++        }
++        guard !urls.isEmpty || !videos.isEmpty else {
++            videoTokens = []
++            return
++        }
++
++        let tokenizer = context.tokenizer
++        let markers = [
++            ("<|image_pad|>", config.imageTokenId), ("<|video_pad|>", config.videoTokenId),
++            ("<|vision_start|>", config.visionStartTokenId), ("<|vision_end|>", config.visionEndTokenId),
++        ]
++        guard config.imageTokenIndex == imageID, config.videoTokenIndex == videoID,
++              Set(markers.map(\.1)).count == markers.count,
++              markers.allSatisfy({ text, id in
++                  (0..<config.textConfiguration.vocabularySize).contains(id)
++                      && tokenizer.encode(text: text, addSpecialTokens: false) == [id]
++              }) else {
++            throw ScoringError("model", "The D3 media markers do not match the tokenizer.")
++        }
++
++        var replacements: [[Int]] = []
++        var remaining = limit - images.counts.reduce(0, +)
++        for clip in video.clips {
++            var ids: [Int] = []
++            for segment in clip {
++                try Task.checkCancellation()
++                let timestamp = String(format: "<%.1f seconds>", locale: Locale(identifier: "en_US_POSIX"), segment.time)
++                let timeIDs = tokenizer.encode(text: timestamp, addSpecialTokens: false)
++                guard !timeIDs.isEmpty, !timeIDs.contains(imageID), !timeIDs.contains(videoID) else {
++                    throw ScoringError("model", "The tokenizer cannot encode the D3 video timestamp.")
++                }
++                let length = timeIDs.count + 2 + segment.count
++                guard length <= remaining else { throw DecisionScorer.D3ContextLimit() }
++                remaining -= length
++                ids.append(contentsOf: timeIDs)
++                ids.append(config.visionStartTokenId)
++                ids.append(contentsOf: repeatElement(videoID, count: segment.count))
++                ids.append(config.visionEndTokenId)
++            }
++            replacements.append(ids)
++        }
++        videoTokens = replacements
++    }
++
++    func prompt(system: String, text: String, tokenizer: any Tokenizer) throws -> [Int] {
++        let hasMedia = !images.counts.isEmpty || !videoTokens.isEmpty
++        var user: MLXLMCommon.Message = ["role": "user", "content": text]
++        if hasMedia {
++            var parts = images.counts.map { _ in ["type": "image"] }
++            parts += videoTokens.map { _ in ["type": "video"] }
++            parts.append(["type": "text", "text": text])
++            user["content"] = parts
++        }
++        let ids = try tokenizer.applyChatTemplate(
++            messages: [["role": "system", "content": system], user],
++            tools: nil, additionalContext: ["enable_thinking": false])
++        guard hasMedia else { return ids }
++        let expected = Array(repeating: imageID, count: images.counts.count)
++            + Array(repeating: videoID, count: videoTokens.count)
++        guard ids.filter({ $0 == imageID || $0 == videoID }) == expected else {
++            throw ScoringError("state", "Use one placeholder per image or video, in input order.")
++        }
++        let visual = images.counts.reduce(0, +) + videoTokens.reduce(0) { $0 + $1.count }
++        guard ids.count - expected.count <= limit - visual else { throw DecisionScorer.D3ContextLimit() }
++        let expanded = try images.expand(ids, imageTokenID: imageID, limit: limit)
++        guard !videoTokens.isEmpty else { return expanded }
++        var tokens: [Int] = []
++        var clip = 0
++        for id in expanded {
++            if id == videoID {
++                tokens.append(contentsOf: videoTokens[clip])
++                clip += 1
++            } else {
++                tokens.append(id)
++            }
++        }
++        return tokens
++    }
++
++    func input(_ tokens: [Int]) -> LMInput {
++        LMInput(text: .init(tokens: MLXArray(tokens)), image: images.processed, video: video.processed)
++    }
++}
+diff --git a/Sources/SwiftLM/D3SystemOne.swift b/Sources/SwiftLM/D3SystemOne.swift
+index ee80bbd..7d61d78 100644
+--- a/Sources/SwiftLM/D3SystemOne.swift
++++ b/Sources/SwiftLM/D3SystemOne.swift
+@@ -81,7 +81,10 @@ extension DecisionScorer {
+         let options: [(key: String, text: String)]
+         let tokens: [Int]
+
+-        init(id: String, state: String, question: D3Question, codes: [String], tokenizer: any Tokenizer) throws {
++        init(
++            id: String, state: String, question: D3Question, codes: [String], tokenizer: any Tokenizer,
++            media: D3Media
++        ) throws {
+             self.id = id
+             kind = question.type
+             options = try question.options()
+@@ -98,12 +101,7 @@ extension DecisionScorer {
+             ]
+             for (code, option) in zip(codes, options) { lines.append("\(code): \(option.text)") }
+             lines += ["", "Reply with only the code of the best option."]
+-            tokens = try tokenizer.applyChatTemplate(
+-                messages: [
+-                    ["role": "system", "content": system],
+-                    ["role": "user", "content": lines.joined(separator: "\n")],
+-                ],
+-                tools: nil, additionalContext: ["enable_thinking": false])
++            tokens = try media.prompt(system: system, text: lines.joined(separator: "\n"), tokenizer: tokenizer)
+         }
+
+         func answer(_ probabilities: [Double]) throws -> JSONValue {
+@@ -141,20 +139,22 @@ extension DecisionScorer {
+         guard !request.model.isEmpty, (1...64).contains(request.questions.count) else {
+             throw ScoringError("questions", "Provide a model and 1 to 64 D3 questions.")
+         }
+-        guard request.images?.isEmpty != false, request.videos?.isEmpty != false else {
+-            throw ScoringError("state", "This D3 route accepts text only.")
+-        }
++        try Task.checkCancellation()
+         return try await container.perform { context in
+             guard let model = context.model as? MLXVLM.Qwen35 else {
+                 throw ScoringError("model", "D3 requires the Qwen3.5 vision backbone.")
+             }
+-            let maximum = min(limit ?? Int.max, model.config.textConfiguration.maxPositionEmbeddings)
++            let maximum = min(limit ?? Int.max, model.config.textConfiguration.maxPositionEmbeddings, 1_048_576)
++            let media = try await D3Media(
++                images: request.images ?? [], videos: request.videos ?? [],
++                context: context, config: model.config, limit: maximum)
+             var prompts: [D3Prompt] = []
+             var count = 0
+             for (id, question) in request.questions.sorted(by: { $0.key < $1.key }) {
+                 try Task.checkCancellation()
+                 let prompt = try D3Prompt(
+-                    id: id, state: request.state, question: question, codes: readout.codes, tokenizer: context.tokenizer)
++                    id: id, state: request.state, question: question, codes: readout.codes,
++                    tokenizer: context.tokenizer, media: media)
+                 count += prompt.tokens.count
+                 guard prompt.tokens.count <= maximum, count <= 1_048_576 else { throw D3ContextLimit() }
+                 prompts.append(prompt)
+@@ -162,7 +162,7 @@ extension DecisionScorer {
+             var answers: Fields = [:]
+             for prompt in prompts {
+                 let probabilities = try readout.probabilities(
+-                    input: LMInput(tokens: MLXArray(prompt.tokens)), optionCount: prompt.options.count,
++                    input: media.input(prompt.tokens), optionCount: prompt.options.count,
+                     model: model, limit: maximum, prefill: .init(stepSize: prefillSize))
+                 answers[prompt.id] = try prompt.answer(probabilities)
+             }
+diff --git a/Sources/SwiftLM/D3Video.swift b/Sources/SwiftLM/D3Video.swift
+new file mode 100644
+index 0000000..7693c7c
+--- /dev/null
++++ b/Sources/SwiftLM/D3Video.swift
+@@ -0,0 +1,150 @@
++import AVFoundation
++import CoreImage
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXVLM
++import OSLog
++
++/// Qwen3.5 needs one grid per timestamp, since the intervening text splits the video tokens.
++struct D3Video {
++    struct Segment {
++        let time: Double
++        let count: Int
++    }
++
++    let processed: LMInput.ProcessedVideo?
++    let clips: [[Segment]]
++    private static let maximumSourcePixels = 8_294_400
++    private static let maximumSeconds = 300.0
++    private static let maximumTokens = 16_384
++
++    init(_ urls: [String], context: ModelContext, limit: Int) async throws {
++        guard !urls.isEmpty else {
++            processed = nil
++            clips = []
++            return
++        }
++        guard urls.count <= limit else { throw DecisionImages.ContextLimit() }
++        var layouts: [[Segment]] = []
++        var pixels: [MLXArray] = []
++        var grids: [THW] = []
++        var tokens = 0
++        for url in urls {
++            var layout: [Segment] = []
++            do {
++                try await Self.sample(url) { pair, time, frameCount in
++                    let processing = UserInput.Processing(
++                        minPixels: (4096 + frameCount - 1) / frameCount, maxPixels: 200_704)
++                    let patch = try DecisionImages.patches(
++                        pair, context: context, processing: processing, field: "videos",
++                        remaining: limit - tokens, remainingVideoTokens: Self.maximumTokens - tokens)
++                    tokens += patch.count
++                    layout.append(Segment(time: time, count: patch.count))
++                    pixels.append(patch.pixels)
++                    grids.append(patch.grid)
++                }
++            } catch let error as ScoringError { throw error }
++            catch let error as DecisionImages.ContextLimit { throw error }
++            catch {
++                try Task.checkCancellation()
++                throw ScoringError("videos", "Provide a complete video that AVFoundation can decode.")
++            }
++            layouts.append(layout)
++        }
++        processed = .init(pixels: concatenated(pixels), frames: grids)
++        clips = layouts
++    }
++
++    static func sampleIndices(total: Int, fps: Double) throws -> [Int] {
++        guard total > 0, fps.isFinite, (0.1...1000).contains(fps),
++              Double(total) / fps <= maximumSeconds else {
++            throw ScoringError("videos", "Provide a video of at most 300 seconds with valid frame timing.")
++        }
++        let count = min(total, 32, max(4, Int(Double(total) / fps * 2)))
++        let spacing = Double(total - 1) / Double(max(1, count - 1))
++        var indices = (0..<count).map { Int((Double($0) * spacing).rounded(.toNearestOrEven)) }
++        if !indices.count.isMultiple(of: 2) { indices.append(total - 1) }
++        return indices
++    }
++
++    /// Read compressed sample times before decoding pixels. Decode only the chosen frame pairs.
++    private static func times(_ asset: AVAsset, track: AVAssetTrack) throws -> [CMTime] {
++        let reader = try AVAssetReader(asset: asset)
++        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
++        output.alwaysCopiesSampleData = false
++        guard reader.canAdd(output) else { throw ScoringError("videos", "Cannot read the video track.") }
++        reader.add(output)
++        guard reader.startReading() else { throw ScoringError("videos", "Cannot start the video decoder.") }
++        defer { reader.cancelReading() }
++        var timestamps: [CMTime] = []
++        while let sample = output.copyNextSampleBuffer() {
++            try Task.checkCancellation()
++            // AVAssetReader emits empty buffers at the track boundaries.
++            guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
++            let time = CMSampleBufferGetPresentationTimeStamp(sample)
++            guard time.isNumeric, timestamps.count < 300_000 else {
++                throw ScoringError("videos", "Invalid video timing or too many source frames.")
++            }
++            timestamps.append(time)
++        }
++        guard reader.status == .completed, !timestamps.isEmpty else {
++            throw ScoringError("videos", "Cannot read all video samples.")
++        }
++        return timestamps.sorted { CMTimeCompare($0, $1) < 0 }
++    }
++
++    private static func sample(
++        _ url: String, consume: ([CIImage], Double, Int) throws -> Void
++    ) async throws {
++        let data = try DecisionMediaData.decode(url, kind: "video", maximumBytes: 200 * 1024 * 1024)
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(
++            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
++        defer {
++            do { try FileManager.default.removeItem(at: directory) }
++            catch { Logger().error("D3 video cleanup failed: \(error.localizedDescription, privacy: .private)") }
++        }
++        let file = directory.appendingPathComponent("clip.mov")
++        try data.write(to: file, options: .withoutOverwriting)
++        let asset = AVURLAsset(url: file, options: [
++            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
++        ])
++        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
++            throw ScoringError("videos", "Provide a video track.")
++        }
++        let size = try await track.load(.naturalSize)
++        let duration = try await asset.load(.duration).seconds
++        guard size.width > 0, size.height > 0, size.width * size.height <= CGFloat(maximumSourcePixels),
++              duration.isFinite, duration > 0, duration <= maximumSeconds else {
++            throw ScoringError("videos", "Use at most 8,294,400 pixels per frame and 300 seconds per video.")
++        }
++        let timestamps = try times(asset, track: track)
++        let nominal = Double(try await track.load(.nominalFrameRate))
++        let fps = (0.1...1000).contains(nominal) ? nominal : 24.0
++        let indices = try sampleIndices(total: timestamps.count, fps: fps)
++        let generator = AVAssetImageGenerator(asset: asset)
++        generator.appliesPreferredTrackTransform = true
++        generator.requestedTimeToleranceBefore = .zero
++        generator.requestedTimeToleranceAfter = .zero
++        var frameSize: CGSize?
++        for start in stride(from: 0, to: indices.count, by: 2) {
++            var pair: [CIImage] = []
++            for index in indices[start...start + 1] {
++                try Task.checkCancellation()
++                let sample = try await generator.image(at: timestamps[index])
++                let image = CIImage(cgImage: sample.image)
++                let extent = image.extent.size
++                guard extent.width * extent.height <= CGFloat(maximumSourcePixels),
++                      frameSize == nil || frameSize == extent else {
++                    throw ScoringError("videos", "Use a single frame size within the video resolution limit.")
++                }
++                frameSize = extent
++                pair.append(image)
++            }
++            let first = Double(indices[start]) / fps
++            let last = Double(indices[start + 1]) / fps
++            try consume(pair, (first + last) / 2, indices.count)
++        }
++    }
++}
+diff --git a/Sources/SwiftLM/DecisionImages.swift b/Sources/SwiftLM/DecisionImages.swift
+new file mode 100644
+index 0000000..8b1b50d
+--- /dev/null
++++ b/Sources/SwiftLM/DecisionImages.swift
+@@ -0,0 +1,124 @@
++import CoreImage
++import Foundation
++import ImageIO
++import MLX
++import MLXLMCommon
++import MLXVLM
++
++/// The decision endpoints accept inline media only. Never resolve a user-supplied path or URL.
++enum DecisionMediaData {
++    static func decode(_ url: String, kind: String, maximumBytes: Int) throws -> Data {
++        try Task.checkCancellation()
++        let parts = url.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
++        guard parts.count == 2, parts[0].hasPrefix("data:\(kind)/"),
++              parts[0].hasSuffix(";base64"), parts[0].count > "data:\(kind)/;base64".count,
++              parts[1].utf8.count <= ((maximumBytes + 2) / 3) * 4,
++              let data = Data(base64Encoded: String(parts[1])), !data.isEmpty,
++              data.count <= maximumBytes else {
++            throw ScoringError("\(kind)s", "Provide a base64 \(kind) data URL within the upload limit.")
++        }
++        return data
++    }
++}
++
++struct DecisionImages {
++    struct ContextLimit: Error {}
++
++    let processed: LMInput.ProcessedImage?
++    let counts: [Int]
++
++    init(_ urls: [String], context: ModelContext, limit: Int,
++         processing: UserInput.Processing? = nil) throws {
++        guard !urls.isEmpty else {
++            processed = nil
++            counts = []
++            return
++        }
++        guard urls.count <= limit else { throw ContextLimit() }
++        var pixels: [MLXArray] = []
++        var grids: [THW] = []
++        var lengths: [Int] = []
++        var remaining = limit
++        for url in urls {
++            let data = try DecisionMediaData.decode(url, kind: "image", maximumBytes: 50 * 1024 * 1024)
++            let options: [CFString: Any] = [
++                kCGImageSourceCreateThumbnailFromImageAlways: true,
++                kCGImageSourceCreateThumbnailWithTransform: true,
++                kCGImageSourceThumbnailMaxPixelSize: 2048,
++            ]
++            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
++                  CGImageSourceGetStatus(source) == .statusComplete,
++                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
++            else { throw ScoringError("images", "Provide a complete image.") }
++            let patch = try Self.patches(
++                [CIImage(cgImage: image)], context: context, processing: processing,
++                field: "images", remaining: remaining)
++            remaining -= patch.count
++            pixels.append(patch.pixels)
++            grids.append(patch.grid)
++            lengths.append(patch.count)
++        }
++        processed = .init(pixels: concatenated(pixels), frames: grids)
++        counts = lengths
++    }
++
++    static func patches(
++        _ frames: [CIImage], context: ModelContext, processing: UserInput.Processing?,
++        field: String, remaining: Int, remainingVideoTokens: Int? = nil,
++        materialize: (Qwen3VLProcessor.DecisionMediaPlan) throws -> (MLXArray, THW) = { try $0.materialize() }
++    ) throws -> (pixels: MLXArray, grid: THW, count: Int) {
++        try Task.checkCancellation()
++        guard let model = context.model as? MLXVLM.Qwen35,
++              let processor = context.processor as? Qwen3VLProcessor else {
++            throw ScoringError(field, "Load a Qwen3.5 vision model with its image processor.")
++        }
++        let vision = model.config.visionConfiguration
++        let merge = vision.spatialMergeSize
++        let patch = vision.patchSize
++        guard merge > 0, patch > 0, vision.temporalPatchSize == 2,
++              vision.inChannels == 3 else {
++            throw ScoringError(field, "Check the Qwen3.5 vision geometry.")
++        }
++        func prepare<T>(_ operation: () throws -> T) throws -> T {
++            do {
++                try Task.checkCancellation()
++                return try operation()
++            } catch {
++                try Task.checkCancellation()
++                throw ScoringError(field, "Cannot prepare the supplied media. \(error.localizedDescription)")
++            }
++        }
++        let plan = try prepare { try processor.decisionMediaPlan(images: frames, processing: processing) }
++        if let remainingVideoTokens, plan.tokenCount > remainingVideoTokens {
++            throw ScoringError("videos", "Use at most 16,384 video tokens per request.")
++        }
++        guard plan.tokenCount <= remaining else { throw ContextLimit() }
++        let (pixels, grid) = try prepare { try materialize(plan) }
++        guard grid.t == 1, grid.h > 0, grid.w > 0, grid.h % merge == 0, grid.w % merge == 0,
++              grid.h / merge * (grid.w / merge) == plan.tokenCount,
++              pixels.shape == [grid.product, vision.inChannels * vision.temporalPatchSize * patch * patch]
++        else { throw ScoringError(field, "The processor and model disagree on patch dimensions.") }
++        try Task.checkCancellation()
++        return (pixels, grid, plan.tokenCount)
++    }
++
++    func expand(_ tokens: [Int], imageTokenID: Int, limit: Int) throws -> [Int] {
++        guard tokens.count <= limit else { throw ContextLimit() }
++        guard !counts.isEmpty else { return tokens }
++        guard tokens.count(where: { $0 == imageTokenID }) == counts.count else {
++            throw ScoringError("images", "Use exactly one placeholder per supplied image.")
++        }
++        guard counts.reduce(0, +) <= limit - tokens.count + counts.count else { throw ContextLimit() }
++        var expanded: [Int] = []
++        var index = 0
++        for token in tokens {
++            if token == imageTokenID {
++                expanded.append(contentsOf: repeatElement(token, count: counts[index]))
++                index += 1
++            } else {
++                expanded.append(token)
++            }
++        }
++        return expanded
++    }
++}
+diff --git a/Sources/SwiftLM/ScoringRoutes.swift b/Sources/SwiftLM/ScoringRoutes.swift
+index 02613d0..8e77828 100644
+--- a/Sources/SwiftLM/ScoringRoutes.swift
++++ b/Sources/SwiftLM/ScoringRoutes.swift
+@@ -114,18 +114,14 @@ struct ScoringRoutes {
+             }
+             try config.experts?.throwIfFailed()
+             return Response(status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(bytes: body)))
++        } catch is DecisionImages.ContextLimit {
++            return try contextLimit("The images exceed the decision context limit.", headers: headers)
+         } catch is DecisionScorer.ClefContextLimit {
+-            let detail = ["detail": "The Clef question schema exceeds the context limit."]
+-            return Response(status: .contentTooLarge, headers: headers,
+-                            body: .init(byteBuffer: ByteBuffer(bytes: try JSONEncoder().encode(detail))))
++            return try contextLimit("The Clef question schema exceeds the context limit.", headers: headers)
+         } catch is OpenJevReadout.ContextLimit {
+-            let detail = ["detail": "The OpenJev prompts exceed the context or batch token limit."]
+-            return Response(status: .contentTooLarge, headers: headers,
+-                            body: .init(byteBuffer: ByteBuffer(bytes: try JSONEncoder().encode(detail))))
++            return try contextLimit("The OpenJev prompts exceed the context or batch token limit.", headers: headers)
+         } catch is DecisionScorer.D3ContextLimit {
+-            let detail = ["detail": "The D3 prompts exceed the context or batch token limit."]
+-            return Response(status: .contentTooLarge, headers: headers,
+-                            body: .init(byteBuffer: ByteBuffer(bytes: try JSONEncoder().encode(detail))))
++            return try contextLimit("The D3 prompts exceed the context or batch token limit.", headers: headers)
+         } catch let error as DecodingError {
+             if !systemOne { return invalidRequestResponse(error) }
+             return try invalid(ScoringError("body", "Invalid System One request."), systemOne: true)
+@@ -139,6 +135,11 @@ struct ScoringRoutes {
+         }
+     }
+
++    private func contextLimit(_ message: String, headers: HTTPFields) throws -> Response {
++        let data = try JSONEncoder().encode(["detail": message])
++        return Response(status: .contentTooLarge, headers: headers, body: .init(byteBuffer: ByteBuffer(bytes: data)))
++    }
++
+     private func invalid(_ error: ScoringError, systemOne: Bool) throws -> Response {
+         let body: [String: JSONValue]
+         if systemOne {
+diff --git a/tests/SwiftLMTests/D3MediaFixture.swift b/tests/SwiftLMTests/D3MediaFixture.swift
+new file mode 100644
+index 0000000..a58a1ac
+--- /dev/null
++++ b/tests/SwiftLMTests/D3MediaFixture.swift
+@@ -0,0 +1,94 @@
++import AVFoundation
++import CoreImage
++import Foundation
++import MLXLMCommon
++import MLXVLM
++import XCTest
++
++enum D3MediaFixture {
++    static func processor(_ tokenizer: any Tokenizer) throws -> Qwen3VLProcessor {
++        let data = Data("""
++            {"image_processor_type":"Qwen2VLImageProcessorFast","patch_size":16,
++             "merge_size":2,"temporal_patch_size":2,"image_mean":[0.5,0.5,0.5],
++             "image_std":[0.5,0.5,0.5]}
++            """.utf8)
++        return try Qwen3VLProcessor(
++            JSONDecoder().decode(Qwen3VLProcessorConfiguration.self, from: data), tokenizer: tokenizer)
++    }
++
++    static func square(_ white: Bool, side: Int) -> CIImage {
++        CIImage(color: white ? CIColor.white : CIColor.black)
++            .cropped(to: CGRect(x: 0, y: 0, width: side, height: side))
++    }
++
++    static func png(_ white: Bool) throws -> String {
++        let pixels = square(white, side: 256)
++        let data = try XCTUnwrap(CIContext().pngRepresentation(
++            of: pixels, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
++        return "data:image/png;base64," + data.base64EncodedString()
++    }
++
++    // AVFoundation can pause the input between frames. Only the writer queue
++    // accesses the frame index and adaptor until the continuation resumes.
++    private final class Frames: @unchecked Sendable {
++        let adaptor: AVAssetWriterInputPixelBufferAdaptor
++        let frame: CVPixelBuffer
++        var index = 0
++        var finished = false
++
++        init(_ adaptor: AVAssetWriterInputPixelBufferAdaptor, frame: CVPixelBuffer) {
++            self.adaptor = adaptor
++            self.frame = frame
++        }
++
++        func append() async throws {
++            let queue = DispatchQueue(label: "D3MediaFixture.writer")
++            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
++                adaptor.assetWriterInput.requestMediaDataWhenReady(on: queue) { [self] in
++                    guard !finished else { return }
++                    let input = adaptor.assetWriterInput
++                    while input.isReadyForMoreMediaData && index < 4 {
++                        let time = CMTime(value: Int64(index), timescale: 4)
++                        guard adaptor.append(frame, withPresentationTime: time) else {
++                            finished = true
++                            input.markAsFinished()
++                            done.resume(throwing: CocoaError(.fileWriteUnknown))
++                            return
++                        }
++                        index += 1
++                    }
++                    if index == 4 {
++                        finished = true
++                        input.markAsFinished()
++                        done.resume()
++                    }
++                }
++            }
++        }
++    }
++
++    static func movie(_ white: Bool, in directory: URL) async throws -> String {
++        let url = directory.appendingPathComponent("\(UUID().uuidString).mov")
++        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
++        let track = AVAssetWriterInput(mediaType: .video, outputSettings: [
++            AVVideoCodecKey: AVVideoCodecType.jpeg, AVVideoWidthKey: 64, AVVideoHeightKey: 64
++        ])
++        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: track, sourcePixelBufferAttributes: [
++            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
++            kCVPixelBufferWidthKey as String: 64, kCVPixelBufferHeightKey as String: 64,
++        ])
++        writer.add(track)
++        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
++        writer.startSession(atSourceTime: .zero)
++        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
++        var buffer: CVPixelBuffer?
++        XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer), kCVReturnSuccess)
++        let frame = try XCTUnwrap(buffer)
++        CIContext().render(square(white, side: 64), to: frame)
++        try await Frames(adaptor, frame: frame).append()
++        writer.endSession(atSourceTime: CMTime(value: 1, timescale: 1))
++        await writer.finishWriting()
++        guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
++        return try "data:video/quicktime;base64," + Data(contentsOf: url).base64EncodedString()
++    }
++}
+diff --git a/tests/SwiftLMTests/D3ReadoutTests.swift b/tests/SwiftLMTests/D3ReadoutTests.swift
+index 936723d..34d83ae 100644
+--- a/tests/SwiftLMTests/D3ReadoutTests.swift
++++ b/tests/SwiftLMTests/D3ReadoutTests.swift
+@@ -35,6 +35,8 @@ final class D3ReadoutTests: XCTestCase {
+         }
+
+         func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            let markers = ["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"]
++            if let marker = markers.firstIndex(of: text) { return [500 + marker] }
+             if text == prefix { return [1] }
+             if text == prefix + "B" { return [2] }
+             if text.hasPrefix(prefix) {
+@@ -76,8 +78,24 @@ final class D3ReadoutTests: XCTestCase {
+                     standard + "A: No / false\nD: Yes / true" + suffix,
+                 ]
+                 guard messages[0]["role"] as? String == "system", messages[0]["content"] as? String == system,
+-                      messages[1]["role"] as? String == "user", let text = messages[1]["content"] as? String,
+-                      valid.contains(text), additionalContext?["enable_thinking"] as? Bool == false else {
++                      messages[1]["role"] as? String == "user",
++                      additionalContext?["enable_thinking"] as? Bool == false else {
++                    throw TokenizerError.missingChatTemplate
++                }
++                if let parts = messages[1]["content"] as? [[String: String]],
++                   let tail = parts.last, tail["type"] == "text", let text = tail["text"] {
++                    var ids = [4]
++                    for part in parts.dropLast() {
++                        switch part["type"] {
++                        case "image": ids += [502, 500, 503]
++                        case "video": ids += [502, 501, 503]
++                        default: throw TokenizerError.missingChatTemplate
++                        }
++                    }
++                    if text.contains("<|image_pad|>") { ids.append(500) }
++                    return ids + [5, 6]
++                }
++                guard let text = messages[1]["content"] as? String, valid.contains(text) else {
+                     throw TokenizerError.missingChatTemplate
+                 }
+                 return [4, 5, 6]
+@@ -253,6 +271,157 @@ final class D3ReadoutTests: XCTestCase {
+         }
+     }
+
++    func testDecisionMediaChecksRemainingTokensBeforeRendering() throws {
++        let checkpoint = try fixture()
++        let context = ModelContext(
++            configuration: .init(directory: checkpoint.directory), model: checkpoint.model,
++            processor: try D3MediaFixture.processor(checkpoint.tokenizer), tokenizer: checkpoint.tokenizer)
++        var renders = 0
++        func render(_ plan: Qwen3VLProcessor.DecisionMediaPlan) throws -> (MLXArray, THW) {
++            renders += 1
++            return try plan.materialize()
++        }
++        let tiny = D3MediaFixture.square(false, side: 16)
++        let image = D3MediaFixture.square(true, side: 256)
++        let budget = UserInput.Processing(minPixels: 65_536, maxPixels: 1_638_400)
++        for (source, processing) in [(tiny, Optional(budget)), (image, nil)] {
++            XCTAssertThrowsError(try DecisionImages.patches(
++                [source], context: context, processing: processing, field: "images",
++                remaining: 63, materialize: render)
++            ) { XCTAssertTrue($0 is DecisionImages.ContextLimit) }
++        }
++        let pair = Array(repeating: D3MediaFixture.square(true, side: 64), count: 2)
++        let video = UserInput.Processing(minPixels: 1024, maxPixels: 200_704)
++        XCTAssertThrowsError(try DecisionImages.patches(
++            pair, context: context, processing: video, field: "videos",
++            remaining: 3, remainingVideoTokens: 4, materialize: render)
++        ) { XCTAssertTrue($0 is DecisionImages.ContextLimit) }
++        XCTAssertThrowsError(try DecisionImages.patches(
++            pair, context: context, processing: video, field: "videos",
++            remaining: 4, remainingVideoTokens: 3, materialize: render)
++        ) { XCTAssertEqual(($0 as? ScoringError)?.field, "videos") }
++        XCTAssertEqual(renders, 0)
++        let first = try DecisionImages.patches(
++            [tiny], context: context, processing: budget, field: "images",
++            remaining: 64, materialize: render)
++        let second = try DecisionImages.patches(
++            pair, context: context, processing: video, field: "videos",
++            remaining: 4, remainingVideoTokens: 4, materialize: render)
++        XCTAssertEqual(first.count, 64)
++        XCTAssertEqual(second.count, 4)
++        XCTAssertEqual(renders, 2)
++    }
++
++    func testDecisionImagesDeductEachRoundedGridFromTheLimit() throws {
++        let checkpoint = try fixture()
++        let context = ModelContext(
++            configuration: .init(directory: checkpoint.directory), model: checkpoint.model,
++            processor: try D3MediaFixture.processor(checkpoint.tokenizer), tokenizer: checkpoint.tokenizer)
++        let urls = try [D3MediaFixture.png(false), D3MediaFixture.png(true)]
++        let images = try DecisionImages(urls, context: context, limit: 128)
++        XCTAssertEqual(images.counts, [64, 64])
++        XCTAssertThrowsError(try DecisionImages(urls, context: context, limit: 127)) {
++            XCTAssertTrue($0 is DecisionImages.ContextLimit)
++        }
++    }
++
++    func testD3ImageScoresFollowPixelsAndExpandedContext() async throws {
++        let urls = try [D3MediaFixture.png(false), D3MediaFixture.png(true)]
++        let tokens = [4, 502] + Array(repeating: 500, count: 64) + [503, 5, 6]
++        try await checkMedia(urls, field: "images", tokens: tokens)
++    }
++
++    func testD3VideoScoresUseTimestampedFramePairs() async throws {
++        XCTAssertEqual(try D3Video.sampleIndices(total: 3, fps: 2), [0, 1, 2, 2])
++        XCTAssertEqual(try D3Video.sampleIndices(total: 8, fps: 4), [0, 2, 5, 7])
++        XCTAssertEqual(try D3Video.sampleIndices(total: 600, fps: 24).count, 32)
++        XCTAssertThrowsError(try D3Video.sampleIndices(total: 602, fps: 2))
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        let black = try await D3MediaFixture.movie(false, in: directory)
++        let white = try await D3MediaFixture.movie(true, in: directory)
++        var tokens = [4, 502]
++        for time in ["0.1", "0.6"] {
++            tokens += "<\(time) seconds>".utf8.map(Int.init)
++            tokens += [502, 501, 501, 501, 501, 503]
++        }
++        tokens += [503, 5, 6]
++        try await checkMedia([black, white], field: "videos", tokens: tokens)
++    }
++
++    private func checkMedia(_ urls: [String], field: String, tokens: [Int]) async throws {
++        struct Result: Decodable {
++            struct Answer: Decodable { let noul: Double }
++            let answers: [String: Answer]
++            let usage: [String: Int]
++        }
++        let checkpoint = try fixture()
++        let processor = try D3MediaFixture.processor(checkpoint.tokenizer)
++        let context = ModelContext(
++            configuration: .init(directory: checkpoint.directory), model: checkpoint.model,
++            processor: processor, tokenizer: checkpoint.tokenizer)
++        // Compute the reference with explicit marker IDs and the model's ordinary causal cache.
++        var rows: [[Float]] = []
++        for (index, url) in urls.enumerated() {
++            var input = LMInput(tokens: MLXArray(tokens))
++            if field == "images" {
++                let square = D3MediaFixture.square(index == 1, side: 256)
++                let (pixels, grid) = try processor.preprocess(images: [square], processing: nil)
++                input = LMInput(text: input.text, image: .init(pixels: pixels, frames: [grid]))
++            } else {
++                let clip = try await D3Video([url], context: context, limit: tokens.count)
++                XCTAssertEqual(clip.processed?.frames?.map(\.t), [1, 1])
++                input = LMInput(text: input.text, video: clip.processed)
++            }
++            var state = LMOutput.State()
++            state[mtpEmitFlagKey] = true
++            let result = try checkpoint.model.prepare(
++                input, cache: checkpoint.model.newCache(parameters: nil), state: state,
++                prefill: .init(stepSize: tokens.count, chunking: .unchunked))
++            guard case .logits(let output) = result else { return XCTFail("Missing D3 hidden states.") }
++            let hidden = try XCTUnwrap(output.state?[mtpLastHiddenStatesKey])
++            rows.append(hidden[0, -1].asType(.float32).asArray(Float.self))
++        }
++        let delta = zip(rows[0], rows[1]).map { abs($0.0 - $0.1) }
++        let column = try XCTUnwrap(delta.indices.max { delta[$0] < delta[$1] })
++        XCTAssertGreaterThan(delta[column], 0.001)
++        var weights = [Float](repeating: 0, count: 255 * 64)
++        weights[64 + column] = 2
++        try checkpoint.weights(MLXArray(weights, [255, 64]))
++        try checkpoint.metadata()
++        let head = try XCTUnwrap(checkpoint.load())
++        let container = ModelContainer(context: context)
++        func score(_ url: String, limit: Int, state: String = "ticket") async throws -> Result {
++            let body = Data("""
++                {"model":"tiny","state":"\(state)","questions":{"valid":{"type":"noul"}},"\(field)":["\(url)"]}
++                """.utf8)
++            let scorer = DecisionScorer(modelID: "tiny", limit: limit, prefillSize: tokens.count)
++            let output = try await scorer.d3Answers(body, container: container, readout: head)
++            return try JSONDecoder().decode(Result.self, from: output)
++        }
++        for (index, url) in urls.enumerated() {
++            let result = try await score(url, limit: tokens.count)
++            let value = try XCTUnwrap(result.answers["valid"]?.noul)
++            XCTAssertEqual(value, 1 / (1 + exp(-Double(rows[index][column]))), accuracy: 0.0001)
++            XCTAssertEqual(result.usage, ["input_tokens": tokens.count, "output_tokens": 0])
++        }
++        do {
++            _ = try await score(urls[0], limit: tokens.count - 1)
++            XCTFail("D3 accepted an expanded prompt over the context limit.")
++        } catch is DecisionScorer.D3ContextLimit {}
++        for invalid in ["file:///clip.mov", "https://localhost/media", "data:video/mp4;base64,AA=="] {
++            do {
++                _ = try await score(invalid, limit: tokens.count)
++                XCTFail("D3 accepted an invalid media source.")
++            } catch let error as ScoringError { XCTAssertEqual(error.field, field) }
++        }
++        do {
++            _ = try await score(urls[0], limit: 512, state: "<|image_pad|>")
++            XCTFail("D3 accepted a literal image placeholder.")
++        } catch let error as ScoringError { XCTAssertEqual(error.field, "state") }
++    }
++
+     /// Compare unmasked attention with an independent explicit mask allowing every key.
+     private final class AllVisible: BaseKVCache {
+         override func makeMask(

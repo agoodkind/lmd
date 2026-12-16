@@ -75,6 +75,51 @@ final class DecisionHeadMemoryTests: XCTestCase {
     expect(other == nil) == true
   }
 
+  func testDecisionModelsReservePixelsAndMergedRowsBeforeScoring() throws {
+    let vision = """
+      {"vision_config":{"patch_size":16,"spatial_merge_size":2,"temporal_patch_size":2,
+        "hidden_size":32,"intermediate_size":64,"num_heads":2,"out_hidden_size":64},
+      """
+    let text = metadata(maximum: 4_096)
+    let media = Data(vision.utf8) + text.dropFirst()
+    let open = try estimate(.openJev)
+    let pictured = try estimate(.openJev, model: media)
+    let joint = try estimate(clef())
+    let images = try estimate(clef(), model: media)
+    let pixelBytes: Int64 = 4 * 3 * 2 * 16 * 16 * 4
+    let mergedBytes: Int64 = 64 * 4
+    let row = pixelBytes + mergedBytes
+    let screenshot = pictured.prefillBytes - open.prefillBytes
+    let screenshotRows: Int64 = 1_280 * pixelBytes + 4_096 * mergedBytes
+    expect(screenshot) >= screenshotRows
+    expect(screenshot) < 4_096 * row
+    expect(images.prefillBytes - joint.prefillBytes) >= 4_096 * row
+    let options = ChatLoadOptions(languageOnly: true, prefillSize: 64, parallel: 4)
+    let textOnly = try ChatMemoryEstimate.estimateDecisionHead(
+      metadata: media, head: .openJev, modelBytes: modelBytes, contextLength: nil, options: options)
+    expect(textOnly) == open
+
+    func readout(_ configuration: Data, limit: Int = 512) throws -> ChatMemoryEstimate {
+      let head = Data(#"{"format_id":"d3-code-readout-v1","attention_mode":"causal"}"#.utf8)
+      let result = try ChatMemoryEstimate.estimateDecision(
+        metadata: configuration,
+        decision: head,
+        modelBytes: modelBytes,
+        contextLength: limit,
+        options: ChatLoadOptions(prefillSize: 32))
+      return try XCTUnwrap(result)
+    }
+    expect(try readout(text)).to(throwError())
+    let visual = try readout(media)
+    expect(visual.prefillBytes) >= 512 * row
+    let config = try XCTUnwrap(String(data: media, encoding: .utf8))
+    let wrong = config.replacingOccurrences(of: #""qwen3_5""#, with: #""qwen3_5_text""#)
+    expect(try readout(Data(wrong.utf8))).to(throwError())
+    let long = config.replacingOccurrences(of: "4096", with: "2097152")
+    let capped = try readout(Data(long.utf8), limit: 2_097_152)
+    expect(capped.contextLength) == 1_048_576
+  }
+
   func testSharedPrefixAndContinuationUseSeparateCachesWithSerialScoring() throws {
     let length = 256
     let open = try estimate(.openJev, length: length)

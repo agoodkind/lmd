@@ -138,39 +138,77 @@ public struct OpenAIDecisions: Sendable {
       guard fields[question.name] == nil else { throw Invalid("Use unique question names.") }
       fields[question.name] = question.systemQuestion(original.instructions)
     }
-    let body: Fields = [
-      "model": .string(model), "state": .string(try Self.text(request.input)),
+    var body: Fields = [
+      "model": .string(model),
       "questions": .object(fields),
       "question_order": .array(questions.map { .string($0.name) }),
       "decisions_api": .bool(true),
     ]
+    try Input(request.input).add(to: &body)
     systemBody = try JSONEncoder().encode(body)
     log.debug("decisions.prepared questions=\(fields.count, privacy: .public)")
   }
 
-  private static func text(_ input: JSONValue) throws -> String {
-    if case .string(let text) = input { return text }
-    guard case .array(let messages) = input, !messages.isEmpty else {
-      throw Invalid("Provide input text or user messages.")
-    }
-    var texts: [String] = []
-    for message in messages {
-      guard case .object(let fields) = message,
-        fields["role"] == nil || fields["role"] == .string("user")
-      else { throw Invalid("Use user messages for decision input.") }
-      switch fields["content"] {
-      case .string(let text): texts.append(text)
-      case .array(let parts) where !parts.isEmpty:
-        for part in parts {
-          guard case .object(let object) = part, object["type"] == .string("input_text"),
-            case .string(let text) = object["text"]
-          else { throw Invalid("SwiftLM decisions accept only input_text parts.") }
-          texts.append(text)
+  private struct Input {
+    private var texts: [String] = []
+    private var parts: [JSONValue] = []
+    private var images: [JSONValue] = []
+
+    init(_ input: JSONValue) throws {
+      if case .string(let text) = input {
+        append(text)
+        return
+      }
+      guard case .array(let messages) = input, !messages.isEmpty else {
+        throw Invalid("Provide input text or user messages.")
+      }
+      for message in messages {
+        guard case .object(let fields) = message,
+          fields["role"] == nil || fields["role"] == .string("user")
+        else { throw Invalid("Use user messages for decision input.") }
+        switch fields["content"] {
+        case .string(let text): append(text)
+        case .array(let content) where !content.isEmpty:
+          for part in content { try append(part) }
+        default: throw Invalid("Provide text or images for each user message.")
         }
-      default: throw Invalid("Provide text for each user message.")
       }
     }
-    return texts.joined(separator: "\n\n")
+
+    private mutating func append(_ text: String) {
+      texts.append(text)
+      parts.append(.string(text))
+    }
+
+    private mutating func append(_ part: JSONValue) throws {
+      guard case .object(let fields) = part else {
+        throw Invalid("Provide an input_text or input_image object.")
+      }
+      switch fields["type"] {
+      case .string("input_text"):
+        guard case .string(let text) = fields["text"] else {
+          throw Invalid("Provide text for each input_text part.")
+        }
+        append(text)
+      case .string("input_image"):
+        guard case .string(let url) = fields["image_url"], url.hasPrefix("data:image/"),
+          let comma = url.firstIndex(of: ","), url[..<comma].hasSuffix(";base64"),
+          url.index(after: comma) < url.endIndex
+        else { throw Invalid("Provide a base64 image data URL for each input_image part.") }
+        images.append(.string(url))
+        parts.append(.null)
+      default: throw Invalid("Use input_text or input_image parts for decisions.")
+      }
+    }
+
+    func add(to body: inout Fields) {
+      let state = texts.isEmpty ? "(see image)" : texts.joined(separator: "\n\n")
+      body["state"] = .string(state)
+      guard !images.isEmpty else { return }
+      body["images"] = .array(images)
+      // Chat models need the original order. Each null marks the next image.
+      body["input_parts"] = .array(parts)
+    }
   }
 
   public static func invalid(_ error: Error) -> BackendChatResult {

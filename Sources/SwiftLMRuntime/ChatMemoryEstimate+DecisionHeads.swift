@@ -39,6 +39,26 @@ extension ChatMemoryEstimate {
     let maxPositionEmbeddings: Int?
   }
 
+  private static func readDecisionHead(
+    _ head: DecisionHead, metadata: Data, modelBytes: Int64
+  ) throws -> (root: HeadMetadata, joint: JointHead?)? {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let root = try decoder.decode(HeadMetadata.self, from: metadata)
+    switch head {
+    case .openJev:
+      guard root.modelType == "qwen3_5" else { return nil }
+      guard root.architectures != ["Qwen3_5Model"] else {
+        throw EstimationError.invalid("OpenJev requires a Qwen3.5 model with vocabulary logits.")
+      }
+      return (root, nil)
+    case let .clef(configuration, weightBytes):
+      let config = try decoder.decode(JointHead.self, from: configuration)
+      try config.validate(weightBytes: weightBytes, modelBytes: modelBytes)
+      return (root, config)
+    }
+  }
+
   public static func estimateDecisionHead(
     metadata: Data,
     head: DecisionHead,
@@ -46,22 +66,8 @@ extension ChatMemoryEstimate {
     contextLength: Int?,
     options: ChatLoadOptions?
   ) throws -> ChatMemoryEstimate? {
-    let decoder = JSONDecoder()
-    decoder.keyDecodingStrategy = .convertFromSnakeCase
-    let root = try decoder.decode(HeadMetadata.self, from: metadata)
-    let joint: JointHead?
-    switch head {
-    case .openJev:
-      guard root.modelType == "qwen3_5" else { return nil }
-      guard root.architectures != ["Qwen3_5Model"] else {
-        throw EstimationError.invalid("OpenJev requires a Qwen3.5 model with vocabulary logits.")
-      }
-      joint = nil
-    case let .clef(configuration, weightBytes):
-      let config = try decoder.decode(JointHead.self, from: configuration)
-      try config.validate(weightBytes: weightBytes, modelBytes: modelBytes)
-      joint = config
-    }
+    guard let (root, joint) = try readDecisionHead(head, metadata: metadata, modelBytes: modelBytes)
+    else { return nil }
     try validateHeadOptions(options)
     var target = try Model.read(metadata)
     guard target.isQwen35, let intermediate = target.intermediateSize, intermediate > 0,
@@ -85,7 +91,14 @@ extension ChatMemoryEstimate {
     let tokens = Int64(length)
     let rows = min(tokens, Int64(options?.prefillSize ?? Limits.defaultPrefill))
     let costs = try workspace.headCosts(tokens: tokens, rows: rows, layout: layout, joint: joint)
-    let total = try sum(modelBytes, costs.cache, costs.prefill)
+    // OpenJev uses one screenshot. Clef can fill the prompt with multiple images.
+    let prefill = try decisionPrefill(
+      metadata: metadata,
+      tokens: options?.languageOnly == true ? 0 : tokens,
+      bytes: bytes,
+      text: costs.prefill,
+      singleImage: joint == nil)
+    let total = try sum(modelBytes, costs.cache, prefill)
     log.debug("decision.head_estimated bytes=\(total, privacy: .public)")
     return ChatMemoryEstimate(
       modelBytes: modelBytes,
@@ -97,7 +110,7 @@ extension ChatMemoryEstimate {
       draftCacheBytes: 0,
       promptSnapshotBytes: nil,
       historySnapshotBytes: nil,
-      prefillBytes: costs.prefill,
+      prefillBytes: prefill,
       decodeBytes: 0,
       totalBytes: total,
       parallel: 1,

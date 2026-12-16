@@ -184,14 +184,45 @@ final class OpenAIDecisionsTests: XCTestCase {
     expect(response["usage"]) == .object(["input_tokens": .int(123), "output_tokens": .int(0)])
   }
 
-  func testRejectsDuplicateChoicesAndImages() {
+  func testConvertsMixedDecisionInputWithoutDuplicatingTheImages() throws {
+    let first = "data:image/png;base64,AQ=="
+    let second = "data:image/png;base64,Ag=="
+    let request = """
+      {"model":"tiny","input":[{"content":[
+        {"type":"input_image","image_url":"\(first)"},{"type":"input_text","text":"Both?"}
+      ]},{"role":"user","content":[
+        {"type":"input_image","image_url":"\(second)"}
+      ]}],"questions":[{"type":"predicate","name":"match","instructions":"Compare"}]}
+      """
+    let body = try OpenAIDecisions(Data(request.utf8)).systemBody
+    let fields = try JSONDecoder().decode(Fields.self, from: body)
+    expect(fields["state"]) == .string("Both?")
+    expect(fields["images"]) == .array([.string(first), .string(second)])
+    expect(fields["input_parts"]) == .array([.null, .string("Both?"), .null])
+  }
+
+  func testDecisionsAcceptImageOnlyInput() throws {
+    let image = """
+      {"model":"tiny","input":[{"content":[
+        {"type":"input_image","image_url":"data:image/png;base64,AA=="}
+      ]}],"questions":[{"type":"predicate","name":"a","instructions":"Check"}]}
+      """
+    let body = try OpenAIDecisions(Data(image.utf8)).systemBody
+    let fields = try JSONDecoder().decode(Fields.self, from: body)
+    expect(fields["state"]) == .string("(see image)")
+    expect(fields["images"]) == .array([.string("data:image/png;base64,AA==")])
+  }
+
+  func testRejectsDuplicateChoicesAndRemoteImages() {
     let duplicate = """
       {"model":"tiny","input":"text","questions":[
         {"type":"choice","name":"a","instructions":"Choose","choices":[true,"true"]}
       ]}
       """
     let image = """
-      {"model":"tiny","input":[{"content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}],
+      {"model":"tiny","input":[{"content":[
+        {"type":"input_image","image_url":"https://example.com/a.png"}
+      ]}],
        "questions":[{"type":"predicate","name":"a","instructions":"Check"}]}
       """
     expect(try OpenAIDecisions(Data(duplicate.utf8))).to(throwError())

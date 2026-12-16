@@ -1,0 +1,122 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
+index e402d0c..cb80888 100644
+--- a/Libraries/MLXVLM/Models/Qwen3VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
+@@ -52,5 +52,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+     ) {
+         let processed = images.map { MediaProcessing.apply($0, processing: processing) }
++        let size = try imageTargetSize(processed, processing: processing)
++        return try imagePatches(processed, targetSize: size)
++    }
+
++    private func imageTargetSize(_ processed: [CIImage], processing: UserInput.Processing?) throws
++        -> CGSize
++    {
+         guard let first = processed.first else {
+             throw VLMError.imageProcessingFailure("No image provided")
+@@ -77,6 +83,65 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+             maxPixels: maxPixels)
+
+-        let targetSize = CGSize(width: resizedWidth, height: resizedHeight)
+-        return try imagePatches(processed, targetSize: targetSize)
++        return CGSize(width: resizedWidth, height: resizedHeight)
++    }
++
++    /// Decision 3.0 applies its area budget to the original aspect ratio even when
++    /// one side is smaller than a merged patch. Resize only once before normalization.
++    public func preprocessDecisionImage(
++        _ image: CIImage, minPixels: Int, maxPixels: Int
++    ) throws -> (MLXArray, THW) {
++        let plan = try decisionMediaPlan(
++            images: [image], processing: .init(minPixels: minPixels, maxPixels: maxPixels))
++        return try plan.materialize()
++    }
++
++    /// One still image or temporal patch. Constructing the plan does not render pixels.
++    public struct DecisionMediaPlan {
++        fileprivate let processor: Qwen3VLProcessor
++        fileprivate let images: [CIImage]
++        fileprivate let size: CGSize
++        public let tokenCount: Int
++
++        public func materialize() throws -> (MLXArray, THW) {
++            try processor.imagePatches(images, targetSize: size)
++        }
++    }
++
++    /// Resolve the merged token count before the caller reserves space in its prompt.
++    public func decisionMediaPlan(
++        images: [CIImage], processing: UserInput.Processing?
++    ) throws -> DecisionMediaPlan {
++        let (factor, overflow) = config.patchSize.multipliedReportingOverflow(by: config.mergeSize)
++        guard !overflow, config.patchSize > 0, config.mergeSize > 0,
++            !images.isEmpty, images.count <= config.temporalPatchSize,
++            config.imageMean.count == 3, config.imageStd.count == 3,
++            let first = images.first,
++            let height = Int(exactly: first.extent.height),
++            let width = Int(exactly: first.extent.width),
++            height > 0, width > 0, height <= Int(Int32.max), width <= Int(Int32.max)
++        else {
++            throw VLMError.imageProcessingFailure("Check the decision image and patch dimensions.")
++        }
++        let frames: [CIImage]
++        let target: CGSize
++        if images.count == 1, let minimum = processing?.minPixels, let maximum = processing?.maxPixels {
++            guard minimum > 0, maximum >= minimum, factor <= maximum / factor else {
++                throw VLMError.imageProcessingFailure("Check the decision image pixel limits.")
++            }
++            let (h, w) = try QwenVL.roundedTargetSize(
++                height: height, width: width, factor: factor, minPixels: minimum, maxPixels: maximum)
++            frames = images
++            target = CGSize(width: w, height: h)
++        } else {
++            frames = images.map { MediaProcessing.apply($0, processing: processing) }
++            target = try imageTargetSize(frames, processing: processing)
++        }
++        let rows = Int(target.height) / factor
++        let columns = Int(target.width) / factor
++        let (count, tooLarge) = rows.multipliedReportingOverflow(by: columns)
++        guard !tooLarge, count > 0 else {
++            throw VLMError.imageProcessingFailure("Check the decision image grid.")
++        }
++        return DecisionMediaPlan(processor: self, images: frames, size: target, tokenCount: count)
+     }
+
+diff --git a/Tests/MLXLMTests/Qwen3VLProcessorTests.swift b/Tests/MLXLMTests/Qwen3VLProcessorTests.swift
+index 6077d61..4fd4936 100644
+--- a/Tests/MLXLMTests/Qwen3VLProcessorTests.swift
++++ b/Tests/MLXLMTests/Qwen3VLProcessorTests.swift
+@@ -57,4 +57,33 @@ final class Qwen3VLProcessorTests: XCTestCase {
+     }
+
++    func testDecisionImageScalesSubpatchSidesBeforePatchification() throws {
++        let processor = try makeProcessor(promptTokens: [])
++        let small = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 8))
++        let plan = try processor.decisionMediaPlan(
++            images: [small], processing: .init(minPixels: 65_536, maxPixels: 1_638_400))
++        XCTAssertEqual(plan.tokenCount, 72)
++        let (pixels, grid) = try processor.preprocessDecisionImage(
++            small, minPixels: 65_536, maxPixels: 1_638_400)
++        XCTAssertEqual([grid.t, grid.h, grid.w], [1, 12, 24])
++        XCTAssertEqual(pixels.shape, [288, 3 * 2 * 16 * 16])
++        XCTAssertThrowsError(try processor.preprocess(images: [small], processing: nil))
++    }
++
++    func testDecisionVideoPlanUsesOneRoundedTemporalGrid() throws {
++        let processor = try makeProcessor(promptTokens: [])
++        let rect = CGRect(x: 0, y: 0, width: 80, height: 112)
++        let frames = [CIImage(color: .white).cropped(to: rect), CIImage(color: .black).cropped(to: rect)]
++        let settings = UserInput.Processing(minPixels: 1024, maxPixels: 200_704)
++        let plan = try processor.decisionMediaPlan(images: frames, processing: settings)
++        // The two half-way sides round to 2 and 4 merged patches respectively.
++        XCTAssertEqual(plan.tokenCount, 8)
++        let (pixels, grid) = try plan.materialize()
++        XCTAssertEqual([grid.t, grid.h, grid.w], [1, 8, 4])
++        let ordinary = try processor.preprocess(images: frames, processing: settings)
++        XCTAssertEqual(pixels.shape, ordinary.0.shape)
++        XCTAssertEqual(pixels.asArray(Float.self), ordinary.0.asArray(Float.self))
++        XCTAssertThrowsError(try processor.decisionMediaPlan(images: frames + frames, processing: settings))
++    }
++
+     func testTextOnlyInputDoesNotCarryRedundantAttentionMask() async throws {
+         let processor = try makeProcessor(promptTokens: [1, 2, 3])

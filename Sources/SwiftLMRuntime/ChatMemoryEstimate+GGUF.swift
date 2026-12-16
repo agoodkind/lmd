@@ -168,18 +168,38 @@ extension ChatMemoryEstimate {
       embeddingBytes: embeddingBytes)
   }
 
-  static func qwenImageWorkspace(metadata: Data, tokens: Int64) throws -> ImageWorkspace {
+  private static func qwenVision(_ metadata: Data) throws -> Vision? {
     struct Configuration: Decodable {
-      let visionConfig: Vision
+      let visionConfig: Vision?
     }
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
-    var vision = try decoder.decode(Configuration.self, from: metadata).visionConfig
+    guard var vision = try decoder.decode(Configuration.self, from: metadata).visionConfig else {
+      return nil
+    }
     // Qwen3VLConfiguration uses RGB when the checkpoint omits in_channels.
     let rgbChannels: Int64 = 3
     if vision.inChannels == nil { vision.inChannels = rgbChannels }
-    // Multiple images can share the context. Reserve their combined patch grid.
+    return vision
+  }
+
+  static func qwenImageWorkspace(metadata: Data, tokens: Int64) throws -> ImageWorkspace {
+    guard let vision = try qwenVision(metadata) else {
+      throw EstimationError.invalid("Provide the Qwen vision configuration.")
+    }
     return try imageWorkspace(config: vision, tokens: tokens, pixels: nil)
+  }
+
+  static func decisionPrefill(
+    metadata: Data, tokens: Int64, bytes: Int64, text: Int64, singleImage: Bool = false
+  ) throws -> Int64 {
+    guard tokens > 0, let vision = try qwenVision(metadata) else { return text }
+    let rows = singleImage ? min(tokens, ImageWorkspace.defaultTokens) : tokens
+    let media = try imageWorkspace(
+      config: vision, tokens: rows, pixels: nil, encoderBytes: bytes, embeddingBytes: bytes)
+    // Qwen3.5 merges the image rows into the full prompt before chunking the text.
+    let otherRows = try product(tokens - rows, vision.outHiddenSize, bytes)
+    return try media.prefillBytes(text: sum(text, otherRows))
   }
 
   private static func imageWorkspace(

@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "7dba48530669ec595ff9d3268ac221d1b4594b94",
+        "expected_tree": "14faed4c95d29fe1cfb9110b676171fd99433036",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "a9ae625ea792779bea087a36f63b864a8fccab8b",
+      "expected_tree": "640a7f1f47bc6a01d586e79175d5799ebf585f2f",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -535,6 +535,11 @@
           "path": "mlx-swift-lm/0093-minimax-vl-chunk-completion.patch",
           "sha256": "99c97c5169a605c302ba154cebfe7147678372a8c21f84ed39c9788682d239d6",
           "expected_tree": "a9ae625ea792779bea087a36f63b864a8fccab8b"
+        },
+        {
+          "path": "mlx-swift-lm/0094-qwen-decision-vision.patch",
+          "sha256": "9cca84985bbf8c4a7fee1909898d90aae669fd7ce368a5a9e293522aa9efea7d",
+          "expected_tree": "640a7f1f47bc6a01d586e79175d5799ebf585f2f"
         }
       ],
       "profiles": []
@@ -549,12 +554,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "008f49f943daef46b8c4708de0577c3691f2aac0",
+        "expected_tree": "df7323fc15b907305457f49466119713414a9440",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "498a29172e50ff4581786f781d97cd6327852236",
+      "expected_tree": "4fc62ce7be132f3acecbeb6ba03fdd63f86d53ad",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1000,6 +1005,11 @@
           "path": "SwiftLM/0089-d3-attention-tiles.patch",
           "sha256": "dfdfc71a542c21838036e9c8822e56e80daddbf6ba4d38ba47c4fe496eabe415",
           "expected_tree": "498a29172e50ff4581786f781d97cd6327852236"
+        },
+        {
+          "path": "SwiftLM/0090-d3-media.patch",
+          "sha256": "22221ab6ab8d597d1039f0a0a9212db44f7ea66822a6f99bf0a1ebb84e423e44",
+          "expected_tree": "4fc62ce7be132f3acecbeb6ba03fdd63f86d53ad"
         }
       ],
       "profiles": []
