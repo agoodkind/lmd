@@ -224,6 +224,10 @@ extension ModelCatalog {
     if config?["model_type"] as? String == "lfm2" {
       return architectures.contains("Lfm2BidirectionalModel") ? .embedding : .chat
     }
+    if config?["model_type"] as? String == "qwen3_vl" {
+      return ModelKind.qwen3VLEmbedding(directory: modelDir, architectures: architectures)
+        ? .embedding : .chat
+    }
     // SwiftLM serves reranking through the chat host, including sentence-transformer checkpoints.
     if architectures.contains("ModernBertForSequenceClassification")
       || architectures.contains("XLMRobertaForSequenceClassification")

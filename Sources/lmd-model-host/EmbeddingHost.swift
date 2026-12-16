@@ -112,9 +112,9 @@ actor EmbeddingHost {
       )
       return [.failed(requestID: request.requestID, message: "embedding model not loaded")]
     }
-    let inputs: [String]
+    let inputs: [OpenAIEmbeddingRequest.Item]
     do {
-      inputs = try OpenAIEmbeddingsInput.parse(request.openAIBody)
+      inputs = try JSONDecoder().decode(OpenAIEmbeddingRequest.self, from: request.openAIBody).items
     } catch {
       recordRequestSpan(
         request: request,
@@ -125,7 +125,9 @@ actor EmbeddingHost {
       )
       return [.failed(requestID: request.requestID, message: "bad embeddings input: \(error)")]
     }
-    let tokenCounts = inputs.map { backend.countTokens(inputs: [$0]) }
+    let tokenCounts = inputs.map { item in
+      item.hasMedia ? max(1, tuning.sliceMaxTokens) : backend.countTokens(inputs: [item.text ?? ""])
+    }
     let realTokens = tokenCounts.reduce(0, +)
     let priority =
       inputs.count <= tuning.priorityMaxInputs || realTokens < tuning.priorityMaxTokens
@@ -138,6 +140,12 @@ actor EmbeddingHost {
         priority: priority,
         requestID: request.requestID
       )
+    } catch let failure as EmbeddingMediaError {
+      return [
+        .failed(
+          requestID: request.requestID,
+          message: EmbeddingErrorEnvelope.invalidInput(failure.description))
+      ]
     } catch let tooLong as EmbeddingInputTooLong {
       // Over-length input is a client error, not a server failure. Carry the
       // shared code so the broker returns an OpenAI-style 400 instead of a 503.
@@ -203,7 +211,7 @@ actor EmbeddingHost {
   /// next slice, because all forwards run on one GPU thread.
   private func embedInSlices(
     backend: EmbeddingBackendProtocol,
-    inputs: [String],
+    inputs: [OpenAIEmbeddingRequest.Item],
     tokenCounts: [Int],
     priority: Bool,
     requestID: UUID
@@ -224,7 +232,13 @@ actor EmbeddingHost {
       do {
         result = try await withTaskExecutorPreference(gpuThread) {
           try await TraceTaskLocal.$requestID.withValue(requestID) {
-            try await backend.embed(inputs: slice)
+            if slice.contains(where: \.hasMedia) {
+              guard let mlx = backend as? MLXEmbeddingBackend else {
+                throw EmbeddingMediaError.unsupported
+              }
+              return try await mlx.embed(items: slice)
+            }
+            return try await backend.embed(inputs: slice.map { $0.text ?? "" })
           }
         }
       } catch let tooLong as EmbeddingInputTooLong {

@@ -7,7 +7,7 @@ import XCTest
 
 @testable import LMDServeSupport
 
-private final class FakeModelServer: ModelServer, @unchecked Sendable {
+final class FakeModelServer: ModelServer, @unchecked Sendable {
   let modelID: String
   let sizeBytes: Int64
   var isRunning = true

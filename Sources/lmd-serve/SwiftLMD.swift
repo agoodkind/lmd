@@ -1313,52 +1313,24 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
 
 // MARK: - Embeddings
 
-private func invalidEmbeddingOptions(stream: Bool, format: String?) -> Response? {
-  if stream {
-    return errorResponse(
-      status: .badRequest,
-      message: "stream is not supported for embeddings",
-      type: "invalid_request_error"
-    )
-  }
-  if let fmt = format, fmt != "float" {
-    return errorResponse(
-      status: .badRequest,
-      message: "only encoding_format float is supported",
-      type: "invalid_request_error"
-    )
-  }
-  return nil
-}
-
 func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response {
-  let bodyBuffer = try await req.body.collect(upTo: 32 * 1_024 * 1_024)
+  let bodyBuffer = try await req.body.collect(upTo: OpenAIEmbeddingRequest.maximumBodyBytes)
   let bodyData = Data(buffer: bodyBuffer)
-  guard let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
-    let modelField = json["model"] as? String
-  else {
-    return errorResponse(
-      status: .badRequest, message: "missing `model` field", type: "invalid_request_error")
-  }
-  if let rejection = invalidEmbeddingOptions(
-    stream: (json["stream"] as? Bool) == true,
-    format: json["encoding_format"] as? String)
-  {
-    return rejection
-  }
-
-  let inputs: [String]
-  if let s = json["input"] as? String {
-    inputs = [s]
-  } else if let arr = json["input"] as? [String] {
-    inputs = arr
-  } else {
+  let embedding: OpenAIEmbeddingRequest
+  do {
+    embedding = try JSONDecoder().decode(OpenAIEmbeddingRequest.self, from: bodyData)
+  } catch {
+    let reason = (error as? OpenAIEmbeddingRequest.Failure)?.description
     return errorResponse(
       status: .badRequest,
-      message: "`input` must be a string or array of strings",
-      type: "invalid_request_error"
-    )
+      message: reason ?? "Check the embedding inputs, dimensions and encoding format.",
+      type: "invalid_request_error")
   }
+  guard let modelField = embedding.model, !modelField.isEmpty else {
+    return errorResponse(
+      status: .badRequest, message: "Specify an embedding model.", type: "invalid_request_error")
+  }
+  let inputs = embedding.items
 
   guard let descriptor = state.resolve(id: modelField) else {
     return errorResponse(
@@ -1461,7 +1433,7 @@ func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response
   do {
     embedResult = try await embedWithModelServer(
       server: server,
-      inputs: inputs,
+      body: bodyData,
       requestID: requestID
     )
   } catch {
@@ -1506,38 +1478,12 @@ func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response
     extras: ["transport": "http", "vectors": "\(vectors.count)"]
   )
 
-  struct EmbRow: Codable {
-    let object: String
-    let embedding: [Float]
-    let index: Int
+  let data: Data
+  do {
+    data = try embedResult.responseData(modelID: openAIModelId(descriptor), request: embedding)
+  } catch {
+    return embeddingFailureResponse(error)
   }
-  struct EmbOut: Codable {
-    let object: String
-    let data: [EmbRow]
-    let model: String
-    // swift-format-ignore: AlwaysUseLowerCamelCase
-    // Field names mirror the OpenAI embedding usage wire format verbatim.
-    struct Usage: Codable {
-      let prompt_tokens: Int
-      let total_tokens: Int
-    }
-    let usage: Usage
-  }
-  let rows = vectors.enumerated().map { i, vec in
-    EmbRow(object: "embedding", embedding: vec, index: i)
-  }
-  // Embeddings have no completion tokens, so total equals the real prompt count
-  // the host tokenized and reported in its usage frame.
-  let out = EmbOut(
-    object: "list",
-    data: rows,
-    model: openAIModelId(descriptor),
-    usage: .init(
-      prompt_tokens: embedResult.promptTokens,
-      total_tokens: embedResult.promptTokens
-    )
-  )
-  let data = try JSONEncoder().encode(out)
   outcome = .completed
   BackendTrace.notice(
     phase: TracePhase.Broker.requestResponseSent.rawValue,
@@ -2533,6 +2479,9 @@ func errorResponse(
 /// client error, so it matches OpenAI with a 400 and the `context_length_exceeded`
 /// code; every other failure stays a 503.
 func embeddingFailureResponse(_ error: Error) -> Response {
+  if case ModelServerEmbeddingError.invalidInput(let message) = error {
+    return errorResponse(status: .badRequest, message: message, type: "invalid_request_error")
+  }
   if case ModelServerEmbeddingError.contextLengthExceeded(let message) = error {
     return errorResponse(
       status: .badRequest,

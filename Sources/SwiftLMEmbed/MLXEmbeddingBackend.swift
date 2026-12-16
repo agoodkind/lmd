@@ -11,8 +11,10 @@ import MLX
 import MLXEmbedders
 import MLXHuggingFace
 import MLXLMCommon
+import MLXVLM
 import SwiftLMBackend
 import SwiftLMCore
+import SwiftLMHostProtocol
 import SwiftLMMetrics
 import SwiftLMTrace
 import Tokenizers
@@ -28,6 +30,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
   private let descriptor: ModelDescriptor
   private var container: MLXEmbedders.EmbedderModelContainer?
   private var retrieval: LFM2Input?
+  private var multimedia: (any CountedMultimodalEmbedding)?
 
   public var modelID: String { descriptor.id }
   public var sizeBytes: Int64 { descriptor.sizeBytes }
@@ -67,18 +70,29 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     )
     let resolved = ResolvedModelConfiguration(
       directory: URL(fileURLWithPath: descriptor.path))
-    let context = try await EmbedderModelFactory.shared._load(
-      configuration: resolved,
-      tokenizerLoader: #huggingFaceTokenizerLoader()
-    )
-    if let model = context.model as? LFM2BidirectionalModel {
-      let directory = URL(fileURLWithPath: descriptor.path)
-      retrieval = try LFM2Input(
-        metadata: Data(contentsOf: directory.appendingPathComponent("config.json")),
-        tokenizer: Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json")),
-        config: model.configuration)
+    let settings = try EmbeddingConfigFile.load(modelID: modelID, modelDir: descriptor.path)
+    if settings.supportsMedia {
+      // One model serves text and media. Each encoder loads on first use.
+      let loaded = try await MultimodalEmbeddingFactory.shared._load(
+        configuration: resolved, tokenizerLoader: #huggingFaceTokenizerLoader())
+      guard let counted = loaded as? any CountedMultimodalEmbedding else {
+        throw EmbeddingMediaError.unsupported
+      }
+      multimedia = counted
+    } else {
+      let context = try await EmbedderModelFactory.shared._load(
+        configuration: resolved,
+        tokenizerLoader: #huggingFaceTokenizerLoader()
+      )
+      if let model = context.model as? LFM2BidirectionalModel {
+        let directory = URL(fileURLWithPath: descriptor.path)
+        retrieval = try LFM2Input(
+          metadata: Data(contentsOf: directory.appendingPathComponent("config.json")),
+          tokenizer: Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json")),
+          config: model.configuration)
+      }
+      container = EmbedderModelFactory.shared._wrap(context)
     }
-    container = EmbedderModelFactory.shared._wrap(context)
     // Bound MLX's allocator cache; see NVEmbeddingBackend for the
     // rationale and the trace data this is calibrated against.
     Memory.cacheLimit = MLXEmbeddingBackend.cacheLimitBytes
@@ -106,7 +120,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
   }
 
   public func shutdown() {
-    guard container != nil else {
+    guard container != nil || multimedia != nil else {
       return
     }
     BackendTrace.notice(
@@ -115,6 +129,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       snapshot: .current()
     )
     container = nil
+    multimedia = nil
     retrieval = nil
     BackendTrace.notice(
       phase: TracePhase.Embedding.shutdownRuntimeNil.rawValue,
@@ -129,7 +144,15 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     )
   }
 
+  public func embed(items: [OpenAIEmbeddingRequest.Item]) async throws -> EmbeddingForwardResult {
+    guard let multimedia else { throw EmbeddingMediaError.unsupported }
+    return try await EmbeddingMedia.forward(items, model: multimedia)
+  }
+
   public func embed(inputs: [String]) async throws -> EmbeddingForwardResult {
+    if let multimedia {
+      return try await EmbeddingMedia.text(inputs, model: multimedia)
+    }
     guard let container else {
       throw MLXEmbeddingRuntimeError.modelNotLoaded
     }

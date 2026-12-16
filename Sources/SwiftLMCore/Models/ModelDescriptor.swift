@@ -14,8 +14,25 @@ import Foundation
 public enum ModelKind: String, Sendable, Codable {
   /// Generative chat model served by a SwiftLM subprocess.
   case chat
-  /// Text embedding model served in process via MLXEmbedders.
+  /// The embedding host serves text and supported media.
   case embedding
+
+  // Qwen3-VL chat, reranking and embedding checkpoints use the same architecture.
+  // Match the embedding repository name, including Hugging Face cache snapshots.
+  public static func qwen3VLEmbedding(directory: String, architectures: [String]) -> Bool {
+    guard architectures == ["Qwen3VLForConditionalGeneration"] else { return false }
+    let folder = URL(fileURLWithPath: directory)
+    let parent = folder.deletingLastPathComponent()
+    let name: String
+    if parent.lastPathComponent == "snapshots" {
+      let repo = parent.deletingLastPathComponent().lastPathComponent
+      name = repo.components(separatedBy: "--").last ?? repo
+    } else {
+      name = folder.lastPathComponent
+    }
+    return name.localizedCaseInsensitiveContains("embed")
+      && !name.localizedCaseInsensitiveContains("rerank")
+  }
 }
 
 // MARK: - ModelCapabilities

@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "201699c2427f0d453390acf4ce7dab3ae86c6ae6",
+        "expected_tree": "e8a286e701c9c84581e5355ad895130c18dddb2d",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "77a2766bad0fa79cc2adfa66d476ac73b2691b06",
+      "expected_tree": "93a33b0c9adba4756179fed04959c3d8e6169aed",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -550,6 +550,11 @@
           "path": "mlx-swift-lm/0096-reuse-mlx-normalization.patch",
           "sha256": "fe1f6718eacb84e56b80e0645ee1f111d5648dd4494519f8eecb384de0e939f8",
           "expected_tree": "77a2766bad0fa79cc2adfa66d476ac73b2691b06"
+        },
+        {
+          "path": "mlx-swift-lm/0097-counted-multimodal-embeddings.patch",
+          "sha256": "56b5a364e7e431763a58772c4cc51f4aaca6c80e52d291ee13357a050f00cb7b",
+          "expected_tree": "93a33b0c9adba4756179fed04959c3d8e6169aed"
         }
       ],
       "profiles": []

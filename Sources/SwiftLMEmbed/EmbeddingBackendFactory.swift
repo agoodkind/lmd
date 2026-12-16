@@ -106,6 +106,7 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   let architectures: [String]
   let autoModel: String?
   let lfm2: LFM2Declaration?
+  let supportsMedia: Bool
 
   struct LFM2Declaration: Decodable, Equatable, Sendable {
     struct Head: Decodable, Equatable, Sendable {
@@ -126,6 +127,7 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   }
 
   var isMLXCompatibleEmbedding: Bool {
+    if modelType == "qwen3_vl" { return supportsMedia }
     if modelType == "lfm2" || architectures.contains("Lfm2BidirectionalModel") {
       return modelType == "lfm2" && architectures == ["Lfm2BidirectionalModel"]
         && lfm2?.mlx?.head == "embedding" && lfm2?.mlx?.pooling == "cls"
@@ -171,13 +173,18 @@ struct EmbeddingConfigFile: Equatable, Sendable {
     }
     let autoMap = object["auto_map"] as? [String: Any]
     let family = object["model_type"] as? String
+    let labels = object["architectures"] as? [String] ?? []
+    let qwen =
+      family == "qwen3_vl"
+      && ModelKind.qwen3VLEmbedding(directory: modelDir, architectures: labels)
     let declaration =
       try family == "lfm2" ? JSONDecoder().decode(LFM2Declaration.self, from: data) : nil
     return EmbeddingConfigFile(
       modelType: family,
-      architectures: object["architectures"] as? [String] ?? [],
+      architectures: labels,
       autoModel: autoMap?["AutoModel"] as? String,
-      lfm2: declaration
+      lfm2: declaration,
+      supportsMedia: family == "embedding_gemma2" || qwen
     )
   }
 

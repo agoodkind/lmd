@@ -1,0 +1,279 @@
+diff --git a/Libraries/MLXVLM/EmbeddingGemma2.swift b/Libraries/MLXVLM/EmbeddingGemma2.swift
+index aa9f441..2dd49d0 100644
+--- a/Libraries/MLXVLM/EmbeddingGemma2.swift
++++ b/Libraries/MLXVLM/EmbeddingGemma2.swift
+@@ -479,10 +479,20 @@ package enum EmbeddingGemma2Sequence {
+     ///   Text loses its last tokens to fit `limit`; media is never cut.
+     package static func tokens(
+         _ segments: [Segment], configuration: EmbeddingGemma2Configuration,
+-        beginOfSequence: Int, endOfSequence: Int, limit: Int
++        beginOfSequence: Int, endOfSequence: Int, limit: Int, strictIndex: Int? = nil
+     ) throws -> [Int] {
+         let blocks = try segments.map { try block($0, configuration) }
+         var textBudget = limit - 2 - blocks.reduce(0) { $0 + ($1?.count ?? 0) }
++        if let strictIndex {
++            let count = segments.reduce(0) { total, segment in
++                if case .text(let ids) = segment { return total + ids.count }
++                return total
++            }
++            if count > textBudget {
++                throw EmbeddingContextExceeded(
++                    index: strictIndex, count: limit - textBudget + count, limit: limit)
++            }
++        }
+         guard textBudget >= 0 else { throw EmbeddingGemma2Embedding.Error.contextExceeded }
+         let placeholders = Set(configuration.softTokenIDs)
+         var tokens = [beginOfSequence]
+@@ -567,7 +577,7 @@ package enum EmbeddingGemma2Sequence {
+ ///     .init([.text("Aurora over Tromsø: "), .video(.url(movie)), .audio(.url(narration))]),
+ ///     task: .document)
+ /// ```
+-public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
++public actor EmbeddingGemma2Embedding: CountedMultimodalEmbedding {
+
+     public typealias Modality = EmbeddingModality
+     /// Media keeps its own budget: video samples one frame per second, at most 32, without
+@@ -692,12 +702,25 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+     public func embed(
+         _ inputs: [Input], task: Task, dimensions: Int? = nil
+     ) async throws -> [[Float]] {
++        try await batch(inputs, task: task, dimensions: dimensions, strict: false).vectors
++    }
++
++    public func embedWithUsage(_ inputs: sending [Input]) async throws -> EmbeddingBatch {
++        try await batch(inputs, task: .none, dimensions: nil, strict: true)
++    }
++
++    private func batch(
++        _ inputs: [Input], task: Task, dimensions: Int?, strict: Bool
++    ) async throws -> EmbeddingBatch {
+         let dimension = try outputDimension(dimensions)
++        var counts = [Int]()
+         var vectors = [[Float]](repeating: [], count: inputs.count)
+         var texts: [(index: Int, tokens: [Int])] = []
+         for (index, input) in inputs.enumerated() {
+             try Swift.Task.checkCancellation()
+-            let (tokens, softTokens) = try await sequence(input, task: task)
++            let (tokens, softTokens) = try await sequence(
++                input, task: task, strictIndex: strict ? index : nil)
++            counts.append(tokens.count)
+             guard let softTokens else {
+                 texts.append((index, tokens))
+                 continue
+@@ -727,7 +750,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+             }
+         }
+         try Swift.Task.checkCancellation()
+-        return vectors
++        return EmbeddingBatch(vectors: vectors, tokenCounts: counts)
+     }
+
+     /// Embeds one item; returns a unit-length float32 vector.
+@@ -753,7 +776,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+
+     /// The token sequence of one input, and the soft tokens that fill its media; `nil`
+     /// when it has none.
+-    private func sequence(_ input: Input, task: Task) async throws -> (
++    private func sequence(_ input: Input, task: Task, strictIndex: Int?) async throws -> (
+         tokens: [Int], softTokens: MLXArray?
+     ) {
+         for part in input.parts {
+@@ -800,7 +823,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+
+         let tokens = try EmbeddingGemma2Sequence.tokens(
+             segments, configuration: model.config, beginOfSequence: begin, endOfSequence: end,
+-            limit: EmbeddingGemma2Configuration.contextLength)
++            limit: EmbeddingGemma2Configuration.contextLength, strictIndex: strictIndex)
+         return (tokens, softTokens.isEmpty ? nil : concatenated(softTokens, axis: 0))
+     }
+
+diff --git a/Libraries/MLXVLM/MultimodalEmbedding.swift b/Libraries/MLXVLM/MultimodalEmbedding.swift
+index 7bec4ae..865cd3c 100644
+--- a/Libraries/MLXVLM/MultimodalEmbedding.swift
++++ b/Libraries/MLXVLM/MultimodalEmbedding.swift
+@@ -72,3 +72,26 @@ extension MultimodalEmbedding {
+     @discardableResult
+     public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> { [] }
+ }
++
++/// Counts include framing and media tokens, excluding batch padding.
++public struct EmbeddingBatch: Sendable {
++    public let vectors: [[Float]]
++    public let tokenCounts: [Int]
++
++    public init(vectors: [[Float]], tokenCounts: [Int]) {
++        precondition(vectors.count == tokenCounts.count)
++        self.vectors = vectors
++        self.tokenCounts = tokenCounts
++    }
++}
++
++public struct EmbeddingContextExceeded: Error, Sendable {
++    public let index: Int
++    public let count: Int
++    public let limit: Int
++}
++
++/// Serve the model's default input format without silently shortening text.
++public protocol CountedMultimodalEmbedding: MultimodalEmbedding {
++    func embedWithUsage(_ inputs: sending [EmbeddingInput]) async throws -> EmbeddingBatch
++}
+diff --git a/Libraries/MLXVLM/Qwen3VLEmbedding.swift b/Libraries/MLXVLM/Qwen3VLEmbedding.swift
+index 2ceb798..8f0bf15 100644
+--- a/Libraries/MLXVLM/Qwen3VLEmbedding.swift
++++ b/Libraries/MLXVLM/Qwen3VLEmbedding.swift
+@@ -8,7 +8,7 @@ import MLXLMCommon
+ /// Load an embedding-trained checkpoint with ``MultimodalEmbeddingFactory``, or reuse a
+ /// ``VLMModelFactory`` container. Vision weights load on the first image.
+ /// This implementation accepts text and images; video and audio are not supported.
+-public struct Qwen3VLEmbedding: MultimodalEmbedding {
++public struct Qwen3VLEmbedding: CountedMultimodalEmbedding {
+     /// One independently pooled item. Images are transferred into the container's isolation.
+     public struct Input {
+         public let text: String
+@@ -120,7 +120,11 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
+             case .codeRetrieval: "Retrieve code matching the input."
+             case .sentenceSimilarity: "Find inputs with similar meaning."
+             }
+-        return try await embedParts(inputs, instruction: instruction)
++        return try await embedParts(inputs, instruction: instruction).vectors
++    }
++
++    public func embedWithUsage(_ inputs: sending [EmbeddingInput]) async throws -> EmbeddingBatch {
++        try await embedParts(inputs, instruction: Self.defaultInstruction, strict: true)
+     }
+
+     /// Evicts the cached vision encoder while keeping the text model. The next image loads it
+@@ -148,12 +152,12 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
+         let items = inputs.map {
+             EmbeddingInput($0.images.map(EmbeddingInput.Part.image) + [.text($0.text)])
+         }
+-        return try await embedParts(items, instruction: instruction)
++        return try await embedParts(items, instruction: instruction).vectors
+     }
+
+     private func embedParts(
+-        _ inputs: sending [EmbeddingInput], instruction: String?
+-    ) async throws -> [[Float]] {
++        _ inputs: sending [EmbeddingInput], instruction: String?, strict: Bool = false
++    ) async throws -> EmbeddingBatch {
+         try Task.checkCancellation()
+         return try await container.perform(nonSendable: inputs) { context, inputs in
+             guard let model = context.model as? Qwen3VL else { throw Error.unsupportedModel }
+@@ -176,6 +180,7 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
+                 guard hasContent else { throw Error.emptyInput }
+             }
+             var vectors: [[Float]] = []
++            var counts = [Int]()
+             vectors.reserveCapacity(inputs.count)
+             for input in inputs {
+                 try Task.checkCancellation()
+@@ -214,7 +219,14 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
+                     tokenIds: prepared.text.tokens.asArray(Int.self), skipSpecialTokens: false)
+                 let tokens = context.tokenizer.encode(text: prompt, addSpecialTokens: true)
+                 guard !tokens.isEmpty else { throw Error.emptyInput }
+-                guard tokens.count <= 32_768 else { throw Error.contextExceeded }
++                guard tokens.count <= 32_768 else {
++                    if strict {
++                        throw EmbeddingContextExceeded(
++                            index: counts.count, count: tokens.count, limit: 32_768)
++                    }
++                    throw Error.contextExceeded
++                }
++                counts.append(tokens.count)
+                 if prepared.image != nil || prepared.video != nil {
+                     try await model.loadMediaComponents([.vision])
+                     try Task.checkCancellation()
+@@ -233,7 +245,7 @@ public struct Qwen3VLEmbedding: MultimodalEmbedding {
+                 vectors.append(values)
+             }
+             try Task.checkCancellation()
+-            return vectors
++            return EmbeddingBatch(vectors: vectors, tokenCounts: counts)
+         }
+     }
+ }
+diff --git a/Tests/MLXLMTests/EmbeddingGemma2Tests.swift b/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
+index d4243f6..6807712 100644
+--- a/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
++++ b/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
+@@ -1207,6 +1207,45 @@ extension EmbeddingGemma2Tests {
+                 Bool.self))
+     }
+
++    @Test
++    func countedInputsIncludeMediaAndRejectTruncation() async throws {
++        let checkpoint = try Self.mediaCheckpoint(scoped: true, quantized: false)
++        defer {
++            do { try FileManager.default.removeItem(at: checkpoint.directory) }
++            catch { Issue.record(error) }
++        }
++        let processor = """
++            {"processor_class":"Gemma4Processor","patch_size":4,"pooling_kernel_size":2,
++             "max_soft_tokens":4,"feature_extractor":{"feature_size":8,"sampling_rate":4000,
++             "frame_length":80,"hop_length":40,"fft_length":128,"min_frequency":0.0,
++             "max_frequency":2000.0,"mel_floor":0.001}}
++            """
++        try Data(processor.utf8).write(
++            to: checkpoint.directory.appendingPathComponent("processor_config.json"))
++        let actor = try await EmbeddingGemma2Embedding(
++            modelDirectory: checkpoint.directory, tokenizerLoader: TestTokenizerLoader())
++        let expected = try await actor.embed(
++            .init(images: [.array(Self.imagePixels[0])]), task: .none)
++        let counted = try await actor.embedWithUsage([
++            .init(text: "Swift"), .init(images: [.array(Self.imagePixels[0])]),
++            .init([.audio(.array(Self.audioSamples))]), .init(text: "a"),
++        ])
++        #expect(counted.tokenCounts.count == 4)
++        #expect(counted.tokenCounts[0] == 7 && counted.tokenCounts[3] == 3)
++        #expect(counted.tokenCounts[1] == 8)
++        #expect(counted.tokenCounts[2] > 4)
++        #expect(counted.vectors[1] == expected)
++        #expect(counted.vectors.allSatisfy { $0.count == 12 })
++        do {
++            _ = try await actor.embedWithUsage([
++                .init(text: "a"), .init(text: String(repeating: "x", count: 8191)),
++            ])
++            Issue.record("Expected a context error before truncation.")
++        } catch let error as EmbeddingContextExceeded {
++            #expect(error.index == 1 && error.count == 8193 && error.limit == 8192)
++        }
++    }
++
+     @Test(arguments: [false, true], [false, true])
+     func publicActorEvictsSelectedEncodersAndReloadsIdenticalVectors(scoped: Bool, quantized: Bool)
+         async throws
+diff --git a/Tests/MLXLMTests/Qwen3VLContinuationTests.swift b/Tests/MLXLMTests/Qwen3VLContinuationTests.swift
+index bbdeadc..f096513 100644
+--- a/Tests/MLXLMTests/Qwen3VLContinuationTests.swift
++++ b/Tests/MLXLMTests/Qwen3VLContinuationTests.swift
+@@ -452,6 +452,14 @@ final class Qwen3VLContinuationTests: XCTestCase {
+         XCTAssertLessThan(zip(repeated, expected[0]).map { abs($0 - $1) }.max() ?? 1, 1e-5)
+         let defaults = await requests.values
+         XCTAssertEqual(defaults.last?.instruction, Qwen3VLEmbedding.defaultInstruction)
++        let counted = try await embedder.embedWithUsage([
++            .init(text: "first"), .init([.image(.ciImage(image))]), .init(text: "second"),
++        ])
++        XCTAssertEqual(counted.tokenCounts, tokens.map(\.count))
++        XCTAssertEqual(counted.vectors.count, expected.count)
++        for (row, reference) in zip(counted.vectors, expected) {
++            XCTAssertLessThan(zip(row, reference).map { abs($0 - $1) }.max() ?? 1, 1e-5)
++        }
+     }
+
+     func testSharedEmbeddingPreservesPartOrderAndOmitsNoneInstruction() async throws {
+@@ -497,6 +505,14 @@ final class Qwen3VLContinuationTests: XCTestCase {
+             _ = try await embedder.embed(.init(text: "long"))
+             XCTFail("Context overflow must be rejected")
+         } catch Qwen3VLEmbedding.Error.contextExceeded {}
++        do {
++            _ = try await embedder.embedWithUsage([.init(text: "long")])
++            XCTFail("The server must reject an oversized Qwen embedding.")
++        } catch let error as EmbeddingContextExceeded {
++            XCTAssertEqual(error.index, 0)
++            XCTAssertEqual(error.limit, 32_768)
++            XCTAssertGreaterThan(error.count, error.limit)
++        }
+     }
+
+     // MARK: - Warm continuation

@@ -22,6 +22,7 @@ public enum ModelServerChatError: Error, Equatable {
 public enum ModelServerEmbeddingError: Error, Equatable {
   case contextLengthExceeded(message: String)
   case hostFailed(message: String)
+  case invalidInput(message: String)
   case noUsageReturned
   case noVectorsReturned
 }
@@ -120,6 +121,14 @@ public func embedWithModelServer(
   requestID: UUID
 ) async throws -> EmbeddingServerResult {
   let body = try JSONSerialization.data(withJSONObject: ["input": inputs])
+  return try await embedWithModelServer(server: server, body: body, requestID: requestID)
+}
+
+public func embedWithModelServer(
+  server: ModelServer,
+  body: Data,
+  requestID: UUID
+) async throws -> EmbeddingServerResult {
   let request = BackendRequest(
     requestID: requestID,
     kind: .embedding,
@@ -137,6 +146,9 @@ public func embedWithModelServer(
     case .failed(_, let message):
       if EmbeddingErrorEnvelope.isContextLength(message) {
         throw ModelServerEmbeddingError.contextLengthExceeded(message: message)
+      }
+      if let reason = EmbeddingErrorEnvelope.invalidReason(message) {
+        throw ModelServerEmbeddingError.invalidInput(message: reason)
       }
       throw ModelServerEmbeddingError.hostFailed(message: message)
     case .done:
