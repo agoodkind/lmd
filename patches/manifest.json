@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "09dcdb51b24a952e38fecf898cfe5f5eb9b80d3d",
+        "expected_tree": "9070d1865d9ff7b7fa4c537c7141e164746cee5a",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "293f482784249c9e5bd0ef69f62f34596a9f7b8a",
+      "expected_tree": "712ed92c959883a33a0a1d28e3a82598fb727d99",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -570,6 +570,11 @@
           "path": "mlx-swift-lm/0099-gemma-embedding-token-ids.patch",
           "sha256": "d06a9125c5ac2a1460d91e079e381f1dcf23186afc8824f4dd7dde35f1e644aa",
           "expected_tree": "293f482784249c9e5bd0ef69f62f34596a9f7b8a"
+        },
+        {
+          "path": "mlx-swift-lm/0100-observed-probabilities.patch",
+          "sha256": "58e27311911c5ed59c3ec16ab65ccb79beaa03b10ed2518bdc2bf944da204748",
+          "expected_tree": "712ed92c959883a33a0a1d28e3a82598fb727d99"
         }
       ],
       "profiles": []
@@ -584,12 +589,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "02205b6e3b334e94dc6130e002bfd312bafbace2",
+        "expected_tree": "b62de63fe8962db6aa2414a384b4877e770452de",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "de02d7f96ea6dd3353040fee2e9c5344e13f80dd",
+      "expected_tree": "adfaef19e2957eb88256040e2d10d1ac07fbd3ec",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1060,6 +1065,11 @@
           "path": "SwiftLM/0094-d1-decisions.patch",
           "sha256": "be935108b581bc18d8e3b185fcfeb7200ec25c224ae5234742f8091d38ce034e",
           "expected_tree": "de02d7f96ea6dd3353040fee2e9c5344e13f80dd"
+        },
+        {
+          "path": "SwiftLM/0095-finite-logprob-json.patch",
+          "sha256": "998bbfda2a96f0314a0fd79abe03c905571efad5e1dd0cddfec4a689cd491e58",
+          "expected_tree": "adfaef19e2957eb88256040e2d10d1ac07fbd3ec"
         }
       ],
       "profiles": []
