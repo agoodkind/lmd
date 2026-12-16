@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "f55302e86eb363e7a3aed96da0e295a10fa2f760",
+        "expected_tree": "9384e3f23d6cd01146f4f71fa561460018c793ee",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "caa9bdbd45bd1e1f7349f03da408c04e3cafed83",
+      "expected_tree": "c4694397650e915f78c7dd69256e43972709f620",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -590,6 +590,11 @@
           "path": "mlx-swift-lm/0103-gguf-output-layout.patch",
           "sha256": "2f21dcb9268e9a5bcfc5c3e0f6e1b20480fabb6c58998940dfd73c8e2239ef99",
           "expected_tree": "caa9bdbd45bd1e1f7349f03da408c04e3cafed83"
+        },
+        {
+          "path": "mlx-swift-lm/0104-lfm3-cache-reference.patch",
+          "sha256": "7dd3e01878be8a45ee1e1656055de04592aac48d0b216ea977a06be663587b36",
+          "expected_tree": "c4694397650e915f78c7dd69256e43972709f620"
         }
       ],
       "profiles": []
