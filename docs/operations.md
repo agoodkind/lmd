@@ -287,11 +287,11 @@ With `--ring`, check `ringSetupMS` for connection time and `ringSentBytes` for t
 
 To keep workers open across requests, run `lmd cluster infer peers.json --model "$MODEL" --max-tokens 16 --batch`. Enter one JSON array of prompts per line. For example, enter `[[1,42,7],[1,42,9]]` and then `[[1,42,9,12]]`. Each response line lists results in input order. End standard input to close the workers.
 
-Each worker retains the final prompt from the previous line. Check `cachedTokens` for the number of prompt tokens that the workers reused. Exact matches process the final prompt token again. Local and SSH workers can process different prompts on separate ranks at the same time. TCP Ring processes one prompt at a time. Omit `--local-decode` in batch mode.
+Each worker retains up to two prompts and selects the longest reusable prefix. Check `cachedTokens` for the number of prompt tokens each request reused. Exact matches process the final token again. Local and SSH workers can process different prompts on separate ranks at the same time. TCP Ring alternates between two requests after each complete exchange. Omit `--local-decode` in batch mode.
 
 To check the broker’s reservation before loading, run `lmd load "$MODEL" --cluster peers.json --estimate-only --echo-load-config` with the same transport, context and generation options. The `cluster_overhead_bytes` field includes runtime and TCP Ring buffers for local workers. The broker excludes workers on SSH peers from its local memory budget.
 
-For Qwen3.5 with recurrent layers, every worker can resume just before or just after the last token of the previous prompt. Appending tokens reuses the entire previous prompt. Replacing the final token reuses the preceding tokens. An earlier edit requires the workers to process the new prompt from the start.
+For Qwen3.5 with recurrent layers, workers can resume just before or just after the final token of either retained prompt. Appending tokens reuses the entire matching prompt. Replacing the final token reuses the preceding tokens. An earlier edit requires a fresh start unless the other retained prompt supplies a compatible checkpoint.
 
 To keep the workers available across CLI invocations, use the broker.
 
