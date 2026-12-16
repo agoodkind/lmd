@@ -179,15 +179,15 @@ extension DevTool {
   func testIntegration() throws {
     Output.debug("testIntegration")
     let configuration = "Debug"
-    try build(configuration: configuration)
-    try testDaemonUp()
+    let staged = buildDirectory(configuration: configuration)
+    let identity = try testDaemonUp(staged: staged)
     defer { teardownTestDaemonAfterIntegration() }
     let environment: [String: String] = [
-      "LMD_BINARY_DIR": releaseBuildDirectory().path,
+      "LMD_BINARY_DIR": staged.path,
       "LMD_INTEGRATION": "1",
       "LMD_XPC_USE_LAUNCHD_DAEMON": "1",
-      "LMD_CONTROL_SERVICE": "io.goodkind.lmd.control.test",
-      "LMD_TEST_BASE_URL": "http://localhost:5401",
+      "LMD_CONTROL_SERVICE": identity.controlService,
+      "LMD_TEST_BASE_URL": identity.baseURL,
     ]
     try runSwiftPackageTests(
       configuration: configuration,

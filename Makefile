@@ -145,7 +145,7 @@ debug:
 test verify-test: test-tools
 
 test-integration:
-	@$(LMD_DEV) test-integration
+	@SWIFT_TEST_CMD='SWIFT_MK_BIN="$(SWIFT_MK_BIN)" swift Tools/lmd-dev.swift test-integration' "$(SWIFT_MK_BIN)" test
 
 test-tools: swift-mk-bin
 	@SWIFT_TEST_CMD='"$(SWIFT_MK_BIN)" toolchain swiftpm test --package-path Tools --filter LMDDevTests' "$(SWIFT_MK_BIN)" test
