@@ -1,0 +1,241 @@
+diff --git a/Source/MLX/Transforms+Compile.swift b/Source/MLX/Transforms+Compile.swift
+index 1a9de997458c9cf627ae05586edb91ed5cddd2c6..28751eeecadb685643ee7e27b9fe65c6e09170a7 100644
+--- a/Source/MLX/Transforms+Compile.swift
++++ b/Source/MLX/Transforms+Compile.swift
+@@ -34,6 +34,13 @@ private final class ThreadCompilationCache: @unchecked Sendable {
+     }
+ }
+
++#if DEBUG
++    extension EvalLockOwnership {
++        // Observe only the erasures that the current release schedules.
++        @TaskLocal static var onCompileErase: (@Sendable (Counts) -> Void)?
++    }
++#endif
++
+ private enum CompilationCacheCleanup {
+     private static let queue = DispatchQueue(label: "MLX.CompilationCacheCleanup")
+     private static let identifierLock = NSLock()
+@@ -49,9 +56,13 @@ private enum CompilationCacheCleanup {
+
+     static func erase(_ identifier: UInt, from caches: [ThreadCompilationCache]) {
+         guard !caches.isEmpty else { return }
++        #if DEBUG
++            let observer = EvalLockOwnership.onCompileErase
++        #endif
+         queue.async {
+             withEvalLock {
+                 #if DEBUG
++                    let before = EvalLockOwnership.countsOnCurrentThread
+                     EvalLockOwnership.requireHeldByCurrentThread(
+                         "CompilationCacheCleanup must erase caches under evalLock.")
+                 #endif
+@@ -60,6 +71,7 @@ private enum CompilationCacheCleanup {
+                 }
+                 #if DEBUG
+                     EvalLockOwnership.recordCompileErase()
++                    observer?(EvalLockOwnership.countsOnCurrentThread - before)
+                 #endif
+             }
+         }
+diff --git a/Tests/MLXTests/CompileLockOrderingTests.swift b/Tests/MLXTests/CompileLockOrderingTests.swift
+index 5f596a092cec113d176158d9e99b662d29a29847..ddd3abe32dd944802248967c0b7b90e91c37862a 100644
+--- a/Tests/MLXTests/CompileLockOrderingTests.swift
++++ b/Tests/MLXTests/CompileLockOrderingTests.swift
+@@ -138,10 +138,7 @@ import Testing
+
+         // MARK: - CompiledFunction.deinit vs. a concurrent compiled call
+
+-        /// A `CompiledFunction` whose only strong reference is `release()`-able
+-        /// on demand, so a test can make its `deinit` -- and therefore the
+-        /// compiler-cache erase -- happen at a chosen instant on a chosen
+-        /// thread.
++        /// Release the compiled function on demand after it populates its cache.
+         private final class Victim: @unchecked Sendable {
+             private var compiled: ((MLXArray) -> MLXArray)?
+
+@@ -165,17 +162,9 @@ import Testing
+             }
+         }
+
+-        /// The interleaving this is about: thread R's `deinit` erase lands while
+-        /// thread C is provably inside `compile_trace`, holding `evalLock` and
+-        /// holding a live reference into the cache entry it is filling in.
+-        ///
+-        /// Unlike `Source/CompileLockRepro`, this is safe in the shared test
+-        /// process: with the fix there is a single lock order, `evalLock` is
+-        /// only ever held for the duration of one call, and R's `deinit` cannot
+-        /// be what C is waiting for -- so R blocks for the length of the traced
+-        /// body and no longer.  The deadline turns a regression into a failure
+-        /// rather than a hung lane.
+-        @Test func deinitEraseSerializesAgainstATraceInFlight() {
++        /// Release must return during a trace. The cleanup queue may erase the
++        /// cached function only after the trace releases evalLock.
++        @Test func deinitEraseSerializesAgainstATraceInFlight() throws {
+             final class Shared: @unchecked Sendable {
+                 let lock = NSLock()
+                 private var _insideTrace = false
+@@ -183,7 +172,7 @@ import Testing
+                     get { lock.withLock { _insideTrace } }
+                     set { lock.withLock { _insideTrace = newValue } }
+                 }
+-                var tracedRan = false
++                var releasedDuringTrace = false
+                 var insideTraceAfterErase = true
+                 var cCounts = EvalLockOwnership.Counts()
+                 var rCounts = EvalLockOwnership.Counts()
+@@ -196,24 +185,17 @@ import Testing
+             let cIsInsideTrace = DispatchSemaphore(value: 0)
+             let cDone = DispatchSemaphore(value: 0)
+             let rDone = DispatchSemaphore(value: 0)
++            let eraseDone = DispatchSemaphore(value: 0)
+
+             // Built on this thread; released on R.
+             let victim = Victim()
+             victim.warm()
+
+-            // C's own compiled function is created and retained *here*, not on
+-            // C, so that C never destroys a `CompiledFunction` of its own --
+-            // the erase counted around `release()` below can then only be the
+-            // victim's.  Compiling does not trace; the trace happens on the
+-            // first call, which is on C.
+             let state = MLXArray(Float(4))
+             func body(_ x: [MLXArray]) -> [MLXArray] {
+-                shared.tracedRan = true
+                 shared.insideTrace = true
+                 cIsInsideTrace.signal()
+-                // Hold the window open long enough that R is certainly parked
+-                // in its erase rather than merely scheduled.
+-                usleep(50_000)
++                shared.releasedDuringTrace = rDone.wait(timeout: .now() + 30) == .success
+                 shared.insideTrace = false
+                 return [x[0] + state]
+             }
+@@ -234,12 +216,12 @@ import Testing
+                     rDone.signal()
+                     return
+                 }
+-                shared.rCounts = EvalLockOwnership.counting {
+-                    victim.release()
+-                    // Read the flag the instant the erase returns.  With the
+-                    // erase under `evalLock` this can only be observed false: R
+-                    // cannot have acquired the lock until C left the traced body.
++                EvalLockOwnership.$onCompileErase.withValue({ counts in
++                    shared.rCounts = counts
+                     shared.insideTraceAfterErase = shared.insideTrace
++                    eraseDone.signal()
++                }) {
++                    victim.release()
+                 }
+                 rDone.signal()
+             }
+@@ -247,25 +229,17 @@ import Testing
+             c.start()
+             r.start()
+
+-            #expect(cDone.wait(timeout: .now() + 60) == .success, "the compiled call wedged")
+-            #expect(rDone.wait(timeout: .now() + 60) == .success, "the deinit erase wedged")
+-
+-            #expect(shared.tracedRan, "the traced body never ran, so nothing was interleaved")
+-            #expect(
+-                shared.rCounts.compileErases == 1,
+-                "dropping the last reference did not run CompiledFunction.deinit, so no erase was interleaved with the trace"
+-            )
+-            #expect(
+-                !shared.insideTraceAfterErase,
+-                "the compiler-cache erase completed while another thread was still inside compile_trace -- the erase is not serialized against find/insert"
+-            )
+-
++            try #require(cDone.wait(timeout: .now() + 60) == .success)
++            try #require(eraseDone.wait(timeout: .now() + 60) == .success)
++            #expect(shared.releasedDuringTrace)
++            #expect(shared.rCounts.compileErases == 1)
++            #expect(!shared.insideTraceAfterErase)
+             #expect(shared.result == 10)
+             withExtendedLifetime(cCompiled) {}
+
+-            // C takes cCompiled's instance lock; R's erase is checked too
++            // Check both the caller's instance lock and the cleanup queue's erase.
+             #expect(shared.cCounts.checks > 0, "C's instance lock acquisition was never checked")
+-            #expect(shared.rCounts.checks > 0, "R's deinit erase was never checked")
++            #expect(shared.rCounts.checks > 0, "The cleanup queue did not check the lock.")
+             let counters = shared.cCounts + shared.rCounts
+             #expect(
+                 counters.violations == 0,
+@@ -279,17 +253,21 @@ import Testing
+         /// This one is a stress loop, so a pass is not by itself proof.  What it
+         /// adds is that it cannot pass *vacuously*: the counters assert the
+         /// erases happened and that every checked acquisition held `evalLock`.
+-        @Test func concurrentDeinitErasesAndCompiledCalls() {
++        @Test func concurrentDeinitErasesAndCompiledCalls() throws {
+             let rounds = 200
+             let start = DispatchSemaphore(value: 0)
+             let ready = DispatchSemaphore(value: 0)
+             let done = DispatchSemaphore(value: 0)
+
++            let pendingErases = DispatchGroup()
++
+             final class Outcome: @unchecked Sendable {
+                 var callerValues = [Float]()
+                 var releases = 0
+                 var callerCounts = EvalLockOwnership.Counts()
+                 var releaserCounts = EvalLockOwnership.Counts()
++                var cleanupCounts = EvalLockOwnership.Counts()
++                var drained = false
+             }
+             let outcome = Outcome()
+
+@@ -321,10 +299,18 @@ import Testing
+                     for _ in 0 ..< rounds {
+                         let victim = Victim()
+                         victim.warm()
+-                        victim.release()
++                        pendingErases.enter()
++                        EvalLockOwnership.$onCompileErase.withValue({ counts in
++                            outcome.cleanupCounts = outcome.cleanupCounts + counts
++                            pendingErases.leave()
++                        }) {
++                            victim.release()
++                        }
+                         released += 1
+                     }
+                 }
++                // Keep the thread's cache alive until the cleanup queue finishes.
++                outcome.drained = pendingErases.wait(timeout: .now() + 60) == .success
+                 outcome.releases = released
+                 done.signal()
+             }
+@@ -336,9 +322,10 @@ import Testing
+             start.signal()
+             start.signal()
+
+-            #expect(done.wait(timeout: .now() + 300) == .success, "a thread wedged")
+-            #expect(done.wait(timeout: .now() + 300) == .success, "a thread wedged")
++            try #require(done.wait(timeout: .now() + 300) == .success, "a thread wedged")
++            try #require(done.wait(timeout: .now() + 300) == .success, "a thread wedged")
+
++            try #require(outcome.drained)
+             #expect(outcome.releases == rounds)
+             #expect(outcome.callerValues.count == rounds)
+             // Results must survive the erase traffic: a clobbered cache entry
+@@ -347,16 +334,11 @@ import Testing
+                 #expect(value == Float(2 + i), "round \(i) produced \(value)")
+             }
+
+-            #expect(
+-                outcome.releaserCounts.compileErases == rounds,
+-                "the releaser's deinit erase path was not exercised every round")
+-
+-            // Every erase is checked; the victims' `warm()` calls add checks of
+-            // their own (they have state, so they take the per-instance lock).
++            #expect(outcome.cleanupCounts.compileErases == rounds)
++            #expect(outcome.cleanupCounts.checks == rounds)
++            #expect(outcome.cleanupCounts.violations == 0)
+             let counters = outcome.callerCounts + outcome.releaserCounts
+-            #expect(
+-                counters.checks >= counters.compileErases,
+-                "no erase was checked for evalLock ownership, so this proves nothing")
++            #expect(counters.checks >= rounds)
+             #expect(
+                 counters.violations == 0,
+                 "the compiler cache was mutated without evalLock held")

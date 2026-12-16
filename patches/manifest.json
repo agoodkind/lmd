@@ -24,10 +24,10 @@
       "build_patch": {
         "path": "mlx-swift/local-warning.patch",
         "sha256": "9248e1044f4b016523dfcc49678fe4ae0acd40b205c5163591fa199f3bc201bf",
-        "expected_tree": "8162dc348493fe7cc7facc4e48f5a85de168ce61"
+        "expected_tree": "b6d3e8b4ee9da1df4f94be6ab098957eee44f5d9"
       },
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
-      "expected_tree": "062862433ed392abebaaa1c8412faabcafb79605",
+      "expected_tree": "77967fbd212df3bcea32d26a764fc2a4ee1226f7",
       "patches": [
         {
           "path": "mlx-swift/0001-lmd-custom-ops.patch",
@@ -53,6 +53,11 @@
           "path": "mlx-swift/0005-mlx-033-metal-sources.patch",
           "sha256": "7a8a8a0cbb62bc129db1c02ecbfa10db235ade642caca50d2290e3e19eeab3f5",
           "expected_tree": "062862433ed392abebaaa1c8412faabcafb79605"
+        },
+        {
+          "path": "mlx-swift/0006-queued-compile-cleanup.patch",
+          "sha256": "fa977a76e184ef9d6340c24c9b6c647789190f714749ae06cf5d90fb8efd8264",
+          "expected_tree": "77967fbd212df3bcea32d26a764fc2a4ee1226f7"
         }
       ],
       "profiles": []
