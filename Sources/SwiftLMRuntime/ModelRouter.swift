@@ -125,10 +125,11 @@ private enum WaitOutcome: Sendable, Equatable {
 /// on a specific model or for memory to admit a load. Lives only in
 /// `ModelRouter`'s actor-isolated state. Resumed with a typed outcome so the
 /// caller can distinguish a normal retry from timeout, teardown, or a power-stop
-/// cancellation. `priority` is the requestor's load priority, used as a
-/// best-effort resume hint for admission waiters. Request priority orders model slots.
+/// cancellation. Load priority orders memory retries. Request priority orders model slots.
 private final class ConcurrencyWaiter {
   let id: UUID
+  let deadline: QueueDeadline
+  var canRetryAdmission = false
   let priority: Int
   let continuation: CheckedContinuation<WaitOutcome, Never>
   let requestPriority = RequestPriority.current
@@ -136,11 +137,13 @@ private final class ConcurrencyWaiter {
 
   init(
     id: UUID,
+    deadline: QueueDeadline,
     priority: Int,
     since: ContinuousClock.Instant,
     continuation: CheckedContinuation<WaitOutcome, Never>
   ) {
     self.since = since
+    self.deadline = deadline
     self.id = id
     self.priority = priority
     self.continuation = continuation
@@ -243,6 +246,7 @@ public actor ModelRouter {
 
   /// Each model has an independent priority queue. Ties preserve arrival order.
   private var concurrencyWaiters: [String: [ConcurrencyWaiter]] = [:]
+  private var admissionTurn: QueueDeadline?
 
   /// Concurrent admissions may need the same victim. Only the last owner can
   /// reopen its route when an admission stops waiting for memory.
@@ -689,6 +693,7 @@ public actor ModelRouter {
     let requestorPriority = effectiveLoadConfig.effectivePriority(for: loadConfigKind(kind))
     let expiry = waitClock.now().advanced(by: .nanoseconds(queueTimeoutNanos))
     let deadline = QueueDeadline(expires: expiry)
+    defer { finishAdmissionRetry(deadline) }
     BackendTrace.notice(
       phase: TracePhase.Router.routeBegin.rawValue,
       context: TraceContext(modelID: model.id, modelKind: kind, requestID: requestID),
@@ -841,6 +846,7 @@ public actor ModelRouter {
     if let concurrencyLimit = concurrencyLimit(for: entry, since: deadline.firstWait),
       entry.inFlight >= concurrencyLimit
     {
+      finishAdmissionRetry(deadline)
       let slot = try await waitForConcurrencySlot(modelID: model.id, deadline: deadline)
       switch slot {
       case .retry:
@@ -1181,7 +1187,11 @@ public actor ModelRouter {
     let outcome = await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
         let waiter = ConcurrencyWaiter(
-          id: waiterID, priority: priority, since: since, continuation: continuation)
+          id: waiterID,
+          deadline: deadline,
+          priority: priority,
+          since: since,
+          continuation: continuation)
         // A request can lose its slot between the wakeup and the next actor turn.
         if retry, let index = concurrencyWaiters[modelID]?.firstIndex(where: { $0.since > since }) {
           concurrencyWaiters[modelID]?.insert(waiter, at: index)
@@ -1260,6 +1270,7 @@ public actor ModelRouter {
   private func waitForAdmission(priority: Int, until deadline: QueueDeadline) async throws
     -> WaitOutcome
   {
+    finishAdmissionRetry(deadline)
     let parked = concurrencyWaiters[Self.admissionWaiterKey]?.count ?? 0
     if parked >= self.maxAdmissionWaiters {
       return .queueFull
@@ -1270,25 +1281,31 @@ public actor ModelRouter {
       priority: priority)
   }
 
-  /// Wake every parked admission waiter after memory frees. Higher-priority
-  /// waiters are resumed first, with FIFO order inside a priority, but Swift
-  /// concurrency does not guarantee that resumed tasks execute in that order.
-  /// Each request retries its route and re-parks if it still cannot be admitted.
+  /// Each memory release gives every parked request one retry.
   private func wakeAdmissionWaiters() {
-    guard let waiters = concurrencyWaiters.removeValue(forKey: Self.admissionWaiterKey),
-      !waiters.isEmpty
-    else {
-      return
-    }
-    let ordered = waiters.enumerated().sorted { lhs, rhs in
-      if lhs.element.priority != rhs.element.priority {
-        return lhs.element.priority > rhs.element.priority
-      }
-      return lhs.offset < rhs.offset
-    }
-    for entry in ordered {
-      entry.element.continuation.resume(returning: .retry)
-    }
+    guard let waiters = concurrencyWaiters[Self.admissionWaiterKey] else { return }
+    for waiter in waiters { waiter.canRetryAdmission = true }
+    resumeNextAdmission()
+  }
+
+  private func finishAdmissionRetry(_ deadline: QueueDeadline) {
+    guard admissionTurn === deadline else { return }
+    admissionTurn = nil
+    resumeNextAdmission()
+  }
+
+  /// Swift may run resumed tasks in any order. Let one request reserve memory
+  /// or yield before the next request checks available memory.
+  private func resumeNextAdmission() {
+    let key = Self.admissionWaiterKey
+    guard admissionTurn == nil, var waiters = concurrencyWaiters[key],
+      let priority = waiters.lazy.filter(\.canRetryAdmission).map(\.priority).max(),
+      let index = waiters.firstIndex(where: { $0.canRetryAdmission && $0.priority == priority })
+    else { return }
+    let waiter = waiters.remove(at: index)
+    concurrencyWaiters[key] = waiters.isEmpty ? nil : waiters
+    admissionTurn = waiter.deadline
+    waiter.continuation.resume(returning: .retry)
   }
 
   // MARK: - Battery throttle
@@ -1399,8 +1416,7 @@ public actor ModelRouter {
   /// The single teardown path: remove `modelID` and release everything parked
   /// behind it. Drains queued concurrency waiters so none hangs, clears any
   /// draining flag, and resumes admission waiters because memory just freed
-  /// (a loaded model's RSS or a loading model's reservation). The resume order
-  /// is only a best-effort priority hint.
+  /// (a loaded model's RSS or a loading model's reservation).
   /// Returns the removed state, or nil if it was already gone; the caller emits
   /// the lifecycle event for why it left.
   @discardableResult
@@ -1505,6 +1521,8 @@ public actor ModelRouter {
     loadConfig: ModelLoadConfig,
     deadline: QueueDeadline
   ) async throws -> ModelServer {
+    // The loading entry already reserves this model's memory.
+    finishAdmissionRetry(deadline)
     let server: ModelServer
     do {
       server = try await loading.task.value

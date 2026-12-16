@@ -1288,6 +1288,38 @@ final class ModelRouterTests: XCTestCase {
     expect(embedTimedOut) == true
   }
 
+  func testMemoryRetrySkipsAnOversizedLoadWithoutRestartingItsDeadline() async throws {
+    let router = makeQueueRouter(totalGB: 80, requestWaitTimeoutMillis: 300)
+    let clock = QueueClock()
+    await router.setWaitClock(clock.timing)
+    _ = try await router.routeAndBegin(desc("busy", 40))
+    let large = desc("large", 90)
+    let small = desc("small", 50)
+    let first = Task { try await router.routeAndBegin(large) }
+    defer { first.cancel() }
+    try await waitForQueued(1, router: router)
+    clock.advance(by: .milliseconds(200))
+    let second = Task { try await router.routeAndBegin(small) }
+    defer { second.cancel() }
+    try await waitForQueued(2, router: router)
+
+    await router.unload(modelID: "busy")
+    try await waitForQueueState("smaller load admitted", router: router) {
+      await router.snapshot().loaded.contains { $0.modelID == "small" }
+    }
+    _ = try await second.value
+    try await waitForQueued(1, router: router)
+    let expired = clock.advance(by: .milliseconds(100))
+    expect(expired) == 1
+    try await waitForQueued(0, router: router)
+    guard case .failure(let error as ModelRouter.RouteError) = await first.result,
+      case .insufficientHeadroom = error
+    else {
+      fail("The first request did not expire at its original deadline.")
+      return
+    }
+  }
+
   func testParkedLoadTimesOutWhenRoomNeverFrees() async throws {
     let router = makeQueueRouter(totalGB: 20, requestWaitTimeoutMillis: 100)
     var timedOut = false
