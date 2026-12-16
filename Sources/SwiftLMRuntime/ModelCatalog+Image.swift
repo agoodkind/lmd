@@ -18,7 +18,7 @@ private let log = AppLogger.logger(category: "ImageCapabilities")
 
 extension ModelCatalog {
   static let imageFamilies: Set<String> = VisionMetadata.families.union([
-    "glm4v", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2",
+    "glm4v", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2", "minimax_m3_vl",
   ])
 
   static func imageCapabilities(
@@ -28,6 +28,9 @@ extension ModelCatalog {
     decoder.allowsJSON5 = true
     // MLXVLM prefers the preprocessor file even when both files declare a processor.
     let directory = URL(fileURLWithPath: modelDir)
+    if family == "minimax_m3_vl" {
+      return try miniMaxCapabilities(model: model, directory: directory, files: fileManager)
+    }
     let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
     let processor = directory.appendingPathComponent("processor_config.json")
     let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
@@ -80,8 +83,30 @@ extension ModelCatalog {
     return ModelCapabilities(text: true, vision: true, video: false)
   }
 
+  private static func miniMaxCapabilities(
+    model: Data, directory: URL, files: FileManager
+  ) throws -> ModelCapabilities {
+    let media = try ChatMemoryEstimate.MiniMaxVision(metadata: model, directory: directory)
+    guard
+      try imageMarkersMatch(
+        media.markers,
+        directory: directory,
+        files: files,
+        requireAll: true,
+        boundaries: ["]<]start of image[>[", "]<]end of image[>["],
+        vocabulary: media.config.text.vocabularySize)
+    else { return .textOnly }
+    return ModelCapabilities(
+      text: true, vision: true, video: true, videoSamplingFPS: media.frameRate)
+  }
+
   private static func imageMarkersMatch(
-    _ markers: [String: Int], directory: URL, files: FileManager, requireAll: Bool = false
+    _ markers: [String: Int],
+    directory: URL,
+    files: FileManager,
+    requireAll: Bool = false,
+    boundaries: Set<String> = [],
+    vocabulary: Int = .max
   ) throws -> Bool {
     struct Metadata: Decodable {
       struct Token: Decodable {
@@ -95,7 +120,23 @@ extension ModelCatalog {
     }
 
     var found: Set<String> = []
+    var resolved = markers
+    var owners = [Int: String]()
     func matches(_ token: Metadata.Token, _ id: Int?) -> Bool {
+      if !boundaries.isEmpty, let id {
+        guard token.id == nil || token.id == id, owners[id] == nil || owners[id] == token.content
+        else { return false }
+        owners[id] = token.content
+      }
+      if boundaries.contains(token.content) {
+        guard let id, (0..<vocabulary).contains(id),
+          token.special == nil || token.special == .bool(true),
+          resolved[token.content] == nil || resolved[token.content] == id
+        else { return false }
+        resolved[token.content] = id
+        found.insert(token.content)
+        return true
+      }
       if let expected = markers[token.content] {
         guard id == expected else { return false }
         if requireAll {
@@ -121,6 +162,8 @@ extension ModelCatalog {
         return false
       }
     }
-    return !requireAll || found.count == markers.count
+    return !requireAll
+      || (found.count == markers.count + boundaries.count
+        && Set(resolved.values).count == found.count)
   }
 }

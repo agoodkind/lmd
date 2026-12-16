@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "018ed31d4a3aa5f1359e91c046d0d62bf390731b",
+        "expected_tree": "280a79240724c9ccd15b8d9bcbadab320e7d2ef1",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "37719b42aea44ee341fb0d8579f44ec37fb03e9c",
+      "expected_tree": "52f58e30063a7115a9846b28b26a8f6d9a66e2c2",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -505,6 +505,11 @@
           "path": "mlx-swift-lm/0087-glm5-next.patch",
           "sha256": "8af160420e6aea9065726027baf7f93e271ec61c21c4155d254c5c0004e40265",
           "expected_tree": "37719b42aea44ee341fb0d8579f44ec37fb03e9c"
+        },
+        {
+          "path": "mlx-swift-lm/0088-minimax-m3-vision.patch",
+          "sha256": "23c392aaf5a7965e67e3a6de1602994d558f9dbbbeded5b535f188691736de6e",
+          "expected_tree": "52f58e30063a7115a9846b28b26a8f6d9a66e2c2"
         }
       ],
       "profiles": []
@@ -519,12 +524,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "5c0cd7632fba8b9a10f8a9af4eaef143604e1f27",
+        "expected_tree": "86ee75e633bee51415cbee8bb13819f7715a3d30",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "dd9b44e8ce2e6070cc2a64015d8e8d363f680124",
+      "expected_tree": "c5af8c77a59bb3f950c34bef403fd5cb8807539c",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -950,6 +955,11 @@
           "path": "SwiftLM/0085-glm5-next.patch",
           "sha256": "97cddd694c35792e97783d59575ad57cd64ab7d5d0cd165b8b58f53d37ceb1fd",
           "expected_tree": "dd9b44e8ce2e6070cc2a64015d8e8d363f680124"
+        },
+        {
+          "path": "SwiftLM/0086-minimax-m3-vision.patch",
+          "sha256": "b49615727e122af296f4e25aa0bddfc457797e0e1ca676bc56dbf90e3d451474",
+          "expected_tree": "c5af8c77a59bb3f950c34bef403fd5cb8807539c"
         }
       ],
       "profiles": []

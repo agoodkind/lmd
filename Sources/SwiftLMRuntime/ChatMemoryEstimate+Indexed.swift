@@ -62,7 +62,9 @@ extension ChatMemoryEstimate {
     modelBytes: Int64,
     context: Int?,
     options: ChatLoadOptions?,
-    padding: Int64?
+    padding: Int64?,
+    media: MiniMaxVision? = nil,
+    video: Bool = false
   ) throws -> ChatMemoryEstimate {
     let step = Int64(options?.prefillSize ?? Limits.defaultPrefill)
     let slots = Int64(options?.parallel ?? 1)
@@ -75,16 +77,18 @@ extension ChatMemoryEstimate {
     try validateIndexedText(options)
     let tokens = Int64(length)
     let cache = try model.cacheBytes(tokens, step: step)
+    let encoding = try media?.workspace(tokens: tokens, video: video) ?? 0
+    let pixels = try media?.pixelBytes(tokens: tokens) ?? 0
     // Cache appends can retain the previous tensors until Metal finishes copying them.
     let costs = try Costs(
       cache: cache,
-      prefill: sum(cache, model.workspace(tokens: tokens, rows: min(tokens, step))),
-      decode: sum(cache, model.workspace(tokens: tokens, rows: 1)))
+      prefill: sum(cache, model.workspace(tokens: tokens, rows: min(tokens, step)), encoding),
+      decode: sum(cache, model.workspace(tokens: tokens, rows: 1), pixels))
     let buffers = try costs.reservation(slots: slots, suspended: suspended, draft: nil)
     // A paused iterator retains its token IDs and the last vocabulary row.
     let ids = try product(tokens, Int64(MemoryLayout<Int>.stride + MemoryLayout<Int32>.stride))
     let logits = try product(Int64(model.vocabulary), Limits.floatBytes)
-    let retained = try product(suspended, sum(ids, logits))
+    let retained = try product(suspended, sum(ids, logits, pixels))
     let prefill = try sum(buffers.prefill, retained)
     let decode = try sum(buffers.decode, retained)
     let total = try sum(modelBytes, padding ?? 0, buffers.total, retained)

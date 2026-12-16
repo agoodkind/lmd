@@ -18,7 +18,12 @@ extension ChatMemoryEstimate {
     model: ModelDescriptor, config: ModelLoadConfig, metadata: Data, draftMetadata: Data?
   ) throws -> Self {
     guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
-    let vision = try usesQwenVision(model.loaded(with: config.chat), metadata: metadata)
+    let selected = model.loaded(with: config.chat)
+    if selected.capabilities.vision, convertedText(metadata) == .miniMaxVL {
+      return try estimateMiniMaxVision(
+        model: model, config: config, metadata: metadata, video: false)
+    }
+    let vision = try usesQwenVision(selected, metadata: metadata)
     var float32Weights = false
     var weightBytes = model.sizeBytes
     let padding: Int64?
@@ -38,20 +43,12 @@ extension ChatMemoryEstimate {
         float32Weights = storage.requiresFloat32
         sizes = storage.residentSizes
       case .deepSeek, .miniMax, .miniMaxVL:
-        var tensors = try safetensorSizes(in: directory) { name, dtype in
-          if family.isMiniMax, dtype == "F32", MiniMaxM3.usesWeight(name),
-            !name.hasSuffix(".e_score_correction_bias")
-          {
-            float32Weights = true
-          }
-        }
-        if family.isMiniMax {
-          tensors = tensors.filter { MiniMaxM3.usesWeight($0.key) }
-        }
-        guard !tensors.isEmpty else {
+        let storage = try textStorage(in: directory, miniMax: family.isMiniMax)
+        guard !storage.sizes.isEmpty else {
           throw EstimationError.invalid("Provide the converted \(family.rawValue) weight shards.")
         }
-        sizes = Array(tensors.values)
+        sizes = storage.sizes
+        float32Weights = storage.floatWeights
       case .v41, .v41Text:
         sizes = try deepSeekV41Sizes(directory, metadata: metadata)
       }
@@ -75,6 +72,21 @@ extension ChatMemoryEstimate {
       allocatorPaddingBytes: padding,
       vision: vision,
       float32Weights: float32Weights)
+  }
+
+  private static func textStorage(
+    in directory: URL, miniMax: Bool
+  ) throws -> (sizes: [Int64], floatWeights: Bool) {
+    guard miniMax else { return (try Array(safetensorSizes(in: directory).values), false) }
+    var wide = false
+    func observe(name: String, dtype: String?) {
+      if dtype == "F32", MiniMaxM3.usesWeight(name), !name.hasSuffix(".e_score_correction_bias") {
+        wide = true
+      }
+    }
+    let tensors = try safetensorSizes(in: directory, observe: observe)
+    let text = tensors.filter { MiniMaxM3.usesWeight($0.key) }
+    return (Array(text.values), wide)
   }
 
   private static func usesQwenVision(_ model: ModelDescriptor, metadata: Data) throws -> Bool {

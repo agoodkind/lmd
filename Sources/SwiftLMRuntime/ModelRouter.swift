@@ -907,6 +907,8 @@ public actor ModelRouter {
     var loadConfig = resolvedConfig(model.id, kind: kind, requested: requested)
     if kind == .chat, requested == nil, saved == nil, loadConfig.memoryEstimate == nil {
       loadConfig.memoryEstimate = try automaticChatEstimate?(model)
+    } else if kind == .video, loadConfig.memoryEstimate == nil {
+      loadConfig.memoryEstimate = try ChatMemoryEstimate.defaultMiniMaxVideo(model)
     }
     let reservation = reservationBytes(for: model, config: loadConfig)
     try await ensureHeadroom(

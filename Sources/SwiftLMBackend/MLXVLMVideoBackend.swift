@@ -207,19 +207,17 @@ public actor MLXVLMVideoBackend {
     emit: @escaping @Sendable (MLXVLMVideoGenerationEvent) -> Void
   ) throws -> MLXVLMVideoCompletionInfo {
     try Task.checkCancellation()
-    let stopTokenIds = buildStopTokenIds(
-      modelConfiguration: context.configuration,
-      tokenizer: context.tokenizer
-    )
-    let settings = VideoGenerationSettings(
-      request: request,
-      stopIDs: stopTokenIds,
-      unknownID: context.tokenizer.unknownTokenId,
-      emit: emit)
+    let settings = VideoGenerationSettings(request: request, context: context, emit: emit)
     let emitText: (String) -> Void = { emit(.chunk($0)) }
-    var iterator = try TokenIterator(
-      input: input, model: context.model, parameters: settings.parameters)
     let promptTokenCount = input.text.tokens.size
+    var parameters = settings.parameters
+    let maximum = try VideoGenerationSettings.completionLimit(
+      requested: request.maxTokens,
+      prompt: promptTokenCount,
+      context: (context.model as? MiniMaxM3VL)?.configuration.text.maxPositionEmbeddings)
+    parameters.maxTokens = maximum
+    var iterator = try TokenIterator(
+      input: input, model: context.model, parameters: parameters)
     var stops = VideoStopMatcher(request.stopSequences)
 
     var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
@@ -234,7 +232,7 @@ public actor MLXVLMVideoBackend {
     }
 
     loop: while !Task.isCancelled {
-      if generationTokenCount >= request.maxTokens {
+      if generationTokenCount >= maximum {
         stopReason = .length
         break loop
       }
@@ -279,9 +277,28 @@ public actor MLXVLMVideoBackend {
 // MARK: - VideoGenerationSettings
 
 struct VideoGenerationSettings {
+  static func completionLimit(requested: Int, prompt: Int, context: Int?) throws -> Int {
+    guard let context else { return requested }
+    guard prompt < context else {
+      throw VLMError.processing("The video prompt fills the MiniMax M3 context.")
+    }
+    return min(requested, context - prompt)
+  }
+
   let parameters: GenerateParameters
   let stopIDs: Set<Int>
   let progress: VideoPrefillProgress?
+
+  init(
+    request: MLXVLMVideoCompletionRequest,
+    context: ModelContext,
+    emit: @escaping @Sendable (MLXVLMVideoGenerationEvent) -> Void
+  ) {
+    let ids = buildStopTokenIds(
+      modelConfiguration: context.configuration, tokenizer: context.tokenizer)
+    self.init(
+      request: request, stopIDs: ids, unknownID: context.tokenizer.unknownTokenId, emit: emit)
+  }
 
   init(
     request: MLXVLMVideoCompletionRequest,

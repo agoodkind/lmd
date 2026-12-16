@@ -141,11 +141,7 @@ final class MLXVLMVideoBackendTests: XCTestCase {
       returnProgress: true,
       stopSequences: ["END", "finish"]
     )
-    let replaced = request.replacingVideos(
-      [.frames([])],
-      sampledFrameCount: 32,
-      sampledFPS: 16
-    )
+    let replaced = request.replacingVideos([.frames([])], sampledFrameCount: 32, sampledFPS: 16)
     let metadata = MLXVLMVideoMetadata(request: replaced)
 
     expect(replaced.ignoreEOS) == true
@@ -222,6 +218,14 @@ extension MLXVLMVideoBackendTests {
     expect(natural.parameters.prefill.progress == nil) == true
     expect(natural.parameters.suppressedTokenIDs).to(beEmpty())
     expect(natural.stopIDs) == Set([1, 2, 3])
+  }
+
+  func testVideoCompletionUsesOnlyTheRemainingIndexedContext() throws {
+    expect(try VideoGenerationSettings.completionLimit(requested: 8, prompt: 67, context: 70)) == 3
+    expect(try VideoGenerationSettings.completionLimit(requested: 2, prompt: 67, context: 70)) == 2
+    expect(try VideoGenerationSettings.completionLimit(requested: 8, prompt: 70, context: 70))
+      .to(throwError())
+    expect(try VideoGenerationSettings.completionLimit(requested: 8, prompt: 70, context: nil)) == 8
   }
 
   func testVideoProgressUsesRequestLocalExpandedPositionsAndFinishesOnce() throws {
@@ -392,11 +396,7 @@ extension MLXVLMVideoBackendTests {
   func testResponseUsesOpenAICompatibleChatShape() throws {
     let videoURL = try makeTemporaryVideoFile()
     let request = MLXVLMVideoCompletionRequest(
-      chatText: "Describe.",
-      videoURLs: [videoURL],
-      fps: 1,
-      maxFrames: 8
-    )
+      chatText: "Describe.", videoURLs: [videoURL], fps: 1, maxFrames: 8)
     let metadata = MLXVLMVideoMetadata(request: request)
     let completionInfo = MLXVLMVideoCompletionInfo(
       info: GenerateCompletionInfo(
@@ -426,21 +426,23 @@ extension MLXVLMVideoBackendTests {
     expect(response.usage?.completionTokens) == 7
     expect(response.usage?.totalTokens) == 18
 
-    let encoded = try JSONEncoder().encode(response)
-    let decoded = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
-    expect(decoded?["choices"]) != nil
-    let timings = try XCTUnwrap(decoded?["timings"] as? [String: Double])
-    expect(timings) == [
+    struct Reply: Decodable {
+      let choices: [MLXVLMVideoChatCompletionResponse.Choice]
+      let usage: MLXVLMVideoChatCompletionResponse.Usage
+      let timings: [String: Double]
+      let metadata: [String: Double]
+    }
+    let decoded = try JSONDecoder().decode(Reply.self, from: JSONEncoder().encode(response))
+    expect(decoded.choices) == response.choices
+    expect(decoded.usage) == response.usage
+    expect(decoded.timings) == [
       "prompt_n": 11, "cache_n": 0, "predicted_n": 7,
       "prompt_ms": 500, "predicted_ms": 1_000,
       "prompt_per_second": 22, "predicted_per_second": 4,
     ]
-    expect(decoded?["usage"]) != nil
-    expect(decoded?["metadata"]) != nil
-    let metadataJSON = decoded?["metadata"] as? [String: Any]
-    expect(metadataJSON?["video_count"] as? Int) == 1
-    expect(metadataJSON?["requested_fps"] as? Double) == 1.0
-    expect(metadataJSON?["requested_max_frames"] as? Int) == 8
+    expect(decoded.metadata["video_count"]) == 1
+    expect(decoded.metadata["requested_fps"]) == 1.0
+    expect(decoded.metadata["requested_max_frames"]) == 8
   }
 
   private func makeTemporaryVideoFile() throws -> URL {
@@ -449,9 +451,7 @@ extension MLXVLMVideoBackendTests {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let fileURL = directory.appendingPathComponent("clip.mov")
     try Data([0x00, 0x00, 0x00, 0x14]).write(to: fileURL)
-    addTeardownBlock {
-      try? FileManager.default.removeItem(at: directory)
-    }
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
     return fileURL
   }
 }

@@ -10,7 +10,9 @@ import Foundation
 
 extension ChatMemoryEstimate {
   static func safetensorSizes(
-    in directory: URL, observe: ((String, String?) -> Void)? = nil
+    in directory: URL,
+    validate: ((String, String?, [Int]?, Int64) throws -> Void)? = nil,
+    observe: ((String, String?) -> Void)? = nil
   ) throws -> [String: Int64] {
     var sizes: [String: Int64] = [:]
     for file in try weightFiles(in: directory) {
@@ -27,6 +29,7 @@ extension ChatMemoryEstimate {
           throw EstimationError.invalid("Invalid safetensors layout at \(name).")
         }
         sizes[name] = range.upperBound - cursor
+        try validate?(name, fields[name]?.dtype, fields[name]?.shape, range.upperBound - cursor)
         observe?(name, fields[name]?.dtype)
         cursor = range.upperBound
       }
@@ -40,6 +43,7 @@ extension ChatMemoryEstimate {
   private struct TensorSpan: Decodable {
     let range: Range<Int64>?
     let dtype: String?
+    let shape: [Int]?
 
     enum CodingKeys: String, CodingKey {
       case offsets = "data_offsets"
@@ -51,18 +55,19 @@ extension ChatMemoryEstimate {
       if decoder.codingPath.last?.stringValue == "__metadata__" {
         range = nil
         dtype = nil
+        shape = nil
         return
       }
       let fields = try decoder.container(keyedBy: CodingKeys.self)
       dtype = try fields.decodeIfPresent(String.self, forKey: .dtype)
+      shape = try fields.decodeIfPresent([Int].self, forKey: .shape)
       let offsets = try fields.decode([Int64].self, forKey: .offsets)
       let endpoints = 2
       guard offsets.count == endpoints, offsets[0] >= 0, offsets[1] >= offsets[0] else {
         throw EstimationError.invalid("Invalid safetensors offsets.")
       }
       if offsets[0] == offsets[1] {
-        let shape = try fields.decode([Int64].self, forKey: .shape)
-        guard shape.contains(0), shape.allSatisfy({ $0 >= 0 }) else {
+        guard let shape, shape.contains(0), shape.allSatisfy({ $0 >= 0 }) else {
           throw EstimationError.invalid("A zero-byte tensor requires an empty dimension.")
         }
       }
