@@ -1,0 +1,415 @@
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+index 76171e6..cfe272d 100644
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -91,6 +91,7 @@ public enum LLMTypeRegistry {
+         "granitemoehybrid": create(
+             GraniteMoeHybridConfiguration.self, GraniteMoeHybridModel.init),
+         "mimo": create(MiMoConfiguration.self, MiMoModel.init),
++        "mimo_v2": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
+         "mimo_v2_flash": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
+         "minimax": create(MiniMaxConfiguration.self, MiniMaxModel.init),
+         "glm4": create(GLM4Configuration.self, GLM4Model.init),
+diff --git a/Libraries/MLXLLM/Models/MiMoV2Flash.swift b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+index 8e9ddbb..9188aec 100644
+--- a/Libraries/MLXLLM/Models/MiMoV2Flash.swift
++++ b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+@@ -119,7 +119,7 @@ class MiMoV2FlashAttention: Module {
+     @ModuleInfo(key: "k_proj") var wk: Linear
+     @ModuleInfo(key: "v_proj") var wv: Linear
+     @ModuleInfo(key: "o_proj") var wo: Linear
+-    @ParameterInfo(key: "attention_sink_bias") var attentionSinkBias: MLXArray
++    @ParameterInfo(key: "attention_sink_bias") var attentionSinkBias: MLXArray?
+
+     let rope: RoPE
+
+@@ -152,7 +152,8 @@ class MiMoV2FlashAttention: Module {
+         _wo.wrappedValue = Linear(
+             numAttentionHeads * vHeadDim, args.hiddenSize, bias: false)
+
+-        _attentionSinkBias.wrappedValue = MLXArray.ones([numAttentionHeads])
++        _attentionSinkBias.wrappedValue =
++            hasSinks || !args.isConvertedV2 ? MLXArray.ones([numAttentionHeads]) : nil
+
+         let ropeTheta = isSlidingWindow ? args.swaRopeTheta : args.ropeTheta
+         let rotaryDims = Int(Float(args.partialRotaryFactor) * Float(headDim))
+@@ -170,7 +171,10 @@ class MiMoV2FlashAttention: Module {
+
+         let queries = wq(x)
+         let keys = wk(x)
+-        let values = wv(x)
++        var values = wv(x)
++        if args.isConvertedV2, let valueScale = args.attentionValueScale {
++            values = values * valueScale
++        }
+
+         var q = queries.reshaped(B, L, numAttentionHeads, -1).transposed(0, 2, 1, 3)
+         var k = keys.reshaped(B, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
+@@ -201,7 +205,7 @@ class MiMoV2FlashAttention: Module {
+         path: [String],
+         modulePath: [String]
+     ) throws {
+-        if parameter == "attention_sink_bias", hasSinks {
++        if parameter == "attention_sink_bias", hasSinks, !args.isConvertedV2 {
+             // Keep the default you already set in init (ones([numAttentionHeads]))
+             return
+         }
+@@ -403,7 +407,9 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
+         self.configuration = config
+         self.modelType = config.modelType
+         self.vocabularySize = config.vocabularySize
+-        self.kvHeads = Array(repeating: config.kvHeads, count: config.hiddenLayers)
++        self.kvHeads = config.hybridLayerPattern.map {
++            config.isConvertedV2 && $0 == 1 ? config.swaKvHeads : config.kvHeads
++        }
+         self.model = MiMoV2FlashModelInner(config)
+         _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabularySize, bias: false)
+     }
+@@ -413,6 +419,55 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
+         return lmHead(out)
+     }
+
++    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        guard configuration.isConvertedV2 else {
++            var result = checkpoint
++            result.weights = sanitize(weights: checkpoint.weights)
++            return result
++        }
++
++        // Converted checkpoints retain the original fused_qkv setting after splitting the tensors.
++        if let raw = checkpoint.weights.keys.first(where: {
++            $0.contains(".qkv_proj.") || $0.contains(".mlp.experts.")
++                || $0.hasSuffix(".weight_scale_inv") || $0.hasSuffix(".weight_scale")
++        }) {
++            throw ModelFactoryError.invalidConfiguration(
++                "MiMo V2 requires split projections and stacked experts. Replace \(raw).")
++        }
++        for (name, parameter) in parameters().flattened() where name.hasSuffix(".weight") {
++            guard let weight = checkpoint.weights[name] else {
++                throw ModelFactoryError.invalidConfiguration("Missing MiMo V2 tensor \(name).")
++            }
++            let path = String(name.dropLast(".weight".count))
++            guard let scales = checkpoint.weights[path + ".scales"] else {
++                guard weight.shape == parameter.shape,
++                    [.float16, .bfloat16, .float32].contains(weight.dtype)
++                else {
++                    throw ModelFactoryError.invalidConfiguration("Invalid MiMo V2 tensor \(name).")
++                }
++                continue
++            }
++            let biases = checkpoint.weights[path + ".biases"]
++            let prefix = Array(parameter.shape.dropLast())
++            guard let spec = checkpoint.perLayerQuantization?.quantization(layer: path),
++                parameter.ndim >= 2, weight.dtype == .uint32,
++                (spec.mode == .mxfp4 && spec.bits == 4 && spec.groupSize == 32
++                    && scales.dtype == .uint8 && biases == nil)
++                    || (spec.mode == .affine && [2, 3, 4, 5, 6, 8].contains(spec.bits)
++                        && [32, 64, 128].contains(spec.groupSize)
++                        && biases?.shape == scales.shape && biases?.dtype == scales.dtype
++                        && [.float16, .bfloat16, .float32].contains(scales.dtype)),
++                parameter.dim(-1).isMultiple(of: spec.groupSize),
++                weight.shape == prefix + [parameter.dim(-1) * spec.bits / 32],
++                scales.shape == prefix + [parameter.dim(-1) / spec.groupSize]
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Check the MiMo V2 quantization settings and packed tensors for \(path).")
++            }
++        }
++        return checkpoint
++    }
++
+     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+         func dequant(weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
+             let dtype = weight.dtype
+@@ -512,6 +567,30 @@ public struct MiMoV2FlashConfiguration: Codable, Sendable {
+     var swaHeadDim: Int
+     var swaVHeadDim: Int
+     var partialRotaryFactor: Float
++    var attentionValueScale: Float?
++    var architectures: [String]?
++    var attentionBias: Bool?
++    var tieWordEmbeddings: Bool?
++    var hiddenAct: String?
++    var ropeParameters: RotaryParameters?
++    var ropeScaling: RotaryParameters?
++
++    struct RotaryParameters: Codable, Sendable {
++        var type: String?
++        var ropeType: String?
++        var ropeTheta: Float?
++        var partialRotaryFactor: Float?
++        var factor: Float?
++
++        enum CodingKeys: String, CodingKey {
++            case type, factor
++            case ropeType = "rope_type"
++            case ropeTheta = "rope_theta"
++            case partialRotaryFactor = "partial_rotary_factor"
++        }
++    }
++
++    var isConvertedV2: Bool { modelType == "mimo_v2" }
+
+     enum CodingKeys: String, CodingKey {
+         case modelType = "model_type"
+@@ -547,6 +626,67 @@ public struct MiMoV2FlashConfiguration: Codable, Sendable {
+         case swaHeadDim = "swa_head_dim"
+         case swaVHeadDim = "swa_v_head_dim"
+         case partialRotaryFactor = "partial_rotary_factor"
++        case attentionValueScale = "attention_value_scale"
++        case architectures
++        case attentionBias = "attention_bias"
++        case tieWordEmbeddings = "tie_word_embeddings"
++        case hiddenAct = "hidden_act"
++        case ropeParameters = "rope_parameters"
++        case ropeScaling = "rope_scaling"
++    }
++}
++
++extension MiMoV2FlashConfiguration: ModelConfigurationValidating {
++    public func validateModelConfiguration() throws {
++        guard isConvertedV2 else { return }
++        guard architectures == ["MiMoV2ForCausalLM"], attentionBias != true,
++            tieWordEmbeddings != true, hiddenAct == "silu",
++            hiddenLayers > 0, hiddenSize > 0, vocabularySize > 0, intermediateSize > 0,
++            layernormEpsilon > 0, maxPositionEmbeddings > 0, slidingWindowSize > 0,
++            hybridLayerPattern.count == hiddenLayers, moeLayerFreq.count == hiddenLayers,
++            hybridLayerPattern.allSatisfy({ $0 == 0 || $0 == 1 }),
++            moeLayerFreq.allSatisfy({ $0 == 0 || $0 == 1 })
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the MiMo V2 text architecture, layer counts and attention patterns.")
++        }
++        guard let attentionValueScale, attentionValueScale.isFinite, attentionValueScale > 0,
++            partialRotaryFactor > 0, partialRotaryFactor <= 1,
++            ropeTheta > 0, swaRopeTheta > 0
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the MiMo V2 attention and rotary scales.")
++        }
++        for rope in [ropeParameters, ropeScaling].compactMap({ $0 }) {
++            guard rope.type ?? "default" == "default", rope.ropeType ?? "default" == "default",
++                rope.factor ?? 1 == 1, rope.ropeTheta ?? ropeTheta == ropeTheta,
++                rope.partialRotaryFactor ?? partialRotaryFactor == partialRotaryFactor
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Use matching default rotary parameters for MiMo V2.")
++            }
++        }
++        for (heads, keys, width, values) in [
++            (attentionHeads, kvHeads, headDim, vHeadDim),
++            (swaAttentionHeads, swaKvHeads, swaHeadDim, swaVHeadDim),
++        ] {
++            guard heads > 0, keys > 0, heads.isMultiple(of: keys), values > 0,
++                let rotary = Int(exactly: (Float(width) * partialRotaryFactor).rounded(.down)),
++                rotary > 0, rotary.isMultiple(of: 2)
++            else {
++                throw ModelFactoryError.invalidConfiguration("Check the MiMo V2 head dimensions.")
++            }
++        }
++        if moeLayerFreq.contains(1) {
++            guard let experts = nRoutedExperts, numExpertsPerTok > 0, experts >= numExpertsPerTok,
++                moeIntermediateSize > 0, nSharedExperts == nil, nGroup == 1, topkGroup == 1,
++                topkMethod == "noaux_tc", scoringFunc == "sigmoid",
++                (routedScalingFactor ?? 1) > 0
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Check the MiMo V2 expert routing settings.")
++            }
++        }
+     }
+ }
+
+diff --git a/Tests/MLXLMTests/MiMoV2Tests.swift b/Tests/MLXLMTests/MiMoV2Tests.swift
+new file mode 100644
+index 0000000..567b71b
+--- /dev/null
++++ b/Tests/MLXLMTests/MiMoV2Tests.swift
+@@ -0,0 +1,187 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++
++final class MiMoV2Tests: XCTestCase {
++    private let config = """
++        {
++          "model_type":"mimo_v2", "architectures":["MiMoV2ForCausalLM"],
++          "attention_projection_layout":"fused_qkv", "attention_value_scale":0.707,
++          "attention_bias":false, "hidden_act":"silu", "tie_word_embeddings":false,
++          "vocab_size":64, "hidden_size":64, "intermediate_size":64,
++          "num_hidden_layers":2, "hybrid_layer_pattern":[0,1], "moe_layer_freq":[0,1],
++          "add_swa_attention_sink_bias":true, "add_full_attention_sink_bias":false,
++          "sliding_window_size":4, "max_position_embeddings":256, "layernorm_epsilon":1e-6,
++          "num_attention_heads":2, "num_key_value_heads":1, "head_dim":64, "v_head_dim":32,
++          "swa_num_attention_heads":2, "swa_num_key_value_heads":2,
++          "swa_head_dim":64, "swa_v_head_dim":32,
++          "rope_theta":10000000, "swa_rope_theta":10000, "partial_rotary_factor":0.5,
++          "rope_parameters":{"rope_type":"default","type":"default",
++              "partial_rotary_factor":0.5,"rope_theta":10000000},
++          "num_experts_per_tok":2, "moe_intermediate_size":64, "n_routed_experts":2,
++          "n_shared_experts":null, "routed_scaling_factor":null, "topk_method":"noaux_tc",
++          "scoring_func":"sigmoid", "norm_topk_prob":true, "n_group":1, "topk_group":1,
++          "quantization":{"mode":"mxfp4","group_size":32,"bits":4,
++              "model.layers.0.self_attn.v_proj":{"mode":"affine","group_size":64,"bits":8},
++              "model.layers.1.self_attn.v_proj":{"mode":"affine","group_size":64,"bits":8}}
++        }
++        """
++
++    private func makeModel(_ json: String) async throws -> MiMoV2FlashModel {
++        let data = Data(json.utf8)
++        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
++        let model = try await LLMTypeRegistry.shared.createModel(
++            configuration: data, modelType: base.modelType)
++        return try XCTUnwrap(model as? MiMoV2FlashModel)
++    }
++
++    func testConvertedMixedWeightsMatchDenseFlashAcrossWindow() async throws {
++        let model = try await withRandomState(MLXRandom.RandomState(seed: 4)) {
++            try await makeModel(config)
++        }
++        XCTAssertEqual(model.kvHeads, [1, 2])
++        let settings = try JSONDecoder().decode(BaseConfiguration.self, from: Data(config.utf8))
++        let quantization = try XCTUnwrap(settings.perLayerQuantization)
++        var packed = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        XCTAssertNil(packed["model.layers.0.self_attn.attention_sink_bias"])
++        packed["model.layers.1.self_attn.attention_sink_bias"] = MLXArray([Float(-1), 1])
++        for (key, value) in packed
++        where key.contains(".switch_mlp.") || key.hasSuffix(".v_proj.weight") {
++            let path = String(key.dropLast(".weight".count))
++            let spec = try XCTUnwrap(quantization.quantization(layer: path))
++            let (weight, scales, biases) = MLX.quantized(
++                value, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)
++            packed[key] = weight
++            packed[path + ".scales"] = scales
++            packed[path + ".biases"] = biases
++        }
++        let checkpoint = ModelCheckpoint(weights: packed, perLayerQuantization: quantization)
++        var invalid = checkpoint
++        invalid.perLayerQuantization = .init(
++            quantization: quantization.quantization, perLayerQuantization: [:])
++        XCTAssertThrowsError(try model.prepareCheckpoint(invalid))
++        try applyCheckpoint(model.prepareCheckpoint(checkpoint), to: model)
++        var dense = checkpoint.weights
++        for (key, scales) in checkpoint.weights where key.hasSuffix(".scales") {
++            let path = String(key.dropLast(".scales".count))
++            let spec = try XCTUnwrap(quantization.quantization(layer: path))
++            let weight = try XCTUnwrap(checkpoint.weights[path + ".weight"])
++            dense[path + ".weight"] = MLX.dequantized(
++                weight, scales: scales, biases: dense.removeValue(forKey: path + ".biases"),
++                groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode
++            ).asType(.float32)
++            dense.removeValue(forKey: key)
++        }
++        let reference = try await makeModel(config)
++        try applyCheckpoint(reference.prepareCheckpoint(.init(weights: dense)), to: reference)
++        let tokens = MLXArray([2, 3, 4, 5, 6, 7], [1, 6])
++        func cached(_ network: MiMoV2FlashModel) throws -> MLXArray {
++            let cache = try network.newCache(parameters: nil)
++            let chunks = [0 ..< 3, 3 ..< 4, 4 ..< 5, 5 ..< 6]
++            let result = concatenated(
++                chunks.map { network(tokens[0..., $0], cache: cache) }, axis: 1)
++            XCTAssertEqual(cache.map(\.offset), [6, 6])
++            return result
++        }
++        let denseFull = reference(tokens, cache: nil)
++        let packedFull = model(tokens, cache: nil)
++        let denseCached = try cached(reference)
++        let packedCached = try cached(model)
++        XCTAssertEqual(packedCached.shape, [1, 6, 64])
++        XCTAssertGreaterThan(abs(denseFull).max().item(Float.self), 0)
++        XCTAssertLessThan(abs(packedFull - denseFull).max().item(Float.self), 0.003, "Full prompt")
++        XCTAssertLessThan(abs(packedCached - denseCached).max().item(Float.self), 0.003, "Cached")
++        XCTAssertLessThan(abs(packedCached - packedFull).max().item(Float.self), 0.003, "Window")
++    }
++
++    func testValueScaleAndSinkMass() throws {
++        // The CPU evaluates the analytic reference without TF32 rounding.
++        try Device.withDefaultDevice(.cpu) { try checkValueScaleAndSinkMass() }
++    }
++
++    private func checkValueScaleAndSinkMass() throws {
++        let identity = MLXArray.eye(64)
++        for converted in [true, false] {
++            let json =
++                converted
++                ? config
++                : config.replacingOccurrences(
++                    of: #""mimo_v2""#, with: #""mimo_v2_flash""#)
++            let args = try JSONDecoder().decode(
++                MiMoV2FlashConfiguration.self, from: Data(json.utf8))
++            let scale: Float = converted ? 0.707 : 1
++            for sliding in [false, true] {
++                let attention = MiMoV2FlashAttention(args, isSlidingWindow: sliding)
++                var weights = [
++                    "q_proj.weight": MLXArray.zeros([128, 64]),
++                    "k_proj.weight": MLXArray.zeros([sliding ? 128 : 64, 64]),
++                    "v_proj.weight": identity[..<(sliding ? 64 : 32), 0...],
++                    "o_proj.weight": identity,
++                ]
++                if sliding || !converted {
++                    weights["attention_sink_bias"] = MLXArray([Float(0), log(Float(3))])
++                }
++                try attention.update(
++                    parameters: ModuleParameters.unflattened(weights), verify: [.all])
++                let cache = KVCacheSimple()
++                let output = attention(MLXArray.ones([1, 1, 64]), mask: .none, cache: cache)
++                let values = try XCTUnwrap(cache.state.last)
++                XCTAssertLessThan(abs(values - scale).max().item(Float.self), 1e-6)
++                // A single zero score gives each head 1 / (1 + exp(sink)) of its value.
++                let expected = sliding ? [scale / 2, scale / 4] : [scale, scale]
++                for head in 0 ..< 2 {
++                    let row = output[0, 0, (head * 32) ..< ((head + 1) * 32)]
++                    XCTAssertLessThan(abs(row - expected[head]).max().item(Float.self), 1e-5)
++                }
++            }
++        }
++    }
++
++    func testConvertedWeightsRejectRawOrIncompleteLayers() async throws {
++        let model = try await makeModel(config)
++        let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        let missing = "model.layers.0.self_attn.q_proj.weight"
++        for key in [
++            "model.layers.0.self_attn.qkv_proj.weight",
++            "model.layers.1.mlp.experts.0.up_proj.weight_scale",
++        ] {
++            var raw = weights
++            raw[key] = MLXArray.zeros([1])
++            XCTAssertThrowsError(try model.prepareCheckpoint(.init(weights: raw)))
++        }
++        var incomplete = weights
++        incomplete.removeValue(forKey: missing)
++        XCTAssertThrowsError(try model.prepareCheckpoint(.init(weights: incomplete)))
++        var missingSink = weights
++        missingSink.removeValue(forKey: "model.layers.1.self_attn.attention_sink_bias")
++        XCTAssertThrowsError(
++            try applyCheckpoint(model.prepareCheckpoint(.init(weights: missingSink)), to: model))
++    }
++
++    func testInvalidConvertedConfigurationFailsBeforeConstruction() async throws {
++        for (key, value) in [
++            ("hybrid_layer_pattern", [0] as Any), ("moe_layer_freq", [0, 3]),
++            ("attention_value_scale", 0), ("swa_num_key_value_heads", 3),
++            ("partial_rotary_factor", 0.25), ("rope_scaling", ["type": "yarn"]),
++            ("num_experts_per_tok", 3),
++        ] {
++            var object = try XCTUnwrap(
++                JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any])
++            object[key] = value
++            let bytes = try JSONSerialization.data(withJSONObject: object)
++            do {
++                _ = try await LLMTypeRegistry.shared.createModel(
++                    configuration: bytes, modelType: "mimo_v2")
++                XCTFail("Accepted an incompatible \(key).")
++            } catch ModelFactoryError.invalidConfiguration {
++                continue
++            }
++        }
++    }
++}

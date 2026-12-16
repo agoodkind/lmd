@@ -710,7 +710,7 @@ struct SwiftLMD {
         if model.capabilities.vision, !model.path.lowercased().hasSuffix(".gguf") {
           return try chatMemoryEstimate(for: model, config: .default)
         }
-        return try decisionMemory(model, config: .default)
+        return try decisionMemory(model, config: .default) ?? ChatMemoryEstimate.miMoDefault(model)
       },
       spawner: { model, kind, loadConfig in
         let embeddingTuning: EmbeddingHostTuning? =

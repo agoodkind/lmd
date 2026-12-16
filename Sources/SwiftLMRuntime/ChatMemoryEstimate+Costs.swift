@@ -54,6 +54,69 @@ extension ChatMemoryEstimate {
     static let affineBits = [fourBits, eightBits]
   }
 
+  struct Target {
+    let model: Model
+    private let mimo: MiMoV2?
+    private let visionMetadata: Data?
+    private let gguf: GGUFWorkspace?
+    private let options: ChatLoadOptions?
+    private let bounded: Bool
+
+    init(
+      metadata: Data,
+      options: ChatLoadOptions?,
+      context: Int?,
+      kvBits: Int?,
+      gguf: GGUFWorkspace?,
+      vision: Bool
+    ) throws {
+      self.gguf = gguf
+      self.options = options
+      bounded = context != nil
+      visionMetadata = vision ? metadata : nil
+      if isMiMoV2(metadata) {
+        guard gguf == nil, !vision else {
+          throw EstimationError.invalid("Use a converted MiMo V2 text checkpoint.")
+        }
+        let text = try MiMoV2(metadata)
+        try text.validate(options, context: context, kvBits: kvBits)
+        model = text.model
+        mimo = text
+      } else {
+        model = try Model.read(metadata, options: options)
+        mimo = nil
+      }
+    }
+
+    func costs(tokens: Int64, step: Int64, bits: Int, draft: Model?, promptCaching: Bool) throws
+      -> Costs
+    {
+      if let mimo {
+        return try mimo.costs(
+          tokens: tokens,
+          step: step,
+          bits: bits,
+          bounded: bounded,
+          promptCaching: promptCaching && draft == nil)
+      }
+      let dflash = options?.usesDFlash == true
+      let sparse = options?.prefillBackend == .specPrefill
+      let image = try visionMetadata.map { try qwenImageWorkspace(metadata: $0, tokens: tokens) }
+      let costs = try model.costs(
+        tokens: tokens,
+        step: step,
+        bits: bits,
+        bounded: bounded && !dflash && !sparse,
+        dflash: dflash ? draft : nil,
+        gguf: gguf,
+        options: options,
+        promptCaching: promptCaching && (draft == nil || sparse || dflash),
+        image: image ?? gguf?.image)
+      let diskStep = options?.activeKVDiskMB == nil ? nil : step
+      return try costs.includingHistory(model, tokens: tokens, bits: bits, diskStep: diskStep)
+    }
+  }
+
   struct Layout {
     let attention: Int64
     let index: Int64
@@ -360,7 +423,7 @@ extension ChatMemoryEstimate {
       return try sum(workspace, product(count, layout.fixed))
     }
 
-    private init(prompt: Int64, history: Int64, checkpointBytes: Int64 = 0) {
+    init(prompt: Int64, history: Int64, checkpointBytes: Int64 = 0) {
       self.prompt = prompt
       self.history = history
       self.checkpointBytes = checkpointBytes

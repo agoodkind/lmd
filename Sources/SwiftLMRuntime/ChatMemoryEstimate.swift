@@ -107,9 +107,14 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     else {
       throw EstimationError.invalid("Use nonnegative sizes and positive token and slot counts.")
     }
-    let target = try Model.read(metadata, options: options)
-    let dflash = options?.usesDFlash == true
-    let sparse = options?.prefillBackend == .specPrefill
+    let selection = try Target(
+      metadata: metadata,
+      options: options,
+      context: contextLength,
+      kvBits: kvBits,
+      gguf: gguf,
+      vision: vision)
+    let target = selection.model
     let bits = try target.cacheBits(
       options, request: kvBits, bounded: contextLength != nil, gguf: gguf)
     let length = try reservationLength(
@@ -118,22 +123,11 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       preemption: options?.preemption == true)
     // Budget the first image without imposing a context limit on an unbounded model.
     let tokens = length.map(Int64.init) ?? (vision ? ImageWorkspace.defaultTokens : 0)
-    let selection = DraftSelection(options: options, metadata: draftMetadata, bytes: draftBytes)
-    let (draft, extra) = try selection.prepare(
+    let drafts = DraftSelection(options: options, metadata: draftMetadata, bytes: draftBytes)
+    let (draft, extra) = try drafts.prepare(
       target: target, tokens: tokens, step: Int64(step), bounded: contextLength != nil)
-    let targetCosts = try target.costs(
-      tokens: tokens,
-      step: Int64(step),
-      bits: bits,
-      bounded: contextLength != nil && !dflash && !sparse,
-      dflash: dflash ? draft : nil,
-      gguf: gguf,
-      options: options,
-      promptCaching: promptCaching && (draft == nil || sparse || dflash),
-      image: vision ? qwenImageWorkspace(metadata: metadata, tokens: tokens) : gguf?.image)
-    let diskStep = options?.activeKVDiskMB == nil ? nil : Int64(step)
-    let costs = try targetCosts.includingHistory(
-      target, tokens: tokens, bits: bits, diskStep: diskStep)
+    let costs = try selection.costs(
+      tokens: tokens, step: Int64(step), bits: bits, draft: draft, promptCaching: promptCaching)
     let uncertainDraft = incompleteDraft(draft, options: options, bytes: draftBytes)
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)

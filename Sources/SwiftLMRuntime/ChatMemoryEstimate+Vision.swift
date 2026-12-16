@@ -18,7 +18,21 @@ extension ChatMemoryEstimate {
   ) throws -> Self {
     guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
     let vision = try usesQwenVision(model.loaded(with: config.chat), metadata: metadata)
-    let padding = try vision ? visionWeightPadding(model: model) : nil
+    let padding: Int64?
+    if vision {
+      padding = try visionWeightPadding(model: model)
+    } else if isMiMoV2(metadata) {
+      let directory = URL(fileURLWithPath: model.path, isDirectory: true)
+      let sizes = try safetensorSizes(in: directory)
+      guard !sizes.isEmpty else {
+        throw EstimationError.invalid("Provide the converted MiMo V2 weight shards.")
+      }
+      let payload = try sizes.values.reduce(0) { try sum($0, $1) }
+      let extra = try allocatorPadding(Array(sizes.values), pageSize: Int64(getpagesize()))
+      padding = max(0, try sum(payload, extra) - model.sizeBytes)
+    } else {
+      padding = nil
+    }
     return try estimate(
       metadata: metadata,
       modelBytes: model.sizeBytes,

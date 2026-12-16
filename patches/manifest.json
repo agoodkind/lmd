@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "dd6644bd99939dbb2d3b914df9179e2fa3289518",
+        "expected_tree": "f259866480fe6ad2dcbced6052ecbcdc954bd89d",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "8c862f26d0bfd819b221919528bfc5cc616a42eb",
+      "expected_tree": "4597b26aa37011b0977955a68a13beeb9ecd0511",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -435,6 +435,11 @@
           "path": "mlx-swift-lm/0075-qwen35-partition-prefill.patch",
           "sha256": "986f7fd1e9c85ec8ccc8c85bc4c9464b79ba3090f22d689962f4ad8b6ed1882d",
           "expected_tree": "8c862f26d0bfd819b221919528bfc5cc616a42eb"
+        },
+        {
+          "path": "mlx-swift-lm/0076-mimo-v2-text.patch",
+          "sha256": "f6b6afd240407c7eed2b38bc89de08a63f8e9358b598a45ec7209f801a2e8ba1",
+          "expected_tree": "4597b26aa37011b0977955a68a13beeb9ecd0511"
         }
       ],
       "profiles": []
