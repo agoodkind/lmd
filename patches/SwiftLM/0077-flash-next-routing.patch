@@ -1,0 +1,276 @@
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+index 586a39e..c4c2fc9 100644
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -1,5 +1,6 @@
+ import Foundation
+ import MLXLMCommon
++import MLXVLM
+
+ public struct ModelArchitectureInfo: Sendable, Equatable {
+     public let modelType: String?
+@@ -8,6 +9,11 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+     public let isDeepseekOCR: Bool
+     public let isGlm4V: Bool
+
++    public var requiresTextOnly: Bool {
++        guard let modelType else { return false }
++        return !supportsVision && ModelArchitectureProbe.textOnlyModelTypes.contains(modelType)
++    }
++
+     public init(
+         modelType: String?, processorClass: String?, supportsVision: Bool, architectures: [String]? = nil
+     ) {
+@@ -57,8 +63,7 @@ public enum ModelArchitectureProbe {
+         "glm_ocr",
+     ]
+
+-    /// Model types mlx-swift-lm implements only as language models, although their checkpoints carry a
+-    /// `vision_config`. Sending one to `VLMModelFactory` fails with an unsupported model type.
++    /// These families require a compatible vision configuration even with an explicit override.
+     public static let textOnlyModelTypes: Set<String> = ["qwen4_exp"]
+
+     private static let knownVisionProcessors: Set<String> = [
+@@ -95,18 +100,22 @@ public enum ModelArchitectureProbe {
+
+         let modelType = config["model_type"] as? String
+         let processorClass = preprocessor?["processor_class"] as? String
++        if modelType == "qwen4_exp" {
++            let compatible = try await flashNextVision(
++                configuration, downloader: downloader, config: config, processor: preprocessor)
++            return ModelArchitectureInfo(
++                modelType: modelType, processorClass: processorClass, supportsVision: compatible)
++        }
+         let normalizedModelType = modelType?.lowercased().replacingOccurrences(of: ".", with: "_")
+         let hasVisionConfig = config["vision_config"] is [String: Any]
+         let hasImageProcessorType =
+             (preprocessor?["image_processor_type"] as? String).map { !$0.isEmpty } ?? false
+
+-        let isTextOnly = modelType.map { textOnlyModelTypes.contains($0) } ?? false
+         let supportsVision =
+-            !isTextOnly
+-            && ((normalizedModelType.map { knownVisionModelTypes.contains($0) } ?? false)
++            (normalizedModelType.map { knownVisionModelTypes.contains($0) } ?? false)
+                 || (processorClass.map { knownVisionProcessors.contains($0) } ?? false)
+                 || hasVisionConfig
+-                || hasImageProcessorType)
++                || hasImageProcessorType
+
+         return ModelArchitectureInfo(
+             modelType: modelType,
+@@ -116,6 +125,88 @@ public enum ModelArchitectureProbe {
+         )
+     }
+
++    private static func flashNextVision(
++        _ configuration: ModelConfiguration, downloader: (any Downloader)?,
++        config: [String: Any], processor: [String: Any]?
++    ) async throws -> Bool {
++        guard let processor, config["language_model_only"] as? Bool != true,
++            let start = config["vision_start_token_id"] as? Int,
++            let end = config["vision_end_token_id"] as? Int,
++            let image = config["image_token_id"] as? Int,
++            let video = config["video_token_id"] as? Int
++        else { return false }
++        do {
++            try Qwen4MoE.validateFlashNext(
++                configuration: JSONSerialization.data(withJSONObject: config),
++                processor: JSONSerialization.data(withJSONObject: processor))
++        } catch {
++            return false
++        }
++
++        let source: TokenizerSource
++        if let tokenizer = configuration.tokenizerSource {
++            source = tokenizer
++        } else {
++            switch configuration.id {
++            case .directory(let url): source = .directory(url)
++            case .id(let id, let revision): source = .id(id, revision: revision)
++            }
++        }
++        let directory: URL
++        switch source {
++        case .directory(let url):
++            directory = url
++        case .id(let id, let revision):
++            guard let downloader else {
++                throw ModelConfiguration.DirectoryError.unresolvedTokenizerDirectory(id)
++            }
++            directory = try await downloader.download(
++                id: id, revision: revision, matching: ["tokenizer_config.json", "tokenizer.json"],
++                useLatest: false
++            ) { _ in }
++        }
++        let markers = [
++            "<|vision_start|>": start, "<|vision_end|>": end,
++            "<|image_pad|>": image, "<|video_pad|>": video,
++        ]
++        return try matchesTokenizer(markers, in: directory)
++    }
++
++    private static func matchesTokenizer(_ markers: [String: Int], in directory: URL) throws -> Bool {
++        struct Metadata: Decodable {
++            struct Entry: Decodable {
++                let id: Int?
++                let content: String
++                let special: Bool?
++            }
++            let addedTokens: [Entry]?
++            let addedTokensDecoder: [String: Entry]?
++        }
++        var found = Set<String>()
++        func matches(_ entry: Metadata.Entry, id: Int?) -> Bool {
++            guard let expected = markers[entry.content] else {
++                return !markers.values.contains { $0 == id }
++            }
++            guard entry.special != false, expected == id else { return false }
++            found.insert(entry.content)
++            return true
++        }
++        let decoder = JSONDecoder()
++        decoder.keyDecodingStrategy = .convertFromSnakeCase
++        for name in ["tokenizer_config.json", "tokenizer.json"] {
++            let url = directory.appendingPathComponent(name)
++            guard FileManager.default.fileExists(atPath: url.path) else { continue }
++            let metadata = try decoder.decode(Metadata.self, from: Data(contentsOf: url))
++            for (id, token) in metadata.addedTokensDecoder ?? [:] {
++                guard matches(token, id: Int(id)) else { return false }
++            }
++            for token in metadata.addedTokens ?? [] {
++                guard matches(token, id: token.id) else { return false }
++            }
++        }
++        return found.count == markers.count
++    }
++
+     private static func resolveModelDirectory(
+         configuration: ModelConfiguration,
+         downloader: (any Downloader)?
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 0392349..0a67c74 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1315,11 +1315,9 @@ struct MLXServer: AsyncParsableCommand {
+                 throw ValidationError("Select the Qwen4 MoE text model with --no-vision for --nvfp4-kv.")
+             }
+         }
+-        // A text-only model type has no VLM or audio implementation to load, so --vision and
+-        // --audio cannot be honoured for it; load it as a language model and say so.
+-        let textOnlyModel = architecture.modelType.map { ModelArchitectureProbe.textOnlyModelTypes.contains($0) } ?? false
++        let textOnlyModel = architecture.requiresTextOnly || (architecture.modelType == "qwen4_exp" && self.audio)
+         if textOnlyModel, self.vision || self.audio {
+-            print("[SwiftLM] Note: \(architecture.modelType ?? "unknown") is implemented as a text-only model; ignoring --vision/--audio and loading as a text-only LLM.")
++            print("[SwiftLM] The checkpoint does not support the requested media. Loading text only.")
+         }
+         var isVision = (self.vision || autoDetectedVision) && !textOnlyModel
+         if architecture.supportsVision, !isVision, !self.audio, speculativeDecodingRequested {
+diff --git a/tests/SwiftBuddyTests/ModelArchitectureProbeTests.swift b/tests/SwiftBuddyTests/ModelArchitectureProbeTests.swift
+index 2ca5539..21f6dd9 100644
+--- a/tests/SwiftBuddyTests/ModelArchitectureProbeTests.swift
++++ b/tests/SwiftBuddyTests/ModelArchitectureProbeTests.swift
+@@ -29,8 +29,7 @@ final class ModelArchitectureProbeTests: XCTestCase {
+         XCTAssertTrue(info.supportsVision)
+     }
+
+-    /// qwen4_exp checkpoints ship a `vision_config`, but only a language-model implementation exists.
+-    func testTextOnlyModelTypeWithVisionConfigIsNotVision() async throws {
++    func testIncompleteFlashNextTowerUsesTextOnly() async throws {
+         let directory = try makeTempModelDirectory(
+             config: """
+             {
+diff --git a/tests/SwiftLMTests/FlashNextRoutingTests.swift b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+new file mode 100644
+index 0000000..aa7ad40
+--- /dev/null
++++ b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+@@ -0,0 +1,89 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import ArgumentParser
++import Foundation
++import MLXInferenceCore
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class FlashNextRoutingTests: XCTestCase {
++    private let config = """
++        {
++          "architectures":["Qwen4ExpForConditionalGeneration"], "model_type":"qwen4_exp",
++          "language_model_only":false, "image_token_id":60, "video_token_id":61,
++          "vision_start_token_id":62, "vision_end_token_id":63,
++          "text_config":{
++            "model_type":"qwen4_exp_text", "hidden_size":16, "num_hidden_layers":2,
++            "layer_types":["linear_attention","full_attention"], "vocab_size":64,
++            "eos_token_id":0, "rms_norm_eps":1e-6, "tie_word_embeddings":false,
++            "rope_parameters":{"rope_theta":10000000, "partial_rotary_factor":0.75,
++                "mrope_interleaved":true, "mrope_section":[1,1,1]},
++            "head_dim":8, "num_attention_heads":2, "num_key_value_heads":1,
++            "indexer_n_heads":2, "indexer_kv_heads":1, "indexer_head_dim":8,
++            "indexer_budget":2, "indexer_compress_ratio":2,
++            "linear_num_key_heads":1, "linear_num_value_heads":2,
++            "linear_key_head_dim":8, "linear_value_head_dim":8, "linear_conv_kernel_dim":3,
++            "output_gate_type":"sigmoid", "hc_count":2, "hc_lowrank":4,
++            "num_experts":4, "num_experts_per_tok":2, "moe_intermediate_size":8,
++            "shared_expert_intermediate_size":8, "ple_layer_ids":[1],
++            "ple_embed_dim":8, "ple_conv_kernel_size":2, "ngram_size":3,
++            "ngram_vocab_size_base":11, "heads_per_ngram":1
++          },
++          "vision_config":{
++            "model_type":"qwen4_exp", "depth":1, "hidden_size":16, "hidden_act":"gelu_pytorch_tanh",
++            "intermediate_size":32, "out_hidden_size":16, "num_heads":2, "in_channels":3,
++            "patch_size":2, "spatial_merge_size":2, "temporal_patch_size":2,
++            "num_position_embeddings":16, "deepstack_visual_indexes":[]
++          }
++        }
++        """
++    private let processor = """
++        {"processor_class":"Qwen3VLProcessor","image_processor_type":"Qwen2VLImageProcessorFast",
++         "patch_size":2,"merge_size":2,"temporal_patch_size":2,
++         "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}
++        """
++    private let markers = """
++        {"added_tokens_decoder":{
++            "60":{"content":"<|image_pad|>","special":true},
++            "61":{"content":"<|video_pad|>","special":true},
++            "62":{"content":"<|vision_start|>","special":true},
++            "63":{"content":"<|vision_end|>","special":true}}}
++        """
++
++    func testVisionRequiresMatchingTowerProcessorAndTokenIDs() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let args = ["--model", directory.path]
++        let command = try MLXServer.parse(args)
++
++        func inspect(_ config: String, _ processor: String, _ markers: String) async throws -> ModelArchitectureInfo {
++            try Data(config.utf8).write(to: directory.appendingPathComponent("config.json"))
++            try Data(processor.utf8).write(to: directory.appendingPathComponent("preprocessor_config.json"))
++            try Data(markers.utf8).write(to: directory.appendingPathComponent("tokenizer_config.json"))
++            return try await ModelArchitectureProbe.inspect(configuration: .init(directory: directory))
++        }
++
++        let valid = try await inspect(config, processor, markers)
++        XCTAssertTrue(try command.autoSelectVision(for: valid))
++        XCTAssertFalse(valid.requiresTextOnly)
++        XCTAssertFalse(try MLXServer.parse(args + ["--no-vision"]).autoSelectVision(for: valid))
++        for (model, settings, tokens) in [
++            (config.replacingOccurrences(of: "language_model_only\":false", with: "language_model_only\":true"), processor, markers),
++            (config.replacingOccurrences(of: "vision_config", with: "missing_tower"), processor, markers),
++            (config, processor.replacingOccurrences(of: "merge_size\":2", with: "merge_size\":4"), markers),
++            (config, processor, "{}"),
++            (config, processor, markers.replacingOccurrences(of: "61", with: "59")),
++        ] {
++            let info = try await inspect(model, settings, tokens)
++            XCTAssertFalse(try command.autoSelectVision(for: info))
++            XCTAssertTrue(info.requiresTextOnly)
++        }
++        let conflict = #"{"added_tokens":[{"content":"<|image_pad|>","id":59,"special":true}]}"#
++        try Data(conflict.utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
++        let inconsistent = try await inspect(config, processor, markers)
++        XCTAssertTrue(inconsistent.requiresTextOnly)
++    }
++}

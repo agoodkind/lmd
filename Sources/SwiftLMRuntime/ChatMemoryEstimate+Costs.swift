@@ -61,6 +61,42 @@ extension ChatMemoryEstimate {
     var linearWidth: Int64 = 0
     var stateCast: Int64 = 0
     var kvFormat: ChatLoadOptions.KVFormat?
+
+    func cacheBytes(
+      _ model: Model, pair: Int64, rows: Int64, tokens: Int64, step: Int64, vision: Bool = false
+    ) throws -> Int64 {
+      var capacity = rows
+      var extra: Int64 = 0
+      if model.isFlashNext {
+        capacity = try indexerRows(tokens: tokens, step: step, ratio: 1, aligned: rows)
+        extra = try flashNextIndexBytes(
+          model, tokens: tokens, step: step, rows: capacity, vision: vision)
+      }
+      let layer = try sum(product(capacity, sum(pair, index)), extra)
+      return try sum(fixed, product(attention, layer))
+    }
+
+    private func flashNextIndexBytes(
+      _ model: Model, tokens: Int64, step: Int64, rows: Int64, vision: Bool
+    ) throws -> Int64 {
+      let bytes = try model.elementBytes()
+      if vision {
+        // The image indexer saves the sine and cosine at every token position.
+        guard let factor = model.ropeParameters?.partialRotaryFactor,
+          let width = Int64(exactly: (Float(model.dimension) * factor).rounded(.towardZero)),
+          width > 0, width.isMultiple(of: Limits.pair), width <= model.dimension,
+          let indexerHeadDim = model.indexerHeadDim, width <= indexerHeadDim
+        else { throw EstimationError.invalid("Check the Flash-Next rotary dimensions.") }
+        return try product(rows, Limits.pair, width, bytes)
+      }
+      // Text pools complete blocks into an independent buffer after exceeding the budget.
+      guard let budget = model.indexerBudget, let ratio = model.indexerCompressRatio, ratio > 0
+      else { throw EstimationError.invalid("Check the Flash-Next indexer dimensions.") }
+      guard tokens > budget else { return 0 }
+      let aligned = try cacheRows(tokens / ratio, bits: Int(bytes * Limits.bitsPerByte))
+      let pooled = try indexerRows(tokens: tokens, step: step, ratio: ratio, aligned: aligned)
+      return try product(pooled, index)
+    }
   }
 
   static func reservationLength(_ requested: Int?, maximum: Int?, preemption: Bool) throws -> Int? {
@@ -94,6 +130,20 @@ extension ChatMemoryEstimate {
     // Affine growth starts at the previous logical offset, which can fall inside a page.
     if Limits.affineBits.contains(bits) { return upper }
     return try product(upper / Limits.cacheStep, Limits.cacheStep)
+  }
+
+  private static func indexerRows(tokens: Int64, step: Int64, ratio: Int64, aligned: Int64) throws
+    -> Int64
+  {
+    let rows = tokens / ratio
+    let page = try product(Limits.cacheStep, ratio)
+    if rows > Limits.cacheStep, step < tokens, !page.isMultiple(of: step),
+      !step.isMultiple(of: page)
+    {
+      // An uneven append can add a full page at an offset inside the previous page.
+      return try sum(rows, Limits.cacheStep - 1)
+    }
+    return aligned
   }
 
   static func incompleteDraft(_ draft: Model?, options: ChatLoadOptions?, bytes: Int64) -> Bool {

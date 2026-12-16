@@ -17,7 +17,7 @@ private let log = AppLogger.logger(category: "VisionMetadata")
 extension ModelCatalog {
   struct VisionMetadata {
     static let families = Inkling2ProcessorLoadingResolver.modelTypes.union([
-      "qwen3_5", "qwen3_5_moe", "prism_hadamard_qwen35",
+      "qwen3_5", "qwen3_5_moe", "prism_hadamard_qwen35", "qwen4_exp",
     ])
     let markers: [String: Int]
     let capabilities: ModelCapabilities
@@ -145,10 +145,16 @@ extension ModelCatalog {
       processor: Data?,
       decoder: JSONDecoder
     ) throws -> Self? {
+      if context.modelType == "qwen4_exp" {
+        guard let processor, fields.videoTokenId != nil else { return nil }
+        try Qwen4MoE.validateFlashNext(
+          configuration: context.configurationData, processor: processor)
+        return qwenCapabilities(fields)
+      }
       let config = try decoder.decode(Qwen35Configuration.self, from: context.configurationData)
       guard !config.isHeadless, try validQwenFamily(fields, config: config, context: context),
-        let start = fields.visionStartTokenId, let end = fields.visionEndTokenId,
-        let image = fields.imageTokenId, config.imageTokenIndex == image,
+        fields.imageTokenId == config.imageTokenIndex,
+        fields.videoTokenId == nil || fields.videoTokenId == config.videoTokenIndex,
         validTower(config.visionConfiguration, width: config.textConfiguration.hiddenSize),
         let selected = try settings(
           processor, context: context, resolver: Qwen35ProcessorLoadingResolver(), decoder: decoder),
@@ -158,12 +164,18 @@ extension ModelCatalog {
       let imageSettings = try decoder.decode(
         Qwen3VLProcessorConfiguration.self, from: selected.data)
       guard compatible(imageSettings, with: config.visionConfiguration) else { return nil }
+      return qwenCapabilities(fields)
+    }
+
+    private static func qwenCapabilities(_ fields: Metadata) -> Self? {
+      guard let start = fields.visionStartTokenId, let end = fields.visionEndTokenId,
+        let image = fields.imageTokenId
+      else { return nil }
       var tokenIDs = ["<|vision_start|>": start, "<|vision_end|>": end, "<|image_pad|>": image]
       if let videoID = fields.videoTokenId {
-        guard videoID == config.videoTokenIndex else { return nil }
         tokenIDs["<|video_pad|>"] = videoID
       }
-      let vocabulary = config.textConfiguration.vocabularySize
+      let vocabulary = fields.textConfig.vocabSize
       guard Set(tokenIDs.values).count == tokenIDs.count,
         tokenIDs.values.allSatisfy({ (0..<vocabulary).contains($0) })
       else { return nil }

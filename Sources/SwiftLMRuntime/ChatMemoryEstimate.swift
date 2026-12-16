@@ -182,6 +182,7 @@ extension ChatMemoryEstimate {
     let numAttentionHeads: Int64
     let numKeyValueHeads: Int64?
     let headDim: Int64?
+    let ropeParameters: Rope?
     let hiddenSize: Int64
     let vocabSize: Int64
     let intermediateSize: Int64?
@@ -204,6 +205,7 @@ extension ChatMemoryEstimate {
     let pleLayerIds: [Int64]?
     let pleConvKernelSize: Int64?
     let ngramSize: Int64?
+    let headsPerNgram: Int64?
     let blockSize: Int64?
     let slidingWindow: Int64?
     let useSlidingWindow: JSONValue?
@@ -211,6 +213,7 @@ extension ChatMemoryEstimate {
     let dflashConfig: Drafter?
 
     struct Drafter: Decodable { let targetLayerIds: [Int64] }
+    struct Rope: Decodable { let partialRotaryFactor: Float? }
 
     func precision(requested: Int?, bounded: Bool, dflash: Bool, gguf: GGUFWorkspace?) throws -> Int
     {
@@ -223,7 +226,7 @@ extension ChatMemoryEstimate {
         throw EstimationError.unsupported("Use 4 or 8 bits for affine KV compression.")
       }
       if dflash { return native }
-      guard !isQwen4 else {
+      guard !hasIndexer else {
         throw EstimationError.unsupported("Qwen4 requires uncompressed indexer history.")
       }
       // SwiftLM applies affine compression only to simple caches, never rotating caches.
@@ -246,12 +249,13 @@ extension ChatMemoryEstimate {
       let bytes = try elementBytes(gguf: gguf)
       var layout = try cacheLayout(bytes: bytes, stateFormat: options?.stateFormat)
       layout.kvFormat = options?.kvFormat
-      let rotating = bounded && !isQwen4 && layout.kvFormat == nil
       let serialBlock = options?.speculation == .dflash ? dflash?.blockSize : nil
+      let rotating = bounded && !hasIndexer && layout.kvFormat == nil
       let rows = try targetRows(
         tokens: tokens, bits: bits, rotating: rotating, step: step, dflashBlock: serialBlock)
       let pair = try keyValuePair(bytes: bytes, bits: bits, format: layout.kvFormat)
-      let cache = try sum(layout.fixed, product(rows, layout.attention, sum(pair, layout.index)))
+      let cache = try layout.cacheBytes(
+        self, pair: pair, rows: rows, tokens: tokens, step: step, vision: image != nil)
       guard tokens > 0 else { return Costs(cache: cache, prefill: 0, decode: 0) }
       let chunk = min(step, tokens)
       let block = dflash?.blockSize ?? 1
@@ -262,8 +266,8 @@ extension ChatMemoryEstimate {
       let affineCache = layout.kvFormat == nil && Limits.affineBits.contains(bits)
       let vectorRows: Int64 = 8
       let dense = modelType == "qwen2" || modelType == "qwen3"
-      if isQwen35 || (dense && layout.kvFormat != nil), gguf == nil, layout.attention > 0,
-        chunk > vectorRows, !affineCache
+      if isQwen35 || isFlashNext || (dense && layout.kvFormat != nil), gguf == nil,
+        layout.attention > 0, chunk > vectorRows, !affineCache
       {
         let scores = try unfusedAttention(
           self, tokens: tokens, step: chunk, layers: layout.attention)
@@ -331,7 +335,7 @@ extension ChatMemoryEstimate {
     func cacheLayout(bytes: Int64, stateFormat: ChatLoadOptions.StateFormat? = nil) throws -> Layout
     {
       let plain = Layout(attention: numHiddenLayers, index: 0, fixed: 0)
-      guard isQwen35 || isQwen4 else { return plain }
+      guard isQwen35 || hasIndexer else { return plain }
       let recurrent = try recurrentLayers()
       if isQwen35, recurrent == 0 { return plain }
       guard let linearNumKeyHeads, let linearNumValueHeads, let linearKeyHeadDim,
@@ -357,9 +361,9 @@ extension ChatMemoryEstimate {
       let fixed = try product(recurrent, sum(convolution, state))
       // Gated delta expands one BF16 state matrix to FP32 for the current layer.
       let cast = try stateFormat == .bf16 && recurrent > 0 ? product(state, Limits.pair) : 0
+      // The QKV, Z, B and A projections have different widths from full attention.
+      let width = try sum(channels, values, product(Limits.pair, linearNumValueHeads))
       if isQwen35 {
-        // The fused QKV, Z, B and A projections have different widths from full attention.
-        let width = try sum(channels, values, product(Limits.pair, linearNumValueHeads))
         return Layout(
           attention: numHiddenLayers - recurrent,
           index: 0,
@@ -370,11 +374,12 @@ extension ChatMemoryEstimate {
       guard let indexerHeadDim, indexerHeadDim > 0, let hcCount else {
         throw EstimationError.invalid("Qwen4 requires its indexer and stream dimensions.")
       }
-      // The text indexer stores both the raw key and its value buffer in a second cache.
+      // Flash-Next adds pooled keys or image positions separately from the raw indexer keys.
       return try Layout(
         attention: numHiddenLayers - recurrent,
-        index: product(Limits.pair, indexerHeadDim, bytes),
+        index: product(isFlashNext ? 1 : Limits.pair, indexerHeadDim, bytes),
         fixed: sum(fixed, embeddingHistory(bytes: bytes, streams: hcCount)),
+        linearWidth: isFlashNext ? width : 0,
         stateCast: cast)
     }
 
@@ -390,18 +395,19 @@ extension ChatMemoryEstimate {
 
     // Use the largest working set among layer projections, attention, and vocabulary output.
     private func feedForwardWidth() throws -> Int64 {
-      guard isQwen35, modelType.contains("_moe") || (numExperts ?? 0) > 0 else {
+      guard isFlashNext || (isQwen35 && (modelType.contains("_moe") || (numExperts ?? 0) > 0))
+      else {
         return intermediateSize ?? 0
       }
       guard let numExperts, let numExpertsPerTok, let moeIntermediateSize,
         let sharedExpertIntermediateSize
       else {
-        throw EstimationError.unsupported("Incomplete Qwen3.5 expert dimensions.")
+        throw EstimationError.unsupported("Incomplete Qwen expert dimensions.")
       }
       guard numExpertsPerTok > 0, numExpertsPerTok <= numExperts, moeIntermediateSize > 0,
         sharedExpertIntermediateSize > 0
       else {
-        throw EstimationError.invalid("Invalid Qwen3.5 expert dimensions.")
+        throw EstimationError.invalid("Invalid Qwen expert dimensions.")
       }
       return try max(
         numExperts, sharedExpertIntermediateSize, product(numExpertsPerTok, moeIntermediateSize))
@@ -431,7 +437,7 @@ extension ChatMemoryEstimate {
       // Metal retains input buffers until each command finishes. Budget one set
       // of layer casts per forward pass, including overlap with the output projection.
       let live = try sum(gguf?.layerCasts ?? 0, product(length, hiddenSize, hcCount ?? 1, bytes))
-      let queryHeads = try product(numAttentionHeads, isQwen4 || isQwen35 ? Limits.pair : 1)
+      let queryHeads = try product(numAttentionHeads, hasIndexer || isQwen35 ? Limits.pair : 1)
       let fullWidth = try product(sum(queryHeads, product(Limits.pair, heads)), dimension)
       let width = max(layout.linearWidth, layout.attention > 0 ? fullWidth : 0)
       let temporary = try packedWorkspace(
@@ -442,7 +448,7 @@ extension ChatMemoryEstimate {
       let feedForward = try product(length, feedForwardWidth(), bytes)
       // A row lookup finishes before the layer uses the decoded embeddings.
       let lookup = try gguf?.embeddingWorkspace(length) ?? 0
-      guard isQwen4 else { return try sum(live, max(lookup, projections, logits, feedForward)) }
+      guard hasIndexer else { return try sum(live, max(lookup, projections, logits, feedForward)) }
       guard let indexerCompressRatio, indexerCompressRatio > 0, let indexerNHeads,
         indexerNHeads > 0,
         let indexerBudget, indexerBudget > 0
@@ -451,17 +457,17 @@ extension ChatMemoryEstimate {
       }
       let blocks = history / indexerCompressRatio
       var attention = projections
-      if blocks > indexerBudget / indexerCompressRatio {
+      if history > indexerBudget, isFlashNext || blocks > indexerBudget / indexerCompressRatio {
         let scores = try product(length, indexerNHeads, blocks, Limits.floatBytes)
         let selection =
-          try length == 1
+          try length == 1 && !isFlashNext
           ? product(
             sum(indexerBudget, history % indexerCompressRatio), Limits.pair, heads, dimension, bytes
           )
           : product(length, history)
         attention = try sum(projections, max(scores, selection))
       }
-      return try sum(live, max(lookup, logits, attention))
+      return try sum(live, max(lookup, logits, attention, feedForward))
     }
 
     func draftCosts(tokens: Int64, step: Int64, bounded: Bool, dflash: Bool) throws -> Costs {

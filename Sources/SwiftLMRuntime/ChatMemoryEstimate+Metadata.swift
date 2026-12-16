@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXLLM
 import MLXLMCommon
 import SwiftLMCore
 
@@ -37,6 +38,8 @@ extension ChatMemoryEstimate.Model {
   ]
 
   var isQwen4: Bool { modelType == "qwen4_moe" || modelType == "qwen4_moe_text" }
+  var isFlashNext: Bool { modelType == "qwen4_exp_text" }
+  var hasIndexer: Bool { isQwen4 || isFlashNext }
   var isQwen35: Bool { Self.qwen35.contains(modelType) }
   var unknownPrecision: Bool { dtype == nil && torchDtype == nil }
 
@@ -64,14 +67,15 @@ extension ChatMemoryEstimate.Model {
     do {
       let root = try decoder.decode(ChatMemoryEstimate.Discriminator.self, from: data)
       if options?.turboKV == true || options?.kvBits != nil,
-        ["qwen4_moe", "qwen4_moe_text", "qwen4exp"].contains(root.modelType)
+        ["qwen4_moe", "qwen4_moe_text", "qwen4exp", "qwen4_exp"].contains(root.modelType)
       {
         throw EstimationError.invalid("Disable cache compression for Qwen4 indexer history.")
       }
       isQwen35Root = qwen35.contains(root.modelType)
       let supported = ["llama", "qwen2", "qwen3", "qwen4_moe", "qwen4_moe_text"] + qwen35
       try validateFamily(root.modelType, options: options)
-      guard supported.contains(root.modelType) else {
+      let flashNext = root.modelType == "qwen4_exp"
+      guard flashNext || supported.contains(root.modelType) else {
         throw EstimationError.unsupported(root.modelType)
       }
       let envelope = try decoder.decode(ChatMemoryEstimate.Envelope.self, from: data)
@@ -79,13 +83,16 @@ extension ChatMemoryEstimate.Model {
         throw EstimationError.unsupported("Expected a DFlash2DraftModel draft checkpoint.")
       }
       let model = try envelope.textConfig ?? decoder.decode(Self.self, from: data)
-      guard supported.contains(model.modelType), !dflash || !model.isQwen35 else {
+      guard flashNext == model.isFlashNext, flashNext || supported.contains(model.modelType),
+        !dflash || (!model.isQwen35 && !flashNext)
+      else {
         throw EstimationError.unsupported(model.modelType)
       }
       if options?.prefillBackend == .specPrefill {
         try model.validateSpecPrefill(root: root.modelType, nested: envelope.textConfig != nil)
       }
       try model.validate()
+      if flashNext { try model.validateFlashNext(data) }
       try model.validateCache(options, envelope: envelope)
       if dflash, model.dflashConfig == nil {
         throw EstimationError.invalid("DFlash2 requires dflash_config.")
@@ -96,6 +103,19 @@ extension ChatMemoryEstimate.Model {
       throw EstimationError.unsupported("Incomplete Qwen3.5 text dimensions.")
     } catch let error as DecodingError {
       throw EstimationError.invalid("Cannot decode model metadata. \(error)")
+    }
+  }
+
+  private func validateFlashNext(_ data: Data) throws {
+    // The native decoder expands an absent schedule and multiplies the n-gram head counts.
+    guard let layerTypes, layerTypes.count == numHiddenLayers, let ngramSize, ngramSize > 1,
+      let headsPerNgram, headsPerNgram > 0, (ngramSize - 1) <= Int64.max / headsPerNgram
+    else { throw EstimationError.invalid("Check the Flash-Next layer and n-gram settings.") }
+    do {
+      let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
+      try config.validateModelConfiguration()
+    } catch {
+      throw EstimationError.invalid("Check the Flash-Next text configuration. \(error)")
     }
   }
 

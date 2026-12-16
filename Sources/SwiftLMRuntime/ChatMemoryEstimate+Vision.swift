@@ -36,7 +36,7 @@ extension ChatMemoryEstimate {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let root = try decoder.decode(Discriminator.self, from: metadata)
-    return Model.qwen35.contains(root.modelType)
+    return Model.qwen35.contains(root.modelType) || root.modelType == "qwen4_exp"
   }
 
   private static func visionWeightPadding(model: ModelDescriptor) throws -> Int64? {

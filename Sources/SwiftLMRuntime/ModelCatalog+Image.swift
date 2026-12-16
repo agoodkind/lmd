@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXLMCommon
 import MLXVLM
 import SwiftLMCore
 
@@ -31,12 +32,15 @@ extension ModelCatalog {
     let processor = directory.appendingPathComponent("processor_config.json")
     let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
     if VisionMetadata.families.contains(family) {
+      let flashNext = family == "qwen4_exp"
+      if flashNext, selected != preprocessor { return .textOnly }
       let data =
         fileManager.fileExists(atPath: selected.path) ? try Data(contentsOf: selected) : nil
       guard
         let vision = try VisionMetadata.resolve(
           family: family, model: model, directory: directory, processor: data),
-        try imageMarkersMatch(vision.markers, directory: directory, files: fileManager)
+        try imageMarkersMatch(
+          vision.markers, directory: directory, files: fileManager, requireAll: flashNext)
       else { return .textOnly }
       return vision.capabilities
     }
@@ -74,20 +78,29 @@ extension ModelCatalog {
   }
 
   private static func imageMarkersMatch(
-    _ markers: [String: Int], directory: URL, files: FileManager
+    _ markers: [String: Int], directory: URL, files: FileManager, requireAll: Bool = false
   ) throws -> Bool {
     struct Metadata: Decodable {
       struct Token: Decodable {
         let content: String
         let id: Int?
+        let special: JSONValue?
       }
 
       let addedTokens: [Token]?
       let addedTokensDecoder: [String: Token]?
     }
 
-    func matches(_ content: String, _ id: Int?) -> Bool {
-      if let expected = markers[content] { return id == expected }
+    var found: Set<String> = []
+    func matches(_ token: Metadata.Token, _ id: Int?) -> Bool {
+      if let expected = markers[token.content] {
+        guard id == expected else { return false }
+        if requireAll {
+          guard token.special == nil || token.special == .bool(true) else { return false }
+          found.insert(token.content)
+        }
+        return true
+      }
       guard let id else { return true }
       return !markers.values.contains(id)
     }
@@ -98,15 +111,13 @@ extension ModelCatalog {
       let url = directory.appendingPathComponent(name)
       guard files.fileExists(atPath: url.path) else { continue }
       let metadata = try decoder.decode(Metadata.self, from: Data(contentsOf: url))
-      for (key, token) in metadata.addedTokensDecoder ?? [:]
-      where !matches(token.content, Int(key)) {
+      for (key, token) in metadata.addedTokensDecoder ?? [:] where !matches(token, Int(key)) {
         return false
       }
-      for token in metadata.addedTokens ?? []
-      where !matches(token.content, token.id) {
+      for token in metadata.addedTokens ?? [] where !matches(token, token.id) {
         return false
       }
     }
-    return true
+    return !requireAll || found.count == markers.count
   }
 }

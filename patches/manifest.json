@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "4ff4d90fbb933a934cf91e25f5e371c8f327041e",
+        "expected_tree": "bd753401dfdc4184e7da7630ffdb82639c85cd43",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "6d94ada6a1d52f2871249900f33f20e61942bb91",
+      "expected_tree": "604776f19ecbc9d09d6de0010d66838ee65bf0cb",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -425,6 +425,11 @@
           "path": "mlx-swift-lm/0073-kimi-k2.patch",
           "sha256": "9ea30f41402677afd94d8d48311aca804e15dda52a1569f790e11689c0ddfd7e",
           "expected_tree": "6d94ada6a1d52f2871249900f33f20e61942bb91"
+        },
+        {
+          "path": "mlx-swift-lm/0074-flash-next-vision.patch",
+          "sha256": "a6bba03eb8087475a966550e58acbcabd9fd019b31a6a8d66a1fef3b64315aaa",
+          "expected_tree": "604776f19ecbc9d09d6de0010d66838ee65bf0cb"
         }
       ],
       "profiles": []
@@ -439,12 +444,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "2017f48127fa21b48b3eb7c0d7e67c907904afc9",
+        "expected_tree": "74d18e11f6ff9b010e08b27ecd84a25f78d3ca6a",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "ecefed8cbe4de675498a70abfb052087363ccefe",
+      "expected_tree": "01d3c2c4b34448baa5f956b12c3e506d18fb60a7",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -825,6 +830,11 @@
           "path": "SwiftLM/0076-prompt-cache-typed-ram.patch",
           "sha256": "5ea2023510ae5d74aa0bd151daa4d0356427bccf155b87152d348ea85fb06991",
           "expected_tree": "ecefed8cbe4de675498a70abfb052087363ccefe"
+        },
+        {
+          "path": "SwiftLM/0077-flash-next-routing.patch",
+          "sha256": "18d5850b4f662fe3b3215ebc1edf3c4a87a49addabe9e2c8756a353a37acfc93",
+          "expected_tree": "01d3c2c4b34448baa5f956b12c3e506d18fb60a7"
         }
       ],
       "profiles": []
