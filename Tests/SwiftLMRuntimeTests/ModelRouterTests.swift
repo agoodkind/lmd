@@ -1440,6 +1440,55 @@ final class ModelRouterTests: XCTestCase {
     for _ in 0..<status.running { await router.requestDone(modelID: model.id) }
   }
 
+  func testPromotionAtTheQueueDeadlineCannotAdmitAnExpiredBackgroundRequest() async throws {
+    let clock = QueueClock()
+    let router = ModelRouter(
+      reserveBytes: 0,
+      memoryProbe: abundantMemoryProbe,
+      spawner: makeRecordingSpawner(),
+      chatMaxConcurrency: 1,
+      requestWaitTimeoutMillis: 0,
+      priorityClock: clock.timing.now
+    )
+    await router.setWaitClock(clock.timing)
+    let model = desc("A", 1)
+    let config = ModelLoadConfig(contextLength: 256, chat: ChatLoadOptions(preemption: true))
+    @Sendable func admit(_ priority: RequestPriority) async throws {
+      _ = try await RequestPriority.$current.withValue(priority) {
+        try await router.routeAndBegin(model, loadConfig: config)
+      }
+    }
+    // SwiftLM can suspend background and normal work, run one foreground request and queue another.
+    try await admit(.background)
+    try await admit(.normal)
+    try await admit(.foreground)
+    try await admit(.foreground)
+    await router.setQueueTimeoutNanos(10_000_000_000)
+    let expired = Task { try await admit(.background) }
+    defer { expired.cancel() }
+    try await waitForQueued(1, router: router)
+    await router.setQueueTimeoutNanos(20_000_000_000)
+    let live = Task { try await admit(.foreground) }
+    defer { live.cancel() }
+    try await waitForQueued(2, router: router)
+
+    // The older waiter now has foreground priority. Release a slot before its alarm runs.
+    let delayed = clock.elapse(by: .seconds(10))
+    expect(delayed.count) == 1
+    await router.requestDone(modelID: model.id)
+    try await waitForQueued(0, router: router)
+    guard case .failure(let error as ModelRouter.RouteError) = await expired.result else {
+      fail("The router admitted the expired background request after promotion.")
+      return
+    }
+    expect(error) == .concurrencyLimitExceeded(modelID: model.id, limit: 2)
+    try await live.value
+    for fire in delayed { fire() }
+    let status = await router.weightStatus()
+    expect(status.running) == 4
+    for _ in 0..<status.running { await router.requestDone(modelID: model.id) }
+  }
+
   func testBackgroundWaiterCanUseForegroundSlotAfterTenSeconds() async throws {
     let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
     let now: @Sendable () -> ContinuousClock.Instant = { clock.withLock { $0 } }
