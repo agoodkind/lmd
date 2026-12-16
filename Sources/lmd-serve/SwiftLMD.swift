@@ -1167,7 +1167,7 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
     }
   }
 
-  registerTranscriptionRoutes(on: router)
+  registerTranscriptionRoutes(on: router, state: state)
   registerUsageRoutes(on: router, store: state.usage)
   registerPromptCacheRoutes(on: router, state: state)
   state.mcp?.register(on: router)

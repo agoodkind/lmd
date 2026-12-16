@@ -1,0 +1,1277 @@
+diff --git a/Package.swift b/Package.swift
+deleted file mode 100644
+index d40fb47c4c30cd0d40c6842028207d303f02a789..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+literal 12696
+zcmeHN>u=jO5dWUPLhvUCtK~koA;3O(Nz(<5(=1lAVMS5U5^ZylM1!JIyMO)eNSW5l
+z_QlSY4VXV!<dMg_``v?&e&5T!iiz%NDdVhn&s8R5dh)&h>gY%$bE&j<&B8l2<!3w#
+zm6&VjK01oI_U5+T`)NhdJ@Vj}vV@;_o#Ey0gFF(l^USo)W2PrkCE1Dh$uuCTpRn-5
+zsO#UqcztZiOslYMKa|__eM{rLz{T2*V>9dLf}4_29_k9Se&0KlihC28rx8OjyjYAC
+zQ_J;wiiU1Y1{~LU=4qy;+)V1EGd-VSp>7UfW90Ti8S&5q9mYK2sWu!lN9J#21*5V}
+z%uHXMUBDM;zTRlgc{tn2AqYn8(_=?{ZaXK=j$FJhm@(ut8An`Mg&TuykYyAE?VPZq
+z&goW)kb8qri+iD$-Wk^%{)3VF9xQ_0apj!}ro=a+$emK&4$j(nV@I9$B}=C{K-{~C
+zz*1r&LK>6Hiw#V$qt0ZlN}{1gn+$~=joHzOKVAUpz-d#EVmH)2UbJfn+Uv8wQ*1s1
+z7$Xp_XE1-ly>7~L#bWR0W$?!P&WnUG7r2ub^Mwdyn(ao&yO-DPYru~BA};xqg-euh
+zEK(k=yw~eOT=B*bjJ`4zWkv&FzOje_M=eWm&_U?d9K8ru*n_`K4*zT&-cHfW(O+Fi
+zu>R#ftrNIUi%a)u5#&Ct$=#>1koz(^ajP!}N50@;uGu)|HU!(%JL!^m(PJ2kdqt?%
+zuwXY)P0%*tBB~<g0c=e`q%*eUkHb29h{Q<zSZp<2-c0L9VjGKy&K8NQ(i&tGO%b2-
+z6oO(XcqN(oMe^_FDu!e~(|Vqr^!rnxXZhF%7wso;k1ysiWKQ_Iu*mbFA6&)H=YhO}
+zd@^KzO4XexnZO*+{a3I2=bhs+!gg|*<<qH1rxVCZ{Q}&Ir5RQlP|0lN_ribu2<%D=
+z*um|&|Kfqdp;Tij@A}^|9Tl?|%6j3y@qg%4YMynla;^=v$Z&A;{>1Bft8xqr7T53F
+zF|9$PJfMcAO`uqX9e-}iuTmKWRxfM`mUejPlx)3a@Hxv6Hv3O-b+!NSUo67T!4{QC
+zEZR!uuM1OhDwJ)`^bBMl$y|jz>u*u7nR&#u24Gj5&Z#I*GdAJpF`H)HPo3WH0E$$D
+zpTYt=J;;J-57KX#D+P|b1n>6zuQQ%@p>ZOnkhHO`I`RC7kMrsAIz{6ApB*^BHtv5b
+zkTCH%3L2Dbu5^Qt;Vv+_^k<9k%2*u#KiE(U_^WFoC`G~+=<0HJ%@L{CZLud`gmE6h
+z4)9ZFD2CGPg#vlUQ}K<f{>|IL+3>BO7^q(HL~4MpDg94pOqaUJID~S`VS)leQ=YjI
+zsJBBASVCxvK9GZ>F!gSQId<0#2eF}IuYWvVo}c5!?P=mI2!F%UNGAKQVDFIKW{khx
+zi<*F3yHEovogwTu;;jEZpYquFR>^0oH9ZQmA|J9Pdr70@v4j<oXn$tvjzoyQt+^V@
+z1&ti?R33^vdrcyTV*wJ~+i*q}?ObFtyG<ueZ7lI4iS#mN32nWXGM%0>ZRS1`0crM;
+z*#(**uSf%iP-FxmU6P1@5z}dAC#PcMCQk$nB<sm<iBM$<4gg6D|B!1=UGcRH@3^K?
+z|N51uG))^y>a-&{hx9B-!Ucn~0f`W8O(y)1q=H0zE5_Vpa2mB-oL&zfKuW{HA2OBM
+z14wBmbD~krb}JW9R>f5EkzU4#%a{H40s>^Z$2fT>)n=H~>Nv$SyZwOb3^wWWWp|Yz
+zRt_S;QMAs!M0~>XSbxdv(X0PwCe!)`2NTTdSDnqKn*@{2mlU?*EG~|1zreveD<&gX
+zcyNN|@*t(cGbe6t1g`MV3a?(E!Fe}s$tx9#X{eRa$lKL^tCPaY$|@A*Y_QQ?Xa3~X
+z;UT-}N2u;#ii7IY|5kO_1T&#JJe4!9xT##>%5Ka_;kG`A7ERBE;x{}RjBbeZc?z^w
+z)ZF&&atP$4^{?v(T5yLujZ|p<fGV#t;%Y!!R%Ote)8LdO%n<H6sDhhqHc?4KnPtN~
+z6CrICK)pthy?&#CX|=Vd%CMqeb0aPAnkl#$<mH2d&6^;+xRNOirdX`KG?gxC9j3OU
+z$~xj{_JE3M^x^h_T5)9ybwx$lLK3y0z2Pj@BB7z-x0!%KLT#L%Tna#jbor4|3N$n7
+zW0wMlX5&MW>E4;FRu*nJnr<qOka|WU=1RiQjmEYmk3Gg1B~0lcS1FAeUZdEXosHyV
+zB*De&gOFq{YTXEw;ZP*)E({;L^7|KKt*PE^SSy_(S4={-KHRgrfs{C6?&aNxf5!R_
+zAFwN|UBFovDjrxhD@5%6H(>`W_JgkQ_6~GynlQ<<xFD|V;F|Zx^&KxQZZ^TP4a>!W
+z?&bNAUT%yAJBZ1S02dMt))Yr*USRABgHHuSnypYCr+^(do*yq9B}G;Ec*hMuAnwwX
+zbNCH6ovwdpK&ZzHnl50$ZoQ?04A<tbpBV+_C1mTnfwuQUTlL_?vSP0fOpKW8PmFWh
+z1qtv8t9fn0w!U`S=8mM)g4V>}ei~_e2UWwyMx7LgNc-rajqMX_qWLU~st1g*`zWEw
+z@yS(Ce<DU#!G8XL@64(W`NS${K3Aiv0ISA*P|)OfunJt1EIpM8IKa(y_!>U91Wu@u
+zOa)*@)htv~h?~=fp~@jMzEp4Y*OTzybb!4xF~PHf#@bx0YwkBuJlEYUt18{i9faww
+qr=zCnE3-7~n|6G)8L51`(vY&aAW3*6Sn+NT8RM@~tl5U+qrU)WYSF&{
+
+diff --git a/Package.swift b/Package.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ba7276616f51aa8f727d38013f5083e7652b159
+--- /dev/null
++++ b/Package.swift
+@@ -0,0 +1,58 @@
++// swift-tools-version:6.3
++
++import PackageDescription
++
++// LMD builds only the local Whisper decoder against its prepared MLX dependency.
++let package = Package(
++    name: "MLXAudio",
++    platforms: [.macOS(.v14)],
++    products: [
++        .library(name: "MLXAudioSTT", targets: ["MLXAudioSTT"]),
++    ],
++    dependencies: [
++        .package(path: "../SwiftLM/mlx-swift"),
++        .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.2"),
++    ],
++    targets: [
++        .target(
++            name: "MLXAudioCore",
++            dependencies: [.product(name: "MLX", package: "mlx-swift")],
++            exclude: [
++                "AudioPlayer.swift", "AudioSessionManager.swift", "AudioUtils.swift", "Generation",
++                "KaiserResampling.swift", "LM", "ModelOpt.swift", "ModelUtils.swift",
++                "NumpyArchive.swift", "PCMStreamConverter.swift", "SentencePieceTokenizer.swift",
++                "TekkenTokenizer.swift",
++            ],
++            sources: ["DSP.swift"]
++        ),
++        .target(
++            name: "MLXAudioSTT",
++            dependencies: [
++                "MLXAudioCore",
++                .product(name: "MLX", package: "mlx-swift"),
++                .product(name: "MLXFast", package: "mlx-swift"),
++                .product(name: "MLXNN", package: "mlx-swift"),
++                .product(name: "MLXFFT", package: "mlx-swift"),
++                .product(name: "Tokenizers", package: "swift-transformers"),
++            ],
++            exclude: [
++                "MLXAudioSTT.swift", "Streaming", "Models/Whisper/README.md",
++                "Models/Canary", "Models/CohereTranscribe", "Models/CohereTranscribe2",
++                "Models/FireRedASR2", "Models/FunASRNano", "Models/GLMASR", "Models/GraniteSpeech",
++                "Models/GraniteSpeech5CTC", "Models/GraniteSpeechNAR", "Models/HiggsAudio3",
++                "Models/LasrCTC", "Models/MegaASR", "Models/MiMoASR", "Models/MingASR",
++                "Models/Moonshine", "Models/MossMusic", "Models/MossTranscribeDiarize",
++                "Models/Nemo", "Models/NemotronASR", "Models/NemotronTranscribe",
++                "Models/Parakeet", "Models/Phonon2", "Models/Qwen2Audio", "Models/Qwen3ASR",
++                "Models/SOVTranscribe", "Models/SenseVoice", "Models/VibeVoiceASR",
++                "Models/Voxtral", "Models/VoxtralRealtime", "Models/Wav2Vec2",
++            ],
++            sources: ["Generation.swift", "Shared/Tokenizer.swift", "Models/Whisper"]
++        ),
++        .testTarget(
++            name: "WhisperLocalTests",
++            dependencies: ["MLXAudioSTT", .product(name: "MLX", package: "mlx-swift")],
++            path: "Tests/WhisperLocalTests"
++        ),
++    ]
++)
+diff --git a/Sources/MLXAudioSTT/Generation.swift b/Sources/MLXAudioSTT/Generation.swift
+index 7ce84e97556ce783fa76b0ba340f80cd79d13645..5a1778e409de49001fe4d052609038a0131da284 100644
+--- a/Sources/MLXAudioSTT/Generation.swift
++++ b/Sources/MLXAudioSTT/Generation.swift
+@@ -1,113 +1,47 @@
+-import MLX
+-
+-/// Runs synchronous inference without blocking the thread creating the stream.
+-/// The producer owns its captured model/audio for the duration of generation;
+-/// callers must not mutate them or run another generation on the same model.
+-func makeSTTStream(
+-    _ produce: @escaping (AsyncThrowingStream<STTGeneration, Error>.Continuation) throws -> Void
+-) -> AsyncThrowingStream<STTGeneration, Error> {
+-    // MLX models and arrays are not Sendable. Transfer the producer to one worker,
+-    // as the other asynchronous STT implementations do with their model/audio.
+-    let producer = UncheckedSendableBox(produce)
+-    return AsyncThrowingStream { continuation in
+-        let task = Task.detached {
+-            do {
+-                try Task.checkCancellation()
+-                try producer.value(continuation)
+-                continuation.finish()
+-            } catch {
+-                continuation.finish(throwing: error)
+-            }
+-        }
+-        continuation.onTermination = { @Sendable _ in task.cancel() }
+-    }
+-}
++import Foundation
+
++/// Whisper decodes one 30-second window at a time. maxTokens applies to each window.
+ public struct STTGenerateParameters: Sendable {
+     public let maxTokens: Int
+     public let temperature: Float
+-    public let topP: Float
+-    public let topK: Int
+-    public let verbose: Bool
+     public let language: String?
+-    public let chunkDuration: Float
+-    public let minChunkDuration: Float
+-    public let repetitionPenalty: Float
+-    public let repetitionContextSize: Int
+-    /// KV-cache quantization bits; `nil` keeps model precision.
+-    public let kvBits: Int?
+-    /// Group size for KV-cache quantization.
+-    public let kvGroupSize: Int
+-    /// Cache offset that must be exceeded before the KV cache is quantized.
+-    public let quantizedKVStart: Int
+-    /// "transcribe" or "translate". Whisper translates into English; Nemotron
+-    /// Transcribe uses `language` as the target language for translation.
+     public let task: String
+
+     public init(
+-        maxTokens: Int = 8192,
+-        temperature: Float = 0.0,
+-        topP: Float = 0.95,
+-        topK: Int = 0,
+-        verbose: Bool = false,
+-        language: String? = nil,
+-        chunkDuration: Float = 1200.0,
+-        minChunkDuration: Float = 1.0,
+-        repetitionPenalty: Float = 1.0,
+-        repetitionContextSize: Int = 32,
+-        kvBits: Int? = nil,
+-        kvGroupSize: Int = 64,
+-        quantizedKVStart: Int = 0,
++        maxTokens: Int = 432, temperature: Float = 0, language: String? = nil,
+         task: String = "transcribe"
+     ) {
+         self.maxTokens = maxTokens
+         self.temperature = temperature
+-        self.topP = topP
+-        self.topK = topK
+-        self.verbose = verbose
+         self.language = language
+-        self.chunkDuration = chunkDuration
+-        self.minChunkDuration = minChunkDuration
+-        self.repetitionPenalty = repetitionPenalty
+-        self.repetitionContextSize = repetitionContextSize
+-        self.kvBits = kvBits
+-        self.kvGroupSize = kvGroupSize
+-        self.quantizedKVStart = quantizedKVStart
+         self.task = task
+     }
+ }
+
+-public protocol STTGenerationModel: AnyObject {
+-    /// Input waveform sample rate expected by the model.
+-    var sampleRate: Int { get }
+-
+-    var defaultGenerationParameters: STTGenerateParameters { get }
+-
+-    func generate(
+-        audio: MLXArray,
+-        generationParameters: STTGenerateParameters
+-    ) -> STTOutput
+-
+-    func generateStream(
+-        audio: MLXArray,
+-        generationParameters: STTGenerateParameters
+-    ) -> AsyncThrowingStream<STTGeneration, Error>
++public struct STTSegment: Sendable, Equatable {
++    public let start: Double
++    public let end: Double
++    public let text: String
++    public let rawText: String
+ }
+
+-public extension STTGenerationModel {
+-    var sampleRate: Int { 16000 }
++public struct STTOutput: Sendable {
++    public let text: String
++    public let segments: [STTSegment]
++    public let language: String?
++    public let promptTokens: Int
++    public let generationTokens: Int
++}
+
+-    func generate(
+-        audio: MLXArray,
+-        generationParameters: STTGenerateParameters? = nil
+-    ) -> STTOutput {
+-        generate(audio: audio, generationParameters: generationParameters ?? defaultGenerationParameters)
++public enum WhisperError: LocalizedError, CustomStringConvertible, Sendable {
++    case invalidCheckpoint(String)
++    case invalidInput(String)
++
++    public var description: String {
++        switch self {
++        case .invalidCheckpoint(let message), .invalidInput(let message): message
++        }
+     }
+
+-    func generateStream(
+-        audio: MLXArray,
+-        generationParameters: STTGenerateParameters? = nil
+-    ) -> AsyncThrowingStream<STTGeneration, Error> {
+-        generateStream(audio: audio, generationParameters: generationParameters ?? defaultGenerationParameters)
+-    }
++    public var errorDescription: String? { description }
+ }
+diff --git a/Sources/MLXAudioSTT/Models/Whisper/WhisperConfig.swift b/Sources/MLXAudioSTT/Models/Whisper/WhisperConfig.swift
+index 237b8fec6dfa558f33ce51b1b6dca84b2a26f7aa..be9514381c8cc04ed3b5ce4d2fa327bd8c39579c 100644
+--- a/Sources/MLXAudioSTT/Models/Whisper/WhisperConfig.swift
++++ b/Sources/MLXAudioSTT/Models/Whisper/WhisperConfig.swift
+@@ -95,33 +95,38 @@ public struct WhisperConfig: Codable, Sendable {
+
+     public init(from decoder: Swift.Decoder) throws {
+         let c = try decoder.container(keyedBy: CodingKeys.self)
+-        modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "whisper"
+-
+-        vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nVocab) ?? 51865
+-        numMelBins = try c.decodeIfPresent(Int.self, forKey: .numMelBins)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nMels) ?? 80
+-
+-        let audioState = try c.decodeIfPresent(Int.self, forKey: .nAudioState)
+-        let textState = try c.decodeIfPresent(Int.self, forKey: .nTextState)
+-        dModel = try c.decodeIfPresent(Int.self, forKey: .dModel)
+-            ?? audioState ?? textState ?? 384
+-
+-        encoderLayers = try c.decodeIfPresent(Int.self, forKey: .encoderLayers)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nAudioLayer) ?? 4
+-        encoderAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .encoderAttentionHeads)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nAudioHead) ?? 6
++        func dimension(_ key: CodingKeys, alternate: CodingKeys) throws -> Int {
++            let primary = try c.decodeIfPresent(Int.self, forKey: key)
++            let other = try c.decodeIfPresent(Int.self, forKey: alternate)
++            guard let value = primary ?? other, value > 0, value <= Int(Int32.max),
++                  primary == nil || other == nil || primary == other else {
++                throw WhisperError.invalidCheckpoint("Check the Whisper dimension \(key.rawValue).")
++            }
++            return value
++        }
++        let declared = try c.decodeIfPresent(String.self, forKey: .modelType)
++        guard declared == "whisper" || (declared == nil && c.contains(.nAudioState)) else {
++            throw WhisperError.invalidCheckpoint("Select a Whisper configuration.")
++        }
++        modelType = "whisper"
++        vocabSize = try dimension(.vocabSize, alternate: .nVocab)
++        numMelBins = try dimension(.numMelBins, alternate: .nMels)
++        dModel = try dimension(.dModel, alternate: .nAudioState)
++        let textWidth = try dimension(.dModel, alternate: .nTextState)
++        encoderLayers = try dimension(.encoderLayers, alternate: .nAudioLayer)
++        encoderAttentionHeads = try dimension(.encoderAttentionHeads, alternate: .nAudioHead)
++        maxSourcePositions = try dimension(.maxSourcePositions, alternate: .nAudioCtx)
++        decoderLayers = try dimension(.decoderLayers, alternate: .nTextLayer)
++        decoderAttentionHeads = try dimension(.decoderAttentionHeads, alternate: .nTextHead)
++        maxTargetPositions = try dimension(.maxTargetPositions, alternate: .nTextCtx)
+         encoderFfnDim = try c.decodeIfPresent(Int.self, forKey: .encoderFfnDim) ?? (4 * dModel)
+-        maxSourcePositions = try c.decodeIfPresent(Int.self, forKey: .maxSourcePositions)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nAudioCtx) ?? 1500
+-
+-        decoderLayers = try c.decodeIfPresent(Int.self, forKey: .decoderLayers)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nTextLayer) ?? 4
+-        decoderAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .decoderAttentionHeads)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nTextHead) ?? 6
+         decoderFfnDim = try c.decodeIfPresent(Int.self, forKey: .decoderFfnDim) ?? (4 * dModel)
+-        maxTargetPositions = try c.decodeIfPresent(Int.self, forKey: .maxTargetPositions)
+-            ?? c.decodeIfPresent(Int.self, forKey: .nTextCtx) ?? 448
++        guard textWidth == dModel, dModel.isMultiple(of: 2),
++              dModel.isMultiple(of: encoderAttentionHeads), dModel.isMultiple(of: decoderAttentionHeads),
++              [80, 128].contains(numMelBins), maxSourcePositions == WhisperAudioConfig.nFrames / 2,
++              encoderFfnDim > 0, decoderFfnDim > 0, maxTargetPositions > 4 else {
++            throw WhisperError.invalidCheckpoint("Check the Whisper encoder and decoder geometry.")
++        }
+
+         bosTokenId = try c.decodeIfPresent(Int.self, forKey: .bosTokenId) ?? 50257
+         eosTokenId = try c.decodeIfPresent(Int.self, forKey: .eosTokenId) ?? 50257
+diff --git a/Sources/MLXAudioSTT/Models/Whisper/WhisperDirectory.swift b/Sources/MLXAudioSTT/Models/Whisper/WhisperDirectory.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..43fca26b702d909bb58ac2cdd8e735dbddd86009
+--- /dev/null
++++ b/Sources/MLXAudioSTT/Models/Whisper/WhisperDirectory.swift
+@@ -0,0 +1,85 @@
++import Foundation
++
++/// Whisper uses a local model and matching tokenizer. Validation never contacts the Hub.
++struct WhisperDirectory {
++    let config: WhisperConfig
++    let generation: WhisperGenerationConfig
++    let weights: [URL]
++
++    init(_ directory: URL) throws {
++        try Task.checkCancellation()
++        let files = FileManager.default
++        func required(_ url: URL) throws {
++            let path = url.resolvingSymlinksInPath()
++            guard files.isReadableFile(atPath: path.path),
++                  try path.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
++                  try path.resourceValues(forKeys: [.fileSizeKey]).fileSize.map({ $0 > 0 }) == true
++            else {
++                throw WhisperError.invalidCheckpoint("Provide a readable, nonempty \(url.lastPathComponent).")
++            }
++        }
++        func read<T: Decodable>(_ name: String, _ type: T.Type) throws -> T {
++            let url = directory.appendingPathComponent(name)
++            try required(url)
++            do {
++                return try JSONDecoder().decode(type, from: Data(contentsOf: url, options: .mappedIfSafe))
++            } catch {
++                throw WhisperError.invalidCheckpoint("Check the Whisper file \(name). \(error)")
++            }
++        }
++        config = try read("config.json", WhisperConfig.self)
++        generation = try read("generation_config.json", WhisperGenerationConfig.self)
++        try Self.validate(generation, config: config)
++        struct Tokenizer: Decodable {
++            let tokenizer_class: String
++        }
++        let tokenizer = try read("tokenizer_config.json", Tokenizer.self)
++        guard ["WhisperTokenizer", "WhisperTokenizerFast"].contains(tokenizer.tokenizer_class) else {
++            throw WhisperError.invalidCheckpoint("Use the Whisper tokenizer_config.json.")
++        }
++        try required(directory.appendingPathComponent("tokenizer.json"))
++        weights = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
++            .filter { $0.pathExtension == "safetensors" }
++            .sorted { $0.lastPathComponent < $1.lastPathComponent }
++        guard !weights.isEmpty else {
++            throw WhisperError.invalidCheckpoint("Provide local Whisper .safetensors weights.")
++        }
++        for url in weights { try required(url) }
++    }
++
++    private static func validate(
++        _ generation: WhisperGenerationConfig, config: WhisperConfig
++    ) throws {
++        let vocabulary = 0..<config.vocabSize
++        guard !config.scaleEmbedding,
++              let start = generation.decoderStartTokenId, vocabulary.contains(start),
++              let end = generation.eosTokenId, vocabulary.contains(end),
++              let boundary = generation.noTimestampsTokenId, boundary > start, vocabulary.contains(boundary),
++              boundary + 1 + config.maxSourcePositions == config.vocabSize - 1,
++              let maximum = generation.maxLength, maximum > 4,
++              maximum <= config.maxTargetPositions,
++              let suppress = generation.suppressTokens, suppress.allSatisfy(vocabulary.contains),
++              let first = generation.beginSuppressTokens, first.allSatisfy(vocabulary.contains),
++              let multilingual = generation.isMultilingual,
++              (0...config.maxSourcePositions).contains(generation.maxInitialTimestampIndex ?? 50)
++        else {
++            throw WhisperError.invalidCheckpoint("Match generation_config.json to the Whisper vocabulary and context.")
++        }
++        if multilingual {
++            guard let languages = generation.langToId, !languages.isEmpty,
++                  languages.values.allSatisfy(vocabulary.contains),
++                  let tasks = generation.taskToId, tasks["transcribe"] != nil,
++                  tasks["translate"] != nil, tasks.values.allSatisfy(vocabulary.contains)
++            else {
++                throw WhisperError.invalidCheckpoint("Provide the Whisper language and task IDs.")
++            }
++        }
++    }
++}
++
++extension WhisperModel {
++    /// Checks required local assets and configuration before allocating model parameters.
++    public static func validateDirectory(_ directory: URL) throws -> WhisperConfig {
++        try WhisperDirectory(directory).config
++    }
++}
+diff --git a/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift b/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
+index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..c69911cf166ee4f0c43379ddaa90eb1c32942d70 100644
+--- a/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
++++ b/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
+@@ -1,12 +1,11 @@
+ import Foundation
+-import HuggingFace
+ import MLX
+ import MLXNN
+-import MLXAudioCore
+
+-public final class WhisperModel: Module, STTGenerationModel {
++public final class WhisperModel: Module {
+     public let config: WhisperConfig
+     public let generationConfig: WhisperGenerationConfig?
++    public var sampleRate: Int { WhisperAudioConfig.sampleRate }
+
+     @ModuleInfo(key: "model") var model: WhisperSubmodels
+
+@@ -18,83 +17,44 @@ public final class WhisperModel: Module, STTGenerationModel {
+         self._model.wrappedValue = WhisperSubmodels(config: config)
+     }
+
+-    public var defaultGenerationParameters: STTGenerateParameters {
+-        STTGenerateParameters(
+-            maxTokens: config.maxTargetPositions - 16,
+-            temperature: 0.0,
+-            topP: 1.0,
+-            topK: 0,
+-            verbose: false,
+-            language: nil,
+-            chunkDuration: Float(WhisperAudioConfig.chunkLengthSeconds),
+-            minChunkDuration: 0.1,
+-            repetitionPenalty: 1.0,
+-            repetitionContextSize: 32
+-        )
+-    }
++    public var defaultGenerationParameters: STTGenerateParameters { STTGenerateParameters() }
+
++    /// Decode mono audio at 16 kHz on the calling thread. Only text and timing data leave MLX.
+     public func generate(
+-        audio: MLXArray,
+-        generationParameters: STTGenerateParameters
+-    ) -> STTOutput {
+-        let startTime = Date()
+-        let mono = audio.ndim > 1 ? audio.mean(axis: -1) : audio
+-        let transcript = transcribe(audio: mono, generationParameters: generationParameters)
+-
+-        let elapsed = Date().timeIntervalSince(startTime)
+-        let combined = transcript.text
+-        let totalPromptTokens = transcript.promptTokens
+-        let totalGenerationTokens = transcript.generationTokens
+-
++        audio: MLXArray, generationParameters: STTGenerateParameters = .init(),
++        onSegment: ((STTSegment) -> Void)? = nil, onTokenDelta: ((String) -> Void)? = nil
++    ) throws -> STTOutput {
++        try Task.checkCancellation()
++        try Self.validateAudio(audio)
++        guard let tokenizer else {
++            throw WhisperError.invalidCheckpoint("Load Whisper with fromDirectory before transcribing.")
++        }
++        let options = generationParameters
++        if let language = options.language, tokenizer.resolveLanguage(language) == nil {
++            throw WhisperError.invalidInput("Select a supported Whisper language code.")
++        }
++        guard ["transcribe", "translate"].contains(options.task),
++              options.task != "translate" || tokenizer.translateId != nil,
++              options.maxTokens > 0, options.temperature.isFinite, options.temperature >= 0 else {
++            throw WhisperError.invalidInput("Check the Whisper task, token limit and temperature.")
++        }
++        let transcript = try transcribe(
++            audio: audio, tokenizer: tokenizer, generationParameters: options,
++            onSegment: onSegment, onTokenDelta: onTokenDelta)
++        try Task.checkCancellation()
+         return STTOutput(
+-            text: combined,
+-            segments: transcript.segments.isEmpty ? nil : transcript.segments,
+-            language: transcript.language ?? generationParameters.language,
+-            promptTokens: totalPromptTokens,
+-            generationTokens: totalGenerationTokens,
+-            totalTokens: totalPromptTokens + totalGenerationTokens,
+-            promptTps: elapsed > 0 ? Double(totalPromptTokens) / elapsed : 0,
+-            generationTps: elapsed > 0 ? Double(totalGenerationTokens) / elapsed : 0,
+-            totalTime: elapsed,
+-            peakMemoryUsage: Double(Memory.peakMemory) / 1e9
+-        )
++            text: transcript.text, segments: transcript.segments, language: transcript.language,
++            promptTokens: transcript.promptTokens, generationTokens: transcript.generationTokens)
+     }
+
+-    public func generateStream(
+-        audio: MLXArray,
+-        generationParameters: STTGenerateParameters
+-    ) -> AsyncThrowingStream<STTGeneration, Error> {
+-        makeSTTStream { [self] continuation in
+-            let startTime = Date()
+-            let mono = audio.ndim > 1 ? audio.mean(axis: -1) : audio
+-            let transcript = transcribe(
+-                audio: mono,
+-                generationParameters: generationParameters,
+-                onTokenDelta: { delta in
+-                    if !delta.isEmpty {
+-                        continuation.yield(.token(delta))
+-                    }
+-                }
+-            )
+-
+-            let elapsed = Date().timeIntervalSince(startTime)
+-            let combined = transcript.text
+-            let totalPromptTokens = transcript.promptTokens
+-            let totalGenerationTokens = transcript.generationTokens
+-
+-            let output = STTOutput(
+-                text: combined,
+-                segments: transcript.segments.isEmpty ? nil : transcript.segments,
+-                language: transcript.language ?? generationParameters.language,
+-                promptTokens: totalPromptTokens,
+-                generationTokens: totalGenerationTokens,
+-                totalTokens: totalPromptTokens + totalGenerationTokens,
+-                promptTps: elapsed > 0 ? Double(totalPromptTokens) / elapsed : 0,
+-                generationTps: elapsed > 0 ? Double(totalGenerationTokens) / elapsed : 0,
+-                totalTime: elapsed,
+-                peakMemoryUsage: Double(Memory.peakMemory) / 1e9
+-            )
+-            continuation.yield(.result(output))
++    static func validateAudio(_ audio: MLXArray) throws {
++        guard audio.ndim == 1, audio.size > 0, audio.dtype == .float32 else {
++            throw WhisperError.invalidInput("Provide a nonempty mono Float32 waveform at 16 kHz.")
++        }
++        let finite = MLX.all(MLX.isFinite(audio))
++        try MLX.checkedEval(finite)
++        guard finite.item(Bool.self) else {
++            throw WhisperError.invalidInput("Provide finite audio samples.")
+         }
+     }
+
+@@ -103,7 +63,7 @@ public final class WhisperModel: Module, STTGenerationModel {
+     struct Transcript {
+         let tokenizer: WhisperTokenizer
+         private var tokens: [Int] = []
+-        var segments: [[String: Any]] = []
++        var segments: [STTSegment] = []
+         var promptTokens = 0
+         var generationTokens = 0
+         var language: String?
+@@ -118,13 +78,16 @@ public final class WhisperModel: Module, STTGenerationModel {
+         }
+
+         mutating func append(
+-            _ tokens: [Int], start: Double, end: Double, onTokenDelta: ((String) -> Void)? = nil
++            _ tokens: [Int], start: Double, end: Double,
++            onSegment: ((STTSegment) -> Void)?, onTokenDelta: ((String) -> Void)? = nil
+         ) {
+             let raw = tokenizer.decode(tokens: tokens)
+             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+             guard !text.isEmpty else { return }
+             self.tokens.append(contentsOf: tokens)
+-            segments.append(["text": text, "start": start, "end": end])
++            let segment = STTSegment(start: start, end: end, text: text, rawText: raw)
++            segments.append(segment)
++            onSegment?(segment)
+             onTokenDelta?(raw)
+         }
+     }
+@@ -138,19 +101,18 @@ public final class WhisperModel: Module, STTGenerationModel {
+     /// seek loop: each window resumes at the last closed timestamp, so cut-off speech is redone.
+     private func transcribe(
+         audio: MLXArray,
++        tokenizer: WhisperTokenizer,
+         generationParameters: STTGenerateParameters,
++        onSegment: ((STTSegment) -> Void)?,
+         onTokenDelta: ((String) -> Void)? = nil
+-    ) -> Transcript {
+-        guard let tokenizer else {
+-            fatalError("WhisperTokenizer not loaded — call fromPretrained / fromDirectory before generate.")
+-        }
++    ) throws -> Transcript {
+         let sampleRate = WhisperAudioConfig.sampleRate
+         let hop = WhisperAudioConfig.hopLength
+         let totalSamples = audio.dim(0)
+         var transcript = Transcript(tokenizer: tokenizer)
+
+         if totalSamples <= WhisperAudioConfig.chunkLengthSamples {
+-            let window = transcribeChunk(
++            let window = try transcribeChunk(
+                 audio: audio,
+                 tokenizer: tokenizer,
+                 generationParameters: generationParameters,
+@@ -159,23 +121,22 @@ public final class WhisperModel: Module, STTGenerationModel {
+             transcript.promptTokens = window.promptTokens
+             transcript.generationTokens = window.tokens.count
+             transcript.language = window.language
+-            transcript.append(window.tokens, start: 0, end: Double(totalSamples) / Double(sampleRate))
++            transcript.append(
++                window.tokens, start: 0, end: Double(totalSamples) / Double(sampleRate),
++                onSegment: onSegment)
+             return transcript
+         }
+
+-        let contentFrames = totalSamples / hop
++        let contentFrames = 1 + (totalSamples - 1) / hop
++        let duration = Double(totalSamples) / Double(sampleRate)
+         var seek = 0
+         while seek < contentFrames {
+-            if Task.isCancelled { break }
++            try Task.checkCancellation()
+             let segmentFrames = min(WhisperAudioConfig.nFrames, contentFrames - seek)
+             let start = seek * hop
+             let offset = Double(start) / Double(sampleRate)
+-            if generationParameters.verbose {
+-                let endSeconds = offset + Double(segmentFrames * hop) / Double(sampleRate)
+-                print("[Whisper] window \(String(format: "%.1f", offset))s..\(String(format: "%.1f", endSeconds))s")
+-            }
+-            let window = transcribeChunk(
+-                audio: audio[start ..< start + segmentFrames * hop],
++            let window = try transcribeChunk(
++                audio: audio[start ..< min(totalSamples, start + segmentFrames * hop)],
+                 tokenizer: tokenizer,
+                 generationParameters: generationParameters,
+                 withTimestamps: true,
+@@ -195,12 +156,15 @@ public final class WhisperModel: Module, STTGenerationModel {
+             let streamed = zip(window.tokens, window.tokens.dropFirst())
+                 .filter { $0 < tokenizer.timestampBeginId && $1 >= tokenizer.timestampBeginId }.count
+             for (index, segment) in split.segments.enumerated() {
++                try Task.checkCancellation()
++                let startTime = min(duration, offset + max(0, segment.start))
++                let endTime = min(duration, offset + max(segment.start, segment.end))
+                 transcript.append(
+-                    segment.tokens, start: offset + segment.start, end: offset + segment.end,
++                    segment.tokens, start: startTime, end: endTime, onSegment: onSegment,
+                     onTokenDelta: index >= streamed ? onTokenDelta : nil
+                 )
+             }
+-            seek += split.seekFrames
++            seek += min(segmentFrames, split.seekFrames)
+         }
+         return transcript
+     }
+@@ -250,16 +214,25 @@ public final class WhisperModel: Module, STTGenerationModel {
+         generationParameters: STTGenerateParameters,
+         withTimestamps: Bool = false,
+         onTokenDelta: ((String) -> Void)? = nil
+-    ) -> (tokens: [Int], promptTokens: Int, language: String?) {
++    ) throws -> (tokens: [Int], promptTokens: Int, language: String?) {
++        try Task.checkCancellation()
+         let features = WhisperAudio.encoderFeatures(audio: audio, nMels: config.numMelBins)
+         let encoderHidden = model.encoder(features)
+
+         var caches = (0..<config.decoderLayers).map { _ in WhisperLayerCache() }
++        var language = generationParameters.language
++        if language == nil, tokenizer.isMultilingual {
++            language = try detectLanguage(encoderHidden, tokenizer: tokenizer)
++        }
+         let promptIds = tokenizer.buildPromptTokens(
+-            language: generationParameters.language,
++            language: language,
+             task: generationParameters.task,
+             withTimestamps: withTimestamps
+         )
++        let context = generationConfig?.maxLength ?? config.maxTargetPositions
++        guard generationParameters.maxTokens <= context - promptIds.count else {
++            throw WhisperError.invalidInput("Reduce maxTokens to fit the Whisper decoder context.")
++        }
+
+         let promptArray = MLXArray(promptIds.map(Int32.init)).expandedDimensions(axis: 0)
+         var hidden = model.decoder(
+@@ -269,7 +242,7 @@ public final class WhisperModel: Module, STTGenerationModel {
+             caches: &caches
+         )
+         var logits = model.decoder.projectToVocab(hidden[0, -1])
+-        eval(logits)
++        try MLX.checkedEval(logits)
+
+         var generated: [Int] = []
+         // Decode-and-diff: re-decode the full token list each step and emit only
+@@ -280,19 +253,12 @@ public final class WhisperModel: Module, STTGenerationModel {
+         let beginSuppress = generationConfig?.beginSuppressTokens ?? [tokenizer.endOfTextId]
+         let suppress = generationConfig?.suppressTokens ?? []
+
+-        let maxTokens = max(
+-            1,
+-            min(
+-                // OpenAI's long-form windows sample at most half the text context.
+-                withTimestamps
+-                    ? min(generationParameters.maxTokens, config.maxTargetPositions / 2)
+-                    : generationParameters.maxTokens,
+-                config.maxTargetPositions - promptIds.count - 1
+-            )
+-        )
++        let maxTokens = withTimestamps
++            ? min(generationParameters.maxTokens, context / 2)
++            : generationParameters.maxTokens
+
+         for step in 0..<maxTokens {
+-            if Task.isCancelled { break }
++            try Task.checkCancellation()
+             var stepLogits = logits
+             if step == 0, !beginSuppress.isEmpty {
+                 stepLogits = suppressLogits(stepLogits, ids: beginSuppress)
+@@ -306,7 +272,8 @@ public final class WhisperModel: Module, STTGenerationModel {
+                     generated: generated,
+                     timestampBegin: timestampBegin,
+                     endOfText: tokenizer.endOfTextId,
+-                    noTimestamps: tokenizer.noTimestampsId
++                    noTimestamps: tokenizer.noTimestampsId,
++                    maxInitialTimestampIndex: generationConfig?.maxInitialTimestampIndex ?? 50
+                 )
+             } else {
+                 stepLogits = suppressFromIndex(stepLogits, fromIndex: timestampBegin)
+@@ -336,6 +303,8 @@ public final class WhisperModel: Module, STTGenerationModel {
+                 }
+             }
+
++            try Task.checkCancellation()
++            if step == maxTokens - 1 { break }
+             let position = promptIds.count + step
+             let tokenArray = MLXArray([Int32(nextToken)]).expandedDimensions(axis: 0)
+             hidden = model.decoder(
+@@ -345,7 +314,7 @@ public final class WhisperModel: Module, STTGenerationModel {
+                 caches: &caches
+             )
+             logits = model.decoder.projectToVocab(hidden[0, -1])
+-            eval(logits)
++            try MLX.checkedEval(logits)
+             if generated.count % 256 == 0 {
+                 Memory.clearCache()
+             }
+@@ -357,7 +326,7 @@ public final class WhisperModel: Module, STTGenerationModel {
+             onTokenDelta(delta)
+         }
+         // The language token sits at prompt index 1 for multilingual models.
+-        var language: String? = nil
++        try Task.checkCancellation()
+         if tokenizer.isMultilingual, promptIds.count > 1 {
+             let langTokenId = promptIds[1]
+             for (code, id) in tokenizer.languageToId where id == langTokenId {
+@@ -368,6 +337,23 @@ public final class WhisperModel: Module, STTGenerationModel {
+         return (generated, promptIds.count, language)
+     }
+
++    private func detectLanguage(_ hidden: MLXArray, tokenizer: WhisperTokenizer) throws -> String {
++        let languages = tokenizer.languageToId.keys.sorted()
++        let ids = languages.compactMap { tokenizer.languageToId[$0] }.map(Int32.init)
++        guard !ids.isEmpty else {
++            throw WhisperError.invalidCheckpoint("Provide Whisper language tokens.")
++        }
++        var caches = (0..<config.decoderLayers).map { _ in WhisperLayerCache() }
++        let initial = MLXArray([Int32(tokenizer.startOfTranscriptId)], [1, 1])
++        let state = model.decoder(
++            tokens: initial, startPosition: 0, encoderHidden: hidden, caches: &caches)
++        let scores = model.decoder.projectToVocab(state[0, -1])
++        let choice = argMax(take(scores, MLXArray(ids), axis: 0))
++        try MLX.checkedEval(choice)
++        try Task.checkCancellation()
++        return languages[choice.item(Int.self)]
++    }
++
+     private func sample(_ logits: MLXArray, temperature: Float) -> Int {
+         let logits1D = logits.ndim > 1 ? logits.squeezed() : logits
+         if temperature <= 0 {
+@@ -613,200 +599,71 @@ public final class WhisperModel: Module, STTGenerationModel {
+         return String(string.dropFirst(prefix.count))
+     }
+
+-    public static func fromDirectory(
+-        _ modelDirectory: URL,
+-        cache: HubCache = .default
+-    ) async throws -> WhisperModel {
+-        let configURL = modelDirectory.appendingPathComponent("config.json")
+-        let configData = try Data(contentsOf: configURL)
+-        let config = try JSONDecoder().decode(WhisperConfig.self, from: configData)
++    public static func fromDirectory(_ modelDirectory: URL) async throws -> sending WhisperModel {
++        let files = try WhisperDirectory(modelDirectory)
++        let tokenizer = try await WhisperTokenizer(
++            modelDirectory: modelDirectory, baseConfig: files.config,
++            generationConfig: files.generation)
++        try Task.checkCancellation()
+
+-        var generationConfig: WhisperGenerationConfig? = nil
+-        let generationConfigURL = modelDirectory.appendingPathComponent("generation_config.json")
+-        if FileManager.default.fileExists(atPath: generationConfigURL.path),
+-           let data = try? Data(contentsOf: generationConfigURL)
+-        {
+-            generationConfig = try? JSONDecoder().decode(WhisperGenerationConfig.self, from: data)
+-        }
+-
+-        let model = WhisperModel(config: config, generationConfig: generationConfig)
+-        if let quantization = try? JSONDecoder().decode(
+-            WhisperQuantizedModelConfig.self,
+-            from: configData
+-        ).quantization {
+-            quantize(
+-                model: model,
+-                groupSize: quantization.groupSize,
+-                bits: quantization.bits,
+-                filter: { path, module in
+-                    module is Linear || path.hasSuffix("decoder.embed_tokens")
+-                }
+-            )
+-        }
+-
+-        let files = try FileManager.default.contentsOfDirectory(
+-            at: modelDirectory,
+-            includingPropertiesForKeys: nil
+-        )
+-        let safetensors = files
+-            .filter { $0.pathExtension == "safetensors" }
+-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+-        guard !safetensors.isEmpty else {
+-            throw NSError(
+-                domain: "WhisperModel",
+-                code: 2,
+-                userInfo: [NSLocalizedDescriptionKey: "No .safetensors files found in \(modelDirectory.path)."]
+-            )
+-        }
+-
+-        var weights: [String: MLXArray] = [:]
+-        for url in safetensors {
++        // Complete all suspension points before constructing or evaluating MLX arrays.
++        var weights = [String: MLXArray]()
++        for url in files.weights {
++            try Task.checkCancellation()
+             let shard = try MLX.loadArrays(url: url)
+-            weights.merge(shard) { _, new in new }
+-        }
+-        let sanitized = sanitize(weights: weights, config: config)
+-        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+-
+-        // mlx-community Whisper repos ship weights only; fetch the tokenizer
+-        // from the sibling openai/whisper-* repo when missing.
+-        let tokenizerDir: URL
+-        let localTokenizer = modelDirectory.appendingPathComponent("tokenizer.json")
+-        if FileManager.default.fileExists(atPath: localTokenizer.path) {
+-            tokenizerDir = modelDirectory
+-        } else {
+-            tokenizerDir = try await downloadTokenizerAssets(
+-                vocabSize: config.vocabSize,
+-                cache: cache
+-            )
+-            if generationConfig == nil {
+-                let fetched = tokenizerDir.appendingPathComponent("generation_config.json")
+-                if let data = try? Data(contentsOf: fetched) {
+-                    generationConfig = try? JSONDecoder().decode(WhisperGenerationConfig.self, from: data)
++            for (key, value) in shard {
++                guard weights.updateValue(value, forKey: key) == nil else {
++                    throw WhisperError.invalidCheckpoint("Duplicate Whisper tensor \(key).")
+                 }
+             }
+         }
+-
+-        model.tokenizer = try await WhisperTokenizer(
+-            modelDirectory: modelDirectory,
+-            baseConfig: config,
+-            generationConfig: generationConfig,
+-            tokenizerDirectory: tokenizerDir
+-        )
+-
+-        eval(model)
++        let config = files.config
++        let mapped = try checkedWeights(weights, config: config)
++        let model = WhisperModel(config: config, generationConfig: files.generation)
++        try model.update(parameters: ModuleParameters.unflattened(mapped), verify: .all)
++        model.tokenizer = tokenizer
++        model.train(false)
++        try MLX.checkedEval(model.parameters())
++        try Task.checkCancellation()
+         return model
+     }
+
+-    private static func downloadTokenizerAssets(
+-        vocabSize: Int,
+-        cache: HubCache
+-    ) async throws -> URL {
+-        let tokenizerRepo: String
+-        switch vocabSize {
+-        case 51866: tokenizerRepo = "openai/whisper-large-v3"
+-        case 51865: tokenizerRepo = "openai/whisper-medium"
+-        case 51864: tokenizerRepo = "openai/whisper-medium.en"
+-        default: tokenizerRepo = "openai/whisper-large-v3"
+-        }
+-
+-        let hfToken = ProcessInfo.processInfo.environment["HF_TOKEN"]
+-            ?? Bundle.main.object(forInfoDictionaryKey: "HF_TOKEN") as? String
+-
+-        guard let repoID = Repo.ID(rawValue: tokenizerRepo) else {
+-            throw NSError(
+-                domain: "WhisperModel",
+-                code: 3,
+-                userInfo: [NSLocalizedDescriptionKey: "Invalid tokenizer repo: \(tokenizerRepo)"]
+-            )
+-        }
+-
+-        let client: HubClient
+-        if let token = hfToken, !token.isEmpty {
+-            client = HubClient(host: HubClient.defaultHost, bearerToken: token, cache: cache)
+-        } else {
+-            client = HubClient(cache: cache)
+-        }
+-        let resolvedCache = client.cache ?? cache
+-
+-        let modelSubdir = repoID.description.replacingOccurrences(of: "/", with: "_")
+-        let targetDir = resolvedCache.cacheDirectory
+-            .appendingPathComponent("mlx-audio")
+-            .appendingPathComponent("\(modelSubdir)_tokenizer_only")
+-
+-        let needed = [
+-            "tokenizer.json",
+-            "tokenizer_config.json",
+-            "special_tokens_map.json",
+-            "added_tokens.json",
+-            "vocab.json",
+-            "merges.txt",
+-            "normalizer.json",
+-            "generation_config.json",
+-        ]
+-        if needed.allSatisfy({ FileManager.default.fileExists(atPath: targetDir.appendingPathComponent($0).path) }) {
+-            return targetDir
+-        }
+-
+-        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+-
+-        print("Fetching Whisper tokenizer assets from \(tokenizerRepo)…")
+-        _ = try await client.downloadSnapshot(
+-            of: repoID,
+-            kind: .model,
+-            to: targetDir,
+-            revision: "main",
+-            matching: needed,
+-            progressHandler: { progress in
+-                print("\(progress.completedUnitCount)/\(progress.totalUnitCount) tokenizer files")
++    static func checkedWeights(_ weights: [String: MLXArray], config: WhisperConfig) throws
++        -> [String: MLXArray]
++    {
++        let native = detectFormat(weights) == .mlxWhisper
++        let conv = native ? "encoder.conv2.weight" : "model.encoder.conv2.weight"
++        if native {
++            guard let second = weights[conv],
++                  second.shape == [config.dModel, 3, config.dModel],
++                  weights["encoder.conv1.weight"]?.shape == [config.dModel, 3, config.numMelBins]
++            else {
++                throw WhisperError.invalidCheckpoint("Check the MLX Whisper convolution dimensions.")
+             }
+-        )
+-
+-        guard FileManager.default.fileExists(atPath: targetDir.appendingPathComponent("tokenizer.json").path) else {
+-            throw NSError(
+-                domain: "WhisperModel",
+-                code: 4,
+-                userInfo: [NSLocalizedDescriptionKey:
+-                    "Tokenizer fallback download from \(tokenizerRepo) did not include tokenizer.json."]
+-            )
+         }
+-        return targetDir
+-    }
+-
+-    public static func fromPretrained(
+-        _ modelPath: String,
+-        cache: HubCache = .default
+-    ) async throws -> WhisperModel {
+-        let hfToken: String? = ProcessInfo.processInfo.environment["HF_TOKEN"]
+-            ?? Bundle.main.object(forInfoDictionaryKey: "HF_TOKEN") as? String
+-
+-        guard let repoID = Repo.ID(rawValue: modelPath) else {
+-            throw NSError(
+-                domain: "WhisperModel",
+-                code: 1,
+-                userInfo: [NSLocalizedDescriptionKey: "Invalid repository ID: \(modelPath)"]
+-            )
++        let mapped = sanitize(weights: weights, config: config)
++        let ignored: Set<String> = native
++            ? ["alignment_heads"] : ["proj_out.weight", "model.proj_out.weight"]
++        let generated = native && weights["encoder.positional_embedding"] == nil ? 1 : 0
++        let expected = weights.keys.filter { !ignored.contains($0) }.count + generated
++        guard mapped.count == expected, mapped.values.allSatisfy({ $0.dtype.isFloatingPoint }),
++              mapped["model.decoder.embed_tokens.weight"]?.shape == [config.vocabSize, config.dModel],
++              mapped["model.decoder.embed_positions.weight"]?.shape == [config.maxTargetPositions, config.dModel],
++              mapped["model.encoder.embed_positions.weight"]?.shape == [config.maxSourcePositions, config.dModel]
++        else {
++            throw WhisperError.invalidCheckpoint("Use a complete floating-point Whisper checkpoint with one tensor layout.")
+         }
+-        let modelDir = try await ModelUtils.resolveOrDownloadModel(
+-            repoID: repoID,
+-            requiredExtension: "safetensors",
+-            additionalMatchingPatterns: ["*.json", "*.txt", "*.model", "merges.txt", "vocab.json"],
+-            hfToken: hfToken,
+-            cache: cache
+-        )
+-        return try await fromDirectory(modelDir, cache: cache)
+-    }
+-}
+-
+-private struct WhisperQuantizedModelConfig: Decodable {
+-    let quantization: WhisperQuantizationConfig?
+-}
+-
+-private struct WhisperQuantizationConfig: Decodable {
+-    let groupSize: Int
+-    let bits: Int
+-
+-    private enum CodingKeys: String, CodingKey {
+-        case groupSize = "group_size"
+-        case bits
++        for (stage, depth, width) in [
++            ("encoder", config.encoderLayers, config.encoderFfnDim),
++            ("decoder", config.decoderLayers, config.decoderFfnDim),
++        ] {
++            for index in 0..<depth {
++                let tensor = "model.\(stage).layers.\(index).fc1.weight"
++                guard mapped[tensor]?.shape == [width, config.dModel] else {
++                    throw WhisperError.invalidCheckpoint("Check Whisper tensor \(tensor).")
++                }
++            }
++        }
++        return mapped
+     }
+ }
+diff --git a/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift b/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift
+index 2d708c017d54cf466ef6933c5aef1ab13c20f969..9fbc5b5990197f755e23f04e5e73136d6bd224d3 100644
+--- a/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift
++++ b/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift
+@@ -25,7 +25,7 @@ public final class WhisperTokenizer {
+         let tokenizerDir = tokenizerDirectory ?? modelDirectory
+         self.inner = try await AutoTokenizer.from(modelFolder: tokenizerDir)
+
+-        let addedTokens = Self.loadAddedTokensDecoder(modelDirectory: tokenizerDir)
++        let addedTokens = try Self.loadAddedTokensDecoder(modelDirectory: tokenizerDir)
+
+         if let id = generationConfig?.decoderStartTokenId {
+             self.startOfTranscriptId = id
+@@ -90,6 +90,21 @@ public final class WhisperTokenizer {
+         if let id = translateId { allSpecials.insert(id) }
+         for id in langMap.values { allSpecials.insert(id) }
+         self.specialTokenIds = allSpecials
++
++        var markers = [
++            "<|startoftranscript|>": startOfTranscriptId, "<|endoftext|>": endOfTextId,
++            "<|notimestamps|>": noTimestampsId, "<|0.00|>": timestampBeginId,
++            "<|30.00|>": timestampBeginId + baseConfig.maxSourcePositions,
++        ]
++        if let transcribeId { markers["<|transcribe|>"] = transcribeId }
++        if let translateId { markers["<|translate|>"] = translateId }
++        for (code, id) in langMap { markers["<|\(code)|>"] = id }
++        for (marker, id) in markers {
++            guard (0..<baseConfig.vocabSize).contains(id), addedTokens[id] == marker,
++                  inner.convertTokenToId(marker) == id else {
++                throw WhisperError.invalidCheckpoint("Check Whisper tokenizer ID for \(marker).")
++            }
++        }
+     }
+
+     /// Build the decoder prefix for a transcription request. `language` may be
+@@ -136,24 +151,14 @@ public final class WhisperTokenizer {
+         return inner.decode(tokens: filtered, skipSpecialTokens: true)
+     }
+
+-    private static func loadAddedTokensDecoder(modelDirectory: URL) -> [Int: String] {
+-        let configURL = modelDirectory.appendingPathComponent("tokenizer_config.json")
+-        guard let data = try? Data(contentsOf: configURL),
+-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+-              let added = json["added_tokens_decoder"] as? [String: Any]
+-        else {
+-            return [:]
++    private static func loadAddedTokensDecoder(modelDirectory: URL) throws -> [Int: String] {
++        struct Settings: Decodable {
++            struct Entry: Decodable { let content: String }
++            let added_tokens_decoder: [Int: Entry]
+         }
+-        var result: [Int: String] = [:]
+-        for (idString, entry) in added {
+-            guard let id = Int(idString) else { continue }
+-            if let dict = entry as? [String: Any], let content = dict["content"] as? String {
+-                result[id] = content
+-            } else if let str = entry as? String {
+-                result[id] = str
+-            }
+-        }
+-        return result
++        let url = modelDirectory.appendingPathComponent("tokenizer_config.json")
++        let settings = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: url))
++        return settings.added_tokens_decoder.mapValues(\.content)
+     }
+
+     private static func tokenId(in added: [Int: String], name: String) -> Int? {
+diff --git a/Sources/MLXAudioSTT/Shared/Tokenizer.swift b/Sources/MLXAudioSTT/Shared/Tokenizer.swift
+index f57c5f1ada0f5a57b88e4dd6144b8caa0d5fbd61..fed5a75c9bd676d10330ab1d8b07338402c844fb 100644
+--- a/Sources/MLXAudioSTT/Shared/Tokenizer.swift
++++ b/Sources/MLXAudioSTT/Shared/Tokenizer.swift
+@@ -1,39 +1,3 @@
+-import Foundation
+-import Hub
+-import Tokenizers
+-
+-func loadSTTTokenizer(from directory: URL, tokenizerClass: String? = nil) async throws -> Tokenizer
+-{
+-    let configuration = LanguageModelConfigurationFromHub(modelFolder: directory)
+-    guard let originalConfig = try await configuration.tokenizerConfig else {
+-        throw TokenizerError.missingConfig
+-    }
+-    var config = originalConfig
+-    if let tokenizerClass, var fields = config.dictionary() {
+-        fields["tokenizer_class"] = Config(tokenizerClass)
+-        config = Config(fields)
+-    }
+-    let data = try await configuration.tokenizerData
+-    guard var dictionary = data.dictionary() else {
+-        return try AutoTokenizer.from(tokenizerConfig: config, tokenizerData: data)
+-    }
+-    // Some published checkpoints keep audio and timestamp tokens only in the
+-    // Transformers configuration. Add them in memory without changing the cache.
+-    var tokens: [Int: Config] = [:]
+-    for token in data["added_tokens"].array(or: []) {
+-        if let id = token["id"].integer() { tokens[id] = token }
+-    }
+-    for (key, token) in config["added_tokens_decoder"].dictionary() ?? [:] {
+-        guard let id = Int(key.string), tokens[id] == nil, var fields = token.dictionary() else {
+-            continue
+-        }
+-        fields["id"] = Config(id)
+-        tokens[id] = Config(fields)
+-    }
+-    dictionary["added_tokens"] = Config(tokens.keys.sorted().compactMap { tokens[$0] })
+-    return try AutoTokenizer.from(tokenizerConfig: config, tokenizerData: Config(dictionary))
+-}
+-
+ func transcriptDelta(from previous: String, to current: String, complete: Bool = false) -> String? {
+     let sent = previous.unicodeScalars, text = current.unicodeScalars
+     guard !text.elementsEqual(sent) else { return nil }
+diff --git a/Tests/WhisperLocalTests/WhisperLocalTests.swift b/Tests/WhisperLocalTests/WhisperLocalTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fc3830399264f54479ba6bc4f2b2866140985b6
+--- /dev/null
++++ b/Tests/WhisperLocalTests/WhisperLocalTests.swift
+@@ -0,0 +1,129 @@
++import Foundation
++import MLX
++import XCTest
++
++@testable import MLXAudioSTT
++
++final class WhisperLocalTests: XCTestCase {
++    private let configuration = """
++        {"n_mels":80,"n_audio_ctx":1500,"n_audio_state":384,"n_audio_head":6,
++         "n_audio_layer":4,"n_vocab":51865,"n_text_ctx":448,"n_text_state":384,
++         "n_text_head":6,"n_text_layer":4,"model_type":"whisper"}
++        """
++
++    private let generation = """
++        {"is_multilingual":true,"decoder_start_token_id":50258,"eos_token_id":50257,
++         "no_timestamps_token_id":50363,"max_length":448,"begin_suppress_tokens":[220,50257],
++         "suppress_tokens":[1,2],"lang_to_id":{"<|en|>":50259},
++         "task_to_id":{"translate":50358,"transcribe":50359}}
++        """
++
++    private func folder() throws -> URL {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        return directory
++    }
++
++    func testIncompleteLocalDirectoryFailsBeforeModelConstruction() async throws {
++        let directory = try folder()
++        for (name, contents) in [
++            ("config.json", configuration), ("generation_config.json", generation),
++            ("tokenizer_config.json", #"{"tokenizer_class":"WhisperTokenizer"}"#),
++            ("tokenizer.json", #"{"model":{"type":"BPE"}}"#),
++        ] {
++            do {
++                _ = try await WhisperModel.fromDirectory(directory)
++                XCTFail("Whisper must require \(name).")
++            } catch let error as WhisperError {
++                XCTAssertTrue(error.description.contains(name), error.description)
++            }
++            try Data(contents.utf8).write(to: directory.appendingPathComponent(name))
++        }
++        XCTAssertThrowsError(try WhisperModel.validateDirectory(directory)) { error in
++            XCTAssertTrue(String(describing: error).contains(".safetensors"))
++        }
++    }
++
++    func testRejectsMismatchedVocabularyAndInvalidEncoderShapes() throws {
++        let directory = try folder()
++        let model = directory.appendingPathComponent("config.json")
++        try Data(configuration.utf8).write(to: model)
++        let wrong = generation.replacingOccurrences(of: "50363", with: "50364")
++        try Data(wrong.utf8).write(to: directory.appendingPathComponent("generation_config.json"))
++        XCTAssertThrowsError(try WhisperModel.validateDirectory(directory)) { error in
++            XCTAssertTrue(String(describing: error).contains("generation_config.json"))
++        }
++        let decoder = JSONDecoder()
++        let legacy = configuration.replacingOccurrences(of: #","model_type":"whisper""#, with: "")
++        let actual = try decoder.decode(WhisperConfig.self, from: Data(legacy.utf8))
++        XCTAssertEqual(actual.dModel, 384)
++        XCTAssertEqual(actual.encoderFfnDim, 1536)
++        for malformed in [
++            configuration.replacingOccurrences(of: "whisper", with: "llama"),
++            configuration.replacingOccurrences(of: #""n_audio_state":384"#, with: #""n_audio_state":512"#),
++            configuration.replacingOccurrences(of: #""n_audio_head":6"#, with: #""n_audio_head":0"#),
++            configuration.replacingOccurrences(of: "1500", with: "1499"),
++            "{}",
++        ] {
++            XCTAssertThrowsError(try decoder.decode(WhisperConfig.self, from: Data(malformed.utf8)))
++        }
++    }
++
++    func testNativeConvolutionsStayInMLXOrderAndOnlyPyTorchRequiresATranspose() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let config = WhisperConfig(dModel: 8, encoderLayers: 1, encoderAttentionHeads: 2,
++                                       decoderLayers: 1, decoderAttentionHeads: 2)
++            let native = WhisperModel.sanitize(weights: [
++                "encoder.blocks.0.attn.query.weight": MLXArray.zeros([8, 8]),
++                "encoder.conv1.weight": MLXArray.zeros([8, 3, 80]),
++                "encoder.conv2.weight": MLXArray.zeros([8, 3, 8]),
++                "decoder.blocks.0.cross_attn.key.weight": MLXArray.zeros([8, 8]),
++                "alignment_heads": MLXArray.zeros([1, 2]),
++            ], config: config)
++            XCTAssertEqual(native["model.encoder.conv1.weight"]?.shape, [8, 3, 80])
++            XCTAssertEqual(native["model.encoder.embed_positions.weight"]?.shape, [1500, 8])
++            XCTAssertEqual(native["model.decoder.layers.0.encoder_attn.k_proj.weight"]?.shape, [8, 8])
++            XCTAssertNil(native["alignment_heads"])
++            let torch = WhisperModel.sanitize(
++                weights: ["model.encoder.conv1.weight": MLXArray.zeros([8, 80, 3])], config: config)
++            XCTAssertEqual(torch["model.encoder.conv1.weight"]?.shape, [8, 3, 80])
++            XCTAssertThrowsError(try WhisperModel.checkedWeights([
++                "encoder.blocks.0.attn.query.weight": MLXArray.zeros([8, 8]),
++                "encoder.conv2.weight": MLXArray.zeros([7, 3, 8]),
++            ], config: config))
++        }
++    }
++
++    func testSilenceUsesWhisperFramesAndRejectsInvalidWaveforms() throws {
++        try Device.withDefaultDevice(.cpu) {
++            for audio in [
++                MLXArray.zeros([0]), MLXArray.zeros([2, 160]), MLXArray([Float.nan]),
++                MLXArray([Int32(1)]),
++            ] {
++                XCTAssertThrowsError(try WhisperModel.validateAudio(audio))
++            }
++            let samples = MLXArray.zeros([1600], dtype: .float32)
++            try WhisperModel.validateAudio(samples)
++            let features = WhisperAudio.encoderFeatures(audio: samples, nMels: 80)
++            XCTAssertEqual(features.shape, [1, 3000, 80])
++            try MLX.checkedEval(features)
++            XCTAssertEqual(features[0, 0, 0].item(Float.self), -1.5, accuracy: 1e-5)
++            XCTAssertEqual(features[0, -1, -1].item(Float.self), -1.5, accuracy: 1e-5)
++        }
++    }
++
++    func testCancelledLoadStopsBeforeFileAccess() async throws {
++        let directory = try folder()
++        let task = Task {
++            withUnsafeCurrentTask { $0?.cancel() }
++            _ = try await WhisperModel.fromDirectory(directory)
++        }
++        do {
++            try await task.value
++            XCTFail("Cancelled load returned a model.")
++        } catch is CancellationError {
++            XCTAssertTrue(task.isCancelled)
++        }
++    }
++}

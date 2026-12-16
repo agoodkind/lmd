@@ -473,6 +473,36 @@ final class ModelRouterTests: XCTestCase {
     expect(created()[0].didStop) == false
   }
 
+  func testWhisperReservationBlocksConcurrentLoadsUntilTheHostExits() async throws {
+    let (router, _) = makeRouter(reserveGB: 1, model: MemoryModel(totalGB: 4))
+    let size = 2 * gb
+    do {
+      try await router.withTranscriptionReservation(modelID: "whisper", bytes: size) {
+        let available = await router.canLoad(needing: size)
+        expect(available) == false
+        try await router.withTranscriptionReservation(modelID: "second", bytes: size) {
+          fail("The broker admitted both recordings against the same memory.")
+        }
+      }
+      fail("The second reservation must preserve the broker reserve.")
+    } catch let error as ModelRouter.RouteError {
+      guard case .insufficientHeadroom(let id, _, _) = error else { throw error }
+      expect(id) == "second"
+      let available = await router.canLoad(needing: size)
+      expect(available) == true
+    }
+    do {
+      try await router.withTranscriptionReservation(modelID: "cancelled", bytes: size) {
+        throw CancellationError()
+      }
+      fail("The broker did not propagate cancellation.")
+    } catch {
+      guard error is CancellationError else { throw error }
+      let available = await router.canLoad(needing: size)
+      expect(available) == true
+    }
+  }
+
   func testEvictsOldestIdleWhenHeadroomExceeded() async throws {
     let memory = MemoryModel(totalGB: 80)
     let (router, created) = makeRouter(reserveGB: 0, model: memory)

@@ -173,6 +173,21 @@ final class AudioTranscriptionTests: XCTestCase {
     }
   }
 
+  func testWhisperRejectsUnsupportedFieldsBeforeSelectingWeights() {
+    for field in [
+      ("response_format", "diarized_json"), ("chunking_strategy", "auto"),
+      ("prompt", "word"), ("temperature", "0.7"), ("timestamp_granularities[]", "word"),
+    ] {
+      let data = upload([("model", "vendor/whisper"), field], audio: Data([1]))
+      expect {
+        try AudioTranscription.parse(contentType: self.contentType, body: data) { _, _ in
+          fail("The parser must reject unsupported settings before selecting a checkpoint.")
+          throw AudioTranscription.Failure.unavailable("Unexpected lookup.")
+        }
+      }.to(throwError())
+    }
+  }
+
   func testReportsMissingSpeechAssets() async throws {
     let body = upload([("model", "apple-speech")], audio: Data([1]))
     let request = try AudioTranscription.parse(contentType: contentType, body: body)

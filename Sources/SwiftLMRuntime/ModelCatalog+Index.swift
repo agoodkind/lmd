@@ -53,6 +53,7 @@ extension ModelCatalog {
   public struct Index {
     private let catalog: ModelCatalog
     public private(set) var models: [ModelDescriptor]
+    public var roots: [String] { catalog.roots }
 
     public init(catalog: ModelCatalog) {
       self.catalog = catalog
