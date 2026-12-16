@@ -30,10 +30,10 @@ index f83f1b3..ea57186 100644
                  case .reasoning, .steering:
                      break
 diff --git a/Libraries/MLXFoundationModels/MLXLanguageModel.swift b/Libraries/MLXFoundationModels/MLXLanguageModel.swift
-index c4f2cfe..e7e710a 100644
+index 10ba4c2fb9c86ef401defe8fa6449d3f65328cf6..b5494962bbfb3f03befdd4c6441849e3f5894f98 100644
 --- a/Libraries/MLXFoundationModels/MLXLanguageModel.swift
 +++ b/Libraries/MLXFoundationModels/MLXLanguageModel.swift
-@@ -1609,7 +1609,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
+@@ -1629,7 +1629,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
              ) {
                  try Task.checkCancellation()
                  switch generation {
