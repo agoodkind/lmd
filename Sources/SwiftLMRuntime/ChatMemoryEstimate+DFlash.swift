@@ -174,8 +174,17 @@ extension ChatMemoryEstimate {
     let attention = try sum(scores, queries, product(columns, pair))
     let feedForward = try product(Limits.pair, block, inner, bytes)
     let logits = try product(block - 1, draft.vocabSize, Limits.floatBytes)
+    // Swift stores prompt and reply IDs within one context. MLX also keeps the prompt tensor.
+    let hostIDs = try product(tokens, Int64(MemoryLayout<Int>.stride))
+    let suppressed = try product(draft.vocabSize, Int64(MemoryLayout<Bool>.stride))
+    // The staged token can reference the full block of greedy predictions.
+    let deviceIDs = try product(
+      sum(tokens, block - 1, min(tokens, block)), Int64(MemoryLayout<UInt32>.stride))
     log.debug("dflash.estimated cache_bytes=\(cache, privacy: .public)")
     return try Costs(
-      cache: cache, prefill: sum(projected, attention), decode: max(logits, attention, feedForward))
+      cache: cache,
+      prefill: sum(projected, attention),
+      decode: max(logits, attention, feedForward),
+      pausedInputs: sum(hostIDs, suppressed, deviceIDs))
   }
 }

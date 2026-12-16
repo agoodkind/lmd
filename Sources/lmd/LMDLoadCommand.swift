@@ -131,7 +131,7 @@ struct LMDLoadCommand: ParsableCommand {
   @Option(help: "Concurrent SwiftLM request slots.")
   var parallel: Int?
 
-  @Flag(help: "Pause batched, ordinary or constrained decoding for higher-priority requests.")
+  @Flag(help: "Let higher-priority requests interrupt generation.")
   var preemption = false
 
   @Option(name: .customLong("memory-limit-mb"), help: "MLX memory reclamation threshold in MiB.")

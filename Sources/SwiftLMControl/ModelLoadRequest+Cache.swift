@@ -66,11 +66,10 @@ extension ModelLoadRequest {
 
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
     if options.speculation == .dflash {
-      guard !options.preemption, options.promptCacheEntries == nil, options.stateFormat != .bf16
-      else {
+      guard options.promptCacheEntries == nil, options.stateFormat != .bf16 else {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "Use DFlash without preemption, BF16 state or prompt cache entries.")
+          message: "Use DFlash without BF16 state or prompt cache entries.")
       }
     }
     if let quota = options.activeKVDiskMB {

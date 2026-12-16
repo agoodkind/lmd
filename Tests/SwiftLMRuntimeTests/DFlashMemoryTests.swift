@@ -34,13 +34,22 @@ final class DFlashMemoryTests: XCTestCase {
     """
 
   private func estimate(
-    length: Int?, slots: Int = 1, metadata: String? = nil
+    length: Int?,
+    slots: Int = 1,
+    metadata: String? = nil,
+    preemption: Bool = false,
+    step: Int? = nil
   ) throws -> ChatMemoryEstimate {
     try ChatMemoryEstimate.estimate(
       metadata: target,
       modelBytes: 625_229_487,
       contextLength: length,
-      options: .init(draftModel: "/math", speculation: .dflash, parallel: slots),
+      options: .init(
+        draftModel: "/math",
+        speculation: .dflash,
+        prefillSize: step,
+        parallel: slots,
+        preemption: preemption),
       draftBytes: 173_050_824,
       draftMetadata: Data((metadata ?? draft).utf8))
   }
@@ -77,6 +86,37 @@ final class DFlashMemoryTests: XCTestCase {
     expect(automatic.contextLength) == 262_144
     expect(automatic.draftCacheBytes) == 262_144 * row
     expect(automatic.prefillBytes) > full.prefillBytes
+  }
+
+  func testQwen35DFlashReservesUnalignedTargetCacheGrowth() throws {
+    let row: Int64 = 6 * 2 * 2 * 256 * 2
+    let ordinary = try ChatMemoryEstimate.estimate(
+      metadata: target, modelBytes: 625_229_487, contextLength: 512)
+    // The last nine tokens of a 509-token prompt add a full page at offset 500.
+    let chunked = try estimate(length: 512, preemption: true, step: 250)
+    let minimum = ordinary.cacheBytes + (756 - 512) * row
+    expect(chunked.cacheBytes) >= 3 * minimum
+    // Two 384-token chunks allocate 896 rows. At offset 768, another 257 tokens add 512 rows.
+    let wide = try estimate(length: 1_026, step: 384)
+    expect(wide.cacheBytes) >= ordinary.cacheBytes + (1_408 - 512) * row
+    // Partial acceptance can also start a new verification block inside a page.
+    let aligned = try estimate(length: 512)
+    expect(aligned.cacheBytes) == ordinary.cacheBytes + 255 * row
+  }
+
+  func testQwen35DFlashReservesTwoSuspendedRequests() throws {
+    let active = try estimate(length: 512)
+    let preemptible = try estimate(length: 512, preemption: true)
+    expect(preemptible.cacheBytes) == 3 * active.cacheBytes
+    expect(preemptible.draftCacheBytes) == 3 * active.draftCacheBytes
+    let features: Int64 = 512 * 5 * 1_024 * 2
+    let ids: Int64 = 512 * (8 + 4)
+    let masksAndPredictions: Int64 = 248_320 + (15 + 16) * 4
+    let retained = features + ids + masksAndPredictions
+    expect(preemptible.prefillBytes - active.prefillBytes) == 2 * retained
+    expect(preemptible.decodeBytes - active.decodeBytes) == 2 * retained
+    let suspended = active.cacheBytes + active.draftCacheBytes + retained
+    expect(preemptible.totalBytes - active.totalBytes) == 2 * suspended
   }
 
   func testDFlashPreemptionReservesTextCheckpointsOnlyAcrossPrefillSteps() throws {

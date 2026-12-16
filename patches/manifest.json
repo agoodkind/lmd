@@ -414,12 +414,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "bd87c4205cd12dbd70d6186183d4837cf3a957d5",
+        "expected_tree": "1f431fee377eeef1dbc2ba6ae47f7975301ca7b6",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "674266decde4fc233cd07cbdce67236ac1ca161e",
+      "expected_tree": "26b7d0299016362dbc028e3a853be6ce391d70b8",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -765,6 +765,16 @@
           "path": "SwiftLM/0069-dflash-phase-timing.patch",
           "sha256": "1c1e27aff76e6a593dd8358ca8efcd83b3380db3cb79293bbc8516994d26e79d",
           "expected_tree": "674266decde4fc233cd07cbdce67236ac1ca161e"
+        },
+        {
+          "path": "SwiftLM/0070-dflash-sampled-stop.patch",
+          "sha256": "767ec6f912cfc207715d440681a4e946cc4fe6a64be3888165f56bea34811304",
+          "expected_tree": "8b62dcb5ddd347310e73956ce5220336021fccf5"
+        },
+        {
+          "path": "SwiftLM/0071-dflash-preemption.patch",
+          "sha256": "c45f6c4e1628166fa1ac0813412836b66bae22bde86e04e95dec9b9e15f59175",
+          "expected_tree": "26b7d0299016362dbc028e3a853be6ce391d70b8"
         }
       ],
       "profiles": []

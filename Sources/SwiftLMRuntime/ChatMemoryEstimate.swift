@@ -247,7 +247,9 @@ extension ChatMemoryEstimate {
       var layout = try cacheLayout(bytes: bytes, stateFormat: options?.stateFormat)
       layout.kvFormat = options?.kvFormat
       let rotating = bounded && !isQwen4 && layout.kvFormat == nil
-      let rows = try rotating ? tokens : cacheRows(tokens, bits: bits)
+      let serialBlock = options?.speculation == .dflash ? dflash?.blockSize : nil
+      let rows = try targetRows(
+        tokens: tokens, bits: bits, rotating: rotating, step: step, dflashBlock: serialBlock)
       let pair = try keyValuePair(bytes: bytes, bits: bits, format: layout.kvFormat)
       let cache = try sum(layout.fixed, product(rows, layout.attention, sum(pair, layout.index)))
       guard tokens > 0 else { return Costs(cache: cache, prefill: 0, decode: 0) }

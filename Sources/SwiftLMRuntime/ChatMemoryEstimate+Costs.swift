@@ -72,6 +72,22 @@ extension ChatMemoryEstimate {
     return tokens
   }
 
+  static func targetRows(
+    tokens: Int64, bits: Int, rotating: Bool, step: Int64, dflashBlock: Int64?
+  ) throws -> Int64 {
+    if rotating { return tokens }
+    guard let dflashBlock, tokens > Limits.cacheStep else {
+      return try cacheRows(tokens, bits: bits)
+    }
+    // Partial acceptance and uneven prompt chunks can start an append inside a page.
+    // KVCacheSimple grows only when capacity falls short of the new length. It can
+    // retain the previous padding and add the entire append rounded up to whole pages.
+    let uneven = step < tokens && !step.isMultiple(of: Limits.cacheStep)
+    let append = min(tokens, max(dflashBlock, uneven ? step : 0))
+    let growth = try cacheRows(append, bits: bits)
+    return try sum(tokens, growth - 1)
+  }
+
   static func cacheRows(_ tokens: Int64, bits: Int) throws -> Int64 {
     guard tokens > 0 else { return 0 }
     let upper = try sum(tokens, Limits.cacheStep - 1)
@@ -169,6 +185,7 @@ extension ChatMemoryEstimate {
     var snapshots: SnapshotCosts?
     var textPrefill: Int64 = 0
     var pausedCheckpoints: Int64 = 0
+    var pausedInputs: Int64 = 0
 
     mutating func stageCheckpoints(
       tokens: Int64, step: Int64, layout: Layout, options: ChatLoadOptions?
@@ -245,7 +262,9 @@ extension ChatMemoryEstimate {
       let chat = try sum(capture, max(prefill, projecting))
       let preparing = try product(slots, max(chat, textPrefill - draftCache))
       let generating = try product(slots, max(decode, draft?.decode ?? 0))
-      let retained = try product(suspended, max(capture, pausedCheckpoints - draftCache))
+      // A committed verification block replaces the prompt features within the same context.
+      let pausedChat = try sum(capture, draft?.pausedInputs ?? 0)
+      let retained = try product(suspended, max(pausedChat, pausedCheckpoints - draftCache))
       return (try sum(preparing, retained), try sum(generating, retained))
     }
 

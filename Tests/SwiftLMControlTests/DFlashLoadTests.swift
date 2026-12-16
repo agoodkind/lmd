@@ -135,12 +135,22 @@ final class DFlashLoadTests: XCTestCase {
     expect(try load(override: "absent")).to(throwError())
   }
 
+  func testDFlashForwardsPreemptionToSwiftLM() throws {
+    let directory = try draftDirectory()
+    try Data([1]).write(to: directory.appendingPathComponent("weights.safetensors"))
+    let options = ChatLoadOptions(draftModel: "math", speculation: .dflash, preemption: true)
+    let config = try resolve(options, path: directory.path)
+    expect(config.chat?.swiftLMArguments(for: self.model.path)) == [
+      "--dflash", "--preemption", "--draft-model", directory.path,
+    ]
+  }
+
   func testDFlashRequiresASafetensorsDraftAndCompatibleExecutionOptions() throws {
     let directory = try draftDirectory()
     try Data([1]).write(to: directory.appendingPathComponent("weights.safetensors"))
     for settings in [
       ChatLoadOptions(speculation: .dflash),
-      .init(draftModel: "math", speculation: .dflash, preemption: true),
+      .init(draftModel: "math", speculation: .dflash, stateFormat: .bf16, preemption: true),
       .init(draftModel: "math", speculation: .dflash, promptCacheEntries: 1),
       .init(draftModel: "math", speculation: .dflash, promptCacheDiskMB: 1),
     ] {
