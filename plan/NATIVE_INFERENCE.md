@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `4a9a817` verified the cached archives and reproduced the prepared dependency sources and tests in 16.44 seconds. Make skipped preparation on the unchanged repeat in 0.03 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `ac2c313` verified the cached archives and reproduced the prepared dependency sources and tests in 25.14 seconds. Make skipped preparation on the unchanged repeat in 0.08 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -12,13 +12,13 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 The preparation script checked each intermediate source tree. Removing a generated package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-SwiftLM passed 558 selected tests with patches through `0072` and MLX Swift LM patches through `0068`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0067`, MLX Swift LM passed 29 XCTest cases and 42 Swift Testing cases. The tests covered sampled prompt processing across chunk boundaries, model replacement and cancellation.
+SwiftLM passed 560 selected tests with patches through `0073` and MLX Swift LM patches through `0072`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0072`, MLX Swift LM passed 28 XCTest cases and 112 Swift Testing cases. Coverage included the trained 8-bit Qwen3.5 prefill check, dense and mixture-of-experts GGUF image input, projection precision, recurrent rollback and sampled verification.
 
 MLX Swift LM patch `0068` exposes individual Qwen3.5 layers and uses MLX operations on CPU for layouts that require a custom Metal kernel on GPU. Thirteen tests passed for gated delta computation, convolution, prompt replay, weight conversion and partitioned decoding.
 
-At `4a9a817`, LMD passed 897 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+At `ac2c313`, LMD passed 899 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
-On macOS 27.3, Make built Debug at `3c5d3b7` in 388.64 seconds. The build used Xcode 27.3 for the Metal library and reused the SwiftLM Release binary and seven NAX libraries. The unchanged repeat skipped compilation in 0.49 seconds. A separate SwiftLM build took 732.83 seconds including lint, dependency resolution, compilation and fresh Metal and NAX builds. At `4a9a817`, the full Debug build took 527.02 seconds. It recompiled SwiftLM Release in 191.72 seconds, reused the Metal and NAX libraries and skipped compilation on the unchanged repeat in 0.53 seconds.
+On macOS 27.3, Make built Debug at `3c5d3b7` in 388.64 seconds. The build used Xcode 27.3 for the Metal library and reused the SwiftLM Release binary and seven NAX libraries. The unchanged repeat skipped compilation in 0.49 seconds. A separate SwiftLM build took 732.83 seconds including lint, dependency resolution, compilation and fresh Metal and NAX builds. At `4a9a817`, the full Debug build took 527.02 seconds. It recompiled SwiftLM Release in 191.72 seconds, reused the Metal and NAX libraries and skipped compilation on the unchanged repeat in 0.53 seconds. At `ac2c313`, the full Debug build took 733.82 seconds and the unchanged repeat skipped compilation in 0.70 seconds. SwiftLM Release compilation took 273.51 seconds. Make reused the Metal libraries and all seven NAX kernels.
 
 Local verification used temporary copies of swift-makefile, Periphery and LMD’s build wrappers with different process waits. Clang rejected an invalid dependency tree in the shared compilation cache. The successful runs disabled the SwiftPM compilation cache and passed all five lint checks.
 
@@ -122,6 +122,35 @@ LMD counts Metal allocation rounding for the fused recurrent projections once pe
 | MTP, after correction | 1,674,517,891 | 1,624,555,603 | 3.08% |
 
 A separate request loaded the model automatically without a context limit. The broker reserved 1,553,633,984 bytes and MLX peaked at 1,514,031,417 bytes. The estimate uses the processor’s default 1,280-token image budget. It remains a lower bound for longer prompts.
+
+At `ac2c313`, the isolated `Interactive` broker ran the Qwen3.5 0.8B Q4_K_M GGUF with its embedded prediction head and the Q8_0 vision projector. LMD Debug ran SwiftLM Release on an M5 Max with 128 GiB of memory. Each request used one slot, a 1,024-token context, a prefill step of 512, greedy decoding, seed 13 and a cold prompt cache.
+
+MTP matched ordinary reply text, output counts and finish reasons in all 16 buffered and streaming comparisons. Both modes identified the colors in either order and the new color in the follow-up turn. Each row covers eight requests per mode.
+
+| Image prompts | Prompt tokens | MTP accepted / proposed | Ordinary MLX peak (bytes) | MTP MLX peak (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| One or two images in one turn | 102 or 169 | 58 / 74 | 3,050,182,584 | 3,672,308,552 |
+| One image per user turn | 196 or 657 | 106 / 134 | 2,573,837,080 | 3,702,701,804 |
+
+With `language_only`, SwiftLM rejected an image and accepted 14 of 16 proposals for a 32-token text reply. Synthetic tests verified both dense and mixture-of-experts GGUF image requests. The trained checkpoint used a dense model.
+
+SwiftLM keeps all the hidden states that the prediction head needs and calculates vocabulary scores for the final group of prompt rows. It finishes evaluating these rows before converting the dense vocabulary weights to FP32. With a 509-token image prompt, ordinary decoding tied “ A” and “ Sky” at token 17. Verifying two positions together gave “ Sky” a slightly higher score. Greedy verification now evaluates each position separately before accepting or rejecting the proposal. Both direct iterators matched all 288 token IDs across nine prompt lengths from 257 to 989 tokens.
+
+The broker repeated each history with a 32-token output limit. Both modes matched on all 16 histories across the two context limits. The first two rows compare the same nine histories before and after the changes. The remaining rows cover seven shorter histories.
+
+| Context | Mode | Peak at `87f0fd8` (bytes) | Peak at `ac2c313` (bytes) | Reservation (bytes) |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Ordinary | 4,128,498,860 | 2,746,628,564 | 3,527,637,248 |
+| 1,024 | MTP | 5,482,350,344 | 3,706,319,391 | 4,430,248,192 |
+| 512 | Ordinary | N/A | 2,696,051,732 | 3,487,791,360 |
+| 512 | MTP | N/A | 3,678,319,190 | 4,415,568,128 |
+
+The 509-token timing test ran one warmup and five measured 128-token replies per mode. All ten measured replies matched. MTP accepted 60 of 67 proposals per reply and took longer than ordinary decoding. Each pair of verified positions requires two target calls.
+
+| Mode | Median request (s) | p95 (s) | Aggregate output tokens/s |
+| --- | ---: | ---: | ---: |
+| Ordinary | 1.386 | 1.420 | 92.13 |
+| MTP | 1.837 | 1.852 | 69.53 |
 
 ### Full-context draft comparison
 

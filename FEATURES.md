@@ -119,7 +119,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Continuous batching | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |
-| Multi-token prediction for Qwen3.5 vision models | **WIP** |
+| Multi-token prediction for Qwen3.5 vision models in safetensors and GGUF formats | **WIP** |
 | Configurable prompt processing chunks | **WIP** |
 | Core ML prompt encoder export | **WIP** |
 | Core ML prompt processing with MLX generation | **WIP** |

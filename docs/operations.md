@@ -189,9 +189,11 @@ To read selected experts from SSD, run `lmd load "$MODEL" --stream-experts --lan
 
 Use one generation slot and omit speculation, preemption, Core ML and TurboQuant. Check `memory_estimate.expert_streaming` for the file bytes, expert cache and temporary memory budget. SwiftLM keeps the shared weights in memory. If a shard changes during inference, reload the model before retrying.
 
-For a Qwen3.5 GGUF or MLX checkpoint with an embedded prediction head, run `lmd load "$MODEL" --mtp`. SwiftLM proposes one token per round. GGUF requires an embedded head.
+For a Qwen3.5 checkpoint with an embedded prediction head, run `lmd load "$MODEL" --mtp --echo-load-config`. SwiftLM proposes one token per round. GGUF models require one embedded prediction layer.
 
-For a compatible separate Qwen prediction head or Gemma 4 assistant, run `lmd load "$MODEL" --mtp --draft-model "$ASSISTANT"`. LMD enables image input for compatible Qwen3.5 vision checkpoints in safetensors format. Add `--language-only` for text requests that do not need the vision encoder. Use the vision-language target for Gemma 4 and Gemma 4 Unified. Omit the disk cache option for MTP.
+For image input, choose a Qwen3.5 vision checkpoint in safetensors format or a dense or mixture-of-experts Qwen3.5 GGUF with a matching projector. Check that `chat.mtp_target` reports `vision`. Add `--language-only` to load the text model without the vision encoder.
+
+For a separate Qwen prediction head, use a compatible safetensors target and run `lmd load "$MODEL" --mtp --draft-model "$ASSISTANT"`. Use the same command with a vision-language target for Gemma 4 and Gemma 4 Unified. Omit the disk cache option for MTP.
 
 Run `lmd load "$MODEL" --spec-prefill --draft-model "$SCORER"` for Qwen2, Qwen3, Qwen3.5, Qwen3.8 or Llama text models. Choose two local MLX checkpoints with identical tokenizers and vocabulary sizes. Each needs at least one full-attention layer. For Qwen3, only the scorer can use a mix of full and sliding attention. Add `--language-only` if the target also supports vision. Omit speculative decoding, preemption, Core ML and TurboQuant.
 
