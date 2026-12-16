@@ -414,12 +414,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "1f431fee377eeef1dbc2ba6ae47f7975301ca7b6",
+        "expected_tree": "479b7aed27d3c58f6ec4bcbb9774f36ab542059f",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "26b7d0299016362dbc028e3a853be6ce391d70b8",
+      "expected_tree": "ccca14d9bd4d0ac07ee1d3e96108feaeed785376",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -775,6 +775,11 @@
           "path": "SwiftLM/0071-dflash-preemption.patch",
           "sha256": "c45f6c4e1628166fa1ac0813412836b66bae22bde86e04e95dec9b9e15f59175",
           "expected_tree": "26b7d0299016362dbc028e3a853be6ce391d70b8"
+        },
+        {
+          "path": "SwiftLM/0072-stream-disconnect.patch",
+          "sha256": "b776bda7bc2b0accc575026bbfd78e1639fc8844d2275cf9df6ba409b9f82526",
+          "expected_tree": "ccca14d9bd4d0ac07ee1d3e96108feaeed785376"
         }
       ],
       "profiles": []

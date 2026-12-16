@@ -1204,13 +1204,12 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
   }
   router.postWithDisconnectMonitor("/v1/responses") { req, _ in
     let arrival = RequestArrival()
-    return try await req.body.consumeWithCancellationOnInboundClose { source in
+    return try await ChatResponseStream.response(for: req.body) { source in
       let buffer = try await source.collect(upTo: maximumChatRequestBytes)
-      let result = try await state.responses.serve(Data(buffer: buffer)) { body in
+      return try await state.responses.serve(Data(buffer: buffer)) { body in
         try await routeChat(
           endpoint: .chatCompletions, req: req, state: state, data: body, arrival: arrival)
       }
-      return renderBackendChatResult(result)
     }
   }
   router.get("/v1/responses/:id") { _, context async throws -> Response in
@@ -1774,7 +1773,7 @@ func handleChat(
 ) async throws -> Response {
   let arrival = RequestArrival()
   let countOnly = endpoint == .countTokens
-  return try await req.body.consumeWithCancellationOnInboundClose { source in
+  var response = try await ChatResponseStream.response(for: req.body) { source in
     let buffer = try await source.collect(upTo: maximumChatRequestBytes)
     var data = Data(buffer: buffer)
     var prepared: AnthropicMessages.Prepared?
@@ -1786,29 +1785,26 @@ func handleChat(
         prepared = request
         data = request.chatBody
       } catch {
-        return renderBackendChatResult(
-          AnthropicMessages.error(
-            statusCode: httpStatusBadRequest, message: error.localizedDescription))
+        return AnthropicMessages.error(
+          statusCode: httpStatusBadRequest, message: error.localizedDescription)
       }
     }
     let result: BackendChatResult
-    let requestID = arrival.id
     do {
       result = try await routeChat(
         endpoint: endpoint, req: req, state: state, data: data, arrival: arrival)
     } catch {
       guard messagesAPI else { throw error }
-      return renderBackendChatResult(
-        AnthropicMessages.error(
-          statusCode: httpBadGateway, message: "The model host failed to answer."))
+      return AnthropicMessages.error(
+        statusCode: httpBadGateway, message: "The model host failed to answer.")
     }
-    if let prepared { return renderBackendChatResult(prepared.response(result)) }
-    var response = renderBackendChatResult(result)
-    if endpoint == .systemOne, let field = HTTPField.Name("x-typesafe-request-id") {
-      response.headers[field] = requestID.uuidString
-    }
-    return response
+    if let prepared { return prepared.response(result) }
+    return result
   }
+  if endpoint == .systemOne, let field = HTTPField.Name("x-typesafe-request-id") {
+    response.headers[field] = arrival.id.uuidString
+  }
+  return response
 }
 
 private func applyProfile(_ ingress: ParsedChatIngress, state: BrokerState) throws
@@ -2504,6 +2500,7 @@ private func observedChatStream(
           try Task.checkCancellation()
           continuation.yield(event)
         }
+        try Task.checkCancellation()
         await lifetimeToken.finish()
         await onCompleted()
         continuation.finish()
