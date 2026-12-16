@@ -1,0 +1,364 @@
+diff --git a/Libraries/MLXLLM/Models/MiMoV2Flash.swift b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+index 6cd2d39..adb6425 100644
+--- a/Libraries/MLXLLM/Models/MiMoV2Flash.swift
++++ b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+@@ -442,45 +442,9 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
+             return result
+         }
+
+-        // Converted checkpoints retain the original fused_qkv setting after splitting the tensors.
+-        if let raw = checkpoint.weights.keys.first(where: {
+-            $0.contains(".qkv_proj.") || $0.contains(".mlp.experts.")
+-                || $0.hasSuffix(".weight_scale_inv") || $0.hasSuffix(".weight_scale")
+-        }) {
+-            throw ModelFactoryError.invalidConfiguration(
+-                "MiMo V2 requires split projections and stacked experts. Replace \(raw).")
+-        }
+-        for (name, parameter) in parameters().flattened() where name.hasSuffix(".weight") {
+-            guard let weight = checkpoint.weights[name] else {
+-                throw ModelFactoryError.invalidConfiguration("Missing MiMo V2 tensor \(name).")
+-            }
+-            let path = String(name.dropLast(".weight".count))
+-            guard let scales = checkpoint.weights[path + ".scales"] else {
+-                guard weight.shape == parameter.shape,
+-                    [.float16, .bfloat16, .float32].contains(weight.dtype)
+-                else {
+-                    throw ModelFactoryError.invalidConfiguration("Invalid MiMo V2 tensor \(name).")
+-                }
+-                continue
+-            }
+-            let biases = checkpoint.weights[path + ".biases"]
+-            let prefix = Array(parameter.shape.dropLast())
+-            guard let spec = checkpoint.perLayerQuantization?.quantization(layer: path),
+-                parameter.ndim >= 2, weight.dtype == .uint32,
+-                (spec.mode == .mxfp4 && spec.bits == 4 && spec.groupSize == 32
+-                    && scales.dtype == .uint8 && biases == nil)
+-                    || (spec.mode == .affine && [2, 3, 4, 5, 6, 8].contains(spec.bits)
+-                        && [32, 64, 128].contains(spec.groupSize)
+-                        && biases?.shape == scales.shape && biases?.dtype == scales.dtype
+-                        && [.float16, .bfloat16, .float32].contains(scales.dtype)),
+-                parameter.dim(-1).isMultiple(of: spec.groupSize),
+-                weight.shape == prefix + [parameter.dim(-1) * spec.bits / 32],
+-                scales.shape == prefix + [parameter.dim(-1) / spec.groupSize]
+-            else {
+-                throw ModelFactoryError.invalidConfiguration(
+-                    "Check the MiMo V2 quantization settings and packed tensors for \(path).")
+-            }
+-        }
++        try configuration.validateTensors(
++            checkpoint.weights.mapValues { MiMoTensor(shape: $0.shape, dtype: $0.dtype) },
++            settings: checkpoint.perLayerQuantization, streamed: expertStreaming != nil)
+         return checkpoint
+     }
+
+@@ -723,6 +687,114 @@ extension MiMoV2FlashConfiguration: ModelConfigurationValidating {
+     }
+ }
+
++// Converted MiMo V2 uses the same tensor paths in safetensors headers and MLX modules.
++struct MiMoTensor {
++    let shape: [Int]
++    let dtype: DType
++}
++
++extension MiMoV2FlashConfiguration {
++    func validateTensors(
++        _ tensors: [String: MiMoTensor], settings: BaseConfiguration.PerLayerQuantization?,
++        streamed: Bool
++    ) throws {
++        var remaining = Set(tensors.keys)
++
++        func tensor(_ path: String, _ shape: [Int]) throws {
++            guard let value = tensors[path], value.shape == shape,
++                [.float16, .bfloat16, .float32].contains(value.dtype)
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Missing or invalid MiMo V2 tensor \(path).")
++            }
++            remaining.remove(path)
++        }
++
++        func projection(_ path: String, _ shape: [Int]) throws {
++            let name = path + ".weight"
++            guard let weight = tensors[name] else {
++                throw ModelFactoryError.invalidConfiguration("Missing MiMo V2 tensor \(name).")
++            }
++            guard let scales = tensors[path + ".scales"] else {
++                if case .quantize? = settings?.perLayerQuantization[path] {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Missing MiMo V2 scales for \(path).")
++                }
++                try tensor(name, shape)
++                return
++            }
++            let biases = tensors[path + ".biases"]
++            let prefix = Array(shape.dropLast())
++            guard let spec = settings?.quantization(layer: path), let input = shape.last,
++                weight.dtype == .uint32,
++                (spec.mode == .mxfp4 && spec.bits == 4 && spec.groupSize == 32
++                    && scales.dtype == .uint8 && biases == nil)
++                    || (spec.mode == .affine && [2, 3, 4, 5, 6, 8].contains(spec.bits)
++                        && [32, 64, 128].contains(spec.groupSize)
++                        && biases?.shape == scales.shape && biases?.dtype == scales.dtype
++                        && [.float16, .bfloat16, .float32].contains(scales.dtype)),
++                input.isMultiple(of: spec.groupSize),
++                weight.shape == prefix + [try ExpertLayout.multiply(input / 32, spec.bits)],
++                scales.shape == prefix + [input / spec.groupSize]
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Check the MiMo V2 quantization settings and packed tensors for \(path).")
++            }
++            remaining.remove(name)
++            remaining.remove(path + ".scales")
++            remaining.remove(path + ".biases")
++        }
++
++        try projection("model.embed_tokens", [vocabularySize, hiddenSize])
++        try projection("lm_head", [vocabularySize, hiddenSize])
++        try tensor("model.norm.weight", [hiddenSize])
++        for index in 0 ..< hiddenLayers {
++            let layer = "model.layers.\(index)"
++            let local = hybridLayerPattern[index] == 1
++            let queries = local ? swaAttentionHeads : attentionHeads
++            let keys = local ? swaKvHeads : kvHeads
++            let width = local ? swaHeadDim : headDim
++            let values = local ? swaVHeadDim : vHeadDim
++            let attention = layer + ".self_attn."
++            try tensor(layer + ".input_layernorm.weight", [hiddenSize])
++            try tensor(layer + ".post_attention_layernorm.weight", [hiddenSize])
++            if local ? addSwaAttentionSinkBias : addFullAttentionSinkBias {
++                try tensor(attention + "attention_sink_bias", [queries])
++            }
++            try projection(
++                attention + "q_proj", [ExpertLayout.multiply(queries, width), hiddenSize])
++            try projection(attention + "k_proj", [ExpertLayout.multiply(keys, width), hiddenSize])
++            try projection(attention + "v_proj", [ExpertLayout.multiply(keys, values), hiddenSize])
++            try projection(
++                attention + "o_proj", [hiddenSize, ExpertLayout.multiply(queries, values)])
++
++            let mlp = layer + ".mlp."
++            let prefix: String
++            let batch: [Int]
++            let inner: Int
++            if moeLayerFreq[index] == 1, let experts = nRoutedExperts {
++                try tensor(mlp + "gate.weight", [experts, hiddenSize])
++                try tensor(mlp + "gate.e_score_correction_bias", [experts])
++                if streamed { continue }
++                prefix = mlp + "switch_mlp."
++                batch = [experts]
++                inner = moeIntermediateSize
++            } else {
++                prefix = mlp
++                batch = []
++                inner = intermediateSize
++            }
++            try projection(prefix + "gate_proj", batch + [inner, hiddenSize])
++            try projection(prefix + "up_proj", batch + [inner, hiddenSize])
++            try projection(prefix + "down_proj", batch + [hiddenSize, inner])
++        }
++        if let raw = remaining.sorted().first {
++            throw ModelFactoryError.invalidConfiguration(
++                "MiMo V2 requires split projections and stacked experts. Replace \(raw).")
++        }
++    }
++}
++
+ // MARK: - LoRA
+
+ extension MiMoV2FlashModel: LoRAModel {
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+index 92355b6..3f65d27 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+@@ -26,6 +26,52 @@ public enum Qwen4ExpertError: LocalizedError, Sendable {
+     }
+ }
+
++/// Tensor sizes and activation precision from validated converted MiMo V2 headers.
++public struct MiMoV2Storage: Sendable {
++    public let residentSizes: [Int64]
++    public let requiresFloat32: Bool
++
++    public static func inspect(
++        directory: URL, configuration: Data, streamExperts: Bool
++    ) throws -> (storage: Self, experts: Qwen4ExpertReservation?) {
++        if streamExperts {
++            let layout = try ExpertLayout(directory: directory, data: configuration)
++            guard let storage = layout.miMoStorage else {
++                throw ModelFactoryError.invalidConfiguration("Select converted MiMo V2 weights.")
++            }
++            return (storage, layout.reservation)
++        }
++        let decoder = JSONDecoder.json5()
++        let config = try decoder.decode(MiMoV2FlashConfiguration.self, from: configuration)
++        guard config.isConvertedV2 else {
++            throw ModelFactoryError.invalidConfiguration("Select converted MiMo V2 weights.")
++        }
++        try config.validateModelConfiguration()
++        let base = try decoder.decode(BaseConfiguration.self, from: configuration)
++        var headers = [String: ExpertTensor.Header]()
++        _ = try ExpertTensor.collect(
++            directory: directory, experts: config.nRoutedExperts ?? 0, strictIndex: false
++        ) { headers[$0] = $1 }
++        return try (Self(headers, config: config, settings: base.perLayerQuantization), nil)
++    }
++
++    fileprivate init(
++        _ headers: [String: ExpertTensor.Header], config: MiMoV2FlashConfiguration,
++        settings: BaseConfiguration.PerLayerQuantization?, streamed: Bool = false
++    ) throws {
++        let tensors = try headers.mapValues {
++            MiMoTensor(shape: $0.shape, dtype: try $0.storageType())
++        }
++        try config.validateTensors(tensors, settings: settings, streamed: false)
++        let types = Set(headers.values.map(\.dtype))
++        requiresFloat32 = types.contains("F32") || (types.contains("F16") && types.contains("BF16"))
++        residentSizes = headers.compactMap { name, header in
++            if streamed && name.contains(".mlp.switch_mlp.") { return nil }
++            return header.dataOffsets[1] - header.dataOffsets[0]
++        }
++    }
++}
++
+ // One open file per shard. Validate the index and read expert bytes on the same descriptor.
+ struct ExpertTensor {
+     struct Header: Decodable {
+@@ -37,6 +83,17 @@ struct ExpertTensor {
+             case dataOffsets = "data_offsets"
+         }
+
++        func storageType() throws -> DType {
++            switch dtype {
++            case "BF16": .bfloat16
++            case "F16": .float16
++            case "F32": .float32
++            case "U32": .uint32
++            case "U8": .uint8
++            default: throw Qwen4ExpertError.invalid("Unsupported weight type \(dtype).")
++            }
++        }
++
+         func span(name: String, capacity: Int64) throws -> Range<Int64> {
+             guard dataOffsets.count == 2, dataOffsets[0] >= 0,
+                 dataOffsets[0] <= dataOffsets[1], dataOffsets[1] <= capacity
+@@ -75,15 +132,7 @@ struct ExpertTensor {
+         guard record.shape.count == 3, record.shape.first == experts,
+             record.shape.allSatisfy({ $0 > 0 && $0 <= Int32.max })
+         else { throw Qwen4ExpertError.invalid("Check the stacked expert dimensions of \(name).") }
+-        let dtype: DType
+-        switch record.dtype {
+-        case "BF16": dtype = .bfloat16
+-        case "F16": dtype = .float16
+-        case "F32": dtype = .float32
+-        case "U32": dtype = .uint32
+-        case "U8": dtype = .uint8
+-        default: throw Qwen4ExpertError.invalid("Unsupported type for \(name).")
+-        }
++        let dtype = try record.storageType()
+         let elements = try ExpertLayout.multiply(record.shape[1], record.shape[2])
+         let bytes = try ExpertLayout.multiply(elements, dtype.size)
+         self.handle = handle
+@@ -94,14 +143,17 @@ struct ExpertTensor {
+         self.bytes = bytes
+     }
+
+-    static func collect(directory: URL, experts: Int) throws -> [String: ExpertTensor] {
++    static func collect(
++        directory: URL, experts: Int, strictIndex: Bool = true,
++        observe: (String, Header) -> Void = { _, _ in }
++    ) throws -> [String: ExpertTensor] {
+         struct Index: Decodable {
+             let weightMap: [String: String]
+             enum CodingKeys: String, CodingKey { case weightMap = "weight_map" }
+         }
+         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+         var index: [String: String]?
+-        if FileManager.default.fileExists(atPath: indexURL.path) {
++        if strictIndex, FileManager.default.fileExists(atPath: indexURL.path) {
+             let decoded = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
+             guard !decoded.weightMap.isEmpty else {
+                 throw Qwen4ExpertError.invalid("The safetensors index is empty.")
+@@ -153,6 +205,7 @@ struct ExpertTensor {
+                     }
+                 }
+                 let span = try record.span(name: name, capacity: capacity)
++                observe(name, record)
+                 if !span.isEmpty { ranges.append(span) }
+                 if name.contains(".mlp.experts."),
+                     name.hasPrefix("model.layers.") || name.hasPrefix("model.language_model.layers.")
+@@ -259,6 +312,7 @@ struct ExpertLayout {
+     let layers: [Layer]
+     let namespaces: [String]
+     let reservation: Qwen4ExpertReservation
++    let miMoStorage: MiMoV2Storage?
+
+     static func multiply(_ lhs: Int, _ rhs: Int) throws -> Int {
+         let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+@@ -335,7 +389,17 @@ struct ExpertLayout {
+         default:
+             throw Qwen4ExpertError.invalid("Use Qwen4 MoE or converted MiMo V2 safetensors.")
+         }
+-        var tensors = try ExpertTensor.collect(directory: directory, experts: experts)
++        var headers = [String: ExpertTensor.Header]()
++        var tensors = try ExpertTensor.collect(directory: directory, experts: experts) {
++            name, header in
++            if base.modelType == "mimo_v2" { headers[name] = header }
++        }
++        if case .mimo(let config) = target {
++            miMoStorage = try MiMoV2Storage(
++                headers, config: config, settings: base.perLayerQuantization, streamed: true)
++        } else {
++            miMoStorage = nil
++        }
+         var layers = [Layer]()
+         var namespaces = [String]()
+         var cache = 0
+diff --git a/Tests/MLXLMTests/MiMoV2Tests.swift b/Tests/MLXLMTests/MiMoV2Tests.swift
+index 7f954ae..7f065c4 100644
+--- a/Tests/MLXLMTests/MiMoV2Tests.swift
++++ b/Tests/MLXLMTests/MiMoV2Tests.swift
+@@ -306,6 +306,44 @@ extension MiMoV2Tests {
+         XCTAssertGreaterThan(stream.metrics().bytesRead, 0)
+     }
+
++    func testHeaderInspectionCountsOnlyResidentProjectionsWhenStreaming() async throws {
++        let url = try await streamingFixture()
++        let data = try Data(contentsOf: url.appendingPathComponent("config.json"))
++        let all = try MiMoV2Storage.inspect(
++            directory: url, configuration: data, streamExperts: false)
++        let streamed = try MiMoV2Storage.inspect(
++            directory: url, configuration: data, streamExperts: true)
++        XCTAssertTrue(all.storage.requiresFloat32)
++        XCTAssertTrue(streamed.storage.requiresFloat32)
++        XCTAssertNil(all.experts)
++        let removed =
++            all.storage.residentSizes.reduce(0, +)
++            - streamed.storage.residentSizes.reduce(0, +)
++        XCTAssertEqual(removed, try XCTUnwrap(streamed.experts).streamedBytes)
++    }
++
++    func testHeaderInspectionRejectsMalformedResidentProjections() async throws {
++        for key in [
++            "model.layers.0.mlp.up_proj.weight", "model.layers.1.self_attn.v_proj.scales",
++            "model.layers.2.self_attn.k_proj.weight",
++            "model.layers.3.self_attn.attention_sink_bias",
++        ] {
++            let url = try await streamingFixture { weights in
++                weights[key] = MLXArray.zeros([1])
++            }
++            XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: url), key)
++        }
++        let url = try await streamingFixture()
++        let path = url.appendingPathComponent("config.json")
++        var config = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
++        var settings = try XCTUnwrap(config["quantization"] as? [String: Any])
++        settings.removeValue(forKey: "model.layers.0.self_attn.v_proj")
++        config["quantization"] = settings
++        try JSONSerialization.data(withJSONObject: config).write(to: path)
++        XCTAssertThrowsError(try Qwen4ExpertStreaming.inspect(directory: url))
++    }
++
+     func testStreamingRejectsMalformedExpertScalesAndMissingShard() async throws {
+         let key = "model.layers.3.mlp.switch_mlp.down_proj.scales"
+         let url = try await streamingFixture { weights in

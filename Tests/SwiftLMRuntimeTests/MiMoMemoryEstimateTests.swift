@@ -25,10 +25,12 @@ final class MiMoMemoryEstimateTests: XCTestCase {
     var bits = 4
     var mode = "mxfp4"
     var gate = Affine()
+    var denseGate: Affine? = .init()
 
     enum CodingKeys: String, CodingKey {
       case groupSize, bits, mode
       case gate = "model.layers.1.mlp.switch_mlp.gate_proj"
+      case denseGate = "model.layers.0.mlp.gate_proj"
     }
   }
 
@@ -168,20 +170,17 @@ final class MiMoMemoryEstimateTests: XCTestCase {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     addTeardownBlock { try FileManager.default.removeItem(at: root) }
-    let model = ModelDescriptor(id: "tiny", displayName: "tiny", path: root.path, sizeBytes: 42_000)
+    let bytes = try writeExpertShard(in: root)
+    let model = ModelDescriptor(
+      id: "tiny", displayName: "tiny", path: root.path, sizeBytes: Int64(bytes))
     let config = root.appendingPathComponent("config.json")
     try configuration(Fixture(modelType: "qwen2")).write(to: config)
     expect(try ChatMemoryEstimate.miMoDefault(model)) == nil
-    try configuration().write(to: config)
-    let field = Data(#"{"model.norm.weight":{"data_offsets":[0,40000]}}"#.utf8)
-    var length = UInt64(field.count).littleEndian
-    var shard = withUnsafeBytes(of: &length) { Data($0) }
-    shard.append(field)
-    shard.append(Data(repeating: 0, count: 40_000))
-    try shard.write(to: root.appendingPathComponent("model.safetensors"))
+    try configuration(Fixture(quantization: .init(), vocabSize: 320)).write(to: config)
     let estimate = try XCTUnwrap(ChatMemoryEstimate.miMoDefault(model))
-    expect(estimate.totalBytes) == 65_536
-    expect(estimate.allocatorPaddingBytes) == 23_536
+    // Each 40,960-byte vocabulary projection occupies a 65,536-byte Metal allocation.
+    expect(estimate.totalBytes) == 244_112
+    expect(estimate.allocatorPaddingBytes) == 244_112 - model.sizeBytes
     expect(estimate.isLowerBound) == true
   }
 
@@ -205,35 +204,147 @@ final class MiMoMemoryEstimateTests: XCTestCase {
     // Reserve the largest gate read and 32 tokens of routed activations.
     expect(storage.workspaceBytes) == 2_048 + 32 * 2 * (64 + 32) * 3 * 4
     expect(estimate.modelBytes) == bytes - storage.streamedBytes
-    expect(estimate.allocatorPaddingBytes) == 65_536 - estimate.modelBytes
+    expect(estimate.allocatorPaddingBytes) == 226_704 - estimate.modelBytes
     expect(estimate.cacheBytes) == 3_456
     expect(estimate.promptSnapshotBytes) == 3_264
     expect(estimate.prefillBytes) == 9_222
     let load = ModelLoadConfig(chat: options, memoryEstimate: estimate)
-    expect(load.reservationBytes(for: model)) == 174_648
+    expect(load.reservationBytes(for: model)) == 335_816
     expect(load.chatContextLength) == 12
   }
 
-  private func writeExpertShard(in root: URL) throws -> Int {
-    let prefix = "model.layers.1.mlp.switch_mlp"
-    let header = Data(
-      """
-      {
-        "model.embed_tokens.weight":{"dtype":"BF16","shape":[320,64],"data_offsets":[0,40960]},
-        "\(prefix).gate_proj.weight":{"dtype":"U32","shape":[4,32,16],"data_offsets":[40960,49152]},
-        "\(prefix).gate_proj.scales":{"dtype":"BF16","shape":[4,32,1],"data_offsets":[49152,49408]},
-        "\(prefix).gate_proj.biases":{"dtype":"BF16","shape":[4,32,1],"data_offsets":[49408,49664]},
-        "\(prefix).up_proj.weight":{"dtype":"U32","shape":[4,32,8],"data_offsets":[49664,53760]},
-        "\(prefix).up_proj.scales":{"dtype":"U8","shape":[4,32,2],"data_offsets":[53760,54016]},
-        "\(prefix).down_proj.weight":{"dtype":"U32","shape":[4,64,4],"data_offsets":[54016,58112]},
-        "\(prefix).down_proj.scales":{"dtype":"U8","shape":[4,64,1],"data_offsets":[58112,58368]}
+}
+
+// MARK: - MiMoMemoryEstimateTests
+
+extension MiMoMemoryEstimateTests {
+  private enum ElementType: String, Encodable {
+    case bf16 = "BF16"
+    case f16 = "F16"
+    case f32 = "F32"
+    case u8 = "U8"
+    case u32 = "U32"
+
+    var bytes: Int {
+      switch self {
+      case .u8: 1
+      case .bf16, .f16: 2
+      case .u32, .f32: 4
       }
-      """.utf8)
+    }
+  }
+
+  private func writeExpertShard(
+    in root: URL, valueType: ElementType = .bf16, omit: String? = nil
+  ) throws -> Int {
+    struct Tensor: Encodable {
+      let dtype: ElementType
+      let shape: [Int]
+      let dataOffsets: [Int]
+    }
+    var tensors = [String: Tensor]()
+    var bytes = 0
+    func add(_ path: String, _ shape: [Int], _ dtype: ElementType = .bf16) {
+      if path == omit { return }
+      let end = bytes + shape.reduce(1, *) * dtype.bytes
+      tensors[path] = Tensor(dtype: dtype, shape: shape, dataOffsets: [bytes, end])
+      bytes = end
+    }
+    add("model.embed_tokens.weight", [320, 64])
+    add("lm_head.weight", [320, 64])
+    add("model.norm.weight", [64])
+    for index in 0...1 {
+      let path = "model.layers.\(index)."
+      add(path + "input_layernorm.weight", [64])
+      add(path + "post_attention_layernorm.weight", [64])
+      add(path + "self_attn.q_proj.weight", [128, 64])
+      add(path + "self_attn.k_proj.weight", [64, 64])
+      add(path + "self_attn.v_proj.weight", [32, 64], valueType)
+      add(path + "self_attn.o_proj.weight", [64, 64])
+    }
+    add("model.layers.1.self_attn.attention_sink_bias", [4])
+    let dense = "model.layers.0.mlp."
+    add(dense + "gate_proj.weight", [64, 16], .u32)
+    add(dense + "gate_proj.scales", [64, 1])
+    add(dense + "gate_proj.biases", [64, 1])
+    add(dense + "up_proj.weight", [64, 64])
+    add(dense + "down_proj.weight", [64, 64])
+    add("model.layers.1.mlp.gate.weight", [4, 64])
+    add("model.layers.1.mlp.gate.e_score_correction_bias", [4])
+    let prefix = "model.layers.1.mlp.switch_mlp."
+    add(prefix + "gate_proj.weight", [4, 32, 16], .u32)
+    add(prefix + "gate_proj.scales", [4, 32, 1])
+    add(prefix + "gate_proj.biases", [4, 32, 1])
+    add(prefix + "up_proj.weight", [4, 32, 8], .u32)
+    add(prefix + "up_proj.scales", [4, 32, 2], .u8)
+    add(prefix + "down_proj.weight", [4, 64, 4], .u32)
+    add(prefix + "down_proj.scales", [4, 64, 1], .u8)
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    var header = try encoder.encode(tensors)
+    while !header.count.isMultiple(of: 8) { header.append(32) }
     var data = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
     data.append(header)
-    data.append(Data(count: 58_368))
+    data.append(Data(count: bytes))
     try data.write(to: root.appendingPathComponent("model.safetensors"))
     return data.count
+  }
+
+  func testAdmissionRejectsMissingResidentWeightsAndQuantizationOverrides() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    for missing in [
+      "model.layers.0.mlp.down_proj.weight", "model.layers.1.self_attn.q_proj.weight",
+      "model.layers.0.mlp.gate_proj.biases", "model.layers.1.mlp.gate.e_score_correction_bias",
+      "model.layers.1.self_attn.attention_sink_bias", "model.norm.weight", nil,
+    ] {
+      var packing = Packing()
+      if missing == nil { packing.denseGate = nil }
+      let metadata = try configuration(Fixture(quantization: packing, vocabSize: 320))
+      try metadata.write(to: root.appendingPathComponent("config.json"))
+      let bytes = try writeExpertShard(in: root, omit: missing)
+      let model = ModelDescriptor(
+        id: "tiny", displayName: "tiny", path: root.path, sizeBytes: Int64(bytes))
+      expect(try ChatMemoryEstimate.miMoDefault(model)).to(throwError())
+      expect {
+        try ChatMemoryEstimate.estimateStreaming(
+          model: model, metadata: metadata, contextLength: 12, options: .init(streamExperts: true))
+      }.to(throwError())
+    }
+  }
+
+  func testWiderStoragePromotesAttentionAndSnapshotsInBothLoadModes() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    let cases: [(String, ElementType)] = [
+      ("bfloat16", .f32), ("bfloat16", .f16), ("float32", .bf16),
+    ]
+    for (declared, tensor) in cases {
+      let metadata = try configuration(
+        Fixture(quantization: .init(), dtype: declared, vocabSize: 320))
+      try metadata.write(to: root.appendingPathComponent("config.json"))
+      let bytes = try writeExpertShard(in: root, valueType: tensor)
+      let model = ModelDescriptor(
+        id: "tiny", displayName: "tiny", path: root.path, sizeBytes: Int64(bytes))
+      let resident = try ChatMemoryEstimate.estimateMLX(
+        model: model,
+        config: .init(contextLength: 12, chat: .init(prefillSize: 3)),
+        metadata: metadata,
+        draftMetadata: nil)
+      let streamed = try ChatMemoryEstimate.estimateStreaming(
+        model: model,
+        metadata: metadata,
+        contextLength: 12,
+        options: .init(streamExperts: true, prefillSize: 3))
+      for estimate in [resident, streamed] {
+        expect(estimate.kvBits) == 32
+        expect(estimate.cacheBytes) == 6_912
+        expect(estimate.promptSnapshotBytes) == 6_528
+        expect(estimate.prefillBytes) > 9_222
+      }
+    }
   }
 
   func testStreamedMiMoReservesLongExpertOutputsAndDefaultContext() throws {

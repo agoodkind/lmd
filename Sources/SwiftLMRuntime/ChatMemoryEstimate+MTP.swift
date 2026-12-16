@@ -26,7 +26,8 @@ extension ChatMemoryEstimate {
     kvBits: Int? = nil,
     activeTokens: Int? = nil,
     allocatorPaddingBytes: Int64? = nil,
-    vision: Bool = false
+    vision: Bool = false,
+    float32Weights: Bool = false
   ) throws -> ChatMemoryEstimate {
     if options?.prefillBackend == .specPrefill,
       draftBytes <= 0 || kvBits != nil || gguf != nil || options?.speculation != nil
@@ -53,7 +54,8 @@ extension ChatMemoryEstimate {
         kvBits: kvBits,
         activeTokens: activeTokens,
         allocatorPaddingBytes: allocatorPaddingBytes,
-        vision: vision)
+        vision: vision,
+        float32Weights: float32Weights)
     }
 
     let external = options.draftModel != nil

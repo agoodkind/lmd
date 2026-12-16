@@ -68,7 +68,8 @@ extension ChatMemoryEstimate {
       context: Int?,
       kvBits: Int?,
       gguf: GGUFWorkspace?,
-      vision: Bool
+      vision: Bool,
+      float32Weights: Bool = false
     ) throws {
       self.gguf = gguf
       self.options = options
@@ -78,7 +79,8 @@ extension ChatMemoryEstimate {
         guard gguf == nil, !vision else {
           throw EstimationError.invalid("Use a converted MiMo V2 text checkpoint.")
         }
-        let text = try MiMoV2(metadata)
+        var text = try MiMoV2(metadata)
+        try text.accountForStorage(float32: float32Weights)
         try text.validate(options, context: context, kvBits: kvBits)
         model = text.model
         mimo = text

@@ -62,25 +62,23 @@ extension ChatMemoryEstimate {
       contextLength: contextLength,
       options: options
     ) {
-      let storage = try ExpertStorage(Qwen4ExpertStreaming.inspect(directory: directory))
-      guard isMiMoV2(metadata) else { return (storage, nil) }
-      // MLX reads each routed projection on demand and rounds only the resident tensors here.
-      let sizes = try safetensorSizes(in: directory)
-      var resident = [Int64]()
-      var routed: Int64 = 0
-      for (path, bytes) in sizes {
-        if path.contains(".mlp.switch_mlp.") {
-          routed = try sum(routed, bytes)
-        } else {
-          resident.append(bytes)
-        }
+      guard isMiMoV2(metadata) else {
+        return try StreamingWeights(
+          experts: ExpertStorage(Qwen4ExpertStreaming.inspect(directory: directory)),
+          padding: nil,
+          float32: false)
       }
-      guard routed == storage.streamedBytes, routed < model.sizeBytes, !resident.isEmpty else {
+      let (storage, plan) = try MiMoV2Storage.inspect(
+        directory: directory, configuration: metadata, streamExperts: true)
+      guard let plan, plan.streamedBytes < model.sizeBytes else {
         throw EstimationError.invalid("Check the MiMo V2 routed and resident weight sizes.")
       }
-      let payload = try resident.reduce(0) { try sum($0, $1) }
-      let padding = try allocatorPadding(resident, pageSize: Int64(getpagesize()))
-      return (storage, max(0, try sum(payload, padding) - (model.sizeBytes - routed)))
+      let payload = try storage.residentSizes.reduce(0) { try sum($0, $1) }
+      let padding = try allocatorPadding(storage.residentSizes, pageSize: Int64(getpagesize()))
+      let shared = model.sizeBytes - plan.streamedBytes
+      let extra = max(0, try sum(payload, padding) - shared)
+      return StreamingWeights(
+        experts: ExpertStorage(plan), padding: extra, float32: storage.requiresFloat32)
     }
   }
 
@@ -93,7 +91,13 @@ extension ChatMemoryEstimate {
   ) throws -> ChatMemoryEstimate {
     try streamedEstimate(
       metadata: metadata, modelBytes: modelBytes, contextLength: contextLength, options: options
-    ) { (try inspect(), nil) }
+    ) { StreamingWeights(experts: try inspect(), padding: nil, float32: false) }
+  }
+
+  private struct StreamingWeights {
+    let experts: ExpertStorage
+    let padding: Int64?
+    let float32: Bool
   }
 
   private static func streamedEstimate(
@@ -101,9 +105,9 @@ extension ChatMemoryEstimate {
     modelBytes: Int64,
     contextLength: Int?,
     options: ChatLoadOptions,
-    inspect: () throws -> (ExpertStorage, Int64?)
+    inspect: () throws -> StreamingWeights
   ) throws -> ChatMemoryEstimate {
-    let mimo = try isMiMoV2(metadata) ? MiMoV2(metadata, streaming: true) : nil
+    var mimo = try isMiMoV2(metadata) ? MiMoV2(metadata, streaming: true) : nil
     var target = try mimo?.model ?? Model.read(metadata, options: options)
     guard target.isQwen4 || mimo != nil else {
       throw EstimationError.unsupported("Use Qwen4 MoE or converted MiMo V2 text safetensors.")
@@ -114,14 +118,17 @@ extension ChatMemoryEstimate {
     let step = options.prefillSize ?? Limits.defaultPrefill
     guard step > 0 else { throw EstimationError.invalid("Use a positive prefill size.") }
     try mimo?.validate(options, context: length, kvBits: nil)
-    let (experts, padding) = try inspect()
+    let storage = try inspect()
+    let experts = storage.experts
+    let padding = storage.padding
+    try mimo?.accountForStorage(float32: storage.float32)
     guard options.streamExperts, options.supportsExpertStreaming,
       experts.streamedBytes > 0, experts.streamedBytes < modelBytes,
       experts.cacheLimitBytes > 0, experts.workspaceBytes > 0
     else { throw EstimationError.invalid("Check the expert layout and streaming options.") }
     let unknown = target.unknownPrecision
     // Budget FP32 activations when the checkpoint does not declare its activation precision.
-    if unknown { target.dtype = "float32" }
+    if unknown || storage.float32 { target.dtype = "float32" }
     let bits = try target.cacheBits(options, request: nil, bounded: false, gguf: nil)
     let costs =
       try mimo?.costs(

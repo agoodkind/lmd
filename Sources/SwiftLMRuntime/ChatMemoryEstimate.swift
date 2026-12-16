@@ -98,7 +98,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
     activeTokens: Int? = nil,
     allocatorPaddingBytes: Int64? = nil,
     promptCaching: Bool = true,
-    vision: Bool = false
+    vision: Bool = false,
+    float32Weights: Bool = false
   ) throws -> ChatMemoryEstimate {
     let slots = Int64(options?.parallel ?? 1)
     let step = options?.prefillSize ?? Limits.defaultPrefill
@@ -113,7 +114,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       context: contextLength,
       kvBits: kvBits,
       gguf: gguf,
-      vision: vision)
+      vision: vision,
+      float32Weights: float32Weights)
     let target = selection.model
     let bits = try target.cacheBits(
       options, request: kvBits, bounded: contextLength != nil, gguf: gguf)

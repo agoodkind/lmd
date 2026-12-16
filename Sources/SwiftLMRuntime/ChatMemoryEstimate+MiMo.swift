@@ -51,7 +51,7 @@ extension ChatMemoryEstimate {
       let addSwaAttentionSinkBias: Bool
     }
 
-    let model: Model
+    private(set) var model: Model
     private let full: Attention
     private let sliding: Attention
     private let window: Int64
@@ -92,6 +92,11 @@ extension ChatMemoryEstimate {
       } catch {
         throw EstimationError.invalid("Check the converted MiMo V2 configuration. \(error)")
       }
+    }
+
+    mutating func accountForStorage(float32: Bool) throws {
+      // A wider projection or mixed FP16 and BF16 weights can promote later activations.
+      if float32, try model.elementBytes() < Limits.floatBytes { model.dtype = "float32" }
     }
 
     func validate(_ options: ChatLoadOptions?, context: Int?, kvBits: Int?) throws {

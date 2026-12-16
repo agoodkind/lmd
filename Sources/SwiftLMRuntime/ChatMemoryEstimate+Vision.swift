@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXLLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "VisionMemoryEstimate")
@@ -18,17 +19,17 @@ extension ChatMemoryEstimate {
   ) throws -> Self {
     guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
     let vision = try usesQwenVision(model.loaded(with: config.chat), metadata: metadata)
+    var float32Weights = false
     let padding: Int64?
     if vision {
       padding = try visionWeightPadding(model: model)
     } else if isMiMoV2(metadata) {
       let directory = URL(fileURLWithPath: model.path, isDirectory: true)
-      let sizes = try safetensorSizes(in: directory)
-      guard !sizes.isEmpty else {
-        throw EstimationError.invalid("Provide the converted MiMo V2 weight shards.")
-      }
-      let payload = try sizes.values.reduce(0) { try sum($0, $1) }
-      let extra = try allocatorPadding(Array(sizes.values), pageSize: Int64(getpagesize()))
+      let (storage, _) = try MiMoV2Storage.inspect(
+        directory: directory, configuration: metadata, streamExperts: false)
+      float32Weights = storage.requiresFloat32
+      let payload = try storage.residentSizes.reduce(0) { try sum($0, $1) }
+      let extra = try allocatorPadding(storage.residentSizes, pageSize: Int64(getpagesize()))
       padding = max(0, try sum(payload, extra) - model.sizeBytes)
     } else {
       padding = nil
@@ -42,7 +43,8 @@ extension ChatMemoryEstimate {
       draftBytes: config.draftBytes ?? 0,
       draftMetadata: draftMetadata,
       allocatorPaddingBytes: padding,
-      vision: vision)
+      vision: vision,
+      float32Weights: float32Weights)
   }
 
   private static func usesQwenVision(_ model: ModelDescriptor, metadata: Data) throws -> Bool {
