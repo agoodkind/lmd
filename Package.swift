@@ -49,6 +49,7 @@ let package = Package(
     .package(url: "https://github.com/Quick/Nimble.git", from: "14.0.0"),
     .package(path: "Products/Patched/SwiftLM/mlx-swift-lm"),
     .package(path: "Products/Patched/SwiftLM/mlx-swift"),
+    .package(path: "Products/Patched/mlx-audio-swift"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.2"),
     .package(
       url: "https://github.com/mattt/EventSource.git",
@@ -216,6 +217,7 @@ let package = Package(
         .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "AsyncAlgorithms", package: "swift-async-algorithms"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+        .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
       ],
       path: "Sources/LMDServeSupport",
       swiftSettings: strictConcurrency
@@ -252,6 +254,7 @@ let package = Package(
         "SwiftLMHostProtocol",
         "LMDServeSupport",
         .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
       ],
       path: "Sources/lmd-model-host"
     ),

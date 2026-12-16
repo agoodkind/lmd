@@ -14,13 +14,23 @@ import LMDServeSupport
 import Speech
 
 private let log = AppLogger.logger(category: "SpeechHost")
-private let privateDirectoryMode = 0o700
 
 func transcribeAudio(
   _ input: AudioTranscription.Input,
   onSegment: (@Sendable (String) async throws -> Void)? = nil
 ) async throws -> MediaRecognition.Reply {
   log.info("speech.started")
+  try Task.checkCancellation()
+  let recording = try AudioRecording(input)
+  defer { recording.remove() }
+  let audio = try recording.open()
+  if let checkpoint = input.whisper {
+    guard !input.diarize else {
+      throw AudioTranscription.Failure.invalid("Use apple-speech for diarized_json.")
+    }
+    return try await WhisperUpload.transcribe(
+      audio: audio, checkpoint: checkpoint, language: input.language, onSegment: onSegment)
+  }
   guard #available(macOS 26, *), SpeechTranscriber.isAvailable else {
     throw AudioTranscription.Failure.unavailable(
       "On-device transcription requires macOS 26 or later and a supported device.")
@@ -28,33 +38,8 @@ func transcribeAudio(
   let requested = input.language.map { Locale(identifier: $0) } ?? .current
   let transcriber = try await installedTranscriber(for: requested, timestamps: input.diarize)
   try Task.checkCancellation()
-  let manager = FileManager.default
-  let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  try manager.createDirectory(
-    at: directory,
-    withIntermediateDirectories: false,
-    attributes: [.posixPermissions: privateDirectoryMode])
-  defer {
-    do {
-      try manager.removeItem(at: directory)
-    } catch {
-      log.error("speech.cleanup_failed path=\(directory.path, privacy: .public)")
-    }
-  }
-  let url = directory.appendingPathComponent("recording").appendingPathExtension(
-    input.fileExtension)
-  try input.audio.write(to: url, options: .withoutOverwriting)
-  let audio: AVAudioFile
-  do {
-    audio = try AVAudioFile(forReading: url)
-  } catch {
-    throw AudioTranscription.Failure.invalid("Provide an audio file that macOS can decode.")
-  }
-  guard audio.length > 0 else {
-    throw AudioTranscription.Failure.invalid("The recording does not contain audio samples.")
-  }
   let duration = Double(audio.length) / audio.processingFormat.sampleRate
-  let timeline = input.diarize ? try SpeakerModels().analyze(url) : nil
+  let timeline = input.diarize ? try SpeakerModels().analyze(recording.url) : nil
   return try await analyzeAudio(
     audio, with: transcriber, timeline: timeline, duration: duration, onSegment: onSegment)
 }

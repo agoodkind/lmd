@@ -22,6 +22,7 @@ public enum AudioTranscription {
     public let fileExtension: String
     public let language: String?
     public let diarize: Bool
+    public internal(set) var whisper: WhisperCheckpoint?
   }
 
   public struct Upload: Sendable {
@@ -41,11 +42,15 @@ public enum AudioTranscription {
     let text: String
   }
 
-  public static func parse(contentType: String?, body: Data) throws -> Upload {
+  public static func parse(
+    contentType: String?,
+    body: Data,
+    resolveWhisper: ((String, Input) throws -> WhisperCheckpoint)? = nil
+  ) throws -> Upload {
     guard body.count <= bodyLimit else { throw Failure.tooLarge }
     let upload = try MultipartAudio(contentType: contentType, body: body)
-    guard upload.fields["model"] == model else {
-      throw Failure.invalid("Set model to \(model) for on-device transcription.")
+    guard let requested = upload.fields["model"] else {
+      throw Failure.invalid("Specify apple-speech or an installed Whisper model.")
     }
     guard let file = upload.file, !file.isEmpty, let fileExtension = upload.fileExtension else {
       throw Failure.invalid("Attach an audio file in the file field.")
@@ -63,12 +68,19 @@ public enum AudioTranscription {
     guard !streaming || !diarize else {
       throw Failure.invalid("Set stream to false for diarized_json.")
     }
-    let input = Input(
+    var input = Input(
       audio: file,
       fileExtension: fileExtension,
       language: upload.fields["language"],
       diarize: diarize
     )
+    if requested != model {
+      guard let resolveWhisper else { throw Failure.invalid("Unknown transcription model.") }
+      guard !diarize else {
+        throw Failure.invalid("Use apple-speech for diarized_json.")
+      }
+      input.whisper = try resolveWhisper(requested, input)
+    }
     return Upload(input: input, streaming: streaming, format: format)
   }
 

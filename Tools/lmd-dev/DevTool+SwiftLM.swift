@@ -40,47 +40,116 @@ extension DevTool {
   func buildSwiftLM(configuration: String) throws {
     Output.debug("buildSwiftLM configuration=\(configuration)")
     let swiftLMDirectory = patchedSwiftLM
-    let stampInputs = try dependencyStamp()
+    let dependencies = try dependencyStamp()
+    let shader = try swiftLMMetalStamp(dependencies: dependencies)
+    let stampInputs = shader.map { swiftLMArtifactStamp(dependencies: dependencies, shader: $0) }
     let releaseDirectory = try swiftLMReleaseDirectory(swiftLMDirectory)
     let builtBinary = releaseDirectory.appendingPathComponent(swiftLMBinaryName)
     let builtMetallib = releaseDirectory.appendingPathComponent("default.metallib")
     let alreadyBuilt =
-      fileManager.isExecutableFile(atPath: builtBinary.path)
+      stampInputs != nil
+      && fileManager.isExecutableFile(atPath: builtBinary.path)
       && fileManager.fileExists(atPath: builtMetallib.path)
       && currentSwiftLMStamp() == stampInputs
 
     let didHeavyBuild = !alreadyBuilt
+    var metalSource: URL?
+    if didHeavyBuild {
+      try removeIfExists(swiftLMStampURL())
+    }
     if alreadyBuilt {
       try writeLine("  swiftlm: build up to date")
-    } else if try restoreSwiftLMFromPoolCache(
-      stampInputs: stampInputs, into: releaseDirectory)
+    } else if let stampInputs,
+      try restoreSwiftLMFromPoolCache(
+        stampInputs: stampInputs, into: releaseDirectory)
     {
       try writeLine("  swiftlm: restored from pool cache")
     } else {
-      try ensureCMake()
       try ensureMetalToolchain()
       try compileSwiftLMBinary(in: swiftLMDirectory)
-      try compileSwiftLMMetallib(in: swiftLMDirectory, releaseDirectory: releaseDirectory)
+      metalSource = try buildSwiftLMMetal(stamp: shader, into: releaseDirectory)
     }
 
-    try buildSwiftLMNaxMetallibs(
-      in: swiftLMDirectory, releaseDirectory: releaseDirectory, rebuild: didHeavyBuild)
+    try buildSwiftLMNaxMetallibs(releaseDirectory: releaseDirectory, rebuild: didHeavyBuild)
 
     // Record the stamp only after the nax metallibs also built, so a nax failure
     // does not leave a success stamp that skips the rebuild and ships a partial
     // AOT set.
-    if didHeavyBuild {
-      try writeSwiftLMStamp(stampInputs)
-      saveSwiftLMToPoolCache(stampInputs: stampInputs, from: releaseDirectory)
+    if didHeavyBuild,
+      let completedShader = try shader ?? swiftLMMetalStamp(dependencies: dependencies)
+    {
+      let completedStamp = swiftLMArtifactStamp(dependencies: dependencies, shader: completedShader)
+      if metalSource != swiftLMMetalCache {
+        try cacheSwiftLMMetal(at: builtMetallib, stamp: completedShader)
+      }
+      try writeSwiftLMStamp(completedStamp)
+      saveSwiftLMToPoolCache(stampInputs: completedStamp, from: releaseDirectory)
     }
 
     try stageSwiftLMArtifacts(
       from: releaseDirectory, into: swiftLMStagingDirectory(configuration: configuration))
   }
 
-  private func swiftLMPoolCacheKey(stampInputs: String) -> String {
-    let cmakeFlags = swiftLMMetallibCMakeFlags.joined(separator: "\n")
-    return "\(stampInputs)\n\(cmakeFlags)"
+  func swiftLMArtifactStamp(dependencies: String, shader: String) -> String {
+    "\(dependencies)\n\(shader)"
+  }
+
+  func swiftLMMetalStamp(dependencies: String) throws -> String? {
+    let source = try metalDependencyStamp(root: repoRoot, prepared: dependencies)
+    let kernels = try shaderTreeDigest(in: mlxKernels)
+    guard let toolchain = currentToolchainIdentity() else {
+      return nil
+    }
+    do {
+      return try swiftLMShaderIdentity(
+        source: source,
+        kernels: kernels,
+        compiler: toolchain,
+        cmake: swiftLMCMakeToolchainIdentity(),
+        flags: swiftLMMetallibCMakeFlags)
+    } catch {
+      Output.debug("swiftlm CMake cache identity unavailable error=\(error)")
+      return nil
+    }
+  }
+
+  func swiftLMShaderIdentity(
+    source: String, kernels: String, compiler: String, cmake: String, flags: [String]
+  ) -> String {
+    ([source, "kernels=\(kernels)", compiler, cmake] + flags).joined(separator: "\n")
+  }
+
+  private func swiftLMCMakeToolchainIdentity() throws -> String {
+    let buildEnvironment = ProcessInfo.processInfo.environment
+    let configuredSDK = buildEnvironment["SDKROOT", default: ""]
+    let sdk = configuredSDK.isEmpty ? "macosx" : configuredSDK
+    var inputs = ["host=\(hostDeploymentTarget)"]
+    if sdk != "macosx" {
+      inputs.append("cmake-sdk=\(try sdkBuildVersion(sdk))")
+    }
+    for variable in ["CC", "CXX"] {
+      guard let setting = buildEnvironment[variable], !setting.isEmpty else {
+        continue
+      }
+      let command =
+        fileManager.isExecutableFile(atPath: setting)
+        ? [setting] : setting.split(whereSeparator: \.isWhitespace).map(String.init)
+      guard let executable = command.first else {
+        throw ToolError.failure("Set \(variable) to a compiler command")
+      }
+      let version = try runCapturedStdout(executable, Array(command.dropFirst()) + ["--version"])
+        .output.split(whereSeparator: \.isNewline).first
+      guard let version else {
+        throw ToolError.failure("\(variable) did not report a compiler version")
+      }
+      inputs.append("\(variable)=\(setting)\n\(version)")
+    }
+    for variable in ["CFLAGS", "CXXFLAGS", "LDFLAGS", "MACOSX_DEPLOYMENT_TARGET"] {
+      if let setting = buildEnvironment[variable], !setting.isEmpty {
+        inputs.append("\(variable)=\(setting)")
+      }
+    }
+    return inputs.joined(separator: "\n")
   }
 
   private func restoreSwiftLMFromPoolCache(
@@ -88,7 +157,7 @@ extension DevTool {
   ) throws -> Bool {
     guard
       let poolDir = poolArtifactDirectory(
-        namespace: "lmd-swiftlm", key: swiftLMPoolCacheKey(stampInputs: stampInputs))
+        namespace: "lmd-swiftlm", key: stampInputs)
     else {
       return false
     }
@@ -104,20 +173,13 @@ extension DevTool {
       at: cachedBinary, to: releaseDirectory.appendingPathComponent(swiftLMBinaryName))
     try copyReplacingItem(
       at: cachedMetallib, to: releaseDirectory.appendingPathComponent("default.metallib"))
-    let cachedNax = poolDir.appendingPathComponent("nax")
-    if fileManager.fileExists(atPath: cachedNax.path) {
-      let naxDir = naxLibraryDirectory()
-      try fileManager.createDirectory(
-        at: naxDir.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try copyReplacingItem(at: cachedNax, to: naxDir)
-    }
     return true
   }
 
   private func saveSwiftLMToPoolCache(stampInputs: String, from releaseDirectory: URL) {
     guard
       let poolDir = poolArtifactDirectory(
-        namespace: "lmd-swiftlm", key: swiftLMPoolCacheKey(stampInputs: stampInputs)),
+        namespace: "lmd-swiftlm", key: stampInputs),
       !fileManager.fileExists(atPath: poolDir.path)
     else {
       return
@@ -138,10 +200,6 @@ extension DevTool {
       try copyReplacingItem(
         at: releaseDirectory.appendingPathComponent("default.metallib"),
         to: staging.appendingPathComponent("default.metallib"))
-      let naxDir = naxLibraryDirectory()
-      if fileManager.fileExists(atPath: naxDir.path) {
-        try copyReplacingItem(at: naxDir, to: staging.appendingPathComponent("nax"))
-      }
       publishPoolDirectory(from: staging, to: poolDir)
     } catch {
       Output.notice("pool swiftlm cache save skipped error=\(error)")
@@ -218,32 +276,36 @@ extension DevTool {
 
   /// Build the shared AOT NAX metallibs into `Derived/nax` (skipped when the
   /// stamp matches) and copy them into `nax/` beside the SwiftLM binary.
-  private func buildSwiftLMNaxMetallibs(
-    in swiftLMDirectory: URL, releaseDirectory: URL, rebuild: Bool
-  ) throws {
+  private func buildSwiftLMNaxMetallibs(releaseDirectory: URL, rebuild: Bool) throws {
     Output.debug("buildSwiftLMNaxMetallibs rebuild=\(rebuild)")
-    let kernelsDirectory = swiftLMDirectory.appendingPathComponent(
-      "mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/kernels")
+    let kernelsDirectory = mlxKernels
     let probe = kernelsDirectory.appendingPathComponent(
       "steel/gemm/kernels/steel_gemm_fused_nax.metal")
     let naxOutput = releaseDirectory.appendingPathComponent("nax")
+    let stagedStamp = releaseDirectory.appendingPathComponent(".nax-staged-sha")
     guard fileManager.fileExists(atPath: probe.path) else {
       // Remove any nax/ from a prior SwiftLM/MLX revision so stageSwiftLMArtifacts
       // does not stage stale kernels; without live source the chat child JITs,
       // matching the log line.
       try removeIfExists(naxOutput)
+      try removeIfExists(stagedStamp)
       try writeLine("  swiftlm: nax kernel source not found, chat will JIT")
       return
     }
-    let built = try buildNaxMetallibs(
-      kernelsDirectory: kernelsDirectory, into: naxLibraryDirectory())
-    if !rebuild, swiftLMNaxMetallibsPresent(in: naxOutput, kernelsDirectory: kernelsDirectory),
-      built == 0
+    let libraries = naxLibraryDirectory()
+    try buildNaxMetallibs(kernelsDirectory: kernelsDirectory, into: libraries)
+    let libraryStamp = readStamp(at: naxStampURL(in: libraries))
+    if !rebuild, let libraryStamp, readStamp(at: stagedStamp) == libraryStamp,
+      swiftLMNaxMetallibsPresent(in: naxOutput, kernelsDirectory: kernelsDirectory)
     {
       try writeLine("  swiftlm: nax metallibs up to date")
       return
     }
-    try stageNaxLibraries(from: naxLibraryDirectory(), to: releaseDirectory)
+    try removeIfExists(stagedStamp)
+    try stageNaxLibraries(from: libraries, to: releaseDirectory)
+    if let libraryStamp {
+      try writeStamp(libraryStamp, to: stagedStamp)
+    }
   }
 
   /// Whether `naxOutput` holds a `.metallib` for every NAX kernel whose `.metal`
@@ -263,6 +325,56 @@ extension DevTool {
       }
     }
     return true
+  }
+
+  // Preparing new SwiftLM sources replaces the entire package, including its build directory.
+  private var swiftLMMetalCache: URL {
+    productsDirectory().appendingPathComponent("Build/swiftlm-metal")
+  }
+
+  private func buildSwiftLMMetal(stamp: String?, into directory: URL) throws -> URL? {
+    if let stamp {
+      let pool = poolArtifactDirectory(namespace: "lmd-swiftlm-metal", key: stamp)
+      let caches: [URL?] = [swiftLMMetalCache, pool]
+      for case let cache? in caches
+      where try restoreSwiftLMMetal(stamp: stamp, from: cache, into: directory) {
+        try writeLine("  swiftlm: reused CMake Metal library")
+        return cache
+      }
+    }
+    try ensureCMake()
+    try compileSwiftLMMetallib(in: patchedSwiftLM, releaseDirectory: directory)
+    return nil
+  }
+
+  func restoreSwiftLMMetal(stamp: String, from cache: URL, into directory: URL) throws -> Bool {
+    let source = cache.appendingPathComponent("default.metallib")
+    guard let record = readStamp(at: cache.appendingPathComponent("inputs")),
+      record.hasPrefix(stamp + "\n"), fileManager.fileExists(atPath: source.path)
+    else { return false }
+    let data = try Data(contentsOf: source)
+    guard !data.isEmpty, record == "\(stamp)\n\(sha256Hex(of: data))" else {
+      Output.notice("swiftlm: invalid Metal library checksum at \(source.path)")
+      return false
+    }
+    try data.write(to: directory.appendingPathComponent("default.metallib"), options: .atomic)
+    return true
+  }
+
+  private func cacheSwiftLMMetal(at source: URL, stamp: String) throws {
+    try saveSwiftLMMetal(at: source, stamp: stamp, into: swiftLMMetalCache)
+    if let pool = poolArtifactDirectory(namespace: "lmd-swiftlm-metal", key: stamp) {
+      publishPoolDirectory(from: swiftLMMetalCache, to: pool)
+    }
+  }
+
+  func saveSwiftLMMetal(at source: URL, stamp: String, into cache: URL) throws {
+    Output.debug("swiftlm.metal_cache_write path=\(cache.path)")
+    let data = try Data(contentsOf: source)
+    guard !data.isEmpty else { throw ToolError.failure("Empty Metal library at \(source.path)") }
+    try fileManager.createDirectory(at: cache, withIntermediateDirectories: true)
+    try data.write(to: cache.appendingPathComponent("default.metallib"), options: .atomic)
+    try writeStamp("\(stamp)\n\(sha256Hex(of: data))", to: cache.appendingPathComponent("inputs"))
   }
 
   /// Compile SwiftLM's Metal shader library with cmake, mirroring SwiftLM's CI,
@@ -306,6 +418,10 @@ extension DevTool {
       try copyReplacingItem(at: source, to: staging.appendingPathComponent(name))
       try writeLine("  staged swiftlm/\(name)")
     }
+    let license = patchedSwiftLM.appendingPathComponent("mlx-swift-lm")
+      .appendingPathComponent("LICENSE.ggml")
+    try copyReplacingItem(at: license, to: staging.appendingPathComponent("LICENSE.ggml"))
+    try writeLine("  staged swiftlm/LICENSE.ggml")
     // Stage the AOT NAX metallibs beside the binary so the chat child's
     // `current_binary_dir/nax` lookup resolves them instead of JIT-compiling.
     // Clear the staging copy first so a prior build's kernels cannot outlive

@@ -97,7 +97,8 @@ final class SmokeRunner {
 
   private func resolveBrokerBinary() -> URL? {
     for candidateRelativePath in [
-      "lmd-serve", "lmd_serve", "Release/lmd-serve", "Release/lmd_serve",
+      "lmd-serve", "lmd_serve", "\(configuration.buildConfiguration)/lmd-serve",
+      "\(configuration.buildConfiguration)/lmd_serve",
     ] {
       let candidate = configuration.binaryDirectory.appendingPathComponent(candidateRelativePath)
       if fileManager.isExecutableFile(atPath: candidate.path) {

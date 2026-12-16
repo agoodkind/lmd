@@ -6,7 +6,8 @@
 PATCH_STAMP := Products/Patched/inputs
 PATCH_INPUTS := patches/manifest.json patches $(wildcard patches/*/ patches/*/*.patch)
 PATCH_PACKAGES := $(addprefix Products/Patched/SwiftLM/,\
-  Package.swift mlx-swift/Package.swift mlx-swift-lm/Package.swift)
+  Package.swift mlx-swift/Package.swift mlx-swift-lm/Package.swift) \
+  Products/Patched/mlx-audio-swift/Package.swift
 
 .PHONY: prepare-sources
 prepare-sources: $(PATCH_STAMP)

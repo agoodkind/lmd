@@ -35,12 +35,16 @@ extension DevTool {
   /// reads exclusively from that staging directory and does not need to know
   /// about either build system.
   func build(configuration: String) throws {
+    let isRelease = configuration.lowercased() == "release"
+    if isRelease {
+      try removeIfExists(releaseBuildStampURL())
+    }
     try buildSwiftLM(configuration: configuration)
     try buildSwiftPackage(configuration: configuration)
     try buildMetallib(configuration: configuration)
     try buildNaxAotLibraries(configuration: configuration)
     try stageBuildArtifacts(products: productBinaries, configuration: configuration)
-    if configuration.lowercased() == "release", let stamp = currentReleaseBuildStamp() {
+    if isRelease, let stamp = currentReleaseBuildStamp() {
       try writeStamp(stamp, to: releaseBuildStampURL())
     }
   }
@@ -82,15 +86,6 @@ extension DevTool {
     return merged
   }
 
-  /// Build a single product binary plus the metallib. Used by smoke targets
-  /// that only need `lmd-serve`. Same hybrid rationale as `build`.
-  func buildProduct(_ product: String, configuration: String) throws {
-    try buildSwiftPackageProduct(product, configuration: configuration)
-    try buildMetallib(configuration: configuration)
-    try buildNaxAotLibraries(configuration: configuration)
-    try stageBuildArtifacts(products: [product], configuration: configuration)
-  }
-
   /// SwiftPM build of every product. Outputs land at
   /// `.build/<configuration>/<product>` (configuration is lower-cased per
   /// SwiftPM's convention: `debug`, `release`).
@@ -118,19 +113,6 @@ extension DevTool {
       "--", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
       "-Xlinker", plist.path,
     ]
-  }
-
-  /// SwiftPM build of one product. Faster than `buildSwiftPackage` when the
-  /// caller only needs a single binary.
-  func buildSwiftPackageProduct(_ product: String, configuration: String) throws {
-    Output.debug("buildSwiftPackageProduct product=\(product) configuration=\(configuration)")
-    try runSwiftMk(
-      [
-        "toolchain", "swiftpm", "build",
-        "--configuration", configuration,
-        "--product", product,
-      ],
-      environment: swiftPackageEnvironment())
   }
 
   /// Copy SwiftPM binaries and the Xcode-built metallib into the single
@@ -201,19 +183,20 @@ extension DevTool {
   func testIntegration() throws {
     Output.debug("testIntegration")
     let configuration = "Debug"
-    try build(configuration: configuration)
-    try testDaemonUp()
+    let staged = buildDirectory(configuration: configuration)
+    let identity = try testDaemonUp(staged: staged)
     defer { teardownTestDaemonAfterIntegration() }
     let environment: [String: String] = [
-      "LMD_BINARY_DIR": releaseBuildDirectory().path,
+      "LMD_BINARY_DIR": staged.path,
       "LMD_INTEGRATION": "1",
       "LMD_XPC_USE_LAUNCHD_DAEMON": "1",
-      "LMD_CONTROL_SERVICE": "io.goodkind.lmd.control.test",
-      "LMD_TEST_BASE_URL": "http://localhost:5401",
+      "LMD_CONTROL_SERVICE": identity.controlService,
+      "LMD_TEST_BASE_URL": identity.baseURL,
     ]
     try runSwiftPackageTests(
       configuration: configuration,
-      filter: "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests)",
+      filter:
+        "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests|PDFChatTests|EngineRoutesTests)",
       extraEnvironment: environment)
   }
 
@@ -327,7 +310,9 @@ extension DevTool {
         try writeLine("  removed \(path.path)")
       }
     }
-    for resourceName in ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle", "nax"] {
+    for resourceName in [
+      "mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle", "nax", "pdf.sb",
+    ] {
       let path = binDirectory.appendingPathComponent(resourceName)
       if fileManager.fileExists(atPath: path.path) {
         try fileManager.removeItem(at: path)
@@ -353,6 +338,9 @@ extension DevTool {
   func stageRuntimeResources(for configuration: String) throws {
     Output.debug("stageRuntimeResources configuration=\(configuration)")
     let destination = buildDirectory(configuration: configuration)
+    try copyReplacingItem(
+      at: repoRoot.appendingPathComponent("deploy/pdf.sb"),
+      to: destination.appendingPathComponent("pdf.sb"))
     let resourceNames = ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"]
     var copied = Set<String>()
     for searchRoot in runtimeResourceSearchRoots(configuration: configuration) {
@@ -414,6 +402,9 @@ extension DevTool {
 
   func copyRuntimeResources(from sourceDirectory: URL, to destinationDirectory: URL) throws {
     Output.debug("copyRuntimeResources source=\(sourceDirectory.path)")
+    try copyReplacingItem(
+      at: sourceDirectory.appendingPathComponent("pdf.sb"),
+      to: destinationDirectory.appendingPathComponent("pdf.sb"))
     for resourceName in ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"] {
       let source = sourceDirectory.appendingPathComponent(resourceName)
       if fileManager.fileExists(atPath: source.path) {

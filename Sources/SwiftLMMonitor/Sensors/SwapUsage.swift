@@ -7,25 +7,39 @@
 //
 
 import AppLogger
+import Darwin
 import Foundation
 
 private let log = AppLogger.logger(category: "SwapSensor")
 
 // MARK: - Swap usage
 
-/// Swap pool sizes as strings with unit suffix.
-///
-/// The values are kept as strings so the original unit letter (`M`, `G`)
-/// is preserved verbatim for log correlation.
+/// Swap pool sizes with the unit suffix that sysctl reports.
 public struct SwapUsageSnapshot: Sendable, Equatable {
   public let used: String
   public let total: String
 }
 
 public enum SwapUsage {
-  /// Read `sysctl vm.swapusage`.
   public static func read() -> SwapUsageSnapshot {
-    parse(runCaptureStdout("/usr/sbin/sysctl", arguments: ["-n", "vm.swapusage"]))
+    var usage = xsw_usage()
+    var size = MemoryLayout<xsw_usage>.size
+    let result = sysctlbyname("vm.swapusage", &usage, &size, nil, 0)
+    guard result == 0, size == MemoryLayout<xsw_usage>.size else {
+      let code = errno
+      log.error(
+        "swap.read_failed errno=\(code, privacy: .public) bytes=\(size, privacy: .public) reporting_zero_sizes"
+      )
+      return SwapUsageSnapshot(used: "0", total: "0")
+    }
+    return snapshot(usage)
+  }
+
+  static func snapshot(_ usage: xsw_usage) -> SwapUsageSnapshot {
+    let bytesPerMiB = 1_048_576.0
+    return SwapUsageSnapshot(
+      used: String(format: "%.2fM", Double(usage.xsu_used) / bytesPerMiB),
+      total: String(format: "%.2fM", Double(usage.xsu_total) / bytesPerMiB))
   }
 
   /// Parse raw `vm.swapusage` output. Exposed for tests.
@@ -57,9 +71,18 @@ public enum SwapFiles {
 // MARK: - Load average
 
 public enum LoadAverage {
-  /// Read the 1-minute load average via `sysctl vm.loadavg`.
   public static func oneMinute() -> Double {
-    parseOneMinute(runCaptureStdout("/usr/sbin/sysctl", arguments: ["-n", "vm.loadavg"]))
+    var value = 0.0
+    guard getloadavg(&value, 1) == 1 else {
+      log.error("load_average.read_failed reporting_zero")
+      return 0
+    }
+    return roundedLoad(value)
+  }
+
+  static func roundedLoad(_ value: Double) -> Double {
+    let hundredths = 100.0
+    return (value * hundredths).rounded(.toNearestOrEven) / hundredths
   }
 
   public static func parseOneMinute(_ text: String) -> Double {

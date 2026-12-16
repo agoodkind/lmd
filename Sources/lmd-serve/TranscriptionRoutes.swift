@@ -10,11 +10,12 @@ import AppLogger
 import Foundation
 import Hummingbird
 import LMDServeSupport
+import SwiftLMRuntime
 
 private let log = AppLogger.logger(category: "TranscriptionRoutes")
 private let signposter = AppLogger.signposter(category: "Performance")
 
-func registerTranscriptionRoutes(on router: Router<BasicRequestContext>) {
+func registerTranscriptionRoutes(on router: Router<BasicRequestContext>, state: BrokerState) {
   registerSpeechRoutes(on: router)
   router.postWithDisconnectMonitor("/v1/audio/transcriptions") { request, _ in
     let interval = signposter.beginInterval("speech.transcribe", id: signposter.makeSignpostID())
@@ -24,14 +25,15 @@ func registerTranscriptionRoutes(on router: Router<BasicRequestContext>) {
         try await request.body.consumeWithCancellationOnInboundClose { stream in
           let body = try await collectAudioUpload(stream)
           let upload = try AudioTranscription.parse(
-            contentType: request.headers[.contentType], body: body)
-          if upload.streaming {
-            try await streamTranscription(upload.input, send: send)
-            return nil
+            contentType: request.headers[.contentType], body: body
+          ) { id, input in
+            guard let model = state.resolve(id: id) else {
+              throw AudioTranscription.Failure.invalid("Select an installed Whisper model.")
+            }
+            let roots = state.catalog.withLock { $0.roots }
+            return try WhisperCheckpoint(model: model, roots: roots, input: input)
           }
-          return try await AudioTranscription.handle(upload) { input in
-            try await invokeSpeechHost(input)
-          }
+          return try await transcribe(upload, state: state, send: send)
         }
       }
     } catch let failure as AudioTranscription.Failure {
@@ -45,6 +47,43 @@ func registerTranscriptionRoutes(on router: Router<BasicRequestContext>) {
         message: "The transcription request failed.",
         type: "transcription_error")
     }
+  }
+}
+
+private func transcribe(
+  _ upload: AudioTranscription.Upload,
+  state: BrokerState,
+  send: @escaping TranscriptionStream.Send
+) async throws -> AudioTranscription.Reply? {
+  @Sendable func recognize() async throws -> AudioTranscription.Reply? {
+    try Task.checkCancellation()
+    if upload.streaming {
+      try await streamTranscription(upload.input, send: send)
+      return nil
+    }
+    return try await AudioTranscription.handle(upload) { input in
+      try await invokeSpeechHost(input)
+    }
+  }
+  guard let checkpoint = upload.input.whisper else { return try await recognize() }
+  let id = UUID()
+  guard state.activity.begin(id: id, model: checkpoint.modelID, priority: "normal", maxTokens: nil)
+  else { throw AudioTranscription.Failure.unavailable("The broker is releasing model weights.") }
+  var outcome = RequestActivity.Outcome.failed
+  defer { state.activity.end(id: id, outcome: Task.isCancelled ? .cancelled : outcome) }
+  do {
+    let reply = try await state.router.withTranscriptionReservation(
+      modelID: checkpoint.modelID, bytes: checkpoint.reservation
+    ) {
+      state.activity.update(id: id, phase: "transcription")
+      return try await recognize()
+    }
+    outcome = .completed
+    return reply
+  } catch ModelRouter.RouteError.powerPaused {
+    throw AudioTranscription.Failure.unavailable("The broker paused model loads for power control.")
+  } catch ModelRouter.RouteError.insufficientHeadroom {
+    throw AudioTranscription.Failure.unavailable("Insufficient memory for this Whisper recording.")
   }
 }
 
