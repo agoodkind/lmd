@@ -96,10 +96,10 @@ final class HybridClusterMemoryTests: XCTestCase {
     let state: Int64 = 4 * (3 * 128 + 2 * 32 * 32)
     let attention: Int64 = 2 * 256 * 64 * 4
     expect(local.parallel) == 2
-    expect(local.promptSnapshotBytes) == 2 * state + attention
+    expect(local.promptSnapshotBytes) == 2 * (2 * state + attention)
     expect(local.cacheBytes) == 2 * (3 * state + attention)
-    expect(ring.parallel) == 1
-    expect(ring.cacheBytes) == 3 * state + attention
+    expect(ring.parallel) == 2
+    expect(ring.cacheBytes) == local.cacheBytes
     expect(ring.promptSnapshotBytes) == local.promptSnapshotBytes
     let retained = try XCTUnwrap(local.promptSnapshotBytes)
     let overhead = try XCTUnwrap(local.clusterOverheadBytes)

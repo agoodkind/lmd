@@ -84,9 +84,9 @@ extension ClusterInfer {
       payload = .tokens(generation.input)
     }
 
-    func finish(retain: Bool) throws -> Result {
+    func finish() throws -> Result {
       for peer in peers {
-        try peer.channel.send(ClusterWorker.Command.finish(id: id, retain: retain))
+        try peer.channel.send(ClusterWorker.Command.finish(id: id, retain: true))
         guard try peer.channel.receive(Bool.self) == true else {
           throw ValidationError("Worker \(peer.timing.peer) did not finish request \(id).")
         }
@@ -123,17 +123,24 @@ extension ClusterInfer {
       let interval = AppLogger.signposter()
       let state = interval.beginInterval("ClusterBatch", id: interval.makeSignpostID())
       defer { interval.endInterval("ClusterBatch", state) }
-      // Each rank can evaluate one request at a time. Ring steps use every rank.
-      let width = ring ? 1 : peers.count
+      let width = ClusterLoadOptions.sessionLimit(ranks: peers.count, ring: ring)
       var output = Data("[".utf8)
-      for start in stride(from: 0, to: prompts.count, by: width) {
-        let end = min(start + width, prompts.count)
+      var start = 0
+      while start < prompts.count {
+        var end = start + 1
+        // Finish an earlier turn before starting its repeat or extension.
+        while end < min(start + width, prompts.count),
+          !prompts[start..<end].contains(where: { prompts[end].starts(with: $0) })
+        {
+          end += 1
+        }
         let group = try evaluateGroup(prompts[start..<end], peers: peers, info: info)
         for request in group {
-          var result = try request.finish(retain: request.id == prompts.count - 1)
+          var result = try request.finish()
           result.rebalance = rebalance
           try append(result, to: &output, first: request.id == 0)
         }
+        start = end
       }
       output.append(contentsOf: "]\n".utf8)
       try ClusterBatchOutput.write(output, pool: pool)
@@ -199,6 +206,7 @@ extension ClusterInfer {
   }
 
   private func runRing(_ requests: [Request]) throws {
+    // Ring messages lack request IDs. Finish each exchange on all ranks before switching.
     while requests.contains(where: { !$0.finished }) {
       for request in requests where !request.finished {
         try Task.checkCancellation()

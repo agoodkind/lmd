@@ -233,9 +233,14 @@ extension Qwen35PartitionTests {
       let ranks = try [0..<1, 1..<2, 2..<4].map { range in
         LlamaPartition.Sessions(rank: try fixture.worker(range).rank)
       }
+      let short: [Int32] = [1, 2, 3]
+      let extended = short + [4, 5]
       let prompt: [Int32] = [3, 9, 4, 2, 7]
+      let second: [Int32] = [1, 8, 3, 7]
       let requests: [([Int32], Int)] = [
-        (prompt, 0), (prompt, 4), (prompt + [8], 5), (prompt + [6], 5), ([3, 9, 4, 7, 8], 0),
+        (short, 0), (extended, 3), (short, 2), (extended, 4),
+        (prompt, 0), (second, 0), (prompt, 4), (second, 3), (prompt + [8], 5),
+        (second + [7], 4), (prompt + [6], 5), ([3, 9, 4, 7, 8], 0),
       ]
       for (id, request) in requests.enumerated() {
         let (tokens, expectedPrefix) = request

@@ -293,6 +293,11 @@ extension ChatMemoryEstimate {
     let projectsLogits: Bool
     let options: ClusterLoadOptions
     var local: Int64 { Int64(ranks.count) }
+    var sessions: Int64 {
+      let limit = ClusterLoadOptions.sessionLimit(ranks: Int(workers), ring: options.ring)
+      return Int64(min(limit, options.maximumBatchSize))
+    }
+    var retainedPrompts: Int64 { Int64(ClusterLoadOptions.retainedPromptCount) }
 
     init(plan: LayerPartitionRequest.Plan, options: ClusterLoadOptions, target: Model) throws {
       let remote = Set(options.ssh)
@@ -311,10 +316,9 @@ extension ChatMemoryEstimate {
     func estimate(target: Model, context: Int64, inventory: LlamaWeightInventory) throws
       -> ChatMemoryEstimate
     {
-      let sessions = options.ring ? 1 : min(workers, Int64(options.maximumBatchSize))
       // Mixed weights can promote projections to FP32 despite a half-precision config.
       let bits = Int(Limits.floatBytes * Limits.bitsPerByte)
-      let cache = try cacheBytes(target, context: context, sessions: sessions, bits: bits)
+      let cache = try cacheBytes(target, context: context, bits: bits)
       let prefill = try workspace(target, length: context, context: context)
       let decode = try workspace(target, length: 1, context: context)
       var loading = ClusterLoading()
@@ -363,7 +367,7 @@ extension ChatMemoryEstimate {
       return try product(local, runtimeMiB + (options.ring ? collectiveMiB : 0), bytesPerMiB)
     }
 
-    private func cacheBytes(_ target: Model, context: Int64, sessions: Int64, bits: Int) throws
+    private func cacheBytes(_ target: Model, context: Int64, bits: Int) throws
       -> ClusterCache
     {
       let attention = ranks.reduce(0) { $0 + $1.attention }
@@ -378,7 +382,8 @@ extension ChatMemoryEstimate {
       // Only ranks with attention can grow their cache during a forward pass.
       let updating = Int64(ranks.count { $0.attention > 0 })
       let growth = try sum(context > Limits.cacheStep ? history : 0, product(updating, kv))
-      return ClusterCache(active: active, retained: snapshots, growth: growth)
+      let retained = try product(retainedPrompts, snapshots)
+      return ClusterCache(active: active, retained: retained, growth: growth)
     }
 
     private func attentionBytes(_ target: Model, context: Int64, bits: Int) throws -> Int64 {
@@ -404,7 +409,7 @@ extension ChatMemoryEstimate {
     }
 
     private func workspace(_ target: Model, length: Int64, context: Int64) throws -> Int64 {
-      let transport = try protocolBytes(target, length: length)
+      let transport = try protocolBytes(target, length: length, context: context)
       guard local > 0 else { return transport }
       let hidden = try product(target.hiddenSize, length, Limits.floatBytes)
       var attention: Int64 = 0
@@ -474,10 +479,12 @@ extension ChatMemoryEstimate {
       return try product(rows, context, sum(pair, 1))
     }
 
-    private func protocolBytes(_ target: Model, length: Int64) throws -> Int64 {
+    private func protocolBytes(_ target: Model, length: Int64, context: Int64) throws -> Int64 {
       // The host and coordinator can each own a complete request or response line.
       let lines = try product(Limits.pair, Int64(ClusterLoadOptions.maximumLineBytes))
-      let prompts = try product(local, length, Int64(MemoryLayout<Int32>.size))
+      // Every local rank needs the original prompt IDs through decode and prefix lookup.
+      let prompts = try product(
+        local, context, sum(sessions, retainedPrompts), Int64(MemoryLayout<Int32>.stride))
       guard workers > 1 else { return try sum(lines, prompts) }
       let raw = try product(length, target.hiddenSize, Limits.floatBytes)
       if options.ring {

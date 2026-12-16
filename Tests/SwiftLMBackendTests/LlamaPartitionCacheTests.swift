@@ -148,7 +148,7 @@ final class LlamaPartitionCacheTests: XCTestCase {
 // MARK: - LlamaPartitionCacheTests
 
 extension LlamaPartitionCacheTests {
-  func testInterleavedSessionsReuseOnlyTheLastCompletedPrompt() throws {
+  func testInterleavedSessionsReuseTheLongestCompletedPrefix() throws {
     try Device.withDefaultDevice(.cpu) {
       let weights = try tinyWeights()
       let rank = try session(0..<2, weights: weights).rank
@@ -169,7 +169,7 @@ extension LlamaPartitionCacheTests {
       expect(try sessions.begin(id: 2, tokens: prompt + [6, 2])) == 3
       expect(try sessions.begin(id: 3, tokens: prompt)) == 2
       try sessions.finish(id: 1)
-      expect(try sessions.begin(id: 4, tokens: prompt + [6, 2])) == 2
+      expect(try sessions.begin(id: 4, tokens: prompt + [6, 2])) == 3
       expect(try sessions.begin(id: 5, tokens: [1])) == 0
       let reused = try sessions.step(id: 2, prefill: true)
       let resumed = try reused.forward(.tokens([6, 2]), position: 3)
@@ -179,6 +179,28 @@ extension LlamaPartitionCacheTests {
       try compareWithColdPrompt(exact, tokens: prompt, weights: weights)
       try sessions.finish(id: 3, retain: false)
       expect(try sessions.begin(id: 3, tokens: second + [8])) == second.count
+    }
+  }
+
+  func testPromptExtensionsPreserveOtherConversationsUntilEviction() throws {
+    try Device.withDefaultDevice(.cpu) {
+      let weights = try tinyWeights()
+      let rank = try session(0..<2, weights: weights).rank
+      let sessions = LlamaPartition.Sessions(rank: rank)
+      let first: [Int32] = [1, 7, 3]
+      let second: [Int32] = [2, 9, 5]
+      let turns: [([Int32], Int)] = [
+        (first, 0), (second, 0), (first + [8], 3), (second + [9], 3),
+        (first + [8], 3), ([4, 6], 0), (first + [8, 10], 4), (second, 0),
+      ]
+      for (tokens, expected) in turns {
+        let prefix = try sessions.begin(id: 0, tokens: tokens)
+        expect(prefix) == expected
+        let step = try sessions.step(id: 0, prefill: true)
+        let reply = try step.forward(.tokens(Array(tokens.dropFirst(prefix))), position: prefix)
+        try compareWithColdPrompt(reply, tokens: tokens, weights: weights)
+        try sessions.finish(id: 0)
+      }
     }
   }
 
@@ -227,8 +249,9 @@ extension LlamaPartitionCacheTests {
       let weights = try tinyWeights()
       let first = try LlamaPartition.Sessions(rank: session(0..<1, weights: weights).rank)
       let last = try LlamaPartition.Sessions(rank: session(1..<2, weights: weights).rank)
-      let prompt: [Int32] = [1, 7, 3]
-      for offset in [0, 2] {
+      let red: [Int32] = [1, 7, 3]
+      let blue: [Int32] = [2, 9, 5]
+      for (prompt, offset) in [(red, 0), (blue, 0), (red, 2), (blue, 2)] {
         expect(try first.begin(id: offset, tokens: prompt)) == offset
         expect(try last.begin(id: offset, tokens: prompt)) == offset
         let sender = try first.step(id: offset, prefill: true)

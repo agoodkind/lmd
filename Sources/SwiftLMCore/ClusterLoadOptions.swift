@@ -16,6 +16,14 @@ public struct ClusterLoadOptions: Codable, Equatable, Sendable {
   public static let maximumPlanBytes = 32_768
   public static let maximumArgumentBytes = 65_536
   public static let maximumLineBytes = 104_857_600
+  public static let retainedPromptCount = 2
+
+  /// Ring workers alternate complete steps between two sessions. Other transports can
+  /// run a different request on each rank during one pipeline stage.
+  public static func sessionLimit(ranks: Int, ring: Bool) -> Int {
+    let ringSessions = 2
+    return ring ? min(ranks, ringSessions) : ranks
+  }
 
   public let plan: Data
   public let cpu: Bool
