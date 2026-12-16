@@ -14,6 +14,8 @@ private let log = AppLogger.logger(category: "SpeakerTimeline")
 public struct SpeakerTimeline {
   public static let sampleRate = 16_000
   public static let windowSamples = 160_000
+  private static let halves = 2
+  public static let overlapSamples = windowSamples / halves
   public static let frames = 589
   public static let channels = 3
   public static let dimensions = 256
@@ -40,6 +42,7 @@ public struct SpeakerTimeline {
 
   private var centroids: [[Double]] = []
   private var labels: [[Int]] = []
+  private var coveredSamples = 0
 
   public init() {
     log.debug("speakers.timeline_started")
@@ -59,30 +62,70 @@ public struct SpeakerTimeline {
     return mask
   }
 
-  public mutating func append(masks: [Float], embeddings: [Float]) throws {
+  public mutating func append(
+    masks: [Float], embeddings: [Float], overlapping: Bool = false
+  ) throws {
     guard masks.count == Self.channels * Self.frames,
       embeddings.count == Self.channels * Self.dimensions
     else { throw Failure.unavailable("Speaker model dimensions do not match.") }
+    let start = overlapping ? coveredSamples - Self.overlapSamples : coveredSamples
+    guard start >= 0 else { throw Failure.unavailable("Missing the first speaker window.") }
+    // Each half-window spans 294.5 frames. Round absolute positions to avoid cumulative drift.
+    let first = (start * Self.frames + Self.windowSamples - 1) / Self.windowSamples
+    let shared = labels.count - first
+    let matches = sharedSpeakers(masks, first: first, count: shared)
     var local = [[Int]](repeating: [], count: Self.frames)
-    var used = Set<Int>()
+    var used = Set(matches.values)
     for channel in 0..<Self.channels {
       let activeFrames = (0..<Self.frames).filter { masks[channel * Self.frames + $0] > 0 }
       guard !activeFrames.isEmpty else { continue }
       let offset = channel * Self.dimensions
       let samples = embeddings[offset..<(offset + Self.dimensions)].map(Double.init)
       let vector = try Self.normalized(samples)
-      let label = try match(vector, excluding: used)
+      let previous = try matches[channel] ?? match(vector, excluding: used)
+      let label = updateCentroid(previous, with: vector)
       used.insert(label)
       for frame in activeFrames { local[frame].append(label) }
     }
-    labels.append(contentsOf: local)
+    // Use the window with more surrounding audio on each side of the midpoint.
+    let split = shared / Self.halves
+    labels.replaceSubrange((first + split)..., with: local.dropFirst(split))
+    coveredSamples = start + Self.windowSamples
     let count = centroids.count
     log.debug("speakers.window_analyzed count=\(count, privacy: .public)")
   }
 
+  // A channel and a prior speaker must each account for most of the other's solo frames.
+  // Simultaneous voices cannot identify which channel corresponds to which speaker.
+  private func sharedSpeakers(_ masks: [Float], first: Int, count: Int) -> [Int: Int] {
+    var previous = [Int: Int]()
+    var current = [Int: Int]()
+    var agreement = [Int: [Int: Int]]()
+    for frame in 0..<count {
+      let prior = labels[first + frame]
+      let active = (0..<Self.channels).filter { masks[$0 * Self.frames + frame] > 0 }
+      if prior.count == 1 { previous[prior[0], default: 0] += 1 }
+      guard active.count == 1 else { continue }
+      let channel = active[0]
+      current[channel, default: 0] += 1
+      if prior.count == 1 { agreement[channel, default: [:]][prior[0], default: 0] += 1 }
+    }
+    var matches = [Int: Int]()
+    for (channel, candidates) in agreement {
+      for (speaker, shared) in candidates {
+        if shared > current[channel, default: 0] / Self.halves,
+          shared > previous[speaker, default: 0] / Self.halves
+        {
+          matches[channel] = speaker
+        }
+      }
+    }
+    return matches
+  }
+
   // A segmentation channel can correspond to a different voice in each window.
   // Match normalized embeddings to running voice centroids within this recording.
-  private mutating func match(_ vector: [Double], excluding used: Set<Int>) throws -> Int {
+  private func match(_ vector: [Double], excluding used: Set<Int>) throws -> Int? {
     var best: Int?
     var distance = Self.maximumCosineDistance
     for index in centroids.indices where !used.contains(index) {
@@ -93,9 +136,15 @@ public struct SpeakerTimeline {
         best = index
       }
     }
-    if let best {
-      centroids[best] = zip(centroids[best], vector).map(+)
-      return best
+    return best
+  }
+
+  private mutating func updateCentroid(_ previous: Int?, with vector: [Double]) -> Int {
+    if let previous {
+      let sum = zip(centroids[previous], vector).map(+)
+      // Opposite embeddings cancel out. Keep the last usable direction in that case.
+      if sum.contains(where: { $0 != 0 }) { centroids[previous] = sum }
+      return previous
     }
     centroids.append(vector)
     return centroids.count - 1
@@ -126,6 +175,14 @@ public struct SpeakerTimeline {
     return "speaker_\(best.key)"
   }
 
+  private func containsSilence(from end: Double, to start: Double) -> Bool {
+    // Only consider whole frames between the words.
+    let first = Int(ceil(end / Self.frameSeconds))
+    let last = min(labels.count, Int(start / Self.frameSeconds))
+    guard first < last else { return false }
+    return labels[first..<last].contains(where: \.isEmpty)
+  }
+
   public func transcript(words: [Word], duration: Double) throws -> SpeakerTranscript {
     guard duration.isFinite, duration > 0, duration <= Double(labels.count) * Self.frameSeconds
     else {
@@ -139,7 +196,9 @@ public struct SpeakerTimeline {
       let start = min(duration, word.start)
       let end = min(duration, word.end)
       let label = speaker(start: start, end: end)
-      if let last = segments.indices.last, segments[last].speaker == label {
+      if let last = segments.indices.last, segments[last].speaker == label,
+        !containsSilence(from: segments[last].end, to: start)
+      {
         segments[last].end = max(end, segments[last].end)
         segments[last].text += word.text
       } else {

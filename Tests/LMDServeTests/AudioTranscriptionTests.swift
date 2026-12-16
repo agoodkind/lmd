@@ -184,3 +184,101 @@ final class AudioTranscriptionTests: XCTestCase {
     }
   }
 }
+
+// MARK: - Speaker identity across overlapping analysis windows
+
+extension AudioTranscriptionTests {
+  private func appendWindow(
+    to timeline: inout SpeakerTimeline,
+    voices: [Int],
+    overlapping: Bool,
+    activity: (Int) -> [Int]
+  ) throws {
+    let width = SpeakerTimeline.dimensions
+    let count = SpeakerTimeline.frames
+    var vectors = [Float](repeating: 0, count: SpeakerTimeline.channels * width)
+    for (channel, voice) in voices.enumerated() { vectors[channel * width + voice] = 1 }
+    var masks = [Float](repeating: 0, count: SpeakerTimeline.channels * count)
+    for frame in 0..<count {
+      for channel in activity(frame) { masks[channel * count + frame] = 1 }
+    }
+    try timeline.append(masks: masks, embeddings: vectors, overlapping: overlapping)
+  }
+
+  func testSharedSpeechPreservesIdentityWhenTheChannelAndEmbeddingChange() throws {
+    var timeline = SpeakerTimeline()
+    try appendWindow(to: &timeline, voices: [0], overlapping: false) { _ in [0] }
+    // The next window assigns the ongoing voice to channel 1. A new speaker on
+    // channel 0 resembles the old embedding but never speaks in the shared audio.
+    try appendWindow(to: &timeline, voices: [0, 1], overlapping: true) { frame in
+      if frame < SpeakerTimeline.frames * 3 / 4 { return [1] }
+      return [0]
+    }
+    let transcript = try timeline.transcript(
+      words: [
+        .init(start: 6, end: 7, text: "We"),
+        .init(start: 10, end: 11, text: " agree."),
+        .init(start: 13, end: 14, text: " Yes."),
+      ], duration: 15)
+    expect(transcript.segments.map(\.speaker)) == ["speaker_0", "speaker_1"]
+    expect(transcript.segments.map(\.text)) == ["We agree.", " Yes."]
+    expect(transcript.segments.first?.end) == 11
+  }
+
+  func testOverlappingVoiceUpdatesIdentityAcrossSilence() throws {
+    var timeline = SpeakerTimeline()
+    let half = SpeakerTimeline.frames / 2
+    try appendWindow(to: &timeline, voices: [0], overlapping: false) { _ in [0] }
+    try appendWindow(to: &timeline, voices: [1], overlapping: true) { frame in
+      frame < half ? [0] : []
+    }
+    try appendWindow(to: &timeline, voices: [1], overlapping: true) { frame in
+      frame > half ? [0] : []
+    }
+    let transcript = try timeline.transcript(
+      words: [
+        .init(start: 8, end: 9, text: "Wait."),
+        .init(start: 17, end: 18, text: " Ready."),
+      ], duration: 20)
+    expect(transcript.segments.map(\.speaker)) == ["speaker_0", "speaker_0"]
+    expect(transcript.segments.map(\.start)) == [8, 17]
+    expect(transcript.segments.map(\.end)) == [9, 18]
+  }
+
+  func testOppositeEmbeddingsPreserveTheLastUsableIdentity() throws {
+    var timeline = SpeakerTimeline()
+    try appendWindow(to: &timeline, voices: [0], overlapping: false) { _ in [0] }
+    let size = SpeakerTimeline.channels * SpeakerTimeline.dimensions
+    var vectors = [Float](repeating: 0, count: size)
+    vectors[0] = -1
+    var masks = [Float](repeating: 0, count: SpeakerTimeline.channels * SpeakerTimeline.frames)
+    for frame in 0..<SpeakerTimeline.frames { masks[frame] = 1 }
+    try timeline.append(masks: masks, embeddings: vectors, overlapping: true)
+    try appendWindow(to: &timeline, voices: [0], overlapping: false) { _ in [0] }
+    let transcript = try timeline.transcript(
+      words: [
+        .init(start: 8, end: 9, text: "Still"),
+        .init(start: 17, end: 18, text: " speaking."),
+      ], duration: 20)
+    expect(transcript.segments.map(\.speaker)) == ["speaker_0"]
+  }
+
+  func testSimultaneousSpeechCannotForceAChannelMatch() throws {
+    var timeline = SpeakerTimeline()
+    try appendWindow(to: &timeline, voices: [0, 1], overlapping: false) { _ in [0, 1] }
+    let half = SpeakerTimeline.frames / 2
+    try appendWindow(to: &timeline, voices: [1, 0, 2], overlapping: true) { frame in
+      if frame < half { return [0, 1] }
+      if frame < half + 100 { return [0] }
+      if frame < half + 200 { return [1] }
+      return [2]
+    }
+    let transcript = try timeline.transcript(
+      words: [
+        .init(start: 10, end: 11, text: "One."),
+        .init(start: 12, end: 13, text: " Two."),
+        .init(start: 14, end: 15, text: " Three."),
+      ], duration: 15)
+    expect(transcript.segments.map(\.speaker)) == ["speaker_1", "speaker_0", "speaker_2"]
+  }
+}

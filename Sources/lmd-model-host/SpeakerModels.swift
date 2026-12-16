@@ -50,25 +50,31 @@ struct SpeakerModels {
     guard
       let format = AVAudioFormat(
         standardFormatWithSampleRate: Double(SpeakerTimeline.sampleRate), channels: 1),
-      let converter = AVAudioConverter(from: file.processingFormat, to: format),
-      let output = AVAudioPCMBuffer(
-        pcmFormat: format, frameCapacity: AVAudioFrameCount(Self.samples))
+      let converter = AVAudioConverter(from: file.processingFormat, to: format)
     else { throw Failure.invalid("Cannot convert the recording to mono audio at 16 kHz.") }
     var timeline = SpeakerTimeline()
+    var previous = [Float]()
     while true {
       try Task.checkCancellation()
-      output.frameLength = 0
+      let capacity = AVAudioFrameCount(Self.samples - previous.count)
+      guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
+        throw Failure.invalid("Cannot allocate a speaker analysis window.")
+      }
       let finished = try Self.convert(file, with: converter, into: output)
       let valid = Int(output.frameLength)
-      if valid > 0, let channel = output.floatChannelData?.pointee {
-        var window = [Float](repeating: 0, count: Self.samples)
-        window.replaceSubrange(0..<valid, with: UnsafeBufferPointer(start: channel, count: valid))
-        try autoreleasepool { try append(window, valid: valid, to: &timeline) }
+      if valid == 0, finished { break }
+      guard let channel = output.floatChannelData?.pointee else {
+        throw Failure.invalid("Cannot decode a speaker analysis window.")
+      }
+      var window = previous
+      window.append(contentsOf: UnsafeBufferPointer(start: channel, count: valid))
+      let count = window.count
+      window.append(contentsOf: repeatElement(0, count: Self.samples - count))
+      try autoreleasepool {
+        try append(window, valid: count, overlapping: !previous.isEmpty, to: &timeline)
       }
       if finished { break }
-      guard valid == Self.samples else {
-        throw Failure.invalid("Cannot decode a complete speaker analysis window.")
-      }
+      previous = Array(window.suffix(SpeakerTimeline.overlapSamples))
     }
     return timeline
   }
@@ -108,7 +114,9 @@ struct SpeakerModels {
     return status == .endOfStream || output.frameLength < output.frameCapacity
   }
 
-  private func append(_ samples: [Float], valid: Int, to timeline: inout SpeakerTimeline) throws {
+  private func append(
+    _ samples: [Float], valid: Int, overlapping: Bool, to timeline: inout SpeakerTimeline
+  ) throws {
     let audio = MLMultiArray(MLShapedArray(scalars: samples, shape: [1, 1, Self.samples]))
     let scores = try predict(
       segmentation,
@@ -128,7 +136,7 @@ struct SpeakerModels {
       output: "embedding",
       shape: [Self.rows, SpeakerTimeline.dimensions]
     )
-    try timeline.append(masks: masks, embeddings: vectors)
+    try timeline.append(masks: masks, embeddings: vectors, overlapping: overlapping)
   }
 
   private func predict(
