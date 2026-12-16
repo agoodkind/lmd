@@ -203,7 +203,7 @@ extension ChatMemoryEstimate.Model {
           switch modelType {
           case "flint": "Flint"
           case "inkling2_loop_text": "Inkling"
-          default: "Qwen3.8"
+          default: "serial"
           }
         throw EstimationError.invalid(
           "Use \(family) DFlash2 with native caches and without prompt snapshots.")
