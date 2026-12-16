@@ -259,7 +259,10 @@ To compare runs at a fixed output length, set `ignore_eos` to `true` and specify
 
 To compare ordinary greedy decoding with oMLX, set `temperature` to zero and `normalize_greedy` to `true` in the LMD variant. SwiftLM computes log probabilities in the model's original precision before choosing the highest score. Rounding can change which token wins a tie. Omit the setting to compare raw scores. The benchmark sends this option only to LMD.
 
-Set `temperature`, `top_p`, `top_k` and `seed` in each variant to compare sampling settings across engines. For DFlash2, compare accepted and proposed token counts alongside draft, verification and rollback times. The `draft_ms`, `verify_ms` and `replay_ms` fields use milliseconds.
+Set `temperature`, `top_p`, `top_k` and `seed` in each variant to compare sampling settings across engines. Compare accepted and proposed tokens alongside request latency. SwiftLM reports phase times in milliseconds.
+
+- For serial DFlash, `draft_ms` measures the time the host spends submitting drafts, including proposals for the next cycle. The GPU can still be computing those proposals when verification or replay begins. Both `verify_ms` and `replay_ms` can include that wait.
+- For batched DFlash2, each request reports the full batch draft and verification times. `verify_ms` also includes the request's token selection. After a rejection, `replay_ms` includes the wait for the restored cache. Do not sum shared times across requests.
 
 Inspect `benchmark.output_gap_seconds` for the median, 95th percentile and maximum delay between nonempty text or reasoning events. A single event can include several tokens. LMD omits these measurements when the stream contains fewer than two output events.
 

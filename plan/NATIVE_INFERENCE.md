@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `1ff3ec9` verified the cached archives and reproduced the prepared dependency sources and tests in 7.09 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean checkout of `c2ccaa1` verified the cached archives and reproduced the prepared dependency sources and tests in 7.41 seconds. Make skipped preparation on the unchanged repeat in 0.01 seconds. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
@@ -12,13 +12,13 @@ The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f73
 
 The preparation script checked each intermediate source tree. Removing a generated package manifest triggered a rebuild that reproduced the same file byte for byte.
 
-SwiftLM passed 544 selected tests with patches through `0068` and MLX Swift LM patches through `0067`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0067`, MLX Swift LM passed 29 XCTest cases and 42 Swift Testing cases. The tests covered sampled prompt processing across chunk boundaries, model replacement and cancellation.
+SwiftLM passed 545 selected tests with patches through `0069` and MLX Swift LM patches through `0068`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0067`, MLX Swift LM passed 29 XCTest cases and 42 Swift Testing cases. The tests covered sampled prompt processing across chunk boundaries, model replacement and cancellation.
 
 MLX Swift LM patch `0068` exposes individual Qwen3.5 layers and uses MLX operations on CPU for layouts that require a custom Metal kernel on GPU. Thirteen tests passed for gated delta computation, convolution, prompt replay, weight conversion and partitioned decoding.
 
-At `1ff3ec9`, LMD passed 892 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
+At `c2ccaa1`, LMD passed 892 tests and skipped 12. Ten of the skipped tests passed separately against an isolated launchd broker with the same application sources. They covered HTTP, XPC, embedding batches, concurrent chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
-On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. Local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. At `1ff3ec9`, the Debug build with tests took 138.26 seconds, including 47.73 seconds of SwiftPM compilation. The unchanged repeat skipped compilation in 0.99 seconds. The SwiftLM Release compilation took 187.80 seconds after the patch change. The build reused the CMake Metal library and all seven NAX libraries. Xcode 27.3 reported a CoreDevice plug-in error and an outdated CoreSimulator installation. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The isolated SwiftLM build reused its CMake Metal library and all seven NAX kernels on an unchanged repeat in 0.87 seconds. The full hybrid build still needs verification.
+On macOS 27.2.1, a Foundation timer did not fire and several tools waited for child processes that had already exited. Local verification used temporary copies of swift-makefile, Periphery and the LMD build wrappers with different process waits. All five lint checks passed. At `c2ccaa1`, Make rebuilt SwiftLM Release in 194.29 seconds, including 101.34 seconds of SwiftPM compilation. It reused the CMake Metal library and all seven NAX libraries. The Debug build with tests took 128.22 seconds, including 45.19 seconds of SwiftPM compilation. The unchanged repeat skipped compilation in 0.73 seconds. Xcode 27.3 reported a CoreDevice plug-in error and an outdated CoreSimulator installation. Xcode stalled before building the separate LMD Metal bundle. The tests used the local SwiftPM Metal bundle. The full hybrid build still needs verification.
 
 The isolated `Interactive` broker used Darwin to inspect orphaned helpers and native macOS APIs to sample battery and memory. The sampler appended six records in 82 seconds with all 29 fields. Battery power changed from 6.49 to 4.80 watts, and page-in counts increased across all six samples. One sample reported zeros for the separate macmon readings. The terminal tests verified window resizing and restoration after SIGTERM.
 
@@ -139,6 +139,53 @@ The broker repeated the cold-cache Fibonacci comparison with 1,024 prompt tokens
 DFlash increased median latency at both lengths. MTP reduced median latency by 6.1% at 128 tokens and increased it by 1.5% at 512 tokens. One ordinary 128-token request on the MTP checkpoint spent 2.240 seconds processing the prompt and 2.253 seconds generating the reply. That request lowered the aggregate throughput of the control. The measurements include it.
 
 The client repeated one 128-token text control request and one 512-token warmup after it detected competing work. Power values use the median of 10 to 30 distinct system samples per configuration. Temperature values use the highest sampled GPU average. Both include other processes.
+
+### Trained DFlash across prompts
+
+DFlash reduced median request time for perfect squares and repeated words at both output lengths. Ordinary decoding finished sooner for Python Fibonacci code and a bird guide. All 80 measured pairs matched on reply text, reasoning, finish reason and token count.
+
+At `c2ccaa1`, LMD Debug ran SwiftLM Release on an M5 Max with 128 GiB of memory. The isolated `Interactive` broker used one slot, a 2,048-token context, the Qwen3.5 0.8B Q4_K_M text checkpoint and Moonlight556’s Qwen3.5 0.8B DFlash draft. Each request used greedy decoding, seed 13, a unique cache salt and `ignore_eos`. The Fibonacci prompt used 1,024 tokens, the bird guide used 1,028 and the other prompts used 1,032. Each mode ran one warmup and five measured requests per prompt and output length.
+
+The first run measured wall time for complete Chat Completions requests. The client ran ordinary decoding first at 128 tokens and DFlash first at 512 tokens. Each pair lists ordinary decoding first and DFlash second. Throughput divides total output tokens by total request time. With five measurements, the nearest-rank 95th percentile equals the maximum.
+
+| Prompt | Output tokens | Median (ms) | p95 (ms) | Tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Fibonacci | 128 | 1,359 / 1,782 | 1,361 / 1,798 | 94.5 / 71.8 |
+| Squares | 128 | 1,352 / 617 | 1,354 / 632 | 95.0 / 206.2 |
+| Repeated words | 128 | 1,346 / 728 | 1,366 / 733 | 94.8 / 176.1 |
+| Bird guide | 128 | 1,343 / 2,057 | 1,353 / 2,066 | 95.2 / 62.2 |
+| Fibonacci | 512 | 4,970 / 5,660 | 4,994 / 5,691 | 102.8 / 90.5 |
+| Squares | 512 | 4,982 / 1,180 | 5,001 / 1,219 | 102.9 / 431.4 |
+| Repeated words | 512 | 4,977 / 1,523 | 4,988 / 1,547 | 103.0 / 335.6 |
+| Bird guide | 512 | 4,921 / 7,135 | 4,934 / 7,198 | 105.4 / 72.0 |
+
+For 512 output tokens, DFlash ran 48 verification cycles per squares request and 306 per bird guide request. After a rejection, Qwen3.5 restores the recurrent state and recomputes the committed tokens. Replay time includes that work and any wait for the next draft. Draft time measures host submission, including prefetch. Acceptance counts cover five requests. Each phase time reports the median per request.
+
+| Prompt | Output tokens | Accepted / proposed | Output tokens per cycle | Draft (ms) | Verify (ms) | Replay (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fibonacci | 128 | 270 / 5,290 | 1.73 | 50 | 861 | 759 |
+| Squares | 128 | 535 / 1,515 | 6.10 | 15 | 278 | 225 |
+| Repeated words | 128 | 510 / 1,900 | 4.92 | 17 | 332 | 277 |
+| Bird guide | 128 | 205 / 6,130 | 1.47 | 56 | 1,003 | 883 |
+| Fibonacci | 512 | 1,345 / 17,985 | 2.11 | 171 | 2,769 | 2,562 |
+| Squares | 512 | 2,320 / 3,560 | 10.67 | 32 | 716 | 317 |
+| Repeated words | 512 | 2,270 / 4,280 | 8.83 | 40 | 712 | 652 |
+| Bird guide | 512 | 1,030 / 22,790 | 1.67 | 213 | 3,513 | 3,203 |
+
+A separate run reversed the order of the modes. A Swift client sampled system power and seven GPU sensors through SMCKit every 250 ms during each request. Each pair lists ordinary decoding first and DFlash second. Power includes all processes. The GPU column reports the highest mean across the seven sensors. macOS reported nominal thermal state before and after each request.
+
+| Prompt | Output tokens | Median system power (W) | Peak GPU mean (°C) |
+| --- | ---: | ---: | ---: |
+| Fibonacci | 128 | 69.9 / 68.8 | 68.5 / 64.7 |
+| Squares | 128 | 69.5 / 65.5 | 69.6 / 66.5 |
+| Repeated words | 128 | 73.3 / 72.2 | 70.9 / 67.3 |
+| Bird guide | 128 | 72.0 / 69.4 | 72.2 / 69.5 |
+| Fibonacci | 512 | 69.2 / 83.3 | 70.0 / 77.1 |
+| Squares | 512 | 69.2 / 81.3 | 71.5 / 77.7 |
+| Repeated words | 512 | 69.6 / 82.4 | 72.4 / 78.0 |
+| Bird guide | 512 | 68.9 / 80.5 | 72.6 / 78.7 |
+
+The highest MLX allocator readings across the second run were 2,517,075,788 bytes for ordinary decoding and 2,878,979,807 bytes for DFlash. Each reading includes earlier requests since the last model load.
 
 ### Hybrid SpecPrefill
 
@@ -657,7 +704,7 @@ The Swift factories select implementations by model type. A registration establi
 
 | Area | Next verification or change |
 | --- | --- |
-| Decoding | Test trained DFlash on more prompts and measure rollback costs. |
+| Decoding | Compare sampled distributions on trained drafts and measure sustained throughput under contention. |
 | Storage | Compare more prompts across cache formats. Measure sustained disk use after eviction and under memory pressure. |
 | Scheduling | Both launchd templates use `Interactive` at `7b3d90c`. Verify sustained contention with trained models and longer prompts. |
 | Media | Verify overlapping speakers and sustained cancellation. |
