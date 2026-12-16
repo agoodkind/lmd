@@ -1,0 +1,471 @@
+diff --git a/Libraries/MLXLLM/Models/DeepseekV4.swift b/Libraries/MLXLLM/Models/DeepseekV4.swift
+index d945d07..e562420 100644
+--- a/Libraries/MLXLLM/Models/DeepseekV4.swift
++++ b/Libraries/MLXLLM/Models/DeepseekV4.swift
+@@ -233,6 +233,22 @@ private final class DeepseekV4Text: Module {
+     }
+ }
+
++extension DeepseekV4Layout {
++    func groupOutput(in checkpoint: inout ModelCheckpoint, layer: String) throws {
++        // Converted wo_a stores the output groups as adjacent row ranges.
++        for suffix in ["weight", "scales", "biases"] {
++            let name = layer + ".attn.wo_a." + suffix
++            if let value = checkpoint.weights[name], value.ndim == 2 {
++                guard value.dim(0) == groups * outputRank else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Invalid grouped output \(name).")
++                }
++                checkpoint.weights[name] = value.reshaped(groups, outputRank, value.dim(1))
++            }
++        }
++    }
++}
++
+ public final class DeepseekV4Model: Module, LLMModel {
+     private let model: DeepseekV4Text
+     @ModuleInfo(key: "lm_head") var lmHead: Linear
+@@ -272,7 +288,86 @@ public final class DeepseekV4Model: Module, LLMModel {
+     }
+
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        try Self.validate(checkpoint, for: self, experts: model.config.experts)
++        var result = checkpoint
++        if checkpoint.weights.keys.contains(where: {
++            $0.contains(".hc_attn.") || $0.contains(".hc_ffn.")
++        }) {
++            guard model.config.hasLegacyProMetadata else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "The original Pro tensor names require the matching 8-bit Pro configuration.")
++            }
++            result = try normalizeLegacyPro(checkpoint)
++        }
++        for layer in model.layers.indices {
++            try model.config.groupOutput(in: &result, layer: "model.layers.\(layer)")
++        }
++        return try Self.validate(result, for: self, experts: model.config.experts)
++    }
++
++    /// Restore the missing MXFP4 declarations only after checking every routed projection.
++    func normalizeLegacyPro(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        guard var packing = checkpoint.perLayerQuantization,
++            let global = packing.quantization, global.mode == .affine,
++            global.groupSize == 64, global.bits == 8, packing.perLayerQuantization.isEmpty
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Conflicting quantization settings for the original DeepSeek V4 Pro checkpoint.")
++        }
++        let mxfp4 = try JSONDecoder().decode(
++            BaseConfiguration.Quantization.self,
++            from: Data(#"{"group_size":32,"bits":4,"mode":"mxfp4"}"#.utf8))
++        let c = model.config
++        let weights = checkpoint.weights
++        // The published 8-bit archive packs every dense matrix except the routing gate.
++        for (name, parameter) in parameters().flattened()
++        where name.hasSuffix(".weight") && parameter.ndim >= 2
++            && !name.contains(".switch_mlp.") && !name.hasSuffix(".ffn.gate.weight")
++        {
++            let path = String(name.dropLast(".weight".count))
++            guard weights[name]?.dtype == .uint32, weights[name]?.ndim == 2,
++                weights[path + ".scales"]?.dtype == .bfloat16,
++                weights[path + ".scales"]?.ndim == 2,
++                weights[path + ".biases"]?.dtype == .bfloat16,
++                weights[path + ".biases"]?.ndim == 2
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Expected a flat 8-bit affine Pro projection at \(path).")
++            }
++        }
++        var names = [String: String]()
++        for layer in model.layers.indices {
++            let prefix = "model.layers.\(layer)."
++            for component in ["attn", "ffn"] {
++                for field in ["base", "fn", "scale"] {
++                    let source = prefix + "hc_\(component).\(field)"
++                    let destination = prefix + "\(component)_hc.\(field)"
++                    guard weights[source]?.dtype == .float32, weights[destination] == nil else {
++                        throw ModelFactoryError.invalidConfiguration(
++                            "Check the original Pro hyper-connection tensor \(source).")
++                    }
++                    names[source] = destination
++                }
++            }
++            for projection in ["gate_proj", "up_proj", "down_proj"] {
++                let path = prefix + "ffn.switch_mlp." + projection
++                let down = projection == "down_proj"
++                let input = down ? c.intermediate : c.hiddenSize
++                let output = down ? c.hiddenSize : c.intermediate
++                guard let packed = weights[path + ".weight"], packed.dtype == .uint32,
++                    packed.shape == [c.experts, output, input / 8],
++                    let scales = weights[path + ".scales"], scales.dtype == .uint8,
++                    scales.shape == [c.experts, output, input / 32],
++                    weights[path + ".biases"] == nil
++                else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Expected stacked MXFP4 experts without biases at \(path).")
++                }
++                packing.perLayerQuantization[path] = .quantize(mxfp4)
++            }
++        }
++        var result = try checkpoint.mapNames { names[$0] ?? $0 }
++        result.perLayerQuantization = packing
++        return result
+     }
+
+     static func validate(
+diff --git a/Libraries/MLXLLM/Models/DeepseekV41.swift b/Libraries/MLXLLM/Models/DeepseekV41.swift
+index 2145602..c45015d 100644
+--- a/Libraries/MLXLLM/Models/DeepseekV41.swift
++++ b/Libraries/MLXLLM/Models/DeepseekV41.swift
+@@ -130,18 +130,7 @@ public final class DeepseekV41Model: Module, LLMModel {
+         var result = try checkpoint.mapNames(Self.convertedName)
+         for layer in layers.indices {
+             let prefix = "layers.\(layer)"
+-            // Converted wo_a stores the output groups as adjacent row ranges.
+-            for suffix in ["weight", "scales", "biases"] {
+-                let name = prefix + ".attn.wo_a." + suffix
+-                if let value = result.weights[name], value.ndim == 2 {
+-                    guard value.dim(0) == config.groups * config.outputRank else {
+-                        throw ModelFactoryError.invalidConfiguration(
+-                            "Invalid grouped output \(name).")
+-                    }
+-                    result.weights[name] = value.reshaped(
+-                        config.groups, config.outputRank, value.dim(1))
+-                }
+-            }
++            try config.groupOutput(in: &result, layer: prefix)
+             for (from, to) in Self.projections {
+                 let root = prefix + ".ffn.experts."
+                 let path = prefix + ".ffn.switch_mlp." + to
+diff --git a/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift b/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
+index 3e101b8..c7279c5 100644
+--- a/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
++++ b/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
+@@ -70,7 +70,8 @@ public struct DeepseekV4Configuration: Codable, Sendable, ModelConfigurationVali
+     let visionLayers: Int?
+     let visionConfig: JSONValue?
+     let draftBlock: Int?
+-    let quantizationConfig: Quantization?
++    private let quantization: [String: JSONValue]?
++    private let quantizationConfig: [String: JSONValue]?
+
+     enum CodingKeys: String, CodingKey {
+         case modelType = "model_type"
+@@ -115,33 +116,66 @@ public struct DeepseekV4Configuration: Codable, Sendable, ModelConfigurationVali
+         case visionLayers = "vision_n_layers"
+         case visionConfig = "vision_config"
+         case draftBlock = "dspark_block_size"
++        case quantization
+         case quantizationConfig = "quantization_config"
+     }
+
+     public func validateModelConfiguration() throws {
++        let quantMethod = quantizationConfig?["quant_method"]
+         guard modelType == "deepseek_v4", architectures == ["DeepseekV4ForCausalLM"],
+             visionLayers == nil, visionConfig == nil, draftBlock == nil,
+-            quantizationConfig?.method == nil, !attentionBias, !tied, hiddenAct == "silu",
+-            (1 ... 43).contains(layers), (1 ... 4096).contains(hiddenSize),
+-            (1 ... 256).contains(experts), (1 ... experts).contains(topK), shared == 1,
++            quantMethod == nil || quantMethod == .null,
++            !attentionBias, !tied, hiddenAct == "silu",
++            (1 ... 61).contains(layers), (1 ... 7168).contains(hiddenSize),
++            (1 ... 384).contains(experts), (1 ... experts).contains(topK), shared == 1,
+             (0 ... layers).contains(hashLayers), scoring == "sqrtsoftplus",
+             method == "noaux_tc", normalize
+         else {
+             throw ModelFactoryError.invalidConfiguration(
+-                "Select converted DeepSeek V4 Flash text weights with stacked experts.")
++                "Select converted DeepSeek V4 text weights with stacked experts.")
+         }
+-        // The converted Flash schedule may end in one unused next-token prediction layer.
++        // Converted checkpoints may append one unused prediction layer.
+         guard (0 ... 1).contains(nextLayers ?? 0),
+             ratios.count == layers || ratios.count == layers + (nextLayers ?? 0),
+-            ratios.first == 0, ratios.allSatisfy({ [0, 4, 128].contains($0) }),
++            validSchedule,
+             ratios.count == layers || ratios.last == 0,
+             (1 ... 4).contains(streams), (1 ... 20).contains(iterations)
+         else {
+             throw ModelFactoryError.invalidConfiguration(
+-                "Check the Flash compression and stream schedule.")
++                "Check the DeepSeek V4 compression and stream schedule.")
+         }
+         try validateDimensions()
+     }
++
++    private var proGeometry: Bool {
++        layers == 61 && hiddenSize == 7168 && experts == 384 && intermediate == 3072
++            && heads == 128 && headDim == 512 && groups == 16 && outputRank == 1024
++            && queryRank == 1536 && indexHeads == 64 && indexDim == 128 && indexTopK == 1024
++            && topK == 6 && hashLayers == 3 && streams == 4 && ratios.first == 128
++    }
++
++    // The original mlx-community/DeepSeek-V4-Pro declares only the affine default.
++    var hasLegacyProMetadata: Bool {
++        let affine: [String: JSONValue] = [
++            "group_size": .int(64), "bits": .int(8), "mode": .string("affine"),
++        ]
++        return proGeometry && validSchedule && vocabulary == 129280 && rotaryDim == 64
++            && window == 128 && maxPositionEmbeddings == 1_048_576 && iterations == 20
++            && nextLayers == 1 && ratios.count == layers + 1 && ratios.last == 0
++            && routeScale == 2.5 && quantization == affine && quantizationConfig == affine
++    }
++
++    private var validSchedule: Bool {
++        if (layers > 43 || hiddenSize > 4096 || experts > 256) && !proGeometry { return false }
++        if ratios.first == 0 {
++            return ratios.allSatisfy { [0, 4, 128].contains($0) }
++        }
++        // Pro compresses both initial layers and indexes every other layer after them.
++        guard layers >= 3 else { return false }
++        return ratios.prefix(layers).enumerated().allSatisfy { index, ratio in
++            ratio == (index >= 2 && index.isMultiple(of: 2) ? 4 : 128)
++        }
++    }
+ }
+
+ protocol HyperConnectionLayout: Sendable {
+diff --git a/Tests/MLXLMTests/DeepseekV4Tests.swift b/Tests/MLXLMTests/DeepseekV4Tests.swift
+index 2be18b7..9fbe9ca 100644
+--- a/Tests/MLXLMTests/DeepseekV4Tests.swift
++++ b/Tests/MLXLMTests/DeepseekV4Tests.swift
+@@ -250,11 +250,9 @@ final class DeepseekV4Tests: XCTestCase {
+         }
+     }
+
+-    func testConvertedMixedProjectionsAndValidation() throws {
+-        let config = try configuration()
+-        let base = try JSONDecoder().decode(BaseConfiguration.self, from: Data(json.utf8))
++    private func mixedCheckpoint(for model: DeepseekV4Model, data: Data) throws -> ModelCheckpoint {
++        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
+         let settings = try XCTUnwrap(base.perLayerQuantization)
+-        let model = withRandomState(MLXRandom.RandomState(seed: 4)) { DeepseekV4Model(config) }
+         var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+         for path in ["model.layers.1.attn.wo_a", "model.layers.1.ffn.switch_mlp.gate_proj"] {
+             let tensor = try XCTUnwrap(weights[path + ".weight"])
+@@ -265,7 +263,13 @@ final class DeepseekV4Tests: XCTestCase {
+             weights[path + ".scales"] = scales
+             weights[path + ".biases"] = biases
+         }
+-        let valid = ModelCheckpoint(weights: weights, perLayerQuantization: settings)
++        return ModelCheckpoint(weights: weights, perLayerQuantization: settings)
++    }
++
++    func testConvertedMixedProjectionsAndValidation() throws {
++        let config = try configuration()
++        let model = withRandomState(MLXRandom.RandomState(seed: 4)) { DeepseekV4Model(config) }
++        let valid = try mixedCheckpoint(for: model, data: Data(json.utf8))
+         for (key, invalid) in [
+             ("model.layers.1.attn.wo_a.scales", MLXArray.ones([2, 32, 2])),
+             ("model.layers.1.ffn.switch_mlp.gate_proj.scales", MLXArray.ones([4, 32, 1])),
+@@ -302,6 +306,210 @@ final class DeepseekV4Tests: XCTestCase {
+         }
+     }
+
++    func testProMetadataRequiresLongInitialGroupsAndAlternatingIndexLayers() throws {
++        var fields = try JSONDecoder().decode([String: JSONValue].self, from: Data(json.utf8))
++        let dimensions = [
++            "hidden_size": 7168, "num_hidden_layers": 61, "vocab_size": 129280,
++            "num_attention_heads": 128, "head_dim": 512, "qk_rope_head_dim": 64,
++            "q_lora_rank": 1536, "o_lora_rank": 1024, "o_groups": 16, "sliding_window": 128,
++            "index_n_heads": 64, "index_head_dim": 128, "index_topk": 1024,
++            "max_position_embeddings": 1_048_576, "hc_sinkhorn_iters": 20,
++            "moe_intermediate_size": 3072, "n_routed_experts": 384, "num_experts_per_tok": 6,
++            "num_hash_layers": 3,
++        ]
++        for (key, value) in dimensions { fields[key] = .int(value) }
++        fields["routed_scaling_factor"] = .double(2.5)
++        let ratios = [128, 128] + Array(repeating: [4, 128], count: 29).flatMap { $0 } + [4]
++        @discardableResult
++        func validate(_ schedule: [Int]) throws -> DeepseekV4Configuration {
++            fields["compress_ratios"] = .array(schedule.map(JSONValue.int))
++            let config = try JSONDecoder().decode(
++                DeepseekV4Configuration.self, from: JSONEncoder().encode(fields))
++            try config.validateModelConfiguration()
++            return config
++        }
++        let original: JSONValue = .object([
++            "bits": .int(8), "group_size": .int(64), "mode": .string("affine"),
++        ])
++        XCTAssertFalse(try validate(ratios + [0]).hasLegacyProMetadata)
++        fields["quantization"] = original
++        XCTAssertFalse(try validate(ratios + [0]).hasLegacyProMetadata)
++        fields["quantization_config"] = original
++        XCTAssertTrue(try validate(ratios + [0]).hasLegacyProMetadata)
++        XCTAssertFalse(try validate(ratios).hasLegacyProMetadata)
++        fields["quantization_config"] = .object([
++            "bits": .int(8), "group_size": .int(64), "mode": .string("affine"),
++            "model.layers.0.ffn.switch_mlp.down_proj": .bool(false),
++        ])
++        XCTAssertFalse(try validate(ratios + [0]).hasLegacyProMetadata)
++        try validate(ratios)
++        XCTAssertThrowsError(try validate(ratios + [128]))
++        XCTAssertThrowsError(try validate([0, 0] + Array(ratios.dropFirst(2))))
++        var broken = ratios
++        broken[58] = 128
++        XCTAssertThrowsError(try validate(broken))
++        fields["o_groups"] = .int(8)
++        XCTAssertThrowsError(try validate(ratios))
++    }
++
++    private func legacyProCheckpoint() throws -> (DeepseekV4Model, ModelCheckpoint) {
++        var fields = try JSONDecoder().decode([String: JSONValue].self, from: Data(json.utf8))
++        fields["compress_ratios"] = .array([.int(128), .int(128), .int(4), .int(0)])
++        fields["hidden_size"] = .int(64)
++        fields["head_dim"] = .int(64)
++        fields["q_lora_rank"] = .int(64)
++        fields["moe_intermediate_size"] = .int(128)
++        fields["routed_scaling_factor"] = .double(2.5)
++        fields["quantization"] = .object([
++            "bits": .int(8), "group_size": .int(64), "mode": .string("affine"),
++        ])
++        fields["quantization_config"] = fields["quantization"]
++        let data = try JSONEncoder().encode(fields)
++        let config = try JSONDecoder().decode(DeepseekV4Configuration.self, from: data)
++        try config.validateModelConfiguration()
++        let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
++        let model = withRandomState(MLXRandom.RandomState(seed: 71)) { DeepseekV4Model(config) }
++        var weights = [String: MLXArray]()
++        for (key, tensor) in model.parameters().flattened() {
++            let name = key.replacingOccurrences(of: ".attn_hc.", with: ".hc_attn.")
++                .replacingOccurrences(of: ".ffn_hc.", with: ".hc_ffn.")
++            guard name.hasSuffix(".weight"), tensor.ndim >= 2,
++                !name.hasSuffix(".ffn.gate.weight")
++            else {
++                weights[name] = tensor
++                continue
++            }
++            let expert = name.contains(".switch_mlp.")
++            let matrix = name.hasSuffix(".wo_a.weight") ? tensor.reshaped(64, 64) : tensor
++            let groupSize = expert ? 32 : 64
++            guard matrix.dim(-1).isMultiple(of: groupSize) else {
++                throw ModelFactoryError.invalidConfiguration("Check the fixture width for \(name).")
++            }
++            let (packed, scales, biases) = MLX.quantized(
++                matrix.asType(.bfloat16), groupSize: groupSize,
++                bits: expert ? 4 : 8, mode: expert ? .mxfp4 : .affine)
++            let path = String(name.dropLast(".weight".count))
++            weights[name] = packed
++            weights[path + ".scales"] = scales
++            weights[path + ".biases"] = biases
++        }
++        let archive = ModelCheckpoint(
++            weights: weights, perLayerQuantization: base.perLayerQuantization)
++        return (model, archive)
++    }
++
++    func testOriginalProRestoresOnlyTheStackedExpertsAndBothConnectionNames() throws {
++        let (model, checkpoint) = try legacyProCheckpoint()
++        // Only the full published geometry can request this conversion automatically.
++        XCTAssertThrowsError(try model.prepareCheckpoint(checkpoint))
++        let repaired = try model.normalizeLegacyPro(checkpoint)
++        let result = try model.prepareCheckpoint(repaired)
++        let settings = try XCTUnwrap(result.perLayerQuantization)
++        XCTAssertEqual(settings.perLayerQuantization.count, 9)
++        for layer in 0 ..< 3 {
++            let prefix = "model.layers.\(layer)."
++            for component in ["attn", "ffn"] {
++                let old = prefix + "hc_\(component).fn"
++                let new = prefix + "\(component)_hc.fn"
++                XCTAssertNil(result.weights[old])
++                XCTAssertTrue(result.weights[new] === checkpoint.weights[old])
++            }
++            let output = prefix + "attn.wo_a"
++            XCTAssertEqual(settings.quantization(layer: output)?.bits, 8)
++            XCTAssertEqual(result.weights[output + ".weight"]?.shape, [2, 32, 16])
++            for projection in ["gate_proj", "up_proj", "down_proj"] {
++                let path = prefix + "ffn.switch_mlp." + projection
++                XCTAssertEqual(settings.quantization(layer: path)?.mode, .mxfp4)
++                let weight = path + ".weight"
++                XCTAssertTrue(result.weights[weight] === checkpoint.weights[weight])
++            }
++        }
++        try applyCheckpoint(result, to: model)
++    }
++
++    func testOriginalProRejectsMixedLayoutsAndConflictingOverrides() throws {
++        let (model, checkpoint) = try legacyProCheckpoint()
++        let prefix = "model.layers.1."
++        let down = prefix + "ffn.switch_mlp.down_proj"
++        let old = prefix + "hc_attn.fn"
++        let current = prefix + "attn_hc.fn"
++        var mixed = checkpoint
++        mixed.weights[current] = mixed.weights[old]
++        XCTAssertThrowsError(try model.normalizeLegacyPro(mixed))
++        mixed.weights[old] = nil
++        XCTAssertThrowsError(try model.normalizeLegacyPro(mixed))
++        for (key, replacement) in [
++            (down + ".biases", MLXArray.ones([4, 64, 4])),
++            (down + ".scales", MLXArray.ones([4, 64, 4])),
++            (down + ".scales", MLXArray.ones([4, 64, 2], dtype: .uint8)),
++            (down + ".weight", MLXArray.ones([4, 64, 8], dtype: .uint32)),
++            (prefix + "attn.wo_a.weight", MLXArray.ones([2, 32, 16], dtype: .uint32)),
++        ] {
++            var invalid = checkpoint
++            invalid.weights[key] = replacement
++            XCTAssertThrowsError(try model.normalizeLegacyPro(invalid), key)
++        }
++        var conflicting = checkpoint
++        conflicting.perLayerQuantization?.perLayerQuantization[down] = .skip
++        XCTAssertThrowsError(try model.normalizeLegacyPro(conflicting))
++    }
++
++    func testProFlatGroupedOutputsAndPackedExpertsMatchIncrementalCPUDecode() throws {
++        let source = json.replacingOccurrences(of: "[0,4,128,0]", with: "[128,128,4,0]")
++            .replacingOccurrences(
++                of: #""routed_scaling_factor":1.5"#, with: #""routed_scaling_factor":2.5"#)
++        let data = Data(source.utf8)
++        let config = try JSONDecoder().decode(DeepseekV4Configuration.self, from: data)
++        try config.validateModelConfiguration()
++        let model = withRandomState(MLXRandom.RandomState(seed: 27)) { DeepseekV4Model(config) }
++        let original = try mixedCheckpoint(for: model, data: data)
++        var flat = original
++        let routes = "model.layers.0.ffn.gate.tid2eid"
++        let table = (0 ..< 128).map { Int64($0 % 4) }
++        flat.weights[routes] = MLXArray(table, [64, 2])
++        let projections = original.weights.keys.filter { $0.contains(".attn.wo_a.") }
++        for name in projections {
++            let tensor = try XCTUnwrap(original.weights[name])
++            flat.weights[name] = tensor.reshaped(64, -1)
++        }
++        for (name, invalid) in [
++            ("model.layers.1.attn.wo_a.weight", MLXArray.zeros([32, 8], dtype: .uint32)),
++            ("model.layers.1.attn.wo_a.scales", MLXArray.zeros([32, 2])),
++            ("model.layers.0.attn.compressor.ape", MLXArray.zeros([4, 64])),
++            ("model.layers.1.attn_hc.fn", MLXArray.zeros([24, 127])),
++        ] {
++            var malformed = flat
++            malformed.weights[name] = invalid
++            XCTAssertThrowsError(try model.prepareCheckpoint(malformed), name)
++        }
++        let restored = try model.prepareCheckpoint(flat)
++        for name in projections {
++            let wanted = try XCTUnwrap(original.weights[name])
++            let actual = try XCTUnwrap(restored.weights[name])
++            XCTAssertTrue(arrayEqual(actual, wanted).item(Bool.self), name)
++        }
++        try applyCheckpoint(restored, to: model)
++        try Device.withDefaultDevice(.cpu) {
++            let ids = MLXArray((0 ..< 133).map { ($0 * 13) % 64 }, [1, 133])
++            let full = model(ids, cache: nil)
++            let cache = try model.newCache(parameters: nil)
++            _ = model(ids[0..., ..<126], cache: cache)
++            for index in 126 ..< 133 {
++                let range = index ..< (index + 1)
++                let actual = model(ids[0..., range], cache: cache)
++                let expected = full[0..., range]
++                XCTAssertTrue(allClose(actual, expected, rtol: 1e-3, atol: 1e-3).item(Bool.self))
++                for layer in cache.prefix(2) {
++                    let state = try XCTUnwrap(layer as? DeepseekV4Cache)
++                    XCTAssertEqual(state[1]?.dim(1) ?? 0, (index + 1) / 128)
++                    XCTAssertNil(state[6])
++                }
++                let indexed = try XCTUnwrap(cache.last as? DeepseekV4Cache)
++                XCTAssertEqual(indexed[6]?.dim(1), (index + 1) / 4)
++            }
++        }
++    }
++
+     func testInvalidSchedulesAndUnsupportedArchitecturesFailBeforeAllocation() throws {
+         let data = Data(json.utf8)
+         let fields = try JSONDecoder().decode([String: JSONValue].self, from: data)

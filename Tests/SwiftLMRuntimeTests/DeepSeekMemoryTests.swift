@@ -66,6 +66,16 @@ final class DeepSeekMemoryTests: XCTestCase {
     expect(try self.estimate(settings: withoutHead)) == result
   }
 
+  func testProAccountsForBothInitialCompressionPools() throws {
+    let pro = fixture.replacingOccurrences(of: "[0,4,128,0]", with: "[128,128,4,0]")
+    for tokens in [127, 128, 133] {
+      let flash = try estimate(length: tokens)
+      let result = try estimate(length: tokens, settings: pro)
+      let extraRows = tokens / 128 + 2 * min(tokens, 127)
+      expect(result.cacheBytes) == flash.cacheBytes + Int64(extraRows * 8 * 2)
+    }
+  }
+
   func testFlashBoundsContextAndSharesWeightsBetweenParallelRequests() throws {
     let automatic = try estimate(length: nil)
     expect(automatic.contextLength) == 512

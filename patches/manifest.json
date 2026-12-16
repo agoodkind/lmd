@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "193a99d75cd44289b588c2c0c99fee4b9783dfa9",
+        "expected_tree": "64a38d3cac9c11cc591f8cd3a4d28f278aa43eee",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "e176650f51f8b94e1243b98bf122a42e1b61fd0d",
+      "expected_tree": "28ae1c8c0239aeef2b14e12bee8d7d36903e567b",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -515,6 +515,11 @@
           "path": "mlx-swift-lm/0089-glm5-next-vision.patch",
           "sha256": "13e5f80bb56cd1a3744dc7dfdf7cb7793afcaa97194c92fa429b101b4ca87720",
           "expected_tree": "e176650f51f8b94e1243b98bf122a42e1b61fd0d"
+        },
+        {
+          "path": "mlx-swift-lm/0090-deepseek-v4-pro.patch",
+          "sha256": "c2fef2fd565b44d3a6d31eed6faae9e76abb1b45252238d18f6af9e5acde7b4e",
+          "expected_tree": "28ae1c8c0239aeef2b14e12bee8d7d36903e567b"
         }
       ],
       "profiles": []
@@ -529,12 +534,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "5303b7b7cbb486808dbd5c167d58e2b58a4258f5",
+        "expected_tree": "c695d8709546aff0aaa9ca4a552f49a8241633a0",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "0c2c1e3f6b715b72dfecceb499b9e9f5f02e5d27",
+      "expected_tree": "14457f26c15526097d881c53d1efdbc226056cab",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -970,6 +975,11 @@
           "path": "SwiftLM/0087-glm5-next-vision.patch",
           "sha256": "98726589426f6acfa19003dedf7e2b7c22478f890dc21dbd9696171654d4bbf1",
           "expected_tree": "0c2c1e3f6b715b72dfecceb499b9e9f5f02e5d27"
+        },
+        {
+          "path": "SwiftLM/0088-deepseek-v4-pro.patch",
+          "sha256": "2b50bf90c035b3edba946dc3269530fb6f6704e40164fb715bcfc4b32c15a5ad",
+          "expected_tree": "14457f26c15526097d881c53d1efdbc226056cab"
         }
       ],
       "profiles": []

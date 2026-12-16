@@ -1,0 +1,13 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 3bd79b6..7b703a8 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1997,7 +1997,7 @@ struct MLXServer: AsyncParsableCommand {
+     private static func indexedTextFamily(_ type: String?) -> String? {
+         switch type {
+         case "deepseek_v41", "deepseek_v41_text": "DeepSeek V4.1 Flash"
+-        case "deepseek_v4": "DeepSeek V4 Flash"
++        case "deepseek_v4": "DeepSeek V4"
+         case "glm5_next", "glm5_next_text": "GLM-5.3 Flash"
+         case "minimax_m3", "minimax_m3_vl": "MiniMax M3"
+         default: nil

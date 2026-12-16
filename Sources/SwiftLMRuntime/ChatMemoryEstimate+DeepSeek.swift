@@ -29,7 +29,7 @@ extension ChatMemoryEstimate {
         uncertain = model.unknownPrecision
         bytes = try uncertain ? Limits.floatBytes : model.elementBytes()
       } catch {
-        throw EstimationError.invalid("Check the DeepSeek V4 Flash configuration. \(error)")
+        throw EstimationError.invalid("Check the DeepSeek V4 configuration. \(error)")
       }
     }
 
