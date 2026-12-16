@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import MLXLMCommon
 import Nimble
 import XCTest
 
@@ -135,6 +136,9 @@ final class AudioTranscriptionTests: XCTestCase {
     expect(decoded.segments.map(\.id)) == ["seg_0", "seg_1", "seg_2"]
     expect(decoded.segments.last?.end) == 19.5
     expect(decoded.segments.first?.type) == "transcript.text.segment"
+    let json = try JSONDecoder().decode([String: JSONValue].self, from: reply.body)
+    expect(json.keys.contains("speaker_activity")) == true
+    expect(decoded.speakerActivity?.map(\.speaker)) == ["speaker_0", "speaker_1", "speaker_0"]
   }
 
   func testRejectsInvalidRequestsBeforeTranscription() throws {
@@ -243,6 +247,9 @@ extension AudioTranscriptionTests {
     expect(transcript.segments.map(\.speaker)) == ["speaker_0", "speaker_0"]
     expect(transcript.segments.map(\.start)) == [8, 17]
     expect(transcript.segments.map(\.end)) == [9, 18]
+    let json = try JSONEncoder().encode(transcript)
+    let fields = try JSONDecoder().decode([String: JSONValue].self, from: json)
+    expect(fields.keys.contains("speaker_activity")) == false
   }
 
   func testOppositeEmbeddingsPreserveTheLastUsableIdentity() throws {
@@ -280,5 +287,52 @@ extension AudioTranscriptionTests {
         .init(start: 14, end: 15, text: " Three."),
       ], duration: 15)
     expect(transcript.segments.map(\.speaker)) == ["speaker_1", "speaker_0", "speaker_2"]
+  }
+
+  func testContinuousVoiceKeepsTiedWordsWhenTheChannelsReverse() throws {
+    var timeline = SpeakerTimeline()
+    let frames = SpeakerTimeline.frames
+    try appendWindow(to: &timeline, voices: [0, 1], overlapping: false) { frame in
+      frame < frames / 2 ? [1] : [0, 1]
+    }
+    try appendWindow(to: &timeline, voices: [1, 0], overlapping: true) { frame in
+      frame < frames * 3 / 4 ? [0, 1] : [1]
+    }
+    let transcript = try timeline.transcript(
+      words: [
+        .init(start: 1, end: 2, text: "Golden"),
+        .init(start: 6, end: 7, text: " eagles"),
+        .init(start: 10, end: 11, text: " circle."),
+        .init(start: 13, end: 14, text: " Yes."),
+      ], duration: 14.25)
+    expect(transcript.segments.map(\.speaker)) == ["speaker_1", "speaker_0"]
+    expect(transcript.segments.map(\.text)) == ["Golden eagles circle.", " Yes."]
+    expect(transcript.text) == "Golden eagles circle. Yes."
+    let intervals = try XCTUnwrap(transcript.speakerActivity)
+    expect(intervals.map(\.speaker)) == ["speaker_1", "speaker_0"]
+    let first = try XCTUnwrap(intervals.first)
+    let second = try XCTUnwrap(intervals.last)
+    expect(first.start) == 0
+    expect(second.start).to(beCloseTo(5, within: 0.02))
+    expect(first.end).to(beCloseTo(12.5, within: 0.02))
+    expect(second.end) == 14.25
+  }
+
+  func testSilenceClearsContinuityAndUnresolvedOverlapKeepsTheWords() throws {
+    var timeline = SpeakerTimeline()
+    try appendWindow(to: &timeline, voices: [0, 1], overlapping: false) { frame in
+      if frame < SpeakerTimeline.frames / 4 { return [1] }
+      if frame < SpeakerTimeline.frames / 2 { return [] }
+      return [0, 1]
+    }
+    let ambiguous = SpeakerTimeline.Word(start: 6, end: 7, text: " Together.")
+    let transcript = try timeline.transcript(
+      words: [.init(start: 1, end: 2, text: "Wait."), ambiguous], duration: 8)
+    expect(transcript.segments.map(\.speaker)) == ["speaker_1", "unknown"]
+    let tied = try timeline.transcript(words: [ambiguous], duration: 8)
+    expect(tied.segments.map(\.speaker)) == ["unknown"]
+    expect(tied.text) == "Together."
+    let silent = SpeakerTimeline.Word(start: 3, end: 4, text: "Silence.")
+    expect(try timeline.transcript(words: [silent], duration: 8)).to(throwError())
   }
 }

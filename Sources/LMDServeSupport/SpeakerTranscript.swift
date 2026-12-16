@@ -21,6 +21,12 @@ public struct SpeakerTranscript: Codable, Sendable {
     var text: String
   }
 
+  struct Activity: Codable, Sendable {
+    let speaker: String
+    let start: Double
+    var end: Double
+  }
+
   struct Usage: Codable, Sendable {
     let type: String
     let seconds: Int
@@ -30,13 +36,20 @@ public struct SpeakerTranscript: Codable, Sendable {
   let text: String
   let duration: Double
   let segments: [Segment]
+  let speakerActivity: [Activity]?
   let usage: Usage
 
-  init(duration: Double, segments: [Segment]) {
+  private enum CodingKeys: String, CodingKey {
+    case task, text, duration, segments, usage
+    case speakerActivity = "speaker_activity"
+  }
+
+  init(duration: Double, segments: [Segment], speakerActivity: [Activity]? = nil) {
     task = "transcribe"
     text = segments.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
     self.duration = duration
     self.segments = segments
+    self.speakerActivity = speakerActivity
     usage = Usage(type: "duration", seconds: Int(ceil(duration)))
     log.debug("transcript.aligned segments=\(segments.count, privacy: .public)")
   }

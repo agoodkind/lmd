@@ -158,7 +158,7 @@ public struct SpeakerTimeline {
     return vector.map { $0 / norm }
   }
 
-  private func speaker(start: Double, end: Double) -> String {
+  private func speakers(start: Double, end: Double) -> [Int] {
     let first = min(labels.count, Int(start / Self.frameSeconds))
     let last = min(labels.count, Int(ceil(end / Self.frameSeconds)))
     var overlap: [Int: Double] = [:]
@@ -167,12 +167,35 @@ public struct SpeakerTimeline {
       let seconds = min(end, time + Self.frameSeconds) - max(start, time)
       for label in labels[frame] { overlap[label, default: 0] += seconds }
     }
-    let ordered = overlap.sorted { left, right in
-      if left.value == right.value { return left.key < right.key }
-      return left.value > right.value
+    guard let best = overlap.values.max(), best > 0 else { return [] }
+    return overlap.compactMap { $0.value == best ? $0.key : nil }
+  }
+
+  private func continuous(_ speaker: Int, from previous: Double, through end: Double) -> Bool {
+    guard previous <= end else { return false }
+    let first = max(0, Int(ceil(previous / Self.frameSeconds)) - 1)
+    let last = min(labels.count, Int(ceil(end / Self.frameSeconds)))
+    return first < last && labels[first..<last].allSatisfy { $0.contains(speaker) }
+  }
+
+  // Each speaker has independent activity intervals, including speech without recognized words.
+  private func activity(duration: Double) -> [SpeakerTranscript.Activity]? {
+    var intervals: [SpeakerTranscript.Activity] = []
+    var latest: [Int: Int] = [:]
+    for (frame, active) in labels.enumerated() {
+      let start = Double(frame) * Self.frameSeconds
+      guard start < duration else { break }
+      let end = min(duration, Double(frame + 1) * Self.frameSeconds)
+      for speaker in active.sorted() {
+        if let index = latest[speaker], intervals[index].end == start {
+          intervals[index].end = end
+        } else {
+          latest[speaker] = intervals.count
+          intervals.append(.init(speaker: "speaker_\(speaker)", start: start, end: end))
+        }
+      }
     }
-    guard let best = ordered.first, best.value > 0 else { return "unknown" }
-    return "speaker_\(best.key)"
+    return latest.count > 1 ? intervals : nil
   }
 
   private func containsSilence(from end: Double, to start: Double) -> Bool {
@@ -189,13 +212,26 @@ public struct SpeakerTimeline {
       throw Failure.unavailable("The speaker timeline does not cover the recording.")
     }
     var segments: [SpeakerTranscript.Segment] = []
+    var matched = false
+    var previous: (speaker: Int, end: Double)?
     for word in words {
       guard word.start.isFinite, word.end.isFinite, word.start >= 0, word.end >= word.start else {
         throw Failure.unavailable("Apple Speech did not return valid word times.")
       }
       let start = min(duration, word.start)
       let end = min(duration, word.end)
-      let label = speaker(start: start, end: end)
+      let candidates = speakers(start: start, end: end)
+      if !candidates.isEmpty { matched = true }
+      if candidates.count == 1 {
+        previous = (candidates[0], end)
+      } else if let prior = previous, candidates.contains(prior.speaker),
+        continuous(prior.speaker, from: prior.end, through: end)
+      {
+        previous = (prior.speaker, end)
+      } else {
+        previous = nil
+      }
+      let label = previous.map { "speaker_\($0.speaker)" } ?? "unknown"
       if let last = segments.indices.last, segments[last].speaker == label,
         !containsSilence(from: segments[last].end, to: start)
       {
@@ -213,9 +249,10 @@ public struct SpeakerTimeline {
           ))
       }
     }
-    if !segments.isEmpty, segments.allSatisfy({ $0.speaker == "unknown" }) {
+    if !segments.isEmpty, !matched {
       throw Failure.unavailable("Speaker activity did not overlap the transcription.")
     }
-    return SpeakerTranscript(duration: duration, segments: segments)
+    return SpeakerTranscript(
+      duration: duration, segments: segments, speakerActivity: activity(duration: duration))
   }
 }
