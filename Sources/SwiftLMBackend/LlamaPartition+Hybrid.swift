@@ -49,11 +49,13 @@ extension LlamaPartition {
         try Task.checkCancellation()
         let cache = caches[index] ?? block.newCache()
         caches[index] = cache
-        if prompt, block.isLinear {
+        if prompt {
           let result = try block.prefill(hidden, cache: cache)
           hidden = result.output
-          beforeLast[index] = result.beforeLast
-          complete[index] = cache.copy()
+          if block.isLinear {
+            beforeLast[index] = result.beforeLast
+            complete[index] = cache.copy()
+          }
         } else {
           hidden = block(hidden, cache: cache)
         }
