@@ -172,12 +172,15 @@ extension ChatMemoryEstimate {
         prediction.mtpNumHiddenLayers >= 0
       else { throw EstimationError.invalid("Incompatible Qwen MTP dimensions.") }
       let limit = try contextLimit(target, descriptor)
+      // Apply the vision workspace once after combining target and prediction head prefill.
+      var textWorkspace = gguf
+      textWorkspace?.image = nil
       // The shared MTP iterator captures one target hidden row for each prompt token.
       let base = try estimateOrdinary(
         metadata: target,
         modelBytes: weights,
         contextLength: limit,
-        gguf: gguf,
+        gguf: textWorkspace,
         options: ChatLoadOptions(
           stateFormat: options.stateFormat, prefillSize: limit, parallel: options.parallel),
         allocatorPaddingBytes: padding,
@@ -197,7 +200,7 @@ extension ChatMemoryEstimate {
       let shifted = try product(tokens, slots, sum(product(Limits.pair, row), pair))
       var prefill = try sum(captured, max(base.prefillBytes, shifted))
       if options.usesVisionMTP {
-        let image = try qwenImageWorkspace(metadata: target, tokens: tokens)
+        let image = try gguf?.image ?? qwenImageWorkspace(metadata: target, tokens: tokens)
         prefill = try product(slots, image.prefillBytes(text: prefill / slots))
       }
       let decode = try sum(product(Limits.pair, base.decodeBytes), product(slots, row))

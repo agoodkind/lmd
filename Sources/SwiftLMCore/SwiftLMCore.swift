@@ -217,8 +217,9 @@ extension ChatLoadOptions {
       mtpTarget = nil
       return
     }
-    guard !languageOnly, target.capabilities.vision, !target.path.lowercased().hasSuffix(".gguf"),
-      try hasSafetensors(target.path)
+    // The GGUF catalog checks the local projector before advertising vision.
+    guard !languageOnly, target.capabilities.vision,
+      try target.path.lowercased().hasSuffix(".gguf") || hasSafetensors(target.path)
     else {
       mtpTarget = .text
       return

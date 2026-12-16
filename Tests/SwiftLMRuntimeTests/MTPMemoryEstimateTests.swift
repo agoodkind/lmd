@@ -114,6 +114,66 @@ final class MTPMemoryEstimateTests: XCTestCase {
     expect(try predict(vision)) == (try predict(source))
   }
 
+  private func imageWorkspace(encoderBytes: Int64 = 2, embeddingBytes: Int64 = 2) throws
+    -> ChatMemoryEstimate.ImageWorkspace?
+  {
+    let vision = Data(
+      """
+      {"patch_size":2,"spatial_merge_size":2,"temporal_patch_size":2,"in_channels":3,
+       "hidden_size":64,"num_heads":1,"intermediate_size":128,"out_hidden_size":16}
+      """.utf8)
+    return try ChatMemoryEstimate.imageWorkspace(
+      vision: vision,
+      processor: Data(#"{"max_pixels":64}"#.utf8),
+      contextLength: 64,
+      multipleImages: true,
+      encoderBytes: encoderBytes,
+      embeddingBytes: embeddingBytes)
+  }
+
+  func testGGUFImageEncoderAndTextEmbeddingPrecision() throws {
+    let input: Int64 = 256 * 2 * 2 * 3 * 2 * 4
+    let projections: Int64 = 256 * 64 * 5
+    let encoder = try XCTUnwrap(imageWorkspace(encoderBytes: 4))
+    expect(try encoder.prefillBytes(text: 0)) == input + projections * 4
+    let text: Int64 = 400_000
+    let merged: Int64 = 64 * 16
+    expect(try encoder.prefillBytes(text: text)) == input + merged * 2 + text
+    let embeddings = try XCTUnwrap(imageWorkspace(embeddingBytes: 4))
+    expect(try embeddings.prefillBytes(text: text)) == input + merged * 4 + text
+  }
+
+  func testGGUFMTPReservesTheProjectorOnceAndTheCombinedImageGridPerSlot() throws {
+    let model = ModelDescriptor(
+      id: "vision",
+      displayName: "Vision",
+      path: "/vision.gguf",
+      capabilities: ModelCapabilities(vision: true))
+    var options = ChatLoadOptions(speculation: .mtp, parallel: 2)
+    options.resolveMTPVision(for: model) { _ in false }
+    let image = try imageWorkspace()
+    let workspace = ChatMemoryEstimate.GGUFWorkspace(
+      float32Attention: false,
+      float32Output: false,
+      outputCasts: 0,
+      layerCasts: 0,
+      image: image
+    ) { _ in 0 }
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: qwen("qwen3_5", layers: 1),
+      modelBytes: 1_500,
+      contextLength: 64,
+      gguf: workspace,
+      options: options,
+      allocatorPaddingBytes: 64)
+    // Each slot can fit 64 merged tokens across images, even with a four-token per-image cap.
+    let pixels: Int64 = 256 * 2 * 2 * 3 * 2 * 4
+    let encoder: Int64 = 256 * 64 * 2 * 5
+    expect(estimate.prefillBytes) == 2 * (pixels + encoder)
+    expect(estimate.totalBytes) == 1_564 + estimate.cacheBytes + estimate.draftCacheBytes
+      + estimate.prefillBytes
+  }
+
   func testGemmaAssistantSharesOnlyTheTargetsOwningLayers() throws {
     for family in ["gemma4", "gemma4_unified"] {
       let target = gemma(family)

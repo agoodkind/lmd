@@ -14,20 +14,20 @@ import SwiftLMCore
 private let log = AppLogger.logger(category: "GGUFMemoryEstimate")
 
 extension ChatMemoryEstimate {
-  public static func estimate(
-    ggufAt url: URL,
-    contextLength: Int?,
-    options: ChatLoadOptions? = nil,
-    draftBytes: Int64 = 0,
-    draftMetadata: Data? = nil
-  ) throws -> ChatMemoryEstimate {
+  private static func inspectGGUF(_ url: URL, options: ChatLoadOptions?) throws -> GGUFModelInfo {
+    let visionMTP = options?.usesVisionMTP == true
     let includeVision =
-      options?.languageOnly != true && options?.speculation == nil && options?.draftModel == nil
+      options?.languageOnly != true && options?.draftModel == nil
+      && (options?.speculation == nil || visionMTP)
     let streaming = options?.streamExperts == true
     let info = try GGUFModelInfo.inspect(
       url: url, includeVision: includeVision && !streaming, streamExperts: streaming)
     if options?.speculation == .mtp, info.mtpLayers != 1 {
       throw EstimationError.invalid("MTP requires a GGUF checkpoint with a prediction head.")
+    }
+    if visionMTP, !["qwen35", "qwen35moe"].contains(info.architecture) || info.projectorURL == nil {
+      throw EstimationError.invalid(
+        "Use a Qwen3.5 GGUF with a matching projector or select language_only for MTP.")
     }
     guard options?.speculation != .dflash || info.architecture == "qwen35" else {
       throw EstimationError.unsupported("DFlash requires a dense Qwen3.5 target.")
@@ -35,6 +35,18 @@ extension ChatMemoryEstimate {
     guard options?.speculation != .dflash2 || info.architecture == "qwen4exp" else {
       throw EstimationError.unsupported("DFlash2 requires a Qwen4 MoE target.")
     }
+    return info
+  }
+
+  public static func estimate(
+    ggufAt url: URL,
+    contextLength: Int?,
+    options: ChatLoadOptions? = nil,
+    draftBytes: Int64 = 0,
+    draftMetadata: Data? = nil
+  ) throws -> ChatMemoryEstimate {
+    let info = try inspectGGUF(url, options: options)
+    let visionMTP = options?.usesVisionMTP == true
     let pageSize = Int64(getpagesize())
     let padding = try allocatorPadding(info.decodedBufferSizes, pageSize: pageSize)
     func castBytes(_ sizes: [Int64]) throws -> Int64 {
@@ -45,7 +57,10 @@ extension ChatMemoryEstimate {
     let image = try imageWorkspace(
       vision: info.visionConfiguration,
       processor: info.processorConfiguration,
-      contextLength: contextLength)
+      contextLength: contextLength ?? (visionMTP ? info.contextLength : nil),
+      multipleImages: visionMTP,
+      encoderBytes: info.float32Vision ? Limits.floatBytes : Limits.halfBytes,
+      embeddingBytes: info.float32Attention ? Limits.floatBytes : Limits.halfBytes)
     log.debug("memory.gguf_inspected bytes=\(info.weightBytes, privacy: .public)")
     let workspace = try GGUFWorkspace(
       float32Attention: info.float32Attention,
@@ -86,7 +101,7 @@ extension ChatMemoryEstimate {
     let float32Output: Bool
     let outputCasts: Int64
     let layerCasts: Int64
-    let image: ImageWorkspace?
+    var image: ImageWorkspace?
     let embeddingWorkspace: (Int64) throws -> Int64
   }
 
@@ -118,9 +133,14 @@ extension ChatMemoryEstimate {
     let maxPixels: Int64
   }
 
-  static func imageWorkspace(vision: Data?, processor: Data?, contextLength: Int?) throws
-    -> ImageWorkspace?
-  {
+  static func imageWorkspace(
+    vision: Data?,
+    processor: Data?,
+    contextLength: Int?,
+    multipleImages: Bool = false,
+    encoderBytes: Int64 = Limits.halfBytes,
+    embeddingBytes: Int64 = Limits.halfBytes
+  ) throws -> ImageWorkspace? {
     guard vision != nil || processor != nil else { return nil }
     guard let vision, let processor else {
       throw EstimationError.invalid("Missing GGUF image processor or vision dimensions.")
@@ -129,9 +149,18 @@ extension ChatMemoryEstimate {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let config = try decoder.decode(Vision.self, from: vision)
+    // MTP can use the entire bounded context for images across multiple turns.
     let pixels = try decoder.decode(Processor.self, from: processor).maxPixels
-    let limit = min(Int64(contextLength), ImageWorkspace.defaultTokens)
-    return try imageWorkspace(config: config, tokens: limit, pixels: pixels)
+    guard pixels > 0 else {
+      throw EstimationError.invalid("Check the image processor pixel limit.")
+    }
+    let limit = Int64(contextLength)
+    return try imageWorkspace(
+      config: config,
+      tokens: multipleImages ? limit : min(limit, ImageWorkspace.defaultTokens),
+      pixels: multipleImages ? nil : pixels,
+      encoderBytes: encoderBytes,
+      embeddingBytes: embeddingBytes)
   }
 
   static func qwenImageWorkspace(metadata: Data, tokens: Int64) throws -> ImageWorkspace {
@@ -148,13 +177,17 @@ extension ChatMemoryEstimate {
     return try imageWorkspace(config: vision, tokens: tokens, pixels: nil)
   }
 
-  private static func imageWorkspace(config: Vision, tokens limit: Int64, pixels: Int64?) throws
-    -> ImageWorkspace
-  {
+  private static func imageWorkspace(
+    config: Vision,
+    tokens limit: Int64,
+    pixels: Int64?,
+    encoderBytes: Int64 = Limits.halfBytes,
+    embeddingBytes: Int64 = Limits.halfBytes
+  ) throws -> ImageWorkspace {
     guard config.patchSize > 0, config.spatialMergeSize > 0, config.numHeads > 0,
       let channels = config.inChannels, channels > 0,
       config.temporalPatchSize > 0, config.hiddenSize > 0,
-      config.intermediateSize > 0, config.outHiddenSize > 0, (pixels ?? 1) > 0
+      config.intermediateSize > 0, config.outHiddenSize > 0
     else {
       throw EstimationError.invalid("Check the image grid and vision encoder dimensions.")
     }
@@ -165,8 +198,7 @@ extension ChatMemoryEstimate {
     let input = try product(
       patches, patch, channels, config.temporalPatchSize, Int64(MemoryLayout<Float>.size))
     // The vision tower processes all patches before SwiftLM chunks the text.
-    let half = Int64(MemoryLayout<Float16>.size)
-    let residual = try product(patches, config.hiddenSize, half)
+    let residual = try product(patches, config.hiddenSize, encoderBytes)
     let head = config.hiddenSize / config.numHeads
     let narrow: Int64 = 64
     let medium: Int64 = 80
@@ -174,11 +206,13 @@ extension ChatMemoryEstimate {
     let projections: Int64 = 3
     let fused = [narrow, medium, wide].first { $0 >= head } ?? head
     let qkv = try product(projections, residual)
-    let padded = try fused == head ? 0 : product(projections, patches, config.numHeads, fused, half)
-    let attention = try sum(qkv, padded, product(patches, config.numHeads, fused, half))
-    let feedForward = try product(patches, config.intermediateSize, half)
+    let padded =
+      try fused == head ? 0 : product(projections, patches, config.numHeads, fused, encoderBytes)
+    let attention = try sum(qkv, padded, product(patches, config.numHeads, fused, encoderBytes))
+    let feedForward = try product(patches, config.intermediateSize, encoderBytes)
     let encoder = try sum(residual, max(attention, feedForward))
-    let features = try product(tokens, config.outHiddenSize, half)
+    // The vision model converts the merged features to the text embedding type.
+    let features = try product(tokens, config.outHiddenSize, embeddingBytes)
     return try ImageWorkspace(
       input: input, vision: max(encoder, sum(residual, features)), merged: features)
   }

@@ -164,7 +164,8 @@ final class BrokerProtocolTests: XCTestCase {
     expect(try arguments(text, forced)) == ["--mtp"]
     let gguf = ModelDescriptor(
       id: "target", displayName: "target", path: "/target.gguf", capabilities: vision)
-    expect(try arguments(gguf, forced)) == ["--mtp"]
+    expect(try arguments(gguf, mtp + #","mtp_target":"text""#)) == ["--vision", "--mtp"]
+    expect(try arguments(gguf, forced + #","language_only":true"#)) == ["--no-vision", "--mtp"]
   }
 
   func testChatOptionsResolveLocalDraftAndReserveBothModels() throws {
@@ -254,7 +255,7 @@ extension BrokerProtocolTests {
       "--mtp", "--mtp-assistant-model", "/assistant",
     ]
     let gguf = ModelDescriptor(
-      id: "target", displayName: "target", path: "/target.gguf", sizeBytes: 64)
+      id: "target", displayName: "target", path: "/target.gguf", capabilities: .init(vision: true))
     expect(try resolve(gguf)).to(throwError())
   }
 

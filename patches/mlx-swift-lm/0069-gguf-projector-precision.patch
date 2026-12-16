@@ -1,0 +1,90 @@
+diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
+index 7b8397f..28bc78f 100644
+--- a/Libraries/MLXLLM/GGUFModelInfo.swift
++++ b/Libraries/MLXLLM/GGUFModelInfo.swift
+@@ -26,6 +26,7 @@ public struct GGUFModelInfo: Sendable {
+     var embeddingRows: [GGUFRowWorkspace] = []
+     public private(set) var visionConfiguration: Data?
+     public private(set) var processorConfiguration: Data?
++    public private(set) var float32Vision = false
+     public private(set) var float32Attention = false
+     public private(set) var float32Output = false
+     public private(set) var outputCastBufferSizes: [Int64] = []
+@@ -50,6 +51,7 @@ public struct GGUFModelInfo: Sendable {
+             info = checkpoint.info
+             info.visionConfiguration = checkpoint.projector.configuration
+             info.processorConfiguration = checkpoint.projector.processorConfiguration
++            info.float32Vision = checkpoint.projector.float32Vision
+         }
+         let tensors = text.archive.tensors
+         // Residual additions preserve FP32 embedding rows even when the norm weights use FP16.
+diff --git a/Libraries/MLXLLM/GGUFVisionProjector.swift b/Libraries/MLXLLM/GGUFVisionProjector.swift
+index ef45815..492633e 100644
+--- a/Libraries/MLXLLM/GGUFVisionProjector.swift
++++ b/Libraries/MLXLLM/GGUFVisionProjector.swift
+@@ -16,6 +16,13 @@ public struct GGUFVisionProjector: Sendable {
+     private let firstPatch: GGUFArchive.Tensor
+     private let secondPatch: GGUFArchive.Tensor
+
++    var float32Vision: Bool {
++        // The encoder starts with the patch kernel's precision. MLX promotes mixed
++        // FP16 and BF16 operands to FP32, including affine scales and biases.
++        let precision = firstPatch.rowDtype
++        return precision == .float32 || parameters.values.contains { $0.rowDtype != precision }
++    }
++
+     public init(url: URL, outputWidth: Int) throws {
+         let archive = try GGUFArchive(url: url)
+         let vision = try Vision(archive: archive, outputWidth: outputWidth)
+diff --git a/Tests/MLXLMTests/GGUFVisionProjectorTests.swift b/Tests/MLXLMTests/GGUFVisionProjectorTests.swift
+index 8e4fc06..97c03cd 100644
+--- a/Tests/MLXLMTests/GGUFVisionProjectorTests.swift
++++ b/Tests/MLXLMTests/GGUFVisionProjectorTests.swift
+@@ -10,6 +10,47 @@ import XCTest
+ @testable import MLXVLM
+
+ final class GGUFVisionProjectorTests: XCTestCase {
++    func testInspectionUsesMaterializedVisionPrecision() throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let model = try GGUFHybridFixture.writeVisionPair(to: directory, architecture: "qwen35")
++        let url = directory.appendingPathComponent("mmproj-" + model.lastPathComponent)
++
++        func check(_ fixture: GGUFVisionProjectorFixture, expected: DType) throws {
++            try fixture.write(to: url)
++            let info = try GGUFModelInfo.inspect(url: model)
++            XCTAssertEqual(info.float32Vision, expected == .float32)
++            let projector = try GGUFVisionProjector(url: url, outputWidth: 16)
++            let config = try JSONDecoder().decode(
++                Qwen3VLConfiguration.VisionConfiguration.self, from: projector.configuration)
++            let encoder = Qwen3VLVision.VisionModel(config)
++            try projector.load(into: encoder)
++            let pixels = MLXArray.ones([4, 24], dtype: encoder.patchEmbed.proj.weight.dtype)
++            XCTAssertEqual(encoder(pixels, gridTHW: [THW(1, 2, 2)]).0.dtype, expected)
++        }
++
++        try check(GGUFVisionProjectorFixture(dtype: .float32), expected: .float32)
++        XCTAssertFalse(try GGUFModelInfo.inspect(url: model, includeVision: false).float32Vision)
++        var half = GGUFVisionProjectorFixture()
++        half.tensors = half.tensors.mapValues { $0.asType(.float16) }
++        try check(half, expected: .float16)
++        var mixed = half
++        let norm = try XCTUnwrap(half.tensors["v.blk.0.ln1.weight"])
++        mixed.tensors["v.blk.0.ln1.weight"] = norm.asType(.float32)
++        try check(mixed, expected: .float32)
++        mixed.tensors["v.blk.0.ln1.weight"] = norm.asType(.bfloat16)
++        try check(mixed, expected: .float32)
++
++        let key = "mm.0.weight"
++        let shape = try XCTUnwrap(half.tensors[key]).shape
++        half.encoded[key] = (GGUFStorage.q4Zero.rawValue, affineMatrix(shape, bits: 4).0)
++        try check(half, expected: .float16)
++        let bytes = try GGUFStorage.mxfp4.byteCount(shape)
++        half.encoded[key] = (GGUFStorage.mxfp4.rawValue, Data(repeating: 0, count: bytes))
++        try check(half, expected: .float32)
++    }
++
+     func testSplitTemporalKernelAndMixedPrecisionMatchNativeVision() throws {
+         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gguf")
+         defer { try? FileManager.default.removeItem(at: url) }

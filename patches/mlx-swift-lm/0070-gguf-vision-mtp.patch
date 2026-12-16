@@ -1,0 +1,149 @@
+diff --git a/Libraries/MLXLLM/GGUFVisionCheckpoint.swift b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
+index 0f46429..aa001c7 100644
+--- a/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
++++ b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
+@@ -147,6 +147,13 @@ public struct GGUFVisionCheckpoint: Sendable {
+         try await GGUFTokenizer(archive: text.archive).load(using: loader)
+     }
+
++    package func loadPredictionHead(into model: Module) throws {
++        guard let qwen = text.hybrid as? GGUFQwen35 else {
++            throw GGUFError("Vision MTP requires a Qwen3.5 GGUF.")
++        }
++        try qwen.weights.load(into: model, mtp: true)
++    }
++
+     package func loadLanguage(into model: Module) throws {
+         if architecture == "qwen3vl" {
+             try text.loadDense(into: model)
+diff --git a/Libraries/MLXVLM/GGUFVision.swift b/Libraries/MLXVLM/GGUFVision.swift
+index 98737a4..51be88d 100644
+--- a/Libraries/MLXVLM/GGUFVision.swift
++++ b/Libraries/MLXVLM/GGUFVision.swift
+@@ -4,6 +4,23 @@ import Foundation
+ import MLXLLM
+ import MLXLMCommon
+
++extension GGUFModelInfo {
++    /// Load the embedded Qwen3.5 prediction layer with the vision target's rotary offsets.
++    public static func loadVisionMTPDrafter(from url: URL) throws -> MTPDrafterContainer {
++        let checkpoint = try GGUFVisionCheckpoint(url: url)
++        guard checkpoint.info.mtpLayers == 1 else {
++            throw VLMError.processing("Choose a Qwen3.5 GGUF with an embedded prediction layer.")
++        }
++        let config = try JSONDecoder().decode(
++            Qwen35Configuration.self, from: checkpoint.configuration)
++        let drafter = Qwen35VLMNextNDraftModel(config, preconvertedNorms: true)
++        try checkpoint.loadPredictionHead(into: drafter)
++        materializeModelForInference(drafter)
++        return MTPDrafterContainer(
++            context: .init(configuration: .init(directory: url), model: drafter))
++    }
++}
++
+ enum GGUFVision {
+     private struct Metadata: Decodable {
+         struct Text: Decodable {
+diff --git a/Tests/MLXLMTests/GGUFQwen35MTPTests.swift b/Tests/MLXLMTests/GGUFQwen35MTPTests.swift
+index b84288a..55eeb62 100644
+--- a/Tests/MLXLMTests/GGUFQwen35MTPTests.swift
++++ b/Tests/MLXLMTests/GGUFQwen35MTPTests.swift
+@@ -1,17 +1,19 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
+
++import CoreImage
+ import Foundation
+ import MLX
+ import MLXHuggingFace
+-import MLXLMCommon
++@testable import MLXLMCommon
+ import Tokenizers
+ import XCTest
+
+ @testable import MLXLLM
++@testable import MLXVLM
+
+ final class GGUFQwen35MTPTests: XCTestCase {
+-    private func checkpoint(moe: Bool) throws -> GGUFHybridFixture {
+-        let model = try GGUFHybridFixture.qwen35(moe: moe)
++    private func checkpoint(moe: Bool, vocabulary: Int = 260) throws -> GGUFHybridFixture {
++        let model = try GGUFHybridFixture.qwen35(moe: moe, vocabulary: vocabulary)
+         var fixture = try GGUFHybridFixture(model, merged: true)
+         fixture.numbers["block_count"] = 3
+         fixture.numbers["nextn_predict_layers"] = 1
+@@ -64,6 +66,75 @@ final class GGUFQwen35MTPTests: XCTestCase {
+         }
+     }
+
++    private func visionCheckpoint(_ fixture: GGUFHybridFixture) throws -> URL {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        let file = directory.appendingPathComponent("target.gguf")
++        try fixture.encode().write(to: file)
++        try GGUFVisionProjectorFixture().write(
++            to: directory.appendingPathComponent("mmproj-target.gguf"))
++        return file
++    }
++
++    func testVisionMTPMatchesGreedyImageRepliesForDenseAndExpertTargets() async throws {
++        for moe in [false, true] {
++            let url = try visionCheckpoint(checkpoint(moe: moe, vocabulary: 264))
++            let drafter = try GGUFModelInfo.loadVisionMTPDrafter(from: url)
++            try await drafter.perform { draft in
++                let target = try await VLMModelFactory.shared.load(
++                    from: url, using: #huggingFaceTokenizerLoader())
++                let head = try XCTUnwrap(draft.model as? Qwen35VLMNextNDraftModel)
++                XCTAssertEqual(head.mtp.embedTokens != nil, moe)
++                XCTAssertEqual(head.mtp.preFCNormEmbedding.weight[0].item(Float.self), 2)
++                XCTAssertEqual(head.mtp.preFCNormHidden.weight[0].item(Float.self), 3)
++                let parameters = GenerateParameters(maxTokens: 6, temperature: 0)
++                var previousSeed: MLXArray?
++                for color in [CIColor.white, CIColor.black] {
++                    let image = CIImage(color: color).cropped(
++                        to: CGRect(x: 0, y: 0, width: 8, height: 8))
++                    var prompt = UserInput(prompt: "ab", images: [.ciImage(image)])
++                    prompt.processing = .init(minPixels: 64, maxPixels: 64)
++                    let input = try await target.processor.prepare(input: prompt)
++                    // Four image tokens span two rotary positions.
++                    XCTAssertEqual(
++                        input.text.tokens.asArray(Int.self), [262, 260, 260, 260, 260, 263, 1])
++                    let ordinary = try TokenIterator(
++                        input: input, model: target.model, parameters: parameters)
++                    let expected = Array(ordinary)
++                    XCTAssertEqual(expected.count, 6)
++                    var predicted = try MTPSpeculativeTokenIterator(
++                        input: input, mainModel: target.model, drafter: draft.model,
++                        parameters: parameters, blockSize: 2)
++                    let delta = try XCTUnwrap(predicted.mainState?[mtpPositionDeltasKey])
++                    XCTAssertEqual(delta.asArray(Int.self), [-2])
++                    let seed = try XCTUnwrap(predicted.drafterState?.seedHidden)
++                    if let previousSeed {
++                        XCTAssertGreaterThan(abs(seed - previousSeed).max().item(Float.self), 0)
++                    }
++                    previousSeed = seed
++                    for token in expected {
++                        XCTAssertEqual(predicted.next(), token)
++                    }
++                    XCTAssertNil(predicted.next())
++                    XCTAssertGreaterThan(predicted.proposedCount, 0)
++                    XCTAssertNil(predicted.passthroughReason)
++                }
++            }
++        }
++    }
++
++    func testVisionMTPRejectsMissingAndIncompletePredictionLayers() throws {
++        let text = try GGUFHybridFixture.qwen35(moe: false, vocabulary: 264)
++        let missing = try visionCheckpoint(GGUFHybridFixture(text, merged: true))
++        XCTAssertThrowsError(try GGUFModelInfo.loadVisionMTPDrafter(from: missing))
++        var fixture = try checkpoint(moe: false, vocabulary: 264)
++        fixture.tensors.removeValue(forKey: "blk.2.nextn.hnorm.weight")
++        let incomplete = try visionCheckpoint(fixture)
++        XCTAssertThrowsError(try GGUFModelInfo.loadVisionMTPDrafter(from: incomplete))
++    }
++
+     func testRejectsIncompleteOrIncompatiblePredictionLayers() throws {
+         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).gguf")
+         defer { try? FileManager.default.removeItem(at: url) }
