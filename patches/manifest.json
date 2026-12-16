@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "874d5cb2608cc6d8d4e9fc2ca6b7426448758a9e",
+        "expected_tree": "018ed31d4a3aa5f1359e91c046d0d62bf390731b",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "f9d56b129868f54ab131ba4a55e34c920b7b7200",
+      "expected_tree": "37719b42aea44ee341fb0d8579f44ec37fb03e9c",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -500,6 +500,11 @@
           "path": "mlx-swift-lm/0086-deepseek-v41-dsml.patch",
           "sha256": "4bbdad615e3e79b6971a040a21f0a3a4c6ad47f8f976f48522128bc5fba32a1e",
           "expected_tree": "f9d56b129868f54ab131ba4a55e34c920b7b7200"
+        },
+        {
+          "path": "mlx-swift-lm/0087-glm5-next.patch",
+          "sha256": "8af160420e6aea9065726027baf7f93e271ec61c21c4155d254c5c0004e40265",
+          "expected_tree": "37719b42aea44ee341fb0d8579f44ec37fb03e9c"
         }
       ],
       "profiles": []
@@ -514,12 +519,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "dd48b208fbebe89612c11ed5b5e54fe6017e865d",
+        "expected_tree": "5c0cd7632fba8b9a10f8a9af4eaef143604e1f27",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "b9c75072c0856e9db54708ee473196b24785724b",
+      "expected_tree": "dd9b44e8ce2e6070cc2a64015d8e8d363f680124",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -940,6 +945,11 @@
           "path": "SwiftLM/0084-deepseek-v41-dsml.patch",
           "sha256": "4ea0a7dd3e26d8e735448f67e92d7de1a6449410449dcdcea312e2201f97b36d",
           "expected_tree": "b9c75072c0856e9db54708ee473196b24785724b"
+        },
+        {
+          "path": "SwiftLM/0085-glm5-next.patch",
+          "sha256": "97cddd694c35792e97783d59575ad57cd64ab7d5d0cd165b8b58f53d37ceb1fd",
+          "expected_tree": "dd9b44e8ce2e6070cc2a64015d8e8d363f680124"
         }
       ],
       "profiles": []

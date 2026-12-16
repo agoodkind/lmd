@@ -1,0 +1,71 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 62c91a9..3edaaac 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1472,6 +1472,9 @@ struct MLXServer: AsyncParsableCommand {
+         let indexedTextLimit: Int?
+         if let family = Self.indexedTextFamily(architecture.modelType) {
+             indexedTextLimit = try await container.perform { context -> Int in
++                if let model = context.model as? GLM5NextModel {
++                    return model.maxPositionEmbeddings
++                }
+                 if let model = context.model as? MiniMaxM3Model {
+                     return model.configuration.maxPositionEmbeddings
+                 }
+@@ -1599,7 +1602,7 @@ struct MLXServer: AsyncParsableCommand {
+             }
+             let draft = await draftContainer.extractDraftModel()
+             guard !(draft.model is DeepseekV4Model), !(draft.model is DeepseekV41Model),
+-                  !(draft.model is MiniMaxM3Model)
++                  !(draft.model is MiniMaxM3Model), !(draft.model is GLM5NextModel)
+             else {
+                 throw ValidationError("Use the indexed text model without speculative decoding.")
+             }
+@@ -1989,6 +1992,7 @@ struct MLXServer: AsyncParsableCommand {
+         switch type {
+         case "deepseek_v41", "deepseek_v41_text": "DeepSeek V4.1 Flash"
+         case "deepseek_v4": "DeepSeek V4 Flash"
++        case "glm5_next", "glm5_next_text": "GLM-5.3 Flash"
+         case "minimax_m3", "minimax_m3_vl": "MiniMax M3"
+         default: nil
+         }
+@@ -3941,7 +3945,9 @@ extension ChatCompletionRequest {
+
+ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextLength: Int? = nil) throws {
+     guard let bits else { return }
+-    if model == DeepseekV4Model.self || model == DeepseekV41Model.self || model == MiniMaxM3Model.self {
++    if model == DeepseekV4Model.self || model == DeepseekV41Model.self
++        || model == MiniMaxM3Model.self || model == GLM5NextModel.self
++    {
+         throw DecodingError.dataCorrupted(.init(
+             codingPath: [ChatCompletionRequest.CodingKeys.kvBits],
+             debugDescription: "The model manages its own indexed history. Omit kv_bits."))
+diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+index 37e271f..b7f7944 100644
+--- a/tests/SwiftLMTests/ChatToolForwardingTests.swift
++++ b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+@@ -406,6 +406,11 @@ final class ChatToolForwardingTests: XCTestCase {
+         try await checkIndexedTextLimit("deepseek_v4", vision: false)
+     }
+
++    func testGLM5NextHonorsTheTextWindowWithNativeCaches() async throws {
++        try await checkIndexedTextLimit("glm5_next", vision: true)
++        try await checkIndexedTextLimit("glm5_next_text", vision: false)
++    }
++
+     func testMiniMaxM3UsesTheTextWindowEvenWithVisionMetadata() async throws {
+         try await checkIndexedTextLimit("minimax_m3_vl", vision: true)
+         try await checkIndexedTextLimit("minimax_m3", vision: false)
+@@ -439,6 +444,12 @@ final class ChatToolForwardingTests: XCTestCase {
+         XCTAssertThrowsError(try validateKVCompression(4, model: DeepseekV4Model.self))
+     }
+
++    func testGLM5NextRejectsMediaDraftAndCacheOverrides() throws {
++        try checkIndexedTextOptions("glm5_next", vision: true)
++        try checkIndexedTextOptions("glm5_next_text", vision: false)
++        XCTAssertThrowsError(try validateKVCompression(4, model: GLM5NextModel.self))
++    }
++
+     func testMiniMaxM3RejectsMediaDraftAndCacheOverrides() throws {
+         try checkIndexedTextOptions("minimax_m3_vl", vision: true)
+         try checkIndexedTextOptions("minimax_m3", vision: false)

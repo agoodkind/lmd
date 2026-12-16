@@ -17,6 +17,8 @@ private let log = AppLogger.logger(category: "MiMoMemoryEstimate")
 extension ChatMemoryEstimate {
   enum ConvertedText: String {
     case deepSeek = "deepseek_v4"
+    case glm = "glm5_next"
+    case glmText = "glm5_next_text"
     case miMo = "mimo_v2"
     case miniMax = "minimax_m3"
     case miniMaxVL = "minimax_m3_vl"
@@ -24,7 +26,10 @@ extension ChatMemoryEstimate {
     case v41Text = "deepseek_v41_text"
 
     var isMiniMax: Bool { self == .miniMax || self == .miniMaxVL }
-    var usesIndexedText: Bool { self == .deepSeek || isMiniMax || self == .v41 || self == .v41Text }
+    var isGLM5Next: Bool { self == .glm || self == .glmText }
+    var usesIndexedText: Bool {
+      self == .deepSeek || isMiniMax || self == .v41 || self == .v41Text || isGLM5Next
+    }
   }
 
   static func isMiMoV2(_ data: Data) -> Bool { convertedText(data) == .miMo }

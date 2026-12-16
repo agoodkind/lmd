@@ -28,6 +28,10 @@ extension ChatMemoryEstimate {
       let directory = URL(fileURLWithPath: model.path, isDirectory: true)
       let sizes: [Int64]
       switch family {
+      case .glm, .glmText:
+        let storage = try glmStorage(in: directory, metadata: metadata)
+        sizes = storage.sizes
+        float32Weights = storage.floatWeights
       case .miMo:
         let (storage, _) = try MiMoV2Storage.inspect(
           directory: directory, configuration: metadata, streamExperts: false)
@@ -52,7 +56,9 @@ extension ChatMemoryEstimate {
         sizes = try deepSeekV41Sizes(directory, metadata: metadata)
       }
       let payload = try sizes.reduce(0) { try sum($0, $1) }
-      if family.isMiniMax || family == .v41 || family == .v41Text { weightBytes = payload }
+      if family.isMiniMax || family == .v41 || family == .v41Text || family.isGLM5Next {
+        weightBytes = payload
+      }
       let extra = try allocatorPadding(sizes, pageSize: Int64(getpagesize()))
       padding = max(0, try sum(payload, extra) - weightBytes)
     } else {

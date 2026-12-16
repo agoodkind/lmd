@@ -14,21 +14,6 @@ private let log = AppLogger.logger(category: "MiniMaxMemoryEstimate")
 
 extension ChatMemoryEstimate {
   struct MiniMaxM3: IndexedText {
-    private struct Text: Decodable {
-      let dtype: String?
-      let torchDtype: String?
-    }
-
-    private struct Precision: Decodable {
-      let dtype: String?
-      let torchDtype: String?
-      let textConfig: Text?
-
-      var activation: String? {
-        textConfig?.dtype ?? textConfig?.torchDtype ?? dtype ?? torchDtype
-      }
-    }
-
     private let config: MiniMaxM3Configuration
     private let sparse: Int64
     private let tile: Int64 = 64
@@ -47,16 +32,9 @@ extension ChatMemoryEstimate {
         config = try JSONDecoder().decode(MiniMaxM3Configuration.self, from: metadata)
         try config.validateModelConfiguration()
         sparse = Int64(config.sparseLayers.count { $0 })
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let precision = try decoder.decode(Precision.self, from: metadata).activation
-        uncertain = precision == nil
-        switch precision {
-        case "float16", "bfloat16", "half":
-          bytes = floatWeights ? Limits.floatBytes : Limits.halfBytes
-        case "float32", nil: bytes = Limits.floatBytes
-        default: throw EstimationError.invalid("Check the MiniMax M3 activation precision.")
-        }
+        let precision = try indexedPrecision(metadata, floatWeights: floatWeights)
+        bytes = precision.bytes
+        uncertain = precision.uncertain
       } catch {
         throw EstimationError.invalid("Check the MiniMax M3 text configuration. \(error)")
       }

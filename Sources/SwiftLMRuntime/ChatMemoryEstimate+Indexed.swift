@@ -25,10 +25,35 @@ extension ChatMemoryEstimate {
 
   static func indexedText(_ metadata: Data, floatWeights: Bool) throws -> (any IndexedText)? {
     switch convertedText(metadata) {
+    case .glm, .glmText: try GLM5Next(metadata, floatWeights: floatWeights)
     case .miniMax, .miniMaxVL: try MiniMaxM3(metadata, floatWeights: floatWeights)
     case .v41, .v41Text: try DeepSeekV41(metadata, floatWeights: floatWeights)
     case .deepSeek: try DeepSeekV4(metadata)
     case .miMo, nil: nil
+    }
+  }
+
+  static func indexedPrecision(_ metadata: Data, floatWeights: Bool) throws
+    -> (bytes: Int64, uncertain: Bool)
+  {
+    struct Precision: Decodable {
+      let dtype: String?
+      let torchDtype: String?
+    }
+    struct Envelope: Decodable {
+      let textConfig: Precision?
+    }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let root = try decoder.decode(Precision.self, from: metadata)
+    let text = try decoder.decode(Envelope.self, from: metadata).textConfig
+    let activation = text?.dtype ?? text?.torchDtype ?? root.dtype ?? root.torchDtype
+    switch activation {
+    case "float16", "bfloat16", "half":
+      return (floatWeights ? Limits.floatBytes : Limits.halfBytes, false)
+    case "float32": return (Limits.floatBytes, false)
+    case nil: return (Limits.floatBytes, true)
+    default: throw EstimationError.invalid("Check the text activation precision.")
     }
   }
 
