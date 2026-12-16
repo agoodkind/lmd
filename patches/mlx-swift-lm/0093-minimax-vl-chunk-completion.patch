@@ -1,0 +1,68 @@
+diff --git a/Libraries/MLXVLM/Models/MiniMaxM3VL.swift b/Libraries/MLXVLM/Models/MiniMaxM3VL.swift
+index 2ce93c0..b0480cc 100644
+--- a/Libraries/MLXVLM/Models/MiniMaxM3VL.swift
++++ b/Libraries/MLXVLM/Models/MiniMaxM3VL.swift
+@@ -182,7 +182,8 @@ public final class MiniMaxM3VL: Module, VLMModel, KVCacheDimensionProvider,
+         // MiniMax uses ordinary text positions for the merged visual tokens.
+         let processed = try prefill.forEachChunk(total: tokens.size) { range in
+             _ = languageModel.forward(embeddings: embeddings[0..., range, 0...], cache: cache)
+-            asyncEval(cache)
++            // Complete the writes before the next chunk allocates its cache pages.
++            try checkedEval(cache)
+         }
+         let logits = languageModel.forward(
+             embeddings: embeddings[0..., processed..., 0...], cache: cache)
+diff --git a/Tests/MLXLMTests/MiniMaxM3VLTests.swift b/Tests/MLXLMTests/MiniMaxM3VLTests.swift
+index fe16298..a39a909 100644
+--- a/Tests/MLXLMTests/MiniMaxM3VLTests.swift
++++ b/Tests/MLXLMTests/MiniMaxM3VLTests.swift
+@@ -3,12 +3,12 @@
+ import CoreImage
+ import CoreMedia
+ import Foundation
+-import MLX
+ import MLXLLM
+ import MLXLMCommon
+ import MLXNN
+ import XCTest
+
++@testable import MLX
+ @testable import MLXVLM
+
+ final class MiniMaxM3VLTests: XCTestCase {
+@@ -253,6 +253,35 @@ final class MiniMaxM3VLTests: XCTestCase {
+         }
+     }
+
++    func testMediaPrefillFinishesEachCacheWriteBeforeReportingProgress() async throws {
++        let processor = MiniMaxM3VLProcessor(
++            try JSONDecoder().decode(MiniMaxM3VLProcessorConfiguration.self, from: settings),
++            tokenizer: Markers())
++        let input = try await processor.prepare(input: mixedInput())
++        try Device.withDefaultDevice(.gpu) {
++            let target = try model()
++            // The synchronous prefill callback reads the cache on the calling thread.
++            final class Progress: @unchecked Sendable {
++                let cache: [KVCache]
++                var checked = 0
++
++                init(_ cache: [KVCache]) { self.cache = cache }
++
++                func observe(_ count: Int, total: Int) {
++                    guard count < total else { return }
++                    let buffers = cache.flatMap { $0.innerState() }.filter { $0.size > 0 }
++                    XCTAssertEqual(buffers.count, 5)
++                    XCTAssertTrue(buffers.allSatisfy { MLX.isEvaluated($0) })
++                    checked += 1
++                }
++            }
++            let progress = try Progress(target.newCache(parameters: nil))
++            let prefill = PrefillParameters(stepSize: 1) { progress.observe($0, total: $1) }
++            _ = try target.prepare(input, cache: progress.cache, state: nil, prefill: prefill)
++            XCTAssertEqual(progress.checked, input.text.tokens.size - 1)
++        }
++    }
++
+     func testInvalidGridMarkerCountsAndTokenizerFailBeforeCacheWrites() throws {
+         let target = try model()
+         let cache = try target.newCache(parameters: nil)
