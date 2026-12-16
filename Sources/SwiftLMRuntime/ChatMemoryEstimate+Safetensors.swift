@@ -9,7 +9,9 @@
 import Foundation
 
 extension ChatMemoryEstimate {
-  static func safetensorSizes(in directory: URL) throws -> [String: Int64] {
+  static func safetensorSizes(
+    in directory: URL, observe: ((String, String?) -> Void)? = nil
+  ) throws -> [String: Int64] {
     var sizes: [String: Int64] = [:]
     for file in try weightFiles(in: directory) {
       let shard = try safetensorHeader(file)
@@ -25,6 +27,7 @@ extension ChatMemoryEstimate {
           throw EstimationError.invalid("Invalid safetensors layout at \(name).")
         }
         sizes[name] = range.upperBound - cursor
+        observe?(name, fields[name]?.dtype)
         cursor = range.upperBound
       }
       guard cursor == shard.payloadBytes else {
@@ -36,18 +39,22 @@ extension ChatMemoryEstimate {
 
   private struct TensorSpan: Decodable {
     let range: Range<Int64>?
+    let dtype: String?
 
     enum CodingKeys: String, CodingKey {
       case offsets = "data_offsets"
+      case dtype
       case shape
     }
 
     init(from decoder: Decoder) throws {
       if decoder.codingPath.last?.stringValue == "__metadata__" {
         range = nil
+        dtype = nil
         return
       }
       let fields = try decoder.container(keyedBy: CodingKeys.self)
+      dtype = try fields.decodeIfPresent(String.self, forKey: .dtype)
       let offsets = try fields.decode([Int64].self, forKey: .offsets)
       let endpoints = 2
       guard offsets.count == endpoints, offsets[0] >= 0, offsets[1] >= offsets[0] else {

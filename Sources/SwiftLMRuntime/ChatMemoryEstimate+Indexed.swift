@@ -1,0 +1,100 @@
+//
+//  ChatMemoryEstimate+Indexed.swift
+//  SwiftLMRuntime
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import SwiftLMCore
+
+private let log = AppLogger.logger(category: "IndexedTextMemory")
+
+extension ChatMemoryEstimate {
+  protocol IndexedText {
+    var limit: Int { get }
+    var vocabulary: Int { get }
+    var bytes: Int64 { get }
+    var uncertain: Bool { get }
+
+    func cacheBytes(_ tokens: Int64, step: Int64) throws -> Int64
+    func workspace(tokens: Int64, rows: Int64) throws -> Int64
+  }
+
+  static func indexedText(_ metadata: Data, floatWeights: Bool) throws -> (any IndexedText)? {
+    switch convertedText(metadata) {
+    case .miniMax, .miniMaxVL: try MiniMaxM3(metadata, floatWeights: floatWeights)
+    case .deepSeek: try DeepSeekV4(metadata)
+    case .miMo, nil: nil
+    }
+  }
+
+  static func estimateIndexedText(
+    _ model: any IndexedText,
+    modelBytes: Int64,
+    context: Int?,
+    options: ChatLoadOptions?,
+    padding: Int64?
+  ) throws -> ChatMemoryEstimate {
+    let step = Int64(options?.prefillSize ?? Limits.defaultPrefill)
+    let slots = Int64(options?.parallel ?? 1)
+    let suspended = Int64(options?.suspendedSlots ?? 0)
+    let limit = model.limit
+    let length = min(context ?? limit, limit)
+    guard modelBytes > 0, (padding ?? 0) >= 0, length > 0, step > 0, slots > 0 else {
+      throw EstimationError.invalid("Check weight sizes, context and slot counts.")
+    }
+    try validateIndexedText(options)
+    let tokens = Int64(length)
+    let cache = try model.cacheBytes(tokens, step: step)
+    // Cache appends can retain the previous tensors until Metal finishes copying them.
+    let costs = try Costs(
+      cache: cache,
+      prefill: sum(cache, model.workspace(tokens: tokens, rows: min(tokens, step))),
+      decode: sum(cache, model.workspace(tokens: tokens, rows: 1)))
+    let buffers = try costs.reservation(slots: slots, suspended: suspended, draft: nil)
+    // A paused iterator retains its token IDs and the last vocabulary row.
+    let ids = try product(tokens, Int64(MemoryLayout<Int>.stride + MemoryLayout<Int32>.stride))
+    let logits = try product(Int64(model.vocabulary), Limits.floatBytes)
+    let retained = try product(suspended, sum(ids, logits))
+    let prefill = try sum(buffers.prefill, retained)
+    let decode = try sum(buffers.decode, retained)
+    let total = try sum(modelBytes, padding ?? 0, buffers.total, retained)
+    log.debug("indexed.estimated bytes=\(total, privacy: .public)")
+    return ChatMemoryEstimate(
+      modelBytes: modelBytes,
+      allocatorPaddingBytes: padding,
+      outputCastBytes: nil,
+      layerCastBytes: nil,
+      draftBytes: 0,
+      cacheBytes: buffers.target,
+      draftCacheBytes: 0,
+      promptSnapshotBytes: nil,
+      historySnapshotBytes: nil,
+      prefillBytes: prefill,
+      decodeBytes: decode,
+      totalBytes: total,
+      parallel: Int(slots),
+      contextLength: length,
+      kvBits: Int(model.bytes * Limits.bitsPerByte),
+      isLowerBound: model.uncertain)
+  }
+
+  private static func validateIndexedText(_ options: ChatLoadOptions?) throws {
+    guard let options else { return }
+    guard options.kvFormat == nil, options.kvBits == nil, !options.turboKV,
+      options.stateFormat != .bf16, options.recurrentSnapshot != .int8,
+      options.activeKVDiskMB == nil, (options.promptCacheDiskMB ?? 0) == 0,
+      (options.promptCacheEntries ?? 1) == 1
+    else {
+      throw EstimationError.invalid("Use native indexed caches without prompt snapshots.")
+    }
+    guard options.speculation == nil, options.draftModel == nil, !options.streamExperts,
+      options.cluster == nil, options.prefillBackend == nil || options.prefillBackend == .mlx
+    else {
+      throw EstimationError.invalid("Use ordinary MLX text decoding with indexed caches.")
+    }
+  }
+}

@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "ad963c45f99acf25726781247c289918e50240a3",
+        "expected_tree": "2f7fa5ab5e40ca0e8c2eed3018808d5f216df184",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "664a5476bc40eda6be540e0be36a068a09755963",
+      "expected_tree": "81603b08455c177614076e374065378a0f38f5d4",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -485,6 +485,11 @@
           "path": "mlx-swift-lm/0083-kv-cache-page-growth.patch",
           "sha256": "fa11d6b9ed1891cc25da37637002a1ff9b4f81a01df6cff8d05101ff59a954d2",
           "expected_tree": "664a5476bc40eda6be540e0be36a068a09755963"
+        },
+        {
+          "path": "mlx-swift-lm/0084-minimax-m3.patch",
+          "sha256": "2947c5a66769022e652ed5a00f3a025820caab6feec635097247b1ef4fc38869",
+          "expected_tree": "81603b08455c177614076e374065378a0f38f5d4"
         }
       ],
       "profiles": []
@@ -499,12 +504,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "4b7d740d7d54c000336e8b4951e51a85c475dcaa",
+        "expected_tree": "7cf35174406c2af86b8e505ae3c59728832471e5",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "9f7a36403aae79e07327b545ddb0df3b2b3c6dcc",
+      "expected_tree": "22c2cb9997c57a5c8493727bef6d80d50aa2580c",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -915,6 +920,11 @@
           "path": "SwiftLM/0082-deepseek-v4-flash.patch",
           "sha256": "33ef715d5984fec87f41b21833364a7f86bb0951b920d8899de02781d5432692",
           "expected_tree": "9f7a36403aae79e07327b545ddb0df3b2b3c6dcc"
+        },
+        {
+          "path": "SwiftLM/0083-minimax-m3.patch",
+          "sha256": "0d7b9f2c7ae84c71a2ad10bdff97939514700ff5348983159706a88166b11aa6",
+          "expected_tree": "22c2cb9997c57a5c8493727bef6d80d50aa2580c"
         }
       ],
       "profiles": []

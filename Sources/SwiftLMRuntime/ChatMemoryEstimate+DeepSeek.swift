@@ -6,18 +6,16 @@
 //  Copyright © 2026, all rights reserved.
 //
 
-import AppLogger
 import Foundation
 import MLXLLM
-import SwiftLMCore
-
-private let log = AppLogger.logger(category: "DeepSeekMemoryEstimate")
 
 extension ChatMemoryEstimate {
-  struct DeepSeekV4 {
+  struct DeepSeekV4: IndexedText {
     private let config: DeepseekV4Configuration
-    private let bytes: Int64
-    private let uncertain: Bool
+    let bytes: Int64
+    let uncertain: Bool
+    var limit: Int { config.maxPositionEmbeddings }
+    var vocabulary: Int { config.vocabulary }
     private let indexed: Int64 = 4
     private let tileRows: Int64 = 32
 
@@ -32,69 +30,6 @@ extension ChatMemoryEstimate {
         bytes = try uncertain ? Limits.floatBytes : model.elementBytes()
       } catch {
         throw EstimationError.invalid("Check the DeepSeek V4 Flash configuration. \(error)")
-      }
-    }
-
-    func estimate(
-      modelBytes: Int64, context: Int?, options: ChatLoadOptions?, padding: Int64?
-    ) throws -> ChatMemoryEstimate {
-      let step = Int64(options?.prefillSize ?? Limits.defaultPrefill)
-      let slots = Int64(options?.parallel ?? 1)
-      let suspended = Int64(options?.suspendedSlots ?? 0)
-      let limit = config.maxPositionEmbeddings
-      let length = min(context ?? limit, limit)
-      guard modelBytes > 0, (padding ?? 0) >= 0, length > 0, step > 0, slots > 0 else {
-        throw EstimationError.invalid("Check DeepSeek weight sizes, context and slot counts.")
-      }
-      try validate(options)
-      let tokens = Int64(length)
-      let cache = try cacheBytes(tokens)
-      // Cache appends can retain the previous tensors until Metal finishes copying them.
-      let costs = try Costs(
-        cache: cache,
-        prefill: sum(cache, workspace(tokens: tokens, rows: min(tokens, step))),
-        decode: sum(cache, workspace(tokens: tokens, rows: 1)))
-      let buffers = try costs.reservation(slots: slots, suspended: suspended, draft: nil)
-      // A paused iterator retains its token IDs and the last vocabulary row.
-      let ids = try product(tokens, Int64(MemoryLayout<Int>.stride + MemoryLayout<Int32>.stride))
-      let logits = try product(Int64(config.vocabulary), Limits.floatBytes)
-      let retained = try product(suspended, sum(ids, logits))
-      let prefill = try sum(buffers.prefill, retained)
-      let decode = try sum(buffers.decode, retained)
-      let total = try sum(modelBytes, padding ?? 0, buffers.total, retained)
-      log.debug("deepseek.estimated bytes=\(total, privacy: .public)")
-      return ChatMemoryEstimate(
-        modelBytes: modelBytes,
-        allocatorPaddingBytes: padding,
-        outputCastBytes: nil,
-        layerCastBytes: nil,
-        draftBytes: 0,
-        cacheBytes: buffers.target,
-        draftCacheBytes: 0,
-        promptSnapshotBytes: nil,
-        historySnapshotBytes: nil,
-        prefillBytes: prefill,
-        decodeBytes: decode,
-        totalBytes: total,
-        parallel: Int(slots),
-        contextLength: length,
-        kvBits: Int(bytes * Limits.bitsPerByte),
-        isLowerBound: uncertain)
-    }
-
-    private func validate(_ options: ChatLoadOptions?) throws {
-      guard let options else { return }
-      guard options.kvFormat == nil, options.kvBits == nil, !options.turboKV,
-        options.stateFormat != .bf16, options.recurrentSnapshot != .int8,
-        options.activeKVDiskMB == nil, (options.promptCacheDiskMB ?? 0) == 0,
-        (options.promptCacheEntries ?? 1) == 1
-      else {
-        throw EstimationError.invalid("Use native DeepSeek V4 caches without prompt snapshots.")
-      }
-      guard options.speculation == nil, options.draftModel == nil, !options.streamExperts,
-        options.cluster == nil, options.prefillBackend == nil || options.prefillBackend == .mlx
-      else {
-        throw EstimationError.invalid("Use ordinary MLX text decoding with DeepSeek V4.")
       }
     }
 
@@ -113,7 +48,7 @@ extension ChatMemoryEstimate {
       return try sum(completed, product(Limits.pair, sum(pending, previous)))
     }
 
-    private func cacheBytes(_ tokens: Int64) throws -> Int64 {
+    func cacheBytes(_ tokens: Int64, step _: Int64) throws -> Int64 {
       // All attention heads share one local tensor for both keys and values.
       let width = Int64(config.headDim)
       let local = try allocation(rows: min(tokens, Int64(config.window)), width: width)
@@ -128,7 +63,7 @@ extension ChatMemoryEstimate {
       return total
     }
 
-    private func workspace(tokens: Int64, rows: Int64) throws -> Int64 {
+    func workspace(tokens: Int64, rows: Int64) throws -> Int64 {
       let residual = try normalization(rows: rows)
       let experts = try feedForward(rows: rows)
       let logits = try product(rows, Int64(config.vocabulary), Limits.floatBytes)

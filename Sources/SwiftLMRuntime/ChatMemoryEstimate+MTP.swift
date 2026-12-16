@@ -29,14 +29,15 @@ extension ChatMemoryEstimate {
     vision: Bool = false,
     float32Weights: Bool = false
   ) throws -> ChatMemoryEstimate {
-    if let draftMetadata, convertedText(draftMetadata) == .deepSeek {
-      throw EstimationError.invalid("DeepSeek V4 cannot roll back draft cache entries.")
+    if let draftMetadata, convertedText(draftMetadata)?.usesIndexedText == true {
+      throw EstimationError.invalid("Use the indexed text model without speculative decoding.")
     }
-    if convertedText(metadata) == .deepSeek {
+    if let model = try indexedText(metadata, floatWeights: float32Weights) {
       guard gguf == nil, !vision, draftMetadata == nil, draftBytes == 0, kvBits == nil else {
-        throw EstimationError.invalid("Use converted DeepSeek V4 Flash text with native caches.")
+        throw EstimationError.invalid("Use the converted text decoder with native indexed caches.")
       }
-      return try DeepSeekV4(metadata).estimate(
+      return try estimateIndexedText(
+        model,
         modelBytes: modelBytes,
         context: contextLength ?? activeTokens,
         options: options,

@@ -20,6 +20,7 @@ extension ChatMemoryEstimate {
     guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
     let vision = try usesQwenVision(model.loaded(with: config.chat), metadata: metadata)
     var float32Weights = false
+    var weightBytes = model.sizeBytes
     let padding: Int64?
     if vision {
       padding = try visionWeightPadding(model: model)
@@ -32,21 +33,32 @@ extension ChatMemoryEstimate {
           directory: directory, configuration: metadata, streamExperts: false)
         float32Weights = storage.requiresFloat32
         sizes = storage.residentSizes
-      case .deepSeek:
-        sizes = try Array(safetensorSizes(in: directory).values)
-        guard !sizes.isEmpty else {
-          throw EstimationError.invalid("Provide the converted DeepSeek V4 weight shards.")
+      case .deepSeek, .miniMax, .miniMaxVL:
+        var tensors = try safetensorSizes(in: directory) { name, dtype in
+          if family.isMiniMax, dtype == "F32", MiniMaxM3.usesWeight(name),
+            !name.hasSuffix(".e_score_correction_bias")
+          {
+            float32Weights = true
+          }
         }
+        if family.isMiniMax {
+          tensors = tensors.filter { MiniMaxM3.usesWeight($0.key) }
+        }
+        guard !tensors.isEmpty else {
+          throw EstimationError.invalid("Provide the converted \(family.rawValue) weight shards.")
+        }
+        sizes = Array(tensors.values)
       }
       let payload = try sizes.reduce(0) { try sum($0, $1) }
+      if family.isMiniMax { weightBytes = payload }
       let extra = try allocatorPadding(sizes, pageSize: Int64(getpagesize()))
-      padding = max(0, try sum(payload, extra) - model.sizeBytes)
+      padding = max(0, try sum(payload, extra) - weightBytes)
     } else {
       padding = nil
     }
     return try estimate(
       metadata: metadata,
-      modelBytes: model.sizeBytes,
+      modelBytes: weightBytes,
       contextLength: config.contextLength,
       gguf: nil,
       options: config.chat,
