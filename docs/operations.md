@@ -124,7 +124,7 @@ On first use, LMD creates `reasoning.key` in the current account’s LMD Applica
 
 Set `priority` to `foreground`, `normal` or `background` on a Chat Completions, Completions, Messages or Responses request. The broker defaults to `normal`. When requests compete for a model slot, the broker selects the highest priority first. After ten seconds without progress, a waiting request gets foreground priority. The broker breaks ties by arrival time.
 
-Run `lmd load "$MODEL" --parallel 1 --preemption` to let a higher-priority request interrupt generation. SwiftLM can pause ordinary text generation between prompt chunks or output tokens. Batches can also pause between speculative verification rounds. Constrained decoding can pause between grammar decisions. SwiftLM retains the cache and sampling state for up to two suspended requests. The original deadline still applies. Progress resets the ten-second wait.
+Run `lmd load "$MODEL" --parallel 1 --preemption` to let a higher-priority request interrupt generation. SwiftLM can pause ordinary text generation between prompt chunks or output tokens. Qwen3.5 DFlash can pause between prompt chunks or verification rounds. Batched speculative requests can also pause between verification rounds. Constrained decoding can pause between grammar decisions. SwiftLM retains the cache and sampling state for up to two suspended requests. The original deadline still applies. Progress resets the ten-second wait.
 
 The broker reserves additional cache memory for suspended requests. Set `--context-length` if the checkpoint omits its context window. Omit preemption for Core ML prefill, TurboQuant and multi-token prediction (MTP).
 
@@ -177,7 +177,7 @@ For a fixed format, use `--mode mxfp4`, `--mode mxfp8` or `--mode nvfp4` and omi
 3. Run the same command without `--estimate-only` to load the model. Inspect the active settings in the TUI library.
 4. Run `lmd unload "$MODEL"` to release the model.
 
-For dense Qwen3.5 text, run `lmd load "$MODEL" --dflash`. LMD selects a local full-attention draft when exactly one matches the target and context. If several match, add `--draft-model "$DRAFT"` to choose one. Omit preemption and prompt cache options.
+For dense Qwen3.5 text, run `lmd load "$MODEL" --dflash`. LMD selects a local full-attention draft when exactly one matches the target and context. If several match, add `--draft-model "$DRAFT"` to choose one. Omit prompt cache options.
 
 For Qwen4 MoE text, add `--dflash2` to select the local Inco draft. Use `--draft-model` to select another compatible draft. Run `lmd search Qwen4 --draft` to find draft repositories.
 
