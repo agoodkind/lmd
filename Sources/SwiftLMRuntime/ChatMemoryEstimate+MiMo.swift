@@ -57,8 +57,10 @@ extension ChatMemoryEstimate {
     private let window: Int64
     private let experts: Int64
     private let dense: Bool
+    private let streaming: Bool
 
-    init(_ metadata: Data) throws {
+    init(_ metadata: Data, streaming: Bool = false) throws {
+      self.streaming = streaming
       let decoder = JSONDecoder()
       decoder.keyDecodingStrategy = .convertFromSnakeCase
       do {
@@ -93,6 +95,15 @@ extension ChatMemoryEstimate {
     }
 
     func validate(_ options: ChatLoadOptions?, context: Int?, kvBits: Int?) throws {
+      if streaming {
+        guard experts > 0, let options, options.streamExperts, options.supportsExpertStreaming,
+          options.kvBits == nil, options.cluster == nil, options.adapter == nil,
+          let context, let maximum = model.maxPositionEmbeddings, context <= maximum
+        else {
+          throw EstimationError.invalid(
+            "Choose a MiMo V2 expert checkpoint with native attention and a supported context.")
+        }
+      }
       guard options?.kvFormat == nil, options?.stateFormat != .bf16,
         options?.recurrentSnapshot != .int8, options?.activeKVDiskMB == nil,
         options?.usesDFlash != true, options?.prefillBackend != .specPrefill
@@ -153,6 +164,10 @@ extension ChatMemoryEstimate {
         cache: cache,
         prefill: sum(overlap, workspace(chunk, temporary)),
         decode: sum(cache, workspace(1, retained)))
+      if streaming {
+        let output = try expertOutputBytes(tokens: chunk, width: model.hiddenSize)
+        costs.prefill = try sum(costs.prefill, output)
+      }
       if promptCaching, !affine, tokens > 1 {
         let saved = try sum(
           full.cache(rows: tokens - 1, bytes: bytes), sliding.cache(rows: localRows, bytes: bytes))
@@ -171,6 +186,12 @@ extension ChatMemoryEstimate {
       else { return ordinary }
       let routes = try product(length, active)
       let scores = try product(length, experts, Limits.floatBytes, Limits.pair)
+      // The streaming reservation already covers one chunk of routed projections. The
+      // router still selects experts for the whole step and retains their IDs and scores.
+      if streaming {
+        let selected = try product(routes, Limits.floatBytes, Limits.pair)
+        return try max(ordinary, sum(scores, selected))
+      }
       let activations = try product(routes, inner, activationCount, bytes)
       // Sorted expert dispatch gathers the inputs and restores row order after the down projection.
       let grouped = try product(routes, model.hiddenSize, bytes)

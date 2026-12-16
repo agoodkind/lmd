@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "f259866480fe6ad2dcbced6052ecbcdc954bd89d",
+        "expected_tree": "54cc3088f94667a7d3598e51d871ea3f970626bb",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "4597b26aa37011b0977955a68a13beeb9ecd0511",
+      "expected_tree": "baffdb102495a5b80f30709a6e930912b68aa2df",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -440,6 +440,11 @@
           "path": "mlx-swift-lm/0076-mimo-v2-text.patch",
           "sha256": "f6b6afd240407c7eed2b38bc89de08a63f8e9358b598a45ec7209f801a2e8ba1",
           "expected_tree": "4597b26aa37011b0977955a68a13beeb9ecd0511"
+        },
+        {
+          "path": "mlx-swift-lm/0077-mimo-expert-streaming.patch",
+          "sha256": "631a9e96ccaf6806e38dfd0e372949745861e738c1eef7ecfe37175500e8ca44",
+          "expected_tree": "baffdb102495a5b80f30709a6e930912b68aa2df"
         }
       ],
       "profiles": []
@@ -454,12 +459,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "2abb3cc95ec4f8a55ecd78848420bc050cf6b6fb",
+        "expected_tree": "ddd68d6b10b2ab95d77f45a86ac67c9c2468e144",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "2d4c100ebb8b276c71a4a5bc03c09e18929f9287",
+      "expected_tree": "ef021f40e595c5bff93a9e2166d65667b04e1915",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -850,6 +855,11 @@
           "path": "SwiftLM/0078-qwen35-dflash2.patch",
           "sha256": "2fa6872c74e63bbb2887d5359bb710210edc558615daca3f38afed3a024bfbdb",
           "expected_tree": "2d4c100ebb8b276c71a4a5bc03c09e18929f9287"
+        },
+        {
+          "path": "SwiftLM/0079-mimo-expert-streaming.patch",
+          "sha256": "5ad5f50faea7056565fe6bc65df8b8a02065732c08f9debb795f593606c0f073",
+          "expected_tree": "ef021f40e595c5bff93a9e2166d65667b04e1915"
         }
       ],
       "profiles": []

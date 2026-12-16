@@ -426,17 +426,6 @@ func canLoadModel(
   )
 }
 
-private func streamedMemoryEstimate(
-  _ target: ModelDescriptor, metadata: Data, contextLength: Int?, options: ChatLoadOptions
-) throws -> ChatMemoryEstimate {
-  let directory = URL(fileURLWithPath: target.path, isDirectory: true)
-  return try ChatMemoryEstimate.estimateStreaming(
-    metadata: metadata, modelBytes: target.sizeBytes, contextLength: contextLength, options: options
-  ) {
-    try ChatMemoryEstimate.ExpertStorage(Qwen4ExpertStreaming.inspect(directory: directory))
-  }
-}
-
 private func validatePrefillBundle(_ descriptor: ModelDescriptor, config: ModelLoadConfig) throws {
   if let bundle = config.chat?.coreMLBundle(for: descriptor.path) {
     var directory: ObjCBool = false
@@ -475,8 +464,8 @@ private func chatMemoryEstimate(
       )
     }
     if let options = config.chat, options.streamExperts {
-      return try streamedMemoryEstimate(
-        descriptor,
+      return try ChatMemoryEstimate.estimateStreaming(
+        model: descriptor,
         metadata: metadata(descriptor.path),
         contextLength: config.contextLength,
         options: options)
