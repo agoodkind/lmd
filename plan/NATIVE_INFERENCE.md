@@ -544,6 +544,25 @@ All 2,849 requests matched their uninterrupted reference token IDs and usage. Th
 
 Foreground requests that started and finished during contention had a median latency of 1,302 ms and a 95th percentile of 1,370 ms. Normal and background requests each finished after foreground submissions stopped.
 
+### Sustained DFlash contention
+
+All four clients generated tokens in every minute of a 30-minute run at `421271a`. Both lower priorities finished after the two foreground clients stopped submitting requests. All 440 replies matched the UTF-8 text, token counts, proposals, acceptances and verification cycles of their uninterrupted references. The last four requests finished within another 22.52 seconds.
+
+LMD Debug ran SwiftLM Release on an M5 Max with 128 GiB of memory. The isolated `Interactive` broker ran the Qwen3.5 0.8B Q4_K_M text model and Moonlight556 draft with one generation slot, preemption, a 4,608-token context and 512-token prompt chunks. Each client requested a story at temperature 0.85, top-p 0.9, top-k 20 and seed 37. Every request used a fresh cache salt, disabled thinking and suppressed end tokens.
+
+The interval began with the first foreground text event. Each client submitted another request after each completion until the interval ended. Token counts and gaps use generation progress events inside the interval. Gaps include both edges of the interval and time between requests from the same client.
+
+| Client | Prompt tokens | Requested output | Replies finished in 30 minutes | Tokens in 30 minutes | Tokens per minute | Longest gap (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Background | 4,096 | 512 | 0 | 206 | 5 to 8 | 10.48 |
+| Normal | 4,095 | 512 | 0 | 207 | 5 to 9 | 10.56 |
+| Foreground 1 | 4,095 | 128 | 218 | 27,903 | 721 to 1,152 | 9.77 |
+| Foreground 2 | 4,095 | 128 | 218 | 27,904 | 709 to 1,126 | 13.87 |
+
+Aggregate throughput was 31.23 output tokens per second. The 435 foreground requests that started and finished inside the interval had a median latency of 7.971 seconds and a 95th percentile of 10.357 seconds. The MLX allocator peaked at 3,690,581,940 bytes against a reservation of 4,264,411,738 bytes.
+
+The Swift client sampled the shared Mac once per second. Median system power was 82.8 W. The highest mean across seven GPU temperature sensors was 93.1 °C. macOS reported nominal thermal state for 42 samples and fair for 1,758. One-minute system load had a median of 15.7 and a 95th percentile of 66.2. These readings include all processes.
+
 ### Suspension during ordinary text decoding
 
 A request for token log probabilities bypasses continuous batching. With one generation slot at `43d253e`, the background request finished before the foreground request could emit text. At `7a65fc3`, an ordinary text generator checks its permit before requesting the next token. While the generator waits, a higher-priority request can use the model. Cancellation ends the wait and the server waits for the generator to finish before releasing the slot.
@@ -729,9 +748,9 @@ The Swift factories select implementations by model type. A registration establi
 
 | Area | Next verification or change |
 | --- | --- |
-| Decoding | Measure sustained throughput under contention and compare longer sampled replies. |
+| Decoding | Compare longer sampled replies across model families. |
 | Storage | Compare more prompts across cache formats. Measure sustained disk use after eviction and under memory pressure. |
-| Scheduling | Both launchd templates use `Interactive` at `7b3d90c`. Verify sustained contention with trained models and longer prompts. |
+| Scheduling | Verify the queue deadline when new lower-priority requests arrive after both suspension slots fill. |
 | Media | Verify overlapping speakers and sustained cancellation. |
 | Acceleration | Measure power and memory in separate processes and compare M5 kernels with the upstream Metal implementation. |
 | Distributed inference | Measure sustained hybrid batches with larger context windows and uneven budgets. |
