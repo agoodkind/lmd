@@ -13,6 +13,26 @@ import SwiftLMCore
 private let log = AppLogger.logger(category: "IndexedTextMemory")
 
 extension ChatMemoryEstimate {
+  protocol IndexedMedia {
+    func workspace(tokens: Int64, video: Bool) throws -> Int64
+    func pixelBytes(tokens: Int64) throws -> Int64
+  }
+
+  static func defaultIndexedVideo(_ model: ModelDescriptor) throws -> Self? {
+    guard model.capabilities.video, !model.path.lowercased().hasSuffix(".gguf") else { return nil }
+    let path = URL(fileURLWithPath: model.path).appendingPathComponent("config.json")
+    guard FileManager.default.isReadableFile(atPath: path.path) else { return nil }
+    let data = try Data(contentsOf: path)
+    switch convertedText(data) {
+    case .glm:
+      return try estimateGLMVision(model: model, config: .default, metadata: data, video: true)
+    case .miniMaxVL:
+      return try estimateMiniMaxVision(model: model, config: .default, metadata: data, video: true)
+    default:
+      return nil
+    }
+  }
+
   protocol IndexedText {
     var limit: Int { get }
     var vocabulary: Int { get }
@@ -63,7 +83,7 @@ extension ChatMemoryEstimate {
     context: Int?,
     options: ChatLoadOptions?,
     padding: Int64?,
-    media: MiniMaxVision? = nil,
+    media: (any IndexedMedia)? = nil,
     video: Bool = false
   ) throws -> ChatMemoryEstimate {
     let step = Int64(options?.prefillSize ?? Limits.defaultPrefill)

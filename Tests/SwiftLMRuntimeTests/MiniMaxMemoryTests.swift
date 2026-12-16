@@ -324,7 +324,7 @@ extension MiniMaxMemoryTests {
     expect(image.decodeBytes - text.decodeBytes) == 6_144
     let parallel = try estimate(false, 2)
     expect(parallel.totalBytes - image.modelBytes) == 2 * (image.totalBytes - image.modelBytes)
-    let automatic = try XCTUnwrap(ChatMemoryEstimate.defaultMiniMaxVideo(model))
+    let automatic = try XCTUnwrap(ChatMemoryEstimate.defaultIndexedVideo(model))
     expect(automatic.contextLength) == 512
     expect(automatic.prefillBytes) > video.prefillBytes
     try writeVisionShard(root, wrongShape: true)

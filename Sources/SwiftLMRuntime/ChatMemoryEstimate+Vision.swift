@@ -19,6 +19,9 @@ extension ChatMemoryEstimate {
   ) throws -> Self {
     guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
     let selected = model.loaded(with: config.chat)
+    if selected.capabilities.vision, convertedText(metadata) == .glm {
+      return try estimateGLMVision(model: model, config: config, metadata: metadata, video: false)
+    }
     if selected.capabilities.vision, convertedText(metadata) == .miniMaxVL {
       return try estimateMiniMaxVision(
         model: model, config: config, metadata: metadata, video: false)

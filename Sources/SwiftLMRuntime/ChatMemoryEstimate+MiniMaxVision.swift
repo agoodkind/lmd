@@ -11,15 +11,6 @@ import MLXVLM
 import SwiftLMCore
 
 extension ChatMemoryEstimate {
-  static func defaultMiniMaxVideo(_ model: ModelDescriptor) throws -> Self? {
-    guard model.capabilities.video, !model.path.lowercased().hasSuffix(".gguf") else { return nil }
-    let path = URL(fileURLWithPath: model.path).appendingPathComponent("config.json")
-    guard FileManager.default.isReadableFile(atPath: path.path) else { return nil }
-    let data = try Data(contentsOf: path)
-    guard convertedText(data) == .miniMaxVL else { return nil }
-    return try estimateMiniMaxVision(model: model, config: .default, metadata: data, video: true)
-  }
-
   static func estimateMiniMaxVision(
     model: ModelDescriptor, config: ModelLoadConfig, metadata: Data, video: Bool
   ) throws -> Self {
@@ -39,7 +30,7 @@ extension ChatMemoryEstimate {
     )
   }
 
-  struct MiniMaxVision {
+  struct MiniMaxVision: IndexedMedia {
     private struct Video: Decodable { let fps: Double? }
     private struct Rate: Decodable { let videoProcessor: Video }
 

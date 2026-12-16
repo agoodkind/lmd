@@ -211,10 +211,11 @@ public actor MLXVLMVideoBackend {
     let emitText: (String) -> Void = { emit(.chunk($0)) }
     let promptTokenCount = input.text.tokens.size
     var parameters = settings.parameters
+    let contextLimit =
+      (context.model as? GLM5NextVision)?.maxPositionEmbeddings
+      ?? (context.model as? MiniMaxM3VL)?.configuration.text.maxPositionEmbeddings
     let maximum = try VideoGenerationSettings.completionLimit(
-      requested: request.maxTokens,
-      prompt: promptTokenCount,
-      context: (context.model as? MiniMaxM3VL)?.configuration.text.maxPositionEmbeddings)
+      requested: request.maxTokens, prompt: promptTokenCount, context: contextLimit)
     parameters.maxTokens = maximum
     var iterator = try TokenIterator(
       input: input, model: context.model, parameters: parameters)
@@ -280,7 +281,7 @@ struct VideoGenerationSettings {
   static func completionLimit(requested: Int, prompt: Int, context: Int?) throws -> Int {
     guard let context else { return requested }
     guard prompt < context else {
-      throw VLMError.processing("The video prompt fills the MiniMax M3 context.")
+      throw VLMError.processing("Shorten the video prompt to leave room for a reply.")
     }
     return min(requested, context - prompt)
   }

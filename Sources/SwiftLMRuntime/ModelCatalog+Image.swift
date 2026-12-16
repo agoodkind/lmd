@@ -18,7 +18,7 @@ private let log = AppLogger.logger(category: "ImageCapabilities")
 
 extension ModelCatalog {
   static let imageFamilies: Set<String> = VisionMetadata.families.union([
-    "glm4v", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2", "minimax_m3_vl",
+    "glm4v", "glm5_next", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2", "minimax_m3_vl",
   ])
 
   static func imageCapabilities(
@@ -28,6 +28,9 @@ extension ModelCatalog {
     decoder.allowsJSON5 = true
     // MLXVLM prefers the preprocessor file even when both files declare a processor.
     let directory = URL(fileURLWithPath: modelDir)
+    if family == "glm5_next" {
+      return try glmCapabilities(model: model, directory: directory, files: fileManager)
+    }
     if family == "minimax_m3_vl" {
       return try miniMaxCapabilities(model: model, directory: directory, files: fileManager)
     }
@@ -83,6 +86,22 @@ extension ModelCatalog {
     return ModelCapabilities(text: true, vision: true, video: false)
   }
 
+  private static func glmCapabilities(
+    model: Data, directory: URL, files: FileManager
+  ) throws -> ModelCapabilities {
+    let media = try ChatMemoryEstimate.GLMVision(metadata: model, directory: directory)
+    guard
+      try imageMarkersMatch(
+        media.config.markers,
+        directory: directory,
+        files: files,
+        requireAll: true,
+        ordinary: ["<|image|>", "<|video|>"])
+    else { return .textOnly }
+    let fps = media.videoSettings?.fps
+    return ModelCapabilities(vision: true, video: fps != nil, videoSamplingFPS: fps)
+  }
+
   private static func miniMaxCapabilities(
     model: Data, directory: URL, files: FileManager
   ) throws -> ModelCapabilities {
@@ -106,7 +125,8 @@ extension ModelCatalog {
     files: FileManager,
     requireAll: Bool = false,
     boundaries: Set<String> = [],
-    vocabulary: Int = .max
+    vocabulary: Int = .max,
+    ordinary: Set<String> = []
   ) throws -> Bool {
     struct Metadata: Decodable {
       struct Token: Decodable {
@@ -140,7 +160,10 @@ extension ModelCatalog {
       if let expected = markers[token.content] {
         guard id == expected else { return false }
         if requireAll {
-          guard token.special == nil || token.special == .bool(true) else { return false }
+          let regular = ordinary.contains(token.content) && token.special == .bool(false)
+          let special = token.special == nil || token.special == .bool(true)
+          guard special || regular else { return false }
+          if !ordinary.isEmpty, let explicit = token.id, explicit != id { return false }
           found.insert(token.content)
         }
         return true

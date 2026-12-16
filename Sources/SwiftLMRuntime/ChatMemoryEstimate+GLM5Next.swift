@@ -149,14 +149,18 @@ extension ChatMemoryEstimate {
     }
   }
 
-  static func glmStorage(in directory: URL, metadata: Data) throws
-    -> (sizes: [Int64], floatWeights: Bool)
-  {
+  static func glmStorage(
+    in directory: URL,
+    metadata: Data,
+    validate: ((String, String?, [Int]?, Int64) throws -> Void)? = nil
+  ) throws -> (sizes: [Int64], floatWeights: Bool) {
     let model = try JSONDecoder().decode(GLM5NextConfiguration.self, from: metadata)
     try model.validateModelConfiguration()
     let config = model.text
     var types: [String: String] = [:]
-    let tensors = try safetensorSizes(in: directory) { name, dtype in types[name] = dtype }
+    let tensors = try safetensorSizes(in: directory, validate: validate) { name, dtype in
+      types[name] = dtype
+    }
     let excluded = [
       "visual.", "model.visual.", "vision_tower.", "vision_model.", "mtp.", "model.mtp.",
       "model.language_model.layers.\(config.layers).", "model.layers.\(config.layers).",
