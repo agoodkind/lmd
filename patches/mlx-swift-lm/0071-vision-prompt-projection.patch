@@ -1,0 +1,356 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 8ce33e1..d953f99 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -1460,22 +1460,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+     /// Select the rows needed for the final prompt prediction after a caller captures hidden states.
+     /// Verification needs every row and must use the full sequence.
+     public func promptProjectionInput(_ hidden: MLXArray) -> MLXArray {
+-        let projection: Module = lmHead ?? model.embedTokens
+-        guard type(of: projection) == Linear.self || type(of: projection) == Embedding.self else {
+-            return quantizedVocabularyProjectionInput(hidden, projection: projection)
+-        }
+-        let rows = hidden.dim(1)
+-        // Keep wide vocabulary matrices on the ordinary GEMM path. A single output row
+-        // selects GEMV, and Metal uses a different reduction for thin half-precision inputs.
+-        guard hidden.dim(0) == 1, vocabularySize > max(rows, hidden.dim(-1)) else {
+-            return hidden
+-        }
+-        let tile = 128
+-        let thinLimit = 64
+-        let largeMatrixRows = ((1 << 20) + vocabularySize - 1) / vocabularySize
+-        let minimum = max(thinLimit + 1, rows >= largeMatrixRows ? largeMatrixRows : 0)
+-        let start = (rows - minimum) / tile * tile
+-        return start > 0 ? hidden[0..., start..., 0...] : hidden
++        promptVocabularyProjectionInput(
++            hidden, projection: lmHead ?? model.embedTokens, vocabularySize: vocabularySize)
+     }
+
+     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+index 08ae10c..c689335 100644
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -1539,6 +1539,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+             (input, prefill) = try prefillToCheckpoints(
+                 input, at: checkpointPositions, prefill: prefill)
+         }
++        prefill.promptTailOnly = true
+         let result = try model.prepare(input, cache: cache, state: state, prefill: prefill)
+         if prefill.deferredTextChunks?.withLock({ $0 != nil }) == true { return }
+         try finishPreparation(input: input, result: result, prefill: prefill)
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 3e007a7..d309faf 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -403,8 +403,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         // prompt token, so their `prepare` call receives the emit flag. Other
+         // drafters are primed by the explicit one-token follow-up below.
+
+-        let incomingPrefillState: LMOutput.State? =
++        var incomingPrefillState: LMOutput.State? =
+             needsFullPromptHidden ? prefillState : persistentState
++        // Vision targets project the prompt inside prepare, before the iterator sees logits.
++        if needsFullPromptHidden, mainModel is any MTPPromptProjectionModel {
++            incomingPrefillState?[mtpPromptProjectionKey] = true
++        }
+         switch try mainModel.prepare(
+             input, cache: mainCache, state: incomingPrefillState, prefill: prefill)
+         {
+@@ -1274,6 +1278,7 @@ extension MTPDrafterState {
+ private func persistentTargetState(from state: LMOutput.State?) -> LMOutput.State? {
+     guard var state else { return nil }
+     state[mtpEmitFlagKey] = nil
++    state[mtpPromptProjectionKey] = nil
+     state[mtpCacheCheckpointIndexKey] = nil
+     state[mtpLastHiddenStatesKey] = nil
+     state[mtpSharedKVStatesKey] = nil
+diff --git a/Libraries/MLXLMCommon/PrefillParameters.swift b/Libraries/MLXLMCommon/PrefillParameters.swift
+index 8cd2420..9b7c7ea 100644
+--- a/Libraries/MLXLMCommon/PrefillParameters.swift
++++ b/Libraries/MLXLMCommon/PrefillParameters.swift
+@@ -56,6 +56,9 @@ public struct PrefillParameters: Sendable {
+     /// that writes all of its input or none of it, and checks cancellation itself.
+     package var checksCancellation = true
+
++    // TokenIterator samples just the final prompt row. Direct callers can need every row.
++    package var promptTailOnly = false
++
+     // Only the default text path supplies a schedule. Custom models finish their own preparation.
+     package var deferredTextChunks: OSAllocatedUnfairLock<Chunks?>?
+
+diff --git a/Libraries/MLXLMCommon/QuantizedVocabularyProjection.swift b/Libraries/MLXLMCommon/QuantizedVocabularyProjection.swift
+index 33fcfd0..aa0b75f 100644
+--- a/Libraries/MLXLMCommon/QuantizedVocabularyProjection.swift
++++ b/Libraries/MLXLMCommon/QuantizedVocabularyProjection.swift
+@@ -48,6 +48,27 @@ package func quantizedVocabularyProjectionInput(_ hidden: MLXArray, projection:
+     return start > 0 ? hidden[0..., start..., 0...] : hidden
+ }
+
++/// Keep the final matrix tiles for prompt sampling. Verification needs every row.
++package func promptVocabularyProjectionInput(
++    _ hidden: MLXArray, projection: Module, vocabularySize: Int
++) -> MLXArray {
++    guard type(of: projection) == Linear.self || type(of: projection) == Embedding.self else {
++        return quantizedVocabularyProjectionInput(hidden, projection: projection)
++    }
++    let rows = hidden.dim(1)
++    // Keep wide vocabulary matrices on the ordinary GEMM path. A single output row
++    // selects GEMV, and Metal uses a different reduction for thin half-precision inputs.
++    guard hidden.dim(0) == 1, vocabularySize > max(rows, hidden.dim(-1)) else {
++        return hidden
++    }
++    let tile = 128
++    let thinLimit = 64
++    let largeMatrixRows = ((1 << 20) + vocabularySize - 1) / vocabularySize
++    let minimum = max(thinLimit + 1, rows >= largeMatrixRows ? largeMatrixRows : 0)
++    let start = (rows - minimum) / tile * tile
++    return start > 0 ? hidden[0..., start..., 0...] : hidden
++}
++
+ /// Project the rows the next token needs through a separate head or the tied input embedding.
+ package func nextTokenVocabularyProjection(
+     _ hidden: MLXArray, head: Linear?, embedding: Embedding
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 9430ea8..d38f690 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -1236,6 +1236,7 @@ public enum Qwen35Language {
+             positionIds: MLXArray? = nil,
+             applyFinalNorm: Bool = true,
+             checkpointAfter: Int? = nil,
++            commitPromptHistory: Bool = false,
+             useCompiledDecode: Bool = true
+         ) -> MLXArray {
+             if useCompiledDecode, type(of: self) == Model.self, !training,
+@@ -1313,6 +1314,11 @@ public enum Qwen35Language {
+                         positionIds: positionIds,
+                         checkpointAfter: checkpointAfter)
+                 }
++                // Evaluate each short convolution history before the next layer so its
++                // pending slice can release the full prompt input.
++                if commitPromptHistory, let history = (cacheArray?[index] as? MambaCache)?[0] {
++                    hiddenStates = MLX.depends(input: hiddenStates, dependencies: [history])
++                }
+             }
+
+             return applyFinalNorm ? norm(hiddenStates) : hiddenStates
+@@ -1478,7 +1484,8 @@ public enum Qwen35Language {
+             pixelValues: MLXArray? = nil,
+             imageGridTHW: [THW]? = nil,
+             videoGridTHW: [THW]? = nil,
+-            lastTokenOnly: Bool = false
++            lastTokenOnly: Bool = false,
++            promptTailOnly: Bool = false
+         ) -> LMOutput {
+             var state = state ?? .init()
+
+@@ -1543,21 +1550,36 @@ public enum Qwen35Language {
+             }
+
+             let emitDrafterState = state[mtpEmitFlagKey] ?? false
+-            let preNormHidden = model(
+-                inputs,
+-                inputsEmbeds: inputsEmbeds,
+-                cache: cache,
+-                positionIds: positionIds,
+-                applyFinalNorm: !emitDrafterState,
+-                checkpointAfter: state[mtpCacheCheckpointIndexKey]
+-            )
++            let projectPrompt =
++                emitDrafterState
++                ? lastTokenOnly && state[mtpPromptProjectionKey] == true
++                : promptTailOnly
++            state[mtpPromptProjectionKey] = nil
++            let preNormHidden: MLXArray
++            if projectPrompt {
++                preNormHidden = model.forward(
++                    inputs, inputsEmbeds: inputsEmbeds, cache: cache, positionIds: positionIds,
++                    applyFinalNorm: !emitDrafterState,
++                    checkpointAfter: state[mtpCacheCheckpointIndexKey],
++                    commitPromptHistory: true)
++            } else {
++                preNormHidden = model(
++                    inputs, inputsEmbeds: inputsEmbeds, cache: cache, positionIds: positionIds,
++                    applyFinalNorm: !emitDrafterState,
++                    checkpointAfter: state[mtpCacheCheckpointIndexKey])
++            }
+             let hiddenStates = emitDrafterState ? model.norm(preNormHidden) : preNormHidden
+
+             let projection: Module = lmHead ?? model.embedTokens
+-            var out =
+-                lastTokenOnly && !emitDrafterState
+-                ? quantizedVocabularyProjectionInput(hiddenStates, projection: projection)
+-                : hiddenStates
++            var out: MLXArray
++            if projectPrompt {
++                out = promptVocabularyProjectionInput(
++                    hiddenStates, projection: projection, vocabularySize: textConfig.vocabularySize)
++            } else if lastTokenOnly && !emitDrafterState {
++                out = quantizedVocabularyProjectionInput(hiddenStates, projection: projection)
++            } else {
++                out = hiddenStates
++            }
+             if let lmHead {
+                 out = lmHead(out)
+             } else {
+@@ -1838,7 +1860,8 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+                 pixelValues: pixelValues,
+                 imageGridTHW: imageFrames,
+                 videoGridTHW: videoFrames,
+-                lastTokenOnly: true
++                lastTokenOnly: true,
++                promptTailOnly: prefill.promptTailOnly
+             )
+         }
+
+@@ -1935,7 +1958,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+                 // anchor and restarts positions at zero.
+                 pixelValues: nil,
+                 imageGridTHW: nil,
+-                videoGridTHW: nil
++                videoGridTHW: nil,
++                lastTokenOnly: state?[mtpPromptProjectionKey] == true,
++                promptTailOnly: prefill.promptTailOnly
+             )
+             if emitDrafterState, let hidden = output.state?[mtpLastHiddenStatesKey] {
+                 emittedHiddenStates.append(hidden)
+@@ -2095,6 +2120,8 @@ extension Qwen35: ModelComponentsProviding {
+     public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
+ }
+
++extension Qwen35: MTPPromptProjectionModel {}
++
+ extension Qwen35: SpeculativeCacheRewindModel {
+     public var maximumNativeTargetCacheRewind: Int { 1 }
+ }
+diff --git a/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift b/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift
+index 015633b..a1de239 100644
+--- a/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift
++++ b/Tests/MLXLMTests/Qwen35PrefillLogitsTests.swift
+@@ -10,18 +10,18 @@ import XCTest
+ @testable import MLXVLM
+
+ final class Qwen35PrefillLogitsTests: XCTestCase {
+-    private func configuration(tied: Bool = false, moe: Bool = false) -> Data {
++    private func configuration(tied: Bool = false, moe: Bool = false, vocabulary: Int = 512) -> Data {
+         Data(
+             """
+             {
+-                "model_type": "qwen3_5", "vocab_size": 512,
++                "model_type": "qwen3_5", "vocab_size": \(vocabulary),
+                 "image_token_id": 500, "video_token_id": 501,
+                 "vision_start_token_id": 502, "vision_end_token_id": 503,
+                 "text_config": {
+                     "model_type": "qwen3_5_text", "hidden_size": 64,
+                     "num_hidden_layers": 2, "intermediate_size": 128,
+                     "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
+-                    "vocab_size": 512, "full_attention_interval": 2,
++                    "vocab_size": \(vocabulary), "full_attention_interval": 2,
+                     "tie_word_embeddings": \(tied), "linear_num_value_heads": 2,
+                     "linear_num_key_heads": 1, "linear_key_head_dim": 32,
+                     "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+@@ -214,6 +214,103 @@ final class Qwen35PrefillLogitsTests: XCTestCase {
+         XCTAssertNil(iterator.passthroughReason)
+     }
+
++    private final class VisionTarget: MLXVLM.Qwen35 {
++        var prompt: LMOutput?
++        var verificationShape: [Int]?
++
++        override func prepare(
++            _ input: LMInput, cache: [any KVCache], state: LMOutput.State?,
++            prefill: PrefillParameters
++        ) throws -> PrepareResult {
++            let result = try super.prepare(input, cache: cache, state: state, prefill: prefill)
++            if case .logits(let output) = result { prompt = output }
++            return result
++        }
++
++        override func callAsFunction(
++            _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?
++        ) -> LMOutput {
++            let output = super.callAsFunction(input, cache: cache, state: state)
++            if input.tokens.dim(-1) > 1 { verificationShape = output.logits.shape }
++            return output
++        }
++    }
++
++    private func visionPrompt(_ count: Int) -> LMInput {
++        let fixtures = ContinuationAssertions(imageTokenId: 500, visionStartTokenId: 502)
++        let markers = fixtures.imageRun()
++        let suffix = fixtures.textTokens(count - markers.dim(1))
++        return LMInput(
++            text: .init(tokens: concatenated([markers, suffix], axis: 1)), image: fixtures.image())
++    }
++
++    func testVisionTokenIteratorProjectsDenseAndTiedPromptTails() throws {
++        for (tied, count, rows) in [(false, 509, 125), (true, 385, 129)] {
++            let config = try JSONDecoder().decode(
++                MLXVLM.Qwen35Configuration.self, from: configuration(tied: tied, vocabulary: 1024))
++            let (target, input) = withRandomState(MLXRandom.RandomState(seed: 53)) {
++                (VisionTarget(config), visionPrompt(count))
++            }
++            target.languageModel.lmHead?.apply { $0.asType(.float16) }
++            let cache = try target.newCache(parameters: nil)
++            guard case .logits(let full) = try target.prepare(
++                input, cache: cache, state: nil, prefill: .init())
++            else { return XCTFail("Expected vision prompt logits") }
++            XCTAssertEqual(full.logits.shape, [1, count, 1024])
++            target.prompt = nil
++
++            var iterator = try TokenIterator(
++                input: input, model: target, parameters: .init(maxTokens: 2, temperature: 0))
++            let prompt = try XCTUnwrap(target.prompt)
++            XCTAssertEqual(prompt.logits.shape, [1, rows, 1024])
++            equal(prompt.logits[0..., -1, 0...], full.logits[0..., -1, 0...])
++            equalCache(cache, iterator.cache)
++            let first = argMax(full.logits[0..., -1, 0...], axis: -1).item(Int.self)
++            XCTAssertEqual(iterator.next(), first)
++        }
++    }
++
++    func testVisionMTPIteratorProjectsOnlyPromptTailAndVerifiesBothTokens() throws {
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.self, from: configuration(vocabulary: 1024))
++        let (target, drafter, input) = withRandomState(MLXRandom.RandomState(seed: 53)) {
++            (VisionTarget(config), Qwen35VLMNextNDraftModel(config), visionPrompt(657))
++        }
++        target.languageModel.lmHead?.apply { $0.asType(.float16) }
++        let cache = try target.newCache(parameters: nil)
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        let prefill = PrefillParameters(stepSize: Int.max, chunking: .unchunked)
++        guard case .logits(let full) = try target.prepare(
++            input, cache: cache, state: state, prefill: prefill)
++        else { return XCTFail("Expected vision prompt logits") }
++        XCTAssertEqual(full.logits.shape, [1, 657, 1024])
++        target.prompt = nil
++
++        var iterator = try MTPSpeculativeTokenIterator(
++            input: input, mainModel: target, drafter: drafter,
++            parameters: GenerateParameters(maxTokens: 8, temperature: 0), blockSize: 2)
++        let prompt = try XCTUnwrap(target.prompt)
++        XCTAssertEqual(prompt.logits.shape, [1, 145, 1024])
++        equal(prompt.logits[0..., -1, 0...], full.logits[0..., -1, 0...])
++        let bytes = try MLX.withError { Memory.bufferSize([prompt.logits]) }
++        XCTAssertLessThan(bytes, full.logits.nbytes)
++        let hidden = try XCTUnwrap(prompt.state?[mtpLastHiddenStatesKey])
++        XCTAssertEqual(hidden.dim(1), 657)
++        equal(hidden, try XCTUnwrap(full.state?[mtpLastHiddenStatesKey]))
++        equal(
++            try XCTUnwrap(prompt.state?[mtpPositionDeltasKey]),
++            try XCTUnwrap(full.state?[mtpPositionDeltasKey]))
++        XCTAssertEqual(prompt.state?[mtpSharedKVOffsetsKey], full.state?[mtpSharedKVOffsetsKey])
++        XCTAssertNil(prompt.state?[mtpPromptProjectionKey])
++
++        let first = argMax(full.logits[0..., -1, 0...], axis: -1).item(Int.self)
++        XCTAssertEqual(iterator.next(), first)
++        XCTAssertNotNil(iterator.next())
++        XCTAssertGreaterThan(iterator.proposedCount, 0)
++        XCTAssertEqual(target.verificationShape, [1, 2, 1024])
++    }
++
+     func testTextFallbacksKeepFullLogits() throws {
+         for (bits, batch) in [(nil, 1), (Optional(2), 1), (Optional(4), 2)] {
+             let model = Qwen35Model(

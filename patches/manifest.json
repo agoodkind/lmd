@@ -54,12 +54,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "741430912868a4a823112544d369de56363cbc13",
+        "expected_tree": "14259574d19897a8312442b4b7faa083aec98363",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "987315eff48f98b73a3aa1634079a784cd7648a8",
+      "expected_tree": "1a605a38c8efc54c20712539d377fc44a3641f46",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -410,6 +410,11 @@
           "path": "mlx-swift-lm/0070-gguf-vision-mtp.patch",
           "sha256": "cea2a63e6212c748206822d44903dfa439af31aa7d09011910b15ac45fa9fe1b",
           "expected_tree": "987315eff48f98b73a3aa1634079a784cd7648a8"
+        },
+        {
+          "path": "mlx-swift-lm/0071-vision-prompt-projection.patch",
+          "sha256": "a9a7261b5dcb9a86ae80b9ec93280c97a9c25f06c3099851a46d96215f8f19c7",
+          "expected_tree": "1a605a38c8efc54c20712539d377fc44a3641f46"
         }
       ],
       "profiles": []
