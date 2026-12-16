@@ -1,0 +1,68 @@
+diff --git a/Sources/SwiftLM/D3Readout.swift b/Sources/SwiftLM/D3Readout.swift
+index afb0e56..647e293 100644
+--- a/Sources/SwiftLM/D3Readout.swift
++++ b/Sources/SwiftLM/D3Readout.swift
+@@ -240,11 +240,15 @@ struct D3Readout: Sendable {
+         ) throws -> MLXArray {
+             let count = queries.dim(2)
+             var parts: [MLXArray] = []
+-            for start in stride(from: 0, to: count, by: step) {
++            // MLX uses a wide matrix-vector product for up to twelve FP32 rows.
++            // For 32-wide heads, that switches the precision of the unfused attention
++            // products. Evaluate at least thirteen rows together when possible.
++            let minimum = queries.dtype == .float32 && queries.dim(-1) == 32 ? 13 : min(step, 2)
++            let window = max(step, minimum)
++            for start in stride(from: 0, to: count, by: window) {
+                 try Task.checkCancellation()
+-                let end = start + min(step, count - start)
+-                // Avoid changing to a vector kernel for a single trailing row.
+-                let lower = end - start == 1 && step > 1 ? max(0, end - 2) : start
++                let end = start + min(window, count - start)
++                let lower = max(0, min(start, end - minimum))
+                 let visible = causal ? end : count
+                 let part = MLXFast.scaledDotProductAttention(
+                     queries: queries[.ellipsis, lower..<end, 0...],
+@@ -252,7 +256,7 @@ struct D3Readout: Sendable {
+                     values: values[.ellipsis, ..<visible, 0...],
+                     scale: scale, mask: causal ? .causal : .none)
+                 if step < count { try checkedEval(part) }
+-                parts.append(lower == start ? part : part[.ellipsis, 1..., 0...])
++                parts.append(lower == start ? part : part[.ellipsis, (start - lower)..., 0...])
+             }
+             return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+         }
+diff --git a/tests/SwiftLMTests/D3ReadoutTests.swift b/tests/SwiftLMTests/D3ReadoutTests.swift
+index 74a11bd..936723d 100644
+--- a/tests/SwiftLMTests/D3ReadoutTests.swift
++++ b/tests/SwiftLMTests/D3ReadoutTests.swift
+@@ -281,6 +281,12 @@ final class D3ReadoutTests: XCTestCase {
+     }
+
+     func testWindowedAttentionMatchesTheWholePromptForBothModes() throws {
++        for length in [12, 13, 14, 21] {
++            try checkAttention(length: length)
++        }
++    }
++
++    private func checkAttention(length: Int) throws {
+         let base = try QwenVLMPromptCacheTests.tinyConfiguration()
+         let data = try JSONEncoder().encode(base)
+         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+@@ -295,7 +301,7 @@ final class D3ReadoutTests: XCTestCase {
+         let model = checkpoint.model
+         let cache = try model.newCache(parameters: nil)
+         XCTAssertEqual(cache.map { $0 is MambaCache }, [true, true, false, false])
+-        let tokens = (0..<21).map { ($0 * 13 + 7) % 480 }
++        let tokens = (0..<length).map { ($0 * 13 + 7) % 480 }
+         let input = LMInput(tokens: MLXArray(tokens))
+         let batched = LMInput(tokens: MLXArray(tokens, [1, tokens.count]))
+         let causal = try reference(model, batched, causal: true)
+@@ -315,7 +321,7 @@ final class D3ReadoutTests: XCTestCase {
+             let score = zip(expected, difference).reduce(Float.zero) { $0 + $1.0 * $1.1 } / norm
+             XCTAssertEqual(single[0], 1 / (1 + exp(-Double(score))), accuracy: 0.0001)
+
+-            for step in [1, 4] {
++            for step in 1 ..< tokens.count {
+                 let result = try head.probabilities(
+                     input: input, optionCount: 2, model: model, prefill: .init(stepSize: step))
+                 XCTAssertEqual(result[0], single[0], accuracy: 0.0001, "mode=\(mode), step=\(step)")

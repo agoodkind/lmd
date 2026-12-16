@@ -549,12 +549,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "c695d8709546aff0aaa9ca4a552f49a8241633a0",
+        "expected_tree": "008f49f943daef46b8c4708de0577c3691f2aac0",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "14457f26c15526097d881c53d1efdbc226056cab",
+      "expected_tree": "498a29172e50ff4581786f781d97cd6327852236",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -995,6 +995,11 @@
           "path": "SwiftLM/0088-deepseek-v4-pro.patch",
           "sha256": "2b50bf90c035b3edba946dc3269530fb6f6704e40164fb715bcfc4b32c15a5ad",
           "expected_tree": "14457f26c15526097d881c53d1efdbc226056cab"
+        },
+        {
+          "path": "SwiftLM/0089-d3-attention-tiles.patch",
+          "sha256": "dfdfc71a542c21838036e9c8822e56e80daddbf6ba4d38ba47c4fe496eabe415",
+          "expected_tree": "498a29172e50ff4581786f781d97cd6327852236"
         }
       ],
       "profiles": []
