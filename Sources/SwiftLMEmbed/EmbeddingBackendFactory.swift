@@ -141,6 +141,8 @@ struct EmbeddingConfigFile: Equatable, Sendable {
     let compatibleTypes: Set<String> = [
       "bert",
       "distilbert",
+      "embedding_gemma2",
+      "embedding_gemma2_text",
       "gemma3",
       "gemma3_text",
       "gemma3n",

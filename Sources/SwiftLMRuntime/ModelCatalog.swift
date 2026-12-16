@@ -241,7 +241,8 @@ extension ModelCatalog {
     }
     if let mt = config?["model_type"] as? String {
       let types = [
-        "bert", "mistralbidirectional", "modernbert", "nomic_bert", "xlm-roberta", "mpnet",
+        "bert", "embedding_gemma2", "embedding_gemma2_text", "mistralbidirectional",
+        "modernbert", "nomic_bert", "xlm-roberta", "mpnet",
       ]
       if types.contains(mt.lowercased()) {
         return .embedding

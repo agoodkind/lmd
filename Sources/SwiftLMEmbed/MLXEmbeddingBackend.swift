@@ -18,6 +18,7 @@ import SwiftLMTrace
 import Tokenizers
 
 public enum MLXEmbeddingRuntimeError: Error {
+  case invalidEmbeddingGemma2Tokens
   case invalidLFM2Configuration
   case modelNotLoaded
 }
@@ -144,6 +145,16 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
         encoded = try retrieval.encode(inputs) { text in
           context.tokenizer.encode(text: text, addSpecialTokens: false)
         }
+      } else if let gemma = context.model as? EmbeddingGemma2 {
+        let tokenizer = context.tokenizer
+        encoded = try Self.gemmaTokens(
+          inputs,
+          begin: tokenizer.bosToken.flatMap { token in tokenizer.convertTokenToId(token) },
+          end: tokenizer.eosTokenId ?? tokenizer.convertTokenToId("<eos>"),
+          vocabulary: gemma.vocabularySize
+        ) { text in
+          tokenizer.encode(text: text, addSpecialTokens: false)
+        }
       } else {
         encoded = try Self.encodeAndValidate(inputs, context: context)
       }
@@ -151,8 +162,33 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
         encoded,
         model: context.model,
         pooling: context.pooling,
-        padding: context.tokenizer.eosTokenId ?? 0,
+        padding: context.model is EmbeddingGemma2 ? 0 : (context.tokenizer.eosTokenId ?? 0),
         trace: traceCtx)
+    }
+  }
+
+  // Match EmbeddingGemma2Sequence for text. The endpoint accepts caller-supplied task
+  // prompts and rejects excess tokens before the model would truncate the sequence.
+  static func gemmaTokens(
+    _ inputs: [String],
+    begin: Int?,
+    end: Int?,
+    vocabulary: Int,
+    tokenize: (String) -> [Int]
+  ) throws -> [[Int]] {
+    let limit = EmbeddingGemma2Configuration.contextLength
+    guard let begin, let end, begin != end else {
+      throw MLXEmbeddingRuntimeError.invalidEmbeddingGemma2Tokens
+    }
+    return try inputs.enumerated().map { index, text in
+      let ids = [begin] + tokenize(text) + [end]
+      guard ids.count <= limit else {
+        throw EmbeddingInputTooLong(index: index, tokenCount: ids.count, limit: limit)
+      }
+      guard ids.allSatisfy({ (0..<vocabulary).contains($0) }) else {
+        throw MLXEmbeddingRuntimeError.invalidEmbeddingGemma2Tokens
+      }
+      return ids
     }
   }
 
@@ -163,13 +199,16 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     padding: Int,
     trace traceCtx: TraceContext
   ) throws -> EmbeddingForwardResult {
-    let grouped = model is LFM2BidirectionalModel
+    let batches = Self.batches(for: encoded, model: model)
     let maxLength = encoded.reduce(into: 1) { acc, elem in
       acc = max(acc, elem.count)
     }
     let batchSize = encoded.count
     let totalTokens = encoded.reduce(0) { $0 + $1.count }
-    let totalSlots = grouped ? totalTokens : batchSize * maxLength
+    let totalSlots = batches.reduce(0) { total, indices in
+      let width = indices.map { encoded[$0].count }.max() ?? 0
+      return total + indices.count * width
+    }
     let paddingRatio =
       totalSlots > 0 ? Double(totalSlots - totalTokens) / Double(totalSlots) : 0.0
     Self.traceEmbed(
@@ -185,24 +224,26 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     // Record the real token count so both embedding backends emit the metric
     // the /v1/embeddings usage field is documented against.
     SwiftLMMetrics.observeValue("lmd_embed_batch_tokens_real", Double(totalTokens))
-    let rows: [[Float]]
-    if let encoder = model as? LFM2BidirectionalModel {
-      rows = try retrievalRows(encoded, model: encoder, trace: traceCtx)
-    } else {
+    var rows = Array(repeating: [Float](), count: encoded.count)
+    for indices in batches {
+      try Task.checkCancellation()
+      let lengths = indices.map { encoded[$0].count }
+      let width = lengths.max() ?? 0
       let padded = stacked(
-        encoded.map { elem in
-          MLXArray(elem + Array(repeating: padding, count: maxLength - elem.count))
+        indices.map { index in
+          let row = encoded[index]
+          return MLXArray(row + Array(repeating: padding, count: width - row.count))
         })
       let result = pooledEmbeddings(
         padded,
-        lengths: encoded.map(\.count),
+        lengths: lengths,
         model: model,
         pooling: pooling,
         trace: traceCtx)
       traceEmbed(TracePhase.Embedding.requestPostPool.rawValue, context: traceCtx)
       result.eval()
       traceEmbed(TracePhase.Embedding.requestPostEval.rawValue, context: traceCtx)
-      rows = extractRows(result)
+      for (index, row) in zip(indices, extractRows(result)) { rows[index] = row }
     }
     Self.traceEmbed(
       TracePhase.Embedding.requestPreReturn.rawValue,
@@ -212,27 +253,19 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     return EmbeddingForwardResult(rows: rows, realTokens: totalTokens)
   }
 
-  private static func retrievalRows(
-    _ encoded: [[Int]], model: LFM2BidirectionalModel, trace: TraceContext
-  ) throws -> [[Float]] {
+  private static func batches(for encoded: [[Int]], model: any EmbeddingModel) -> [[Int]] {
+    if model is EmbeddingGemma2 {
+      // Match the upstream text batch budget. A longer sequence runs on its own.
+      let slots = 1_024
+      return EmbeddingBatchPacker.pack(
+        lengths: encoded.map(\.count), slotBudget: slots, maxRows: slots)
+    }
     // LFM2 masks attention keys but its centered convolution reads padding. Group only
     // equal lengths to give each input the boundaries it has when encoded alone.
-    let batches = Dictionary(grouping: encoded.indices) { encoded[$0].count }
-    var rows = Array(repeating: [Float](), count: encoded.count)
-    let cls = Pooling(strategy: .cls)
-    for indices in batches.values {
-      try Task.checkCancellation()
-      let ids = stacked(indices.map { MLXArray(encoded[$0]) })
-      traceEmbed(TracePhase.Embedding.requestPreForward.rawValue, context: trace)
-      let output = model(ids)
-      traceEmbed(TracePhase.Embedding.requestPostForward.rawValue, context: trace)
-      let result = cls(output).asType(.float32).l2Normalized()
-      traceEmbed(TracePhase.Embedding.requestPostPool.rawValue, context: trace)
-      result.eval()
-      traceEmbed(TracePhase.Embedding.requestPostEval.rawValue, context: trace)
-      for (index, row) in zip(indices, extractRows(result)) { rows[index] = row }
+    if model is LFM2BidirectionalModel {
+      return Array(Dictionary(grouping: encoded.indices) { encoded[$0].count }.values)
     }
-    return rows
+    return encoded.isEmpty ? [] : [Array(encoded.indices)]
   }
 
   static func pooledEmbeddings(
@@ -242,6 +275,12 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     pooling: Pooling,
     trace: TraceContext
   ) -> MLXArray {
+    if let encoder = model as? LFM2BidirectionalModel {
+      traceEmbed(TracePhase.Embedding.requestPreForward.rawValue, context: trace)
+      let output = encoder(padded)
+      traceEmbed(TracePhase.Embedding.requestPostForward.rawValue, context: trace)
+      return Pooling(strategy: .cls)(output).asType(.float32).l2Normalized()
+    }
     // A real end token can have the same ID as padding.
     let positions = MLXArray(0..<padded.dim(1))
     let mask = positions .< MLXArray(lengths).expandedDimensions(axis: 1)
@@ -250,6 +289,8 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     let output = model(
       padded, positionIds: nil, tokenTypeIds: tokenTypes, attentionMask: mask)
     traceEmbed(TracePhase.Embedding.requestPostForward.rawValue, context: trace)
+    // EmbeddingGemma2 already masks, pools, projects and normalizes its output.
+    if model is EmbeddingGemma2 { return pooling(output, mask: mask) }
     return pooling(output, mask: mask, normalize: true, applyLayerNorm: true)
   }
 

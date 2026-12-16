@@ -132,6 +132,21 @@ final class ModelCatalogKindTests: XCTestCase {
     }
   }
 
+  func testEmbeddingGemma2CatalogRecognizesBothTextAndMultimodalCheckpoints() throws {
+    let dir = try tempModelDir()
+    addTeardownBlock { try FileManager.default.removeItem(atPath: dir) }
+    for family in ["embedding_gemma2", "embedding_gemma2_text"] {
+      try writeConfig(dir, value: CatalogConfigFixture(modelType: family))
+      let kind = ModelCatalog.inferModelKind(
+        modelDir: dir, displayName: "encoder", slug: nil, fileManager: .default)
+      expect(kind) == .embedding
+    }
+    try writeConfig(dir, value: CatalogConfigFixture(modelType: "gemma4"))
+    let chat = ModelCatalog.inferModelKind(
+      modelDir: dir, displayName: "gemma4", slug: nil, fileManager: .default)
+    expect(chat) == .chat
+  }
+
   func testLFM2ArchitectureTakesPrecedenceOverEmbeddingNameHints() throws {
     let dir = try tempModelDir()
     addTeardownBlock { try FileManager.default.removeItem(atPath: dir) }
