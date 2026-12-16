@@ -11,8 +11,8 @@
         {
           "path": "Source/Cmlx/mlx",
           "upstream_repository": "ml-explore/mlx",
-          "upstream_commit": "cfc675e9e59cb6ee29a647cf8fe87ef844eff879",
-          "archive_sha256": "932473c50f96f776b60cb75914840c3e472c412558c3c9cb95c8c6fe87a93c44"
+          "upstream_commit": "e9ad52966ef065e11da2574b5895c614915d1354",
+          "archive_sha256": "27f6d3c862ac38858a691e2d5cc9a2eef89229f1ad370338de0bca7766969e78"
         },
         {
           "path": "Source/Cmlx/mlx-c",
@@ -24,25 +24,35 @@
       "build_patch": {
         "path": "mlx-swift/local-warning.patch",
         "sha256": "9248e1044f4b016523dfcc49678fe4ae0acd40b205c5163591fa199f3bc201bf",
-        "expected_tree": "4f1df8d38cbe7a14e0583cfd5684b51438ec9efa"
+        "expected_tree": "8162dc348493fe7cc7facc4e48f5a85de168ce61"
       },
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
-      "expected_tree": "ba1684d7b18b417da47e22cbf46ec3f2625d4be2",
+      "expected_tree": "062862433ed392abebaaa1c8412faabcafb79605",
       "patches": [
         {
           "path": "mlx-swift/0001-lmd-custom-ops.patch",
-          "sha256": "f97ad5fb8f69c0c430224b27e63d1a4653e44843db96d02cdc04668b1122e172",
-          "expected_tree": "def4f26418ff514552ed80f481d8a8bd8bf573bb"
+          "sha256": "13f4a3098ec47db975970b3f98a964932f65a0c8bc067c5d1d2037583ed0c5fe",
+          "expected_tree": "afc9f2b7ad181feb61e8a9bd4fa60727ec91be39"
         },
         {
           "path": "mlx-swift/0002-metal-slice-update.patch",
           "sha256": "7dc6c4d843ad6cd4ca48f0753add1753145a3aeb7606e24d8fa5345a39953bd6",
-          "expected_tree": "2f75a86b64017bd0f6d3cd72cdb9676d35e30efe"
+          "expected_tree": "5c3f80c3adddcbbea3a1336cd48ee7fff9ca0c2b"
         },
         {
           "path": "mlx-swift/0003-sparse-quantization.patch",
           "sha256": "b3b5304dfcdf040cf1d3777242e372192e839166e8099832ac6f0c3371e44465",
-          "expected_tree": "ba1684d7b18b417da47e22cbf46ec3f2625d4be2"
+          "expected_tree": "1be645e485d6b8ac4f7991ec735adbf5ce9423d9"
+        },
+        {
+          "path": "mlx-swift/0004-mlx-033-c-api.patch",
+          "sha256": "b9895a399aa6da331213f1488a1f132750c13c52287ec7b9070b1b3188625fbd",
+          "expected_tree": "6e8c7f68e16ce20edf5ae9fc3759fa6bd19333d0"
+        },
+        {
+          "path": "mlx-swift/0005-mlx-033-metal-sources.patch",
+          "sha256": "7a8a8a0cbb62bc129db1c02ecbfa10db235ade642caca50d2290e3e19eeab3f5",
+          "expected_tree": "062862433ed392abebaaa1c8412faabcafb79605"
         }
       ],
       "profiles": []
@@ -54,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "9a1d794b67bfd297235a785853a5c02824f5884e",
+        "expected_tree": "3669aebeb2f3fb276b35c703a4141698a550f961",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "152b5176d516af1123689ba8b42757206d822a4c",
+      "expected_tree": "9bd0d1aaa266129df0662476121d148f1cbc4003",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -455,6 +465,11 @@
           "path": "mlx-swift-lm/0079-mimo-resident-headers.patch",
           "sha256": "05a1399dc46aa143035b0cedc7c4ffd83104d0f2edab2b486e925a9d966d1a70",
           "expected_tree": "152b5176d516af1123689ba8b42757206d822a4c"
+        },
+        {
+          "path": "mlx-swift-lm/0080-qwen35-projection-widths.patch",
+          "sha256": "77aab257b6e66f88eb6ed93fe9859841aec73c64fb530cf834e1d5fc8c26dfd1",
+          "expected_tree": "9bd0d1aaa266129df0662476121d148f1cbc4003"
         }
       ],
       "profiles": []

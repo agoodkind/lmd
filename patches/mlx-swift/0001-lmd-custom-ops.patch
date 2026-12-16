@@ -1104,13 +1104,14 @@ diff --git a/Source/Cmlx/mlx/mlx/backend/metal/device.cpp b/Source/Cmlx/mlx/mlx/
 index 100b74a..464a9f7 100644
 --- a/Source/Cmlx/mlx/mlx/backend/metal/device.cpp
 +++ b/Source/Cmlx/mlx/mlx/backend/metal/device.cpp
-@@ -1,6 +1,9 @@
+@@ -1,7 +1,10 @@
  // Copyright © 2023-2024 Apple Inc.
  
 +#include <cctype>
 +#include <cstdio>
  #include <cstdlib>
 +#include <filesystem>
+ #include <functional>
  #include <sstream>
  
  #include <fmt/format.h>

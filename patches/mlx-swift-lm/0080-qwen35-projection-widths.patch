@@ -1,0 +1,143 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index d953f99..3268d45 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -322,7 +322,10 @@ final class Qwen35GatedDeltaNet: Module {
+     func projectInputs(_ inputs: MLXArray, batch: Int, sequence: Int) -> (
+         qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
+     ) {
+-        guard fusedInputProjectionEnabled, let fusedInProj = fusedInputProjection.fused else {
++        guard fusedInputProjectionEnabled,
++            let fusedInProj = fusedInputProjection.fusedForSingleRow(
++                batch: batch, sequence: sequence)
++        else {
+             return (
+                 inProjQKV(inputs),
+                 inProjZ(inputs).reshaped(batch, sequence, numVHeads, headVDim),
+diff --git a/Libraries/MLXLMCommon/FusedQuantizedLinear.swift b/Libraries/MLXLMCommon/FusedQuantizedLinear.swift
+index 0b3dcc9..82bf028 100644
+--- a/Libraries/MLXLMCommon/FusedQuantizedLinear.swift
++++ b/Libraries/MLXLMCommon/FusedQuantizedLinear.swift
+@@ -64,6 +64,13 @@ package final class FusedQuantizedLinearProjectionCache {
+         state == .ready && fused != nil
+     }
+
++    /// Metal uses the output width to choose how to quantize inputs and sum
++    /// partial products for multiple rows. Fusion changes that width.
++    package func fusedForSingleRow(batch: Int, sequence: Int) -> QuantizedLinear? {
++        guard batch == 1, sequence == 1 else { return nil }
++        return fused
++    }
++
+     /// Drop derived state after any source-module or source-parameter update.
+     /// Invalidations caused by installing the cache's own storage-sharing views
+     /// are ignored; the preparation transaction publishes `fused` only after
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index bba92e2..e44be19 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -752,7 +752,10 @@ public enum Qwen35Language {
+         func projectInputs(_ inputs: MLXArray, batch: Int, sequence: Int) -> (
+             qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
+         ) {
+-            guard fusedInputProjectionEnabled, let fusedInProj = fusedInputProjection.fused else {
++            guard fusedInputProjectionEnabled,
++                let fusedInProj = fusedInputProjection.fusedForSingleRow(
++                    batch: batch, sequence: sequence)
++            else {
+                 return (
+                     inProjQKV(inputs),
+                     inProjZ(inputs).reshaped(batch, sequence, numVHeads, headVDim),
+diff --git a/Tests/MLXLMTests/Qwen35FusedGDNProjectionTests.swift b/Tests/MLXLMTests/Qwen35FusedGDNProjectionTests.swift
+index f9b1989..34ca2c0 100644
+--- a/Tests/MLXLMTests/Qwen35FusedGDNProjectionTests.swift
++++ b/Tests/MLXLMTests/Qwen35FusedGDNProjectionTests.swift
+@@ -110,6 +110,88 @@ final class Qwen35FusedGDNProjectionTests: XCTestCase {
+         }
+     }
+
++    // Qwen3.5-0.8B has 64-column aligned QKV and Z projections. Appending the two
++    // 16-column gates changes which quantized matrix kernel MLX can use for prefill.
++    private let affineConfiguration = Data(
++        """
++        {
++            "model_type": "qwen3_5_text",
++            "hidden_size": 1024, "num_hidden_layers": 4, "intermediate_size": 3584,
++            "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 256,
++            "linear_num_value_heads": 16, "linear_num_key_heads": 16,
++            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
++            "linear_conv_kernel_dim": 4, "full_attention_interval": 4,
++            "vocab_size": 248320, "num_experts": 0, "num_experts_per_tok": 0
++        }
++        """.utf8)
++
++    private typealias Projections = (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray)
++
++    private func assertAffineProjectionParity(
++        _ layer: Module, linears: [Linear],
++        enable: (Bool) -> Void, prepare: () throws -> Bool,
++        project: (MLXArray, Int, Int) -> Projections
++    ) throws {
++        let keys = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"]
++        let modules = zip(keys, linears).map { key, linear in
++            let quantized = QuantizedLinear(
++                weight: linear.weight.asType(.bfloat16), bias: nil,
++                groupSize: 64, bits: 8, mode: .affine)
++            return (key, quantized as Module)
++        }
++        try layer.update(modules: ModuleChildren.unflattened(modules), verify: [])
++
++        let prompt = withRandomState(MLXRandom.RandomState(seed: 128)) {
++            MLXRandom.normal([1, 128, 1024]).asType(.bfloat16)
++        }
++        let inputs = [prompt, prompt[0..., 0 ..< 1, 0...]]
++        func outputs(_ input: MLXArray) -> Projections {
++            let result = project(input, 1, input.dim(1))
++            eval(result.qkv, result.z, result.b, result.a)
++            return result
++        }
++        enable(false)
++        let separate = inputs.map(outputs)
++        enable(true)
++        XCTAssertTrue(try prepare())
++        for (input, reference) in zip(inputs, separate) {
++            let rows = input.dim(1)
++            let actual = outputs(input)
++            XCTAssertEqual(actual.qkv.dtype, .bfloat16)
++            XCTAssertEqual(actual.qkv.shape, [1, rows, 6144])
++            XCTAssertEqual(actual.z.shape, [1, rows, 16, 128])
++            XCTAssertEqual(actual.b.shape, [1, rows, 16])
++            XCTAssertEqual(actual.a.shape, [1, rows, 16])
++            assertBitIdentical(actual.qkv, reference.qkv, "QKV T=\(rows)")
++            assertBitIdentical(actual.z, reference.z, "Z T=\(rows)")
++            assertBitIdentical(actual.b, reference.b, "B T=\(rows)")
++            assertBitIdentical(actual.a, reference.a, "A T=\(rows)")
++        }
++    }
++
++    func testLLMAffine8BitProjectionParityForPrefillAndDecode() throws {
++        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: affineConfiguration)
++        let layer = withRandomState(MLXRandom.RandomState(seed: 35)) { Qwen35GatedDeltaNet(config) }
++        try assertAffineProjectionParity(
++            layer, linears: [layer.inProjQKV, layer.inProjZ, layer.inProjB, layer.inProjA],
++            enable: { layer.fusedInputProjectionEnabled = $0 },
++            prepare: layer.prepareFusedInputProjection, project: layer.projectInputs)
++        XCTAssertTrue(layer.hasFusedInputProjection)
++    }
++
++    func testVLMAffine8BitProjectionParityForPrefillAndDecode() throws {
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.TextConfiguration.self, from: affineConfiguration)
++        let layer = withRandomState(MLXRandom.RandomState(seed: 35)) {
++            Qwen35Language.GatedDeltaNet(config)
++        }
++        try assertAffineProjectionParity(
++            layer, linears: [layer.inProjQKV, layer.inProjZ, layer.inProjB, layer.inProjA],
++            enable: { layer.fusedInputProjectionEnabled = $0 },
++            prepare: layer.prepareFusedInputProjection, project: layer.projectInputs)
++        XCTAssertTrue(layer.hasFusedInputProjection)
++    }
++
+     func testLLMFullGDNForwardIsBitIdentical() throws {
+         let layer = Qwen35GatedDeltaNet(try llmConfiguration())
+         try quantize(layer)
