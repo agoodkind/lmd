@@ -255,25 +255,16 @@ extension ModelCatalog {
     return heuristicNameKind(displayName: displayName, slug: slug)
   }
 
-  /// Infer modalities from structured model metadata.
-  ///
-  /// Embedding classification wins before modality inference. An embedding
-  /// model that happens to carry multimodal-looking fields still routes and
-  /// advertises as text-only.
+  /// Report the inputs that the model's route accepts.
   public static func inferModelCapabilities(
     modelDir: String,
     kind: ModelKind,
     fileManager: FileManager
   ) -> ModelCapabilities {
-    guard kind != .embedding else {
-      return .textOnly
+    if kind == .embedding {
+      return embeddingCapabilities(modelDir: modelDir, fileManager: fileManager)
     }
-    guard
-      let config = jsonObject(
-        at: "\(modelDir)/config.json",
-        fileManager: fileManager
-      )
-    else {
+    guard let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager) else {
       return .textOnly
     }
     if let family = stringValue(config["model_type"]), imageFamilies.contains(family) {

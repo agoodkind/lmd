@@ -147,6 +147,45 @@ final class ModelCatalogKindTests: XCTestCase {
     expect(chat) == .chat
   }
 
+  func testEmbeddingCatalogReportsOnlyMediaThatTheRouteAccepts() throws {
+    let root = try tempModelDir()
+    addTeardownBlock { try FileManager.default.removeItem(atPath: root) }
+    let directory = URL(fileURLWithPath: root).appendingPathComponent("fixture-embedding")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    try Data().write(to: directory.appendingPathComponent("model.safetensors"))
+    let catalog = ModelCatalog(roots: [root])
+    let config = directory.appendingPathComponent("config.json")
+    let gemma = """
+      {"model_type":"embedding_gemma2","vision_config":{},"image_token_id":7,
+       "boi_token_id":5,"eoi_token_id":6,"video_token_id":8,"audio_config":{},
+       "audio_token_id":9,"boa_token_id":10,"eoa_token_index":11}
+      """
+    try Data(gemma.utf8).write(to: config)
+    expect(catalog.allModels().first?.capabilities) == .textOnly
+    try Data(#"{"feature_extractor":{}}"#.utf8)
+      .write(to: directory.appendingPathComponent("processor_config.json"))
+    let entry = try XCTUnwrap(catalog.allModels().first)
+    expect(entry.kind) == .embedding
+    expect(entry.capabilities) == ModelCapabilities(vision: true, audio: true)
+    let qwen = """
+      {"model_type":"qwen3_vl","architectures":["Qwen3VLForConditionalGeneration"],
+       "vision_config":{},"image_token_id":500,"video_token_id":501}
+      """
+    try Data(qwen.utf8).write(to: config)
+    expect(catalog.allModels().first?.capabilities) == .textOnly
+    try Data(#"{"patch_size":16}"#.utf8)
+      .write(to: directory.appendingPathComponent("preprocessor_config.json"))
+    let image = try XCTUnwrap(catalog.allModels().first)
+    expect(image.kind) == .embedding
+    expect(image.capabilities) == ModelCapabilities(vision: true)
+  }
+
+  func testCapabilitiesDecodeOlderBrokerResponsesWithoutAudio() throws {
+    let old = Data(#"{"text":true,"vision":true,"video":false}"#.utf8)
+    let decoded = try JSONDecoder().decode(ModelCapabilities.self, from: old)
+    expect(decoded) == ModelCapabilities(vision: true)
+  }
+
   func testLFM2ArchitectureTakesPrecedenceOverEmbeddingNameHints() throws {
     let dir = try tempModelDir()
     addTeardownBlock { try FileManager.default.removeItem(atPath: dir) }

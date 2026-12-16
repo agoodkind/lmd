@@ -42,6 +42,7 @@ public struct ModelCapabilities: Hashable, Sendable, Codable {
   public let text: Bool
   public let vision: Bool
   public let video: Bool
+  public let audio: Bool
   /// Frame rate the model's preprocessor expects when the caller supplies
   /// pre-sampled video frames. The video route consults this value to size
   /// the [VideoFrame] array it passes to the backend. `nil` for non-video
@@ -52,18 +53,31 @@ public struct ModelCapabilities: Hashable, Sendable, Codable {
     text: Bool = true,
     vision: Bool = false,
     video: Bool = false,
+    audio: Bool = false,
     videoSamplingFPS: Double? = nil
   ) {
     self.text = text
     self.vision = vision
     self.video = video
+    self.audio = audio
     self.videoSamplingFPS = videoSamplingFPS
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    text = try values.decode(Bool.self, forKey: .text)
+    vision = try values.decode(Bool.self, forKey: .vision)
+    video = try values.decode(Bool.self, forKey: .video)
+    // Older brokers omit the audio capability.
+    audio = try values.decodeIfPresent(Bool.self, forKey: .audio) ?? false
+    videoSamplingFPS = try values.decodeIfPresent(Double.self, forKey: .videoSamplingFPS)
   }
 
   enum CodingKeys: String, CodingKey {
     case text
     case vision
     case video
+    case audio
     case videoSamplingFPS = "video_sampling_fps"
   }
 
