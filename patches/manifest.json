@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "9070d1865d9ff7b7fa4c537c7141e164746cee5a",
+        "expected_tree": "a611c7b521c541e004120c9d9e6c5d67416228dc",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "712ed92c959883a33a0a1d28e3a82598fb727d99",
+      "expected_tree": "2af05b1bd5b3817c8ea75f9f7bb0014ae4f046db",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -575,6 +575,11 @@
           "path": "mlx-swift-lm/0100-observed-probabilities.patch",
           "sha256": "58e27311911c5ed59c3ec16ab65ccb79beaa03b10ed2518bdc2bf944da204748",
           "expected_tree": "712ed92c959883a33a0a1d28e3a82598fb727d99"
+        },
+        {
+          "path": "mlx-swift-lm/0101-finish-steering.patch",
+          "sha256": "016cee08eb83c81c20110898b92e67661f8d718fea992fe6effbb1157538636e",
+          "expected_tree": "2af05b1bd5b3817c8ea75f9f7bb0014ae4f046db"
         }
       ],
       "profiles": []
