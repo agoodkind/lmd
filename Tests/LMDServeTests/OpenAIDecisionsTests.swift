@@ -135,6 +135,29 @@ final class OpenAIDecisionsTests: XCTestCase {
     }
   }
 
+  func testD1UsesTheWinningProbabilityForConfidence() throws {
+    let reply = """
+      {"readout":"d1","answers":{
+        "impact":{"type":"score","probabilities":{"0":0.1,"1":0.9},"confidence":0.9},
+        "assign":{"type":"choice","choice":"later","probabilities":{"later":0.6,"true":0.4},
+                  "confidence":0.6},
+        "urgent":{"type":"noul","noul":0.8}},
+        "usage":{"input_tokens":91,"output_tokens":0}}
+      """
+    let response = try prepare().response(
+      .buffered(statusCode: 200, contentType: "application/json", body: Data(reply.utf8)))
+    guard case .buffered(200, _, let data) = response,
+      case .array(let answers) = try JSONDecoder().decode(Fields.self, from: data)["answers"],
+      answers.count == 3,
+      case .object(let choice) = answers[1], case .object(let score) = answers[2]
+    else {
+      fail("Expected D1 choice and score answers.")
+      return
+    }
+    expect(choice["confidence"]) == .double(0.6)
+    expect(score["confidence"]) == .double(0.9)
+  }
+
   func testClefBreaksTiesInTheOriginalChoiceOrderAndPreservesConfidence() throws {
     let reply = """
       {"readout":"clef","answers":{

@@ -29,7 +29,16 @@ func decisionMemory(_ model: ModelDescriptor, config: ModelLoadConfig) throws ->
     let readout = directory.appendingPathComponent("readout.safetensors")
     let metadata = directory.appendingPathComponent("config.json")
 
-    // Match SwiftLM's order. A partially installed Clef head must fail before another model loads.
+    if let estimate = try ChatMemoryEstimate.estimateD1(
+      directory: directory,
+      modelBytes: model.sizeBytes,
+      contextLength: config.contextLength,
+      options: config.chat)
+    {
+      return estimate
+    }
+
+    // A partially installed Clef head must fail before another model loads.
     if files.fileExists(atPath: joint.path) || files.fileExists(atPath: tensors.path) {
       guard !files.fileExists(atPath: readout.path) else {
         throw ChatMemoryEstimate.EstimationError.invalid("Use only one decision head.")

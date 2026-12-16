@@ -1,0 +1,560 @@
+diff --git a/Package.swift b/Package.swift
+index 0237ae3..8387eca 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -52,6 +52,7 @@ let package = Package(
+                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                 .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
+                 .product(name: "MLXRerankers", package: "mlx-swift-lm"),
++                .product(name: "MLXDecisions", package: "mlx-swift-lm"),
+                 .product(name: "Transformers", package: "swift-transformers"),
+                 .product(name: "Hummingbird", package: "hummingbird"),
+                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
+@@ -146,6 +147,7 @@ let package = Package(
+             name: "SwiftLMTests",
+             dependencies: [
+                 "SwiftLM", "MLXInferenceCore", "DFlash",
++                .product(name: "MLXDecisions", package: "mlx-swift-lm"),
+                 .product(name: "MLXRandom", package: "mlx-swift"),
+             ]
+         )
+diff --git a/Sources/SwiftLM/D1SystemOne.swift b/Sources/SwiftLM/D1SystemOne.swift
+new file mode 100644
+index 0000000..7311408
+--- /dev/null
++++ b/Sources/SwiftLM/D1SystemOne.swift
+@@ -0,0 +1,191 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import Foundation
++import MLXDecisions
++import MLXLMCommon
++
++struct D1Checkpoint {
++    let context: Int
++
++    private struct Metadata: Decodable {
++        struct Text: Decodable {
++            let max_position_embeddings: Int
++        }
++        let text_config: Text
++    }
++
++    static func detect(
++        configuration: ModelConfiguration, family: String?, downloader: any Downloader
++    ) async throws -> Self? {
++        guard let family, family.hasPrefix("lfm") || family.hasPrefix("d1") else { return nil }
++        let directory: URL
++        switch configuration.id {
++        case .directory(let url):
++            directory = url
++        case .id(let id, let revision):
++            directory = try await downloader.download(
++                id: id, revision: revision, matching: ["config.json"], useLatest: false
++            ) { _ in }
++        }
++        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
++        guard try DecisionModelFactory.supportsD1(configuration: data) else { return nil }
++        for name in ["joint_head_config.json", "joint_head.safetensors", "decision_config.json", "readout.safetensors"]
++        where FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path) {
++            throw ScoringError("model", "Remove the conflicting \(name) from the D1 checkpoint.")
++        }
++        let decoder = JSONDecoder()
++        decoder.allowsJSON5 = true
++        let metadata = try decoder.decode(Metadata.self, from: data)
++        let limit = metadata.text_config.max_position_embeddings
++        guard limit > 0 else { throw ScoringError("model", "Provide a positive D1 context length.") }
++        return Self(context: limit)
++    }
++}
++
++struct D1SystemOne: Decodable {
++    let model: String
++    let state: JSONValue?
++    let questions: [String: DecisionScorer.Question]
++    let question_order: [String]?
++    let images: [String]?
++    let videos: [JSONValue]?
++    let audio: JSONValue?
++    let audios: [JSONValue]?
++    let truncate: Bool?
++
++    func request(imagesAllowed: Bool) throws -> DecisionRequest {
++        guard !model.isEmpty, (1...64).contains(questions.count) else {
++            throw ScoringError("questions", "Provide a model and 1 to 64 D1 questions.")
++        }
++        guard videos?.isEmpty != false, audios?.isEmpty != false, audio == nil else {
++            throw ScoringError("images", "D1 accepts text and still images.")
++        }
++        let order = question_order ?? questions.keys.sorted()
++        guard order.count == questions.count, Set(order) == Set(questions.keys), !order.contains("") else {
++            throw ScoringError("question_order", "List each D1 question name exactly once in question_order.")
++        }
++        let named = try order.map { name -> DecisionRequest.NamedQuestion in
++            guard let source = questions[name] else { throw ScoringError("questions", "Missing D1 question.") }
++            return try .init(name: name, question: Self.question(source, name: name))
++        }
++        let pictures = try (images ?? []).map { source -> UserInput.Image in
++            guard imagesAllowed else { throw ScoringError("images", "This D1 server accepts text only.") }
++            _ = try DecisionMediaData.decode(source, kind: "image", maximumBytes: 50 * 1024 * 1024)
++            guard let url = URL(string: source), url.scheme == "data" else {
++                throw ScoringError("images", "Provide inline base64 image data.")
++            }
++            return .url(url)
++        }
++        return DecisionRequest(state: state.map { .json(DecisionJSON($0)) }, questions: named, images: pictures)
++    }
++
++    private static func question(_ source: DecisionScorer.Question, name: String) throws -> DecisionQuestion {
++        func description(_ value: JSONValue?) throws -> String? {
++            switch value {
++            case nil, .null: return nil
++            case .string(let text): return text
++            default: throw ScoringError("criteria", "Use text or null for a D1 description.")
++            }
++        }
++        let instructions: String
++        switch source.instructions {
++        case nil, .null, .string(""): instructions = name
++        case .string(let text): instructions = text
++        default: throw ScoringError("instructions", "Use text instructions for D1.")
++        }
++        switch source.type {
++        case .choice:
++            guard case .object(let choices) = source.criteria, (2...255).contains(choices.count) else {
++                throw ScoringError("criteria", "Provide 2 to 255 D1 choices.")
++            }
++            let order = source.choice_order ?? choices.keys.sorted()
++            guard order.count == choices.count, Set(order) == Set(choices.keys), !order.contains("") else {
++                throw ScoringError("choice_order", "List each of 2 to 255 distinct D1 choices in choice_order.")
++            }
++            let options = try order.map { try DecisionOption($0, description: description(choices[$0])) }
++            return .choice(instructions, options: options)
++        case .score:
++            guard case .array(let levels) = source.criteria, (2...10).contains(levels.count) else {
++                throw ScoringError("criteria", "Provide 2 to 10 ordered score levels for D1.")
++            }
++            let labels = try levels.map { value -> String in
++                guard case .string(let label) = value else {
++                    throw ScoringError("criteria", "Provide text for each D1 score level.")
++                }
++                return label
++            }
++            return .score(instructions, levels: labels)
++        case .noul:
++            guard case .object(let labels) = source.criteria ?? .object([:]),
++                  Set(labels.keys).isSubset(of: ["true", "false"]) else {
++                throw ScoringError("criteria", "Use true and false for D1 predicate descriptions.")
++            }
++            return try .bool(instructions, whenTrue: description(labels["true"]), whenFalse: description(labels["false"]))
++        }
++    }
++
++    func response(_ result: DecisionResponse, questions: [DecisionRequest.NamedQuestion]) throws -> Data {
++        var answers: [String: JSONValue] = [:]
++        for (named, answer) in zip(questions, result.answers) {
++            // MLX checks the probability sum to 1e-3. The broker checks to 1e-6 before rounding.
++            let total = answer.probabilities.reduce(0, +)
++            let p = answer.probabilities.map { $0 / total }
++            func distribution(_ labels: [String]) -> JSONValue {
++                .object(Dictionary(uniqueKeysWithValues: zip(labels, p.map(JSONValue.double))))
++            }
++            switch named.question.criteria {
++            case .bool:
++                // MLXDecisions returns false first and true second.
++                answers[named.name] = .object(["type": .string("noul"), "noul": .double(p[1])])
++            case .choice(let options):
++                guard case .choice(let choice) = answer.value else {
++                    throw DecisionError.invalidProbabilities("Expected a D1 choice.")
++                }
++                answers[named.name] = .object([
++                    "type": .string("choice"), "choice": .string(choice),
++                    "confidence": .double(answer.confidence / total),
++                    "probabilities": distribution(options.map(\.label)),
++                ])
++            case .score(let levels):
++                let labels = levels.indices.map { String($0) }
++                let legend = Dictionary(uniqueKeysWithValues: zip(labels, levels.map(JSONValue.string)))
++                let score = p.enumerated().reduce(0.0) { $0 + Double($1.offset) * $1.element }
++                answers[named.name] = .object([
++                    "type": .string("score"), "score": .double(score), "legend": .object(legend),
++                    "confidence": .double(answer.confidence / total), "probabilities": distribution(labels),
++                ])
++            }
++        }
++        let output: [String: JSONValue] = [
++            "model": .string(model), "readout": .string("d1"), "answers": .object(answers),
++            "usage": .object(["input_tokens": .int(result.inputTokens), "output_tokens": .int(0)]),
++        ]
++        return try JSONEncoder().encode(output)
++    }
++}
++
++extension DecisionScorer {
++    func d1Answers(_ data: Data, container: DecisionContainer, imagesAllowed: Bool) async throws -> Data {
++        let input = try JSONDecoder().decode(D1SystemOne.self, from: data)
++        let request = try input.request(imagesAllowed: imagesAllowed)
++        let questions = request.questions
++        let options = DecisionExecutionOptions(
++            tokenBudget: min(prefillSize, limit ?? prefillSize), maximumInputTokens: limit)
++        do {
++            let result = try await container.predict(request, options: options)
++            try Task.checkCancellation()
++            return try input.response(result, questions: questions)
++        } catch let error as DecisionError {
++            switch error {
++            case .inputTooLong, .invalidProbabilities, .unsupportedModel, .missingToken:
++                throw error
++            case .invalidImage, .unsupportedMedia, .imagePlaceholderInText:
++                throw ScoringError("images", "Provide readable inline images without reserved image placeholders.")
++            case .missingState:
++                throw ScoringError("state", "Provide a D1 state or at least one image.")
++            default:
++                throw ScoringError("questions", error.localizedDescription)
++            }
++        }
++    }
++}
+diff --git a/Sources/SwiftLM/ScoringRoutes.swift b/Sources/SwiftLM/ScoringRoutes.swift
+index 8e77828..e693269 100644
+--- a/Sources/SwiftLM/ScoringRoutes.swift
++++ b/Sources/SwiftLM/ScoringRoutes.swift
+@@ -9,6 +9,7 @@
+ import Foundation
+ import HTTPTypes
+ import Hummingbird
++import MLXDecisions
+ import MLXLLM
+ import MLXLMCommon
+ import NIOCore
+@@ -29,6 +30,7 @@ struct ScoringRoutes {
+     enum Backend: Sendable {
+         case language(ModelContainer)
+         case encoder(RerankerContainer)
++        case d1(DecisionContainer, context: Int)
+         case clef(ModelContainer, ClefReadout)
+         case d3(ModelContainer, D3Readout)
+         case openJev(ModelContainer, OpenJevReadout)
+@@ -72,6 +74,8 @@ struct ScoringRoutes {
+             if path == "/v1/rerank" {
+                 let input = try JSONDecoder().decode(RankingRequest.self, from: data)
+                 switch backend {
++                case .d1:
++                    throw ScoringError("model", "Use /v1/systemone for D1.")
+                 case .clef:
+                     throw ScoringError("model", "Use /v1/systemone for Clef.")
+                 case .d3:
+@@ -86,6 +90,11 @@ struct ScoringRoutes {
+                         container: container, modelID: config.modelId, limit: limit)
+                     body = try await input.score(using: reranker, prefillSize: config.prefillSize)
+                 }
++            } else if case .d1(let container, let context) = backend {
++                guard systemOne else { throw ScoringError("model", "Use /v1/systemone for D1.") }
++                let scorer = DecisionScorer(
++                    modelID: config.modelId, limit: min(context, limit ?? context), prefillSize: config.prefillSize)
++                body = try await scorer.d1Answers(data, container: container, imagesAllowed: config.isVision)
+             } else if case .clef(let container, let readout) = backend {
+                 guard systemOne else { throw ScoringError("model", "Use /v1/systemone for Clef.") }
+                 let scorer = DecisionScorer(
+@@ -114,6 +123,8 @@ struct ScoringRoutes {
+             }
+             try config.experts?.throwIfFailed()
+             return Response(status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(bytes: body)))
++        } catch DecisionError.inputTooLong(let count, let limit) {
++            return try contextLimit("D1 needs \(count) input tokens. The limit is \(limit).", headers: headers)
+         } catch is DecisionImages.ContextLimit {
+             return try contextLimit("The images exceed the decision context limit.", headers: headers)
+         } catch is DecisionScorer.ClefContextLimit {
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 7b703a8..6b30566 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -17,6 +17,7 @@ import HTTPTypes
+ import Hummingbird
+ import Hub
+ import MLX
++import MLXDecisions
+ import MLXGuidedGeneration
+ import MLXLLM
+ import MLXLMCommon
+@@ -1329,6 +1330,34 @@ struct MLXServer: AsyncParsableCommand {
+             architecture = try await ModelArchitectureProbe.inspect(
+                 configuration: modelConfig, downloader: downloader)
+         }
++        if gguf == nil, let d1 = try await D1Checkpoint.detect(
++            configuration: modelConfig, family: architecture.modelType, downloader: downloader
++        ) {
++            try validateD1Options()
++            phase = .mainModelLoad
++            let tracker = ProgressTracker(modelId: modelId)
++            defer { tracker.finish() }
++            let tokenizer = TransformersTokenizerLoader(modelId: modelId)
++            let decision: DecisionContainer
++            switch modelConfig.id {
++            case .directory(let directory):
++                decision = try await DecisionModelFactory.shared.loadContainer(from: directory, using: tokenizer)
++            case .id:
++                decision = try await DecisionModelFactory.shared.loadContainer(
++                    from: downloader, using: tokenizer, configuration: modelConfig
++                ) { progress in tracker.printProgress(progress) }
++            }
++            tracker.finish()
++            Memory.clearCache()
++            let images = !noVision && decision.capabilities.media.contains(.images)
++            if vision && !images { throw ValidationError("Select a D1 checkpoint that accepts images.") }
++            let config = await serverConfig(loadedAsVision: images, mtpDrafter: nil)
++            try await serve(
++                makeRouter(), config: config, backend: .d1(decision, context: d1.context),
++                semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(),
++                partitionPlan: partitionPlan, phase: &phase)
++            return
++        }
+         // architecture is probed above for both paths; the CLI previously discarded it
+         // here (`let isVision = self.vision`), so a known VLM checkpoint loaded as a
+         // plain LLM unless the user remembered `--vision` — confirmed by running
+@@ -2201,6 +2230,19 @@ struct MLXServer: AsyncParsableCommand {
+         return storage
+     }
+
++    func validateD1Options() throws {
++        guard !audio, !streamExperts, !ssdPrefetch, gpuLayers == nil, !preemption, parallel == 1,
++              !mtp, !dflash, draftModel == nil, specPrefillDraft == nil, adapter == nil,
++              coreMLPrefillPath == nil, !calibrate, !turboKV, kvBits == nil, attentionFormat == nil,
++              activeKVDiskMB == nil, recurrentSnapshot == .exact, stateFormat == .fp32,
++              promptCacheEntries == 1, promptCacheDiskMB == 0 else {
++            throw ValidationError("Use one D1 scoring slot without generation, cache or adapter options.")
++        }
++        guard (ctxSize ?? 1) > 0, (maxPromptTokens ?? 1) > 0, prefillSize > 0 else {
++            throw ValidationError("Use positive D1 context, prompt and prefill limits.")
++        }
++    }
++
+     func validateExpertOptions() throws {
+         guard streamExperts else { return }
+         guard parallel == 1, !preemption, !ssdPrefetch,
+diff --git a/tests/SwiftLMTests/D1SystemOneTests.swift b/tests/SwiftLMTests/D1SystemOneTests.swift
+new file mode 100644
+index 0000000..d77b938
+--- /dev/null
++++ b/tests/SwiftLMTests/D1SystemOneTests.swift
+@@ -0,0 +1,220 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import Foundation
++import HTTPTypes
++import Hummingbird
++import MLX
++import MLXDecisions
++import MLXLMCommon
++import MLXNN
++import MLXRandom
++import MLXVLM
++import NIOCore
++import XCTest
++
++@testable import SwiftLM
++
++final class D1SystemOneTests: XCTestCase {
++    private let body = """
++        {"model":"local","state":"ticket","question_order":["route","quality","done"],"questions":{
++          "quality":{"type":"score","instructions":"Quality?","criteria":["low","medium","high"]},
++          "done":{"type":"noul","instructions":"Done?","criteria":{"true":"closed","false":"open"}},
++          "route":{"type":"choice","instructions":"Where?","criteria":{"alpha":null,"zulu":"Sales"},
++                   "choice_order":["zulu","alpha"]}}}
++        """
++
++    private func request(_ body: String, images: Bool = true) throws -> DecisionRequest {
++        try JSONDecoder().decode(D1SystemOne.self, from: Data(body.utf8)).request(imagesAllowed: images)
++    }
++
++    func testOrderedQuestionsDescriptionsAndImplicitOrder() throws {
++        let ordered = try request(body)
++        XCTAssertEqual(ordered.questions.map(\.name), ["route", "quality", "done"])
++        XCTAssertEqual(ordered.questions.map(\.question), [
++            .choice("Where?", options: [DecisionOption("zulu", description: "Sales"), "alpha"]),
++            .score("Quality?", levels: ["low", "medium", "high"]),
++            .bool("Done?", whenTrue: "closed", whenFalse: "open"),
++        ])
++        let implicit = body.replacingOccurrences(of: #""question_order":["route","quality","done"],"#, with: "")
++            .replacingOccurrences(of: #""choice_order":["zulu","alpha"]"#, with: #""unused":null"#)
++        let sorted = try request(implicit)
++        XCTAssertEqual(sorted.questions.map(\.name), ["done", "quality", "route"])
++        XCTAssertEqual(sorted.questions.last?.question, .choice("Where?", options: [
++            "alpha", DecisionOption("zulu", description: "Sales"),
++        ]))
++        XCTAssertThrowsError(try request(body.replacingOccurrences(of: #""route","quality""#, with: #""route","done""#)))
++        XCTAssertThrowsError(try request(body.replacingOccurrences(of: #""zulu","alpha""#, with: #""alpha","alpha""#)))
++    }
++
++    func testOnlyInlineImagesAreAccepted() throws {
++        let image = try D3MediaFixture.png(true)
++        func withMedia(_ field: String, _ item: String) -> String {
++            body.replacingOccurrences(of: #""state":"ticket""#, with: "\"\(field)\":[\"\(item)\"]")
++        }
++        let input = try request(withMedia("images", image))
++        XCTAssertEqual(input.images.count, 1)
++        XCTAssertNil(input.state)
++        XCTAssertThrowsError(try request(withMedia("images", image), images: false))
++        XCTAssertThrowsError(try request(withMedia("videos", image)))
++        for bad in ["file:///image.png", "https://example.org/image", "data:image/png;base64,%%%"] {
++            XCTAssertThrowsError(try request(withMedia("images", bad)))
++        }
++    }
++
++    private struct Local: Downloader {
++        func download(
++            id: String, revision: String?, matching patterns: [String], useLatest: Bool,
++            progressHandler: @Sendable @escaping (Progress) -> Void
++        ) async throws -> URL {
++            throw ScoringError("model", "Local D1 loading must not request a download.")
++        }
++    }
++
++    private func folder() throws -> URL {
++        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: url) }
++        return url
++    }
++
++    func testDedicatedLoadRejectsOmniAndPreservesOrdinaryVision() async throws {
++        let url = try folder()
++        func detect(_ type: String, _ fields: String) async throws -> D1Checkpoint? {
++            let config = """
++                {"model_type":"\(type)","text_config":{"max_position_embeddings":4096},\(fields)}
++                """
++            try Data(config.utf8).write(to: url.appendingPathComponent("config.json"))
++            return try await D1Checkpoint.detect(
++                configuration: .init(directory: url), family: type, downloader: Local())
++        }
++        let ordinary = try await detect("lfm2_vl", #""architectures":["Lfm2VlForConditionalGeneration"]"#)
++        XCTAssertNil(ordinary)
++        let marker = #""auto_map":{"AutoModel":"modeling_d1.D1Model"}"#
++        let selected = try await detect("lfm2-vl", marker)
++        XCTAssertEqual(selected?.context, 4096)
++        do {
++            _ = try await detect("lfm3_omni", marker)
++            XCTFail("D1 Omni requires a different architecture.")
++        } catch DecisionError.unsupportedModel {}
++        try Data("{}".utf8).write(to: url.appendingPathComponent("joint_head_config.json"))
++        do {
++            _ = try await detect("lfm2_vl", marker)
++            XCTFail("D1 accepted an unrelated decision head.")
++        } catch let error as ScoringError {
++            XCTAssertEqual(error.field, "model")
++        }
++    }
++
++    // The tiny checkpoint follows MLXDecisions' D1 fixture. All marker IDs fit the 320-token vocabulary.
++    private struct Tokens: Tokenizer, TokenizerLoader {
++        let bosToken: String? = "<|startoftext|>"
++        let eosToken: String? = nil
++        let unknownToken: String? = nil
++        let markers = [
++            "<|startoftext|>": 300, "<|im_start|>": 301, "<|im_end|>": 302, "<image>": 303,
++            "<|image_start|>": 304, "<|image_end|>": 305, "<|img_thumbnail|>": 306,
++        ]
++        func load(from directory: URL) async throws -> any Tokenizer { self }
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            if text == "yes" { return [10] }
++            if text == "no" { return [11] }
++            var text = text
++            for (token, index) in markers {
++                text = text.replacingOccurrences(of: token, with: String(UnicodeScalar(index)!))
++            }
++            return text.unicodeScalars.map { Int($0.value) }
++        }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
++        func convertTokenToId(_ token: String) -> Int? {
++            if token.hasPrefix("<|img_row_") { return 307 }
++            return markers[token]
++        }
++        func convertIdToToken(_ id: Int) -> String? { markers.first { $0.value == id }?.key }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] { throw TokenizerError.missingChatTemplate }
++    }
++
++    private func tinyModel() async throws -> DecisionContainer {
++        let url = try folder()
++        let data = Data("""
++            {"model_type":"lfm2_vl","auto_map":{"AutoModel":"modeling_d1.D1Model"},
++             "text_config":{"model_type":"lfm2","vocab_size":320,"hidden_size":16,"num_hidden_layers":2,
++                "num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":32,"block_dim":16,
++                "block_multiple_of":8,"block_auto_adjust_ff_dim":false,"layer_types":["conv","full_attention"],
++                "max_position_embeddings":4096},
++             "vision_config":{"model_type":"siglip2_vision_model","hidden_size":16,"intermediate_size":32,
++                "num_hidden_layers":1,"num_attention_heads":2,"num_patches":16},
++             "projector_hidden_size":16,"image_token_id":303}
++            """.utf8)
++        let config = try JSONDecoder().decode(LFM2VLConfiguration.self, from: data)
++        let model = withRandomState(MLXRandom.RandomState(seed: 71)) { LFM2VL(config) }
++        try data.write(to: url.appendingPathComponent("config.json"))
++        let processor = #"{"processor_class":"Lfm2VlProcessor","image_processor":{"max_image_tokens":128,"min_image_tokens":32}}"#
++        try Data(processor.utf8).write(to: url.appendingPathComponent("processor_config.json"))
++        try save(arrays: Dictionary(uniqueKeysWithValues: model.parameters().flattened()),
++                 url: url.appendingPathComponent("model.safetensors"))
++        return try await DecisionModelFactory.shared.loadContainer(from: url, using: Tokens())
++    }
++
++    func testD1ReturnsFullPrecisionAnswersAndActualImageUsage() async throws {
++        try await Device.withDefaultDevice(.cpu) {
++            let model = try await tinyModel()
++            let scorer = DecisionScorer(modelID: "tiny", limit: 4096, prefillSize: 512)
++            let image = try D3MediaFixture.png(false)
++            let pictured = body.replacingOccurrences(of: #""state":"ticket""#, with: #""images":["\#(image)"]"#)
++            var usage = [Int]()
++            for source in [body, pictured] {
++                let reference = try await model.predict(request(source), options: .init(tokenBudget: 512))
++                let data = try await scorer.d1Answers(Data(source.utf8), container: model, imagesAllowed: true)
++                struct Reply: Decodable {
++                    struct Answer: Decodable {
++                        let noul: Double?
++                        let choice: String?
++                        let score: Double?
++                        let probabilities: [String: Double]?
++                    }
++                    let readout: String
++                    let answers: [String: Answer]
++                    let usage: [String: Int]
++                }
++                let reply = try JSONDecoder().decode(Reply.self, from: data)
++                XCTAssertEqual(reply.readout, "d1")
++                XCTAssertEqual(reply.usage, ["input_tokens": reference.inputTokens, "output_tokens": 0])
++                let route = try XCTUnwrap(reply.answers["route"])
++                let first = reference.answers[0].probabilities
++                XCTAssertEqual(try XCTUnwrap(route.probabilities?["zulu"]), first[0], accuracy: 1e-12)
++                XCTAssertEqual(route.choice, first[0] >= first[1] ? "zulu" : "alpha")
++                let quality = reference.answers[1].probabilities
++                XCTAssertEqual(try XCTUnwrap(reply.answers["quality"]?.score), quality[1] + 2 * quality[2], accuracy: 1e-12)
++                let yes = reference.answers[2].probabilities[1]
++                XCTAssertEqual(try XCTUnwrap(reply.answers["done"]?.noul), yes, accuracy: 1e-12)
++                usage.append(reference.inputTokens)
++            }
++            XCTAssertGreaterThan(usage[1], usage[0])
++        }
++    }
++
++    func testScoringRoutesRejectOtherTasksAndLongInputs() async throws {
++        let model = try await tinyModel()
++        let config = ServerConfig(
++            modelId: "tiny", maxTokens: 32, ctxSize: 4096, temp: 0, topP: 1,
++            topK: nil, minP: nil, repeatPenalty: nil, thinking: false, thinkingBudget: nil,
++            maxPromptTokens: 8, generationPromptLimit: nil, promptCacheEntries: 1,
++            tokenEcho: false, isVision: true, prefillSize: 512, turboKV: false,
++            mtp: false, numMtpTokens: 0, mtpAssistantModel: nil)
++        let routes = ScoringRoutes(
++            backend: .d1(model, context: 4096), config: config,
++            semaphore: AsyncSemaphore(limit: 1), stats: ServerStats())
++        for (path, expected) in [("/v1/systemone", 413), ("/v1/judgments", 400), ("/v1/rerank", 400)] {
++            let reply = try await routes.handle(Request(
++                head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: path),
++                body: .init(buffer: ByteBuffer(string: body))))
++            XCTAssertEqual(reply.status.code, expected)
++        }
++        let stats = await routes.stats.snapshot()
++        XCTAssertEqual(stats.requestsTotal, 3)
++        XCTAssertEqual(stats.tokensGenerated, 0)
++    }
++}

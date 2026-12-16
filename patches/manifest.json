@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "14faed4c95d29fe1cfb9110b676171fd99433036",
+        "expected_tree": "181f975d1034e5df6170bee88652b946d3dfb9fb",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "640a7f1f47bc6a01d586e79175d5799ebf585f2f",
+      "expected_tree": "cac8abcd81c8a512f927ca3e96e38151190345d1",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -540,6 +540,11 @@
           "path": "mlx-swift-lm/0094-qwen-decision-vision.patch",
           "sha256": "9cca84985bbf8c4a7fee1909898d90aae669fd7ce368a5a9e293522aa9efea7d",
           "expected_tree": "640a7f1f47bc6a01d586e79175d5799ebf585f2f"
+        },
+        {
+          "path": "mlx-swift-lm/0095-d1-lfm3-sets.patch",
+          "sha256": "2fbba6952f91246f4563b7b3642f4f79d813f258067eb033db2464a46073249c",
+          "expected_tree": "cac8abcd81c8a512f927ca3e96e38151190345d1"
         }
       ],
       "profiles": []
@@ -554,12 +559,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "46782d2e0e2af3312678b9816621954c90b63b0a",
+        "expected_tree": "7c0bb262f16548c05215d8c2e98cf535a5660000",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "ea2b42cc10a890bcceca5f7cfb859ebf39f7498b",
+      "expected_tree": "9add0cedafb6120db3cd99d0689de2b425e2d6b7",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1025,6 +1030,11 @@
           "path": "SwiftLM/0093-chat-decision-images.patch",
           "sha256": "a1f0cc249a44decc216251d48e9cd88af286dc28c0a6b5d4e1f72e55e69a2bfb",
           "expected_tree": "ea2b42cc10a890bcceca5f7cfb859ebf39f7498b"
+        },
+        {
+          "path": "SwiftLM/0094-d1-decisions.patch",
+          "sha256": "be935108b581bc18d8e3b185fcfeb7200ec25c224ae5234742f8091d38ce034e",
+          "expected_tree": "9add0cedafb6120db3cd99d0689de2b425e2d6b7"
         }
       ],
       "profiles": []

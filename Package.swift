@@ -152,6 +152,7 @@ let package = Package(
         "SwiftLMCore",
         "SwiftLMTrace",
         "SwiftLMHostProtocol",
+        .product(name: "MLXDecisions", package: "mlx-swift-lm"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),

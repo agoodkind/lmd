@@ -234,6 +234,7 @@ extension OpenAIDecisions {
 
     enum Readout: String, Decodable {
       case clef
+      case d1
       case d3 = "d3-code-readout-v1"
     }
 
