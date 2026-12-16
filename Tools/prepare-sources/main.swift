@@ -281,6 +281,11 @@ func prepare() throws {
       output: staged.appendingPathComponent(paths[index]))
   }
   try key.write(to: staged.appendingPathComponent("inputs"), atomically: true, encoding: .utf8)
+  try installPreparedSources(staged, in: scratch)
+}
+
+func installPreparedSources(_ staged: URL, in scratch: URL) throws {
+  Output.info("dependency.install path=\(destination.path)")
   guard files.fileExists(atPath: destination.path) else {
     try files.moveItem(at: staged, to: destination)
     return
