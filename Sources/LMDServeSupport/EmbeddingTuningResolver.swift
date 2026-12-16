@@ -50,6 +50,15 @@ public struct EmbeddingHostTuning: Equatable, Sendable {
 // MARK: - EmbeddingTuningResolver
 
 public enum EmbeddingTuningResolver {
+  // Metal rounds FP32 inputs to TF32 for some batch shapes. EmbeddingGemma 2
+  // needs full precision for a short prompt to match its padded batch result.
+  public static func configurePrecision(for process: Process, modelType: String?) {
+    guard modelType == "embedding_gemma2" else { return }
+    var environment = process.environment ?? ProcessInfo.processInfo.environment
+    environment["MLX_ENABLE_TF32"] = "0"
+    process.environment = environment
+  }
+
   static let gibibyte: Int64 = 1_073_741_824
   /// The auto cache cap clamps to this band, in GiB.
   static let minCacheGiB = 2

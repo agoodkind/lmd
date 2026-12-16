@@ -170,6 +170,10 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     let token = spawnToken
 
     let proc = Process()
+    if kind == .embedding {
+      EmbeddingTuningResolver.configurePrecision(
+        for: proc, modelType: Self.readModelType(at: modelPath))
+    }
     proc.terminationHandler = { [weak self, pending] _ in
       self?.hostExited()
       pending.drop(token: token)
