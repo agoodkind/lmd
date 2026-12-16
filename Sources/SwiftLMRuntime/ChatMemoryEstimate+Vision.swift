@@ -23,13 +23,23 @@ extension ChatMemoryEstimate {
     let padding: Int64?
     if vision {
       padding = try visionWeightPadding(model: model)
-    } else if isMiMoV2(metadata) {
+    } else if let family = convertedText(metadata) {
       let directory = URL(fileURLWithPath: model.path, isDirectory: true)
-      let (storage, _) = try MiMoV2Storage.inspect(
-        directory: directory, configuration: metadata, streamExperts: false)
-      float32Weights = storage.requiresFloat32
-      let payload = try storage.residentSizes.reduce(0) { try sum($0, $1) }
-      let extra = try allocatorPadding(storage.residentSizes, pageSize: Int64(getpagesize()))
+      let sizes: [Int64]
+      switch family {
+      case .miMo:
+        let (storage, _) = try MiMoV2Storage.inspect(
+          directory: directory, configuration: metadata, streamExperts: false)
+        float32Weights = storage.requiresFloat32
+        sizes = storage.residentSizes
+      case .deepSeek:
+        sizes = try Array(safetensorSizes(in: directory).values)
+        guard !sizes.isEmpty else {
+          throw EstimationError.invalid("Provide the converted DeepSeek V4 weight shards.")
+        }
+      }
+      let payload = try sizes.reduce(0) { try sum($0, $1) }
+      let extra = try allocatorPadding(sizes, pageSize: Int64(getpagesize()))
       padding = max(0, try sum(payload, extra) - model.sizeBytes)
     } else {
       padding = nil

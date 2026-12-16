@@ -175,9 +175,9 @@ final class MiMoMemoryEstimateTests: XCTestCase {
       id: "tiny", displayName: "tiny", path: root.path, sizeBytes: Int64(bytes))
     let config = root.appendingPathComponent("config.json")
     try configuration(Fixture(modelType: "qwen2")).write(to: config)
-    expect(try ChatMemoryEstimate.miMoDefault(model)) == nil
+    expect(try ChatMemoryEstimate.defaultMLX(model)) == nil
     try configuration(Fixture(quantization: .init(), vocabSize: 320)).write(to: config)
-    let estimate = try XCTUnwrap(ChatMemoryEstimate.miMoDefault(model))
+    let estimate = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
     // Each 40,960-byte vocabulary projection occupies a 65,536-byte Metal allocation.
     expect(estimate.totalBytes) == 244_112
     expect(estimate.allocatorPaddingBytes) == 244_112 - model.sizeBytes
@@ -306,7 +306,7 @@ extension MiMoMemoryEstimateTests {
       let bytes = try writeExpertShard(in: root, omit: missing)
       let model = ModelDescriptor(
         id: "tiny", displayName: "tiny", path: root.path, sizeBytes: Int64(bytes))
-      expect(try ChatMemoryEstimate.miMoDefault(model)).to(throwError())
+      expect(try ChatMemoryEstimate.defaultMLX(model)).to(throwError())
       expect {
         try ChatMemoryEstimate.estimateStreaming(
           model: model, metadata: metadata, contextLength: 12, options: .init(streamExperts: true))

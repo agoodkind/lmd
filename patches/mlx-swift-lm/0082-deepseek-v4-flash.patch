@@ -1,0 +1,1176 @@
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+index eb842e6..8d46fcc 100644
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -85,6 +85,7 @@ public enum LLMTypeRegistry {
+         "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
+         "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
+         "deepseek_v3": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
++        "deepseek_v4": create(DeepseekV4Configuration.self, DeepseekV4Model.init),
+         "kimi_k2": KimiK2.create,
+         "granite": create(GraniteConfiguration.self, GraniteModel.init),
+         "helium": create(HeliumConfiguration.self, HeliumModel.init),
+diff --git a/Libraries/MLXLLM/Models/DeepseekV4.swift b/Libraries/MLXLLM/Models/DeepseekV4.swift
+new file mode 100644
+index 0000000..61794b2
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/DeepseekV4.swift
+@@ -0,0 +1,304 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++/// The pre and post coefficients mix the residual streams with a sublayer.
++/// Sinkhorn normalization balances each row and column of the residual matrix.
++final class DeepseekV4Mix: Module {
++    @ParameterInfo var fn: MLXArray
++    @ParameterInfo var base: MLXArray
++    @ParameterInfo var scale: MLXArray
++    let config: DeepseekV4Configuration
++
++    init(_ config: DeepseekV4Configuration, head: Bool = false) {
++        self.config = config
++        let size = head ? config.streams : (2 + config.streams) * config.streams
++        _fn.wrappedValue = MLXArray.zeros([size, config.streams * config.hiddenSize])
++        _base.wrappedValue = MLXArray.zeros([size])
++        _scale.wrappedValue = MLXArray.ones([head ? 1 : 3])
++        super.init()
++    }
++
++    func balance(_ logits: MLXArray) -> MLXArray {
++        let eps = config.hcEpsilon
++        var mix = MLX.softmax(logits, axis: -1, precise: true) + eps
++        for index in 0 ..< config.iterations {
++            if index > 0 { mix = mix / (mix.sum(axis: -1, keepDims: true) + eps) }
++            mix = mix / (mix.sum(axis: -2, keepDims: true) + eps)
++        }
++        return mix
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, body: ((MLXArray) -> MLXArray)? = nil
++    ) -> MLXArray {
++        let streams = config.streams
++        let x = input.asType(.float32)
++        let flat = x.reshaped(x.dim(0), x.dim(1), -1)
++        let z = MLXFast.rmsNorm(flat, weight: .mlxNone, eps: config.epsilon)
++        let mixes = matmul(z, fn.asType(.float32).T)
++        let pre =
++            sigmoid(mixes[.ellipsis, ..<streams] * scale[0] + base[..<streams])
++            + config.hcEpsilon
++        let collapsed = (pre.expandedDimensions(axis: -1) * x).sum(axis: 2).asType(input.dtype)
++        guard let body else { return collapsed }
++        let range = streams ..< (2 * streams)
++        let post = 2 * sigmoid(mixes[.ellipsis, range] * scale[1] + base[range])
++        let raw = mixes[.ellipsis, (2 * streams)...] * scale[2] + base[(2 * streams)...]
++        let matrix = balance(raw.reshaped(x.dim(0), x.dim(1), streams, streams))
++        let update = body(collapsed).asType(.float32).expandedDimensions(axis: 2)
++        let residual = matmul(matrix.swappedAxes(-1, -2), x)
++        return (post.expandedDimensions(axis: -1) * update + residual).asType(input.dtype)
++    }
++}
++
++final class DeepseekV4Gate: Module {
++    @ParameterInfo var weight: MLXArray
++    @ParameterInfo(key: "tid2eid") var table: MLXArray?
++    @ParameterInfo(key: "e_score_correction_bias") var bias: MLXArray?
++    let topK: Int
++    let multiplier: Float
++
++    init(_ config: DeepseekV4Configuration, layer: Int) {
++        topK = config.topK
++        multiplier = config.routeScale
++        _weight.wrappedValue = MLXArray.zeros([config.experts, config.hiddenSize])
++        if layer < config.hashLayers {
++            _table.wrappedValue = MLXArray.zeros([config.vocabulary, config.topK], dtype: .int32)
++        } else {
++            _bias.wrappedValue = MLXArray.zeros([config.experts])
++        }
++        super.init()
++    }
++
++    func callAsFunction(_ x: MLXArray, tokens: MLXArray) -> (MLXArray, MLXArray) {
++        let logits = matmul(x, weight.T).asType(.float32)
++        let scores = sqrt(softplus(logits))
++        let ids: MLXArray
++        if let table {
++            ids = table[tokens].asType(.int32)
++        } else {
++            let corrected = scores + bias!
++            ids = argPartition(-corrected, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
++        }
++        // The correction bias affects selection only.
++        let chosen = takeAlong(scores, ids, axis: -1)
++        return (ids, chosen / (chosen.sum(axis: -1, keepDims: true) + 1e-20) * multiplier)
++    }
++}
++
++private func limitedProduct(_ gate: MLXArray, _ up: MLXArray, limit: Float) -> MLXArray {
++    silu(minimum(gate, limit)) * clip(up, min: -limit, max: limit)
++}
++
++private final class DeepseekV4Shared: Module, UnaryLayer {
++    @ModuleInfo(key: "gate_proj") var gate: Linear
++    @ModuleInfo(key: "up_proj") var up: Linear
++    @ModuleInfo(key: "down_proj") var down: Linear
++    let limit: Float
++
++    init(_ config: DeepseekV4Configuration) {
++        limit = config.limit
++        _gate.wrappedValue = Linear(config.hiddenSize, config.intermediate, bias: false)
++        _up.wrappedValue = Linear(config.hiddenSize, config.intermediate, bias: false)
++        _down.wrappedValue = Linear(config.intermediate, config.hiddenSize, bias: false)
++        super.init()
++    }
++
++    func callAsFunction(_ x: MLXArray) -> MLXArray {
++        down(limitedProduct(gate(x), up(x), limit: limit))
++    }
++}
++
++private final class DeepseekV4MoE: Module {
++    let gate: DeepseekV4Gate
++    @ModuleInfo(key: "switch_mlp") var experts: SwitchGLU
++    @ModuleInfo(key: "shared_experts") var shared: DeepseekV4Shared
++
++    init(_ config: DeepseekV4Configuration, layer: Int) {
++        gate = DeepseekV4Gate(config, layer: layer)
++        _experts.wrappedValue = SwitchGLU(
++            inputDims: config.hiddenSize, hiddenDims: config.intermediate,
++            numExperts: config.experts, activation: silu,
++            activationProduct: { limitedProduct($0, $1, limit: config.limit) })
++        _shared.wrappedValue = DeepseekV4Shared(config)
++        super.init()
++    }
++
++    func callAsFunction(_ x: MLXArray, tokens: MLXArray) -> MLXArray {
++        let (ids, weights) = gate(x, tokens: tokens)
++        let routed = experts(x, ids)
++        return weightedExpertSum(routed, weights.asType(routed.dtype)) + shared(x)
++    }
++}
++
++private final class DeepseekV4Layer: Module {
++    let attn: DeepseekV4Attention
++    let ffn: DeepseekV4MoE
++    @ModuleInfo(key: "attn_norm") var attentionNorm: RMSNorm
++    @ModuleInfo(key: "ffn_norm") var ffnNorm: RMSNorm
++    @ModuleInfo(key: "attn_hc") var attentionMix: DeepseekV4Mix
++    @ModuleInfo(key: "ffn_hc") var ffnMix: DeepseekV4Mix
++
++    init(_ config: DeepseekV4Configuration, layer: Int) {
++        attn = DeepseekV4Attention(config, layer: layer)
++        ffn = DeepseekV4MoE(config, layer: layer)
++        _attentionNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++        _ffnNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++        _attentionMix.wrappedValue = DeepseekV4Mix(config)
++        _ffnMix.wrappedValue = DeepseekV4Mix(config)
++        super.init()
++    }
++
++    func callAsFunction(_ x: MLXArray, tokens: MLXArray, cache: DeepseekV4Cache) -> MLXArray {
++        let h = attentionMix(x) { self.attn(self.attentionNorm($0), cache: cache) }
++        return ffnMix(h) { self.ffn(self.ffnNorm($0), tokens: tokens) }
++    }
++}
++
++private final class DeepseekV4Text: Module {
++    @ModuleInfo(key: "embed_tokens") var embedding: Embedding
++    @ModuleInfo(key: "hc_head") var head: DeepseekV4Mix
++    let layers: [DeepseekV4Layer]
++    let norm: RMSNorm
++    let config: DeepseekV4Configuration
++
++    init(_ config: DeepseekV4Configuration) {
++        self.config = config
++        _embedding.wrappedValue = Embedding(
++            embeddingCount: config.vocabulary, dimensions: config.hiddenSize)
++        _head.wrappedValue = DeepseekV4Mix(config, head: true)
++        layers = (0 ..< config.layers).map { DeepseekV4Layer(config, layer: $0) }
++        norm = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++        super.init()
++    }
++
++    func callAsFunction(_ ids: MLXArray, cache: [KVCache]?) -> MLXArray {
++        let tokens = ids.ndim == 1 ? ids.expandedDimensions(axis: 0) : ids
++        let shape = [tokens.dim(0), tokens.dim(1), config.streams, config.hiddenSize]
++        let embeddings = embedding(tokens).expandedDimensions(axis: 2)
++        var x = broadcast(embeddings, to: shape)
++        for (i, layer) in layers.enumerated() {
++            let storage: DeepseekV4Cache
++            if let cache, !cache.isEmpty {
++                guard let entry = cache[i] as? DeepseekV4Cache else {
++                    preconditionFailure("Create the DeepSeek V4 cache with newCache(parameters:).")
++                }
++                storage = entry
++            } else {
++                storage = DeepseekV4Cache()
++            }
++            x = layer(x, tokens: tokens, cache: storage)
++        }
++        // Short prefixes update the index pool before attention starts reading its scores.
++        if let cache, !cache.isEmpty { asyncEval(cache) }
++        return norm(head(x))
++    }
++}
++
++public final class DeepseekV4Model: Module, LLMModel {
++    private let model: DeepseekV4Text
++    @ModuleInfo(key: "lm_head") var lmHead: Linear
++    public let maxPositionEmbeddings: Int
++    public let vocabularySize: Int
++    public var loraLayers: [Module] { model.layers }
++    public var excludedCheckpointNamespaces: [String] { ["mtp", "model.mtp"] }
++
++    init(_ config: DeepseekV4Configuration) {
++        model = DeepseekV4Text(config)
++        maxPositionEmbeddings = config.maxPositionEmbeddings
++        vocabularySize = config.vocabulary
++        _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabulary, bias: false)
++        super.init()
++    }
++
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        guard parameters?.maxKVSize == nil, parameters?.kvBits == nil,
++            parameters?.kvScheme == nil, parameters?.kvCache == nil,
++            parameters?.attentionFormat == nil
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "DeepSeek V4 requires its own window and compression schedule.")
++        }
++        return model.layers.map { _ in DeepseekV4Cache() }
++    }
++
++    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++        lmHead(model(inputs, cache: cache))
++    }
++
++    public func nextTokenLogits(
++        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
++    ) -> LMOutput {
++        let hidden = model(input.tokens, cache: cache)
++        return LMOutput(logits: lmHead(hidden[0..., (-1)..., 0...]))
++    }
++
++    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        let weights = checkpoint.weights
++        var expected = Set<String>()
++        for (name, parameter) in parameters().flattened() {
++            guard let value = weights[name] else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Missing converted DeepSeek V4 tensor \(name).")
++            }
++            expected.insert(name)
++            if name.hasSuffix(".tid2eid") {
++                guard value.shape == parameter.shape, value.dtype.isInteger else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Check the token routes in \(name).")
++                }
++                let low = value.min()
++                let high = value.max()
++                try checkedEval(low, high)
++                guard low.item(Int.self) >= 0, high.item(Int.self) < model.config.experts else {
++                    throw ModelFactoryError.invalidConfiguration("Invalid expert ID in \(name).")
++                }
++                continue
++            }
++            if value.dtype.isFloatingPoint {
++                guard value.shape == parameter.shape,
++                    [.float16, .float32, .bfloat16].contains(value.dtype)
++                else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Check the shape and precision of \(name).")
++                }
++                continue
++            }
++            let path = String(name.dropLast(".weight".count))
++            let prefix = Array(parameter.shape.dropLast())
++            guard name.hasSuffix(".weight"), !name.hasSuffix(".ffn.gate.weight"),
++                parameter.ndim >= 2, value.dtype == .uint32,
++                let spec = checkpoint.perLayerQuantization?.quantization(layer: path),
++                let scales = weights[path + ".scales"],
++                (spec.mode == .mxfp4 && spec.bits == 4 && spec.groupSize == 32
++                    && scales.dtype == .uint8)
++                    || (spec.mode == .affine && [2, 3, 4, 5, 6, 8].contains(spec.bits)
++                        && [32, 64, 128].contains(spec.groupSize)
++                        && [.float16, .float32, .bfloat16].contains(scales.dtype)),
++                parameter.dim(-1).isMultiple(of: spec.groupSize),
++                value.shape == prefix + [parameter.dim(-1) * spec.bits / 32],
++                scales.shape == prefix + [parameter.dim(-1) / spec.groupSize]
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Check the packed DeepSeek V4 projection \(name).")
++            }
++            expected.insert(path + ".scales")
++            if spec.mode == .affine {
++                guard let biases = weights[path + ".biases"], biases.shape == scales.shape,
++                    biases.dtype == scales.dtype
++                else {
++                    throw ModelFactoryError.invalidConfiguration("Check affine biases for \(name).")
++                }
++                expected.insert(path + ".biases")
++            }
++        }
++        if let extra = weights.keys.first(where: { !expected.contains($0) }) {
++            throw ModelFactoryError.invalidConfiguration("Unexpected DeepSeek V4 tensor \(extra).")
++        }
++        return checkpoint
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/DeepseekV4Attention.swift b/Libraries/MLXLLM/Models/DeepseekV4Attention.swift
+new file mode 100644
+index 0000000..c75fbff
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/DeepseekV4Attention.swift
+@@ -0,0 +1,237 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++// Flash rotates adjacent pairs in the last coordinates, including an inverse
++// transform before the grouped output projection.
++struct DeepseekV4Rotary {
++    let dimensions: Int
++    private let frequencies: MLXArray
++
++    init(_ config: DeepseekV4Configuration, compressed: Bool) {
++        let width = config.rotaryDim
++        dimensions = width
++        let base = compressed ? config.compressedTheta : config.ropeTheta
++        let yarn = config.scaling
++        func correction(_ rotations: Float) -> Float {
++            Float(width) * log(Float(yarn.original) / (rotations * 2 * Float.pi)) / (2 * log(base))
++        }
++        let low = max(0, floor(correction(yarn.betaFast)))
++        let high = min(Float(width - 1), ceil(correction(yarn.betaSlow)))
++        let span = high == low ? Float(0.001) : high - low
++        let values = (0 ..< width / 2).map { index -> Float in
++            let period = pow(base, Float(2 * index) / Float(width))
++            guard compressed else { return period }
++            let ramp = min(1, max(0, (Float(index) - low) / span))
++            return period / (1 - ramp + ramp / yarn.factor)
++        }
++        frequencies = MLXArray(values)
++    }
++
++    func callAsFunction(
++        _ x: MLXArray, offset: Int, step: Int = 1, inverse: Bool = false
++    ) -> MLXArray {
++        let start = x.dim(-1) - dimensions
++        let tail = start == 0 ? x : x[.ellipsis, start...]
++        let rotated = MLXFast.RoPE(
++            tail, dimensions: dimensions, traditional: true, base: nil,
++            scale: Float(inverse ? -step : step), offset: offset, freqs: frequencies)
++        guard start > 0 else { return rotated }
++        return concatenated([x[.ellipsis, ..<start], rotated], axis: -1)
++    }
++}
++
++final class DeepseekV4Compressor: Module {
++    let ratio: Int
++    @ModuleInfo var wkv: Linear
++    @ModuleInfo var wgate: Linear
++    @ParameterInfo var ape: MLXArray
++    @ModuleInfo var norm: RMSNorm
++
++    init(_ config: DeepseekV4Configuration, ratio: Int, width: Int) {
++        self.ratio = ratio
++        let lanes = ratio == 4 ? 2 * width : width
++        _wkv.wrappedValue = Linear(config.hiddenSize, lanes, bias: false)
++        _wgate.wrappedValue = Linear(config.hiddenSize, lanes, bias: false)
++        _ape.wrappedValue = MLXArray.zeros([ratio, lanes])
++        _norm.wrappedValue = RMSNorm(dimensions: width, eps: config.epsilon)
++        super.init()
++    }
++
++    func callAsFunction(
++        _ x: MLXArray, cache: DeepseekV4Cache, pool: DeepseekV4Cache.Pool,
++        rotary: DeepseekV4Rotary
++    ) -> MLXArray? {
++        cache.append(wkv(x), gates: wgate(x), bias: ape, pool: pool) { rows, start in
++            rotary(norm(rows), offset: start, step: ratio)
++        }
++    }
++}
++
++final class DeepseekV4Indexer: Module {
++    let compressor: DeepseekV4Compressor
++    let heads: Int
++    let width: Int
++    let topK: Int
++    @ModuleInfo(key: "wq_b") var query: Linear
++    @ModuleInfo(key: "weights_proj") var weights: Linear
++
++    init(_ config: DeepseekV4Configuration) {
++        heads = config.indexHeads
++        width = config.indexDim
++        topK = config.indexTopK
++        compressor = DeepseekV4Compressor(config, ratio: 4, width: width)
++        _query.wrappedValue = Linear(config.queryRank, heads * width, bias: false)
++        _weights.wrappedValue = Linear(config.hiddenSize, heads, bias: false)
++        super.init()
++    }
++
++    func select(
++        _ x: MLXArray, residual: MLXArray, keys: MLXArray, rotary: DeepseekV4Rotary,
++        offset: Int, visible: MLXArray
++    ) -> MLXArray {
++        let q = query(residual).reshaped(x.dim(0), x.dim(1), heads, width)
++            .transposed(0, 2, 1, 3)
++        let rotated = rotary(q, offset: offset).asType(.float32)
++        let matrix = keys.asType(.float32).expandedDimensions(axis: 1).swappedAxes(-1, -2)
++        let scores = matmul(rotated, matrix)
++        let factors = weights(x).asType(.float32).swappedAxes(1, 2).expandedDimensions(axis: -1)
++        let sum = (maximum(scores, 0) * factors).sum(axis: 1) / sqrt(Float(heads * width))
++        // A stable sort resolves equal scores by the earlier block position.
++        let ranked = argSort(MLX.where(visible, -sum, Float.infinity), axis: -1)
++        return MLX.sorted(ranked[.ellipsis, ..<topK], axis: -1).asType(.int32)
++    }
++}
++
++final class DeepseekV4Attention: Module {
++    let config: DeepseekV4Configuration
++    let ratio: Int
++    let rotary: DeepseekV4Rotary
++    let compressor: DeepseekV4Compressor?
++    let indexer: DeepseekV4Indexer?
++
++    @ModuleInfo(key: "wq_a") var queryA: Linear
++    @ModuleInfo(key: "q_norm") var queryNorm: RMSNorm
++    @ModuleInfo(key: "wq_b") var queryB: Linear
++    @ModuleInfo var wkv: Linear
++    @ModuleInfo(key: "kv_norm") var kvNorm: RMSNorm
++    @ModuleInfo(key: "wo_a") var outputA: Module
++    @ModuleInfo(key: "wo_b") var outputB: Linear
++    @ParameterInfo(key: "attn_sink") var sinks: MLXArray
++
++    init(_ config: DeepseekV4Configuration, layer: Int) {
++        self.config = config
++        let ratio = config.ratios[layer]
++        self.ratio = ratio
++        rotary = DeepseekV4Rotary(config, compressed: ratio != 0)
++        compressor =
++            ratio == 0 ? nil : DeepseekV4Compressor(config, ratio: ratio, width: config.headDim)
++        indexer = ratio == 4 ? DeepseekV4Indexer(config) : nil
++        let width = config.heads * config.headDim
++        _queryA.wrappedValue = Linear(config.hiddenSize, config.queryRank, bias: false)
++        _queryNorm.wrappedValue = RMSNorm(dimensions: config.queryRank, eps: config.epsilon)
++        _queryB.wrappedValue = Linear(config.queryRank, width, bias: false)
++        _wkv.wrappedValue = Linear(config.hiddenSize, config.headDim, bias: false)
++        _kvNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.epsilon)
++        _outputA.wrappedValue = MultiLinear(
++            inputDims: width / config.groups, outputDims: config.outputRank, numHeads: config.groups
++        )
++        _outputB.wrappedValue = Linear(
++            config.groups * config.outputRank, config.hiddenSize, bias: false)
++        _sinks.wrappedValue = MLXArray.zeros([config.heads])
++        super.init()
++    }
++
++    func callAsFunction(_ x: MLXArray, cache: DeepseekV4Cache) -> MLXArray {
++        let batch = x.dim(0)
++        let count = x.dim(1)
++        let start = cache.offset
++        let residual = queryNorm(queryA(x))
++        let projected = queryB(residual).reshaped(batch, count, config.heads, config.headDim)
++        let normalized = MLXFast.rmsNorm(projected, weight: .mlxNone, eps: config.epsilon)
++        let queries = rotary(normalized.transposed(0, 2, 1, 3), offset: start)
++        let local = cache.appendLocal(
++            rotary(kvNorm(wkv(x)), offset: start), window: config.window)
++        let pooled = compressor?(x, cache: cache, pool: .attention, rotary: rotary)
++        let indices = indexer?.compressor(x, cache: cache, pool: .index, rotary: rotary)
++
++        var chunk = 32
++        if let indices, indices.dim(1) > config.indexTopK {
++            chunk = max(1, min(chunk, 8_388_608 / batch / config.indexHeads / indices.dim(1)))
++        }
++        var results = [MLXArray]()
++        for base in stride(from: 0, to: count, by: chunk) {
++            let range = base ..< min(base + chunk, count)
++            let q = queries[0..., 0..., range]
++            let offset = start + base
++            let queryPositions = MLXArray(offset ..< (offset + range.count)).reshaped(-1, 1)
++            let prior = local.dim(1) - count
++            let left = max(0, prior + base + 1 - config.window)
++            let right = prior + range.upperBound
++            let window = local[0..., left ..< right]
++            let positions = MLXArray((start - prior + left) ..< (start - prior + right))
++            let mask = logicalAnd(
++                positions .<= queryPositions, positions .> (queryPositions - config.window))
++            let output: MLXArray
++            if let pooled {
++                let blocks = MLXArray(1 ..< (pooled.dim(1) + 1)) * ratio
++                let visible = blocks .<= (queryPositions + 1)
++                if let indexer, let indices, pooled.dim(1) > config.indexTopK {
++                    let selected = indexer.select(
++                        x[0..., range], residual: residual[0..., range], keys: indices,
++                        rotary: rotary, offset: offset, visible: visible)
++                    output = sparse(
++                        q, local: window, mask: mask, pooled: pooled, selected: selected,
++                        positions: queryPositions)
++                } else {
++                    output = attend(
++                        q, rows: concatenated([window, pooled], axis: 1),
++                        mask: concatenated([mask, visible], axis: 1))
++                }
++            } else {
++                output = attend(q, rows: window, mask: mask)
++            }
++            if chunk < count { eval(output) }
++            results.append(output)
++        }
++
++        let out = rotary(concatenated(results, axis: 2), offset: start, inverse: true)
++        let grouped = out.transposed(0, 2, 1, 3).reshaped(batch, count, config.groups, -1)
++            .transposed(0, 2, 1, 3)
++        let projectedOutput: MLXArray
++        if let packed = outputA as? QuantizedMultiLinear {
++            projectedOutput = packed(grouped)
++        } else {
++            projectedOutput = (outputA as! MultiLinear)(grouped)
++        }
++        return outputB(projectedOutput.transposed(0, 2, 1, 3).reshaped(batch, count, -1))
++    }
++
++    private func attend(_ q: MLXArray, rows: MLXArray, mask: MLXArray) -> MLXArray {
++        let kv = rows.expandedDimensions(axis: 1)
++        return MLXFast.scaledDotProductAttention(
++            queries: q, keys: kv, values: kv, scale: 1 / sqrt(Float(config.headDim)),
++            mask: .array(mask), sinks: sinks.asType(q.dtype))
++    }
++
++    private func sparse(
++        _ q: MLXArray, local: MLXArray, mask: MLXArray,
++        pooled: MLXArray, selected: MLXArray, positions: MLXArray
++    ) -> MLXArray {
++        let (batch, heads, length, width) = q.shape4
++        let bases = MLXArray(0 ..< batch).reshaped(batch, 1, 1) * pooled.dim(1)
++        let gathered = pooled.reshaped(-1, width)[selected + bases]
++        let recent = broadcast(
++            local.expandedDimensions(axis: 1), to: [batch, length, local.dim(1), width])
++        let rows = concatenated([recent, gathered], axis: 2).reshaped(batch * length, -1, width)
++        let visible = (selected + 1) * ratio .<= (positions + 1)
++        let window = broadcast(mask, to: [batch, length, local.dim(1)])
++        let allowed = concatenated([window, visible], axis: 2).reshaped(batch * length, 1, 1, -1)
++        let queries = q.transposed(0, 2, 1, 3).reshaped(batch * length, heads, 1, width)
++        return attend(queries, rows: rows, mask: allowed)
++            .reshaped(batch, length, heads, width).transposed(0, 2, 1, 3)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/DeepseekV4Cache.swift b/Libraries/MLXLLM/Models/DeepseekV4Cache.swift
+new file mode 100644
+index 0000000..a82e04b
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/DeepseekV4Cache.swift
+@@ -0,0 +1,99 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++/// A layer saves one local key/value history and up to two independent pools.
++/// Each pool keeps completed rows, an incomplete group and the previous overlap.
++final class DeepseekV4Cache: BaseKVCache {
++    enum Pool: Int {
++        case attention = 1
++        case index = 6
++    }
++
++    // A generic ArraysCache snapshot cannot restore the pooling layout or rotary offset.
++    private var buffers = [MLXArray?](repeating: nil, count: 11)
++
++    subscript(index: Int) -> MLXArray? {
++        get { buffers[index] }
++        set { buffers[index] = newValue }
++    }
++
++    override func innerState() -> [MLXArray] {
++        buffers.compactMap { $0 }
++    }
++
++    override func copy() -> any KVCache {
++        let result = DeepseekV4Cache()
++        result.buffers = buffers.map { $0?[.ellipsis] }
++        result.offset = offset
++        return result
++    }
++
++    func appendLocal(_ rows: MLXArray, window: Int) -> MLXArray {
++        let all = self[0].map { concatenated([$0, rows], axis: 1) } ?? rows
++        let start = max(0, all.dim(1) - window)
++        self[0] = start == 0 ? all : take(all, MLXArray(start ..< all.dim(1)), axis: 1)
++        offset += rows.dim(1)
++        return all
++    }
++
++    func append(
++        _ values: MLXArray, gates: MLXArray, bias: MLXArray, pool: Pool,
++        transform: (MLXArray, Int) -> MLXArray
++    ) -> MLXArray? {
++        let slot = pool.rawValue
++        let ratio = bias.dim(0)
++        let width = values.dim(-1)
++        let pending = self[slot + 1]?.dim(1) ?? 0
++        let groups = (pending + values.dim(1)) / ratio
++        let end = groups * ratio
++
++        func accumulate(_ input: MLXArray, at index: Int) -> MLXArray {
++            let all = self[index].map { concatenated([$0, input], axis: 1) } ?? input
++            if end == 0 {
++                self[index] = all
++            } else {
++                self[index] =
++                    end < all.dim(1) ? take(all, MLXArray(end ..< all.dim(1)), axis: 1) : nil
++            }
++            return all
++        }
++        let raw = accumulate(values, at: slot + 1)
++        let scores = accumulate(gates, at: slot + 2)
++        guard groups > 0 else { return self[slot] }
++
++        func windows(_ input: MLXArray, at index: Int, padding: Float) -> MLXArray {
++            let grouped = input[0..., ..<end].reshaped(values.dim(0), groups, ratio, width)
++            guard ratio == 4 else { return grouped }
++            // The previous group's first half competes with this group's second half.
++            let mid = width / 2
++            let first = grouped[.ellipsis, ..<mid]
++            let previous =
++                self[index]
++                ?? MLXArray.full(
++                    [values.dim(0), 1, ratio, mid], values: MLXArray(padding), dtype: values.dtype)
++            self[index] = take(first, MLXArray([groups - 1]), axis: 1)
++            let shifted = concatenated([previous, first], axis: 1)[0..., ..<groups]
++            return concatenated([shifted, grouped[.ellipsis, mid...]], axis: 2)
++        }
++        let keys = windows(raw, at: slot + 3, padding: 0)
++        let logits = windows(scores, at: slot + 4, padding: -.infinity)
++        let positions =
++            ratio == 4
++            ? bias.reshaped(ratio, 2, -1).transposed(1, 0, 2).reshaped(2 * ratio, -1) : bias
++        let weights: MLXArray
++        if ratio == 4 {
++            weights = softmax(logits + positions.asType(logits.dtype), axis: 2, precise: true)
++        } else {
++            weights = softmax(logits.asType(.float32) + positions.asType(.float32), axis: 2)
++        }
++        let pooled = (keys * weights.asType(keys.dtype)).sum(axis: 2)
++        let next = transform(pooled, self[slot]?.dim(1) ?? 0)
++        let all = self[slot].map { concatenated([$0, next], axis: 1) } ?? next
++        self[slot] = all
++        return all
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift b/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
+new file mode 100644
+index 0000000..af3d6d3
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
+@@ -0,0 +1,170 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++public struct DeepseekV4Configuration: Codable, Sendable, ModelConfigurationValidating {
++    struct Scaling: Codable, Sendable {
++        let type: String
++        let betaFast: Float
++        let betaSlow: Float
++        let factor: Float
++        let original: Int
++
++        enum CodingKeys: String, CodingKey {
++            case type, factor
++            case betaFast = "beta_fast"
++            case betaSlow = "beta_slow"
++            case original = "original_max_position_embeddings"
++        }
++    }
++
++    struct Quantization: Codable, Sendable {
++        let method: String?
++        enum CodingKeys: String, CodingKey {
++            case method = "quant_method"
++        }
++    }
++
++    let modelType: String
++    let architectures: [String]
++    public let hiddenSize: Int
++    public let layers: Int
++    public let vocabulary: Int
++    public let heads: Int
++    let kvHeads: Int
++    public let headDim: Int
++    let rotaryDim: Int
++    public let queryRank: Int
++    public let outputRank: Int
++    public let groups: Int
++    public let window: Int
++    public let ratios: [Int]
++    let ropeTheta: Float
++    let compressedTheta: Float
++    let scaling: Scaling
++    public let indexHeads: Int
++    public let indexDim: Int
++    public let indexTopK: Int
++    public let maxPositionEmbeddings: Int
++    public let streams: Int
++    public let iterations: Int
++    let hcEpsilon: Float
++    let epsilon: Float
++    let hiddenAct: String
++    let limit: Float
++    public let intermediate: Int
++    public let experts: Int
++    public let shared: Int
++    public let topK: Int
++    let hashLayers: Int
++    let scoring: String
++    let method: String
++    let normalize: Bool
++    let routeScale: Float
++    let attentionBias: Bool
++    let tied: Bool
++    let nextLayers: Int?
++    let visionLayers: Int?
++    let visionConfig: JSONValue?
++    let draftBlock: Int?
++    let quantizationConfig: Quantization?
++
++    enum CodingKeys: String, CodingKey {
++        case modelType = "model_type"
++        case architectures
++        case hiddenSize = "hidden_size"
++        case layers = "num_hidden_layers"
++        case vocabulary = "vocab_size"
++        case heads = "num_attention_heads"
++        case kvHeads = "num_key_value_heads"
++        case headDim = "head_dim"
++        case rotaryDim = "qk_rope_head_dim"
++        case queryRank = "q_lora_rank"
++        case outputRank = "o_lora_rank"
++        case groups = "o_groups"
++        case window = "sliding_window"
++        case ratios = "compress_ratios"
++        case ropeTheta = "rope_theta"
++        case compressedTheta = "compress_rope_theta"
++        case scaling = "rope_scaling"
++        case indexHeads = "index_n_heads"
++        case indexDim = "index_head_dim"
++        case indexTopK = "index_topk"
++        case maxPositionEmbeddings = "max_position_embeddings"
++        case streams = "hc_mult"
++        case iterations = "hc_sinkhorn_iters"
++        case hcEpsilon = "hc_eps"
++        case epsilon = "rms_norm_eps"
++        case hiddenAct = "hidden_act"
++        case limit = "swiglu_limit"
++        case intermediate = "moe_intermediate_size"
++        case experts = "n_routed_experts"
++        case shared = "n_shared_experts"
++        case topK = "num_experts_per_tok"
++        case hashLayers = "num_hash_layers"
++        case scoring = "scoring_func"
++        case method = "topk_method"
++        case normalize = "norm_topk_prob"
++        case routeScale = "routed_scaling_factor"
++        case attentionBias = "attention_bias"
++        case tied = "tie_word_embeddings"
++        case nextLayers = "num_nextn_predict_layers"
++        case visionLayers = "vision_n_layers"
++        case visionConfig = "vision_config"
++        case draftBlock = "dspark_block_size"
++        case quantizationConfig = "quantization_config"
++    }
++
++    public func validateModelConfiguration() throws {
++        guard modelType == "deepseek_v4", architectures == ["DeepseekV4ForCausalLM"],
++            visionLayers == nil, visionConfig == nil, draftBlock == nil,
++            quantizationConfig?.method == nil, !attentionBias, !tied, hiddenAct == "silu",
++            (1 ... 43).contains(layers), (1 ... 4096).contains(hiddenSize),
++            (1 ... 256).contains(experts), (1 ... experts).contains(topK), shared == 1,
++            (0 ... layers).contains(hashLayers), scoring == "sqrtsoftplus",
++            method == "noaux_tc", normalize
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Select converted DeepSeek V4 Flash text weights with stacked experts.")
++        }
++        // The converted Flash schedule may end in one unused next-token prediction layer.
++        guard (0 ... 1).contains(nextLayers ?? 0),
++            ratios.count == layers || ratios.count == layers + (nextLayers ?? 0),
++            ratios.first == 0, ratios.allSatisfy({ [0, 4, 128].contains($0) }),
++            ratios.count == layers || ratios.last == 0,
++            (1 ... 4).contains(streams), (1 ... 20).contains(iterations)
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the Flash compression and stream schedule.")
++        }
++        let dimensions = [
++            heads, headDim, rotaryDim, queryRank, outputRank, groups, vocabulary, intermediate,
++            indexDim, indexHeads, indexTopK, window, maxPositionEmbeddings, scaling.original,
++        ]
++        guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }), kvHeads == 1,
++            heads.isMultiple(of: groups), headDim.isMultiple(of: 2), indexDim.isMultiple(of: 2),
++            rotaryDim.isMultiple(of: 2), rotaryDim <= min(headDim, indexDim),
++            heads <= Int(Int32.max) / headDim, groups <= Int(Int32.max) / outputRank,
++            indexHeads <= Int(Int32.max) / indexDim,
++            max(headDim, indexDim) <= Int(Int32.max) / 2,
++            window <= maxPositionEmbeddings
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the DeepSeek V4 projection dimensions.")
++        }
++        let scales = [
++            hcEpsilon, epsilon, limit, routeScale, ropeTheta, compressedTheta, scaling.factor,
++            scaling.betaFast, scaling.betaSlow,
++        ]
++        guard scales.allSatisfy({ $0.isFinite && $0 > 0 }), scaling.type == "yarn",
++            scaling.factor >= 1, scaling.betaFast >= scaling.betaSlow,
++            compressedTheta > 1, ropeTheta > 1
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the DeepSeek V4 scales and YaRN settings.")
++        }
++    }
++}
+diff --git a/Tests/MLXLMTests/DeepseekV4Tests.swift b/Tests/MLXLMTests/DeepseekV4Tests.swift
+new file mode 100644
+index 0000000..2be18b7
+--- /dev/null
++++ b/Tests/MLXLMTests/DeepseekV4Tests.swift
+@@ -0,0 +1,324 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++
++final class DeepseekV4Tests: XCTestCase {
++    private let json = """
++        {
++          "model_type":"deepseek_v4","architectures":["DeepseekV4ForCausalLM"],
++          "hidden_size":32,"num_hidden_layers":3,"vocab_size":64,"num_attention_heads":2,
++          "num_key_value_heads":1,"head_dim":32,"qk_rope_head_dim":8,
++          "q_lora_rank":32,"o_lora_rank":32,"o_groups":2,"sliding_window":4,
++          "compress_ratios":[0,4,128,0],"num_nextn_predict_layers":1,
++          "rope_theta":10000,"compress_rope_theta":160000,
++          "rope_scaling":{"type":"yarn","beta_fast":32,"beta_slow":1,
++                          "factor":16,"original_max_position_embeddings":65536},
++          "index_n_heads":1,"index_head_dim":32,"index_topk":2,
++          "max_position_embeddings":512,"hc_mult":4,"hc_sinkhorn_iters":4,
++          "hc_eps":1e-6,"rms_norm_eps":1e-6,"hidden_act":"silu","swiglu_limit":10,
++          "moe_intermediate_size":32,"n_routed_experts":4,"n_shared_experts":1,
++          "num_experts_per_tok":2,"num_hash_layers":1,"scoring_func":"sqrtsoftplus",
++          "topk_method":"noaux_tc","norm_topk_prob":true,"routed_scaling_factor":1.5,
++          "attention_bias":false,"tie_word_embeddings":false,
++          "quantization":{"group_size":32,"mode":"affine","bits":4,
++              "model.layers.1.ffn.switch_mlp.gate_proj":{"group_size":32,"mode":"mxfp4","bits":4}}
++        }
++        """
++
++    private func configuration() throws -> DeepseekV4Configuration {
++        let config = try JSONDecoder().decode(DeepseekV4Configuration.self, from: Data(json.utf8))
++        try config.validateModelConfiguration()
++        return config
++    }
++
++    func testSlidingWindowSinksAndGroupedProjectionMatchScalarAttention() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let config = try configuration()
++            let attention = DeepseekV4Attention(config, layer: 0)
++            let identity = MLXArray.eye(32)
++            try attention.update(
++                parameters: .unflattened([
++                    "wq_a.weight": MLXArray.zeros([32, 32]),
++                    "wq_b.weight": MLXArray.zeros([64, 32]),
++                    "wkv.weight": identity,
++                    "wo_a.weight": stacked([identity, identity * 2]),
++                    "wo_b.weight": concatenated([identity, identity], axis: 1),
++                    "attn_sink": MLXArray([Float(0), log(Float(3))]),
++                ]), verify: [.shapeMismatch])
++            let inputs: [Float] = (1 ... 9).flatMap { row -> [Float] in
++                [Float(row), Float(1)] + Array(repeating: Float(0), count: 30)
++            }
++            let x = MLXArray(inputs, [1, 9, 32])
++            let cache = DeepseekV4Cache()
++            let output = concatenated(
++                [0 ..< 3, 3 ..< 8, 8 ..< 9].map { attention(x[0..., $0], cache: cache) },
++                axis: 1)
++            let values = output[0, 0..., 0].asArray(Float.self)
++            for row in 1 ... 9 {
++                let range = max(1, row - 3) ... row
++                let sum = range.reduce(Float.zero) { total, index in
++                    let n = Float(index)
++                    return total + n / sqrt((n * n + 1) / 32 + config.epsilon)
++                }
++                let count = Float(range.count)
++                let expected = sum / (count + 1) + 2 * sum / (count + 3)
++                XCTAssertEqual(values[row - 1], expected, accuracy: 1e-4)
++            }
++            XCTAssertEqual(cache.offset, 9)
++            XCTAssertEqual(cache[0]?.shape, [1, 4, 32])
++        }
++    }
++
++    func testOverlappingAndLongGroupsSurviveSplitPrompt() throws {
++        let cache = DeepseekV4Cache()
++        let pair: [Float] = [log(Float(2)), 0]
++        let bias = MLXArray(Array(repeating: pair, count: 4).flatMap { $0 }, [4, 2])
++        for slice in [0 ..< 3, 3 ..< 5, 5 ..< 12, 12 ..< 13] {
++            let inputs: [Float] = slice.flatMap { [Float($0 + 1), Float($0 + 1) * 10] }
++            let rows = MLXArray(inputs, [1, slice.count, 2])
++            let result = cache.append(rows, gates: .zeros(rows.shape), bias: bias, pool: .attention)
++            { values, _ in
++                values
++            }
++            XCTAssertEqual(result?.dim(1) ?? 0, slice.upperBound / 4)
++        }
++        let pooled = try XCTUnwrap(cache[1]).asArray(Float.self)
++        XCTAssertEqual(pooled[0], 25, accuracy: 1e-5)
++        XCTAssertEqual(pooled[1], Float(2 * 10 + 260) / 12, accuracy: 1e-5)
++        XCTAssertEqual(pooled[2], Float(2 * 26 + 420) / 12, accuracy: 1e-5)
++        XCTAssertEqual(cache[2]?.dim(1), 1)
++
++        let long = DeepseekV4Cache()
++        for slice in [0 ..< 127, 127 ..< 128, 128 ..< 129] {
++            let rows = MLXArray(slice).asType(.float32).reshaped(1, -1, 1)
++            let result = long.append(
++                rows, gates: .zeros(rows.shape), bias: .zeros([128, 1]), pool: .attention
++            ) { values, _ in values }
++            if slice.upperBound < 128 {
++                XCTAssertNil(result)
++            } else {
++                XCTAssertEqual(try XCTUnwrap(result).item(Float.self), 63.5, accuracy: 1e-5)
++            }
++        }
++    }
++
++    func testPoolingRoundsWeightsBeforeMultiplicationInBF16() throws {
++        // BF16 rounds both products to 175 in magnitude. FP32 multiplication leaves a residual.
++        let values: [Float] = [1000, 0, 0, -368]
++        let gates: [Float] = [0, 0, 0, 1]
++        for ratio in [4, 128] {
++            let lanes = ratio == 4 ? 2 : 1
++            var keys = [Float](repeating: 0, count: ratio * lanes)
++            var scores = [Float](repeating: -.infinity, count: ratio * lanes)
++            for row in 0 ..< values.count {
++                let index = row * lanes + lanes - 1
++                keys[index] = values[row]
++                scores[index] = gates[row]
++            }
++            let shape = [1, ratio, lanes]
++            let result = DeepseekV4Cache().append(
++                MLXArray(keys, shape).asType(.bfloat16),
++                gates: MLXArray(scores, shape).asType(.bfloat16),
++                bias: .zeros([ratio, lanes]), pool: .attention
++            ) { values, _ in values }
++            let pooled = try XCTUnwrap(result)
++            XCTAssertEqual(pooled.dtype, .bfloat16)
++            XCTAssertEqual(pooled.item(Float.self), 0)
++        }
++    }
++
++    func testPromptCacheRejectsGenericSerializationBeforeWriting() throws {
++        let cache = DeepseekV4Cache()
++        _ = cache.appendLocal(.ones([1, 5, 32]), window: 4)
++        let file = FileManager.default.temporaryDirectory
++            .appendingPathComponent(UUID().uuidString).appendingPathExtension("safetensors")
++        XCTAssertThrowsError(try savePromptCache(url: file, cache: [cache])) { error in
++            XCTAssertTrue(error is KVCacheError)
++        }
++        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
++    }
++
++    func testRotaryBlockPositionsAndCausalIndexSelection() throws {
++        let config = try configuration()
++        let rotary = DeepseekV4Rotary(config, compressed: true)
++        let input = broadcast(MLXArray.eye(32)[24], to: [1, 3, 32])
++        let rotated = rotary(input, offset: 2, step: 4)
++        for row in 0 ..< 3 {
++            let angle = Float(8 + 4 * row)
++            XCTAssertEqual(rotated[0, row, 24].item(Float.self), cos(angle), accuracy: 1e-5)
++            XCTAssertEqual(rotated[0, row, 25].item(Float.self), sin(angle), accuracy: 1e-5)
++        }
++        let unrotated = rotary(rotated, offset: 2, step: 4, inverse: true)
++        XCTAssertLessThan(abs(unrotated - input).max().item(Float.self), 1e-5)
++
++        let index = DeepseekV4Indexer(config)
++        let identity = MLXArray.eye(32)
++        try index.update(
++            parameters: .unflattened([
++                "wq_b.weight": identity, "weights_proj.weight": identity[..<1],
++            ]),
++            verify: [.shapeMismatch])
++        let q = broadcast(identity[0], to: [1, 3, 32])
++        let keys = MLXArray([Float(1), 3, 2, 4], [1, 4, 1]) * identity[0]
++        let mask = MLXArray(0 ..< 4) .< MLXArray([2, 3, 4], [3, 1])
++        let ids = index.select(q, residual: q, keys: keys, rotary: rotary, offset: 7, visible: mask)
++        XCTAssertEqual(ids.asArray(Int32.self), [0, 1, 1, 2, 1, 3])
++    }
++
++    func testHashAndBiasCorrectedRoutingKeepUnbiasedWeights() throws {
++        let config = try configuration()
++        let x = MLXArray((0 ..< 32).map(Float.init), [1, 1, 32])
++        for layer in [0, 1] {
++            let router = DeepseekV4Gate(config, layer: layer)
++            var parameters = ["weight": MLXArray.eye(32)[..<4]]
++            if layer == 0 {
++                let ids = (0 ..< 64).flatMap { $0 == 5 ? [0, 2] : [1, 3] }
++                parameters["tid2eid"] = MLXArray(ids, [64, 2]).asType(.int32)
++            } else {
++                parameters["e_score_correction_bias"] = MLXArray([Float(3), -3, 3, -3])
++            }
++            try router.update(parameters: .unflattened(parameters), verify: .all)
++            let (indices, weights) = router(x, tokens: MLXArray([5], [1, 1]))
++            let ids = indices.asArray(Int.self)
++            XCTAssertEqual(ids.sorted(), [0, 2])
++            let raw = ids.map { sqrt(log1p(exp(Float($0)))) }
++            for (score, weight) in zip(raw, weights.asArray(Float.self)) {
++                XCTAssertEqual(weight, score * 1.5 / raw.reduce(0, +), accuracy: 1e-5)
++            }
++        }
++    }
++
++    func testSinkhornMatchesScalarRowAndColumnNormalization() throws {
++        let config = try configuration()
++        let mix = DeepseekV4Mix(config)
++        let values = (0 ..< 16).map { Float(($0 * 7) % 11) / 3 }
++        var matrix = values.map { exp($0) }
++        func normalize(_ columns: Bool, initial: Bool = false) {
++            for i in 0 ..< 4 {
++                let ids = (0 ..< 4).map { columns ? $0 * 4 + i : i * 4 + $0 }
++                let sum = ids.map { matrix[$0] }.reduce(Float.zero, +)
++                for j in ids {
++                    matrix[j] =
++                        initial
++                        ? matrix[j] / sum + config.hcEpsilon : matrix[j] / (sum + config.hcEpsilon)
++                }
++            }
++        }
++        for i in 0 ..< config.iterations {
++            normalize(false, initial: i == 0)
++            normalize(true)
++        }
++        let actual = mix.balance(MLXArray(values, [4, 4])).asArray(Float.self)
++        for (a, b) in zip(actual, matrix) { XCTAssertEqual(a, b, accuracy: 1e-5) }
++    }
++
++    func testFullPromptMatchesSplitAndIncrementalAcrossBothCompressionBoundaries() async throws {
++        try await Device.withDefaultDevice(.cpu) {
++            let model = try await withRandomState(MLXRandom.RandomState(seed: 42)) {
++                try await LLMTypeRegistry.shared.createModel(
++                    configuration: Data(json.utf8), modelType: "deepseek_v4")
++            }
++            let target = try XCTUnwrap(model as? DeepseekV4Model)
++            let ids = MLXArray((0 ..< 133).map { ($0 * 17) % 64 }, [1, 133])
++            let full = target(ids, cache: nil)
++            XCTAssertEqual(full.shape, [1, 133, 64])
++            XCTAssertGreaterThan(abs(full).max().item(Float.self), 0)
++            let cache = try target.newCache(parameters: nil)
++            let chunks =
++                [0 ..< 3, 3 ..< 7, 7 ..< 11, 11 ..< 126] + (126 ..< 133).map { $0 ..< ($0 + 1) }
++            for chunk in chunks {
++                let logits = target(ids[0..., chunk], cache: cache)
++                let reference = full[0..., chunk]
++                XCTAssertTrue(
++                    allClose(logits, reference, rtol: 1e-4, atol: 1e-4).item(Bool.self), "\(chunk)")
++                XCTAssertEqual(cache.map(\.offset), Array(repeating: chunk.upperBound, count: 3))
++            }
++            let fork = cache.map { $0.copy() }
++            let next = MLXArray([6], [1, 1])
++            let a = target(next, cache: fork)
++            XCTAssertEqual(cache.map(\.offset), [133, 133, 133])
++            let b = target(next, cache: cache)
++            XCTAssertTrue(arrayEqual(a, b).item(Bool.self))
++            XCTAssertThrowsError(
++                try target.newCache(parameters: GenerateParameters(maxKVSize: 128)))
++        }
++    }
++
++    func testConvertedMixedProjectionsAndValidation() throws {
++        let config = try configuration()
++        let base = try JSONDecoder().decode(BaseConfiguration.self, from: Data(json.utf8))
++        let settings = try XCTUnwrap(base.perLayerQuantization)
++        let model = withRandomState(MLXRandom.RandomState(seed: 4)) { DeepseekV4Model(config) }
++        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        for path in ["model.layers.1.attn.wo_a", "model.layers.1.ffn.switch_mlp.gate_proj"] {
++            let tensor = try XCTUnwrap(weights[path + ".weight"])
++            let spec = try XCTUnwrap(settings.quantization(layer: path))
++            let (packed, scales, biases) = MLX.quantized(
++                tensor, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)
++            weights[path + ".weight"] = packed
++            weights[path + ".scales"] = scales
++            weights[path + ".biases"] = biases
++        }
++        let valid = ModelCheckpoint(weights: weights, perLayerQuantization: settings)
++        for (key, invalid) in [
++            ("model.layers.1.attn.wo_a.scales", MLXArray.ones([2, 32, 2])),
++            ("model.layers.1.ffn.switch_mlp.gate_proj.scales", MLXArray.ones([4, 32, 1])),
++            ("model.layers.1.attn.compressor.ape", MLXArray.zeros([4, 32])),
++            ("model.layers.0.ffn.gate.tid2eid", MLXArray.ones([64, 2], dtype: .int32) * 4),
++            ("model.layers.0.ffn.experts.0.w1.weight", MLXArray.zeros([32, 32])),
++        ] {
++            var malformed = valid
++            malformed.weights[key] = invalid
++            XCTAssertThrowsError(try model.prepareCheckpoint(malformed), key)
++        }
++        try applyCheckpoint(model.prepareCheckpoint(valid), to: model)
++        let ids = MLXArray(0 ..< 15).reshaped(1, -1)
++        func scores() throws -> (MLXArray, MLXArray) {
++            let logits = model(ids, cache: nil)
++            let cache = try model.newCache(parameters: nil)
++            let first = model(ids[0..., ..<7], cache: cache)
++            let last = model(ids[0..., 7...], cache: cache)
++            return (logits, concatenated([first, last], axis: 1))
++        }
++        // The M5 can select different TF32 reductions for different prompt lengths.
++        let expected = try Device.withDefaultDevice(.cpu) {
++            let (full, split) = try scores()
++            XCTAssertTrue(allClose(full, split, rtol: 1e-3, atol: 1e-3).item(Bool.self))
++            return argMax(full, axis: -1).asArray(Int32.self)
++        }
++        try Device.withDefaultDevice(.gpu) {
++            let (full, split) = try scores()
++            for output in [full, split] {
++                XCTAssertEqual(output.shape, [1, 15, 64])
++                XCTAssertTrue(all(isFinite(output)).item(Bool.self))
++                XCTAssertEqual(argMax(output, axis: -1).asArray(Int32.self), expected)
++            }
++        }
++    }
++
++    func testInvalidSchedulesAndUnsupportedArchitecturesFailBeforeAllocation() throws {
++        let data = Data(json.utf8)
++        let fields = try JSONDecoder().decode([String: JSONValue].self, from: data)
++        let invalid: [String: JSONValue] = [
++            "compress_ratios": .array([.int(0), .int(4), .int(16)]),
++            "num_hash_layers": .int(4), "o_groups": .int(3),
++            "num_key_value_heads": .int(2), "qk_rope_head_dim": .int(7), "index_topk": .int(0),
++            "dspark_block_size": .int(5), "vision_n_layers": .int(2), "num_hidden_layers": .int(61),
++            "quantization_config": .object(["quant_method": .string("fp8")]),
++            "scoring_func": .string("sigmoid"),
++        ]
++        for (key, value) in invalid {
++            var edited = fields
++            edited[key] = value
++            let config = try JSONDecoder().decode(
++                DeepseekV4Configuration.self, from: JSONEncoder().encode(edited))
++            XCTAssertThrowsError(try config.validateModelConfiguration(), key)
++        }
++    }
++}

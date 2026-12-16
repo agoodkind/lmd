@@ -15,24 +15,31 @@ import SwiftLMCore
 private let log = AppLogger.logger(category: "MiMoMemoryEstimate")
 
 extension ChatMemoryEstimate {
-  static func isMiMoV2(_ data: Data) -> Bool {
+  enum ConvertedText: String {
+    case deepSeek = "deepseek_v4"
+    case miMo = "mimo_v2"
+  }
+
+  static func isMiMoV2(_ data: Data) -> Bool { convertedText(data) == .miMo }
+
+  static func convertedText(_ data: Data) -> ConvertedText? {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     do {
-      return try decoder.decode(Discriminator.self, from: data).modelType == "mimo_v2"
+      return try ConvertedText(rawValue: decoder.decode(Discriminator.self, from: data).modelType)
     } catch {
       // Other checkpoint layouts retain their own metadata validation.
-      log.debug("mimo.unrecognized_metadata error=\(error.localizedDescription, privacy: .public)")
-      return false
+      log.debug("chat.unrecognized_metadata error=\(error.localizedDescription, privacy: .public)")
+      return nil
     }
   }
 
-  public static func miMoDefault(_ model: ModelDescriptor) throws -> Self? {
+  public static func defaultMLX(_ model: ModelDescriptor) throws -> Self? {
     guard model.kind == .chat, !model.path.lowercased().hasSuffix(".gguf") else { return nil }
     let path = URL(fileURLWithPath: model.path).appendingPathComponent("config.json")
     guard FileManager.default.isReadableFile(atPath: path.path) else { return nil }
     let metadata = try Data(contentsOf: path)
-    guard isMiMoV2(metadata) else { return nil }
+    guard convertedText(metadata) != nil else { return nil }
     return try estimateMLX(model: model, config: .default, metadata: metadata, draftMetadata: nil)
   }
 
