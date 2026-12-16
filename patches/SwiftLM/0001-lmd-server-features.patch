@@ -1,16 +1,16 @@
 diff --git a/Sources/MLXInferenceCore/InferenceEngine.swift b/Sources/MLXInferenceCore/InferenceEngine.swift
-index 4f08624174f36903a551f562d2b06bda54bafc21..4c8ee1c828fc87690f3971ac8693756b7e8551cd 100644
+index e7551a0a94165dcb841bcac187933cd50954717b..fa17fda19611472ebee23a499f4e3d4a985e8a08 100644
 --- a/Sources/MLXInferenceCore/InferenceEngine.swift
 +++ b/Sources/MLXInferenceCore/InferenceEngine.swift
-@@ -786,7 +786,7 @@ extension InferenceEngine {
-                     for await generation in stream {
-                         guard !Task.isCancelled else { break }
+@@ -1158,7 +1158,7 @@ extension InferenceEngine {
+                         for await generation in handle.stream {
+                             guard !Task.isCancelled, self.generationQueue.isValid(runID) else { break }
  
--                        if case .chunk(let text, tokenId: _) = generation {
-+                        if let text = generation.chunk {
-                             // Record time-to-first-token on the very first chunk
-                             if firstTokenDate == nil {
-                                 firstTokenDate = Date()
+-                            if case .chunk(let text, tokenId: _) = generation {
++                            if let text = generation.chunk {
+                                 // Record time-to-first-token on the very first chunk
+                                 if firstTokenDate == nil {
+                                     firstTokenDate = Date()
 diff --git a/Sources/SwiftLM/Calibrator.swift b/Sources/SwiftLM/Calibrator.swift
 index a146a559982b3ada6486f49043dc1aebd33d0fa3..41350d544419ce4685ebc7de5d4bcc08eea6c576 100644
 --- a/Sources/SwiftLM/Calibrator.swift
