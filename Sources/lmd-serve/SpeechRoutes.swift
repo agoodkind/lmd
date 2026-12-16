@@ -102,7 +102,7 @@ private func synthesize(_ speech: AudioSpeech) async throws -> Data {
   let wave = Mutex(SpeechWave())
   synthesizer.write(utterance) { @Sendable buffer in
     do {
-      let result = try wave.withLock { try collect(buffer, into: &$0) }
+      let result = try wave.withLock { try $0.collect(buffer) }
       if let result {
         continuation.yield(result)
         continuation.finish()
@@ -128,16 +128,4 @@ private func synthesize(_ speech: AudioSpeech) async throws -> Data {
     return data
   }
   throw CancellationError()
-}
-
-private func collect(_ buffer: AVAudioBuffer, into wave: inout SpeechWave) throws -> Data? {
-  guard let pcm = buffer as? AVAudioPCMBuffer else { throw AudioSpeech.Failure.unavailable }
-  if pcm.frameLength == 0 { return try wave.encoded() }
-  guard pcm.format.channelCount == 1, let channel = pcm.floatChannelData else {
-    throw AudioSpeech.Failure.unavailable
-  }
-  try wave.append(
-    UnsafeBufferPointer(start: channel.pointee, count: Int(pcm.frameLength)),
-    sampleRate: pcm.format.sampleRate)
-  return nil
 }

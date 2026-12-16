@@ -6,6 +6,7 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import AVFAudio
 import Foundation
 import Nimble
 import XCTest
@@ -29,6 +30,23 @@ final class AudioSpeechTests: XCTestCase {
     ] {
       let body = #"{"model":"apple-tts","input":"Hello","voice":"local",\#(field)}"#
       expect(try AudioSpeech(body: Data(body.utf8))).to(throwError())
+    }
+  }
+
+  func testSynthesizerEndBuffersFinishTheWaveWithoutAddingSamples() throws {
+    let format = try XCTUnwrap(
+      AVAudioFormat(standardFormatWithSampleRate: 22_050, channels: 1))
+    let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 2))
+    let channel = try XCTUnwrap(buffer.floatChannelData).pointee
+    channel[0] = 1
+    channel[1] = -1
+    for length: AVAudioFrameCount in [0, 1] {
+      var wave = SpeechWave()
+      buffer.frameLength = 2
+      expect(try wave.collect(buffer)) == nil
+      buffer.frameLength = length
+      let result = try XCTUnwrap(wave.collect(buffer))
+      expect(Array(result[40...])) == [4, 0, 0, 0, 255, 127, 1, 128]
     }
   }
 

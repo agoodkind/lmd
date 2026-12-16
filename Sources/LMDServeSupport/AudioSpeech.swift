@@ -6,6 +6,7 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import AVFAudio
 import AppLogger
 import Foundation
 
@@ -121,6 +122,19 @@ public struct SpeechWave: Sendable {
 
   init(limit: Int) {
     self.limit = limit
+  }
+
+  package mutating func collect(_ buffer: AVAudioBuffer) throws -> Data? {
+    guard let pcm = buffer as? AVAudioPCMBuffer else { throw AudioSpeech.Failure.unavailable }
+    // AVSpeechSynthesizer can end a recording with a single frame or an empty buffer.
+    if pcm.frameLength <= 1 { return try encoded() }
+    guard pcm.format.channelCount == 1, let channel = pcm.floatChannelData else {
+      throw AudioSpeech.Failure.unavailable
+    }
+    try append(
+      UnsafeBufferPointer(start: channel.pointee, count: Int(pcm.frameLength)),
+      sampleRate: pcm.format.sampleRate)
+    return nil
   }
 
   public mutating func append(_ frames: UnsafeBufferPointer<Float>, sampleRate: Double) throws {
