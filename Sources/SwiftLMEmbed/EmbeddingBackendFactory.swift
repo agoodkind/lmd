@@ -105,6 +105,16 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   let modelType: String?
   let architectures: [String]
   let autoModel: String?
+  let lfm2: LFM2Declaration?
+
+  struct LFM2Declaration: Decodable, Equatable, Sendable {
+    struct Head: Decodable, Equatable, Sendable {
+      let head: String?
+      let pooling: String?
+    }
+
+    let mlx: Head?
+  }
 
   var isNVIDIAMistralBidirectional: Bool {
     let normalizedType = modelType?.lowercased()
@@ -116,6 +126,10 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   }
 
   var isMLXCompatibleEmbedding: Bool {
+    if modelType == "lfm2" || architectures.contains("Lfm2BidirectionalModel") {
+      return modelType == "lfm2" && architectures == ["Lfm2BidirectionalModel"]
+        && lfm2?.mlx?.head == "embedding" && lfm2?.mlx?.pooling == "cls"
+    }
     if architectures.contains("ModernBertForSequenceClassification")
       || architectures.contains("XLMRobertaForSequenceClassification")
     {
@@ -154,10 +168,14 @@ struct EmbeddingConfigFile: Equatable, Sendable {
       throw EmbeddingBackendSelectionError.invalidConfig(modelID: modelID, path: path)
     }
     let autoMap = object["auto_map"] as? [String: Any]
+    let family = object["model_type"] as? String
+    let declaration =
+      try family == "lfm2" ? JSONDecoder().decode(LFM2Declaration.self, from: data) : nil
     return EmbeddingConfigFile(
-      modelType: object["model_type"] as? String,
+      modelType: family,
       architectures: object["architectures"] as? [String] ?? [],
-      autoModel: autoMap?["AutoModel"] as? String
+      autoModel: autoMap?["AutoModel"] as? String,
+      lfm2: declaration
     )
   }
 

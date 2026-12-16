@@ -18,6 +18,7 @@ import SwiftLMTrace
 import Tokenizers
 
 public enum MLXEmbeddingRuntimeError: Error {
+  case invalidLFM2Configuration
   case modelNotLoaded
 }
 
@@ -25,6 +26,7 @@ public enum MLXEmbeddingRuntimeError: Error {
 public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sendable {
   private let descriptor: ModelDescriptor
   private var container: MLXEmbedders.EmbedderModelContainer?
+  private var retrieval: LFM2Input?
 
   public var modelID: String { descriptor.id }
   public var sizeBytes: Int64 { descriptor.sizeBytes }
@@ -68,6 +70,13 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       configuration: resolved,
       tokenizerLoader: #huggingFaceTokenizerLoader()
     )
+    if let model = context.model as? LFM2BidirectionalModel {
+      let directory = URL(fileURLWithPath: descriptor.path)
+      retrieval = try LFM2Input(
+        metadata: Data(contentsOf: directory.appendingPathComponent("config.json")),
+        tokenizer: Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json")),
+        config: model.configuration)
+    }
     container = EmbedderModelFactory.shared._wrap(context)
     // Bound MLX's allocator cache; see NVEmbeddingBackend for the
     // rationale and the trace data this is calibrated against.
@@ -105,6 +114,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       snapshot: .current()
     )
     container = nil
+    retrieval = nil
     BackendTrace.notice(
       phase: TracePhase.Embedding.shutdownRuntimeNil.rawValue,
       context: lifecycleContext(),
@@ -128,52 +138,101 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       context: traceCtx,
       extras: ["input_count": "\(inputs.count)"]
     )
-    return try await container.perform { context in
-      let encoded = try Self.encodeAndValidate(inputs, context: context)
-      let maxLength = encoded.reduce(into: 1) { acc, elem in
-        acc = max(acc, elem.count)
+    return try await container.perform { [retrieval] context in
+      let encoded: [[Int]]
+      if let retrieval {
+        encoded = try retrieval.encode(inputs) { text in
+          context.tokenizer.encode(text: text, addSpecialTokens: false)
+        }
+      } else {
+        encoded = try Self.encodeAndValidate(inputs, context: context)
       }
-      let padId = context.tokenizer.eosTokenId ?? 0
-      let padded = stacked(
-        encoded.map { elem in
-          MLXArray(
-            elem + Array(repeating: padId, count: maxLength - elem.count))
-        })
-      let batchSize = encoded.count
-      let totalTokens = encoded.reduce(0) { $0 + $1.count }
-      let totalSlots = batchSize * maxLength
-      let paddingRatio =
-        totalSlots > 0 ? Double(totalSlots - totalTokens) / Double(totalSlots) : 0.0
-      Self.traceEmbed(
-        TracePhase.Embedding.requestPostTokenize.rawValue,
-        context: traceCtx,
-        extras: [
-          "batch_size": "\(batchSize)",
-          "max_seq_len": "\(maxLength)",
-          "total_tokens": "\(totalTokens)",
-          "padding_ratio": String(format: "%.4f", paddingRatio),
-        ]
-      )
-      // Record the real token count so both embedding backends emit the metric
-      // the /v1/embeddings usage field is documented against.
-      SwiftLMMetrics.observeValue("lmd_embed_batch_tokens_real", Double(totalTokens))
-      let result = Self.pooledEmbeddings(
-        padded,
-        lengths: encoded.map(\.count),
+      return try Self.embeddings(
+        encoded,
         model: context.model,
         pooling: context.pooling,
+        padding: context.tokenizer.eosTokenId ?? 0,
         trace: traceCtx)
-      Self.traceEmbed(TracePhase.Embedding.requestPostPool.rawValue, context: traceCtx)
-      result.eval()
-      Self.traceEmbed(TracePhase.Embedding.requestPostEval.rawValue, context: traceCtx)
-      let rows = Self.extractRows(result)
-      Self.traceEmbed(
-        TracePhase.Embedding.requestPreReturn.rawValue,
-        context: traceCtx,
-        extras: ["row_count": "\(rows.count)"]
-      )
-      return EmbeddingForwardResult(rows: rows, realTokens: totalTokens)
     }
+  }
+
+  static func embeddings(
+    _ encoded: [[Int]],
+    model: any EmbeddingModel,
+    pooling: Pooling,
+    padding: Int,
+    trace traceCtx: TraceContext
+  ) throws -> EmbeddingForwardResult {
+    let grouped = model is LFM2BidirectionalModel
+    let maxLength = encoded.reduce(into: 1) { acc, elem in
+      acc = max(acc, elem.count)
+    }
+    let batchSize = encoded.count
+    let totalTokens = encoded.reduce(0) { $0 + $1.count }
+    let totalSlots = grouped ? totalTokens : batchSize * maxLength
+    let paddingRatio =
+      totalSlots > 0 ? Double(totalSlots - totalTokens) / Double(totalSlots) : 0.0
+    Self.traceEmbed(
+      TracePhase.Embedding.requestPostTokenize.rawValue,
+      context: traceCtx,
+      extras: [
+        "batch_size": "\(batchSize)",
+        "max_seq_len": "\(maxLength)",
+        "total_tokens": "\(totalTokens)",
+        "padding_ratio": String(format: "%.4f", paddingRatio),
+      ]
+    )
+    // Record the real token count so both embedding backends emit the metric
+    // the /v1/embeddings usage field is documented against.
+    SwiftLMMetrics.observeValue("lmd_embed_batch_tokens_real", Double(totalTokens))
+    let rows: [[Float]]
+    if let encoder = model as? LFM2BidirectionalModel {
+      rows = try retrievalRows(encoded, model: encoder, trace: traceCtx)
+    } else {
+      let padded = stacked(
+        encoded.map { elem in
+          MLXArray(elem + Array(repeating: padding, count: maxLength - elem.count))
+        })
+      let result = pooledEmbeddings(
+        padded,
+        lengths: encoded.map(\.count),
+        model: model,
+        pooling: pooling,
+        trace: traceCtx)
+      traceEmbed(TracePhase.Embedding.requestPostPool.rawValue, context: traceCtx)
+      result.eval()
+      traceEmbed(TracePhase.Embedding.requestPostEval.rawValue, context: traceCtx)
+      rows = extractRows(result)
+    }
+    Self.traceEmbed(
+      TracePhase.Embedding.requestPreReturn.rawValue,
+      context: traceCtx,
+      extras: ["row_count": "\(rows.count)"]
+    )
+    return EmbeddingForwardResult(rows: rows, realTokens: totalTokens)
+  }
+
+  private static func retrievalRows(
+    _ encoded: [[Int]], model: LFM2BidirectionalModel, trace: TraceContext
+  ) throws -> [[Float]] {
+    // LFM2 masks attention keys but its centered convolution reads padding. Group only
+    // equal lengths to give each input the boundaries it has when encoded alone.
+    let batches = Dictionary(grouping: encoded.indices) { encoded[$0].count }
+    var rows = Array(repeating: [Float](), count: encoded.count)
+    let cls = Pooling(strategy: .cls)
+    for indices in batches.values {
+      try Task.checkCancellation()
+      let ids = stacked(indices.map { MLXArray(encoded[$0]) })
+      traceEmbed(TracePhase.Embedding.requestPreForward.rawValue, context: trace)
+      let output = model(ids)
+      traceEmbed(TracePhase.Embedding.requestPostForward.rawValue, context: trace)
+      let result = cls(output).asType(.float32).l2Normalized()
+      traceEmbed(TracePhase.Embedding.requestPostPool.rawValue, context: trace)
+      result.eval()
+      traceEmbed(TracePhase.Embedding.requestPostEval.rawValue, context: trace)
+      for (index, row) in zip(indices, extractRows(result)) { rows[index] = row }
+    }
+    return rows
   }
 
   static func pooledEmbeddings(
@@ -242,5 +301,42 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       rows.append(result[i].asArray(Float.self))
     }
     return rows
+  }
+}
+
+// MARK: - LFM2Input
+
+struct LFM2Input: Sendable {
+  private let start: Int
+  private let limit: Int
+
+  init(metadata: Data, tokenizer: Data, config: LFM2BidirectionalConfiguration) throws {
+    struct Model: Decodable {
+      let bosTokenId: Int
+    }
+    struct TokenizerSettings: Decodable {
+      let maxLength: Int
+      let addBosToken: Bool
+      let addEosToken: Bool
+    }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let settings = try decoder.decode(TokenizerSettings.self, from: tokenizer)
+    start = try decoder.decode(Model.self, from: metadata).bosTokenId
+    limit = min(settings.maxLength, config.maxPositionEmbeddings ?? settings.maxLength)
+    guard config.mlx.head == .embedding, config.mlx.pooling == "cls",
+      settings.addBosToken, !settings.addEosToken, limit > 0, (0..<config.vocabSize).contains(start)
+    else { throw MLXEmbeddingRuntimeError.invalidLFM2Configuration }
+  }
+
+  // The endpoint accepts raw text. Callers supply the checkpoint's query or document prefix.
+  func encode(_ inputs: [String], tokenize: (String) -> [Int]) throws -> [[Int]] {
+    try inputs.enumerated().map { index, text in
+      let ids = [start] + tokenize(text)
+      guard ids.count <= limit else {
+        throw EmbeddingInputTooLong(index: index, tokenCount: ids.count, limit: limit)
+      }
+      return ids
+    }
   }
 }

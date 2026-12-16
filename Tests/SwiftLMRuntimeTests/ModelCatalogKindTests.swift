@@ -132,6 +132,22 @@ final class ModelCatalogKindTests: XCTestCase {
     }
   }
 
+  func testLFM2ArchitectureTakesPrecedenceOverEmbeddingNameHints() throws {
+    let dir = try tempModelDir()
+    addTeardownBlock { try FileManager.default.removeItem(atPath: dir) }
+    try writeConfig(
+      dir, value: CatalogConfigFixture(architectures: ["Lfm2BidirectionalModel"], modelType: "lfm2")
+    )
+    let encoder = ModelCatalog.inferModelKind(
+      modelDir: dir, displayName: "encoder", slug: nil, fileManager: .default)
+    expect(encoder) == .embedding
+    try writeConfig(
+      dir, value: CatalogConfigFixture(architectures: ["Lfm2ForCausalLM"], modelType: "lfm2"))
+    let causal = ModelCatalog.inferModelKind(
+      modelDir: dir, displayName: "embedding", slug: nil, fileManager: .default)
+    expect(causal) == .chat
+  }
+
   func testLlamaStaysChat() throws {
     let dir = try tempModelDir()
     try writeConfig(

@@ -219,6 +219,11 @@ extension ModelCatalog {
   ) -> ModelKind {
     let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager)
     let architectures = config?["architectures"] as? [String] ?? []
+    // Both LFM2 retrieval heads use the bidirectional encoder. The embedding backend checks
+    // which head returns one vector per input. A causal LFM2 must ignore name-based hints.
+    if config?["model_type"] as? String == "lfm2" {
+      return architectures.contains("Lfm2BidirectionalModel") ? .embedding : .chat
+    }
     // SwiftLM serves reranking through the chat host, including sentence-transformer checkpoints.
     if architectures.contains("ModernBertForSequenceClassification")
       || architectures.contains("XLMRobertaForSequenceClassification")
