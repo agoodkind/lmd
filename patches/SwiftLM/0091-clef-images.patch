@@ -1,0 +1,289 @@
+diff --git a/Sources/SwiftLM/ClefPlan.swift b/Sources/SwiftLM/ClefPlan.swift
+index 86256b3..ee22968 100644
+--- a/Sources/SwiftLM/ClefPlan.swift
++++ b/Sources/SwiftLM/ClefPlan.swift
+@@ -9,6 +9,7 @@
+
+ import Foundation
+ import MLXLMCommon
++import MLXVLM
+
+ struct ClefPlan {
+     private struct Request: Decodable {
+@@ -72,6 +73,7 @@ struct ClefPlan {
+     let model: String
+     let tokens: [Int]
+     let fields: [Field]
++    let image: LMInput.ProcessedImage?
+
+     private static func options(_ question: DecisionScorer.Question) throws -> [(String, String?)] {
+         func text(_ value: JSONValue) throws -> String? {
+@@ -108,15 +110,15 @@ struct ClefPlan {
+         }
+     }
+
+-    init(data: Data, tokenizer: any Tokenizer, limit: Int) throws {
++    init(data: Data, tokenizer: any Tokenizer, limit: Int, context: ModelContext? = nil) throws {
+         let request = try JSONDecoder().decode(Request.self, from: data)
+         guard !request.model.isEmpty, (1...64).contains(request.questions.count),
+               request.questionOrder.count == request.questions.count,
+               Set(request.questionOrder) == Set(request.questions.keys) else {
+             throw ScoringError("question_order", "List each of the 1 to 64 Clef question IDs once in question_order.")
+         }
+-        guard request.images?.isEmpty != false, request.videos?.isEmpty != false else {
+-            throw ScoringError("state", "Clef accepts text only.")
++        guard request.videos?.isEmpty != false else {
++            throw ScoringError("videos", "Clef does not accept videos.")
+         }
+         let maximum = min(16_384, limit)
+         func encode(_ text: String) -> [Int] {
+@@ -166,14 +168,43 @@ struct ClefPlan {
+             schema += encode("END FIELD\n")
+             fields.append(Field(id: id, kind: question.type, span: span, options: options))
+         }
+-        let fixed = prefix.count + schema.count + suffix.count
+-        guard fixed <= maximum else { throw DecisionScorer.ClefContextLimit() }
++        let available = maximum - prefix.count - schema.count - suffix.count
++        guard available >= 0 else { throw DecisionScorer.ClefContextLimit() }
+         let state = encode(request.state)
+-        guard request.truncate != false || state.count <= maximum - fixed else {
++        var ids = prefix
++        if let urls = request.images, !urls.isEmpty {
++            guard let context, let vision = context.model as? MLXVLM.Qwen35 else {
++                throw ScoringError("images", "Load a Qwen3.5 vision backbone to score images with Clef.")
++            }
++            let config = vision.config
++            let marker = [config.visionStartTokenId, config.imageTokenId, config.visionEndTokenId]
++            let reserved = Set(marker + [config.videoTokenId])
++            guard reserved.count == 4, config.imageTokenId == config.imageTokenIndex,
++                  config.videoTokenId == config.videoTokenIndex,
++                  encode("<|vision_start|><|image_pad|><|vision_end|>") == marker else {
++                throw ScoringError("model", "Match the Clef vision markers to the tokenizer.")
++            }
++            guard !state.contains(where: reserved.contains), !schema.contains(where: reserved.contains) else {
++                throw ScoringError("images", "Use the images field instead of inserting vision markers.")
++            }
++            // Clef places consecutive image blocks and one newline before the truncatable state.
++            let newline = encode("\n")
++            guard urls.count <= (available - newline.count) / marker.count else {
++                throw DecisionScorer.ClefContextLimit()
++            }
++            let markers = Array(repeating: marker, count: urls.count).flatMap { $0 } + newline
++            let images = try DecisionImages(
++                urls, context: context, limit: available - markers.count + urls.count)
++            ids += try images.expand(markers, imageTokenID: config.imageTokenId, limit: available)
++            image = images.processed
++        } else {
++            image = nil
++        }
++        let remaining = maximum - ids.count - schema.count - suffix.count
++        guard request.truncate != false || state.count <= remaining else {
+             throw DecisionScorer.ClefContextLimit()
+         }
+-        var ids = prefix
+-        ids.append(contentsOf: state.prefix(maximum - fixed))
++        ids.append(contentsOf: state.prefix(remaining))
+         let offset = ids.count
+         ids += schema
+         ids += suffix
+diff --git a/Sources/SwiftLM/ClefReadout.swift b/Sources/SwiftLM/ClefReadout.swift
+index c43d03c..0600cd9 100644
+--- a/Sources/SwiftLM/ClefReadout.swift
++++ b/Sources/SwiftLM/ClefReadout.swift
+@@ -112,22 +112,37 @@ final class ClefReadout: @unchecked Sendable {
+         let ids = MLXArray(plan.tokens)
+         var state = LMOutput.State()
+         state[mtpEmitFlagKey] = true
+-        var chunks = [MLXArray]()
+         let count = plan.tokens.count
+-        for start in stride(from: 0, to: count, by: min(step, count)) {
+-            try Task.checkCancellation()
+-            let end = start + min(step, count - start)
+-            let input = LMInput.Text(tokens: ids[.newAxis, start..<end])
+-            let output = model(input, cache: cache, state: state)
++        func capture(_ output: LMOutput, length: Int) throws -> MLXArray {
+             guard let next = output.state, let hidden = next[mtpLastHiddenStatesKey],
+-                  hidden.shape == [1, end - start, width] else {
++                  hidden.shape == [1, length, width] else {
+                 throw ScoringError("model", "The Qwen3.5 backbone did not return all Clef hidden states.")
+             }
+             try checkedEval(hidden, cache)
+-            chunks.append(hidden[0])
+             state = next
++            return hidden[0]
++        }
++        let hidden: MLXArray
++        if let image = plan.image {
++            // Qwen35 merges the images and computes positions once before chunking the prompt.
++            let input = LMInput(text: .init(tokens: ids[.newAxis, 0...]), image: image)
++            guard case .logits(let output) = try model.prepare(
++                input, cache: cache, state: state, prefill: .init(stepSize: step)
++            ) else {
++                throw ScoringError("model", "The Clef vision backbone did not prepare the prompt.")
++            }
++            hidden = try capture(output, length: count)
++        } else {
++            var chunks = [MLXArray]()
++            for start in stride(from: 0, to: count, by: min(step, count)) {
++                try Task.checkCancellation()
++                let end = start + min(step, count - start)
++                let input = LMInput.Text(tokens: ids[.newAxis, start..<end])
++                let output = model(input, cache: cache, state: state)
++                chunks.append(try capture(output, length: end - start))
++            }
++            hidden = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 0)
+         }
+-        let hidden = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 0)
+         let lexical = try plan.fields.map { field in
+             try Task.checkCancellation()
+             return stacked(field.options.map { rows(ids[$0.span]).mean(axis: 0) })
+@@ -143,7 +158,8 @@ final class ClefReadout: @unchecked Sendable {
+                 throw ScoringError("model", "Reload the Clef head after replacing its backbone.")
+             }
+             let plan = try ClefPlan(
+-                data: data, tokenizer: context.tokenizer, limit: min(limit ?? self.maximum, self.maximum))
++                data: data, tokenizer: context.tokenizer, limit: min(limit ?? self.maximum, self.maximum),
++                context: context)
+             let scores = try self.scores(plan, model: context.model, step: step)
+             try Task.checkCancellation()
+             return try plan.response(scores)
+diff --git a/tests/SwiftLMTests/ClefReadoutTests.swift b/tests/SwiftLMTests/ClefReadoutTests.swift
+index 6f17518..85d6dd5 100644
+--- a/tests/SwiftLMTests/ClefReadoutTests.swift
++++ b/tests/SwiftLMTests/ClefReadoutTests.swift
+@@ -24,6 +24,7 @@ final class ClefReadoutTests: XCTestCase {
+
+         func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+             XCTAssertFalse(addSpecialTokens)
++            if text == "<|vision_start|><|image_pad|><|vision_end|>" { return [502, 500, 503] }
+             return text.utf8.map(Int.init)
+         }
+
+@@ -146,7 +147,7 @@ final class ClefReadoutTests: XCTestCase {
+         XCTAssertEqual(selected.asArray(Float.self), decoded[ids].asArray(Float.self))
+     }
+
+-    private func container(directory: URL, vision: Bool) throws -> ModelContainer {
++    private func container(directory: URL, vision: Bool, imageEvidence: Bool = false) throws -> ModelContainer {
+         let data = try JSONEncoder().encode(QwenVLMPromptCacheTests.tinyConfiguration())
+         let model: any LanguageModel
+         if vision {
+@@ -165,6 +166,19 @@ final class ClefReadoutTests: XCTestCase {
+         }
+         weights["language_model.model.embed_tokens.weight"] = MLXArray(table, [512, 64])
+         weights["language_model.lm_head.weight"] = MLXArray(output, [512, 64])
++        if imageEvidence {
++            // Only the visual rows contribute to the head's cross-attention memory.
++            weights["language_model.model.embed_tokens.weight"] = .zeros([512, 64])
++            for (name, value) in weights where name.hasPrefix("vision_tower.") {
++                weights[name] = .zeros(value.shape)
++            }
++            let signs = MLXArray(Array(vector.prefix(32)), [32, 1, 1, 1, 1])
++            weights["vision_tower.patch_embed.proj.weight"] =
++                broadcast(signs, to: [32, 2, 16, 16, 3]) / Float(1536)
++            weights["vision_tower.merger.norm.weight"] = .ones([32])
++            weights["vision_tower.merger.linear_fc1.weight"] = MLXArray.eye(128)
++            weights["vision_tower.merger.linear_fc2.weight"] = MLXArray.eye(128)[..<64]
++        }
+         for (name, value) in weights where name.hasPrefix("language_model.") {
+             if ["o_proj.weight", "out_proj.weight", "down_proj.weight"].contains(where: name.hasSuffix) {
+                 weights[name] = MLXArray.zeros(value.shape)
+@@ -172,9 +186,97 @@ final class ClefReadoutTests: XCTestCase {
+         }
+         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+         model.train(false)
++        let processor: any UserInputProcessor
++        if vision {
++            processor = try D3MediaFixture.processor(Bytes())
++        } else {
++            processor = StandInUserInputProcessor()
++        }
+         return ModelContainer(context: ModelContext(
+             configuration: .init(directory: directory), model: model,
+-            processor: StandInUserInputProcessor(), tokenizer: Bytes()))
++            processor: processor, tokenizer: Bytes()))
++    }
++
++    private func imageRequest(_ urls: [String], truncate: Bool = true) throws -> Data {
++        let images = String(decoding: try JSONEncoder().encode(urls), as: UTF8.self)
++        return Data("""
++            {"model":"tiny","state":"ticket","images":\(images),"truncate":\(truncate),
++             "questions":{"route":{"type":"choice","criteria":{"a":null,"z":null}}},
++             "question_order":["route"]}
++            """.utf8)
++    }
++
++    func testImageSpansAndContextReserveEveryPatchBeforeTruncatingState() async throws {
++        let folder = FileManager.default.temporaryDirectory
++        let model = try container(directory: folder, vision: true)
++        let urls = try [D3MediaFixture.png(true), D3MediaFixture.png(false)]
++        let plain = try imageRequest([])
++        let request = try imageRequest(urls)
++        let strict = try imageRequest(urls, truncate: false)
++        let invalid = try imageRequest(["file:///image.png"])
++        try await model.perform { context in
++            func plan(_ data: Data, limit: Int = 4096) throws -> ClefPlan {
++                try ClefPlan(data: data, tokenizer: context.tokenizer, limit: limit, context: context)
++            }
++            let text = try plan(plain)
++            let full = try plan(request)
++            let block = [502] + Array(repeating: 500, count: 64) + [503]
++            let media = block + block + [10]
++            let offset = try XCTUnwrap(full.tokens.firstIndex(of: 502))
++            XCTAssertEqual(Array(full.tokens[offset..<(offset + media.count)]), media)
++            XCTAssertEqual(full.image?.frames?.count, 2)
++            XCTAssertEqual(full.tokens.count, text.tokens.count + media.count)
++            let short = try plan(request, limit: full.tokens.count - 3)
++            XCTAssertEqual(Array(short.tokens[(offset + media.count)...].prefix(3)), Array("tic".utf8).map(Int.init))
++            for field in short.fields {
++                XCTAssertEqual(Array(short.tokens[field.span]), Array("route".utf8).map(Int.init))
++                for (option, original) in zip(field.options, text.fields[0].options) {
++                    XCTAssertEqual(Array(short.tokens[option.span]), Array(text.tokens[original.span]))
++                }
++            }
++            XCTAssertThrowsError(try plan(strict, limit: full.tokens.count - 1)) { error in
++                XCTAssertTrue(error is DecisionScorer.ClefContextLimit)
++            }
++            XCTAssertThrowsError(try plan(request, limit: full.tokens.count - 7)) { error in
++                XCTAssertTrue(error is DecisionImages.ContextLimit)
++            }
++            XCTAssertThrowsError(try plan(invalid))
++        }
++    }
++
++    func testClefChoiceDependsOnPixelsAcrossVisionPrefillChunks() async throws {
++        struct Reply: Decodable {
++            struct Answer: Decodable { let choice: String }
++            let answers: [String: Answer]
++            let usage: [String: Int]
++        }
++        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
++        let model = try container(directory: folder, vision: true, imageEvidence: true)
++        var weights = headWeights()
++        weights["type_embedding.weight"] = .zeros([3, 32])
++        weights["memory_projection.weight"] = weights["option_lexical_projection.weight"]
++        // Zero queries and keys average the projected image rows with zero text rows.
++        weights["layers.0.multihead_attn.in_proj_weight"] =
++            concatenated([MLXArray.zeros([64, 32]), MLXArray.eye(32)])
++        weights["layers.0.multihead_attn.out_proj.weight"] = MLXArray.eye(32)
++        try save(arrays: weights, url: folder.appendingPathComponent("joint_head.safetensors"))
++        try JSONEncoder().encode(config).write(to: folder.appendingPathComponent("joint_head_config.json"))
++        try Data(#"{"max_position_embeddings":4096}"#.utf8).write(to: folder.appendingPathComponent("config.json"))
++        let loaded = try await ClefReadout.loadIfPresent(in: model)
++        let head = try XCTUnwrap(loaded)
++        let text = try ClefPlan(data: imageRequest([]), tokenizer: Bytes(), limit: 4096)
++        for white in [true, false] {
++            let request = try imageRequest([D3MediaFixture.png(white)])
++            for step in [41, 4096] {
++                let scorer = DecisionScorer(modelID: "tiny", limit: 4096, prefillSize: step)
++                let response = try await scorer.clefAnswers(request, container: model, readout: head)
++                let reply = try JSONDecoder().decode(Reply.self, from: response)
++                XCTAssertEqual(reply.answers["route"]?.choice, white ? "z" : "a")
++                XCTAssertEqual(reply.usage, ["input_tokens": text.tokens.count + 67, "output_tokens": 0])
++            }
++        }
+     }
+
+     func testDedicatedHeadScoresAllFieldsAndOwnsItsLoadedWeights() async throws {

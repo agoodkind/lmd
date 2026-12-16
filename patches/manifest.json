@@ -554,12 +554,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "df7323fc15b907305457f49466119713414a9440",
+        "expected_tree": "8232a8663a8e14f57182a47bf7a0e2bcc223b146",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "4fc62ce7be132f3acecbeb6ba03fdd63f86d53ad",
+      "expected_tree": "57f66fdf59fdbfa0a31cf37b40f8970a6aa8da20",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1010,6 +1010,11 @@
           "path": "SwiftLM/0090-d3-media.patch",
           "sha256": "22221ab6ab8d597d1039f0a0a9212db44f7ea66822a6f99bf0a1ebb84e423e44",
           "expected_tree": "4fc62ce7be132f3acecbeb6ba03fdd63f86d53ad"
+        },
+        {
+          "path": "SwiftLM/0091-clef-images.patch",
+          "sha256": "6ef72e7dd8e444ebb52ed5f8efdd556962dd79c65992947c89e0272459c10c85",
+          "expected_tree": "57f66fdf59fdbfa0a31cf37b40f8970a6aa8da20"
         }
       ],
       "profiles": []
