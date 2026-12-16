@@ -45,20 +45,21 @@ extension ChatMemoryEstimate {
           directory: directory, configuration: metadata, streamExperts: false)
         float32Weights = storage.requiresFloat32
         sizes = storage.residentSizes
-      case .deepSeek, .miniMax, .miniMaxVL:
-        let storage = try textStorage(in: directory, miniMax: family.isMiniMax)
+      case .miniMax, .miniMaxVL:
+        let storage = try miniMaxStorage(in: directory)
         guard !storage.sizes.isEmpty else {
           throw EstimationError.invalid("Provide the converted \(family.rawValue) weight shards.")
         }
         sizes = storage.sizes
         float32Weights = storage.floatWeights
-      case .v41, .v41Text:
-        sizes = try deepSeekV41Sizes(directory, metadata: metadata)
+      case .deepSeek, .v41, .v41Text:
+        let storage = try deepSeekStorage(
+          directory, v41Metadata: family == .deepSeek ? nil : metadata)
+        sizes = storage.sizes
+        float32Weights = storage.floatWeights
       }
       let payload = try sizes.reduce(0) { try sum($0, $1) }
-      if family.isMiniMax || family == .v41 || family == .v41Text || family.isGLM5Next {
-        weightBytes = payload
-      }
+      if family.usesIndexedText { weightBytes = payload }
       let extra = try allocatorPadding(sizes, pageSize: Int64(getpagesize()))
       padding = max(0, try sum(payload, extra) - weightBytes)
     } else {
@@ -77,10 +78,9 @@ extension ChatMemoryEstimate {
       float32Weights: float32Weights)
   }
 
-  private static func textStorage(
-    in directory: URL, miniMax: Bool
+  private static func miniMaxStorage(
+    in directory: URL
   ) throws -> (sizes: [Int64], floatWeights: Bool) {
-    guard miniMax else { return (try Array(safetensorSizes(in: directory).values), false) }
     var wide = false
     func observe(name: String, dtype: String?) {
       if dtype == "F32", MiniMaxM3.usesWeight(name), !name.hasSuffix(".e_score_correction_bias") {

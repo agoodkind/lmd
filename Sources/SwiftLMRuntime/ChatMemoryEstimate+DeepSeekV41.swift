@@ -22,32 +22,14 @@ extension ChatMemoryEstimate {
     private let intBytes = Int64(MemoryLayout<Int>.stride)
     private let indexBytes = Int64(MemoryLayout<Int32>.stride)
 
-    private struct Precision: Decodable {
-      let dtype: String?
-      let torchDtype: String?
-    }
-
-    private struct Envelope: Decodable {
-      let textConfig: Precision?
-    }
-
     init(_ metadata: Data, floatWeights: Bool) throws {
       do {
         let model = try JSONDecoder().decode(DeepseekV41Configuration.self, from: metadata)
         try model.validateModelConfiguration()
         config = model.text
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let root = try decoder.decode(Precision.self, from: metadata)
-        let text = try decoder.decode(Envelope.self, from: metadata).textConfig
-        let precision = text?.dtype ?? text?.torchDtype ?? root.dtype ?? root.torchDtype
-        uncertain = precision == nil
-        switch precision {
-        case "bfloat16", "float16", "half":
-          bytes = floatWeights ? Limits.floatBytes : Limits.halfBytes
-        case "float32", nil: bytes = Limits.floatBytes
-        default: throw EstimationError.invalid("Check the DeepSeek V4.1 activation precision.")
-        }
+        let precision = try indexedPrecision(metadata, floatWeights: floatWeights)
+        bytes = precision.bytes
+        uncertain = precision.uncertain
       } catch {
         throw EstimationError.invalid("Check the DeepSeek V4.1 Flash configuration. \(error)")
       }
@@ -178,19 +160,36 @@ extension ChatMemoryEstimate {
     }
   }
 
-  static func deepSeekV41Sizes(_ directory: URL, metadata: Data) throws -> [Int64] {
-    let model = try JSONDecoder().decode(DeepseekV41Configuration.self, from: metadata)
-    try model.validateModelConfiguration()
-    let config = model.text
+  static func deepSeekStorage(_ directory: URL, v41Metadata: Data?) throws
+    -> (sizes: [Int64], floatWeights: Bool)
+  {
+    let model = try v41Metadata.map { metadata in
+      try JSONDecoder().decode(DeepseekV41Configuration.self, from: metadata)
+    }
+    try model?.validateModelConfiguration()
     var sizes: [Int64] = []
     var stacked: [String: Int64] = [:]
-    let excluded = ["vision", "aligner", "image_start", "image_newline", "image_end", "mtp"]
+    let excluded =
+      model == nil
+      ? ["mtp", "model.mtp"]
+      : ["vision", "aligner", "image_start", "image_newline", "image_end", "mtp"]
+    var wide = false
+    func included(_ name: String) -> Bool {
+      if model != nil, name.hasSuffix(".ffn.gate.bias_vl") { return false }
+      return !excluded.contains { name == $0 || name.hasPrefix($0 + ".") }
+    }
+    func observe(name: String, dtype: String?) {
+      guard dtype == "F32", included(name), !hyperConnectionParameter(name),
+        !name.contains(".ffn.gate."), !name.hasSuffix(".attn_sink"),
+        !name.hasSuffix(".compressor.ape"), !name.hasSuffix(".engram.q_weight"),
+        !name.hasSuffix(".engram.k_weight")
+      else { return }
+      wide = true
+    }
     let expert = #/layers\.([0-9]+)\.ffn\.experts\.[0-9]+\.(w[123])\.(weight|scales|biases)/#
-    for (name, size) in try safetensorSizes(in: directory) {
-      let root = name.prefix { $0 != "." }
-      guard !excluded.contains(String(root)) else { continue }
+    for (name, size) in try safetensorSizes(in: directory, observe: observe) where included(name) {
       // The loader combines the experts into one tensor per layer, projection and field.
-      if let match = name.wholeMatch(of: expert) {
+      if model != nil, let match = name.wholeMatch(of: expert) {
         let key = "\(match.1).\(match.2).\(match.3)"
         stacked[key] = try sum(stacked[key] ?? 0, size)
       } else {
@@ -199,18 +198,18 @@ extension ChatMemoryEstimate {
     }
     sizes += stacked.values
     guard !sizes.isEmpty else {
-      throw EstimationError.invalid("Provide the converted DeepSeek V4.1 weight shards.")
+      throw EstimationError.invalid("Provide the converted DeepSeek text weight shards.")
     }
-    if !config.engramLayers.isEmpty {
+    if let model, !model.text.engramLayers.isEmpty {
       let file = directory.appendingPathComponent("engram_token_map.json")
       do {
         try model.validateEngramTokenMap(Data(contentsOf: file))
       } catch {
         throw EstimationError.invalid("Provide a valid engram_token_map.json. \(error)")
       }
-      sizes.append(try product(Int64(config.vocabulary), Int64(MemoryLayout<Int>.stride)))
+      sizes.append(try product(Int64(model.text.vocabulary), Int64(MemoryLayout<Int>.stride)))
     }
-    log.debug("deepseek_v41.resident_tensors count=\(sizes.count, privacy: .public)")
-    return sizes
+    log.debug("deepseek.resident_tensors count=\(sizes.count, privacy: .public)")
+    return (sizes, wide)
   }
 }

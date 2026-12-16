@@ -48,9 +48,16 @@ extension ChatMemoryEstimate {
     case .glm, .glmText: try GLM5Next(metadata, floatWeights: floatWeights)
     case .miniMax, .miniMaxVL: try MiniMaxM3(metadata, floatWeights: floatWeights)
     case .v41, .v41Text: try DeepSeekV41(metadata, floatWeights: floatWeights)
-    case .deepSeek: try DeepSeekV4(metadata)
+    case .deepSeek: try DeepSeekV4(metadata, floatWeights: floatWeights)
     case .miMo, nil: nil
     }
+  }
+
+  // The residual mixer returns to the input precision after computing coefficients in FP32.
+  static func hyperConnectionParameter(_ name: String) -> Bool {
+    name.contains(".hc_attn_") || name.contains(".hc_ffn_")
+      || name.contains(".attn_hc.") || name.contains(".ffn_hc.")
+      || name.contains(".hc_attn.") || name.contains(".hc_ffn.") || name.contains(".hc_head.")
   }
 
   static func indexedPrecision(_ metadata: Data, floatWeights: Bool) throws

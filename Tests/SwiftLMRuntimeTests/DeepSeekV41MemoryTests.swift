@@ -97,27 +97,35 @@ final class DeepSeekV41MemoryTests: XCTestCase {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     addTeardownBlock { try FileManager.default.removeItem(at: root) }
     let model = ModelDescriptor(id: "tiny", displayName: "tiny", path: root.path, sizeBytes: 48_000)
-    try Data(fixture.utf8).write(to: root.appendingPathComponent("config.json"))
-    let fields = Data(
-      """
-      {"layers.0.ffn.experts.0.w1.weight":{"data_offsets":[0,10000]},
-       "layers.0.ffn.experts.1.w1.weight":{"data_offsets":[10000,20000]},
-       "layers.0.ffn.experts.2.w1.weight":{"data_offsets":[20000,30000]},
-       "layers.0.ffn.experts.3.w1.weight":{"data_offsets":[30000,40000]},
-       "vision.patch.weight":{"data_offsets":[40000,42000]}}
-      """.utf8)
-    var length = UInt64(fields.count).littleEndian
-    var shard = withUnsafeBytes(of: &length) { Data($0) }
-    shard.append(fields)
-    shard.append(Data(repeating: 0, count: 42_000))
-    try shard.write(to: root.appendingPathComponent("model.safetensors"))
+    let metadata = fixture.replacingOccurrences(
+      of: #""model_type":"deepseek_v41""#, with: #""model_type":"deepseek_v41","dtype":"bfloat16""#)
+    try Data(metadata.utf8).write(to: root.appendingPathComponent("config.json"))
+    let experts = (0..<4).map { index in
+      IndexedWeight(name: "layers.0.ffn.experts.\(index).w1.weight", dtype: "U32", size: 10_000)
+    }
+    let weights =
+      experts + [
+        .init(name: "vision.patch.weight", dtype: "F32", size: 2_000),
+        .init(name: "layers.0.ffn.gate.bias_vl", dtype: "F32", size: 16),
+        .init(name: "layers.0.ffn.gate.bias", dtype: "F32", size: 16),
+        .init(name: "layers.0.hc_attn_scale", dtype: "F32", size: 12),
+        .init(name: "layers.1.engram.q_weight", dtype: "F32", size: 512),
+      ]
+    try writeIndexedWeights(weights, in: root)
     let file = root.appendingPathComponent("engram_token_map.json")
     expect(try ChatMemoryEstimate.defaultMLX(model)).to(throwError())
     try Data("[0,1]".utf8).write(to: file)
     expect(try ChatMemoryEstimate.defaultMLX(model)).to(throwError())
     try JSONEncoder().encode(Array(0..<64)).write(to: file)
-    let estimate = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
-    expect(estimate.modelBytes) == 40_000 + 64 * 8
-    expect(estimate.allocatorPaddingBytes) == 25_536
+    let narrow = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
+    let resident: Int64 = 40_000 + 64 * 8 + 16 + 12 + 512
+    expect(narrow.modelBytes) == resident
+    expect(narrow.allocatorPaddingBytes) == 25_536
+    expect(narrow.kvBits) == 16
+    let projection = IndexedWeight(name: "layers.1.attn.wkv.weight", dtype: "F32", size: 4_096)
+    try writeIndexedWeights(weights + [projection], in: root)
+    let wide = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
+    expect(wide.kvBits) == 32
+    expect(wide.cacheBytes) == (try estimate(fixture, length: nil)).cacheBytes
   }
 }

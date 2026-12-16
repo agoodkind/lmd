@@ -184,7 +184,8 @@ extension ChatMemoryEstimate {
           try dtype == "F16" || dtype == "BF16" ? product(payload, Limits.pair) : payload
         continue
       }
-      wide = wide || dtype == "F32"
+      // The recurrent output gate casts its normalized result back to the activation dtype.
+      wide = wide || (dtype == "F32" && !name.hasSuffix(".self_attn.o_norm.weight"))
       if let match = name.wholeMatch(of: expert) {
         let stacked = "\(match.1).switch_mlp.\(match.2).\(match.3)"
         resident[stacked] = try sum(resident[stacked] ?? 0, payload)
@@ -211,8 +212,6 @@ extension ChatMemoryEstimate {
 
   private static func glmFloatParameter(_ name: String) -> Bool {
     name.hasSuffix(".A_log") || name.hasSuffix(".dt_bias")
-      || name.hasSuffix(".e_score_correction_bias")
-      || name.contains(".hc_attn_") || name.contains(".hc_ffn_")
-      || name.contains(".attn_hc.") || name.contains(".ffn_hc.")
+      || name.hasSuffix(".e_score_correction_bias") || hyperConnectionParameter(name)
   }
 }

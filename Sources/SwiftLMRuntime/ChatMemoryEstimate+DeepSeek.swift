@@ -19,15 +19,13 @@ extension ChatMemoryEstimate {
     private let indexed: Int64 = 4
     private let tileRows: Int64 = 32
 
-    init(_ metadata: Data) throws {
+    init(_ metadata: Data, floatWeights: Bool) throws {
       do {
         config = try JSONDecoder().decode(DeepseekV4Configuration.self, from: metadata)
         try config.validateModelConfiguration()
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let model = try decoder.decode(Model.self, from: metadata)
-        uncertain = model.unknownPrecision
-        bytes = try uncertain ? Limits.floatBytes : model.elementBytes()
+        let precision = try indexedPrecision(metadata, floatWeights: floatWeights)
+        bytes = precision.bytes
+        uncertain = precision.uncertain
       } catch {
         throw EstimationError.invalid("Check the DeepSeek V4 configuration. \(error)")
       }

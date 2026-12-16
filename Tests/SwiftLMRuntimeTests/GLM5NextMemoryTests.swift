@@ -118,28 +118,33 @@ final class GLM5NextMemoryTests: XCTestCase {
     addTeardownBlock { try FileManager.default.removeItem(at: root) }
     let model = ModelDescriptor(id: "tiny", displayName: "tiny", path: root.path, sizeBytes: 41_000)
     try Data(wrapper.utf8).write(to: root.appendingPathComponent("config.json"))
-    let fields = Data(
-      """
-      {"model.visual.norm.weight":{"dtype":"F32","data_offsets":[0,4]},
-       "model.language_model.layers.2.eh_proj.weight":{"dtype":"F32","data_offsets":[4,8]},
-       "model.language_model.layers.1.mlp.gate.weight":{"dtype":"U32","data_offsets":[8,72]},
-       "model.language_model.layers.1.mlp.gate.scales":{"dtype":"BF16","data_offsets":[72,80]},
-       "model.language_model.layers.1.mlp.gate.biases":{"dtype":"BF16","data_offsets":[80,88]},
-       "model.layers.0.self_attn.A_log":{"dtype":"BF16","data_offsets":[88,92]},
-       "model.layers.1.mlp.experts.0.up_proj.weight":{"dtype":"U32","data_offsets":[92,10092]},
-       "model.layers.1.mlp.experts.1.up_proj.weight":{"dtype":"U32","data_offsets":[10092,20092]},
-       "model.layers.1.mlp.experts.2.up_proj.weight":{"dtype":"U32","data_offsets":[20092,30092]},
-       "model.layers.1.mlp.experts.3.up_proj.weight":{"dtype":"U32","data_offsets":[30092,40092]}}
-      """.utf8)
-    var length = UInt64(fields.count).littleEndian
-    var shard = withUnsafeBytes(of: &length) { Data($0) }
-    shard.append(fields)
-    shard.append(Data(repeating: 0, count: 40_092))
-    try shard.write(to: root.appendingPathComponent("model.safetensors"))
+    let experts = (0..<4).map { index in
+      let name = "model.layers.1.mlp.experts.\(index).up_proj.weight"
+      return IndexedWeight(name: name, dtype: "U32", size: 10_000)
+    }
+    let weights =
+      experts + [
+        .init(name: "model.visual.norm.weight", dtype: "F32", size: 4),
+        .init(name: "model.language_model.layers.2.eh_proj.weight", dtype: "F32", size: 4),
+        .init(name: "model.language_model.layers.1.mlp.gate.weight", dtype: "U32", size: 64),
+        .init(name: "model.language_model.layers.1.mlp.gate.scales", dtype: "BF16", size: 8),
+        .init(name: "model.language_model.layers.1.mlp.gate.biases", dtype: "BF16", size: 8),
+        .init(name: "model.layers.0.self_attn.A_log", dtype: "BF16", size: 4),
+        .init(name: "model.layers.0.self_attn.o_norm.weight", dtype: "F32", size: 32),
+        .init(name: "model.layers.0.hc_ffn_scale", dtype: "F32", size: 12),
+      ]
+    try writeIndexedWeights(weights, in: root)
     let result = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
-    expect(result.modelBytes) == 40_000 + 4 * 32 * 4 + 2 * 4
+    let resident: Int64 = 40_000 + 4 * 32 * 4 + 2 * 4 + 32 + 12
+    expect(result.modelBytes) == resident
     expect(result.allocatorPaddingBytes) == 25_536
     expect(result.kvBits) == 16
+    let scales = "model.language_model.layers.1.self_attn.kv_a_proj_with_mqa.scales"
+    let projection = IndexedWeight(name: scales, dtype: "F32", size: 64)
+    try writeIndexedWeights(weights + [projection], in: root)
+    let wide = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
+    expect(wide.kvBits) == 32
+    expect(wide.cacheBytes) > result.cacheBytes
   }
 }
 

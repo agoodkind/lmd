@@ -12,6 +12,34 @@ import SwiftLMCore
 import SwiftLMRuntime
 import XCTest
 
+struct IndexedWeight {
+  let name: String
+  let dtype: String
+  let size: Int
+}
+
+func writeIndexedWeights(_ tensors: [IndexedWeight], in directory: URL) throws {
+  struct Tensor: Encodable {
+    let dtype: String
+    let dataOffsets: [Int]
+  }
+  var payload = 0
+  var fields: [String: Tensor] = [:]
+  for weight in tensors {
+    let end = payload + weight.size
+    fields[weight.name] = Tensor(dtype: weight.dtype, dataOffsets: [payload, end])
+    payload = end
+  }
+  let encoder = JSONEncoder()
+  encoder.keyEncodingStrategy = .convertToSnakeCase
+  let header = try encoder.encode(fields)
+  let length = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
+  try (length + header + Data(count: payload)).write(
+    to: directory.appendingPathComponent("model.safetensors"))
+}
+
+// MARK: - DeepSeekMemoryTests
+
 final class DeepSeekMemoryTests: XCTestCase {
   private let fixture = """
     {"model_type":"deepseek_v4","architectures":["DeepseekV4ForCausalLM"],
@@ -134,16 +162,30 @@ final class DeepSeekMemoryTests: XCTestCase {
     let model = ModelDescriptor(id: "tiny", displayName: "tiny", path: root.path, sizeBytes: 42_000)
     try Data(fixture.utf8).write(to: root.appendingPathComponent("config.json"))
     expect(try ChatMemoryEstimate.defaultMLX(model)).to(throwError())
-    let field = Data(#"{"model.norm.weight":{"data_offsets":[0,40000]}}"#.utf8)
-    var length = UInt64(field.count).littleEndian
-    var shard = withUnsafeBytes(of: &length) { Data($0) }
-    shard.append(field)
-    shard.append(Data(repeating: 0, count: 40_000))
-    try shard.write(to: root.appendingPathComponent("model.safetensors"))
+    let weights: [IndexedWeight] = [
+      .init(name: "model.norm.weight", dtype: "BF16", size: 40_000),
+      .init(name: "model.layers.0.attn.attn_sink", dtype: "F32", size: 8),
+      .init(name: "model.layers.1.ffn.gate.weight", dtype: "F32", size: 256),
+      .init(name: "model.layers.1.attn_hc.fn", dtype: "F32", size: 1_024),
+      .init(name: "model.hc_head.scale", dtype: "F32", size: 4),
+      .init(name: "mtp.head.weight", dtype: "F32", size: 32_768),
+      .init(name: "model.mtp.norm.weight", dtype: "F32", size: 64),
+    ]
+    try writeIndexedWeights(weights, in: root)
     let result = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
-    let explicit = try estimate(length: 512, weights: model.sizeBytes)
+    let resident: Int64 = 40_000 + 8 + 256 + 1_024 + 4
+    let explicit = try estimate(length: 512, weights: resident)
     expect(result.contextLength) == 512
-    expect(result.allocatorPaddingBytes) == 23_536
-    expect(result.totalBytes) == explicit.totalBytes + 23_536
+    expect(result.modelBytes) == resident
+    expect(result.allocatorPaddingBytes) == 25_536
+    expect(result.totalBytes) == explicit.totalBytes + 25_536
+    expect(result.kvBits) == 16
+    for name in ["model.embed_tokens.weight", "model.layers.0.attn.wkv.scales"] {
+      let projection = IndexedWeight(name: name, dtype: "F32", size: 64)
+      try writeIndexedWeights(weights + [projection], in: root)
+      let wide = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(model))
+      expect(wide.kvBits) == 32
+      expect(wide.cacheBytes) == 2 * result.cacheBytes
+    }
   }
 }
