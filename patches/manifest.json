@@ -64,12 +64,12 @@
       "archive_sha256": "42ee47191b8d68b810e8645b39b89aebf16d286b2edaf588834bf0c05a6b4b13",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "bfe6b21d62daf36ee5651eed93d2e37fba0dce21",
+        "expected_tree": "266e8c46849bf3c48b2874c36faf060aa3b62ddf",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "706047bbad4ae4749a72a8ee7036f8adc0322a90",
+      "expected_tree": "e097b203ab1c89a3243c64235d32337808a9b5c9",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -560,6 +560,11 @@
           "path": "mlx-swift-lm/0098-embeddinggemma-window-precision.patch",
           "sha256": "a0b879d47cdf7cbf880a04cd9ae35c555b6c5ecedd049f23f3a6d70780352117",
           "expected_tree": "706047bbad4ae4749a72a8ee7036f8adc0322a90"
+        },
+        {
+          "path": "mlx-swift-lm/0099-gemma-embedding-token-ids.patch",
+          "sha256": "d06a9125c5ac2a1460d91e079e381f1dcf23186afc8824f4dd7dde35f1e644aa",
+          "expected_tree": "e097b203ab1c89a3243c64235d32337808a9b5c9"
         }
       ],
       "profiles": []
