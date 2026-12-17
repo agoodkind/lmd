@@ -277,16 +277,17 @@ index b0c869a..1c60175 100644
          if config.sparse != nil { try chatReq.validateTextOnly(for: "SpecPrefill") }
 diff --git a/tests/SwiftLMTests/FlintDFlashTests.swift b/tests/SwiftLMTests/FlintDFlashTests.swift
 new file mode 100644
-index 0000000..baf6cc6
+index 0000000..2785b00
 --- /dev/null
 +++ b/tests/SwiftLMTests/FlintDFlashTests.swift
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,267 @@
 +import ArgumentParser
 +@testable import DFlash
 +import Foundation
 +import HTTPTypes
 +import Hummingbird
 +import MLX
++import struct MLXInferenceCore.ModelArchitectureInfo
 +import MLXLLM
 +import MLXLMCommon
 +import MLXNN
