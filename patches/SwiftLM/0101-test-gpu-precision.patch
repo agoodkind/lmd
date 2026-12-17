@@ -1,0 +1,70 @@
+diff --git a/tests/SwiftLMTests/DFlashBatchDraftTests.swift b/tests/SwiftLMTests/DFlashBatchDraftTests.swift
+index 37010e9e3c26bb1b40d380071843157da041fe8c..74fd1458ee8c27d35920653125bde88754cb935b 100644
+--- a/tests/SwiftLMTests/DFlashBatchDraftTests.swift
++++ b/tests/SwiftLMTests/DFlashBatchDraftTests.swift
+@@ -81,7 +81,19 @@ final class DFlashBatchDraftTests: XCTestCase {
+         try Device.withDefaultDevice(.gpu) { try compareDraft(matrixReference: true) }
+     }
+
++    private static let gpuUsesReducedFloat32: Bool = {
++        let lhs = MLXRandom.normal([64, 512], key: MLXRandom.key(0))
++        let rhs = MLXRandom.normal([512, 64], key: MLXRandom.key(1))
++        let gpu = matmul(lhs, rhs, stream: .gpu)
++        let cpu = matmul(lhs, rhs, stream: .cpu)
++        let relativeError = abs(gpu - cpu).max().item(Float.self) / abs(cpu).max().item(Float.self)
++        return relativeError > 1e-5
++    }()
++
+     private func compareDraft(matrixReference: Bool) throws {
++        let reducedPrecision = matrixReference && Self.gpuUsesReducedFloat32
++        let stateTolerance = reducedPrecision ? 5e-4 : 1e-4
++        let cacheTolerance = reducedPrecision ? 2.5e-3 : 1e-4
+         try withRandomState(MLXRandom.RandomState(seed: 47)) {
+             let backend = DFlashDraftBackend()
+             let target = Target()
+@@ -126,20 +138,41 @@ final class DFlashBatchDraftTests: XCTestCase {
+                     } else {
+                         states = try XCTUnwrap(target.states.last)
+                     }
+-                    XCTAssertTrue(allClose(batchStates[row], states[0], rtol: 1e-4, atol: 1e-4).item(Bool.self), label)
++                    assertProjectionClose(
++                        batchStates[row], states[0], tolerance: stateTolerance, label: "\(label) states")
+                     for (layer, cache) in caches[row].enumerated() {
+                         let other = matrixReference ? independent[row][layer] : reference[row][layer]
+                         XCTAssertEqual(cache.offset, offsets[row], label)
+                         XCTAssertEqual(cache.cacheLength, min(5, offsets[row]), label)
+-                        for (lhs, rhs) in [(cache.keys, other.keys), (cache.values, other.values)] {
++                        let projections = [
++                            (cache.keys, other.keys, "keys"), (cache.values, other.values, "values"),
++                        ]
++                        for (lhs, rhs, component) in projections {
+                             let value = try XCTUnwrap(lhs)
+                             let expectedValue = try XCTUnwrap(rhs)[0..<1]
+-                            XCTAssertEqual(value.shape, expectedValue.shape, label)
+-                            XCTAssertTrue(allClose(value, expectedValue, rtol: 1e-4, atol: 1e-4).item(Bool.self), label)
++                            assertProjectionClose(
++                                value, expectedValue, tolerance: cacheTolerance,
++                                label: "\(label) \(component)")
+                         }
+                     }
+                 }
+             }
+         }
+     }
++
++    private func assertProjectionClose(
++        _ actual: MLXArray, _ expected: MLXArray, tolerance: Double, label: String,
++        file: StaticString = #filePath, line: UInt = #line
++    ) {
++        guard actual.shape == expected.shape else {
++            XCTAssertEqual(actual.shape, expected.shape, label, file: file, line: line)
++            return
++        }
++        guard allClose(actual, expected, rtol: tolerance, atol: tolerance).item(Bool.self) else {
++            let error = abs(actual - expected)
++            let weightedError = (error / (1 + abs(expected))).max().item(Float.self)
++            XCTFail("\(label): scaled maximum error \(weightedError)", file: file, line: line)
++            return
++        }
++    }
+ }
