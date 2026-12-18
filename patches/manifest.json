@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "6c0dd52aec385084b5852ad9b2f844685fe130f9",
+        "expected_tree": "0062f8ffdf243c02b9245a784402c04ee940224e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "b310928c6544a1974a9ddf6bd9948cbcc07c6e03",
+      "expected_tree": "6b7c041d63f90afa9fabcb3fbd78d4304ed2ad56",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -735,6 +735,11 @@
           "path": "mlx-swift-lm/0132-test-qwen35-expert-streaming-broker.patch",
           "sha256": "6b60d21299a2efc0a8f001caa020352f3b506e93453f6bc83182e65d9f4087e8",
           "expected_tree": "b310928c6544a1974a9ddf6bd9948cbcc07c6e03"
+        },
+        {
+          "path": "mlx-swift-lm/0133-deepseek-ocr-affine.patch",
+          "sha256": "ef9f9488f2b56824122a85524e5496b742e9e9b6484b9eee823412781556801d",
+          "expected_tree": "6b7c041d63f90afa9fabcb3fbd78d4304ed2ad56"
         }
       ],
       "profiles": []
