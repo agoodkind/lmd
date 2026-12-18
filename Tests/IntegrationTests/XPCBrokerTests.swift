@@ -149,10 +149,23 @@ final class XPCBrokerTests: XCTestCase {
   }
 
   private func pickEmbeddingModel() throws -> ModelDescriptor {
-    let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
-    let models = catalog.allModels().filter { $0.kind == .embedding && $0.sizeBytes > 0 }
-    guard let model = models.first else {
-      throw XCTSkip("no local embedding model found under \(ModelCatalog.defaultRoots)")
+    let roots: [String]
+    if let home = ProcessInfo.processInfo.environment["LMD_TEST_HUB_HOME"] {
+      roots = ["\(home)/.lmstudio/models", "\(home)/.cache/huggingface/hub"]
+    } else {
+      roots = ModelCatalog.defaultRoots
+    }
+    let catalog = ModelCatalog(roots: roots)
+    let models = catalog.allModels().filter { model in
+      model.kind == .embedding && model.capabilities.text && model.sizeBytes > 0
+    }
+    if let selected = ProcessInfo.processInfo.environment["LMD_TEST_EMBED_MODEL"] {
+      return try XCTUnwrap(
+        models.first { $0.id == selected || $0.slug == selected },
+        "The isolated catalog is missing the text embedding model \(selected).")
+    }
+    guard let model = models.first(where: { !$0.capabilities.vision }) else {
+      throw XCTSkip("no local embedding model found under \(roots)")
     }
     return model
   }

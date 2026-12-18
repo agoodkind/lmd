@@ -66,12 +66,11 @@ final class EmbeddingsRouteTests: XCTestCase {
         "set LMD_TEST_BASE_URL to drive the launchd test daemon; run via `make test-integration`")
     }
 
-    let catalogRoot = "\(NSHomeDirectory())/.lmstudio/models"
     guard FileManager.default.fileExists(atPath: catalogRoot) else {
       throw XCTSkip("no LM Studio models directory at \(catalogRoot)")
     }
 
-    guard let embModel = findEmbeddingModel(under: catalogRoot) else {
+    guard let embModel = try findEmbeddingModel(under: catalogRoot) else {
       throw XCTSkip(
         "no embedding model found under \(catalogRoot); add one (for example Snowflake snowflake-arctic-embed-l)"
       )
@@ -129,13 +128,23 @@ final class EmbeddingsRouteTests: XCTestCase {
 
   // MARK: - Helpers
 
-  private func findEmbeddingModel(under root: String) -> ModelDescriptor? {
+  private var catalogRoot: String {
+    let home = ProcessInfo.processInfo.environment["LMD_TEST_HUB_HOME"] ?? NSHomeDirectory()
+    return "\(home)/.lmstudio/models"
+  }
+
+  private func findEmbeddingModel(under root: String) throws -> ModelDescriptor? {
     let catalog = ModelCatalog(roots: [root])
-    let models = catalog.allModels().filter { $0.kind == .embedding }
+    let models = catalog.allModels().filter { $0.kind == .embedding && $0.capabilities.text }
+    if let selected = ProcessInfo.processInfo.environment["LMD_TEST_EMBED_MODEL"] {
+      return try XCTUnwrap(
+        models.first { $0.id == selected || $0.slug == selected },
+        "The isolated catalog is missing the text embedding model \(selected).")
+    }
     if let nvidiaModel = models.first(where: { $0.slug == "nvidia/NV-EmbedCode-7b-v1" }) {
       return nvidiaModel
     }
-    return models.first
+    return models.first { !$0.capabilities.vision }
   }
 
   private func expectedEmbeddingDimension(for model: ModelDescriptor) -> Int? {
