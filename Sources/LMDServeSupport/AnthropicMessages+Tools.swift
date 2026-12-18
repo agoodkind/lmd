@@ -92,7 +92,11 @@ extension AnthropicMessages {
         for part in content {
           guard case .object(let fields) = part, fields["type"] == .string("tool_reference")
           else { continue }
-          referenced.insert(try toolName(fields["tool_name"]))
+          let name = try toolName(fields["tool_name"])
+          guard tools.contains(where: { $0.name == name }) else {
+            throw Invalid("Declare the referenced tool \(name) before returning a tool_reference.")
+          }
+          referenced.insert(name)
         }
       }
     }
