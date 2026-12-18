@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "ba1ad949cb95c77cc5dc4b5703d0907029d6c612",
+        "expected_tree": "af7d6f327e9aa3412ec1179f07716e5fd865a1d4",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "93266ff5c03c0319bff3fa30a60d0105e90e845c",
+      "expected_tree": "d1ba0b11259144fd0a0d6d4351b7c77b6144c5bb",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -675,6 +675,11 @@
           "path": "mlx-swift-lm/0120-export-inkling-broker-fixture.patch",
           "sha256": "4a3c0fdfc88b54694d536f465cb862d1b2619abd15ea42f79b2906d7c274d8ef",
           "expected_tree": "93266ff5c03c0319bff3fa30a60d0105e90e845c"
+        },
+        {
+          "path": "mlx-swift-lm/0121-admit-inkling-dense-checkpoints.patch",
+          "sha256": "552348dad2e12ab825accc64bb121d14dc82793608e05f28e7a3a45c8274d38b",
+          "expected_tree": "d1ba0b11259144fd0a0d6d4351b7c77b6144c5bb"
         }
       ],
       "profiles": []
@@ -689,12 +694,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "5efa492beef2d291a87c627f4ae7719149e9bd39",
+        "expected_tree": "6e8efb319e9d7c82590ea59c9e4b2407d36dc6c0",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "1bc6cee9fc93ce5e3035648caf2ce37a986537c3",
+      "expected_tree": "605343cd8a70a445b03a696593ebb737ac2e9c11",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1200,6 +1205,11 @@
           "path": "SwiftLM/0101-test-gpu-precision.patch",
           "sha256": "04f0613e170b2aaa3323e8015ecf7a0a1334cc0daed22ecd7ae4117e9548fa12",
           "expected_tree": "1bc6cee9fc93ce5e3035648caf2ce37a986537c3"
+        },
+        {
+          "path": "SwiftLM/0102-route-inkling-multimodal-chat.patch",
+          "sha256": "1b09eaf196093068c453c6a2aa141d9432f9d76cb363f888628d51921c4e2f6b",
+          "expected_tree": "605343cd8a70a445b03a696593ebb737ac2e9c11"
         }
       ],
       "profiles": []
