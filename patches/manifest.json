@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "2c77d1445fe785f4212a347e298c681e57b64f95",
+        "expected_tree": "eb423378ba655c0cd7a1586c597918c0e7be205e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "314cef39e74154bf8270880bb63baed0638c5d67",
+      "expected_tree": "dac3f8811a9188f25187af7d28a0b8048702f58d",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -620,6 +620,26 @@
           "path": "mlx-swift-lm/0109-test-gpu-precision.patch",
           "sha256": "19dd7a5c85a5dc8c077fabfe724535e643dfb9a3f081c421c5bf44d71814b083",
           "expected_tree": "314cef39e74154bf8270880bb63baed0638c5d67"
+        },
+        {
+          "path": "mlx-swift-lm/0110-siglip2-image-embedding.patch",
+          "sha256": "a6dcfb57305cacb3e32187bedd51db020027785302c6c7e3b1d87899490c43ee",
+          "expected_tree": "1cd4264151f8d7debdf7e2cc4cbf6485d526a281"
+        },
+        {
+          "path": "mlx-swift-lm/0111-siglip2-text-embedding.patch",
+          "sha256": "a66abecd66cff33b6bb7f732fe8604af8b5932f4fac4238be79b4a8f680a377e",
+          "expected_tree": "383cb9068b783b5bb8256f9fc01c4ca6cc4b69dc"
+        },
+        {
+          "path": "mlx-swift-lm/0112-siglip2-fixture-import.patch",
+          "sha256": "c5cfed51e2b448f7953aa2c397b2e24c946b31f44ada117ad4a00be6304660e0",
+          "expected_tree": "9d194c9a631a5b074d5cb80f31007cbf53cf7135"
+        },
+        {
+          "path": "mlx-swift-lm/0113-siglip2-fixture-typing.patch",
+          "sha256": "7bf33cfe7bca6d5c50c871874747eaadabc0c07a65c38f82d936a3b7645834fc",
+          "expected_tree": "dac3f8811a9188f25187af7d28a0b8048702f58d"
         }
       ],
       "profiles": []
