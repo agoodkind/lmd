@@ -187,12 +187,12 @@ final class ChatMemoryEstimateTests: XCTestCase {
     // Each recurrent layer needs 128 convolution bytes and 512 FP32 state bytes.
     // Each full-attention layer uses 17 rows of 32 bytes per slot.
     expect(estimate.cacheBytes) == 4_736
-    expect(estimate.prefillBytes) == 1_088 + 2 * 1_280
-    expect(estimate.decodeBytes) == 272
+    expect(estimate.prefillBytes) == 1_088 + 2 * 1_280 + 2 * estimate.cacheBytes
+    expect(estimate.decodeBytes) == 272 + 2 * estimate.cacheBytes
     // One prompt retains 16 attention rows and five recurrent checkpoints.
     expect(estimate.promptSnapshotBytes) == 2_304
     expect(estimate.historySnapshotBytes) == 5_120
-    expect(estimate.totalBytes) == 14_248 + 2 * 1_280
+    expect(estimate.totalBytes) == 14_248 + 2 * 1_280 + 2 * estimate.cacheBytes
     expect(estimate.isLowerBound) == true
   }
 

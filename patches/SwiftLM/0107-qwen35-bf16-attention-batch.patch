@@ -1,0 +1,216 @@
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+index 922b2b3..93419e5 100644
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -8,7 +8,7 @@ import MLXLMCommon
+ import MLXVLM
+
+ /// Each row owns its unpadded history. A model call sees one padded batch.
+-final class BatchLayer: BaseKVCache {
++final class BatchLayer: BaseKVCache, KVCacheAttentionProtocol {
+     let rows: [KVCache]
+     let lengths: [Int]
+     let offsets: [Int]
+@@ -47,8 +47,8 @@ final class BatchLayer: BaseKVCache {
+         for index in rows.indices {
+             let row = index..<(index + 1)
+             let valid = 0..<lengths[index]
+-            let (key, value) = rows[index].update(
+-                keys: keys[row, 0..., valid, 0...], values: values[row, 0..., valid, 0...])
++            let (key, value) = updateRow(
++                rows[index], keys: keys[row, 0..., valid, 0...], values: values[row, 0..., valid, 0...])
+             let extra = keyCount - key.dim(2)
+             let widths: [IntOrPair] = [0, 0, [0, extra], 0]
+             batchKeys.append(extra == 0 ? key : padded(key, widths: widths))
+@@ -56,6 +56,30 @@ final class BatchLayer: BaseKVCache {
+         }
+         return (concatenated(batchKeys), concatenated(batchValues))
+     }
++
++    private func updateRow(_ cache: KVCache, keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        guard let stored = cache as? StoredAttentionCache, stored.format == .bf16 else {
++            return cache.update(keys: keys, values: values)
++        }
++        stored.appendPacked([keys.asType(.bfloat16), values.asType(.bfloat16)])
++        let history = stored.state
++        return (history[0], history[1])
++    }
++
++    func updateAndAttend(
++        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
++        mask: MLXFast.ScaledDotProductAttentionMaskMode
++    ) -> MLXArray {
++        let (cachedKeys, cachedValues) = update(keys: keys, values: values)
++        if let stored = rows.first as? StoredAttentionCache, stored.format == .bf16 {
++            // Pack the history in BF16 before converting to the query precision.
++            return MLXFast.scaledDotProductAttention(
++                queries: queries, keys: cachedKeys.asType(queries.dtype), values: cachedValues.asType(queries.dtype),
++                scale: scale, mask: mask)
++        }
++        return MLXFast.scaledDotProductAttention(
++            queries: queries, keys: cachedKeys, values: cachedValues, scale: scale, mask: mask)
++    }
+ }
+
+ actor ContinuousBatcher {
+@@ -63,6 +87,7 @@ actor ContinuousBatcher {
+     private let promptCache: PromptCache
+     private let stepSize: Int
+     private let recurrentState: RecurrentStatePrecision
++    private let attentionFormat: AttentionCacheFormat?
+     private let afterStep: @Sendable (Int) async -> Void
+     private let signal = BatchSignal()
+     private var active: [Row] = []
+@@ -71,24 +96,27 @@ actor ContinuousBatcher {
+
+     init(container: ModelContainer, promptCache: PromptCache, prefillSize: Int,
+          recurrentState: RecurrentStatePrecision = .fp32,
++         attentionFormat: AttentionCacheFormat? = nil,
+          afterStep: @escaping @Sendable (Int) async -> Void = { _ in await Task.yield() }) {
+         self.container = container
+         self.promptCache = promptCache
+         // Bound padding when one request starts a long prefill during another request's decode.
+         self.stepSize = max(1, min(prefillSize, 128))
+         self.recurrentState = recurrentState
++        self.attentionFormat = attentionFormat
+         self.afterStep = afterStep
+     }
+
+     static func supports(
+-        _ container: ModelContainer, recurrentState: RecurrentStatePrecision = .fp32
++        _ container: ModelContainer, recurrentState: RecurrentStatePrecision = .fp32,
++        attentionFormat: AttentionCacheFormat? = nil
+     ) async -> Bool {
+         await container.perform { context in
+-            if recurrentState == .bf16, !RecurrentBatchLayer.supports(context.model) {
+-                return false
+-            }
++            let hybrid = RecurrentBatchLayer.supports(context.model)
++            guard attentionFormat == nil || (hybrid && attentionFormat == .bf16),
++                  recurrentState == .fp32 || hybrid else { return false }
+             guard context.model is Qwen2Model || context.model is Qwen3Model
+-                  || RecurrentBatchLayer.supports(context.model)
++                  || hybrid
+                   || context.model is LlamaModel || context.model is any BatchedVisionDecoder
+             else { return false }
+             if let qwen = context.model as? Qwen25VL, qwen.config.textConfiguration.ropeTraditional {
+@@ -239,7 +267,8 @@ actor ContinuousBatcher {
+     func generate(tokens: [Int], input: LMInput? = nil, limit: Int, parameters: GenerateParameters,
+                   slot: GenerationSlot, scope: PromptCacheScope? = nil) async throws -> AsyncStream<Generation>? {
+         guard !tokens.isEmpty, limit > 0, input?.audio == nil,
+-              parameters.recurrentState == recurrentState else { return nil }
++              parameters.recurrentState == recurrentState,
++              parameters.attentionFormat == attentionFormat else { return nil }
+         if let maxSize = parameters.maxKVSize, tokens.count > maxSize || limit > maxSize - tokens.count {
+             return nil
+         }
+diff --git a/Sources/SwiftLM/RecurrentBatch.swift b/Sources/SwiftLM/RecurrentBatch.swift
+index 76c5dc6..22ab997 100644
+--- a/Sources/SwiftLM/RecurrentBatch.swift
++++ b/Sources/SwiftLM/RecurrentBatch.swift
+@@ -12,16 +12,20 @@ struct RecurrentBatchLayer {
+     }
+
+     static func accepts(_ cache: [KVCache], parameters: GenerateParameters) -> Bool {
+-        guard parameters.kvBits == nil, parameters.kvScheme == nil,
+-              parameters.attentionFormat == nil else { return false }
++        guard parameters.kvBits == nil, parameters.kvScheme == nil, parameters.kvCache == nil,
++              parameters.attentionFormat == nil || parameters.attentionFormat == .bf16
++        else { return false }
+         let recurrent = cache.compactMap { $0 as? MambaCache }
+         guard recurrent.allSatisfy({ $0.recurrentState == parameters.recurrentState }) else {
+             return false
+         }
+-        return cache.contains { $0 is MambaCache } && cache.contains { !($0 is MambaCache) }
++        return !recurrent.isEmpty && recurrent.count < cache.count
+             && cache.allSatisfy { layer in
+-                type(of: layer) == MambaCache.self || type(of: layer) == KVCacheSimple.self
+-                    || type(of: layer) == RotatingKVCache.self
++                if type(of: layer) == MambaCache.self { return true }
++                if parameters.attentionFormat == .bf16 {
++                    return (layer as? StoredAttentionCache)?.format == .bf16
++                }
++                return type(of: layer) == KVCacheSimple.self || type(of: layer) == RotatingKVCache.self
+             }
+     }
+
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 0b219aa..5ecdfb2 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1967,7 +1967,7 @@ struct MLXServer: AsyncParsableCommand {
+         if await supportsContinuousBatching(container, batchVision: batchVision, audioEnabled: isAudio) {
+             batcher = ContinuousBatcher(
+                 container: container, promptCache: promptCache, prefillSize: config.prefillSize,
+-                recurrentState: stateFormat)
++                recurrentState: stateFormat, attentionFormat: attentionFormat)
+         } else {
+             batcher = nil
+         }
+@@ -2345,9 +2345,10 @@ struct MLXServer: AsyncParsableCommand {
+               coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
+         else { return false }
+         // The vision path already checked this container before opening its prompt cache.
+-        if batchVision { return stateFormat == .fp32 }
+-        guard attentionFormat == nil, kvBits == nil else { return false }
+-        return await ContinuousBatcher.supports(container, recurrentState: stateFormat)
++        if batchVision { return stateFormat == .fp32 && attentionFormat == nil }
++        guard kvBits == nil else { return false }
++        return await ContinuousBatcher.supports(
++            container, recurrentState: stateFormat, attentionFormat: attentionFormat)
+     }
+
+     func validateExpertOptions() throws {
+@@ -4095,7 +4096,7 @@ extension GenerateParameters {
+     // Batch rows use a sampler without a history processor or an active cache store.
+     var supportsContinuousBatching: Bool {
+         !usesHistoryPenalty && logProbabilities == nil
+-            && attentionFormat == nil && kvBits == nil && kvCache == nil
++            && (attentionFormat == nil || attentionFormat == .bf16) && kvBits == nil && kvCache == nil
+             && kvScheme == nil && activeAttention == nil
+     }
+
+diff --git a/tests/SwiftLMTests/RecurrentBatchTests.swift b/tests/SwiftLMTests/RecurrentBatchTests.swift
+index b6e8156..9bef7da 100644
+--- a/tests/SwiftLMTests/RecurrentBatchTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchTests.swift
+@@ -102,12 +102,19 @@ final class RecurrentBatchTests: XCTestCase {
+         try await checkLatePrefill(precision: .bf16)
+     }
+
+-    private func checkLatePrefill(precision: RecurrentStatePrecision) async throws {
++    func testBF16AttentionLatePrefillMatchesSerialAndReusesCheckpoints() async throws {
++        try await checkLatePrefill(precision: .bf16, attentionFormat: .bf16)
++    }
++
++    private func checkLatePrefill(
++        precision: RecurrentStatePrecision, attentionFormat: AttentionCacheFormat? = nil
++    ) async throws {
+         for moe in [false, true] {
+             let container = ModelContainer(context: ModelContext(
+                 configuration: .init(directory: URL(fileURLWithPath: #filePath).deletingLastPathComponent()),
+                 model: try model(moe: moe), processor: StandInUserInputProcessor(), tokenizer: Tokenizer()))
+-            let supported = await ContinuousBatcher.supports(container)
++            let supported = await ContinuousBatcher.supports(
++                container, recurrentState: precision, attentionFormat: attentionFormat)
+             XCTAssertTrue(supported)
+             let store = PromptCache(maxEntries: 4)
+             let scope = await store.scope(for: nil)
+@@ -118,7 +125,8 @@ final class RecurrentBatchTests: XCTestCase {
+                 resume.continuation.finish()
+             }
+             let batcher = ContinuousBatcher(
+-                container: container, promptCache: store, prefillSize: 4, recurrentState: precision
++                container: container, promptCache: store, prefillSize: 4, recurrentState: precision,
++                attentionFormat: attentionFormat
+             ) { count in
+                 sizes.continuation.yield(count)
+                 for await _ in resume.stream { break }
+@@ -127,6 +135,7 @@ final class RecurrentBatchTests: XCTestCase {
+             func parameters(_ limit: Int) -> GenerateParameters {
+                 var parameters = GenerateParameters(maxTokens: limit, temperature: 0)
+                 parameters.recurrentState = precision
++                parameters.attentionFormat = attentionFormat
+                 return parameters
+             }
+             func enqueue(_ ids: [Int], limit: Int, reused: Int) async throws -> AsyncStream<Generation> {

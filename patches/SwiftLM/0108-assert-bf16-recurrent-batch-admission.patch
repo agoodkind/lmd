@@ -1,0 +1,30 @@
+diff --git a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+index 9106c4b..ce3cd43 100644
+--- a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+@@ -62,6 +62,8 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+             let parallel = try await admitted(["--parallel", "2", "--ctx-size", "128"], model: container)
+             let preemption = try await admitted(["--preemption"], model: container)
+             let bf16 = try await admitted(["--parallel", "2", "--state-format", "bf16"], model: container)
++            let bf16Attention = try await admitted(
++                ["--parallel", "2", "--bf16-kv", "--state-format", "bf16"], model: container)
+             let disk = try await admitted(
+                 ["--parallel", "2", "--prompt-cache-disk-mb", "1", "--recurrent-snapshot", "int8"],
+                 model: container)
+@@ -69,6 +71,7 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+             XCTAssertTrue(parallel)
+             XCTAssertTrue(preemption)
+             XCTAssertTrue(bf16)
++            XCTAssertTrue(bf16Attention)
+             XCTAssertTrue(disk)
+         }
+     }
+@@ -76,7 +79,7 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+     func testIncompatibleExecutionModesKeepTheOrdinaryGenerator() async throws {
+         let container = try model(moe: false)
+         for flags in [
+-            ["--bf16-kv"], ["--int8-kv"],
++            ["--int8-kv"],
+             ["--kv-bits", "4"], ["--turbo-kv"], ["--dflash"], ["--mtp"],
+             ["--draft-model", "draft"],
+         ] {
