@@ -1,0 +1,387 @@
+diff --git a/Libraries/MLXVLM/Models/InklingReviewFactory.swift b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
+--- a/Libraries/MLXVLM/Models/InklingReviewFactory.swift
++++ b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
+@@ -23,6 +23,89 @@
+         }
+     }
+
++    private struct ExportText: Decodable {
++        let numHiddenLayers: Int
++        let localLayerIds: [Int]
++        let denseMlpIdx: Int
++        let modelMaxLength: Int
++    }
++
++    private struct ExportMetadata: Decodable {
++        struct Quantization: Decodable {
++            let quantAlgo: String
++            let groupSize: Int
++        }
++        let quantization: Quantization
++    }
++
++    static func resolved(_ data: Data, in directory: URL) throws -> Data {
++        let file = directory.appending(component: "hf_quant_config.json")
++        guard FileManager.default.fileExists(atPath: file.path) else { return data }
++        let decoder = JSONDecoder.json5()
++        decoder.keyDecodingStrategy = .convertFromSnakeCase
++        let metadata = try decoder.decode(ExportMetadata.self, from: Data(contentsOf: file))
++        guard metadata.quantization.quantAlgo == "NVFP4", metadata.quantization.groupSize == 16,
++            var config = try JSONSerialization.jsonObject(with: data, options: .json5Allowed)
++                as? [String: Any],
++            var text = config["text_config"] as? [String: Any],
++            var vision = config["vision_config"] as? [String: Any],
++            let channels = vision["n_channels"] as? Int
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the first-generation Inkling NVFP4 checkpoint sidecar and dimensions.")
++        }
++
++        let geometry = try decoder.decode(
++            ExportText.self, from: JSONSerialization.data(withJSONObject: text))
++        let layers = geometry.numHiddenLayers
++        let local = Set(geometry.localLayerIds)
++        guard (1 ... 1_024).contains(layers), (0 ... layers).contains(geometry.denseMlpIdx),
++            local.count == geometry.localLayerIds.count, local.allSatisfy((0 ..< layers).contains),
++            geometry.modelMaxLength > 0, channels == 3
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the first-generation Inkling layer schedule and context.")
++        }
++        let attention = (0 ..< layers).map {
++            local.contains($0) ? "hybrid_sliding" : "full_attention"
++        }
++        let feedForward = (0 ..< layers).map { $0 < geometry.denseMlpIdx ? "dense" : "moe" }
++        if let existing = text["layer_types"], (existing as? [String]) != attention {
++            throw ModelFactoryError.invalidConfiguration("Inkling attention schedules disagree.")
++        }
++        if let existing = text["mlp_layer_types"], (existing as? [String]) != feedForward {
++            throw ModelFactoryError.invalidConfiguration("Inkling feed-forward schedules disagree.")
++        }
++        if let existing = text["max_position_embeddings"],
++            (existing as? Int) != geometry.modelMaxLength
++        {
++            throw ModelFactoryError.invalidConfiguration("Inkling context limits disagree.")
++        }
++        if let existing = vision["num_channels"], (existing as? Int) != channels {
++            throw ModelFactoryError.invalidConfiguration("Inkling vision channel counts disagree.")
++        }
++        text["layer_types"] = attention
++        text["mlp_layer_types"] = feedForward
++        text["max_position_embeddings"] = geometry.modelMaxLength
++        vision["num_channels"] = channels
++        config["text_config"] = text
++        config["vision_config"] = vision
++        config["image_token_id"] = config["image_token_id"] ?? 200_054
++        config["audio_token_id"] = config["audio_token_id"] ?? 200_053
++        if let declared = config["quantization_config"], !(declared is NSNull) {
++            let values = try JSONDecoder.json5().decode(
++                ModelOptMetadata.self, from: JSONSerialization.data(withJSONObject: declared))
++            guard values.method?.lowercased() == "modelopt",
++                values.algorithm?.uppercased() == "NVFP4"
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Inkling quantization declarations disagree.")
++            }
++        }
++        config["quantization_config"] = ["quant_method": "modelopt", "quant_algo": "NVFP4"]
++        return try JSONSerialization.data(withJSONObject: config)
++    }
++
+     enum CodingKeys: String, CodingKey {
+         case modelType = "model_type"
+         case architectures
+diff --git a/Libraries/MLXVLM/Models/InklingCheckpoint.swift b/Libraries/MLXVLM/Models/InklingCheckpoint.swift
+--- a/Libraries/MLXVLM/Models/InklingCheckpoint.swift
++++ b/Libraries/MLXVLM/Models/InklingCheckpoint.swift
+@@ -80,6 +80,7 @@
+                 ("attn.q_norm.weight", "self_attn.q_norm.weight"),
+                 ("attn.k_norm.weight", "self_attn.k_norm.weight"),
+                 ("attn.rel_logits_proj.weight", "self_attn.rel_proj"),
++                ("attn.rel_logits_proj.proj", "self_attn.rel_proj"),
+                 ("attn_norm.weight", "input_layernorm.weight"),
+                 ("mlp_norm.weight", "post_attention_layernorm.weight"),
+             ] {
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -543,10 +543,16 @@
+                 from: modelDirectory, tokenizerLoader: tokenizerLoader)
+         }
+
++        let modelData =
++            if InklingCheckpointConfiguration.modelTypes.contains(baseConfig.modelType) {
++                try InklingCheckpointConfiguration.resolved(configData, in: modelDirectory)
++            } else {
++                configData
++            }
+         let model: LanguageModel
+         do {
+             model = try await typeRegistry.createModel(
+-                configuration: configData, modelType: baseConfig.modelType)
++                configuration: modelData, modelType: baseConfig.modelType)
+         } catch let error as DecodingError {
+             throw ModelFactoryError.configurationDecodingError(
+                 configurationURL.lastPathComponent, configuration.name, error)
+@@ -578,7 +584,7 @@
+         let processorLoadingContext = VLMProcessorLoadingContext(
+             modelId: configuration.name,
+             modelType: baseConfig.modelType,
+-            configurationData: configData)
++            configurationData: modelData)
+         async let tokenizerTask = tokenizerLoader.load(
+             from: configuration.tokenizerDirectory)
+         async let processorConfigTask = resolveProcessorConfiguration(
+diff --git a/Tests/MLXLMTests/InklingReviewFactoryTests.swift b/Tests/MLXLMTests/InklingReviewFactoryTests.swift
+--- a/Tests/MLXLMTests/InklingReviewFactoryTests.swift
++++ b/Tests/MLXLMTests/InklingReviewFactoryTests.swift
+@@ -108,22 +108,25 @@
+         }
+         let gate = try take(source + "mlp.gate_proj.weight")
+         let up = try take(source + "mlp.up_proj.weight")
+-        raw[target + "mlp.w13_dn.weight"] = stacked([gate, up], axis: 1).reshaped(12, 4)
++        raw[target + "mlp.w13_dn.weight"] = stacked([gate, up], axis: 1).reshaped(-1, gate.dim(1))
+         XCTAssertTrue(native.isEmpty, "\(native.keys)")
+         return raw
+     }
+
+-    private func fixture() throws -> URL {
++    private func fixture(hidden: Int = 4) throws -> URL {
+         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+             UUID().uuidString, isDirectory: true)
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+-        try writeCheckpoint(to: directory)
++        try writeCheckpoint(to: directory, hidden: hidden)
+         return directory
+     }
+
+-    private func writeCheckpoint(to directory: URL) throws {
+-        let modelData = Data(modelJSON.utf8)
++    private func writeCheckpoint(to directory: URL, hidden: Int = 4) throws {
++        let modelData = Data(
++            modelJSON.replacingOccurrences(
++                of: #""hidden_size":4"#, with: #""hidden_size":\#(hidden)"#
++            ).utf8)
+         let settings = try JSONDecoder().decode(
+             InklingCheckpointConfiguration.self, from: modelData)
+         let model = try InklingMultimodalModel(settings)
+@@ -294,6 +297,178 @@
+             XCTFail("Loaded ModelOpt Inkling metadata without packed experts.")
+         } catch ModelFactoryError.invalidConfiguration(let detail) {
+             XCTAssertTrue(detail.contains("ModelOpt NVFP4"), detail)
++        }
++    }
++
++    private func mixedFixture(packed: Bool) throws -> URL {
++        let directory = try fixture(hidden: 16)
++        let url = directory.appendingPathComponent("config.json")
++        var model = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
++        var text = try XCTUnwrap(model["text_config"] as? [String: Any])
++        var vision = try XCTUnwrap(model["vision_config"] as? [String: Any])
++        text["num_hidden_layers"] = 3
++        text["n_routed_experts"] = 2
++        text["n_shared_experts"] = 1
++        text["num_experts_per_tok"] = 2
++        text["intermediate_size"] = 16
++        text["route_scale"] = 1.0
++        if packed {
++            text["local_layer_ids"] = [0, 1]
++            text["dense_mlp_idx"] = 1
++            text["model_max_length"] = text.removeValue(forKey: "max_position_embeddings")
++            text.removeValue(forKey: "layer_types")
++            text.removeValue(forKey: "mlp_layer_types")
++            vision["n_channels"] = vision.removeValue(forKey: "num_channels")
++            try Data(#"{"quantization":{"quant_algo":"NVFP4","group_size":16}}"#.utf8)
++                .write(to: directory.appendingPathComponent("hf_quant_config.json"))
++        } else {
++            text["layer_types"] = ["hybrid_sliding", "hybrid_sliding", "full_attention"]
++            text["mlp_layer_types"] = ["dense", "moe", "moe"]
++        }
++        model["text_config"] = text
++        model["vision_config"] = vision
++        try JSONSerialization.data(withJSONObject: model).write(to: url)
++        let weightsURL = directory.appendingPathComponent("model.safetensors")
++        var weights = try loadArrays(url: weightsURL)
++        let prefix = "model.llm.layers.0."
++        let attention = weights.filter {
++            $0.key.hasPrefix(prefix) && !$0.key.hasPrefix(prefix + "mlp.")
+         }
++        for layer in 1 ... 2 {
++            let target = "model.llm.layers.\(layer)."
++            for (key, tensor) in attention {
++                weights[target + key.dropFirst(prefix.count)] = tensor
++            }
++            let experts =
++                packed && layer == 2
++                ? InklingNVFP4Tests.checkpoint(layer: layer).weights
++                : floatingExperts(layer: layer)
++            weights.merge(experts) { _, incoming in incoming }
++        }
++        if packed {
++            for layer in 0 ..< 3 {
++                let relative = "model.llm.layers.\(layer).attn.rel_logits_proj"
++                weights[relative + ".proj"] = try XCTUnwrap(
++                    weights.removeValue(forKey: relative + ".weight"))
++            }
++            let experts = "model.llm.layers.2.mlp.experts."
++            for (name, dimensions) in [("w13_weight", [2, 32, 16]), ("w2_weight", [2, 16, 16])] {
++                weights[experts + name + ".input_amax"] = MLXArray.ones([1], dtype: .bfloat16)
++                weights[experts + name + ".original_shape"] = MLXArray(dimensions)
++            }
++        }
++        // The source arrays can retain mapped storage from the original file.
++        let replacement = directory.appendingPathComponent("mixed.safetensors")
++        try save(arrays: weights, url: replacement)
++        if packed { try writeFloat8Header(to: replacement) }
++        _ = try FileManager.default.replaceItemAt(weightsURL, withItemAt: replacement)
++        return directory
+     }
++
++    private func writeFloat8Header(to file: URL) throws {
++        let data = try Data(contentsOf: file)
++        let prefix = MemoryLayout<UInt64>.size
++        let length = data.withUnsafeBytes {
++            Int(UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)))
++        }
++        let payload = prefix + length
++        var header = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: data[prefix ..< payload]) as? [String: Any])
++        for name in ["w13_weight", "w2_weight"] {
++            let key = "model.llm.layers.2.mlp.experts.\(name).scale"
++            var scale = try XCTUnwrap(header[key] as? [String: Any], key)
++            XCTAssertEqual(scale["dtype"] as? String, "U8")
++            scale["dtype"] = "F8_E4M3"
++            header[key] = scale
++        }
++        var encoded = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
++        encoded.append(contentsOf: repeatElement(UInt8(0x20), count: (8 - encoded.count % 8) % 8))
++        let count = withUnsafeBytes(of: UInt64(encoded.count).littleEndian) { Data($0) }
++        try (count + encoded + data.dropFirst(payload)).write(to: file, options: .atomic)
++    }
++
++    private func floatingExperts(layer: Int) -> [String: MLXArray] {
++        var weights = InklingNVFP4Tests.checkpoint(layer: layer).weights
++        let prefix = "model.llm.layers.\(layer).mlp.experts."
++        // Decode the fixture's E2M1 and E4M3 codes with scalar constants.
++        // Each fused row includes its expert's outer scale.
++        let gate: [Float] = [1 * 1 * 0.5, 0.5 * 2 * 2]
++        let up: [Float] = [0.5 * 0.5 * 0.5, 1.5 * 1 * 2]
++        let down: [Float] = [0.5 * 0.5 * 1.5, 1 * 1 * 0.25]
++        let fused = (0 ..< 2).flatMap { expert in
++            (0 ..< 32).flatMap { row in
++                Array(repeating: row.isMultiple(of: 2) ? gate[expert] : up[expert], count: 16)
++            }
++        }
++        weights[prefix + "w13_weight"] = MLXArray(fused, [2, 32, 16])
++        weights[prefix + "w2_weight"] = MLXArray(
++            down.flatMap { Array(repeating: $0, count: 256) }, [2, 16, 16])
++        for projection in ["w13_weight", "w2_weight"] {
++            if layer == 1 {
++                weights[prefix + projection] = weights[prefix + projection]?.asType(.bfloat16)
++            }
++            weights.removeValue(forKey: prefix + projection + ".scale")
++            weights.removeValue(forKey: prefix + projection + ".scale2")
++        }
++        return weights
++    }
++
++    func testModelOptMixedLayersMatchFloatingCheckpointThroughFactory() async throws {
++        let packed = try mixedFixture(packed: true)
++        let floating = try mixedFixture(packed: false)
++        let factory = VLMModelFactory.inklingReview()
++        let quantized = try await factory.load(from: packed, using: #huggingFaceTokenizerLoader())
++        let reference = try await factory.load(from: floating, using: #huggingFaceTokenizerLoader())
++        let layout = try XCTUnwrap(quantized.model as? InklingMultimodalModel).parameters()
++            .flattened()
++        let routedGate = "language_model.model.layers."
++        let projection = ".mlp.switch_mlp.gate_proj.weight"
++        let precisions = Dictionary(uniqueKeysWithValues: layout.map { ($0.0, $0.1.dtype) })
++        XCTAssertNil(precisions[routedGate + "0" + projection])
++        XCTAssertEqual(precisions[routedGate + "1" + projection], .bfloat16)
++        XCTAssertEqual(precisions[routedGate + "2" + projection], .uint32)
++
++        let audio = UserInput.Audio.array(MLXArray(samples).materialized())
++        let input = UserInput(prompt: "ab", images: [.ciImage(image)], audios: [audio])
++        func prefill(_ context: ModelContext) async throws -> (MLXArray, [KVCache]) {
++            let prepared = try await context.processor.prepare(input: input)
++            XCTAssertEqual(prepared.text.tokens.asArray(Int.self), [9, 9, 8, 8, 8, 1, 2])
++            let cache = try context.model.newCache(parameters: nil)
++            let result = try context.model.prepare(
++                prepared, cache: cache, state: nil, prefill: .init(stepSize: 2))
++            guard case .logits(let value) = result else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Expected mixed Inkling prefill logits.")
++            }
++            return (value.logits, cache)
++        }
++        let (actual, cache) = try await prefill(quantized)
++        let (expected, referenceCache) = try await prefill(reference)
++        XCTAssertLessThan(abs(actual - expected).max().item(Float.self), 0.0001)
++        XCTAssertEqual(cache.map(\.offset), [7, 7, 7])
++        let next = MLXArray([3], [1, 1])
++        let actualNext = quantized.model(next, cache: cache)
++        let expectedNext = reference.model(next, cache: referenceCache)
++        XCTAssertLessThan(abs(actualNext - expectedNext).max().item(Float.self), 0.0001)
++        XCTAssertEqual(cache.map(\.offset), [8, 8, 8])
++    }
++
++    func testModelOptSidecarRejectsConflictingAttentionSchedule() async throws {
++        let directory = try mixedFixture(packed: true)
++        let url = directory.appendingPathComponent("config.json")
++        var model = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
++        var text = try XCTUnwrap(model["text_config"] as? [String: Any])
++        text["layer_types"] = ["full_attention", "full_attention", "full_attention"]
++        model["text_config"] = text
++        try JSONSerialization.data(withJSONObject: model).write(to: url)
++        do {
++            _ = try await VLMModelFactory.inklingReview().load(
++                from: directory, using: #huggingFaceTokenizerLoader())
++            XCTFail("Loaded conflicting Inkling attention schedules.")
++        } catch ModelFactoryError.invalidConfiguration(let detail) {
++            XCTAssertEqual(detail, "Inkling attention schedules disagree.")
++        }
++    }
+ }
+diff --git a/Tests/MLXLMTests/InklingNVFP4Tests.swift b/Tests/MLXLMTests/InklingNVFP4Tests.swift
+--- a/Tests/MLXLMTests/InklingNVFP4Tests.swift
++++ b/Tests/MLXLMTests/InklingNVFP4Tests.swift
+@@ -14,7 +14,8 @@
+     private let raw = "model.llm.layers.0.mlp."
+     private let packed = "model.layers.0.mlp.switch_mlp."
+
+-    private func checkpoint() -> ModelCheckpoint {
++    static func checkpoint(layer: Int = 0) -> ModelCheckpoint {
++        let raw = "model.llm.layers.\(layer).mlp."
+         let gate: [UInt8] = [0x22, 0x11]
+         let up: [UInt8] = [0x11, 0x33]
+         let gateBlockScale: [UInt8] = [0x38, 0x40]
+@@ -51,7 +52,7 @@
+     func testModelOptBlockScalesAndExpertScalesMatchScalarProducts() throws {
+         try Device.withDefaultDevice(.cpu) {
+             let checkpoint = try InklingExpertCheckpoint.remap(
+-                checkpoint(), layer: 0, shape: geometry, modelOpt: true)
++                Self.checkpoint(), layer: 0, shape: geometry, modelOpt: true)
+             XCTAssertEqual(checkpoint.weights[packed + "gate_proj.weight"]?.dtype, .uint32)
+             XCTAssertEqual(checkpoint.weights[packed + "gate_proj.scales"]?.shape, [2, 16, 1])
+             XCTAssertEqual(
+@@ -102,7 +103,7 @@
+     func testRejectsMissingExpertShardAndMalformedScales() throws {
+         try Device.withDefaultDevice(.cpu) {
+             func reject(_ key: String, value: MLXArray?) throws {
+-                var broken = checkpoint()
++                var broken = Self.checkpoint()
+                 broken.weights[raw + key] = value
+                 XCTAssertThrowsError(
+                     try InklingExpertCheckpoint.remap(
+@@ -117,7 +118,7 @@
+             try reject("experts.w2_weight.scale2", value: MLXArray([Float(1)]))
+             try reject("experts.w13_weight.scale2", value: MLXArray([Float(0), 1]))
+             XCTAssertThrowsError(
+-                try InklingExpertCheckpoint.remap(checkpoint(), layer: 0, shape: geometry))
++                try InklingExpertCheckpoint.remap(Self.checkpoint(), layer: 0, shape: geometry))
+         }
+     }
+ }
