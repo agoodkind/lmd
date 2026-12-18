@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "017affe2081f02912677c6c0a1ca4afe93f10436",
+        "expected_tree": "b1326550f558b419e0e705f6006317052a51f7c4",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "a6afb76df001f4e0e08e0ce463d1698090c9842f",
+      "expected_tree": "23868d6c02f0cb06e029a494db3974b7874a9a7b",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -890,6 +890,26 @@
           "path": "mlx-swift-lm/0163-admit-local-d1-lfm3-audio.patch",
           "sha256": "d32d8b12f1b7cd48bb0365984f1f884ab60e9e40a3d4d94b7638e7b764ef6825",
           "expected_tree": "a6afb76df001f4e0e08e0ce463d1698090c9842f"
+        },
+        {
+          "path": "mlx-swift-lm/0164-deepseek-v4-expert-streaming.patch",
+          "sha256": "fa620dbfedd9f233f6ee48f9d0b6fa7e60313344c8892528d2a6fd167a8222fb",
+          "expected_tree": "938a74e61749e504365dcd3466fd4714c06753ca"
+        },
+        {
+          "path": "mlx-swift-lm/0165-test-deepseek-streamed-shards.patch",
+          "sha256": "880a2c6829b87329305777a7e437ab5c7b2832a4242781cac1e178622f219365",
+          "expected_tree": "ad4f88a0d459bfd51e0cd09b2c3d7fd887099e31"
+        },
+        {
+          "path": "mlx-swift-lm/0166-fix-deepseek-expert-fixture-input-rank.patch",
+          "sha256": "720321a42788def476902ebcb9bfd325d52cfd2594c04fb1ae58b970a8ece331",
+          "expected_tree": "3159e564293bcf1ad92e3c124ffead86cf66bfac"
+        },
+        {
+          "path": "mlx-swift-lm/0167-test-deepseek-stream-cancellation.patch",
+          "sha256": "2a07b6c12e500e715538100a48c767cc2a243bcc3482d3358e571e6e761f3849",
+          "expected_tree": "23868d6c02f0cb06e029a494db3974b7874a9a7b"
         }
       ],
       "profiles": []
@@ -904,12 +924,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "5cf1f3430b9d104acfb2f7d342396cd43692d54d",
+        "expected_tree": "76ffba0337f87dc54bc068a7b417ab3dd43de914",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "a62918de5f2b96ce3fe3cccfe5c55d85e4ec8530",
+      "expected_tree": "6d8f3718eb49af78cb05763a7cc77576cbbbf55a",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1650,6 +1670,11 @@
           "path": "SwiftLM/0148-export-full-attention-qwen35-coreml.patch",
           "sha256": "0ee0c13f432bb703a35817d43da3360b5685556bab8e8e33cbb6a44d376ff2c1",
           "expected_tree": "a62918de5f2b96ce3fe3cccfe5c55d85e4ec8530"
+        },
+        {
+          "path": "SwiftLM/0149-deepseek-v4-expert-streaming.patch",
+          "sha256": "b8adcedead4c3513d541701ec99e55a602911363535f13361f67658cd59c861a",
+          "expected_tree": "6d8f3718eb49af78cb05763a7cc77576cbbbf55a"
         }
       ],
       "profiles": []

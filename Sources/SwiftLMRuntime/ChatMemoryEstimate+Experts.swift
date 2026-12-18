@@ -44,7 +44,7 @@ extension ChatMemoryEstimate {
   // GGUF inspection already excludes the routed projections from decoded resident weights.
   func includingExperts(_ storage: ExpertStorage) throws -> Self {
     guard storage.streamedBytes > 0, storage.cacheLimitBytes > 0, storage.workspaceBytes > 0 else {
-      throw EstimationError.invalid("Check the GGUF expert storage sizes.")
+      throw EstimationError.invalid("Check the expert storage sizes.")
     }
     var result = self
     result.expertStreaming = storage
@@ -56,6 +56,27 @@ extension ChatMemoryEstimate {
     model: ModelDescriptor, metadata: Data, contextLength: Int?, options: ChatLoadOptions
   ) throws -> ChatMemoryEstimate {
     let directory = URL(fileURLWithPath: model.path, isDirectory: true)
+    if convertedText(metadata) == .deepSeek {
+      guard options.streamExperts, options.supportsExpertStreaming else {
+        throw EstimationError.invalid(
+          "Use one native MLX text slot for DeepSeek V4 expert streaming.")
+      }
+      let storage = try Qwen4ExpertStreaming.inspectDeepSeekV4(
+        directory: directory, metadata: metadata)
+      let resident = model.sizeBytes - storage.reservation.streamedBytes
+      guard resident > 0 else {
+        throw EstimationError.invalid("Check the DeepSeek V4 resident and streamed weight sizes.")
+      }
+      let payload = try storage.residentSizes.reduce(0) { try sum($0, $1) }
+      let padding = try allocatorPadding(storage.residentSizes, pageSize: Int64(getpagesize()))
+      return try estimateIndexedText(
+        DeepSeekV4(metadata, floatWeights: storage.float32),
+        modelBytes: resident,
+        context: contextLength,
+        options: options,
+        padding: max(0, sum(payload, padding) - resident),
+        experts: ExpertStorage(storage.reservation))
+    }
     return try streamedEstimate(
       metadata: metadata,
       modelBytes: model.sizeBytes,

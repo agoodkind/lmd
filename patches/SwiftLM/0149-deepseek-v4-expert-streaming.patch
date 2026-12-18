@@ -1,0 +1,43 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1293,7 +1293,7 @@
+                 modelId: modelId)
+         }
+         if self.streamExperts && modelDirectory == nil {
+-            throw ValidationError("Select a complete Qwen4 MoE or converted MiMo V2 safetensors directory.")
++            throw ValidationError("Select a complete checkpoint for expert streaming.")
+         }
+
+         // Streaming is activated for `modelDirectory`, and only a load of that exact
+@@ -2129,7 +2129,8 @@
+             guard !vision || media else {
+                 throw ValidationError("Select a compatible \(family) vision checkpoint and tokenizer.")
+             }
+-            guard !audio, !streamExperts, !mtp, !dflash, draftModel == nil,
++            guard !audio, !streamExperts || architecture.modelType == "deepseek_v4",
++                  !mtp, !dflash, draftModel == nil,
+                   coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil else {
+                 throw ValidationError("Use ordinary MLX decoding with \(family).")
+             }
+@@ -2389,10 +2389,10 @@
+         case "qwen4_moe", "qwen4_moe_text":
+             return
+-        case "qwen3_5_moe", "mimo_v2":
++        case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
+             guard !dflash, !turboKV, kvBits == nil, attentionFormat == nil,
+                   stateFormat == .fp32, recurrentSnapshot == .exact else {
+                 throw ValidationError("Use native attention caches with streamed experts.")
+             }
+         default:
+-            throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE or converted MiMo V2 text safetensors.")
++            throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, converted MiMo V2 or DeepSeek V4 text safetensors.")
+         }
+@@ -2316,6 +2317,7 @@
+                   (context.model as? Qwen4MoEModel)?.expertStreaming
+                       ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
+                       ?? (context.model as? MLXLLM.MiMoV2FlashModel)?.expertStreaming
++                      ?? (context.model as? MLXLLM.DeepseekV4Model)?.expertStreaming
+               }) else { throw ValidationError("The selected model did not activate expert streaming.") }
+         if let gguf, gguf.expertStreaming != storage.reservation {
+             throw ValidationError("The GGUF expert memory requirements changed during loading. Reload the model.")
