@@ -156,8 +156,8 @@ final class XPCBrokerTests: XCTestCase {
       roots = ModelCatalog.defaultRoots
     }
     let catalog = ModelCatalog(roots: roots)
-    let models = catalog.allModels().filter {
-      $0.kind == .embedding && $0.capabilities.text && $0.sizeBytes > 0
+    let models = catalog.allModels().filter { model in
+      model.kind == .embedding && model.capabilities.text && model.sizeBytes > 0
     }
     if let selected = ProcessInfo.processInfo.environment["LMD_TEST_EMBED_MODEL"] {
       return try XCTUnwrap(
