@@ -32,11 +32,13 @@ public struct SpeakerTimeline {
     let start: Double
     let end: Double
     let text: String
+    let hasWordTiming: Bool
 
-    public init(start: Double, end: Double, text: String) {
+    public init(start: Double, end: Double, text: String, hasWordTiming: Bool = true) {
       self.start = start
       self.end = end
       self.text = text
+      self.hasWordTiming = hasWordTiming
     }
   }
 
@@ -212,6 +214,7 @@ public struct SpeakerTimeline {
       throw Failure.unavailable("The speaker timeline does not cover the recording.")
     }
     var segments: [SpeakerTranscript.Segment] = []
+    var hasTimedWords = false
     var matched = false
     var previous: (speaker: Int, end: Double)?
     for word in words {
@@ -220,7 +223,8 @@ public struct SpeakerTimeline {
       }
       let start = min(duration, word.start)
       let end = min(duration, word.end)
-      let candidates = speakers(start: start, end: end)
+      if word.hasWordTiming { hasTimedWords = true }
+      let candidates = word.hasWordTiming ? speakers(start: start, end: end) : []
       if !candidates.isEmpty { matched = true }
       if candidates.count == 1 {
         previous = (candidates[0], end)
@@ -249,7 +253,7 @@ public struct SpeakerTimeline {
           ))
       }
     }
-    if !segments.isEmpty, !matched {
+    if hasTimedWords, !matched {
       throw Failure.unavailable("Speaker activity did not overlap the transcription.")
     }
     return SpeakerTranscript(

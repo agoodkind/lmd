@@ -9,6 +9,7 @@
 import AVFAudio
 import Foundation
 import Nimble
+import Synchronization
 import XCTest
 
 @testable import lmd_model_host
@@ -60,5 +61,38 @@ final class RealtimeSpeechHostTests: XCTestCase {
     expect(whole.count) == 24_000
     expect(whole.contains { $0 != 0 }) == true
     expect(split) == whole
+  }
+
+  func testCancellationDiscardsBufferedAudioBeforeFinalizing() async throws {
+    let source = try RealtimePCM.inputFormat()
+    let target = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+    let chunk = Data(count: 32_000)
+    let reads = Mutex(0)
+    let input = try RealtimeSpeechHost(
+      source: source,
+      target: target,
+      makeInput: { $0.frameLength },
+      readCommand: {
+        reads.withLock { count in
+          count += 1
+          return count == 1 ? .audio(chunk) : .stop
+        }
+      })
+    let first = await input.next()
+    expect(first) == 4_096
+    expect(reads.withLock { $0 }) == 1
+
+    let returnedAfterCancellation = await Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return await input.next() != nil
+    }.value
+    expect(returnedAfterCancellation) == false
+    expect(reads.withLock { $0 }) == 1
+    do {
+      try await input.requireStop()
+      fail("Expected cancellation before finalization.")
+    } catch {
+      guard error is CancellationError else { throw error }
+    }
   }
 }

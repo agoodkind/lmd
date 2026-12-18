@@ -111,7 +111,7 @@ private func analyzeAudio(
     var words: [SpeakerTimeline.Word] = []
     for try await result in results where result.isFinal {
       if timeline != nil {
-        words.append(contentsOf: try timedWords(result.text))
+        words.append(contentsOf: speakerWords(in: result.text, resultRange: result.range))
       } else {
         let segment = String(result.text.characters)
         guard !segment.isEmpty else { continue }
@@ -135,7 +135,7 @@ private func analyzeAudio(
 }
 
 @available(macOS 26, *)
-private func timedWords(_ text: AttributedString) throws -> [SpeakerTimeline.Word] {
+func speakerWords(in text: AttributedString, resultRange: CMTimeRange) -> [SpeakerTimeline.Word] {
   var runs: [(text: String, range: CMTimeRange)] = []
   var pending = ""
   for run in text.runs {
@@ -148,7 +148,13 @@ private func timedWords(_ text: AttributedString) throws -> [SpeakerTimeline.Wor
   if let last = runs.indices.last {
     runs[last].text += pending
   } else if !pending.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-    throw AudioTranscription.Failure.unavailable("Apple Speech did not return audio timestamps.")
+    return [
+      SpeakerTimeline.Word(
+        start: resultRange.start.seconds,
+        end: resultRange.end.seconds,
+        text: pending,
+        hasWordTiming: false)
+    ]
   }
   return runs.map { run in
     SpeakerTimeline.Word(start: run.range.start.seconds, end: run.range.end.seconds, text: run.text)

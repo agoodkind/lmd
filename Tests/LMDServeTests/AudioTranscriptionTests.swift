@@ -333,6 +333,41 @@ extension AudioTranscriptionTests {
     expect(second.end) == 14.25
   }
 
+  func testDiarizedUploadRetainsOverlappingSpeakerWithoutRecognizedWords() async throws {
+    let frames = SpeakerTimeline.frames
+    let overlap = (frames / 3)..<(frames * 2 / 3)
+    var timeline = SpeakerTimeline()
+    try appendWindow(to: &timeline, voices: [0, 1], overlapping: false) { frame in
+      overlap.contains(frame) ? [0, 1] : [0]
+    }
+    let transcript = try timeline.transcript(
+      words: [
+        .init(start: 1, end: 2, text: "We"),
+        .init(start: 4, end: 5, text: " continue."),
+      ], duration: 8)
+    let fields = [
+      ("model", "apple-speech"),
+      ("response_format", "diarized_json"),
+      ("chunking_strategy", "auto"),
+    ]
+    let request = try AudioTranscription.parse(
+      contentType: contentType, body: upload(fields, audio: Data([1])))
+    let reply = try await AudioTranscription.handle(request) { _ in
+      let bytes = try PropertyListEncoder().encode(MediaRecognition.Reply.diarized(transcript))
+      return try PropertyListDecoder().decode(MediaRecognition.Reply.self, from: bytes)
+    }
+    let decoded = try JSONDecoder().decode(SpeakerTranscript.self, from: reply.body)
+    expect(decoded.text) == "We continue."
+    expect(decoded.segments.map(\.speaker)) == ["speaker_0"]
+    let activity = try XCTUnwrap(decoded.speakerActivity)
+    expect(activity.map(\.speaker)) == ["speaker_0", "speaker_1"]
+    let second = try XCTUnwrap(activity.first { $0.speaker == "speaker_1" })
+    let secondsPerFrame =
+      Double(SpeakerTimeline.windowSamples) / Double(SpeakerTimeline.sampleRate * frames)
+    expect(second.start) == Double(overlap.lowerBound) * secondsPerFrame
+    expect(second.end) == Double(overlap.upperBound) * secondsPerFrame
+  }
+
   func testSilenceClearsContinuityAndUnresolvedOverlapKeepsTheWords() throws {
     var timeline = SpeakerTimeline()
     try appendWindow(to: &timeline, voices: [0, 1], overlapping: false) { frame in

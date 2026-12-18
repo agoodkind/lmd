@@ -7,14 +7,57 @@
 //
 
 import AVFAudio
+import CoreMedia
 import Foundation
 import Nimble
 import Speech
 import XCTest
 
+@testable import LMDServeSupport
 @testable import lmd_model_host
 
 final class SpeechHostTests: XCTestCase {
+  func testDiarizationPreservesFinalSpeechWithoutWordTimes() throws {
+    guard #available(macOS 26, *) else { throw XCTSkip("Apple Speech needs macOS 26.") }
+    func range(_ start: Double, _ end: Double) -> CMTimeRange {
+      CMTimeRange(
+        start: CMTime(seconds: start, preferredTimescale: 100),
+        end: CMTime(seconds: end, preferredTimescale: 100))
+    }
+    let frames = SpeakerTimeline.frames
+    let dimensions = SpeakerTimeline.dimensions
+    var masks = [Float](repeating: 0, count: SpeakerTimeline.channels * frames)
+    for frame in 0..<frames {
+      if frame < frames * 2 / 3 { masks[frame] = 1 }
+      if frame >= frames / 3 { masks[frames + frame] = 1 }
+    }
+    var embeddings = [Float](repeating: 0, count: SpeakerTimeline.channels * dimensions)
+    embeddings[0] = 1
+    embeddings[dimensions + 1] = 1
+    var timeline = SpeakerTimeline()
+    try timeline.append(masks: masks, embeddings: embeddings)
+
+    var first = AttributedString("The first speaker.")
+    first.audioTimeRange = range(1, 2)
+    let overlap = AttributedString(" Words from the overlap.")
+    var last = AttributedString(" The second speaker.")
+    last.audioTimeRange = range(8, 9)
+    let unattributed = speakerWords(in: overlap, resultRange: range(4, 6))
+    let words =
+      speakerWords(in: first, resultRange: range(1, 2))
+      + unattributed + speakerWords(in: last, resultRange: range(8, 9))
+    let transcript = try timeline.transcript(words: words, duration: 10)
+    expect(transcript.text) == "The first speaker. Words from the overlap. The second speaker."
+    expect(transcript.segments.map(\.speaker)) == ["speaker_0", "unknown", "speaker_1"]
+    expect(transcript.segments.map(\.start)) == [1, 4, 8]
+    expect(transcript.segments.map(\.end)) == [2, 6, 9]
+    expect(transcript.speakerActivity?.map(\.speaker)) == ["speaker_0", "speaker_1"]
+
+    let untimed = try timeline.transcript(words: unattributed, duration: 10)
+    expect(untimed.text) == "Words from the overlap."
+    expect(untimed.segments.map(\.speaker)) == ["unknown"]
+  }
+
   func testInstalledTranscriberAcceptsAnAvailableLocale() async throws {
     guard #available(macOS 26, *), SpeechTranscriber.isAvailable,
       let locale = await SpeechTranscriber.installedLocales.first
