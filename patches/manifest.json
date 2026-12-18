@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "649123cdb280a5b5262f14a2dab6291b86531640",
+        "expected_tree": "6c0dd52aec385084b5852ad9b2f844685fe130f9",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "1b43df1c89cc35a94572ec5741ba784ce13c0aab",
+      "expected_tree": "b310928c6544a1974a9ddf6bd9948cbcc07c6e03",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -725,6 +725,16 @@
           "path": "mlx-swift-lm/0130-record-loaded-gguf-projector.patch",
           "sha256": "dbab505f97560faa5910b9b32b2cade0fd82921bd8373b1c449ca4ada3969d5f",
           "expected_tree": "1b43df1c89cc35a94572ec5741ba784ce13c0aab"
+        },
+        {
+          "path": "mlx-swift-lm/0131-qwen35-safetensors-experts.patch",
+          "sha256": "2841541089c3956ac803e882a8f0c8b972966431a554cc4c9371daea2275eca2",
+          "expected_tree": "c456d0fd669347b2c130a2b62919912f93ae4f51"
+        },
+        {
+          "path": "mlx-swift-lm/0132-test-qwen35-expert-streaming-broker.patch",
+          "sha256": "6b60d21299a2efc0a8f001caa020352f3b506e93453f6bc83182e65d9f4087e8",
+          "expected_tree": "b310928c6544a1974a9ddf6bd9948cbcc07c6e03"
         }
       ],
       "profiles": []
@@ -739,12 +749,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "16bce8ccee9a454205534ed8a4b6ea165772444f",
+        "expected_tree": "1ac78bdce60a637c2d0ae8dec920ece06949326b",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "24d042117f24d91f4ebaa3473633caf1d3f6d407",
+      "expected_tree": "290efc45b1d74b5f9f7ee60752ac2d0e5dab90bb",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1345,6 +1355,31 @@
           "path": "SwiftLM/0120-include-gguf-projectors-in-prompt-cache-identity.patch",
           "sha256": "b7fa444f15d6f378360345b93f12ca762f20179facb845ada697598212ed02d7",
           "expected_tree": "24d042117f24d91f4ebaa3473633caf1d3f6d407"
+        },
+        {
+          "path": "SwiftLM/0121-preserve-linear-dflash-verification.patch",
+          "sha256": "3b4e7d2a4b28224efe2af212ac9c8281ae8ea599f36cfc96348263ecb9f8d6ae",
+          "expected_tree": "6b5859220c5e3f40d2899cae6ddab4f86bd31239"
+        },
+        {
+          "path": "SwiftLM/0122-check-dflash-expert-reads.patch",
+          "sha256": "b48a2d23442c5df7eebae92057473b0a824f289c0417fc3cfd99b0e669c54ffb",
+          "expected_tree": "cc219027211ff9b8c8a1bea2c793e98d70e92330"
+        },
+        {
+          "path": "SwiftLM/0123-qwen35-safetensors-experts.patch",
+          "sha256": "409fd91ebed0ffe98909e7e4720aae34c24531f44ec270c952ccde5b7b609017",
+          "expected_tree": "e1b3e9e63121e1eb8ee825141ce08ac0d1b108ae"
+        },
+        {
+          "path": "SwiftLM/0124-cover-qwen35-streaming-admission.patch",
+          "sha256": "b92655fb84448291e40168a17da4daedb9fd89506eb6bb7d1c1ab592ed8473eb",
+          "expected_tree": "8cd54d7882ad57ffe72cc88ec2286d6237a40d5f"
+        },
+        {
+          "path": "SwiftLM/0125-qwen4-streamed-dflash2.patch",
+          "sha256": "2cd7126e7f57e6e602b3916cab49ab55ecd92e26b09a671583fb20768e113f1a",
+          "expected_tree": "290efc45b1d74b5f9f7ee60752ac2d0e5dab90bb"
         }
       ],
       "profiles": []

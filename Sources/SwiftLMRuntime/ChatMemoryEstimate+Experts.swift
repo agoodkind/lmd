@@ -61,24 +61,12 @@ extension ChatMemoryEstimate {
       modelBytes: model.sizeBytes,
       contextLength: contextLength,
       options: options
-    ) {
-      guard isMiMoV2(metadata) else {
-        return try StreamingWeights(
-          experts: ExpertStorage(Qwen4ExpertStreaming.inspect(directory: directory)),
-          padding: nil,
-          float32: false)
-      }
-      let (storage, plan) = try MiMoV2Storage.inspect(
-        directory: directory, configuration: metadata, streamExperts: true)
-      guard let plan, plan.streamedBytes < model.sizeBytes else {
-        throw EstimationError.invalid("Check the MiMo V2 routed and resident weight sizes.")
-      }
-      let payload = try storage.residentSizes.reduce(0) { try sum($0, $1) }
-      let padding = try allocatorPadding(storage.residentSizes, pageSize: Int64(getpagesize()))
-      let shared = model.sizeBytes - plan.streamedBytes
-      let extra = max(0, try sum(payload, padding) - shared)
-      return StreamingWeights(
-        experts: ExpertStorage(plan), padding: extra, float32: storage.requiresFloat32)
+    ) { target in
+      try inspectStreamingWeights(
+        target,
+        directory: directory,
+        metadata: metadata,
+        modelBytes: model.sizeBytes)
     }
   }
 
@@ -91,7 +79,7 @@ extension ChatMemoryEstimate {
   ) throws -> ChatMemoryEstimate {
     try streamedEstimate(
       metadata: metadata, modelBytes: modelBytes, contextLength: contextLength, options: options
-    ) { StreamingWeights(experts: try inspect(), padding: nil, float32: false) }
+    ) { _ in StreamingWeights(experts: try inspect(), padding: nil, float32: false) }
   }
 
   private struct StreamingWeights {
@@ -100,49 +88,105 @@ extension ChatMemoryEstimate {
     let float32: Bool
   }
 
+  private static func inspectStreamingWeights(
+    _ target: Model, directory: URL, metadata: Data, modelBytes: Int64
+  ) throws -> StreamingWeights {
+    if qwen35MoESafetensors(target) {
+      let storage = try Qwen4ExpertStreaming.inspectQwen35MoE(
+        directory: directory,
+        metadata: metadata)
+      return try checkedStreamingWeights(
+        storage.reservation,
+        residentSizes: storage.residentSizes,
+        modelBytes: modelBytes,
+        float32: storage.float32)
+    }
+    if isMiMoV2(metadata) {
+      let (storage, plan) = try MiMoV2Storage.inspect(
+        directory: directory,
+        configuration: metadata,
+        streamExperts: true)
+      guard let plan else { throw EstimationError.invalid("Missing the MiMo V2 expert layout.") }
+      return try checkedStreamingWeights(
+        plan,
+        residentSizes: storage.residentSizes,
+        modelBytes: modelBytes,
+        float32: storage.requiresFloat32)
+    }
+    return try StreamingWeights(
+      experts: ExpertStorage(Qwen4ExpertStreaming.inspect(directory: directory)),
+      padding: nil,
+      float32: false)
+  }
+
+  private static func checkedStreamingWeights(
+    _ plan: Qwen4ExpertReservation, residentSizes: [Int64], modelBytes: Int64, float32: Bool
+  ) throws -> StreamingWeights {
+    guard plan.streamedBytes > 0, plan.streamedBytes < modelBytes else {
+      throw EstimationError.invalid("Check the routed and resident weight sizes.")
+    }
+    let payload = try residentSizes.reduce(0) { try sum($0, $1) }
+    let padding = try allocatorPadding(residentSizes, pageSize: Int64(getpagesize()))
+    let shared = modelBytes - plan.streamedBytes
+    let extra = max(0, try sum(payload, padding) - shared)
+    return StreamingWeights(experts: ExpertStorage(plan), padding: extra, float32: float32)
+  }
+
+  private static func qwen35MoESafetensors(_ target: Model) -> Bool {
+    ["qwen3_5_moe", "qwen3_5_moe_text"].contains(target.modelType)
+  }
+
+  private static func validateStreamingFamily(
+    _ target: Model, isMiMo: Bool, options: ChatLoadOptions
+  ) throws {
+    let qwen35 = qwen35MoESafetensors(target)
+    guard target.isQwen4 || qwen35 || isMiMo else {
+      throw EstimationError.unsupported(
+        "Use Qwen4 MoE, Qwen3.5 MoE or converted MiMo V2 text safetensors.")
+    }
+    if qwen35 {
+      guard (target.numExperts ?? 0) > 0, options.adapter == nil,
+        options.kvBits == nil, options.kvFormat == nil, options.stateFormat != .bf16,
+        options.activeKVDiskMB == nil, options.recurrentSnapshot != .int8
+      else {
+        throw EstimationError.invalid("Use native attention and recurrent caches for Qwen3.5 MoE.")
+      }
+    }
+  }
+
   private static func streamedEstimate(
     metadata: Data,
     modelBytes: Int64,
     contextLength: Int?,
     options: ChatLoadOptions,
-    inspect: () throws -> StreamingWeights
+    inspect: (Model) throws -> StreamingWeights
   ) throws -> ChatMemoryEstimate {
     var mimo = try isMiMoV2(metadata) ? MiMoV2(metadata, streaming: true) : nil
     var target = try mimo?.model ?? Model.read(metadata, options: options)
-    guard target.isQwen4 || mimo != nil else {
-      throw EstimationError.unsupported("Use Qwen4 MoE or converted MiMo V2 text safetensors.")
-    }
+    try validateStreamingFamily(target, isMiMo: mimo != nil, options: options)
     guard let length = contextLength ?? target.maxPositionEmbeddings, length > 0 else {
       throw EstimationError.invalid("Specify a positive context length for expert streaming.")
     }
     let step = options.prefillSize ?? Limits.defaultPrefill
     guard step > 0 else { throw EstimationError.invalid("Use a positive prefill size.") }
     try mimo?.validate(options, context: length, kvBits: nil)
-    let storage = try inspect()
+    let storage = try inspect(target)
     let experts = storage.experts
     let padding = storage.padding
     try mimo?.accountForStorage(float32: storage.float32)
-    guard options.streamExperts, options.supportsExpertStreaming,
-      experts.streamedBytes > 0, experts.streamedBytes < modelBytes,
-      experts.cacheLimitBytes > 0, experts.workspaceBytes > 0
-    else { throw EstimationError.invalid("Check the expert layout and streaming options.") }
+    try validateStreamingReservation(experts, modelBytes: modelBytes, options: options)
     let unknown = target.unknownPrecision
     // Budget FP32 activations when the checkpoint does not declare its activation precision.
     if unknown || storage.float32 { target.dtype = "float32" }
-    let bits = try target.cacheBits(options, request: nil, bounded: false, gguf: nil)
-    let costs =
-      try mimo?.costs(
-        tokens: Int64(length), step: Int64(step), bits: bits, bounded: true, promptCaching: true)
-      ?? target.costs(
-        tokens: Int64(length),
-        step: Int64(step),
-        bits: bits,
-        bounded: false,
-        dflash: nil,
-        options: options)
+    let (costs, bits) = try streamedCacheCosts(
+      target,
+      mimo: mimo,
+      tokens: Int64(length),
+      step: Int64(step),
+      options: options)
     let snapshots = try costs.retainedBytes(entries: options.promptCacheEntries ?? 1)
     if snapshots == nil, mimo == nil {
-      throw EstimationError.invalid("Missing Qwen4 expert prompt reservation.")
+      throw EstimationError.invalid("Missing expert prompt reservation.")
     }
     let shared = modelBytes - experts.streamedBytes
     let resident = try sum(shared, padding ?? 0, experts.cacheLimitBytes, experts.workspaceBytes)
@@ -167,5 +211,35 @@ extension ChatMemoryEstimate {
       kvBits: bits,
       isLowerBound: unknown,
       expertStreaming: experts)
+  }
+
+  private static func streamedCacheCosts(
+    _ target: Model, mimo: MiMoV2?, tokens: Int64, step: Int64, options: ChatLoadOptions
+  ) throws -> (Costs, Int) {
+    let bits = try target.cacheBits(options, request: nil, bounded: false, gguf: nil)
+    let costs =
+      try mimo?.costs(
+        tokens: tokens,
+        step: step,
+        bits: bits,
+        bounded: true,
+        promptCaching: true)
+      ?? target.costs(
+        tokens: tokens,
+        step: step,
+        bits: bits,
+        bounded: qwen35MoESafetensors(target),
+        dflash: nil,
+        options: options)
+    return (costs, bits)
+  }
+
+  private static func validateStreamingReservation(
+    _ experts: ExpertStorage, modelBytes: Int64, options: ChatLoadOptions
+  ) throws {
+    guard options.streamExperts, options.supportsExpertStreaming,
+      experts.streamedBytes > 0, experts.streamedBytes < modelBytes,
+      experts.cacheLimitBytes > 0, experts.workspaceBytes > 0
+    else { throw EstimationError.invalid("Check the expert layout and streaming options.") }
   }
 }

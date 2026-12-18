@@ -226,6 +226,18 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
       throw BrokerError(
         kind: .invalidRequest, message: "Use language_only to stream experts from a vision model.")
     }
+    if options.speculation == .dflash2 {
+      guard options.supportsQwen4ExpertDFlash2 else {
+        throw BrokerError(
+          kind: .invalidRequest, message: "Use one native Qwen4 text slot for streamed DFlash2.")
+      }
+      do {
+        try ChatMemoryEstimate.validateQwen4ExpertDFlash2Target(target)
+      } catch {
+        throw BrokerError(kind: .invalidRequest, message: error.localizedDescription)
+      }
+      return
+    }
     guard options.supportsExpertStreaming else {
       throw BrokerError(
         kind: .invalidRequest,

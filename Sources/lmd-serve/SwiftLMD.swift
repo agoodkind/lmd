@@ -467,6 +467,10 @@ private func chatMemoryEstimate(
       )
     }
     if let options = config.chat, options.streamExperts {
+      if options.speculation == .dflash2 {
+        return try ChatMemoryEstimate.estimateQwen4ExpertDFlash2(
+          model: descriptor, metadata: metadata(descriptor.path), config: config)
+      }
       return try ChatMemoryEstimate.estimateStreaming(
         model: descriptor,
         metadata: metadata(descriptor.path),
