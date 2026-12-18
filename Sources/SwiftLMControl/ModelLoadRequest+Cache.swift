@@ -94,6 +94,11 @@ extension ModelLoadRequest {
     options: ChatLoadOptions,
     ggufConfiguration: ((ModelDescriptor) throws -> Data)?
   ) throws {
+    if (options.promptCacheDiskMB ?? 0) > 0, options.prefillBackend != .specPrefill,
+      options.speculation == nil || options.speculation == .standard
+    {
+      try validateStandardDraftSnapshots(draft, for: target, options: options)
+    }
     if options.usesDFlash, !ModelCatalog.hasDFlashWeights(in: draft.path) {
       throw BrokerError(
         kind: .invalidRequest,
@@ -111,6 +116,55 @@ extension ModelLoadRequest {
       throw BrokerError(
         kind: .invalidRequest, message: "Check the GGUF target and DFlash2 mask. \(error)")
     }
+  }
+
+  private func validateStandardDraftSnapshots(
+    _ draft: ModelDescriptor, for target: ModelDescriptor, options: ChatLoadOptions
+  ) throws {
+    let unsupported = BrokerError(
+      kind: .invalidRequest,
+      message: "Use two local Qwen2 text checkpoints and one native slot for draft snapshots.")
+    guard contextLength == nil, (options.parallel ?? 1) == 1, !options.preemption,
+      !options.turboKV, !options.streamExperts, options.kvFormat == nil, options.kvBits == nil,
+      options.cluster == nil, options.adapter == nil, options.activeKVDiskMB == nil,
+      (options.prefillBackend ?? .mlx) == .mlx, (options.stateFormat ?? .fp32) == .fp32,
+      (options.recurrentSnapshot ?? .exact) == .exact
+    else { throw unsupported }
+    do {
+      guard try Self.isNativeQwen2Text(target), try Self.isNativeQwen2Text(draft) else {
+        throw unsupported
+      }
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      log.debug(
+        "draft.snapshot_model_invalid error=\(error.localizedDescription, privacy: .public)")
+      throw unsupported
+    }
+  }
+
+  private static func isNativeQwen2Text(_ model: ModelDescriptor) throws -> Bool {
+    guard !model.capabilities.vision, !model.capabilities.video, !model.capabilities.audio,
+      !model.path.lowercased().hasSuffix(".gguf")
+    else { return false }
+    let url = URL(fileURLWithPath: model.path, isDirectory: true)
+      .appending(component: "config.json")
+    struct Declaration: Decodable {
+      private enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
+        case textConfig = "text_config"
+      }
+
+      let isNativeQwen2Text: Bool
+
+      init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let family = try fields.decode(String.self, forKey: .modelType)
+        isNativeQwen2Text = family == "qwen2" && !fields.contains(.textConfig)
+      }
+    }
+    let data = try Data(contentsOf: url)
+    return try JSONDecoder().decode(Declaration.self, from: data).isNativeQwen2Text
   }
 
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
