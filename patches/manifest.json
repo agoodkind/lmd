@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "582a6ecf5c1b7ac208518f47b80043ced14e7e24",
+        "expected_tree": "c827b8e9b6f6ca7f9e7cb1944808c70cbe3badb6",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "63784081ec6d335f146628d22613e7b5bbc46adc",
+      "expected_tree": "ee704b04b43297836ee46be80ce86e6667e50833",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -940,6 +940,11 @@
           "path": "mlx-swift-lm/0173-test-prism-gguf-vision-continuation.patch",
           "sha256": "557bd432ef690e762e8d626924510ce4c64f143c79be027b1a153ba300fcfe0e",
           "expected_tree": "63784081ec6d335f146628d22613e7b5bbc46adc"
+        },
+        {
+          "path": "mlx-swift-lm/0174-import-prism-fixture-tokenizers.patch",
+          "sha256": "f59710413b855e5eb691df0698e9358a456e1ebc4276598005c3e4ec7791b48c",
+          "expected_tree": "ee704b04b43297836ee46be80ce86e6667e50833"
         }
       ],
       "profiles": []

@@ -1,0 +1,11 @@
+diff --git a/Tests/MLXLMTests/PrismGGUFVisionTests.swift b/Tests/MLXLMTests/PrismGGUFVisionTests.swift
+--- a/Tests/MLXLMTests/PrismGGUFVisionTests.swift
++++ b/Tests/MLXLMTests/PrismGGUFVisionTests.swift
+@@ -6,6 +6,7 @@
+ import MLXHuggingFace
+ import MLXLMCommon
+ import MLXNN
++import Tokenizers
+ import XCTest
+
+ @testable import MLXLLM
