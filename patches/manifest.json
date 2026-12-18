@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "685934801eeefd7af2b227ad00b4256774bd275c",
+        "expected_tree": "5f0be9bcae35799e7d84685b0f7ef66ed47364d3",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "6dcf20f3891717e02dd65b48281136d9001da0dc",
+      "expected_tree": "3dabda32728b02683d52dc8cee7d9167f0f4785c",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1150,6 +1150,11 @@
           "path": "mlx-swift-lm/0215-export-deepseek-v41-png.patch",
           "sha256": "a0c60446dc0915a05a74308b3c3a065fe2afe14c5b8901e0dab9b0ce3409cc6c",
           "expected_tree": "6dcf20f3891717e02dd65b48281136d9001da0dc"
+        },
+        {
+          "path": "mlx-swift-lm/0216-test-qwen3-omni-frame-video.patch",
+          "sha256": "6f3f0611b851fd9eb1d704e20377c1dedbda8f27335b0af6bfffc7fc4b664b47",
+          "expected_tree": "3dabda32728b02683d52dc8cee7d9167f0f4785c"
         }
       ],
       "profiles": []
