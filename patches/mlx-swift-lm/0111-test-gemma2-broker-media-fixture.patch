@@ -1,0 +1,159 @@
+diff --git a/Tests/MLXLMTests/EmbeddingGemma2Tests.swift b/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
+--- a/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
++++ b/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
+@@ -3,11 +3,14 @@
+ import CoreImage
+ import CoreMedia
++import Darwin
+ import Foundation
+ import ImageIO
+ import MLX
+ import MLXEmbedders
++import MLXHuggingFace
+ import MLXLMCommon
+ import MLXNN
+ import Testing
++import Tokenizers
+
+ @testable import MLXLMCommon
+@@ -1104,7 +1107,7 @@ extension EmbeddingGemma2Tests {
+     }
+
+-    private static func mediaCheckpoint(scoped: Bool = false, quantized: Bool = false) throws
+-        -> MediaCheckpoint
+-    {
++    private static func mediaCheckpoint(
++        scoped: Bool = false, quantized: Bool = false, destination: URL? = nil
++    ) throws -> MediaCheckpoint {
+         let configuration = try decode(tinyMediaConfig)
+         let source = EmbeddingGemma2(configuration)
+@@ -1138,5 +1141,5 @@ extension EmbeddingGemma2Tests {
+                 uniqueKeysWithValues: weights.map { ("model." + $0.key, $0.value) })
+         }
+-        let directory = try processorDirectory("{}")
++        let directory = try destination ?? processorDirectory("{}")
+         var json =
+             try JSONSerialization.jsonObject(with: Data(tinyMediaConfig.utf8)) as! [String: Any]
+@@ -1156,4 +1159,122 @@ extension EmbeddingGemma2Tests {
+     }
+
++    @Test("Export a tiny local EmbeddingGemma 2 model and media requests")
++    func exportBrokerMediaFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard
++            let path = environment["LMD_GEMMA2_FIXTURE_DIR"]
++                ?? environment["TEST_RUNNER_LMD_GEMMA2_FIXTURE_DIR"]
++        else { return }
++        try #require(path.hasPrefix("/"), "Set LMD_GEMMA2_FIXTURE_DIR to a new absolute path.")
++        let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(directory.path, 0o700) == 0 else {
++            throw NSError(
++                domain: NSPOSIXErrorDomain, code: Int(errno),
++                userInfo: [NSFilePathErrorKey: directory.path])
++        }
++        let model = directory.appendingPathComponent("embedding-gemma2-fixture", isDirectory: true)
++        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: false)
++        try await Device.withDefaultDevice(.cpu) {
++            _ = try Self.mediaCheckpoint(destination: model)
++            try Self.writeBrokerModelFiles(at: model)
++            let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 16))
++            let renderer = CIContext(options: [.useSoftwareRenderer: true])
++            let png = try #require(
++                renderer.pngRepresentation(
++                    of: image, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
++            try png.write(to: directory.appendingPathComponent("image.png"))
++            let wave = Self.brokerWave()
++            let audio = directory.appendingPathComponent("audio.wav")
++            try wave.write(to: audio)
++            let actor = try await EmbeddingGemma2Embedding(
++                modelDirectory: model, tokenizerLoader: #huggingFaceTokenizerLoader())
++            let batch = try await actor.embedWithUsage([
++                .init(text: "red"),
++                .init(images: [.ciImage(image)]),
++                .init([.audio(.url(audio))]),
++                .init([.text("red"), .image(.ciImage(image)), .audio(.url(audio))]),
++            ])
++            try #require(batch.vectors.count == 4)
++            try #require(batch.tokenCounts.count == 4)
++            try #require(
++                batch.vectors.allSatisfy { row in
++                    row.count == 12 && row.allSatisfy(\.isFinite)
++                })
++            try #require(batch.tokenCounts[0] > 2)
++            try #require(batch.tokenCounts[3] > max(batch.tokenCounts[1], batch.tokenCounts[2]))
++            try Self.writeBrokerRequests(model: model, png: png, wave: wave, directory: directory)
++        }
++    }
++
++    private static func writeBrokerModelFiles(at directory: URL) throws {
++        // The broker resamples waveforms to 16 kHz before the model receives them.
++        let processor = """
++            {"processor_class":"Gemma4Processor","patch_size":4,"pooling_kernel_size":2,
++             "max_soft_tokens":4,"feature_extractor":{"feature_size":8,"sampling_rate":16000,
++             "frame_length":320,"hop_length":160,"fft_length":512,"min_frequency":0.0,
++             "max_frequency":8000.0,"mel_floor":0.001}}
++            """
++        try Data(processor.utf8).write(
++            to: directory.appendingPathComponent("processor_config.json"))
++        let tokenizer = """
++            {"version":"1.0","truncation":null,"padding":null,"added_tokens":[
++              {"id":1,"content":"<eos>","single_word":false,"lstrip":false,
++               "rstrip":false,"normalized":false,"special":true},
++              {"id":2,"content":"<bos>","single_word":false,"lstrip":false,
++               "rstrip":false,"normalized":false,"special":true}],
++             "normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},
++             "model":{"type":"BPE","unk_token":"<unk>","vocab":{"<pad>":0,"<eos>":1,"<bos>":2,
++             "<unk>":3,"r":12,"e":13,"d":14},"merges":[],"fuse_unk":false,"byte_fallback":false}}
++            """
++        try Data(tokenizer.utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
++        let tokenizerConfig =
++            #"{"tokenizer_class":"PreTrainedTokenizerFast","bos_token":"<bos>","eos_token":"<eos>","unk_token":"<unk>"}"#
++        try Data(tokenizerConfig.utf8).write(
++            to: directory.appendingPathComponent("tokenizer_config.json"))
++    }
++
++    private static func brokerWave() -> Data {
++        func littleEndian<T: FixedWidthInteger>(_ value: T) -> [UInt8] {
++            withUnsafeBytes(of: value.littleEndian) { Array($0) }
++        }
++        let sampleRate: UInt32 = 16_000
++        let samples = (0 ..< 3_200).map { Int16(($0 % 80 - 40) * 256) }
++        let payload = samples.flatMap { littleEndian($0) }
++        var wave =
++            Data("RIFF".utf8) + littleEndian(UInt32(36 + payload.count)) + Data("WAVEfmt ".utf8)
++        wave += littleEndian(UInt32(16)) + littleEndian(UInt16(1)) + littleEndian(UInt16(1))
++        wave += littleEndian(sampleRate) + littleEndian(sampleRate * 2)
++        wave += littleEndian(UInt16(2)) + littleEndian(UInt16(16)) + Data("data".utf8)
++        wave += littleEndian(UInt32(payload.count)) + payload
++        return wave
++    }
++
++    private static func writeBrokerRequests(model: URL, png: Data, wave: Data, directory: URL)
++        throws
++    {
++        let image = "data:image/png;base64,\(png.base64EncodedString())"
++        let audio = "data:audio/wav;base64,\(wave.base64EncodedString())"
++        let requests: [(String, [[String: String]], String, Int?)] = [
++            ("image-embedding-request.json", [["image": image]], "float", nil),
++            ("audio-embedding-request.json", [["audio": audio]], "float", nil),
++            (
++                "mixed-embedding-request.json",
++                [
++                    ["text": "red"], ["image": image], ["audio": audio],
++                    ["text": "red", "image": image, "audio": audio],
++                ], "base64", nil
++            ),
++            ("reduced-embedding-request.json", [["text": "red"]], "float", 8),
++        ]
++        for (name, items, encoding, dimensions) in requests {
++            var json: [String: Any] = [
++                "model": model.path, "items": items, "encoding_format": encoding,
++            ]
++            if let dimensions { json["dimensions"] = dimensions }
++            let bytes = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
++            try bytes.write(to: directory.appendingPathComponent(name))
++        }
++    }
++
+     private static var imagePixels: MLXArray {
+         MLXArray((0 ..< 3 * 16 * 16).map { Float($0 % 251) / 250 }, [1, 3, 16, 16])
