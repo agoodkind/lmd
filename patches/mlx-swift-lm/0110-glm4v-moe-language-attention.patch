@@ -1,0 +1,254 @@
+diff --git a/Libraries/MLXVLM/Models/Glm4VMoELanguage.swift b/Libraries/MLXVLM/Models/Glm4VMoELanguage.swift
+new file mode 100644
+index 0000000..f9831e3
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Glm4VMoELanguage.swift
+@@ -0,0 +1,142 @@
++//
++//  Glm4VMoELanguage.swift
++//  MLXVLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++struct Glm4VMoEAttentionGeometry: Sendable {
++    let hiddenSize: Int
++    let queryHeads: Int
++    let keyValueHeads: Int
++    let headDimension: Int
++    let sections: [Int]
++    let theta: Float
++
++    var rotaryDimension: Int { headDimension / 2 }
++
++    init(
++        hiddenSize: Int, queryHeads: Int, keyValueHeads: Int, headDimension: Int,
++        sections: [Int], theta: Float
++    ) throws {
++        guard hiddenSize > 0, queryHeads > 0, keyValueHeads > 0,
++            queryHeads.isMultiple(of: keyValueHeads), headDimension > 0,
++            headDimension.isMultiple(of: 4), headDimension <= Int.max / queryHeads,
++            theta.isFinite, theta > 0
++        else {
++            throw ModelFactoryError.invalidConfiguration("Check GLM-4V MoE attention geometry.")
++        }
++        let frequencies = headDimension / 4
++        guard sections.count == 3, sections.allSatisfy({ (1 ... frequencies).contains($0) }),
++            sections.reduce(0, +) == frequencies
++        else {
++            throw ModelFactoryError.invalidConfiguration("Check GLM-4V MoE rotary sections.")
++        }
++        self.hiddenSize = hiddenSize
++        self.queryHeads = queryHeads
++        self.keyValueHeads = keyValueHeads
++        self.headDimension = headDimension
++        self.sections = sections
++        self.theta = theta
++    }
++}
++
++final class Glm4VMoELanguageAttention: Module {
++    let geometry: Glm4VMoEAttentionGeometry
++    private let rotary: Glm4VMoEPositionRotary
++
++    @ModuleInfo(key: "q_proj") var query: Linear
++    @ModuleInfo(key: "k_proj") var key: Linear
++    @ModuleInfo(key: "v_proj") var value: Linear
++    @ModuleInfo(key: "o_proj") var output: Linear
++
++    init(_ geometry: Glm4VMoEAttentionGeometry) {
++        self.geometry = geometry
++        let queryWidth = geometry.queryHeads * geometry.headDimension
++        let keyValueWidth = geometry.keyValueHeads * geometry.headDimension
++        _query.wrappedValue = Linear(geometry.hiddenSize, queryWidth, bias: true)
++        _key.wrappedValue = Linear(geometry.hiddenSize, keyValueWidth, bias: true)
++        _value.wrappedValue = Linear(geometry.hiddenSize, keyValueWidth, bias: true)
++        _output.wrappedValue = Linear(queryWidth, geometry.hiddenSize, bias: false)
++        rotary = Glm4VMoEPositionRotary(geometry)
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, positions: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode,
++        cache: (any KVCache)?
++    ) -> MLXArray {
++        let (batch, length) = (input.dim(0), input.dim(1))
++        let width = geometry.headDimension
++        let q = query(input).reshaped(batch, length, geometry.queryHeads, width)
++            .transposed(0, 2, 1, 3)
++        let k = key(input).reshaped(batch, length, geometry.keyValueHeads, width)
++            .transposed(0, 2, 1, 3)
++        let v = value(input).reshaped(batch, length, geometry.keyValueHeads, width)
++            .transposed(0, 2, 1, 3)
++        let (cosine, sine) = rotary.embedding(positions, dtype: q.dtype)
++        let attended = attentionWithCacheUpdate(
++            queries: rotary.apply(q, cosine: cosine, sine: sine),
++            keys: rotary.apply(k, cosine: cosine, sine: sine), values: v,
++            cache: cache, scale: 1 / sqrt(Float(width)), mask: mask)
++        return output(attended.transposed(0, 2, 1, 3).reshaped(batch, length, -1))
++    }
++}
++
++private struct Glm4VMoEPositionRotary {
++    let width: Int
++    let inverseFrequencies: MLXArray
++    let sectionCuts: [Int]
++
++    init(_ geometry: Glm4VMoEAttentionGeometry) {
++        width = geometry.rotaryDimension
++        let powers = MLXArray(stride(from: 0, to: width, by: 2)).asType(.float32) / Float(width)
++        inverseFrequencies = 1 / pow(geometry.theta, powers)
++        sectionCuts = [geometry.sections[0], geometry.sections[0] + geometry.sections[1]]
++    }
++
++    func embedding(_ positions: MLXArray, dtype: DType) -> (MLXArray, MLXArray) {
++        let frequencies = positions.asType(.float32)[.ellipsis, .newAxis] * inverseFrequencies
++        let axes = split(frequencies, indices: sectionCuts, axis: -1)
++        let selected = concatenated([axes[0][0], axes[1][1], axes[2][2]], axis: -1)
++        let angles = concatenated([selected, selected], axis: -1).expandedDimensions(axis: 1)
++        return (cos(angles).asType(dtype), sin(angles).asType(dtype))
++    }
++
++    func apply(_ input: MLXArray, cosine: MLXArray, sine: MLXArray) -> MLXArray {
++        let half = width / 2
++        let first = input[.ellipsis, ..<half]
++        let second = input[.ellipsis, half ..< width]
++        let prefix = input[.ellipsis, ..<width]
++        let rotated = concatenated([-second, first], axis: -1)
++        return concatenated(
++            [prefix * cosine + rotated * sine, input[.ellipsis, width...]], axis: -1)
++    }
++}
++
++final class Glm4VMoELanguageDecoderLayer: Module {
++    @ModuleInfo(key: "self_attn") var attention: Glm4VMoELanguageAttention
++    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
++    @ModuleInfo(key: "post_attention_layernorm") var attentionNorm: RMSNorm
++    let mlp: UnaryLayer
++
++    init(geometry: Glm4VMoEAttentionGeometry, normEps: Float, mlp: UnaryLayer) {
++        _attention.wrappedValue = Glm4VMoELanguageAttention(geometry)
++        _inputNorm.wrappedValue = RMSNorm(dimensions: geometry.hiddenSize, eps: normEps)
++        _attentionNorm.wrappedValue = RMSNorm(dimensions: geometry.hiddenSize, eps: normEps)
++        self.mlp = mlp
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, positions: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode,
++        cache: (any KVCache)?
++    ) -> MLXArray {
++        let hidden =
++            input + attention(inputNorm(input), positions: positions, mask: mask, cache: cache)
++        return hidden + mlp(attentionNorm(hidden))
++    }
++}
+diff --git a/Tests/MLXLMTests/Glm4VMoELanguageTests.swift b/Tests/MLXLMTests/Glm4VMoELanguageTests.swift
+new file mode 100644
+index 0000000..6bec0c4
+--- /dev/null
++++ b/Tests/MLXLMTests/Glm4VMoELanguageTests.swift
+@@ -0,0 +1,100 @@
++//
++//  Glm4VMoELanguageTests.swift
++//  MLXLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import MLXVLM
++
++final class Glm4VMoELanguageTests: XCTestCase {
++    func testExplicitHeadGeometryMatchesPublishedMoECheckpoints() throws {
++        let geometry = try Glm4VMoEAttentionGeometry(
++            hiddenSize: 4096, queryHeads: 96, keyValueHeads: 8, headDimension: 128,
++            sections: [8, 12, 12], theta: 10000)
++        XCTAssertEqual(geometry.queryHeads * geometry.headDimension, 12288)
++        XCTAssertEqual(geometry.keyValueHeads * geometry.headDimension, 1024)
++        XCTAssertEqual(geometry.rotaryDimension, 64)
++        XCTAssertThrowsError(
++            try Glm4VMoEAttentionGeometry(
++                hiddenSize: 4096, queryHeads: 96, keyValueHeads: 8, headDimension: 128,
++                sections: [8, 12, 11], theta: 10000))
++    }
++
++    func testCandidateDecoderMatchesScalarSplitHalfRotary() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let geometry = try Glm4VMoEAttentionGeometry(
++                hiddenSize: 8, queryHeads: 4, keyValueHeads: 2, headDimension: 16,
++                sections: [1, 1, 2], theta: 10000)
++            let layer = withRandomState(MLXRandom.RandomState(seed: 18)) {
++                Glm4VMoELanguageDecoderLayer(
++                    geometry: geometry, normEps: 1e-5, mlp: Linear(8, 8, bias: false))
++            }
++            let parameters = Dictionary(uniqueKeysWithValues: layer.parameters().flattened())
++            XCTAssertEqual(parameters["self_attn.q_proj.weight"]?.shape, [64, 8])
++            XCTAssertEqual(parameters["self_attn.k_proj.weight"]?.shape, [32, 8])
++            XCTAssertEqual(parameters["self_attn.v_proj.bias"]?.shape, [32])
++            XCTAssertNil(parameters["self_attn.o_proj.bias"])
++            XCTAssertNil(parameters["self_attn.inverseFrequencies"])
++            XCTAssertEqual(
++                Set(parameters.keys.filter { $0.contains("layernorm") }),
++                ["input_layernorm.weight", "post_attention_layernorm.weight"])
++
++            let positions = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
++            let positionIDs = MLXArray(positions.flatMap { $0 }, [3, 1, 3])
++            let input = (MLXArray(0 ..< 24).asType(.float32) / 16 - 0.7).reshaped(1, 3, 8)
++            let normalized = layer.inputNorm(input)
++            let attention = layer.attention
++            let query = attention.query(normalized).reshaped(1, 3, 4, 16).transposed(0, 2, 1, 3)
++            let keys = attention.key(normalized).reshaped(1, 3, 2, 16).transposed(0, 2, 1, 3)
++            let values = attention.value(normalized).reshaped(1, 3, 2, 16).transposed(0, 2, 1, 3)
++            let rotatedQuery = scalarRotary(query, positions: positions)
++            let rotatedKeys = scalarRotary(keys, positions: positions)
++            let attended = attentionWithCacheUpdate(
++                queries: rotatedQuery, keys: rotatedKeys, values: values,
++                cache: nil, scale: 0.25, mask: .causal)
++            let hidden =
++                input + attention.output(attended.transposed(0, 2, 1, 3).reshaped(1, 3, 64))
++            let expected = hidden + layer.mlp(layer.attentionNorm(hidden))
++
++            let cache = KVCacheSimple()
++            let actual = layer(input, positions: positionIDs, mask: .causal, cache: cache)
++            XCTAssertEqual(cache.offset, 3)
++            let cachedKeys = try XCTUnwrap(cache.state.first)
++            XCTAssertEqual(cachedKeys.shape, [1, 2, 3, 16])
++            XCTAssertTrue(allClose(cachedKeys, rotatedKeys, rtol: 1e-5, atol: 1e-5).item(Bool.self))
++            XCTAssertTrue(allClose(actual, expected, rtol: 1e-5, atol: 1e-5).item(Bool.self))
++        }
++    }
++
++    private func scalarRotary(_ tensor: MLXArray, positions: [[Int]]) -> MLXArray {
++        let dimensions = 16
++        let rotated = 8
++        let frequencyAxes = [0, 1, 2, 2]
++        let input = tensor.asArray(Float.self)
++        var output = input
++        for head in 0 ..< tensor.dim(1) {
++            for token in 0 ..< tensor.dim(2) {
++                let offset = (head * tensor.dim(2) + token) * dimensions
++                for (frequency, axis) in frequencyAxes.enumerated() {
++                    let angle =
++                        Double(positions[axis][token])
++                        / pow(10000.0, Double(2 * frequency) / Double(rotated))
++                    let first = offset + frequency
++                    let second = first + rotated / 2
++                    output[first] =
++                        input[first] * Float(cos(angle)) - input[second] * Float(sin(angle))
++                    output[second] =
++                        input[second] * Float(cos(angle)) + input[first] * Float(sin(angle))
++                }
++            }
++        }
++        return MLXArray(output, tensor.shape)
++    }
++}
