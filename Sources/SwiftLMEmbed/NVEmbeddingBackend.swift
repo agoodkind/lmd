@@ -290,7 +290,7 @@ public final class NVEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Send
       context: requestContext(),
       snapshot: .current()
     )
-    let result = Self.executeForwardPlan(
+    let result = try Self.executeForwardPlan(
       encoded: encoded,
       model: runtime.model,
       metadata: metadata,
@@ -391,8 +391,8 @@ public final class NVEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Send
     metadata: NVEmbeddingMetadata,
     slotBudget: Int,
     maxRows: Int
-  ) -> [[Float]] {
-    forwardEncodedWithStats(
+  ) throws -> [[Float]] {
+    try forwardEncodedWithStats(
       encoded: encoded,
       model: model,
       metadata: metadata,
@@ -407,13 +407,13 @@ public final class NVEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Send
     metadata: NVEmbeddingMetadata,
     slotBudget: Int,
     maxRows: Int
-  ) -> NVEmbeddingForwardResult {
+  ) throws -> NVEmbeddingForwardResult {
     let plan = makeForwardPlan(
       encoded: encoded,
       slotBudget: slotBudget,
       maxRows: maxRows
     )
-    return executeForwardPlan(
+    return try executeForwardPlan(
       encoded: encoded,
       model: model,
       metadata: metadata,
@@ -441,10 +441,11 @@ public final class NVEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Send
     model: NVMistralBiDirectionalModel,
     metadata: NVEmbeddingMetadata,
     plan: NVEmbeddingForwardPlan
-  ) -> NVEmbeddingForwardResult {
+  ) throws -> NVEmbeddingForwardResult {
     var rows = Array(repeating: [Float](), count: encoded.count)
 
     for group in plan.groups {
+      try Task.checkCancellation()
       let encodedGroup = group.map { encoded[$0] }
       let batch = padEncoded(encodedGroup, metadata: metadata)
       let hiddenStates = model(batch.inputIDs, attentionMask: batch.attentionMask)
@@ -454,6 +455,7 @@ public final class NVEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Send
         metadata: metadata
       )
       pooled.eval()
+      try Task.checkCancellation()
 
       // EmbeddingBatchPacker covers each original index exactly once, so this
       // loop assigns every result slot exactly once while preserving request order.

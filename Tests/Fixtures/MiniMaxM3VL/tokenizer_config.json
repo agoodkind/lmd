@@ -1,0 +1,75 @@
+{
+  "add_bos_token" : false,
+  "added_tokens_decoder" : {
+    "0" : {
+      "content" : "<eos>",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    },
+    "1" : {
+      "content" : "<bos>",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    },
+    "2" : {
+      "content" : "<unk>",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    },
+    "3" : {
+      "content" : "<pad>",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    },
+    "55" : {
+      "content" : "]<]image[>[",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    },
+    "56" : {
+      "content" : "]<]video[>[",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    },
+    "57" : {
+      "content" : "]<]start of image[>[",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    },
+    "58" : {
+      "content" : "]<]end of image[>[",
+      "lstrip" : false,
+      "normalized" : false,
+      "rstrip" : false,
+      "single_word" : false,
+      "special" : true
+    }
+  },
+  "bos_token" : "<bos>",
+  "chat_template" : "{%- for message in messages -%}\n    {%- if message['content'] is string -%}\n        {{- message['content'] -}}\n    {%- else -%}\n        {%- for part in message['content'] -%}\n            {%- if part['type'] == 'image' or part['type'] == 'image_url' -%}\n                {{- ']<]image[>[' -}}\n            {%- elif part['type'] == 'video' -%}\n                {{- ']<]video[>[' -}}\n            {%- elif part['type'] == 'text' -%}\n                {{- part['text'] -}}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- endif -%}\n{%- endfor -%}\n",
+  "eos_token" : "<eos>",
+  "pad_token" : "<pad>",
+  "tokenizer_class" : "GPT2Tokenizer",
+  "unk_token" : "<unk>"
+}
