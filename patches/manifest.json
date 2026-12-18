@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "db2d1fb6587afe1db415d55656b14ea639a9269a",
+        "expected_tree": "3c045a223660f2e65157ac6c80ed57fc0ce6b791",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "cf9d56722c784fbfdf77321b99acaeca526fb214",
+      "expected_tree": "e545e8a4182c067eae2d5c7a4beeee14885158c0",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1170,6 +1170,11 @@
           "path": "SwiftLM/0106-assert-bf16-recurrent-batch-admission.patch",
           "sha256": "a6ed99c22e2453869097f09cd3c3030a72660ddb5f0933d4ca53e8b6f844b5e4",
           "expected_tree": "cf9d56722c784fbfdf77321b99acaeca526fb214"
+        },
+        {
+          "path": "SwiftLM/0107-qwen3-next-recurrent-batching.patch",
+          "sha256": "07fdd80cdbc0f258903e988f0a4e166fab9bce0064959da4ef606349e2e45481",
+          "expected_tree": "e545e8a4182c067eae2d5c7a4beeee14885158c0"
         }
       ],
       "profiles": []
