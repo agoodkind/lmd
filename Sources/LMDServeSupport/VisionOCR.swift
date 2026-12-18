@@ -115,6 +115,22 @@ public enum VisionOCR {
     return images
   }
 
+  public static func recognizeWithComputeRecovery<Value>(
+    _ recognize: () async throws -> Value,
+    retryOnCPU: (any Error) async throws -> Value
+  ) async throws -> Value {
+    do {
+      return try await recognize()
+    } catch {
+      try Task.checkCancellation()
+      let failure = error as NSError
+      let readerError = "TextRecognition.CRImageReaderError"
+      guard failure.domain == readerError || String(reflecting: type(of: error)) == readerError
+      else { throw error }
+      return try await retryOnCPU(error)
+    }
+  }
+
   public static func response(_ text: String, streaming: Bool) throws -> BackendChatResult {
     let id = "chatcmpl-\(UUID().uuidString)"
     let created = Int(Date().timeIntervalSince1970)

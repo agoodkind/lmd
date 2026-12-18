@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import CoreML
 import Foundation
 import ImageIO
 import LMDServeSupport
@@ -41,7 +42,24 @@ func recognizeImageText(_ images: [Data]) async throws -> String {
     else {
       throw MediaRecognition.Failure.invalid("Provide an image that macOS can decode.")
     }
-    let observations = try await request.perform(on: image)
+    let observations = try await VisionOCR.recognizeWithComputeRecovery {
+      try await request.perform(on: image)
+    } retryOnCPU: { error in
+      var cpuRequest = request
+      let stages = cpuRequest.supportedComputeStageDevices
+      guard !stages.isEmpty else { throw error }
+      for (stage, devices) in stages {
+        guard let cpu = devices.first(where: { if case .cpu = $0 { true } else { false } })
+        else { throw error }
+        cpuRequest.setComputeDevice(cpu, for: stage)
+      }
+      try Task.checkCancellation()
+      let failure = error as NSError
+      log.notice(
+        "ocr.retry_cpu domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
+      )
+      return try await cpuRequest.perform(on: image)
+    }
     let lines = observations.compactMap { $0.topCandidates(1).first?.string }
     pages.append(lines.joined(separator: "\n"))
   }

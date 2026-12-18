@@ -13,6 +13,57 @@ import XCTest
 @testable import LMDServeSupport
 
 final class VisionOCRTests: XCTestCase {
+  func testRetriesTextRecognitionFailureOnceOnCPU() async throws {
+    let failure = NSError(domain: "TextRecognition.CRImageReaderError", code: 0)
+    var attempts: [String] = []
+    let text: String = try await VisionOCR.recognizeWithComputeRecovery {
+      attempts.append("default")
+      throw failure
+    } retryOnCPU: { error in
+      attempts.append("cpu")
+      expect(error as NSError) == failure
+      return "ORANGE 975"
+    }
+    expect(text) == "ORANGE 975"
+    expect(attempts) == ["default", "cpu"]
+  }
+
+  func testPreservesCancellationAndInvalidInput() async throws {
+    for failure: any Error in [
+      CancellationError(), MediaRecognition.Failure.invalid("Provide a decodable image."),
+    ] {
+      do {
+        let _: String = try await VisionOCR.recognizeWithComputeRecovery {
+          throw failure
+        } retryOnCPU: { _ in
+          fail("Unexpected CPU retry.")
+          return ""
+        }
+        fail("Expected the original failure.")
+      } catch {
+        guard String(reflecting: error) == String(reflecting: failure) else { throw error }
+      }
+    }
+  }
+
+  func testPropagatesCPUFailureWithoutAnotherAttempt() async throws {
+    let first = NSError(domain: "TextRecognition.CRImageReaderError", code: 0)
+    let second = NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+    var attempts = 0
+    do {
+      let _: String = try await VisionOCR.recognizeWithComputeRecovery {
+        throw first
+      } retryOnCPU: { _ in
+        attempts += 1
+        throw second
+      }
+      fail("Expected the CPU failure.")
+    } catch {
+      guard error as NSError == second else { throw error }
+    }
+    expect(attempts) == 1
+  }
+
   private func request(_ url: String) -> Data {
     let input = """
       {"model":"apple-vision-ocr","messages":[
