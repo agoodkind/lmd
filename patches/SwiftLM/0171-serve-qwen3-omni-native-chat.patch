@@ -1,0 +1,337 @@
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+index c4814f4..decfdab 100644
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -9,6 +9,7 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+     public let isDeepseekOCR: Bool
+     public let isGlm4V: Bool
+     public let inklingContextLimit: Int?
++    public let qwen3OmniContextLimit: Int?
+     public var isGlm4VMoE: Bool {
+         modelType == "glm4v_moe" && processorClass == "Glm4vProcessor" && supportsVision
+     }
+@@ -20,7 +21,7 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+
+     public init(
+         modelType: String?, processorClass: String?, supportsVision: Bool, architectures: [String]? = nil,
+-        inklingContextLimit: Int? = nil
++        inklingContextLimit: Int? = nil, qwen3OmniContextLimit: Int? = nil
+     ) {
+         self.modelType = modelType
+         self.processorClass = processorClass
+@@ -33,6 +34,7 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+         self.isGlm4V = glm4v
+         self.supportsVision = supportsVision || ocr || glm4v
+         self.inklingContextLimit = inklingContextLimit
++        self.qwen3OmniContextLimit = qwen3OmniContextLimit
+     }
+ }
+
+@@ -121,6 +123,20 @@ public enum ModelArchitectureProbe {
+                 processorClass: compatible ? "DeepseekV41VisionProcessor" : nil,
+                 supportsVision: compatible)
+         }
++        if config["model_type"] as? String == Qwen3OmniChatAdmission.modelType {
++            guard case .directory = configuration.id else {
++                throw ModelFactoryError.invalidConfiguration("Provide a local Qwen3 Omni Thinker checkpoint.")
++            }
++            let tokenizer = try await tokenizerDirectory(configuration, downloader: downloader)
++            guard tokenizer.standardizedFileURL == modelDirectory.standardizedFileURL else {
++                throw ModelFactoryError.invalidConfiguration("Use the Qwen3 Omni checkpoint's local tokenizer.")
++            }
++            let profile = try Qwen3OmniChatAdmission.inspect(
++                modelDirectory, configuration: JSONSerialization.data(withJSONObject: config))
++            return ModelArchitectureInfo(
++                modelType: Qwen3OmniChatAdmission.modelType, processorClass: Qwen3OmniChatAdmission.processorClass,
++                supportsVision: true, qwen3OmniContextLimit: profile.maximumContext)
++        }
+         if config["model_type"] as? String == "minimax_m3_vl" {
+             let compatible = try await miniMaxVision(
+                 configuration, downloader: downloader, config: config, directory: modelDirectory)
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 53e22ff..c034139 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1548,4 +1548,5 @@ struct MLXServer: AsyncParsableCommand {
+-        let isAudio = self.audio && !textOnlyModel && architecture.inklingContextLimit == nil
++        let qwen3Omni = architecture.qwen3OmniContextLimit != nil
++        let isAudio = qwen3Omni || (self.audio && !textOnlyModel && architecture.inklingContextLimit == nil)
+         phase = .mainModelLoad
+         if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
+             guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
+@@ -1567,7 +1568,7 @@ struct MLXServer: AsyncParsableCommand {
+                 partitionPlan: partitionPlan, phase: &phase)
+             return
+         }
+-        if isVision && isAudio {
++        if isVision && isAudio && !qwen3Omni {
+             print("[SwiftLM] Loading Omni-Language Model (Text + Vision + Audio)...")
+             container = try await OmniModelFactory.shared.loadContainer(
+                 from: downloader,
+@@ -1576,7 +1577,7 @@ struct MLXServer: AsyncParsableCommand {
+             ) { progress in
+                 tracker.printProgress(progress)
+             }
+-        } else if isVision || (dflash && architecture.modelType == "inkling2_loop") {
++        } else if qwen3Omni || isVision || (dflash && architecture.modelType == "inkling2_loop") {
+             print("[SwiftLM] Loading VLM (vision-language model)...")
+             if Self.isDeepSeekV41(architecture.modelType) {
+                 modelConfig.toolCallFormat = .deepSeekV41
+@@ -1594,6 +1595,7 @@ struct MLXServer: AsyncParsableCommand {
+                 && !architecture.isDeepseekOCR && !architecture.isGlm4V && !architecture.isGlm4VMoE
+                 && !Self.isDeepSeekV41(architecture.modelType)
+                 && architecture.inklingContextLimit == nil
++                && !qwen3Omni
+                 && isVLMCheckpointMismatch(error) {
+                 // Vision was only auto-detected, and the vision side of the checkpoint
+                 // doesn't match the VLM code (e.g. a preprocessor_config.json without
+@@ -1988,7 +1990,8 @@ struct MLXServer: AsyncParsableCommand {
+             loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
+             target: container, sparse: sparse, modelType: architecture.modelType,
+             deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit,
+-            indexedTextLimit: indexedTextLimit, inklingContextLimit: architecture.inklingContextLimit)
++            indexedTextLimit: indexedTextLimit, inklingContextLimit: architecture.inklingContextLimit,
++            qwen3OmniContextLimit: architecture.qwen3OmniContextLimit)
+         try await configureNativeMTPDisk(
+             target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
+         let config = startupConfig
+@@ -2217,6 +2220,24 @@ struct MLXServer: AsyncParsableCommand {
+         }
+     }
+     func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
++        if architecture.modelType == Qwen3OmniChatAdmission.modelType {
++            guard architecture.qwen3OmniContextLimit != nil, architecture.supportsVision,
++                architecture.processorClass == Qwen3OmniChatAdmission.processorClass, !vision || !noVision
++            else {
++                throw ValidationError("Select a compatible local Qwen3 Omni Thinker checkpoint.")
++            }
++            guard parallel == 1, !preemption, adapter == nil, !streamExperts, !ssdPrefetch,
++                !mtp, !dflash, draftModel == nil, specPrefillDraft == nil,
++                coreMLPrefillPath == nil, exportPrefill == nil,
++                !turboKV, !bf16KV, !int8KV, !nvfp4KV, kvBits == nil,
++                attentionFormat == nil, activeKVDiskMB == nil, stateFormat == .fp32,
++                recurrentSnapshot == .exact, promptCacheEntries == 1, promptCacheDiskMB == 0,
++                (ctxSize ?? 1) > 0, prefillSize > 0
++            else {
++                throw ValidationError("Use one Qwen3 Omni Thinker slot with native caches.")
++            }
++            return !noVision
++        }
+         if architecture.inklingContextLimit != nil {
+             guard !noVision, !streamExperts, !preemption, parallel == 1, adapter == nil,
+                   !mtp, !dflash, draftModel == nil, coreMLPrefillPath == nil, exportPrefill == nil,
+@@ -2508,7 +2529,7 @@ struct MLXServer: AsyncParsableCommand {
+         loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
+         target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
+         deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil, indexedTextLimit: Int? = nil,
+-        inklingContextLimit: Int? = nil
++        inklingContextLimit: Int? = nil, qwen3OmniContextLimit: Int? = nil
+     ) async -> ServerConfig {
+         let flint = modelType == "flint"
+         let generation: GenerationConfigFile?
+@@ -2528,7 +2549,8 @@ struct MLXServer: AsyncParsableCommand {
+             }
+         } else {
+             generation = nil
+-            modelLimit = deepseekOCRLimit ?? glm4vLimit ?? indexedTextLimit ?? inklingContextLimit
++            modelLimit = deepseekOCRLimit ?? glm4vLimit ?? indexedTextLimit
++                ?? inklingContextLimit ?? qwen3OmniContextLimit
+         }
+         let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
+         switch modelType {
+@@ -2566,6 +2588,7 @@ struct MLXServer: AsyncParsableCommand {
+             deepseekV41: Self.isDeepSeekV41(modelType),
+             glm4v: glm4vLimit != nil,
+             inkling: inklingContextLimit != nil,
++            qwen3Omni: qwen3OmniContextLimit != nil,
+             flint: flint,
+             prefillSize: self.prefillSize,
+             turboKV: self.turboKV,
+@@ -2852,8 +2875,9 @@ struct ServerConfig: Sendable {
+     var deepseekV41 = false
+     var glm4v = false
+     var inkling = false
++    var qwen3Omni = false
+     var flint = false
+-    var fullVisionContext: Bool { deepseekOCR || glm4v || inkling }
++    var fullVisionContext: Bool { deepseekOCR || glm4v || inkling || qwen3Omni }
+     let prefillSize: Int
+     let turboKV: Bool
+     var turboKVPrecision: TurboKVPrecision = .three
+@@ -4618,6 +4642,8 @@ func handleChatCompletion(
+             chatMessages = [try chatReq.ocrMessage(unlimitedBase: config.unlimitedOCR)]
+         } else if config.glm4v {
+             chatMessages = try chatReq.glm4vMessages()
++        } else if config.qwen3Omni {
++            chatMessages = try chatReq.qwen3OmniMessages(stillImages: config.isVision)
+         } else if config.isVision, let family = config.indexedTextFamily {
+             chatMessages = try chatReq.visionDraftMessages(decoder: family)
+         } else if config.isVision, config.mtp || dflashModel != nil {
+@@ -8452,6 +8478,8 @@ struct ChatCompletionRequest: Decodable {
+     let logprobs: Bool?
+     let topLogprobs: Int?
+     let responseFormat: ResponseFormat?
++    let modalities: [String]?
++    let audioOutput: JSONValue?
+     /// Per-request Jinja template kwargs, passed to the chat template as sent: any JSON
+     /// value, since templates read more than booleans (`{"enable_thinking": false}` for
+     /// Qwen3, `{"thinking": true}` for DeepSeek V3.1, `{"reasoning_effort": "high"}` for
+@@ -8492,6 +8520,8 @@ struct ChatCompletionRequest: Decodable {
+         case logprobs
+         case topLogprobs = "top_logprobs"
+         case responseFormat = "response_format"
++        case modalities
++        case audioOutput = "audio"
+         case chatTemplateKwargs = "chat_template_kwargs"
+         case cropToPatches = "crop_to_patches"
+         case processorKwargs = "processor_kwargs"
+@@ -8553,6 +8583,65 @@ struct ChatCompletionRequest: Decodable {
+         }
+     }
+
++    func qwen3OmniMessages(stillImages: Bool) throws -> [Chat.Message] {
++        guard modalities == nil || modalities == ["text"], audioOutput == nil else {
++            throw ChatConstraint.invalid(.messages, "Qwen3 Omni Thinker produces text. Request text output.")
++        }
++        return try messages.map { message in
++            if case .invalid = message.content {
++                throw ChatConstraint.invalid(.messages, "Provide text or content parts for Qwen3 Omni Thinker.")
++            }
++            guard case .parts(let parts) = message.content else { return message.toChatMessage() }
++            var waveforms: [UserInput.Audio] = []
++            var images = 0
++            for part in parts {
++                if part.validImageOrText {
++                    guard part.type != "image_url" || stillImages else {
++                        throw ChatConstraint.invalid(.messages, "Load Qwen3 Omni Thinker with vision to send still images.")
++                    }
++                    if part.type == "image_url" { images += 1 }
++                } else if part.type == "input_audio", part.text == nil, part.imageUrl == nil,
++                    let audio = part.inputAudio, ["user", "system", "developer"].contains(message.role)
++                {
++                    waveforms.append(try Self.qwen3OmniWaveform(audio))
++                } else {
++                    throw ChatConstraint.invalid(
++                        .messages, "Qwen3 Omni Thinker accepts text, still images and WAV audio in input messages.")
++                }
++            }
++            let turn: Chat.Message
++            if waveforms.isEmpty {
++                turn = message.toChatMessage()
++            } else if message.role == "user" {
++                turn = .user(message.textContent, images: message.extractImages(), audios: waveforms)
++            } else {
++                turn = .system(message.textContent, images: message.extractImages(), audios: waveforms)
++            }
++            guard turn.images.count == images else {
++                throw ChatConstraint.invalid(.messages, "Provide a readable still image for each image_url.")
++            }
++            for image in turn.images {
++                guard case .url(let url) = image.source else { continue }
++                let web = url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https"
++                guard (url.isFileURL && !url.path.isEmpty) || (web && url.host?.isEmpty == false) else {
++                    throw ChatConstraint.invalid(.messages, "Provide an image data URL, file URL or HTTP(S) URL.")
++                }
++            }
++            return turn
++        }
++    }
++
++    private static func qwen3OmniWaveform(_ audio: InputAudioContent) throws -> UserInput.Audio {
++        let prefix = "data:audio/wav;base64,"
++        let encoded = audio.data.hasPrefix(prefix) ? String(audio.data.dropFirst(prefix.count)) : audio.data
++        guard audio.format.lowercased() == "wav", let data = Data(base64Encoded: encoded),
++            data.count >= 12, data.starts(with: "RIFF".utf8), data.dropFirst(8).starts(with: "WAVE".utf8)
++        else {
++            throw ChatConstraint.invalid(.messages, "Provide base64-encoded WAV audio for Qwen3 Omni Thinker.")
++        }
++        return .data(data, format: "wav")
++    }
++
+     func glm4vMessages() throws -> [Chat.Message] {
+         var imageCount = 0
+         for message in messages {
+diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+index c9e0250..7687422 100644
+--- a/tests/SwiftLMTests/ChatToolForwardingTests.swift
++++ b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+@@ -787,6 +787,50 @@ final class ChatToolForwardingTests: XCTestCase {
+         XCTAssertTrue(reply.toolCalls.isEmpty)
+     }
+
++    func testQwen3OmniNativeChatReportsExpandedMediaUsage() async throws {
++        let variable = "LMD_QWEN3_OMNI_FIXTURE_DIR"
++        guard let path = ProcessInfo.processInfo.environment[variable] else {
++            throw XCTSkip("Set \(variable) to the exported reduced Qwen3 Omni fixture directory.")
++        }
++        let root = URL(fileURLWithPath: path, isDirectory: true)
++        let directory = root.appendingPathComponent("fixture/qwen3-omni", isDirectory: true)
++        let configuration = ModelConfiguration(directory: directory)
++        let architecture = try await ModelArchitectureProbe.inspect(configuration: configuration)
++        let contextLimit = try XCTUnwrap(architecture.qwen3OmniContextLimit)
++        XCTAssertEqual(contextLimit, 64)
++        let server = try MLXServer.parse(["--model", directory.path, "--ctx-size", "12"])
++        XCTAssertTrue(try server.autoSelectVision(for: architecture))
++        let settings = await server.serverConfig(
++            loadedAsVision: true, mtpDrafter: nil, modelType: architecture.modelType,
++            qwen3OmniContextLimit: contextLimit)
++        let container = try await VLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader(modelId: "fixture/qwen3-omni"))
++        let expected = try JSONDecoder().decode(
++            [String: Int].self, from: Data(contentsOf: root.appendingPathComponent("expected-prompt-usage.json")))
++        for kind in ["text", "image", "mixed"] {
++            let input = try Data(contentsOf: root.appendingPathComponent("\(kind)-request.json"))
++            let request = Request(
++                head: HTTPRequest(
++                    method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
++                body: .init(buffer: ByteBuffer()))
++            let response = try await handleChatCompletion(
++                request: request, bodyData: input, config: settings, container: container,
++                semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: PromptCache())
++            let sink = BodySink()
++            try await response.body.write(CollectingWriter(sink: sink))
++            let data = try XCTUnwrap(
++                response.status == .ok ? sink.data : nil,
++                "Expected HTTP 200 for \(kind). Body: \(String(decoding: sink.data, as: UTF8.self))")
++            let result = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
++            let usage = try XCTUnwrap(result["usage"] as? [String: Int])
++            XCTAssertEqual(usage["prompt_tokens"], try XCTUnwrap(expected[kind]))
++            if kind == "mixed" {
++                XCTAssertEqual(usage["completion_tokens"], 1)
++                XCTAssertEqual(try parseWhole(data).finishReason, "length")
++            }
++        }
++    }
++
+     func testFlintHonorsConfiguredStopIDsAndTheRemainingLogicalWindow() async throws {
+         for (capacity, expected, finish) in [(8, "AB", "length"), (64, "ABC", "stop")] {
+             let command = try MLXServer.parse(["--model", "tiny", "--ctx-size", String(capacity)])
+diff --git a/tests/SwiftLMTests/RequestValidationTests.swift b/tests/SwiftLMTests/RequestValidationTests.swift
+index c9a4c08..6d37d6f 100644
+--- a/tests/SwiftLMTests/RequestValidationTests.swift
++++ b/tests/SwiftLMTests/RequestValidationTests.swift
+@@ -26,6 +26,24 @@ final class RequestValidationTests: XCTestCase {
+
+     private let messages = #"[{"role":"user","content":"hi"}]"#
+
++    func testQwen3OmniRejectsUnsupportedMediaAndInvalidAudio() throws {
++        let parts = [
++            #"{"type":"video_url","video_url":{"url":"file:///video.mp4"}}"#,
++            #"{"type":"input_audio","input_audio":{"format":"wav","data":"not base64"}}"#,
++            #"{"type":"input_audio","input_audio":{"format":"mp3","data":"UklGRgQAAABXQVZF"}}"#,
++        ]
++        for part in parts {
++            let request = try decodeChat(#"{"messages":[{"role":"user","content":[\#(part)]}]}"#)
++            let error = try captureDecodingError { _ = try request.qwen3OmniMessages(stillImages: true) }
++            XCTAssertEqual(try errorObject(invalidRequestJSON(error))["param"] as? String, "messages")
++        }
++        let speech = try decodeChat(#"{"messages":\#(messages),"modalities":["text","audio"]}"#)
++        XCTAssertThrowsError(try speech.qwen3OmniMessages(stillImages: true))
++        let image = #"{"type":"image_url","image_url":{"url":"file:///still.png"}}"#
++        let vision = try decodeChat(#"{"messages":[{"role":"user","content":[\#(image)]}]}"#)
++        XCTAssertThrowsError(try vision.qwen3OmniMessages(stillImages: false))
++    }
++
+     func testAffineDefaultAndRequestOverridesOnBothEndpoints() async throws {
+         let base = ["--model", "tiny"]
+         let ordinary = try MLXServer.parse(base)
