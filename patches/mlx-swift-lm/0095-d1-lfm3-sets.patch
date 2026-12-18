@@ -1,8 +1,8 @@
 diff --git a/Libraries/MLXDecisions/Decision.swift b/Libraries/MLXDecisions/Decision.swift
-index 6106e56..046beba 100644
+index 620ffd6b129064d66082ab551d4d36abdce98bbf..cfe27c4ab3c1b78b5500893eb7efbf373e17009d 100644
 --- a/Libraries/MLXDecisions/Decision.swift
 +++ b/Libraries/MLXDecisions/Decision.swift
-@@ -131,7 +131,7 @@ public indirect enum DecisionJSON: Sendable, Hashable {
+@@ -133,7 +133,7 @@ public indirect enum DecisionJSON: Sendable, Hashable {
      }
 
      /// Convert a `JSONValue`, which keeps no member order, so object keys come out sorted.
@@ -11,7 +11,7 @@ index 6106e56..046beba 100644
          switch value {
          case .null: self = .null
          case .bool(let flag): self = .bool(flag)
-@@ -260,9 +260,13 @@ public struct DecisionExecutionOptions: Sendable, Equatable {
+@@ -270,9 +270,13 @@ public struct DecisionExecutionOptions: Sendable, Equatable {
      /// A question longer than the budget still runs, alone in its batch.
      public var tokenBudget: Int
 
@@ -26,8 +26,8 @@ index 6106e56..046beba 100644
      }
  }
 
-@@ -375,6 +379,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
-     case invalidImage(String)
+@@ -393,6 +397,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
+     case invalidAudio(String)
      /// An execution option is out of range.
      case invalidExecutionOption(name: String, value: Int)
 +    /// One prompt exceeds the caller's limit or the model context.
@@ -35,8 +35,8 @@ index 6106e56..046beba 100644
      /// The model returned malformed probabilities.
      case invalidProbabilities(String)
 
-@@ -411,6 +417,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
-             "Failed to load image: \(message)"
+@@ -439,6 +445,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
+             "Failed to load audio: \(message)"
          case .invalidExecutionOption(let name, let value):
              "\(name) must be positive, got \(value)"
 +        case .inputTooLong(let count, let limit):
@@ -45,10 +45,10 @@ index 6106e56..046beba 100644
              message
          }
 diff --git a/Libraries/MLXDecisions/DecisionContainer.swift b/Libraries/MLXDecisions/DecisionContainer.swift
-index 98aa6c5..4c6886e 100644
+index 9374751607b79666eaa9f1680fca61aaa377c984..377616232a089da6bdd5dcefef171a12874ae645 100644
 --- a/Libraries/MLXDecisions/DecisionContainer.swift
 +++ b/Libraries/MLXDecisions/DecisionContainer.swift
-@@ -87,6 +87,9 @@ func validateDecisionRequest(
+@@ -113,6 +113,9 @@ func validateDecisionRequest(
          throw DecisionError.invalidExecutionOption(
              name: "tokenBudget", value: options.tokenBudget)
      }
@@ -59,7 +59,7 @@ index 98aa6c5..4c6886e 100644
          throw DecisionError.unsupportedMedia(.images)
      }
 diff --git a/Libraries/MLXDecisions/DecisionModelFactory.swift b/Libraries/MLXDecisions/DecisionModelFactory.swift
-index 81afc01..6f3a58a 100644
+index f6df40db9d9ed973f122c2f54f8e6268441f653b..8a9660c31f2eb4a3ec403056041dccac4446a18b 100644
 --- a/Libraries/MLXDecisions/DecisionModelFactory.swift
 +++ b/Libraries/MLXDecisions/DecisionModelFactory.swift
 @@ -15,6 +15,24 @@ public final class DecisionModelFactory: Sendable {
@@ -87,10 +87,10 @@ index 81afc01..6f3a58a 100644
      /// Download and load a decision model by its model identifier.
      ///
      /// - Parameters:
-@@ -93,6 +111,21 @@ public final class DecisionModelFactory: Sendable {
-                 resolved: resolved, modelID: modelID, tokenizerLoader: tokenizerLoader)
-             return DecisionModelContainer(model: model, tokenizer: tokenizer)
-                 .decisionContainer(modelID: modelID)
+@@ -110,6 +128,21 @@ public final class DecisionModelFactory: Sendable {
+             return try await loadDecisionModel(
+                 resolved: resolved, modelID: modelID, using: tokenizerLoader
+             ) { try D1Omni(configurationData: $0) }
 +        case .lfm3:
 +            guard let settings = descriptor.settings else {
 +                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
@@ -109,10 +109,10 @@ index 81afc01..6f3a58a 100644
          case nil:
              throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
          }
-@@ -135,18 +168,29 @@ public final class DecisionModelFactory: Sendable {
- enum DecisionArchitecture: Sendable, Equatable {
-     /// LiquidAI d1: LFM2-VL weights with an answer-slot readout.
+@@ -195,12 +228,21 @@ enum DecisionArchitecture: Sendable, Equatable {
      case d1
+     /// LiquidAI d1-omni: a bidirectional trunk with a decision head.
+     case d1Omni
 +    case lfm3
  }
 
@@ -131,15 +131,16 @@ index 81afc01..6f3a58a 100644
 
      /// The architecture to load, as mlx-vlm's `get_model_and_args` routes it.
      var architecture: DecisionArchitecture? {
-         switch modelType {
-         case "lfm2_vl", "lfm2-vl":
+@@ -209,6 +251,8 @@ struct DecisionDescriptor: Decodable, Sendable {
              autoModel?.hasSuffix("D1Model") == true ? .d1 : nil
+         case "d1_omni":
+             .d1Omni
 +        case "lfm3_vl":
 +            settings == nil ? nil : .lfm3
          default:
              nil
          }
-@@ -160,6 +204,7 @@ struct DecisionDescriptor: Decodable, Sendable {
+@@ -222,6 +266,7 @@ struct DecisionDescriptor: Decodable, Sendable {
      private enum CodingKeys: String, CodingKey {
          case modelType = "model_type"
          case autoMap = "auto_map"
@@ -147,7 +148,7 @@ index 81afc01..6f3a58a 100644
      }
 
      private enum AutoMapKeys: String, CodingKey {
-@@ -167,10 +212,27 @@ struct DecisionDescriptor: Decodable, Sendable {
+@@ -229,10 +274,27 @@ struct DecisionDescriptor: Decodable, Sendable {
      }
 
      init(from decoder: Decoder) throws {
@@ -157,12 +158,13 @@ index 81afc01..6f3a58a 100644
 +    init(from decoder: Decoder, allowUnrelated: Bool) throws {
          let container = try decoder.container(keyedBy: CodingKeys.self)
 -        modelType = try container.decode(String.self, forKey: .modelType)
+-        // auto_map entries can be lists; only a string AutoModel names a class.
 +        if allowUnrelated {
 +            modelType = try container.decodeIfPresent(String.self, forKey: .modelType) ?? ""
 +        } else {
 +            modelType = try container.decode(String.self, forKey: .modelType)
 +        }
-         // auto_map entries can be lists; only a string AutoModel names a class.
++        // Read AutoModel only when the value is a string.
          let autoMap = try? container.nestedContainer(keyedBy: AutoMapKeys.self, forKey: .autoMap)
 -        autoModel = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
 +        let modelClass = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
@@ -178,7 +180,7 @@ index 81afc01..6f3a58a 100644
      }
  }
 diff --git a/Libraries/MLXDecisions/Models/D1.swift b/Libraries/MLXDecisions/Models/D1.swift
-index f3967e2..c181a84 100644
+index 45b81c0601dd2465a792e88122d62d2ce95555ec..9afa3a300eac03a7d5d4efc92499fb56e6b9967d 100644
 --- a/Libraries/MLXDecisions/Models/D1.swift
 +++ b/Libraries/MLXDecisions/Models/D1.swift
 @@ -33,21 +33,31 @@ enum D1Prompt {
@@ -242,16 +244,28 @@ index f3967e2..c181a84 100644
      }
 
      /// The distinct ids of the texts that encode to a single token, in order.
-@@ -282,17 +293,20 @@ final class D1: Module, DecisionModel {
-     ) async throws -> DecisionProbabilities {
-         let (probabilities, inputTokens) = try probabilities(
-             state: request.state, questions: request.questions.map(\.question),
--            images: request.images, tokenizer: tokenizer, tokenBudget: options.tokenBudget)
-+            images: request.images, tokenizer: tokenizer, tokenBudget: options.tokenBudget,
-+            maximumInputTokens: options.maximumInputTokens)
-         return DecisionProbabilities(probabilities: probabilities, inputTokens: inputTokens)
-     }
+@@ -256,9 +267,9 @@ struct D1Inputs {
+ /// LiquidAI d1-3B: LFM2-VL weights read as a decision model at the answer slot.
+ ///
+ /// ``DecisionModelFactory`` wraps the `LFM2VL` that `VLMModelFactory` loads for `lfm2_vl`
+-/// checkpoints whose `auto_map.AutoModel` ends in `D1Model`.
++/// checkpoint uses `D1Model` as the suffix of `auto_map.AutoModel`.
+ final class D1: Module, DecisionModel {
+-    /// The LFM2-VL model, a child module so that `train(false)` reaches it.
++    /// The parent module applies `train(false)` to this LFM2-VL model.
+     let base: LFM2VL
 
+     /// How images become views and tokens: the checkpoint's processor settings, which the chat
+@@ -283,7 +294,7 @@ final class D1: Module, DecisionModel {
+         let questions = request.questions.map(\.question)
+         let inputs = try decisionInputs(
+             state: request.state, questions: questions, images: request.images,
+-            tokenizer: tokenizer)
++            tokenizer: tokenizer, maximumInputTokens: options.maximumInputTokens)
+         if inputs.vision != nil {
+             // The first image reads the vision tower from disk.
+             try await base.loadMediaComponents([.vision])
+@@ -297,10 +308,12 @@ final class D1: Module, DecisionModel {
      /// Each question's option probabilities and the tokens read.
      func probabilities(
          state: DecisionState?, questions: [DecisionQuestion], images: [UserInput.Image] = [],
@@ -263,10 +277,10 @@ index f3967e2..c181a84 100644
 -            state: state, questions: questions, images: images, tokenizer: tokenizer)
 +            state: state, questions: questions, images: images, tokenizer: tokenizer,
 +            maximumInputTokens: maximumInputTokens)
-         let groups = try zip(questions, inputs.aliases).map {
-             try D1Prompt.readoutIDs($0, aliases: $1, tokenizer: tokenizer)
-         }
-@@ -317,15 +331,12 @@ final class D1: Module, DecisionModel {
+         return try probabilities(
+             inputs, questions: questions, tokenizer: tokenizer, tokenBudget: tokenBudget)
+     }
+@@ -334,15 +347,12 @@ final class D1: Module, DecisionModel {
      /// processor.
      func decisionInputs(
          state: DecisionState?, questions: [DecisionQuestion], images: [UserInput.Image] = [],
@@ -284,7 +298,7 @@ index f3967e2..c181a84 100644
          var branches = zip(questions, aliases).map { D1Prompt.suffixText($0, aliases: $1) }
          if branches.count == 1 {
              prefix += branches[0]
-@@ -336,7 +347,11 @@ final class D1: Module, DecisionModel {
+@@ -353,7 +363,11 @@ final class D1: Module, DecisionModel {
          }
          var inputs = D1Inputs(
              trunk: encode(prefix), branches: branches.map(encode), vision: nil, aliases: aliases)
@@ -297,7 +311,7 @@ index f3967e2..c181a84 100644
              let processing: LFM2VLImageProcessing
              do {
                  processing = try LFM2VLImageProcessing(
-@@ -345,12 +360,28 @@ final class D1: Module, DecisionModel {
+@@ -362,12 +376,28 @@ final class D1: Module, DecisionModel {
                  // The tokenizer lacks an image marker token.
                  throw DecisionError.missingToken(message)
              }
@@ -330,7 +344,7 @@ index f3967e2..c181a84 100644
              var vision = processed.patches
 diff --git a/Libraries/MLXDecisions/Models/D1SetPrompt.swift b/Libraries/MLXDecisions/Models/D1SetPrompt.swift
 new file mode 100644
-index 0000000..f5b116d
+index 0000000000000000000000000000000000000000..f5b116d7a1a9dc79871d9d88b9ceb33853496ab1
 --- /dev/null
 +++ b/Libraries/MLXDecisions/Models/D1SetPrompt.swift
 @@ -0,0 +1,173 @@
@@ -509,7 +523,7 @@ index 0000000..f5b116d
 +}
 diff --git a/Libraries/MLXDecisions/Models/LFM3Decision.swift b/Libraries/MLXDecisions/Models/LFM3Decision.swift
 new file mode 100644
-index 0000000..42039d3
+index 0000000000000000000000000000000000000000..42039d34561aa1724a82ad07d95b75ed019a177d
 --- /dev/null
 +++ b/Libraries/MLXDecisions/Models/LFM3Decision.swift
 @@ -0,0 +1,199 @@
@@ -713,7 +727,7 @@ index 0000000..42039d3
 +    }
 +}
 diff --git a/Libraries/MLXVLM/Models/LFM2VLImageProcessing.swift b/Libraries/MLXVLM/Models/LFM2VLImageProcessing.swift
-index 7b15281..1cee507 100644
+index 4afe7c2032085b08c85d3ffb8a77224bc3eccc25..cb820ddf29da96a72228c75e00d60e97c65bb0b7 100644
 --- a/Libraries/MLXVLM/Models/LFM2VLImageProcessing.swift
 +++ b/Libraries/MLXVLM/Models/LFM2VLImageProcessing.swift
 @@ -390,6 +390,12 @@ package struct LFM2VLImageProcessing: Sendable {
@@ -731,7 +745,7 @@ index 7b15281..1cee507 100644
      func process<Source>(
 diff --git a/Libraries/MLXVLM/Models/LFM3DecisionBackbone.swift b/Libraries/MLXVLM/Models/LFM3DecisionBackbone.swift
 new file mode 100644
-index 0000000..47eac0a
+index 0000000000000000000000000000000000000000..47eac0af5a0a7f48898f573a1e918da242bf9d8b
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/LFM3DecisionBackbone.swift
 @@ -0,0 +1,75 @@
@@ -811,10 +825,10 @@ index 0000000..47eac0a
 +    }
 +}
 diff --git a/Libraries/MLXVLM/Models/LFM3VL.swift b/Libraries/MLXVLM/Models/LFM3VL.swift
-index 1cf2b8c..433c7d8 100644
+index cf9236b69d1f8199a07671c0faeedd43be111d2f..11f94126c5981697f3ec1eb2dfc1184bd017e755 100644
 --- a/Libraries/MLXVLM/Models/LFM3VL.swift
 +++ b/Libraries/MLXVLM/Models/LFM3VL.swift
-@@ -139,6 +139,14 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
+@@ -137,6 +137,14 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
          languageModel.logits(languageModel.model(inputs, cache: cache))
      }
 
@@ -829,7 +843,7 @@ index 1cf2b8c..433c7d8 100644
      func prepare(
          _ input: LMInput, cache: [KVCache], state: LMOutput.State?,
          prefill: PrefillParameters
-@@ -173,14 +181,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
+@@ -171,14 +179,7 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {
                  return
              }
              guard let frames else { throw VLMError.processing("Missing LFM3-VL media grid") }
@@ -847,7 +861,7 @@ index 1cf2b8c..433c7d8 100644
                      "LFM3-VL media token count does not match projected features")
 diff --git a/Tests/MLXLMTests/LFM3DecisionTests.swift b/Tests/MLXLMTests/LFM3DecisionTests.swift
 new file mode 100644
-index 0000000..003c5c3
+index 0000000000000000000000000000000000000000..003c5c39753f955616803c7dfe73250fe8f4c71e
 --- /dev/null
 +++ b/Tests/MLXLMTests/LFM3DecisionTests.swift
 @@ -0,0 +1,260 @@
