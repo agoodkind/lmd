@@ -1,0 +1,227 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 3f3a7e5..4626724 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -1649,7 +1649,7 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
+     }
+
+     public var excludedCheckpointNamespaces: [String] {
+-        Qwen35CheckpointPolicy.excludedTargetNamespaces
++        Qwen35CheckpointPolicy.excludedTargetNamespaces + (expertStreaming?.namespaces ?? [])
+     }
+
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+index 3f65d27..315b60e 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+@@ -294,6 +294,7 @@ struct ExpertProjection {
+ struct ExpertLayout {
+     private enum Target {
+         case qwen4(Qwen4MoEConfiguration)
++        case qwen35(Qwen35Configuration)
+         case mimo(MiMoV2FlashConfiguration)
+     }
+
+@@ -313,6 +314,7 @@ struct ExpertLayout {
+     let namespaces: [String]
+     let reservation: Qwen4ExpertReservation
+     let miMoStorage: MiMoV2Storage?
++    let qwen35Storage: (residentSizes: [Int64], requiresFloat32: Bool)?
+
+     static func multiply(_ lhs: Int, _ rhs: Int) throws -> Int {
+         let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+@@ -356,6 +358,7 @@ struct ExpertLayout {
+         let streaming = Qwen4ExpertStreaming(layout: self)
+         switch target {
+         case .qwen4(let config): return Qwen4MoEModel(config, streaming: streaming)
++        case .qwen35(let config): return Qwen35MoEModel(config, streaming: streaming)
+         case .mimo(let config): return MiMoV2FlashModel(config, streaming: streaming)
+         }
+     }
+@@ -373,6 +376,16 @@ struct ExpertLayout {
+             topK = config.numExpertsPerTok
+             intermediate = config.moeIntermediateSize
+             indices = Array(0 ..< config.numHiddenLayers)
++        case "qwen3_5_moe":
++            let config = try JSONDecoder.json5().decode(Qwen35Configuration.self, from: data)
++            let text = config.textConfig
++            try Self.validateQwen35(text)
++            target = .qwen35(config)
++            hidden = text.hiddenSize
++            experts = text.numExperts
++            topK = text.numExpertsPerTok
++            intermediate = text.moeIntermediateSize
++            indices = Array(0 ..< text.hiddenLayers)
+         case "mimo_v2":
+             let config = try JSONDecoder.json5().decode(MiMoV2FlashConfiguration.self, from: data)
+             try config.validateModelConfiguration()
+@@ -387,12 +400,12 @@ struct ExpertLayout {
+             topK = config.numExpertsPerTok
+             intermediate = config.moeIntermediateSize
+         default:
+-            throw Qwen4ExpertError.invalid("Use Qwen4 MoE or converted MiMo V2 safetensors.")
++            throw Qwen4ExpertError.invalid("Use Qwen4 MoE, Qwen3.5 MoE or converted MiMo V2 safetensors.")
+         }
+         var headers = [String: ExpertTensor.Header]()
+         var tensors = try ExpertTensor.collect(directory: directory, experts: experts) {
+             name, header in
+-            if base.modelType == "mimo_v2" { headers[name] = header }
++            if ["qwen3_5_moe", "mimo_v2"].contains(base.modelType) { headers[name] = header }
+         }
+         if case .mimo(let config) = target {
+             miMoStorage = try MiMoV2Storage(
+@@ -400,6 +413,18 @@ struct ExpertLayout {
+         } else {
+             miMoStorage = nil
+         }
++        let layerPrefix: String
++        if case .qwen35 = target {
++            layerPrefix = "language_model.model.layers"
++            let resident = headers.filter { !$0.key.contains(".mlp.switch_mlp.") }
++            let types = Set(headers.values.map(\.dtype))
++            qwen35Storage = (
++                resident.values.map { $0.dataOffsets[1] - $0.dataOffsets[0] },
++                types.contains("F32") || (types.contains("F16") && types.contains("BF16")))
++        } else {
++            layerPrefix = "model.layers"
++            qwen35Storage = nil
++        }
+         var layers = [Layer]()
+         var namespaces = [String]()
+         var cache = 0
+@@ -407,7 +432,7 @@ struct ExpertLayout {
+         var maximumRead = 0
+         let page = Int(getpagesize())
+         for layer in indices {
+-            let key = "model.layers.\(layer).mlp.switch_mlp"
++            let key = "\(layerPrefix).\(layer).mlp.switch_mlp"
+             namespaces.append(key)
+             let gate = try ExpertProjection(
+                 key + ".gate_proj", input: hidden, output: intermediate, tensors: &tensors,
+@@ -452,4 +477,25 @@ struct ExpertLayout {
+             streamedBytes: Int64(streamed), cacheLimitBytes: Int64(cache),
+             workspaceBytes: Int64(workspace))
+     }
++
++    private static func validateQwen35(_ text: Qwen35TextConfiguration) throws {
++        let dimensions = [
++            text.hiddenSize, text.hiddenLayers, text.vocabularySize, text.attentionHeads, text.kvHeads,
++            text.numExperts, text.numExpertsPerTok, text.moeIntermediateSize, text.sharedExpertIntermediateSize,
++        ]
++        guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }),
++            text.numExpertsPerTok <= text.numExperts,
++            text.attentionHeads.isMultiple(of: text.kvHeads),
++            (text.headDim ?? text.hiddenSize / text.attentionHeads) > 0
++        else { throw Qwen4ExpertError.invalid("Check the Qwen3.5 MoE text and expert dimensions.") }
++        if text.resolvedLayerTypes.contains(HybridAttentionSchedule.linearAttention) {
++            let recurrent = [
++                text.linearNumKeyHeads, text.linearNumValueHeads, text.linearKeyHeadDim,
++                text.linearValueHeadDim, text.linearConvKernelDim,
++            ]
++            guard recurrent.allSatisfy({ $0 > 0 && $0 <= Int32.max }),
++                text.linearNumValueHeads.isMultiple(of: text.linearNumKeyHeads)
++            else { throw Qwen4ExpertError.invalid("Check the Qwen3.5 MoE recurrent dimensions.") }
++        }
++    }
+ }
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+index 372d9f8..49ef1f3 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
+@@ -105,6 +105,16 @@ public final class Qwen4ExpertStreaming: @unchecked Sendable {
+         return try ExpertLayout(directory: directory, data: data).reservation
+     }
+
++    public static func inspectQwen35MoE(directory: URL, metadata: Data) throws
++        -> (reservation: Qwen4ExpertReservation, residentSizes: [Int64], float32: Bool)
++    {
++        let layout = try ExpertLayout(directory: directory, data: metadata)
++        guard let storage = layout.qwen35Storage else {
++            throw Qwen4ExpertError.invalid("Select a converted Qwen3.5 MoE safetensors checkpoint.")
++        }
++        return (layout.reservation, storage.residentSizes, storage.requiresFloat32)
++    }
++
+     init(layout: ExpertLayout) {
+         layers = layout.layers.map(Source.safetensors)
+         // Dense layers do not occupy an expert cache slot.
+diff --git a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+index 5d578e2..379d49a 100644
+--- a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
++++ b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
+@@ -114,6 +114,74 @@ final class Qwen4ExpertStreamingTests: XCTestCase {
+         }
+     }
+
++    func testQwen35MixedSafetensorShardsMatchResidentPrefillAndDecode() async throws {
++        let configuration = Data("""
++            {"model_type":"qwen3_5_moe","hidden_size":32,"num_hidden_layers":2,"vocab_size":64,
++             "num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"intermediate_size":64,
++             "num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":32,
++             "shared_expert_intermediate_size":32,"full_attention_interval":2,
++             "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":3,
++             "linear_key_head_dim":32,"linear_value_head_dim":32,"tie_word_embeddings":false,
++             "quantization":{"group_size":32,"bits":4}}
++            """.utf8)
++        let settings = try JSONDecoder().decode(Qwen35Configuration.self, from: configuration)
++        let checkpoint = withRandomState(MLXRandom.RandomState(seed: 51)) { Qwen35MoEModel(settings) }
++        var arrays = Dictionary(uniqueKeysWithValues: checkpoint.parameters().flattened())
++        let packedLayer = "language_model.model.layers.1.mlp.switch_mlp."
++        for (name, value) in arrays where name.hasPrefix(packedLayer) && name.hasSuffix(".weight") {
++            let (weight, scales, biases) = quantized(value, groupSize: 32, bits: 4)
++            let projection = String(name.dropLast("weight".count))
++            arrays[name] = weight
++            arrays[projection + "scales"] = scales
++            arrays[projection + "biases"] = biases
++        }
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent(UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try configuration.write(to: directory.appendingPathComponent("config.json"))
++        let tensors = arrays.filter { $0.key.contains(".down_proj.weight") || $0.key.hasSuffix(".scales") }
++        let remaining = arrays.filter { tensors[$0.key] == nil }
++        var index = [String: String]()
++        for (shard, weights) in [remaining, tensors].enumerated() {
++            let filename = "model-\(shard + 1).safetensors"
++            try save(arrays: weights, metadata: ["format": "mlx"], url: directory.appendingPathComponent(filename))
++            for key in weights.keys { index[key] = filename }
++        }
++        let indexData = try JSONSerialization.data(withJSONObject: ["weight_map": index])
++        try indexData.write(to: directory.appendingPathComponent("model.safetensors.index.json"))
++
++        func loadQwen(_ streaming: Bool) async throws -> Qwen35MoEModel {
++            var model = ModelConfiguration(directory: directory)
++            model.streamExperts = streaming
++            let context = try await LLMModelFactory.shared._load(
++                configuration: model.resolved(modelDirectory: directory, tokenizerDirectory: directory),
++                tokenizerLoader: Loader())
++            return try XCTUnwrap(context.model as? Qwen35MoEModel)
++        }
++        let reservation = try Qwen4ExpertStreaming.inspectQwen35MoE(directory: directory, metadata: configuration)
++        let routedBytes = arrays.filter { $0.key.contains(".switch_mlp.") }.values.reduce(0) { $0 + Int64($1.nbytes) }
++        XCTAssertEqual(reservation.reservation.streamedBytes, routedBytes)
++        XCTAssertTrue(reservation.float32)
++        let resident = try await loadQwen(false)
++        let streamed = try await loadQwen(true)
++        let reader = try XCTUnwrap(streamed.expertStreaming)
++        XCTAssertEqual(reader.reservation, reservation.reservation)
++        XCTAssertEqual(reader.metrics().bytesRead, 0)
++        XCTAssertFalse(streamed.parameters().flattened().contains { $0.0.contains(".switch_mlp.") })
++        let residentCache = try resident.newCache(parameters: nil)
++        let streamedCache = try streamed.newCache(parameters: nil)
++        for tokens in [[1, 3, 4, 2, 5], [7], [9]] {
++            let ids = MLXArray(tokens, [1, tokens.count])
++            let expected = try resident.checkedForward(ids, cache: residentCache)
++            let actual = try streamed.checkedForward(ids, cache: streamedCache)
++            XCTAssertTrue(allClose(actual, expected, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++            XCTAssertEqual(argMax(actual, axis: -1).asArray(Int32.self), argMax(expected, axis: -1).asArray(Int32.self))
++        }
++        XCTAssertGreaterThan(reader.metrics().bytesRead, 0)
++        XCTAssertLessThanOrEqual(reader.metrics().peakResidentBytes, reservation.reservation.cacheLimitBytes)
++    }
++
+     func testMetalBucketsSeparateResidentBytesFromBytesRead() async throws {
+         let url = try fixture(intermediate: 384)
+         let plan = try Qwen4ExpertStreaming.inspect(directory: url)

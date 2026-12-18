@@ -190,6 +190,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Quantized checkpoint quality comparisons | **WIP** |
 | SSD expert streaming for stacked Qwen4 MoE safetensors | **WIP** |
 | Bounded expert cache for Qwen4 and Qwen3.5 MoE GGUF files and split checkpoints | **WIP** |
+| SSD expert streaming for stacked Qwen3.5 MoE safetensors and indexed shards | **WIP** |
 | Expert read counts, cache hits and evictions | **WIP** |
 | On-demand embedding row loading and caching | **WIP** |
 | Bounded GGUF input embedding caches and temporary decoding memory estimates | **WIP** |
