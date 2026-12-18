@@ -1,0 +1,97 @@
+diff --git a/Tests/MLXLMTests/DeepseekV4Tests.swift b/Tests/MLXLMTests/DeepseekV4Tests.swift
+index a7e336d..7452ccf 100644
+--- a/Tests/MLXLMTests/DeepseekV4Tests.swift
++++ b/Tests/MLXLMTests/DeepseekV4Tests.swift
+@@ -273,6 +273,69 @@ final class DeepseekV4Tests: XCTestCase {
+         }
+     }
+
++    private static func loadExpertContext(from directory: URL, streaming: Bool) async throws
++        -> sending ModelContext
++    {
++        var configuration = ModelConfiguration(directory: directory)
++        configuration.streamExperts = streaming
++        return try await LLMModelFactory.shared._load(
++            configuration: configuration.resolved(
++                modelDirectory: directory, tokenizerDirectory: directory),
++            tokenizerLoader: StreamingTokenizerLoader())
++    }
++
++    private static func generate(
++        _ prompt: [Int], model: any LanguageModel, cache: [KVCache]? = nil,
++        prefill: PrefillParameters = .init(stepSize: 2)
++    ) throws -> [Int] {
++        let iterator = try TokenIterator(
++            input: LMInput(tokens: MLXArray(prompt)), model: model, cache: cache,
++            parameters: GenerateParameters(maxTokens: 2, temperature: 0, prefill: prefill))
++        return Array(iterator)
++    }
++
++    private func assertInterruptedRequestRecovers(
++        directory: URL, resident: DeepseekV4Model
++    ) async throws {
++        let prompt = [0, 2, 1, 3, 4, 6, 5]
++        let expected = try Self.generate(prompt, model: resident)
++        XCTAssertEqual(expected.count, 2)
++        let container = ModelContainer(
++            context: try await Self.loadExpertContext(from: directory, streaming: true))
++
++        let stoppedOffsets = try await Task {
++            try await container.perform { context in
++                let cache = try context.model.newCache(parameters: nil)
++                var prefill = PrefillParameters(stepSize: 2)
++                prefill.progress = { processed, _ in
++                    if processed == 2 { withUnsafeCurrentTask { $0?.cancel() } }
++                }
++                do {
++                    _ = try Self.generate(prompt, model: context.model, cache: cache, prefill: prefill)
++                } catch is CancellationError {
++                    return cache.map(\.offset)
++                }
++                XCTFail("Expected cancellation after the first prefill chunk.")
++                return []
++            }
++        }.value
++        XCTAssertEqual(stoppedOffsets, [2, 2, 2])
++
++        try await container.perform { context in
++            let model = try XCTUnwrap(context.model as? DeepseekV4Model)
++            let storage = try XCTUnwrap(model.expertStreaming)
++            let interrupted = storage.metrics()
++            XCTAssertGreaterThan(interrupted.bytesRead, 0)
++            try model.checkExpertReads()
++            XCTAssertEqual(try Self.generate(prompt, model: model), expected)
++            try model.checkExpertReads()
++            let recovered = storage.metrics()
++            XCTAssertGreaterThan(recovered.cacheHits, interrupted.cacheHits)
++            XCTAssertGreaterThanOrEqual(recovered.evictions - interrupted.evictions, 2)
++            XCTAssertLessThanOrEqual(recovered.peakResidentBytes, storage.reservation.cacheLimitBytes)
++        }
++    }
++
+     func testStreamedMixedExpertsMatchResidentLogitsAndDetectShortReads() async throws {
+         try await Device.withDefaultDevice(.cpu) {
+             let config = try configuration()
+@@ -308,12 +371,7 @@ final class DeepseekV4Tests: XCTestCase {
+             XCTAssertEqual(weightMap["model.layers.1.ffn.switch_mlp.gate_proj.scales"], scalesName)
+
+             func load(streaming: Bool) async throws -> DeepseekV4Model {
+-                var configuration = ModelConfiguration(directory: directory)
+-                configuration.streamExperts = streaming
+-                let context = try await LLMModelFactory.shared._load(
+-                    configuration: configuration.resolved(
+-                        modelDirectory: directory, tokenizerDirectory: directory),
+-                    tokenizerLoader: StreamingTokenizerLoader())
++                let context = try await Self.loadExpertContext(from: directory, streaming: streaming)
+                 return try XCTUnwrap(context.model as? DeepseekV4Model)
+             }
+             let resident = try await load(streaming: false)
+@@ -339,6 +397,8 @@ final class DeepseekV4Tests: XCTestCase {
+             XCTAssertGreaterThan(decode.bytesRead, prefill.bytesRead)
+             XCTAssertLessThanOrEqual(decode.peakResidentBytes, storage.reservation.cacheLimitBytes)
+
++            try await assertInterruptedRequestRecovers(directory: directory, resident: resident)
++
+             let unread = try await load(streaming: true)
+             let handle = try FileHandle(forWritingTo: directory.appendingPathComponent(scalesName))
+             try handle.truncate(atOffset: 0)
