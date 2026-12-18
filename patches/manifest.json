@@ -639,12 +639,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "23721534b61c559bc4bd6da7235d26b17bf27ec1",
+        "expected_tree": "1f4be94ce8f73570a9a12043c35b0b7cddc95097",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "6fb5d2acfd35040bb369ee0e5fb60bd87bfaf9ce",
+      "expected_tree": "86b2f1b7abb943bc66a7f0f39aa136ed76b2b265",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1165,6 +1165,11 @@
           "path": "SwiftLM/0104-test-native-moe-fixture-norm-epsilon.patch",
           "sha256": "aeb1bc17086fb18622eb69cc4338f64a5c2ad50a95dfdf7461b986d0607da5e2",
           "expected_tree": "6fb5d2acfd35040bb369ee0e5fb60bd87bfaf9ce"
+        },
+        {
+          "path": "SwiftLM/0105-test-qwen4-automatic-dflash2-broker.patch",
+          "sha256": "0751c9111462fb39c889822dd9dec6ff5d99eb09de0843127dd929aabc1665ba",
+          "expected_tree": "86b2f1b7abb943bc66a7f0f39aa136ed76b2b265"
         }
       ],
       "profiles": []
