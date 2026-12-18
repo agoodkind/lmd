@@ -92,16 +92,11 @@ SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
 SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 SWIFT_MK_FRESH_CONFIG_KEY += RELEASE_TAG=$(RELEASE_TAG)
 
-# Make does not track CONFIG or the staged binaries as source prerequisites.
-# Ask swift-mk to check the configuration before a smoke run starts a local broker.
-ifneq ($(filter smoke video-smoke,$(MAKECMDGOALS)),)
-ifeq ($(strip $(LMD_BINARY_DIR)$(filter 1,$(LMD_SMOKE_USE_RUNNING_DAEMON))),)
-.PHONY: smoke-inputs
-$(SWIFT_MK_FRESH_RECORD): smoke-inputs
-ifeq ($(wildcard Products/Build/$(CONFIG)/lmd-serve),)
-SWIFT_MK_FRESH_FORCE := 1
-endif
-endif
+# Check the selected configuration even when no source files have changed.
+.PHONY: lmd-build-inputs
+$(SWIFT_MK_FRESH_RECORD): lmd-build-inputs
+ifeq ($(origin SWIFT_BUILD_CMD),file)
+SWIFT_MK_FRESH_PRODUCTS += $(addprefix Products/Build/$(CONFIG)/,lmd lmd-serve lmd-model-host swiftlm/SwiftLM)
 endif
 
 # Disable the SwiftPM compile cache for targets that run Periphery because
