@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "cdc9e1c85e432f6332fd7e075a993646d38b9108",
+        "expected_tree": "83b8621761266ee9c861ef8720bd590de0d01ceb",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "880e6262d07b2d9ead1073cefd8d1ce5df83f513",
+      "expected_tree": "6639a2752d76e9a0b1f98a294a4c4e100b09bc90",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1140,6 +1140,11 @@
           "path": "mlx-swift-lm/0213-load-inkling-modelopt-checkpoint-sidecars.patch",
           "sha256": "8a36099686f3ef1cd54e88b44cffe417e6ecbe47e7b33c040400149022f17e71",
           "expected_tree": "880e6262d07b2d9ead1073cefd8d1ce5df83f513"
+        },
+        {
+          "path": "mlx-swift-lm/0214-test-qwen3-omni-frame-video.patch",
+          "sha256": "6f3f0611b851fd9eb1d704e20377c1dedbda8f27335b0af6bfffc7fc4b664b47",
+          "expected_tree": "6639a2752d76e9a0b1f98a294a4c4e100b09bc90"
         }
       ],
       "profiles": []
