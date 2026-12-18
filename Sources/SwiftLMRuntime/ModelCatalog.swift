@@ -221,29 +221,19 @@ extension ModelCatalog {
   ) -> ModelKind {
     let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager)
     let architectures = config?["architectures"] as? [String] ?? []
-    switch config?["model_type"] as? String {
-    case "d1_omni":
-      return .chat
-    case "colqwen2_5":
-      return .embedding
-    case "qwen2":
-      let codeEmbedding = ModelKind.qwen2CodeEmbedding(
-        architectures: architectures,
-        dimensions: config?["matryoshka_dims"] as? [Int] ?? [],
-        promptNames: config?["prompt_names"] as? [String] ?? [],
-        taskNames: config?["task_names"] as? [String] ?? [])
-      return codeEmbedding ? .embedding : .chat
-    default:
-      break
-    }
-    // Both LFM2 retrieval heads use the bidirectional encoder. The embedding backend checks
-    // which head returns one vector per input. A causal LFM2 must ignore name-based hints.
-    if config?["model_type"] as? String == "lfm2" {
-      return architectures.contains("Lfm2BidirectionalModel") ? .embedding : .chat
-    }
-    if config?["model_type"] as? String == "qwen3_vl" {
-      return ModelKind.qwen3VLEmbedding(directory: modelDir, architectures: architectures)
-        ? .embedding : .chat
+    let modelType = config?["model_type"] as? String
+    let codeEmbedding = ModelKind.qwen2CodeEmbedding(
+      architectures: architectures,
+      dimensions: config?["matryoshka_dims"] as? [Int] ?? [],
+      promptNames: config?["prompt_names"] as? [String] ?? [],
+      taskNames: config?["task_names"] as? [String] ?? [])
+    if let kind = declaredModelKind(
+      modelDir: modelDir,
+      modelType: modelType,
+      architectures: architectures,
+      codeEmbedding: codeEmbedding)
+    {
+      return kind
     }
     // SwiftLM serves reranking through the chat host, including sentence-transformer checkpoints.
     if architectures.contains("ModernBertForSequenceClassification")
@@ -260,7 +250,7 @@ extension ModelCatalog {
     if architectures.contains(where: architectureLooksEmbedding) {
       return .embedding
     }
-    if let mt = config?["model_type"] as? String {
+    if let mt = modelType {
       let types = [
         "bert", "embedding_gemma2", "embedding_gemma2_text", "mistralbidirectional",
         "modernbert", "nomic_bert", "xlm-roberta", "mpnet",

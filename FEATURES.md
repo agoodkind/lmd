@@ -289,6 +289,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | EmbeddingGemma and Gemma 3 variants | Merged |
 | LFM2 embeddings | Merged |
 | ColQwen2.5 text and image embeddings | **WIP** |
+| SigLIP image embeddings and SigLIP2 text and image embeddings | **WIP** |
 | NVIDIA Mistral bidirectional embeddings | Merged |
 | NV-EmbedCode | Merged |
 | ModernBERT | **WIP** |

@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXVLM
 import SwiftLMBackend
 import SwiftLMCore
 
@@ -133,6 +134,7 @@ struct EmbeddingConfigFile: Equatable, Sendable {
     if modelType == "colqwen2_5" { return true }
     if modelType == "qwen2" { return isQwen2CodeEmbedding }
     if modelType == "qwen3_vl" { return supportsMedia }
+    if modelType == "siglip" || modelType == "siglip2" { return supportsMedia }
     if modelType == "lfm2" || architectures.contains("Lfm2BidirectionalModel") {
       return modelType == "lfm2" && architectures == ["Lfm2BidirectionalModel"]
         && lfm2?.mlx?.head == "embedding" && lfm2?.mlx?.pooling == "cls"
@@ -189,7 +191,9 @@ struct EmbeddingConfigFile: Equatable, Sendable {
       architectures: labels,
       autoModel: autoMap?["AutoModel"] as? String,
       lfm2: declaration,
-      supportsMedia: family == "embedding_gemma2" || qwen,
+      supportsMedia: family == "embedding_gemma2" || qwen
+        || ((family == "siglip" || family == "siglip2")
+          && Siglip2ImageEmbedding.supportsCheckpoint(at: URL(fileURLWithPath: modelDir))),
       isQwen2CodeEmbedding: family == "qwen2"
         && ModelKind.qwen2CodeEmbedding(
           architectures: labels,

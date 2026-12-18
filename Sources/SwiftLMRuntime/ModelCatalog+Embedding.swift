@@ -8,11 +8,33 @@
 
 import AppLogger
 import Foundation
+import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ModelCatalog")
 
 extension ModelCatalog {
+  static func declaredModelKind(
+    modelDir: String,
+    modelType: String?,
+    architectures: [String],
+    codeEmbedding: Bool
+  ) -> ModelKind? {
+    switch modelType {
+    case "colqwen2_5": return .embedding
+    case "d1_omni": return .chat
+    case "siglip" where architectures.isEmpty || architectures == ["SiglipModel"]: return .embedding
+    case "siglip2" where architectures == ["Siglip2Model"]: return .embedding
+    case "qwen2": return codeEmbedding ? .embedding : .chat
+    case "lfm2":
+      return architectures.contains("Lfm2BidirectionalModel") ? .embedding : .chat
+    case "qwen3_vl":
+      return ModelKind.qwen3VLEmbedding(directory: modelDir, architectures: architectures)
+        ? .embedding : .chat
+    default: return nil
+    }
+  }
+
   static func embeddingCapabilities(modelDir: String, fileManager: FileManager) -> ModelCapabilities
   {
     let decoder = JSONDecoder()
@@ -22,6 +44,12 @@ extension ModelCatalog {
         return .textOnly
       }
       let model = try decoder.decode(EmbeddingMetadata.self, from: data)
+      if ["siglip", "siglip2"].contains(model.modelType) {
+        let directory = URL(fileURLWithPath: modelDir)
+        return ModelCapabilities(
+          text: Siglip2ImageEmbedding.supportsTextCheckpoint(at: directory),
+          vision: Siglip2ImageEmbedding.supportsCheckpoint(at: directory))
+      }
       guard let file = model.processorFile,
         let contents = fileManager.contents(atPath: "\(modelDir)/\(file)")
       else { return .textOnly }

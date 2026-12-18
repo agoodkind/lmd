@@ -94,7 +94,9 @@ enum EmbeddingMedia {
       EmbeddingGemma2Embedding.Error.placeholderInText, Qwen3VLEmbedding.Error.emptyInput
     {
       throw EmbeddingMediaError.invalidItem
-    } catch EmbeddingGemma2Embedding.Error.unsupportedMedia, Qwen3VLEmbedding.Error.unsupportedMedia
+    } catch EmbeddingGemma2Embedding.Error.unsupportedMedia,
+      Qwen3VLEmbedding.Error.unsupportedMedia,
+      Siglip2ImageEmbedding.Error.unsupportedInput
     {
       throw EmbeddingMediaError.unsupported
     } catch EmbeddingGemma2Embedding.Error.invalidMedia, VLMError.imageProcessingFailure {
