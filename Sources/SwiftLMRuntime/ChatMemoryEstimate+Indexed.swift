@@ -92,7 +92,8 @@ extension ChatMemoryEstimate {
     options: ChatLoadOptions?,
     padding: Int64?,
     media: (any IndexedMedia)? = nil,
-    video: Bool = false
+    video: Bool = false,
+    experts: ExpertStorage? = nil
   ) throws -> ChatMemoryEstimate {
     let step = Int64(options?.prefillSize ?? Limits.defaultPrefill)
     let slots = Int64(options?.parallel ?? 1)
@@ -102,7 +103,7 @@ extension ChatMemoryEstimate {
     guard modelBytes > 0, (padding ?? 0) >= 0, length > 0, step > 0, slots > 0 else {
       throw EstimationError.invalid("Check weight sizes, context and slot counts.")
     }
-    try validateIndexedText(options)
+    try validateIndexedText(options, allowsStreaming: experts != nil)
     let tokens = Int64(length)
     let cache = try model.cacheBytes(tokens, step: step)
     let encoding = try media?.workspace(tokens: tokens, video: video) ?? 0
@@ -122,7 +123,7 @@ extension ChatMemoryEstimate {
     let decode = try sum(buffers.decode, retained)
     let total = try sum(modelBytes, padding ?? 0, buffers.total, retained)
     log.debug("indexed.estimated bytes=\(total, privacy: .public)")
-    return ChatMemoryEstimate(
+    let estimate = ChatMemoryEstimate(
       modelBytes: modelBytes,
       allocatorPaddingBytes: padding,
       outputCastBytes: nil,
@@ -139,9 +140,12 @@ extension ChatMemoryEstimate {
       contextLength: length,
       kvBits: Int(model.bytes * Limits.bitsPerByte),
       isLowerBound: model.uncertain)
+    if let experts { return try estimate.includingExperts(experts) }
+    return estimate
   }
 
-  private static func validateIndexedText(_ options: ChatLoadOptions?) throws {
+  private static func validateIndexedText(_ options: ChatLoadOptions?, allowsStreaming: Bool) throws
+  {
     guard let options else { return }
     guard options.kvFormat == nil, options.kvBits == nil, !options.turboKV,
       options.stateFormat != .bf16, options.recurrentSnapshot != .int8,
@@ -150,7 +154,8 @@ extension ChatMemoryEstimate {
     else {
       throw EstimationError.invalid("Use native indexed caches without prompt snapshots.")
     }
-    guard options.speculation == nil, options.draftModel == nil, !options.streamExperts,
+    guard options.speculation == nil, options.draftModel == nil,
+      !options.streamExperts || allowsStreaming,
       options.cluster == nil, options.prefillBackend == nil || options.prefillBackend == .mlx
     else {
       throw EstimationError.invalid("Use ordinary MLX text decoding with indexed caches.")
