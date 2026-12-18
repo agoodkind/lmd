@@ -1,0 +1,147 @@
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index 183e72d..bc60461 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -25,6 +25,10 @@ import os
+ @testable import SwiftLM
+
+ final class NativeMTPTests: XCTestCase {
++    private static let restartModel = "fixture/native-mtp-target"
++    private static let restartPrefix = 3
++    private static let restartQuota = 8
++
+     private struct Offline: Downloader {
+         func download(
+             id: String, revision: String?, matching patterns: [String], useLatest: Bool,
+@@ -74,8 +78,8 @@ final class NativeMTPTests: XCTestCase {
+         return directory
+     }
+
+-    private func checkpoint(includeHead: Bool, vocabulary: Int = 288) throws -> URL {
+-        let directory = try folder()
++    private func checkpoint(includeHead: Bool, vocabulary: Int = 288, at destination: URL? = nil) throws -> URL {
++        let directory = try destination ?? folder()
+         let tokenizer = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+             .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
+         for name in ["tokenizer.json", "tokenizer_config.json"] {
+@@ -152,6 +156,14 @@ final class NativeMTPTests: XCTestCase {
+             {"messages":[{"role":"user","content":\(content)}],"temperature":\(temperature),
+              "seed":\(seed.map(String.init) ?? "null"),"max_tokens":8}
+             """.utf8)
++        return try await reply(
++            to: body, target: target, config: config, promptCache: promptCache, draft: draft, vision: vision)
++    }
++
++    private func reply(
++        to body: Data, target: ModelContainer, config: ServerConfig, promptCache: PromptCache,
++        draft: DFlashDraftModel? = nil, vision: Qwen35VisionDFlashTarget? = nil
++    ) async throws -> Reply {
+         let request = Request(
+             head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
+             body: .init(buffer: ByteBuffer(bytes: body)))
+@@ -180,12 +192,77 @@ final class NativeMTPTests: XCTestCase {
+
+     func testEmbeddedMTPResumesSeededChatFromDisk() async throws {
+         let directory = try checkpoint(includeHead: true)
++        _ = try await verifyEmbeddedMTPRestart(target: directory, body: restartBody())
++    }
++
++    func testExportNativeMTPRestartBrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_NATIVE_MTP_RESTART_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_NATIVE_MTP_RESTART_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_NATIVE_MTP_RESTART_FIXTURE_DIR to export the checkpoint.") }
++        guard path.hasPrefix("/") else {
++            throw ValidationError("Set LMD_NATIVE_MTP_RESTART_FIXTURE_DIR to a new absolute path.")
++        }
++        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(root.path, 0o700) == 0 else {
++            throw NSError(
++                domain: NSPOSIXErrorDomain, code: Int(errno),
++                userInfo: [NSFilePathErrorKey: root.path])
++        }
++        let directory = root.appendingPathComponent("models").appendingPathComponent(Self.restartModel)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        try await Device.withDefaultDevice(.cpu) {
++            _ = try checkpoint(includeHead: true, at: directory)
++            let body = restartBody()
++            let resumed = try await verifyEmbeddedMTPRestart(target: directory, body: body)
++            try writeRestartRequests(to: root, body: body, resumed: resumed)
++        }
++    }
++
++    private func restartBody() -> Data {
++        Data("""
++            {"model":"\(Self.restartModel)","messages":[{"role":"user","content":"A"}],
++             "temperature":0.8,"seed":97,"max_tokens":8}
++            """.utf8)
++    }
++
++    private func writeRestartRequests(to root: URL, body: Data, resumed: Reply) throws {
++        let load = Data("""
++            {"model":"\(Self.restartModel)","echo_load_config":true,
++             "chat":{"language_only":true,"speculation":"mtp","parallel":1,
++                     "prefill_size":\(Self.restartPrefix),"prompt_cache_disk_mb":\(Self.restartQuota)}}
++            """.utf8)
++        let unload = Data(#"{"model":"\#(Self.restartModel)"}"#.utf8)
++        let prefix = try XCTUnwrap(resumed.usage?.prompt_tokens_details)
++        let expected: JSONValue = .object([
++            "cold_cached_tokens": .int(0),
++            "warm_cached_tokens": .int(prefix.cached_tokens),
++            "warm_state_source": .string(try XCTUnwrap(prefix.state_source)),
++            "content": .string(try XCTUnwrap(resumed.choices.first?.message.content)),
++            "predicted_n": .int(resumed.timings.predicted_n),
++            "draft_n": .int(try XCTUnwrap(resumed.timings.draft_n)),
++            "draft_n_accepted": resumed.timings.draft_n_accepted.map(JSONValue.int) ?? .null,
++        ])
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        for (name, data) in [
++            ("load-request.json", load), ("chat-request.json", body), ("unload-request.json", unload),
++            ("restart-expected.json", try encoder.encode(expected)),
++        ] {
++            try data.write(to: root.appendingPathComponent(name), options: .withoutOverwriting)
++        }
++    }
++
++    private func verifyEmbeddedMTPRestart(target directory: URL, body: Data) async throws -> Reply {
+         let root = try folder()
+-        let server = try MLXServer.parse(["--model", directory.path, "--mtp", "--prefill-size", "3"])
++        let server = try MLXServer.parse([
++            "--model", directory.path, "--no-vision", "--mtp", "--parallel", "1",
++            "--prefill-size", String(Self.restartPrefix), "--prompt-cache-disk-mb", String(Self.restartQuota),
++        ])
+
+         func cache(_ name: String) throws -> PromptCache {
+             PromptCache(disk: try PromptCacheDisk(
+-                model: directory, contextSize: nil, budget: 8 * 1_048_576,
++                model: directory, contextSize: nil, budget: Int64(Self.restartQuota) * 1_048_576,
+                 execution: .init(nativeMTP: 1), root: root.appendingPathComponent(name)))
+         }
+         func complete(_ store: PromptCache) async throws -> Reply {
+@@ -195,7 +272,7 @@ final class NativeMTPTests: XCTestCase {
+                 target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
+             XCTAssertNotNil(head)
+             let config = await server.serverConfig(loadedAsVision: false, mtpDrafter: head)
+-            return try await chat(target: target, config: config, promptCache: store, temperature: 0.8, seed: 97)
++            return try await reply(to: body, target: target, config: config, promptCache: store)
+         }
+
+         do {
+@@ -209,7 +286,7 @@ final class NativeMTPTests: XCTestCase {
+         let restarted = try cache("restart")
+         let resumed = try await complete(restarted)
+         XCTAssertEqual(cold.usage?.prompt_tokens_details.cached_tokens, 0)
+-        XCTAssertEqual(resumed.usage?.prompt_tokens_details.cached_tokens, 3)
++        XCTAssertEqual(resumed.usage?.prompt_tokens_details.cached_tokens, Self.restartPrefix)
+         XCTAssertEqual(resumed.usage?.prompt_tokens_details.state_source, "disk")
+         XCTAssertEqual(resumed.choices.first?.message.content, cold.choices.first?.message.content)
+         XCTAssertEqual(resumed.choices.first?.message.content, "AAAAAAAA")
+@@ -220,6 +297,7 @@ final class NativeMTPTests: XCTestCase {
+         let report = try await restarted.report()
+         XCTAssertEqual(report.diskHits, 1)
+         XCTAssertEqual(report.entries, 0)
++        return resumed
+     }
+
+     func testQwenTextAndVisionChooseCompatibleDrafters() async throws {

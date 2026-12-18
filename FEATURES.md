@@ -158,6 +158,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | TurboQuant at 2, 2.5, 3, 3.5, 4, 6 and 8 bits with `--turbo-kv-bits` | **WIP** |
 | FP32 and BF16 active recurrent state | **WIP** |
 | Exact and INT8 recurrent disk snapshots for Qwen3.5 and Qwen4 MoE | **WIP** |
+| Disk prompt-prefix snapshots for serial Qwen3.5 full-attention text with an embedded MTP head | **WIP** |
 | Compressed snapshot persistence and restoration | **WIP** |
 
 ## 6. Model formats and quantization

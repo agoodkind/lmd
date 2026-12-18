@@ -15,6 +15,42 @@ import SwiftLMCore
 private let log = AppLogger.logger(category: "MTPMemoryEstimate")
 
 extension ChatMemoryEstimate {
+  public static func supportsNativeMTPSnapshots(for target: ModelDescriptor) throws -> Bool {
+    try Task.checkCancellation()
+    let directory = URL(fileURLWithPath: target.path, isDirectory: true)
+    guard directory.pathExtension.lowercased() != "gguf" else { return false }
+    let data = try configuration(target)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let metadata = try decoder.decode(MTPSelection.Metadata.self, from: data)
+    guard
+      metadata.modelType == "qwen3_5"
+        || (metadata.modelType == "qwen3_5_text" && metadata.textConfig == nil)
+    else { return false }
+    let text = try MTPSelection.qwenText(data, metadata: metadata)
+    guard text.mtpNumHiddenLayers == 1, !text.resolvedLayerTypes.isEmpty,
+      text.resolvedLayerTypes.allSatisfy({ $0 == "full_attention" }),
+      hasLocalMTPTokenizer(in: directory)
+    else { return false }
+    let sizes = try safetensorSizes(in: directory)
+    return ["mtp.", "language_model.mtp."].contains { prefix in
+      let layer = prefix + "layers.0."
+      return (sizes[prefix + "fc.weight"] ?? 0) > 0
+        && sizes.contains { $0.key.hasPrefix(layer) && $0.value > 0 }
+    }
+  }
+
+  private static func hasLocalMTPTokenizer(in directory: URL) -> Bool {
+    let files = FileManager.default
+    let tokenizer = "tokenizer.json"
+    let selected =
+      files.fileExists(atPath: directory.appendingPathComponent(tokenizer).path)
+      ? directory : directory.appendingPathComponent("tokenizer-compat")
+    return [tokenizer, "tokenizer_config.json"].allSatisfy { name in
+      files.isReadableFile(atPath: selected.appendingPathComponent(name).path)
+    }
+  }
+
   static func estimate(
     metadata: Data,
     modelBytes: Int64,
@@ -161,7 +197,7 @@ extension ChatMemoryEstimate {
       return try qwen(target: target, descriptor: descriptor, draft: draft, drafter: drafter)
     }
 
-    private func qwenText(_ data: Data, metadata: Metadata) throws -> Qwen35TextConfiguration {
+    static func qwenText(_ data: Data, metadata: Metadata) throws -> Qwen35TextConfiguration {
       let decoder = JSONDecoder()
       if metadata.textConfig != nil {
         return try decoder.decode(TextEnvelope<Qwen35TextConfiguration>.self, from: data).text
@@ -172,10 +208,10 @@ extension ChatMemoryEstimate {
     private func qwen(target: Data, descriptor: Metadata, draft: Data?, drafter: Metadata?)
       throws -> ChatMemoryEstimate
     {
-      let targetText = try qwenText(target, metadata: descriptor)
+      let targetText = try Self.qwenText(target, metadata: descriptor)
       let prediction: Qwen35TextConfiguration
       if let draft, let drafter {
-        prediction = try qwenText(draft, metadata: drafter)
+        prediction = try Self.qwenText(draft, metadata: drafter)
       } else {
         guard targetText.mtpNumHiddenLayers > 0 else {
           throw EstimationError.invalid("Choose a Qwen checkpoint with a prediction head.")

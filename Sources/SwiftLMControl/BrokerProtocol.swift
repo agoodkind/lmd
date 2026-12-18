@@ -290,18 +290,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
       throw BrokerError(kind: .invalidRequest, message: "standard speculation needs draft_model")
     }
     let bytesPerMiB = 1_048_576
-    if let quota = options.promptCacheDiskMB {
-      guard quota >= 0, quota <= Int.max / bytesPerMiB else {
-        throw BrokerError(kind: .invalidRequest, message: "prompt_cache_disk_mb is out of range")
-      }
-      if quota > 0, options.speculation != .dflash2, options.prefillBackend != .specPrefill,
-        options.draftModel != nil || options.speculation != nil
-      {
-        throw BrokerError(
-          kind: .invalidRequest,
-          message: "Disable disk caching for DFlash, MTP or standard speculation.")
-      }
-    }
+    try validatePromptCacheQuota(options, for: target, maximumMiB: Int.max / bytesPerMiB)
     if let memoryLimitMB = options.memoryLimitMB,
       memoryLimitMB < 1 || memoryLimitMB > Int.max / bytesPerMiB
     {
