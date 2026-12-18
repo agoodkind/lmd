@@ -236,7 +236,7 @@ extension ChatMemoryEstimate {
       layout.configure(options)
       let serialBlock = isSerialDFlashTarget ? dflash?.blockSize : nil
       let rotating = bounded && !hasIndexer && layout.kvFormat == nil
-      let rows = try targetRows(
+      let rows = try layout.rows(
         tokens: tokens, bits: bits, rotating: rotating, step: step, dflashBlock: serialBlock)
       let pair = try keyValuePair(bytes: bytes, bits: bits, format: layout.kvFormat)
       let cache = try layout.cacheBytes(
@@ -464,5 +464,22 @@ extension ChatMemoryEstimate {
       let decode = try product(blockSize - 1, vocabSize, Limits.floatBytes)
       return Costs(cache: cache, prefill: prefill, decode: decode)
     }
+  }
+}
+
+// MARK: - ChatMemoryEstimate.Layout
+
+extension ChatMemoryEstimate.Layout {
+  func rows(tokens: Int64, bits: Int, rotating: Bool, step: Int64, dflashBlock: Int64?) throws
+    -> Int64
+  {
+    if kvFormat == .int8 {
+      // KVCacheSimple rounds both INT8 codes and scales to whole pages.
+      let pageSize = ChatMemoryEstimate.Limits.cacheStep
+      let pages = try ChatMemoryEstimate.sum(tokens, pageSize - 1) / pageSize
+      return try ChatMemoryEstimate.product(pages, pageSize)
+    }
+    return try ChatMemoryEstimate.targetRows(
+      tokens: tokens, bits: bits, rotating: rotating, step: step, dflashBlock: dflashBlock)
   }
 }
