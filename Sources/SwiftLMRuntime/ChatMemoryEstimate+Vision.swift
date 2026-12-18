@@ -9,6 +9,7 @@
 import AppLogger
 import Foundation
 import MLXLLM
+import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "VisionMemoryEstimate")
@@ -102,6 +103,10 @@ extension ChatMemoryEstimate {
   private static func estimateSpecialVision(
     model: ModelDescriptor, config: ModelLoadConfig, metadata: Data
   ) throws -> Self? {
+    let family = try JSONDecoder().decode(VisionFamily.self, from: metadata).modelType
+    if let family, InklingModelAdmission.modelTypes.contains(family) {
+      return try estimateInkling(model: model, config: config, metadata: metadata)
+    }
     if try isUnlimitedOCR(metadata) {
       return try estimateUnlimitedOCR(model: model, config: config)
     }
@@ -126,6 +131,12 @@ extension ChatMemoryEstimate {
     default:
       return nil
     }
+  }
+
+  private struct VisionFamily: Decodable {
+    let modelType: String?
+
+    enum CodingKeys: String, CodingKey { case modelType = "model_type" }
   }
 
   private static func miniMaxStorage(

@@ -144,4 +144,82 @@ final class SafetensorMemoryTests: XCTestCase {
       expect(try ChatMemoryEstimate.safetensorSizes(in: path)).to(throwError())
     }
   }
+
+  func testInklingAdmissionChargesBothAttentionGeometriesAndFourConvolutions() throws {
+    let path = try directory()
+    let model = ModelDescriptor(id: "inkling", displayName: "Inkling", path: path.path)
+    try write(
+      """
+      {"model.llm.embed.weight":{"dtype":"F32","data_offsets":[0,4]},
+       "model.visual.layers.linear_0.weight":{"dtype":"F32","data_offsets":[4,8]},
+       "model.audio.encoder.weight":{"dtype":"F32","data_offsets":[8,12]}}
+      """,
+      bytes: 12,
+      to: path.appendingPathComponent("model.safetensors"))
+    func estimate(_ source: String, context: Int = 16) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimateMLX(
+        model: model,
+        config: ModelLoadConfig(contextLength: context),
+        metadata: Data(source.utf8),
+        draftMetadata: nil)
+    }
+    let result = try estimate(inklingMetadata)
+    let attention: Int64 = 256 * (2 + 4) * 2 * 4
+    let convolution: Int64 = ((2 + 4) + (4 + 4)) * 2 * 2 * 4
+    expect(result.cacheBytes) == attention + convolution
+    expect(result.modelBytes) == 12
+    expect(result.contextLength) == 16
+    expect(result.prefillBytes) > result.decodeBytes
+    expect(try estimate(self.inklingMetadata, context: 33)).to(throwError())
+    expect(try estimate(self.packedInklingMetadata)).to(throwError())
+  }
+
+  func testInklingCatalogRequiresBothMediaTokensAndUnquantizedConfiguration() throws {
+    let path = try directory()
+    let config = path.appendingPathComponent("config.json")
+    try Data(inklingMetadata.utf8).write(to: config)
+    let processor = """
+      {"processor_class":"InklingProcessor","image_token":"<image>","audio_token":"<audio>",
+       "image_processor":{"image_mean":[0.25,0.5,0.75],"image_std":[0.25,0.25,0.5]},
+       "feature_extractor":{"feature_size":3,"sampling_rate":16000}}
+      """
+    try Data(processor.utf8).write(to: path.appendingPathComponent("processor_config.json"))
+    let tokenizer = path.appendingPathComponent("tokenizer.json")
+    func capabilities() -> ModelCapabilities {
+      ModelCatalog.inferModelCapabilities(modelDir: path.path, kind: .chat, fileManager: .default)
+    }
+    try Data(#"{"added_tokens":[{"id":8,"content":"<image>","special":true}]}"#.utf8)
+      .write(to: tokenizer)
+    expect(capabilities()) == .textOnly
+    try Data(
+      """
+      {"added_tokens":[{"id":8,"content":"<image>","special":true},
+       {"id":9,"content":"<audio>","special":true}]}
+      """.utf8
+    ).write(to: tokenizer)
+    expect(capabilities()) == ModelCapabilities(vision: true, audio: true)
+    try Data(packedInklingMetadata.utf8).write(to: config)
+    expect(capabilities()) == .textOnly
+  }
+
+  private let inklingMetadata = """
+    {"model_type":"inkling_mm_model","architectures":["InklingForConditionalGeneration"],
+     "image_token_id":8,"audio_token_id":9,"text_config":{"hidden_size":4,"vocab_size":12,"num_hidden_layers":2,
+     "layer_types":["full_attention","hybrid_sliding"],"mlp_layer_types":["dense","dense"],
+     "max_position_embeddings":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":2,
+     "swa_num_attention_heads":2,"swa_num_key_value_heads":2,"swa_head_dim":2,
+     "d_rel":2,"rel_extent":3,"sliding_window_size":3,"sconv_kernel_size":3,
+     "dense_intermediate_size":6,"log_scaling_alpha":0.2,
+     "rms_norm_eps":0.000001,"use_embed_norm":true,"tie_word_embeddings":false,
+     "logits_mup_width_multiplier":1.25},
+     "vision_config":{"patch_size":2,"temporal_patch_size":2,"num_channels":3,"n_layers":2},
+     "audio_config":{"n_mel_bins":3,"mel_vocab_size":16}}
+    """
+
+  private var packedInklingMetadata: String {
+    inklingMetadata.replacingOccurrences(
+      of: #""audio_config":"#,
+      with:
+        #""quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"},"audio_config":"#)
+  }
 }

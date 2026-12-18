@@ -124,11 +124,12 @@ extension ModelCatalog {
     return ModelCapabilities(vision: true, audio: config.hasAudio)
   }
 
-  static let imageFamilies: Set<String> = VisionMetadata.families.union([
-    "d1_omni", "glm4v", "glm4v_moe", "glm5_next", "glm_ocr", "dots_ocr",
-    "deepseekocr", "deepseekocr_2", "deepseek_vl_v2", "minimax_m3_vl", "unlimited_ocr",
-    "kimi_k3", "kimi_k31",
-  ])
+  static let imageFamilies: Set<String> = VisionMetadata.families.union(
+    InklingModelAdmission.modelTypes.union([
+      "d1_omni", "glm4v", "glm4v_moe", "glm5_next", "glm_ocr", "dots_ocr",
+      "deepseekocr", "deepseekocr_2", "deepseek_vl_v2", "minimax_m3_vl", "unlimited_ocr",
+      "kimi_k3", "kimi_k31",
+    ]))
 
   static func imageCapabilities(
     family: String, model: Data, modelDir: String, fileManager: FileManager
@@ -136,6 +137,9 @@ extension ModelCatalog {
     if family == "d1_omni" { return try d1OmniCapabilities(model: model) }
     // MLXVLM prefers the preprocessor file even when both files declare a processor.
     let directory = URL(fileURLWithPath: modelDir)
+    if InklingModelAdmission.modelTypes.contains(family) {
+      return try inklingCapabilities(model: model, directory: directory, files: fileManager)
+    }
     let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
     switch family {
     case "kimi_k3", "kimi_k31": return .textOnly
@@ -175,6 +179,18 @@ extension ModelCatalog {
     }
     return try legacyImageCapabilities(
       family: family, model: model, processor: selected, files: fileManager)
+  }
+
+  private static func inklingCapabilities(
+    model: Data, directory: URL, files: FileManager
+  ) throws -> ModelCapabilities {
+    let processor = try Data(contentsOf: directory.appendingPathComponent("processor_config.json"))
+    let profile = try InklingModelAdmission.mediaProfile(
+      configuration: model, processor: processor)
+    guard
+      try imageMarkersMatch(profile.markers, directory: directory, files: files, requireAll: true)
+    else { return .textOnly }
+    return ModelCapabilities(vision: true, audio: true)
   }
 
   private static func legacyImageCapabilities(
