@@ -1,0 +1,39 @@
+diff --git a/Tests/MLXLMTests/InklingReviewFactoryTests.swift b/Tests/MLXLMTests/InklingReviewFactoryTests.swift
+--- a/Tests/MLXLMTests/InklingReviewFactoryTests.swift
++++ b/Tests/MLXLMTests/InklingReviewFactoryTests.swift
+@@ -137,9 +137,16 @@
+             }
+             """
+         try Data(tokenizer.utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
+-        let template = """
+-            {% for message in messages %}{% for part in message['content'] %}+            {% if part['type'] == 'image' %}<|unused_200054|>+            {% elif part['type'] == 'audio' %}<|unused_200053|>+            {% else %}{{ part['text'] }}{% endif %}{% endfor %}{% endfor %}
+-            """
++        let template = [
++            "{% for message in messages %}",
++            "{% for part in message['content'] %}",
++            "{% if part['type'] == 'image' %}<|unused_200054|>",
++            "{% elif part['type'] == 'audio' %}<|unused_200053|>",
++            "{% elif part['type'] == 'text' %}{{ part['text'] }}",
++            "{% endif %}",
++            "{% endfor %}",
++            "{% endfor %}",
++        ].joined()
+         let tokenizerConfig: [String: String] = [
+             "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<eos>",
+             "unk_token": "<unk>", "chat_template": template,
+@@ -153,6 +160,7 @@
+         let directory = try fixture()
+         let factory = VLMModelFactory.inklingReview()
+         let context = try await factory.load(from: directory, using: #huggingFaceTokenizerLoader())
++        XCTAssertEqual(context.tokenizer.encode(text: "ab", addSpecialTokens: false), [1, 2])
+         let sharedAdmission = await VLMModelFactory.shared.typeRegistry.contains(
+             "inkling_mm_model", configuration: Data(modelJSON.utf8))
+         XCTAssertFalse(sharedAdmission)
+@@ -185,6 +193,7 @@
+             XCTAssertEqual(cache.map(\.offset), [expected.count + 1])
+             let combined = try await context.processor.prepare(
+                 input: UserInput(prompt: "ab", images: images, audios: audio))
++            XCTAssertEqual(combined.text.tokens.asArray(Int.self), expected + [2])
+             let cold = try context.model.prepare(
+                 combined, cache: context.model.newCache(parameters: nil), state: nil,
+                 prefill: .init())
