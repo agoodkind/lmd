@@ -1,0 +1,21 @@
+diff --git a/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift b/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
+--- a/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
++++ b/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
+@@ -264,6 +264,7 @@
+                 weights[canonical] = value
+             }
+         }
++        _ = try model.prepareCheckpoint(.init(weights: weights))
+         try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+     }
+
+@@ -275,7 +276,8 @@
+         } else if name.hasPrefix(encoder) {
+             weights["model.qwen2_model.model.model." + name.dropFirst(encoder.count)] = value
+         } else if name.hasPrefix("sam_model.") || name.hasPrefix("projector.") {
+-            weights["model." + name] = value.ndim == 4 ? value.transposed(0, 3, 1, 2) : value
++            let convolution = name.hasPrefix("sam_model.") && name.hasSuffix(".weight") && value.ndim == 4
++            weights["model." + name] = convolution ? value.transposed(0, 3, 1, 2) : value
+         } else {
+             let raw = String(name.dropFirst("language_model.".count))
+             if let span = raw.range(of: ".switch_mlp.") {

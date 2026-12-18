@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "b3e7f4ba4f4a079cf24e1ec0b26bedde8ce5a498",
+        "expected_tree": "e05ae375ba505c9690bc870bd2a261c6b2d86f15",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "55e4fd4c22bb05b7d96e8b839bbd9f19a5d562de",
+      "expected_tree": "fbc4172ceb26519f93c8ee5e69ad39bb28626e8f",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -745,6 +745,76 @@
           "path": "mlx-swift-lm/0134-deepseek-ocr-local-crops.patch",
           "sha256": "05fb98c731a9f4bf191395df3b66e8332c0160538665a044acf089e0c5c47bb4",
           "expected_tree": "55e4fd4c22bb05b7d96e8b839bbd9f19a5d562de"
+        },
+        {
+          "path": "mlx-swift-lm/0135-deepseek-ocr2-global-encoder.patch",
+          "sha256": "11583cc84417c32e2beb5f225f00b24db307cdf2c28c70f35dcd8f73fa3f72f5",
+          "expected_tree": "d4a4128dec2f135aa8c2cca5a84f852f6d5cf106"
+        },
+        {
+          "path": "mlx-swift-lm/0136-deepseek-ocr2-global-factory.patch",
+          "sha256": "c4b20709b82ead1d735f130fd101232aed6aa52a4b7ebf232ae9b5e5dc93c889",
+          "expected_tree": "b5a750f2b9723483c5158bef7672e4a55d8bb19b"
+        },
+        {
+          "path": "mlx-swift-lm/0137-deepseek-ocr2-local-crops.patch",
+          "sha256": "8b7ca354e0d8ddc5d165e90d03e969386c904ef810b758550ef4a5fabaec91fd",
+          "expected_tree": "cd1adaa9d8c3f20d6be2ceeeec67576a391e2cbe"
+        },
+        {
+          "path": "mlx-swift-lm/0138-deepseek-ocr2-admission-metadata.patch",
+          "sha256": "5170356ef3facdf9fe029611b56efe9f13ec5fa4d6909b399080a02051477f9a",
+          "expected_tree": "f776323ea1e062e0f206d7da59d9e9b00a27bec3"
+        },
+        {
+          "path": "mlx-swift-lm/0139-deepseek-ocr2-broker-fixture.patch",
+          "sha256": "c4e7f63866266d5fda66dacd3c48d7f298408e7532618c04a764bfe6ab027557",
+          "expected_tree": "e192219720b44d9089da6dadcce88b87493b1148"
+        },
+        {
+          "path": "mlx-swift-lm/0140-deepseek-ocr2-initializer.patch",
+          "sha256": "3f8c68f7b317044c0e1d899ff2c75348187f8839319407d6de641b3a2b6a93cf",
+          "expected_tree": "2cdb6c84366726da2070ef53708dcd473a41fd82"
+        },
+        {
+          "path": "mlx-swift-lm/0141-deepseek-ocr2-fixture-try.patch",
+          "sha256": "f854a7053a9b047a85c527c3fc38a089ce8b84bd5126d53928535184beae15fe",
+          "expected_tree": "ef847b2d6b3c92e350120f5456341950492e4e77"
+        },
+        {
+          "path": "mlx-swift-lm/0142-deepseek-ocr2-fixture-sam-layout.patch",
+          "sha256": "f4e20b5e16cc097e8fce73f55730de66191152d238869ad0395be509422db9df",
+          "expected_tree": "82773a42ea75475334b1941f3c4f3ccb55a593f5"
+        },
+        {
+          "path": "mlx-swift-lm/0143-deepseek-ocr-reference-window-contract.patch",
+          "sha256": "0fbb30519959a89023ff2736d9f553020e67424a4fb1f27ab3f0e92ed46c76da",
+          "expected_tree": "e230c600a0281bd9fec81f0768a334a059ef8dfc"
+        },
+        {
+          "path": "mlx-swift-lm/0144-bind-ocr-reference-cache-before-prefill.patch",
+          "sha256": "9ab360c4decb2a9409989605acb2b86875c9ebe881054834774adadd8d8f4942",
+          "expected_tree": "08049781d85cf8b4fc3fc5070d8c3fdceb6ec324"
+        },
+        {
+          "path": "mlx-swift-lm/0145-unlimited-ocr-base-candidate.patch",
+          "sha256": "2b1ee7fc80bc6e740b956d64ba30193dd2e54054c2919134b73b31d5d6dcd8fd",
+          "expected_tree": "7ffa6787058b105f283d3c84d19f45e321f78ecf"
+        },
+        {
+          "path": "mlx-swift-lm/0146-expose-reference-sliding-cache-window.patch",
+          "sha256": "43c38ab4afd43c694e0f93ab5df3095dbcddf08b9d53cc05c905eeda146691c6",
+          "expected_tree": "a1d0e81245fc4a3b62057110205e5555176f8186"
+        },
+        {
+          "path": "mlx-swift-lm/0147-route-unlimited-ocr-base.patch",
+          "sha256": "4495d9a6b2b857f1568905f96a0ce313fd8ed72b25de965d57a5e045d8963238",
+          "expected_tree": "1f059353afc6a03d031d393a910301741b5ae0f9"
+        },
+        {
+          "path": "mlx-swift-lm/0148-unlimited-ocr-one-page-crops.patch",
+          "sha256": "da7c74240ed5612cef2ac1f7098ef75dd52e7024f36e1a7abc92bff131e08900",
+          "expected_tree": "fbc4172ceb26519f93c8ee5e69ad39bb28626e8f"
         }
       ],
       "profiles": []

@@ -1,0 +1,11 @@
+diff --git a/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift b/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
+--- a/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
++++ b/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
+@@ -69,6 +69,6 @@
+     func testRejectsConflictingRawAndConvertedQueries() throws {
+         let config = try configuration(metadata)
+-        Device.withDefaultDevice(.cpu) {
++        try Device.withDefaultDevice(.cpu) {
+             let model = DeepseekOCR2(config)
+             let query = MLXArray.zeros([config.gridSide * config.gridSide, config.width])
+             let checkpoint = ModelCheckpoint(weights: [
