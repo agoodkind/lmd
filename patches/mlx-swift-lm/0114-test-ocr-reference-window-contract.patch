@@ -1,0 +1,184 @@
+diff --git a/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift b/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
+--- a/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
++++ b/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
+@@ -30,7 +30,20 @@ package struct DeepseekOCRTextConfiguration: Decodable, Sendable {
+         case normalized = "norm_topk_prob"
+         case rank = "kv_lora_rank", traditional = "rope_traditional"
++        case slidingWindow = "sliding_window"
++        case slidingWindowSize = "sliding_window_size"
++    }
++
++    package static func validateFullAttention(_ decoder: Decoder) throws {
++        let fields = try decoder.container(keyedBy: Key.self)
++        guard try fields.decodeIfPresent(Int.self, forKey: .slidingWindow) == nil,
++            try fields.decodeIfPresent(Int.self, forKey: .slidingWindowSize) == nil
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Use a full-attention DeepSeek-OCR checkpoint.")
++        }
+     }
+
+     package init(from decoder: Decoder) throws {
++        try Self.validateFullAttention(decoder)
+         let c = try decoder.container(keyedBy: Key.self)
+         let t = try DeepseekV2Configuration(from: decoder)
+diff --git a/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift b/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift
+--- a/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift
++++ b/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift
+@@ -82,4 +82,5 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
+
+     public init(from decoder: Decoder) throws {
++        try DeepseekOCRTextConfiguration.validateFullAttention(decoder)
+         let root = try Metadata(from: decoder)
+         let vision = root.vision_config
+diff --git a/Libraries/MLXVLM/Models/DeepseekOCR2Vision.swift b/Libraries/MLXVLM/Models/DeepseekOCR2Vision.swift
+--- a/Libraries/MLXVLM/Models/DeepseekOCR2Vision.swift
++++ b/Libraries/MLXVLM/Models/DeepseekOCR2Vision.swift
+@@ -87,4 +87,5 @@ struct DeepseekOCR2VisionConfiguration: Decodable, Sendable {
+     init(from decoder: any Decoder) throws {
+         let metadata = try Metadata(from: decoder)
++        try DeepseekOCRTextConfiguration.validateFullAttention(decoder)
+         let vision = metadata.vision_config
+         let projector = metadata.projector_config
+diff --git a/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift b/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
+--- a/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
++++ b/Tests/MLXLMTests/DeepseekOCR2VisionTests.swift
+@@ -35,4 +35,23 @@ final class DeepseekOCR2VisionTests: XCTestCase {
+     }
+
++    func testFactoryRejectsUnlimitedOCRWindowInDeepSeekOCR2Metadata() async throws {
++        for (field, replacement) in [
++            (
++                #""model_type":"deepseek_vl_v2""#,
++                #""model_type":"deepseek_vl_v2","sliding_window":128"#
++            ),
++            (#""language_config":{"#, #""language_config":{"sliding_window_size":128,"#),
++        ] {
++            let data = Data(metadata.replacingOccurrences(of: field, with: replacement).utf8)
++            do {
++                _ = try await VLMTypeRegistry.shared.createModel(
++                    configuration: data, modelType: "deepseek_vl_v2")
++                XCTFail("The factory ignored the checkpoint's sliding window.")
++            } catch ModelFactoryError.invalidConfiguration(let reason) {
++                XCTAssertEqual(reason, "Use a full-attention DeepSeek-OCR checkpoint.")
++            }
++        }
++    }
++
+     func testRejectsV1ArchitectureAndIncompatibleQueryDimensions() throws {
+         for input in [
+diff --git a/Tests/MLXLMTests/DeepseekOCRTests.swift b/Tests/MLXLMTests/DeepseekOCRTests.swift
+--- a/Tests/MLXLMTests/DeepseekOCRTests.swift
++++ b/Tests/MLXLMTests/DeepseekOCRTests.swift
+@@ -9,7 +9,7 @@ import CoreImage
+ import Foundation
+ import MLX
+-import MLXLMCommon
+ import XCTest
+
++@testable import MLXLMCommon
+ @testable import MLXVLM
+
+@@ -72,4 +72,81 @@ final class DeepseekOCRTests: XCTestCase {
+     }
+
++    private final class FullHistoryReferenceCache: KVCacheSimple {
++        private let prefix: Int
++        private let window: Int
++
++        init(prefix: Int, window: Int) {
++            self.prefix = prefix
++            self.window = window
++            super.init()
++        }
++
++        override func makeMask(
++            n: Int, windowSize: Int?, returnArray: Bool
++        ) -> MLXFast.ScaledDotProductAttentionMaskMode {
++            let rows = (offset ..< (offset + n)).flatMap { query in
++                (0 ..< (offset + n)).map { key in
++                    key <= query && (key < prefix || key > query - window)
++                }
++            }
++            return .array(MLXArray(rows, [n, offset + n]))
++        }
++    }
++
++    func testOCRDecoderRetainsImagePromptAndSlidesGeneratedTokens() async throws {
++        try await Device.withDefaultDevice(.cpu) {
++            let settings = try JSONDecoder().decode(
++                DeepseekOCRProcessorConfiguration.self, from: Data(processor.utf8))
++            let processor = DeepseekOCRProcessor(settings, tokenizer: Tokens())
++            let input = try await processor.prepare(
++                input: UserInput(prompt: "Read.", images: [page()]))
++            let network = try model()
++            let prefix = input.text.tokens.size
++            let window = 4
++            let capacity = prefix + window
++            let bounded = network.kvHeads.map { _ in
++                RotatingKVCache(maxSize: capacity, keep: prefix)
++            }
++            let reference = network.kvHeads.map { _ in
++                FullHistoryReferenceCache(prefix: prefix, window: window)
++            }
++            let parameters = PrefillParameters(stepSize: 4)
++            let current = try network.prepare(
++                input, cache: bounded, state: nil, prefill: parameters)
++            let dense = try network.prepare(
++                input, cache: reference, state: nil, prefill: parameters)
++            guard case .logits(let actual) = current, case .logits(let expected) = dense else {
++                return XCTFail("Expected image prefill logits.")
++            }
++            XCTAssertTrue(
++                allClose(actual.logits, expected.logits, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++
++            let generated = [11, 19, 31, 28, 6, 17, 5, 29, 9]
++            for (index, token) in generated.enumerated() {
++                let ids = MLXArray([token], [1, 1])
++                let logits = network(ids, cache: bounded)
++                let expected = network(ids, cache: reference)
++                XCTAssertTrue(allClose(logits, expected, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++                XCTAssertEqual(bounded.map(\.offset), [prefix + index + 1, prefix + index + 1])
++            }
++
++            let end = prefix + generated.count
++            for (cache, expected) in zip(bounded, reference) {
++                XCTAssertEqual(cache.evictedTokenCount, generated.count - window)
++                let rows = try XCTUnwrap(cache.logicalView(tail: capacity))
++                for (actual, allRows) in zip([rows.0, rows.1], expected.state) {
++                    let retained = concatenated(
++                        [
++                            allRows[.ellipsis, ..<prefix, 0...],
++                            allRows[.ellipsis, (end - window) ..< end, 0...],
++                        ], axis: 2)
++                    XCTAssertEqual(actual.dim(2), capacity)
++                    XCTAssertTrue(
++                        allClose(actual, retained, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++                }
++            }
++        }
++    }
++
+     func testFactoryLoadsOnePageAndPlacesRowBoundariesBeforeText() async throws {
+         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+@@ -197,4 +274,20 @@ final class DeepseekOCRTests: XCTestCase {
+     }
+
++    func testFactoryRejectsUnlimitedOCRWindowInDeepSeekOCRMetadata() async throws {
++        for (field, replacement) in [
++            (#""model_type":"deepseekocr""#, #""model_type":"deepseekocr","sliding_window":128"#),
++            (#""language_config":{"#, #""language_config":{"sliding_window_size":128,"#),
++        ] {
++            let data = Data(configuration.replacingOccurrences(of: field, with: replacement).utf8)
++            do {
++                _ = try await VLMTypeRegistry.shared.createModel(
++                    configuration: data, modelType: "deepseekocr")
++                XCTFail("The factory ignored the checkpoint's sliding window.")
++            } catch ModelFactoryError.invalidConfiguration(let reason) {
++                XCTAssertEqual(reason, "Use a full-attention DeepSeek-OCR checkpoint.")
++            }
++        }
++    }
++
+     func testAliasRequiresOCRArchitectureAndProcessorRejectsUnsupportedViews() async throws {
+         func decode(_ source: String) throws -> DeepseekOCRConfiguration {
