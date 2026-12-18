@@ -1,0 +1,25 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index ef91315..8f5acb8 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1224,10 +1224,8 @@ struct MLXServer: AsyncParsableCommand {
+         }
+     }
+
+-    /// Entry point. Delegates to `runInner`, then — on any thrown error, at any
+-    /// stage — self-reports it as an `exiting` event before rethrowing, so
+-    /// process exit status is unchanged but the daemon gets a positive signal
+-    /// instead of having to infer failure cause from an empty pipe.
++    /// Emit an `exiting` event when `runInner` throws.
++    /// Return the EADDRINUSE exit status for a bind conflict.
+     /// `reason: "requested"` (the SIGTERM/SIGINT path, below in `runInner`)
+     /// already had its own emit before this task; this handles every other
+     /// exit path — see `docs/AEGIS_INTEGRATION.md` for the full reason list.
+@@ -1242,6 +1240,7 @@ struct MLXServer: AsyncParsableCommand {
+                 "reason": reason,
+                 "detail": String(describing: error),
+             ])
++            if reason == "port_conflict" { throw ExitCode(EADDRINUSE) }
+             throw error
+         }
+     }

@@ -101,6 +101,55 @@ final class CLICompatibilityTests: XCTestCase {
     expect(writeError) == EPIPE
   }
 
+  func testRingWorkerExitReapsRanksAndAllowsAReplacementCoordinator() throws {
+    let variable = "LMD_TEST_RING_FIXTURE"
+    guard let path = ProcessInfo.processInfo.environment[variable] else {
+      throw XCTSkip("Set \(variable) to the reduced Qwen3.5 cluster checkpoint fixture.")
+    }
+    let fixture = URL(fileURLWithPath: path)
+    let model = fixture.appendingPathComponent("fixture")
+    let weights = model.appendingPathComponent("model.safetensors")
+    let size = try weights.resourceValues(forKeys: [.fileSizeKey]).fileSize
+    let smallCheckpointLimit = 1_000_000
+    guard let size, size > 0, size < smallCheckpointLimit else {
+      throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: weights.path])
+    }
+    let binary = try resolveBinary("lmd")
+    let arguments = [
+      "cluster", "infer", fixture.appendingPathComponent("small-plan3.json").path,
+      "--model", model.path, "--cpu", "--ring", "--batch", "--cluster-host", "--max-tokens", "8",
+    ]
+    let shortPrompt = (0..<192).map { ($0 * 31) % 250 + 3 }
+    let independent = (0..<132).map { ($0 * 17) % 251 + 5 }
+    let requests = [shortPrompt, independent]
+
+    let failed = try RingSession(binary: binary, arguments: arguments)
+    defer { failed.terminate() }
+    let first = try failed.ready()
+    let expected = try failed.complete(requests)
+    expect(expected.count) == requests.count
+    expect(expected.allSatisfy { !$0.generatedTokens.isEmpty }) == true
+    try failed.interrupt(worker: first[1], pending: requests)
+    let incomplete = try failed.nextLine()
+    expect(incomplete == nil) == true
+    try failed.wait()
+    expect(failed.status) != 0
+    for worker in first {
+      let signalResult = kill(worker, 0)
+      let signalError = errno
+      expect(signalResult) == -1
+      expect(signalError) == ESRCH
+    }
+
+    let replacement = try RingSession(binary: binary, arguments: arguments)
+    defer { replacement.terminate() }
+    let second = try replacement.ready()
+    expect(Set(first).isDisjoint(with: second)) == true
+    expect(try replacement.complete(requests)) == expected
+    try replacement.finish()
+    expect(replacement.status) == 0
+  }
+
   func testClusterOptionsRequireAnInventoryAndGenerationRequiresOneInputMode() throws {
     let binary = try resolveBinary("lmd")
     let settings = [
@@ -236,5 +285,122 @@ final class CLICompatibilityTests: XCTestCase {
       dir = dir.deletingLastPathComponent()
     }
     throw XCTSkip("could not locate Package.swift above \(#filePath)")
+  }
+}
+
+// MARK: - RingSession
+
+private final class RingSession {
+  private struct Readiness: Decodable {
+    let workerPIDs: [Int32]
+  }
+
+  struct Reply: Decodable, Equatable {
+    let generatedTokens: [Int32]
+    let finishReason: String
+  }
+
+  private let process = Process()
+  private let input = Pipe()
+  private let output = Pipe()
+  private let exited = DispatchSemaphore(value: 0)
+  private let timeout = 30
+  private let terminationGraceSeconds = 2
+  private static let newline = UInt8(ascii: "\n")
+
+  var status: Int32 { process.terminationStatus }
+
+  init(binary: URL, arguments: [String]) throws {
+    process.executableURL = binary
+    process.currentDirectoryURL = binary.deletingLastPathComponent()
+    process.arguments = arguments
+    process.standardInput = input
+    process.standardOutput = output
+    process.terminationHandler = { [exited] _ in exited.signal() }
+    guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    try process.run()
+  }
+
+  func ready() throws -> [Int32] {
+    let line = try XCTUnwrap(nextLine(), "The Ring coordinator exited before reporting readiness.")
+    let workers = try JSONDecoder().decode(Readiness.self, from: line).workerPIDs
+    let ranks = 3
+    guard workers.count == ranks,
+      Set(workers).count == workers.count, workers.allSatisfy({ $0 > 1 })
+    else { throw POSIXError(.EPROTO) }
+    return workers
+  }
+
+  func complete(_ requests: [[Int]]) throws -> [Reply] {
+    try submit(requests)
+    let line = try XCTUnwrap(nextLine(), "The Ring coordinator exited before returning the batch.")
+    return try JSONDecoder().decode([Reply].self, from: line)
+  }
+
+  func interrupt(worker: Int32, pending: [[Int]]) throws {
+    guard kill(worker, SIGSTOP) == 0 else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    do {
+      try submit(pending)
+      guard kill(worker, SIGKILL) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+    } catch {
+      kill(worker, SIGCONT)
+      throw error
+    }
+  }
+
+  private func submit(_ requests: [[Int]]) throws {
+    var line = try JSONEncoder().encode(requests)
+    line.append(Self.newline)
+    try input.fileHandleForWriting.write(contentsOf: line)
+  }
+
+  func nextLine() throws -> Data? {
+    let reader = output.fileHandleForReading
+    var descriptor = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+    let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeout) * NSEC_PER_SEC
+    var line = Data()
+    while true {
+      let now = DispatchTime.now().uptimeNanoseconds
+      guard now < deadline else { throw POSIXError(.ETIMEDOUT) }
+      let milliseconds = max(1, (deadline - now) / NSEC_PER_MSEC)
+      let result = poll(&descriptor, 1, Int32(milliseconds))
+      if result == 0 { throw POSIXError(.ETIMEDOUT) }
+      if result < 0 {
+        if errno == EINTR { continue }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+      guard let byte = try reader.read(upToCount: 1)?.first else {
+        guard line.isEmpty else { throw POSIXError(.EPROTO) }
+        return nil
+      }
+      if byte == Self.newline { return line }
+      line.append(byte)
+    }
+  }
+
+  func finish() throws {
+    try input.fileHandleForWriting.close()
+    try wait()
+  }
+
+  func wait() throws {
+    guard exited.wait(timeout: .now() + .seconds(timeout)) == .success else {
+      throw POSIXError(.ETIMEDOUT)
+    }
+  }
+
+  func terminate() {
+    guard process.isRunning else { return }
+    process.terminate()
+    if exited.wait(timeout: .now() + .seconds(terminationGraceSeconds)) == .timedOut {
+      kill(process.processIdentifier, SIGKILL)
+      _ = exited.wait(timeout: .now() + .seconds(terminationGraceSeconds))
+    }
   }
 }

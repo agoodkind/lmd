@@ -22,7 +22,6 @@ private let log = AppLogger.logger(category: "ChatHost")
 enum ChatHostError: Error, CustomStringConvertible {
   case missingSwiftLMBinaryPath
   case noEphemeralPort
-  case swiftLMReadyTimeout(model: String, seconds: TimeInterval)
   case unsupportedEndpoint(String?)
   case serverNotLoaded
 
@@ -32,8 +31,6 @@ enum ChatHostError: Error, CustomStringConvertible {
       return "missing --swiftlm-binary for chat host"
     case .noEphemeralPort:
       return "no ephemeral localhost port available for SwiftLM child"
-    case .swiftLMReadyTimeout(let model, let seconds):
-      return "SwiftLM child for \(model) did not become ready within \(seconds)s"
     case .unsupportedEndpoint(let endpoint):
       return "unsupported chat endpoint \(endpoint ?? "<missing>")"
     case .serverNotLoaded:
@@ -92,7 +89,21 @@ actor ChatHost {
   }
 
   func load() throws {
-    let childPort = try reserveEphemeralLocalhostPort()
+    let child = try SwiftLMServer.startOnFreshPort(
+      model: modelPath,
+      reservePort: reserveEphemeralLocalhostPort,
+      launch: startAttempt)
+    server = child
+    port = child.config.port
+    log.notice(
+      "chat.loaded model=\(self.modelPath, privacy: .public) child_port=\(child.config.port, privacy: .public)"
+    )
+  }
+
+  private func startAttempt(
+    port childPort: Int,
+    deadline: ContinuousClock.Instant
+  ) throws -> SwiftLMServer {
     let config = SwiftLMServerConfig(
       binaryPath: binaryPath,
       port: childPort,
@@ -111,19 +122,14 @@ actor ChatHost {
     // Publish the PID as soon as the child exists so a signal arriving mid-load
     // still reaps it.
     onChildPIDChange(childServer.process?.processIdentifier ?? 0)
-    guard childServer.waitReady() else {
+    do {
+      try childServer.requireReady(until: deadline)
+    } catch {
       childServer.terminateNow()
       onChildPIDChange(0)
-      throw ChatHostError.swiftLMReadyTimeout(
-        model: modelPath,
-        seconds: config.readyTimeout
-      )
+      throw error
     }
-    server = childServer
-    port = childPort
-    log.notice(
-      "chat.loaded model=\(self.modelPath, privacy: .public) child_port=\(childPort, privacy: .public)"
-    )
+    return childServer
   }
 
   func shutdown() {

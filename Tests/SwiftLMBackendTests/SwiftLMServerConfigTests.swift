@@ -61,6 +61,22 @@ final class SwiftLMServerConfigTests: XCTestCase {
     expect(server.isRunning) == false
   }
 
+  func testReadinessReportsAnExitedChildWithoutWaitingForTheDeadline() throws {
+    let model = "/tmp/model"
+    let server = SwiftLMServer(
+      model: model,
+      config: SwiftLMServerConfig(binaryPath: "/usr/bin/true")
+    )
+    try server.start()
+    defer { server.terminateNow() }
+    let child = try XCTUnwrap(server.process)
+    child.waitUntilExit()
+
+    expect { try server.requireReady() }
+      .to(throwError(SwiftLMServerError.exitedBeforeReady(model: model)))
+    expect(server.waitReady()) == false
+  }
+
   func testStartCreatesMissingLogDirectory() throws {
     let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent("lmd-swiftlm-server-tests-\(UUID().uuidString)")
@@ -84,5 +100,79 @@ final class SwiftLMServerConfigTests: XCTestCase {
     server.stop()
 
     expect(FileManager.default.fileExists(atPath: logPath)) == true
+  }
+
+  func testPortConflictUsesAFreshPortAndOneStartupDeadline() throws {
+    let start = ContinuousClock.now
+    var now = start
+    var ports = [5_001, 5_002].makeIterator()
+    var attempts: [Int] = []
+    var deadlines: [ContinuousClock.Instant] = []
+    let child = try SwiftLMServer.startOnFreshPort(
+      model: "fixture",
+      timeout: 10,
+      now: { now },
+      reservePort: { try XCTUnwrap(ports.next()) },
+      launch: { port, deadline in
+        attempts.append(port)
+        deadlines.append(deadline)
+        if port == 5_001 {
+          now += .seconds(3)
+          throw SwiftLMServerError.portConflict(port: port)
+        }
+        return SwiftLMServer(
+          model: "fixture", config: SwiftLMServerConfig(binaryPath: "/usr/bin/true", port: port))
+      })
+    expect(child.config.port) == 5_002
+    expect(attempts) == [5_001, 5_002]
+    expect(deadlines) == [start + .seconds(10), start + .seconds(10)]
+  }
+
+  func testFreshPortRetryStopsOnOrdinaryExitDeadlineAndRetryLimit() {
+    let start = ContinuousClock.now
+    let conflict = SwiftLMServerError.portConflict(port: 5_001)
+    let timeout = SwiftLMServerError.readyTimeout(model: "fixture", seconds: 10)
+    let exit = SwiftLMServerError.exitedBeforeReady(model: "fixture")
+    for (failure, elapsed, expected, limit) in [
+      (exit, 0, exit, 1),
+      (conflict, 10, timeout, 1),
+      (conflict, 0, conflict, 3),
+    ] {
+      var now = start
+      var attempts = 0
+      expect {
+        try SwiftLMServer.startOnFreshPort(
+          model: "fixture",
+          timeout: 10,
+          now: { now },
+          reservePort: { 5_001 },
+          launch: { _, _ in
+            attempts += 1
+            now += .seconds(elapsed)
+            throw failure
+          })
+      }.to(throwError(expected))
+      expect(attempts) == limit
+    }
+  }
+
+  func testCanceledStartupDoesNotReserveASecondPort() async {
+    let attempts = await Task {
+      var reservations = 0
+      expect {
+        try SwiftLMServer.startOnFreshPort(
+          model: "fixture",
+          reservePort: {
+            reservations += 1
+            return 5_001
+          },
+          launch: { port, _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+            throw SwiftLMServerError.portConflict(port: port)
+          })
+      }.to(throwError(errorType: CancellationError.self))
+      return reservations
+    }.value
+    expect(attempts) == 1
   }
 }
