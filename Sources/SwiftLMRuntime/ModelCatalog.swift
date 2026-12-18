@@ -194,7 +194,7 @@ public struct ModelCatalog {
       modelDir: path, displayName: displayName, slug: slug, fileManager: fileManager)
     let capabilities = Self.inferModelCapabilities(
       modelDir: path, kind: kind, fileManager: fileManager)
-    return ModelDescriptor(
+    var descriptor = ModelDescriptor(
       id: path,
       displayName: displayName,
       path: path,
@@ -203,6 +203,8 @@ public struct ModelCatalog {
       kind: kind,
       capabilities: capabilities
     )
+    descriptor.checkpointRevision = checkpointRevision(for: descriptor)
+    return descriptor
   }
 
 }
