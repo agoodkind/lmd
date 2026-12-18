@@ -30,6 +30,9 @@ func runRealtimeSpeechHost() async throws {
     switch command {
     case .start(let language):
       try await recognizeStream(language: language, io: io)
+    case .startWhisper(let start):
+      try await recognizeWhisperStream(
+        checkpoint: start.checkpoint, language: start.language, io: io)
     case .upload(let recording):
       do {
         try await recognizeUpload(recording, io: io)
@@ -38,7 +41,7 @@ func runRealtimeSpeechHost() async throws {
         try await io.write(RealtimeSpeech.Event.rejected(failure))
         return
       }
-    case .audio, .stop:
+    case .audio, .startLocal, .stop:
       throw Failure.invalid("Start the transcription session before sending audio.")
     }
   } catch is CancellationError {
@@ -112,7 +115,11 @@ private func recognizeStream(language: String?, io: RealtimePipe) async throws {
     let format = await SpeechAnalyzer.bestAvailableAudioFormat(
       compatibleWith: [transcriber], considering: source)
   else { throw Failure.unavailable("Apple Speech cannot accept this audio format.") }
-  let input = try RealtimeSpeechHost(io: io, source: source, target: format)
+  let input = try RealtimeSpeechHost(
+    source: source,
+    target: format,
+    makeInput: { AnalyzerInput(buffer: $0) },
+    readCommand: { try await io.read(RealtimeSpeech.Command.self) })
   let analyzer = SpeechAnalyzer(modules: [transcriber])
   let results = transcriber.results
   try await analyzer.prepareToAnalyze(in: format)
@@ -146,32 +153,42 @@ private func recognizeStream(language: String?, io: RealtimePipe) async throws {
   }
 }
 
+// MARK: - RealtimeSpeechHost
+
 // The analyzer requests each buffer. Read another command only after it consumes the prior chunk.
-private actor RealtimeSpeechHost {
-  private let io: RealtimePipe
+actor RealtimeSpeechHost<Input: Sendable> {
+  private let makeInput: @Sendable (AVAudioPCMBuffer) -> Input
+  private let readCommand: @Sendable () async throws -> RealtimeSpeech.Command?
   private let pcm: RealtimePCM
-  private var pending = ArraySlice<AnalyzerInput>()
+  private var pending = ArraySlice<Input>()
   private var terminal: Result<Void, Error>?
 
-  init(io: RealtimePipe, source: AVAudioFormat, target: AVAudioFormat) throws {
-    self.io = io
+  init(
+    source: AVAudioFormat,
+    target: AVAudioFormat,
+    makeInput: @escaping @Sendable (AVAudioPCMBuffer) -> Input,
+    readCommand: @escaping @Sendable () async throws -> RealtimeSpeech.Command?
+  ) throws {
+    self.makeInput = makeInput
+    self.readCommand = readCommand
     self.pcm = try RealtimePCM(source: source, target: target)
   }
 
-  func next() async -> AnalyzerInput? {
+  func next() async -> Input? {
     do {
+      try Task.checkCancellation()
       while pending.isEmpty, terminal == nil {
-        try Task.checkCancellation()
-        guard let command = try await io.read(RealtimeSpeech.Command.self) else {
+        guard let command = try await readCommand() else {
           throw CancellationError()
         }
+        try Task.checkCancellation()
         switch command {
         case .audio(let data):
           pending = try buffers(data)
         case .stop:
           pending = try buffers(nil)
           terminal = .success(())
-        case .start:
+        case .start, .startLocal, .startWhisper:
           throw Failure.invalid("Start each transcription session only once.")
         case .upload:
           throw Failure.invalid("Send an upload as the only command in a separate session.")
@@ -179,14 +196,15 @@ private actor RealtimeSpeechHost {
       }
       return pending.popFirst()
     } catch {
+      pending = []
       terminal = .failure(error)
       return nil
     }
   }
 
-  private func buffers(_ data: Data?) throws -> ArraySlice<AnalyzerInput> {
+  private func buffers(_ data: Data?) throws -> ArraySlice<Input> {
     let output = try pcm.convert(data)
-    return output.map { AnalyzerInput(buffer: $0) }[...]
+    return output.map(makeInput)[...]
   }
 
   func requireStop() throws {

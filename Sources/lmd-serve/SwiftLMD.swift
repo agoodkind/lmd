@@ -105,12 +105,15 @@ func resolveSiblingBinaryPath(_ name: String) -> String {
 func resolveEmbeddingHostTuning(
   config: BrokerConfig,
   freeMemoryBytes: Int64,
-  modelID: String
+  modelID: String,
+  reservedCacheBytes: Int? = nil
 ) -> EmbeddingHostTuning {
-  let cacheBytes = EmbeddingTuningResolver.resolveCacheLimitBytes(
-    explicitGB: config.mlxCacheLimitGB,
-    freeMemoryBytes: freeMemoryBytes
-  )
+  let cacheBytes =
+    reservedCacheBytes
+    ?? EmbeddingTuningResolver.resolveCacheLimitBytes(
+      explicitGB: config.mlxCacheLimitGB,
+      freeMemoryBytes: freeMemoryBytes
+    )
   let perSlot = EmbeddingTuningResolver.transientBytesPerSlot(
     hiddenSize: EmbeddingTuningResolver.defaultHiddenSize,
     intermediateSize: EmbeddingTuningResolver.defaultIntermediateSize,
@@ -129,7 +132,7 @@ func resolveEmbeddingHostTuning(
     priorityMaxTokens: config.embedPriorityMaxTokens,
     sliceMaxTokens: config.embedSliceMaxTokens,
     priorityLaneEnabled: config.embedPriorityLaneEnabled,
-    maxConcurrentForwards: config.embeddingMaxConcurrency
+    maxConcurrentForwards: reservedCacheBytes == nil ? config.embeddingMaxConcurrency : 1
   )
   let sliceLimit = tuning.sliceMaxTokens
   log.notice(
@@ -530,7 +533,12 @@ func performModelLoad(
     draftCandidates: { state.catalog.withLock { $0.refresh() } },
     sameTokenizer: sameTokenizer
   )
-  loadConfig.memoryEstimate = try chatMemoryEstimate(for: descriptor, config: loadConfig)
+  if descriptor.kind == .embedding {
+    loadConfig.memoryEstimate = try await state.router.embeddingMemoryEstimate(
+      for: descriptor, config: loadConfig)
+  } else {
+    loadConfig.memoryEstimate = try chatMemoryEstimate(for: descriptor, config: loadConfig)
+  }
   do {
     try loadConfig.resolveAdapter(for: descriptor)
   } catch {
@@ -596,6 +604,27 @@ func performModelUnload(
 
 // MARK: - Boot
 
+private func automaticChatMemoryEstimate(_ model: ModelDescriptor) throws -> ChatMemoryEstimate? {
+  if model.capabilities.vision, !model.path.lowercased().hasSuffix(".gguf") {
+    return try chatMemoryEstimate(for: model, config: .default)
+  }
+  return try decisionMemory(model, config: .default) ?? ChatMemoryEstimate.defaultMLX(model)
+}
+
+private func embeddingMemoryEstimator(
+  maximumTokens: Int, cacheLimitBytes: Int
+) -> @Sendable (ModelDescriptor, ModelLoadConfig) throws -> ChatMemoryEstimate? {
+  { model, load in
+    try ChatMemoryEstimate.estimateColQwen25(
+      model: model,
+      contextLimit: load.contextLength ?? maximumTokens,
+      maximumForwardTokens: maximumTokens,
+      cacheLimitBytes: cacheLimitBytes)
+  }
+}
+
+// MARK: - SwiftLMD
+
 @main
 struct SwiftLMD {
   static func main() async throws {
@@ -660,11 +689,13 @@ struct SwiftLMD {
     }
     // Hand the resolved value to the lower-level module that owns the MLX
     // embedding cache cap, so that module no longer reads the environment.
-    setConfiguredEmbeddingCacheLimitBytes(
-      EmbeddingTuningResolver.resolveCacheLimitBytes(
-        explicitGB: config.mlxCacheLimitGB,
-        freeMemoryBytes: memoryProbe().availableBytes
-      ))
+    let reservedEmbeddingCacheBytes = EmbeddingTuningResolver.resolveCacheLimitBytes(
+      explicitGB: config.mlxCacheLimitGB,
+      freeMemoryBytes: memoryProbe().availableBytes
+    )
+    setConfiguredEmbeddingCacheLimitBytes(reservedEmbeddingCacheBytes)
+    let maximumEmbeddingTokens =
+      config.embedBatchTokenBudget ?? EmbeddingRuntimeTuning.fallbackSlotBudget
 
     let binary = config.swiftlmBinary
     guard FileManager.default.isExecutableFile(atPath: binary) else {
@@ -695,19 +726,17 @@ struct SwiftLMD {
     let router = ModelRouter(
       reserveBytes: reserveBytes,
       memoryProbe: memoryProbe,
-      automaticChatEstimate: { model in
-        if model.capabilities.vision, !model.path.lowercased().hasSuffix(".gguf") {
-          return try chatMemoryEstimate(for: model, config: .default)
-        }
-        return try decisionMemory(model, config: .default) ?? ChatMemoryEstimate.defaultMLX(model)
-      },
+      automaticChatEstimate: automaticChatMemoryEstimate,
+      embeddingEstimate: embeddingMemoryEstimator(
+        maximumTokens: maximumEmbeddingTokens, cacheLimitBytes: reservedEmbeddingCacheBytes),
       spawner: { model, kind, loadConfig in
         let embeddingTuning: EmbeddingHostTuning? =
           kind == .embedding
           ? resolveEmbeddingHostTuning(
             config: config,
             freeMemoryBytes: memoryProbe().availableBytes,
-            modelID: model.id
+            modelID: model.id,
+            reservedCacheBytes: loadConfig.memoryEstimate == nil ? nil : reservedEmbeddingCacheBytes
           )
           : nil
         let chatOptions = kind == .chat ? loadConfig.chat : nil
@@ -720,7 +749,9 @@ struct SwiftLMD {
           pending: pendingSpawns,
           swiftLMBinaryPath: kind == .chat ? binary : nil,
           swiftLMLogPath: kind == .chat ? defaultLogPath : nil,
-          contextLength: kind == .chat ? loadConfig.chatContextLength : nil,
+          contextLength: kind == .chat
+            ? loadConfig.chatContextLength
+            : kind == .embedding ? loadConfig.memoryEstimate?.contextLength : nil,
           promptLimit: kind == .chat ? config.effectivePromptCacheMaxTokens : nil,
           chatOptions: chatOptions,
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,
@@ -916,7 +947,7 @@ struct SwiftLMD {
 
     let app = Application(
       router: httpRouter,
-      server: transcriptionServer(),
+      server: transcriptionServer(state: state),
       configuration: .init(
         address: .hostname(config.bindHost, port: config.port),
         serverName: "swiftlmd/\(SwiftLMCore.version)"
@@ -1383,6 +1414,46 @@ private func embeddingRouteFailure(_ err: ModelRouter.RouteError) -> Response {
   return errorResponse(status: status, message: payload.message, type: payload.type)
 }
 
+private func routeColQwenRerank(
+  _ request: PreparedChatRequest, state: BrokerState, requestID: UUID
+) async throws -> BackendChatResult {
+  guard request.bodyData.count <= OpenAIEmbeddingRequest.maximumBodyBytes else {
+    return backendErrorResult(
+      statusCode: httpStatusBadRequest,
+      message: "The reranking request exceeds the request body limit.",
+      type: "invalid_request_error")
+  }
+  let server: ModelServer
+  do {
+    server = try await state.router.routeEmbeddingAndBegin(request.model)
+  } catch let error as ModelRouter.RouteError {
+    let failure = embeddingRouteErrorPayload(error)
+    return backendErrorResult(
+      statusCode: failure.statusCode,
+      message: failure.message,
+      type: failure.type)
+  }
+  state.activity.update(id: requestID, phase: "ranking")
+  let lifetime = BackendLifetimeToken {
+    await state.router.embeddingRequestDone(modelID: request.model.id)
+  }
+  do {
+    let response = try await rerankWithEmbeddingServer(
+      server: server, body: request.bodyData, requestID: requestID)
+    await lifetime.finish()
+    try Task.checkCancellation()
+    return response
+  } catch {
+    await lifetime.finish()
+    try Task.checkCancellation()
+    log.error(
+      "rerank.failed model=\(request.model.id, privacy: .public) error=\(String(describing: error), privacy: .private)"
+    )
+    return backendErrorResult(
+      statusCode: httpUnavailable, message: "ColQwen2.5 reranking failed.", type: "server_error")
+  }
+}
+
 // MARK: - EmbeddingCall
 
 private struct EmbeddingCall: Sendable {
@@ -1471,27 +1542,28 @@ private struct EmbeddingCall: Sendable {
     if embeddingPacingNanos > 0 {
       try? await Task.sleep(nanoseconds: embeddingPacingNanos)
     }
+    let response = finish(embedResult, context: routedContext)
     await requestDoneToken.finish()
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestDoneAck.rawValue,
+      context: routedContext,
+      snapshot: .current(),
+      extras: ["transport": "http", "vectors": "\(embedResult.output.vectorCount)"]
+    )
     try Task.checkCancellation()
-    return finish(embedResult, context: routedContext)
+    return response
   }
 
   private func finish(_ embedResult: EmbeddingServerResult, context: TraceContext) -> Response {
-    let vectors = embedResult.vectors
-    BackendTrace.notice(
-      phase: TracePhase.Broker.requestDoneAck.rawValue,
-      context: context,
-      snapshot: .current(),
-      extras: ["transport": "http", "vectors": "\(vectors.count)"]
-    )
+    let count = embedResult.output.vectorCount
     log.notice(
-      "embedding.request_completed request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public) vectors=\(vectors.count, privacy: .public)"
+      "embedding.request_completed request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public) vectors=\(count, privacy: .public)"
     )
     BackendTrace.notice(
       phase: TracePhase.Broker.requestCompleted.rawValue,
       context: context,
       snapshot: .current(),
-      extras: ["transport": "http", "vectors": "\(vectors.count)"]
+      extras: ["transport": "http", "vectors": "\(count)"]
     )
 
     let data: Data
@@ -1884,6 +1956,9 @@ private func routeParsedChat(
     bodyData: effective.bodyData,
     json: effective.json,
     model: state.hostServers.effectiveModel(descriptor))
+  if endpoint == .rerank, try ChatMemoryEstimate.isColQwen25(prepared.model) {
+    return try await routeColQwenRerank(prepared, state: state, requestID: requestID)
+  }
   let result = try await dispatchPreparedChat(prepared, state: state, logContext: logContext)
   let observed = await state.usage.observe(result, modelID: ingress.modelID)
   return canonicalizeBackendChatResult(observed, requestedModelID: ingress.modelID)

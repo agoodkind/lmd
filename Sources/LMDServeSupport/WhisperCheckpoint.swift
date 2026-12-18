@@ -22,11 +22,40 @@ public struct WhisperCheckpoint: Codable, Equatable, Sendable {
   private typealias Failure = AudioTranscription.Failure
 
   public init(model: ModelDescriptor, roots: [String], input: AudioTranscription.Input) throws {
+    let local = try Self.local(model: model, roots: roots)
+    let recording = try AudioRecording(input)
+    defer { recording.remove() }
+    let audio = try recording.open()
+    let sampleCount = try AudioRecording.sampleCount(
+      frames: audio.length, rate: audio.processingFormat.sampleRate)
+    try self.init(
+      model: model, directory: local.directory, config: local.config, samples: sampleCount)
+  }
+
+  public static func realtime(model: ModelDescriptor, roots: [String]) throws -> Self {
+    let local = try Self.local(model: model, roots: roots)
+    return try Self(
+      model: model,
+      directory: local.directory,
+      config: local.config,
+      samples: RealtimeSpeech.whisperWindowSamples)
+  }
+
+  private init(model: ModelDescriptor, directory: URL, config: WhisperConfig, samples: Int) throws {
+    self.directory = directory
+    modelID = model.slug ?? model.id
+    self.samples = samples
+    reservation = try Self.bytes(config: config, storage: model.sizeBytes, samples: samples)
+  }
+
+  private static func local(
+    model: ModelDescriptor, roots: [String]
+  ) throws -> (directory: URL, config: WhisperConfig) {
+    try Task.checkCancellation()
     let folder = URL(fileURLWithPath: model.path, isDirectory: true).resolvingSymlinksInPath()
-    let config: WhisperConfig
     do {
-      try Self.checkPaths(folder, roots: roots)
-      config = try WhisperModel.validateDirectory(folder)
+      try checkSpeechCheckpointPaths(folder, roots: roots)
+      return (folder, try WhisperModel.validateDirectory(folder))
     } catch is CancellationError {
       throw CancellationError()
     } catch {
@@ -35,33 +64,6 @@ public struct WhisperCheckpoint: Codable, Equatable, Sendable {
       throw Failure.invalid(
         "Select a local Whisper checkpoint with config.json, generation_config.json, "
           + "tokenizer.json, tokenizer_config.json and safetensors.")
-    }
-    let recording = try AudioRecording(input)
-    defer { recording.remove() }
-    let audio = try recording.open()
-    samples = try AudioRecording.sampleCount(
-      frames: audio.length, rate: audio.processingFormat.sampleRate)
-    directory = folder
-    modelID = model.slug ?? model.id
-    reservation = try Self.bytes(config: config, storage: model.sizeBytes, samples: samples)
-  }
-
-  // Hugging Face snapshot links can refer to sibling blobs under a configured model root.
-  private static func checkPaths(_ folder: URL, roots: [String]) throws {
-    let allowed = roots.map { root in
-      URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath().pathComponents
-    }
-    func verify(_ file: URL) throws {
-      let path = file.resolvingSymlinksInPath().pathComponents
-      guard allowed.contains(where: { path.count > $0.count && path.starts(with: $0) }) else {
-        throw Failure.invalid("Install the Whisper checkpoint under a configured model root.")
-      }
-    }
-    try verify(folder)
-    let files = try FileManager.default.contentsOfDirectory(
-      at: folder, includingPropertiesForKeys: nil)
-    for file in files where ["safetensors", "json"].contains(file.pathExtension.lowercased()) {
-      try verify(file)
     }
   }
 
@@ -99,5 +101,26 @@ public struct WhisperCheckpoint: Codable, Equatable, Sendable {
       throw Failure.invalid("Check the Whisper weights and recording dimensions.")
     }
     return bytes
+  }
+}
+
+// Hugging Face snapshot links can refer to sibling blobs under a configured model root.
+func checkSpeechCheckpointPaths(_ folder: URL, roots: [String]) throws {
+  let allowed = roots.map { root in
+    URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath().pathComponents
+  }
+  func verify(_ file: URL) throws {
+    let path = file.resolvingSymlinksInPath().pathComponents
+    guard allowed.contains(where: { path.count > $0.count && path.starts(with: $0) }) else {
+      throw AudioTranscription.Failure.invalid(
+        "Install the transcription checkpoint under a configured model root.")
+    }
+  }
+  try verify(folder)
+  let files = try FileManager.default.contentsOfDirectory(
+    at: folder, includingPropertiesForKeys: nil)
+  for file in files
+  where ["safetensors", "json"].contains(file.pathExtension.lowercased()) {
+    try verify(file)
   }
 }
