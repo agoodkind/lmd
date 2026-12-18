@@ -659,12 +659,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "306ec3b416c0381310bd94d9345d60a46535f2e2",
+        "expected_tree": "b3ed1df5d7a004b5c068a8904bb5a9fea7bdf5da",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "fba8cd4956ed338970bb52a7436c24eb20a55680",
+      "expected_tree": "52c7dae4692f7fa20150467958889a5880c101b0",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1175,6 +1175,11 @@
           "path": "SwiftLM/0102-glm45v-vision-admission.patch",
           "sha256": "0b1cf36c616c15110471740c0285978a79c8ed84d2b6cf8b560ca433fa8f6688",
           "expected_tree": "fba8cd4956ed338970bb52a7436c24eb20a55680"
+        },
+        {
+          "path": "SwiftLM/0103-require-glm45v-moe-processor-for-vision.patch",
+          "sha256": "30561615178bb9749ffd57299ff376fd8d2469cc390dae1650928187e60fb8f4",
+          "expected_tree": "52c7dae4692f7fa20150467958889a5880c101b0"
         }
       ],
       "profiles": []
