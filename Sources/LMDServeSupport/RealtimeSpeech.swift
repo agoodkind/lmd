@@ -14,6 +14,7 @@ private let log = AppLogger.logger(category: "RealtimeSpeech")
 public enum RealtimeSpeech {
   public static let hostArgument = "--realtime-speech"
   public static let sampleRate = 16_000.0
+  public static let whisperWindowSamples = 480_000
   public static let maximumChunkBytes = 262_144
   public static let uploadLimit = 27_262_976
   private static let maximumLanguageBytes = 64
@@ -21,8 +22,25 @@ public enum RealtimeSpeech {
   public enum Command: Codable, Equatable, Sendable {
     case audio(Data)
     case start(language: String?)
+    case startLocal(LocalStart)
+    case startWhisper(WhisperStart)
     case stop
     case upload(AudioTranscription.Input)
+  }
+
+  public struct LocalStart: Codable, Equatable, Sendable {
+    public let model: String
+    public let language: String?
+  }
+
+  public struct WhisperStart: Codable, Equatable, Sendable {
+    public let checkpoint: WhisperCheckpoint
+    public let language: String?
+
+    public init(checkpoint: WhisperCheckpoint, language: String?) {
+      self.checkpoint = checkpoint
+      self.language = language
+    }
   }
 
   public enum Event: Codable, Equatable, Sendable {
@@ -51,7 +69,7 @@ public enum RealtimeSpeech {
     let language: String?
   }
 
-  public static func control(_ json: String) throws -> Command {
+  public static func control(_ json: String, allowsLocalModels: Bool = false) throws -> Command {
     let input: Control
     do {
       input = try JSONDecoder().decode(Control.self, from: Data(json.utf8))
@@ -60,7 +78,9 @@ public enum RealtimeSpeech {
     }
     switch input.type {
     case "start":
-      guard input.model == AudioTranscription.model else {
+      guard let model = input.model,
+        model == AudioTranscription.model || (allowsLocalModels && !model.isEmpty)
+      else {
         throw Invalid("Set model to \(AudioTranscription.model) for on-device transcription.")
       }
       if let language = input.language {
@@ -69,7 +89,8 @@ public enum RealtimeSpeech {
         else { throw Invalid("Use a language identifier such as en-US.") }
       }
       log.debug("speech.start_requested")
-      return .start(language: input.language)
+      if model == AudioTranscription.model { return .start(language: input.language) }
+      return .startLocal(LocalStart(model: model, language: input.language))
     case "stop":
       return .stop
     default:

@@ -352,7 +352,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | WAV audio generation | **WIP** |
 | Audio transcription | **WIP** |
 | Incremental transcript events for uploaded audio | **WIP** |
-| Realtime transcription | **WIP** |
+| Realtime transcription with Apple Speech and local Whisper | **WIP** |
 | Speaker identification and diarization | **WIP** |
 | Overlapping speech recognition | **WIP** |
 | Native compatible speech model execution | **WIP** |

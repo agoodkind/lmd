@@ -32,6 +32,14 @@ final class RealtimeSpeechTests: XCTestCase {
     }
   }
 
+  func testBrokerControlPreservesTheRequestedWhisperModel() throws {
+    let model = "lmd-fixtures/whisper-upload"
+    let start = #"{"type":"start","model":"\#(model)","language":"en"}"#
+    expect(try RealtimeSpeech.control(start, allowsLocalModels: true))
+      == .startLocal(.init(model: model, language: "en"))
+    expect(try RealtimeSpeech.control(start)).to(throwError())
+  }
+
   func testTranscriptLimitCountsUTF8BytesAcrossEvents() throws {
     var transcript = RealtimeSpeech.Transcript()
     _ = try transcript.receive(.ready)

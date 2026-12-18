@@ -13,12 +13,13 @@ import HTTPTypes
 import HummingbirdCore
 import HummingbirdWebSocket
 import LMDServeSupport
+import SwiftLMRuntime
 import Synchronization
 
 private let log = AppLogger.logger(category: "RealtimeTranscription")
 private let signposter = AppLogger.signposter(category: "Performance")
 
-func transcriptionServer() -> HTTPServerBuilder {
+func transcriptionServer(state: BrokerState) -> HTTPServerBuilder {
   let sessions = SpeechSessions()
   let configuration = HTTP1WebSocketUpgradeChannel.Configuration(
     ws: .init(maxFrameSize: RealtimeSpeech.maximumChunkBytes, validateUTF8: true))
@@ -27,7 +28,8 @@ func transcriptionServer() -> HTTPServerBuilder {
       request.headerFields[.origin] == nil
     else { return .dontUpgrade }
     return .upgrade([:]) { inbound, outbound, _ in
-      let session = RealtimeTranscription(inbound: inbound, outbound: outbound, sessions: sessions)
+      let session = RealtimeTranscription(
+        inbound: inbound, outbound: outbound, sessions: sessions, state: state)
       try await session.serve()
     }
   }
@@ -78,6 +80,7 @@ private struct RealtimeTranscription: Sendable {
   let inbound: WebSocketInboundStream
   let outbound: WebSocketOutboundWriter
   let sessions: SpeechSessions
+  let state: BrokerState
 
   func serve() async throws {
     let interval = signposter.beginInterval("transcription.socket")
@@ -117,7 +120,7 @@ private struct RealtimeTranscription: Sendable {
           case .binary(let buffer):
             try await commands.send(RealtimeSpeech.audio(Data(buffer.readableBytesView)))
           case .text(let text):
-            let control = try RealtimeSpeech.control(text)
+            let control = try RealtimeSpeech.control(text, allowsLocalModels: true)
             await commands.send(control)
             stopped = control == .stop
           }
@@ -126,13 +129,7 @@ private struct RealtimeTranscription: Sendable {
       }
       group.addTask {
         let first = try await handshake(commands)
-        try sessions.acquire()
-        defer { sessions.release() }
-        let reply = try await withRealtimeHost { pipe in
-          try await pipe.write(first)
-          let ready = try await readiness(pipe)
-          return try await forward(commands, pipe: pipe, transcript: ready)
-        }
+        let reply = try await recognize(first, commands: commands)
         try await send(reply)
       }
       _ = try await group.next()
@@ -151,8 +148,10 @@ private struct RealtimeTranscription: Sendable {
       group.addTask {
         var iterator = commands.makeAsyncIterator()
         guard let command = await iterator.next() else { throw CancellationError() }
-        guard case .start = command else { throw Invalid("Send start before audio.") }
-        return command
+        switch command {
+        case .start, .startLocal: return command
+        default: throw Invalid("Send start before audio.")
+        }
       }
       group.addTask {
         try await timeout(after: Self.handshakeSeconds)
@@ -163,7 +162,58 @@ private struct RealtimeTranscription: Sendable {
     }
   }
 
-  private func readiness(_ pipe: RealtimePipe) async throws -> RealtimeSpeech.Transcript {
+  private func recognize(
+    _ first: Command, commands: AsyncChannel<Command>
+  ) async throws -> [String: String] {
+    switch first {
+    case .start:
+      try sessions.acquire()
+      defer { sessions.release() }
+      return try await runHost(first, commands: commands, speechEngine: "Apple Speech")
+    case .startLocal(let start):
+      guard let descriptor = state.resolve(id: start.model) else {
+        throw Invalid("Select an installed local Whisper model.")
+      }
+      let roots = state.catalog.withLock { $0.roots }
+      let checkpoint: WhisperCheckpoint
+      do {
+        checkpoint = try WhisperCheckpoint.realtime(model: descriptor, roots: roots)
+      } catch MediaRecognition.Failure.invalid(let message) {
+        throw Invalid(message)
+      }
+      do {
+        return try await state.router.withTranscriptionReservation(
+          modelID: checkpoint.modelID, bytes: checkpoint.reservation
+        ) {
+          try await runHost(
+            .startWhisper(.init(checkpoint: checkpoint, language: start.language)),
+            commands: commands,
+            speechEngine: "Whisper")
+        }
+      } catch ModelRouter.RouteError.insufficientHeadroom {
+        throw MediaRecognition.Failure.unavailable("Insufficient memory for realtime Whisper.")
+      } catch ModelRouter.RouteError.powerPaused {
+        throw MediaRecognition.Failure.unavailable(
+          "The broker paused model loads for power control.")
+      }
+    default:
+      throw Invalid("Send start before audio.")
+    }
+  }
+
+  private func runHost(
+    _ first: Command, commands: AsyncChannel<Command>, speechEngine: String
+  ) async throws -> [String: String] {
+    try await withRealtimeHost { pipe in
+      try await pipe.write(first)
+      let ready = try await readiness(pipe, speechEngine: speechEngine)
+      return try await forward(commands, pipe: pipe, transcript: ready)
+    }
+  }
+
+  private func readiness(
+    _ pipe: RealtimePipe, speechEngine: String
+  ) async throws -> RealtimeSpeech.Transcript {
     try await withThrowingTaskGroup(of: RealtimeSpeech.Event.self) { group in
       defer { group.cancelAll() }
       group.addTask {
@@ -174,7 +224,7 @@ private struct RealtimeTranscription: Sendable {
       }
       group.addTask {
         try await timeout(after: Self.readinessSeconds)
-        return .failure("Apple Speech did not start within 60 seconds.")
+        return .failure("\(speechEngine) did not start within 60 seconds.")
       }
       guard let first = try await group.next() else { throw CancellationError() }
       var transcript = RealtimeSpeech.Transcript()
@@ -189,17 +239,24 @@ private struct RealtimeTranscription: Sendable {
     try await withThrowingTaskGroup(of: [String: String]?.self) { group in
       group.addTask {
         for await command in commands {
-          if case .start = command { throw Invalid("Start the transcription session only once.") }
+          switch command {
+          case .start, .startLocal, .startWhisper:
+            throw Invalid("Start the transcription session only once.")
+          case .upload:
+            throw Invalid("Use the upload endpoint for complete audio files.")
+          case .audio, .stop:
+            break
+          }
           try await pipe.write(command)
           if command == .stop { return nil }
         }
         throw CancellationError()
       }
       group.addTask {
-        var state = transcript
+        var updates = transcript
         while let event = try await pipe.read(RealtimeSpeech.Event.self) {
-          let fields = try state.receive(event)
-          if state.finished { return fields }
+          let fields = try updates.receive(event)
+          if updates.finished { return fields }
           try await send(fields)
         }
         throw MediaRecognition.Failure.unavailable("The speech host closed unexpectedly.")
