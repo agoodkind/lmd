@@ -1,0 +1,35 @@
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -851,6 +851,11 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+
+     package var preservedPrefixTokens: Int { keep }
+
++    /// The generated-token capacity, excluding the pinned reference prompt.
++    package var referenceSlidingWindow: Int? {
++        usesReferenceWindow ? maxCacheSize - keep : nil
++    }
++
+     public override var maxSize: Int? { maxCacheSize }
+
+     public override var evictedTokenCount: Int {
+diff --git a/Tests/MLXLMTests/DeepseekOCRTests.swift b/Tests/MLXLMTests/DeepseekOCRTests.swift
+--- a/Tests/MLXLMTests/DeepseekOCRTests.swift
++++ b/Tests/MLXLMTests/DeepseekOCRTests.swift
+@@ -239,6 +239,8 @@ final class DeepseekOCRTests: XCTestCase {
+                 FullHistoryReferenceCache(prefix: prefix, window: window)
+             }
+             let parameters = PrefillParameters(stepSize: 4)
++            XCTAssertNil(RotatingKVCache(maxSize: capacity, keep: prefix).referenceSlidingWindow)
++            XCTAssertEqual(bounded.compactMap(\.referenceSlidingWindow), [window, window])
+             XCTAssertEqual(bounded.compactMap(\.maxSize), [window, window])
+             XCTAssertThrowsError(try network.prepare(
+                 LMInput(text: input.text), cache: bounded, state: nil, prefill: parameters))
+@@ -247,6 +249,7 @@ final class DeepseekOCRTests: XCTestCase {
+             let current = try network.prepare(
+                 input, cache: bounded, state: nil, prefill: parameters)
+             XCTAssertEqual(bounded.map(\.preservedPrefixTokens), [prefix, prefix])
++            XCTAssertEqual(bounded.compactMap(\.referenceSlidingWindow), [window, window])
+             XCTAssertEqual(bounded.compactMap(\.maxSize), [capacity, capacity])
+             let dense = try network.prepare(
+                 input, cache: reference, state: nil, prefill: parameters)

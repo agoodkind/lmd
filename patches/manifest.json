@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "3b3aacf698629a49f010a41fdb2fec5b7eb09afc",
+        "expected_tree": "17dc82ae96340ba464151c11a7ab92ba82aec924",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "dec071481fefc3617b7f57c1c094051b8417636b",
+      "expected_tree": "c56b1b6cb45d4cb648f3cb1916f4bc0b41ab4e5a",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -655,6 +655,11 @@
           "path": "mlx-swift-lm/0116-load-unlimited-ocr-base-candidate.patch",
           "sha256": "479c33b83719511c966019647fd6133319d14acebe0b9b77ccbd1649aa3439f0",
           "expected_tree": "dec071481fefc3617b7f57c1c094051b8417636b"
+        },
+        {
+          "path": "mlx-swift-lm/0117-expose-reference-sliding-cache-window.patch",
+          "sha256": "43c38ab4afd43c694e0f93ab5df3095dbcddf08b9d53cc05c905eeda146691c6",
+          "expected_tree": "c56b1b6cb45d4cb648f3cb1916f4bc0b41ab4e5a"
         }
       ],
       "profiles": []
