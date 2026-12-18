@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "4c9815e464158194ef48f096e73ab3af48e12243",
+        "expected_tree": "cdc9e1c85e432f6332fd7e075a993646d38b9108",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "4b31a135c8dd192c4bdfd4b902021c8a5f00351d",
+      "expected_tree": "880e6262d07b2d9ead1073cefd8d1ce5df83f513",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1135,6 +1135,11 @@
           "path": "mlx-swift-lm/0212-route-qwen3-omni-native-chat.patch",
           "sha256": "b11f7c5682d60b6ee543e8de9c930cd6f1772a97d73e7a30d9af29dcae7a4410",
           "expected_tree": "4b31a135c8dd192c4bdfd4b902021c8a5f00351d"
+        },
+        {
+          "path": "mlx-swift-lm/0213-load-inkling-modelopt-checkpoint-sidecars.patch",
+          "sha256": "8a36099686f3ef1cd54e88b44cffe417e6ecbe47e7b33c040400149022f17e71",
+          "expected_tree": "880e6262d07b2d9ead1073cefd8d1ce5df83f513"
         }
       ],
       "profiles": []
