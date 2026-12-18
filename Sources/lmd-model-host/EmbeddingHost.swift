@@ -25,6 +25,7 @@ private let log = AppLogger.logger(category: "EmbeddingHost")
 /// and turns a `BackendRequest` into the broker-facing frame sequence.
 actor EmbeddingHost: ChatRequestHost {
   private let modelPath: String
+  private let admittedContextLength: Int?
   let tuning: EmbeddingRuntimeTuning
   private let queue: EmbeddingJobQueue
   private var backend: EmbeddingBackendProtocol?
@@ -37,15 +38,17 @@ actor EmbeddingHost: ChatRequestHost {
   init(
     modelPath: String,
     tuning: EmbeddingRuntimeTuning = .fallback,
+    admittedContextLength: Int? = nil,
     backend: EmbeddingBackendProtocol? = nil,
     gpuThread: (any TaskExecutor)? = GPUThread()
   ) {
     self.gpuThread = gpuThread
     self.backend = backend
     self.modelPath = modelPath
+    self.admittedContextLength = admittedContextLength
     self.tuning = tuning
     self.queue = EmbeddingJobQueue(
-      maxConcurrent: tuning.maxConcurrentForwards,
+      maxConcurrent: admittedContextLength == nil ? tuning.maxConcurrentForwards : 1,
       laneEnabled: tuning.priorityLaneEnabled
     )
   }
@@ -62,7 +65,8 @@ actor EmbeddingHost: ChatRequestHost {
     )
     let backend = try EmbeddingBackendFactory.makeBackend(
       descriptor: descriptor,
-      tuning: self.tuning
+      tuning: self.tuning,
+      admittedContextLength: admittedContextLength
     )
     try await withTaskExecutorPreference(gpuThread) {
       try await backend.launch()
@@ -107,7 +111,20 @@ actor EmbeddingHost: ChatRequestHost {
       modelKind: "embedding",
       requestID: request.requestID
     ) {
-      await framesInSpan(for: request)
+      if request.endpointPath == OpenAIRerankRequest.path {
+        return await rerankFrames(for: request)
+      }
+      return await framesInSpan(for: request)
+    }
+  }
+
+  private func rerankFrames(for request: BackendRequest) async -> [BackendFrame] {
+    let requestID = request.requestID
+    guard let reranker = backend as? MLXEmbeddingBackend else {
+      return [.failed(requestID: requestID, message: "ColQwen2.5 model has not loaded.")]
+    }
+    return await withTaskExecutorPreference(gpuThread) {
+      await ColQwenRerankResponse.frames(request, using: reranker)
     }
   }
 
@@ -145,6 +162,7 @@ actor EmbeddingHost: ChatRequestHost {
     let priority =
       inputs.count <= tuning.priorityMaxInputs || realTokens < tuning.priorityMaxTokens
     let result: EmbeddingForwardResult
+    let frame: BackendFrame
     do {
       result = try await embedInSlices(
         backend: backend,
@@ -153,8 +171,15 @@ actor EmbeddingHost: ChatRequestHost {
         priority: priority,
         requestID: request.requestID
       )
+      frame = try result.output.frame(requestID: request.requestID)
     } catch is CancellationError {
       return cancelled()
+    } catch MatrixBlobError.payloadTooLarge {
+      let message = "Reduce the number or length of ColQwen2.5 items in the request."
+      record("rejected", ["error": message])
+      return [
+        .failed(requestID: request.requestID, message: EmbeddingErrorEnvelope.invalidInput(message))
+      ]
     } catch let failure as EmbeddingMediaError {
       record("rejected", ["error": failure.description])
       return [
@@ -189,18 +214,16 @@ actor EmbeddingHost: ChatRequestHost {
       return [.failed(requestID: request.requestID, message: "embed failed: \(error)")]
     }
     if Task.isCancelled { return cancelled() }
-    let (dims, payload) = VectorBlob.encode(result.rows)
     record(
       "completed",
       [
-        "dims": "\(dims)",
         "input_count": "\(inputs.count)",
-        "vector_count": "\(result.rows.count)",
+        "vector_count": "\(result.output.vectorCount)",
       ])
     // The forward pass already tokenized the inputs, so report the real token
     // count it returned. Embeddings have no completion tokens.
     return [
-      .vectors(requestID: request.requestID, dims: dims, payload: payload),
+      frame,
       .usage(requestID: request.requestID, promptTokens: result.realTokens, completionTokens: 0),
       .done(requestID: request.requestID),
     ]
@@ -223,8 +246,7 @@ actor EmbeddingHost: ChatRequestHost {
     } else {
       ranges = EmbeddingSlicePlan.ranges(tokenCounts: tokenCounts, maxTokens: tuning.sliceMaxTokens)
     }
-    var rows: [[Float]] = []
-    rows.reserveCapacity(inputs.count)
+    var output = EmbeddingSlices()
     var realTokens = 0
     for range in ranges {
       let slice = Array(inputs[range])
@@ -256,10 +278,10 @@ actor EmbeddingHost: ChatRequestHost {
       }
       await queue.release()
       try Task.checkCancellation()
-      rows.append(contentsOf: result.rows)
+      try output.append(result.output)
       realTokens += result.realTokens
     }
-    return EmbeddingForwardResult(rows: rows, realTokens: realTokens)
+    return EmbeddingForwardResult(output: output.result, realTokens: realTokens)
   }
 
   private func recordRequestSpan(

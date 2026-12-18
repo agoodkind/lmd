@@ -51,13 +51,15 @@ public enum EmbeddingBackendSelectionError: Equatable, Sendable, UnsupportedEmbe
 public enum EmbeddingBackendFactory {
   public static func makeBackend(
     descriptor: ModelDescriptor,
-    tuning: EmbeddingRuntimeTuning = .fallback
+    tuning: EmbeddingRuntimeTuning = .fallback,
+    admittedContextLength: Int? = nil
   ) throws -> EmbeddingBackendProtocol {
     let family = try EmbeddingBackendSelector.select(descriptor: descriptor)
     switch family {
     case .mlx:
       log.info("embedding.backend_selected model=\(descriptor.id, privacy: .public) backend=mlx")
-      return MLXEmbeddingBackend(descriptor: descriptor)
+      return MLXEmbeddingBackend(
+        descriptor: descriptor, admittedContextLength: admittedContextLength)
     case .nvidiaMistralBidirectional(let metadata):
       log.info(
         "embedding.backend_selected model=\(descriptor.id, privacy: .public) backend=nvidia_mistral_bidirectional"
@@ -127,6 +129,7 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   }
 
   var isMLXCompatibleEmbedding: Bool {
+    if modelType == "colqwen2_5" { return true }
     if modelType == "qwen3_vl" { return supportsMedia }
     if modelType == "lfm2" || architectures.contains("Lfm2BidirectionalModel") {
       return modelType == "lfm2" && architectures == ["Lfm2BidirectionalModel"]

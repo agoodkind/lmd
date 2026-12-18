@@ -67,6 +67,7 @@ public enum BrokerRequest: Codable, Sendable {
 public enum BrokerResponse: Codable, Sendable {
   case clusterError(UUID, BrokerError)
   case clusterJSON(UUID, Data)
+  case embeddingMatrices([[[Float]]])
   case embeddings([[Float]])
   case error(BrokerError)
   case event(BrokerEvent)

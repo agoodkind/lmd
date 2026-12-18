@@ -45,7 +45,7 @@ public enum HeadroomPolicy {
     needing: Int64,
     reserveBytes: Int64
   ) -> Int64 {
-    max(0, reserveBytes + needing - availableBytes)
+    Int64(clamping: max(0, Int128(reserveBytes) + Int128(needing) - Int128(availableBytes)))
   }
 }
 

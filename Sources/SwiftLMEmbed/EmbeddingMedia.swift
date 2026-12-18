@@ -20,15 +20,20 @@ import SwiftLMMetrics
 private let log = AppLogger.logger(category: "EmbeddingMedia")
 
 public enum EmbeddingMediaError: Error, Equatable, CustomStringConvertible {
+  case admissionMissing
   case audio
   case image
+  case imageTooLarge(maximumPixels: Int)
   case invalidItem
   case unsupported
 
   public var description: String {
     switch self {
+    case .admissionMissing: "Load ColQwen2.5 through a broker that reserves its workspace."
     case .audio: "Provide a decodable recording of up to 30 seconds."
     case .image: "Provide a complete inline image."
+    case .imageTooLarge(let maximumPixels):
+      "Provide an image with at most \(maximumPixels) source pixels."
     case .invalidItem: "Check the embedding text and media markers."
     case .unsupported: "This embedding checkpoint does not support the requested media."
     }
@@ -110,7 +115,7 @@ enum EmbeddingMedia {
     return EmbeddingInput(parts)
   }
 
-  private static func decodeImage(_ data: Data) throws -> UserInput.Image {
+  static func decodeImage(_ data: Data, maximumSourcePixels: Int? = nil) throws -> UserInput.Image {
     let maximumDimension = 4_096
     let options =
       [
@@ -119,9 +124,20 @@ enum EmbeddingMedia {
         kCGImageSourceThumbnailMaxPixelSize: maximumDimension as CFNumber,
       ] as CFDictionary
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-      CGImageSourceGetStatus(source) == .statusComplete,
-      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options)
+      CGImageSourceGetStatus(source) == .statusComplete
     else { throw EmbeddingMediaError.image }
+    if let maximumSourcePixels {
+      guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary?,
+        let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
+        let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0
+      else { throw EmbeddingMediaError.image }
+      guard width <= maximumSourcePixels / height else {
+        throw EmbeddingMediaError.imageTooLarge(maximumPixels: maximumSourcePixels)
+      }
+    }
+    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
+      throw EmbeddingMediaError.image
+    }
     return .ciImage(CIImage(cgImage: image))
   }
 

@@ -1,0 +1,93 @@
+diff --git a/Libraries/MLXVLM/ColQwen25Embedding.swift b/Libraries/MLXVLM/ColQwen25Embedding.swift
+index 4e72937..7d9397e 100644
+--- a/Libraries/MLXVLM/ColQwen25Embedding.swift
++++ b/Libraries/MLXVLM/ColQwen25Embedding.swift
+@@ -52,13 +52,20 @@ public final class ColQwen25EmbeddingFactory: GenericModelFactory {
+     public func _wrap(_ context: ColQwen25Retriever) -> ColQwen25Retriever { context }
+ }
+
+-enum ColQwen25Error: Error, LocalizedError {
++public enum ColQwen25Error: Error, Equatable, LocalizedError {
+     case checkpoint(String)
++    case contextExceeded(count: Int, limit: Int)
+     case input(String)
++    case invalidOutput
++    case outputTooLarge
+
+-    var errorDescription: String? {
++    public var errorDescription: String? {
+         switch self {
+         case .checkpoint(let message), .input(let message): message
++        case .contextExceeded(let count, let limit):
++            "ColQwen2.5 input has \(count) tokens. The limit is \(limit)."
++        case .invalidOutput: "ColQwen2.5 returned an invalid token vector."
++        case .outputTooLarge: "The ColQwen2.5 token vectors exceed the output budget."
+         }
+     }
+ }
+@@ -161,7 +168,7 @@ final class ColQwen25Model: Module, BaseLanguageModel {
+             vectors.allSatisfy({ row in
+                 row.allSatisfy(\.isFinite) && row.contains(where: { $0 != 0 })
+             })
+-        else { throw ColQwen25Error.input("ColQwen2.5 returned an invalid token vector.") }
++        else { throw ColQwen25Error.invalidOutput }
+         return ColQwen25Embedding(vectors: vectors)
+     }
+ }
+@@ -182,13 +189,24 @@ public struct ColQwen25Retriever: Sendable {
+                 tokenizer: tokenizer))
+     }
+
+-    public func embed(_ inputs: sending [ColQwen25Input]) async throws -> [ColQwen25Embedding] {
++    /// Reject oversized token-vector output before allocating decoder activations.
++    public func embed(
++        _ inputs: sending [ColQwen25Input], maximumOutputBytes: Int = Int.max
++    ) async throws -> [ColQwen25Embedding] {
++        guard maximumOutputBytes >= 0 else { throw ColQwen25Error.outputTooLarge }
+         let transfer = SendableBox(inputs)
+         return try await context.read { context in
+             var output: [ColQwen25Embedding] = []
++            var remaining = maximumOutputBytes
++            let width = context.config.dimension
++            let scalarBytes = MemoryLayout<Float>.size
+             for input in transfer.consume() {
+                 try Task.checkCancellation()
+                 let prepared = try context.prepare(input)
++                guard prepared.tokens.count <= remaining / scalarBytes / width else {
++                    throw ColQwen25Error.outputTooLarge
++                }
++                remaining -= prepared.tokens.count * width * scalarBytes
+                 try Task.checkCancellation()
+                 output.append(
+                     try context.model.rows(tokens: prepared.tokens, image: prepared.image))
+@@ -235,10 +253,14 @@ public struct ColQwen25Retriever: Sendable {
+                 image = .init(pixels: pixels, frames: [frame])
+             }
+             let text = config.vlm.textConfiguration
+-            guard !tokens.isEmpty, tokens.count <= text.maxPositionEmbeddings,
++            guard tokens.count <= text.maxPositionEmbeddings else {
++                throw ColQwen25Error.contextExceeded(
++                    count: tokens.count, limit: text.maxPositionEmbeddings)
++            }
++            guard !tokens.isEmpty,
+                 tokens.allSatisfy({ (0 ..< text.vocabularySize).contains($0) })
+             else {
+-                throw ColQwen25Error.input("Check the ColQwen2.5 input tokens and context length.")
++                throw ColQwen25Error.input("Check the ColQwen2.5 input tokens.")
+             }
+             return (tokens, image)
+         }
+diff --git a/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+index 7bb1b25..7cc1449 100644
+--- a/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
++++ b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+@@ -88,6 +88,9 @@ struct ColQwen25EmbeddingTests {
+         await #expect(throws: ColQwen25Error.self) {
+             try await retriever.embed([.text("<|image_pad|>")])
+         }
++        await #expect(throws: ColQwen25Error.outputTooLarge) {
++            try await retriever.embed([.text("read")], maximumOutputBytes: 1)
++        }
+     }
+
+     private struct FixtureLoader: TokenizerLoader {

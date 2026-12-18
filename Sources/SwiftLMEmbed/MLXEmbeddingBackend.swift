@@ -28,15 +28,18 @@ public enum MLXEmbeddingRuntimeError: Error {
 /// Loads weights from ``ModelDescriptor/path`` via MLXEmbedders and runs batched pooling.
 public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sendable {
   private let descriptor: ModelDescriptor
+  private let admittedContextLength: Int?
   private var container: MLXEmbedders.EmbedderModelContainer?
   private var retrieval: LFM2Input?
   private var multimedia: (any CountedMultimodalEmbedding)?
+  private var colQwen: ColQwen25Retriever?
 
   public var modelID: String { descriptor.id }
   public var sizeBytes: Int64 { descriptor.sizeBytes }
 
-  public init(descriptor: ModelDescriptor) {
+  public init(descriptor: ModelDescriptor, admittedContextLength: Int? = nil) {
     self.descriptor = descriptor
+    self.admittedContextLength = admittedContextLength
   }
 
   private var traceBackendObjectID: String {
@@ -71,7 +74,14 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     let resolved = ResolvedModelConfiguration(
       directory: URL(fileURLWithPath: descriptor.path))
     let settings = try EmbeddingConfigFile.load(modelID: modelID, modelDir: descriptor.path)
-    if settings.supportsMedia {
+    if settings.modelType == "colqwen2_5" {
+      guard let admittedContextLength, admittedContextLength > 0 else {
+        throw EmbeddingMediaError.admissionMissing
+      }
+      Memory.cacheLimit = MLXEmbeddingBackend.cacheLimitBytes
+      colQwen = try await ColQwen25EmbeddingFactory.shared._load(
+        configuration: resolved, tokenizerLoader: #huggingFaceTokenizerLoader())
+    } else if settings.supportsMedia {
       // One model serves text and media. Each encoder loads on first use.
       let loaded = try await MultimodalEmbeddingFactory.shared._load(
         configuration: resolved, tokenizerLoader: #huggingFaceTokenizerLoader())
@@ -115,12 +125,15 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     case .none, .mild:
       Memory.cacheLimit = MLXEmbeddingBackend.cacheLimitBytes
     case .hard:
-      Memory.cacheLimit = throttledEmbeddingCacheLimitBytes
+      Memory.cacheLimit =
+        colQwen == nil
+        ? throttledEmbeddingCacheLimitBytes
+        : min(throttledEmbeddingCacheLimitBytes, MLXEmbeddingBackend.cacheLimitBytes)
     }
   }
 
   public func shutdown() {
-    guard container != nil || multimedia != nil else {
+    guard container != nil || multimedia != nil || colQwen != nil else {
       return
     }
     BackendTrace.notice(
@@ -130,6 +143,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     )
     container = nil
     multimedia = nil
+    colQwen = nil
     retrieval = nil
     BackendTrace.notice(
       phase: TracePhase.Embedding.shutdownRuntimeNil.rawValue,
@@ -145,11 +159,25 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
   }
 
   public func embed(items: [OpenAIEmbeddingRequest.Item]) async throws -> EmbeddingForwardResult {
+    if let colQwen, let admittedContextLength {
+      return try await ColQwenMedia.forward(
+        items, model: colQwen, maximumInputTokens: admittedContextLength)
+    }
     guard let multimedia else { throw EmbeddingMediaError.unsupported }
     return try await EmbeddingMedia.forward(items, model: multimedia)
   }
 
+  public func rerank(_ request: OpenAIRerankRequest) async throws -> OpenAIRerankRequest.Response {
+    guard let colQwen, let admittedContextLength else { throw EmbeddingMediaError.unsupported }
+    return try await ColQwenRerank.response(
+      request, model: colQwen, maximumInputTokens: admittedContextLength)
+  }
+
   public func embed(inputs: [String]) async throws -> EmbeddingForwardResult {
+    if let colQwen, let admittedContextLength {
+      return try await ColQwenMedia.text(
+        inputs, model: colQwen, maximumInputTokens: admittedContextLength)
+    }
     if let multimedia {
       return try await EmbeddingMedia.text(inputs, model: multimedia)
     }
@@ -326,7 +354,11 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
   ) {
     BackendTrace.debug(phase: phase, context: context, snapshot: .current(), extras: extras)
   }
+}
 
+// MARK: - MLXEmbeddingBackend
+
+extension MLXEmbeddingBackend {
   /// Tokenize and reject any input past the model's position limit. The pinned
   /// MLXEmbedders models truncate over-length inputs internally, so without this
   /// the response would embed a shortened input while reporting the full token
@@ -355,8 +387,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     return nil
   }
 
-  /// Copy each pooled row out of the MLX result into a plain Float array. Split
-  /// out so `embed` stays within the body-length limit.
+  /// Copy the pooled rows in batch order.
   private static func extractRows(_ result: MLXArray) -> [[Float]] {
     let batchCount = result.shape[0]
     var rows: [[Float]] = []

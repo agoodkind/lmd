@@ -9,6 +9,7 @@
 
 import AppLogger
 import Foundation
+import SwiftLMCore
 import SwiftLMHostProtocol
 import SwiftLMRuntime
 
@@ -100,17 +101,36 @@ public func completeChatWithModelServer(
   return try await bufferedChatResult(frames: server.send(backendRequest))
 }
 
+public func rerankWithEmbeddingServer(
+  server: ModelServer,
+  body: Data,
+  requestID: UUID
+) async throws -> BackendChatResult {
+  let request = BackendRequest(
+    requestID: requestID,
+    kind: .embedding,
+    openAIBody: body,
+    stream: false,
+    endpointPath: OpenAIRerankRequest.path
+  )
+  return try await bufferedChatResult(frames: server.send(request))
+}
+
 // MARK: - EmbeddingServerResult
 
 /// The vectors from one embedding request plus the real prompt token count the
 /// host reported in its `usage` frame. `promptTokens` feeds the OpenAI response
 /// `usage` fields; callers that only need vectors ignore it.
 public struct EmbeddingServerResult: Sendable {
-  public let vectors: [[Float]]
+  public let output: EmbeddingOutput
   public let promptTokens: Int
 
   public init(vectors: [[Float]], promptTokens: Int) {
-    self.vectors = vectors
+    self.init(output: .vectors(vectors), promptTokens: promptTokens)
+  }
+
+  public init(output: EmbeddingOutput, promptTokens: Int) {
+    self.output = output
     self.promptTokens = promptTokens
   }
 }
@@ -135,14 +155,16 @@ public func embedWithModelServer(
     openAIBody: body,
     stream: false
   )
-  var decoded: [[Float]]?
+  var decoded: EmbeddingOutput?
   var promptTokens: Int?
   try Task.checkCancellation()
   for try await frame in server.send(request) {
     try Task.checkCancellation()
     switch frame {
     case .vectors(_, let dims, let payload):
-      decoded = try VectorBlob.decode(dims: dims, payload: payload)
+      decoded = try .vectors(VectorBlob.decode(dims: dims, payload: payload))
+    case let .matrices(_, dims, rows, payload):
+      decoded = try .matrices(MatrixBlob.decode(dims: dims, rows: rows, payload: payload))
     case .usage(_, let tokens, _):
       promptTokens = tokens
     case .failed(_, let message):
@@ -169,7 +191,7 @@ public func embedWithModelServer(
   guard let promptTokens else {
     throw ModelServerEmbeddingError.noUsageReturned
   }
-  return EmbeddingServerResult(vectors: decoded, promptTokens: promptTokens)
+  return EmbeddingServerResult(output: decoded, promptTokens: promptTokens)
 }
 
 public func completeVideoChatWithModelServer(

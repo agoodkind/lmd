@@ -200,6 +200,8 @@ public actor ModelRouter {
   public let preemptCooldownNanos: UInt64
   public let spawner: ModelServerSpawner
   private let automaticChatEstimate: (@Sendable (ModelDescriptor) throws -> ChatMemoryEstimate?)?
+  private let embeddingEstimate:
+    (@Sendable (ModelDescriptor, ModelLoadConfig) throws -> ChatMemoryEstimate?)?
 
   /// Nanoseconds per millisecond, for converting the injected millisecond knobs.
   private static let nanosecondsPerMillisecond: UInt64 = 1_000_000
@@ -283,6 +285,9 @@ public actor ModelRouter {
     reserveBytes: Int64,
     memoryProbe: @escaping MemoryProbe,
     automaticChatEstimate: (@Sendable (ModelDescriptor) throws -> ChatMemoryEstimate?)? = nil,
+    embeddingEstimate: (
+      @Sendable (ModelDescriptor, ModelLoadConfig) throws -> ChatMemoryEstimate?
+    )? = nil,
     spawner: @escaping ModelServerSpawner,
     chatMaxConcurrency: Int? = nil,
     embeddingMaxConcurrency: Int? = nil,
@@ -297,6 +302,7 @@ public actor ModelRouter {
     self.reserveBytes = max(0, reserveBytes)
     self.memoryProbe = memoryProbe
     self.automaticChatEstimate = automaticChatEstimate
+    self.embeddingEstimate = embeddingEstimate
     self.settleAttempts = max(1, settleAttempts)
     self.settleIntervalNanos = settleIntervalMillis * Self.nanosecondsPerMillisecond
     self.preemptCooldownNanos = preemptCooldownMillis * Self.nanosecondsPerMillisecond
@@ -370,22 +376,43 @@ public actor ModelRouter {
 
   /// Include temporary recording hosts in the cost of concurrent admissions.
   private func reservedLoadingBytes() -> Int64 {
-    var total = transcriptionBytes
+    var total = Int128(transcriptionBytes)
     for state in routes.values {
       if case .loading(let loading) = state {
-        total += loading.needingBytes
+        total += Int128(loading.needingBytes)
       }
     }
-    return total
+    return Int64(clamping: total)
+  }
+
+  private func reservedEmbeddingBytes() -> Int64 {
+    var total: Int128 = 0
+    for state in routes.values {
+      guard case .loaded(let entry) = state, entry.kind == .embedding,
+        let estimate = entry.loadConfig.memoryEstimate
+      else { continue }
+      // The live sample already accounts for the resident part of this reservation.
+      let resident = entry.server.reportedMemory?.footprintBytes ?? 0
+      total += Int128(max(0, estimate.totalBytes - resident))
+    }
+    return Int64(clamping: total)
   }
 
   /// Headroom deficit for `needing` bytes after subtracting memory already
   /// reserved by in-flight loads.
   private func headroomDeficit(reading: MemoryReading, needing: Int64) -> Int64 {
     HeadroomPolicy.bytesToFree(
-      availableBytes: reading.availableBytes - reservedLoadingBytes(),
+      availableBytes: Int64(
+        clamping: Int128(reading.availableBytes)
+          - Int128(reservedLoadingBytes()) - Int128(reservedEmbeddingBytes())),
       needing: needing,
       reserveBytes: reserveBytes)
+  }
+
+  public func embeddingMemoryEstimate(for model: ModelDescriptor, config: ModelLoadConfig) throws
+    -> ChatMemoryEstimate?
+  {
+    try embeddingEstimate?(model, config)
   }
 
   /// Reclaim room for a load requested at `requestorPriority`: unload idle
@@ -895,6 +922,7 @@ public actor ModelRouter {
       }
     }
     var admitted = entry
+    try validateEmbeddingHeadroom(entry.loadConfig, kind: kind, modelID: model.id)
     admitted.lastUsed = Date()
     admitted.inFlight += 1
     routes[model.id] = .loaded(admitted)
@@ -903,6 +931,30 @@ public actor ModelRouter {
         server: admitted.server,
         loadID: admitted.loadID,
         backendObj: admitted.backendObjectID))
+  }
+
+  private func validateEmbeddingHeadroom(
+    _ config: ModelLoadConfig, kind: RouteKind, modelID: String, unreservedBytes: Int64 = 0
+  ) throws {
+    guard kind == .embedding, let estimate = config.memoryEstimate else { return }
+    let reading = memoryProbe()
+    guard !reading.underPressure,
+      headroomDeficit(reading: reading, needing: unreservedBytes) == 0
+    else {
+      throw RouteError.insufficientHeadroom(
+        modelID: modelID, needing: estimate.totalBytes, availableBytes: reading.availableBytes)
+    }
+  }
+
+  private func admitLoadedEmbedding(_ entry: LoadedEntry, modelID: String) throws {
+    guard entry.kind == .embedding, entry.loadConfig.memoryEstimate != nil else { return }
+    routes[modelID] = .loaded(entry)
+    do {
+      try validateEmbeddingHeadroom(entry.loadConfig, kind: entry.kind, modelID: modelID)
+    } catch {
+      evict(modelID: modelID)
+      throw error
+    }
   }
 
   /// Join an in-progress load for `model` and admit this request to it.
@@ -944,6 +996,8 @@ public actor ModelRouter {
       loadConfig.memoryEstimate = try automaticChatEstimate?(model)
     } else if kind == .video, loadConfig.memoryEstimate == nil {
       loadConfig.memoryEstimate = try ChatMemoryEstimate.defaultIndexedVideo(model)
+    } else if kind == .embedding, loadConfig.memoryEstimate == nil {
+      loadConfig.memoryEstimate = try embeddingMemoryEstimate(for: model, config: loadConfig)
     }
     let reservation = reservationBytes(for: model, config: loadConfig)
     try await ensureHeadroom(
@@ -954,6 +1008,8 @@ public actor ModelRouter {
       return try await attemptRoute(
         model, kind: kind, loadConfig: requested, deadline: deadline, cluster: cluster)
     }
+    try validateEmbeddingHeadroom(
+      loadConfig, kind: kind, modelID: model.id, unreservedBytes: reservation)
     guard saved?.loadID == releasedModels[model.id]?.loadID else {
       throw RouteError.queueDrained(modelID: model.id)
     }
@@ -1039,6 +1095,7 @@ public actor ModelRouter {
       case .background: return options.connectionLimit - options.suspendedSlots
       }
     case .embedding:
+      if entry.loadConfig.memoryEstimate != nil { return 1 }
       // Forward concurrency is enforced by the embedding host's job queue
       // (EmbeddingJobQueue); admitting here and queueing there keeps bulk
       // clients from seeing 429s while a forward is busy.
@@ -1620,6 +1677,7 @@ public actor ModelRouter {
         }
         entry = refreshed
       }
+      try validateEmbeddingHeadroom(entry.loadConfig, kind: kind, modelID: model.id)
       entry.lastUsed = Date()
       entry.inFlight += 1
       routes[model.id] = .loaded(entry)
@@ -1632,6 +1690,7 @@ public actor ModelRouter {
         loadConfig: loadConfig,
         checkpointRevision: loading.checkpointRevision
       )
+      try admitLoadedEmbedding(entry, modelID: model.id)
       entry.inFlight = 1
       routes[model.id] = .loaded(entry)
       if releasedModels.removeValue(forKey: model.id) != nil { restoreCount += 1 }

@@ -83,8 +83,12 @@ final class LFM2EmbeddingTests: XCTestCase {
         padding: 7,
         trace: TraceContext(modelID: "lfm", modelKind: .embedding))
       expect(result.realTokens) == 9
-      expect(result.rows.count) == ids.count
-      for (tokens, row) in zip(ids, result.rows) {
+      guard case .vectors(let rows) = result.output else {
+        fail("Expected pooled LFM2 vectors.")
+        return
+      }
+      expect(rows.count) == ids.count
+      for (tokens, row) in zip(ids, rows) {
         let output = model(MLXArray(tokens).reshaped(1, tokens.count))
         let hidden = try XCTUnwrap(output.hiddenStates)
         let expected = hidden[0, 0].asType(.float32).l2Normalized()

@@ -288,6 +288,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3 Embedding | Merged |
 | EmbeddingGemma and Gemma 3 variants | Merged |
 | LFM2 embeddings | Merged |
+| ColQwen2.5 text and image embeddings | **WIP** |
 | NVIDIA Mistral bidirectional embeddings | Merged |
 | NV-EmbedCode | Merged |
 | ModernBERT | **WIP** |
@@ -317,6 +318,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Embedding token usage reporting | Merged |
 | Padding-aware attention and pooling | **WIP** |
 | Document reranking | **WIP** |
+| ColQwen2.5 text and image reranking with MaxSim | **WIP** |
 | Top-N ranking results | **WIP** |
 | Relevance probability scoring | **WIP** |
 | Predicate decisions | **WIP** |

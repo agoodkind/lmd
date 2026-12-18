@@ -184,10 +184,12 @@ let project = Project(
         .target(name: "AppLogger"),
         .target(name: "SwiftLMCore"),
         .target(name: "SwiftLMBackend"),
+        .target(name: "SwiftLMHostProtocol"),
         .target(name: "SwiftLMTrace"),
         .target(name: "SwiftLMMetrics"),
         .external(name: "MLXEmbedders"),
         .external(name: "MLXLMCommon"),
+        .external(name: "MLXVLM"),
         .external(name: "MLXHuggingFace"),
         .external(name: "Tokenizers"),
       ]
