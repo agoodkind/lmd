@@ -1,0 +1,27 @@
+diff --git a/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+index afebe22..ed4a3e5 100644
+--- a/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
++++ b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+@@ -7,6 +7,7 @@ import MLX
+ import MLXHuggingFace
+ import MLXLMCommon
+ import Testing
++import Tokenizers
+
+ @testable import MLXVLM
+
+@@ -223,10 +224,12 @@ struct ColQwen25EmbeddingTests {
+     }
+
+     private struct FixtureLoader: TokenizerLoader {
+-        func load(from directory: URL) async throws -> any Tokenizer { FixtureTokenizer() }
++        func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
++            FixtureTokenizer()
++        }
+     }
+
+-    private struct FixtureTokenizer: Tokenizer {
++    private struct FixtureTokenizer: MLXLMCommon.Tokenizer {
+         static let special: [String: Int] = [
+             "<|image_pad|>": 500, "<|video_pad|>": 501, "<|vision_start|>": 502,
+             "<|vision_end|>": 503, "<|endoftext|>": 505,

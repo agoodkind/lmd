@@ -1,0 +1,228 @@
+diff --git a/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+index 7cc1449..afebe22 100644
+--- a/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
++++ b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+@@ -1,8 +1,10 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-17.
+
+ import CoreImage
++import Darwin
+ import Foundation
+ import MLX
++import MLXHuggingFace
+ import MLXLMCommon
+ import Testing
+
+@@ -40,6 +42,123 @@ struct ColQwen25EmbeddingTests {
+         }
+     }
+
++    @Test("Export a tiny local ColQwen2.5 checkpoint and broker requests")
++    func exportBrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard
++            let path = environment["LMD_COLQWEN25_FIXTURE_DIR"]
++                ?? environment["TEST_RUNNER_LMD_COLQWEN25_FIXTURE_DIR"]
++        else { return }
++        try #require(path.hasPrefix("/"), "Set LMD_COLQWEN25_FIXTURE_DIR to a new absolute path.")
++        let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(directory.path, 0o700) == 0 else {
++            throw NSError(
++                domain: NSPOSIXErrorDomain, code: Int(errno),
++                userInfo: [NSFilePathErrorKey: directory.path])
++        }
++        let modelDirectory = directory.appending(
++            component: "colqwen25-fixture", directoryHint: .isDirectory)
++        try FileManager.default.createDirectory(
++            at: modelDirectory, withIntermediateDirectories: false)
++        let text = "red"
++        try await Device.withDefaultDevice(.cpu) {
++            let model = try Self.writeCheckpoint(to: modelDirectory)
++            try Self.writeBrokerTokenizer(
++                vocabularySize: model.vlm.config.textConfiguration.vocabularySize,
++                to: modelDirectory)
++            let retriever = try await ColQwen25EmbeddingFactory.shared.loadContainer(
++                from: modelDirectory, using: #huggingFaceTokenizerLoader())
++            let output = try await retriever.embed([
++                .text(text), .query(text), .image(.ciImage(Self.redImage())),
++            ])
++            try #require(output.count == 3)
++            #expect(output[0].tokenCount > 0)
++            #expect(output[1].tokenCount == output[0].tokenCount + 10)
++            #expect(output[2].tokenCount > output[0].tokenCount)
++            #expect(
++                output.allSatisfy { item in
++                    item.vectors.count == item.tokenCount
++                        && item.vectors.allSatisfy { $0.count == 8 }
++                })
++        }
++        try Self.writeBrokerRequests(text: text, modelDirectory: modelDirectory, in: directory)
++    }
++
++    private static func writeBrokerTokenizer(vocabularySize: Int, to directory: URL) throws {
++        var special = FixtureTokenizer.special
++        special["<|unk|>"] = 0
++        special["<|bos|>"] = 1
++        let specialIDs = Set(special.values)
++        var vocabulary = special
++        for id in 0 ..< vocabularySize where !specialIDs.contains(id) {
++            let code = id - 2
++            if (32 ... 126).contains(code) || code == 10, let scalar = Unicode.Scalar(code) {
++                vocabulary[String(scalar)] = id
++            } else {
++                vocabulary["<|fixture_\(id)|>"] = id
++            }
++        }
++        let addedTokens = special.sorted { $0.value < $1.value }.map { token, id in
++            [
++                "id": id, "content": token, "single_word": false, "lstrip": false,
++                "rstrip": false, "normalized": false, "special": true,
++            ] as [String: Any]
++        }
++        try writeBrokerJSON(
++            [
++                "version": "1.0", "truncation": NSNull(), "padding": NSNull(),
++                "added_tokens": addedTokens, "normalizer": NSNull(), "pre_tokenizer": NSNull(),
++                "post_processor": NSNull(), "decoder": ["type": "Fuse"],
++                "model": [
++                    "type": "BPE", "unk_token": "<|unk|>", "vocab": vocabulary,
++                    "merges": [String](), "fuse_unk": false, "byte_fallback": false,
++                ],
++            ], as: "tokenizer.json", in: directory)
++        try writeBrokerJSON(
++            [
++                "tokenizer_class": "PreTrainedTokenizerFast", "bos_token": "<|bos|>",
++                "eos_token": "<|endoftext|>", "unk_token": "<|unk|>",
++            ], as: "tokenizer_config.json", in: directory)
++    }
++
++    private static func writeBrokerRequests(text: String, modelDirectory: URL, in directory: URL)
++        throws
++    {
++        let context = CIContext(options: [.useSoftwareRenderer: true])
++        let png = try #require(
++            context.pngRepresentation(
++                of: redImage(), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
++        try png.write(to: directory.appending(component: "image.png"), options: .withoutOverwriting)
++        let image = ["image": "data:image/png;base64,\(png.base64EncodedString())"]
++        let model = modelDirectory.path
++        try writeBrokerJSON(
++            ["model": model, "input": text],
++            as: "text-embedding-request.json", in: directory)
++        try writeBrokerJSON(
++            ["model": model, "items": [image]],
++            as: "image-embedding-request.json", in: directory)
++        try writeBrokerJSON(
++            ["model": model, "items": [["text": text], image], "encoding_format": "base64"],
++            as: "mixed-embedding-request.json", in: directory)
++        try writeBrokerJSON(
++            [
++                "model": model, "query": text, "documents": [text, "blue"], "top_n": 2,
++                "return_documents": true,
++            ], as: "text-rerank-request.json", in: directory)
++    }
++
++    private static func writeBrokerJSON(_ value: [String: Any], as name: String, in directory: URL)
++        throws
++    {
++        let data = try JSONSerialization.data(
++            withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
++        try data.write(to: directory.appending(component: name), options: .withoutOverwriting)
++    }
++
++    private static func redImage() -> CIImage {
++        CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
++    }
++
+     private static func checkFactory() async throws {
+         let directory = FileManager.default.temporaryDirectory.appending(
+             component: UUID().uuidString)
+@@ -47,26 +166,12 @@ struct ColQwen25EmbeddingTests {
+         defer {
+             do { try FileManager.default.removeItem(at: directory) } catch { Issue.record(error) }
+         }
+-        try Data(config.utf8).write(to: directory.appending(component: "config.json"))
+-        try Data(processor.utf8).write(
+-            to: directory.appending(component: "preprocessor_config.json"))
+-        let model = ColQwen25Model(
+-            try JSONDecoder().decode(ColQwen25Configuration.self, from: Data(config.utf8)))
+-        let weights = Dictionary(
+-            uniqueKeysWithValues: model.parameters().flattened().map { name, value in
+-                let key = name.replacingOccurrences(
+-                    of: "vlm.language_model.model.", with: "vlm.model.language_model."
+-                )
+-                .replacingOccurrences(of: "vlm.vision_tower.", with: "vlm.model.visual.")
+-                return (key, value)
+-            })
+-        try MLX.save(arrays: weights, url: directory.appending(component: "model.safetensors"))
++        let model = try writeCheckpoint(to: directory)
+         let loader = FixtureLoader()
+         let retriever = try await ColQwen25EmbeddingFactory.shared.loadContainer(
+             from: directory, using: loader)
+-        let red = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+         let output = try await retriever.embed([
+-            .text("read"), .query("read"), .image(.ciImage(red)),
++            .text("read"), .query("read"), .image(.ciImage(redImage())),
+         ])
+         let tokenizer = FixtureTokenizer()
+         let ids = tokenizer.encode(text: "read", addSpecialTokens: true)
+@@ -91,6 +196,30 @@ struct ColQwen25EmbeddingTests {
+         await #expect(throws: ColQwen25Error.outputTooLarge) {
+             try await retriever.embed([.text("read")], maximumOutputBytes: 1)
+         }
++        await #expect(throws: ColQwen25Error.contextExceeded(count: ids.count, limit: 1)) {
++            try await retriever.embed([.text("read")], maximumInputTokens: 1)
++        }
++    }
++
++    private static func writeCheckpoint(to directory: URL) throws -> ColQwen25Model {
++        try Data(config.utf8).write(to: directory.appending(component: "config.json"))
++        try Data(processor.utf8).write(
++            to: directory.appending(component: "preprocessor_config.json"))
++        let configuration = try JSONDecoder().decode(
++            ColQwen25Configuration.self, from: Data(config.utf8))
++        let model = withRandomState(MLXRandom.RandomState(seed: 25)) {
++            ColQwen25Model(configuration)
++        }
++        let weights = Dictionary(
++            uniqueKeysWithValues: model.parameters().flattened().map { name, value in
++                let key = name.replacingOccurrences(
++                    of: "vlm.language_model.model.", with: "vlm.model.language_model."
++                )
++                .replacingOccurrences(of: "vlm.vision_tower.", with: "vlm.model.visual.")
++                return (key, value)
++            })
++        try MLX.save(arrays: weights, url: directory.appending(component: "model.safetensors"))
++        return model
+     }
+
+     private struct FixtureLoader: TokenizerLoader {
+@@ -98,7 +227,7 @@ struct ColQwen25EmbeddingTests {
+     }
+
+     private struct FixtureTokenizer: Tokenizer {
+-        private let special: [String: Int] = [
++        static let special: [String: Int] = [
+             "<|image_pad|>": 500, "<|video_pad|>": 501, "<|vision_start|>": 502,
+             "<|vision_end|>": 503, "<|endoftext|>": 505,
+         ]
+@@ -107,7 +236,7 @@ struct ColQwen25EmbeddingTests {
+             var rest = text[...]
+             var ids = addSpecialTokens ? [1] : []
+             while let first = rest.first {
+-                if let (label, id) = special.first(where: { rest.hasPrefix($0.key) }) {
++                if let (label, id) = Self.special.first(where: { rest.hasPrefix($0.key) }) {
+                     ids.append(id)
+                     rest = rest.dropFirst(label.count)
+                 } else {
+@@ -119,8 +248,8 @@ struct ColQwen25EmbeddingTests {
+         }
+
+         func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+-        func convertTokenToId(_ token: String) -> Int? { special[token] }
+-        func convertIdToToken(_ id: Int) -> String? { special.first { $0.value == id }?.key }
++        func convertTokenToId(_ token: String) -> Int? { Self.special[token] }
++        func convertIdToToken(_ id: Int) -> String? { Self.special.first { $0.value == id }?.key }
+         var bosToken: String? { nil }
+         var eosToken: String? { "<|endoftext|>" }
+         var unknownToken: String? { nil }
