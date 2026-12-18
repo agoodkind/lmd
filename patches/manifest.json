@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "ae9ee491291021045249d41d9425a57c24265f79",
+        "expected_tree": "69037f1b3aae699da66fc2c59d5bdffdad81b141",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "d6a3e2ca9d33cce2ce18f082c1c91964e88f16ec",
+      "expected_tree": "4e405f97c6acd8fa6aff162ec1e6914d3b446dde",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1045,6 +1045,11 @@
           "path": "mlx-swift-lm/0194-deepseek-v41-vision-admission.patch",
           "sha256": "fd455e20002d259ebadd6dc9d5959572fd4978cef0498041998da6d16848e72a",
           "expected_tree": "d6a3e2ca9d33cce2ce18f082c1c91964e88f16ec"
+        },
+        {
+          "path": "mlx-swift-lm/0195-inkling-local-review-factory.patch",
+          "sha256": "bb463c7d69324dbce44741d07dbf774aaa82f6d6019917345cd777e16a114c2d",
+          "expected_tree": "4e405f97c6acd8fa6aff162ec1e6914d3b446dde"
         }
       ],
       "profiles": []
