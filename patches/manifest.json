@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "f9644393e05030d11dca0f36508053c73278eca5",
+        "expected_tree": "a47777e0e5a0f9e9b4ea1eb90d397b28488e8804",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "6009f91cd7d29dd718aa4033dee71752dbaf78dc",
+      "expected_tree": "6aa2d75ae1406625190ad92a2d47b97d6df5cd5b",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1105,6 +1105,21 @@
           "path": "mlx-swift-lm/0206-admit-inkling-dense-checkpoints.patch",
           "sha256": "4f4b063a5490921730c9db966f68a95973ad0b5bde3bbc6406872367f36787da",
           "expected_tree": "6009f91cd7d29dd718aa4033dee71752dbaf78dc"
+        },
+        {
+          "path": "mlx-swift-lm/0207-qwen3-omni-waveform-chat.patch",
+          "sha256": "246d528b6422eee39294a7b313f66cf31f809172f54f051aeba2aca4f471f12f",
+          "expected_tree": "301b5304d6e6cbbf39afb3af52d35236176058ba"
+        },
+        {
+          "path": "mlx-swift-lm/0208-qwen3-omni-still-image-chat.patch",
+          "sha256": "c55100d0e641ade5dcb3743a6d70ab122eeb166b0ce53ccf1bcb7918b14d514c",
+          "expected_tree": "44ea99ae68bec108bccc10cba1ac754edc5bad53"
+        },
+        {
+          "path": "mlx-swift-lm/0209-export-qwen3-omni-chat-fixture.patch",
+          "sha256": "6b6b187ef4eb5fb806f887e6c0e37a550d8ba146d8b641049b14900323bb6a93",
+          "expected_tree": "6aa2d75ae1406625190ad92a2d47b97d6df5cd5b"
         }
       ],
       "profiles": []
