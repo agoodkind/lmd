@@ -51,6 +51,26 @@ extension ChatMemoryEstimate.Model {
   var usesQwenGatedDelta: Bool { isQwen35 || isQwen3Next }
   var unknownPrecision: Bool { dtype == nil && torchDtype == nil }
 
+  func precision(
+    requested: Int?, bounded: Bool, dflash: Bool, gguf: ChatMemoryEstimate.GGUFWorkspace?
+  ) throws -> Int {
+    if dflash, !isQwen4, !isSerialDFlashTarget {
+      throw EstimationError.unsupported("Select a compatible Qwen, Flint or Inkling target.")
+    }
+    let native = try Int(elementBytes(gguf: gguf) * Limits.bitsPerByte)
+    guard let requested, requested != native else { return native }
+    guard Limits.affineBits.contains(requested) else {
+      throw EstimationError.unsupported("Use 4 or 8 bits for affine KV compression.")
+    }
+    if dflash { return native }
+    guard !hasIndexer else {
+      throw EstimationError.unsupported("Qwen4 requires uncompressed indexer history.")
+    }
+    // SwiftLM applies affine compression only to simple caches, never rotating caches.
+    if bounded { return native }
+    return requested
+  }
+
   var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
   var dimension: Int64 {
     if modelType == "qwen2" { return hiddenSize / numAttentionHeads }
@@ -369,5 +389,41 @@ extension ChatMemoryEstimate.Model {
       throw EstimationError.invalid(
         "Check the layer count, attention heads and model dimensions.")
     }
+  }
+}
+
+extension ChatMemoryEstimate.Costs {
+  private typealias Estimate = ChatMemoryEstimate
+
+  func reservingCoreMLSplit(
+    options: ChatLoadOptions?, model: ChatMemoryEstimate.Model, checkpointBytes: Int64
+  ) throws -> Self {
+    guard options?.prefillBackend == .coreMLSplit else { return self }
+    let prefix: Int64 = 256
+    let minimumLayers: Int64 = 2
+    guard model.modelType == "qwen2", model.quantization == nil,
+      model.numHiddenLayers >= minimumLayers,
+      model.maxPositionEmbeddings.map({ Int64($0) > prefix }) ?? true
+    else {
+      throw Estimate.EstimationError.invalid(
+        "Use floating-point Qwen2 weights for split Core ML prefill.")
+    }
+    let scoreBuffers: Int64 = 4
+    let activationCopies: Int64 = 8
+    let scalar = Estimate.Limits.floatBytes
+    let pair = Estimate.Limits.pair
+    // Core ML can retain an unpacked CPU copy and a device copy of the compiled weights.
+    let resident = try Estimate.product(pair, checkpointBytes)
+    let caches = try Estimate.product(
+      prefix, model.numHiddenLayers, model.heads, model.dimension, pair, scalar)
+    let scores = try Estimate.product(
+      scoreBuffers, model.numHiddenLayers, model.numAttentionHeads, prefix, prefix, scalar)
+    let hidden = try Estimate.sum(model.hiddenSize, model.intermediateSize ?? 0)
+    let activations = try Estimate.product(
+      activationCopies, model.numHiddenLayers, prefix, hidden, scalar)
+    var costs = self
+    costs.prefill = try Estimate.sum(prefill, resident, caches, scores, activations)
+    costs.decode = try Estimate.sum(decode, resident)
+    return costs
   }
 }

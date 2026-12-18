@@ -61,6 +61,7 @@ extension ChatMemoryEstimate {
     private let gguf: GGUFWorkspace?
     private let options: ChatLoadOptions?
     private let bounded: Bool
+    private let checkpointBytes: Int64
 
     init(
       metadata: Data,
@@ -69,10 +70,12 @@ extension ChatMemoryEstimate {
       kvBits: Int?,
       gguf: GGUFWorkspace?,
       vision: Bool,
+      checkpointBytes: Int64,
       float32Weights: Bool = false
     ) throws {
       self.gguf = gguf
       self.options = options
+      self.checkpointBytes = checkpointBytes
       bounded = context != nil
       visionMetadata = vision || (options?.usesVisionDFlash == true && gguf == nil) ? metadata : nil
       if isMiMoV2(metadata) {
@@ -145,7 +148,10 @@ extension ChatMemoryEstimate {
       try reserveRecurrentBatch(
         &costs, model: model, tokens: tokens, vision: image != nil, options: options)
       let diskStep = options?.activeKVDiskMB == nil ? nil : step
-      return try costs.includingHistory(model, tokens: tokens, bits: bits, diskStep: diskStep)
+      return
+        try costs
+        .includingHistory(model, tokens: tokens, bits: bits, diskStep: diskStep)
+        .reservingCoreMLSplit(options: options, model: model, checkpointBytes: checkpointBytes)
     }
   }
 
