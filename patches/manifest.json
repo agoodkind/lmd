@@ -1154,12 +1154,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "6018211c618017476dad1b193981a2b86aa8ab14",
+        "expected_tree": "0f69e49c0db76ca9017a1d0d0c56a4c4bbf726b8",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "d81d847866e9121f4c7f29a34673b77c97fa8c48",
+      "expected_tree": "5b7d39a3d9264fd67034f27b6940f57ef5865b6e",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -2015,6 +2015,11 @@
           "path": "SwiftLM/0171-serve-qwen3-omni-native-chat.patch",
           "sha256": "16f815122874c77bb95509201cb990c1868e19b3cda1461e0b2813e5289e0e8c",
           "expected_tree": "d81d847866e9121f4c7f29a34673b77c97fa8c48"
+        },
+        {
+          "path": "SwiftLM/0172-read-qwen3-omni-nested-usage.patch",
+          "sha256": "fb4f231d0bef880c39052a1a498d72bf182a9a5732f28c9785dc02e0f0335798",
+          "expected_tree": "5b7d39a3d9264fd67034f27b6940f57ef5865b6e"
         }
       ],
       "profiles": []
