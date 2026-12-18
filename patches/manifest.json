@@ -964,12 +964,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "51b32ac86ec99149dec42d183f9a3cb3b3176ed3",
+        "expected_tree": "e01b0caff5063da32b6412dfaf71bc15fd9f811c",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "f8a59fe664bc0beab3cd1914fc2b856ac81c2501",
+      "expected_tree": "96336149926fc55a9cfcceb205b2e333f35c282c",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1780,6 +1780,11 @@
           "path": "SwiftLM/0162-dflash-mask-prompt-cache-identity.patch",
           "sha256": "e309e20a11b5fd587616ce5e33b0b18c7a11b91c5cbd1913f94fd167a39e7f6d",
           "expected_tree": "f8a59fe664bc0beab3cd1914fc2b856ac81c2501"
+        },
+        {
+          "path": "SwiftLM/0163-export-qwen2-split-coreml-prefill.patch",
+          "sha256": "599c2b05e6211fbbd1f295b9a5f55d79dfe570179ce0ded24439eea94b4682d3",
+          "expected_tree": "96336149926fc55a9cfcceb205b2e333f35c282c"
         }
       ],
       "profiles": []
