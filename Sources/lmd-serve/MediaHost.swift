@@ -57,7 +57,7 @@ func mediaReplyData(_ input: MediaRecognition.Request) async throws -> Data {
   let deadline: DispatchWorkItem?
   switch input {
   case .documents: deadline = schedulePDFTimeout(for: process)
-  case .synthesis: deadline = scheduleSynthesisTimeout(for: process)
+  case .kittenSynthesis, .synthesis: deadline = scheduleSynthesisTimeout(for: process)
   case .images, .recording: deadline = nil
   }
   defer { deadline?.cancel() }
@@ -76,8 +76,8 @@ func mediaReplyData(_ input: MediaRecognition.Request) async throws -> Data {
     return bytes
   } onCancel: {
     guard process.isRunning else { return }
-    if case .synthesis = input {
-      // Kokoro can wait inside a Metal command. The host owns only this request.
+    if input.isSynthesis {
+      // Native speech synthesis can wait inside a Metal command. This host owns one request.
       kill(process.processIdentifier, SIGKILL)
     } else {
       process.terminate()

@@ -42,6 +42,8 @@ private func processMedia() async throws {
       reply = .pages(try renderPDFs(documents))
     case .images(let images):
       reply = .text(try await recognizeImageText(images))
+    case .kittenSynthesis(let request):
+      reply = .wave(try await KittenHost.render(request))
     case .recording(let recording):
       reply = try await transcribeAudio(recording)
     case .synthesis(let request):

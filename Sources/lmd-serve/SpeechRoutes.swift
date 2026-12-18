@@ -47,7 +47,7 @@ func registerSpeechRoutes(on router: Router<BasicRequestContext>, state: BrokerS
         }
         let speech = try AudioSpeech(body: body, acceptsLocalModels: true)
         if speech.modelID == AudioSpeech.model { return try await synthesize(speech) }
-        return try await synthesizeKokoro(speech, state: state)
+        return try await synthesizeLocalSpeech(speech, state: state)
       }
       log.notice("speech.synthesized bytes=\(wave.count, privacy: .public)")
       return Response(
@@ -102,28 +102,54 @@ private func speechVoices(for id: String, state: BrokerState) throws -> [Voice] 
     throw AudioSpeech.Failure.invalid("Choose an installed Kokoro model.")
   }
   let roots = state.catalog.withLock { $0.roots }
+  if try KittenCheckpoint.matches(model, roots: roots) {
+    return try KittenCheckpoint.voices(for: model, roots: roots).map { id in
+      Voice(id: id, name: id, language: "en-US")
+    }
+  }
   return try KokoroCheckpoint.voices(for: model, roots: roots).map { voice in
     Voice(id: voice.id, name: voice.name, language: voice.language)
   }
 }
 
-private func synthesizeKokoro(_ speech: AudioSpeech, state: BrokerState) async throws -> Data {
+// MARK: - LocalSynthesis
+
+private struct LocalSynthesis {
+  let modelID: String
+  let reservation: Int64
+  let request: MediaRecognition.Request
+}
+
+private func synthesizeLocalSpeech(_ speech: AudioSpeech, state: BrokerState) async throws -> Data {
   guard let model = state.resolve(id: speech.modelID) else {
     throw AudioSpeech.Failure.invalid("Choose an installed Kokoro model.")
   }
   let roots = state.catalog.withLock { $0.roots }
-  let checkpoint = try KokoroCheckpoint(model: model, roots: roots, speech: speech)
+  let selected: LocalSynthesis
+  if try KittenCheckpoint.matches(model, roots: roots) {
+    let checkpoint = try KittenCheckpoint(model: model, roots: roots, speech: speech)
+    selected = LocalSynthesis(
+      modelID: checkpoint.modelID,
+      reservation: checkpoint.reservation,
+      request: .kittenSynthesis(checkpoint.request))
+  } else {
+    let checkpoint = try KokoroCheckpoint(model: model, roots: roots, speech: speech)
+    selected = LocalSynthesis(
+      modelID: checkpoint.modelID,
+      reservation: checkpoint.reservation,
+      request: .synthesis(checkpoint.request))
+  }
   let id = UUID()
-  guard state.activity.begin(id: id, model: checkpoint.modelID, priority: "normal", maxTokens: nil)
+  guard state.activity.begin(id: id, model: selected.modelID, priority: "normal", maxTokens: nil)
   else { throw MediaRecognition.Failure.unavailable("The broker is releasing model weights.") }
   var outcome = RequestActivity.Outcome.failed
   defer { state.activity.end(id: id, outcome: Task.isCancelled ? .cancelled : outcome) }
   do {
     let result = try await state.router.withTranscriptionReservation(
-      modelID: checkpoint.modelID, bytes: checkpoint.reservation
+      modelID: selected.modelID, bytes: selected.reservation
     ) {
       state.activity.update(id: id, phase: "synthesis")
-      let data = try await mediaReplyData(.synthesis(checkpoint.request))
+      let data = try await mediaReplyData(selected.request)
       switch try PropertyListDecoder().decode(MediaRecognition.Reply.self, from: data) {
       case .wave(let wave): return wave
       case .rejected(let failure): throw failure
@@ -135,6 +161,9 @@ private func synthesizeKokoro(_ speech: AudioSpeech, state: BrokerState) async t
   } catch ModelRouter.RouteError.powerPaused {
     throw MediaRecognition.Failure.unavailable("The broker paused model loads for power control.")
   } catch ModelRouter.RouteError.insufficientHeadroom {
+    if case .kittenSynthesis = selected.request {
+      throw MediaRecognition.Failure.unavailable("Insufficient memory for this Kitten request.")
+    }
     throw MediaRecognition.Failure.unavailable("Insufficient memory for this Kokoro request.")
   }
 }

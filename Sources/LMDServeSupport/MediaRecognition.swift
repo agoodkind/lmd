@@ -17,8 +17,16 @@ public enum MediaRecognition {
   public enum Request: Codable, Sendable {
     case documents(InlinePDF.Input)
     case images([Data])
+    case kittenSynthesis(KittenCheckpoint.Request)
     case recording(AudioTranscription.Input)
     case synthesis(KokoroCheckpoint.Request)
+
+    public var isSynthesis: Bool {
+      switch self {
+      case .kittenSynthesis, .synthesis: return true
+      case .documents, .images, .recording: return false
+      }
+    }
   }
 
   public enum Reply: Codable, Sendable {

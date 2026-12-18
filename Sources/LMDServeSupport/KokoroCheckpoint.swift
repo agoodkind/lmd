@@ -137,6 +137,22 @@ public struct KokoroCheckpoint: Sendable {
 // MARK: - KokoroCheckpoint
 
 extension KokoroCheckpoint {
+  struct PronunciationAssets {
+    let resources: URL
+    let positions: Int
+    let bytes: Int64
+  }
+
+  static func englishPronunciation(
+    in directory: URL, roots: [String]
+  ) throws -> PronunciationAssets {
+    let resources = directory.appendingPathComponent("g2p", isDirectory: true)
+    let allowed = roots.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().pathComponents }
+    let metadata = try Location.pronunciation(accent: "us", resources: resources, roots: allowed)
+    return PronunciationAssets(
+      resources: resources, positions: metadata.positions, bytes: metadata.bytes)
+  }
+
   struct Metadata: Decodable {
     let modelType: String
     let hiddenDim: Int
@@ -212,6 +228,12 @@ extension KokoroCheckpoint {
     }
 
     func pronunciation(accent: String) throws -> (positions: Int, bytes: Int64) {
+      try Self.pronunciation(accent: accent, resources: resources, roots: roots)
+    }
+
+    static func pronunciation(
+      accent: String, resources: URL, roots: [[String]]
+    ) throws -> (positions: Int, bytes: Int64) {
       let files = FileManager.default
       var names = checkpointFiles
       if accent == "gb" {
@@ -229,7 +251,7 @@ extension KokoroCheckpoint {
       let config =
         names.contains("gb_bart_config.json") ? "gb_bart_config.json" : "us_bart_config.json"
       let url = resources.appendingPathComponent(config)
-      _ = try size(url, limit: maximumConfigBytes)
+      _ = try size(url, under: roots, limit: maximumConfigBytes)
       let decoder = JSONDecoder()
       decoder.keyDecodingStrategy = .convertFromSnakeCase
       let settings = try decoder.decode(G2P.self, from: Data(contentsOf: url))
