@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "a47777e0e5a0f9e9b4ea1eb90d397b28488e8804",
+        "expected_tree": "6040a35e2765f6f7133b5a3684d9f7a9411d7f0e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "6aa2d75ae1406625190ad92a2d47b97d6df5cd5b",
+      "expected_tree": "5684011e8440ecb4026a6e6015c4b6f9159af9cd",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1120,6 +1120,11 @@
           "path": "mlx-swift-lm/0209-export-qwen3-omni-chat-fixture.patch",
           "sha256": "6b6b187ef4eb5fb806f887e6c0e37a550d8ba146d8b641049b14900323bb6a93",
           "expected_tree": "6aa2d75ae1406625190ad92a2d47b97d6df5cd5b"
+        },
+        {
+          "path": "mlx-swift-lm/0210-route-qwen3-omni-native-chat.patch",
+          "sha256": "66166dec0e79f90a725935966896c3cca3951f3b61a750b2fde5e13189358cbc",
+          "expected_tree": "5684011e8440ecb4026a6e6015c4b6f9159af9cd"
         }
       ],
       "profiles": []
@@ -1134,12 +1139,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "604c06657b05159b0af5912b70468c678e7caea9",
+        "expected_tree": "bdbc176d710d9bfc366318a9481f7a4ea3fc8af6",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "e13c37180113af33e10edcaddd0c866dc548b8c2",
+      "expected_tree": "9d10a3159e4d546a961299f2fa1f5e74d523fd08",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1985,6 +1990,11 @@
           "path": "SwiftLM/0169-route-inkling-multimodal-chat.patch",
           "sha256": "c4bad3e7996adc1d7c598588a35ae2948630583eeeeeb4c87427b72758deef9b",
           "expected_tree": "e13c37180113af33e10edcaddd0c866dc548b8c2"
+        },
+        {
+          "path": "SwiftLM/0170-serve-qwen3-omni-native-chat.patch",
+          "sha256": "16f815122874c77bb95509201cb990c1868e19b3cda1461e0b2813e5289e0e8c",
+          "expected_tree": "9d10a3159e4d546a961299f2fa1f5e74d523fd08"
         }
       ],
       "profiles": []
