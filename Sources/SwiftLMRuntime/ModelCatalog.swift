@@ -219,6 +219,9 @@ extension ModelCatalog {
   ) -> ModelKind {
     let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager)
     let architectures = config?["architectures"] as? [String] ?? []
+    if config?["model_type"] as? String == "lfm3_omni", architectures.contains("D1Model") {
+      return .chat
+    }
     if config?["model_type"] as? String == "d1_omni" {
       return .chat
     }
@@ -270,20 +273,17 @@ extension ModelCatalog {
     guard let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager) else {
       return .textOnly
     }
-    if let family = stringValue(config["model_type"]), imageFamilies.contains(family) {
-      do {
-        return try imageCapabilities(
-          family: family,
-          model: JSONSerialization.data(withJSONObject: config),
-          modelDir: modelDir,
-          fileManager: fileManager)
-      } catch {
-        log.debug("catalog.invalid_image_metadata path=\(modelDir, privacy: .public)")
-        return .textOnly
-      }
+    let family = stringValue(config["model_type"])
+    if let capabilities = checkpointMediaCapabilities(
+      family: family,
+      encodeModel: { try JSONSerialization.data(withJSONObject: config) },
+      modelDir: modelDir,
+      fileManager: fileManager)
+    {
+      return capabilities
     }
     let metadata = modelMetadata(modelDir: modelDir, config: config, fileManager: fileManager)
-    if stringValue(config["model_type"]) == "qwen4_moe" {
+    if family == "qwen4_moe" {
       // The MLX text checkpoint keeps media token IDs but omits the vision tower.
       guard hasValue(config["vision_config"]),
         hasValue(config["vision_start_token_id"]),

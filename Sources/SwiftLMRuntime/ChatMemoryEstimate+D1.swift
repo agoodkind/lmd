@@ -25,15 +25,24 @@ extension ChatMemoryEstimate {
     let file = directory.appendingPathComponent("config.json")
     guard FileManager.default.fileExists(atPath: file.path) else { return nil }
     let metadata = try Data(contentsOf: file, options: .mappedIfSafe)
-    guard try DecisionModelFactory.supportsD1(configuration: metadata) else { return nil }
-    try validateD1(directory, options: options)
     let decoder = JSONDecoder()
     decoder.allowsJSON5 = true
     let family = try decoder.decode(D1Family.self, from: metadata)
+    let omniAudio =
+      try family.modelType == "lfm3_omni"
+      ? ModelCatalog.inspectD1OmniAudio(configuration: metadata, directory: directory) : nil
+    if omniAudio == nil {
+      guard try DecisionModelFactory.supportsD1(configuration: metadata) else { return nil }
+    }
+    try validateD1(directory, options: options)
     let omni =
       try family.modelType == "d1_omni" ? decoder.decode(D1OmniMetadata.self, from: metadata) : nil
-    let config = try omni == nil ? decoder.decode(D1Metadata.self, from: metadata) : nil
-    guard let maximum = omni?.maximum ?? config?.text.maxPositionEmbeddings else {
+    let config =
+      try omni == nil && omniAudio == nil
+      ? decoder.decode(D1Metadata.self, from: metadata) : nil
+    guard
+      let maximum = omniAudio?.contextLength ?? omni?.maximum ?? config?.text.maxPositionEmbeddings
+    else {
       throw EstimationError.invalid("Check the D1 context length.")
     }
     let length = min(contextLength ?? maximum, maximum)
@@ -44,7 +53,9 @@ extension ChatMemoryEstimate {
     let budget = D1Budget(
       tokens: Int64(length), step: Int64(step), images: options?.languageOnly != true)
     let costs: D1Budget.Costs
-    if let omni {
+    if let omniAudio {
+      costs = try budget.omniAudioCosts(omniAudio)
+    } else if let omni {
       costs = try budget.omniCosts(omni)
     } else if let config {
       costs = try budget.costs(config, metadata: metadata, directory: directory, decoder: decoder)
@@ -73,7 +84,7 @@ extension ChatMemoryEstimate {
   }
 
   private struct D1Family: Decodable {
-    let modelType: String
+    let modelType: String?
 
     enum CodingKeys: String, CodingKey {
       case modelType = "model_type"
@@ -257,7 +268,7 @@ extension ChatMemoryEstimate {
       return try product(sum(scaled, multiple - 1) / multiple, multiple)
     }
 
-    private func setWorkspace(_ text: LFM3Configuration, size: Int64) throws -> Int64 {
+    func setWorkspace(_ text: LFM3Configuration, size: Int64) throws -> Int64 {
       let hidden = Int64(text.hiddenSize)
       let heads = Int64(text.attentionHeads)
       let query = try product(heads, Int64(text.headDim))
