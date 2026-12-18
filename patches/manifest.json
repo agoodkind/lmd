@@ -644,12 +644,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "c275cf3ace3d2142b59583f9600e0e9423d2fa66",
+        "expected_tree": "d43c9dbce6915c2a9b36610189c7bb0a1ce071fd",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "63a43e868811a681dfcfff031d5d16cb59ca322a",
+      "expected_tree": "8fb44c29713f692f38d871dc7a70e153a50cf832",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1157,19 +1157,34 @@
           "expected_tree": "1bc6cee9fc93ce5e3035648caf2ce37a986537c3"
         },
         {
+          "path": "SwiftLM/0102-candidate-trees.patch",
+          "sha256": "c976b0c22df3adfc0b173f0513b7224856628e5d22c3c27706c38c114363abb7",
+          "expected_tree": "f5ba59d409ac904130913a0c4692e7033578cd6a"
+        },
+        {
+          "path": "SwiftLM/0103-verify-dflash-candidate-paths.patch",
+          "sha256": "e11cc071fa607203807a1e8b0d865698a328b4c269f8915185c6083dcbe4c3b0",
+          "expected_tree": "1c573dad1d24765749ac20bc9fe7ea533d3f2bcb"
+        },
+        {
+          "path": "SwiftLM/0104-preserve-linear-dflash-verification.patch",
+          "sha256": "3b4e7d2a4b28224efe2af212ac9c8281ae8ea599f36cfc96348263ecb9f8d6ae",
+          "expected_tree": "3e3cd0b60b0572fbc4ddc3ad8b92a026c5fb198b"
+        },
+        {
           "path": "SwiftLM/0102-check-dflash-expert-reads.patch",
           "sha256": "b48a2d23442c5df7eebae92057473b0a824f289c0417fc3cfd99b0e669c54ffb",
-          "expected_tree": "d6d703aa74ec43c13cc422d4611597a3e3a456a3"
+          "expected_tree": "375cb8acffc218c305269449f81d88df5adb00e6"
         },
         {
           "path": "SwiftLM/0103-qwen35-safetensors-experts.patch",
           "sha256": "409fd91ebed0ffe98909e7e4720aae34c24531f44ec270c952ccde5b7b609017",
-          "expected_tree": "de1113975ebb2f3641e7112088895fd2d196d366"
+          "expected_tree": "94fd0012b860531be6c7295cd5437304dd9af4a5"
         },
         {
           "path": "SwiftLM/0104-cover-qwen35-streaming-admission.patch",
           "sha256": "b92655fb84448291e40168a17da4daedb9fd89506eb6bb7d1c1ab592ed8473eb",
-          "expected_tree": "63a43e868811a681dfcfff031d5d16cb59ca322a"
+          "expected_tree": "8fb44c29713f692f38d871dc7a70e153a50cf832"
         }
       ],
       "profiles": []
