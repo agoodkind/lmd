@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "d4c2d1c331c94a2678df17b6e765f6888de7a457",
+        "expected_tree": "5f0fc9517be65f305bd30e5be96d994fec5cf3f4",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "1c573dad1d24765749ac20bc9fe7ea533d3f2bcb",
+      "expected_tree": "3e3cd0b60b0572fbc4ddc3ad8b92a026c5fb198b",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1155,6 +1155,11 @@
           "path": "SwiftLM/0103-verify-dflash-candidate-paths.patch",
           "sha256": "e11cc071fa607203807a1e8b0d865698a328b4c269f8915185c6083dcbe4c3b0",
           "expected_tree": "1c573dad1d24765749ac20bc9fe7ea533d3f2bcb"
+        },
+        {
+          "path": "SwiftLM/0104-preserve-linear-dflash-verification.patch",
+          "sha256": "3b4e7d2a4b28224efe2af212ac9c8281ae8ea599f36cfc96348263ecb9f8d6ae",
+          "expected_tree": "3e3cd0b60b0572fbc4ddc3ad8b92a026c5fb198b"
         }
       ],
       "profiles": []
