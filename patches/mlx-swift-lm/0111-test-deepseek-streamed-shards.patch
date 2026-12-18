@@ -1,0 +1,134 @@
+diff --git a/Tests/MLXLMTests/DeepseekV4Tests.swift b/Tests/MLXLMTests/DeepseekV4Tests.swift
+--- a/Tests/MLXLMTests/DeepseekV4Tests.swift
++++ b/Tests/MLXLMTests/DeepseekV4Tests.swift
+@@ -4,4 +4,5 @@ import Foundation
+ import MLX
+ import MLXNN
++import MLXScriptedLM
+ import XCTest
+
+@@ -267,46 +268,91 @@ final class DeepseekV4Tests: XCTestCase {
+     }
+
+-    func testStreamedMixedExpertsMatchResidentLogitsAndDetectShortReads() throws {
+-        try Device.withDefaultDevice(.cpu) {
++    private struct StreamingTokenizerLoader: TokenizerLoader {
++        func load(from directory: URL) async throws -> any Tokenizer {
++            PseudoWordTokenizer(vocabularySize: 64)
++        }
++    }
++
++    func testStreamedMixedExpertsMatchResidentLogitsAndDetectShortReads() async throws {
++        try await Device.withDefaultDevice(.cpu) {
+             let config = try configuration()
+-            let resident = withRandomState(MLXRandom.RandomState(seed: 4)) { DeepseekV4Model(config) }
++            let model = withRandomState(MLXRandom.RandomState(seed: 4)) { DeepseekV4Model(config) }
+             let metadata = Data(json.utf8)
+-            let checkpoint = try mixedCheckpoint(for: resident, data: metadata)
+-            try applyCheckpoint(resident.prepareCheckpoint(checkpoint), to: resident)
++            var checkpoint = try mixedCheckpoint(for: model, data: metadata)
++            let routes = (0 ..< config.vocabulary).flatMap { token in
++                token.isMultiple(of: 2) ? [0, 1] : [2, 3]
++            }
++            checkpoint.weights["model.layers.0.ffn.gate.tid2eid"] =
++                MLXArray(routes, [config.vocabulary, config.topK])
+             let directory = FileManager.default.temporaryDirectory
+                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
+-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+-            defer { try? FileManager.default.removeItem(at: directory) }
++            try FileManager.default.createDirectory(
++                at: directory, withIntermediateDirectories: false)
++            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++            try metadata.write(to: directory.appendingPathComponent("config.json"))
+             let routed = checkpoint.weights.filter { $0.key.contains(".ffn.switch_mlp.") }
+-            let shared = checkpoint.weights.filter { !routed.keys.contains($0.key) }
+-            let file = directory.appendingPathComponent("routed.safetensors")
+-            try MLX.save(arrays: routed, url: file)
+-            try MLX.save(arrays: shared, url: directory.appendingPathComponent("shared.safetensors"))
+-
+-            func load() throws -> DeepseekV4Model {
+-                let layout = try ExpertLayout(directory: directory, data: metadata)
+-                let model = try XCTUnwrap(layout.makeModel() as? DeepseekV4Model)
+-                try loadWeights(
+-                    modelDirectory: directory, model: model,
+-                    perLayerQuantization: checkpoint.perLayerQuantization)
+-                return model
++            let shared = checkpoint.weights.filter { routed[$0.key] == nil }
++            let scalesName = "expert-scales.safetensors"
++            let shards = [
++                ("shared.safetensors", shared),
++                ("expert-weights.safetensors", routed.filter { $0.key.hasSuffix(".weight") }),
++                (scalesName, routed.filter { !$0.key.hasSuffix(".weight") }),
++            ]
++            var weightMap: [String: String] = [:]
++            for (name, tensors) in shards {
++                try MLX.save(arrays: tensors, url: directory.appendingPathComponent(name))
++                for key in tensors.keys { weightMap[key] = name }
+             }
+-            let streamed = try load()
+-            let storage = try XCTUnwrap(streamed.expertStreaming)
+-            let ids = MLXArray(0 ..< 15).reshaped(1, -1)
+-            let expected = resident(ids, cache: try resident.newCache(parameters: nil))
+-            let actual = streamed(ids, cache: try streamed.newCache(parameters: nil))
+-            try streamed.checkExpertReads()
+-            XCTAssertTrue(allClose(expected, actual, rtol: 1e-3, atol: 1e-3).item(Bool.self))
+-            let metrics = storage.metrics()
+-            XCTAssertGreaterThan(metrics.bytesRead, 0)
+-            XCTAssertLessThanOrEqual(metrics.peakResidentBytes, storage.reservation.cacheLimitBytes)
++            let index = try JSONEncoder().encode(["weight_map": weightMap])
++            try index.write(to: directory.appendingPathComponent("model.safetensors.index.json"))
++            XCTAssertEqual(weightMap["model.layers.1.ffn.switch_mlp.gate_proj.scales"], scalesName)
+
+-            let unread = try load()
+-            let handle = try FileHandle(forWritingTo: file)
++            func load(streaming: Bool) async throws -> DeepseekV4Model {
++                var configuration = ModelConfiguration(directory: directory)
++                configuration.streamExperts = streaming
++                let context = try await LLMModelFactory.shared._load(
++                    configuration: configuration.resolved(
++                        modelDirectory: directory, tokenizerDirectory: directory),
++                    tokenizerLoader: StreamingTokenizerLoader())
++                return try XCTUnwrap(context.model as? DeepseekV4Model)
++            }
++            let resident = try await load(streaming: false)
++            XCTAssertNil(resident.expertStreaming)
++            let streamed = try await load(streaming: true)
++            let storage = try XCTUnwrap(streamed.expertStreaming)
++            XCTAssertEqual(storage.metrics().bytesRead, 0)
++            let residentCache = try resident.newCache(parameters: nil)
++            let streamedCache = try streamed.newCache(parameters: nil)
++            func compare(_ ids: MLXArray) throws {
++                let expected = resident(ids, cache: residentCache)
++                let actual = streamed(ids, cache: streamedCache)
++                try streamed.checkExpertReads()
++                XCTAssertTrue(allClose(expected, actual, rtol: 1e-3, atol: 1e-3).item(Bool.self))
++            }
++            let prompt = MLXArray(Array(stride(from: 0, to: 30, by: 2)), [1, 15])
++            try compare(prompt)
++            let prefill = storage.metrics()
++            XCTAssertGreaterThan(prefill.bytesRead, 0)
++            try compare(MLXArray([1], [1, 1]))
++            let decode = storage.metrics()
++            XCTAssertGreaterThanOrEqual(decode.evictions - prefill.evictions, 2)
++            XCTAssertGreaterThan(decode.bytesRead, prefill.bytesRead)
++            XCTAssertLessThanOrEqual(decode.peakResidentBytes, storage.reservation.cacheLimitBytes)
++
++            let unread = try await load(streaming: true)
++            let handle = try FileHandle(forWritingTo: directory.appendingPathComponent(scalesName))
+             try handle.truncate(atOffset: 0)
+             try handle.close()
+-            _ = unread(ids, cache: try unread.newCache(parameters: nil))
+-            XCTAssertThrowsError(try unread.checkExpertReads())
++            XCTAssertThrowsError(
++                try TokenIterator(
++                    input: LMInput(tokens: prompt), model: unread,
++                    parameters: GenerateParameters(maxTokens: 2, temperature: 0)
++                )
++            ) { error in
++                guard case Qwen4ExpertError.truncated(let tensor) = error else {
++                    return XCTFail("Expected a short read from expert scales. Received \(error).")
++                }
++                XCTAssertEqual(tensor, "model.layers.1.ffn.switch_mlp.gate_proj.scales")
++            }
+         }
+     }
