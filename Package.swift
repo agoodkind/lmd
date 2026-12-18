@@ -397,12 +397,14 @@ let package = Package(
     .testTarget(
       name: "LMDServeTests",
       dependencies: [
+        "lmd-serve",
         "LMDServeSupport",
         "SwiftLMCore",
         "SwiftLMRuntime",
         "SwiftLMHostProtocol",
         "BrokerConfigKeys",
         .product(name: "Hummingbird", package: "hummingbird"),
+        .product(name: "HummingbirdTesting", package: "hummingbird"),
         .product(name: "Nimble", package: "Nimble"),
       ],
       path: "Tests/LMDServeTests",
