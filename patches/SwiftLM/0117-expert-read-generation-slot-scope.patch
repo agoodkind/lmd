@@ -1,0 +1,19 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -7171,7 +7171,6 @@ func handleTextNonStreaming(
+         fullText = trimmedText
+         finishReason = "stop"
+     }
+-    var checksGenerationStorage: Bool { checkReads != nil || activeAttention != nil }
+
+     let totalTokens = promptTokenCount + completionTokenCount
+
+@@ -7209,6 +7208,7 @@ typealias AsyncSemaphore = BatchAdmission
+ final class GenerationSlot: @unchecked Sendable {
+     private let semaphore: AsyncSemaphore
+     private let checkReads: (@Sendable () throws -> Void)?
++    var checksGenerationStorage: Bool { checkReads != nil || activeAttention != nil }
+     let permit: BatchPermit?
+     private let stats: ServerStats?
+     private let lock = NSLock()

@@ -20,19 +20,23 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                    coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil else {
                  throw ValidationError("Use ordinary MLX decoding with \(family).")
              }
-@@ -2389,10 +2389,10 @@
+@@ -2299,13 +2300,13 @@
+         switch architecture.modelType {
          case "qwen4_moe", "qwen4_moe_text":
              return
--        case "qwen3_5_moe", "mimo_v2":
-+        case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
-             guard !dflash, !turboKV, kvBits == nil, attentionFormat == nil,
+-        case "mimo_v2":
++        case "mimo_v2", "deepseek_v4":
+             guard !turboKV, kvBits == nil, attentionFormat == nil,
                    stateFormat == .fp32, recurrentSnapshot == .exact else {
-                 throw ValidationError("Use native attention caches with streamed experts.")
+-                throw ValidationError("Use native attention caches with streamed MiMo V2 experts.")
++                throw ValidationError("Use native attention caches with streamed experts.")
              }
          default:
--            throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE or converted MiMo V2 text safetensors.")
-+            throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, converted MiMo V2 or DeepSeek V4 text safetensors.")
+-            throw ValidationError("Select converted MiMo V2 or Qwen4 MoE text safetensors for expert streaming.")
++            throw ValidationError("Select Qwen4 MoE, converted MiMo V2 or converted DeepSeek V4 text safetensors.")
          }
+     }
+
 @@ -2316,6 +2317,7 @@
                    (context.model as? Qwen4MoEModel)?.expertStreaming
                        ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming

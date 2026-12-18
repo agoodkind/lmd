@@ -1,0 +1,19 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index ef91315..9c938ee 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -2386,12 +2386,12 @@ struct MLXServer: AsyncParsableCommand {
+         switch architecture.modelType {
+         case "qwen4_moe", "qwen4_moe_text":
+             return
+-        case "mimo_v2", "deepseek_v4":
++        case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
+             guard !turboKV, kvBits == nil, attentionFormat == nil,
+                   stateFormat == .fp32, recurrentSnapshot == .exact else {
+                 throw ValidationError("Use native attention caches with streamed experts.")
+             }
+         default:
+-            throw ValidationError("Select Qwen4 MoE, converted MiMo V2 or converted DeepSeek V4 text safetensors.")
++            throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
+         }
+     }

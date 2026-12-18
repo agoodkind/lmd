@@ -153,45 +153,6 @@ index 006d9c1..4f2f8ef 100644
              (1 ... metadata.routedExperts).contains(metadata.expertsPerToken),
              metadata.groupCount == 1, metadata.selectedGroups == 1,
              metadata.routedScaling.isFinite, metadata.routedScaling > 0
-diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
-index a47e5fb..d8f92c9 100644
---- a/Libraries/MLXVLM/VLMModelFactory.swift
-+++ b/Libraries/MLXVLM/VLMModelFactory.swift
-@@ -116,6 +116,9 @@ public enum VLMTypeRegistry {
-         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
-         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
-         "glm4v": create(Glm4VConfiguration.self, Glm4V.init),
-+        "glm4v_moe": { data in
-+            try Glm4VMoE(JSONDecoder.json5().decode(Glm4VMoEConfiguration.self, from: data))
-+        },
-         "glm5_next": create(GLM5NextVisionConfiguration.self, GLM5NextVision.init),
-         "dots_ocr": create(DotsOcrConfiguration.self, DotsOcr.init),
-         "deepseekocr": create(DeepseekOCRConfiguration.self, DeepseekOCR.init),
-@@ -587,19 +591,20 @@ public final class VLMModelFactory: GenericModelFactory {
-             throw ModelFactoryError.invalidConfiguration(
-                 "Glm5NextProcessor requires a GLM-5 Next model.")
-         }
--        if let glm = model as? Glm4V {
-+        if let glm4v = (model as? Glm4V)?.glm4v ?? (model as? Glm4VMoE)?.configuration.media {
-             guard var processor = baseProcessor as? GlmOcrProcessor else {
-                 throw ModelFactoryError.invalidConfiguration("Select a GLM-4V image processor.")
-             }
--            try glm.glm4v.validate(processor: processor.config)
--            processor.glm4v = glm.glm4v
-+            try glm4v.validate(processor: processor.config)
-+            processor.glm4v = glm4v
-             baseProcessor = processor
-         } else if processorConfiguration.processorType == "Glm4vProcessor" {
-             throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")
-         }
-         if let ocr = model as? DeepseekOCR {
-             guard let processor = baseProcessor as? DeepseekOCRProcessor else {
--                throw ModelFactoryError.invalidConfiguration("DeepSeek-OCR requires DeepseekOCRProcessor.")
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "DeepSeek-OCR requires DeepseekOCRProcessor.")
-             }
-             try ocr.config.validate(processor: processor.config)
-         }
 diff --git a/Tests/MLXLMTests/Glm4VMoECheckpointTests.swift b/Tests/MLXLMTests/Glm4VMoECheckpointTests.swift
 index dad3ee3..fbce74a 100644
 --- a/Tests/MLXLMTests/Glm4VMoECheckpointTests.swift
@@ -351,3 +312,33 @@ index dad3ee3..fbce74a 100644
 +        try data.write(to: directory.appending(component: name), options: .withoutOverwriting)
 +    }
  }
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index 218a512..f9a133d 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -116,6 +116,9 @@ public enum VLMTypeRegistry {
+         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
+         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
+         "glm4v": create(Glm4VConfiguration.self, Glm4V.init),
++        "glm4v_moe": { data in
++            try Glm4VMoE(JSONDecoder.json5().decode(Glm4VMoEConfiguration.self, from: data))
++        },
+         "glm5_next": create(GLM5NextVisionConfiguration.self, GLM5NextVision.init),
+         "dots_ocr": create(DotsOcrConfiguration.self, DotsOcr.init),
+         "deepseekocr": create(DeepseekOCRConfiguration.self, DeepseekOCR.init),
+@@ -594,12 +597,12 @@ public final class VLMModelFactory: GenericModelFactory {
+             throw ModelFactoryError.invalidConfiguration(
+                 "Glm5NextProcessor requires a GLM-5 Next model.")
+         }
+-        if let glm = model as? Glm4V {
++        if let glm4v = (model as? Glm4V)?.glm4v ?? (model as? Glm4VMoE)?.configuration.media {
+             guard var processor = baseProcessor as? GlmOcrProcessor else {
+                 throw ModelFactoryError.invalidConfiguration("Select a GLM-4V image processor.")
+             }
+-            try glm.glm4v.validate(processor: processor.config)
+-            processor.glm4v = glm.glm4v
++            try glm4v.validate(processor: processor.config)
++            processor.glm4v = glm4v
+             baseProcessor = processor
+         } else if processorConfiguration.processorType == "Glm4vProcessor" {
+             throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")

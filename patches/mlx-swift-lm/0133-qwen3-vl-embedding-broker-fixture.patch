@@ -1,0 +1,201 @@
+diff --git a/Tests/MLXLMTests/Qwen3VLContinuationTests.swift b/Tests/MLXLMTests/Qwen3VLContinuationTests.swift
+index f096513..ffface6 100644
+--- a/Tests/MLXLMTests/Qwen3VLContinuationTests.swift
++++ b/Tests/MLXLMTests/Qwen3VLContinuationTests.swift
+@@ -14,11 +14,14 @@
+ // index. The straddling-image tests below are what cover that lockstep.
+
+ import CoreImage
++import Darwin
+ import Foundation
+ import MLX
++import MLXHuggingFace
+ import MLXLMCommon
+ import MLXNN
+ import MLXVLM
++import Tokenizers
+ import XCTest
+
+ final class Qwen3VLContinuationTests: XCTestCase {
+@@ -101,7 +104,9 @@ final class Qwen3VLContinuationTests: XCTestCase {
+         continuation.maxAbsDiff(a, b)
+     }
+
+-    private func embeddingCheckpoint(namespace: String = "vision_tower", quantized: Bool = false)
++    private func embeddingCheckpoint(
++        namespace: String = "vision_tower", quantized: Bool = false, destination: URL? = nil
++    )
+         throws -> (URL, Qwen3VLConfiguration, BaseConfiguration.PerLayerQuantization?)
+     {
+         let source = try makeTinyModel()
+@@ -126,7 +131,7 @@ final class Qwen3VLContinuationTests: XCTestCase {
+             uniqueKeysWithValues: source.parameters().flattened().map { (rawName($0.0), $0.1) })
+         let convolution = namespace + ".patch_embed.proj.weight"
+         weights[convolution] = weights[convolution]?.transposed(0, 4, 1, 2, 3)
+-        let directory = FileManager.default.temporaryDirectory
++        let directory = destination ?? FileManager.default.temporaryDirectory
+             .appendingPathComponent("Qwen3VLEmbedding-\(UUID().uuidString)")
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+         try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+@@ -139,6 +144,141 @@ final class Qwen3VLContinuationTests: XCTestCase {
+         return (directory, source.config, precision)
+     }
+
++    func testExportEmbeddingBrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_QWEN3_VL_EMBED_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_QWEN3_VL_EMBED_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_QWEN3_VL_EMBED_FIXTURE_DIR to export the checkpoint and requests.") }
++        guard path.hasPrefix("/") else {
++            return XCTFail("Set LMD_QWEN3_VL_EMBED_FIXTURE_DIR to a new absolute path.")
++        }
++        let directory = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(directory.path, 0o700) == 0 else {
++            throw NSError(
++                domain: NSPOSIXErrorDomain, code: Int(errno),
++                userInfo: [NSFilePathErrorKey: directory.path])
++        }
++        let destination = directory.appending(component: "Qwen3-VL-Embedding-Fixture")
++        let (_, config, _) = try embeddingCheckpoint(namespace: "model.visual", destination: destination)
++        let encoded = try JSONEncoder().encode(config)
++        var metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
++        metadata["architectures"] = ["Qwen3VLForConditionalGeneration"]
++        try writeBrokerJSON(metadata, as: "config.json", in: destination)
++        try writeBrokerJSON(
++            [
++                "processor_class": "Qwen3VLProcessor", "image_processor_type": "Qwen2VLImageProcessor",
++                "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
++                "patch_size": 16, "merge_size": 2, "temporal_patch_size": 2,
++                "min_pixels": 4096, "max_pixels": 4096,
++            ], as: "preprocessor_config.json", in: destination)
++        try writeBrokerTokenizer(to: destination)
++
++        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
++        let png = try XCTUnwrap(
++            CIContext(options: [.useSoftwareRenderer: true]).pngRepresentation(
++                of: image, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
++        try png.write(to: directory.appending(component: "image.png"), options: .withoutOverwriting)
++        let imageURL = "data:image/png;base64," + png.base64EncodedString()
++        let text = "Red square."
++        let imageItem = ["image": imageURL]
++        let textItem = ["text": text]
++        let mixedItem = ["text": text, "image": imageURL]
++        try writeBrokerJSON(["model": destination.path, "input": text], as: "text-request.json", in: directory)
++        try writeBrokerJSON(
++            ["model": destination.path, "items": [imageItem]], as: "image-request.json", in: directory)
++        try writeBrokerJSON(
++            ["model": destination.path, "items": [textItem, mixedItem, imageItem]],
++            as: "mixed-request.json", in: directory)
++
++        let embedder = try await MultimodalEmbeddingFactory.shared.load(
++            from: destination, using: #huggingFaceTokenizerLoader())
++        guard let counted = embedder as? any CountedMultimodalEmbedding else {
++            return XCTFail("Expected counted embeddings from the local checkpoint.")
++        }
++        let fixtureImage = UserInput.Image.url(directory.appending(component: "image.png"))
++        let batch = try await counted.embedWithUsage([
++            .init(text: text), .init([.image(fixtureImage), .text(text)]),
++            .init([.image(fixtureImage)]),
++        ])
++        XCTAssertEqual(batch.vectors.map(\.count), [64, 64, 64])
++        for vector in batch.vectors {
++            XCTAssertEqual(vector.reduce(0) { $0 + $1 * $1 }, 1, accuracy: 1e-5)
++        }
++        guard batch.tokenCounts.count == 3 else {
++            return XCTFail("Expected token counts for text, mixed, and image inputs.")
++        }
++        // The 64-pixel image contributes two delimiters and four merged image tokens.
++        XCTAssertEqual(batch.tokenCounts[1] - batch.tokenCounts[0], 6)
++        XCTAssertEqual(batch.tokenCounts[1] - batch.tokenCounts[2], text.count)
++        try writeBrokerJSON(
++            ["text": [1, 64], "image": [1, 64], "mixed": [3, 64],
++             "image_prompt_token_delta": 6, "mixed_prompt_tokens": batch.tokenCounts.reduce(0, +)],
++            as: "expected.json", in: directory)
++    }
++
++    private func writeBrokerTokenizer(to directory: URL) throws {
++        let end = "<|endoftext|>"
++        let special = [
++            "<|unk|>": 0, end: 1, "<|im_start|>": 2, "<|im_end|>": 3,
++            "<|image_pad|>": 500, "<|video_pad|>": 501, "<|vision_start|>": 502, "<|vision_end|>": 503,
++        ]
++        let specialIDs = Set(special.values)
++        var vocabulary = special
++        for id in 0..<512 where !specialIDs.contains(id) {
++            if ((32...126).contains(id) || id == 10), let scalar = Unicode.Scalar(id) {
++                vocabulary[String(scalar)] = id
++            } else {
++                vocabulary["<fixture_\(id)>"] = id
++            }
++        }
++        let addedTokens = special.sorted { $0.value < $1.value }.map { token, id in
++            [
++                "id": id, "content": token, "single_word": false, "lstrip": false,
++                "rstrip": false, "normalized": false, "special": true,
++            ] as [String: Any]
++        }
++        let first = ["Sequence": ["id": "A", "type_id": 0] as [String: Any]]
++        let second = ["Sequence": ["id": "B", "type_id": 1] as [String: Any]]
++        let terminal = ["SpecialToken": ["id": end, "type_id": 0] as [String: Any]]
++        try writeBrokerJSON(
++            [
++                "version": "1.0", "truncation": NSNull(), "padding": NSNull(),
++                "added_tokens": addedTokens, "normalizer": NSNull(), "pre_tokenizer": NSNull(),
++                "decoder": ["type": "Fuse"],
++                "post_processor": [
++                    "type": "TemplateProcessing", "single": [first, terminal],
++                    "pair": [first, second, terminal],
++                    "special_tokens": [end: ["id": end, "ids": [1], "tokens": [end]]],
++                ],
++                "model": [
++                    "type": "BPE", "unk_token": "<|unk|>", "vocab": vocabulary,
++                    "merges": [String](), "fuse_unk": false, "byte_fallback": false,
++                ],
++            ], as: "tokenizer.json", in: directory)
++        let template = """
++            {%- for message in messages -%}
++            <|im_start|>{{ message.role }}
++            {%- for part in message.content -%}
++            {%- if part.type == 'image' or part.type == 'image_url' -%}
++            <|vision_start|><|image_pad|><|vision_end|>
++            {%- elif part.type == 'text' -%}
++            {{ part.text }}
++            {%- endif -%}
++            {%- endfor -%}<|im_end|>
++            {%- endfor -%}
++            """
++        try writeBrokerJSON(
++            [
++                "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": end,
++                "unk_token": "<|unk|>", "chat_template": template,
++            ], as: "tokenizer_config.json", in: directory)
++    }
++
++    private func writeBrokerJSON(_ value: [String: Any], as name: String, in directory: URL) throws {
++        let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
++        try data.write(to: directory.appending(component: name), options: .withoutOverwriting)
++    }
++
+     func testOnDemandVisionMatchesImmediateAcrossCheckpointLayoutsAndQuantization() throws {
+         for namespace in ["vision_tower", "model.vision_tower", "visual", "model.visual"] {
+             for quantized in [false, true] {
+@@ -260,7 +400,7 @@ final class Qwen3VLContinuationTests: XCTestCase {
+             try model.hiddenStates(LMInput(text: .init(tokens: textTokens(4), mask: mask))))
+     }
+
+-    private struct EmbeddingTokenizer: Tokenizer {
++    private struct EmbeddingTokenizer: MLXLMCommon.Tokenizer {
+         var oversized = false
+         var bosToken: String? { nil }
+         var eosToken: String? { nil }
+@@ -287,7 +427,9 @@ final class Qwen3VLContinuationTests: XCTestCase {
+     }
+
+     private struct EmbeddingTokenizerLoader: TokenizerLoader {
+-        func load(from directory: URL) async throws -> any Tokenizer { EmbeddingTokenizer() }
++        func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
++            EmbeddingTokenizer()
++        }
+     }
+
+     func testLocalEmbeddingLoadsTextWithoutVisionWeightsOrProcessorConfiguration() async throws {

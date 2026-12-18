@@ -141,33 +141,33 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/
                      tensors[name] = try ExpertTensor(
                          record, handle: handle, name: name, offset: start + span.lowerBound,
                          experts: experts)
-@@ -296,6 +297,7 @@
+@@ -295,6 +296,7 @@
+     private enum Target {
          case qwen4(Qwen4MoEConfiguration)
-         case qwen35(Qwen35Configuration)
          case mimo(MiMoV2FlashConfiguration)
 +        case deepseek(DeepseekV4Configuration)
      }
 
      struct Layer {
-@@ -315,6 +317,9 @@
+@@ -313,6 +315,9 @@
+     let namespaces: [String]
      let reservation: Qwen4ExpertReservation
      let miMoStorage: MiMoV2Storage?
-     let qwen35Storage: (residentSizes: [Int64], requiresFloat32: Bool)?
 +    let deepseek: DeepseekV4Configuration?
 +    let deepseekResidentSizes: [Int64]
 +    let deepseekRequiresFloat32: Bool
 
      static func multiply(_ lhs: Int, _ rhs: Int) throws -> Int {
          let (value, overflow) = lhs.multipliedReportingOverflow(by: rhs)
-@@ -360,6 +365,7 @@
+@@ -357,6 +362,7 @@
+         switch target {
          case .qwen4(let config): return Qwen4MoEModel(config, streaming: streaming)
-         case .qwen35(let config): return Qwen35MoEModel(config, streaming: streaming)
          case .mimo(let config): return MiMoV2FlashModel(config, streaming: streaming)
 +        case .deepseek(let config): return DeepseekV4Model(config, streaming: streaming)
          }
      }
 
-@@ -367,8 +373,10 @@
+@@ -364,8 +370,10 @@
          let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: data)
          let indices: [Int]
          let intermediate: Int
@@ -178,23 +178,15 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/
              let config = try Qwen4MoEModel.configuration(data)
              target = .qwen4(config)
              hidden = config.hiddenSize
-@@ -380,6 +388,7 @@
-             let config = try JSONDecoder.json5().decode(Qwen35Configuration.self, from: data)
-             let text = config.textConfig
-             try Self.validateQwen35(text)
-+            block = "mlp"
-             target = .qwen35(config)
-             hidden = text.hiddenSize
-             experts = text.numExperts
-@@ -387,6 +396,7 @@
-             intermediate = text.moeIntermediateSize
-             indices = Array(0 ..< text.hiddenLayers)
+@@ -374,6 +382,7 @@
+             intermediate = config.moeIntermediateSize
+             indices = Array(0 ..< config.numHiddenLayers)
          case "mimo_v2":
 +            block = "mlp"
              let config = try JSONDecoder.json5().decode(MiMoV2FlashConfiguration.self, from: data)
              try config.validateModelConfiguration()
              indices = config.moeLayerFreq.indices.filter { config.moeLayerFreq[$0] == 1 }
-@@ -399,13 +409,31 @@
+@@ -386,13 +395,30 @@
              experts = count
              topK = config.numExpertsPerTok
              intermediate = config.moeIntermediateSize
@@ -212,9 +204,8 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/
 +            intermediate = config.intermediate
 +            indices = Array(0 ..< config.layers)
          default:
--            throw Qwen4ExpertError.invalid("Use Qwen4 MoE, Qwen3.5 MoE or converted MiMo V2 safetensors.")
-+            throw Qwen4ExpertError.invalid(
-+                "Use Qwen4 MoE, Qwen3.5 MoE, converted MiMo V2 or converted DeepSeek V4 safetensors.")
+-            throw Qwen4ExpertError.invalid("Use Qwen4 MoE or converted MiMo V2 safetensors.")
++            throw Qwen4ExpertError.invalid("Use Qwen4 MoE, converted MiMo V2 or converted DeepSeek V4 safetensors.")
          }
          var headers = [String: ExpertTensor.Header]()
 -        var tensors = try ExpertTensor.collect(directory: directory, experts: experts) {
@@ -222,16 +213,16 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/
 +            directory: directory, experts: experts, namespace: ".\(block).switch_mlp."
 +        ) {
              name, header in
--            if ["qwen3_5_moe", "mimo_v2"].contains(base.modelType) { headers[name] = header }
-+            if ["qwen3_5_moe", "mimo_v2", "deepseek_v4"].contains(base.modelType) {
+-            if base.modelType == "mimo_v2" { headers[name] = header }
++            if base.modelType == "mimo_v2" || base.modelType == "deepseek_v4" {
 +                headers[name] = header
 +            }
          }
          if case .mimo(let config) = target {
              miMoStorage = try MiMoV2Storage(
-@@ -425,6 +453,25 @@
-             layerPrefix = "model.layers"
-             qwen35Storage = nil
+@@ -400,6 +426,25 @@
+         } else {
+             miMoStorage = nil
          }
 +        if case .deepseek(let config) = target {
 +            deepseek = config
@@ -255,16 +246,16 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/
          var layers = [Layer]()
          var namespaces = [String]()
          var cache = 0
-@@ -432,7 +479,7 @@
+@@ -407,7 +452,7 @@
          var maximumRead = 0
          let page = Int(getpagesize())
          for layer in indices {
--            let key = "\(layerPrefix).\(layer).mlp.switch_mlp"
-+            let key = "\(layerPrefix).\(layer).\(block).switch_mlp"
+-            let key = "model.layers.\(layer).mlp.switch_mlp"
++            let key = "model.layers.\(layer).\(block).switch_mlp"
              namespaces.append(key)
              let gate = try ExpertProjection(
                  key + ".gate_proj", input: hidden, output: intermediate, tensors: &tensors,
-@@ -450,6 +497,11 @@
+@@ -425,6 +470,11 @@
                  {
                      throw Qwen4ExpertError.invalid("Use MXFP4 or affine packing for \(key).")
                  }
@@ -301,10 +292,10 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXL
 +        return (layout.reservation, layout.deepseekResidentSizes, layout.deepseekRequiresFloat32)
 +    }
 +
-     public static func inspectQwen35MoE(directory: URL, metadata: Data) throws
-         -> (reservation: Qwen4ExpertReservation, residentSizes: [Int64], float32: Bool)
-     {
-@@ -125,6 +136,7 @@
+     init(layout: ExpertLayout) {
+         layers = layout.layers.map(Source.safetensors)
+         // Dense layers do not occupy an expert cache slot.
+@@ -115,6 +126,7 @@
          hidden = layout.hidden
          experts = layout.experts
          topK = layout.topK
@@ -312,7 +303,7 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXL
          cache = Array(repeating: [], count: layout.layers.count)
      }
 
-@@ -136,6 +148,7 @@
+@@ -126,6 +138,7 @@
          hidden = gguf.hidden
          experts = gguf.experts
          topK = gguf.topK
@@ -320,7 +311,7 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXL
          cache = Array(repeating: [], count: gguf.layers.count)
      }
 
-@@ -255,7 +268,14 @@
+@@ -245,7 +258,14 @@
          try Task.checkCancellation()
          let selected = try entry(layer: layer, expert: expert)
          let rows = inputs[MLXArray(tokens)]
@@ -336,7 +327,7 @@ diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXL
          try checkedEval(output)
          try Task.checkCancellation()
          return output
-@@ -308,7 +328,14 @@
+@@ -298,7 +318,14 @@
                  let routed = concatenated(parts, axis: 0)[MLXArray(inverse)]
                      .reshaped(end - start, topK, width)
                  let output: MLXArray

@@ -12,7 +12,7 @@ diff --git a/tests/SwiftLMTests/ExpertServingTests.swift b/tests/SwiftLMTests/Ex
          }
 -        for option in ["--turbo-kv", "--int8-kv", "--bf16-kv", "--nvfp4-kv"] {
 -            XCTAssertThrowsError(try MLXServer.parse(args + [option]).validateStreamedSafetensors(for: mimo))
-+        for type in ["mimo_v2", "qwen3_5_moe"] {
++        for type in ["mimo_v2", "qwen3_5_moe", "deepseek_v4"] {
 +            let converted = ModelArchitectureInfo(modelType: type, processorClass: nil, supportsVision: false)
 +            try native.validateStreamedSafetensors(for: converted)
 +            for option in ["--turbo-kv", "--int8-kv", "--bf16-kv", "--nvfp4-kv"] {

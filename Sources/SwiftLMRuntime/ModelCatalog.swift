@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ModelCatalog")

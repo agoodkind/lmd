@@ -1,0 +1,96 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -4560,8 +4560,10 @@
+
+     // `tool_choice` decides which of the request's tools the model gets to see.
+     let offeredTools: [ChatCompletionRequest.ToolDef]?
++    let unlimitedOCRCrop: Bool
+     do {
+         offeredTools = try chatReq.offeredTools()
++        unlimitedOCRCrop = try config.unlimitedOCR && chatReq.unlimitedOCRCropRequested()
+         if config.deepseekOCR {
+             chatMessages = [try chatReq.ocrMessage(unlimitedBase: config.unlimitedOCR)]
+         } else if config.glm4v {
+@@ -4607,7 +4609,10 @@
+        await container.configuration.toolCallFormat == .gemma4 {
+         enableThinking = true
+     }
+-    let templateContext = reasoning.context(enabled: enableThinking)
++    var templateContext = reasoning.context(enabled: enableThinking)
++    if unlimitedOCRCrop {
++        templateContext[UnlimitedOCRBase.cropContextKey] = true
++    }
+     let userInput: UserInput
+     if config.flint {
+         userInput = UserInput(
+@@ -8513,6 +8518,20 @@
+         return turns
+     }
+
++    func unlimitedOCRCropRequested() throws -> Bool {
++        let key = "crop_to_patches"
++        guard processorKwargs?.keys.allSatisfy({ $0 == key }) != false else {
++            throw ChatConstraint.invalid(.cropToPatches, "Use the checkpoint's Unlimited-OCR crop settings.")
++        }
++        let overrides = [processorKwargs?[key], chatTemplateKwargs?[key]].compactMap { $0 }
++        let values = overrides.compactMap { $0.value as? Bool }
++        let requested = cropToPatches ?? values.first ?? false
++        guard values.count == overrides.count, values.allSatisfy({ $0 == requested }) else {
++            throw ChatConstraint.invalid(.cropToPatches, "Provide one consistent Unlimited-OCR crop option.")
++        }
++        return requested
++    }
++
+     func ocrMessage(unlimitedBase: Bool = false) throws -> Chat.Message {
+         let family = unlimitedBase ? "Unlimited-OCR" : "DeepSeek-OCR"
+         guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
+@@ -8529,12 +8548,6 @@
+             throw ChatConstraint.invalid(.messages, "Send one image_url and optional text for \(family).")
+         }
+         if unlimitedBase {
+-            let cropOptions = [
+-                processorKwargs?["crop_to_patches"], chatTemplateKwargs?["crop_to_patches"],
+-            ].compactMap { $0 }
+-            guard cropToPatches != true, cropOptions.allSatisfy({ ($0.value as? Bool) == false }) else {
+-                throw ChatConstraint.invalid(.cropToPatches, "Select one global page without local crops for Unlimited-OCR.")
+-            }
+             guard let url = parts.first(where: { $0.type == "image_url" })?.imageUrl?.url,
+                   url.hasPrefix("data:image/"), let delimiter = url.firstIndex(of: ","),
+                   let data = Data(base64Encoded: String(url[url.index(after: delimiter)...])),
+diff --git a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+--- a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
++++ b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+@@ -296,7 +296,7 @@
+         XCTAssertNil(config.rotatingCapacity)
+     }
+
+-    func testUnlimitedOCRRejectsCropAndMultiPageRequests() throws {
++    func testUnlimitedOCRAcceptsOnePageCropsAndRejectsInvalidOptions() throws {
+         let encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j2ioAAAAASUVORK5CYII="
+         let image = """
+             {"type":"image_url","image_url":{"url":"data:image/png;base64,\(encoded)"}}
+@@ -309,12 +309,21 @@
+         let valid = try request(image).ocrMessage(unlimitedBase: true)
+         XCTAssertEqual(valid.images.count, 1)
+         XCTAssertThrowsError(try request("\(image),\(image)").ocrMessage(unlimitedBase: true))
++        XCTAssertFalse(try request(image).unlimitedOCRCropRequested())
+         for extra in [
+             #","crop_to_patches":true"#,
+             #","processor_kwargs":{"crop_to_patches":true}"#,
+-            #","chat_template_kwargs":{"crop_to_patches":true}"#,
+         ] {
+-            XCTAssertThrowsError(try request(image, extra: extra).ocrMessage(unlimitedBase: true))
++            let cropped = try request(image, extra: extra)
++            XCTAssertTrue(try cropped.unlimitedOCRCropRequested())
++            XCTAssertEqual(try cropped.ocrMessage(unlimitedBase: true).images.count, 1)
+         }
++        for extra in [
++            #","crop_to_patches":false,"processor_kwargs":{"crop_to_patches":true}"#,
++            #","processor_kwargs":{"crop_to_patches":"true"}"#,
++            #","processor_kwargs":{"crop_to_patches":true,"tile_size":64}"#,
++        ] {
++            XCTAssertThrowsError(try request(image, extra: extra).unlimitedOCRCropRequested())
++        }
+     }
+ }

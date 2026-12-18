@@ -20,7 +20,11 @@ extension ModelCatalog {
     architectures: [String],
     codeEmbedding: Bool
   ) -> ModelKind? {
+    if DeepseekOCR2VisionConfiguration.matches(modelType: modelType, architectures: architectures) {
+      return .chat
+    }
     switch modelType {
+    case "unlimited_ocr": return .chat
     case "colqwen2_5": return .embedding
     case "d1_omni": return .chat
     case "siglip" where architectures.isEmpty || architectures == ["SiglipModel"]: return .embedding

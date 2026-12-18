@@ -1,0 +1,241 @@
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+index 06ec6f7..3f549b7 100644
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -23,6 +23,7 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+         let ocr1 = (modelType == "deepseekocr" || modelType == "deepseek_vl_v2")
+             && architectures == ["DeepseekOCRForCausalLM"]
+         let ocr = ocr1 || DeepseekOCR2VisionConfiguration.matches(modelType: modelType, architectures: architectures)
++            || UnlimitedOCRBase.matches(modelType: modelType, architectures: architectures)
+         let glm4v = modelType == "glm4v" && architectures == ["Glm4vForConditionalGeneration"]
+         self.isDeepseekOCR = ocr
+         self.isGlm4V = glm4v
+@@ -116,6 +117,18 @@ public enum ModelArchitectureProbe {
+
+         let modelType = config["model_type"] as? String
+         let processorClass = preprocessor?["processor_class"] as? String
++        if modelType == "unlimited_ocr" {
++            let geometry = try UnlimitedOCRBase.inspect(directory: modelDirectory)
++            let tokenizer = try await tokenizerDirectory(configuration, downloader: downloader)
++            guard tokenizer.standardizedFileURL == modelDirectory.standardizedFileURL,
++                  try matchesTokenizer(["<image>": geometry.imageTokenID], in: tokenizer)
++            else {
++                throw ModelFactoryError.invalidConfiguration("Provide the local Unlimited-OCR image tokenizer.")
++            }
++            return ModelArchitectureInfo(
++                modelType: modelType, processorClass: "UnlimitedOcrProcessor", supportsVision: true,
++                architectures: config["architectures"] as? [String])
++        }
+         if modelType == "glm4v_moe" {
+             let compatible = try await glm4VMoEVision(
+                 configuration, downloader: downloader, config: config, processor: preprocessor)
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 8feb294..17e2151 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -16,6 +16,7 @@ import Foundation
+ import HTTPTypes
+ import Hummingbird
+ import Hub
++import ImageIO
+ import MLX
+ import MLXDecisions
+ import MLXGuidedGeneration
+@@ -2045,7 +2046,8 @@ struct MLXServer: AsyncParsableCommand {
+             router.post(RouterPath(path)) { request, context -> Response in
+                 do {
+                     return try await monitorClient(request) { request in
+-                        let bodyData = try await collectBody(request)
++                        let bodyData = try await collectBody(
++                            request, limit: config.unlimitedOCR ? UnlimitedOCRBase.maximumRequestBytes : nil)
+                         return try await handleChatCompletion(
+                             request: request, bodyData: bodyData, config: config, container: container, semaphore: semaphore, stats: stats, promptCache: promptCache,
+                             batcher: batcher, speculativeBatcher: speculativeBatcher,
+@@ -2199,8 +2201,16 @@ struct MLXServer: AsyncParsableCommand {
+         if architecture.modelType == "glm4v", !architecture.isGlm4V {
+             throw ValidationError("Select a dense Glm4vForConditionalGeneration image checkpoint.")
+         }
++        let unlimitedOCR = architecture.modelType == "unlimited_ocr"
++        if unlimitedOCR {
++            guard architecture.isDeepseekOCR, parallel == 1, adapter == nil, !ssdPrefetch,
++                  !bf16KV, !int8KV, recurrentSnapshot == .exact, promptCacheEntries == 1
++            else {
++                throw ValidationError("Use one native MLX generation slot for Unlimited-OCR base mode.")
++            }
++        }
+         if architecture.isDeepseekOCR || architecture.isGlm4V || architecture.isGlm4VMoE {
+-            let family = architecture.isDeepseekOCR ? "DeepSeek-OCR" : "GLM-4V"
++            let family = unlimitedOCR ? "Unlimited-OCR" : (architecture.isDeepseekOCR ? "DeepSeek-OCR" : "GLM-4V")
+             guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
+                   coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil,
+                   !calibrate || architecture.isGlm4V else {
+@@ -2442,6 +2452,7 @@ struct MLXServer: AsyncParsableCommand {
+             tokenEcho: !self.noTokenEcho,
+             isVision: loadedAsVision,
+             deepseekOCR: deepseekOCRLimit != nil,
++            unlimitedOCR: modelType == "unlimited_ocr",
+             indexedTextFamily: Self.indexedTextFamily(modelType),
+             deepseekV41: Self.isDeepSeekV41(modelType),
+             glm4v: glm4vLimit != nil,
+@@ -2726,6 +2737,7 @@ struct ServerConfig: Sendable {
+     let tokenEcho: Bool
+     let isVision: Bool
+     var deepseekOCR = false
++    var unlimitedOCR = false
+     var indexedTextFamily: String? = nil
+     var deepseekV41 = false
+     var glm4v = false
+@@ -3991,8 +4003,8 @@ private func monitorClient(
+     }
+ }
+
+-func collectBody(_ request: Request) async throws -> Data {
+-    var bodyBuffer = try await request.body.collect(upTo: 100 * 1024 * 1024)
++func collectBody(_ request: Request, limit: Int? = nil) async throws -> Data {
++    var bodyBuffer = try await request.body.collect(upTo: limit ?? 100 * 1024 * 1024)
+     let bodyBytes = bodyBuffer.readBytes(length: bodyBuffer.readableBytes) ?? []
+     return Data(bodyBytes)
+ }
+@@ -4401,7 +4413,7 @@ func handleChatCompletion(
+     do {
+         offeredTools = try chatReq.offeredTools()
+         if config.deepseekOCR {
+-            chatMessages = [try chatReq.ocrMessage()]
++            chatMessages = [try chatReq.ocrMessage(unlimitedBase: config.unlimitedOCR)]
+         } else if config.glm4v {
+             chatMessages = try chatReq.glm4vMessages()
+         } else if config.isVision, let family = config.indexedTextFamily {
+@@ -4799,7 +4811,8 @@ func cachedGeneration(
+         }
+         let cacheScope = affine?.scope(baseScope) ?? baseScope
+         // The Qwen drafter needs hidden states for the entire prompt.
+-        let skipPromptCache = config.indexedTextFamily != nil || config.mtpDrafter != nil || shouldSkipPromptCache(
++        let skipPromptCache = config.unlimitedOCR || config.indexedTextFamily != nil
++            || config.mtpDrafter != nil || shouldSkipPromptCache(
+             isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
+             isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty,
+             affine: affine)
+@@ -8214,6 +8227,8 @@ struct ChatCompletionRequest: Decodable {
+     /// Qwen3, `{"thinking": true}` for DeepSeek V3.1, `{"reasoning_effort": "high"}` for
+     /// gpt-oss). `enable_thinking` keeps its own precedence rules in `handleChatCompletion`.
+     let chatTemplateKwargs: [String: AnyCodable]?
++    let cropToPatches: Bool?
++    let processorKwargs: [String: AnyCodable]?
+     let reasoningEffort: ReasoningEffort?
+     /// Per-request reasoning-token cap; overrides `--thinking-budget`.
+     let thinkingBudget: Int?
+@@ -8248,6 +8263,8 @@ struct ChatCompletionRequest: Decodable {
+         case topLogprobs = "top_logprobs"
+         case responseFormat = "response_format"
+         case chatTemplateKwargs = "chat_template_kwargs"
++        case cropToPatches = "crop_to_patches"
++        case processorKwargs = "processor_kwargs"
+         case reasoningEffort = "reasoning_effort"
+         case thinkingTokenBudget = "thinking_token_budget"
+         case preserveThinking = "preserve_thinking"
+@@ -8329,23 +8346,52 @@ struct ChatCompletionRequest: Decodable {
+         return turns
+     }
+
+-    func ocrMessage() throws -> Chat.Message {
++    func ocrMessage(unlimitedBase: Bool = false) throws -> Chat.Message {
++        let family = unlimitedBase ? "Unlimited-OCR" : "DeepSeek-OCR"
+         guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
+-            throw ChatConstraint.invalid(.tools, "DeepSeek-OCR does not support tools.")
++            throw ChatConstraint.invalid(.tools, "Send the \(family) page without tools.")
+         }
+         guard messages.count == 1, let message = messages.first, message.role == "user",
+               message.tool_calls?.isEmpty != false, message.tool_call_id == nil,
+               case .parts(let parts) = message.content else {
+-            throw ChatConstraint.invalid(.messages, "Send a single user message with one image for DeepSeek-OCR.")
++            throw ChatConstraint.invalid(.messages, "Send a single user message with one image for \(family).")
+         }
+         // Check the original parts before extracting images. Extraction omits invalid data URLs.
+         guard parts.count(where: { $0.type == "image_url" }) == 1,
+               parts.allSatisfy(\.validImageOrText) else {
+-            throw ChatConstraint.invalid(.messages, "Send one image_url and optional text for DeepSeek-OCR.")
++            throw ChatConstraint.invalid(.messages, "Send one image_url and optional text for \(family).")
++        }
++        if unlimitedBase {
++            let cropOptions = [
++                processorKwargs?["crop_to_patches"], chatTemplateKwargs?["crop_to_patches"],
++            ].compactMap { $0 }
++            guard cropToPatches != true, cropOptions.allSatisfy({ ($0.value as? Bool) == false }) else {
++                throw ChatConstraint.invalid(.cropToPatches, "Select one global page without local crops for Unlimited-OCR.")
++            }
++            guard let url = parts.first(where: { $0.type == "image_url" })?.imageUrl?.url,
++                  url.hasPrefix("data:image/"), let delimiter = url.firstIndex(of: ","),
++                  let data = Data(base64Encoded: String(url[url.index(after: delimiter)...])),
++                  let source = CGImageSourceCreateWithData(data as CFData, nil),
++                  CGImageSourceGetCount(source) == 1
++            else {
++                throw ChatConstraint.invalid(.messages, "Embed one readable page in an Unlimited-OCR image data URL.")
++            }
++            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
++                  let width = properties[kCGImagePropertyPixelWidth] as? Int, width > 0,
++                  let height = properties[kCGImagePropertyPixelHeight] as? Int, height > 0,
++                  width <= UnlimitedOCRBase.maximumSourcePixels / height,
++                  let page = CIImage(data: data)
++            else {
++                throw ChatConstraint.invalid(.messages, "Use an Unlimited-OCR page within the source pixel limit.")
++            }
++            guard message.textContent.utf8.count <= UnlimitedOCRBase.maximumPromptBytes else {
++                throw ChatConstraint.invalid(.messages, "Shorten the Unlimited-OCR page prompt.")
++            }
++            return .user(message.textContent, images: [.ciImage(page)])
+         }
+         let images = message.extractImages()
+         guard images.count == 1 else {
+-            throw ChatConstraint.invalid(.messages, "Provide a readable image for DeepSeek-OCR.")
++            throw ChatConstraint.invalid(.messages, "Provide a readable image for \(family).")
+         }
+         return .user(message.textContent, images: images)
+     }
+diff --git a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+index dbad3c9..c136e04 100644
+--- a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
++++ b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+@@ -278,4 +278,43 @@ final class OCRGenerationDefaultsTests: XCTestCase {
+             container: target, semaphore: semaphore, stats: stats)
+         XCTAssertEqual(text.status, .badRequest)
+     }
++
++    func testUnlimitedOCRUsesAbsoluteContextAndRejectsIncompatibleOptions() async throws {
++        let info = ModelArchitectureInfo(
++            modelType: "unlimited_ocr", processorClass: "UnlimitedOcrProcessor",
++            supportsVision: false, architectures: ["UnlimitedOCRForCausalLM"])
++        let arguments = ["--model", "tiny"]
++        let command = try MLXServer.parse(arguments)
++        XCTAssertTrue(try command.autoSelectVision(for: info))
++        for flags in [["--no-vision"], ["--parallel", "2"], ["--prompt-cache-entries", "2"]] {
++            XCTAssertThrowsError(try MLXServer.parse(arguments + flags).autoSelectVision(for: info))
++        }
++        let config = await command.serverConfig(
++            loadedAsVision: true, mtpDrafter: nil, modelType: "unlimited_ocr", deepseekOCRLimit: 32_768)
++        XCTAssertTrue(config.unlimitedOCR)
++        XCTAssertEqual(config.ctxSize, 32_768)
++        XCTAssertNil(config.rotatingCapacity)
++    }
++
++    func testUnlimitedOCRRejectsCropAndMultiPageRequests() throws {
++        let encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j2ioAAAAASUVORK5CYII="
++        let image = """
++            {"type":"image_url","image_url":{"url":"data:image/png;base64,\(encoded)"}}
++            """
++        func request(_ parts: String, extra: String = "") throws -> ChatCompletionRequest {
++            try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
++                {"messages":[{"role":"user","content":[\(parts)]}]\(extra)}
++                """.utf8))
++        }
++        let valid = try request(image).ocrMessage(unlimitedBase: true)
++        XCTAssertEqual(valid.images.count, 1)
++        XCTAssertThrowsError(try request("\(image),\(image)").ocrMessage(unlimitedBase: true))
++        for extra in [
++            #","crop_to_patches":true"#,
++            #","processor_kwargs":{"crop_to_patches":true}"#,
++            #","chat_template_kwargs":{"crop_to_patches":true}"#,
++        ] {
++            XCTAssertThrowsError(try request(image, extra: extra).ocrMessage(unlimitedBase: true))
++        }
++    }
+ }

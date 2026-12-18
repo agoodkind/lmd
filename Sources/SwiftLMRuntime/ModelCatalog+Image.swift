@@ -39,7 +39,7 @@ extension ModelCatalog {
         family: family, model: encodeModel(), modelDir: modelDir, fileManager: fileManager)
     } catch {
       log.debug("catalog.invalid_image_metadata path=\(modelDir, privacy: .public)")
-      return .textOnly
+      return ModelCapabilities(text: family != "unlimited_ocr")
     }
   }
 
@@ -96,9 +96,8 @@ extension ModelCatalog {
   }
 
   static let imageFamilies: Set<String> = VisionMetadata.families.union([
-    "d1_omni", "glm4v", "glm4v_moe", "glm5_next", "glm_ocr", "dots_ocr", "deepseekocr",
-    "deepseek_vl_v2",
-    "minimax_m3_vl",
+    "d1_omni", "glm4v", "glm4v_moe", "glm5_next", "glm_ocr", "dots_ocr",
+    "deepseekocr", "deepseekocr_2", "deepseek_vl_v2", "minimax_m3_vl", "unlimited_ocr",
   ])
 
   static func imageCapabilities(
@@ -109,6 +108,14 @@ extension ModelCatalog {
     let directory = URL(fileURLWithPath: modelDir)
     let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
     switch family {
+    case "unlimited_ocr":
+      let geometry = try UnlimitedOCRBase.inspect(directory: directory)
+      let vision = try imageMarkersMatch(
+        ["<image>": geometry.imageTokenID],
+        directory: directory,
+        files: fileManager,
+        requireAll: true)
+      return ModelCapabilities(text: false, vision: vision)
     case "glm5_next":
       return try glmCapabilities(model: model, directory: directory, files: fileManager)
     case "minimax_m3_vl":
@@ -158,12 +165,11 @@ extension ModelCatalog {
       guard try imageMarkersMatch(markers, directory: directory, files: files) else {
         return .textOnly
       }
-    case "deepseekocr", "deepseek_vl_v2":
-      let config = try decoder.decode(DeepseekOCRConfiguration.self, from: model)
-      try config.validate(
-        processor: decoder.decode(DeepseekOCRProcessorConfiguration.self, from: data))
-      let markers = ["<image>": config.imageTokenId]
-      guard try imageMarkersMatch(markers, directory: directory, files: files) else {
+    case "deepseekocr", "deepseekocr_2", "deepseek_vl_v2":
+      guard
+        try deepseekOCRMarkersMatch(
+          model: model, processor: data, directory: directory, files: files)
+      else {
         return .textOnly
       }
     case "dots_ocr":
@@ -176,22 +182,6 @@ extension ModelCatalog {
       _ = try decoder.decode(GlmOcrProcessorConfiguration.self, from: data)
     }
     return ModelCapabilities(text: true, vision: true, video: false)
-  }
-
-  private static func glmCapabilities(
-    model: Data, directory: URL, files: FileManager
-  ) throws -> ModelCapabilities {
-    let media = try ChatMemoryEstimate.GLMVision(metadata: model, directory: directory)
-    guard
-      try imageMarkersMatch(
-        media.config.markers,
-        directory: directory,
-        files: files,
-        requireAll: true,
-        ordinary: ["<|image|>", "<|video|>"])
-    else { return .textOnly }
-    let fps = media.videoSettings?.fps
-    return ModelCapabilities(vision: true, video: fps != nil, videoSamplingFPS: fps)
   }
 
   private static func glm45VCapabilities(model: Data, processor: URL, files: FileManager) throws
@@ -210,6 +200,40 @@ extension ModelCatalog {
       requireAll: true,
       ordinary: ["<|image|>"])
     return ModelCapabilities(vision: matched)
+  }
+
+  private static func deepseekOCRMarkersMatch(
+    model: Data, processor: Data, directory: URL, files: FileManager
+  ) throws -> Bool {
+    let decoder = JSONDecoder()
+    decoder.allowsJSON5 = true
+    let settings = try decoder.decode(DeepseekOCRProcessorConfiguration.self, from: processor)
+    if try ChatMemoryEstimate.isDeepseekOCR2(model) {
+      let config = try decoder.decode(DeepseekOCR2VisionConfiguration.self, from: model)
+      try config.validate(processor: settings)
+      return try imageMarkersMatch(
+        ["<image>": config.imageTokenID], directory: directory, files: files, requireAll: true)
+    }
+    let config = try decoder.decode(DeepseekOCRConfiguration.self, from: model)
+    try config.validate(processor: settings)
+    return try imageMarkersMatch(
+      ["<image>": config.imageTokenId], directory: directory, files: files)
+  }
+
+  private static func glmCapabilities(
+    model: Data, directory: URL, files: FileManager
+  ) throws -> ModelCapabilities {
+    let media = try ChatMemoryEstimate.GLMVision(metadata: model, directory: directory)
+    guard
+      try imageMarkersMatch(
+        media.config.markers,
+        directory: directory,
+        files: files,
+        requireAll: true,
+        ordinary: ["<|image|>", "<|video|>"])
+    else { return .textOnly }
+    let fps = media.videoSettings?.fps
+    return ModelCapabilities(vision: true, video: fps != nil, videoSamplingFPS: fps)
   }
 
   private static func miniMaxCapabilities(

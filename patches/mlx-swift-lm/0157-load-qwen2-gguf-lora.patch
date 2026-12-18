@@ -139,25 +139,23 @@ index ac32585..e5549fc 100644
      private mutating func append(url: URL, index: Int) throws {
          try Task.checkCancellation()
          let shard: GGUFExpertShard?
-@@ -178,6 +186,12 @@ struct GGUFArchive: Sendable {
+@@ -178,6 +186,11 @@ struct GGUFArchive: Sendable {
              shard = nil
              data = try Data(contentsOf: url, options: .alwaysMapped)
          }
 +        try parse(data, url: url, index: index, shard: shard)
 +        try shard?.validate()
-+        shardURLs.append(url)
 +    }
 +
 +    private mutating func parse(_ data: Data, url: URL, index: Int, shard: GGUFExpertShard?) throws {
          try data.withUnsafeBytes { bytes in
              var reader = GGUFReader(bytes: bytes)
              guard try reader.read(UInt32.self) == 0x4655_4747,
-@@ -250,7 +264,5 @@ struct GGUFArchive: Sendable {
+@@ -250,6 +263,5 @@ struct GGUFArchive: Sendable {
                  previousEnd = offset + length
              }
          }
 -        try shard?.validate()
--        shardURLs.append(url)
      }
  }
 diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift

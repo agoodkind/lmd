@@ -2,17 +2,22 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 index d47d2ba..d8bee2d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1965,3 +1965,3 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1963,11 +1963,14 @@ struct MLXServer: AsyncParsableCommand {
+         print("[SwiftLM] Model loaded. Starting HTTP server on \(host):\(port)")
+
          // ── Capture CLI defaults into a shared config ──
 -        let config = await serverConfig(
 +        var startupConfig = await serverConfig(
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
-@@ -1970,2 +1970,5 @@ struct MLXServer: AsyncParsableCommand {
+             target: container, sparse: sparse, modelType: architecture.modelType,
+             deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit,
              indexedTextLimit: indexedTextLimit)
 +        try await configureNativeMTPDisk(
 +            target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
 +        let config = startupConfig
 
+         let parallelSlots = self.parallel
+         let corsOrigin = self.cors
 @@ -2019,16 +2022,6 @@ struct MLXServer: AsyncParsableCommand {
          if bf16KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
              throw ValidationError("Use local Qwen2 text checkpoints and one slot for paired BF16 disk snapshots.")
@@ -30,26 +35,42 @@ index d47d2ba..d8bee2d 100644
          if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
             cacheExecution.nativeMTP != nil
                 || (!mtp && (cacheableDraft || cacheExecution.standardDraft != nil || (draftModel == nil && !dflash))) {
-@@ -2038,3 +2031,4 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2036,7 +2029,8 @@ struct MLXServer: AsyncParsableCommand {
+             guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
+                 throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
 -            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
 +            let snapshotContext = config.nativeMTPSnapshots ? config.ctxSize : ctxSize
 +            disk = try PromptCacheDisk(model: modelURL, contextSize: snapshotContext,
                                         budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
-@@ -2789,3 +2783,3 @@ struct ServerConfig: Sendable {
+         } else {
+             guard recurrentSnapshot == .exact, promptCacheDiskMB == 0 || stateFormat == .fp32 else {
+@@ -2787,7 +2781,7 @@ struct MLXServer: AsyncParsableCommand {
+ struct ServerConfig: Sendable {
+     let modelId: String
      let maxTokens: Int
 -    let ctxSize: Int?
 +    var ctxSize: Int?
      let temp: Float
-@@ -2824,2 +2818,3 @@ struct ServerConfig: Sendable {
+     let topP: Float
+     let topK: Int?
+@@ -2822,6 +2816,7 @@ struct ServerConfig: Sendable {
+     let numMtpTokens: Int
+     let mtpAssistantModel: String?
      var mtpDrafter: MTPDrafterContainer? = nil
 +    var nativeMTPSnapshots = false
      var streamExperts: Bool = false
-@@ -2838,3 +2833,3 @@ struct ServerConfig: Sendable {
+     var experts: Qwen4ExpertStreaming? = nil
+     var indexedAttention = false
+@@ -2836,7 +2831,7 @@ struct ServerConfig: Sendable {
+
+     // Indexed models enforce the context limit before generation and manage their own windows.
      var rotatingCapacity: Int? {
 -        if fullVisionContext || flint { return nil }
 +        if fullVisionContext || flint || nativeMTPSnapshots { return nil }
          return indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
+     }
+
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
 index a8434f4..afbbd3b 100644
 --- a/Sources/SwiftLM/NativeMTPPrompt.swift

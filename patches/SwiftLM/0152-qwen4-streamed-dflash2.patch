@@ -126,7 +126,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 @@ -2398,7 +2401,7 @@
          case "qwen4_moe", "qwen4_moe_text":
              return
-         case "qwen3_5_moe", "mimo_v2":
+         case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
 -            guard !turboKV, kvBits == nil, attentionFormat == nil,
 +            guard !dflash, !turboKV, kvBits == nil, attentionFormat == nil,
                    stateFormat == .fp32, recurrentSnapshot == .exact else {

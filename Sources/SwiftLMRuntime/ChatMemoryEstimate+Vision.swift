@@ -38,27 +38,11 @@ extension ChatMemoryEstimate {
   public static func estimateMLX(
     model: ModelDescriptor, config: ModelLoadConfig, metadata: Data, draftMetadata: Data?
   ) throws -> Self {
-    if isGLM45VisionMoE(metadata) {
-      guard model.loaded(with: config.chat).capabilities.vision else {
-        throw EstimationError.invalid("GLM-4.5V requires a supported local image checkpoint.")
-      }
-      return try estimateGLM45VisionMoE(model: model, config: config, metadata: metadata)
-    }
-    return try estimateOtherMLX(
-      model: model, config: config, metadata: metadata, draftMetadata: draftMetadata)
-  }
-
-  private static func estimateOtherMLX(
-    model: ModelDescriptor, config: ModelLoadConfig, metadata: Data, draftMetadata: Data?
-  ) throws -> Self {
     guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
     let selected = model.loaded(with: config.chat)
-    if selected.capabilities.vision, convertedText(metadata) == .glm {
-      return try estimateGLMVision(model: model, config: config, metadata: metadata, video: false)
-    }
-    if selected.capabilities.vision, convertedText(metadata) == .miniMaxVL {
-      return try estimateMiniMaxVision(
-        model: model, config: config, metadata: metadata, video: false)
+    if let estimate = try estimateSpecialVision(model: selected, config: config, metadata: metadata)
+    {
+      return estimate
     }
     let vision = try usesQwenVision(selected, metadata: metadata)
     var float32Weights = false
@@ -110,6 +94,33 @@ extension ChatMemoryEstimate {
       allocatorPaddingBytes: padding,
       vision: vision,
       float32Weights: float32Weights)
+  }
+
+  private static func estimateSpecialVision(
+    model: ModelDescriptor, config: ModelLoadConfig, metadata: Data
+  ) throws -> Self? {
+    if try isUnlimitedOCR(metadata) {
+      return try estimateUnlimitedOCR(model: model, config: config)
+    }
+    if isGLM45VisionMoE(metadata) {
+      guard model.capabilities.vision else {
+        throw EstimationError.invalid("GLM-4.5V requires a supported local image checkpoint.")
+      }
+      return try estimateGLM45VisionMoE(model: model, config: config, metadata: metadata)
+    }
+    if try isDeepseekOCR2(metadata) {
+      return try estimateDeepseekOCR2(model: model, config: config, metadata: metadata)
+    }
+    guard model.capabilities.vision else { return nil }
+    switch convertedText(metadata) {
+    case .glm:
+      return try estimateGLMVision(model: model, config: config, metadata: metadata, video: false)
+    case .miniMaxVL:
+      return try estimateMiniMaxVision(
+        model: model, config: config, metadata: metadata, video: false)
+    default:
+      return nil
+    }
   }
 
   private static func miniMaxStorage(
