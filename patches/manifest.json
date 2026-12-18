@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "b27e8bdea27d355be87330d9e5167a02d5d47850",
+        "expected_tree": "db2d1fb6587afe1db415d55656b14ea639a9269a",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "666d874d2bf7fbdce5258843438e4c64f93a71c4",
+      "expected_tree": "cf9d56722c784fbfdf77321b99acaeca526fb214",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1155,6 +1155,21 @@
           "path": "SwiftLM/0103-recurrent-batch-bf16.patch",
           "sha256": "5e1c60431d29ed3ddb53368a88468fd2f5b49add91fcc35a171155be3deb64f3",
           "expected_tree": "666d874d2bf7fbdce5258843438e4c64f93a71c4"
+        },
+        {
+          "path": "SwiftLM/0104-dflash-packed-batch-parity.patch",
+          "sha256": "87ba3a5c7aa866cc67f80636570bf3bb967ade7339e8f17fce4c702190dbb8e0",
+          "expected_tree": "9646421b22bc46d755aa17a09b5958fd748b89f4"
+        },
+        {
+          "path": "SwiftLM/0105-qwen35-bf16-attention-batch.patch",
+          "sha256": "296d43a40072a99070f594f99a7d1a523fb9304ffff208872057278c43545815",
+          "expected_tree": "0fb4d46e3be5266df80123ba6c9e0c6284acc0c4"
+        },
+        {
+          "path": "SwiftLM/0106-assert-bf16-recurrent-batch-admission.patch",
+          "sha256": "a6ed99c22e2453869097f09cd3c3030a72660ddb5f0933d4ca53e8b6f844b5e4",
+          "expected_tree": "cf9d56722c784fbfdf77321b99acaeca526fb214"
         }
       ],
       "profiles": []

@@ -26,14 +26,16 @@ final class RecurrentBatchMemoryTests: XCTestCase {
          "shared_expert_intermediate_size":16}
         """.utf8)
 
-      func estimate(_ parallel: Int, state: ChatLoadOptions.StateFormat) throws
-        -> ChatMemoryEstimate
-      {
+      func estimate(
+        _ parallel: Int,
+        state: ChatLoadOptions.StateFormat,
+        attention: ChatLoadOptions.KVFormat? = nil
+      ) throws -> ChatMemoryEstimate {
         try ChatMemoryEstimate.estimate(
           metadata: metadata,
           modelBytes: 1_000,
           contextLength: 512,
-          options: ChatLoadOptions(stateFormat: state, parallel: parallel))
+          options: ChatLoadOptions(kvFormat: attention, stateFormat: state, parallel: parallel))
       }
       let serial = try estimate(1, state: .fp32)
       let batched = try estimate(2, state: .fp32)
@@ -46,8 +48,20 @@ final class RecurrentBatchMemoryTests: XCTestCase {
 
       let serialBF16 = try estimate(1, state: .bf16)
       let parallelBF16 = try estimate(2, state: .bf16)
-      expect(parallelBF16.prefillBytes) == 2 * serialBF16.prefillBytes
-      expect(parallelBF16.decodeBytes) == 2 * serialBF16.decodeBytes
+      let packingBF16 = 2 * 2 * serialBF16.cacheBytes
+      expect(serialBF16.cacheBytes) < serial.cacheBytes
+      expect(parallelBF16.cacheBytes) == 2 * serialBF16.cacheBytes
+      expect(parallelBF16.prefillBytes) == 2 * serialBF16.prefillBytes + packingBF16
+      expect(parallelBF16.decodeBytes) == 2 * serialBF16.decodeBytes + packingBF16
+
+      let serialStored = try estimate(1, state: .bf16, attention: .bf16)
+      let parallelStored = try estimate(2, state: .bf16, attention: .bf16)
+      // Each row can expand one FP32 copy of the 512-token key and value history.
+      let expandedPerRow: Int64 = 512 * 2 * 8 * 4
+      let storedPacking = 2 * (2 * serialStored.cacheBytes + expandedPerRow)
+      expect(parallelStored.cacheBytes) == 2 * serialStored.cacheBytes
+      expect(parallelStored.prefillBytes) == 2 * serialStored.prefillBytes + storedPacking
+      expect(parallelStored.decodeBytes) == 2 * serialStored.decodeBytes + storedPacking
     }
   }
 }
