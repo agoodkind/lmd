@@ -1,0 +1,406 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen3OmniAudioEncoder.swift b/Libraries/MLXVLM/Models/Qwen3OmniAudioEncoder.swift
+index 092f770..30b70f4 100644
+--- a/Libraries/MLXVLM/Models/Qwen3OmniAudioEncoder.swift
++++ b/Libraries/MLXVLM/Models/Qwen3OmniAudioEncoder.swift
+@@ -154,6 +154,12 @@ final class Qwen3OmniAudioEncoder: Module {
+         (frames - 1) / convolutionStride + 1
+     }
+
++    static func placeholderCount(forFrames frames: Int) -> Int {
++        let complete = frames / framesPerChunk * outputLength(framesPerChunk)
++        let remaining = frames % framesPerChunk
++        return complete + (remaining == 0 ? 0 : outputLength(remaining))
++    }
++
+     private func positionEmbedding(count: Int) -> MLXArray {
+         let half = configuration.dModel / 2
+         let factor = -Float(log(10_000.0)) / Float(half - 1)
+diff --git a/Libraries/MLXVLM/Models/Qwen3OmniThinker.swift b/Libraries/MLXVLM/Models/Qwen3OmniThinker.swift
+index af39dcf..f2f578a 100644
+--- a/Libraries/MLXVLM/Models/Qwen3OmniThinker.swift
++++ b/Libraries/MLXVLM/Models/Qwen3OmniThinker.swift
+@@ -56,7 +56,7 @@ struct Qwen3OmniThinkerConfiguration: Decodable, Sendable {
+
+ /// Loads the Thinker decoder and audio tower. This entry point consumes mel
+ /// features and does not select a waveform processor or a Talker.
+-final class Qwen3OmniThinker: Module, BaseLanguageModel {
++final class Qwen3OmniThinker: Module, VLMModel, KVCacheDimensionProvider {
+     struct AudioInput {
+         let features: MLXArray
+         let clipLengths: [Int]
+@@ -151,6 +151,14 @@ final class Qwen3OmniThinker: Module, BaseLanguageModel {
+         _ inputIDs: MLXArray, melAudio: [AudioInput?], cache: [KVCache]? = nil,
+         state: LMOutput.State? = nil
+     ) throws -> LMOutput {
++        let embedded = try audioEmbeddings(inputIDs, melAudio: melAudio)
++        return language(
++            inputIDs, cache: cache, state: state, inputEmbeddings: embedded,
++            mask: nil, positionIds: nil, visualMask: nil, deepstackEmbeds: nil,
++            pixelValues: nil, imageGridTHW: nil, videoGridTHW: nil)
++    }
++
++    func audioEmbeddings(_ inputIDs: MLXArray, melAudio: [AudioInput?]) throws -> MLXArray {
+         guard inputIDs.ndim == 2, inputIDs.dtype.isInteger, inputIDs.dim(0) > 0,
+             (1 ... configuration.language.textConfiguration.maxPositionEmbeddings).contains(inputIDs.dim(1)),
+             melAudio.count == inputIDs.dim(0)
+@@ -165,11 +173,7 @@ final class Qwen3OmniThinker: Module, BaseLanguageModel {
+             return try clip.map { try audio($0.features, lengths: $0.clipLengths) }
+         }
+         let text = language.model.embedTokens(inputIDs)
+-        let embedded = try Qwen3OmniAudioPlacement.insert(
++        return try Qwen3OmniAudioPlacement.insert(
+             features, into: text, inputIDs: inputIDs, audioTokenID: configuration.audioTokenID)
+-        return language(
+-            inputIDs, cache: cache, state: state, inputEmbeddings: embedded,
+-            mask: nil, positionIds: nil, visualMask: nil, deepstackEmbeds: nil,
+-            pixelValues: nil, imageGridTHW: nil, videoGridTHW: nil)
+     }
+ }
+diff --git a/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
+new file mode 100644
+index 0000000..3161953
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: MIT
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++struct Qwen3OmniChatConfiguration: Decodable {
++    let model: Qwen3OmniThinkerConfiguration
++    let processor: AudioSettings
++
++    struct AudioSettings: Decodable {
++        let processorClass: String
++        let featureSize: Int
++        let samplingRate: Int
++        let chunkLength: Int
++        let fftSize: Int
++        let hopLength: Int
++
++        enum CodingKeys: String, CodingKey {
++            case processorClass = "processor_class"
++            case featureSize = "feature_size"
++            case samplingRate = "sampling_rate"
++            case chunkLength = "chunk_length"
++            case fftSize = "n_fft"
++            case hopLength = "hop_length"
++        }
++    }
++}
++
++private struct Qwen3OmniChatMessages: MessageGenerator {
++    func generate(message: Chat.Message) -> Message {
++        var parts: [[String: String]] = message.audios.map { _ in ["type": "audio"] }
++        parts += contentParts(for: message, layout: .imagesThenText)
++        var formatted: Message = ["role": message.role.rawValue, "content": parts]
++        addReasoning(to: &formatted, for: message)
++        addToolMetadata(to: &formatted, for: message)
++        return formatted
++    }
++}
++
++struct Qwen3OmniChatProcessor: UserInputProcessor {
++    let tokenizer: any Tokenizer
++    let audioTokenID: Int
++    let contextLimit: Int
++    private let waveform: Qwen3OmniWaveformProcessor
++
++    init(_ configuration: Qwen3OmniChatConfiguration, tokenizer: any Tokenizer) throws {
++        let settings = configuration.processor
++        let model = configuration.model
++        guard settings.processorClass == "Qwen3OmniMoeProcessor",
++            settings.featureSize == model.audio.numMelBins,
++            settings.samplingRate == Qwen3OmniWaveformProcessor.sampleRate,
++            settings.fftSize == 400, settings.hopLength == 160,
++            (1 ... 30).contains(settings.chunkLength),
++            let marker = tokenizer.convertIdToToken(model.audioTokenID),
++            tokenizer.convertTokenToId(marker) == model.audioTokenID,
++            tokenizer.encode(text: marker, addSpecialTokens: false) == [model.audioTokenID],
++            model.audioTokenID != tokenizer.eosTokenId
++        else { throw ModelFactoryError.invalidConfiguration("Use the Qwen3 Omni Whisper audio processor and tokenizer.") }
++        self.tokenizer = tokenizer
++        audioTokenID = model.audioTokenID
++        contextLimit = model.language.textConfiguration.maxPositionEmbeddings
++        waveform = try Qwen3OmniWaveformProcessor(
++            melBins: settings.featureSize, maximumSamples: settings.chunkLength * settings.samplingRate)
++    }
++
++    func prepare(input: UserInput) async throws -> LMInput {
++        guard input.images.isEmpty, input.videos.isEmpty else {
++            throw VLMError.processing("This Qwen3 Omni Thinker accepts text and audio clips.")
++        }
++        let tokens: [Int]
++        switch input.prompt {
++        case .text(let text):
++            tokens = tokenizer.encode(text: text, addSpecialTokens: false)
++        case .messages(let messages):
++            tokens = try tokenizer.applyChatTemplate(
++                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
++        case .chat:
++            tokens = try tokenizer.applyChatTemplate(
++                messages: Qwen3OmniChatMessages().generate(from: input),
++                tools: input.tools, additionalContext: input.additionalContext)
++        }
++        guard (1 ... contextLimit).contains(tokens.count),
++            tokens.count(where: { $0 == audioTokenID }) == input.audios.count
++        else { throw VLMError.processing("Match each Qwen3 Omni audio marker to a clip within context.") }
++        guard !input.audios.isEmpty else {
++            return LMInput(tokens: MLXArray(tokens).expandedDimensions(axis: 0))
++        }
++        var features = [MLXArray]()
++        var lengths = [Int]()
++        var expanded = [Int]()
++        var clip = 0
++        for token in tokens {
++            if token == audioTokenID {
++                try Task.checkCancellation()
++                let mel = try await waveform(input.audios[clip])
++                let frames = mel.dim(1)
++                let placeholders = Qwen3OmniAudioEncoder.placeholderCount(forFrames: frames)
++                guard placeholders <= contextLimit - expanded.count else {
++                    throw VLMError.processing("Shorten the Qwen3 Omni audio prompt.")
++                }
++                features.append(mel)
++                lengths.append(frames)
++                expanded.append(contentsOf: repeatElement(audioTokenID, count: placeholders))
++                clip += 1
++            } else {
++                guard expanded.count < contextLimit else {
++                    throw VLMError.processing("Shorten the Qwen3 Omni audio prompt.")
++                }
++                expanded.append(token)
++            }
++        }
++        guard let width = lengths.max() else {
++            throw VLMError.processing("Provide Qwen3 Omni audio frames.")
++        }
++        let batch = stacked(zip(features, lengths).map { mel, count in
++            padded(mel, widths: [0, [0, width - count]])
++        })
++        let mask = MLXArray.arange(width).expandedDimensions(axis: 0)
++            .< MLXArray(lengths).expandedDimensions(axis: 1)
++        return LMInput(
++            text: .init(tokens: MLXArray(expanded).expandedDimensions(axis: 0)),
++            audio: .init(features: batch, mask: mask.asType(.int32)))
++    }
++}
++
++extension Qwen3OmniThinker {
++    var kvHeads: [Int] { language.kvHeads }
++    var kvCacheStart: KVCacheStart { .deferred }
++    var loraLayers: [Module] { language.model.layers }
++
++    func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        let ids = input.text.tokens
++        guard input.image == nil, input.video == nil, input.text.masksNothing,
++            ids.ndim == 2, ids.dim(0) == 1, ids.dim(1) > 0
++        else { throw VLMError.processing("Use one unpadded Qwen3 Omni text or audio prompt.") }
++        let clip = try input.audio.map(Self.unpad)
++        let embedded = try audioEmbeddings(ids, melAudio: [clip])
++        let total = ids.dim(1)
++        var current = state
++        func chunk(_ range: Range<Int>) -> LMOutput {
++            let output = forward(
++                ids[0..., range], embedded: embedded[0..., range, 0...],
++                cache: cache, state: current, nextTokenOnly: true)
++            current = output.state
++            return output
++        }
++        let processed = try prefill.forEachChunk(total: total) { range in
++            let output = chunk(range)
++            eval(output.logits, cache)
++        }
++        let last = chunk(processed ..< total)
++        prefill.progress?(total, total)
++        return .logits(LMOutput(logits: last.logits[0..., (-1)..., 0...], state: last.state))
++    }
++
++    func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
++        let tokens = input.tokens
++        let ids = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
++        return forward(ids, embedded: nil, cache: cache, state: state, nextTokenOnly: false)
++    }
++
++    func nextTokenLogits(
++        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
++    ) -> LMOutput {
++        let tokens = input.tokens
++        let ids = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
++        return forward(ids, embedded: nil, cache: cache, state: state, nextTokenOnly: true)
++    }
++
++    private func forward(
++        _ ids: MLXArray, embedded: MLXArray?, cache: [KVCache]?, state: LMOutput.State?,
++        nextTokenOnly: Bool
++    ) -> LMOutput {
++        language(
++            ids, cache: cache, state: state, inputEmbeddings: embedded,
++            mask: nil, positionIds: nil, visualMask: nil, deepstackEmbeds: nil,
++            pixelValues: nil, imageGridTHW: nil, videoGridTHW: nil, nextTokenOnly: nextTokenOnly)
++    }
++
++    private static func unpad(_ input: LMInput.ProcessedAudio) throws -> AudioInput {
++        let features = input.features
++        guard features.ndim == 3, features.dim(0) > 0, features.dim(2) > 0,
++            features.dtype.isFloatingPoint, let mask = input.mask,
++            mask.dtype.isInteger, mask.shape == [features.dim(0), features.dim(2)]
++        else { throw VLMError.processing("Provide Qwen3 Omni mel features and their frame mask.") }
++        var clips = [MLXArray]()
++        var lengths = [Int]()
++        for index in 0 ..< features.dim(0) {
++            let row = mask[index].asArray(Int.self)
++            let count = row.prefix(while: { $0 == 1 }).count
++            guard count > 0, row.dropFirst(count).allSatisfy({ $0 == 0 }) else {
++                throw VLMError.processing("The Qwen3 Omni frame mask must mark a nonempty prefix.")
++            }
++            clips.append(features[index, 0..., 0 ..< count])
++            lengths.append(count)
++        }
++        return AudioInput(features: concatenated(clips, axis: 1), clipLengths: lengths)
++    }
++}
++
++extension VLMModelFactory {
++    /// An explicit factory for verifying the Thinker's native text and waveform path.
++    static let qwen3OmniAudioReview = VLMModelFactory(
++        typeRegistry: .init(creators: [
++            "qwen3_omni_moe": {
++                try Qwen3OmniThinker(JSONDecoder.json5().decode(
++                    Qwen3OmniThinkerConfiguration.self, from: $0))
++            }
++        ]),
++        processorRegistry: .init(creators: [
++            "Qwen3OmniMoeProcessor": {
++                try Qwen3OmniChatProcessor(JSONDecoder.json5().decode(
++                    Qwen3OmniChatConfiguration.self, from: $0), tokenizer: $1)
++            }
++        ]),
++        modelRegistry: VLMRegistry.shared)
++}
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index 5e9f0ac..ff1cefc 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -776,6 +776,16 @@ func resolveProcessorConfiguration(
+         return VLMProcessorConfiguration(
+             data: context.configurationData, processorType: "DeepseekV41VisionProcessor")
+     }
++    if context.modelType == "qwen3_omni_moe" {
++        let processor = try Data(contentsOf: modelDirectory.appendingPathComponent("preprocessor_config.json"))
++        let bundle = [
++            "model": try JSONSerialization.jsonObject(with: context.configurationData),
++            "processor": try JSONSerialization.jsonObject(with: processor),
++        ]
++        return VLMProcessorConfiguration(
++            data: try JSONSerialization.data(withJSONObject: bundle),
++            processorType: "Qwen3OmniMoeProcessor")
++    }
+     let configuration = try await loadProcessorConfig(from: modelDirectory) {
+         try registry.fallbackProcessorConfiguration(for: context)
+     }
+diff --git a/Tests/MLXLMTests/Qwen3OmniThinkerTests.swift b/Tests/MLXLMTests/Qwen3OmniThinkerTests.swift
+index f968e0d..b523d26 100644
+--- a/Tests/MLXLMTests/Qwen3OmniThinkerTests.swift
++++ b/Tests/MLXLMTests/Qwen3OmniThinkerTests.swift
+@@ -2,8 +2,10 @@
+
+ import Foundation
+ import MLX
++import MLXHuggingFace
+ import MLXLMCommon
+ import MLXNN
++import Tokenizers
+ import XCTest
+
+ @testable import MLXVLM
+@@ -100,3 +102,84 @@ final class Qwen3OmniThinkerTests: XCTestCase {
+         return weights
+     }
+ }
++
++extension Qwen3OmniThinkerTests {
++    func testWaveformFactoryLoadsNativeChatAndExpandedAudioFields() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try Self.writeChatFiles(in: directory)
++        try await Device.withDefaultDevice(.cpu) {
++            let model = try Qwen3OmniThinker(JSONDecoder().decode(
++                Qwen3OmniThinkerConfiguration.self, from: Data(Self.configuration.utf8)))
++            try save(arrays: Self.checkpoint(model), url: directory.appendingPathComponent("model.safetensors"))
++            let context = try await VLMModelFactory.qwen3OmniAudioReview.load(
++                from: directory, using: #huggingFaceTokenizerLoader())
++            let exposed = await VLMModelFactory.shared.typeRegistry.contains("qwen3_omni_moe")
++            XCTAssertFalse(exposed)
++
++            let first = UserInput.Audio.array(
++                (MLXArray.arange(16481).asType(.float32) * 0.005).sin().materialized())
++            let second = UserInput.Audio.array(
++                (MLXArray.arange(3201).asType(.float32) * 0.007).sin().materialized())
++            let plain = try await context.processor.prepare(input: UserInput(chat: [.user("ab")]))
++            let audio = try await context.processor.prepare(
++                input: UserInput(chat: [.user("ab", audios: [first, second])]))
++            XCTAssertEqual(plain.text.tokens.asArray(Int.self), [3, 4])
++            let expected = [11] + Array(repeating: 15, count: 14) + [12, 11]
++                + Array(repeating: 15, count: 3) + [12, 3, 4]
++            XCTAssertEqual(audio.text.tokens.asArray(Int.self), expected)
++            let prepared = try XCTUnwrap(audio.audio)
++            XCTAssertEqual(prepared.features.shape, [2, 8, 104])
++            XCTAssertEqual(try XCTUnwrap(prepared.mask).sum(axis: 1).asArray(Int.self), [104, 21])
++
++            let textOutput = try Self.prefill(plain, model: context.model, step: 2)
++            let audioOutput = try Self.prefill(audio, model: context.model, step: 2)
++            let serial = try Self.prefill(audio, model: context.model, step: expected.count)
++            XCTAssertEqual(textOutput.shape, [1, 1, 16])
++            XCTAssertEqual(audioOutput.shape, textOutput.shape)
++            XCTAssertTrue(all(isFinite(audioOutput)).item(Bool.self))
++            XCTAssertTrue(allClose(audioOutput, serial, atol: 0.00005).item(Bool.self))
++            XCTAssertFalse(allClose(audioOutput, textOutput).item(Bool.self))
++        }
++    }
++
++    private static func prefill(_ input: LMInput, model: any LanguageModel, step: Int) throws -> MLXArray {
++        let cache = try model.newCache(parameters: nil)
++        let result = try model.prepare(input, cache: cache, state: nil, prefill: .init(stepSize: step))
++        guard case .logits(let output) = result else {
++            throw VLMError.processing("Expected Qwen3 Omni chat prefill logits.")
++        }
++        XCTAssertTrue(cache.allSatisfy { $0.offset == input.text.tokens.size })
++        return output.logits
++    }
++
++    private static func writeChatFiles(in directory: URL) throws {
++        let files = [
++            "config.json": configuration,
++            "preprocessor_config.json": """
++                {"processor_class":"Qwen3OmniMoeProcessor","feature_size":8,
++                 "sampling_rate":16000,"chunk_length":2,"n_fft":400,"hop_length":160}
++                """,
++            "tokenizer.json": """
++                {"version":"1.0","truncation":null,"padding":null,"normalizer":null,
++                 "pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},
++                 "added_tokens":[
++                  {"id":11,"content":"<audio-start>","lstrip":false,"rstrip":false,"single_word":false,"normalized":false,"special":true},
++                  {"id":12,"content":"<audio-end>","lstrip":false,"rstrip":false,"single_word":false,"normalized":false,"special":true},
++                  {"id":15,"content":"<audio>","lstrip":false,"rstrip":false,"single_word":false,"normalized":false,"special":true}],
++                 "model":{"type":"BPE","unk_token":"<unk>","fuse_unk":false,"byte_fallback":false,
++                  "merges":[],"vocab":{"<pad>":0,"<eos>":1,"<unk>":2,"a":3,"b":4,"c":5,"d":6,
++                  "e":7,"f":8,"g":9,"h":10,"<audio-start>":11,"<audio-end>":12,
++                  "<image>":13,"<video>":14,"<audio>":15}}}
++                """,
++            "tokenizer_config.json": """
++                {"tokenizer_class":"PreTrainedTokenizerFast","eos_token":"<eos>","unk_token":"<unk>",
++                 "chat_template":"{% for message in messages %}{% for part in message.content %}{% if part.type == 'audio' %}<audio-start><audio><audio-end>{% else %}{{ part.text }}{% endif %}{% endfor %}{% endfor %}"}
++                """,
++        ]
++        for (name, data) in files {
++            try Data(data.utf8).write(to: directory.appendingPathComponent(name))
++        }
++    }
++}
