@@ -1,0 +1,93 @@
+diff --git a/Sources/DFlash/DFlashDraftModel.swift b/Sources/DFlash/DFlashDraftModel.swift
+index 12d44a4..c174b8d 100644
+--- a/Sources/DFlash/DFlashDraftModel.swift
++++ b/Sources/DFlash/DFlashDraftModel.swift
+@@ -617,6 +617,7 @@ public final class DFlashDraftModel: Module {
+     // from the trainable draft parameters and replace only the unverified positions.
+     package struct MaskEmbedding {
+         let row: MLXArray
++        let fileURL: URL
+
+         package init(directory: URL, requireFinite: Bool = false) throws {
+             let url = directory.appendingPathComponent("mask_embedding.safetensors")
+@@ -629,6 +630,7 @@ public final class DFlashDraftModel: Module {
+                     "Provide the Ornith BF16 mask_embedding vector with 3072 elements.")
+             }
+             self.row = row
++            self.fileURL = url
+         }
+
+         func noise(anchors: MLXArray, length: Int) -> MLXArray {
+@@ -639,6 +641,7 @@ public final class DFlashDraftModel: Module {
+     }
+
+     let maskEmbedding: MaskEmbedding?
++    package var maskEmbeddingURL: URL? { maskEmbedding?.fileURL }
+
+     func noiseEmbedding(target: any DFlashTargetModel, tokens: MLXArray) -> MLXArray {
+         guard let maskEmbedding else { return target.dflashEmbedTokens(tokens) }
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+index 9ebe0cc..bbb854b 100644
+--- a/Sources/SwiftLM/PromptCacheDisk.swift
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -229,6 +229,7 @@ struct PromptCacheDisk: Sendable {
+         var adapterDigest: String?
+         var coreMLPrefill: URL?
+         var dflash: (weights: URL, blockSize: Int)?
++        var dflashMaskURL: URL?
+         var standardDraft: (model: URL, tokens: Int)?
+         var nativeMTP: Int?
+         var recurrentSnapshot: RecurrentSnapshot = .exact
+@@ -330,6 +331,9 @@ struct PromptCacheDisk: Sendable {
+             let config = draft.weights.deletingLastPathComponent().appendingPathComponent("config.json")
+             try appendRevision(config, hashContents: true)
+             try appendRevision(draft.weights, hashContents: false)
++            if let mask = execution.dflashMaskURL {
++                try appendRevision(mask, hashContents: true)
++            }
+         }
+         if let draft = execution.standardDraft {
+             let revision = try modelFingerprint(
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index a10a66a..c459182 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1835,6 +1835,7 @@ struct MLXServer: AsyncParsableCommand {
+             dflashModel = draft
+             let width = max(1, min(dflashBlockSizeConfig ?? draft.blockSize, draft.blockSize))
+             cacheExecution.dflash = (weights, width)
++            cacheExecution.dflashMaskURL = draft.maskEmbeddingURL
+             DFlashKernelRegistry.provider = DFlashKernels.shared
+             DFlashDumper.setup()
+             print("[SwiftLM] Draft model loaded successfully (\(draft.blockSize) block size, DFlash mode)")
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+index 44a5373..cb2f266 100644
+--- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -761,17 +761,22 @@ final class PromptCacheDiskTests: XCTestCase {
+         XCTAssertNil(miss)
+     }
+
+-    func testRestartSeparatesDraftWidthsConfigurationsAndWeights() async throws {
++    func testRestartSeparatesDraftWidthsConfigurationsWeightsAndMasks() async throws {
+         let model = try fixture()
+         let draft = try fixture()
+         let weights = draft.appendingPathComponent("model.safetensors")
+-        let execution = PromptCacheDisk.Execution(dflash: (weights, 4))
++        let mask = draft.appendingPathComponent("mask_embedding.safetensors")
++        try Data("first mask".utf8).write(to: mask)
++        let execution = PromptCacheDisk.Execution(dflash: (weights, 4), dflashMaskURL: mask)
+         let first = try makeCache(model, execution: execution)
+         await first.save(tokens: [1, 2], cache: [layer(2, value: 1)])
+-        let wider = try makeCache(model, execution: .init(dflash: (weights, 8)))
++        let wider = try makeCache(model, execution: .init(dflash: (weights, 8), dflashMaskURL: mask))
+         let widthMiss = await wider.restore(newTokens: [1, 2], into: [KVCacheSimple()])
+         XCTAssertNil(widthMiss)
+-        for file in [draft.appendingPathComponent("config.json"), weights] {
++        let withoutMask = try makeCache(model, execution: .init(dflash: (weights, 4)))
++        let maskMiss = await withoutMask.restore(newTokens: [1, 2], into: [KVCacheSimple()])
++        XCTAssertNil(maskMiss)
++        for file in [draft.appendingPathComponent("config.json"), weights, mask] {
+             let current = try makeCache(model, execution: execution)
+             await current.save(tokens: [1, 2], cache: [layer(2, value: 1)])
+             let unchanged = try makeCache(model, execution: execution)
