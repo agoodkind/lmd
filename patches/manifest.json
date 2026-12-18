@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "3405111412e088de715c3475d7c0a24cd75e8cb6",
+        "expected_tree": "a5829af318eae0e872d4f5b7b50a44db41fa0af4",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "ca2ac450ef67358ea1459cb0168c3a61e04344b0",
+      "expected_tree": "213fe38c6aa23813f3e4f56db21c9bf65b06f6ba",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1160,6 +1160,11 @@
           "path": "mlx-swift-lm/0217-resolve-inkling-media-token-ids.patch",
           "sha256": "05322f1d942a18943a68a4130d5a5149d6b269db0c6d277b5288090735e7fbec",
           "expected_tree": "ca2ac450ef67358ea1459cb0168c3a61e04344b0"
+        },
+        {
+          "path": "mlx-swift-lm/0218-preprocess-complete-qwen3-omni-video.patch",
+          "sha256": "e3ee3d9c1bffa5eec3141471facdddd81bc08aa061ebfe07b7d0c806b1a42820",
+          "expected_tree": "213fe38c6aa23813f3e4f56db21c9bf65b06f6ba"
         }
       ],
       "profiles": []

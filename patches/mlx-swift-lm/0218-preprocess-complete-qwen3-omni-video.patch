@@ -1,0 +1,56 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
+index de79759..dd6716e 100644
+--- a/Libraries/MLXVLM/Models/Qwen3VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
+@@ -50,8 +50,22 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+     public func preprocess(images: [CIImage], processing: UserInput.Processing?) throws -> (
+         MLXArray, THW
+     ) {
++        try preprocess(images: images, processing: processing, maximumSpatialTokens: nil)
++    }
++
++    func preprocess(
++        images: [CIImage], processing: UserInput.Processing?, maximumSpatialTokens: Int?
++    ) throws -> (MLXArray, THW) {
+         let processed = images.map { MediaProcessing.apply($0, processing: processing) }
+         let size = try imageTargetSize(processed, processing: processing)
++        if let maximumSpatialTokens {
++            let factor = config.patchSize * config.mergeSize
++            let rows = Int(size.height) / factor
++            let columns = Int(size.width) / factor
++            guard rows > 0, columns > 0, rows <= maximumSpatialTokens / columns else {
++                throw VLMError.processing("Reduce the video duration or frame dimensions.")
++            }
++        }
+         return try imagePatches(processed, targetSize: size)
+     }
+
+diff --git a/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
+index 1607c61..9f6a737 100644
+--- a/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
++++ b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
+@@ -348,14 +348,17 @@ struct Qwen3OmniChatProcessor: UserInputProcessor {
+         }
+         let images = try frames.map {
+             try Task.checkCancellation()
+-            return try $0.image.asCIImage()
++            let image = try $0.image.asCIImage()
++            let supported = 1 ... Int(Int32.max)
++            guard let width = Int(exactly: image.extent.width), supported.contains(width),
++                let height = Int(exactly: image.extent.height), supported.contains(height)
++            else { throw VLMError.processing("Check the Qwen3 Omni video frame dimensions.") }
++            return image
+         }
+-        let plan = try processor.decisionMediaPlan(images: images, processing: processing)
+-        guard plan.tokenCount <= remaining / temporal else {
+-            throw VLMError.processing("Shorten the Qwen3 Omni video or reduce its dimensions.")
+-        }
+-        let (pixels, grid) = try plan.materialize()
+-        return (pixels, grid, plan.tokenCount * temporal, step)
++        let (pixels, grid) = try processor.preprocess(
++            images: images, processing: processing, maximumSpatialTokens: remaining / temporal)
++        let count = grid.t * (grid.h / imageMerge) * (grid.w / imageMerge)
++        return (pixels, grid, count, step)
+     }
+
+     private static func paddedAudio(_ features: [MLXArray], lengths: [Int]) -> LMInput.ProcessedAudio? {
