@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "78e15cc10446a583f929a176976868769458d1ba",
+        "expected_tree": "ab11542c71ac8fb93084d3c030f0db78da0a1870",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "a9a6ad6e99e0e79cb1853f1a909344e34859b81f",
+      "expected_tree": "6eaa3bd45b0a5db58c0811d63d88b5b96a5dc8f3",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1170,6 +1170,11 @@
           "path": "SwiftLM/0106-dflash-seeded-tree-output-limit.patch",
           "sha256": "0673e6de6eb8aae10c49962175c05e3b0e4581a1f9d10d9e0507ff7fd791c364",
           "expected_tree": "a9a6ad6e99e0e79cb1853f1a909344e34859b81f"
+        },
+        {
+          "path": "SwiftLM/0107-dflash-candidate-chat-boundaries.patch",
+          "sha256": "881cdbfcfce5c74213f03cf8e60cc7101ba2da3c6d03db770dc2c2c42f40224a",
+          "expected_tree": "6eaa3bd45b0a5db58c0811d63d88b5b96a5dc8f3"
         }
       ],
       "profiles": []
