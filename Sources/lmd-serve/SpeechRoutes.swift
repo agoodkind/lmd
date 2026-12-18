@@ -11,23 +11,27 @@ import AppLogger
 import Foundation
 import Hummingbird
 import LMDServeSupport
+import SwiftLMRuntime
 import Synchronization
 
 private let log = AppLogger.logger(category: "SpeechRoutes")
 private let signposter = AppLogger.signposter(category: "Performance")
 
-func registerSpeechRoutes(on router: Router<BasicRequestContext>) {
-  router.get("/v1/audio/voices") { _, _ async throws -> Response in
+func registerSpeechRoutes(on router: Router<BasicRequestContext>, state: BrokerState) {
+  router.get("/v1/audio/voices") { request, _ async -> Response in
     let interval = signposter.beginInterval("speech.voices", id: signposter.makeSignpostID())
     defer { signposter.endInterval("speech.voices", interval) }
-    let voices = localVoices().map { voice in
-      Voice(id: voice.identifier, name: voice.name, language: voice.language)
+    do {
+      let model = request.uri.queryParameters.get("model") ?? AudioSpeech.model
+      let voices = try speechVoices(for: model, state: state)
+      let body = try JSONEncoder().encode(SpeechRoutes(model: model, data: voices))
+      return Response(
+        status: .ok,
+        headers: [.contentType: "application/json"],
+        body: .init(byteBuffer: ByteBuffer(data: body)))
+    } catch {
+      return speechFailure(error)
     }
-    let body = try JSONEncoder().encode(SpeechRoutes(data: voices))
-    return Response(
-      status: .ok,
-      headers: [.contentType: "application/json"],
-      body: .init(byteBuffer: ByteBuffer(data: body)))
   }
   router.postWithDisconnectMonitor("/v1/audio/speech") { request, _ in
     let interval = signposter.beginInterval("speech.synthesize", id: signposter.makeSignpostID())
@@ -41,27 +45,19 @@ func registerSpeechRoutes(on router: Router<BasicRequestContext>) {
           }
           body.append(contentsOf: chunk.readableBytesView)
         }
-        return try await synthesize(AudioSpeech(body: body))
+        let speech = try AudioSpeech(body: body, acceptsLocalModels: true)
+        if speech.modelID == AudioSpeech.model { return try await synthesize(speech) }
+        return try await synthesizeLocalSpeech(speech, state: state)
       }
       log.notice("speech.synthesized bytes=\(wave.count, privacy: .public)")
       return Response(
         status: .ok,
         headers: [.contentType: "audio/wav"],
         body: .init(byteBuffer: ByteBuffer(data: wave)))
-    } catch AudioSpeech.Failure.invalid(let message) {
-      return errorResponse(status: .badRequest, message: message, type: "invalid_request_error")
-    } catch AudioSpeech.Failure.tooLarge(let message) {
-      return errorResponse(
-        status: .contentTooLarge, message: message, type: "invalid_request_error")
     } catch is CancellationError {
       throw CancellationError()
     } catch {
-      log.error(
-        "speech.synthesis_failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
-      return errorResponse(
-        status: .serviceUnavailable,
-        message: "macOS could not synthesize this speech.",
-        type: "speech_unavailable")
+      return speechFailure(error)
     }
   }
 }
@@ -76,8 +72,100 @@ private struct Voice: Encodable {
 
 private struct SpeechRoutes: Encodable {
   let object = "list"
-  let model = AudioSpeech.model
+  let model: String
   let data: [Voice]
+}
+
+private func speechFailure(_ error: Error) -> Response {
+  switch error {
+  case AudioSpeech.Failure.invalid(let message), MediaRecognition.Failure.invalid(let message):
+    return errorResponse(status: .badRequest, message: message, type: "invalid_request_error")
+  case AudioSpeech.Failure.tooLarge(let message):
+    return errorResponse(
+      status: .contentTooLarge, message: message, type: "invalid_request_error")
+  case MediaRecognition.Failure.unavailable(let message):
+    return errorResponse(status: .serviceUnavailable, message: message, type: "speech_unavailable")
+  default:
+    log.error("speech.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
+    return errorResponse(
+      status: .serviceUnavailable,
+      message: "Speech synthesis is unavailable.",
+      type: "speech_unavailable")
+  }
+}
+
+private func speechVoices(for id: String, state: BrokerState) throws -> [Voice] {
+  if id == AudioSpeech.model {
+    return localVoices().map { Voice(id: $0.identifier, name: $0.name, language: $0.language) }
+  }
+  guard let model = state.resolve(id: id) else {
+    throw AudioSpeech.Failure.invalid("Choose an installed Kokoro model.")
+  }
+  let roots = state.catalog.withLock { $0.roots }
+  if try KittenCheckpoint.matches(model, roots: roots) {
+    return try KittenCheckpoint.voices(for: model, roots: roots).map { id in
+      Voice(id: id, name: id, language: "en-US")
+    }
+  }
+  return try KokoroCheckpoint.voices(for: model, roots: roots).map { voice in
+    Voice(id: voice.id, name: voice.name, language: voice.language)
+  }
+}
+
+// MARK: - LocalSynthesis
+
+private struct LocalSynthesis {
+  let modelID: String
+  let reservation: Int64
+  let request: MediaRecognition.Request
+}
+
+private func synthesizeLocalSpeech(_ speech: AudioSpeech, state: BrokerState) async throws -> Data {
+  guard let model = state.resolve(id: speech.modelID) else {
+    throw AudioSpeech.Failure.invalid("Choose an installed Kokoro model.")
+  }
+  let roots = state.catalog.withLock { $0.roots }
+  let selected: LocalSynthesis
+  if try KittenCheckpoint.matches(model, roots: roots) {
+    let checkpoint = try KittenCheckpoint(model: model, roots: roots, speech: speech)
+    selected = LocalSynthesis(
+      modelID: checkpoint.modelID,
+      reservation: checkpoint.reservation,
+      request: .kittenSynthesis(checkpoint.request))
+  } else {
+    let checkpoint = try KokoroCheckpoint(model: model, roots: roots, speech: speech)
+    selected = LocalSynthesis(
+      modelID: checkpoint.modelID,
+      reservation: checkpoint.reservation,
+      request: .synthesis(checkpoint.request))
+  }
+  let id = UUID()
+  guard state.activity.begin(id: id, model: selected.modelID, priority: "normal", maxTokens: nil)
+  else { throw MediaRecognition.Failure.unavailable("The broker is releasing model weights.") }
+  var outcome = RequestActivity.Outcome.failed
+  defer { state.activity.end(id: id, outcome: Task.isCancelled ? .cancelled : outcome) }
+  do {
+    let result = try await state.router.withTranscriptionReservation(
+      modelID: selected.modelID, bytes: selected.reservation
+    ) {
+      state.activity.update(id: id, phase: "synthesis")
+      let data = try await mediaReplyData(selected.request)
+      switch try PropertyListDecoder().decode(MediaRecognition.Reply.self, from: data) {
+      case .wave(let wave): return wave
+      case .rejected(let failure): throw failure
+      default: throw MediaRecognition.Failure.unavailable("The speech host did not return audio.")
+      }
+    }
+    outcome = .completed
+    return result
+  } catch ModelRouter.RouteError.powerPaused {
+    throw MediaRecognition.Failure.unavailable("The broker paused model loads for power control.")
+  } catch ModelRouter.RouteError.insufficientHeadroom {
+    if case .kittenSynthesis = selected.request {
+      throw MediaRecognition.Failure.unavailable("Insufficient memory for this Kitten request.")
+    }
+    throw MediaRecognition.Failure.unavailable("Insufficient memory for this Kokoro request.")
+  }
 }
 
 private func localVoices() -> [AVSpeechSynthesisVoice] {

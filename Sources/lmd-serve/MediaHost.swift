@@ -55,10 +55,10 @@ func mediaReplyData(_ input: MediaRecognition.Request) async throws -> Data {
   let termination = try startMediaProcess(process)
   log.info("recognition.host_spawned pid=\(process.processIdentifier, privacy: .public)")
   let deadline: DispatchWorkItem?
-  if case .documents = input {
-    deadline = schedulePDFTimeout(for: process)
-  } else {
-    deadline = nil
+  switch input {
+  case .documents: deadline = schedulePDFTimeout(for: process)
+  case .kittenSynthesis, .synthesis: deadline = scheduleSynthesisTimeout(for: process)
+  case .images, .recording: deadline = nil
   }
   defer { deadline?.cancel() }
   return try await withTaskCancellationHandler {
@@ -75,8 +75,25 @@ func mediaReplyData(_ input: MediaRecognition.Request) async throws -> Data {
     }
     return bytes
   } onCancel: {
-    if process.isRunning { process.terminate() }
+    guard process.isRunning else { return }
+    if input.isSynthesis {
+      // Native speech synthesis can wait inside a Metal command. This host owns one request.
+      kill(process.processIdentifier, SIGKILL)
+    } else {
+      process.terminate()
+    }
   }
+}
+
+private func scheduleSynthesisTimeout(for process: Process) -> DispatchWorkItem {
+  let limitSeconds = 120
+  let deadline = DispatchWorkItem {
+    guard process.isRunning else { return }
+    log.error("speech.host_timed_out pid=\(process.processIdentifier, privacy: .public)")
+    kill(process.processIdentifier, SIGKILL)
+  }
+  DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(limitSeconds), execute: deadline)
+  return deadline
 }
 
 private func startMediaProcess(_ process: Process) throws -> Task<Int32?, Never> {

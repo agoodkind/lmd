@@ -218,6 +218,7 @@ let package = Package(
         .product(name: "AsyncAlgorithms", package: "swift-async-algorithms"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
+        .product(name: "MLXAudioTTS", package: "mlx-audio-swift"),
       ],
       path: "Sources/LMDServeSupport",
       swiftSettings: strictConcurrency
@@ -255,6 +256,8 @@ let package = Package(
         "LMDServeSupport",
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
+        .product(name: "MLXAudioCore", package: "mlx-audio-swift"),
+        .product(name: "MLXAudioTTS", package: "mlx-audio-swift"),
       ],
       path: "Sources/lmd-model-host"
     ),
