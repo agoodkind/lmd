@@ -1,0 +1,116 @@
+diff --git a/Libraries/MLXLLM/Models/GLM5NextLinear.swift b/Libraries/MLXLLM/Models/GLM5NextLinear.swift
+index 775d34b..f1d376d 100644
+--- a/Libraries/MLXLLM/Models/GLM5NextLinear.swift
++++ b/Libraries/MLXLLM/Models/GLM5NextLinear.swift
+@@ -64,20 +64,9 @@ final class GLM5NextLinear: Module {
+         q: MLXArray, k: MLXArray, v: MLXArray, forget: MLXArray, beta: MLXArray,
+         cache: GLM5NextLinearCache
+     ) -> MLXArray {
+-        let width = config.dimension
+-        func unit(_ x: MLXArray) -> MLXArray {
+-            let fp32 = x.asType(.float32)
+-            return fp32 * rsqrt((fp32 * fp32).sum(axis: -1, keepDims: true) + 1e-6)
+-        }
+-        let query = (unit(q) / sqrt(Float(width))).asType(q.dtype)
+-        let key = unit(k).asType(k.dtype)
+-        let rate = exp(aLog.asType(.float32)).reshaped(1, 1, config.heads, 1)
+-        let shifted =
+-            forget.asType(.float32) + dtBias.asType(.float32).reshaped(config.heads, width)
+-        // KDA assigns a separate decay to each coordinate of the key.
+-        let decay = exp(config.lowerBound * sigmoid(rate * shifted))
+-        let (result, state) = gatedDeltaOps(
+-            q: query, k: key, v: v, g: decay, beta: sigmoid(beta), state: cache.matrix)
++        let (result, state) = keywiseGatedDelta(
++            q: q, k: k, v: v, forget: forget, beta: beta, aLog: aLog, dtBias: dtBias,
++            lowerBound: config.lowerBound, state: cache.matrix)
+         cache.matrix = state
+         return result
+     }
+diff --git a/Libraries/MLXLMCommon/KeywiseGatedDelta.swift b/Libraries/MLXLMCommon/KeywiseGatedDelta.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLMCommon/KeywiseGatedDelta.swift
+@@ -0,0 +1,31 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++
++/// Apply a separate decay to every key coordinate and return the updated FP32 state.
++package func keywiseGatedDelta(
++    q: MLXArray, k: MLXArray, v: MLXArray, forget: MLXArray, beta: MLXArray,
++    aLog: MLXArray, dtBias: MLXArray, lowerBound: Float?, state: MLXArray? = nil,
++    mask: MLXArray? = nil
++) -> (MLXArray, MLXArray) {
++    let heads = forget.dim(-2)
++    let width = forget.dim(-1)
++    func unit(_ input: MLXArray) -> MLXArray {
++        let value = input.asType(.float32)
++        return value * rsqrt((value * value).sum(axis: -1, keepDims: true) + 1e-6)
++    }
++    let query = (unit(q) / sqrt(Float(width))).asType(q.dtype)
++    let key = unit(k).asType(k.dtype)
++    let rate = exp(aLog.asType(.float32)).reshaped(1, 1, heads, 1)
++    let shifted = forget.asType(.float32) + dtBias.asType(.float32).reshaped(heads, width)
++    let decay: MLXArray
++    if let lowerBound {
++        decay = exp(lowerBound * sigmoid(rate * shifted))
++    } else {
++        let softplus = maximum(shifted, 0) + log1p(exp(-abs(shifted)))
++        decay = exp(-rate * softplus)
++    }
++    return gatedDeltaOps(
++        q: query, k: key, v: v, g: decay, beta: sigmoid(beta), state: state, mask: mask)
++}
+diff --git a/Tests/MLXLMTests/KeywiseGatedDeltaTests.swift b/Tests/MLXLMTests/KeywiseGatedDeltaTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/KeywiseGatedDeltaTests.swift
+@@ -0,0 +1,47 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++import MLXLMCommon
++import XCTest
++
++final class KeywiseGatedDeltaTests: XCTestCase {
++    func testBoundedAndUnboundedDecayMatchScalarRecurrenceAcrossChunks() {
++        Device.withDefaultDevice(.cpu) {
++            let shape = [1, 3, 1, 2]
++            let q = MLXArray([1.0, 2, -1, 1, 2, -1] as [Float], shape)
++            let k = MLXArray([2.0, 1, 1, -2, 1, 1] as [Float], shape)
++            let v = MLXArray([3.0, -1, 2, 4, -2, 1] as [Float], shape)
++            let forget = MLXArray([0.0, 1, -1, 0.25, 0.5, -0.5] as [Float], shape)
++            let beta = MLXArray([0.25, -0.75, 1] as [Float], [1, 3, 1])
++            let rate = MLXArray([0.3] as [Float])
++            let bias = MLXArray([0.15, -0.2] as [Float])
++            let initial = MLXArray([0.25, -0.1, 0.4, 0.2] as [Float], [1, 1, 2, 2])
++
++            // Evaluate the scalar update with distinct decay on both key coordinates.
++            let cases: [(Float?, [Float], [Float])] = [
++                (-4, [0.9524485, -0.3116579, -0.6363210, -0.7966379, -0.2405782, 0.3441122],
++                 [-0.9509201, -1.1410649, 0.6744989, 0.2608195]),
++                (nil, [0.9467625, -0.2933454, -0.7369579, -0.7811376, -0.1153199, 0.5149927],
++                 [-0.7977919, -1.2309101, 0.8289205, 0.0292909]),
++            ]
++            for (bound, expectedOutput, expectedState) in cases {
++                func run(_ range: Range<Int>, state: MLXArray) -> (MLXArray, MLXArray) {
++                    keywiseGatedDelta(
++                        q: q[0..., range], k: k[0..., range], v: v[0..., range],
++                        forget: forget[0..., range], beta: beta[0..., range],
++                        aLog: rate, dtBias: bias, lowerBound: bound, state: state)
++                }
++                let (whole, finalState) = run(0..<3, state: initial)
++                let (prefix, checkpoint) = run(0..<2, state: initial)
++                let (tail, resumed) = run(2..<3, state: checkpoint)
++                XCTAssertTrue(allClose(whole, MLXArray(expectedOutput, shape), atol: 1e-6).item(Bool.self))
++                XCTAssertTrue(allClose(finalState, MLXArray(expectedState, initial.shape), atol: 1e-6)
++                    .item(Bool.self))
++                XCTAssertTrue(allClose(whole, concatenated([prefix, tail], axis: 1), atol: 1e-6)
++                    .item(Bool.self))
++                XCTAssertTrue(allClose(finalState, resumed, atol: 1e-6).item(Bool.self))
++                XCTAssertEqual(resumed.dtype, .float32)
++            }
++        }
++    }
++}
