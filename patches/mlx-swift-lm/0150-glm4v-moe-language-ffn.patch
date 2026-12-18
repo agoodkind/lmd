@@ -1,0 +1,442 @@
+diff --git a/Libraries/MLXLLM/Models/GLM4MOE.swift b/Libraries/MLXLLM/Models/GLM4MOE.swift
+index 30f62a4..a91dd8f 100644
+--- a/Libraries/MLXLLM/Models/GLM4MOE.swift
++++ b/Libraries/MLXLLM/Models/GLM4MOE.swift
+@@ -89,7 +89,7 @@ class GLM4MoEAttention: Module {
+     }
+ }
+
+-class GLM4MoEMLP: Module, UnaryLayer {
++package class GLM4MoEMLP: Module, UnaryLayer {
+     let hiddenSize: Int
+     let intermediateSize: Int
+
+@@ -97,16 +97,24 @@ class GLM4MoEMLP: Module, UnaryLayer {
+     @ModuleInfo(key: "up_proj") var upProj: Linear
+     @ModuleInfo(key: "down_proj") var downProj: Linear
+
+-    init(_ config: GLM4MoEConfiguration, hiddenSize: Int? = nil, intermediateSize: Int? = nil) {
+-        self.hiddenSize = hiddenSize ?? config.hiddenSize
+-        self.intermediateSize = intermediateSize ?? config.intermediateSize
++    convenience init(
++        _ config: GLM4MoEConfiguration, hiddenSize: Int? = nil, intermediateSize: Int? = nil
++    ) {
++        self.init(
++            hiddenSize: hiddenSize ?? config.hiddenSize,
++            intermediateSize: intermediateSize ?? config.intermediateSize)
++    }
++
++    package init(hiddenSize: Int, intermediateSize: Int) {
++        self.hiddenSize = hiddenSize
++        self.intermediateSize = intermediateSize
+
+         _gateProj.wrappedValue = Linear(self.hiddenSize, self.intermediateSize, bias: false)
+         _upProj.wrappedValue = Linear(self.hiddenSize, self.intermediateSize, bias: false)
+         _downProj.wrappedValue = Linear(self.intermediateSize, self.hiddenSize, bias: false)
+     }
+
+-    func callAsFunction(_ x: MLXArray) -> MLXArray {
++    package func callAsFunction(_ x: MLXArray) -> MLXArray {
+         downProj(swiGLU(gateProj(x), upProj(x)))
+     }
+ }
+@@ -119,6 +127,7 @@ class GLM4MoEGate: Module {
+     let nGroup: Int
+     let topkGroup: Int
+     let scoringFunc: String
++    private let visionRouting: Bool
+
+     @ParameterInfo(key: "weight") var weight: MLXArray
+     @ParameterInfo(key: "e_score_correction_bias") var eScoreCorrectionBias: MLXArray
+@@ -138,7 +147,8 @@ class GLM4MoEGate: Module {
+
+     init(
+         hiddenSize: Int, nRoutedExperts: Int, topK: Int, normTopkProb: Bool,
+-        routedScalingFactor: Float, nGroup: Int, topkGroup: Int, scoringFunc: String
++        routedScalingFactor: Float, nGroup: Int, topkGroup: Int, scoringFunc: String,
++        visionRouting: Bool = false
+     ) {
+         self.topK = topK
+         self.normTopkProb = normTopkProb
+@@ -147,6 +157,7 @@ class GLM4MoEGate: Module {
+         self.nGroup = nGroup
+         self.topkGroup = topkGroup
+         self.scoringFunc = scoringFunc
++        self.visionRouting = visionRouting
+
+         _weight.wrappedValue = zeros([nRoutedExperts, hiddenSize])
+         _eScoreCorrectionBias.wrappedValue = zeros([nRoutedExperts])
+@@ -155,7 +166,10 @@ class GLM4MoEGate: Module {
+     }
+
+     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
+-        let hiddenStates = x.matmul(weight.T)
++        let hiddenStates =
++            visionRouting
++            ? x.asType(.float32).matmul(weight.asType(.float32).T)
++            : x.matmul(weight.T)
+         var scores: MLXArray
+         if scoringFunc == "sigmoid" {
+             scores = sigmoid(hiddenStates.asType(.float32))
+@@ -180,9 +194,9 @@ class GLM4MoEGate: Module {
+         let inds = argPartition(-selectionScores, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+         var selectedScores = takeAlong(originalScores, inds, axis: -1)
+
+-        if topK > 1, normTopkProb {
++        if normTopkProb, topK > 1 || visionRouting {
+             let denominator = selectedScores.sum(axis: -1, keepDims: true)
+-            selectedScores = selectedScores / denominator
++            selectedScores = selectedScores / (visionRouting ? denominator + 1e-20 : denominator)
+         }
+         selectedScores = selectedScores * routedScalingFactor
+
+@@ -190,38 +204,58 @@ class GLM4MoEGate: Module {
+     }
+ }
+
+-class GLM4MoE: Module, UnaryLayer {
++package class GLM4MoE: Module, UnaryLayer {
+     let numExpertsPerTok: Int
+     let gate: GLM4MoEGate
+
+     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
+     @ModuleInfo(key: "shared_experts") var sharedExperts: GLM4MoEMLP?
+
+-    init(_ config: GLM4MoEConfiguration) {
++    convenience init(_ config: GLM4MoEConfiguration) {
+         guard let nRoutedExperts = config.nRoutedExperts else {
+             fatalError("GLM4MoE requires nRoutedExperts")
+         }
+
+-        self.numExpertsPerTok = config.numExpertsPerTok
+-        self.gate = GLM4MoEGate(config)
++        self.init(
++            hiddenSize: config.hiddenSize, expertSize: config.moeIntermediateSize,
++            routedExperts: nRoutedExperts, sharedExperts: config.nSharedExperts ?? 0,
++            gate: GLM4MoEGate(config))
++    }
++
++    package convenience init(
++        visionHiddenSize: Int, expertSize: Int, routedExperts: Int, sharedExperts: Int,
++        topK: Int, normalize: Bool, scale: Float
++    ) {
++        let gate = GLM4MoEGate(
++            hiddenSize: visionHiddenSize, nRoutedExperts: routedExperts, topK: topK,
++            normTopkProb: normalize, routedScalingFactor: scale, nGroup: 1, topkGroup: 1,
++            scoringFunc: "sigmoid", visionRouting: true)
++        self.init(
++            hiddenSize: visionHiddenSize, expertSize: expertSize, routedExperts: routedExperts,
++            sharedExperts: sharedExperts, gate: gate)
++    }
++
++    private init(
++        hiddenSize: Int, expertSize: Int, routedExperts: Int, sharedExperts: Int,
++        gate: GLM4MoEGate
++    ) {
++        numExpertsPerTok = gate.topK
++        self.gate = gate
+
+         _switchMLP.wrappedValue = SwitchGLU(
+-            inputDims: config.hiddenSize,
+-            hiddenDims: config.moeIntermediateSize,
+-            numExperts: nRoutedExperts
++            inputDims: hiddenSize, hiddenDims: expertSize, numExperts: routedExperts
+         )
+
+-        if let shared = config.nSharedExperts, shared > 0 {
+-            let intermediateSize = config.moeIntermediateSize * shared
++        if sharedExperts > 0 {
+             _sharedExperts.wrappedValue = GLM4MoEMLP(
+-                config, intermediateSize: intermediateSize
++                hiddenSize: hiddenSize, intermediateSize: expertSize * sharedExperts
+             )
+         }
+
+         super.init()
+     }
+
+-    func callAsFunction(_ x: MLXArray) -> MLXArray {
++    package func callAsFunction(_ x: MLXArray) -> MLXArray {
+         let (inds, scores) = gate(x)
+         var y = switchMLP(x, inds)
+         y = weightedExpertSum(y, scores).asType(y.dtype)
+diff --git a/Libraries/MLXVLM/Models/Glm4VMoEFeedForward.swift b/Libraries/MLXVLM/Models/Glm4VMoEFeedForward.swift
+new file mode 100644
+index 0000000..006d9c1
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Glm4VMoEFeedForward.swift
+@@ -0,0 +1,127 @@
++//
++//  Glm4VMoEFeedForward.swift
++//  MLXVLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++//
++
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++
++struct Glm4VMoEFeedForwardConfiguration: Decodable, Sendable {
++    private let metadata: Metadata
++
++    private struct Metadata: Decodable, Sendable {
++        let modelType: String
++        let hiddenActivation: String
++        let hiddenSize: Int
++        let layerCount: Int
++        let denseLayerCount: Int
++        let intermediateSize: Int
++        let expertSize: Int
++        let routedExperts: Int
++        let sharedExperts: Int
++        let expertsPerToken: Int
++        let groupCount: Int
++        let selectedGroups: Int
++        let normalizeTopK: Bool
++        let routedScaling: Float
++
++        enum CodingKeys: String, CodingKey {
++            case modelType = "model_type"
++            case hiddenActivation = "hidden_act"
++            case hiddenSize = "hidden_size"
++            case layerCount = "num_hidden_layers"
++            case denseLayerCount = "first_k_dense_replace"
++            case intermediateSize = "intermediate_size"
++            case expertSize = "moe_intermediate_size"
++            case routedExperts = "n_routed_experts"
++            case sharedExperts = "n_shared_experts"
++            case expertsPerToken = "num_experts_per_tok"
++            case groupCount = "n_group"
++            case selectedGroups = "topk_group"
++            case normalizeTopK = "norm_topk_prob"
++            case routedScaling = "routed_scaling_factor"
++        }
++    }
++
++    var hiddenSize: Int { metadata.hiddenSize }
++
++    init(from decoder: any Decoder) throws {
++        let metadata = try Metadata(from: decoder)
++        guard metadata.modelType == "glm4v_moe_text", metadata.hiddenActivation == "silu",
++            metadata.hiddenSize > 0, metadata.layerCount > 0,
++            (0 ..< metadata.layerCount).contains(metadata.denseLayerCount),
++            metadata.intermediateSize > 0, metadata.expertSize > 0,
++            (2 ... 128).contains(metadata.routedExperts), metadata.sharedExperts > 0,
++            metadata.expertSize <= Int.max / metadata.sharedExperts,
++            (1 ... metadata.routedExperts).contains(metadata.expertsPerToken),
++            metadata.groupCount == 1, metadata.selectedGroups == 1,
++            metadata.routedScaling.isFinite, metadata.routedScaling > 0
++        else {
++            throw ModelFactoryError.invalidConfiguration("Check GLM-4V MoE expert settings.")
++        }
++        self.metadata = metadata
++    }
++
++    func usesExperts(at layerIndex: Int) -> Bool {
++        layerIndex >= metadata.denseLayerCount
++    }
++
++    func makeLayer(at layerIndex: Int) throws -> any UnaryLayer {
++        guard (0 ..< metadata.layerCount).contains(layerIndex) else {
++            throw ModelFactoryError.invalidConfiguration("Check the GLM-4V MoE layer index.")
++        }
++        if usesExperts(at: layerIndex) {
++            return GLM4MoE(
++                visionHiddenSize: hiddenSize, expertSize: metadata.expertSize,
++                routedExperts: metadata.routedExperts, sharedExperts: metadata.sharedExperts,
++                topK: metadata.expertsPerToken, normalize: metadata.normalizeTopK,
++                scale: metadata.routedScaling)
++        }
++        return GLM4MoEMLP(hiddenSize: hiddenSize, intermediateSize: metadata.intermediateSize)
++    }
++
++    func stackExperts(in checkpoint: ModelCheckpoint, layerPath: String) throws -> ModelCheckpoint {
++        guard checkpoint.perLayerQuantization == nil else {
++            throw ModelFactoryError.invalidConfiguration("Use floating-point GLM-4V MoE experts.")
++        }
++        let prefix = "\(layerPath).mlp.experts."
++        let count = checkpoint.weights.keys.count { $0.hasPrefix(prefix) }
++        guard count > 0 else { return checkpoint }
++        let experts = metadata.routedExperts
++        guard count == experts * 3 else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check all GLM-4V MoE expert projections at \(layerPath).")
++        }
++        let width = metadata.expertSize
++        let projections = [
++            ("gate_proj", [width, hiddenSize]), ("up_proj", [width, hiddenSize]),
++            ("down_proj", [hiddenSize, width]),
++        ]
++        var result = checkpoint
++        for (projection, shape) in projections {
++            let destination = "\(layerPath).mlp.switch_mlp.\(projection).weight"
++            guard result.weights[destination] == nil else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Duplicate GLM-4V MoE weight \(destination).")
++            }
++            var tensors: [MLXArray] = []
++            for expert in 0 ..< experts {
++                let name = "\(prefix)\(expert).\(projection).weight"
++                guard let tensor = result.weights.removeValue(forKey: name),
++                    tensor.shape == shape, tensor.dtype.isFloatingPoint,
++                    tensors.first == nil || tensors.first?.dtype == tensor.dtype
++                else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Check GLM-4V MoE expert weight \(name).")
++                }
++                tensors.append(tensor)
++            }
++            result.weights[destination] = stacked(tensors)
++        }
++        return result
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Glm4VMoELanguage.swift b/Libraries/MLXVLM/Models/Glm4VMoELanguage.swift
+index f9831e3..ec04d30 100644
+--- a/Libraries/MLXVLM/Models/Glm4VMoELanguage.swift
++++ b/Libraries/MLXVLM/Models/Glm4VMoELanguage.swift
+@@ -123,12 +123,35 @@ final class Glm4VMoELanguageDecoderLayer: Module {
+     @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
+     @ModuleInfo(key: "post_attention_layernorm") var attentionNorm: RMSNorm
+     let mlp: UnaryLayer
++    private let expertConfiguration: Glm4VMoEFeedForwardConfiguration?
+
+-    init(geometry: Glm4VMoEAttentionGeometry, normEps: Float, mlp: UnaryLayer) {
++    init(
++        geometry: Glm4VMoEAttentionGeometry, normEps: Float, mlp: UnaryLayer,
++        expertConfiguration: Glm4VMoEFeedForwardConfiguration? = nil
++    ) {
+         _attention.wrappedValue = Glm4VMoELanguageAttention(geometry)
+         _inputNorm.wrappedValue = RMSNorm(dimensions: geometry.hiddenSize, eps: normEps)
+         _attentionNorm.wrappedValue = RMSNorm(dimensions: geometry.hiddenSize, eps: normEps)
+         self.mlp = mlp
++        self.expertConfiguration = expertConfiguration
++    }
++
++    convenience init(
++        geometry: Glm4VMoEAttentionGeometry, normEps: Float,
++        feedForward: Glm4VMoEFeedForwardConfiguration, layerIndex: Int
++    ) throws {
++        guard geometry.hiddenSize == feedForward.hiddenSize else {
++            throw ModelFactoryError.invalidConfiguration("Check the GLM-4V MoE decoder width.")
++        }
++        try self.init(
++            geometry: geometry, normEps: normEps, mlp: feedForward.makeLayer(at: layerIndex),
++            expertConfiguration: feedForward.usesExperts(at: layerIndex) ? feedForward : nil)
++    }
++
++    func prepareCheckpoint(_ checkpoint: ModelCheckpoint, layerPath: String) throws
++        -> ModelCheckpoint
++    {
++        try expertConfiguration?.stackExperts(in: checkpoint, layerPath: layerPath) ?? checkpoint
+     }
+
+     func callAsFunction(
+diff --git a/Tests/MLXLMTests/Glm4VMoELanguageTests.swift b/Tests/MLXLMTests/Glm4VMoELanguageTests.swift
+index 6bec0c4..6299237 100644
+--- a/Tests/MLXLMTests/Glm4VMoELanguageTests.swift
++++ b/Tests/MLXLMTests/Glm4VMoELanguageTests.swift
+@@ -73,6 +73,101 @@ final class Glm4VMoELanguageTests: XCTestCase {
+         }
+     }
+
++    func testConfiguredLayerLoadsUnstackedExpertsAndRoutesTokensSeparately() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let settings = """
++                {"model_type":"glm4v_moe_text","hidden_act":"silu","hidden_size":4,
++                 "num_hidden_layers":2,"first_k_dense_replace":1,"intermediate_size":3,
++                 "moe_intermediate_size":1,"n_routed_experts":4,"n_shared_experts":1,
++                 "num_experts_per_tok":2,"n_group":1,"topk_group":1,
++                 "norm_topk_prob":true,"routed_scaling_factor":1.5}
++                """
++            let configuration = try JSONDecoder().decode(
++                Glm4VMoEFeedForwardConfiguration.self, from: Data(settings.utf8))
++            let geometry = try Glm4VMoEAttentionGeometry(
++                hiddenSize: 4, queryHeads: 2, keyValueHeads: 1, headDimension: 16,
++                sections: [1, 1, 2], theta: 10000)
++            let epsilon: Float = 1e-5
++            let dense = try Glm4VMoELanguageDecoderLayer(
++                geometry: geometry, normEps: epsilon, feedForward: configuration, layerIndex: 0)
++            let denseWeights = Dictionary(uniqueKeysWithValues: dense.parameters().flattened())
++            XCTAssertEqual(denseWeights["mlp.gate_proj.weight"]?.shape, [3, 4])
++            XCTAssertNil(denseWeights["mlp.gate.weight"])
++            XCTAssertThrowsError(
++                try JSONDecoder().decode(
++                    Glm4VMoEFeedForwardConfiguration.self,
++                    from: Data(
++                        settings.replacingOccurrences(of: "glm4v_moe_text", with: "glm4v_text").utf8
++                    )))
++
++            let layer = try Glm4VMoELanguageDecoderLayer(
++                geometry: geometry, normEps: epsilon, feedForward: configuration, layerIndex: 1)
++            let path = "model.language_model.layers.1"
++            let checkpoint = unstackedFixture(layer: layer, prefix: path)
++            let prepared = try layer.prepareCheckpoint(checkpoint, layerPath: path)
++            XCTAssertEqual(
++                prepared.weights["\(path).mlp.switch_mlp.down_proj.weight"]?.shape, [4, 4, 1])
++            XCTAssertTrue(
++                prepared.weights.keys.allSatisfy { !$0.hasPrefix("\(path).mlp.experts.") })
++            let local = try prepared.mapNames { String($0.dropFirst(path.count + 1)) }
++            try layer.update(parameters: ModuleParameters.unflattened(local.weights), verify: .all)
++
++            let inputs = MLXArray([Float(1), 0, 0, 0, -1, 0, 0, 0], [1, 2, 4])
++            let positions = MLXArray([0, 1, 0, 1, 0, 1], [3, 1, 2])
++            let result = layer(inputs, positions: positions, mask: .causal, cache: KVCacheSimple())
++            let expected = MLXArray(expertReference(epsilon: epsilon), [1, 2, 4])
++            XCTAssertTrue(allClose(result, expected, rtol: 1e-5, atol: 1e-5).item(Bool.self))
++
++            var mixed = checkpoint
++            mixed.weights["\(path).mlp.switch_mlp.down_proj.weight"] = MLXArray.zeros([4, 4, 1])
++            XCTAssertThrowsError(try layer.prepareCheckpoint(mixed, layerPath: path))
++            var missing = checkpoint
++            missing.weights.removeValue(forKey: "\(path).mlp.experts.3.up_proj.weight")
++            XCTAssertThrowsError(try layer.prepareCheckpoint(missing, layerPath: path))
++        }
++    }
++
++    private func unstackedFixture(layer: Glm4VMoELanguageDecoderLayer, prefix: String)
++        -> ModelCheckpoint
++    {
++        var weights: [String: MLXArray] = [:]
++        for (name, value) in layer.parameters().flattened() where !name.hasPrefix("mlp.switch_mlp.")
++        {
++            weights["\(prefix).\(name)"] = value
++        }
++        let first = MLXArray([Float(1), 0, 0, 0], [1, 4])
++        weights["\(prefix).self_attn.o_proj.weight"] = MLXArray.zeros([4, 32])
++        weights["\(prefix).mlp.gate.weight"] = MLXArray(
++            [Float(1), 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, -0.5, 0, 0, 0], [4, 4])
++        weights["\(prefix).mlp.gate.e_score_correction_bias"] = MLXArray([Float(0), 0, 0, 0.33])
++        weights["\(prefix).mlp.shared_experts.gate_proj.weight"] = first
++        weights["\(prefix).mlp.shared_experts.up_proj.weight"] = first
++        weights["\(prefix).mlp.shared_experts.down_proj.weight"] = MLXArray(
++            [Float(0), 1, 0, 0], [4, 1])
++        for expert in 0 ..< 4 {
++            let name = "\(prefix).mlp.experts.\(expert)"
++            weights["\(name).gate_proj.weight"] = first
++            weights["\(name).up_proj.weight"] = first
++            weights["\(name).down_proj.weight"] = MLXArray([Float(expert + 1), 0, 0, 0], [4, 1])
++        }
++        return ModelCheckpoint(weights: weights)
++    }
++
++    private func expertReference(epsilon: Float) -> [Float] {
++        func sigmoid(_ x: Float) -> Float { 1 / (1 + exp(-x)) }
++        let normalized = 1 / sqrt(0.25 + epsilon)
++        let favorite = sigmoid(normalized)
++        // The bias makes expert 3 eligible for both inputs. Weighting uses its original sigmoid.
++        return [(Float(1), Float(1)), (-1, 2)].flatMap { sign, coefficient in
++            let input = sign * normalized
++            let expertThree = sigmoid(-0.5 * input)
++            let mixture =
++                1.5 * (coefficient * favorite + 4 * expertThree) / (favorite + expertThree)
++            let activation = input * input * sigmoid(input)
++            return [sign + mixture * activation, activation, 0, 0]
++        }
++    }
++
+     private func scalarRotary(_ tensor: MLXArray, positions: [[Int]]) -> MLXArray {
+         let dimensions = 16
+         let rotated = 8

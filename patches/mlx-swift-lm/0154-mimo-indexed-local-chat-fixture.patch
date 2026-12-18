@@ -1,0 +1,114 @@
+diff --git a/Tests/MLXLMTests/MiMoV2Tests.swift b/Tests/MLXLMTests/MiMoV2Tests.swift
+--- a/Tests/MLXLMTests/MiMoV2Tests.swift
++++ b/Tests/MLXLMTests/MiMoV2Tests.swift
+@@ -2,8 +2,10 @@
+
+ import Foundation
+ import MLX
++import MLXHuggingFace
+ import MLXNN
+ import MLXScriptedLM
++import Tokenizers
+ import XCTest
+
+ @testable import MLXLLM
+@@ -196,12 +198,13 @@
+
+ extension MiMoV2Tests {
+     private struct Loader: TokenizerLoader {
+-        func load(from directory: URL) async throws -> any Tokenizer {
++        func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+             PseudoWordTokenizer(vocabularySize: 64)
+         }
+     }
+
+     private func streamingFixture(
++        indexed: Bool = false,
+         edit: (inout [String: MLXArray]) -> Void = { _ in }
+     ) async throws -> URL {
+         var fields = try XCTUnwrap(
+@@ -230,10 +233,83 @@
+         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+         try data.write(to: directory.appendingPathComponent("config.json"))
+         edit(&weights)
+-        try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++        if indexed {
++            try writeIndexedWeights(weights, to: directory)
++        } else {
++            try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++        }
+         return directory
++    }
++
++    private func writeIndexedWeights(_ weights: [String: MLXArray], to directory: URL) throws {
++        let firstLayerPrefix = "model.layers.0."
++        let firstExpertPrefix = "model.layers.1."
++        let first = weights.filter {
++            $0.key.hasPrefix(firstLayerPrefix) || $0.key.hasPrefix(firstExpertPrefix)
++        }
++        let second = weights.filter { first[$0.key] == nil }
++        var weightMap: [String: String] = [:]
++        for (filename, shard) in [
++            ("model-00001-of-00002.safetensors", first), ("model-00002-of-00002.safetensors", second),
++        ] {
++            try save(arrays: shard, url: directory.appendingPathComponent(filename))
++            for key in shard.keys { weightMap[key] = filename }
++        }
++        try JSONSerialization.data(withJSONObject: ["weight_map": weightMap], options: [.sortedKeys])
++            .write(to: directory.appendingPathComponent("model.safetensors.index.json"))
++    }
++
++    private func writeChatTokenizer(to directory: URL) throws {
++        var vocabulary = ["<unk>": 0, "<eos>": 1, "a": 2, "b": 3]
++        for index in 4 ..< 64 { vocabulary["<unused_\(index)>"] = index }
++        let tokenizer: [String: Any] = [
++            "version": "1.0", "truncation": NSNull(), "padding": NSNull(),
++            "normalizer": NSNull(), "pre_tokenizer": NSNull(), "post_processor": NSNull(),
++            "added_tokens": [], "decoder": ["type": "Fuse"],
++            "model": ["type": "BPE", "unk_token": "<unk>", "vocab": vocabulary, "merges": [String]()],
++        ]
++        try JSONSerialization.data(withJSONObject: tokenizer, options: [.sortedKeys])
++            .write(to: directory.appendingPathComponent("tokenizer.json"))
++        let settings = """
++            {"tokenizer_class":"PreTrainedTokenizerFast","unk_token":"<unk>","eos_token":"<eos>",
++             "chat_template":"{% for message in messages %}{{ message.content }}{% endfor %}"}
++            """
++        try Data(settings.utf8).write(to: directory.appendingPathComponent("tokenizer_config.json"))
+     }
+
++    func testConvertedIndexedShardsLoadLocalChatAndMatchStreamedDecode() async throws {
++        let directory = try await streamingFixture(indexed: true)
++        try writeChatTokenizer(to: directory)
++        let parameters = GenerateParameters(
++            maxTokens: 6, temperature: 0, prefill: .init(stepSize: 3))
++        func generateTokens(streamExperts: Bool) async throws -> [Int] {
++            var settings = ModelConfiguration(directory: directory)
++            settings.streamExperts = streamExperts
++            let context = try await LLMModelFactory.shared._load(
++                configuration: settings.resolved(modelDirectory: directory, tokenizerDirectory: directory),
++                tokenizerLoader: #huggingFaceTokenizerLoader())
++            let model = try XCTUnwrap(context.model as? MiMoV2FlashModel)
++            let input = try await context.processor.prepare(input: UserInput(prompt: "ababab"))
++            XCTAssertEqual(input.text.tokens.asArray(Int.self), [2, 3, 2, 3, 2, 3])
++            var iterator = try TokenIterator(input: input, model: model, parameters: parameters)
++            var tokens: [Int] = []
++            while let token = iterator.next() { tokens.append(token) }
++            XCTAssertEqual(tokens.count, 6)
++            XCTAssertGreaterThan(iterator.evictedTokenCount, 0)
++            if streamExperts {
++                let storage = try XCTUnwrap(model.expertStreaming)
++                try storage.throwIfFailed()
++                XCTAssertGreaterThan(storage.metrics().bytesRead, 0)
++            } else {
++                XCTAssertNil(model.expertStreaming)
++            }
++            return tokens
++        }
++        let resident = try await generateTokens(streamExperts: false)
++        let streamed = try await generateTokens(streamExperts: true)
++        XCTAssertEqual(streamed, resident)
++    }
++
+     private func load(_ url: URL, streaming: Bool) async throws -> MiMoV2FlashModel {
+         var settings = ModelConfiguration(directory: url)
+         settings.streamExperts = streaming

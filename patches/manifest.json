@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "e05ae375ba505c9690bc870bd2a261c6b2d86f15",
+        "expected_tree": "3d64f0f3629931a11250daa75b486e82d1beba98",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "fbc4172ceb26519f93c8ee5e69ad39bb28626e8f",
+      "expected_tree": "2c69dfc1a1d73cb5ee628d1d9a8919c3f70ae34f",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -815,6 +815,51 @@
           "path": "mlx-swift-lm/0148-unlimited-ocr-one-page-crops.patch",
           "sha256": "da7c74240ed5612cef2ac1f7098ef75dd52e7024f36e1a7abc92bff131e08900",
           "expected_tree": "fbc4172ceb26519f93c8ee5e69ad39bb28626e8f"
+        },
+        {
+          "path": "mlx-swift-lm/0149-glm4v-moe-language-attention.patch",
+          "sha256": "6be2ae990c442ee509b1564e5d0a5877a8c3c634f0f3544ec6b16b758e0340c7",
+          "expected_tree": "67179f406bf58020dbe2d519385cfd839677680c"
+        },
+        {
+          "path": "mlx-swift-lm/0150-glm4v-moe-language-ffn.patch",
+          "sha256": "0dac3ff8d023580f985a8892ef02f3a7d28ef33b49798f51c528ee3528f43e9a",
+          "expected_tree": "b26a664679e6f4224edda96fa2f75f549c3b506d"
+        },
+        {
+          "path": "mlx-swift-lm/0151-glm4v-moe-vision-positions.patch",
+          "sha256": "e67db2e87307eebcd2c0a3779171a960a1c490ff9560632c740a9204220cb835",
+          "expected_tree": "baf7991ab8626d16f0583311173ca6eb46592fce"
+        },
+        {
+          "path": "mlx-swift-lm/0152-glm4v-moe-local-candidate.patch",
+          "sha256": "0465a09857f7969d7b3dacaab47851b458084e0eb55c64e61271ef693d584ae8",
+          "expected_tree": "6177fc465043d4aa20fc51919e3a5f63aa82b40b"
+        },
+        {
+          "path": "mlx-swift-lm/0153-glm45v-vision-factory.patch",
+          "sha256": "539892721a7d19e3bf7ca588e07b35967be91053642812c041397a32cc3e0d77",
+          "expected_tree": "b66c2c162ae8e7de5c9926d1c4abbe6827dc80bb"
+        },
+        {
+          "path": "mlx-swift-lm/0154-mimo-indexed-local-chat-fixture.patch",
+          "sha256": "b2338546d7e9e9553e0d240ce8b6f644a2c23012d354fc2eca84be4260be9d8c",
+          "expected_tree": "e6aa877397f3280fb17f051923083ed8d9cfdeec"
+        },
+        {
+          "path": "mlx-swift-lm/0155-load-qwen2-gguf-lora.patch",
+          "sha256": "8e104c1b9b4af5e2ca0591681229adae85a1ddcb78b984bbed03b4e4d26f7cbe",
+          "expected_tree": "11903004c37727d8fa14c91ab800cd5c9ed7744d"
+        },
+        {
+          "path": "mlx-swift-lm/0156-test-prism-packed-row-scalar-reference.patch",
+          "sha256": "c951b66f92aca694faf9790cc9536773d2cb488825cb69db6ec6e21cb730d800",
+          "expected_tree": "446c88837e187d2ded90a7873e2506670bde50ad"
+        },
+        {
+          "path": "mlx-swift-lm/0157-test-mxfp8-group-scaled-projection.patch",
+          "sha256": "e90ae6b74c16b519736d380cc48b6e7e3b7208ccc9296a35bfce29a5a3dd9e0d",
+          "expected_tree": "2c69dfc1a1d73cb5ee628d1d9a8919c3f70ae34f"
         }
       ],
       "profiles": []
@@ -829,12 +874,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "1ac78bdce60a637c2d0ae8dec920ece06949326b",
+        "expected_tree": "e83bd104ba5a5fdcd421907696c0df8c61f7cdd5",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "290efc45b1d74b5f9f7ee60752ac2d0e5dab90bb",
+      "expected_tree": "48d70194118245d6ce5a9a3af6777c7dff48bc4b",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1460,6 +1505,21 @@
           "path": "SwiftLM/0125-qwen4-streamed-dflash2.patch",
           "sha256": "2cd7126e7f57e6e602b3916cab49ab55ecd92e26b09a671583fb20768e113f1a",
           "expected_tree": "290efc45b1d74b5f9f7ee60752ac2d0e5dab90bb"
+        },
+        {
+          "path": "SwiftLM/0126-glm45v-vision-admission.patch",
+          "sha256": "0b1cf36c616c15110471740c0285978a79c8ed84d2b6cf8b560ca433fa8f6688",
+          "expected_tree": "161b25663381865ce6672a2054b23e9050c90257"
+        },
+        {
+          "path": "SwiftLM/0127-require-glm45v-moe-processor-for-vision.patch",
+          "sha256": "30561615178bb9749ffd57299ff376fd8d2469cc390dae1650928187e60fb8f4",
+          "expected_tree": "67b489a57a00f87e38ef5e2610c51a4c9363fc32"
+        },
+        {
+          "path": "SwiftLM/0128-serve-qwen2-gguf-lora.patch",
+          "sha256": "1c4c0fedbec4d5b81f3487491afa1a9eb8194689a10945d633be267cf9ac4ba8",
+          "expected_tree": "48d70194118245d6ce5a9a3af6777c7dff48bc4b"
         }
       ],
       "profiles": []

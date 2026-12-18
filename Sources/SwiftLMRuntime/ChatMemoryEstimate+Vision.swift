@@ -38,6 +38,19 @@ extension ChatMemoryEstimate {
   public static func estimateMLX(
     model: ModelDescriptor, config: ModelLoadConfig, metadata: Data, draftMetadata: Data?
   ) throws -> Self {
+    if isGLM45VisionMoE(metadata) {
+      guard model.loaded(with: config.chat).capabilities.vision else {
+        throw EstimationError.invalid("GLM-4.5V requires a supported local image checkpoint.")
+      }
+      return try estimateGLM45VisionMoE(model: model, config: config, metadata: metadata)
+    }
+    return try estimateOtherMLX(
+      model: model, config: config, metadata: metadata, draftMetadata: draftMetadata)
+  }
+
+  private static func estimateOtherMLX(
+    model: ModelDescriptor, config: ModelLoadConfig, metadata: Data, draftMetadata: Data?
+  ) throws -> Self {
     guard model.sizeBytes >= 0 else { throw EstimationError.invalid("Check the model size.") }
     let selected = model.loaded(with: config.chat)
     if selected.capabilities.vision, convertedText(metadata) == .glm {

@@ -1,0 +1,22 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 867fe2b..d066699 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1015,7 +1015,7 @@ struct MLXServer: AsyncParsableCommand {
+         guard adapter != nil || adapterDigest != nil else { return }
+         guard let adapter, adapter.hasPrefix("/"), let adapterDigest,
+               adapterDigest.utf8.count == 64, adapterDigest.allSatisfy({ $0.isHexDigit }) else {
+-            throw ValidationError("Provide --adapter with an absolute directory and --adapter-digest with 64 hex digits.")
++            throw ValidationError("Provide --adapter with an absolute path and --adapter-digest with 64 hex digits.")
+         }
+         guard !audio, !streamExperts, !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
+               coreMLPrefillPath == nil, exportPrefill == nil, !info else {
+@@ -1026,7 +1026,7 @@ struct MLXServer: AsyncParsableCommand {
+     func loadAdapter(into container: ModelContainer) async throws -> String? {
+         try validateAdapter()
+         guard let adapter, let adapterDigest else { return nil }
+-        let revision = try LocalLoRAAdapter.inspect(directory: URL(fileURLWithPath: adapter))
++        let revision = try GGUFModelInfo.inspectLocalAdapter(at: URL(fileURLWithPath: adapter))
+         guard revision.digest == adapterDigest.lowercased() else {
+             throw ValidationError("The LoRA adapter changed. Inspect the adapter and reload the model.")
+         }
