@@ -195,6 +195,29 @@ final class ClusterHostTests: XCTestCase {
     expect(try channel.readLine(deadline: ContinuousClock.now)).to(throwError())
   }
 
+  func testReadinessDeadlineRejectsAReplyThatBecomesReadableTooLate() throws {
+    let deadline = ContinuousClock.now
+    let earlier = deadline.advanced(by: .seconds(-1))
+    let input = Pipe()
+    let output = Pipe()
+    let reads = Mutex(0)
+    let now: @Sendable () -> ContinuousClock.Instant = {
+      reads.withLock { count in
+        count += 1
+        return count == 1 ? earlier : deadline
+      }
+    }
+    let channel = ClusterPipe(
+      input: input.fileHandleForReading, output: output.fileHandleForWriting, now: now)
+    defer { channel.close() }
+    try channel.configure()
+    try input.fileHandleForWriting.write(contentsOf: Data("{}\n".utf8))
+    expect(try channel.readLine(deadline: deadline)).to(
+      throwError { (error: ClusterHostError) in
+        expect(error.errorDescription) == "Cluster workers did not become ready in time."
+      })
+  }
+
   func testReadinessRejectsInvalidStopTokensAndClosesTheCoordinator() async throws {
     let connection = Connection()
     let host = connection.host(stop: [16])

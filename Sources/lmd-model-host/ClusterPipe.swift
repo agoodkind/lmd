@@ -18,11 +18,17 @@ private let log = AppLogger.logger(category: "ClusterPipe")
 final class ClusterPipe: Sendable {
   private let input: FileHandle
   private let output: FileHandle
+  private let now: @Sendable () -> ContinuousClock.Instant
   private let stopped = Mutex(false)
 
-  init(input: FileHandle, output: FileHandle) {
+  init(
+    input: FileHandle,
+    output: FileHandle,
+    now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+  ) {
     self.input = input
     self.output = output
+    self.now = now
   }
 
   func configure() throws {
@@ -56,25 +62,29 @@ final class ClusterPipe: Sendable {
     if stopped.withLock({ $0 }) { throw CancellationError() }
   }
 
+  private func check(_ deadline: ContinuousClock.Instant?) throws {
+    try check()
+    if let deadline, now() >= deadline {
+      throw ClusterHostError("Cluster workers did not become ready in time.")
+    }
+  }
+
   private func wait(
     _ handle: FileHandle, event: Int16, deadline: ContinuousClock.Instant? = nil
   ) throws {
     let intervalMS: Int32 = 50
     var descriptor = pollfd(fd: handle.fileDescriptor, events: event, revents: 0)
     while true {
-      try check()
-      if let deadline, ContinuousClock.now >= deadline {
-        throw ClusterHostError("Cluster workers did not become ready in time.")
-      }
+      try check(deadline)
       let count = Darwin.poll(&descriptor, 1, intervalMS)
       if count < 0, errno != EINTR {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
       }
       if count <= 0 { continue }
+      try check(deadline)
       guard descriptor.revents & event != 0 else {
         throw ClusterHostError("The cluster coordinator disconnected.")
       }
-      try check()
       return
     }
   }
@@ -118,6 +128,7 @@ final class ClusterPipe: Sendable {
       }
       line.append(contentsOf: buffer.prefix(end))
       if end < count {
+        try check(deadline)
         guard end == count - 1, !line.isEmpty else {
           throw ClusterHostError("Expected one cluster reply.")
         }

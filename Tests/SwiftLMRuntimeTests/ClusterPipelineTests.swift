@@ -61,6 +61,36 @@ final class ClusterPipelineTests: XCTestCase {
     expect(generation.generatedTokens).to(beEmpty())
   }
 
+  func testWorkerFailureDiscardsALaterReplyFromAnotherRequest() throws {
+    enum WorkerError: Error, Equatable { case exited }
+
+    var pipeline = try ClusterPipeline(ranks: 2, requests: 2)
+    let first = try XCTUnwrap(pipeline.next().first)
+    try pipeline.complete(first, finished: false)
+    let stages = try pipeline.next()
+    expect(stages.map(\.rank)) == [0, 1]
+    expect(stages.map(\.request)) == [1, 0]
+
+    let ready = try XCTUnwrap(stages.first)
+    let operations: [@Sendable () throws -> ClusterPipeline.Stage] = [
+      { ready }, { throw WorkerError.exited },
+    ]
+    var pending: [@Sendable () -> Void] = []
+    var replies: [ClusterPipeline.Stage] = []
+    expect(
+      try ClusterPipeline.exchange(
+        operations,
+        schedule: { operation in
+          pending.append(operation)
+          if pending.count == operations.count {
+            for run in pending.reversed() { run() }
+          }
+        },
+        receive: { _, reply in replies.append(reply) })
+    ).to(throwError(WorkerError.exited))
+    expect(replies).to(beEmpty())
+  }
+
   func testSingleExchangeRunsInline() throws {
     var value = 0
     try ClusterPipeline.exchange(

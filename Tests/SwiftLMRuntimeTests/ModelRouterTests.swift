@@ -2072,7 +2072,7 @@ extension ModelRouterTests {
       await router.requestDone(modelID: model.id, kind: kind)
       fail("The router admitted a request to the wrong backend.")
     } catch let error as ModelRouter.RouteError {
-      expect(error) == .loadConfigConflict(modelID: model.id)
+      guard error == .loadConfigConflict(modelID: model.id) else { throw error }
     }
   }
 
