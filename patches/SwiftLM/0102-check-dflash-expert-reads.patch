@@ -109,10 +109,15 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -    if slot.activeAttention != nil { try slot.checkGenerationStorage() }
 +    if slot.checksGenerationStorage { try slot.checkGenerationStorage() }
      print("")  // end the real-time token stream line
-@@ -7197,2 +7197,3 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -7193,7 +7193,8 @@ final class GenerationSlot: @unchecked Sendable {
+     private var diskSession: (disk: ActiveAttentionDisk, store: ActiveAttentionStore)?
+     var activeAttention: (disk: ActiveAttentionDisk, store: ActiveAttentionStore)? {
+         get { lock.withLock { diskSession } }
+         set { lock.withLock { diskSession = newValue } }
      }
 +    var checksGenerationStorage: Bool { checkReads != nil || activeAttention != nil }
 
+     func setReplyFinalizer(_ finalize: @escaping @Sendable () async -> Void) {
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
 --- a/tests/SwiftLMTests/DFlash2Tests.swift
 +++ b/tests/SwiftLMTests/DFlash2Tests.swift

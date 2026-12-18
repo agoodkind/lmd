@@ -1148,7 +1148,7 @@
         },
         {
           "path": "SwiftLM/0102-check-dflash-expert-reads.patch",
-          "sha256": "d3e77545e6a95c386222ee2dfae5f3fb0e3386a40daaf33f2d8691bac2a17775",
+          "sha256": "b48a2d23442c5df7eebae92057473b0a824f289c0417fc3cfd99b0e669c54ffb",
           "expected_tree": "d6d703aa74ec43c13cc422d4611597a3e3a456a3"
         }
       ],
