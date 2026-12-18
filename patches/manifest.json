@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "98c7ceff3280efe0e4a669cf5078ed13c92b62d0",
+        "expected_tree": "ba1ad949cb95c77cc5dc4b5703d0907029d6c612",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "218314fb7a68c352af6950021e97d1db1b33b1aa",
+      "expected_tree": "93266ff5c03c0319bff3fa30a60d0105e90e845c",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -670,6 +670,11 @@
           "path": "mlx-swift-lm/0119-fix-inkling-fixture-chat-template.patch",
           "sha256": "da81d42f0d7c398e11dca17351df3dee1f6f3a4cb0b735461c2491e0c7923f29",
           "expected_tree": "218314fb7a68c352af6950021e97d1db1b33b1aa"
+        },
+        {
+          "path": "mlx-swift-lm/0120-export-inkling-broker-fixture.patch",
+          "sha256": "4a3c0fdfc88b54694d536f465cb862d1b2619abd15ea42f79b2906d7c274d8ef",
+          "expected_tree": "93266ff5c03c0319bff3fa30a60d0105e90e845c"
         }
       ],
       "profiles": []
