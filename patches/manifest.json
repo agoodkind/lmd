@@ -1059,12 +1059,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "ba35fdb23cfcc4db865ec3bdda7f5c30bf36cf6b",
+        "expected_tree": "840889526cf6138c82be397fbd09c2827f35e931",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "56c4801f0ec8f279881419dc2e5617ac5941991f",
+      "expected_tree": "a296df427bc2e82a30d3294572c50b26e1533650",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1875,6 +1875,11 @@
           "path": "SwiftLM/0162-deepseek-v41-vision-route.patch",
           "sha256": "8a073ad3fcf8019f9f252e460af3437026c68463ca1da072e5ea34ce3d0d49ef",
           "expected_tree": "56c4801f0ec8f279881419dc2e5617ac5941991f"
+        },
+        {
+          "path": "SwiftLM/0163-dflash-mask-prompt-cache-identity.patch",
+          "sha256": "e309e20a11b5fd587616ce5e33b0b18c7a11b91c5cbd1913f94fd167a39e7f6d",
+          "expected_tree": "a296df427bc2e82a30d3294572c50b26e1533650"
         }
       ],
       "profiles": []
