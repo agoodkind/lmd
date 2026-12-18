@@ -1,0 +1,343 @@
+diff --git a/Libraries/MLXDecisions/DecisionModelFactory.swift b/Libraries/MLXDecisions/DecisionModelFactory.swift
+index 8a9660c..f7d8971 100644
+--- a/Libraries/MLXDecisions/DecisionModelFactory.swift
++++ b/Libraries/MLXDecisions/DecisionModelFactory.swift
+@@ -27,7 +27,7 @@ public final class DecisionModelFactory: Sendable {
+         }
+         let descriptor = try JSONDecoder.json5().decode(Probe.self, from: configuration).descriptor
+         guard descriptor.isDecision else { return false }
+-        guard descriptor.architecture != nil else {
++        guard let architecture = descriptor.architecture, architecture != .lfm3Omni else {
+             throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+         }
+         return true
+@@ -128,6 +128,21 @@ public final class DecisionModelFactory: Sendable {
+             return try await loadDecisionModel(
+                 resolved: resolved, modelID: modelID, using: tokenizerLoader
+             ) { try D1Omni(configurationData: $0) }
++        case .lfm3Omni:
++            guard let settings = descriptor.settings else {
++                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
++            }
++            let directory = resolved.modelDirectory
++            let processor = try Data(contentsOf: directory.appending(component: "processor_config.json"))
++            let calibration = try D1Calibration.load(directory: directory)
++            let labels = try D1SetPrompt.specialTokens(in: directory) + ["<|audio|>"]
++            return try await loadDecisionModel(
++                resolved: resolved, modelID: modelID, using: tokenizerLoader
++            ) {
++                try LFM3OmniDecision(
++                    configuration: $0, processor: processor, settings: settings,
++                    calibration: calibration, specialTokens: labels)
++            }
+         case .lfm3:
+             guard let settings = descriptor.settings else {
+                 throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
+@@ -229,6 +244,7 @@ enum DecisionArchitecture: Sendable, Equatable {
+     /// LiquidAI d1-omni: a bidirectional trunk with a decision head.
+     case d1Omni
+     case lfm3
++    case lfm3Omni
+ }
+
+ /// The `config.json` fields that select a decision architecture.
+@@ -253,6 +269,8 @@ struct DecisionDescriptor: Decodable, Sendable {
+             .d1Omni
+         case "lfm3_vl":
+             settings == nil ? nil : .lfm3
++        case "lfm3_omni":
++            settings == nil ? nil : .lfm3Omni
+         default:
+             nil
+         }
+@@ -289,7 +307,7 @@ struct DecisionDescriptor: Decodable, Sendable {
+         let modelClass = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
+         autoModel = modelClass
+         architectures = try container.decodeIfPresent([String].self, forKey: .architectures) ?? []
+-        if modelType == "lfm3_vl",
++        if ["lfm3_vl", "lfm3_omni"].contains(modelType),
+             architectures.contains("D1Model") || modelClass?.hasSuffix("D1Model") == true
+         {
+             settings = try D1SetSettings(from: decoder)
+diff --git a/Libraries/MLXDecisions/Models/LFM3Decision.swift b/Libraries/MLXDecisions/Models/LFM3Decision.swift
+index 42039d3..1802161 100644
+--- a/Libraries/MLXDecisions/Models/LFM3Decision.swift
++++ b/Libraries/MLXDecisions/Models/LFM3Decision.swift
+@@ -145,7 +145,7 @@ final class LFM3Decision: Module, DecisionModel {
+         for row in rows {
+             try Task.checkCancellation()
+             let hidden = try encode(row, features: visual, budget: options.tokenBudget)
+-            probabilities += try read(hidden, slots: row.slots)
++            probabilities += try Self.read(hidden, slots: row.slots, decoder: backbone.decoder)
+         }
+         return DecisionProbabilities(
+             probabilities: probabilities, inputTokens: rows.reduce(0) { $0 + $1.tokens.count })
+@@ -153,16 +153,24 @@ final class LFM3Decision: Module, DecisionModel {
+
+     func encode(_ row: D1SetPrompt, features: MLXArray?, budget: Int) throws -> MLXArray {
+         let decoder = backbone.decoder
+-        var input = decoder.embed(MLXArray(row.tokens).expandedDimensions(axis: 0))
++        let input = decoder.embed(MLXArray(row.tokens).expandedDimensions(axis: 0))
+         if let features {
+             let indices = row.tokens.indices.filter { row.tokens[$0] == backbone.imageID }
+             input[0, MLXArray(indices), 0...] = features.asType(input.dtype)
+         }
++        return try Self.encode(
++            row, embeddings: input, decoder: decoder, configuration: backbone.text, budget: budget)
++    }
++
++    static func encode(
++        _ row: D1SetPrompt, embeddings: MLXArray, decoder: LFM3ModelInner,
++        configuration: LFM3Configuration, budget: Int
++    ) throws -> MLXArray {
+         let membership = MLXArray(row.groups)
+         let full = D1SetAttention(groups: membership, window: nil, budget: budget)
+         let sliding = D1SetAttention(
+-            groups: membership, window: backbone.text.slidingWindow, budget: budget)
+-        let cache: [KVCache] = backbone.text.layerTypes.map { type in
++            groups: membership, window: configuration.slidingWindow, budget: budget)
++        let cache: [KVCache] = configuration.layerTypes.map { type in
+             switch type {
+             case .fullAttention: full
+             case .slidingAttention: sliding
+@@ -170,17 +178,19 @@ final class LFM3Decision: Module, DecisionModel {
+             }
+         }
+         let hidden = decoder(
+-            embeddings: input, cache: cache,
++            embeddings: embeddings, cache: cache,
+             masks: .init(fullAttention: .some(.none), slidingAttention: .some(.none)))
+         try Task.checkCancellation()
+         return hidden[0]
+     }
+
+-    private func read(_ hidden: MLXArray, slots: [D1SetPrompt.Slot]) throws -> [[Double]] {
++    static func read(
++        _ hidden: MLXArray, slots: [D1SetPrompt.Slot], decoder: LFM3ModelInner
++    ) throws -> [[Double]] {
+         // Project only the answer tokens. An option may have several single-token spellings.
+         let tables = slots.map { slot -> ([Int], MLXArray) in
+             let ids = Array(Set(slot.forms.joined())).sorted()
+-            let weights = backbone.decoder.embed(MLXArray(ids))
++            let weights = decoder.embed(MLXArray(ids))
+             let logits = matmul(hidden[slot.position], weights.transposed()).asType(.float32)
+             return (ids, logits)
+         }
+diff --git a/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
+index 19dd6e6..0862388 100644
+--- a/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
++++ b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
+@@ -180,6 +180,11 @@ final class LFM3OmniAudioInput: Module {
+
+     /// The published checkpoint uses Torch layouts for all convolution weights.
+     func loadCheckpointTensors(_ weights: [String: MLXArray]) throws {
++        try update(
++            parameters: ModuleParameters.unflattened(checkpointTensors(weights)), verify: .all)
++    }
++
++    func checkpointTensors(_ weights: [String: MLXArray]) throws -> [String: MLXArray] {
+         let prefixes = ["model.audio_encoder.", "model.audio_projector."]
+         let convolution = Set(
+             ["conv_in", "conv_mid", "lin_mid", "conv_end", "lin_end"]
+@@ -210,7 +215,7 @@ final class LFM3OmniAudioInput: Module {
+             throw DecisionError.unsupportedModel(
+                 "Match the LFM3-Omni audio tensor keys and dimensions.")
+         }
+-        try update(parameters: ModuleParameters.unflattened(converted), verify: .all)
++        return converted
+     }
+
+     func inserting(
+diff --git a/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift b/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift
+index b23ba8f..e3d5d87 100644
+--- a/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift
++++ b/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift
+@@ -12,7 +12,7 @@ struct LFM3OmniPreparedAudio {
+
+ /// The offline single-clip feature extractor in LiquidAI/d1-Omni-2B's processor configuration.
+ struct LFM3OmniAudioProcessor {
+-    private static let sampleRate = 16_000
++    static let sampleRate = 16_000
+     private static let fftSize = 400
+     private static let hop = 160
+     private static let logFloor: Float = -12
+@@ -102,6 +102,11 @@ struct LFM3OmniAudioProcessor {
+         return LFM3OmniPreparedAudio(features: features, markup: markup, tokenIDs: tokens)
+     }
+
++    func validate(tokenizer: any Tokenizer) throws {
++        let markup = config.visionStartToken + config.audioToken + config.visionEndToken
++        _ = try span(markup: markup, audioPositions: 1, tokenizer: tokenizer)
++    }
++
+     private func span(markup: String, audioPositions: Int, tokenizer: any Tokenizer) throws -> [Int]
+     {
+         guard let start = tokenizer.convertTokenToId(config.visionStartToken),
+diff --git a/Libraries/MLXDecisions/Models/LFM3OmniDecision.swift b/Libraries/MLXDecisions/Models/LFM3OmniDecision.swift
+new file mode 100644
+index 0000000..b5bab03
+--- /dev/null
++++ b/Libraries/MLXDecisions/Models/LFM3OmniDecision.swift
+@@ -0,0 +1,162 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++final class LFM3OmniDecision: Module, DecisionModel {
++    private struct Configuration: Decodable {
++        let text: LFM3Configuration
++        let audioTokenID: Int
++
++        enum CodingKeys: String, CodingKey {
++            case text = "text_config"
++            case audioTokenID = "audio_token_id"
++        }
++    }
++
++    private let config: Configuration
++    private let settings: D1SetSettings
++    private let calibration: D1Calibration
++    private let specialTokens: [String]
++    private let processor: LFM3OmniAudioProcessor
++    @ModuleInfo(key: "language_model") private var decoder: LFM3ModelInner
++    @ModuleInfo private var audio: LFM3OmniAudioInput
++
++    init(
++        configuration: Data, processor: Data, settings: D1SetSettings,
++        calibration: D1Calibration, specialTokens: [String]
++    ) throws {
++        let config = try JSONDecoder().decode(Configuration.self, from: configuration)
++        let audio = try LFM3OmniAudioInput(configuration: configuration)
++        self.config = config
++        self.settings = settings
++        self.calibration = calibration
++        self.specialTokens = specialTokens
++        self.processor = try audio.processor(configuration: processor)
++        _decoder.wrappedValue = LFM3ModelInner(config.text)
++        _audio.wrappedValue = audio
++    }
++
++    var excludedCheckpointNamespaces: [String] {
++        [
++            "lm_head", "model.vision_tower", "model.multi_modal_projector",
++            "model.codebook_embedding", "model.depth_decoder",
++        ]
++    }
++
++    var decisionCapabilities: DecisionCapabilities {
++        DecisionCapabilities(
++            questionKinds: [.choice, .score, .bool], media: [.audio], maximumScoreLevels: 10)
++    }
++
++    func validate(tokenizer: any Tokenizer) throws {
++        try LFM3ModelInner.validate(tokenizer: tokenizer)
++        try processor.validate(tokenizer: tokenizer)
++    }
++
++    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        guard checkpoint.perLayerQuantization == nil else {
++            throw DecisionError.unsupportedModel(
++                "Use the original floating-point LFM3-Omni checkpoint.")
++        }
++        let audioTensors = try audio.checkpointTensors(checkpoint.weights)
++        var weights = [String: MLXArray]()
++        for (key, tensor) in checkpoint.weights {
++            if key.hasPrefix("model.audio_encoder.") || key.hasPrefix("model.audio_projector.") {
++                continue
++            }
++            guard key.hasPrefix("model.language_model."),
++                [.float32, .float16, .bfloat16].contains(tensor.dtype)
++            else { throw DecisionError.unsupportedModel("Unexpected LFM3-Omni tensor \(key).") }
++            weights[String(key.dropFirst("model.".count))] =
++                key.hasSuffix(".conv.conv.weight") && tensor.ndim == 3
++                ? tensor.transposed(0, 2, 1) : tensor
++        }
++        for (key, tensor) in audioTensors { weights["audio." + key] = tensor }
++        let expected = parameters().flattened()
++        guard Set(weights.keys) == Set(expected.map(\.0)),
++            expected.allSatisfy({ key, tensor in
++                weights[key]?.shape == tensor.shape
++            })
++        else {
++            throw DecisionError.unsupportedModel(
++                "Match the LFM3-Omni text and audio tensor shapes.")
++        }
++        var checkpoint = checkpoint
++        checkpoint.weights = weights
++        return checkpoint
++    }
++
++    func decisionProbabilities(
++        _ request: consuming DecisionRequest, tokenizer: any Tokenizer,
++        options: DecisionExecutionOptions
++    ) async throws -> DecisionProbabilities {
++        let limit = min(
++            options.maximumInputTokens ?? Int.max, config.text.maxPositionEmbeddings ?? Int.max)
++        let clip: LFM3OmniPreparedAudio?
++        if let source = request.audio {
++            clip = try await prepareAudio(source, tokenizer: tokenizer, limit: limit)
++        } else {
++            clip = nil
++        }
++        var probabilities = [[Double]]()
++        var tokens = 0
++        for start in stride(from: 0, to: request.questions.count, by: settings.groupSize) {
++            try Task.checkCancellation()
++            let end = min(start + settings.groupSize, request.questions.count)
++            let row = try D1SetPrompt(
++                state: request.state, media: clip?.markup ?? "",
++                questions: request.questions[start ..< end],
++                tokenizer: tokenizer, settings: settings, calibration: calibration,
++                specialTokens: specialTokens, limit: limit)
++            let vocabulary = 0 ..< config.text.vocabularySize
++            guard row.tokens.allSatisfy(vocabulary.contains),
++                row.slots.allSatisfy({ $0.forms.joined().allSatisfy(vocabulary.contains) })
++            else { throw DecisionError.missingToken("D1 token ID outside the model vocabulary.") }
++
++            var embeddings = decoder.embed(MLXArray(row.tokens).expandedDimensions(axis: 0))
++            if let clip {
++                embeddings = try audio.inserting(
++                    clip, into: embeddings, tokens: row.tokens, groups: row.groups.map(Int.init),
++                    budget: options.tokenBudget)
++            } else if row.tokens.contains(config.audioTokenID) {
++                throw DecisionError.invalidAudio(
++                    "Provide audio for the reserved LFM3-Omni state tokens.")
++            }
++            let hidden = try LFM3Decision.encode(
++                row, embeddings: embeddings, decoder: decoder, configuration: config.text,
++                budget: options.tokenBudget)
++            probabilities += try LFM3Decision.read(hidden, slots: row.slots, decoder: decoder)
++            tokens += row.tokens.count
++        }
++        return DecisionProbabilities(probabilities: probabilities, inputTokens: tokens)
++    }
++
++    private func prepareAudio(
++        _ source: UserInput.Audio, tokenizer: any Tokenizer, limit: Int
++    ) async throws -> LFM3OmniPreparedAudio {
++        let waveform: MLXArray
++        do {
++            var processing = UserInput.AudioProcessing()
++            processing.sampleRate = Double(LFM3OmniAudioProcessor.sampleRate)
++            waveform = try await source.asMLXArray(processing: processing)
++        } catch is CancellationError {
++            throw CancellationError()
++        } catch {
++            throw DecisionError.invalidAudio("Decode one readable LFM3-Omni audio clip.")
++        }
++        guard waveform.size > 0 else {
++            throw DecisionError.invalidAudio("Provide a nonempty audio clip.")
++        }
++        let samples = waveform.dtype == .int16 ? waveform.asType(.float32) / Float(32768) : waveform
++        do {
++            return try processor.prepare(
++                samples, sampleRate: LFM3OmniAudioProcessor.sampleRate, tokenizer: tokenizer,
++                maximumPositions: limit)
++        } catch DecisionError.mediaTooLong(let count, let maximum) {
++            throw DecisionError.inputTooLong(count: count, limit: maximum)
++        }
++    }
++}

@@ -1,0 +1,414 @@
+diff --git a/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift b/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift
+new file mode 100644
+index 0000000..906f74c
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift
+@@ -0,0 +1,32 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++import MLXLMCommon
++import MLXNN
++
++/// LFM2 layers for a checkpoint that supplies embeddings in place of token IDs.
++package final class LFM2EmbeddedEncoder: Module {
++    let layers: [LFM2DecoderLayer]
++    @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
++
++    package init(_ config: LFM2Configuration, width: Int) throws {
++        try config.validateModelConfiguration()
++        guard config.hiddenSize == width, config.headDimensions.isMultiple(of: 2) else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check LFM2 encoder width and rotary head size.")
++        }
++        layers = (0 ..< config.hiddenLayers).map { LFM2DecoderLayer(config, layerIdx: $0) }
++        _embeddingNorm.wrappedValue = RMSNorm(dimensions: width, eps: config.normEps)
++    }
++
++    package func callAsFunction(_ embeddings: MLXArray, attention: any KVCache) throws -> MLXArray {
++        var hidden = embeddings
++        for layer in layers {
++            try Task.checkCancellation()
++            hidden = layer(
++                hidden, attentionMask: .none, ssmMask: nil,
++                cache: layer.isAttentionLayer ? attention : nil)
++        }
++        return embeddingNorm(hidden)
++    }
++}
+diff --git a/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
+new file mode 100644
+index 0000000..23ca135
+--- /dev/null
++++ b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
+@@ -0,0 +1,220 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++
++// Audio input for LiquidAI/d1-Omni-2B at a0b7ef8eb06a45718a171cf08ac774a5d34432b8.
++struct LFM3OmniAudioInputConfiguration: Decodable {
++    struct Encoder: Decodable {
++        let modelType: String
++        let convChannels: Int
++        let hiddenSize: Int
++        let numMelBins: Int
++        let slidingWindow: Int
++        let textConfig: LFM2Configuration
++
++        enum CodingKeys: String, CodingKey {
++            case modelType = "model_type"
++            case convChannels = "conv_channels"
++            case hiddenSize = "hidden_size"
++            case numMelBins = "num_mel_bins"
++            case slidingWindow = "sliding_window"
++            case textConfig = "text_config"
++        }
++    }
++
++    struct Text: Decodable {
++        let modelType: String
++        let hiddenSize: Int
++        let vocabularySize: Int
++
++        enum CodingKeys: String, CodingKey {
++            case modelType = "model_type"
++            case hiddenSize = "hidden_size"
++            case vocabularySize = "vocab_size"
++        }
++    }
++
++    let modelType: String
++    let audioEncoder: Encoder
++    let audioTokenID: Int
++    let text: Text
++
++    enum CodingKeys: String, CodingKey {
++        case modelType = "model_type"
++        case audioEncoder = "audio_encoder_config"
++        case audioTokenID = "audio_token_id"
++        case text = "text_config"
++    }
++}
++
++private final class LFM3OmniAudioDownsampler: Module {
++    static let reduction = 8
++
++    @ModuleInfo(key: "conv_in") var convIn: Conv2d
++    @ModuleInfo(key: "conv_mid") var convMid: Conv2d
++    @ModuleInfo(key: "lin_mid") var linearMid: Conv2d
++    @ModuleInfo(key: "conv_end") var convEnd: Conv2d
++    @ModuleInfo(key: "lin_end") var linearEnd: Conv2d
++    @ModuleInfo(key: "lin_out") var linearOut: Conv1d
++
++    init(channels: Int, flattenedWidth: Int, width: Int) {
++        _convIn.wrappedValue = Conv2d(
++            inputChannels: 1, outputChannels: channels, kernelSize: 3, stride: 2, padding: 1)
++        _convMid.wrappedValue = Conv2d(
++            inputChannels: channels, outputChannels: channels, kernelSize: 3,
++            stride: 2, padding: 1, groups: channels)
++        _linearMid.wrappedValue = Conv2d(
++            inputChannels: channels, outputChannels: channels, kernelSize: 1)
++        _convEnd.wrappedValue = Conv2d(
++            inputChannels: channels, outputChannels: channels, kernelSize: 3,
++            stride: 2, padding: 1, groups: channels)
++        _linearEnd.wrappedValue = Conv2d(
++            inputChannels: channels, outputChannels: channels, kernelSize: 1)
++        _linearOut.wrappedValue = Conv1d(
++            inputChannels: flattenedWidth, outputChannels: width, kernelSize: 1)
++    }
++
++    func callAsFunction(_ features: MLXArray) -> MLXArray {
++        let input = features.asType(convIn.weight.dtype).reshaped(
++            1, features.dim(0), features.dim(1), 1)
++        let first = silu(convIn(input))
++        let second = silu(linearMid(convMid(first)))
++        let third = silu(linearEnd(convEnd(second)))
++        // Torch flattens channels before mel bins in its channels-first tensor.
++        let flattened = third.transposed(0, 2, 3, 1).reshaped(1, third.dim(2), -1)
++        return linearOut(flattened)
++    }
++}
++
++private final class LFM3OmniAudioEncoder: Module {
++    @ModuleInfo var downsample: LFM3OmniAudioDownsampler
++    @ModuleInfo var lfm: LFM2EmbeddedEncoder
++    private let slidingWindow: Int
++
++    init(_ config: LFM3OmniAudioInputConfiguration.Encoder, flattenedWidth: Int) throws {
++        _downsample.wrappedValue = LFM3OmniAudioDownsampler(
++            channels: config.convChannels, flattenedWidth: flattenedWidth, width: config.hiddenSize)
++        _lfm.wrappedValue = try LFM2EmbeddedEncoder(config.textConfig, width: config.hiddenSize)
++        slidingWindow = config.slidingWindow
++    }
++
++    func callAsFunction(_ features: MLXArray, budget: Int) throws -> MLXArray {
++        let input = downsample(features)
++        let mask = D1SetAttention(
++            groups: MLXArray.zeros([input.dim(1)], dtype: .int32),
++            window: slidingWindow, budget: budget)
++        return try lfm(input, attention: mask)
++    }
++}
++
++private final class LFM3OmniAudioProjector: Module {
++    @ModuleInfo(key: "layer_norm") var norm: LayerNorm
++    @ModuleInfo(key: "linear_1") var first: Linear
++    @ModuleInfo(key: "linear_2") var second: Linear
++
++    init(inputWidth: Int, outputWidth: Int) {
++        _norm.wrappedValue = LayerNorm(dimensions: inputWidth, eps: 1e-5)
++        _first.wrappedValue = Linear(inputWidth, outputWidth)
++        _second.wrappedValue = Linear(outputWidth, outputWidth)
++    }
++
++    func callAsFunction(_ encoded: MLXArray) -> MLXArray {
++        second(gelu(first(norm(encoded))))
++    }
++}
++
++/// Encode one unpadded log-mel clip and replace its reserved positions before set attention.
++final class LFM3OmniAudioInput: Module {
++    private let config: LFM3OmniAudioInputConfiguration
++    @ModuleInfo(key: "audio_encoder") private var encoder: LFM3OmniAudioEncoder
++    @ModuleInfo(key: "audio_projector") private var projector: LFM3OmniAudioProjector
++
++    init(configuration: Data) throws {
++        let config = try JSONDecoder().decode(
++            LFM3OmniAudioInputConfiguration.self, from: configuration)
++        let encoder = config.audioEncoder
++        let stride = LFM3OmniAudioDownsampler.reduction
++        let (flattenedWidth, overflow) = (encoder.numMelBins / stride)
++            .multipliedReportingOverflow(by: encoder.convChannels)
++        guard config.modelType == "lfm3_omni", config.text.modelType == "lfm3",
++            config.text.hiddenSize > 0, config.text.vocabularySize > 0,
++            (0 ..< config.text.vocabularySize).contains(config.audioTokenID),
++            encoder.modelType == "lfm3_omni_encoder", encoder.numMelBins > 0,
++            encoder.numMelBins.isMultiple(of: stride), encoder.convChannels > 0,
++            encoder.hiddenSize > 0, encoder.slidingWindow > 0, !overflow
++        else { throw DecisionError.unsupportedModel("Check the LFM3-Omni audio configuration.") }
++        self.config = config
++        _encoder.wrappedValue = try LFM3OmniAudioEncoder(encoder, flattenedWidth: flattenedWidth)
++        _projector.wrappedValue = LFM3OmniAudioProjector(
++            inputWidth: encoder.hiddenSize, outputWidth: config.text.hiddenSize)
++    }
++
++    /// The published checkpoint uses Torch layouts for all convolution weights.
++    func loadCheckpointTensors(_ weights: [String: MLXArray]) throws {
++        let prefixes = ["model.audio_encoder.", "model.audio_projector."]
++        let convolution = Set(
++            ["conv_in", "conv_mid", "lin_mid", "conv_end", "lin_end"]
++                .map { "audio_encoder.downsample.\($0).weight" })
++        var converted = [String: MLXArray]()
++        for (key, value) in weights where prefixes.contains(where: key.hasPrefix) {
++            let name = String(key.dropFirst("model.".count))
++            let weight: MLXArray
++            if convolution.contains(name), value.ndim == 4 {
++                weight = value.transposed(0, 2, 3, 1)
++            } else if name == "audio_encoder.downsample.lin_out.weight"
++                || name.hasSuffix(".conv.conv.weight"), value.ndim == 3
++            {
++                weight = value.transposed(0, 2, 1)
++            } else {
++                weight = value
++            }
++            converted[name] = weight
++        }
++        let expected = parameters().flattened()
++        guard Set(converted.keys) == Set(expected.map(\.0)),
++            expected.allSatisfy({ name, target in
++                guard let tensor = converted[name] else { return false }
++                return tensor.shape == target.shape
++                    && [.float32, .float16, .bfloat16].contains(tensor.dtype)
++            })
++        else {
++            throw DecisionError.unsupportedModel(
++                "Match the LFM3-Omni audio tensor keys and dimensions.")
++        }
++        try update(parameters: ModuleParameters.unflattened(converted), verify: .all)
++    }
++
++    func inserting(
++        _ features: MLXArray, into embeddings: MLXArray, tokens: [Int], groups: [Int], budget: Int
++    ) throws -> MLXArray {
++        try Task.checkCancellation()
++        guard features.ndim == 2, features.dim(0) == config.audioEncoder.numMelBins,
++            features.dim(1) > 0, features.dtype.isFloatingPoint
++        else { throw DecisionError.invalidAudio("Provide nonempty LFM3-Omni log-mel features.") }
++        let count = 1 + (features.dim(1) - 1) / LFM3OmniAudioDownsampler.reduction
++        let positions = tokens.indices.filter { tokens[$0] == config.audioTokenID }
++        guard budget > 0, embeddings.shape == [1, tokens.count, config.text.hiddenSize],
++            groups.count == tokens.count, positions.count == count,
++            positions.allSatisfy({ groups[$0] < 0 })
++        else {
++            throw DecisionError.invalidAudio(
++                "Match LFM3-Omni audio features to reserved state tokens.")
++        }
++        guard all(isFinite(features)).item(Bool.self) else {
++            throw DecisionError.invalidAudio("Provide finite LFM3-Omni log-mel features.")
++        }
++        let projected = try projector(encoder(features, budget: budget))[0]
++        guard projected.shape == [count, config.text.hiddenSize] else {
++            throw DecisionError.invalidAudio(
++                "The LFM3-Omni audio projector returned an unexpected shape.")
++        }
++        let replaced = embeddings.reshaped(embeddings.shape)
++        replaced[0, MLXArray(positions), 0...] = projected.asType(embeddings.dtype)
++        try Task.checkCancellation()
++        return replaced
++    }
++}
+diff --git a/Tests/MLXLMTests/LFM3OmniAudioInputTests.swift b/Tests/MLXLMTests/LFM3OmniAudioInputTests.swift
+new file mode 100644
+index 0000000..61b6056
+--- /dev/null
++++ b/Tests/MLXLMTests/LFM3OmniAudioInputTests.swift
+@@ -0,0 +1,144 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXDecisions
++
++final class LFM3OmniAudioInputTests: XCTestCase {
++    private let configuration = Data(
++        """
++        {"model_type":"lfm3_omni","audio_token_id":7,
++         "text_config":{"model_type":"lfm3","hidden_size":4,"vocab_size":32},
++         "audio_encoder_config":{"model_type":"lfm3_omni_encoder","conv_channels":2,
++           "hidden_size":4,"num_mel_bins":16,"sliding_window":2,
++           "text_config":{"model_type":"lfm2","hidden_size":4,"vocab_size":2,
++             "num_hidden_layers":2,"num_attention_heads":1,"num_key_value_heads":1,
++             "norm_eps":0.00001,"intermediate_size":8,"block_auto_adjust_ff_dim":false,
++             "layer_types":["conv","full_attention"]}}}
++        """.utf8)
++
++    private func checkpoint(_ model: LFM3OmniAudioInput) -> [String: MLXArray] {
++        var weights = [String: MLXArray]()
++        for (key, tensor) in model.parameters().flattened() {
++            let torchShape: [Int]
++            switch tensor.ndim {
++            case 4: torchShape = [tensor.dim(0), tensor.dim(3), tensor.dim(1), tensor.dim(2)]
++            case 3: torchShape = [tensor.dim(0), tensor.dim(2), tensor.dim(1)]
++            default: torchShape = tensor.shape
++            }
++            weights["model." + key] = MLXArray.zeros(torchShape)
++        }
++        let conv = "model.audio_encoder.downsample."
++        func centered(_ scale: [Float]) -> MLXArray {
++            var values = Array(repeating: Float(0), count: scale.count * 9)
++            for index in scale.indices { values[index * 9 + 4] = scale[index] }
++            return MLXArray(values, [scale.count, 1, 3, 3])
++        }
++        weights[conv + "conv_in.weight"] = centered([1, -0.5])
++        weights[conv + "conv_in.bias"] = MLXArray([Float(0.1), -0.2])
++        weights[conv + "conv_mid.weight"] = centered([1, 1])
++        weights[conv + "conv_end.weight"] = centered([1, 1])
++        for layer in ["lin_mid", "lin_end"] {
++            weights[conv + layer + ".weight"] = MLXArray([Float(1), 0, 0, 1], [2, 2, 1, 1])
++        }
++        let layout = MLXArray(
++            [
++                Float(1), 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0,
++            ], [4, 4])
++        weights[conv + "lin_out.weight"] = layout.expandedDimensions(axis: -1)
++        let lfm = "model.audio_encoder.lfm."
++        weights[lfm + "embedding_norm.weight"] = MLXArray.ones([4])
++        weights[lfm + "layers.1.operator_norm.weight"] = MLXArray.ones([4])
++        weights[lfm + "layers.1.self_attn.v_proj.weight"] = eye(4)
++        weights[lfm + "layers.1.self_attn.out_proj.weight"] = eye(4)
++        let projector = "model.audio_projector."
++        weights[projector + "layer_norm.weight"] = MLXArray.ones([4])
++        weights[projector + "linear_1.weight"] = eye(4)
++        weights[projector + "linear_2.weight"] = eye(4)
++        return weights
++    }
++
++    private func convolutionReference(_ first: Float, _ second: Float) -> [Double] {
++        func stagedSilu(_ value: Double) -> Double {
++            var next = value
++            for _ in 0 ..< 3 { next = next / (1 + exp(-next)) }
++            return next
++        }
++        // Read the center tap of the three stride-two convolutions and flatten channel first.
++        let a = Double(first)
++        let b = Double(second)
++        return [
++            stagedSilu(a + 0.1), stagedSilu(-0.5 * b - 0.2),
++            stagedSilu(-0.5 * a - 0.2), stagedSilu(b + 0.1),
++        ]
++    }
++
++    private func rmsNorm(_ vector: [Double]) -> [Double] {
++        let rms = sqrt(vector.reduce(0) { $0 + $1 * $1 } / 4 + 1e-5)
++        return vector.map { $0 / rms }
++    }
++
++    private func projectorReference(_ vector: [Double], previous: [Double]?) -> [Float] {
++        // With zero query and key weights, attention averages the values visible in its window.
++        let current = rmsNorm(vector)
++        let attended = previous.map { zip(rmsNorm($0), current).map { ($0 + $1) / 2 } } ?? current
++        let normalized = rmsNorm(zip(vector, attended).map(+))
++        let mean = normalized.reduce(0, +) / 4
++        let deviation = sqrt(normalized.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / 4 + 1e-5)
++        return normalized.map {
++            let value = ($0 - mean) / deviation
++            return Float(0.5 * value * (1 + erf(value / sqrt(2))))
++        }
++    }
++
++    func testPublishedAudioTensorsMatchScalarProjectionAndReplaceOnlyStatePlaceholders() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let model = try LFM3OmniAudioInput(configuration: configuration)
++            let weights = checkpoint(model)
++            try model.loadCheckpointTensors(weights)
++            let frames = 17
++            let samples = (0 ..< 16 * frames).map { Float($0 % 31) / 17 - 0.5 }
++            let features = MLXArray(samples, [16, frames])
++            let tokens = [1, 7, 7, 7, 3, 4]
++            let groups = [-1, -1, -1, -1, 0, 0]
++            let values = (0 ..< 24).map { Float($0) / 16 }
++            let embeddings = MLXArray(values, [1, 6, 4])
++            let output = try model.inserting(
++                features, into: embeddings, tokens: tokens, groups: groups, budget: 2)
++            XCTAssertEqual(output.shape, embeddings.shape)
++
++            var expected = values
++            let vectors = [0, 8, 16].map {
++                convolutionReference(samples[$0], samples[8 * frames + $0])
++            }
++            for offset in vectors.indices {
++                let start = (offset + 1) * 4
++                let previous = offset == 0 ? nil : vectors[offset - 1]
++                expected.replaceSubrange(
++                    start ..< start + 4,
++                    with: projectorReference(vectors[offset], previous: previous))
++            }
++            for (actual, target) in zip(output.asArray(Float.self), expected) {
++                XCTAssertEqual(actual, target, accuracy: 2e-5)
++            }
++            XCTAssertEqual(embeddings.asArray(Float.self), values)
++
++            XCTAssertThrowsError(
++                try model.inserting(
++                    features, into: embeddings, tokens: tokens, groups: [-1, -1, -1, 0, 0, 0],
++                    budget: 2))
++            XCTAssertThrowsError(
++                try model.inserting(
++                    features, into: embeddings, tokens: [1, 7, 7, 2, 3, 4], groups: groups,
++                    budget: 2))
++            var incompatible = weights
++            incompatible["model.audio_encoder.downsample.lin_out.weight"] = MLXArray.zeros([
++                4, 3, 1,
++            ])
++            XCTAssertThrowsError(try model.loadCheckpointTensors(incompatible))
++        }
++    }
++}

@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "32efb1ec1aef5667fe43d0864d9226f17d0edc15",
+        "expected_tree": "017affe2081f02912677c6c0a1ca4afe93f10436",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "17068eb7740a6fd100e689c9558706c410818df6",
+      "expected_tree": "a6afb76df001f4e0e08e0ce463d1698090c9842f",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -870,6 +870,26 @@
           "path": "mlx-swift-lm/0159-explicit-native-flash-next-dflash2.patch",
           "sha256": "dfd3d39375309e296db605f58bbaa5d0901b5c01d05c521eb17b315c4f69ab59",
           "expected_tree": "17068eb7740a6fd100e689c9558706c410818df6"
+        },
+        {
+          "path": "mlx-swift-lm/0160-lfm3-omni-offline-audio-input.patch",
+          "sha256": "3cbce01b06414e64d08861dc07f94ceac68b1fdf36d80b4d659eab510b645370",
+          "expected_tree": "4d2f06a1a5846edc94515c5b40fd1a29961c7518"
+        },
+        {
+          "path": "mlx-swift-lm/0161-lfm3-omni-waveform-processor.patch",
+          "sha256": "924af8ef47ee2f0974e06799edc53a3a02d6aef36e620f5b63943c0eea67b0f8",
+          "expected_tree": "078eb88e72728204d71c6f4b0449034bd275b2ee"
+        },
+        {
+          "path": "mlx-swift-lm/0162-lfm3-omni-local-decision-factory.patch",
+          "sha256": "a347947a0e5972d1bb3874d840b6b1afd99d00b99d326958fe6a87edf9f89546",
+          "expected_tree": "49af272b6ec9779431da20671353f5db5131b1d6"
+        },
+        {
+          "path": "mlx-swift-lm/0163-admit-local-d1-lfm3-audio.patch",
+          "sha256": "d32d8b12f1b7cd48bb0365984f1f884ab60e9e40a3d4d94b7638e7b764ef6825",
+          "expected_tree": "a6afb76df001f4e0e08e0ce463d1698090c9842f"
         }
       ],
       "profiles": []
@@ -884,12 +904,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "c990de23e8c0cea636465dbc430c85c9260ec5c5",
+        "expected_tree": "5ff0c818292f9c6321f3870c51dd1115a9a2a7f1",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "426dbc01cec4ac2c629c5f788e8ca69e42ae1634",
+      "expected_tree": "373ad1568bd5b1e905f780cade4d8e1a455e607a",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1585,6 +1605,31 @@
           "path": "SwiftLM/0139-qwen38-explicit-native-reference.patch",
           "sha256": "76c19d0b1ea29a5c751f024526a2c8ba7b2bace97fc0b5e4ca2c72546b28edc3",
           "expected_tree": "426dbc01cec4ac2c629c5f788e8ca69e42ae1634"
+        },
+        {
+          "path": "SwiftLM/0140-test-lfm3-omni-system-one-audio.patch",
+          "sha256": "1f5f926280ffeb056b88dc34258e6aa216441db14cf135e909e07f97634723bd",
+          "expected_tree": "1a9ad89e7cd0256a4e003d70fb456977dd364152"
+        },
+        {
+          "path": "SwiftLM/0141-test-lfm3-omni-mixed-422.patch",
+          "sha256": "0851a751672f896fc3af648aed7423c544ecb87701516cb2da64e78c787d8033",
+          "expected_tree": "c4cf276df8a3ae01783effc37010beca2cc3e7fd"
+        },
+        {
+          "path": "SwiftLM/0142-start-local-lfm3-omni-system-one.patch",
+          "sha256": "6c0640b043bb409fd709a67f91a279128a946e80805d7076d694f0affcf9c0d9",
+          "expected_tree": "e59ee6d42b8367ef1ac118cb318ffb59be9abdd8"
+        },
+        {
+          "path": "SwiftLM/0143-export-lfm3-omni-broker-fixture.patch",
+          "sha256": "0a6ef4005d478840f3ad49e35540b8ed1d45c33ea4208a0c80756e5cc49e2d3c",
+          "expected_tree": "6b139128d82d2632162e9dcf66e4cf0915b0df0d"
+        },
+        {
+          "path": "SwiftLM/0144-export-lfm3-omni-public-decisions-inputs.patch",
+          "sha256": "adcbeccdc6c76482b556dadc888ba5ca139f14ce6bcef3435b57339a8cd2b81f",
+          "expected_tree": "373ad1568bd5b1e905f780cade4d8e1a455e607a"
         }
       ],
       "profiles": []

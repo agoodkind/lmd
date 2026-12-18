@@ -1,0 +1,47 @@
+diff --git a/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
+index 9293f34..c736b5a 100644
+--- a/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
++++ b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
+@@ -241,6 +241,17 @@ final class D1OmniLFM3RouteTests: XCTestCase {
+             let request = Data((body + "}").utf8)
+             let image = try D3MediaFixture.png(false)
+             let mixed = Data((body + #","images":["\#(image)"]}"#).utf8)
++            let decisions = """
++                {"model":"\(modelID)","questions":[{"name":"sound","type":"predicate","instructions":"Sound?"}],
++                 "input":[{"role":"user","content":[{"type":"input_text","text":"ticket"},
++                   {"type":"input_audio","input_audio":{"data":"\(wave.base64EncodedString())","format":"wav"}}
++                """
++            let decisionsAudio = Data((decisions + "]}]}").utf8)
++            let imagePart = #",{"type":"input_image","image_url":"\#(image)"}"#
++            let decisionsMixed = Data((decisions + imagePart + "]}]}").utf8)
++            for fixture in [decisionsAudio, decisionsMixed] {
++                _ = try JSONDecoder().decode(JSONValue.self, from: fixture)
++            }
+             let span = "<|vision_start|><|audio|><|audio|><|vision_end|>"
+             let prompt = "<|im_start|>user\n" + span + "ticket\n\n\nQUESTION:\n"
+                 + "Sound?\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+@@ -255,17 +266,23 @@ final class D1OmniLFM3RouteTests: XCTestCase {
+
+             struct Expected: Encodable {
+                 let probability: Double
++                let decisionsProbability: Double
+                 let inputTokens: Int
+                 let outputTokens = 0
+                 let mixedStatus = 422
+                 let mixedLocation = ["body", "audio"]
+                 let mixedMessage = "Send images or audio in a single D1 request."
++                let decisionsMixedStatus = 400
++                let decisionsMixedMessage = "Use either images or audio in a decision request."
+             }
+             let encoder = JSONEncoder()
+             encoder.keyEncodingStrategy = .convertToSnakeCase
+-            let reference = try encoder.encode(Expected(probability: expected, inputTokens: count))
++            let rounded = (expected * 10_000).rounded(.toNearestOrEven) / 10_000
++            let reference = try encoder.encode(Expected(
++                probability: expected, decisionsProbability: rounded, inputTokens: count))
+             for (name, data) in [
+                 ("systemone.json", request), ("systemone-mixed.json", mixed),
++                ("decisions.json", decisionsAudio), ("decisions-mixed.json", decisionsMixed),
+                 ("expected.json", reference), ("input-24khz.wav", wave),
+             ] {
+                 try data.write(to: root.appendingPathComponent(name), options: .withoutOverwriting)

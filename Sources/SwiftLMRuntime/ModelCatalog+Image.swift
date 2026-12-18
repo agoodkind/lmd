@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXDecisions
 import MLXLMCommon
 import MLXVLM
 import SwiftLMCore
@@ -17,6 +18,53 @@ private let log = AppLogger.logger(category: "ImageCapabilities")
 // MARK: - ModelCatalog
 
 extension ModelCatalog {
+  static func checkpointMediaCapabilities(
+    family: String?, encodeModel: () throws -> Data, modelDir: String, fileManager: FileManager
+  ) -> ModelCapabilities? {
+    if family == "lfm3_omni" {
+      do {
+        let directory = URL(fileURLWithPath: modelDir, isDirectory: true)
+        let model = try inspectD1OmniAudio(
+          configuration: encodeModel(), directory: directory, files: fileManager)
+        guard model != nil else { return nil }
+        return ModelCapabilities(audio: true)
+      } catch {
+        log.debug("catalog.invalid_d1_omni_metadata path=\(modelDir, privacy: .public)")
+        return .textOnly
+      }
+    }
+    guard let family, imageFamilies.contains(family) else { return nil }
+    do {
+      return try imageCapabilities(
+        family: family, model: encodeModel(), modelDir: modelDir, fileManager: fileManager)
+    } catch {
+      log.debug("catalog.invalid_image_metadata path=\(modelDir, privacy: .public)")
+      return .textOnly
+    }
+  }
+
+  static func inspectD1OmniAudio(
+    configuration: Data, directory: URL, files: FileManager = .default
+  ) throws -> D1OmniAudioAdmission? {
+    guard
+      let model = try D1OmniAudioAdmission.inspect(
+        configuration: configuration, directory: directory)
+    else { return nil }
+    guard try hasSafetensors(in: directory.path),
+      try imageMarkersMatch(
+        ["<|audio|>": model.audioTokenID],
+        directory: directory,
+        files: files,
+        requireAll: true,
+        boundaries: ["<|vision_start|>", "<|vision_end|>"],
+        vocabulary: model.text.vocabularySize)
+    else {
+      throw ChatMemoryEstimate.EstimationError.invalid(
+        "Provide local LFM3-Omni weights and matching audio span markers.")
+    }
+    return model
+  }
+
   private struct D1OmniCatalogSettings: Decodable {
     let visionConfig: Vision?
     let audioConfig: JSONValue?
