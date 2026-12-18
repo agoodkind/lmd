@@ -1,0 +1,193 @@
+diff --git a/Libraries/MLXLLM/Models/MiMoV2Flash.swift b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+--- a/Libraries/MLXLLM/Models/MiMoV2Flash.swift
++++ b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+@@ -438,7 +438,7 @@
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+         guard configuration.isConvertedV2 else {
+             var result = checkpoint
+-            result.weights = sanitize(weights: checkpoint.weights)
++            result.weights = try sanitize(weights: checkpoint.weights)
+             return result
+         }
+
+@@ -448,7 +448,7 @@
+         return checkpoint
+     }
+
+-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
++    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+         func dequant(weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
+             let dtype = weight.dtype
+             let bs = 128
+@@ -479,28 +479,55 @@
+
+         var sanitizedWeights = newWeights.isEmpty ? weights : newWeights
+
+-        for layerIndex in 0 ..< configuration.hiddenLayers {
+-            let prefix = "model.layers.\(layerIndex)"
+-            for (_, projName) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
+-                for key in ["weight", "scales", "biases"] {
+-                    let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
+-                    if sanitizedWeights[firstKey] != nil {
+-                        let toJoin = (0 ..< (configuration.nRoutedExperts ?? 1)).map {
+-                            sanitizedWeights.removeValue(
+-                                forKey: "\(prefix).mlp.experts.\($0).\(projName).\(key)")!
+-                        }
+-                        sanitizedWeights["\(prefix).mlp.switch_mlp.\(projName).\(key)"] =
+-                            MLX.stacked(toJoin)
+-                    }
+-                }
+-            }
+-        }
++        try mergeSplitExperts(&sanitizedWeights)
+
+         return sanitizedWeights.filter { key, _ in
+             !key.hasPrefix("model.mtp")
+         }
+     }
+
++    private func mergeSplitExperts(_ weights: inout [String: MLXArray]) throws {
++        for index in 0 ..< configuration.hiddenLayers {
++            let prefix = "model.layers.\(index).mlp."
++            let source = prefix + "experts."
++            let keys = weights.keys.filter { $0.hasPrefix(source) }
++            guard !keys.isEmpty else { continue }
++            guard let expertCount = configuration.nRoutedExperts, expertCount > 0 else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Missing MiMo V2 Flash expert count for layer \(index).")
++            }
++
++            for projection in ["gate_proj", "down_proj", "up_proj"] {
++                for field in ["weight", "scales", "biases"] {
++                    let suffix = ".\(projection).\(field)"
++                    let split = keys.filter { $0.hasSuffix(suffix) }
++                    guard !split.isEmpty else { continue }
++                    let destination = prefix + "switch_mlp" + suffix
++                    guard weights[destination] == nil, split.count <= expertCount else {
++                        throw ModelFactoryError.invalidConfiguration(
++                            "Conflicting MiMo V2 Flash expert tensors for \(destination).")
++                    }
++                    let names = (0 ..< expertCount).map { "\(source)\($0)\(suffix)" }
++                    let tensors = try names.map { name in
++                        guard let tensor = weights[name] else {
++                            throw ModelFactoryError.invalidConfiguration(
++                                "Missing MiMo V2 Flash expert tensor \(name).")
++                        }
++                        return tensor
++                    }
++                    guard let first = tensors.first, first.ndim == 2,
++                        tensors.allSatisfy({ $0.shape == first.shape && $0.dtype == first.dtype })
++                    else {
++                        throw ModelFactoryError.invalidConfiguration(
++                            "Incompatible MiMo V2 Flash expert shapes or types for \(destination).")
++                    }
++                    for name in names { weights.removeValue(forKey: name) }
++                    weights[destination] = MLX.stacked(tensors)
++                }
++            }
++        }
++    }
++
+     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+         try model.layers.map { layer in
+             try makeHybridAttentionKVCache(
+diff --git a/Tests/MLXLMTests/MiMoV2Tests.swift b/Tests/MLXLMTests/MiMoV2Tests.swift
+--- a/Tests/MLXLMTests/MiMoV2Tests.swift
++++ b/Tests/MLXLMTests/MiMoV2Tests.swift
+@@ -245,7 +245,8 @@
+         let firstLayerPrefix = "model.layers.0."
+         let firstExpertPrefix = "model.layers.1."
+         let first = weights.filter {
+-            $0.key.hasPrefix(firstLayerPrefix) || $0.key.hasPrefix(firstExpertPrefix)
++            ($0.key.hasPrefix(firstLayerPrefix) || $0.key.hasPrefix(firstExpertPrefix))
++                && !$0.key.contains(".experts.1.")
+         }
+         let second = weights.filter { first[$0.key] == nil }
+         var weightMap: [String: String] = [:]
+@@ -308,8 +309,86 @@
+         let resident = try await generateTokens(streamExperts: false)
+         let streamed = try await generateTokens(streamExperts: true)
+         XCTAssertEqual(streamed, resident)
++    }
++
++    private func nativeWeights() async throws -> (
++        config: Data, stacked: [String: MLXArray], split: [String: MLXArray]
++    ) {
++        var fields = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any])
++        fields["model_type"] = "mimo_v2_flash"
++        fields.removeValue(forKey: "quantization")
++        let data = try JSONSerialization.data(withJSONObject: fields)
++        let model = try await withRandomState(MLXRandom.RandomState(seed: 24)) {
++            try await makeModel(String(decoding: data, as: UTF8.self))
++        }
++        let stacked = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        var split = stacked
++        let mlp = "model.layers.1.mlp."
++        for projection in ["gate_proj", "up_proj", "down_proj"] {
++            let tensor = try XCTUnwrap(
++                split.removeValue(forKey: mlp + "switch_mlp.\(projection).weight"))
++            XCTAssertEqual(tensor.dim(0), 2)
++            for expert in 0 ..< tensor.dim(0) {
++                split[mlp + "experts.\(expert).\(projection).weight"] = contiguous(tensor[expert])
++            }
++        }
++        return (data, stacked, split)
+     }
+
++    private func loadNativeFixture(_ config: Data, weights: [String: MLXArray]) async throws
++        -> ModelContext
++    {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try config.write(to: directory.appendingPathComponent("config.json"))
++        try writeIndexedWeights(weights, to: directory)
++        try writeChatTokenizer(to: directory)
++        return try await LLMModelFactory.shared.load(
++            from: directory, using: #huggingFaceTokenizerLoader())
++    }
++
++    func testNativeFlashSplitExpertsAcrossShardsMatchStackedDecode() async throws {
++        let fixture = try await nativeWeights()
++        func generate(_ weights: [String: MLXArray]) async throws -> [Int] {
++            let context = try await loadNativeFixture(fixture.config, weights: weights)
++            let model = try XCTUnwrap(context.model as? MiMoV2FlashModel)
++            let input = try await context.processor.prepare(input: UserInput(prompt: "ababab"))
++            XCTAssertEqual(input.text.tokens.asArray(Int.self), [2, 3, 2, 3, 2, 3])
++            let parameters = GenerateParameters(
++                maxTokens: 6, temperature: 0, prefill: .init(stepSize: 3))
++            var iterator = try TokenIterator(input: input, model: model, parameters: parameters)
++            var output: [Int] = []
++            while let token = iterator.next() { output.append(token) }
++            XCTAssertEqual(output.count, 6)
++            XCTAssertGreaterThan(iterator.evictedTokenCount, 0)
++            return output
++        }
++        let stacked = try await generate(fixture.stacked)
++        let split = try await generate(fixture.split)
++        XCTAssertEqual(split, stacked)
++    }
++
++    func testNativeFlashFactoryRejectsMissingAndIncompatibleSplitExpertTensors() async throws {
++        let fixture = try await nativeWeights()
++        let name = "model.layers.1.mlp.experts.1.up_proj.weight"
++
++        func reject(_ tensor: MLXArray?, message: String) async throws {
++            var weights = fixture.split
++            weights[name] = tensor
++            do {
++                _ = try await loadNativeFixture(fixture.config, weights: weights)
++                XCTFail("Loaded an invalid MiMo V2 Flash split projection.")
++            } catch ModelFactoryError.invalidConfiguration(let detail) {
++                XCTAssertTrue(detail.contains(message), detail)
++            }
++        }
++        try await reject(nil, message: name)
++        try await reject(MLXArray.zeros([2, 3]), message: "switch_mlp.up_proj.weight")
++    }
++
+     private func load(_ url: URL, streaming: Bool) async throws -> MiMoV2FlashModel {
+         var settings = ModelConfiguration(directory: url)
+         settings.streamExperts = streaming

@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "a0f7827dcbe146e2cd800c1d4265994cc46935aa",
+        "expected_tree": "3ea048832bd0a5808fdd3759917245242218fc53",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "c16a6bbd1daa51767379236dd21decf00ce36967",
+      "expected_tree": "21bbb4627d2969728ce114328255737b84829bb5",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -930,6 +930,11 @@
           "path": "mlx-swift-lm/0171-d1-lfm3-audio-admission.patch",
           "sha256": "d32d8b12f1b7cd48bb0365984f1f884ab60e9e40a3d4d94b7638e7b764ef6825",
           "expected_tree": "c16a6bbd1daa51767379236dd21decf00ce36967"
+        },
+        {
+          "path": "mlx-swift-lm/0172-validate-native-mimo-split-experts.patch",
+          "sha256": "551f5eb93feac2d774fc021776e49905615406ff1a62405dcccbeb5f59db816b",
+          "expected_tree": "21bbb4627d2969728ce114328255737b84829bb5"
         }
       ],
       "profiles": []
