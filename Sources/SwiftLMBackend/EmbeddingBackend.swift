@@ -9,17 +9,21 @@
 import Foundation
 import SwiftLMCore
 
-/// One embedding forward pass: the pooled vectors and the real input token
+/// One embedding forward pass: the vectors or token matrices and the real input token
 /// count the backend tokenized for this batch. Over-length inputs are rejected
 /// rather than truncated, so this count is exactly what the model embedded; it
 /// matches the `lmd_embed_batch_tokens_real` metric and feeds the OpenAI
 /// `usage` fields.
 public struct EmbeddingForwardResult: Sendable {
-  public let rows: [[Float]]
+  public let output: EmbeddingOutput
   public let realTokens: Int
 
   public init(rows: [[Float]], realTokens: Int) {
-    self.rows = rows
+    self.init(output: .vectors(rows), realTokens: realTokens)
+  }
+
+  public init(output: EmbeddingOutput, realTokens: Int) {
+    self.output = output
     self.realTokens = realTokens
   }
 }
@@ -51,10 +55,7 @@ public protocol EmbeddingBackendProtocol: AnyObject, Sendable {
   var sizeBytes: Int64 { get }
   func launch() async throws
   func shutdown()
-  /// Run a forward pass for one batch of input strings, returning the pooled
-  /// vectors (L2 normalized when the pooler does so) and the real token count
-  /// the backend tokenized. The count is a byproduct of the pass, so callers get
-  /// honest usage without tokenizing a second time.
+  /// Embed a batch of input strings and report the token count from the same pass.
   func embed(inputs: [String]) async throws -> EmbeddingForwardResult
   /// Total token estimate for a request, used only for priority-lane classification.
   func countTokens(inputs: [String]) -> Int

@@ -134,7 +134,8 @@ if args.kind == .embedding {
   }
   embeddingHost = EmbeddingHost(
     modelPath: args.modelPath,
-    tuning: args.embeddingRuntimeTuning()
+    tuning: args.embeddingRuntimeTuning(),
+    admittedContextLength: args.contextLength
   )
 } else {
   embeddingHost = nil

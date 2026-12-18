@@ -14,16 +14,11 @@ private let log = AppLogger.logger(category: "EmbeddingResponse")
 
 extension EmbeddingServerResult {
   public func responseData(modelID: String, request: OpenAIEmbeddingRequest) throws -> Data {
-    guard vectors.count == request.items.count, let width = vectors.first?.count, width > 0,
-      vectors.allSatisfy({ $0.count == width && $0.allSatisfy(\.isFinite) })
-    else {
-      log.error("embedding.invalid_vectors")
-      throw ModelServerEmbeddingError.hostFailed(message: "Invalid embedding output.")
-    }
-    let rows = vectors.enumerated().map { index, vector in
+    guard output.count == request.items.count else { throw Self.invalidOutput() }
+    let rows = try values(dimensions: request.dimensions).enumerated().map { index, values in
       EmbeddingRow(
         index: index,
-        values: Self.reduced(vector, dimensions: request.dimensions),
+        values: values,
         format: request.format)
     }
     let result = EmbeddingResponse(
@@ -33,6 +28,30 @@ extension EmbeddingServerResult {
     let encoder = JSONEncoder()
     encoder.keyEncodingStrategy = .convertToSnakeCase
     return try encoder.encode(result)
+  }
+
+  private func values(dimensions: Int?) throws -> [EmbeddingRow.Values] {
+    switch output {
+    case .vectors(let vectors):
+      guard let width = vectors.first?.count, width > 0,
+        vectors.allSatisfy({ $0.count == width && $0.allSatisfy(\.isFinite) })
+      else { throw Self.invalidOutput() }
+      return vectors.map { .vector(Self.reduced($0, dimensions: dimensions)) }
+    case .matrices(let matrices):
+      guard let width = matrices.first?.first?.count, width > 0 else {
+        throw Self.invalidOutput()
+      }
+      return try matrices.map { matrix in
+        guard !matrix.isEmpty, matrix.allSatisfy({ $0.count == width && $0.allSatisfy(\.isFinite) })
+        else { throw Self.invalidOutput() }
+        return .matrix(matrix.map { Self.reduced($0, dimensions: dimensions) })
+      }
+    }
+  }
+
+  private static func invalidOutput() -> ModelServerEmbeddingError {
+    log.error("embedding.invalid_output")
+    return .hostFailed(message: "Invalid embedding output.")
   }
 
   private static func reduced(_ vector: [Float], dimensions: Int?) -> [Float] {
@@ -61,26 +80,38 @@ private struct EmbeddingResponse: Encodable {
 // MARK: - EmbeddingRow
 
 private struct EmbeddingRow: Encodable {
+  enum Values {
+    case vector([Float])
+    case matrix([[Float]])
+  }
+
   let index: Int
-  let values: [Float]
+  let values: Values
   let format: OpenAIEmbeddingRequest.Format
 
   private enum Key: String, CodingKey {
     case embedding
     case index
     case object
+    case shape
   }
 
   func encode(to encoder: Encoder) throws {
     var fields = encoder.container(keyedBy: Key.self)
     try fields.encode(index, forKey: .index)
     try fields.encode("embedding", forKey: .object)
-    switch format {
-    case .float:
-      try fields.encode(values, forKey: .embedding)
-    case .base64:
-      let bytes = values.map(\.bitPattern.littleEndian).withUnsafeBytes { Data($0) }
+    switch (values, format) {
+    case (.vector(let vector), .float):
+      try fields.encode(vector, forKey: .embedding)
+    case (.vector(let vector), .base64):
+      let bytes = vector.map(\.bitPattern.littleEndian).withUnsafeBytes { Data($0) }
       try fields.encode(bytes.base64EncodedString(), forKey: .embedding)
+    case (.matrix(let matrix), .float):
+      try fields.encode(matrix, forKey: .embedding)
+    case (.matrix(let matrix), .base64):
+      let blob = try MatrixBlob.encode([matrix])
+      try fields.encode(blob.payload.base64EncodedString(), forKey: .embedding)
+      try fields.encode([matrix.count, blob.dims], forKey: .shape)
     }
   }
 }

@@ -241,7 +241,7 @@ final class ModelServerRequestsTests: XCTestCase {
       requestID: UUID()
     )
 
-    expect(result.vectors) == expected
+    expect(result.output) == .vectors(expected)
     expect(result.promptTokens) == 7
     expect(server.lastRequest?.kind) == .embedding
     expect(server.lastRequest?.stream ?? true) == false
@@ -467,6 +467,8 @@ private func rekey(_ frame: BackendFrame, to requestID: UUID) -> BackendFrame {
     return .chunk(requestID: requestID, data: data)
   case .vectors(_, let dims, let payload):
     return .vectors(requestID: requestID, dims: dims, payload: payload)
+  case let .matrices(_, dims, rows, payload):
+    return .matrices(requestID: requestID, dims: dims, rows: rows, payload: payload)
   case .usage(_, let promptTokens, let completionTokens):
     return .usage(
       requestID: requestID,

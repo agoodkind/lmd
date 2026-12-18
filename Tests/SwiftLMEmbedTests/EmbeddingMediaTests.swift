@@ -61,7 +61,7 @@ final class EmbeddingMediaTests: XCTestCase {
     let request = try JSONDecoder().decode(OpenAIEmbeddingRequest.self, from: payload)
     let model = Encoder(supportedModalities: [.text, .image])
     let result = try await EmbeddingMedia.forward(request.items, model: model)
-    expect(result.rows) == [[3], [21], [18]]
+    expect(result.output) == .vectors([[3], [21], [18]])
     expect(result.realTokens) == 42
   }
 

@@ -17,6 +17,7 @@
 
 import AppLogger
 import Foundation
+import SwiftLMCore
 import SwiftLMRuntime
 import XPC
 
@@ -177,14 +178,24 @@ public final class BrokerClient: @unchecked Sendable {
   }
 
   public func embed(model: String, inputs: [String]) async throws -> [[Float]] {
+    guard case .vectors(let vectors) = try await embedOutput(model: model, inputs: inputs) else {
+      throw BrokerClientError.unexpectedResponse(
+        message: "This model returns matrices. Use embedOutput to read its embeddings.")
+    }
+    return vectors
+  }
+
+  public func embedOutput(model: String, inputs: [String]) async throws -> EmbeddingOutput {
     let reply = try await sendForReply(.embed(model: model, inputs: inputs))
     switch reply {
     case .embeddings(let vectors):
-      return vectors
+      return .vectors(vectors)
+    case .embeddingMatrices(let matrices):
+      return .matrices(matrices)
     case .error(let err):
       throw err
     default:
-      throw BrokerClientError.unexpectedResponse(message: "expected .embeddings, got \(reply)")
+      throw BrokerClientError.unexpectedResponse(message: "Expected embedding output.")
     }
   }
 

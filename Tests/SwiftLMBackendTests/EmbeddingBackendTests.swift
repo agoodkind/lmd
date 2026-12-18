@@ -37,7 +37,7 @@ final class EmbeddingBackendTests: XCTestCase {
   func testEmbeddingForwardResultCarriesRealTokens() {
     let result = EmbeddingForwardResult(rows: [[1, 2, 3]], realTokens: 7)
 
-    expect(result.rows) == [[1, 2, 3]]
+    expect(result.output) == .vectors([[1, 2, 3]])
     expect(result.realTokens) == 7
   }
 }

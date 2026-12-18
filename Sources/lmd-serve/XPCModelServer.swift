@@ -131,6 +131,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
         rssBytes: rss, gpuActiveBytes: active, gpuCacheBytes: cache, allocator: allocator)
       lock.unlock()
     case .responseStarted(let id, _, _), .chunk(let id, _), .vectors(let id, _, _),
+      .matrices(let id, _, _, _),
       .usage(let id, _, _):
       lock.lock()
       let cont = streams[id]

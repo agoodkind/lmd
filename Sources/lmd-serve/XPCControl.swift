@@ -351,35 +351,38 @@ extension SessionHandler {
     )
 
     do {
-      // The XPC/CLI path returns only vectors; the usage count is unused here.
-      let vectors = try await embedWithModelServer(
+      let output = try await embedWithModelServer(
         server: server,
         inputs: inputs,
         requestID: requestID
-      ).vectors
+      ).output
       await state.router.embeddingRequestDone(modelID: descriptor.id)
+      let vectorCount = output.vectorCount
       BackendTrace.notice(
         phase: TracePhase.Broker.requestDoneAck.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
+        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
       )
       log.notice(
-        "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=xpc model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectors.count, privacy: .public)"
+        "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=xpc model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectorCount, privacy: .public)"
       )
       BackendTrace.notice(
         phase: TracePhase.Broker.requestCompleted.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
+        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
       )
       BackendTrace.notice(
         phase: TracePhase.Broker.requestResponseSent.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
+        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
       )
-      return .embeddings(vectors)
+      switch output {
+      case .vectors(let vectors): return .embeddings(vectors)
+      case .matrices(let matrices): return .embeddingMatrices(matrices)
+      }
     } catch {
       await state.router.embeddingRequestDone(modelID: descriptor.id)
       log.error(

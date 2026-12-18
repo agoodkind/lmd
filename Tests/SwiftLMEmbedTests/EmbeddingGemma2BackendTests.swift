@@ -78,8 +78,12 @@ final class EmbeddingGemma2BackendTests: XCTestCase {
         padding: 0,
         trace: TraceContext(modelID: "gemma", modelKind: .embedding))
       expect(result.realTokens) == 12
-      expect(result.rows.count) == ids.count
-      for (tokens, row) in zip(ids, result.rows) {
+      guard case .vectors(let rows) = result.output else {
+        fail("Expected pooled EmbeddingGemma vectors.")
+        return
+      }
+      expect(rows.count) == ids.count
+      for (tokens, row) in zip(ids, rows) {
         let expected = model.embed(
           inputIds: MLXArray(tokens).reshaped(1, tokens.count), attentionMask: nil)
         expect(row.count) == 12

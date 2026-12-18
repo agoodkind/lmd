@@ -38,6 +38,7 @@ extension ModelCatalog {
 
 private struct EmbeddingMetadata: Decodable {
   let modelType: String
+  let vlmConfig: VLM?
   let visionConfig: EncoderSettings?
   let imageTokenId: Int?
   let boiTokenId: Int?
@@ -51,12 +52,16 @@ private struct EmbeddingMetadata: Decodable {
   var processorFile: String? {
     switch modelType {
     case "embedding_gemma2": "processor_config.json"
-    case "qwen3_vl": "preprocessor_config.json"
+    case "colqwen2_5", "qwen3_vl": "preprocessor_config.json"
     default: nil
     }
   }
 
   func capabilities(processor: EmbeddingProcessor) -> ModelCapabilities {
+    if modelType == "colqwen2_5" {
+      return ModelCapabilities(
+        vision: vlmConfig?.visionConfig != nil && vlmConfig?.imageTokenId != nil)
+    }
     let images = visionConfig != nil && imageTokenId != nil
     if modelType == "qwen3_vl" { return ModelCapabilities(vision: images) }
     let vision = images && boiTokenId != nil && eoiTokenId != nil
@@ -64,6 +69,11 @@ private struct EmbeddingMetadata: Decodable {
       audioConfig != nil && processor.featureExtractor != nil
       && audioTokenId != nil && boaTokenId != nil && (eoaTokenId != nil || eoaTokenIndex != nil)
     return ModelCapabilities(vision: vision, audio: audio)
+  }
+
+  struct VLM: Decodable {
+    let visionConfig: EncoderSettings?
+    let imageTokenId: Int?
   }
 }
 

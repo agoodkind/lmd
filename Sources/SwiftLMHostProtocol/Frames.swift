@@ -59,8 +59,7 @@ public struct BackendRequest: Codable, Sendable, Equatable {
   /// The exact OpenAI JSON body the external client sent, forwarded verbatim.
   public let openAIBody: Data
   public let stream: Bool
-  /// The upstream OpenAI endpoint path for chat requests. nil for embedding and
-  /// video requests, whose endpoint is implied by their kind.
+  /// The OpenAI endpoint path for chat and reranking requests.
   public let endpointPath: String?
   public let cacheAction: PromptCacheAction?
   public let clusterPrompts: [[Int32]]?
@@ -101,11 +100,13 @@ public enum BackendFrame: Codable, Sendable, Equatable {
   case failed(requestID: UUID, message: String)
   /// The broker identifies each new host session by the token it wrote to the child’s stdin.
   case hello(spawnToken: String)
+  /// Row-major Float32 matrices with a shared width and one row count per item.
+  case matrices(requestID: UUID, dims: Int, rows: [Int], payload: Data)
   /// A SwiftLMMetrics JSON snapshot pushed on a fixed interval.
   case metricsSnapshot(Data)
   /// The model is resident and the host is ready to serve requests.
   case ready
-  /// HTTP response metadata for a chat request before body chunks follow.
+  /// HTTP response metadata before body chunks follow.
   case responseStarted(requestID: UUID, statusCode: Int, contentType: String)
   /// Live memory footprint of this host process.
   case stats(
