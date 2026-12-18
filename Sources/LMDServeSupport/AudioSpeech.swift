@@ -24,6 +24,7 @@ public struct AudioSpeech: Sendable {
 
   private static let inputLimit = 4_096
   private static let speeds: ClosedRange<Float> = 0.25...2
+  public let modelID: String
   public let input: String
   public let voice: String
   public let speed: Float
@@ -43,12 +44,12 @@ public struct AudioSpeech: Sendable {
     }
   }
 
-  public init(body: Data) throws {
+  public init(body: Data, acceptsLocalModels: Bool = false) throws {
     guard body.count <= Self.bodyLimit else {
       throw Failure.tooLarge("Limit the JSON request to 64 KiB.")
     }
     let fields = try Self.decode(body)
-    guard fields.model == Self.model else {
+    guard fields.model == Self.model || (acceptsLocalModels && !fields.model.isEmpty) else {
       throw Failure.invalid("Set model to \(Self.model).")
     }
     guard !fields.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -64,6 +65,7 @@ public struct AudioSpeech: Sendable {
       throw Failure.invalid("Set speed between 0.25 and 2.")
     }
     speed = multiplier
+    modelID = fields.model
     input = fields.input
     voice = fields.voice
   }

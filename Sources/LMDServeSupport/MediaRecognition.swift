@@ -18,6 +18,7 @@ public enum MediaRecognition {
     case documents(InlinePDF.Input)
     case images([Data])
     case recording(AudioTranscription.Input)
+    case synthesis(KokoroCheckpoint.Request)
   }
 
   public enum Reply: Codable, Sendable {
@@ -25,6 +26,7 @@ public enum MediaRecognition {
     case pages([[InlinePDF.Page]])
     case rejected(Failure)
     case text(String)
+    case wave(Data)
   }
 
   public enum Failure: Error, Equatable, Codable {
@@ -35,7 +37,7 @@ public enum MediaRecognition {
 
   public static func decodeReply(_ data: Data) throws -> String {
     switch try PropertyListDecoder().decode(Reply.self, from: data) {
-    case .diarized, .pages:
+    case .diarized, .pages, .wave:
       throw Failure.unavailable("Expected a plain text recognition result.")
     case .text(let text):
       return text

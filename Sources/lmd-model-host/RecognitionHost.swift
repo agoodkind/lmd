@@ -44,6 +44,8 @@ private func processMedia() async throws {
       reply = .text(try await recognizeImageText(images))
     case .recording(let recording):
       reply = try await transcribeAudio(recording)
+    case .synthesis(let request):
+      reply = .wave(try await KokoroHost.render(request))
     }
   } catch let failure as MediaRecognition.Failure {
     log.error("recognition.rejected")

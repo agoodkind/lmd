@@ -16,7 +16,7 @@ private let log = AppLogger.logger(category: "TranscriptionRoutes")
 private let signposter = AppLogger.signposter(category: "Performance")
 
 func registerTranscriptionRoutes(on router: Router<BasicRequestContext>, state: BrokerState) {
-  registerSpeechRoutes(on: router)
+  registerSpeechRoutes(on: router, state: state)
   router.postWithDisconnectMonitor("/v1/audio/transcriptions") { request, _ in
     let interval = signposter.beginInterval("speech.transcribe", id: signposter.makeSignpostID())
     defer { signposter.endInterval("speech.transcribe", interval) }
