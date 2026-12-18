@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "705f49245bb5df61cff5b0d89b3af02b6f5e0169",
+        "expected_tree": "f9644393e05030d11dca0f36508053c73278eca5",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "452bcfdeecc8d37372103e807aa4b2a29e722d9f",
+      "expected_tree": "6009f91cd7d29dd718aa4033dee71752dbaf78dc",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1100,6 +1100,11 @@
           "path": "mlx-swift-lm/0205-export-inkling-broker-fixture.patch",
           "sha256": "4a3c0fdfc88b54694d536f465cb862d1b2619abd15ea42f79b2906d7c274d8ef",
           "expected_tree": "452bcfdeecc8d37372103e807aa4b2a29e722d9f"
+        },
+        {
+          "path": "mlx-swift-lm/0206-admit-inkling-dense-checkpoints.patch",
+          "sha256": "4f4b063a5490921730c9db966f68a95973ad0b5bde3bbc6406872367f36787da",
+          "expected_tree": "6009f91cd7d29dd718aa4033dee71752dbaf78dc"
         }
       ],
       "profiles": []
@@ -1114,12 +1119,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "01819d79b48b3b150a7b715125d115eb7c414e4a",
+        "expected_tree": "604c06657b05159b0af5912b70468c678e7caea9",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "934dc3251b516039c8eee9002985e54fa934a36b",
+      "expected_tree": "e13c37180113af33e10edcaddd0c866dc548b8c2",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1960,6 +1965,11 @@
           "path": "SwiftLM/0168-kimi-native-context.patch",
           "sha256": "c694cf185efc128059141ede64c934f840b23075c4ae4cf606e8a632c9a9b5af",
           "expected_tree": "934dc3251b516039c8eee9002985e54fa934a36b"
+        },
+        {
+          "path": "SwiftLM/0169-route-inkling-multimodal-chat.patch",
+          "sha256": "c4bad3e7996adc1d7c598588a35ae2948630583eeeeeb4c87427b72758deef9b",
+          "expected_tree": "e13c37180113af33e10edcaddd0c866dc548b8c2"
         }
       ],
       "profiles": []
