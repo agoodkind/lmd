@@ -25,7 +25,7 @@ public struct WhisperCheckpoint: Codable, Equatable, Sendable {
     let folder = URL(fileURLWithPath: model.path, isDirectory: true).resolvingSymlinksInPath()
     let config: WhisperConfig
     do {
-      try Self.checkPaths(folder, roots: roots)
+      try checkSpeechCheckpointPaths(folder, roots: roots)
       config = try WhisperModel.validateDirectory(folder)
     } catch is CancellationError {
       throw CancellationError()
@@ -44,25 +44,6 @@ public struct WhisperCheckpoint: Codable, Equatable, Sendable {
     directory = folder
     modelID = model.slug ?? model.id
     reservation = try Self.bytes(config: config, storage: model.sizeBytes, samples: samples)
-  }
-
-  // Hugging Face snapshot links can refer to sibling blobs under a configured model root.
-  private static func checkPaths(_ folder: URL, roots: [String]) throws {
-    let allowed = roots.map { root in
-      URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath().pathComponents
-    }
-    func verify(_ file: URL) throws {
-      let path = file.resolvingSymlinksInPath().pathComponents
-      guard allowed.contains(where: { path.count > $0.count && path.starts(with: $0) }) else {
-        throw Failure.invalid("Install the Whisper checkpoint under a configured model root.")
-      }
-    }
-    try verify(folder)
-    let files = try FileManager.default.contentsOfDirectory(
-      at: folder, includingPropertiesForKeys: nil)
-    for file in files where ["safetensors", "json"].contains(file.pathExtension.lowercased()) {
-      try verify(file)
-    }
   }
 
   static func bytes(config: WhisperConfig, storage: Int64, samples: Int) throws -> Int64 {
@@ -99,5 +80,26 @@ public struct WhisperCheckpoint: Codable, Equatable, Sendable {
       throw Failure.invalid("Check the Whisper weights and recording dimensions.")
     }
     return bytes
+  }
+}
+
+// Hugging Face snapshot links can refer to sibling blobs under a configured model root.
+func checkSpeechCheckpointPaths(_ folder: URL, roots: [String]) throws {
+  let allowed = roots.map { root in
+    URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath().pathComponents
+  }
+  func verify(_ file: URL) throws {
+    let path = file.resolvingSymlinksInPath().pathComponents
+    guard allowed.contains(where: { path.count > $0.count && path.starts(with: $0) }) else {
+      throw AudioTranscription.Failure.invalid(
+        "Install the transcription checkpoint under a configured model root.")
+    }
+  }
+  try verify(folder)
+  let files = try FileManager.default.contentsOfDirectory(
+    at: folder, includingPropertiesForKeys: nil)
+  for file in files
+  where ["safetensors", "json"].contains(file.pathExtension.lowercased()) {
+    try verify(file)
   }
 }

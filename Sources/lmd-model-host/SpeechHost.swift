@@ -11,9 +11,12 @@ import AppLogger
 import CoreMedia
 import Foundation
 import LMDServeSupport
+import MLX
+import MLXAudioSTT
 import Speech
 
 private let log = AppLogger.logger(category: "SpeechHost")
+private let signposter = AppLogger.signposter(category: "Performance")
 
 func transcribeAudio(
   _ input: AudioTranscription.Input,
@@ -31,6 +34,12 @@ func transcribeAudio(
     return try await WhisperUpload.transcribe(
       audio: audio, checkpoint: checkpoint, language: input.language, onSegment: onSegment)
   }
+  if let checkpoint = input.granite {
+    guard !input.diarize, onSegment == nil else {
+      throw AudioTranscription.Failure.invalid("Use buffered text or JSON for Granite TurboCTC.")
+    }
+    return try transcribeGranite(audio, checkpoint: checkpoint)
+  }
   guard #available(macOS 26, *), SpeechTranscriber.isAvailable else {
     throw AudioTranscription.Failure.unavailable(
       "On-device transcription requires macOS 26 or later and a supported device.")
@@ -42,6 +51,30 @@ func transcribeAudio(
   let timeline = input.diarize ? try SpeakerModels().analyze(recording.url) : nil
   return try await analyzeAudio(
     audio, with: transcriber, timeline: timeline, duration: duration, onSegment: onSegment)
+}
+
+private func transcribeGranite(
+  _ audio: AVAudioFile, checkpoint: GraniteCTCCheckpoint
+) throws -> MediaRecognition.Reply {
+  let interval = signposter.beginInterval("speech.granite", id: signposter.makeSignpostID())
+  defer { signposter.endInterval("speech.granite", interval) }
+  let samples = try WhisperUpload.waveform(audio, limit: checkpoint.samples)
+  do {
+    let model = try GraniteSpeech5CTCModel.fromModelDirectory(checkpoint.directory)
+    let transcript = try model.generate(audio: MLXArray(samples))
+    let outputCount = transcript.generationTokens
+    log.info("granite.completed output_count=\(outputCount, privacy: .public)")
+    return .text(transcript.text)
+  } catch is CancellationError {
+    throw CancellationError()
+  } catch GraniteSpeech5CTCError.invalidInput(let message) {
+    throw AudioTranscription.Failure.invalid(message)
+  } catch {
+    try Task.checkCancellation()
+    log.error("granite.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
+    throw AudioTranscription.Failure.unavailable(
+      "Check the local Granite TurboCTC weights and tokenizer.")
+  }
 }
 
 @available(macOS 26, *)

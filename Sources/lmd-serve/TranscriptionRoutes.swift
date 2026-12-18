@@ -24,14 +24,14 @@ func registerTranscriptionRoutes(on router: Router<BasicRequestContext>, state: 
       return try await TranscriptionStream.response { send in
         try await request.body.consumeWithCancellationOnInboundClose { stream in
           let body = try await collectAudioUpload(stream)
-          let upload = try AudioTranscription.parse(
+          let upload = try AudioTranscription.parseLocal(
             contentType: request.headers[.contentType], body: body
           ) { id, input in
             guard let model = state.resolve(id: id) else {
-              throw AudioTranscription.Failure.invalid("Select an installed Whisper model.")
+              throw AudioTranscription.Failure.invalid("Select an installed transcription model.")
             }
             let roots = state.catalog.withLock { $0.roots }
-            return try WhisperCheckpoint(model: model, roots: roots, input: input)
+            return try LocalTranscriptionCheckpoint(model: model, roots: roots, input: input)
           }
           return try await transcribe(upload, state: state, send: send)
         }
@@ -65,7 +65,7 @@ private func transcribe(
       try await invokeSpeechHost(input)
     }
   }
-  guard let checkpoint = upload.input.whisper else { return try await recognize() }
+  guard let checkpoint = upload.input.localReservation else { return try await recognize() }
   let id = UUID()
   guard state.activity.begin(id: id, model: checkpoint.modelID, priority: "normal", maxTokens: nil)
   else { throw AudioTranscription.Failure.unavailable("The broker is releasing model weights.") }
@@ -73,7 +73,7 @@ private func transcribe(
   defer { state.activity.end(id: id, outcome: Task.isCancelled ? .cancelled : outcome) }
   do {
     let reply = try await state.router.withTranscriptionReservation(
-      modelID: checkpoint.modelID, bytes: checkpoint.reservation
+      modelID: checkpoint.modelID, bytes: checkpoint.bytes
     ) {
       state.activity.update(id: id, phase: "transcription")
       return try await recognize()
@@ -83,7 +83,8 @@ private func transcribe(
   } catch ModelRouter.RouteError.powerPaused {
     throw AudioTranscription.Failure.unavailable("The broker paused model loads for power control.")
   } catch ModelRouter.RouteError.insufficientHeadroom {
-    throw AudioTranscription.Failure.unavailable("Insufficient memory for this Whisper recording.")
+    throw AudioTranscription.Failure.unavailable(
+      "Insufficient memory to transcribe this recording.")
   }
 }
 

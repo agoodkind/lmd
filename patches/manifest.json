@@ -1264,7 +1264,7 @@
       "upstream_commit": "ea001a1087a813abd1d73d7267fb9f807bddb319",
       "archive_sha256": "96c4ca05131ef3a18602340c6da2fc43e878eb4a0318fb688d541f42c544363e",
       "archive_gitlinks": {},
-      "expected_tree": "46935e9add6298b31156c32c45e5c7613d0dee00",
+      "expected_tree": "ba74a7fa4b77ebd81b8201c981f685996002e2d6",
       "patches": [
         {
           "path": "mlx-audio-swift/0001-local-whisper.patch",
@@ -1290,6 +1290,21 @@
           "path": "mlx-audio-swift/0005-bound-kokoro-fixture-waveform.patch",
           "sha256": "8aff8044d8016becbc2d38d840e7b7d63dccf6825cd7641c89fdfb581e6b8d45",
           "expected_tree": "46935e9add6298b31156c32c45e5c7613d0dee00"
+        },
+        {
+          "path": "mlx-audio-swift/0006-local-granite-ctc.patch",
+          "sha256": "69cd6781dfefacf2b999d4e7c2a022e35f57b8ca7942b0c424b1fdb7dd7d706b",
+          "expected_tree": "f9d78243a3b24f0573e988846b85836122889303"
+        },
+        {
+          "path": "mlx-audio-swift/0007-granite-ctc-buffered-metadata.patch",
+          "sha256": "190883e81f96402c07e0a79304b9fcd16ff95f6d6f2cfb030711791c1974bd46",
+          "expected_tree": "00f0ceed66795f77a5889650e7c853017e1f31b5"
+        },
+        {
+          "path": "mlx-audio-swift/0008-exclude-granite-ctc-readme.patch",
+          "sha256": "a8319608ab9a3a8a2af5bca79afc7e9d2083901806daff48b9b88c97c43b542c",
+          "expected_tree": "ba74a7fa4b77ebd81b8201c981f685996002e2d6"
         }
       ],
       "profiles": []

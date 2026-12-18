@@ -23,6 +23,13 @@ public enum AudioTranscription {
     public let language: String?
     public let diarize: Bool
     public internal(set) var whisper: WhisperCheckpoint?
+    public internal(set) var granite: GraniteCTCCheckpoint?
+
+    public var localReservation: (modelID: String, bytes: Int64)? {
+      if let whisper { return (whisper.modelID, whisper.reservation) }
+      if let granite { return (granite.modelID, granite.reservation) }
+      return nil
+    }
   }
 
   public struct Upload: Sendable {
@@ -47,10 +54,21 @@ public enum AudioTranscription {
     body: Data,
     resolveWhisper: ((String, Input) throws -> WhisperCheckpoint)? = nil
   ) throws -> Upload {
+    try parseLocal(contentType: contentType, body: body) { requested, input in
+      guard let resolveWhisper else { throw Failure.invalid("Unknown transcription model.") }
+      return .whisper(try resolveWhisper(requested, input))
+    }
+  }
+
+  public static func parseLocal(
+    contentType: String?,
+    body: Data,
+    resolve: (String, Input) throws -> LocalTranscriptionCheckpoint
+  ) throws -> Upload {
     guard body.count <= bodyLimit else { throw Failure.tooLarge }
     let upload = try MultipartAudio(contentType: contentType, body: body)
     guard let requested = upload.fields["model"] else {
-      throw Failure.invalid("Specify apple-speech or an installed Whisper model.")
+      throw Failure.invalid("Specify apple-speech or an installed transcription model.")
     }
     guard let file = upload.file, !file.isEmpty, let fileExtension = upload.fileExtension else {
       throw Failure.invalid("Attach an audio file in the file field.")
@@ -75,11 +93,15 @@ public enum AudioTranscription {
       diarize: diarize
     )
     if requested != model {
-      guard let resolveWhisper else { throw Failure.invalid("Unknown transcription model.") }
       guard !diarize else {
         throw Failure.invalid("Use apple-speech for diarized_json.")
       }
-      input.whisper = try resolveWhisper(requested, input)
+      switch try resolve(requested, input) {
+      case .whisper(let checkpoint): input.whisper = checkpoint
+      case .granite(let checkpoint):
+        guard !streaming else { throw Failure.invalid("Set stream to false for Granite TurboCTC.") }
+        input.granite = checkpoint
+      }
     }
     return Upload(input: input, streaming: streaming, format: format)
   }

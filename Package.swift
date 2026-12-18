@@ -421,6 +421,8 @@ let package = Package(
       name: "LMDModelHostTests",
       dependencies: [
         "lmd-model-host",
+        "LMDServeSupport",
+        "SwiftLMRuntime",
         .product(name: "Nimble", package: "Nimble"),
       ],
       path: "Tests/LMDModelHostTests",
