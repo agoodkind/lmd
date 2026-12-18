@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "15a9b22f95377de18a0db0028c7990d794c49e1b",
+        "expected_tree": "d7a8670a3f5237179f471c77621ce3e97b5c99eb",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "39aa2b42cc32aac70e79fb267f49642c1c85e711",
+      "expected_tree": "e1d6470756218343a90120486cba18898109a491",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -630,6 +630,11 @@
           "path": "mlx-swift-lm/0111-test-prism-packed-row-scalar-reference.patch",
           "sha256": "c951b66f92aca694faf9790cc9536773d2cb488825cb69db6ec6e21cb730d800",
           "expected_tree": "39aa2b42cc32aac70e79fb267f49642c1c85e711"
+        },
+        {
+          "path": "mlx-swift-lm/0112-test-mxfp8-group-scaled-projection.patch",
+          "sha256": "e90ae6b74c16b519736d380cc48b6e7e3b7208ccc9296a35bfce29a5a3dd9e0d",
+          "expected_tree": "e1d6470756218343a90120486cba18898109a491"
         }
       ],
       "profiles": []
