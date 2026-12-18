@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "3ab05e7854efd4acf4c946cf90671ceec6379a55",
+        "expected_tree": "685934801eeefd7af2b227ad00b4256774bd275c",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "7b59aad8aae99c4482475d19322b11db140fac2b",
+      "expected_tree": "6dcf20f3891717e02dd65b48281136d9001da0dc",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1145,6 +1145,11 @@
           "path": "mlx-swift-lm/0214-admit-inkling-modelopt-checkpoints.patch",
           "sha256": "b1b62d3ef58852c5ad6e18f82599c563251cc79f9ae2c95fa3fc85bae3ac16e8",
           "expected_tree": "7b59aad8aae99c4482475d19322b11db140fac2b"
+        },
+        {
+          "path": "mlx-swift-lm/0215-export-deepseek-v41-png.patch",
+          "sha256": "a0c60446dc0915a05a74308b3c3a065fe2afe14c5b8901e0dab9b0ce3409cc6c",
+          "expected_tree": "6dcf20f3891717e02dd65b48281136d9001da0dc"
         }
       ],
       "profiles": []
