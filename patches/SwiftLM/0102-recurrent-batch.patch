@@ -1,0 +1,636 @@
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+index 4e5c7d277fdc2cdb08a68119d406d5eed3fe9bbd..14d2bc96c4457e2a9f3feb96060ed743d19702d7 100644
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -80,6 +80,7 @@ actor ContinuousBatcher {
+     static func supports(_ container: ModelContainer) async -> Bool {
+         await container.perform { context in
+             guard context.model is Qwen2Model || context.model is Qwen3Model
++                  || RecurrentBatchLayer.supports(context.model)
+                   || context.model is LlamaModel || context.model is any BatchedVisionDecoder
+             else { return false }
+             if let qwen = context.model as? Qwen25VL, qwen.config.textConfiguration.ropeTraditional {
+@@ -128,6 +129,7 @@ actor ContinuousBatcher {
+         }
+         var handler: TextToolTokenLoopHandler
+         var visionState: LMOutput.State?
++        var recurrent: RecurrentBatchPrompt?
+         var prefillEnd: Date?
+         var promptIndex = 0
+         var generated = 0
+@@ -163,7 +165,8 @@ actor ContinuousBatcher {
+
+         func nextInput(stepSize: Int) -> [Int] {
+             guard promptIndex < prompt.count else { return [previousToken] }
+-            let stop = min(promptIndex + stepSize, prompt.count)
++            let end = min(promptIndex + stepSize, prompt.count)
++            let stop = recurrent?.nextStop(after: promptIndex, through: end) ?? end
+             defer { promptIndex = stop }
+             return Array(prompt[promptIndex..<stop])
+         }
+@@ -205,13 +208,19 @@ actor ContinuousBatcher {
+                 promptCount: prompt.count, generatedCount: generatedIDs.count) {
+                 // A length stop can leave just the last draw outside the cache.
+                 if boundary == prompt.count + generatedIDs.count, case .length? = completion?.stopReason,
+-                   cache.allSatisfy({ $0.offset == boundary - 1 }), !isCancelled {
++                   cache.allSatisfy({ $0.recurrentPromptState || $0.offset == boundary - 1 }), !isCancelled {
+                     _ = ContinuousBatcher.evaluate(
+                         model: model, inputs: [[previousToken]], caches: [cache], states: [visionState])
+                     eval(cache)
++                    recurrent?.reply?.observe(generated: generatedIDs.count)
++                }
++                if let recurrent {
++                    await recurrent.finish(prompt: prompt, generated: generatedIDs, scope: scope,
++                                           prefill: prefill, store: store)
++                } else {
++                    await store.saveReply(prompt: prompt, generated: generatedIDs, cache: cache,
++                                          scope: scope, prefill: prefill, visionDelta: visionDelta)
+                 }
+-                await store.saveReply(prompt: prompt, generated: generatedIDs, cache: cache,
+-                                      scope: scope, prefill: prefill, visionDelta: visionDelta)
+             }
+             lock.withLock { finished = true }
+             if let completion, !isCancelled { output.yield(handler.infoEvent(completion)) }
+@@ -229,11 +238,33 @@ actor ContinuousBatcher {
+         let cacheStore = promptCache
+         let admission = try await container.perform { context -> (Row, Bool)? in
+             let cache = try context.model.newCache(parameters: parameters)
+-            guard !cache.isEmpty, cache.allSatisfy({
++            let hybrid = RecurrentBatchLayer.supports(context.model)
++            if hybrid {
++                guard input?.image == nil, input?.video == nil,
++                      RecurrentBatchLayer.accepts(cache, parameters: parameters),
++                      cache.allSatisfy({ layer in
++                          guard let capacity = layer.maxSize else { return true }
++                          return tokens.count <= capacity && limit <= capacity - tokens.count
++                      }) else { return nil }
++            } else if cache.isEmpty || !cache.allSatisfy({
+                 type(of: $0) == KVCacheSimple.self || type(of: $0) == RotatingKVCache.self
+-            }) else { return nil }
++            }) { return nil }
+             let row = Row(context: context, prompt: tokens, limit: limit, parameters: parameters, cache: cache,
+                           scope: scope, prefill: slot.prefill, output: continuation, permit: slot.permit)
++            if hybrid {
++                let marker = context.tokenizer.convertTokenToId("<|im_start|>")
++                if let boundary = hybridCacheBoundary(promptTokens: tokens, imStartId: marker, cache: cache) {
++                    let prefix = await cacheStore.restoreForPrefill(
++                        newTokens: tokens, limit: boundary, into: cache, scope: scope, prefill: slot.prefill)
++                    row.promptIndex = prefix.length
++                    let plan = prefix.length < boundary
++                        ? prefix.checkpointPlan(tokens: tokens, imStartId: marker, boundary: boundary) : nil
++                    let reply = scope == nil ? nil : RecurrentReply(layers: cache, promptCount: tokens.count)
++                    row.recurrent = RecurrentBatchPrompt(boundary: boundary, plan: plan, reply: reply)
++                    row.capturesReply = reply != nil
++                }
++                return (row, true)
++            }
+             if let vision = context.model as? any BatchedVisionDecoder {
+                 guard let input, input.text.tokens.dim(-1) == tokens.count,
+                       input.text.tokens.asArray(Int.self) == tokens,
+@@ -314,6 +345,15 @@ actor ContinuousBatcher {
+                 let logits = Self.evaluate(
+                     model: context.model, inputs: inputs, caches: rows.map(\.cache),
+                     states: rows.map(\.visionState))
++                for row in rows where !row.isCancelled {
++                    guard let recurrent = row.recurrent else { continue }
++                    if row.prefillEnd == nil {
++                        await recurrent.record(position: row.promptIndex, prompt: row.prompt, cache: row.cache,
++                                               scope: row.scope, store: cacheStore)
++                    } else {
++                        recurrent.reply?.observe(generated: row.generated)
++                    }
++                }
+                 // A partial prefill advances only this row's cache. Its sampler starts on the last prompt token.
+                 let ready = rows.indices.filter { index in
+                     let row = rows[index]
+@@ -334,7 +374,9 @@ actor ContinuousBatcher {
+                     if row.isCancelled { continue }
+                     if row.prefillEnd == nil {
+                         row.prefillEnd = Date()
+-                        await cacheStore.save(tokens: row.prompt, cache: row.cache, scope: row.scope)
++                        if row.recurrent == nil {
++                            await cacheStore.save(tokens: row.prompt, cache: row.cache, scope: row.scope)
++                        }
+                     }
+                     if !row.accept(token) {
+                         completed.insert(row.id)
+@@ -356,8 +398,15 @@ actor ContinuousBatcher {
+     ) -> [MLXArray] {
+         let lengths = inputs.map(\.count)
+         guard let width = lengths.max(), let first = caches.first else { return [] }
++        var recurrent = [RecurrentBatchLayer]()
+         let layers: [KVCache] = inputs.count == 1 ? first : first.indices.map { layer in
+-            BatchLayer(rows: caches.map { $0[layer] }, lengths: lengths)
++            if first[layer] is MambaCache {
++                let rows = caches.map { $0[layer] as! MambaCache }
++                let combined = RecurrentBatchLayer(rows: rows, lengths: lengths)
++                recurrent.append(combined)
++                return combined.cache
++            }
++            return BatchLayer(rows: caches.map { $0[layer] }, lengths: lengths)
+         }
+         let ids = inputs.flatMap { row in
+             row.map(Int32.init) + [Int32](repeating: 0, count: width - row.count)
+@@ -373,7 +422,14 @@ actor ContinuousBatcher {
+                     tokens, cache: layers, offsets: caches.map { $0[0].offset }, states: states)
+             }
+         } else {
+-            logits = model(tokens, cache: layers)
++            let output = model(tokens, cache: layers)
++            if recurrent.isEmpty {
++                logits = output
++            } else {
++                let indices = inputs.indices.map { MLXArray([Int32($0)]) }
++                let committed = recurrent.flatMap { $0.commit(indices: indices) }
++                logits = MLX.depends(input: output, dependencies: committed)
++            }
+         }
+         return inputs.indices.map { index in
+             logits[index..<(index + 1), lengths[index] - 1, 0...]
+diff --git a/Sources/SwiftLM/RecurrentBatch.swift b/Sources/SwiftLM/RecurrentBatch.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2b8593ce822497e509e16d626079629352b47c8
+--- /dev/null
++++ b/Sources/SwiftLM/RecurrentBatch.swift
+@@ -0,0 +1,94 @@
++import MLX
++import MLXLLM
++import MLXLMCommon
++
++/// A Qwen3.5 layer keeps a convolution history and a gated delta matrix per row.
++struct RecurrentBatchLayer {
++    let cache = MambaCache()
++    private let rows: [MambaCache]
++
++    static func supports(_ model: any LanguageModel) -> Bool {
++        model is Qwen35TextModel || model is Qwen35Model
++    }
++
++    static func accepts(_ cache: [KVCache], parameters: GenerateParameters) -> Bool {
++        guard parameters.kvBits == nil, parameters.kvScheme == nil, parameters.attentionFormat == nil,
++              parameters.recurrentState == .fp32 else { return false }
++        return cache.contains { $0 is MambaCache } && cache.contains { !($0 is MambaCache) }
++            && cache.allSatisfy { layer in
++                type(of: layer) == MambaCache.self || type(of: layer) == KVCacheSimple.self
++                    || type(of: layer) == RotatingKVCache.self
++            }
++    }
++
++    init(rows: [MambaCache], lengths: [Int]) {
++        self.rows = rows
++        if lengths.contains(where: { $0 != lengths[0] }) {
++            cache.prepare(lengths: lengths)
++        }
++        // A request joining during decode starts with zero state. Stack each slot once
++        // even when the first several rows have yet to process their first prompt.
++        guard let warm = rows.first(where: { $0[0] != nil }) else { return }
++        for slot in 0..<2 {
++            guard let example = warm[slot] else { preconditionFailure("Incomplete Qwen3.5 state.") }
++            let zero = MLXArray.zeros(example.shape, dtype: example.dtype)
++            cache[slot] = concatenated(rows.map { $0[slot] ?? zero })
++        }
++    }
++
++    func commit(indices: [MLXArray]) -> [MLXArray] {
++        cache.finalize()
++        var saved = [MLXArray]()
++        for slot in 0..<2 {
++            guard let state = cache[slot] else { preconditionFailure("Missing Qwen3.5 state after a batch step.") }
++            for (row, index) in zip(rows, indices) {
++                // A paused row must not retain the entire batch through a slice.
++                let value = take(state, index, axis: 0)
++                row[slot] = value
++                saved.append(value)
++            }
++        }
++        return saved
++    }
++}
++
++/// A recurrent row can resume only where the cache saved both state slots.
++final class RecurrentBatchPrompt {
++    private let boundary: Int
++    private var plan: PromptCache.CheckpointPlan?
++    let reply: RecurrentReply?
++
++    init(boundary: Int, plan: PromptCache.CheckpointPlan?, reply: RecurrentReply?) {
++        self.boundary = boundary
++        self.plan = plan
++        self.reply = reply
++    }
++
++    func nextStop(after position: Int, through end: Int) -> Int {
++        guard let plan, position < boundary else { return end }
++        return min(end, plan.cuts.first { $0 > position } ?? boundary)
++    }
++
++    func record(
++        position: Int, prompt: [Int], cache: [KVCache], scope: PromptCacheScope?, store: PromptCache
++    ) async {
++        guard let current = plan else { return }
++        if let cut = current.selected.firstIndex(where: { $0.position == position }) {
++            plan?.selected[cut] = RecurrentCheckpoint(position: position, layers: recurrentSnapshot(cache))
++        }
++        if position == boundary {
++            plan = nil
++            await store.save(
++                tokens: Array(prompt.prefix(boundary)), cache: cache, allowRecurrent: true,
++                checkpoints: current.selected, discardedCheckpoints: current.discarded, scope: scope)
++        }
++    }
++
++    func finish(prompt: [Int], generated: [Int], scope: PromptCacheScope?, prefill: PrefillState,
++                store: PromptCache) async {
++        guard let reply, let scope else { return }
++        await store.saveRecurrentReply(
++            prompt: prompt, boundary: boundary, generated: generated,
++            snapshot: reply, scope: scope, prefill: prefill)
++    }
++}
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 92d003d4932c5e1574824a5ddefa150b5b650cee..333cff3b684ed2a0167a84285278407c7eb28547 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1964,8 +1964,7 @@ struct MLXServer: AsyncParsableCommand {
+             coreMLPrefill = nil
+         }
+         let batcher: ContinuousBatcher?
+-        if parallelSlots > 1 || batchVision || preemption, coreMLPrefill == nil, !isAudio, !turboKV, !mtp,
+-           draftModel == nil, !dflash, !streamExperts, sparse == nil, await ContinuousBatcher.supports(container) {
++        if await supportsContinuousBatching(container, batchVision: batchVision, audioEnabled: isAudio) {
+             batcher = ContinuousBatcher(
+                 container: container, promptCache: promptCache, prefillSize: config.prefillSize)
+         } else {
+@@ -2337,6 +2336,21 @@ struct MLXServer: AsyncParsableCommand {
+         }
+     }
+
++    func supportsContinuousBatching(
++        _ container: ModelContainer, batchVision: Bool, audioEnabled: Bool
++    ) async -> Bool {
++        guard parallel > 1 || batchVision || preemption,
++              !audioEnabled, !turboKV, !streamExperts, !mtp, !dflash, draftModel == nil,
++              coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
++        else { return false }
++        // The vision path already checked this container before opening its prompt cache.
++        if batchVision { return true }
++        // A disk snapshot can store INT8 state. Live recurrent rows need FP32 state and
++        // native attention. The batcher checks the actual cache layout for each request.
++        guard stateFormat == .fp32, attentionFormat == nil, kvBits == nil else { return false }
++        return await ContinuousBatcher.supports(container)
++    }
++
+     func validateExpertOptions() throws {
+         guard streamExperts else { return }
+         guard parallel == 1, !preemption, !ssdPrefetch,
+@@ -4079,6 +4093,13 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+ // ── Chat Completions Handler ─────────────────────────────────────────────────
+
+ extension GenerateParameters {
++    // Batch rows use a sampler without a history processor or an active cache store.
++    var supportsContinuousBatching: Bool {
++        !usesHistoryPenalty && logProbabilities == nil && recurrentState == .fp32
++            && attentionFormat == nil && kvBits == nil && kvCache == nil
++            && kvScheme == nil && activeAttention == nil
++    }
++
+     var usesHistoryPenalty: Bool {
+         let repetition = repetitionPenalty ?? 1
+         return (repetition != 0 && repetition != 1) || (frequencyPenalty ?? 0) != 0
+@@ -4623,7 +4644,8 @@ func handleChatCompletion(
+             tokens: promptTokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
+         return (stream, nil)
+     }
+-    if config.activeDisk == nil, let batcher, chatReq.allowsBatching(parameters: params),
++    if config.activeDisk == nil, let batcher, params.supportsContinuousBatching,
++       chatReq.allowsBatching(parameters: params),
+        !emitPrefillProgress, budgetComponents == nil, !enableThinking,
+        lmInput.audio == nil,
+        let stream = try await batcher.generate(
+@@ -6861,7 +6883,7 @@ func handleTextCompletion(
+                     tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
+                 return (stream, nil)
+             }
+-            if draftModelRef == nil, let batcher,
++            if draftModelRef == nil, let batcher, params.supportsContinuousBatching,
+                let stream = try await batcher.generate(
+                     tokens: tokens, input: lmInput, limit: tokenLimit, parameters: params,
+                     slot: slot, scope: cacheScope) {
+diff --git a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffe5cc2eea32c20856a2c3276a512992a78c0e9b
+--- /dev/null
++++ b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+@@ -0,0 +1,104 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++
++import ArgumentParser
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class RecurrentBatchAdmissionTests: XCTestCase {
++    private struct Tokenizer: MLXLMCommon.Tokenizer {
++        var bosToken: String? { nil }
++        var eosToken: String? { nil }
++        var unknownToken: String? { nil }
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
++        func convertTokenToId(_ token: String) -> Int? { token == "<|im_start|>" ? 1 : nil }
++        func convertIdToToken(_ id: Int) -> String? { id == 1 ? "<|im_start|>" : nil }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] { throw TokenizerError.missingChatTemplate }
++    }
++
++    private func model(moe: Bool) throws -> ModelContainer {
++        let text = """
++            {"model_type":"\(moe ? "qwen3_5_moe_text" : "qwen3_5_text")","vocab_size":32,
++             "hidden_size":16,"num_attention_heads":2,"num_key_value_heads":1,
++             "num_hidden_layers":2,"intermediate_size":32,"head_dim":8,
++             "layer_types":["linear_attention","full_attention"],"full_attention_interval":2,
++             "linear_num_value_heads":2,"linear_num_key_heads":1,
++             "linear_key_head_dim":8,"linear_value_head_dim":8,"linear_conv_kernel_dim":2,
++             "num_experts":\(moe ? 4 : 0),"num_experts_per_tok":\(moe ? 2 : 0),
++             "moe_intermediate_size":16,"shared_expert_intermediate_size":16}
++            """
++        let decoder = JSONDecoder()
++        let model: any LanguageModel
++        if moe {
++            let wrapped = #"{"model_type":"qwen3_5_moe","text_config":\#(text)}"#
++            model = Qwen35Model(try decoder.decode(Qwen35Configuration.self, from: Data(wrapped.utf8)))
++        } else {
++            model = Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: Data(text.utf8)))
++        }
++        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++        return ModelContainer(context: ModelContext(
++            configuration: .init(directory: directory), model: model,
++            processor: StandInUserInputProcessor(), tokenizer: Tokenizer()))
++    }
++
++    private func admitted(_ flags: [String], model: ModelContainer) async throws -> Bool {
++        let server = try MLXServer.parse(["--model", "tiny", "--no-vision"] + flags)
++        return await server.supportsContinuousBatching(model, batchVision: false, audioEnabled: false)
++    }
++
++    func testDenseAndMoEAdmitOrdinaryParallelAndPreemptibleText() async throws {
++        for moe in [false, true] {
++            let container = try model(moe: moe)
++            let single = try await admitted([], model: container)
++            let parallel = try await admitted(["--parallel", "2", "--ctx-size", "128"], model: container)
++            let preemption = try await admitted(["--preemption"], model: container)
++            let disk = try await admitted(
++                ["--parallel", "2", "--prompt-cache-disk-mb", "1", "--recurrent-snapshot", "int8"],
++                model: container)
++            XCTAssertFalse(single)
++            XCTAssertTrue(parallel)
++            XCTAssertTrue(preemption)
++            XCTAssertTrue(disk)
++        }
++    }
++
++    func testIncompatibleExecutionModesKeepTheOrdinaryGenerator() async throws {
++        let container = try model(moe: false)
++        for flags in [
++            ["--state-format", "bf16"], ["--bf16-kv"], ["--int8-kv"],
++            ["--kv-bits", "4"], ["--turbo-kv"], ["--dflash"], ["--mtp"],
++            ["--draft-model", "draft"],
++        ] {
++            let allowed = try await admitted(["--parallel", "2"] + flags, model: container)
++            XCTAssertFalse(allowed, "\(flags)")
++        }
++    }
++
++    func testIndividualRequestsCannotChangeBatchCachePrecisionOrSkipHistory() {
++        var parameters = GenerateParameters(maxTokens: 4, maxKVSize: 128, temperature: 0)
++        XCTAssertTrue(parameters.supportsContinuousBatching)
++        parameters.kvBits = 4
++        XCTAssertFalse(parameters.supportsContinuousBatching)
++        parameters.kvBits = nil
++        parameters.attentionFormat = .int8
++        XCTAssertFalse(parameters.supportsContinuousBatching)
++        parameters.attentionFormat = nil
++        parameters.recurrentState = .bf16
++        XCTAssertFalse(parameters.supportsContinuousBatching)
++        parameters.recurrentState = .fp32
++        parameters.frequencyPenalty = 0.1
++        XCTAssertFalse(parameters.supportsContinuousBatching)
++        parameters.frequencyPenalty = nil
++        parameters.logProbabilities = 0
++        XCTAssertFalse(parameters.supportsContinuousBatching)
++    }
++}
+diff --git a/tests/SwiftLMTests/RecurrentBatchTests.swift b/tests/SwiftLMTests/RecurrentBatchTests.swift
+new file mode 100644
+--- /dev/null
++++ b/tests/SwiftLMTests/RecurrentBatchTests.swift
+@@ -0,0 +1,203 @@
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class RecurrentBatchTests: XCTestCase {
++    private struct Tokenizer: MLXLMCommon.Tokenizer {
++        var bosToken: String? { nil }
++        var eosToken: String? { nil }
++        var unknownToken: String? { nil }
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            tokenIds.map { "t\($0)" }.joined()
++        }
++        func convertTokenToId(_ token: String) -> Int? { token == "<|im_start|>" ? 31 : nil }
++        func convertIdToToken(_ id: Int) -> String? { "t\(id)" }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] { [] }
++    }
++
++    private func model(moe: Bool) throws -> any LanguageModel {
++        let type = moe ? "qwen3_5_moe" : "qwen3_5_text"
++        let data = Data("""
++            {"model_type":"\(type)","vocab_size":128,"hidden_size":64,
++             "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
++             "intermediate_size":128,"head_dim":32,"full_attention_interval":2,
++             "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":4,
++             "linear_key_head_dim":32,"linear_value_head_dim":32,
++             "num_experts":\(moe ? 4 : 0),"num_experts_per_tok":2,
++             "moe_intermediate_size":32,"shared_expert_intermediate_size":32,
++             "tie_word_embeddings":false,"max_position_embeddings":512}
++            """.utf8)
++        let decoder = JSONDecoder()
++        let model: any LanguageModel = try withRandomState(MLXRandom.RandomState(seed: 50)) {
++            if moe { return Qwen35MoEModel(try decoder.decode(Qwen35Configuration.self, from: data)) }
++            return Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: data))
++        }
++        model.train(false)
++        return model
++    }
++
++    func testRightPaddingPreservesIndependentStateAcrossJoinAndExit() throws {
++        try Device.withDefaultDevice(.cpu) {
++            for moe in [false, true] {
++                let network = try model(moe: moe)
++                for window in [nil, 64] as [Int?] {
++                    let parameters = GenerateParameters(maxKVSize: window, temperature: 0)
++                    let rows = try (0..<3).map { _ in try network.newCache(parameters: parameters) }
++                    let separate = try (0..<3).map { _ in try network.newCache(parameters: parameters) }
++                    func step(_ order: [Int], _ inputs: [[Int]]) {
++                        let predictions = ContinuousBatcher.evaluate(
++                            model: network, inputs: inputs, caches: order.map { rows[$0] })
++                        for (index, row) in order.enumerated() {
++                            let tokens = MLXArray(inputs[index], [1, inputs[index].count])
++                            let expected = network(tokens, cache: separate[row])[0..., -1, 0...]
++                            XCTAssertTrue(allClose(predictions[index], expected, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++                            for (actual, single) in zip(rows[row], separate[row]) {
++                                XCTAssertEqual(actual.offset, single.offset)
++                                XCTAssertEqual(actual.state.count, 2)
++                                for (a, b) in zip(actual.state, single.state) {
++                                    XCTAssertEqual(a.shape, b.shape)
++                                    XCTAssertTrue(allClose(a, b, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++                                }
++                            }
++                        }
++                    }
++                    step([0], [[2, 5, 7]])
++                    step([1, 2, 0], [[9, 3, 4, 5], [10, 8], [6]])
++                    let finished = rows[2].flatMap(\.state).map { $0.asArray(Float.self) }
++                    step([0, 1], [[8], [7]])
++                    step([1], [[4]])
++                    XCTAssertEqual(rows[2].flatMap(\.state).map { $0.asArray(Float.self) }, finished)
++                }
++            }
++        }
++    }
++
++    func testLatePrefillJoinsDecodeAndReusesOnlyExactCheckpoints() async throws {
++        for moe in [false, true] {
++            let container = ModelContainer(context: ModelContext(
++                configuration: .init(directory: URL(fileURLWithPath: #filePath).deletingLastPathComponent()),
++                model: try model(moe: moe), processor: StandInUserInputProcessor(), tokenizer: Tokenizer()))
++            let supported = await ContinuousBatcher.supports(container)
++            XCTAssertTrue(supported)
++            let store = PromptCache(maxEntries: 4)
++            let scope = await store.scope(for: nil)
++            let sizes = AsyncStream<Int>.makeStream()
++            let resume = AsyncStream<Void>.makeStream()
++            defer {
++                sizes.continuation.finish()
++                resume.continuation.finish()
++            }
++            let batcher = ContinuousBatcher(container: container, promptCache: store, prefillSize: 4) { count in
++                sizes.continuation.yield(count)
++                for await _ in resume.stream { break }
++            }
++            let semaphore = AsyncSemaphore(limit: 2)
++            func enqueue(_ ids: [Int], limit: Int, reused: Int) async throws -> AsyncStream<Generation> {
++                let slot = GenerationSlot(semaphore: semaphore)
++                let stream = try await batcher.generate(
++                    tokens: ids, limit: limit, parameters: GenerateParameters(maxTokens: limit, temperature: 0),
++                    slot: slot, scope: scope)
++                XCTAssertEqual(slot.cachedPromptTokens, reused)
++                return try XCTUnwrap(stream)
++            }
++            func compare(_ stream: AsyncStream<Generation>, _ prompt: [Int], limit: Int) async throws {
++                var text = ""
++                var count = 0
++                for await event in stream {
++                    text += event.chunk ?? ""
++                    if let info = event.info {
++                        XCTAssertEqual(info.promptTokenCount, prompt.count)
++                        count = info.generationTokenCount
++                    }
++                }
++                let reference = try await container.perform { context in
++                    var iterator = try TokenIterator(
++                        input: LMInput(tokens: MLXArray(prompt)), model: context.model,
++                        parameters: .init(maxTokens: limit, temperature: 0))
++                    return context.tokenizer.decode(tokenIds: Array(AnyIterator { iterator.next() }))
++                }
++                XCTAssertEqual(count, limit)
++                XCTAssertEqual(text, reference)
++            }
++
++            let first = [1, 3, 8]
++            let second = [31, 4, 5, 31, 6, 7, 8, 9, 31, 10, 11]
++            var steps = sizes.stream.makeAsyncIterator()
++            let early = try await enqueue(first, limit: 3, reused: 0)
++            let initial = await steps.next()
++            XCTAssertEqual(initial, 1)
++            let late = try await enqueue(second, limit: 5, reused: 0)
++            resume.continuation.finish()
++            let joined = await steps.next()
++            XCTAssertEqual(joined, 2)
++            try await compare(early, first, limit: 3)
++            try await compare(late, second, limit: 5)
++            let replay = try await enqueue(second, limit: 5, reused: 8)
++            try await compare(replay, second, limit: 5)
++            var edited = second
++            edited[4] = 13
++            let branch = try await enqueue(edited, limit: 3, reused: 3)
++            try await compare(branch, edited, limit: 3)
++        }
++    }
++
++    func testCancellingPrefillLeavesAnotherRequestAtItsOwnPosition() async throws {
++        let container = ModelContainer(context: ModelContext(
++            configuration: .init(directory: URL(fileURLWithPath: #filePath).deletingLastPathComponent()),
++            model: try model(moe: false),
++            processor: StandInUserInputProcessor(), tokenizer: Tokenizer()))
++        let sizes = AsyncStream<Int>.makeStream()
++        let resume = AsyncStream<Void>.makeStream()
++        defer {
++            sizes.continuation.finish()
++            resume.continuation.finish()
++        }
++        let batcher = ContinuousBatcher(
++            container: container, promptCache: PromptCache(maxEntries: 4), prefillSize: 2
++        ) { count in
++            sizes.continuation.yield(count)
++            for await _ in resume.stream { break }
++        }
++        let semaphore = AsyncSemaphore(limit: 2)
++        let cancelledSlot = GenerationSlot(semaphore: semaphore)
++        let parameters = GenerateParameters(maxTokens: 4, temperature: 0)
++        let cancelled = try await batcher.generate(
++            tokens: [31, 4, 5, 31, 6, 7, 8, 9, 31, 10, 11], limit: 4,
++            parameters: parameters, slot: cancelledSlot)
++        var steps = sizes.stream.makeAsyncIterator()
++        let firstStep = await steps.next()
++        XCTAssertEqual(firstStep, 1)
++
++        let prompt = [2, 5, 7]
++        let otherSlot = GenerationSlot(semaphore: semaphore)
++        let other = try await batcher.generate(
++            tokens: prompt, limit: 4, parameters: parameters, slot: otherSlot)
++        await cancelledSlot.finishReply()
++        resume.continuation.finish()
++
++        var cancelledOutput = try XCTUnwrap(cancelled).makeAsyncIterator()
++        let cancelledEvent = await cancelledOutput.next()
++        XCTAssertNil(cancelledEvent)
++        var text = ""
++        var generated = 0
++        for await event in try XCTUnwrap(other) {
++            text += event.chunk ?? ""
++            if let info = event.info { generated = info.generationTokenCount }
++        }
++        let reference = try await container.perform { context in
++            var iterator = try TokenIterator(
++                input: LMInput(tokens: MLXArray(prompt)), model: context.model, parameters: parameters)
++            return context.tokenizer.decode(tokenIds: Array(AnyIterator { iterator.next() }))
++        }
++        XCTAssertEqual(generated, 4)
++        XCTAssertEqual(text, reference)
++    }
++}
