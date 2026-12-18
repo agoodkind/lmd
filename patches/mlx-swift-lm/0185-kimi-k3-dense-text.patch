@@ -1,0 +1,432 @@
+diff --git a/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift b/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift
+@@ -0,0 +1,94 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++struct KimiK3TextConfiguration: Decodable {
++    private struct Schedule: Decodable {
++        let recurrent: [Int]
++        let attention: [Int]?
++
++        enum CodingKeys: String, CodingKey {
++            case recurrent = "kda_layers"
++            case attention = "full_attn_layers"
++        }
++    }
++
++    let vocabulary: Int
++    let hidden: Int
++    let layers: Int
++    let intermediate: Int
++    let epsilon: Float
++    let tied: Bool
++    let activationBeta: Float
++    let activationLinearBeta: Float?
++    let residualBlockSize: Int?
++    let recurrentLayers: Set<Int>
++    let delta: KimiK3DeltaConfiguration
++    let latent: KimiK3MLAConfiguration
++
++    enum CodingKeys: String, CodingKey {
++        case text = "text_config"
++        case vocabulary = "vocab_size"
++        case hidden = "hidden_size"
++        case layers = "num_hidden_layers"
++        case intermediate = "intermediate_size"
++        case epsilon = "rms_norm_eps"
++        case tied = "tie_word_embeddings"
++        case activation = "hidden_act"
++        case activationBeta = "activation_situ_beta"
++        case activationLinearBeta = "activation_situ_linear_beta"
++        case residualBlockSize = "attn_res_block_size"
++        case linearAttention = "linear_attn_config"
++        case experts = "num_experts"
++        case sharedExperts = "num_shared_experts"
++        case sparseAttention = "dsa_config"
++    }
++
++    init(from decoder: any Decoder) throws {
++        let values = try decoder.container(keyedBy: CodingKeys.self)
++        if values.contains(.text) {
++            self = try values.decode(Self.self, forKey: .text)
++            return
++        }
++        vocabulary = try values.decode(Int.self, forKey: .vocabulary)
++        hidden = try values.decode(Int.self, forKey: .hidden)
++        layers = try values.decode(Int.self, forKey: .layers)
++        intermediate = try values.decode(Int.self, forKey: .intermediate)
++        epsilon = try values.decodeIfPresent(Float.self, forKey: .epsilon) ?? 1e-5
++        tied = try values.decodeIfPresent(Bool.self, forKey: .tied) ?? false
++        activationBeta = try values.decodeIfPresent(Float.self, forKey: .activationBeta) ?? 1
++        activationLinearBeta = try values.decodeIfPresent(Float.self, forKey: .activationLinearBeta)
++        residualBlockSize = try values.decodeIfPresent(Int.self, forKey: .residualBlockSize)
++        let activation = try values.decodeIfPresent(String.self, forKey: .activation) ?? "situ"
++        let experts = try values.decodeIfPresent(Int.self, forKey: .experts) ?? 0
++        let sharedExperts = try values.decodeIfPresent(Int.self, forKey: .sharedExperts) ?? 0
++        guard experts == 0, sharedExperts == 0 else {
++            throw ModelFactoryError.invalidConfiguration("Kimi K3 latent experts require a dedicated loader.")
++        }
++        guard try !values.contains(.sparseAttention) || values.decodeNil(forKey: .sparseAttention) else {
++            throw ModelFactoryError.invalidConfiguration("Kimi K3.1 indexed attention requires a dedicated loader.")
++        }
++        guard vocabulary > 0, hidden > 0, layers > 0, intermediate > 0,
++            epsilon.isFinite, epsilon > 0, activation == "situ", activationBeta.isFinite,
++            activationBeta > 0, activationLinearBeta.map({ $0.isFinite && $0 > 0 }) ?? true,
++            (residualBlockSize ?? 1) > 0
++        else { throw ModelFactoryError.invalidConfiguration("Check the Kimi K3 text configuration.") }
++        delta = try values.decode(KimiK3DeltaConfiguration.self, forKey: .linearAttention)
++        latent = try KimiK3MLAConfiguration(from: decoder)
++        let schedule = try values.decode(Schedule.self, forKey: .linearAttention)
++        let recurrent = Set(schedule.recurrent)
++        let allLayers = 1...layers
++        guard recurrent.count == schedule.recurrent.count,
++            recurrent.allSatisfy(allLayers.contains)
++        else { throw ModelFactoryError.invalidConfiguration("Kimi K3 needs unique one-based KDA layer numbers.") }
++        if let attention = schedule.attention {
++            let full = Set(attention)
++            guard full.count == attention.count, full.allSatisfy(allLayers.contains),
++                full.isDisjoint(with: recurrent), full.count + recurrent.count == layers
++            else { throw ModelFactoryError.invalidConfiguration("Kimi K3 attention schedules must cover every layer.") }
++        }
++        recurrentLayers = recurrent
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3Decoder.swift b/Libraries/MLXLLM/Models/KimiK3Decoder.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3Decoder.swift
+@@ -0,0 +1,129 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++import MLXLMCommon
++import MLXNN
++
++final class KimiK3DenseMLP: Module {
++    let beta: Float
++    let linearBeta: Float?
++    @ModuleInfo(key: "gate_proj") var gate: Linear
++    @ModuleInfo(key: "up_proj") var up: Linear
++    @ModuleInfo(key: "down_proj") var down: Linear
++
++    init(_ config: KimiK3TextConfiguration) {
++        beta = config.activationBeta
++        linearBeta = config.activationLinearBeta
++        _gate.wrappedValue = Linear(config.hidden, config.intermediate, bias: false)
++        _up.wrappedValue = Linear(config.hidden, config.intermediate, bias: false)
++        _down.wrappedValue = Linear(config.intermediate, config.hidden, bias: false)
++        super.init()
++    }
++
++    func callAsFunction(_ input: MLXArray) -> MLXArray {
++        let gateValue = gate(input).asType(.float32)
++        let projected = up(input)
++        let value = projected.asType(.float32)
++        let bounded = linearBeta.map { $0 * tanh(value / $0) } ?? value
++        let activated = (beta * tanh(gateValue / beta)) * sigmoid(gateValue) * bounded
++        return down(activated.asType(projected.dtype))
++    }
++}
++
++struct KimiK3ResidualBlocks {
++    let epsilon: Float
++    private var history: [(values: MLXArray, inverseRMS: MLXArray)] = []
++
++    init(epsilon: Float) {
++        self.epsilon = epsilon
++    }
++
++    mutating func append(_ input: MLXArray) {
++        history.append((input, inverseRMS(input.asType(.float32))))
++    }
++
++    func combined(_ current: MLXArray, projection: Linear, norm: RMSNorm) -> MLXArray {
++        guard !history.isEmpty else { return current }
++        let weight = projection.weight.reshaped(-1).asType(.float32) * norm.weight.asType(.float32)
++        let partial = current.asType(.float32)
++        let partialScore = partial.matmul(weight) * inverseRMS(partial)
++        let scores = history.map { $0.values.asType(.float32).matmul(weight) * $0.inverseRMS }
++        let probabilities = softmax(stacked(scores + [partialScore], axis: 0), axis: 0, precise: true)
++        let values = stacked(history.map { $0.values.asType(.float32) } + [partial], axis: 0)
++        return (values * expandedDimensions(probabilities, axis: -1)).sum(axis: 0).asType(current.dtype)
++    }
++
++    private func inverseRMS(_ values: MLXArray) -> MLXArray {
++        rsqrt((values * values).mean(axis: -1) + epsilon)
++    }
++}
++
++final class KimiK3DecoderLayer: Module {
++    let startsBlock: Bool
++    @ModuleInfo(key: "self_attn") var attention: Module
++    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
++    @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
++    @ModuleInfo(key: "self_attention_res_proj") var attentionProjection: Linear?
++    @ModuleInfo(key: "self_attention_res_norm") var attentionNorm: RMSNorm?
++    @ModuleInfo(key: "mlp_res_proj") var feedForwardProjection: Linear?
++    @ModuleInfo(key: "mlp_res_norm") var feedForwardNorm: RMSNorm?
++    @ModuleInfo var mlp: KimiK3DenseMLP
++
++    init(_ config: KimiK3TextConfiguration, index: Int) throws {
++        startsBlock = config.residualBlockSize.map { index.isMultiple(of: $0) } ?? false
++        if config.recurrentLayers.contains(index + 1) {
++            _attention.wrappedValue = try KimiK3DeltaAttention(
++                config.delta, hidden: config.hidden, epsilon: config.epsilon)
++        } else {
++            _attention.wrappedValue = try KimiK3MLAAttention(config.latent)
++        }
++        _inputNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        _postNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        if config.residualBlockSize != nil {
++            _attentionProjection.wrappedValue = Linear(config.hidden, 1, bias: false)
++            _attentionNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++            _feedForwardProjection.wrappedValue = Linear(config.hidden, 1, bias: false)
++            _feedForwardNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        }
++        _mlp.wrappedValue = KimiK3DenseMLP(config)
++        super.init()
++    }
++
++    func makeCache() -> any KVCache {
++        if let latent = attention as? KimiK3MLAAttention { return latent.makeCache() }
++        return MambaCache()
++    }
++
++    private func attend(_ input: MLXArray, cache: (any KVCache)?) -> MLXArray {
++        if let delta = attention as? KimiK3DeltaAttention {
++            precondition(cache == nil || cache is MambaCache, "Kimi K3 KDA requires recurrent state.")
++            return delta(input, cache: cache as? MambaCache)
++        }
++        precondition(cache == nil || cache is KVCacheSimple, "Kimi K3 MLA requires latent history.")
++        return (attention as! KimiK3MLAAttention)(input, cache: cache as? KVCacheSimple)
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, cache: (any KVCache)?, blocks: inout KimiK3ResidualBlocks
++    ) -> MLXArray {
++        guard let attentionProjection, let attentionNorm, let feedForwardProjection,
++            let feedForwardNorm
++        else {
++            let attended = input + attend(inputNorm(input), cache: cache)
++            return attended + mlp(postNorm(attended))
++        }
++        let mixed = blocks.combined(input, projection: attentionProjection, norm: attentionNorm)
++        if startsBlock { blocks.append(input) }
++        let attended = attend(inputNorm(mixed), cache: cache)
++        let partial = startsBlock ? attended : input + attended
++        let feedForward = blocks.combined(partial, projection: feedForwardProjection, norm: feedForwardNorm)
++        return partial + mlp(postNorm(feedForward))
++    }
++
++    func checkpointWeights(_ weights: [String: MLXArray]) throws -> [String: MLXArray] {
++        if let delta = attention as? KimiK3DeltaAttention {
++            return try delta.checkpointWeights(weights)
++        }
++        return try (attention as! KimiK3MLAAttention).checkpointWeights(weights)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3TextModel.swift b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
+@@ -0,0 +1,110 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++import MLXLMCommon
++import MLXNN
++
++final class KimiK3TextBackbone: Module {
++    @ModuleInfo(key: "embed_tokens") var embeddings: Embedding
++    @ModuleInfo var layers: [KimiK3DecoderLayer]
++    @ModuleInfo var norm: RMSNorm
++    @ModuleInfo(key: "output_attn_res_proj") var residualProjection: Linear?
++    @ModuleInfo(key: "output_attn_res_norm") var residualNorm: RMSNorm?
++    let epsilon: Float
++
++    init(_ config: KimiK3TextConfiguration) throws {
++        epsilon = config.epsilon
++        _embeddings.wrappedValue = Embedding(embeddingCount: config.vocabulary, dimensions: config.hidden)
++        _layers.wrappedValue = try (0..<config.layers).map { try KimiK3DecoderLayer(config, index: $0) }
++        _norm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        if config.residualBlockSize != nil {
++            _residualProjection.wrappedValue = Linear(config.hidden, 1, bias: false)
++            _residualNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        }
++        super.init()
++    }
++
++    func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
++        precondition(cache == nil || cache?.count == layers.count, "Kimi K3 requires a cache per layer.")
++        var hidden = embeddings(tokens)
++        var blocks = KimiK3ResidualBlocks(epsilon: epsilon)
++        for (index, layer) in layers.enumerated() {
++            hidden = layer(hidden, cache: cache?[index], blocks: &blocks)
++        }
++        if let residualProjection, let residualNorm {
++            hidden = blocks.combined(hidden, projection: residualProjection, norm: residualNorm)
++        }
++        return norm(hidden)
++    }
++}
++
++final class KimiK3TextModel: Module, LLMModel {
++    let model: KimiK3TextBackbone
++    let configuration: KimiK3TextConfiguration
++    var loraLayers: [Module] { model.layers }
++    var vocabularySize: Int { configuration.vocabulary }
++
++    @ModuleInfo(key: "lm_head") var head: Linear?
++
++    init(_ configuration: KimiK3TextConfiguration) throws {
++        self.configuration = configuration
++        self.model = try KimiK3TextBackbone(configuration)
++        if !configuration.tied {
++            _head.wrappedValue = Linear(configuration.hidden, configuration.vocabulary, bias: false)
++        }
++        super.init()
++    }
++
++    func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
++        let hidden = model(tokens, cache: cache)
++        return head.map { $0(hidden) } ?? model.embeddings.asLinear(hidden)
++    }
++
++    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        guard parameters?.maxKVSize == nil, parameters?.kvBits == nil, parameters?.kvScheme == nil,
++            parameters?.kvCache == nil, parameters?.attentionFormat == nil,
++            parameters?.activeAttention == nil, parameters?.recurrentState != .bf16
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Use native Kimi K3 latent history and FP32 recurrent state.")
++        }
++        return model.layers.map { $0.makeCache() }
++    }
++
++    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        var checkpoint = try checkpoint.mapNames { key in
++            let prefix = "language_model."
++            let name = key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : key
++            guard !name.hasPrefix("mtp."), !name.hasPrefix("model.mtp."),
++                name.hasPrefix("model.") || name.hasPrefix("lm_head.")
++            else { return nil }
++            if configuration.tied, name.hasPrefix("lm_head.") { return nil }
++            let residuals = ["self_attention_res", "mlp_res", "output_attn_res"]
++            for residual in residuals {
++                for field in ["proj", "norm"] {
++                    let old = "\(residual).\(field)_weight"
++                    if name.hasSuffix(old) {
++                        return String(name.dropLast(old.count)) + "\(residual)_\(field).weight"
++                    }
++                }
++            }
++            return name
++        }
++        guard checkpoint.weights.values.allSatisfy({ $0.dtype.isFloatingPoint }) else {
++            throw ModelFactoryError.invalidConfiguration("The Kimi K3 dense trunk requires floating-point weights.")
++        }
++        var weights = checkpoint.weights
++        for (index, layer) in model.layers.enumerated() {
++            let prefix = "model.layers.\(index).self_attn."
++            let names = weights.keys.filter { $0.hasPrefix(prefix) }
++            let tensors = Dictionary(uniqueKeysWithValues: names.compactMap { name in
++                weights.removeValue(forKey: name).map { (String(name.dropFirst(prefix.count)), $0) }
++            })
++            for (name, value) in try layer.checkpointWeights(tensors) {
++                weights[prefix + name] = value
++            }
++        }
++        checkpoint.weights = weights
++        return checkpoint
++    }
++}
+diff --git a/Tests/MLXLMTests/KimiK3TextTests.swift b/Tests/MLXLMTests/KimiK3TextTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/KimiK3TextTests.swift
+@@ -0,0 +1,79 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++
++final class KimiK3TextTests: XCTestCase {
++    private func configuration(
++        block: Int?, firstLayer: Int = 1, experts: Int = 0
++    ) throws -> KimiK3TextConfiguration {
++        let blockJSON = block.map(String.init) ?? "null"
++        let json = """
++            {"model_type":"kimi_k3","text_config":{
++              "vocab_size":7,"hidden_size":4,"num_hidden_layers":2,"intermediate_size":6,
++              "num_attention_heads":2,"kv_lora_rank":3,"qk_nope_head_dim":2,
++              "qk_rope_head_dim":1,"v_head_dim":2,"mla_use_output_gate":true,
++              "activation_situ_beta":1.25,"activation_situ_linear_beta":0.75,
++              "attn_res_block_size":\(blockJSON),"num_experts":\(experts),
++              "linear_attn_config":{"kda_layers":[\(firstLayer)],"full_attn_layers":[2],
++               "num_heads":1,"head_dim":2,"short_conv_kernel_size":2,"gate_lower_bound":-4}
++            }}
++            """
++        return try JSONDecoder().decode(KimiK3TextConfiguration.self, from: Data(json.utf8))
++    }
++
++    private func fixture(_ model: KimiK3TextModel) throws -> ModelCheckpoint {
++        let arrays = Dictionary(uniqueKeysWithValues: model.parameters().flattened().map { key, tensor in
++            var name = "language_model." + key
++            for residual in ["self_attention_res", "mlp_res", "output_attn_res"] {
++                name = name.replacingOccurrences(of: "\(residual)_proj.weight", with: "\(residual).proj_weight")
++                name = name.replacingOccurrences(of: "\(residual)_norm.weight", with: "\(residual).norm_weight")
++            }
++            let values = (0..<tensor.size).map { Float($0 % 7 - 3) / 8 }
++            return (name, MLXArray(values, tensor.shape))
++        })
++        let bytes = try saveToData(arrays: arrays)
++        return try ModelCheckpoint(weights: loadArrays(data: bytes))
++    }
++
++    func testDenseHybridCheckpointMatchesPinnedPython() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let cases: [(Int?, [Float])] = [
++                (nil, [0.15222557, -0.04109767, 0.10389476, -0.23537961, 0.05556395, -0.04244015, 0.00723314,
++                       0.13002467, -0.12935144, 0.06518065, -0.05256021, 0.00033662, 0.05087709, -0.06450740,
++                       0.09270601, 0.05801557, 0.08403340, -0.05400910, 0.07536079, -0.32279482, 0.06668818]),
++                (1, [0.15600346, -0.04507404, 0.10573408, -0.23639899, 0.05546471, -0.04092455, 0.00519533,
++                     0.13107121, -0.12913984, 0.06601844, -0.05561449, 0.00096568, 0.05078607, -0.06408707,
++                     0.09799479, 0.05503484, 0.08725480, -0.05922484, 0.07651481, -0.32334924, 0.06577483]),
++            ]
++            let tokens = MLXArray([3, 1, 5], [1, 3])
++            for (block, expected) in cases {
++                let model = try KimiK3TextModel(configuration(block: block))
++                let checkpoint = try model.prepareCheckpoint(fixture(model))
++                try model.update(parameters: .unflattened(checkpoint.weights), verify: .all)
++                let wholeCache = try model.newCache(parameters: nil)
++                let whole = model(tokens, cache: wholeCache)
++                XCTAssertTrue(allClose(whole, MLXArray(expected, [1, 3, 7]), atol: 2e-6).item(Bool.self))
++
++                let chunkCache = try model.newCache(parameters: nil)
++                XCTAssertTrue(chunkCache[0] is MambaCache)
++                XCTAssertTrue(chunkCache[1] is KVCacheSimple)
++                let prefix = model(tokens[0..., 0..<2], cache: chunkCache)
++                let continuation = model(tokens[0..., 2..<3], cache: chunkCache)
++                let chunked = concatenated([prefix, continuation], axis: 1)
++                XCTAssertTrue(allClose(chunked, whole, atol: 2e-6).item(Bool.self))
++                XCTAssertEqual(chunkCache.map(\.offset), [3, 3])
++            }
++        }
++    }
++
++    func testConfigurationRejectsZeroBasedLayersAndLatentExperts() {
++        XCTAssertThrowsError(try configuration(block: 1, firstLayer: 0))
++        XCTAssertThrowsError(try configuration(block: 1, experts: 4))
++    }
++}
