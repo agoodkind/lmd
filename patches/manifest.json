@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "9b48c6948d930e56bd58400c9723ebd723ec0619",
+        "expected_tree": "c9b3567bd7978393948802693412ee7f9010f41d",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "3c116cd6a3b4bdf9d5d793caff5fd50bd060c854",
+      "expected_tree": "b38da17366e5ca3285e7d8a3eebf2239fbdee6c2",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -645,6 +645,11 @@
           "path": "mlx-swift-lm/0114-test-ocr-reference-window-contract.patch",
           "sha256": "5fae573495ca407b4053d4f210903d5d9c1ed5e5ba43448216c3384656ef100d",
           "expected_tree": "3c116cd6a3b4bdf9d5d793caff5fd50bd060c854"
+        },
+        {
+          "path": "mlx-swift-lm/0115-bind-ocr-reference-cache-before-prefill.patch",
+          "sha256": "9ab360c4decb2a9409989605acb2b86875c9ebe881054834774adadd8d8f4942",
+          "expected_tree": "b38da17366e5ca3285e7d8a3eebf2239fbdee6c2"
         }
       ],
       "profiles": []
