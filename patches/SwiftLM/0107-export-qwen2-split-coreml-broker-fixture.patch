@@ -1,0 +1,122 @@
+diff --git a/tests/SwiftLMTests/CoreMLExportTests.swift b/tests/SwiftLMTests/CoreMLExportTests.swift
+--- a/tests/SwiftLMTests/CoreMLExportTests.swift
++++ b/tests/SwiftLMTests/CoreMLExportTests.swift
+@@ -19,13 +19,16 @@
+ final class CoreMLExportTests: XCTestCase {
+     private func fixture(
+         _ architecture: String, quantize: Bool = false, width: Int = 16, heads: Int = 4,
+-        extremeScores: Bool = false
++        extremeScores: Bool = false, destination: URL? = nil
+     ) async throws -> URL {
+-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        let directory = destination
++            ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+             .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+-        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        if destination == nil {
++            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        }
+         for name in ["tokenizer.json", "tokenizer_config.json"] {
+             try FileManager.default.copyItem(at: source.appendingPathComponent(name),
+                                              to: directory.appendingPathComponent(name))
+@@ -59,6 +62,14 @@
+         return directory
+     }
+ 
++    @available(macOS 15, *)
++    private func qwen2PrefillFixture(destination: URL? = nil) async throws -> (URL, URL, URL) {
++        let directory = try await fixture("qwen2", destination: destination)
++        let split = try await CoreMLPrefillExporter.export(directory: directory, length: 256, split: true)
++        let full = try await CoreMLPrefillExporter.export(directory: directory, length: 256)
++        return (directory, split, full)
++    }
++
+     func testExportAndDecodeAcrossLayers() async throws {
+         guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
+         for (architecture, quantized) in [("qwen2", false), ("qwen3", false), ("llama", false), ("qwen2", true)] {
+@@ -99,9 +110,7 @@
+     func testQwen2SplitBundleLoadsAndPopulatesGroupedCache() async throws {
+         guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
+         let width = 256
+-        let directory = try await fixture("qwen2")
+-        let splitURL = try await CoreMLPrefillExporter.export(directory: directory, length: width, split: true)
+-        let fullURL = try await CoreMLPrefillExporter.export(directory: directory, length: width)
++        let (directory, splitURL, fullURL) = try await qwen2PrefillFixture()
+         let container = try await LLMModelFactory.shared.loadContainer(
+             from: directory, using: TransformersTokenizerLoader())
+         let split = try await CoreMLPrefill.load(url: splitURL, container: container)
+@@ -138,6 +147,72 @@
+         }
+     }
+ 
++    func testExportQwen2CoreMLPrefillBrokerFixture() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_COREML_SPLIT_BROKER_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_COREML_SPLIT_BROKER_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_COREML_SPLIT_BROKER_FIXTURE_DIR to export the broker fixture.") }
++        guard path.hasPrefix("/") else {
++            throw CoreMLPrefill.Failure("Set LMD_COREML_SPLIT_BROKER_FIXTURE_DIR to a new absolute path.")
++        }
++        let output = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        let manager = FileManager.default
++        guard !manager.fileExists(atPath: output.path) else {
++            throw CoreMLPrefill.Failure("Choose a new broker fixture directory.")
++        }
++        let staged = output.deletingLastPathComponent()
++            .appendingPathComponent(".coreml-fixture-\(UUID().uuidString)", isDirectory: true)
++        try manager.createDirectory(at: staged, withIntermediateDirectories: false)
++        defer {
++            if manager.fileExists(atPath: staged.path) { try? manager.removeItem(at: staged) }
++        }
++        let model = "fixture/qwen2-coreml-prefill"
++        let modelDirectory = staged.appendingPathComponent("qwen2-coreml-prefill", isDirectory: true)
++        let (directory, splitURL, fullURL) = try await qwen2PrefillFixture(destination: modelDirectory)
++        let container = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let split = try await CoreMLPrefill.load(url: splitURL, container: container)
++        let full = try await CoreMLPrefill.load(url: fullURL, container: container)
++        let prompt = String(repeating: "z", count: 257)
++        let (tokens, nextToken) = try await container.perform { context in
++            let input = try await context.processor.prepare(input: UserInput(chat: [.user(prompt)]))
++            let ids = input.text.tokens.asArray(Int.self)
++            guard (257..<512).contains(ids.count) else {
++                throw CoreMLPrefill.Failure("The broker fixture prompt must extend beyond the prefix and fit the checkpoint.")
++            }
++            func next(using sidecar: CoreMLPrefill?) throws -> Int {
++                let cache = try context.model.newCache(parameters: nil)
++                let offset = try sidecar?.apply(tokens: ids, cache: cache) ?? 0
++                guard sidecar == nil || offset == 256 else {
++                    throw CoreMLPrefill.Failure("The broker fixture must use all 256 Core ML prefix tokens.")
++                }
++                let suffix = ids.dropFirst(offset).map(Int32.init)
++                let result = context.model(MLXArray(suffix, [1, suffix.count]), cache: cache)
++                return argMax(result[0..., -1, 0...], axis: -1).item(Int.self)
++            }
++            let expected = try next(using: nil)
++            guard try next(using: full) == expected, try next(using: split) == expected else {
++                throw CoreMLPrefill.Failure("The broker fixture does not preserve the native greedy continuation.")
++            }
++            return (ids, expected)
++        }
++        func write(_ fields: [String: Any], _ name: String) throws {
++            let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
++            try data.write(to: staged.appendingPathComponent(name), options: .withoutOverwriting)
++        }
++        for (filename, backend) in [("load-monolithic.json", "coreml"), ("load-split.json", "coreml_split")] {
++            try write(["model": model, "echo_load_config": true,
++                       "chat": ["language_only": true, "parallel": 1, "prefill_backend": backend]], filename)
++        }
++        try write(["model": model, "temperature": 0, "max_tokens": 1, "ignore_eos": true,
++                   "messages": [["role": "user", "content": prompt]]], "chat-request.json")
++        try write(["prompt_token_ids": tokens, "next_token_id": nextToken,
++                   "prompt_tokens": tokens.count, "completion_tokens": 1, "finish_reason": "length",
++                   "coreml_prefix_tokens": 256, "coreml_predictions": 1], "expected.json")
++        try manager.moveItem(at: staged, to: output)
++    }
++
+     func testGroupedAttentionWithEqualHeadAndPromptWidths() async throws {
+         guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
+         let width = 64
