@@ -18,23 +18,25 @@ private let log = AppLogger.logger(category: "ImageCapabilities")
 
 extension ModelCatalog {
   static let imageFamilies: Set<String> = VisionMetadata.families.union([
-    "glm4v", "glm5_next", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2", "minimax_m3_vl",
+    "glm4v", "glm4v_moe", "glm5_next", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2",
+    "minimax_m3_vl",
   ])
 
   static func imageCapabilities(
     family: String, model: Data, modelDir: String, fileManager: FileManager
   ) throws -> ModelCapabilities {
-    let decoder = JSONDecoder()
-    decoder.allowsJSON5 = true
     // MLXVLM prefers the preprocessor file even when both files declare a processor.
     let directory = URL(fileURLWithPath: modelDir)
-    if family == "glm5_next" {
-      return try glmCapabilities(model: model, directory: directory, files: fileManager)
-    }
-    if family == "minimax_m3_vl" {
-      return try miniMaxCapabilities(model: model, directory: directory, files: fileManager)
-    }
     let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
+    switch family {
+    case "glm5_next":
+      return try glmCapabilities(model: model, directory: directory, files: fileManager)
+    case "minimax_m3_vl":
+      return try miniMaxCapabilities(model: model, directory: directory, files: fileManager)
+    case "glm4v_moe":
+      return try glm45VCapabilities(model: model, processor: preprocessor, files: fileManager)
+    default: break
+    }
     let processor = directory.appendingPathComponent("processor_config.json")
     let selected = fileManager.fileExists(atPath: preprocessor.path) ? preprocessor : processor
     if VisionMetadata.families.contains(family) {
@@ -53,7 +55,17 @@ extension ModelCatalog {
       else { return .textOnly }
       return vision.capabilities
     }
-    let data = try Data(contentsOf: selected)
+    return try legacyImageCapabilities(
+      family: family, model: model, processor: selected, files: fileManager)
+  }
+
+  private static func legacyImageCapabilities(
+    family: String, model: Data, processor: URL, files: FileManager
+  ) throws -> ModelCapabilities {
+    let decoder = JSONDecoder()
+    decoder.allowsJSON5 = true
+    let directory = processor.deletingLastPathComponent()
+    let data = try Data(contentsOf: processor)
     log.debug("catalog.checking_image family=\(family, privacy: .public)")
     switch family {
     case "glm4v":
@@ -63,7 +75,7 @@ extension ModelCatalog {
         "<|image|>": config.imageTokenId, "<|begin_of_image|>": config.imageStartTokenId,
         "<|end_of_image|>": config.imageEndTokenId,
       ]
-      guard try imageMarkersMatch(markers, directory: directory, files: fileManager) else {
+      guard try imageMarkersMatch(markers, directory: directory, files: files) else {
         return .textOnly
       }
     case "deepseekocr", "deepseek_vl_v2":
@@ -71,7 +83,7 @@ extension ModelCatalog {
       try config.validate(
         processor: decoder.decode(DeepseekOCRProcessorConfiguration.self, from: data))
       let markers = ["<image>": config.imageTokenId]
-      guard try imageMarkersMatch(markers, directory: directory, files: fileManager) else {
+      guard try imageMarkersMatch(markers, directory: directory, files: files) else {
         return .textOnly
       }
     case "dots_ocr":
@@ -100,6 +112,24 @@ extension ModelCatalog {
     else { return .textOnly }
     let fps = media.videoSettings?.fps
     return ModelCapabilities(vision: true, video: fps != nil, videoSamplingFPS: fps)
+  }
+
+  private static func glm45VCapabilities(model: Data, processor: URL, files: FileManager) throws
+    -> ModelCapabilities
+  {
+    let decoder = JSONDecoder()
+    decoder.allowsJSON5 = true
+    let config = try decoder.decode(Glm4VMoEConfiguration.self, from: model)
+    let processorData = try Data(contentsOf: processor)
+    try config.validate(
+      processor: decoder.decode(GlmOcrProcessorConfiguration.self, from: processorData))
+    let matched = try imageMarkersMatch(
+      config.imageMarkers,
+      directory: processor.deletingLastPathComponent(),
+      files: files,
+      requireAll: true,
+      ordinary: ["<|image|>"])
+    return ModelCapabilities(vision: matched)
   }
 
   private static func miniMaxCapabilities(

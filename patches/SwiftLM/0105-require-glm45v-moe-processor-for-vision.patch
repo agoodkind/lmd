@@ -1,0 +1,29 @@
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -8,7 +8,9 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+     public let supportsVision: Bool
+     public let isDeepseekOCR: Bool
+     public let isGlm4V: Bool
+-    public var isGlm4VMoE: Bool { modelType == "glm4v_moe" && supportsVision }
++    public var isGlm4VMoE: Bool {
++        modelType == "glm4v_moe" && processorClass == "Glm4vProcessor" && supportsVision
++    }
+
+     public var requiresTextOnly: Bool {
+         guard let modelType else { return false }
+diff --git a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+--- a/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
++++ b/tests/SwiftLMTests/OCRGenerationDefaultsTests.swift
+@@ -108,6 +108,11 @@ final class OCRGenerationDefaultsTests: XCTestCase {
+                 architectures: ["Glm4vMoeForConditionalGeneration"])
+             XCTAssertThrowsError(try command.autoSelectVision(for: moe))
+         }
++        let glm45 = ModelArchitectureInfo(
++            modelType: "glm4v_moe", processorClass: "Glm4vProcessor", supportsVision: true,
++            architectures: ["Glm4vMoeForConditionalGeneration"])
++        XCTAssertTrue(try command.autoSelectVision(for: glm45))
++
+         let config = await command.serverConfig(
+             loadedAsVision: true, mtpDrafter: nil, modelType: "glm4v", glm4vLimit: 8192)
+         XCTAssertTrue(config.glm4v)
