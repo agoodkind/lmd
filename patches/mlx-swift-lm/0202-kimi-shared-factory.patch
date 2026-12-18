@@ -1,0 +1,216 @@
+diff --git a/Libraries/MLXLLM/Models/KimiK3TextModel.swift b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
+index 6402326..d416afb 100644
+--- a/Libraries/MLXLLM/Models/KimiK3TextModel.swift
++++ b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
+@@ -41,3 +41,3 @@ final class KimiK3TextBackbone: Module {
+
+-final class KimiK3TextModel: Module, LLMModel {
++public final class KimiK3TextModel: Module, LLMModel {
+     let model: KimiK3TextBackbone
+@@ -45,3 +45,4 @@ final class KimiK3TextModel: Module, LLMModel {
+     let acceptsAffine: Bool
+-    var loraLayers: [Module] { model.layers }
++    public var loraLayers: [Module] { model.layers }
++    public var maxPositionEmbeddings: Int { configuration.maximumContext }
+     var vocabularySize: Int { configuration.vocabulary }
+@@ -68,2 +69,7 @@ final class KimiK3TextModel: Module, LLMModel {
+
++    static func create(configuration data: Data) throws -> any LanguageModel {
++        let (config, affine) = try checkedConfiguration(data)
++        return try KimiK3TextModel(config, acceptsAffine: affine)
++    }
++
+     private static func makeCheckpointModel(
+@@ -71,5 +77,4 @@ final class KimiK3TextModel: Module, LLMModel {
+     ) throws -> KimiK3TextModel {
+-        let decoder = JSONDecoder.json5()
+-        let metadata = try decoder.decode(BaseConfiguration.self, from: data)
+-        guard (metadata.perLayerQuantization != nil) == acceptsAffine else {
++        let (config, affine) = try checkedConfiguration(data)
++        guard affine == acceptsAffine else {
+             throw ModelFactoryError.invalidConfiguration(
+@@ -77,2 +82,8 @@ final class KimiK3TextModel: Module, LLMModel {
+         }
++        return try KimiK3TextModel(config, acceptsAffine: affine)
++    }
++
++    static func checkedConfiguration(_ data: Data) throws -> (KimiK3TextConfiguration, Bool) {
++        let decoder = JSONDecoder.json5()
++        let metadata = try decoder.decode(BaseConfiguration.self, from: data)
+         if let settings = metadata.perLayerQuantization {
+@@ -88,6 +99,6 @@ final class KimiK3TextModel: Module, LLMModel {
+         }
+-        return try KimiK3TextModel(configuration, acceptsAffine: acceptsAffine)
++        return (configuration, metadata.perLayerQuantization != nil)
+     }
+
+-    func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
++    public func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
+         let hidden = model(tokens, cache: cache)
+@@ -96,3 +107,3 @@ final class KimiK3TextModel: Module, LLMModel {
+
+-    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+         guard parameters?.maxKVSize == nil, parameters?.kvBits == nil, parameters?.kvScheme == nil,
+@@ -107,3 +118,3 @@ final class KimiK3TextModel: Module, LLMModel {
+
+-    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+         var checkpoint = try checkpoint.mapNames { key in
+diff --git a/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift b/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift
+index 8e9213f..c42b236 100644
+--- a/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift
++++ b/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift
+@@ -21,2 +21,3 @@ struct KimiK3TextConfiguration: Decodable {
+     let intermediate: Int
++    let maximumContext: Int
+     let epsilon: Float
+@@ -38,2 +39,3 @@ struct KimiK3TextConfiguration: Decodable {
+         case intermediate = "intermediate_size"
++        case maximumContext = "max_position_embeddings"
+         case epsilon = "rms_norm_eps"
+@@ -67,2 +69,3 @@ struct KimiK3TextConfiguration: Decodable {
+         intermediate = try values.decode(Int.self, forKey: .intermediate)
++        maximumContext = try values.decodeIfPresent(Int.self, forKey: .maximumContext) ?? 1_048_576
+         epsilon = try values.decodeIfPresent(Float.self, forKey: .epsilon) ?? 1e-5
+@@ -74,2 +77,3 @@ struct KimiK3TextConfiguration: Decodable {
+         guard vocabulary > 0, hidden > 0, layers > 0, intermediate > 0,
++            maximumContext > 0, maximumContext <= Int32.max,
+             epsilon.isFinite, epsilon > 0, activation == "situ", activationBeta.isFinite,
+diff --git a/Libraries/MLXLLM/Models/KimiK3MLAAttention.swift b/Libraries/MLXLLM/Models/KimiK3MLAAttention.swift
+index c075fe3..68333d9 100644
+--- a/Libraries/MLXLLM/Models/KimiK3MLAAttention.swift
++++ b/Libraries/MLXLLM/Models/KimiK3MLAAttention.swift
+@@ -29,2 +29,12 @@ struct KimiK3MLAConfiguration: Decodable {
+     }
++
++    func validateGeometry() throws {
++        let (query, queryOverflow) = contentWidth.addingReportingOverflow(positionWidth)
++        let (_, latentOverflow) = kvRank.addingReportingOverflow(positionWidth)
++        let (source, sourceOverflow) = contentWidth.addingReportingOverflow(valueWidth)
++        guard noPE != false, hidden > 0, heads > 0, contentWidth > 0, positionWidth >= 0,
++            valueWidth > 0, kvRank > 0, (qRank ?? 1) > 0, !queryOverflow, !latentOverflow,
++            !sourceOverflow, query <= Int.max / heads, source <= Int.max / heads
++        else { throw KimiK3MLAError.invalidConfiguration }
++    }
+ }
+@@ -65,10 +75,5 @@ final class KimiK3MLAAttention: Module {
+     ) throws {
+-        let (queryWidth, queryOverflow) = config.contentWidth.addingReportingOverflow(config.positionWidth)
+-        let (latentWidth, latentOverflow) = config.kvRank.addingReportingOverflow(config.positionWidth)
+-        let (sourceWidth, sourceOverflow) = config.contentWidth.addingReportingOverflow(config.valueWidth)
+-        guard config.noPE != false, config.hidden > 0, config.heads > 0,
+-            config.contentWidth > 0, config.positionWidth >= 0, config.valueWidth > 0,
+-            config.kvRank > 0, (config.qRank ?? 1) > 0, !queryOverflow, !latentOverflow,
+-            !sourceOverflow, queryWidth <= Int.max / config.heads, sourceWidth <= Int.max / config.heads
+-        else { throw KimiK3MLAError.invalidConfiguration }
++        try config.validateGeometry()
++        let queryWidth = config.contentWidth + config.positionWidth
++        let latentWidth = config.kvRank + config.positionWidth
+         self.config = config
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+index d4d69a7..0ce470b 100644
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -91,2 +91,4 @@ public enum LLMTypeRegistry {
+         "kimi_k2": KimiK2.create,
++        "kimi_k3": KimiK3TextModel.create,
++        "kimi_k31": KimiK3TextModel.create,
+         "granite": create(GraniteConfiguration.self, GraniteModel.init),
+diff --git a/Tests/MLXLMTests/KimiK3FactoryTests.swift b/Tests/MLXLMTests/KimiK3FactoryTests.swift
+index d71e31c..3ae14e0 100644
+--- a/Tests/MLXLMTests/KimiK3FactoryTests.swift
++++ b/Tests/MLXLMTests/KimiK3FactoryTests.swift
+@@ -70,10 +70,2 @@ final class KimiK3FactoryTests: XCTestCase {
+
+-    private func factory() -> LLMModelFactory {
+-        let types = ModelTypeRegistry<LanguageModel>(creators: [
+-            "kimi_k3": { try KimiK3TextModel.makeUnquantized(configuration: $0) },
+-            "kimi_k31": { try KimiK3TextModel.makeUnquantized(configuration: $0) },
+-        ])
+-        return LLMModelFactory(typeRegistry: types, modelRegistry: LLMRegistry.shared)
+-    }
+-
+     func testFactoryLoadsBothUnquantizedVariantsAndGeneratesPinnedLogits() async throws {
+@@ -88,3 +80,3 @@ final class KimiK3FactoryTests: XCTestCase {
+                 try fixture(configuration(indexed: indexed), in: directory)
+-                let context = try await factory().load(from: directory, using: Tokens())
++                let context = try await LLMModelFactory.shared.load(from: directory, using: Tokens())
+                 let tokens = MLXArray([3, 1, 5, 2], [1, 4])
+@@ -109,3 +101,3 @@ final class KimiK3FactoryTests: XCTestCase {
+             do {
+-                _ = try await factory().load(from: directory, using: Tokens())
++                _ = try await LLMModelFactory.shared.load(from: directory, using: Tokens())
+                 XCTFail("The factory accepted a Kimi K3.1 checkpoint with a missing index projection.")
+@@ -209,7 +201,3 @@ final class KimiK3FactoryTests: XCTestCase {
+         try await Device.withDefaultDevice(.cpu) {
+-            let types = ModelTypeRegistry<LanguageModel>(creators: [
+-                "kimi_k3": { try KimiK3TextModel.makeAffine(configuration: $0) },
+-                "kimi_k31": { try KimiK3TextModel.makeAffine(configuration: $0) },
+-            ])
+-            let loader = LLMModelFactory(typeRegistry: types, modelRegistry: LLMRegistry.shared)
++            let loader = LLMModelFactory.shared
+             let tokens = MLXArray([3, 1, 5, 2], [1, 4])
+diff --git a/Libraries/MLXLLM/Models/KimiK3MemoryGeometry.swift b/Libraries/MLXLLM/Models/KimiK3MemoryGeometry.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3MemoryGeometry.swift
+@@ -0,0 +1,58 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLXLMCommon
++
++/// The text checkpoint dimensions used to budget Kimi K3 execution.
++public struct KimiK3MemoryGeometry: Sendable {
++    public let limit: Int
++    public let vocabulary: Int
++    public let hidden: Int64
++    public let layers: Int64
++    public let recurrentLayers: Int64
++    public let recurrentHeads: Int64
++    public let recurrentWidth: Int64
++    public let convolution: Int64
++    public let heads: Int64
++    public let latentWidth: Int64
++    public let positionalWidth: Int64
++    public let contentWidth: Int64
++    public let valueWidth: Int64
++    public let indexedLayers: Int64
++    public let indexWidth: Int64
++    public let indexHeads: Int64
++    public let intermediateWidth: Int64
++    public let expertIntermediateWidth: Int64
++    public let expertsPerToken: Int64
++    public let sharedIntermediateWidth: Int64
++    public let residualBlocks: Int64
++    public let affine: Bool
++
++    public init(configuration data: Data) throws {
++        let (config, affine) = try KimiK3TextModel.checkedConfiguration(data)
++        _ = try config.delta.projectionWidth(hidden: config.hidden, epsilon: config.epsilon)
++        try config.latent.validateGeometry()
++        limit = config.maximumContext
++        vocabulary = config.vocabulary
++        hidden = Int64(config.hidden)
++        layers = Int64(config.layers)
++        recurrentLayers = Int64(config.recurrentLayers.count)
++        recurrentHeads = Int64(config.delta.heads)
++        recurrentWidth = Int64(config.delta.dimension)
++        convolution = Int64(config.delta.kernel)
++        heads = Int64(config.latent.heads)
++        latentWidth = Int64(config.latent.kvRank)
++        positionalWidth = Int64(config.latent.positionWidth)
++        contentWidth = Int64(config.latent.contentWidth)
++        valueWidth = Int64(config.latent.valueWidth)
++        indexedLayers = Int64(config.sparseIndexer?.layers.count ?? 0)
++        indexWidth = Int64(config.sparseIndexer?.width ?? 0)
++        indexHeads = Int64(config.sparseIndexer?.heads ?? 0)
++        intermediateWidth = Int64(config.intermediate)
++        expertIntermediateWidth = Int64(config.expertLayout?.intermediate ?? 0)
++        expertsPerToken = Int64(config.expertLayout?.perToken ?? 0)
++        sharedIntermediateWidth = Int64(config.expertLayout?.sharedWidth ?? 0)
++        residualBlocks = Int64(config.residualBlockSize.map { (config.layers - 1) / $0 + 1 } ?? 0)
++        self.affine = affine
++    }
++}

@@ -1,0 +1,19 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index a10a66a..938447d 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1648,2 +1648,5 @@ struct MLXServer: AsyncParsableCommand {
+                 }
++                if let model = context.model as? KimiK3TextModel {
++                    return model.maxPositionEmbeddings
++                }
+                 throw ValidationError("Load converted \(family) text weights.")
+@@ -2193,2 +2196,4 @@ struct MLXServer: AsyncParsableCommand {
+         case "minimax_m3", "minimax_m3_vl": "MiniMax M3"
++        case "kimi_k3": "Kimi K3"
++        case "kimi_k31": "Kimi K3.1"
+         default: nil
+@@ -4327,2 +4332,3 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
+         || model == GLM5NextModel.self || model == GLM5NextVision.self
++        || model == KimiK3TextModel.self
+     {
