@@ -107,6 +107,7 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   let autoModel: String?
   let lfm2: LFM2Declaration?
   let supportsMedia: Bool
+  let isQwen2CodeEmbedding: Bool
 
   struct LFM2Declaration: Decodable, Equatable, Sendable {
     struct Head: Decodable, Equatable, Sendable {
@@ -127,6 +128,7 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   }
 
   var isMLXCompatibleEmbedding: Bool {
+    if modelType == "qwen2" { return isQwen2CodeEmbedding }
     if modelType == "qwen3_vl" { return supportsMedia }
     if modelType == "lfm2" || architectures.contains("Lfm2BidirectionalModel") {
       return modelType == "lfm2" && architectures == ["Lfm2BidirectionalModel"]
@@ -184,7 +186,13 @@ struct EmbeddingConfigFile: Equatable, Sendable {
       architectures: labels,
       autoModel: autoMap?["AutoModel"] as? String,
       lfm2: declaration,
-      supportsMedia: family == "embedding_gemma2" || qwen
+      supportsMedia: family == "embedding_gemma2" || qwen,
+      isQwen2CodeEmbedding: family == "qwen2"
+        && ModelKind.qwen2CodeEmbedding(
+          architectures: labels,
+          dimensions: object["matryoshka_dims"] as? [Int] ?? [],
+          promptNames: object["prompt_names"] as? [String] ?? [],
+          taskNames: object["task_names"] as? [String] ?? [])
     )
   }
 

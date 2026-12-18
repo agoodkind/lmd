@@ -1,0 +1,79 @@
+diff --git a/Tests/MLXLMTests/ModelConversionTests.swift b/Tests/MLXLMTests/ModelConversionTests.swift
+--- a/Tests/MLXLMTests/ModelConversionTests.swift
++++ b/Tests/MLXLMTests/ModelConversionTests.swift
+@@ -653,3 +653,3 @@ final class ModelConversionTests: XCTestCase {
+     private final class StubConversionModel: Module, BaseLanguageModel {
+-        let linear: Linear
++        @ModuleInfo var linear: Linear
+         let embedding: Embedding
+@@ -657,3 +657,3 @@ final class ModelConversionTests: XCTestCase {
+         init(inputWidth: Int) {
+-            self.linear = Linear(inputWidth, 8, bias: true)
++            _linear.wrappedValue = Linear(inputWidth, 8, bias: true)
+             self.embedding = Embedding(embeddingCount: 4, dimensions: inputWidth)
+@@ -664,2 +664,65 @@ final class ModelConversionTests: XCTestCase {
+
++    func testLoadedMXFP8ProjectionMatchesScalarGroupedE4M3() throws {
++        let groupSize = 32
++        let width = 2 * groupSize
++        let rows = 8
++        let codebook: [UInt8] = [0x38, 0xb8, 0x3c, 0xc0, 0x01, 0x81, 0x48, 0xc4]
++        let groupExponents: [UInt8] = [
++            126, 128, 127, 125, 129, 126, 124, 127,
++            128, 125, 126, 129, 125, 124, 127, 128,
++        ]
++        let codes = (0 ..< (rows * width)).map { index in
++            codebook[(index % groupSize + index / groupSize) % codebook.count]
++        }
++        let words = stride(from: 0, to: codes.count, by: MemoryLayout<UInt32>.size).map { offset in
++            UInt32(codes[offset]) | (UInt32(codes[offset + 1]) << 8)
++                | (UInt32(codes[offset + 2]) << 16) | (UInt32(codes[offset + 3]) << 24)
++        }
++        let directory = try makeTemporaryDirectory()
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try MLX.save(
++            arrays: [
++                "linear.weight": MLXArray(words, [rows, width / MemoryLayout<UInt32>.size]),
++                "linear.scales": MLXArray(groupExponents, [rows, width / groupSize]),
++                "linear.bias": MLXArray.zeros([rows]),
++                "embedding.weight": MLXArray.zeros([4, width]),
++            ], url: directory.appendingPathComponent("model.safetensors"))
++        let json = """
++            {"model_type":"llama","quantization":{"mode":"mxfp8","group_size":32,"bits":8}}
++            """
++        let configuration = try JSONDecoder().decode(BaseConfiguration.self, from: Data(json.utf8))
++        let model = StubConversionModel(inputWidth: width)
++        try loadWeights(
++            modelDirectory: directory, model: model,
++            perLayerQuantization: configuration.perLayerQuantization)
++        let layer = try XCTUnwrap(model.linear as? QuantizedLinear)
++        XCTAssertEqual(layer.mode, .mxfp8)
++        XCTAssertEqual(layer.scales.asArray(UInt8.self), groupExponents)
++        XCTAssertNil(layer.biases)
++
++        let expected = codes.enumerated().map { index, code in
++            let sign: FloatingPointSign = code & 0x80 == 0 ? .plus : .minus
++            let exponent = Int((code >> 3) & 0x0f)
++            let fraction = Float(code & 0x07) / 8
++            let significand = exponent == 0 ? fraction : 1 + fraction
++            let value = Float(sign: sign, exponent: max(1, exponent) - 7, significand: significand)
++            let scaleExponent = Int(groupExponents[index / groupSize]) - 127
++            let scale = Float(sign: .plus, exponent: scaleExponent, significand: 1)
++            return value * scale
++        }
++        let decoded = dequantized(
++            layer.weight, scales: layer.scales, biases: layer.biases, groupSize: groupSize,
++            bits: 8, mode: .mxfp8, dtype: .float32, stream: .cpu)
++        XCTAssertEqual(decoded.shape, [rows, width])
++        XCTAssertEqual(decoded.asArray(Float.self), expected)
++
++        let columns = [0, groupSize - 1, groupSize, width - 1]
++        let probes = columns.flatMap { column in (0 ..< width).map { $0 == column ? Float(1) : 0 } }
++        let projected = layer(MLXArray(probes, [columns.count, width]))
++        XCTAssertEqual(projected.shape, [columns.count, rows])
++        XCTAssertEqual(
++            projected.asArray(Float.self),
++            columns.flatMap { column in (0 ..< rows).map { expected[$0 * width + column] } })
++    }
++
+     /// Regression: q4Zero must resolve its own geometry. Falling through to the affine mode

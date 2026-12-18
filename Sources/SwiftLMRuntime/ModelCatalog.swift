@@ -219,6 +219,14 @@ extension ModelCatalog {
   ) -> ModelKind {
     let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager)
     let architectures = config?["architectures"] as? [String] ?? []
+    if config?["model_type"] as? String == "qwen2" {
+      let codeEmbedding = ModelKind.qwen2CodeEmbedding(
+        architectures: architectures,
+        dimensions: config?["matryoshka_dims"] as? [Int] ?? [],
+        promptNames: config?["prompt_names"] as? [String] ?? [],
+        taskNames: config?["task_names"] as? [String] ?? [])
+      return codeEmbedding ? .embedding : .chat
+    }
     // Both LFM2 retrieval heads use the bidirectional encoder. The embedding backend checks
     // which head returns one vector per input. A causal LFM2 must ignore name-based hints.
     if config?["model_type"] as? String == "lfm2" {

@@ -216,6 +216,25 @@ final class ModelCatalogKindTests: XCTestCase {
     expect(kind) == .chat
   }
 
+  func testQwen2CodeEmbeddingUsesCheckpointMetadata() throws {
+    let dir = try tempModelDir()
+    addTeardownBlock { try FileManager.default.removeItem(atPath: dir) }
+    let config = URL(fileURLWithPath: dir).appendingPathComponent("config.json")
+    let encoder = """
+      {"model_type":"qwen2","architectures":["Qwen2ForCausalLM"],"matryoshka_dims":[8,16],
+       "prompt_names":["query","passage"],"task_names":["nl2code","code2code"]}
+      """
+    try Data(encoder.utf8).write(to: config)
+    expect(
+      ModelCatalog.inferModelKind(
+        modelDir: dir, displayName: "encoder", slug: nil, fileManager: .default)) == .embedding
+    try writeConfig(
+      dir, value: CatalogConfigFixture(architectures: ["Qwen2ForCausalLM"], modelType: "qwen2"))
+    expect(
+      ModelCatalog.inferModelKind(
+        modelDir: dir, displayName: "embedding", slug: nil, fileManager: .default)) == .chat
+  }
+
   func testNameHeuristicEmbed() throws {
     let dir = try tempModelDir()
     try writeConfig(dir, value: CatalogConfigFixture(modelType: "custom"))

@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "35a24b8609f985fa986c263f99d1650b76150293",
+        "expected_tree": "161e3856c0f4e80a4caa6e1bd77f2e663a38556b",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "6adcbfc05742b41673dd087f9358bd65befd4e6a",
+      "expected_tree": "5f486fce64440e896a8bf69924974855140ec7d2",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -655,6 +655,21 @@
           "path": "mlx-swift-lm/0116-load-qwen2-gguf-lora.patch",
           "sha256": "8526ac4819bf669e07703078c0f926623541045d730d04fd90ace297990d57df",
           "expected_tree": "6adcbfc05742b41673dd087f9358bd65befd4e6a"
+        },
+        {
+          "path": "mlx-swift-lm/0117-qwen2-code-embedding.patch",
+          "sha256": "866e83e5d13febff8736786781dd03d6f3645a78d954386956b544e94a4dec9e",
+          "expected_tree": "a43cf8488136f46aeaa76e222c6e871d5d78947f"
+        },
+        {
+          "path": "mlx-swift-lm/0118-test-prism-packed-row-scalar-reference.patch",
+          "sha256": "c951b66f92aca694faf9790cc9536773d2cb488825cb69db6ec6e21cb730d800",
+          "expected_tree": "0d628467481b4be8b532e9ec0b461e9df266a34c"
+        },
+        {
+          "path": "mlx-swift-lm/0119-test-mxfp8-group-scaled-projection.patch",
+          "sha256": "e90ae6b74c16b519736d380cc48b6e7e3b7208ccc9296a35bfce29a5a3dd9e0d",
+          "expected_tree": "5f486fce64440e896a8bf69924974855140ec7d2"
         }
       ],
       "profiles": []
