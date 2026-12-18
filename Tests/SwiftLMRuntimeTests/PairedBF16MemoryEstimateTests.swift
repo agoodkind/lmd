@@ -1,0 +1,67 @@
+//
+//  PairedBF16MemoryEstimateTests.swift
+//  SwiftLMRuntimeTests
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
+//  Copyright © 2026, all rights reserved.
+//
+
+import Foundation
+import Nimble
+import SwiftLMCore
+import XCTest
+
+@testable import SwiftLMRuntime
+
+final class PairedBF16MemoryEstimateTests: XCTestCase {
+  func testPairedBF16ReservesBothCachesAndVerificationWorkspace() throws {
+    let target = Data(
+      """
+      {"model_type":"qwen2","hidden_size":128,"num_hidden_layers":2,"num_attention_heads":2,
+       "num_key_value_heads":1,"vocab_size":16,"intermediate_size":256,"dtype":"float32",
+       "max_position_embeddings":256}
+      """.utf8)
+    let draft = Data(
+      """
+      {"model_type":"qwen2","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":1,
+       "num_key_value_heads":1,"vocab_size":16,"intermediate_size":128,"dtype":"float16"}
+      """.utf8)
+    let options = ChatLoadOptions(
+      draftModel: "/draft",
+      speculation: .standard,
+      kvFormat: .bf16,
+      promptCacheDiskMB: 4,
+      prefillSize: 2)
+    let modelBytes: Int64 = 1_000
+    let draftBytes: Int64 = 500
+    let estimate = try ChatMemoryEstimate.estimate(
+      metadata: target,
+      modelBytes: modelBytes,
+      contextLength: nil,
+      options: options,
+      draftBytes: draftBytes,
+      draftMetadata: draft)
+    let context: Int64 = 256
+    let cachePerLayer = context * 2 * 64 * 2
+    expect(estimate.contextLength) == Int(context)
+    expect(estimate.kvBits) == 16
+    expect(estimate.cacheBytes) == 2 * cachePerLayer
+    expect(estimate.draftCacheBytes) == cachePerLayer
+
+    // The target can verify two prompt rows and four proposals on the first forward.
+    let targetHistory = context * 2 * 64 * 4 + 2 * cachePerLayer
+    let targetRow = (128 + (2 + 2) * 64) * Int64(4)
+    // Later draft forwards can consume two input tokens after a full acceptance.
+    let draftHistory = context * 2 * 64 * 2 + cachePerLayer
+    let draftRow = (64 + (1 + 2) * 64) * Int64(2)
+    let retainedScores: Int64 = 4 * 16 * 4
+    let draftWorkspace = draftHistory + 2 * draftRow + retainedScores
+    let prefill = targetHistory + 6 * targetRow + draftWorkspace
+    let decode = targetHistory + 5 * targetRow + draftWorkspace
+    expect(estimate.prefillBytes) == prefill
+    expect(estimate.decodeBytes) == decode
+    expect(estimate.promptSnapshotBytes) == nil
+    expect(estimate.historySnapshotBytes) == nil
+    expect(estimate.totalBytes) == modelBytes + draftBytes + 3 * cachePerLayer + prefill
+  }
+}
