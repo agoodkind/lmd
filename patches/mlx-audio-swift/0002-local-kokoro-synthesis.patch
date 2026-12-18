@@ -1,0 +1,313 @@
+diff --git a/Sources/MLXAudioTTS/Models/StyleTTS2/G2P/MisakiTextProcessor.swift b/Sources/MLXAudioTTS/Models/StyleTTS2/G2P/MisakiTextProcessor.swift
+index 54c72d749e844007fcb123fe52c09daae0e0269e..d3b8abf419c70f3e4627f874a9c3189b475584fb 100644
+--- a/Sources/MLXAudioTTS/Models/StyleTTS2/G2P/MisakiTextProcessor.swift
++++ b/Sources/MLXAudioTTS/Models/StyleTTS2/G2P/MisakiTextProcessor.swift
+@@ -10,17 +10,37 @@ public final class MisakiTextProcessor: TextProcessor, @unchecked Sendable {
+
+     private static let g2pRepo = Repo.ID(namespace: "beshkenadze", name: "kitten-tts-g2p")
+     private let cache: HubCache
++    private let localResources: URL?
+
+     public init(cache: HubCache = .default) {
+         self.cache = cache
++        self.localResources = nil
++    }
++
++    /// Use a directory of installed English assets without consulting the model hub.
++    public init(localResources: URL) {
++        self.cache = .default
++        self.localResources = localResources
+     }
+
+     public func prepare() async throws {
+-        let dir = try await ModelUtils.resolveOrDownloadModel(
+-            repoID: Self.g2pRepo,
+-            requiredExtension: "safetensors",
+-            cache: cache
+-        )
++        let dir: URL
++        if let localResources {
++            let required = ["us_gold.json", "us_silver.json", "us_bart_config.json", "us_bart.safetensors"]
++            for name in required {
++                let file = localResources.appendingPathComponent(name).resolvingSymlinksInPath()
++                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
++                guard values.isRegularFile == true, let size = values.fileSize, size > 0 else {
++                    throw MisakiError.invalidLocalResource(name)
++                }
++            }
++            dir = localResources
++        } else {
++            dir = try await ModelUtils.resolveOrDownloadModel(
++                repoID: Self.g2pRepo,
++                requiredExtension: "safetensors",
++                cache: cache)
++        }
+         lock.withLock {
+             resourceDirectory = dir
+         }
+@@ -54,11 +74,14 @@ public final class MisakiTextProcessor: TextProcessor, @unchecked Sendable {
+
+     enum MisakiError: Error, LocalizedError {
+         case resourcesNotDownloaded
++        case invalidLocalResource(String)
+
+         var errorDescription: String? {
+             switch self {
+             case .resourcesNotDownloaded:
+                 return "G2P resources not downloaded. Call prepare() first."
++            case .invalidLocalResource(let name):
++                return "Provide a nonempty local G2P asset at \(name)."
+             }
+         }
+     }
+diff --git a/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift b/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift
+index 04c05e8ece98720db03ef35f890c43f4b01cba7b..4b92fed3477dae6810f927c26bd007acc2638d2b 100644
+--- a/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift
++++ b/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift
+@@ -55,8 +55,8 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+     // MARK: - Forward Pass
+
+     func callAsFunction(
+-        inputIds: MLXArray, refS: MLXArray, speed: Float = 1.0
+-    ) -> (audio: MLXArray, predDur: MLXArray) {
++        inputIds: MLXArray, refS: MLXArray, speed: Float = 1.0, maximumFrames: Int? = nil
++    ) throws -> (audio: MLXArray, predDur: MLXArray) {
+         let seqLen = inputIds.shape[inputIds.ndim - 1]
+         let inputLengths = MLXArray([Int32(seqLen)])
+         var textMask = MLXArray(Array(0..<Int32(seqLen))).reshaped([1, -1])
+@@ -81,6 +81,10 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+             .asType(.int32)[0]
+
+         let durArray: [Int32] = predDur.asArray(Int32.self)
++        if let maximumFrames, durArray.reduce(0, { $0 + Int($1) }) > maximumFrames {
++            throw AudioGenerationError.invalidInput("The predicted speech exceeds the frame limit.")
++        }
++        try Task.checkCancellation()
+         var indices = [MLXArray]()
+         for (i, n) in durArray.enumerated() {
+             let count = min(max(Int(n), 0), maxFramesPerPhoneme)
+@@ -169,15 +173,20 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+         refAudio: MaterializedArray?,
+         refText: String?,
+         language: String?,
+-        generationParameters: GenerateParameters
++        generationParameters: GenerateParameters,
++        maximumFrames: Int? = nil
+     ) async throws -> (audio: MaterializedArray, phonemes: String, durations: MaterializedArray) {
+         let voiceName = voice ?? "af_heart"
++        guard speed.isFinite, speed > 0, maximumFrames.map({ $0 > 0 }) ?? true else {
++            throw AudioGenerationError.invalidInput("Provide a positive speech rate and frame limit.")
++        }
+         let voiceEmb: MLXArray
+         if let refAudio {
+             voiceEmb = refAudio
+         } else {
+             voiceEmb = try loadVoice(named: voiceName)
+         }
++        try validateVoice(voiceEmb)
+
+         let inferredLang = language ?? KokoroMultilingualProcessor.languageForVoice(voiceName)
+
+@@ -195,9 +204,11 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+         }
+
+         let tokens = tokenize(phonemized)
+-        guard tokens.count <= maxTokenCount else {
++        let limit = min(maxTokenCount, config.plbert.maxPositionEmbeddings - 2)
++        guard !tokens.isEmpty, tokens.count <= limit,
++            tokens.allSatisfy({ $0 > 0 && $0 < config.nToken && $0 <= Int32.max }) else {
+             throw AudioGenerationError.invalidInput(
+-                "Input too long: \(tokens.count) tokens exceeds max \(maxTokenCount)")
++                "Provide 1 to \(limit) supported Kokoro phoneme tokens.")
+         }
+
+         var tokenArray = [Int32(0)]
+@@ -209,7 +220,8 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+         let refS = voiceEmb[refIdx..<(refIdx + 1)]
+
+         try Task.checkCancellation()
+-        let (audio, predDur) = self.callAsFunction(inputIds: inputIds, refS: refS, speed: speed)
++        let (audio, predDur) = try self.callAsFunction(
++            inputIds: inputIds, refS: refS, speed: speed, maximumFrames: maximumFrames)
+         try Task.checkCancellation()
+         let snapshots = materialize([audio.reshaped([-1]), predDur])
+         return (snapshots[0], phonemized, snapshots[1])
+@@ -248,6 +260,12 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+     // MARK: - Voice Loading
+
+     public func loadVoice(named name: String) throws -> MaterializedArray {
++        guard !name.isEmpty, name.utf8.count <= 64, name.utf8.allSatisfy({ byte in
++            (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
++                || byte == 95 || byte == 45
++        }) else {
++            throw AudioGenerationError.invalidInput("Use a local Kokoro voice identifier.")
++        }
+         if let cached = voiceCacheLock.withLock({ voiceCache[name] }) { return cached }
+
+         guard let dir = modelDirectory else {
+@@ -267,7 +285,8 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+         }
+
+         var voice = voiceArray.asType(.float32)
+-        if voice.ndim == 3 { voice = voice.squeezed(axis: 1) }
++        if voice.ndim == 3, voice.dim(1) == 1 { voice = voice.squeezed(axis: 1) }
++        try validateVoice(voice)
+         let snapshot = voice.materialized()
+         return voiceCacheLock.withLock {
+             if let cached = voiceCache[name] { return cached }
+@@ -276,6 +295,13 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+         }
+     }
+
++    private func validateVoice(_ voice: MLXArray) throws {
++        guard voice.ndim == 2, voice.dim(0) > 0, voice.dim(0) <= maxTokenCount + 2,
++            voice.dim(1) == 256, voice.dtype.isFloatingPoint else {
++            throw AudioGenerationError.invalidInput("Use a Kokoro voice with 256 values per row.")
++        }
++    }
++
+     public func availableVoices() -> [String] {
+         guard let dir = modelDirectory else { return [] }
+         let voicesDir = dir.appendingPathComponent("voices")
+@@ -318,11 +344,16 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+
+     public static func fromModelDirectory(
+         _ modelDir: URL,
+-        textProcessor: TextProcessor? = nil
++        textProcessor: TextProcessor? = nil,
++        requireCompleteWeights: Bool = false
+     ) async throws -> KokoroModel {
++        guard modelDir.isFileURL else {
++            throw AudioGenerationError.invalidInput("Use a local Kokoro checkpoint directory.")
++        }
+         let configURL = modelDir.appendingPathComponent("config.json")
+         let configData = try Data(contentsOf: configURL)
+         let config = try JSONDecoder().decode(KokoroConfig.self, from: configData)
++        if requireCompleteWeights { try validateLocalConfiguration(config) }
+         let model = KokoroModel(config: config, modelDirectory: modelDir, textProcessor: textProcessor)
+
+         let weights = try loadWeights(modelDir: modelDir)
+@@ -335,7 +366,9 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+             )
+         }
+
+-        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .noUnusedKeys)
++        try model.update(
++            parameters: ModuleParameters.unflattened(sanitized),
++            verify: requireCompleteWeights ? .all : .noUnusedKeys)
+
+         try await model.textProcessor?.prepare()
+
+@@ -344,6 +377,43 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+         return model
+     }
+
++    /// Load synthesis weights and English pronunciation assets from local directories.
++    public static func fromLocalCheckpoint(
++        _ directory: URL, englishResources: URL
++    ) async throws -> KokoroModel {
++        guard directory.isFileURL, englishResources.isFileURL else {
++            throw AudioGenerationError.invalidInput("Use local Kokoro and English pronunciation directories.")
++        }
++        return try await fromModelDirectory(
++            directory, textProcessor: MisakiTextProcessor(localResources: englishResources),
++            requireCompleteWeights: true)
++    }
++
++    private static func validateLocalConfiguration(_ config: KokoroConfig) throws {
++        let bert = config.plbert
++        let decoder = config.istftnet
++        guard config.modelType == "kokoro", config.sampleRate == 24_000, config.styleDim == 128,
++            (2...512).contains(config.nToken), (2...512).contains(config.hiddenDim),
++            config.hiddenDim.isMultiple(of: 2), (1...3).contains(config.nLayer),
++            (1...50).contains(config.maxDur), (1...5).contains(config.textEncoderKernelSize),
++            !config.textEncoderKernelSize.isMultiple(of: 2), (1...64).contains(config.asrResDim),
++            (1...12).contains(bert.numHiddenLayers), (1...12).contains(bert.numAttentionHeads),
++            (1...768).contains(bert.hiddenSize), bert.hiddenSize.isMultiple(of: bert.numAttentionHeads),
++            (1...2048).contains(bert.intermediateSize), (3...512).contains(bert.maxPositionEmbeddings),
++            (1...128).contains(bert.embeddingSize), (1...2).contains(bert.typeVocabSize),
++            bert.innerGroupNum == 1, bert.numHiddenGroups == 1,
++            bert.layerNormEps.isFinite, bert.layerNormEps > 0,
++            (4...512).contains(decoder.upsampleInitialChannel),
++            decoder.upsampleInitialChannel.isMultiple(of: 4),
++            decoder.upsampleRates == [10, 6], decoder.upsampleKernelSizes == [20, 12],
++            decoder.resblockKernelSizes == [3, 7, 11],
++            decoder.resblockDilationSizes == [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
++            decoder.genIstftNFft == 20, decoder.genIstftHopSize == 5
++        else {
++            throw AudioGenerationError.invalidInput("Choose a compatible local Kokoro v1 checkpoint.")
++        }
++    }
++
+     // MARK: - Weight Sanitization
+
+     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+diff --git a/Tests/MLXAudioTTSTests.swift b/Tests/MLXAudioTTSTests.swift
+index 5935470f5752b09152e6026baf20af01ce14ccc5..5c38dc861a3978d607a03263f45231666f90bd62 100644
+--- a/Tests/MLXAudioTTSTests.swift
++++ b/Tests/MLXAudioTTSTests.swift
+@@ -2554,6 +2554,64 @@ private func makeKokoroConfig() throws -> KokoroConfig {
+
+ @Suite("KokoroTTS")
+ struct KokoroTTSTests {
++    @Test func localCheckpointSynthesizesWithValidatedVoiceAndFrameLimit() async throws {
++        guard metalAvailable else { return }
++        let files = FileManager.default
++        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        let voices = root.appendingPathComponent("voices")
++        try files.createDirectory(at: voices, withIntermediateDirectories: true)
++        defer {
++            do { try files.removeItem(at: root) }
++            catch { Issue.record("Could not remove the Kokoro fixture: \(error)") }
++        }
++        let json = kokoroConfigJSON
++            .replacingOccurrences(of: #""hidden_dim": 512"#, with: #""hidden_dim": 32"#)
++            .replacingOccurrences(of: #""n_layer": 3"#, with: #""n_layer": 1"#)
++            .replacingOccurrences(of: #""num_hidden_layers": 12"#, with: #""num_hidden_layers": 1"#)
++            .replacingOccurrences(of: #""num_attention_heads": 12"#, with: #""num_attention_heads": 4"#)
++            .replacingOccurrences(of: #""hidden_size": 768"#, with: #""hidden_size": 32"#)
++            .replacingOccurrences(of: #""intermediate_size": 2048"#, with: #""intermediate_size": 64"#)
++            .replacingOccurrences(of: #""upsample_initial_channel": 512"#, with: #""upsample_initial_channel": 32"#)
++        let data = Data(json.utf8)
++        try data.write(to: root.appendingPathComponent("config.json"))
++        let configuration = try JSONDecoder().decode(KokoroConfig.self, from: data)
++        let reference = KokoroModel.testInit(config: configuration)
++        let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened().map { name, value in
++            let shape = reference.sanitize(weights: [name: value])[name]?.shape
++            return (name, shape == value.shape ? value : value.transposed(0, 2, 1))
++        })
++        try MLX.save(arrays: weights, url: root.appendingPathComponent("model.safetensors"))
++        try MLX.save(
++            arrays: ["voice": MLXArray.zeros([4, 1, 256])],
++            url: voices.appendingPathComponent("test.safetensors"))
++        try MLX.save(
++            arrays: ["voice": MLXArray.zeros([4, 1, 255])],
++            url: voices.appendingPathComponent("invalid.safetensors"))
++
++        let model = try await KokoroModel.fromModelDirectory(root, requireCompleteWeights: true)
++        #expect(try model.loadVoice(named: "test").shape == [4, 256])
++        #expect(throws: AudioGenerationError.self) { try model.loadVoice(named: "../test") }
++        #expect(throws: AudioGenerationError.self) { try model.loadVoice(named: "invalid") }
++        await #expect(throws: AudioGenerationError.self) {
++            try await model.generateWithDurations(
++                text: "ab", voice: "test", refAudio: nil, refText: nil, language: nil,
++                generationParameters: model.defaultGenerationParameters, maximumFrames: 1)
++        }
++        let result = try await model.generateWithDurations(
++            text: "ab", voice: "test", refAudio: nil, refText: nil, language: nil,
++            generationParameters: model.defaultGenerationParameters, maximumFrames: 400)
++        #expect(model.sampleRate == 24_000)
++        #expect(result.durations.size == 4)
++        #expect(result.audio.size > 0)
++        #expect(result.audio.asArray(Float.self).allSatisfy(\.isFinite))
++    }
++
++    @Test func localPronunciationPreparationRequiresInstalledFiles() async throws {
++        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        let processor = MisakiTextProcessor(localResources: missing)
++        await #expect(throws: (any Error).self) { try await processor.prepare() }
++    }
++
+
+     @Test func configDecodesFromJSON() throws {
+         let config = try makeKokoroConfig()
