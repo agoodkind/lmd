@@ -1,0 +1,192 @@
+diff --git a/Libraries/MLXVLM/Models/DeepseekOCR.swift b/Libraries/MLXVLM/Models/DeepseekOCR.swift
+index 2ae3083..211fc20 100644
+--- a/Libraries/MLXVLM/Models/DeepseekOCR.swift
++++ b/Libraries/MLXVLM/Models/DeepseekOCR.swift
+@@ -92,17 +92,17 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
+
+ private final class OCRLanguage: Module {
+     let model: DeepseekOCRBackbone
+-    let lm_head: Linear
++    @ModuleInfo(key: "lm_head") var lm_head: Linear
+     init(_ config: DeepseekOCRTextConfiguration) {
+         model = DeepseekOCRBackbone(config)
+-        lm_head = Linear(config.width, config.vocabulary, bias: false)
++        _lm_head.wrappedValue = Linear(config.width, config.vocabulary, bias: false)
+     }
+ }
+
+ private final class OCRProjector: Module {
+-    let layers: Linear
++    @ModuleInfo(key: "layers") var layers: Linear
+     init(_ config: DeepseekOCRConfiguration) {
+-        layers = Linear(2 * config.clip.width, config.text.width)
++        _layers.wrappedValue = Linear(2 * config.clip.width, config.text.width)
+     }
+ }
+
+@@ -198,9 +198,6 @@ public final class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider, Inpu
+     }
+
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        guard checkpoint.perLayerQuantization == nil else {
+-            throw ModelFactoryError.invalidConfiguration("Select floating-point DeepSeek-OCR weights.")
+-        }
+         var prepared = try checkpoint.mapNames { name in
+             if name.hasSuffix(".rotary_emb.inv_freq") || name == "model.vision_model.embeddings.position_ids" {
+                 return nil
+@@ -231,10 +228,20 @@ public final class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider, Inpu
+                 prepared.weights[key] = stacked(parts, axis: 0)
+             }
+         }
++        var accepted = Set(expected.keys)
+         for (name, shape) in expected {
+-            guard var value = prepared.weights[name], [.float16, .bfloat16, .float32].contains(value.dtype) else {
++            guard var value = prepared.weights[name] else {
+                 throw ModelFactoryError.invalidConfiguration("Missing or invalid DeepSeek-OCR tensor \(name).")
+             }
++            if value.dtype == .uint32, name.hasSuffix(".weight") {
++                try validatePackedWeight(name, value: value, shape: shape, checkpoint: prepared)
++                let layer = String(name.dropLast(".weight".count))
++                accepted.formUnion([layer + ".scales", layer + ".biases"])
++                continue
++            }
++            guard [.float16, .bfloat16, .float32].contains(value.dtype) else {
++                throw ModelFactoryError.invalidConfiguration("Check the type of DeepSeek-OCR tensor \(name).")
++            }
+             if shape.count == 4, value.ndim == 4, name.hasSuffix(".weight"),
+                 value.shape != shape || checkpoint.weights["model." + name] != nil
+             {
+@@ -245,12 +252,29 @@ public final class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider, Inpu
+                 throw ModelFactoryError.invalidConfiguration("Check the dimensions of DeepSeek-OCR tensor \(name).")
+             }
+         }
+-        if let extra = prepared.weights.keys.first(where: { expected[$0] == nil }) {
++        if let extra = prepared.weights.keys.first(where: { !accepted.contains($0) }) {
+             throw ModelFactoryError.invalidConfiguration("Unexpected DeepSeek-OCR tensor \(extra).")
+         }
+         return prepared
+     }
+
++    private func validatePackedWeight(
++        _ name: String, value: MLXArray, shape: [Int], checkpoint: ModelCheckpoint
++    ) throws {
++        let layer = String(name.dropLast(".weight".count))
++        guard layer.hasPrefix("language_model.") || layer == "projector.layers",
++            (2...3).contains(shape.count), let inputs = shape.last, inputs.isMultiple(of: 64),
++            let settings = checkpoint.perLayerQuantization?.quantization(layer: layer),
++            settings.mode == .affine, settings.bits == 4, settings.groupSize == 64,
++            value.shape == Array(shape.dropLast()) + [inputs / 8],
++            let scales = checkpoint.weights[layer + ".scales"],
++            let biases = checkpoint.weights[layer + ".biases"],
++            [.float16, .bfloat16, .float32].contains(scales.dtype),
++            scales.shape == Array(shape.dropLast()) + [inputs / 64],
++            biases.dtype == scales.dtype, biases.shape == scales.shape
++        else { throw ModelFactoryError.invalidConfiguration("Check 4-bit DeepSeek-OCR tensor \(name).") }
++    }
++
+     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+         try prepareCheckpoint(.init(weights: weights)).weights
+     }
+diff --git a/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift b/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift
+index 78bc7af..f572ae1 100644
+--- a/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift
++++ b/Libraries/MLXVLM/Models/DeepseekOCRConfiguration.swift
+@@ -76,8 +76,8 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
+         let eos_token_id: Int
+         let vocab_size: Int?
+         let hidden_size: Int?
+-        let quantization: JSONValue?
+-        let quantization_config: JSONValue?
++        let quantization: BaseConfiguration.Quantization?
++        let quantization_config: BaseConfiguration.Quantization?
+     }
+
+     public init(from decoder: Decoder) throws {
+@@ -92,13 +92,17 @@ public struct DeepseekOCRConfiguration: Decodable, Sendable {
+         guard ["deepseekocr", "deepseek_vl_v2"].contains(root.model_type),
+             root.architectures == ["DeepseekOCRForCausalLM"], root.tile_tag == "2D",
+             root.global_view_pos == "head", vision.model_type == "vision", vision.model_name == "deeplip_b_l",
+-            root.quantization == nil, root.quantization_config == nil,
+             root.bos_token_id == 0, root.eos_token_id == 1,
+             root.vocab_size == nil || root.vocab_size == text.vocabulary,
+             root.hidden_size == nil || root.hidden_size == text.width,
+             root.image_token_id == nil || root.image_token_id == imageTokenId,
+             (2..<text.vocabulary).contains(imageTokenId)
+-        else { throw ModelFactoryError.invalidConfiguration("Use floating-point DeepSeek-OCR v1 weights and metadata.") }
++        else { throw ModelFactoryError.invalidConfiguration("Check DeepSeek-OCR v1 model metadata.") }
++        for settings in [root.quantization, root.quantization_config].compactMap({ $0 }) {
++            guard settings.mode == .affine, settings.bits == 4, settings.groupSize == 64 else {
++                throw ModelFactoryError.invalidConfiguration("Use 4-bit affine DeepSeek-OCR weights with groups of 64.")
++            }
++        }
+         guard (64...1024).contains(imageSize), imageSize.isMultiple(of: 64),
+             root.candidate_resolutions == [[imageSize, imageSize]], (sam.patch_size ?? 16) == 16,
+             (1...12).contains(sam.layers), (1...768).contains(sam.width), (1...12).contains(sam.heads),
+diff --git a/Tests/MLXLMTests/DeepseekOCRTests.swift b/Tests/MLXLMTests/DeepseekOCRTests.swift
+index ffeadf3..d35f0ec 100644
+--- a/Tests/MLXLMTests/DeepseekOCRTests.swift
++++ b/Tests/MLXLMTests/DeepseekOCRTests.swift
+@@ -9,6 +9,7 @@ import CoreImage
+ import Foundation
+ import MLX
+ import MLXLMCommon
++import MLXNN
+ import XCTest
+
+ @testable import MLXVLM
+@@ -145,6 +146,55 @@ final class DeepseekOCRTests: XCTestCase {
+         XCTAssertThrowsError(try target.validate(tokenizer: Tokens(image: 499)))
+     }
+
++    func testFactoryLoadsAffineLanguageAndProjectorWithFloatingVision() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        let metadata = configuration
++            .replacingOccurrences(of: #""hidden_size":16"#, with: #""hidden_size":64"#)
++            .replacingOccurrences(of: #""downsample_channels":[8,8]"#, with: #""downsample_channels":[8,32]"#)
++            .replacingOccurrences(of: #""clip-l-14-224":{"width":8"#, with: #""clip-l-14-224":{"width":32"#)
++            .replacingOccurrences(of: #""input_dim":16,"n_embed":16"#, with: #""input_dim":64,"n_embed":64"#)
++        let packed = metadata.replacingOccurrences(
++            of: #""model_type":"deepseekocr""#,
++            with: #""model_type":"deepseekocr","quantization":{"group_size":64,"bits":4,"mode":"affine"}"#)
++        let config = try JSONDecoder().decode(DeepseekOCRConfiguration.self, from: Data(packed.utf8))
++        let source = withRandomState(MLXRandom.RandomState(seed: 71)) { DeepseekOCR(config) }
++        var weights = Dictionary(uniqueKeysWithValues: source.parameters().flattened())
++        for layer in [
++            "language_model.model.embed_tokens", "language_model.lm_head",
++            "language_model.model.layers.1.mlp.switch_mlp.gate_proj", "projector.layers",
++        ] {
++            let key = layer + ".weight"
++            let original = try XCTUnwrap(weights[key])
++            let (weight, scales, biases) = quantized(original, groupSize: 64, bits: 4)
++            weights[key] = weight
++            weights[layer + ".scales"] = scales
++            weights[layer + ".biases"] = try XCTUnwrap(biases)
++        }
++        try Data(packed.utf8).write(to: directory.appendingPathComponent("config.json"))
++        try Data(processor.utf8).write(to: directory.appendingPathComponent("processor_config.json"))
++        let checkpoint = directory.appendingPathComponent("model.safetensors")
++        try save(arrays: weights, url: checkpoint)
++        let context = try await VLMModelFactory.shared.load(from: directory, using: Tokens())
++        let network = try XCTUnwrap(context.model as? DeepseekOCR)
++        XCTAssertTrue(network.inputOnlyEmbeddings[0] is QuantizedEmbedding)
++        let active = try await context.processor.prepare(input: UserInput(prompt: "Read.", images: [page()]))
++        let result = try network.prepare(active, cache: [], state: nil, prefill: .init(stepSize: 4))
++        guard case .logits(let output) = result else { return XCTFail("Expected page logits.") }
++        XCTAssertEqual(output.logits.shape, [1, 1, 512])
++        XCTAssertTrue(all(isFinite(output.logits)).item(Bool.self))
++
++        weights["projector.layers.biases"] = MLXArray.zeros([64, 2])
++        try save(arrays: weights, url: checkpoint)
++        do {
++            _ = try await VLMModelFactory.shared.load(from: directory, using: Tokens())
++            XCTFail("The loader accepted malformed projector biases.")
++        } catch let error as ModelFactoryError {
++            XCTAssertTrue(error.localizedDescription.contains("projector.layers.weight"))
++        }
++    }
++
+     func testAliasRequiresOCRArchitectureAndProcessorRejectsUnsupportedViews() async throws {
+         func decode(_ source: String) throws -> DeepseekOCRConfiguration {
+             try JSONDecoder().decode(DeepseekOCRConfiguration.self, from: Data(source.utf8))
