@@ -1,0 +1,155 @@
+diff --git a/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift b/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift
+--- a/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift
++++ b/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift
+@@ -19,9 +19,13 @@
+     }
+
+     /// Creates a registry with given creators.
+-    public init(creators: [String: (Data) throws -> T]) {
+-        self.creators = creators.mapValues { creator in
+-            [CreatorEntry(matches: { _ in true }, create: creator)]
++    public init(
++        creators: [String: (Data) throws -> T], predicates: [String: (Data) -> Bool] = [:]
++    ) {
++        self.creators = creators.reduce(into: [:]) { entries, pair in
++            entries[pair.key] = [
++                CreatorEntry(matches: predicates[pair.key] ?? { _ in true }, create: pair.value)
++            ]
+         }
+     }
+
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -87,7 +87,7 @@
+ public enum VLMTypeRegistry {
+
+     /// Shared instance with default model types.
+-    public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
++    public static let shared: ModelTypeRegistry<LanguageModel> = makeRegistry([
+         "paligemma": create(PaliGemmaConfiguration.self, PaliGemma.init),
+         "qwen2_vl": create(Qwen2VLConfiguration.self, Qwen2VL.init),
+         "qwen2_5_vl": create(Qwen25VLConfiguration.self, Qwen25VL.init),
+@@ -123,8 +123,23 @@
+         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
++        "inkling": { try InklingMultimodalModel(InklingModelAdmission.configuration($0)) },
++        "inkling_mm_model": {
++            try InklingMultimodalModel(InklingModelAdmission.configuration($0))
++        },
+         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
+         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
+         "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
+     ])
++
++    private static func makeRegistry(_ creators: [String: (Data) throws -> LanguageModel])
++        -> ModelTypeRegistry<LanguageModel>
++    {
++        .init(
++            creators: creators,
++            predicates: Dictionary(
++                uniqueKeysWithValues: InklingModelAdmission.modelTypes.map {
++                    ($0, { (try? InklingModelAdmission.configuration($0)) != nil })
++                }))
++    }
+ }
+
+ public enum VLMProcessorTypeRegistry {
+@@ -184,5 +199,10 @@
+         "MuseGlimmerProcessor": create(
+             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
++        "InklingProcessor": { data, tokenizer in
++            try InklingReviewProcessor(
++                JSONDecoder.json5().decode(InklingFactoryInput.self, from: data),
++                tokenizer: tokenizer)
++        },
+         "Inkling2Processor": create(
+             Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
+         "GraniteDoclingProcessor": create(
+diff --git a/Libraries/MLXVLM/Models/InklingReviewFactory.swift b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
+--- a/Libraries/MLXVLM/Models/InklingReviewFactory.swift
++++ b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
+@@ -102,6 +102,42 @@
+     let processor: InklingProcessorMetadata
+ }
+
++public enum InklingModelAdmission {
++    public static let modelTypes = InklingCheckpointConfiguration.modelTypes
++
++    static func configuration(_ data: Data) throws -> InklingCheckpointConfiguration {
++        let model = try JSONDecoder.json5().decode(InklingCheckpointConfiguration.self, from: data)
++        try model.text.validate()
++        guard !model.modelOpt, model.text.mlpLayerTypes.allSatisfy({ $0 == "dense" }) else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Select a floating-point dense first-generation Inkling checkpoint.")
++        }
++        _ = try InklingVisionLayout.stages(model.vision, textWidth: model.text.hiddenSize)
++        return model
++    }
++
++    public static func mediaProfile(configuration data: Data, processor: Data) throws
++        -> (markers: [String: Int], maximumContext: Int)
++    {
++        let model = try configuration(data)
++        let settings = try JSONDecoder.json5().decode(
++            InklingProcessorMetadata.self, from: processor)
++        guard settings.processorClass == "InklingProcessor",
++            settings.buckets == nil || settings.buckets == model.audio.bucketCount,
++            settings.waveform.melBins == model.audio.melBins,
++            !settings.imageMarker.isEmpty, !settings.audioMarker.isEmpty,
++            settings.imageMarker != settings.audioMarker
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the Inkling processor and its media token markers.")
++        }
++        return (
++            [settings.imageMarker: model.imageToken, settings.audioMarker: model.audioToken],
++            model.text.maxPositions
++        )
++    }
++}
++
+ private struct InklingReviewMessages: MessageGenerator {
+     func generate(message: Chat.Message) -> Message {
+         var parts: [[String: String]] = message.audios.map { _ in ["type": "audio"] }
+@@ -174,8 +210,7 @@
+ }
+
+ extension VLMModelFactory {
+-    /// An isolated registry for exercising first-generation Inkling checkpoints.
+-    /// The shared registry does not advertise this model.
++    /// An isolated registry for exercising first-generation Inkling checkpoint formats.
+     static func inklingReview() -> VLMModelFactory {
+         let model: (Data) throws -> any LanguageModel = { data in
+             let configuration = try JSONDecoder.json5().decode(
+diff --git a/Tests/MLXLMTests/InklingReviewFactoryTests.swift b/Tests/MLXLMTests/InklingReviewFactoryTests.swift
+--- a/Tests/MLXLMTests/InklingReviewFactoryTests.swift
++++ b/Tests/MLXLMTests/InklingReviewFactoryTests.swift
+@@ -223,12 +223,12 @@
+
+     func testReducedRawCheckpointLoadsAndDecodesTextImageAudioAndMixedChat() async throws {
+         let directory = try fixture()
+-        let factory = VLMModelFactory.inklingReview()
++        let factory = VLMModelFactory.shared
+         let context = try await factory.load(from: directory, using: #huggingFaceTokenizerLoader())
+         XCTAssertEqual(context.tokenizer.encode(text: "ab", addSpecialTokens: false), [1, 2])
+         let sharedAdmission = await VLMModelFactory.shared.typeRegistry.contains(
+             "inkling_mm_model", configuration: Data(modelJSON.utf8))
+-        XCTAssertFalse(sharedAdmission)
++        XCTAssertTrue(sharedAdmission)
+
+         let sound = UserInput.Audio.array(MLXArray(samples).materialized())
+         var prefills: [[Float]] = []
+@@ -284,8 +284,11 @@
+         var fields = try XCTUnwrap(
+             JSONSerialization.jsonObject(with: Data(modelJSON.utf8)) as? [String: Any])
+         fields["quantization_config"] = ["quant_method": "modelopt", "quant_algo": "NVFP4"]
+-        try JSONSerialization.data(withJSONObject: fields)
+-            .write(to: directory.appendingPathComponent("config.json"))
++        let packed = try JSONSerialization.data(withJSONObject: fields)
++        try packed.write(to: directory.appendingPathComponent("config.json"))
++        let sharedAdmission = await VLMModelFactory.shared.typeRegistry.contains(
++            "inkling_mm_model", configuration: packed)
++        XCTAssertFalse(sharedAdmission)
+         do {
+             _ = try await factory.load(from: directory, using: #huggingFaceTokenizerLoader())
+             XCTFail("Loaded ModelOpt Inkling metadata without packed experts.")

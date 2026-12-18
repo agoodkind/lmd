@@ -1,0 +1,499 @@
+diff --git a/Libraries/MLXVLM/Models/InklingDenseText.swift b/Libraries/MLXVLM/Models/InklingDenseText.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/InklingDenseText.swift
+@@ -0,0 +1,331 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++import MLXLMCommon
++import MLXNN
++
++struct InklingDenseTextConfiguration: Decodable {
++    let hiddenSize: Int
++    let layers: Int
++    let vocabulary: Int
++    let unpaddedVocabulary: Int?
++    let fullHeads: Int
++    let fullKVHeads: Int
++    let fullHeadDim: Int
++    let slidingHeads: Int
++    let slidingKVHeads: Int
++    let slidingHeadDim: Int
++    let window: Int
++    let layerTypes: [String]
++    let mlpLayerTypes: [String]
++    let relativeWidth: Int
++    let relativeExtent: Int
++    let logFloor: Int?
++    let logAlpha: Float
++    let kernel: Int
++    let mlpWidth: Int
++    let epsilon: Float
++    let normalizeEmbedding: Bool
++    let tied: Bool
++    let logitDivisor: Float
++    let maxPositions: Int
++
++    enum CodingKeys: String, CodingKey {
++        case hiddenSize = "hidden_size"
++        case layers = "num_hidden_layers"
++        case vocabulary = "vocab_size"
++        case unpaddedVocabulary = "unpadded_vocab_size"
++        case fullHeads = "num_attention_heads"
++        case fullKVHeads = "num_key_value_heads"
++        case fullHeadDim = "head_dim"
++        case slidingHeads = "swa_num_attention_heads"
++        case slidingKVHeads = "swa_num_key_value_heads"
++        case slidingHeadDim = "swa_head_dim"
++        case window = "sliding_window_size"
++        case layerTypes = "layer_types"
++        case mlpLayerTypes = "mlp_layer_types"
++        case relativeWidth = "d_rel"
++        case relativeExtent = "rel_extent"
++        case logFloor = "log_scaling_n_floor"
++        case logAlpha = "log_scaling_alpha"
++        case kernel = "sconv_kernel_size"
++        case mlpWidth = "dense_intermediate_size"
++        case epsilon = "rms_norm_eps"
++        case normalizeEmbedding = "use_embed_norm"
++        case tied = "tie_word_embeddings"
++        case logitDivisor = "logits_mup_width_multiplier"
++        case maxPositions = "max_position_embeddings"
++    }
++
++    func validate() throws {
++        guard hiddenSize > 0, vocabulary > 0, layers > 0, mlpWidth > 0, maxPositions > 0,
++            layerTypes.count == layers, mlpLayerTypes.count == layers,
++            layerTypes.allSatisfy({ $0 == "full_attention" || $0 == "hybrid_sliding" }),
++            mlpLayerTypes.allSatisfy({ $0 == "dense" }),
++            (1 ... vocabulary).contains(unpaddedVocabulary ?? vocabulary),
++            kernel > 0, window > 0, relativeWidth > 0, relativeExtent > 0,
++            (logFloor ?? 1) > 0, logAlpha.isFinite, logAlpha >= 0,
++            epsilon.isFinite, epsilon > 0, logitDivisor.isFinite, logitDivisor > 0
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the first-generation Inkling dense decoder settings.")
++        }
++        for (heads, keys, width) in [
++            (fullHeads, fullKVHeads, fullHeadDim), (slidingHeads, slidingKVHeads, slidingHeadDim),
++        ] {
++            guard heads > 0, keys > 0, heads.isMultiple(of: keys), width > 0,
++                width <= Int(Int32.max) / heads, relativeWidth <= Int(Int32.max) / heads
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Check the Inkling attention head dimensions.")
++            }
++            let projectionWidth = (heads + 2 * keys) * width + heads * relativeWidth
++            guard projectionWidth <= Int32.max else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "The Inkling attention projection exceeds the tensor limit.")
++            }
++        }
++    }
++}
++
++final class InklingDenseLayerCache {
++    let attention = KVCacheSimple()
++    private(set) var history = [MLXArray?](repeating: nil, count: 4)
++
++    fileprivate func save(_ state: MLXArray?, at slot: Int) {
++        history[slot] = state
++    }
++}
++
++private final class InklingTextConvolution: Module {
++    @ModuleInfo(key: "conv") var convolution: Conv1d
++    let stateLength: Int
++    let slot: Int
++
++    init(channels: Int, kernel: Int, slot: Int) {
++        stateLength = kernel - 1
++        self.slot = slot
++        _convolution.wrappedValue = Conv1d(
++            inputChannels: channels, outputChannels: channels, kernelSize: kernel,
++            groups: channels, bias: false)
++        super.init()
++    }
++
++    func callAsFunction(_ input: MLXArray, cache: InklingDenseLayerCache) -> MLXArray {
++        let values = input.asType(.float32)
++        let window: MLXArray
++        if stateLength > 0 {
++            let initial =
++                cache.history[slot]
++                ?? MLXArray.zeros([input.dim(0), stateLength, input.dim(2)], dtype: .float32)
++            window = concatenated([initial, values], axis: 1)
++            cache.save(contiguous(window[0..., input.dim(1)..., 0...]), at: slot)
++        } else {
++            window = values
++        }
++        let mixed = convolution(window.asType(convolution.weight.dtype)).asType(.float32)
++        return (mixed + values).asType(input.dtype)
++    }
++}
++
++private final class InklingDenseAttention: Module {
++    @ModuleInfo(key: "qkvr_proj") var qkvr: Linear
++    @ModuleInfo(key: "o_proj") var output: Linear
++    @ModuleInfo(key: "k_sconv") var keyConv: InklingTextConvolution
++    @ModuleInfo(key: "v_sconv") var valueConv: InklingTextConvolution
++    @ModuleInfo(key: "q_norm") var queryNorm: RMSNorm
++    @ModuleInfo(key: "k_norm") var keyNorm: RMSNorm
++    @ParameterInfo(key: "rel_proj") var relative: MLXArray
++
++    let heads: Int
++    let kvHeads: Int
++    let headDim: Int
++    let relativeWidth: Int
++    let extent: Int
++    let window: Int?
++    let logFloor: Int?
++    let logAlpha: Float
++
++    init(_ config: InklingDenseTextConfiguration, sliding: Bool) {
++        heads = sliding ? config.slidingHeads : config.fullHeads
++        kvHeads = sliding ? config.slidingKVHeads : config.fullKVHeads
++        headDim = sliding ? config.slidingHeadDim : config.fullHeadDim
++        relativeWidth = config.relativeWidth
++        extent = sliding ? config.window : config.relativeExtent
++        window = sliding ? config.window : nil
++        logFloor = sliding ? nil : config.logFloor
++        logAlpha = config.logAlpha
++        _qkvr.wrappedValue = Linear(
++            config.hiddenSize, (heads + 2 * kvHeads) * headDim + heads * relativeWidth, bias: false)
++        _output.wrappedValue = Linear(heads * headDim, config.hiddenSize, bias: false)
++        _keyConv.wrappedValue = InklingTextConvolution(
++            channels: kvHeads * headDim, kernel: config.kernel, slot: 0)
++        _valueConv.wrappedValue = InklingTextConvolution(
++            channels: kvHeads * headDim, kernel: config.kernel, slot: 1)
++        _queryNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.epsilon)
++        _keyNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.epsilon)
++        _relative.wrappedValue = MLXArray.zeros([relativeWidth, extent])
++        super.init()
++    }
++
++    func callAsFunction(_ input: MLXArray, cache: InklingDenseLayerCache) -> MLXArray {
++        let batch = input.dim(0)
++        let length = input.dim(1)
++        let queryWidth = heads * headDim
++        let keyEnd = queryWidth + kvHeads * headDim
++        let valueEnd = keyEnd + kvHeads * headDim
++        let projection = qkvr(input)
++        var query = queryNorm(
++            projection[.ellipsis, ..<queryWidth].reshaped(batch, length, heads, headDim)
++        )
++        .transposed(0, 2, 1, 3)
++        let key = keyConv(projection[.ellipsis, queryWidth ..< keyEnd], cache: cache)
++        let value = valueConv(projection[.ellipsis, keyEnd ..< valueEnd], cache: cache)
++        let start = cache.attention.offset
++        let (keys, values) = cache.attention.update(
++            keys: keyNorm(key.reshaped(batch, length, kvHeads, headDim)).transposed(0, 2, 1, 3),
++            values: value.reshaped(batch, length, kvHeads, headDim).transposed(0, 2, 1, 3))
++        let positions = MLXArray.arange(length) + start
++        let distance = positions.expandedDimensions(axis: 1) - MLXArray.arange(keys.dim(2))
++        var included = distance .>= 0
++        if let window { included = logicalAnd(included, distance .< window) }
++        let rel = projection[.ellipsis, valueEnd...].reshaped(batch, length, heads, relativeWidth)
++        let bias = matmul(rel, relative.asType(input.dtype)).transposed(0, 2, 1, 3)
++        let index = broadcast(
++            clip(distance, min: 0, max: extent - 1), to: [batch, heads, length, keys.dim(2)])
++        var positionsBias = which(
++            distance .< extent, takeAlong(bias, index, axis: -1), MLXArray(0, dtype: input.dtype))
++        if let logFloor {
++            let ratio = (positions.asType(.float32) + 1) / Float(logFloor)
++            let multiplier = (1 + logAlpha * log(maximum(ratio, MLXArray(1.0))))
++                .asType(input.dtype).reshaped(1, 1, length, 1)
++            query = query * multiplier
++            positionsBias = positionsBias * multiplier
++        }
++        let mask = which(included, positionsBias, MLXArray(-Float.infinity, dtype: input.dtype))
++        let attended = MLXFast.scaledDotProductAttention(
++            queries: query, keys: keys, values: values, scale: 1 / Float(headDim),
++            mask: .array(mask))
++        return output(attended.transposed(0, 2, 1, 3).reshaped(batch, length, queryWidth))
++    }
++}
++
++private final class InklingDenseMLP: Module {
++    @ModuleInfo(key: "gate_proj") var gate: Linear
++    @ModuleInfo(key: "up_proj") var up: Linear
++    @ModuleInfo(key: "down_proj") var down: Linear
++    @ParameterInfo(key: "global_scale") var scale: MLXArray
++
++    init(_ config: InklingDenseTextConfiguration) {
++        _gate.wrappedValue = Linear(config.hiddenSize, config.mlpWidth, bias: false)
++        _up.wrappedValue = Linear(config.hiddenSize, config.mlpWidth, bias: false)
++        _down.wrappedValue = Linear(config.mlpWidth, config.hiddenSize, bias: false)
++        _scale.wrappedValue = MLXArray.ones([1])
++        super.init()
++    }
++
++    func callAsFunction(_ input: MLXArray) -> MLXArray {
++        down(silu(gate(input)) * up(input)) * scale
++    }
++}
++
++private final class InklingDenseDecoderLayer: Module {
++    @ModuleInfo(key: "self_attn") var attention: InklingDenseAttention
++    @ModuleInfo(key: "mlp") var mlp: InklingDenseMLP
++    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
++    @ModuleInfo(key: "post_attention_layernorm") var postAttentionNorm: RMSNorm
++    @ModuleInfo(key: "attn_sconv") var attentionConv: InklingTextConvolution
++    @ModuleInfo(key: "mlp_sconv") var mlpConv: InklingTextConvolution
++
++    init(_ config: InklingDenseTextConfiguration, sliding: Bool) {
++        _attention.wrappedValue = InklingDenseAttention(config, sliding: sliding)
++        _mlp.wrappedValue = InklingDenseMLP(config)
++        _inputNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++        _postAttentionNorm.wrappedValue = RMSNorm(
++            dimensions: config.hiddenSize, eps: config.epsilon)
++        _attentionConv.wrappedValue = InklingTextConvolution(
++            channels: config.hiddenSize, kernel: config.kernel, slot: 2)
++        _mlpConv.wrappedValue = InklingTextConvolution(
++            channels: config.hiddenSize, kernel: config.kernel, slot: 3)
++        super.init()
++    }
++
++    func callAsFunction(_ input: MLXArray, cache: InklingDenseLayerCache) -> MLXArray {
++        let attended = attention(inputNorm(input), cache: cache)
++        let hidden = input + attentionConv(attended, cache: cache)
++        return hidden + mlpConv(mlp(postAttentionNorm(hidden)), cache: cache)
++    }
++}
++
++private final class InklingDenseTrunk: Module {
++    @ModuleInfo(key: "embed_tokens") var embedding: Embedding
++    @ModuleInfo(key: "embed_norm") var embeddingNorm: RMSNorm?
++    @ModuleInfo(key: "layers") var layers: [InklingDenseDecoderLayer]
++    let norm: RMSNorm
++
++    init(_ config: InklingDenseTextConfiguration) {
++        _embedding.wrappedValue = Embedding(
++            embeddingCount: config.vocabulary, dimensions: config.hiddenSize)
++        if config.normalizeEmbedding {
++            _embeddingNorm.wrappedValue = RMSNorm(
++                dimensions: config.hiddenSize, eps: config.epsilon)
++        }
++        _layers.wrappedValue = config.layerTypes.map {
++            InklingDenseDecoderLayer(config, sliding: $0 == "hybrid_sliding")
++        }
++        norm = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
++        super.init()
++    }
++
++    func callAsFunction(_ ids: MLXArray, cache: [InklingDenseLayerCache]) -> MLXArray {
++        var hidden = embedding(ids)
++        if let embeddingNorm { hidden = embeddingNorm(hidden) }
++        for (layer, state) in zip(layers, cache) { hidden = layer(hidden, cache: state) }
++        return norm(hidden)
++    }
++}
++
++/// The dense first-generation Inkling decoder. Sparse layer checkpoints use a
++/// different feed-forward module and cannot load with this class.
++final class InklingDenseTextModel: Module {
++    @ModuleInfo(key: "model") private var model: InklingDenseTrunk
++    @ModuleInfo(key: "lm_head") private var head: Linear?
++    private let config: InklingDenseTextConfiguration
++
++    init(_ config: InklingDenseTextConfiguration) throws {
++        try config.validate()
++        self.config = config
++        _model.wrappedValue = InklingDenseTrunk(config)
++        if !config.tied {
++            _head.wrappedValue = Linear(config.hiddenSize, config.vocabulary, bias: false)
++        }
++        super.init()
++    }
++
++    func makeCache() -> [InklingDenseLayerCache] {
++        (0 ..< config.layers).map { _ in InklingDenseLayerCache() }
++    }
++
++    func callAsFunction(_ ids: MLXArray, cache: [InklingDenseLayerCache]? = nil) throws -> MLXArray
++    {
++        guard ids.ndim == 2, ids.size > 0, ids.dtype.isInteger else {
++            throw VLMError.processing("Provide an Inkling text token matrix.")
++        }
++        let state = cache ?? makeCache()
++        let start = state.first?.attention.offset ?? 0
++        guard start >= 0, state.count == config.layers,
++            state.allSatisfy({
++                $0.attention.offset == start
++                    && (start == 0 || $0.attention.state.first?.dim(0) == ids.dim(0))
++            }),
++            ids.dim(1) <= config.maxPositions - start
++        else { throw VLMError.processing("Check the Inkling text cache length and layer count.") }
++        let invalid = logicalOr(ids .< 0, ids .>= config.vocabulary)
++        guard !invalid.any().item(Bool.self) else {
++            throw VLMError.processing("An Inkling token falls outside the configured vocabulary.")
++        }
++        let hidden = model(ids.asType(.int32), cache: state) / config.logitDivisor
++        let logits = head?(hidden) ?? model.embedding.asLinear(hidden)
++        return logits[.ellipsis, ..<(config.unpaddedVocabulary ?? config.vocabulary)]
++    }
++}
+diff --git a/Tests/MLXLMTests/InklingDenseTextTests.swift b/Tests/MLXLMTests/InklingDenseTextTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/InklingDenseTextTests.swift
+@@ -0,0 +1,118 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXVLM
++
++final class InklingDenseTextTests: XCTestCase {
++    private let settings = """
++        {
++          "hidden_size":4, "num_hidden_layers":2, "vocab_size":12,
++          "unpadded_vocab_size":10, "max_position_embeddings":32,
++          "num_attention_heads":2, "num_key_value_heads":1, "head_dim":2,
++          "swa_num_attention_heads":2, "swa_num_key_value_heads":1, "swa_head_dim":2,
++          "sliding_window_size":3, "layer_types":["full_attention","hybrid_sliding"],
++          "mlp_layer_types":["dense","dense"], "d_rel":2, "rel_extent":3,
++          "log_scaling_n_floor":2, "log_scaling_alpha":0.2, "sconv_kernel_size":3,
++          "dense_intermediate_size":6, "rms_norm_eps":0.000001, "use_embed_norm":true,
++          "tie_word_embeddings":false, "logits_mup_width_multiplier":1.25
++        }
++        """
++
++    // The pinned Neywa-Labs/mlx-vlm reference at 36494b42c7676081aa3c14878b3175b90c2fedf4
++    // produced these values on CPU using the same tensor names, weights and token chunks.
++    private let logits: [Float] = [
++        0.338858306, -0.175190613, -0.365227818, 0.345869958, -0.168178976,
++        -0.358216166, 0.352881610, 0.282765120, -0.351204515, 0.359893262,
++        0.353627503, -0.175339356, -0.382060587, 0.367601037, -0.161365837,
++        -0.368087113, 0.381574512, 0.241839319, -0.354113579, 0.395548046,
++        -0.102175415, 0.398602307, -0.009652525, -0.113029674, 0.387748003,
++        -0.020506799, -0.123883940, -0.015341341, -0.031361058, -0.134738207,
++        -0.252164423, -0.090860784, 0.442078799, -0.254603237, -0.093299575,
++        0.439640015, -0.257042021, -0.232654050, 0.437201232, -0.259480834,
++        -0.299872726, -0.023842201, 0.478682578, -0.313907504, -0.037876990,
++        0.464647770, -0.327942282, -0.187594429, 0.450612992, -0.341977119,
++    ]
++
++    private let keys: [[Float]] = [
++        [
++            -0.910163224, 1.101511598, -0.723529637, 1.179975390, -1.561702847,
++            -0.517418504, 0.288843960, -1.284795880, 0.088661425, -1.301946998,
++        ],
++        [
++            -1.452945828, 0.713206351, -1.400058270, 0.773270607, 1.176725864,
++            -0.968633413, 1.588606715, -0.514307439, 1.558264256, -0.566578567,
++        ],
++    ]
++
++    private let histories: [[Float]] = [
++        [
++            0.018076390, -0.384418637, -0.024610460, -0.399728835,
++        ],
++        [
++            -0.050596297, 0.648674548, -0.027440697, 0.694961429,
++        ],
++        [
++            0.052136801, 0.034228869, -0.070189342, 0.048458576, 0.008008583,
++            -0.066466980, 0.027831499, 0.013419032,
++        ],
++        [
++            -0.039253466, 0.044781271, -0.030837048, 0.053197697, -0.039131302,
++            0.037309408, -0.031458322, 0.044982389,
++        ],
++    ]
++
++    func testPlainDenseDecoderMatchesReferenceLogitsAndIncrementalState() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let config = try JSONDecoder().decode(
++                InklingDenseTextConfiguration.self, from: Data(settings.utf8))
++            let model = try InklingDenseTextModel(config)
++            let weights = Dictionary(
++                uniqueKeysWithValues: model.parameters().flattened().map { name, tensor in
++                    let seed = name.utf8.reduce(0) { $0 + Int($1) } % 31
++                    let values = (0 ..< tensor.size).map { row in
++                        Float((row * 13 + seed) % 31 - 15) / 64 + (tensor.ndim == 1 ? 1 : 0)
++                    }
++                    return (name, MLXArray(values, tensor.shape))
++                })
++            try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++
++            let tokens = MLXArray([1, 4, 2, 9, 3], [1, 5])
++            let full = try model(tokens)
++            XCTAssertEqual(full.shape, [1, 5, 10])
++            compare(full, logits)
++
++            let cache = model.makeCache()
++            let prefix = try model(tokens[0..., ..<2], cache: cache)
++            XCTAssertEqual(cache.map { $0.attention.offset }, [2, 2])
++            let suffix = try model(tokens[0..., 2...], cache: cache)
++            compare(concatenated([prefix, suffix], axis: 1), logits)
++            XCTAssertEqual(cache.map { $0.attention.offset }, [5, 5])
++            for (layer, expected) in zip(cache, keys) {
++                let actual = try XCTUnwrap(layer.attention.state.first)
++                XCTAssertEqual(actual.shape, [1, 1, 5, 2])
++                compare(actual, expected)
++            }
++            for (history, expected) in zip(cache[0].history, histories) {
++                compare(try XCTUnwrap(history), expected)
++            }
++
++            let next = try model(MLXArray([5], [1, 1]), cache: cache)
++            let extended = try model(MLXArray([1, 4, 2, 9, 3, 5], [1, 6]))
++            compare(next, extended[0..., (-1)...].asArray(Float.self))
++            XCTAssertEqual(cache.map { $0.attention.offset }, [6, 6])
++        }
++    }
++
++    private func compare(
++        _ actual: MLXArray, _ expected: [Float], file: StaticString = #filePath, line: UInt = #line
++    ) {
++        XCTAssertEqual(actual.size, expected.count, file: file, line: line)
++        for (measured, reference) in zip(actual.asArray(Float.self), expected) {
++            XCTAssertEqual(measured, reference, accuracy: 0.00003, file: file, line: line)
++        }
++    }
++}
+diff --git a/Tests/MLXLMTests/InklingAudioTests.swift b/Tests/MLXLMTests/InklingAudioTests.swift
+--- a/Tests/MLXLMTests/InklingAudioTests.swift
++++ b/Tests/MLXLMTests/InklingAudioTests.swift
+@@ -59,12 +59,14 @@
+     }
+
+     func testRejectsInvalidBucketIDsAndChannelLayout() throws {
+-        let tower = try InklingAudioModel(configuration(chunk: 2), textWidth: 4)
+-        for buckets in [[0, -1, 2], [0, 1, 4]] {
+-            XCTAssertThrowsError(try tower(MLXArray(buckets, [1, 3])))
++        try Device.withDefaultDevice(.cpu) {
++            let tower = try InklingAudioModel(configuration(chunk: 2), textWidth: 4)
++            for buckets in [[0, -1, 2], [0, 1, 4]] {
++                XCTAssertThrowsError(try tower(MLXArray(buckets, [1, 3])))
++            }
++            XCTAssertThrowsError(try tower(MLXArray.zeros([1, 3])))
++            XCTAssertThrowsError(try tower(MLXArray([0, 1], [1, 2])))
++            XCTAssertThrowsError(try InklingAudioModel(configuration(chunk: 0), textWidth: 4))
+         }
+-        XCTAssertThrowsError(try tower(MLXArray.zeros([1, 3])))
+-        XCTAssertThrowsError(try tower(MLXArray([0, 1], [1, 2])))
+-        XCTAssertThrowsError(try InklingAudioModel(configuration(chunk: 0), textWidth: 4))
+     }
+ }
+diff --git a/Tests/MLXLMTests/InklingVisionTests.swift b/Tests/MLXLMTests/InklingVisionTests.swift
+--- a/Tests/MLXLMTests/InklingVisionTests.swift
++++ b/Tests/MLXLMTests/InklingVisionTests.swift
+@@ -104,7 +104,11 @@
+             let patchCount = 2
+             let textWidth = 8
+             let shape = [patchCount, 2, 4, 4, 3]
+-            let samples = (0 ..< shape.reduce(1, *)).map { Float(($0 * 7 + $0 / 5) % 31 - 15) / 32 }
++            let count = shape.reduce(1, *)
++            let samples = (0 ..< count).map { index -> Float in
++                let pattern = index * 7 + index / 5
++                return Float(pattern % 31 - 15) / 32
++            }
+             let tower = try InklingVisionModel(settings, textWidth: textWidth)
+             let dimensions = [(12, 64), (256, 64), (128, textWidth)]
+             var parameters = ["final_norm.weight": MLXArray(normWeights(textWidth))]

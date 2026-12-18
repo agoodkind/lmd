@@ -1,0 +1,141 @@
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+index afcab61..c4814f4 100644
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -8,6 +8,7 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+     public let supportsVision: Bool
+     public let isDeepseekOCR: Bool
+     public let isGlm4V: Bool
++    public let inklingContextLimit: Int?
+     public var isGlm4VMoE: Bool {
+         modelType == "glm4v_moe" && processorClass == "Glm4vProcessor" && supportsVision
+     }
+@@ -18,7 +19,8 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+     }
+
+     public init(
+-        modelType: String?, processorClass: String?, supportsVision: Bool, architectures: [String]? = nil
++        modelType: String?, processorClass: String?, supportsVision: Bool, architectures: [String]? = nil,
++        inklingContextLimit: Int? = nil
+     ) {
+         self.modelType = modelType
+         self.processorClass = processorClass
+@@ -30,6 +32,7 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+         self.isDeepseekOCR = ocr
+         self.isGlm4V = glm4v
+         self.supportsVision = supportsVision || ocr || glm4v
++        self.inklingContextLimit = inklingContextLimit
+     }
+ }
+
+@@ -99,6 +102,18 @@ public enum ModelArchitectureProbe {
+         let config = try readRequiredJSON(
+             at: modelDirectory.appendingPathComponent("config.json"),
+         )
++        if let type = config["model_type"] as? String, InklingModelAdmission.modelTypes.contains(type) {
++            let metadata = try JSONSerialization.data(withJSONObject: config)
++            let processor = try Data(contentsOf: modelDirectory.appendingPathComponent("processor_config.json"))
++            let profile = try InklingModelAdmission.mediaProfile(configuration: metadata, processor: processor)
++            let tokenizer = try await tokenizerDirectory(configuration, downloader: downloader)
++            guard try matchesTokenizer(profile.markers, in: tokenizer) else {
++                throw ModelFactoryError.invalidConfiguration("Check the Inkling tokenizer media markers.")
++            }
++            return ModelArchitectureInfo(
++                modelType: type, processorClass: "InklingProcessor", supportsVision: true,
++                inklingContextLimit: profile.maximumContext)
++        }
+         if config["model_type"] as? String == "deepseek_v41" {
+             let compatible = try deepseekV41Vision(configuration, config: config, directory: modelDirectory)
+             return ModelArchitectureInfo(
+@@ -388,7 +403,7 @@ public enum ModelArchitectureProbe {
+             return try await downloader.download(
+                 id: id,
+                 revision: revision,
+-                matching: ["config.json", "preprocessor_config.json"],
++                matching: ["config.json", "preprocessor_config.json", "processor_config.json"],
+                 useLatest: false
+             ) { _ in }
+         }
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 0f9b479..53e22ff 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1548,4 +1548,4 @@ struct MLXServer: AsyncParsableCommand {
+-        let isAudio = self.audio && !textOnlyModel
++        let isAudio = self.audio && !textOnlyModel && architecture.inklingContextLimit == nil
+         phase = .mainModelLoad
+         if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
+             guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
+@@ -1593,6 +1593,7 @@ struct MLXServer: AsyncParsableCommand {
+             } catch where gguf == nil && !self.vision && !self.mtp && !self.dflash
+                 && !architecture.isDeepseekOCR && !architecture.isGlm4V && !architecture.isGlm4VMoE
+                 && !Self.isDeepSeekV41(architecture.modelType)
++                && architecture.inklingContextLimit == nil
+                 && isVLMCheckpointMismatch(error) {
+                 // Vision was only auto-detected, and the vision side of the checkpoint
+                 // doesn't match the VLM code (e.g. a preprocessor_config.json without
+@@ -1987,7 +1988,7 @@ struct MLXServer: AsyncParsableCommand {
+             loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
+             target: container, sparse: sparse, modelType: architecture.modelType,
+             deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit,
+-            indexedTextLimit: indexedTextLimit)
++            indexedTextLimit: indexedTextLimit, inklingContextLimit: architecture.inklingContextLimit)
+         try await configureNativeMTPDisk(
+             target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
+         let config = startupConfig
+@@ -2216,6 +2217,17 @@ struct MLXServer: AsyncParsableCommand {
+         }
+     }
+     func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
++        if architecture.inklingContextLimit != nil {
++            guard !noVision, !streamExperts, !preemption, parallel == 1, adapter == nil,
++                  !mtp, !dflash, draftModel == nil, coreMLPrefillPath == nil, exportPrefill == nil,
++                  specPrefillDraft == nil, stateFormat == .fp32, attentionFormat == nil,
++                  !turboKV, kvBits == nil, activeKVDiskMB == nil, recurrentSnapshot == .exact,
++                  promptCacheEntries == 1, promptCacheDiskMB == 0,
++                  (ctxSize ?? 1) > 0, prefillSize > 0 else {
++                throw ValidationError("Use one native Inkling slot with its multimodal checkpoint and native caches.")
++            }
++            return true
++        }
+         if architecture.modelType == "inkling2_loop", dflash {
+             guard !vision || architecture.supportsVision, !audio, !mtp, !preemption,
+                   !streamExperts, parallel == 1, adapter == nil, coreMLPrefillPath == nil,
+@@ -2495,7 +2507,8 @@ struct MLXServer: AsyncParsableCommand {
+     func serverConfig(
+         loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
+         target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
+-        deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil, indexedTextLimit: Int? = nil
++        deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil, indexedTextLimit: Int? = nil,
++        inklingContextLimit: Int? = nil
+     ) async -> ServerConfig {
+         let flint = modelType == "flint"
+         let generation: GenerationConfigFile?
+@@ -2515,7 +2528,7 @@ struct MLXServer: AsyncParsableCommand {
+             }
+         } else {
+             generation = nil
+-            modelLimit = deepseekOCRLimit ?? glm4vLimit ?? indexedTextLimit
++            modelLimit = deepseekOCRLimit ?? glm4vLimit ?? indexedTextLimit ?? inklingContextLimit
+         }
+         let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
+         switch modelType {
+@@ -2552,6 +2565,7 @@ struct MLXServer: AsyncParsableCommand {
+             indexedTextFamily: Self.indexedTextFamily(modelType),
+             deepseekV41: Self.isDeepSeekV41(modelType),
+             glm4v: glm4vLimit != nil,
++            inkling: inklingContextLimit != nil,
+             flint: flint,
+             prefillSize: self.prefillSize,
+             turboKV: self.turboKV,
+@@ -2837,8 +2851,9 @@ struct ServerConfig: Sendable {
+     var indexedTextFamily: String? = nil
+     var deepseekV41 = false
+     var glm4v = false
++    var inkling = false
+     var flint = false
+-    var fullVisionContext: Bool { deepseekOCR || glm4v }
++    var fullVisionContext: Bool { deepseekOCR || glm4v || inkling }
+     let prefillSize: Int
+     let turboKV: Bool
+     var turboKVPrecision: TurboKVPrecision = .three

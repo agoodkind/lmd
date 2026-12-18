@@ -1,0 +1,516 @@
+diff --git a/Libraries/MLXVLM/Models/InklingDenseText.swift b/Libraries/MLXVLM/Models/InklingDenseText.swift
+--- a/Libraries/MLXVLM/Models/InklingDenseText.swift
++++ b/Libraries/MLXVLM/Models/InklingDenseText.swift
+@@ -322,7 +322,7 @@
+     }
+ }
+
+-struct InklingImageFeatures {
++struct InklingPromptFeatures {
+     let token: Int
+     let values: MLXArray
+ }
+@@ -361,7 +361,7 @@
+     }
+
+     func callAsFunction(
+-        _ ids: MLXArray, image: InklingImageFeatures? = nil,
++        _ ids: MLXArray, media: [InklingPromptFeatures] = [],
+         cache: [InklingDenseLayerCache]? = nil
+     ) throws -> MLXArray {
+         guard ids.ndim == 2, ids.size > 0, ids.dtype.isInteger else {
+@@ -381,25 +381,28 @@
+             throw VLMError.processing("An Inkling token falls outside the configured vocabulary.")
+         }
+         var embeddings = model.embed(ids.asType(.int32))
+-        if let image {
++        guard Set(media.map(\.token)).count == media.count else {
++            throw VLMError.processing("Inkling media types require distinct placeholder tokens.")
++        }
++        for feature in media {
+             guard ids.dim(0) == 1 else {
+-                throw VLMError.processing("Prepare one Inkling image prompt at a time.")
++                throw VLMError.processing("Prepare one Inkling media prompt at a time.")
+             }
+             let positions = ids.asArray(Int.self).enumerated().compactMap { index, token in
+-                token == image.token ? Int32(index) : nil
++                token == feature.token ? Int32(index) : nil
+             }
+-            guard !positions.isEmpty, image.values.shape == [positions.count, config.hiddenSize],
+-                [.float16, .bfloat16, .float32].contains(image.values.dtype)
++            guard !positions.isEmpty, feature.values.shape == [positions.count, config.hiddenSize],
++                [.float16, .bfloat16, .float32].contains(feature.values.dtype)
+             else {
+                 throw VLMError.processing(
+-                    "The number and width of Inkling image embeddings must match the prompt.")
++                    "Inkling media embeddings must match the prompt and text width.")
+             }
+             let slots = broadcast(
+                 MLXArray(positions, [1, positions.count, 1]),
+                 to: [1, positions.count, config.hiddenSize])
+             embeddings = putAlong(
+                 embeddings, slots,
+-                values: image.values.expandedDimensions(axis: 0).asType(embeddings.dtype),
++                values: feature.values.expandedDimensions(axis: 0).asType(embeddings.dtype),
+                 axis: 1)
+         }
+         let hidden = model(embeddings, cache: state) / config.logitDivisor
+diff --git a/Libraries/MLXVLM/Models/InklingImagePrompt.swift b/Libraries/MLXVLM/Models/InklingImagePrompt.swift
+--- a/Libraries/MLXVLM/Models/InklingImagePrompt.swift
++++ b/Libraries/MLXVLM/Models/InklingImagePrompt.swift
+@@ -215,14 +215,21 @@
+     }
+ }
+
+-/// Assembles still-image embeddings with the first-generation text decoder.
+-final class InklingImageTextModel: Module {
++/// Assembles first-generation Inkling media embeddings with its text decoder.
++final class InklingMultimodalModel: Module {
+     @ModuleInfo(key: "language_model") private var text: InklingTextModel
+     @ModuleInfo(key: "vision_tower") private var vision: InklingVisionModel
++    @ModuleInfo(key: "audio_tower") private var audio: InklingAudioModel?
+
+-    init(text: InklingTextConfiguration, vision: InklingVisionConfiguration) throws {
++    init(
++        text: InklingTextConfiguration, vision: InklingVisionConfiguration,
++        audio: InklingAudioConfiguration? = nil
++    ) throws {
+         _text.wrappedValue = try InklingTextModel(text)
+         _vision.wrappedValue = try InklingVisionModel(vision, textWidth: text.hiddenSize)
++        if let audio {
++            _audio.wrappedValue = try InklingAudioModel(audio, textWidth: text.hiddenSize)
++        }
+         super.init()
+     }
+
+@@ -232,8 +239,22 @@
+         _ prompt: InklingPreparedImagePrompt, cache: [InklingDenseLayerCache]? = nil
+     ) throws -> MLXArray {
+         let features = try prompt.patches.map { patches in
+-            try InklingImageFeatures(token: prompt.imageToken, values: vision(patches))
++            try InklingPromptFeatures(token: prompt.imageToken, values: vision(patches))
+         }
+-        return try text(prompt.tokens, image: features, cache: cache)
++        return try text(prompt.tokens, media: features.map { [$0] } ?? [], cache: cache)
+     }
++
++    func callAsFunction(
++        _ prompt: InklingPreparedAudioPrompt, cache: [InklingDenseLayerCache]? = nil
++    ) throws -> MLXArray {
++        var features: [InklingPromptFeatures] = []
++        if let buckets = prompt.buckets {
++            guard let audio else {
++                throw VLMError.processing("The Inkling audio tower is missing.")
++            }
++            features.append(
++                try InklingPromptFeatures(token: prompt.audioToken, values: audio(buckets)))
++        }
++        return try text(prompt.tokens, media: features, cache: cache)
++    }
+ }
+diff --git a/Tests/MLXLMTests/InklingImagePromptTests.swift b/Tests/MLXLMTests/InklingImagePromptTests.swift
+--- a/Tests/MLXLMTests/InklingImagePromptTests.swift
++++ b/Tests/MLXLMTests/InklingImagePromptTests.swift
+@@ -132,7 +132,7 @@
+             let text = try JSONDecoder().decode(
+                 InklingTextConfiguration.self, from: Data(textJSON.utf8))
+             let processor = try processor(vision)
+-            let model = try InklingImageTextModel(text: text, vision: vision)
++            let model = try InklingMultimodalModel(text: text, vision: vision)
+             let weights = Dictionary(
+                 uniqueKeysWithValues: model.parameters().flattened().map { name, tensor in
+                     let seed = name.utf8.reduce(0) { $0 + Int($1) } % 31
+diff --git a/Libraries/MLXVLM/Models/InklingAudioPrompt.swift b/Libraries/MLXVLM/Models/InklingAudioPrompt.swift
+new file mode 100644
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/InklingAudioPrompt.swift
+@@ -0,0 +1,263 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++struct InklingWaveformConfiguration: Decodable {
++    let melBins: Int
++    let sampleRate: Int
++    let tokenDuration: Double
++    let windowMultiplier: Double
++    let fftSize: Int?
++    let hopLength: Int?
++    let windowSize: Int?
++    let frameChunk: Int
++
++    enum CodingKeys: String, CodingKey {
++        case melBins = "feature_size"
++        case sampleRate = "sampling_rate"
++        case tokenDuration = "audio_token_duration_s"
++        case windowMultiplier = "window_size_multiplier"
++        case fftSize = "n_fft"
++        case hopLength = "hop_length"
++        case windowSize = "window_size"
++        case frameChunk = "max_frames_per_chunk"
++    }
++
++    init(from decoder: Decoder) throws {
++        let values = try decoder.container(keyedBy: CodingKeys.self)
++        melBins = try values.decodeIfPresent(Int.self, forKey: .melBins) ?? 80
++        sampleRate = try values.decodeIfPresent(Int.self, forKey: .sampleRate) ?? 16_000
++        tokenDuration = try values.decodeIfPresent(Double.self, forKey: .tokenDuration) ?? 0.05
++        windowMultiplier = try values.decodeIfPresent(Double.self, forKey: .windowMultiplier) ?? 2
++        fftSize = try values.decodeIfPresent(Int.self, forKey: .fftSize)
++        hopLength = try values.decodeIfPresent(Int.self, forKey: .hopLength)
++        windowSize = try values.decodeIfPresent(Int.self, forKey: .windowSize)
++        frameChunk = try values.decodeIfPresent(Int.self, forKey: .frameChunk) ?? 1024
++    }
++}
++
++/// Periodic Hann magnitude STFT, Slaney log-mel, then nearest dMel bucket.
++struct InklingWaveformProcessor {
++    let sampleRate: Int
++    let hop: Int
++    private let fftSize: Int
++    private let frameChunk: Int
++    private let filters: MLXArray
++    private let window: MLXArray
++    private let boundaries: [Float]
++
++    init(
++        _ settings: InklingWaveformConfiguration, tower: InklingAudioConfiguration,
++        minimum: Double = -7, maximum: Double = 2
++    ) throws {
++        func samples(_ seconds: Double) throws -> Int {
++            let exact = seconds * Double(settings.sampleRate)
++            let rounded = exact.rounded()
++            guard let count = Int(exactly: rounded), count > 0, abs(exact - rounded) <= 1e-6
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Inkling audio durations must yield whole sample counts.")
++            }
++            return count
++        }
++        let defaultHop = try samples(settings.tokenDuration)
++        let defaultWindow = try samples(settings.tokenDuration * settings.windowMultiplier)
++        let hop = settings.hopLength ?? defaultHop
++        let length = settings.windowSize ?? defaultWindow
++        let fft = settings.fftSize ?? length
++        guard settings.sampleRate >= 2, settings.melBins > 0, settings.melBins == tower.melBins,
++            tower.bucketCount >= 2, settings.frameChunk > 0, hop > 0, length > 0,
++            fft >= max(2, hop, length), fft < Int32.max,
++            settings.melBins <= Int(Int32.max) / (fft / 2 + 1),
++            minimum.isFinite, maximum.isFinite, minimum < maximum,
++            Float(minimum).isFinite, Float(maximum).isFinite
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the Inkling waveform and dMel dimensions.")
++        }
++        sampleRate = settings.sampleRate
++        self.hop = hop
++        fftSize = fft
++        frameChunk = settings.frameChunk
++        let samples = (0 ..< length).map { index in
++            Float(0.5 * (1 - cos(2 * Double.pi * Double(index) / Double(length))))
++        }
++        let left = (fft - length) / 2
++        window = MLXArray(
++            Array(repeating: 0, count: left) + samples
++                + Array(repeating: 0, count: fft - length - left))
++        filters = MLXArray(
++            Self.slaney(sampleRate: sampleRate, fftSize: fft, melBins: settings.melBins),
++            [settings.melBins, fft / 2 + 1])
++        let step = (maximum - minimum) / Double(tower.bucketCount - 1)
++        var centers = (0 ..< tower.bucketCount).map { minimum + Double($0) * step }
++        centers[centers.count - 1] = maximum
++        boundaries = zip(centers, centers.dropFirst()).map { first, second in
++            let midpoint = (first + second) / 2
++            let rounded = Float(midpoint)
++            return Double(rounded) > midpoint ? rounded.nextDown : rounded
++        }
++    }
++
++    func frameCount(samples: Int) throws -> Int {
++        guard samples > 0, samples <= Int(Int32.max) - fftSize else {
++            throw VLMError.processing("Check the number of Inkling waveform samples.")
++        }
++        return (samples - 1) / hop + 1
++    }
++
++    /// File sources use the shared mono resampler. Array sources already use the configured rate.
++    nonisolated(nonsending) func waveform(_ audio: UserInput.Audio) async throws -> MLXArray {
++        var processing = UserInput.AudioProcessing()
++        processing.sampleRate = Double(sampleRate)
++        processing.channels = 1
++        return try await audio.asMLXArray(processing: processing)
++    }
++
++    func buckets(_ samples: MLXArray) throws -> MLXArray {
++        let mel = try logMel(samples)
++        var result = MLXArray.zeros(mel.shape, dtype: .int32)
++        for boundary in boundaries { result = result + (mel .> boundary).asType(.int32) }
++        return result
++    }
++
++    func logMel(_ samples: MLXArray) throws -> MLXArray {
++        guard samples.ndim == 1 || samples.ndim == 2, samples.size > 0,
++            samples.dtype.isFloatingPoint, !samples.dtype.isComplex
++        else {
++            throw VLMError.processing(
++                "Provide an Inkling waveform with samples and optional channels.")
++        }
++        let floats = samples.asType(.float32)
++        let mono = samples.ndim == 2 ? floats.mean(axis: -1) : floats
++        let count = try frameCount(samples: mono.dim(0))
++        guard isFinite(mono).all().item(Bool.self) else {
++            throw VLMError.processing("Inkling waveform samples must be finite.")
++        }
++        let left = fftSize - hop
++        let right = (hop - mono.dim(0) % hop) % hop
++        let padded = concatenateWaveform(mono, left: left, right: right)
++        let floor = MLXArray(Float(1e-10))
++        let melProjection = vmap(
++            { arrays in
++                [matmul(arrays[1], arrays[0])]
++            }, inAxes: [0, nil] as [Int?])
++        var chunks: [MLXArray] = []
++        for first in stride(from: 0, to: count, by: frameChunk) {
++            let rows = min(frameChunk, count - first)
++            let firstSample = first * hop
++            let lastSample = firstSample + (rows - 1) * hop + fftSize
++            let segment = padded[firstSample ..< lastSample]
++            let frames = asStrided(segment, [rows, fftSize], strides: [hop, 1])
++            let magnitudes = maximum(abs(MLXFFT.rfft(frames * window, axis: -1)), floor)
++            let mel = melProjection([filters, magnitudes])[0].transposed()
++            let features = log10(maximum(mel, floor))
++            try MLX.checkedEval(features)
++            chunks.append(features)
++        }
++        return chunks.count == 1 ? chunks[0] : concatenated(chunks)
++    }
++
++    private func concatenateWaveform(_ mono: MLXArray, left: Int, right: Int) -> MLXArray {
++        concatenated([MLXArray.zeros([left]), mono, MLXArray.zeros([right])])
++    }
++
++    private static func slaney(sampleRate: Int, fftSize: Int, melBins: Int) -> [Float] {
++        let linearStep = 200.0 / 3
++        let transitionHz = 1_000.0
++        let transitionMel = transitionHz / linearStep
++        let logStep = log(6.4) / 27
++        let nyquist = Double(sampleRate) / 2
++        let highMel =
++            nyquist >= transitionHz
++            ? transitionMel + log(nyquist / transitionHz) / logStep : nyquist / linearStep
++        let melStep = highMel / Double(melBins + 1)
++        let edges = (0 ... melBins + 1).map { index in
++            let mel = index == melBins + 1 ? highMel : Double(index) * melStep
++            return mel >= transitionMel
++                ? transitionHz * exp(logStep * (mel - transitionMel)) : linearStep * mel
++        }
++        let bins = fftSize / 2 + 1
++        let frequencyStep = Double(sampleRate / 2) / Double(bins - 1)
++        var result: [Float] = []
++        result.reserveCapacity(melBins * bins)
++        for bin in 0 ..< melBins {
++            let normalization = 2 / (edges[bin + 2] - edges[bin])
++            for frequency in 0 ..< bins {
++                let hz = Double(frequency) * frequencyStep
++                let lower = (hz - edges[bin]) / (edges[bin + 1] - edges[bin])
++                let upper = (edges[bin + 2] - hz) / (edges[bin + 2] - edges[bin + 1])
++                result.append(Float(normalization * max(0, min(lower, upper))))
++            }
++        }
++        return result
++    }
++}
++
++struct InklingPreparedAudioPrompt {
++    let tokens: MLXArray
++    let buckets: MLXArray?
++    let audioToken: Int
++    let frameCounts: [Int]
++}
++
++struct InklingAudioPromptProcessor {
++    let waveform: InklingWaveformProcessor
++    let audioToken: Int
++    let maximumPositions: Int
++
++    nonisolated(nonsending) func prepare(
++        tokens: [Int], audio: [UserInput.Audio]
++    ) async throws -> InklingPreparedAudioPrompt {
++        try validate(tokens: tokens, audioCount: audio.count)
++        var samples: [MLXArray] = []
++        for clip in audio { samples.append(try await waveform.waveform(clip)) }
++        return try prepareSamples(tokens: tokens, audio: samples)
++    }
++
++    func prepareSamples(tokens: [Int], audio: [MLXArray]) throws -> InklingPreparedAudioPrompt {
++        try validate(tokens: tokens, audioCount: audio.count)
++        let counts = try audio.map { clip in
++            guard clip.ndim == 1 || clip.ndim == 2, clip.size > 0 else {
++                throw VLMError.processing("Check the Inkling audio waveform shape.")
++            }
++            return try waveform.frameCount(samples: clip.dim(0))
++        }
++        var total = tokens.count - audio.count
++        for count in counts {
++            guard count <= maximumPositions - total else {
++                throw VLMError.processing(
++                    "Expanded Inkling audio tokens exceed the context window.")
++            }
++            total += count
++        }
++        var expanded: [Int] = []
++        expanded.reserveCapacity(total)
++        var countsIterator = counts.makeIterator()
++        for token in tokens {
++            if token == audioToken, let count = countsIterator.next() {
++                expanded.append(contentsOf: repeatElement(audioToken, count: count))
++            } else {
++                expanded.append(token)
++            }
++        }
++        let features = try audio.map(waveform.buckets)
++        return InklingPreparedAudioPrompt(
++            tokens: MLXArray(expanded, [1, expanded.count]),
++            buckets: features.isEmpty ? nil : concatenated(features),
++            audioToken: audioToken, frameCounts: counts)
++    }
++
++    private func validate(tokens: [Int], audioCount: Int) throws {
++        guard !tokens.isEmpty, tokens.count <= maximumPositions,
++            (0 ... Int(Int32.max)).contains(audioToken),
++            tokens.allSatisfy((0 ... Int(Int32.max)).contains),
++            tokens.count(where: { $0 == audioToken }) == audioCount
++        else {
++            throw VLMError.processing(
++                "Provide one Inkling audio placeholder per clip within the context window.")
++        }
++    }
++}
+diff --git a/Tests/MLXLMTests/InklingAudioPromptTests.swift b/Tests/MLXLMTests/InklingAudioPromptTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/InklingAudioPromptTests.swift
+@@ -0,0 +1,121 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXVLM
++
++final class InklingAudioPromptTests: XCTestCase {
++    private let waveformJSON = """
++        {"feature_size":3,"sampling_rate":16000,"max_frames_per_chunk":1}
++        """
++    private let towerJSON = """
++        {"n_mel_bins":3,"mel_vocab_size":16,"max_frames_per_chunk":2}
++        """
++    private let visionJSON = """
++        {"patch_size":2,"temporal_patch_size":2,"num_channels":3,"n_layers":2}
++        """
++    private let textJSON = """
++        {
++          "hidden_size":4, "num_hidden_layers":2, "vocab_size":12,
++          "unpadded_vocab_size":10, "max_position_embeddings":32,
++          "num_attention_heads":2, "num_key_value_heads":1, "head_dim":2,
++          "swa_num_attention_heads":2, "swa_num_key_value_heads":1, "swa_head_dim":2,
++          "sliding_window_size":3, "layer_types":["full_attention","hybrid_sliding"],
++          "mlp_layer_types":["dense","dense"], "d_rel":2, "rel_extent":3,
++          "log_scaling_n_floor":2, "log_scaling_alpha":0.2, "sconv_kernel_size":3,
++          "dense_intermediate_size":6, "rms_norm_eps":0.000001, "use_embed_norm":true,
++          "tie_word_embeddings":false, "logits_mup_width_multiplier":1.25
++        }
++        """
++
++    // CPU reference from Neywa-Labs/mlx-vlm at 36494b42c7676081aa3c14878b3175b90c2fedf4.
++    private let mel: [Float] = [
++        -1.139451623, -0.941435039, -0.845906377, -1.110209823, -0.937404215,
++        -0.839809954, -2.118762016, -1.830594301, -1.940749764,
++    ]
++    private let prefill: [Float] = [
++        -0.130768180, -0.187481582, 0.345023692, -0.137441605, -0.194154978,
++        0.338350296, -0.144115001, -0.334229589, 0.331676871, -0.150788397,
++    ]
++    private let decoded: [Float] = [
++        -0.174950048, 0.419176579, -0.099015042, -0.169470534, 0.424656093,
++        -0.093535542, -0.163991034, -0.014345083, -0.088056043, -0.158511549,
++    ]
++
++    func testPartialFramesAndAudioInsertionMatchThePinnedDecoder() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let decoder = JSONDecoder()
++            let settings = try decoder.decode(
++                InklingWaveformConfiguration.self, from: Data(waveformJSON.utf8))
++            let tower = try decoder.decode(
++                InklingAudioConfiguration.self, from: Data(towerJSON.utf8))
++            let waveform = try InklingWaveformProcessor(settings, tower: tower)
++            XCTAssertEqual(waveform.sampleRate, 16000)
++            XCTAssertEqual(waveform.hop, 800)
++
++            let mono = MLXArray(
++                (0 ..< 801).map { index -> Float in
++                    let pattern = index * 7 + index / 5
++                    return Float(pattern % 19 - 9) / 32
++                })
++            let stereo = MLXArray(
++                (0 ..< 400).flatMap { index -> [Float] in
++                    let left = Float((index * 5) % 17 - 8) / 512
++                    let right = Float((index * 3 + index / 7) % 21 - 10) / 256
++                    return [left, right]
++                }, [400, 2])
++            let features = try concatenated([waveform.logMel(mono), waveform.logMel(stereo)])
++            XCTAssertEqual(features.shape, [3, 3])
++            compare(features, mel, accuracy: 0.00001)
++
++            let processor = InklingAudioPromptProcessor(
++                waveform: waveform, audioToken: 9, maximumPositions: 32)
++            let input = [1, 9, 4, 9, 3]
++            let prompt = try processor.prepareSamples(tokens: input, audio: [mono, stereo])
++            XCTAssertEqual(prompt.frameCounts, [2, 1])
++            XCTAssertEqual(prompt.tokens.asArray(Int.self), [1, 9, 9, 4, 9, 3])
++            let buckets = try XCTUnwrap(prompt.buckets)
++            XCTAssertEqual(buckets.shape, [3, 3])
++            XCTAssertEqual(buckets.asArray(Int.self), [10, 10, 10, 10, 10, 10, 8, 9, 8])
++            XCTAssertThrowsError(try processor.prepareSamples(tokens: input, audio: [mono]))
++            let limited = InklingAudioPromptProcessor(
++                waveform: waveform, audioToken: 9, maximumPositions: 5)
++            XCTAssertThrowsError(try limited.prepareSamples(tokens: input, audio: [mono, stereo]))
++
++            let vision = try decoder.decode(
++                InklingVisionConfiguration.self, from: Data(visionJSON.utf8))
++            let text = try decoder.decode(InklingTextConfiguration.self, from: Data(textJSON.utf8))
++            let model = try InklingMultimodalModel(text: text, vision: vision, audio: tower)
++            let weights = Dictionary(
++                uniqueKeysWithValues: model.parameters().flattened().map { name, tensor in
++                    let seed = name.utf8.reduce(0) { $0 + Int($1) } % 31
++                    let values = (0 ..< tensor.size).map { index -> Float in
++                        let pattern = (index * 13 + seed) % 31 - 15
++                        return Float(pattern) / 64 + (tensor.ndim == 1 ? 1 : 0)
++                    }
++                    return (name, MLXArray(values, tensor.shape))
++                })
++            try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++            let cache = model.makeCache()
++            let logits = try model(prompt, cache: cache)
++            compare(logits[0..., (-1)...], prefill)
++            XCTAssertEqual(cache.map { $0.attention.offset }, [6, 6])
++            let next = try processor.prepareSamples(tokens: [5], audio: [])
++            compare(try model(next, cache: cache), decoded)
++            XCTAssertEqual(cache.map { $0.attention.offset }, [7, 7])
++        }
++    }
++
++    private func compare(
++        _ actual: MLXArray, _ expected: [Float], accuracy: Float = 0.00003,
++        file: StaticString = #filePath, line: UInt = #line
++    ) {
++        XCTAssertEqual(actual.size, expected.count, file: file, line: line)
++        for (value, reference) in zip(actual.asArray(Float.self), expected) {
++            XCTAssertEqual(value, reference, accuracy: accuracy, file: file, line: line)
++        }
++    }
++}
