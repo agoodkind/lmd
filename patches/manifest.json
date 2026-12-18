@@ -924,12 +924,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "76ffba0337f87dc54bc068a7b417ab3dd43de914",
+        "expected_tree": "6a6c54b6cbe2b13c157525d2fb26a2496fef1acb",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "6d8f3718eb49af78cb05763a7cc77576cbbbf55a",
+      "expected_tree": "3e5f30cf75a1538ed292a8a26e86a930a2edf601",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1675,6 +1675,21 @@
           "path": "SwiftLM/0149-deepseek-v4-expert-streaming.patch",
           "sha256": "b8adcedead4c3513d541701ec99e55a602911363535f13361f67658cd59c861a",
           "expected_tree": "6d8f3718eb49af78cb05763a7cc77576cbbbf55a"
+        },
+        {
+          "path": "SwiftLM/0150-dflash-tree-partial-cancel.patch",
+          "sha256": "d81fc65d5e6e318d04dbd21230d7e25b38ac9fe7ef1bb943efafd9bf92f1edf0",
+          "expected_tree": "02abfaf28104d47aeb6cab6d81bc0963e4053216"
+        },
+        {
+          "path": "SwiftLM/0151-test-seeded-candidate-output-limit.patch",
+          "sha256": "0673e6de6eb8aae10c49962175c05e3b0e4581a1f9d10d9e0507ff7fd791c364",
+          "expected_tree": "2f92a6307812d787ae3368c8eb2fd10cad4041ed"
+        },
+        {
+          "path": "SwiftLM/0152-test-dflash-candidate-chat-boundaries.patch",
+          "sha256": "881cdbfcfce5c74213f03cf8e60cc7101ba2da3c6d03db770dc2c2c42f40224a",
+          "expected_tree": "3e5f30cf75a1538ed292a8a26e86a930a2edf601"
         }
       ],
       "profiles": []

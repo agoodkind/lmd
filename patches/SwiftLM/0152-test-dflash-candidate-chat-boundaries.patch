@@ -1,0 +1,171 @@
+diff --git a/tests/SwiftLMTests/DFlashRuntimeTests.swift b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+index fe9e256..2789bff 100644
+--- a/tests/SwiftLMTests/DFlashRuntimeTests.swift
++++ b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+@@ -1,9 +1,14 @@
+ import XCTest
+ import Foundation
++import HTTPTypes
++import Hummingbird
+ import MLX
+ import MLXNN
+ import MLXLMCommon
++import NIOCore
++import os
+ @testable import DFlash
++@testable import SwiftLM
+
+ // MARK: - DFlashRuntime stop-token handling and Cycle 1→2 prefetch sizing
+ //
+@@ -432,6 +437,151 @@ final class DFlashRuntimeTests: XCTestCase {
+         }
+     }
+
++    private struct CandidateChatInput: MLXLMCommon.Tokenizer, UserInputProcessor {
++        private static let prompt = [1, 2, 3, 4]
++        private static let pieces = [
++            1: "User: Read the file.", 2: "\nAssistant:", 3: "\n", 4: "<think>",
++            10: "Inspect the request.", 20: "</think>", 21: "README is the requested file.",
++            24: "<tool_call>", 25: "<function=read_file><parameter=path>README.md</parameter></function>",
++            26: "</tool_call>",
++        ]
++
++        var bosToken: String? { nil }
++        var eosToken: String? { nil }
++        var eosTokenId: Int? { DFlashRuntimeTests.stopToken }
++        var unknownToken: String? { nil }
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            convertTokenToId(text).map { [$0] } ?? []
++        }
++
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            tokenIds.compactMap { Self.pieces[$0] }.joined()
++        }
++
++        func convertTokenToId(_ token: String) -> Int? { Self.pieces.first { $0.value == token }?.key }
++        func convertIdToToken(_ id: Int) -> String? { Self.pieces[id] }
++
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            Self.prompt
++        }
++
++        func prepare(input: UserInput) throws -> LMInput { LMInput(tokens: MLXArray(Self.prompt)) }
++    }
++
++    private struct CandidateChatWriter: ResponseBodyWriter {
++        let body: OSAllocatedUnfairLock<Data>
++        mutating func write(_ buffer: ByteBuffer) async throws {
++            body.withLock { $0.append(contentsOf: buffer.readableBytesView) }
++        }
++        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {}
++    }
++
++    private struct CandidateChatReply: Decodable {
++        struct Choice: Decodable, Equatable {
++            struct Message: Decodable, Equatable {
++                struct Tool: Decodable, Equatable {
++                    struct Function: Decodable, Equatable {
++                        let name: String
++                        let arguments: String
++                    }
++                    let function: Function
++                }
++                let content: String
++                let reasoning_content: String
++                let tool_calls: [Tool]
++            }
++            let message: Message
++            let finish_reason: String
++        }
++        struct Timings: Decodable {
++            let draft_n: Int?
++            let draft_n_accepted: Int?
++        }
++        struct Usage: Decodable {
++            struct CompletionDetails: Decodable {
++                let reasoning_tokens: Int
++            }
++            let completion_tokens_details: CompletionDetails
++        }
++        let choices: [Choice]
++        let timings: Timings
++        let usage: Usage
++    }
++
++    func testCandidateAlternateClosesThinkingAndPreservesChatToolCall() async throws {
++        try await Device.withDefaultDevice(.cpu) {
++            let config = ServerConfig(
++                modelId: "tiny", maxTokens: 10, ctxSize: nil, temp: 0, topP: 1, topK: nil,
++                minP: nil, repeatPenalty: nil, thinking: true, thinkingBudget: nil,
++                maxPromptTokens: nil, promptCacheEntries: 1, tokenEcho: false, isVision: false,
++                prefillSize: 32, turboKV: false, mtp: false, numMtpTokens: 0, mtpAssistantModel: nil)
++            let data = Data("""
++                {"messages":[{"role":"user","content":"Read the file."}],"temperature":0,"max_tokens":10,
++                 "chat_template_kwargs":{"enable_thinking":true},
++                 "tools":[{"type":"function","function":{"name":"read_file","parameters":{
++                   "type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]}
++                """.utf8)
++            let input = CandidateChatInput()
++            let configuration = ModelConfiguration(
++                id: "tiny", eosTokenIds: [Self.stopToken], toolCallFormat: .qwen35,
++                reasoningConfig: QwenReasoningProtocol.qwen35)
++            let expected = [10, 20, 21, 24, 25, 26]
++
++            func run(
++                _ draft: DFlashDraftModel, width: Int
++            ) async throws -> (target: MockDFlashTargetModel, reply: CandidateChatReply) {
++                let target = MockDFlashTargetModel(
++                    firstTokenID: try XCTUnwrap(expected.first),
++                    draftPlans: [[11, 21, 12], [25, 26, 15]],
++                    verifyPlans: (Array(expected.dropFirst()) + [Self.stopToken]).map {
++                        .init(acceptCount: 0, nextToken: $0)
++                    })
++                target.firstDraftAlternatives = [20, 22, 23]
++                let container = ModelContainer(context: ModelContext(
++                    configuration: configuration, model: target, processor: input, tokenizer: input))
++                let request = Request(
++                    head: .init(method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
++                    body: RequestBody(buffer: ByteBuffer(bytes: data)))
++                let response = try await handleChatCompletion(
++                    request: request, bodyData: data, config: config, container: container,
++                    semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: PromptCache(),
++                    dflashModel: draft, dflashBlockSize: width, dflashTargetModel: target)
++                let body = OSAllocatedUnfairLock(initialState: Data())
++                try await response.body.write(CandidateChatWriter(body: body))
++                let result = body.withLock { $0 }
++                XCTAssertEqual(response.status, .ok, String(decoding: result, as: UTF8.self))
++                return (target, try JSONDecoder().decode(CandidateChatReply.self, from: result))
++            }
++
++            let serial = try await run(makeTinyDraftModel(blockSize: 4), width: 1)
++            let tree = try await run(Self.makeTinyCandidateDraft(), width: 4)
++            let choice = try XCTUnwrap(tree.reply.choices.first)
++            XCTAssertEqual(tree.reply.choices, serial.reply.choices)
++            XCTAssertEqual(choice.message.reasoning_content, "Inspect the request.")
++            XCTAssertEqual(choice.message.content, "README is the requested file.")
++            XCTAssertEqual(choice.finish_reason, "tool_calls")
++            XCTAssertEqual(choice.message.tool_calls.count, 1)
++            let call = try XCTUnwrap(choice.message.tool_calls.first?.function)
++            XCTAssertEqual(call.name, "read_file")
++            let arguments = try JSONDecoder().decode([String: String].self, from: Data(call.arguments.utf8))
++            XCTAssertEqual(arguments, ["path": "README.md"])
++            XCTAssertEqual(tree.reply.usage.completion_tokens_details.reasoning_tokens, 1)
++            XCTAssertEqual(
++                tree.reply.usage.completion_tokens_details.reasoning_tokens,
++                serial.reply.usage.completion_tokens_details.reasoning_tokens)
++            XCTAssertNil(serial.reply.timings.draft_n)
++            XCTAssertGreaterThan(try XCTUnwrap(tree.reply.timings.draft_n), 4)
++            XCTAssertEqual(tree.reply.timings.draft_n_accepted, 4)
++            XCTAssertEqual(tree.target.draftBlockLengths, [4, 4])
++            XCTAssertEqual(tree.target.verificationInputs, expected.map { [$0] })
++            XCTAssertEqual(tree.target.verificationInputs, serial.target.verificationInputs)
++        }
++    }
++
+     func testCancelSuspendedProducerBeforeDraftSubmission() async throws {
+         let draft = try makeTinyDraftModel()
+         let target = MockDFlashTargetModel(firstTokenID: 10, draftPlans: [], verifyPlans: [])
