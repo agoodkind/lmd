@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "9c50f5ddcfbb65a84c12a62aef3b1d8c8c0bf23b",
+        "expected_tree": "73c40059b8a83d34306256cf11c30fb6c53f51e1",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "5e015afc24272f547b7c6a0156234debb18be661",
+      "expected_tree": "a571ebd34cefb7c2bf58b516fd19ef6ae4d0daf6",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -950,6 +950,11 @@
           "path": "mlx-swift-lm/0175-normalize-prism-projector-test-urls.patch",
           "sha256": "0ebcf6cee27561909de1324b04409ed60f5d1d5ee543b6b69ac146b32a4e67c6",
           "expected_tree": "5e015afc24272f547b7c6a0156234debb18be661"
+        },
+        {
+          "path": "mlx-swift-lm/0176-deepseek-v41-vision-encoder.patch",
+          "sha256": "432086cfbbe0acae7cbc395b8827b1d5f9a9e19d539e44882c52ceb3c7b85f06",
+          "expected_tree": "a571ebd34cefb7c2bf58b516fd19ef6ae4d0daf6"
         }
       ],
       "profiles": []
