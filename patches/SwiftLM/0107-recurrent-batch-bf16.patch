@@ -1,0 +1,271 @@
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+index 14d2bc96c4457e2a9f3feb96060ed743d19702d7..922b2b39355ddcb90b579fe4375ff06e3a3e85f0 100644
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -62,6 +62,7 @@ actor ContinuousBatcher {
+     private let container: ModelContainer
+     private let promptCache: PromptCache
+     private let stepSize: Int
++    private let recurrentState: RecurrentStatePrecision
+     private let afterStep: @Sendable (Int) async -> Void
+     private let signal = BatchSignal()
+     private var active: [Row] = []
+@@ -69,16 +70,23 @@ actor ContinuousBatcher {
+     private(set) var peakBatchSize = 0
+
+     init(container: ModelContainer, promptCache: PromptCache, prefillSize: Int,
++         recurrentState: RecurrentStatePrecision = .fp32,
+          afterStep: @escaping @Sendable (Int) async -> Void = { _ in await Task.yield() }) {
+         self.container = container
+         self.promptCache = promptCache
+         // Bound padding when one request starts a long prefill during another request's decode.
+         self.stepSize = max(1, min(prefillSize, 128))
++        self.recurrentState = recurrentState
+         self.afterStep = afterStep
+     }
+
+-    static func supports(_ container: ModelContainer) async -> Bool {
++    static func supports(
++        _ container: ModelContainer, recurrentState: RecurrentStatePrecision = .fp32
++    ) async -> Bool {
+         await container.perform { context in
++            if recurrentState == .bf16, !RecurrentBatchLayer.supports(context.model) {
++                return false
++            }
+             guard context.model is Qwen2Model || context.model is Qwen3Model
+                   || RecurrentBatchLayer.supports(context.model)
+                   || context.model is LlamaModel || context.model is any BatchedVisionDecoder
+@@ -230,7 +238,8 @@ actor ContinuousBatcher {
+
+     func generate(tokens: [Int], input: LMInput? = nil, limit: Int, parameters: GenerateParameters,
+                   slot: GenerationSlot, scope: PromptCacheScope? = nil) async throws -> AsyncStream<Generation>? {
+-        guard !tokens.isEmpty, limit > 0, input?.audio == nil else { return nil }
++        guard !tokens.isEmpty, limit > 0, input?.audio == nil,
++              parameters.recurrentState == recurrentState else { return nil }
+         if let maxSize = parameters.maxKVSize, tokens.count > maxSize || limit > maxSize - tokens.count {
+             return nil
+         }
+diff --git a/Sources/SwiftLM/RecurrentBatch.swift b/Sources/SwiftLM/RecurrentBatch.swift
+index b2b8593ce822497e509e16d626079629352b47c8..76c5dc65b60de4df91d9c5cc7c1287c3ff440a01 100644
+--- a/Sources/SwiftLM/RecurrentBatch.swift
++++ b/Sources/SwiftLM/RecurrentBatch.swift
+@@ -12,8 +12,12 @@ struct RecurrentBatchLayer {
+     }
+
+     static func accepts(_ cache: [KVCache], parameters: GenerateParameters) -> Bool {
+-        guard parameters.kvBits == nil, parameters.kvScheme == nil, parameters.attentionFormat == nil,
+-              parameters.recurrentState == .fp32 else { return false }
++        guard parameters.kvBits == nil, parameters.kvScheme == nil,
++              parameters.attentionFormat == nil else { return false }
++        let recurrent = cache.compactMap { $0 as? MambaCache }
++        guard recurrent.allSatisfy({ $0.recurrentState == parameters.recurrentState }) else {
++            return false
++        }
+         return cache.contains { $0 is MambaCache } && cache.contains { !($0 is MambaCache) }
+             && cache.allSatisfy { layer in
+                 type(of: layer) == MambaCache.self || type(of: layer) == KVCacheSimple.self
+@@ -23,6 +27,10 @@ struct RecurrentBatchLayer {
+
+     init(rows: [MambaCache], lengths: [Int]) {
+         self.rows = rows
++        let precision = rows[0].recurrentState
++        precondition(rows.allSatisfy { $0.recurrentState == precision })
++        // Configure storage even for cold rows. The first forward also commits the matrix.
++        if precision == .bf16 { cache.setRecurrentState(precision) }
+         if lengths.contains(where: { $0 != lengths[0] }) {
+             cache.prepare(lengths: lengths)
+         }
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 0337fe029bf86b6aaf33148c70db2f8db7c9fab6..0b219aa1b99654cf713dfd306af63faaae948eef 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1966,7 +1966,8 @@ struct MLXServer: AsyncParsableCommand {
+         let batcher: ContinuousBatcher?
+         if await supportsContinuousBatching(container, batchVision: batchVision, audioEnabled: isAudio) {
+             batcher = ContinuousBatcher(
+-                container: container, promptCache: promptCache, prefillSize: config.prefillSize)
++                container: container, promptCache: promptCache, prefillSize: config.prefillSize,
++                recurrentState: stateFormat)
+         } else {
+             batcher = nil
+         }
+@@ -2344,11 +2345,9 @@ struct MLXServer: AsyncParsableCommand {
+               coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
+         else { return false }
+         // The vision path already checked this container before opening its prompt cache.
+-        if batchVision { return true }
+-        // A disk snapshot can store INT8 state. Live recurrent rows need FP32 state and
+-        // native attention. The batcher checks the actual cache layout for each request.
+-        guard stateFormat == .fp32, attentionFormat == nil, kvBits == nil else { return false }
+-        return await ContinuousBatcher.supports(container)
++        if batchVision { return stateFormat == .fp32 }
++        guard attentionFormat == nil, kvBits == nil else { return false }
++        return await ContinuousBatcher.supports(container, recurrentState: stateFormat)
+     }
+
+     func validateExpertOptions() throws {
+@@ -4095,7 +4094,7 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+ extension GenerateParameters {
+     // Batch rows use a sampler without a history processor or an active cache store.
+     var supportsContinuousBatching: Bool {
+-        !usesHistoryPenalty && logProbabilities == nil && recurrentState == .fp32
++        !usesHistoryPenalty && logProbabilities == nil
+             && attentionFormat == nil && kvBits == nil && kvCache == nil
+             && kvScheme == nil && activeAttention == nil
+     }
+diff --git a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+index ffe5cc2eea32c20856a2c3276a512992a78c0e9b..9106c4bedc7b79ce9f40853231323b67bbc489bc 100644
+--- a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+@@ -61,12 +61,14 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+             let single = try await admitted([], model: container)
+             let parallel = try await admitted(["--parallel", "2", "--ctx-size", "128"], model: container)
+             let preemption = try await admitted(["--preemption"], model: container)
++            let bf16 = try await admitted(["--parallel", "2", "--state-format", "bf16"], model: container)
+             let disk = try await admitted(
+                 ["--parallel", "2", "--prompt-cache-disk-mb", "1", "--recurrent-snapshot", "int8"],
+                 model: container)
+             XCTAssertFalse(single)
+             XCTAssertTrue(parallel)
+             XCTAssertTrue(preemption)
++            XCTAssertTrue(bf16)
+             XCTAssertTrue(disk)
+         }
+     }
+@@ -74,7 +76,7 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+     func testIncompatibleExecutionModesKeepTheOrdinaryGenerator() async throws {
+         let container = try model(moe: false)
+         for flags in [
+-            ["--state-format", "bf16"], ["--bf16-kv"], ["--int8-kv"],
++            ["--bf16-kv"], ["--int8-kv"],
+             ["--kv-bits", "4"], ["--turbo-kv"], ["--dflash"], ["--mtp"],
+             ["--draft-model", "draft"],
+         ] {
+@@ -83,7 +85,7 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+         }
+     }
+
+-    func testIndividualRequestsCannotChangeBatchCachePrecisionOrSkipHistory() {
++    func testIndividualRequestsKeepCompressedAttentionAndHistoryOutOfBatches() {
+         var parameters = GenerateParameters(maxTokens: 4, maxKVSize: 128, temperature: 0)
+         XCTAssertTrue(parameters.supportsContinuousBatching)
+         parameters.kvBits = 4
+@@ -93,7 +95,7 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+         XCTAssertFalse(parameters.supportsContinuousBatching)
+         parameters.attentionFormat = nil
+         parameters.recurrentState = .bf16
+-        XCTAssertFalse(parameters.supportsContinuousBatching)
++        XCTAssertTrue(parameters.supportsContinuousBatching)
+         parameters.recurrentState = .fp32
+         parameters.frequencyPenalty = 0.1
+         XCTAssertFalse(parameters.supportsContinuousBatching)
+@@ -101,4 +103,16 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+         parameters.logProbabilities = 0
+         XCTAssertFalse(parameters.supportsContinuousBatching)
+     }
++
++    func testBatcherRejectsTheWrongRecurrentPrecisionBeforeCreatingARow() async throws {
++        let container = try model(moe: false)
++        let batcher = ContinuousBatcher(
++            container: container, promptCache: PromptCache(maxEntries: 1),
++            prefillSize: 4, recurrentState: .bf16)
++        let slot = GenerationSlot(semaphore: AsyncSemaphore(limit: 1))
++        let stream = try await batcher.generate(
++            tokens: [1, 2], limit: 1, parameters: .init(maxTokens: 1, temperature: 0), slot: slot)
++        XCTAssertNil(stream)
++        await slot.finishReply()
++    }
+ }
+diff --git a/tests/SwiftLMTests/RecurrentBatchTests.swift b/tests/SwiftLMTests/RecurrentBatchTests.swift
+index 17405c91d7e7a37311690250d3e10e5badbab6ae..b6e8156008d9af128e6a755447186fef45c06595 100644
+--- a/tests/SwiftLMTests/RecurrentBatchTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchTests.swift
+@@ -45,11 +45,20 @@ final class RecurrentBatchTests: XCTestCase {
+     }
+
+     func testRightPaddingPreservesIndependentStateAcrossJoinAndExit() throws {
++        try checkRightPadding(precision: .fp32)
++    }
++
++    func testBF16RightPaddingPreservesIndependentStateAcrossJoinAndExit() throws {
++        try checkRightPadding(precision: .bf16)
++    }
++
++    private func checkRightPadding(precision: RecurrentStatePrecision) throws {
+         try Device.withDefaultDevice(.cpu) {
+             for moe in [false, true] {
+                 let network = try model(moe: moe)
+                 for window in [nil, 64] as [Int?] {
+-                    let parameters = GenerateParameters(maxKVSize: window, temperature: 0)
++                    var parameters = GenerateParameters(maxKVSize: window, temperature: 0)
++                    parameters.recurrentState = precision
+                     let rows = try (0..<3).map { _ in try network.newCache(parameters: parameters) }
+                     let separate = try (0..<3).map { _ in try network.newCache(parameters: parameters) }
+                     func step(_ order: [Int], _ inputs: [[Int]]) {
+@@ -62,8 +71,13 @@ final class RecurrentBatchTests: XCTestCase {
+                             for (actual, single) in zip(rows[row], separate[row]) {
+                                 XCTAssertEqual(actual.offset, single.offset)
+                                 XCTAssertEqual(actual.state.count, 2)
++                                if let recurrent = actual as? MambaCache {
++                                    XCTAssertEqual(recurrent.recurrentState, precision)
++                                    XCTAssertEqual(recurrent[1]?.dtype, precision.dtype)
++                                }
+                                 for (a, b) in zip(actual.state, single.state) {
+                                     XCTAssertEqual(a.shape, b.shape)
++                                    XCTAssertEqual(a.dtype, b.dtype)
+                                     XCTAssertTrue(allClose(a, b, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+                                 }
+                             }
+@@ -81,6 +95,14 @@ final class RecurrentBatchTests: XCTestCase {
+     }
+
+     func testLatePrefillJoinsDecodeAndReusesOnlyExactCheckpoints() async throws {
++        try await checkLatePrefill(precision: .fp32)
++    }
++
++    func testBF16LatePrefillJoinsDecodeAndReusesOnlyExactCheckpoints() async throws {
++        try await checkLatePrefill(precision: .bf16)
++    }
++
++    private func checkLatePrefill(precision: RecurrentStatePrecision) async throws {
+         for moe in [false, true] {
+             let container = ModelContainer(context: ModelContext(
+                 configuration: .init(directory: URL(fileURLWithPath: #filePath).deletingLastPathComponent()),
+@@ -95,15 +117,22 @@ final class RecurrentBatchTests: XCTestCase {
+                 sizes.continuation.finish()
+                 resume.continuation.finish()
+             }
+-            let batcher = ContinuousBatcher(container: container, promptCache: store, prefillSize: 4) { count in
++            let batcher = ContinuousBatcher(
++                container: container, promptCache: store, prefillSize: 4, recurrentState: precision
++            ) { count in
+                 sizes.continuation.yield(count)
+                 for await _ in resume.stream { break }
+             }
+             let semaphore = AsyncSemaphore(limit: 2)
++            func parameters(_ limit: Int) -> GenerateParameters {
++                var parameters = GenerateParameters(maxTokens: limit, temperature: 0)
++                parameters.recurrentState = precision
++                return parameters
++            }
+             func enqueue(_ ids: [Int], limit: Int, reused: Int) async throws -> AsyncStream<Generation> {
+                 let slot = GenerationSlot(semaphore: semaphore)
+                 let stream = try await batcher.generate(
+-                    tokens: ids, limit: limit, parameters: GenerateParameters(maxTokens: limit, temperature: 0),
++                    tokens: ids, limit: limit, parameters: parameters(limit),
+                     slot: slot, scope: scope)
+                 XCTAssertEqual(slot.cachedPromptTokens, reused)
+                 return try XCTUnwrap(stream)
+@@ -118,10 +147,11 @@ final class RecurrentBatchTests: XCTestCase {
+                         count = info.generationTokenCount
+                     }
+                 }
++                let settings = parameters(limit)
+                 let reference = try await container.perform { context in
+                     var iterator = try TokenIterator(
+                         input: LMInput(tokens: MLXArray(prompt)), model: context.model,
+-                        parameters: .init(maxTokens: limit, temperature: 0))
++                        parameters: settings)
+                     return context.tokenizer.decode(tokenIds: Array(AnyIterator { iterator.next() }))
+                 }
+                 XCTAssertEqual(count, limit)

@@ -198,7 +198,10 @@ extension ChatMemoryEstimate {
         contextLength: limit,
         gguf: textWorkspace,
         options: ChatLoadOptions(
-          stateFormat: options.stateFormat, prefillSize: limit, parallel: options.parallel),
+          speculation: .mtp,
+          stateFormat: options.stateFormat,
+          prefillSize: limit,
+          parallel: options.parallel),
         allocatorPaddingBytes: padding,
         promptCaching: false)
       let headBytes = try drafter?.bytes() ?? Int64(base.kvBits) / Limits.bitsPerByte
