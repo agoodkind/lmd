@@ -904,12 +904,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "5ff0c818292f9c6321f3870c51dd1115a9a2a7f1",
+        "expected_tree": "5cf1f3430b9d104acfb2f7d342396cd43692d54d",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "373ad1568bd5b1e905f780cade4d8e1a455e607a",
+      "expected_tree": "a62918de5f2b96ce3fe3cccfe5c55d85e4ec8530",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1630,6 +1630,26 @@
           "path": "SwiftLM/0144-export-lfm3-omni-public-decisions-inputs.patch",
           "sha256": "adcbeccdc6c76482b556dadc888ba5ca139f14ce6bcef3435b57339a8cd2b81f",
           "expected_tree": "373ad1568bd5b1e905f780cade4d8e1a455e607a"
+        },
+        {
+          "path": "SwiftLM/0145-coreml-query-tiles.patch",
+          "sha256": "c95ba3daa03bb80294f223958c3f6568f788ce409e882f1aa97b2a1fde2cdfc7",
+          "expected_tree": "c84ac2f7bda6befc1c0bb687164a9cb212a81a0d"
+        },
+        {
+          "path": "SwiftLM/0146-coreml-single-tile-attention.patch",
+          "sha256": "8b65bbaa4caa67c99a0246e1666cff48cc551c0e1414bc25210d88740a106a85",
+          "expected_tree": "d8c3874e4a8c149ae39022d0cd325a2904b15ff9"
+        },
+        {
+          "path": "SwiftLM/0147-bound-coreml-causal-key-prefix.patch",
+          "sha256": "62603da976305a5efaaba5520ad6b5e2c10ebf3a20494d7107b03b70293f45e3",
+          "expected_tree": "5d655c42c202b2ca98a4c8fde569947990de521f"
+        },
+        {
+          "path": "SwiftLM/0148-export-full-attention-qwen35-coreml.patch",
+          "sha256": "0ee0c13f432bb703a35817d43da3360b5685556bab8e8e33cbb6a44d376ff2c1",
+          "expected_tree": "a62918de5f2b96ce3fe3cccfe5c55d85e4ec8530"
         }
       ],
       "profiles": []
