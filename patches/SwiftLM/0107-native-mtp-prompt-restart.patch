@@ -1,0 +1,472 @@
+diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
+new file mode 100644
+index 0000000..a8434f4
+--- /dev/null
++++ b/Sources/SwiftLM/NativeMTPPrompt.swift
+@@ -0,0 +1,124 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import ArgumentParser
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++
++struct NativeMTPPromptState {
++    static let scopePrefix = "native-mtp-v1:"
++    static let maximumPrefix = 64
++
++    let assistant: [MLXArray]
++    let boundaryHidden: MLXArray
++
++    static func plainAttention(_ state: [MLXArray], heads: Int, length: Int, width: Int) -> Bool {
++        let shape = [1, heads, length, width]
++        return state.count == 2 && state[0].dtype == state[1].dtype
++            && state.allSatisfy { $0.shape == shape && [.float16, .bfloat16, .float32].contains($0.dtype) }
++    }
++}
++
++enum NativeMTPPrompt {
++    struct Layout {
++        let targetHeads: [Int]
++        let targetWidth: Int
++        let assistantHeads: Int
++        let assistantWidth: Int
++        let hiddenWidth: Int
++
++        func accepts(target: [[MLXArray]], state: NativeMTPPromptState, length: Int) -> Bool {
++            guard length > 1, target.count == targetHeads.count,
++                  state.boundaryHidden.shape == [1, 1, hiddenWidth],
++                  [.float16, .bfloat16, .float32].contains(state.boundaryHidden.dtype),
++                  NativeMTPPromptState.plainAttention(
++                    state.assistant, heads: assistantHeads, length: length - 1, width: assistantWidth)
++            else { return false }
++            return zip(target, targetHeads).allSatisfy {
++                NativeMTPPromptState.plainAttention($0, heads: $1, length: length, width: targetWidth)
++            }
++        }
++    }
++
++    static func supports(_ target: any LanguageModel) throws -> Bool {
++        guard let target = nativeTarget(target) else { return false }
++        return try PromptCache.supportsReply(target.newCache(parameters: nil))
++    }
++
++    private static func nativeTarget(_ model: any LanguageModel) -> Qwen35TextModel? {
++        if type(of: model) == Qwen35TextModel.self { return model as? Qwen35TextModel }
++        guard type(of: model) == Qwen35Model.self else { return nil }
++        return (model as? Qwen35Model)?.languageModel
++    }
++
++    static func prepare(
++        input: LMInput, tokens: [Int], target: any LanguageModel, targetCache: [KVCache],
++        drafter: any MTPDrafterModel, parameters: GenerateParameters, blockSize: Int,
++        components: GenerationComponents, store: PromptCache, scope: PromptCacheScope, prefill: PrefillState
++    ) async throws -> MTPSpeculativeTokenIterator? {
++        guard await store.hasNativeMTP,
++              let model = nativeTarget(target), let drafter = drafter as? Qwen35MTPDraftModel,
++              drafter.configuration.mtpNumHiddenLayers == 1,
++              case .compressed(let targetWidth) = model.kvCacheStart,
++              input.image == nil, input.video == nil, input.audio == nil,
++              input.text.mask == nil, input.text.tokens.ndim == 1, input.text.tokens.size == tokens.count,
++              parameters.supportsContinuousBatching, parameters.attentionFormat == nil,
++              parameters.maxKVSize == nil, parameters.prefill.chunking != .unchunked,
++              components.logitProcessorFactory == nil, components.parameterValidator == nil,
++              PromptCache.supportsReply(targetCache), targetCache.allSatisfy({ $0.offset == 0 })
++        else { return nil }
++        let length = min(NativeMTPPromptState.maximumPrefix, parameters.prefill.resolvedStepSize())
++        guard length > 1, tokens.count > length else { return nil }
++
++        let started = Date()
++        let layout = Layout(
++            targetHeads: model.kvHeads, targetWidth: targetWidth, assistantHeads: drafter.configuration.kvHeads,
++            assistantWidth: drafter.configuration.headDim
++                ?? drafter.configuration.hiddenSize / drafter.configuration.attentionHeads,
++            hiddenWidth: drafter.configuration.hiddenSize)
++        let prefix = Array(tokens.prefix(length))
++        let key = PromptCacheScope(
++            digest: NativeMTPPromptState.scopePrefix + (scope.digest ?? ""), generation: scope.generation)
++        let restored = await store.restoreNativeMTP(
++            tokens: prefix, target: targetCache, layout: layout, scope: key, prefill: prefill)
++        let snapshot: NativeMTPPromptState
++        let assistant: [KVCache]
++        if let restored {
++            let layer = KVCacheSimple()
++            layer.state = restored.assistant
++            assistant = [layer]
++            snapshot = restored
++        } else {
++            let prompt = input.text.tokens[0..<length].reshaped(1, length)
++            var state = LMOutput.State()
++            state[mtpEmitFlagKey] = true
++            let output = target.nextTokenLogits(LMInput.Text(tokens: prompt), cache: targetCache, state: state)
++            guard let hidden = output.state?[mtpLastHiddenStatesKey] else {
++                throw ValidationError("The Qwen MTP target did not return prompt hidden states.")
++            }
++            let prepared = try drafter.prepareNativePromptCache(target: target, tokens: prompt, targetHidden: hidden)
++            guard let layer = prepared.cache.first, prepared.cache.count == 1 else {
++                throw ValidationError("The Qwen MTP prompt cache requires one prediction layer.")
++            }
++            assistant = prepared.cache
++            snapshot = NativeMTPPromptState(assistant: layer.state, boundaryHidden: hidden[0..., (-1)..., 0...])
++            try Task.checkCancellation()
++            await store.saveNativeMTP(tokens: prefix, target: targetCache, state: snapshot, layout: layout, scope: key)
++        }
++        try Task.checkCancellation()
++        guard let continuation = MTPDrafterContinuation(
++            nativePromptCache: assistant, targetBoundaryHidden: snapshot.boundaryHidden,
++            targetProcessedTokenCount: length)
++        else {
++            throw ValidationError("The native MTP target and assistant prefix positions do not match.")
++        }
++        let suffix = LMInput(text: sliceText(input.text, from: length))
++        let preparationTime = Date().timeIntervalSince(started)
++        var iterator = try MTPSpeculativeTokenIterator(
++            input: suffix, mainModel: target, drafter: drafter, mainCache: targetCache,
++            promptContinuation: continuation, parameters: parameters, blockSize: blockSize, components: components)
++        iterator.promptPrefillTime += preparationTime
++        return iterator
++    }
++}
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+index 773a3c8..cd8f135 100644
+--- a/Sources/SwiftLM/PromptCacheDisk.swift
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -17,6 +17,7 @@ struct PromptCacheDisk: Sendable {
+     private let recurrentSnapshot: RecurrentSnapshot
+     private let stateFormat: RecurrentStatePrecision
+     let storesStandardDraft: Bool
++    let storesNativeMTP: Bool
+
+     private enum Recurrent: String {
+         case mamba
+@@ -93,6 +94,7 @@ struct PromptCacheDisk: Sendable {
+         }
+
+         var requiresFeatures: Bool { saltDigest?.hasPrefix("dflash2:") == true }
++        var requiresNativeMTP: Bool { saltDigest?.hasPrefix(NativeMTPPromptState.scopePrefix) == true }
+
+         private func validStoredAttention(_ index: Int) -> Bool {
+             guard metadata.indices.contains(index), metadata[index].count == 3,
+@@ -135,6 +137,12 @@ struct PromptCacheDisk: Sendable {
+         }
+
+         var validBoundaries: Bool {
++            if requiresNativeMTP {
++                return (2...NativeMTPPromptState.maximumPrefix).contains(tokens.count)
++                    && !classes.isEmpty && classes.allSatisfy { $0 == "simple" }
++                    && checkpoints.isEmpty && lostPositions == nil && replyStart == nil
++                    && blocks == nil && visionDelta == nil && (stateFormat ?? .fp32) == .fp32
++            }
+             guard validPositions(checkpoints) else { return false }
+             if let lostPositions {
+                 guard validPositions(lostPositions), Set(checkpoints).isDisjoint(with: lostPositions)
+@@ -220,6 +228,7 @@ struct PromptCacheDisk: Sendable {
+         var coreMLPrefill: URL?
+         var dflash: (weights: URL, blockSize: Int)?
+         var standardDraft: (model: URL, tokens: Int)?
++        var nativeMTP: Int?
+         var recurrentSnapshot: RecurrentSnapshot = .exact
+         var stateFormat: RecurrentStatePrecision = .fp32
+         var attentionFormat: AttentionCacheFormat?
+@@ -234,6 +243,7 @@ struct PromptCacheDisk: Sendable {
+         recurrentSnapshot = execution.recurrentSnapshot
+         stateFormat = execution.stateFormat
+         storesStandardDraft = execution.standardDraft != nil
++        storesNativeMTP = execution.nativeMTP != nil
+         fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
+         try FileManager.default.createDirectory(
+             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+@@ -317,6 +327,9 @@ struct PromptCacheDisk: Sendable {
+                 path: draft.model.standardizedFileURL, contextSize: contextSize, execution: .init())
+             identity += ["standard-draft-v1", String(draft.tokens), revision]
+         }
++        if let width = execution.nativeMTP {
++            identity += ["native-mtp-v1", String(width)]
++        }
+         return try digest(JSONEncoder().encode(identity))
+     }
+
+@@ -475,9 +488,16 @@ struct PromptCacheDisk: Sendable {
+                             visionDelta: state.visionDelta, replyStart: replyStart)
+         if stateFormat == .bf16 { record.stateFormat = .bf16 }
+         guard record.acceptsFeatures(state.features),
++              record.requiresNativeMTP == (state.nativeMTP != nil),
+               record.validRecurrentState(state.states, checkpoints: state.checkpoints) else { return }
+         var arrays: [String: MLXArray] = [:]
+         arrays["features"] = state.features
++        if let mtp = state.nativeMTP {
++            guard storesNativeMTP, state.features == nil, mtp.assistant.count == 2 else { return }
++            arrays["mtp.hidden"] = mtp.boundaryHidden
++            arrays["mtp.keys"] = mtp.assistant[0]
++            arrays["mtp.values"] = mtp.assistant[1]
++        }
+         for (index, layer) in state.states.enumerated() {
+             for (part, array) in layer.enumerated() { arrays["\(index).\(part)"] = array }
+         }
+@@ -671,6 +691,17 @@ struct PromptCacheDisk: Sendable {
+         }
+         let features = arrays.removeValue(forKey: "features")
+         guard record.acceptsFeatures(features) else { throw StoreError.invalidSnapshot }
++        let nativeMTP: NativeMTPPromptState?
++        if record.requiresNativeMTP {
++            guard storesNativeMTP, features == nil,
++                  let hidden = arrays.removeValue(forKey: "mtp.hidden"),
++                  let keys = arrays.removeValue(forKey: "mtp.keys"),
++                  let values = arrays.removeValue(forKey: "mtp.values")
++            else { throw StoreError.invalidSnapshot }
++            nativeMTP = NativeMTPPromptState(assistant: [keys, values], boundaryHidden: hidden)
++        } else {
++            nativeMTP = nil
++        }
+         if let blocks = record.blocks {
+             try reconstruct(blocks, record: record, cache: cache, arrays: &arrays)
+         }
+@@ -746,6 +777,7 @@ struct PromptCacheDisk: Sendable {
+             checkpoints: checkpoints, digest: record.saltDigest,
+             classes: cache.map { ObjectIdentifier(type(of: $0)) }, visionDelta: record.visionDelta)
+         state.stateFormat = stateFormat
++        state.nativeMTP = nativeMTP
+         state.lostPositions = record.lostPositions ?? []
+         if let start = record.replyStart {
+             let previous = state.checkpoints.popLast()?.layers ?? [:]
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index ef91315..4a26210 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -2013,8 +2013,19 @@ struct MLXServer: AsyncParsableCommand {
+            await container.perform({ type(of: $0.model) == Qwen2Model.self }) {
+             cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
+         }
+-        if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio, !mtp,
+-           cacheableDraft || cacheExecution.standardDraft != nil || (draftModel == nil && !dflash) {
++        if promptCacheDiskMB > 0, let mtpDrafter, gguf == nil, mtpAssistantModel == nil,
++           let modelType = architecture.modelType, ["qwen3_5", "qwen3_5_text"].contains(modelType),
++           parallelSlots == 1, !preemption, !loadedAsVision, !isAudio, !turboKV, !streamExperts,
++           ctxSize == nil, attentionFormat == nil, kvBits == nil, coreMLPrefillPath == nil,
++           specPrefillDraft == nil, loadedAdapter == nil, gpuLayers == nil,
++           recurrentSnapshot == .exact, stateFormat == .fp32,
++           await mtpDrafter.perform({ ($0.model as? Qwen35MTPDraftModel)?.configuration.mtpNumHiddenLayers == 1 }),
++           try await container.perform({ try NativeMTPPrompt.supports($0.model) }) {
++            cacheExecution.nativeMTP = config.numMtpTokens
++        }
++        if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
++           cacheExecution.nativeMTP != nil
++               || (!mtp && (cacheableDraft || cacheExecution.standardDraft != nil || (draftModel == nil && !dflash))) {
+             let loaded = await container.configuration
+             guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
+                 throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
+@@ -3124,6 +3135,7 @@ actor PromptCache {
+         var visionDelta: Int?
+         var reply: ReplyCheckpoint?
+         var features: MLXArray?
++        var nativeMTP: NativeMTPPromptState?
+     }
+
+     /// Most checkpoints kept per entry; each holds one small recurrent state per layer.
+@@ -3141,6 +3153,49 @@ actor PromptCache {
+     private var evictions = 0
+     private var diskHits = 0
+
++    var hasNativeMTP: Bool { disk?.storesNativeMTP == true }
++
++    func restoreNativeMTP(
++        tokens: [Int], target: [KVCache], layout: NativeMTPPrompt.Layout,
++        scope: PromptCacheScope, prefill: PrefillState
++    ) -> NativeMTPPromptState? {
++        guard let disk, disk.storesNativeMTP, scope.generation == generation,
++              !tokens.isEmpty, target.allSatisfy({ $0.offset == 0 })
++        else { return nil }
++        var search = PromptCacheSearch()
++        let match = disk.best(tokens: tokens, cache: target, digest: scope.digest,
++                              exceeding: tokens.count - 1, search: &search) { candidate, _ in
++            guard candidate.tokens == tokens, let snapshot = candidate.nativeMTP,
++                  layout.accepts(target: candidate.states, state: snapshot, length: tokens.count)
++            else { return nil }
++            return tokens.count
++        }
++        guard let match, let snapshot = match.state.nativeMTP else {
++            misses += 1
++            prefill.reuse = search.result(restored: 0, fromDisk: false)
++            return nil
++        }
++        for (var layer, state) in zip(target, match.state.states) { layer.state = state }
++        hits += 1
++        diskHits += 1
++        prefill.reuse = search.result(restored: tokens.count, fromDisk: true)
++        return snapshot
++    }
++
++    func saveNativeMTP(
++        tokens: [Int], target: [KVCache], state: NativeMTPPromptState,
++        layout: NativeMTPPrompt.Layout, scope: PromptCacheScope
++    ) {
++        guard let disk, disk.storesNativeMTP, scope.generation == generation,
++              target.allSatisfy({ $0.offset == tokens.count })
++        else { return }
++        let states = target.map(\.state)
++        guard layout.accepts(target: states, state: state, length: tokens.count) else { return }
++        disk.save(CachedState(
++            tokens: tokens, states: states, metaStates: target.map(\.metaState),
++            digest: scope.digest, nativeMTP: state), cache: target)
++    }
++
+     var hasStandardDraft: Bool { disk?.storesStandardDraft == true }
+
+     func restoreStandardDraft(
+@@ -5095,10 +5150,16 @@ func cachedGeneration(
+             } else {
+                 if let drafter = config.mtpDrafter {
+                     stream = try await drafter.perform { [input, cache, params] draft in
+-                        try chatGenerateStream(
++                        let prepared = try await NativeMTPPrompt.prepare(
++                            input: input, tokens: promptTokens, target: context.model, targetCache: cache,
++                            drafter: draft.model, parameters: params,
++                            blockSize: mtpVerificationBlock(parameters: params, draftTokens: config.numMtpTokens),
++                            components: genComponents, store: promptCache, scope: cacheScope, prefill: slot.prefill)
++                        return try chatGenerateStream(
+                             input: input, cache: cache, parameters: params, context: context,
+                             components: genComponents, mtpDrafter: draft.model, numMTPTokens: config.numMtpTokens,
+-                            tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
++                            tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
++                            preparedMTPIterator: prepared)
+                     }
+                 } else if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
+                     stream = try chatGenerateStream(
+@@ -5780,6 +5841,11 @@ func makeChatTokenLoopHandler(
+     )
+ }
+
++private func mtpVerificationBlock(parameters: GenerateParameters, draftTokens: Int) -> Int {
++    let maximum = parameters.maxTokens.map { max(2, $0 - 1) } ?? Int.max
++    return min(maximum, draftTokens + 1)
++}
++
+ /// Builds a `Generation` stream for chat completions using the same `ChatTokenLoopHandler`
+ /// configuration across standard, block-diffusion, speculative-draft, and MTP paths, carrying
+ /// `tools` and the caller-resolved inline thinking state across prompt-cache slices.
+@@ -5801,10 +5867,13 @@ func chatGenerateStream(
+     suspensionSlot: GenerationSlot? = nil,
+     preparedIterator: TokenIterator? = nil,
+     preparedSpeculativeIterator: SpeculativeTokenIterator? = nil,
++    preparedMTPIterator: MTPSpeculativeTokenIterator? = nil,
+     onAutoregressivePrefill: (([KVCache]) -> Void)? = nil
+ ) throws -> AsyncStream<Generation> {
+     let iterator: any TokenIteratorProtocol
+-    if let preparedSpeculativeIterator {
++    if let preparedMTPIterator {
++        iterator = preparedMTPIterator
++    } else if let preparedSpeculativeIterator {
+         iterator = preparedSpeculativeIterator
+     } else if let draftModel {
+         if context.model.capabilities.contains(.blockDiffusion)
+@@ -5838,8 +5907,7 @@ func chatGenerateStream(
+     } else if let mtpDrafter {
+         // Prefill emits the first reply token. Each verification round needs one bonus position.
+         // The iterator also reduces the width to fit the remaining budget before every cache write.
+-        let maximum = parameters.maxTokens.map { max(2, $0 - 1) } ?? Int.max
+-        let block = min(maximum, numMTPTokens + 1)
++        let block = mtpVerificationBlock(parameters: parameters, draftTokens: numMTPTokens)
+         iterator = try MTPSpeculativeTokenIterator(
+             input: input, mainModel: context.model, drafter: mtpDrafter,
+             mainCache: cache, parameters: parameters, blockSize: block,
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index 84c5a81..183e72d 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -55,8 +55,16 @@ final class NativeMTPTests: XCTestCase {
+             let predicted_n: Int
+             let prompt_n: Int?
+         }
++        struct Usage: Decodable {
++            struct Prefix: Decodable {
++                let cached_tokens: Int
++                let state_source: String?
++            }
++            let prompt_tokens_details: Prefix
++        }
+         let choices: [Choice]
+         let timings: Timing
++        let usage: Usage?
+     }
+
+     private func folder() throws -> URL {
+@@ -128,7 +136,8 @@ final class NativeMTPTests: XCTestCase {
+
+     private func chat(
+         target: ModelContainer, config: ServerConfig, image: Data? = nil,
+-        draft: DFlashDraftModel? = nil, vision: Qwen35VisionDFlashTarget? = nil
++        draft: DFlashDraftModel? = nil, vision: Qwen35VisionDFlashTarget? = nil,
++        promptCache: PromptCache = PromptCache(), temperature: Double = 0, seed: Int? = nil
+     ) async throws -> Reply {
+         let content: String
+         if let image {
+@@ -140,14 +149,15 @@ final class NativeMTPTests: XCTestCase {
+             content = #""A""#
+         }
+         let body = Data("""
+-            {"messages":[{"role":"user","content":\(content)}],"temperature":0,"max_tokens":8}
++            {"messages":[{"role":"user","content":\(content)}],"temperature":\(temperature),
++             "seed":\(seed.map(String.init) ?? "null"),"max_tokens":8}
+             """.utf8)
+         let request = Request(
+             head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
+             body: .init(buffer: ByteBuffer(bytes: body)))
+         let response = try await handleChatCompletion(
+             request: request, bodyData: body, config: config, container: target,
+-            semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: PromptCache(),
++            semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: promptCache,
+             dflashModel: draft, dflashTargetModel: vision)
+         let sink = OSAllocatedUnfairLock(initialState: Data())
+         try await response.body.write(Collect(sink: sink))
+@@ -168,6 +178,50 @@ final class NativeMTPTests: XCTestCase {
+         XCTAssertEqual(predicted.timings.draft_n_accepted, predicted.timings.draft_n)
+     }
+
++    func testEmbeddedMTPResumesSeededChatFromDisk() async throws {
++        let directory = try checkpoint(includeHead: true)
++        let root = try folder()
++        let server = try MLXServer.parse(["--model", directory.path, "--mtp", "--prefill-size", "3"])
++
++        func cache(_ name: String) throws -> PromptCache {
++            PromptCache(disk: try PromptCacheDisk(
++                model: directory, contextSize: nil, budget: 8 * 1_048_576,
++                execution: .init(nativeMTP: 1), root: root.appendingPathComponent(name)))
++        }
++        func complete(_ store: PromptCache) async throws -> Reply {
++            let target = try await LLMModelFactory.shared.loadContainer(
++                from: directory, using: TransformersTokenizerLoader())
++            let head = try await server.loadMTPDrafter(
++                target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
++            XCTAssertNotNil(head)
++            let config = await server.serverConfig(loadedAsVision: false, mtpDrafter: head)
++            return try await chat(target: target, config: config, promptCache: store, temperature: 0.8, seed: 97)
++        }
++
++        do {
++            let first = try cache("restart")
++            let response = try await complete(first)
++            XCTAssertEqual(response.usage?.prompt_tokens_details.cached_tokens, 0)
++            let report = try await first.report()
++            XCTAssertEqual(report.diskEntries, 1)
++        }
++        let cold = try await complete(cache("reference"))
++        let restarted = try cache("restart")
++        let resumed = try await complete(restarted)
++        XCTAssertEqual(cold.usage?.prompt_tokens_details.cached_tokens, 0)
++        XCTAssertEqual(resumed.usage?.prompt_tokens_details.cached_tokens, 3)
++        XCTAssertEqual(resumed.usage?.prompt_tokens_details.state_source, "disk")
++        XCTAssertEqual(resumed.choices.first?.message.content, cold.choices.first?.message.content)
++        XCTAssertEqual(resumed.choices.first?.message.content, "AAAAAAAA")
++        XCTAssertEqual(resumed.timings.predicted_n, 8)
++        XCTAssertGreaterThan(try XCTUnwrap(resumed.timings.draft_n), 0)
++        XCTAssertEqual(resumed.timings.draft_n, cold.timings.draft_n)
++        XCTAssertEqual(resumed.timings.draft_n_accepted, cold.timings.draft_n_accepted)
++        let report = try await restarted.report()
++        XCTAssertEqual(report.diskHits, 1)
++        XCTAssertEqual(report.entries, 0)
++    }
++
+     func testQwenTextAndVisionChooseCompatibleDrafters() async throws {
+         let directory = try checkpoint(includeHead: true)
+         let architecture = try await ModelArchitectureProbe.inspect(configuration: .init(directory: directory))

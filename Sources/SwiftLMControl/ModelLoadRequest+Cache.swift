@@ -14,6 +14,22 @@ import SwiftLMRuntime
 private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
+  func validatePromptCacheQuota(
+    _ options: ChatLoadOptions, for target: ModelDescriptor, maximumMiB: Int
+  ) throws {
+    guard let quota = options.promptCacheDiskMB else { return }
+    guard (0...maximumMiB).contains(quota) else {
+      throw BrokerError(kind: .invalidRequest, message: "prompt_cache_disk_mb is out of range")
+    }
+    guard quota > 0 else { return }
+    if options.speculation == .mtp {
+      try validateNativeMTPSnapshots(options, for: target)
+    } else if options.speculation == .dflash {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Disable disk caching for this speculation mode.")
+    }
+  }
+
   func visionOptions(for target: ModelDescriptor) throws -> ChatLoadOptions? {
     guard var chat else { return nil }
     try chat.resolveMTPVision(for: target, hasSafetensors: ModelCatalog.hasSafetensors)
@@ -166,6 +182,32 @@ extension ModelLoadRequest {
     }
     let data = try Data(contentsOf: url)
     return try JSONDecoder().decode(Declaration.self, from: data).isNativeQwen2Text
+  }
+
+  func validateNativeMTPSnapshots(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    let unsupported = BrokerError(
+      kind: .invalidRequest,
+      message: "Use disk MTP snapshots with one uncapped MLX text slot and a local full-attention "
+        + "Qwen3.5 checkpoint with one embedded prediction layer.")
+    guard options.draftModel == nil, (options.parallel ?? 1) == 1, !options.preemption,
+      !options.usesVisionMTP, !target.capabilities.audio, !options.turboKV, !options.streamExperts,
+      contextLength == nil, options.kvFormat == nil, options.kvBits == nil,
+      (options.prefillBackend ?? .mlx) == .mlx, options.adapter == nil,
+      options.adapterDigest == nil,
+      options.cluster == nil, options.activeKVDiskMB == nil, options.prefillSize != 1,
+      (options.stateFormat ?? .fp32) == .fp32, (options.recurrentSnapshot ?? .exact) == .exact
+    else { throw unsupported }
+
+    let eligible: Bool
+    do {
+      eligible = try ChatMemoryEstimate.supportsNativeMTPSnapshots(for: target)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      log.debug("mtp.snapshot_model_invalid error=\(error.localizedDescription, privacy: .public)")
+      throw unsupported
+    }
+    guard eligible else { throw unsupported }
   }
 
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {

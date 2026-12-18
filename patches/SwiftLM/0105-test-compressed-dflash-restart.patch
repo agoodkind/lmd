@@ -1,0 +1,100 @@
+diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
+--- a/tests/SwiftLMTests/DFlash2Tests.swift
++++ b/tests/SwiftLMTests/DFlash2Tests.swift
+@@ -846,7 +846,7 @@
+
+     @discardableResult
+     private func assertBatchOutput(
+-        _ stream: AsyncStream<DFlashEvent>, prompt: [Int], expected: [Int], usage: BatchUsage
++        _ stream: AsyncStream<DFlashEvent>, prompt: [Int], expected: [Int]?, usage: BatchUsage
+     ) async throws -> (summary: DFlashSummary, progress: [Int]) {
+         var tokens = [Int]()
+         var summaries = [DFlashSummary]()
+@@ -861,11 +861,11 @@
+             case .prefill: break
+             }
+         }
+-        XCTAssertEqual(tokens, expected, "prompt=\(prompt)")
++        if let expected { XCTAssertEqual(tokens, expected, "prompt=\(prompt)") }
+         XCTAssertEqual(summaries.count, 1)
+         let summary = try XCTUnwrap(summaries.first)
+         XCTAssertEqual(summary.promptTokenCount, prompt.count)
+-        XCTAssertEqual(summary.generatedTokenIDs, expected)
++        XCTAssertEqual(summary.generatedTokenIDs, tokens)
+         let reported = try XCTUnwrap(usage.value)
+         XCTAssertEqual(reported.proposedTokens, summary.proposedTokens)
+         XCTAssertEqual(reported.acceptedTokens, summary.acceptedFromDraft)
+@@ -874,10 +874,10 @@
+         XCTAssertEqual(reported.draftMs, summary.phaseTimingsUs.draft / 1000, accuracy: 1e-6)
+         XCTAssertEqual(reported.replayMs, summary.phaseTimingsUs.replay / 1000, accuracy: 1e-6)
+         XCTAssertLessThanOrEqual(reported.verifyMs, reported.elapsedMs)
+-        if expected.isEmpty {
++        if tokens.isEmpty {
+             XCTAssertEqual(reported.verifyCycles, 0)
+             XCTAssertEqual(reported.proposedTokens, 0)
+-        } else if expected.count > 1 {
++        } else if tokens.count > 1 {
+             XCTAssertGreaterThan(reported.verifyCycles, 0)
+             XCTAssertGreaterThan(reported.proposedTokens, 0)
+         }
+@@ -1015,10 +1015,11 @@
+         let vocabulary = 0..<target.vocabularySize
+         let forceSeven = vocabulary.filter { $0 != 7 }
+         let greedy = GenerateParameters(temperature: 0)
++        let continuationCount = 16
+
+         func run(
+             _ prompt: [Int], boundary: Int, cache: PromptCache, salt: PromptCacheSalt? = nil,
+-            parameters: GenerateParameters, suppressed: [Int], expected: [Int],
++            parameters: GenerateParameters, suppressed: [Int], expected: [Int]?,
+             reused: Int, source: PromptReuse.Source?
+         ) async throws -> DFlashSummary {
+             let prefill = PrefillState()
+@@ -1026,10 +1027,12 @@
+                 store: cache, scope: await cache.scope(for: salt), prompt: prompt,
+                 boundary: boundary, draft: draft, prefill: prefill)
+             let usage = BatchUsage()
++            let count = expected?.count ?? continuationCount
+             let stream = try await scheduler.generate(
+-                promptTokens: prompt, maxNewTokens: expected.count, suppressTokenIDs: suppressed,
++                promptTokens: prompt, maxNewTokens: count, suppressTokenIDs: suppressed,
+                 parameters: parameters, prefix: plan.prefix, reportUsage: { usage.record($0) })
+             let result = try await assertBatchOutput(stream, prompt: prompt, expected: expected, usage: usage)
++            XCTAssertEqual(result.summary.generatedTokenIDs.count, count)
+             XCTAssertEqual(prefill.reuse.cachedTokens, reused)
+             XCTAssertEqual(prefill.reuse.stateSource, source)
+             return result.summary
+@@ -1086,22 +1089,25 @@
+             XCTAssertEqual(pair.0.dtype, pair.1.dtype)
+             XCTAssertEqual(pair.0.asData().data, pair.1.asData().data, "Restored tensor \(index)")
+         }
+-
+-        if format != nil { return }
+
+         let restarted = try qwen4Store(root: root, execution: .init(attentionFormat: format))
+         let sampled = GenerateParameters(temperature: 1.25, topP: 0.92, topK: 5, seed: 42)
+         let suppressed = vocabulary.filter { !(4...6).contains($0) }
+-        let reference = try directTokens(
+-            target, prompt: followUp, count: 16, parameters: sampled, suppressed: suppressed)
+-        XCTAssertGreaterThan(Set(reference).count, 1)
+-        let replay = try await run(
+-            followUp, boundary: followUp.count - 1, cache: restarted, parameters: sampled,
+-            suppressed: suppressed, expected: reference, reused: 96, source: .disk)
++        let reference: [Int]?
++        if format == nil {
++            reference = try directTokens(
++                target, prompt: followUp, count: continuationCount, parameters: sampled, suppressed: suppressed)
++        } else {
++            reference = nil
++        }
+         let other = try JSONDecoder().decode(PromptCacheSalt.self, from: Data(#""other""#.utf8))
+         let cold = try await run(
+             followUp, boundary: followUp.count - 1, cache: restarted, salt: other,
+             parameters: sampled, suppressed: suppressed, expected: reference, reused: 0, source: nil)
++        XCTAssertGreaterThan(Set(cold.generatedTokenIDs).count, 1)
++        let replay = try await run(
++            followUp, boundary: followUp.count - 1, cache: restarted, parameters: sampled,
++            suppressed: suppressed, expected: cold.generatedTokenIDs, reused: 96, source: .disk)
+         XCTAssertEqual(replay.generatedTokenIDs, cold.generatedTokenIDs)
+         XCTAssertEqual(replay.proposedTokens, cold.proposedTokens)
+         XCTAssertEqual(replay.acceptedFromDraft, cold.acceptedFromDraft)
