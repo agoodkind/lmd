@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "9d37a9287f4352fdf7dc1d45cb9917719a585b14",
+        "expected_tree": "57683ee1569e9020cf920959499332b719ebb208",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "2e1d868a1628b2ec89b2361531afdd9fc2ad0d8b",
+      "expected_tree": "0843647c6141645a7deb24d436815097014490a4",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1150,6 +1150,11 @@
           "path": "SwiftLM/0102-test-compressed-dflash-restart.patch",
           "sha256": "52c86233b7c0607bec389e61cdaa61056629777aa36db1b73b13b0483bd29071",
           "expected_tree": "2e1d868a1628b2ec89b2361531afdd9fc2ad0d8b"
+        },
+        {
+          "path": "SwiftLM/0103-dflash-int8-recurrent-continuation.patch",
+          "sha256": "4020f3f1bd7dce479d6638e16169e1b278e35f5ba221bca66416ff15a9967895",
+          "expected_tree": "0843647c6141645a7deb24d436815097014490a4"
         }
       ],
       "profiles": []

@@ -1,0 +1,47 @@
+diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
+index 03c8f71..0e57ee7 100644
+--- a/tests/SwiftLMTests/DFlash2Tests.swift
++++ b/tests/SwiftLMTests/DFlash2Tests.swift
+@@ -918,6 +918,42 @@ extension DFlash2Tests {
+         let state = try XCTUnwrap(layers.first as? Qwen4RecurrentCache)
+         XCTAssertEqual(state[1]?.dtype, .bfloat16)
+         XCTAssertEqual(state[3]?.asArray(Int.self), [5, 6])
++
++        let followUp = prompt + [4, 3, 6]
++        let generationLimit = 16
++        let allowed = 4...6
++        let suppressed = (0..<target.vocabularySize).filter { !allowed.contains($0) }
++        var sampled = GenerateParameters(temperature: 1.25, topP: 0.92, topK: 5, seed: 42)
++        sampled.recurrentState = .bf16
++
++        func continueFrom(_ cache: PromptCache, source: PromptReuse.Source) async throws -> DFlashSummary {
++            let prefill = PrefillState()
++            let plan = DFlashPrompt(
++                store: cache, scope: await cache.scope(for: nil), prompt: followUp,
++                boundary: boundary, draft: draft, prefill: prefill)
++            let scheduler = DFlashBatcher(
++                targetModel: target, draftModel: draft, blockTokens: 4, prefillSize: 3)
++            let usage = BatchUsage()
++            let stream = try await scheduler.generate(
++                promptTokens: followUp, maxNewTokens: generationLimit, suppressTokenIDs: suppressed,
++                parameters: sampled, prefix: plan.prefix, reportUsage: { usage.record($0) })
++            let output = try await assertBatchOutput(stream, prompt: followUp, expected: nil, usage: usage)
++            XCTAssertEqual(prefill.reuse.cachedTokens, boundary)
++            XCTAssertEqual(prefill.reuse.stateSource, source)
++            XCTAssertEqual(output.summary.generatedTokenIDs.count, generationLimit)
++            return output.summary
++        }
++
++        // The first restore decoded the INT8 snapshot and installed it in RAM.
++        // Both continuations start from that decoded state.
++        let reference = try await continueFrom(restored, source: .memory)
++        let reopened = try qwen4Store(root: root, execution: execution)
++        let replay = try await continueFrom(reopened, source: .disk)
++        XCTAssertGreaterThan(replay.proposedTokens, 0)
++        XCTAssertEqual(replay.generatedTokenIDs, reference.generatedTokenIDs)
++        XCTAssertEqual(replay.proposedTokens, reference.proposedTokens)
++        XCTAssertEqual(replay.acceptedFromDraft, reference.acceptedFromDraft)
++        XCTAssertEqual(replay.cyclesCompleted, reference.cyclesCompleted)
+     }
+
+     func testDFlashPrefixReusePreservesVerificationAcrossMemoryDiskAndJoinedSalts() async throws {
