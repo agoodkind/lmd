@@ -408,6 +408,7 @@ let package = Package(
         .product(name: "Nimble", package: "Nimble"),
       ],
       path: "Tests/LMDServeTests",
+      resources: [.copy("Fixtures/mcp_conversation_peer.rb")],
       swiftSettings: strictConcurrency
     ),
     .testTarget(

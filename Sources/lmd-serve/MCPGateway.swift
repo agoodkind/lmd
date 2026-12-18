@@ -185,7 +185,7 @@ struct MCPGateway: Sendable {
       structuredContent: result.structuredContent)
   }
 
-  private func respond(_ request: Request) async -> Response {
+  func respond(_ request: Request) async -> Response {
     guard authorized(request) else {
       return errorResponse(
         status: .unauthorized, message: "Supply the MCP bearer token.", type: "unauthorized")

@@ -7,10 +7,13 @@
 //
 
 import Foundation
+import Hummingbird
 import Nimble
+import Synchronization
 import XCTest
 
 @testable import LMDServeSupport
+@testable import lmd_serve
 
 final class MCPToolTests: XCTestCase {
   private typealias Fields = OpenAIResponses.Fields
@@ -112,5 +115,200 @@ final class MCPToolTests: XCTestCase {
       expect(fields["cache_salt"]) == .string("one")
       expect(fields["tool_choice"]) == .string("none")
     }
+  }
+
+  func testResponsesContinueThroughTwoExternalMCPToolResults() async throws {
+    try await withConversationPeer { gateway, token in
+      try await verifyConversation(gateway: gateway, token: token)
+    }
+  }
+
+  private func withConversationPeer(
+    _ run: (MCPGateway, String) async throws -> Void
+  ) async throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appending(component: UUID().uuidString)
+    try manager.createDirectory(
+      at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    addTeardownBlock { try manager.removeItem(at: root) }
+
+    #if SWIFT_PACKAGE
+      let bundle = Bundle.module
+    #else
+      let bundle = Bundle(for: MCPToolTests.self)
+    #endif
+    guard let fixture = bundle.url(forResource: "mcp_conversation_peer", withExtension: "rb") else {
+      fail("The MCP conversation peer fixture is missing.")
+      return
+    }
+    let token = UUID().uuidString
+    let key = root.appending(component: "key")
+    try Data(token.utf8).write(to: key)
+    let configuration = PeerConfiguration(
+      apiKeyFile: key.path,
+      mcpServers: ["fixture": .init(command: "/usr/bin/ruby", args: [fixture.path])])
+    try JSONEncoder().encode(configuration).write(
+      to: root.appending(component: "mcp.json"))
+    guard let gateway = try MCPGateway.load(directory: root.path) else {
+      fail("The MCP gateway did not load the conversation peer.")
+      return
+    }
+    do {
+      try await run(gateway, token)
+    } catch {
+      await gateway.shutdown()
+      throw error
+    }
+    await gateway.shutdown()
+  }
+
+  private struct PeerConfiguration: Encodable {
+    struct Server: Encodable {
+      let command: String
+      let args: [String]
+    }
+
+    let apiKeyFile: String
+    let exposeTools = true
+    let mcpServers: [String: Server]
+  }
+
+  private func verifyConversation(gateway: MCPGateway, token: String) async throws {
+    let responses = OpenAIResponses()
+    let first = try await responses.prepare(
+      Data(#"{"model":"tiny","input":"Look up record 42."}"#.utf8))
+    let ingress = try parseChatIngress(endpoint: .chatCompletions, bodyData: first.chatBody)
+    let augmented = try await gateway.applying(
+      to: ingress, request: request(path: "/v1/chat/completions", token: token))
+    let chat = try JSONDecoder().decode(Fields.self, from: augmented.bodyData)
+    guard case .array(let tools) = chat["tools"] else {
+      throw MCPToolCatalog.Failure.invalidRequest
+    }
+    let names = tools.compactMap { tool -> String? in
+      guard case .object(let entry) = tool, case .object(let function) = entry["function"],
+        case .string(let name) = function["name"]
+      else { return nil }
+      return name
+    }
+    expect(names.sorted()) == ["fixture__detail", "fixture__lookup"]
+
+    let lookup = try await toolOutput(
+      responses: responses,
+      prepared: first,
+      gateway: gateway,
+      token: token,
+      call: .init(id: "lookup_call", name: "fixture__lookup", arguments: #"{"number":42}"#))
+    expect(lookup["output"]) == .string("record-42")
+    let second = try await responses.prepare(continuation(after: first.id, output: lookup))
+
+    guard let record = lookup["output"] else { throw MCPToolCatalog.Failure.invalidRequest }
+    let detailData = try JSONEncoder().encode(["record": record])
+    guard let detailArguments = String(data: detailData, encoding: .utf8) else {
+      throw MCPToolCatalog.Failure.invalidRequest
+    }
+    let detail = try await toolOutput(
+      responses: responses,
+      prepared: second,
+      gateway: gateway,
+      token: token,
+      call: .init(id: "detail_call", name: "fixture__detail", arguments: detailArguments))
+    expect(detail["output"]) == .string("detail for record-42")
+    let third = try await responses.prepare(continuation(after: second.id, output: detail))
+    let history = try JSONDecoder().decode(Fields.self, from: third.chatBody)
+    guard case .array(let messages) = history["messages"] else {
+      throw MCPToolCatalog.Failure.invalidRequest
+    }
+    let results = messages.filter { message in
+      guard case .object(let fields) = message else { return false }
+      return fields["role"] == .string("tool")
+    }
+    let expected: [Fields] = [
+      [
+        "role": .string("tool"), "tool_call_id": .string("lookup_call"),
+        "content": .string("record-42"),
+      ],
+      [
+        "role": .string("tool"), "tool_call_id": .string("detail_call"),
+        "content": .string("detail for record-42"),
+      ],
+    ]
+    expect(results) == expected.map { .object($0) }
+  }
+
+  private func continuation(after id: String, output: Fields) throws -> Data {
+    try JSONEncoder().encode(
+      ["previous_response_id": .string(id), "input": .array([.object(output)])] as Fields)
+  }
+
+  private func request(path: String, token: String, body: Data = Data()) -> Request {
+    Request(
+      head: .init(
+        method: .post,
+        scheme: "http",
+        authority: "localhost",
+        path: path,
+        headerFields: [.authorization: "Bearer " + token]),
+      body: .init(buffer: ByteBuffer(data: body)))
+  }
+
+  private final class ToolResponseWriter: ResponseBodyWriter, Sendable {
+    let data = Mutex(Data())
+    let finished = Mutex(false)
+
+    func write(_ buffer: ByteBuffer) {
+      data.withLock { $0.append(contentsOf: buffer.readableBytesView) }
+    }
+
+    func finish(_: HTTPFields?) {
+      finished.withLock { $0 = true }
+    }
+  }
+
+  private struct ConversationCall {
+    let id: String
+    let name: String
+    let arguments: String
+  }
+
+  private func toolOutput(
+    responses: OpenAIResponses,
+    prepared: OpenAIResponses.Prepared,
+    gateway: MCPGateway,
+    token: String,
+    call: ConversationCall
+  ) async throws -> Fields {
+    let function: Fields = ["name": .string(call.name), "arguments": .string(call.arguments)]
+    let toolCall: Fields = ["id": .string(call.id), "function": .object(function)]
+    let message: Fields = ["tool_calls": .array([.object(toolCall)])]
+    let choice: Fields = ["message": .object(message), "finish_reason": .string("tool_calls")]
+    let chat: Fields = ["choices": .array([.object(choice)])]
+    let reply = await responses.response(
+      .buffered(
+        statusCode: 200, contentType: "application/json", body: try JSONEncoder().encode(chat)),
+      for: prepared)
+    guard case .buffered(200, _, let body) = reply else {
+      throw MCPToolCatalog.Failure.invalidRequest
+    }
+    let fields = try JSONDecoder().decode(Fields.self, from: body)
+    guard case .array(let output) = fields["output"], case .object(let tool) = output.first,
+      case .string(let toolName) = tool["name"], case .string(let callID) = tool["call_id"],
+      case .string(let parameters) = tool["arguments"]
+    else { throw MCPToolCatalog.Failure.invalidRequest }
+    expect(callID) == call.id
+    let decoded = try JSONDecoder().decode(Fields.self, from: Data(parameters.utf8))
+    let execution: Fields = ["tool_name": .string(toolName), "arguments": .object(decoded)]
+    let result = await gateway.respond(
+      request(path: "/v1/mcp/execute", token: token, body: try JSONEncoder().encode(execution)))
+    expect(result.status) == .ok
+    let writer = ToolResponseWriter()
+    try await result.body.write(writer)
+    expect(writer.finished.withLock { $0 }) == true
+    let executed = try JSONDecoder().decode(Fields.self, from: writer.data.withLock { $0 })
+    expect(executed["tool_name"]) == .string(toolName)
+    expect(executed["is_error"]) == .bool(false)
+    guard case .object(let structured) = executed["structured_content"],
+      let value = structured["value"]
+    else { throw MCPToolCatalog.Failure.invalidRequest }
+    return ["type": .string("function_call_output"), "call_id": .string(callID), "output": value]
   }
 }

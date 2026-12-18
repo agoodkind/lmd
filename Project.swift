@@ -407,11 +407,13 @@ let project = Project(
     testTarget(
       "LMDServeTests",
       dependencies: [
+        .target(name: "lmd-serve"),
         .target(name: "LMDServeSupport"),
         .target(name: "SwiftLMCore"),
         .target(name: "BrokerConfigKeys"),
         .external(name: "Hummingbird"),
-      ]
+      ],
+      resources: ["Tests/LMDServeTests/Fixtures/mcp_conversation_peer.rb"]
     ),
     testTarget(
       "IntegrationTests",
