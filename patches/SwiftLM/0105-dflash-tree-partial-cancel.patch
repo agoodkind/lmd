@@ -1,0 +1,122 @@
+diff --git a/tests/SwiftLMTests/DFlashRuntimeTests.swift b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+index 589490c..5a56383 100644
+--- a/tests/SwiftLMTests/DFlashRuntimeTests.swift
++++ b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+@@ -49,6 +49,20 @@ final class DFlashRuntimeTests: XCTestCase {
+         return DFlashDraftModel(config)
+     }
+
++    private static func makeTinyCandidateDraft() throws -> DFlashDraftModel {
++        let json = """
++            {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":4,
++             "num_hidden_layers":1,"layer_types":["sliding_attention"],"vocab_size":\(vocabSize),
++             "hidden_size":\(hiddenSize),"intermediate_size":16,"num_attention_heads":2,
++             "num_key_value_heads":2,"head_dim":4,"max_position_embeddings":128,
++             "is_causal":false,"sliding_window":4,"use_sliding_window":true,"rope_theta":10000,
++             "dflash_config":{"block_size":4,"mask_token_id":0,"target_layer_ids":[1],
++              "conv_kernel_size":2,"conv_group_size":2,"selector_rank":1,"selector_top_k":2}}
++            """
++        let config = try JSONDecoder().decode(DFlashDraftConfiguration.self, from: Data(json.utf8))
++        return DFlashDraftModel(config)
++    }
++
+     /// Deterministic mock target model that controls both drafted tokens (via
+     /// `dflashLmHeadLogits`) and verified posterior tokens (via `dflashForwardWithCapture`),
+     /// while recording every draft and forward invocation.
+@@ -63,9 +77,12 @@ final class DFlashRuntimeTests: XCTestCase {
+         var verifyPlans: [VerifyPlan]
+         var promptChunkCount = 1
+         var cancelOnFirstVerification = false
++        var firstDraftAlternatives: [Int] = []
+
+         private(set) var draftBlockLengths: [Int] = []
+         private(set) var forwardInputLengths: [Int] = []
++        private(set) var verificationInputs: [[Int]] = []
++        var reportedUsage: [DFlashUsage] = []
+         private var draftCallIndex = 0
+         private var forwardCallIndex = 0
+
+@@ -107,11 +124,12 @@ final class DFlashRuntimeTests: XCTestCase {
+         func dflashLmHeadLogits(_ hiddenStates: MLXArray) -> MLXArray {
+             let count = hiddenStates.dim(1)
+             let plan = draftCallIndex < draftPlans.count ? draftPlans[draftCallIndex] : []
++            let alternatives = draftCallIndex == 0 ? firstDraftAlternatives : []
+             draftCallIndex += 1
+             let tokenIDs = (0 ..< count).map { i in
+                 i < plan.count ? plan[i] : ((i % 20) + 1)
+             }
+-            return Self.oneHotLogits(tokenIDs: tokenIDs)
++            return Self.oneHotLogits(tokenIDs: tokenIDs, alternatives: alternatives)
+         }
+
+         func dflashForwardWithCapture(
+@@ -143,6 +161,7 @@ final class DFlashRuntimeTests: XCTestCase {
+                     ? verifyPlans[verifyIndex]
+                     : VerifyPlan(acceptCount: 0, nextToken: 2)
+                 let verifyIDs = inputIDs[0].asArray(Int.self)
++                verificationInputs.append(verifyIDs)
+                 let maxAccept = max(0, min(plan.acceptCount, seqLen - 1))
+                 var posterior = Array(repeating: plan.nextToken, count: seqLen)
+                 for i in 0 ..< maxAccept {
+@@ -167,10 +186,13 @@ final class DFlashRuntimeTests: XCTestCase {
+             return (logits, captured)
+         }
+
+-        private static func oneHotLogits(tokenIDs: [Int]) -> MLXArray {
++        private static func oneHotLogits(tokenIDs: [Int], alternatives: [Int] = []) -> MLXArray {
+             let vocab = DFlashRuntimeTests.vocabSize
+             var values = [Float](repeating: -10.0, count: tokenIDs.count * vocab)
+             for (pos, id) in tokenIDs.enumerated() {
++                if alternatives.indices.contains(pos) {
++                    values[pos * vocab + alternatives[pos]] = 9.0
++                }
+                 values[pos * vocab + id] = 10.0
+             }
+             return MLXArray(values).reshaped(1, tokenIDs.count, vocab)
+@@ -275,6 +297,46 @@ final class DFlashRuntimeTests: XCTestCase {
+         try await task.value
+     }
+
++    func testCandidateCancellationAfterPartiallyAcceptingAlternateBranch() async throws {
++        try await Device.withDefaultDevice(.cpu) {
++            let draft = try Self.makeTinyCandidateDraft()
++            let target = MockDFlashTargetModel(
++                firstTokenID: 10, draftPlans: [[11, 12, 13]],
++                verifyPlans: [
++                    .init(acceptCount: 0, nextToken: 20),
++                    .init(acceptCount: 0, nextToken: 29),
++                ])
++            target.firstDraftAlternatives = [20, 21, 22]
++            var producerTask: Task<Void, Never>?
++            let stream = DFlashRuntime.generate(
++                targetModel: target, draftModel: draft, promptTokens: [1, 2, 3],
++                maxNewTokens: 8, blockTokens: 4, candidateTrees: true,
++                beforeStep: {
++                    if !target.verificationInputs.isEmpty {
++                        withUnsafeCurrentTask { $0?.cancel() }
++                    }
++                },
++                onStart: { producerTask = $0 },
++                reportUsage: { target.reportedUsage.append($0) })
++            let producer = try XCTUnwrap(producerTask)
++            var tokens: [Int] = []
++            var hasSummary = false
++            for await event in stream {
++                if case .token(let token, _, _, _) = event { tokens.append(token) }
++                if case .summary = event { hasSummary = true }
++            }
++            await producer.value
++
++            XCTAssertEqual(tokens, [10, 20])
++            XCTAssertFalse(hasSummary)
++            XCTAssertEqual(target.draftBlockLengths, [4])
++            XCTAssertEqual(target.verificationInputs, [[10], [20]])
++            XCTAssertEqual(target.reportedUsage.map(\.verifyCycles), [0, 1])
++            XCTAssertEqual(target.reportedUsage.map(\.proposedTokens), [0, 6])
++            XCTAssertEqual(target.reportedUsage.map(\.acceptedTokens), [0, 1])
++        }
++    }
++
+     func testCancelSuspendedProducerBeforeDraftSubmission() async throws {
+         let draft = try makeTinyDraftModel()
+         let target = MockDFlashTargetModel(firstTokenID: 10, draftPlans: [], verifyPlans: [])
