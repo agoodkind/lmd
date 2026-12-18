@@ -1,0 +1,31 @@
+diff --git a/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift b/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
+index c69911c..981638b 100644
+--- a/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
++++ b/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
+@@ -30,7 +30,7 @@ public final class WhisperModel: Module {
+             throw WhisperError.invalidCheckpoint("Load Whisper with fromDirectory before transcribing.")
+         }
+         let options = generationParameters
+-        if let language = options.language, tokenizer.resolveLanguage(language) == nil {
++        if let language = options.language, !tokenizer.supportsLanguage(language) {
+             throw WhisperError.invalidInput("Select a supported Whisper language code.")
+         }
+         guard ["transcribe", "translate"].contains(options.task),
+diff --git a/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift b/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift
+index 9fbc5b5..cd574a0 100644
+--- a/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift
++++ b/Sources/MLXAudioSTT/Models/Whisper/WhisperTokenizer.swift
+@@ -129,6 +129,13 @@ public final class WhisperTokenizer {
+         return tokens
+     }
+
++    func supportsLanguage(_ language: String) -> Bool {
++        if isMultilingual { return resolveLanguage(language) != nil }
++        let raw = language.trimmingCharacters(in: .whitespacesAndNewlines)
++        let normalized = Self.normalizeLanguageKey(raw)
++        return normalized == "en" || Self.fullNameToCode[normalized] == "en"
++    }
++
+     public func resolveLanguage(_ language: String?) -> Int? {
+         guard let raw = language?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty else { return nil }

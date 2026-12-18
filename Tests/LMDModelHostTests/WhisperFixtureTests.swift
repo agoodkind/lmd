@@ -35,6 +35,36 @@ final class WhisperFixtureTests: XCTestCase {
     }
   }
 
+  func testEnglishOnlyWhisperAcceptsExplicitEnglishWithoutALanguageMarker() async throws {
+    let directory = try Self.createDirectory(exportPath: nil)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    try await Device.withDefaultDevice(.cpu) {
+      try Self.writeCheckpoint(to: directory)
+      let model = try await WhisperModel.fromDirectory(directory)
+      let audio = MLXArray.zeros([Self.frameCount])
+      let automatic = try model.generate(audio: audio)
+      let explicit = try model.generate(
+        audio: audio, generationParameters: STTGenerateParameters(language: "en"))
+      expect(automatic.text) == Self.transcript
+      expect(explicit.text) == automatic.text
+      expect(explicit.segments) == automatic.segments
+      expect(explicit.promptTokens) == automatic.promptTokens
+      expect(explicit.generationTokens) == automatic.generationTokens
+      expect(explicit.language) == "en"
+      expect(
+        try model.generate(
+          audio: audio, generationParameters: STTGenerateParameters(language: "fr"))
+      ).to(
+        throwError { error in
+          guard case WhisperError.invalidInput(let message) = error else {
+            fail("Expected Whisper to reject a non-English language.")
+            return
+          }
+          expect(message) == "Select a supported Whisper language code."
+        })
+    }
+  }
+
   private static func verifyUpload(in directory: URL) async throws {
     let models = directory.appendingPathComponent("models", isDirectory: true)
     let model = models.appendingPathComponent(modelID, isDirectory: true)

@@ -1214,12 +1214,17 @@
       "upstream_commit": "ea001a1087a813abd1d73d7267fb9f807bddb319",
       "archive_sha256": "96c4ca05131ef3a18602340c6da2fc43e878eb4a0318fb688d541f42c544363e",
       "archive_gitlinks": {},
-      "expected_tree": "207c5d437affb25d4a523c757fbe9b8522e000f6",
+      "expected_tree": "218a9918bde17cb18b9a5c0162ce049c9ec198a1",
       "patches": [
         {
           "path": "mlx-audio-swift/0001-local-whisper.patch",
           "sha256": "0a5a4127e041b4dd6f0c0c3b3396fb9f457000138d8495587f2cbf19bd612367",
           "expected_tree": "207c5d437affb25d4a523c757fbe9b8522e000f6"
+        },
+        {
+          "path": "mlx-audio-swift/0002-whisper-monolingual-english.patch",
+          "sha256": "e09785b43d4797c046a7b79e51720eeeff0f62136b4082c1dccc4cdefab5a5bd",
+          "expected_tree": "218a9918bde17cb18b9a5c0162ce049c9ec198a1"
         }
       ],
       "profiles": []
