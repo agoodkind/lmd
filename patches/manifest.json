@@ -639,7 +639,7 @@
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "1bc6cee9fc93ce5e3035648caf2ce37a986537c3",
+      "expected_tree": "1c573dad1d24765749ac20bc9fe7ea533d3f2bcb",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
