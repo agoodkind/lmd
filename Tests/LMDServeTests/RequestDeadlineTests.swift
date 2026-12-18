@@ -34,6 +34,68 @@ final class RequestDeadlineTests: XCTestCase {
     }
   }
 
+  private final class HeldWatchdog: Sendable {
+    private let clock = Mutex(ContinuousClock.now)
+    private let events = AsyncStream<Void>.makeStream()
+
+    var deadline: RequestDeadline {
+      let instant = clock.withLock { $0.advanced(by: .seconds(1)) }
+      return RequestDeadline(
+        instant: instant,
+        now: { [self] in clock.withLock { $0 } },
+        wait: { [self] _ in
+          var iterator = events.stream.makeAsyncIterator()
+          _ = await iterator.next()
+        })
+    }
+
+    func expire() {
+      clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+    }
+  }
+
+  func testBufferedResponseCannotOutrunADelayedWatchdog() async throws {
+    let watchdog = HeldWatchdog()
+    do {
+      _ = try await watchdog.deadline.run {
+        watchdog.expire()
+        return 200
+      }
+      fail("Expected the deadline to reject the response.")
+    } catch {
+      guard (error as? URLError)?.code == .timedOut else { throw error }
+    }
+  }
+
+  func testStreamRejectsAChunkAfterTheDeadlineBeforeTheWatchdogRuns() async throws {
+    let watchdog = HeldWatchdog()
+    let source = AsyncThrowingStream<BackendStreamEvent, Error>.makeStream()
+    let result = watchdog.deadline.observeStream(
+      .streaming(
+        statusCode: 200,
+        contentType: "text/event-stream",
+        events: source.stream,
+        appendDoneFrame: false,
+        lifetimeToken: nil))
+    guard case .streaming(_, _, let events, _, _) = result else {
+      throw FixtureError.unexpectedResponse
+    }
+    var iterator = events.makeAsyncIterator()
+    let first = BackendStreamEvent.rawBytes(Data([1]))
+    source.continuation.yield(first)
+    let received = try await iterator.next()
+    expect(received) == first
+    watchdog.expire()
+    source.continuation.yield(.rawBytes(Data([2])))
+    source.continuation.finish()
+    do {
+      _ = try await iterator.next()
+      fail("Expected the deadline to reject the chunk.")
+    } catch {
+      guard (error as? URLError)?.code == .timedOut else { throw error }
+    }
+  }
+
   func testPolicyRejectsInvalidTimeoutAndPriority() {
     let received = ContinuousClock.now
     let invalid: [Double] = [0, -1, .infinity, .nan, Double(Int32.max) + 1]

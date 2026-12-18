@@ -16,6 +16,7 @@ private let log = AppLogger.logger(category: "RequestDeadline")
 /// The same deadline covers admission, the first response header and the stream.
 public struct RequestDeadline: Sendable {
   public let instant: ContinuousClock.Instant
+  private let now: @Sendable () -> ContinuousClock.Instant
   private let wait: @Sendable (ContinuousClock.Instant) async throws -> Void
 
   public init(instant: ContinuousClock.Instant) {
@@ -39,10 +40,17 @@ public struct RequestDeadline: Sendable {
 
   init(
     instant: ContinuousClock.Instant,
+    now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
     wait: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void
   ) {
     self.instant = instant
+    self.now = now
     self.wait = wait
+  }
+
+  private func checkActive() throws {
+    try Task.checkCancellation()
+    guard now() < instant else { throw URLError(.timedOut) }
   }
 
   @preconcurrency public func run<Value: Sendable>(
@@ -50,14 +58,15 @@ public struct RequestDeadline: Sendable {
   )
     async throws -> Value
   {
-    try Task.checkCancellation()
-    guard ContinuousClock.now < instant else { throw URLError(.timedOut) }
+    try checkActive()
     let (answers, sink) = AsyncThrowingStream<Value, Error>.makeStream()
     let timer = watchdog(sink)
     let worker = Task {
       do {
-        try Task.checkCancellation()
-        sink.yield(try await operation())
+        try checkActive()
+        let response = try await operation()
+        try checkActive()
+        sink.yield(response)
         sink.finish()
       } catch {
         if !Task.isCancelled { log.error("request.operation_failed") }
@@ -98,10 +107,10 @@ public struct RequestDeadline: Sendable {
       let relay = Task {
         do {
           for try await event in source {
-            try Task.checkCancellation()
+            try checkActive()
             if case .terminated = sink.yield(event) { return }
           }
-          try Task.checkCancellation()
+          try checkActive()
           sink.finish()
         } catch {
           if !Task.isCancelled { log.error("request.stream_stopped") }
