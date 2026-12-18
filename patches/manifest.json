@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "bbc7ce2001f064e9dadf0c4ddb16d5e520a9314d",
+        "expected_tree": "059d1a79610fe266ff294cd419a6f1bf3862abce",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "e4ada2848264f0a6d53709e4a8033ccaec8261e3",
+      "expected_tree": "d7acd605ce9e6db38d0b7b004c818d81c1e8c35c",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1085,6 +1085,11 @@
           "path": "mlx-swift-lm/0202-kimi-shared-factory.patch",
           "sha256": "518f74aca6f7f2711e25ed8a5c46edb55f21f4ac86d6049ea9cf0860df936e5e",
           "expected_tree": "e4ada2848264f0a6d53709e4a8033ccaec8261e3"
+        },
+        {
+          "path": "mlx-swift-lm/0203-fix-inkling-fixture-chat-template.patch",
+          "sha256": "da81d42f0d7c398e11dca17351df3dee1f6f3a4cb0b735461c2491e0c7923f29",
+          "expected_tree": "d7acd605ce9e6db38d0b7b004c818d81c1e8c35c"
         }
       ],
       "profiles": []
