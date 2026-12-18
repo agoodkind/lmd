@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "957d5f37dd155318f301b10ca9b0304a4d19d25e",
+        "expected_tree": "b62a3db51a13e2f67cc9dcacb129924c85e12a82",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "96194304661ef4d448aed013f51f64a839f8465b",
+      "expected_tree": "6b416d549c5f01ddff7b1fc2e0eeef44745932f6",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -680,6 +680,36 @@
           "path": "mlx-swift-lm/0121-test-gemma2-broker-media-fixture.patch",
           "sha256": "9a642e6df8a453f1a3a72c45741064ae3700cb48459191c50649cfea24564bb0",
           "expected_tree": "96194304661ef4d448aed013f51f64a839f8465b"
+        },
+        {
+          "path": "mlx-swift-lm/0122-siglip2-image-embedding.patch",
+          "sha256": "a6dcfb57305cacb3e32187bedd51db020027785302c6c7e3b1d87899490c43ee",
+          "expected_tree": "c702ac5f8b4d66b41594ae4d65a212aa2e2afb6d"
+        },
+        {
+          "path": "mlx-swift-lm/0123-siglip2-text-embedding.patch",
+          "sha256": "a66abecd66cff33b6bb7f732fe8604af8b5932f4fac4238be79b4a8f680a377e",
+          "expected_tree": "54152555aaa7ba61f47b9b88dafa9d689d4f7047"
+        },
+        {
+          "path": "mlx-swift-lm/0124-siglip2-fixture-import.patch",
+          "sha256": "c5cfed51e2b448f7953aa2c397b2e24c946b31f44ada117ad4a00be6304660e0",
+          "expected_tree": "71e5f9828293e6bea1a7fdfb698fd058aedf6295"
+        },
+        {
+          "path": "mlx-swift-lm/0125-siglip2-fixture-typing.patch",
+          "sha256": "7bf33cfe7bca6d5c50c871874747eaadabc0c07a65c38f82d936a3b7645834fc",
+          "expected_tree": "7869247c3b0e5b3fa06e50e1c7d917b932d95d57"
+        },
+        {
+          "path": "mlx-swift-lm/0126-export-siglip2-broker-fixture.patch",
+          "sha256": "19f88a7c1f05d372740d4a7fab5c03e2bd1a9c8afcaabbfbb8c73933ce36a84a",
+          "expected_tree": "4bd83b83fec6b75088b0ae1bd0d35b34e8159e15"
+        },
+        {
+          "path": "mlx-swift-lm/0127-load-fixed-siglip-image-embeddings.patch",
+          "sha256": "821cc291b48435af0af74a466855b41c51cec1abed4b2f3d142845a4229b1a8b",
+          "expected_tree": "6b416d549c5f01ddff7b1fc2e0eeef44745932f6"
         }
       ],
       "profiles": []
