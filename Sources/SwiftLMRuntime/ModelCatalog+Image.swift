@@ -17,13 +17,45 @@ private let log = AppLogger.logger(category: "ImageCapabilities")
 // MARK: - ModelCatalog
 
 extension ModelCatalog {
+  private struct D1OmniCatalogSettings: Decodable {
+    let visionConfig: Vision?
+    let audioConfig: JSONValue?
+
+    struct Vision: Decodable {
+      let modelType: String
+      let hiddenSize: Int
+      let numAttentionHeads: Int
+      let numHiddenLayers: Int
+      let intermediateSize: Int
+    }
+
+    var hasAudio: Bool {
+      if case .object? = audioConfig { return true }
+      return false
+    }
+  }
+
+  private static func d1OmniCapabilities(model: Data) throws -> ModelCapabilities {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let config = try decoder.decode(D1OmniCatalogSettings.self, from: model)
+    guard let vision = config.visionConfig, vision.modelType == "siglip2_vision_model",
+      vision.hiddenSize > 0, vision.numAttentionHeads > 0,
+      vision.hiddenSize.isMultiple(of: vision.numAttentionHeads),
+      vision.numHiddenLayers > 0, vision.intermediateSize > 0
+    else { return .textOnly }
+    return ModelCapabilities(vision: true, audio: config.hasAudio)
+  }
+
   static let imageFamilies: Set<String> = VisionMetadata.families.union([
-    "glm4v", "glm5_next", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2", "minimax_m3_vl",
+    "d1_omni", "glm4v", "glm5_next", "glm_ocr", "dots_ocr", "deepseekocr", "deepseek_vl_v2",
+    "minimax_m3_vl",
   ])
 
   static func imageCapabilities(
     family: String, model: Data, modelDir: String, fileManager: FileManager
   ) throws -> ModelCapabilities {
+    if family == "d1_omni" { return try d1OmniCapabilities(model: model) }
     let decoder = JSONDecoder()
     decoder.allowsJSON5 = true
     // MLXVLM prefers the preprocessor file even when both files declare a processor.

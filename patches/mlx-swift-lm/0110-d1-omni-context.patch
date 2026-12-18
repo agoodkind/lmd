@@ -1,0 +1,147 @@
+diff --git a/Libraries/MLXDecisions/Models/D1Omni.swift b/Libraries/MLXDecisions/Models/D1Omni.swift
+--- a/Libraries/MLXDecisions/Models/D1Omni.swift
++++ b/Libraries/MLXDecisions/Models/D1Omni.swift
+@@ -799,10 +799,11 @@
+             throw DecisionError.imagesWithAudio
+         }
+         let tokens = try D1OmniPrompt.Tokens(tokenizer, fallbackBOS: configuration.bosTokenId)
+-        let (prefix, media) = try await mediaPrefix(images: request.images, audio: request.audio)
++        let (prefix, media) = try await mediaPrefix(
++            images: request.images, audio: request.audio, maximumPositions: options.maximumInputTokens)
+         let (rows, inputTokens) = try rows(
+             state: request.state, questions: request.questions, prefix: prefix, media: media,
+-            tokenizer: tokenizer, tokens: tokens)
++            tokenizer: tokenizer, tokens: tokens, maximumInputTokens: options.maximumInputTokens)
+         let probabilities = try run(rows, tokenBudget: options.tokenBudget)
+         return DecisionProbabilities(probabilities: probabilities, inputTokens: inputTokens)
+     }
+@@ -810,16 +811,24 @@
+     /// The prefix `[P, D]` every question of a request reads: all images in order, or the
+     /// audio clip, or none for text.
+     func mediaPrefix(
+-        images: [UserInput.Image], audio: UserInput.Audio?
++        images: [UserInput.Image], audio: UserInput.Audio?, maximumPositions: Int? = nil
+     ) async throws -> (prefix: MLXArray?, media: DecisionMediaKind?) {
+         if !images.isEmpty {
+             let prefix = try decisionImageErrors {
+-                try vision(images) { try OrientedImage($0) }
++                try vision(images, maximumPositions: maximumPositions) { try OrientedImage($0) }
+             }
+             return (prefix, .images)
+         }
+         if let audio {
+-            let prefix = self.audio(try await d1OmniWaveform(audio))[0]
++            let waveform = try await d1OmniWaveform(audio)
++            let frames = waveform.dim(0) / D1OmniMelFrontend.hopLength
++            let positions = (0..<D1OmniConformer.subsamplingStages).reduce(frames) { length, _ in
++                D1OmniConformer.halved(length)
++            }
++            if let maximumPositions, positions > maximumPositions {
++                throw DecisionError.inputTooLong(count: positions, limit: maximumPositions)
++            }
++            let prefix = self.audio(waveform)[0]
+             // FFT graphs must be evaluated before an async return can switch threads.
+             try MLX.checkedEval(prefix)
+             return (prefix, .audio)
+@@ -831,7 +840,8 @@
+     /// once per question, as mlx-vlm reports it, though `run` reads a shared prefix once.
+     func rows(
+         state: DecisionState?, questions: [DecisionRequest.NamedQuestion], prefix: MLXArray?,
+-        media: DecisionMediaKind?, tokenizer: any Tokenizer, tokens: D1OmniPrompt.Tokens
++        media: DecisionMediaKind?, tokenizer: any Tokenizer, tokens: D1OmniPrompt.Tokens,
++        maximumInputTokens: Int? = nil
+     ) throws -> (rows: [D1OmniRow], inputTokens: Int) {
+         let prefixLength = prefix?.dim(0) ?? 0
+         var maxLength =
+@@ -854,6 +864,9 @@
+                 tokenizer: tokenizer, tokens: tokens, stateIds: stateIds, question: named.question,
+                 maxLength: maxLength, noulDefault: media == nil ? nil : D1OmniPrompt.yesNo,
+                 audio: media == .audio, name: named.name)
++            if let maximumInputTokens, ids.count + prefixLength > maximumInputTokens {
++                throw DecisionError.inputTooLong(count: ids.count + prefixLength, limit: maximumInputTokens)
++            }
+             return D1OmniRow(
+                 prefix: prefix, ids: ids, markers: markers, question: named.question,
+                 calibrate: media == nil)
+diff --git a/Libraries/MLXDecisions/Models/D1OmniAudio.swift b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
+--- a/Libraries/MLXDecisions/Models/D1OmniAudio.swift
++++ b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
+@@ -100,21 +100,19 @@
+     switch audio.source {
+     case .array(let samples):
+         return try d1OmniWaveform(samples)
+-    case .url(let url):
++    case .url, .data:
+         var processing = UserInput.AudioProcessing()
+         processing.sampleRate = Double(D1OmniMelFrontend.sampleRate)
+         let samples: MLXArray
+         do {
+-            // A new value, not the caller's, crosses into the concurrent decoder.
+-            samples = try await UserInput.Audio.url(url).asMLXArray(processing: processing)
++            samples = try await audio.asMLXArray(processing: processing)
+         } catch let error as CancellationError {
+             throw error
+         } catch {
+-            throw DecisionError.invalidAudio(
+-                "\(url.lastPathComponent): \(error.localizedDescription)")
++            throw DecisionError.invalidAudio(error.localizedDescription)
+         }
+         guard samples.size > 0 else {
+-            throw DecisionError.invalidAudio("\(url.lastPathComponent): the file has no samples")
++            throw DecisionError.invalidAudio("the file has no samples")
+         }
+         return try d1OmniWaveform(samples)
+     }
+diff --git a/Libraries/MLXDecisions/Models/D1OmniVision.swift b/Libraries/MLXDecisions/Models/D1OmniVision.swift
+--- a/Libraries/MLXDecisions/Models/D1OmniVision.swift
++++ b/Libraries/MLXDecisions/Models/D1OmniVision.swift
+@@ -90,8 +90,21 @@
+     /// Prefix rows `[P, D]` for the images that `decode` reads, in order. Each image is decoded,
+     /// cropped and released before the next, so only one full-size image is alive at a time.
+     func callAsFunction<Source>(
+-        _ sources: [Source], decode: (Source) throws -> OrientedImage
++        _ sources: [Source], maximumPositions: Int? = nil, decode: (Source) throws -> OrientedImage
+     ) throws -> MLXArray {
+-        concatenated(try sources.map { self(try d1OmniPatches(try decode($0))) })
++        var positions = 0
++        var prefixes: [MLXArray] = []
++        for source in sources {
++            try Task.checkCancellation()
++            let patches = try d1OmniPatches(try decode(source))
++            positions += patches.spatialShapes.reduce(0) { total, shape in
++                total + ((shape.0 + 1) / 2) * ((shape.1 + 1) / 2)
++            }
++            if let maximumPositions, positions > maximumPositions {
++                throw DecisionError.inputTooLong(count: positions, limit: maximumPositions)
++            }
++            prefixes.append(self(patches))
++        }
++        return concatenated(prefixes)
+     }
+ }
+diff --git a/Tests/MLXLMTests/D1OmniTests.swift b/Tests/MLXLMTests/D1OmniTests.swift
+--- a/Tests/MLXLMTests/D1OmniTests.swift
++++ b/Tests/MLXLMTests/D1OmniTests.swift
+@@ -1135,6 +1135,22 @@
+     }
+ 
+     // MARK: Requests
++
++    @Test("An explicit token cap rejects a longer decision before scoring")
++    func explicitContextLimit() async throws {
++        try await Device.withDefaultDevice(.cpu) {
++            let model = try randomD1Omni()
++            let container = DecisionModelContainer(model: model, tokenizer: CharTokenizer())
++                .decisionContainer(modelID: "d1-omni-test")
++            let response = try await container.predict(state: "State", questions: ["q": .bool("Ready?")])
++            let limit = response.inputTokens - 1
++            await #expect(throws: DecisionError.inputTooLong(count: response.inputTokens, limit: limit)) {
++                try await container.predict(
++                    state: "State", questions: ["q": .bool("Ready?")],
++                    options: .init(maximumInputTokens: limit))
++            }
++        }
++    }
+ 
+     @Test("Text requests answer through the decision container")
+     func textRequestsAnswer() async throws {
