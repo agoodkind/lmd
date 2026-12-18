@@ -17,6 +17,18 @@ public enum ModelKind: String, Sendable, Codable {
   /// The embedding host serves text and supported media.
   case embedding
 
+  public static func qwen2CodeEmbedding(
+    architectures: [String],
+    dimensions: [Int],
+    promptNames: [String],
+    taskNames: [String]
+  ) -> Bool {
+    architectures == ["Qwen2ForCausalLM"]
+      && !dimensions.isEmpty && dimensions.allSatisfy { $0 > 0 }
+      && promptNames.contains("query") && promptNames.contains("passage")
+      && taskNames.contains("nl2code")
+  }
+
   // Qwen3-VL chat, reranking and embedding checkpoints use the same architecture.
   // Match the embedding repository name, including Hugging Face cache snapshots.
   public static func qwen3VLEmbedding(directory: String, architectures: [String]) -> Bool {

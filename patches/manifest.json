@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "3bcc4a2a3249ee7ee824554800396b28524deff2",
+        "expected_tree": "957d5f37dd155318f301b10ca9b0304a4d19d25e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "2929bd9c5b5b9e4d3252fd15c09c237d6f3f487b",
+      "expected_tree": "96194304661ef4d448aed013f51f64a839f8465b",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -670,6 +670,16 @@
           "path": "mlx-swift-lm/0119-colqwen25-broker-tokenizer-import.patch",
           "sha256": "26b1d908f457c65eaac0edba24d91f74623e2f15646078866b7de10ac81db941",
           "expected_tree": "2929bd9c5b5b9e4d3252fd15c09c237d6f3f487b"
+        },
+        {
+          "path": "mlx-swift-lm/0120-qwen2-code-embedding.patch",
+          "sha256": "866e83e5d13febff8736786781dd03d6f3645a78d954386956b544e94a4dec9e",
+          "expected_tree": "dfcc20fceb9fecc389981c17cc58f1a9326bac5b"
+        },
+        {
+          "path": "mlx-swift-lm/0121-test-gemma2-broker-media-fixture.patch",
+          "sha256": "9a642e6df8a453f1a3a72c45741064ae3700cb48459191c50649cfea24564bb0",
+          "expected_tree": "96194304661ef4d448aed013f51f64a839f8465b"
         }
       ],
       "profiles": []

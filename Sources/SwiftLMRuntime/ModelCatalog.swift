@@ -226,6 +226,13 @@ extension ModelCatalog {
       return .chat
     case "colqwen2_5":
       return .embedding
+    case "qwen2":
+      let codeEmbedding = ModelKind.qwen2CodeEmbedding(
+        architectures: architectures,
+        dimensions: config?["matryoshka_dims"] as? [Int] ?? [],
+        promptNames: config?["prompt_names"] as? [String] ?? [],
+        taskNames: config?["task_names"] as? [String] ?? [])
+      return codeEmbedding ? .embedding : .chat
     default:
       break
     }
