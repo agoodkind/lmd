@@ -1264,7 +1264,7 @@
       "upstream_commit": "ea001a1087a813abd1d73d7267fb9f807bddb319",
       "archive_sha256": "96c4ca05131ef3a18602340c6da2fc43e878eb4a0318fb688d541f42c544363e",
       "archive_gitlinks": {},
-      "expected_tree": "ba74a7fa4b77ebd81b8201c981f685996002e2d6",
+      "expected_tree": "24f0f1c1d545a0afaece997a4198c7365c9721fa",
       "patches": [
         {
           "path": "mlx-audio-swift/0001-local-whisper.patch",
@@ -1305,6 +1305,21 @@
           "path": "mlx-audio-swift/0008-exclude-granite-ctc-readme.patch",
           "sha256": "a8319608ab9a3a8a2af5bca79afc7e9d2083901806daff48b9b88c97c43b542c",
           "expected_tree": "ba74a7fa4b77ebd81b8201c981f685996002e2d6"
+        },
+        {
+          "path": "mlx-audio-swift/0009-local-kitten-tts.patch",
+          "sha256": "a04e18025e4f582fbca0d4763b13761e035db6e73cc6accdd19ef87c5b03894a",
+          "expected_tree": "08f61df911718a595531e35cf133514402d32de8"
+        },
+        {
+          "path": "mlx-audio-swift/0010-kitten-tts-admission-fixture.patch",
+          "sha256": "5c18930b80dce6c0e6351b5697d11d21a328c98987158322339b710a2e69f39d",
+          "expected_tree": "64e050ceb7c65c0a3cf2306201666b2b3c3860cf"
+        },
+        {
+          "path": "mlx-audio-swift/0011-use-checked-kitten-reservation-arithmetic.patch",
+          "sha256": "91d6302d45dcec7991127b42668b3ffd8b33b53e33fc62984aa4b325e167dcb4",
+          "expected_tree": "24f0f1c1d545a0afaece997a4198c7365c9721fa"
         }
       ],
       "profiles": []

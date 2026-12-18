@@ -1,0 +1,98 @@
+diff --git a/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSLocalCheckpoint.swift b/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSLocalCheckpoint.swift
+index dffd3e1..d9dd2e3 100644
+--- a/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSLocalCheckpoint.swift
++++ b/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSLocalCheckpoint.swift
+@@ -65,30 +65,48 @@ public struct KittenTTSLocalCheckpoint {
+               [2, 3, 4, 5, 6, 8, 16].contains(quantizationBits) else {
+             throw AudioGenerationError.invalidInput("Check Kitten weight precision and the requested frame limit.")
+         }
+-        let parameters = Int128(weightBytes)
+-        let scalar = Int128(MemoryLayout<Float>.stride)
+-        let bits = Int128(quantizationBits)
+-        let expanded = (parameters * scalar * Int128(UInt8.bitWidth) + bits - 1) / bits
+-        let pronunciation = 2 * Int128(pronunciationPositions) * Int128(pronunciationBytes)
+-        let positions = Int128(config.plbert.maxPositionEmbeddings)
+-        let heads = Int128(config.plbert.numAttentionHeads)
+-        let layers = Int128(config.plbert.numHiddenLayers)
+-        let attention = 4 * layers * heads * positions * positions
+-        let rows = 2 * Int128(maximumFrames)
+-        let decoder = config.istftnet
+-        let width = Int128(decoder.upsampleInitialChannel)
+-        let firstRate = Int128(decoder.upsampleRates[0])
+-        let secondRate = firstRate * Int128(decoder.upsampleRates[1])
+-        // Budget activation, normalization and residual copies across both vocoder stages.
+-        let stageCells = rows * (firstRate * (width / 2) + secondRate * (width / 4))
+-        let waveform = Int128(maximumFrames) * Int128(Self.samplesPerFrame)
+-        let stack = rows * Int128(max(config.hiddenDim, config.maxConvDim))
+-        let workspace = scalar * (attention + 128 * stageCells + 32 * waveform + 64 * stack)
+-        let total = parameters + 2 * expanded + 2 * Int128(voiceBytes) + pronunciation + workspace
+-        guard let bytes = Int64(exactly: total) else {
+-            throw AudioGenerationError.invalidInput("The Kitten checkpoint exceeds the supported memory reservation.")
++        let overflow = AudioGenerationError.invalidInput(
++            "The Kitten checkpoint exceeds the supported memory reservation.")
++        func multiply(_ factors: Int64...) throws -> Int64 {
++            try factors.reduce(1) { partial, factor in
++                let (result, didOverflow) = partial.multipliedReportingOverflow(by: factor)
++                guard !didOverflow else { throw overflow }
++                return result
++            }
+         }
+-        return bytes
++        func sum(_ terms: Int64...) throws -> Int64 {
++            try terms.reduce(0) { partial, term in
++                let (result, didOverflow) = partial.addingReportingOverflow(term)
++                guard !didOverflow else { throw overflow }
++                return result
++            }
++        }
++
++        let scalar = Int64(MemoryLayout<Float>.stride)
++        let bits = Int64(quantizationBits)
++        let expansionFactor = try multiply(scalar, Int64(UInt8.bitWidth))
++        // Divide before multiplying to keep the intermediate numerator within Int64.
++        let (quotient, remainder) = weightBytes.quotientAndRemainder(dividingBy: bits)
++        let roundedRemainder = try sum(multiply(remainder, expansionFactor), bits - 1) / bits
++        let expanded = try sum(multiply(quotient, expansionFactor), roundedRemainder)
++        let pronunciation = try multiply(2, Int64(pronunciationPositions), pronunciationBytes)
++        let positions = Int64(config.plbert.maxPositionEmbeddings)
++        let heads = Int64(config.plbert.numAttentionHeads)
++        let layers = Int64(config.plbert.numHiddenLayers)
++        let attention = try multiply(4, layers, heads, positions, positions)
++        let rows = try multiply(2, Int64(maximumFrames))
++        let decoder = config.istftnet
++        let width = Int64(decoder.upsampleInitialChannel)
++        let firstRate = Int64(decoder.upsampleRates[0])
++        let secondRate = try multiply(firstRate, Int64(decoder.upsampleRates[1]))
++        // Budget activation, normalization and residual copies across both vocoder stages.
++        let stageWidth = try sum(multiply(firstRate, width / 2), multiply(secondRate, width / 4))
++        let stageCells = try multiply(rows, stageWidth)
++        let waveform = try multiply(Int64(maximumFrames), Int64(Self.samplesPerFrame))
++        let stack = try multiply(rows, Int64(max(config.hiddenDim, config.maxConvDim)))
++        let workspace = try multiply(
++            scalar, sum(attention, multiply(128, stageCells), multiply(32, waveform), multiply(64, stack)))
++        return try sum(weightBytes, multiply(2, expanded), multiply(2, voiceBytes), pronunciation, workspace)
+     }
+
+     private static func size(of url: URL) throws -> Int64 {
+diff --git a/Tests/KittenLocalTests/KittenLocalTests.swift b/Tests/KittenLocalTests/KittenLocalTests.swift
+index 47018fe..aa6c6ac 100644
+--- a/Tests/KittenLocalTests/KittenLocalTests.swift
++++ b/Tests/KittenLocalTests/KittenLocalTests.swift
+@@ -75,8 +75,16 @@ struct KittenLocalTests {
+             maximumFrames: 100, pronunciationBytes: 0, pronunciationPositions: 0)
+         let large = try checkpoint.reservationBytes(
+             maximumFrames: 200, pronunciationBytes: 0, pronunciationPositions: 0)
+-        #expect(small > checkpoint.weightBytes + checkpoint.voiceBytes)
++        let workspace: Int64 = 74_919_936
++        #expect(small == 5 * checkpoint.weightBytes + 2 * checkpoint.voiceBytes + workspace)
+         #expect(large > small)
++        let pronunciation = try checkpoint.reservationBytes(
++            maximumFrames: 100, pronunciationBytes: 17, pronunciationPositions: 3)
++        #expect(pronunciation == small + 102)
++        #expect(throws: AudioGenerationError.self) {
++            try checkpoint.reservationBytes(
++                maximumFrames: 100, pronunciationBytes: .max, pronunciationPositions: 1)
++        }
+         let invalidShape = ["expr-voice-2-f": MLXArray.zeros([4, 255])]
+         try MLX.save(arrays: invalidShape, url: checkpoint.voices)
+         #expect(throws: AudioGenerationError.self) { try KittenTTSLocalCheckpoint(directory: root) }
