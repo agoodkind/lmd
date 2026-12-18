@@ -1264,7 +1264,7 @@
       "upstream_commit": "ea001a1087a813abd1d73d7267fb9f807bddb319",
       "archive_sha256": "96c4ca05131ef3a18602340c6da2fc43e878eb4a0318fb688d541f42c544363e",
       "archive_gitlinks": {},
-      "expected_tree": "0e3d588da20cf411b3d0357d6915502918605c03",
+      "expected_tree": "46935e9add6298b31156c32c45e5c7613d0dee00",
       "patches": [
         {
           "path": "mlx-audio-swift/0001-local-whisper.patch",
@@ -1275,6 +1275,21 @@
           "path": "mlx-audio-swift/0002-local-kokoro-synthesis.patch",
           "sha256": "adf31a3314f3f29ca068cdf557b644facf834a18eefbe6bf73422c530d5c003d",
           "expected_tree": "0e3d588da20cf411b3d0357d6915502918605c03"
+        },
+        {
+          "path": "mlx-audio-swift/0003-build-local-kokoro.patch",
+          "sha256": "2463356004b2476535a0877d9b7103434dffb1645afe80fdb049af067f163f35",
+          "expected_tree": "86d23aa0dfb6c3948e918ae2ba0557bf0a82caef"
+        },
+        {
+          "path": "mlx-audio-swift/0004-test-kokoro-broker-fixture.patch",
+          "sha256": "aeb664af5ed97eea40d3f9aa20d22adcbbb58ac13c4b74e12e9b4dd2db524e8f",
+          "expected_tree": "fc06f0f23b121ddea9eebff1c2a427db5bcdc1ef"
+        },
+        {
+          "path": "mlx-audio-swift/0005-bound-kokoro-fixture-waveform.patch",
+          "sha256": "8aff8044d8016becbc2d38d840e7b7d63dccf6825cd7641c89fdfb581e6b8d45",
+          "expected_tree": "46935e9add6298b31156c32c45e5c7613d0dee00"
         }
       ],
       "profiles": []

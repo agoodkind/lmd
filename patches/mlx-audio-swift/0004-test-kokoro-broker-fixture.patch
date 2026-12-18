@@ -1,0 +1,171 @@
+diff --git a/Tests/KokoroLocalTests/KokoroLocalTests.swift b/Tests/KokoroLocalTests/KokoroLocalTests.swift
+index 17d35c0..d55fe8d 100644
+--- a/Tests/KokoroLocalTests/KokoroLocalTests.swift
++++ b/Tests/KokoroLocalTests/KokoroLocalTests.swift
+@@ -1,3 +1,4 @@
++import Darwin
+ import Foundation
+ import Metal
+ import MLX
+@@ -36,6 +37,87 @@ private func makeKokoroConfig() throws -> KokoroConfig {
+     try JSONDecoder().decode(KokoroConfig.self, from: kokoroConfigJSON.data(using: .utf8)!)
+ }
+
++private func writeReducedCheckpoint(to directory: URL) throws {
++    let json = kokoroConfigJSON
++        .replacingOccurrences(of: #""hidden_dim": 512"#, with: #""hidden_dim": 32"#)
++        .replacingOccurrences(of: #""n_layer": 3"#, with: #""n_layer": 1"#)
++        .replacingOccurrences(of: #""num_hidden_layers": 12"#, with: #""num_hidden_layers": 1"#)
++        .replacingOccurrences(of: #""num_attention_heads": 12"#, with: #""num_attention_heads": 4"#)
++        .replacingOccurrences(of: #""hidden_size": 768"#, with: #""hidden_size": 32"#)
++        .replacingOccurrences(of: #""intermediate_size": 2048"#, with: #""intermediate_size": 64"#)
++        .replacingOccurrences(of: #""upsample_initial_channel": 512"#, with: #""upsample_initial_channel": 32"#)
++    let data = Data(json.utf8)
++    try data.write(to: directory.appendingPathComponent("config.json"), options: .withoutOverwriting)
++    let configuration = try JSONDecoder().decode(KokoroConfig.self, from: data)
++    let reference = withRandomState(MLXRandom.RandomState(seed: 71)) {
++        KokoroModel.testInit(config: configuration)
++    }
++    let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened().map { name, value in
++        let shape = reference.sanitize(weights: [name: value])[name]?.shape
++        return (name, shape == value.shape ? value : value.transposed(0, 2, 1))
++    })
++    try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++}
++
++private func writeJSON(_ value: [String: Any], name: String, in directory: URL) throws {
++    let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
++    try data.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
++}
++
++private func writeSyntheticPronunciation(to directory: URL) throws {
++    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++    try writeJSON(["hello": "hb"], name: "us_gold.json", in: directory)
++    try writeJSON([:], name: "us_silver.json", in: directory)
++    let width = 128
++    let positions = 64
++    let vocabulary = 8
++    let intermediate = 16
++    try writeJSON(
++        [
++            "activation_dropout": 0, "activation_function": "gelu", "architectures": ["BartForConditionalGeneration"],
++            "attention_dropout": 0, "bos_token_id": 0, "classifier_dropout": 0, "d_model": width,
++            "decoder_attention_heads": 4, "decoder_ffn_dim": intermediate, "decoder_layerdrop": 0,
++            "decoder_layers": 1, "decoder_start_token_id": 0, "dropout": 0,
++            "encoder_attention_heads": 4, "encoder_ffn_dim": intermediate, "encoder_layerdrop": 0,
++            "encoder_layers": 1, "eos_token_id": 2, "forced_eos_token_id": 2,
++            "grapheme_chars": "^$_?helo", "id2label": [String: String](), "init_std": 0.02,
++            "is_encoder_decoder": true, "label2id": [String: Int](), "max_position_embeddings": positions,
++            "model_type": "bart", "num_hidden_layers": 1, "pad_token_id": 1,
++            "phoneme_chars": "^$_?hbex", "scale_embedding": false, "torch_dtype": "float32",
++            "transformers_version": "4.0.0", "use_cache": false, "vocab_size": vocabulary,
++        ], name: "us_bart_config.json", in: directory)
++    var weights: [String: MLXArray] = [
++        "model.shared.weight": MLXArray.zeros([vocabulary, width]),
++        "final_logits_bias": MLXArray([Float(0), 0, 1, 0, 0, 0, 0, 0]).reshaped([1, vocabulary]),
++    ]
++    func layerNorm(_ name: String) {
++        weights[name + ".weight"] = MLXArray.ones([width])
++        weights[name + ".bias"] = MLXArray.zeros([width])
++    }
++    func attention(_ name: String) {
++        for projection in ["q_proj", "k_proj", "v_proj", "out_proj"] {
++            weights["\(name).\(projection).weight"] = MLXArray.zeros([width, width])
++            weights["\(name).\(projection).bias"] = MLXArray.zeros([width])
++        }
++    }
++    for side in ["encoder", "decoder"] {
++        let prefix = "model." + side
++        weights[prefix + ".embed_positions.weight"] = MLXArray.zeros([positions + 2, width])
++        layerNorm(prefix + ".layernorm_embedding")
++        let layer = prefix + ".layers.0"
++        attention(layer + ".self_attn")
++        layerNorm(layer + ".self_attn_layer_norm")
++        if side == "decoder" {
++            attention(layer + ".encoder_attn")
++            layerNorm(layer + ".encoder_attn_layer_norm")
++        }
++        weights[layer + ".fc1.weight"] = MLXArray.zeros([intermediate, width])
++        weights[layer + ".fc2.weight"] = MLXArray.zeros([width, intermediate])
++        layerNorm(layer + ".final_layer_norm")
++    }
++    try MLX.save(arrays: weights, url: directory.appendingPathComponent("us_bart.safetensors"))
++}
++
+ @Suite("Kokoro local synthesis")
+ struct KokoroLocalTests {
+     @Test func localCheckpointSynthesizesWithValidatedVoiceAndFrameLimit() async throws {
+@@ -48,23 +130,7 @@ struct KokoroLocalTests {
+             do { try files.removeItem(at: root) }
+             catch { Issue.record("Could not remove the Kokoro fixture: \(error)") }
+         }
+-        let json = kokoroConfigJSON
+-            .replacingOccurrences(of: #""hidden_dim": 512"#, with: #""hidden_dim": 32"#)
+-            .replacingOccurrences(of: #""n_layer": 3"#, with: #""n_layer": 1"#)
+-            .replacingOccurrences(of: #""num_hidden_layers": 12"#, with: #""num_hidden_layers": 1"#)
+-            .replacingOccurrences(of: #""num_attention_heads": 12"#, with: #""num_attention_heads": 4"#)
+-            .replacingOccurrences(of: #""hidden_size": 768"#, with: #""hidden_size": 32"#)
+-            .replacingOccurrences(of: #""intermediate_size": 2048"#, with: #""intermediate_size": 64"#)
+-            .replacingOccurrences(of: #""upsample_initial_channel": 512"#, with: #""upsample_initial_channel": 32"#)
+-        let data = Data(json.utf8)
+-        try data.write(to: root.appendingPathComponent("config.json"))
+-        let configuration = try JSONDecoder().decode(KokoroConfig.self, from: data)
+-        let reference = KokoroModel.testInit(config: configuration)
+-        let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened().map { name, value in
+-            let shape = reference.sanitize(weights: [name: value])[name]?.shape
+-            return (name, shape == value.shape ? value : value.transposed(0, 2, 1))
+-        })
+-        try MLX.save(arrays: weights, url: root.appendingPathComponent("model.safetensors"))
++        try writeReducedCheckpoint(to: root)
+         try MLX.save(
+             arrays: ["voice": MLXArray.zeros([4, 1, 256])],
+             url: voices.appendingPathComponent("test.safetensors"))
+@@ -85,7 +151,47 @@ struct KokoroLocalTests {
+         #expect(model.sampleRate == 24_000)
+         #expect(result.durations.size == 4)
+         #expect(result.audio.size > 0)
+-        #expect(result.audio.asArray(Float.self).allSatisfy(\.isFinite))
++        let finite = result.audio.asArray(Float.self).allSatisfy(\.isFinite)
++        #expect(finite)
++    }
++
++    @Test func exportBrokerSynthesisFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_KOKORO_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_KOKORO_FIXTURE_DIR"]
++        else { return }
++        try #require(path.hasPrefix("/"), "Set LMD_KOKORO_FIXTURE_DIR to a new absolute path.")
++        try #require(MTLCreateSystemDefaultDevice() != nil, "A Metal device is required to validate the checkpoint.")
++        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(root.path, 0o700) == 0 else {
++            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: root.path])
++        }
++        let directory = root.appendingPathComponent("kokoro")
++        let voices = directory.appendingPathComponent("voices")
++        let resources = directory.appendingPathComponent("g2p")
++        try FileManager.default.createDirectory(at: voices, withIntermediateDirectories: true)
++        try writeReducedCheckpoint(to: directory)
++        try writeSyntheticPronunciation(to: resources)
++        let voice = "af_fixture"
++        try MLX.save(
++            arrays: ["voice": MLXArray.zeros([4, 1, 256])],
++            url: voices.appendingPathComponent("\(voice).safetensors"))
++
++        let model = try await KokoroModel.fromLocalCheckpoint(directory, englishResources: resources)
++        let result = try await model.generateWithDurations(
++            text: "hello", voice: voice, language: "en-US", maximumFrames: 1_200)
++        #expect(result.phonemes == "hb")
++        #expect(result.durations.size == 4)
++        #expect(model.sampleRate == 24_000)
++        #expect(result.audio.size > 0)
++        let finite = result.audio.asArray(Float.self).allSatisfy(\.isFinite)
++        #expect(finite)
++        try writeJSON(
++            ["model": directory.path, "input": "hello", "voice": voice, "response_format": "wav", "speed": 1.0],
++            name: "speech-request.json", in: root)
++        try writeJSON(
++            ["voice": voice, "language": "en-US", "sample_rate": 24_000, "channels": 1, "bits_per_sample": 16],
++            name: "expected.json", in: root)
+     }
+
+     @Test func localPronunciationPreparationRequiresInstalledFiles() async throws {

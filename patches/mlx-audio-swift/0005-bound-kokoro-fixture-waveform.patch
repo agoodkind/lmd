@@ -1,0 +1,40 @@
+diff --git a/Tests/KokoroLocalTests/KokoroLocalTests.swift b/Tests/KokoroLocalTests/KokoroLocalTests.swift
+index d55fe8d..234198b 100644
+--- a/Tests/KokoroLocalTests/KokoroLocalTests.swift
++++ b/Tests/KokoroLocalTests/KokoroLocalTests.swift
+@@ -52,7 +52,10 @@ private func writeReducedCheckpoint(to directory: URL) throws {
+     let reference = withRandomState(MLXRandom.RandomState(seed: 71)) {
+         KokoroModel.testInit(config: configuration)
+     }
+-    let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened().map { name, value in
++    let convolutionGain: Float = 0.01
++    let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened().map { name, parameter in
++        // The initializer uses positive kernels. Reduce their gain before the vocoder exponentiates its output.
++        let value = name.hasSuffix(".weight_g") ? parameter * convolutionGain : parameter
+         let shape = reference.sanitize(weights: [name: value])[name]?.shape
+         return (name, shape == value.shape ? value : value.transposed(0, 2, 1))
+     })
+@@ -178,14 +181,16 @@ struct KokoroLocalTests {
+             url: voices.appendingPathComponent("\(voice).safetensors"))
+
+         let model = try await KokoroModel.fromLocalCheckpoint(directory, englishResources: resources)
+-        let result = try await model.generateWithDurations(
+-            text: "hello", voice: voice, language: "en-US", maximumFrames: 1_200)
+-        #expect(result.phonemes == "hb")
+-        #expect(result.durations.size == 4)
+-        #expect(model.sampleRate == 24_000)
+-        #expect(result.audio.size > 0)
++        let result = try await withRandomState(MLXRandom.RandomState(seed: 71)) {
++            try await model.generateWithDurations(
++                text: "hello", voice: voice, language: "en-US", maximumFrames: 1_200)
++        }
++        try #require(result.phonemes == "hb")
++        try #require(result.durations.size == 4)
++        try #require(model.sampleRate == 24_000)
++        try #require(result.audio.size > 0)
+         let finite = result.audio.asArray(Float.self).allSatisfy(\.isFinite)
+-        #expect(finite)
++        try #require(finite)
+         try writeJSON(
+             ["model": directory.path, "input": "hello", "voice": voice, "response_format": "wav", "speed": 1.0],
+             name: "speech-request.json", in: root)
