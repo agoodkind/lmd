@@ -282,6 +282,17 @@ extension ChatLoadOptions {
       && speculation == nil && draftModel == nil
   }
 
+  public static let pairedBF16DraftTokens = 4
+
+  public var usesPairedBF16DraftSnapshots: Bool {
+    draftModel != nil && (speculation == nil || speculation == .standard)
+      && kvFormat == .bf16 && (promptCacheDiskMB ?? 0) > 0
+      && (parallel ?? 1) == 1 && !preemption && !turboKV && !streamExperts
+      && kvBits == nil && (stateFormat ?? .fp32) == .fp32
+      && (recurrentSnapshot ?? .exact) == .exact && activeKVDiskMB == nil
+      && cluster == nil && adapter == nil && (prefillBackend ?? .mlx) == .mlx
+  }
+
   public func coreMLBundle(for modelPath: String) -> URL? {
     guard prefillBackend == .coreML else { return nil }
     return URL(fileURLWithPath: modelPath, isDirectory: true).appendingPathComponent(
@@ -350,9 +361,7 @@ extension ChatLoadOptions {
     }
     arguments += decodingArguments
     arguments += diskArguments
-    if let draftModel {
-      arguments += [draftOption.argument, draftModel]
-    }
+    arguments += draftArguments
     if let promptCacheEntries {
       arguments += ["--prompt-cache-entries", String(promptCacheEntries)]
     }
@@ -377,6 +386,13 @@ extension ChatLoadOptions {
       arguments += ["--prompt-cache-disk-mb", String(promptCacheDiskMB)]
     }
     return arguments
+  }
+
+  private var draftArguments: [String] {
+    guard let draftModel else { return [] }
+    let arguments = [draftOption.argument, draftModel]
+    guard usesPairedBF16DraftSnapshots else { return arguments }
+    return arguments + ["--num-draft-tokens", String(Self.pairedBF16DraftTokens)]
   }
 
   private var reasoningArguments: [String] {

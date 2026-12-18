@@ -93,6 +93,13 @@ extension ChatMemoryEstimate {
     func costs(tokens: Int64, step: Int64, bits: Int, draft: Model?, promptCaching: Bool) throws
       -> Costs
     {
+      if let options, options.usesPairedBF16DraftSnapshots {
+        return try model.pairedBF16Costs(
+          tokens: tokens,
+          step: step,
+          options: options,
+          isDraft: false)
+      }
       if let mimo {
         return try mimo.costs(
           tokens: tokens,
@@ -306,15 +313,6 @@ extension ChatMemoryEstimate {
     return try sum(inputs, projections, matrices)
   }
 
-  struct Reservation {
-    let target: Int64
-    let draft: Int64
-    let prefill: Int64
-    let decode: Int64
-
-    var total: Int64 { get throws { try sum(target, draft, max(prefill, decode)) } }
-  }
-
   struct Costs {
     let cache: Int64
     var prefill: Int64
@@ -325,6 +323,7 @@ extension ChatMemoryEstimate {
     var textPrefill: Int64 = 0
     var pausedCheckpoints: Int64 = 0
     var pausedInputs: Int64 = 0
+    var retainsDraftWorkspace = false
 
     mutating func stageCheckpoints(
       tokens: Int64, step: Int64, layout: Layout, options: ChatLoadOptions?
@@ -414,6 +413,13 @@ extension ChatMemoryEstimate {
       let resident = try sum(slots, suspended)
       let targetCache = try product(resident, cache)
       let draftCache = try product(resident, draft?.cache ?? 0)
+      if retainsDraftWorkspace, let draft {
+        return try Reservation(
+          target: targetCache,
+          draft: draftCache,
+          prefill: product(slots, sum(prefill, draft.prefill)),
+          decode: product(slots, sum(decode, draft.decode)))
+      }
       let workspace = try workspace(slots: slots, draft: draft, suspended: suspended)
       return Reservation(
         target: targetCache, draft: draftCache, prefill: workspace.prefill, decode: workspace.decode

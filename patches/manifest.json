@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "08359e475e72fccc6e9d743a7e6f71035e7584fa",
+        "expected_tree": "5305beca1ec9e5151f9ceef3994269c01ecdc71e",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "0cc0fde79d46c1050e62fc9740702456e9a24f60",
+      "expected_tree": "e6022725f1b3491b9ef662e14c466af5e4a2f1b0",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1150,6 +1150,11 @@
           "path": "SwiftLM/0102-standard-draft-prefix-restart.patch",
           "sha256": "20d4707a1e9f709d8fa65dc1efa53ca3f1538821580f01ce6551b9f78076eac5",
           "expected_tree": "0cc0fde79d46c1050e62fc9740702456e9a24f60"
+        },
+        {
+          "path": "SwiftLM/0103-bf16-paired-draft-restart.patch",
+          "sha256": "aae5d3480ec78f90136b819bba214a2971480843f88517945d83c2896d8691b5",
+          "expected_tree": "e6022725f1b3491b9ef662e14c466af5e4a2f1b0"
         }
       ],
       "profiles": []

@@ -38,6 +38,36 @@ final class PairedDraftAdmissionTests: XCTestCase {
     expect(try self.resolved(request, target: target, draft: draft)).to(throwError())
   }
 
+  func testDiskCacheAcceptsBF16Qwen2PairAndPinsProposalWidth() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    let target = try checkpoint("target", in: directory)
+    let draft = try checkpoint("draft", in: directory)
+    let quota = 4
+    func options(
+      _ format: ChatLoadOptions.KVFormat, quota: Int? = nil
+    ) -> ChatLoadOptions {
+      ChatLoadOptions(
+        draftModel: draft.id, speculation: .standard, kvFormat: format, promptCacheDiskMB: quota)
+    }
+    let request = ModelLoadRequest(model: target.id, chat: options(.bf16, quota: quota))
+    let result = try resolved(request, target: target, draft: draft)
+    let chat = try XCTUnwrap(result.chat)
+    expect(chat.kvFormat) == .bf16
+    let arguments = chat.swiftLMArguments(for: target.path)
+    let flag = try XCTUnwrap(arguments.firstIndex(of: "--num-draft-tokens"))
+    expect(Array(arguments.dropFirst(flag).prefix(2))) == ["--num-draft-tokens", "4"]
+
+    let noDisk = ModelLoadRequest(model: target.id, chat: options(.bf16))
+    expect(try self.resolved(noDisk, target: target, draft: draft)).to(throwError())
+    let int8 = ModelLoadRequest(model: target.id, chat: options(.int8, quota: quota))
+    expect(try self.resolved(int8, target: target, draft: draft)).to(throwError())
+    let configuration = URL(fileURLWithPath: draft.path).appending(component: "config.json")
+    try Data(#"{"model_type":"qwen3"}"#.utf8).write(to: configuration)
+    expect(try self.resolved(request, target: target, draft: draft)).to(throwError())
+  }
+
   private func checkpoint(_ id: String, in root: URL) throws -> ModelDescriptor {
     let directory = root.appending(component: id)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

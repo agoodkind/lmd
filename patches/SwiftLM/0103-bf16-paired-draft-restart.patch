@@ -1,0 +1,263 @@
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+index 773a3c8..0cf5de8 100644
+--- a/Sources/SwiftLM/PromptCacheDisk.swift
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -16,6 +16,7 @@ struct PromptCacheDisk: Sendable {
+     private let budget: Int64
+     private let recurrentSnapshot: RecurrentSnapshot
+     private let stateFormat: RecurrentStatePrecision
++    let attentionFormat: AttentionCacheFormat?
+     let storesStandardDraft: Bool
+
+     private enum Recurrent: String {
+@@ -233,6 +234,7 @@ struct PromptCacheDisk: Sendable {
+         self.budget = budget
+         recurrentSnapshot = execution.recurrentSnapshot
+         stateFormat = execution.stateFormat
++        attentionFormat = execution.attentionFormat
+         storesStandardDraft = execution.standardDraft != nil
+         fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
+         try FileManager.default.createDirectory(
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index c44332e..3b8a056 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1070,9 +1070,11 @@ struct MLXServer: AsyncParsableCommand {
+             guard bf16KV != int8KV, !nvfp4KV, !turboKV, kvBits == nil else {
+                 throw ValidationError("Select one attention cache format without additional KV compression.")
+             }
++            let pairedBF16 = bf16KV && promptCacheDiskMB > 0 && parallel == 1
+             guard !vision, !audio, !mtp, !info, exportPrefill == nil, coreMLPrefillPath == nil,
+-                  specPrefillDraft == nil, draftModel == nil || dflash, !preemption || dflash else {
+-                throw ValidationError("Use --bf16-kv or --int8-kv with ordinary text generation or Qwen4 DFlash2.")
++                  specPrefillDraft == nil, draftModel == nil || dflash || pairedBF16, !preemption || dflash else {
++                throw ValidationError(
++                    "Use stored attention with ordinary text, Qwen4 DFlash2, or paired Qwen2 BF16 disk snapshots.")
+             }
+         }
+         if nvfp4KV {
+@@ -1946,12 +1948,17 @@ struct MLXServer: AsyncParsableCommand {
+         let disk: PromptCacheDisk?
+         let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
+         if let standardDraftDirectory, parallelSlots == 1, !preemption, !turboKV, !streamExperts,
+-           !loadedAsVision, !isAudio, !mtp, ctxSize == nil, attentionFormat == nil, kvBits == nil,
++           !loadedAsVision, !isAudio, !mtp, kvBits == nil,
++           ctxSize == nil || attentionFormat == .bf16,
++           StandardDraftPrompt.supports(attentionFormat: attentionFormat),
+            coreMLPrefillPath == nil, specPrefillDraft == nil, loadedAdapter == nil, gpuLayers == nil,
+            recurrentSnapshot == .exact, stateFormat == .fp32,
+            await container.perform({ type(of: $0.model) == Qwen2Model.self }) {
+             cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
+         }
++        if bf16KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
++            throw ValidationError("Use local Qwen2 text checkpoints and one slot for paired BF16 disk snapshots.")
++        }
+         if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio, !mtp,
+            cacheableDraft || cacheExecution.standardDraft != nil || (draftModel == nil && !dflash) {
+             let loaded = await container.configuration
+@@ -3054,7 +3061,8 @@ actor PromptCache {
+     func restoreStandardDraft(
+         tokens: [Int], pair: StandardDraftPromptLayers, scope: PromptCacheScope, prefill: PrefillState
+     ) -> Bool {
+-        guard let disk, disk.storesStandardDraft, scope.generation == generation,
++        guard let disk, disk.storesStandardDraft, disk.attentionFormat == pair.attentionFormat,
++              scope.generation == generation,
+               !tokens.isEmpty, pair.isAt(0)
+         else { return false }
+         var search = PromptCacheSearch()
+@@ -3079,7 +3087,8 @@ actor PromptCache {
+     }
+
+     func saveStandardDraft(tokens: [Int], pair: StandardDraftPromptLayers, scope: PromptCacheScope) {
+-        guard let disk, disk.storesStandardDraft, scope.generation == generation,
++        guard let disk, disk.storesStandardDraft, disk.attentionFormat == pair.attentionFormat,
++              scope.generation == generation,
+               !tokens.isEmpty, pair.isAt(tokens.count)
+         else { return }
+         let layers = pair.all
+diff --git a/Sources/SwiftLM/StandardDraftPrompt.swift b/Sources/SwiftLM/StandardDraftPrompt.swift
+index 3fe9779..794e46e 100644
+--- a/Sources/SwiftLM/StandardDraftPrompt.swift
++++ b/Sources/SwiftLM/StandardDraftPrompt.swift
+@@ -11,11 +11,19 @@ struct StandardDraftPromptLayers {
+     private let heads: [Int]
+     private let targetWidth: Int
+     private let draftWidth: Int
++    let attentionFormat: AttentionCacheFormat?
+
+     var all: [KVCache] { target + draft }
+
+-    init?(target: [KVCache], draft: [KVCache], targetModel: Qwen2Model, draftModel: Qwen2Model) {
+-        guard PromptCache.supportsReply(target), PromptCache.supportsReply(draft),
++    init?(
++        target: [KVCache], draft: [KVCache], targetModel: Qwen2Model, draftModel: Qwen2Model,
++        attentionFormat: AttentionCacheFormat?
++    ) {
++        let bf16 = attentionFormat == .bf16
++        guard StandardDraftPrompt.supports(attentionFormat: attentionFormat),
++              PromptCache.supportsReply(target, allowStored: bf16),
++              PromptCache.supportsReply(draft, allowStored: bf16),
++              !bf16 || (target + draft).allSatisfy({ ($0 as? StoredAttentionCache)?.format == .bf16 }),
+               target.count == targetModel.kvHeads.count, draft.count == draftModel.kvHeads.count,
+               case .compressed(let targetWidth) = targetModel.kvCacheStart,
+               case .compressed(let draftWidth) = draftModel.kvCacheStart
+@@ -25,11 +33,13 @@ struct StandardDraftPromptLayers {
+         self.heads = targetModel.kvHeads + draftModel.kvHeads
+         self.targetWidth = targetWidth
+         self.draftWidth = draftWidth
++        self.attentionFormat = attentionFormat
+     }
+
+     func scope(_ request: PromptCacheScope) -> PromptCacheScope {
+-        PromptCacheScope(
+-            digest: "standard-draft-v1:\(target.count):\(draft.count):\(request.digest ?? "")",
++        let precision = attentionFormat?.promptPrefix ?? ""
++        return PromptCacheScope(
++            digest: "standard-draft-v1:\(precision)\(target.count):\(draft.count):\(request.digest ?? "")",
+             generation: request.generation)
+     }
+
+@@ -39,12 +49,13 @@ struct StandardDraftPromptLayers {
+
+     func accepts(_ states: [[MLXArray]], length: Int) -> Bool {
+         guard states.count == heads.count else { return false }
++        let types: [DType] = attentionFormat == .bf16 ? [.bfloat16] : [.float16, .bfloat16, .float32]
+         return states.indices.allSatisfy { index in
+             let width = index < target.count ? targetWidth : draftWidth
+             let shape = [1, heads[index], length, width]
+             let pair = states[index]
+             return pair.count == 2 && pair.allSatisfy {
+-                $0.shape == shape && [.float16, .bfloat16, .float32].contains($0.dtype)
++                $0.shape == shape && types.contains($0.dtype)
+             }
+         }
+     }
+@@ -54,6 +65,10 @@ struct StandardDraftPrompt {
+     // Persist one complete prefill chunk. Keep the final token for speculative verification.
+     private static let maximumPrefix = 64
+
++    static func supports(attentionFormat: AttentionCacheFormat?) -> Bool {
++        attentionFormat == nil || attentionFormat == .bf16
++    }
++
+     static func prepare(
+         input: LMInput, tokens: [Int], target: any LanguageModel, targetCache: [KVCache],
+         draft: any LanguageModel, parameters: GenerateParameters, draftTokens: Int,
+@@ -62,7 +77,7 @@ struct StandardDraftPrompt {
+         guard await store.hasStandardDraft,
+               input.image == nil, input.audio == nil, input.video == nil,
+               input.text.mask == nil, input.text.tokens.ndim == 1, input.text.tokens.size == tokens.count,
+-              parameters.supportsContinuousBatching, parameters.attentionFormat == nil,
++              parameters.supportsContinuousBatching, supports(attentionFormat: parameters.attentionFormat),
+               parameters.maxKVSize == nil, parameters.prefill.chunking != .unchunked,
+               type(of: target) == Qwen2Model.self, type(of: draft) == Qwen2Model.self,
+               let target = target as? Qwen2Model, let draft = draft as? Qwen2Model
+@@ -71,7 +86,8 @@ struct StandardDraftPrompt {
+         guard tokens.count > boundary else { return nil }
+         let draftCache = try draft.newCache(parameters: parameters)
+         guard let pair = StandardDraftPromptLayers(
+-            target: targetCache, draft: draftCache, targetModel: target, draftModel: draft),
++            target: targetCache, draft: draftCache, targetModel: target, draftModel: draft,
++            attentionFormat: parameters.attentionFormat),
+               pair.isAt(0)
+         else { return nil }
+         let started = Date()
+diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+index f2780ab..5e1484e 100644
+--- a/tests/SwiftLMTests/SpeculativeBatcherTests.swift
++++ b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+@@ -446,6 +446,14 @@ final class SpeculativeBatcherTests: XCTestCase {
+     }
+
+     func testSerialDraftPrefixRestoresBothModelsAcrossRestart() async throws {
++        try await checkSerialDraftRestart(attentionFormat: nil)
++    }
++
++    func testSerialBF16DraftPrefixRestoresBothModelsAcrossRestart() async throws {
++        try await checkSerialDraftRestart(attentionFormat: .bf16)
++    }
++
++    private func checkSerialDraftRestart(attentionFormat: AttentionCacheFormat?) async throws {
+         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+         defer {
+@@ -456,27 +464,38 @@ final class SpeculativeBatcherTests: XCTestCase {
+         let draftDirectory = root.appendingPathComponent("draft")
+         let target = try await fixture("qwen2", seed: 13, directory: targetDirectory)
+         let draft = try await fixture("qwen2", seed: 31, layers: 1, directory: draftDirectory)
+-        let configuration = PromptCacheDisk.Execution(standardDraft: (draftDirectory, 3))
+-        func store(_ folder: String, execution: PromptCacheDisk.Execution) throws -> PromptCache {
+-            PromptCache(disk: try PromptCacheDisk(
++        let configuration = PromptCacheDisk.Execution(
++            standardDraft: (draftDirectory, 3), attentionFormat: attentionFormat)
++        func disk(_ folder: String, execution: PromptCacheDisk.Execution) throws -> PromptCacheDisk {
++            try PromptCacheDisk(
+                 model: targetDirectory, contextSize: nil, budget: 8 * 1_048_576,
+-                execution: execution, root: root.appendingPathComponent(folder)))
++                execution: execution, root: root.appendingPathComponent(folder))
++        }
++        func store(_ folder: String, execution: PromptCacheDisk.Execution) throws -> PromptCache {
++            PromptCache(disk: try disk(folder, execution: execution))
+         }
+         let prompt = [7, 3, 2, 6, 5]
+-        let settings = GenerateParameters(
++        let nativeSettings = GenerateParameters(
+             maxTokens: 11, temperature: 0.8, topP: 0.95, topK: 5, prefill: .init(stepSize: 2), seed: 97)
++        let settings = {
++            var parameters = nativeSettings
++            parameters.attentionFormat = attentionFormat
++            return parameters
++        }()
+         let draftRef = await draft.extractDraftModel()
+         func run(
+-            _ cache: PromptCache, _ model: ModelContainer, _ draft: DraftModelRef, _ tokens: [Int]
++            _ cache: PromptCache, _ model: ModelContainer, _ draft: DraftModelRef, _ tokens: [Int],
++            parameters: GenerateParameters? = nil
+         ) async throws -> ([Int], SpeculativeDecodingTelemetry, PromptReuse) {
+             let scope = await cache.scope(for: nil)
+             let prefill = PrefillState()
++            let parameters = parameters ?? settings
+             return try await model.perform { context in
+-                let targetCache = try context.model.newCache(parameters: settings)
++                let targetCache = try context.model.newCache(parameters: parameters)
+                 let prepared = try await StandardDraftPrompt.prepare(
+                     input: LMInput(tokens: MLXArray(tokens)), tokens: tokens,
+                     target: context.model, targetCache: targetCache, draft: draft.model,
+-                    parameters: settings, draftTokens: 3, store: cache, scope: scope, prefill: prefill)
++                    parameters: parameters, draftTokens: 3, store: cache, scope: scope, prefill: prefill)
+                 var iterator = try XCTUnwrap(prepared)
+                 var generated = [Int]()
+                 while let token = iterator.next() { generated.append(token) }
+@@ -490,7 +509,8 @@ final class SpeculativeBatcherTests: XCTestCase {
+             let warmup = try await run(first, target, draftRef, [7, 3, 9, 4, 5, 1])
+             XCTAssertEqual(warmup.2.cachedTokens, 0)
+         }
+-        let reopened = try store("warm", execution: configuration)
++        let reopenedDisk = try disk("warm", execution: configuration)
++        let reopened = PromptCache(disk: reopenedDisk)
+         let cold = try store("cold", execution: configuration)
+         let freshTarget = try await fixture("qwen2", seed: 13)
+         let freshDraft = try await fixture("qwen2", seed: 31, layers: 1)
+@@ -507,7 +527,21 @@ final class SpeculativeBatcherTests: XCTestCase {
+         let report = try await reopened.report()
+         XCTAssertEqual(report.entries, 0)
+
+-        let differentWidth = PromptCacheDisk.Execution(standardDraft: (draftDirectory, 4))
++        if attentionFormat == .bf16 {
++            let files = try FileManager.default.contentsOfDirectory(
++                at: reopenedDisk.directory, includingPropertiesForKeys: nil)
++            XCTAssertEqual(files.count, 1)
++            let tensors = try MLX.loadArrays(url: XCTUnwrap(files.first))
++            // The target has two layers and the draft has one. Each layer saves both projections.
++            XCTAssertEqual(tensors.count, 6)
++            XCTAssertTrue(tensors.values.allSatisfy { $0.dtype == .bfloat16 && $0.shape == [1, 1, 2, 16] })
++            let native = try store("warm", execution: .init(standardDraft: (draftDirectory, 3)))
++            let formatMiss = try await run(native, target, draftRef, prompt, parameters: nativeSettings)
++            XCTAssertEqual(formatMiss.2.cachedTokens, 0)
++        }
++
++        let differentWidth = PromptCacheDisk.Execution(
++            standardDraft: (draftDirectory, 4), attentionFormat: attentionFormat)
+         let changedExecution = try store("warm", execution: differentWidth)
+         let widthMiss = try await run(changedExecution, target, draftRef, prompt)
+         XCTAssertEqual(widthMiss.2.cachedTokens, 0)
