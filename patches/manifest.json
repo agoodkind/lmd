@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "7b087a7ef2fb9def87a78de235eeed4a40770ff4",
+        "expected_tree": "a5f9a3c0b23a277b70050cb103bcda2fe2a194dc",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "641dc21e5f67936505c375e64739c93819a292a0",
+      "expected_tree": "9c2a8d3e5846762999868ecee17a533b8e68fd26",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -645,6 +645,11 @@
           "path": "mlx-swift-lm/0114-inkling-image-prompt.patch",
           "sha256": "748109adfbe94e0cdecd54addd8dbd567d6b31853f241a7ecc37cbfb25842dbb",
           "expected_tree": "641dc21e5f67936505c375e64739c93819a292a0"
+        },
+        {
+          "path": "mlx-swift-lm/0115-inkling-waveform-dmel-prompt.patch",
+          "sha256": "275340e3faee2c9e31d2990584ae0e8c01106ec0f13161be6f6fd7c0e9027f04",
+          "expected_tree": "9c2a8d3e5846762999868ecee17a533b8e68fd26"
         }
       ],
       "profiles": []
