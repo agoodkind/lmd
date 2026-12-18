@@ -33,6 +33,7 @@ extension ChatMemoryEstimate {
       let slidingWindowSize: Int64
       let sconvKernelSize: Int64
       let denseIntermediateSize: Int64
+      let nSharedExperts: Int64?
     }
 
     struct Vision: Decodable {
@@ -53,26 +54,26 @@ extension ChatMemoryEstimate {
     let quantization: JSONValue?
     let quantizationConfig: JSONValue?
 
-    func validate() throws {
+    func validate(packed: Bool) throws {
       let text = textConfig
       let vision = visionConfig
       guard InklingModelAdmission.modelTypes.contains(modelType),
         architectures == ["InklingForConditionalGeneration"],
-        quantization == nil, quantizationConfig == nil
+        quantization == nil, packed || quantizationConfig == nil
       else {
         throw EstimationError.invalid(
-          "Use a raw floating-point first-generation Inkling checkpoint.")
+          "Use a supported first-generation Inkling checkpoint.")
       }
       guard text.numHiddenLayers > 0, text.layerTypes.count == text.numHiddenLayers,
         text.layerTypes.allSatisfy({ $0 == "full_attention" || $0 == "hybrid_sliding" }),
         text.mlpLayerTypes.count == text.numHiddenLayers,
-        text.mlpLayerTypes.allSatisfy({ $0 == "dense" }),
+        packed || text.mlpLayerTypes.allSatisfy({ $0 == "dense" }),
         text.hiddenSize > 0, text.vocabSize > 0, text.maxPositionEmbeddings > 0,
         text.sconvKernelSize > 0, text.denseIntermediateSize > 0,
         text.relExtent > 0, text.slidingWindowSize > 0,
         vision.patchSize > 0, vision.temporalPatchSize > 0, vision.numChannels > 0,
         audioConfig.nMelBins > 0
-      else { throw EstimationError.invalid("Check the dense Inkling checkpoint dimensions.") }
+      else { throw EstimationError.invalid("Check the Inkling checkpoint dimensions.") }
       for (heads, keys, width) in [
         (text.numAttentionHeads, text.numKeyValueHeads, text.headDim),
         (text.swaNumAttentionHeads, text.swaNumKeyValueHeads, text.swaHeadDim),
@@ -100,7 +101,7 @@ extension ChatMemoryEstimate {
       }
     }
 
-    func workspace(tokens: Int64, chunk: Int64) throws -> Int64 {
+    func workspace(tokens: Int64, chunk: Int64, expertWidth: Int64) throws -> Int64 {
       let text = textConfig
       let bytes = Limits.floatBytes
       let heads = max(text.numAttentionHeads, text.swaNumAttentionHeads)
@@ -108,8 +109,8 @@ extension ChatMemoryEstimate {
       let temporaryBuffers: Int64 = 4
       let attention = try product(
         chunk, heads, sum(extent, product(tokens, temporaryBuffers)), bytes)
-      let hidden = try product(
-        chunk, max(text.hiddenSize, text.denseIntermediateSize), temporaryBuffers, bytes)
+      let width = max(text.hiddenSize, text.denseIntermediateSize, expertWidth)
+      let hidden = try product(chunk, width, temporaryBuffers, bytes)
       let logits = try product(chunk, text.vocabSize, bytes)
       return try sum(attention, hidden, logits)
     }
@@ -127,10 +128,8 @@ extension ChatMemoryEstimate {
   static func estimateInkling(model: ModelDescriptor, config: ModelLoadConfig, metadata: Data)
     throws -> Self
   {
-    let decoder = JSONDecoder()
-    decoder.keyDecodingStrategy = .convertFromSnakeCase
-    let profile = try decoder.decode(InklingMetadata.self, from: metadata)
-    try profile.validate()
+    let directory = URL(fileURLWithPath: model.path, isDirectory: true)
+    let (profile, packedExpertWidth) = try inklingMemoryGeometry(metadata, in: directory)
     let options = config.chat
     guard (options?.parallel ?? 1) == 1, options?.preemption != true, options?.cluster == nil,
       options?.speculation == nil, options?.draftModel == nil, options?.adapter == nil,
@@ -150,16 +149,19 @@ extension ChatMemoryEstimate {
     guard (1...maximum).contains(length), step > 0 else {
       throw EstimationError.invalid("Check the Inkling context and prefill size.")
     }
-    let directory = URL(fileURLWithPath: model.path, isDirectory: true)
-    let sizes = try inklingWeightSizes(in: directory)
+    let sizes = try inklingWeightSizes(in: directory, packed: packedExpertWidth != nil)
     let weights = try sizes.reduce(0) { try sum($0, $1) }
     let padding = try allocatorPadding(sizes, pageSize: Int64(getpagesize()))
     let tokens = Int64(length)
     let cache = try profile.cacheBytes(tokens: tokens)
     let prefill = try sum(
-      profile.workspace(tokens: tokens, chunk: Int64(min(length, step))),
+      profile.workspace(
+        tokens: tokens,
+        chunk: Int64(min(length, step)),
+        expertWidth: packedExpertWidth ?? 0),
       profile.mediaBytes(tokens: tokens))
-    let decode = try profile.workspace(tokens: tokens, chunk: 1)
+    let decode = try profile.workspace(
+      tokens: tokens, chunk: 1, expertWidth: packedExpertWidth ?? 0)
     let resident = try sum(weights, padding)
     let total = try sum(resident, max(resident, sum(cache, max(prefill, decode))))
     log.debug("inkling.memory_estimated bytes=\(total, privacy: .public)")
@@ -182,10 +184,34 @@ extension ChatMemoryEstimate {
       isLowerBound: true)
   }
 
-  private static func inklingWeightSizes(in directory: URL) throws -> [Int64] {
+  private static func inklingMemoryGeometry(_ metadata: Data, in directory: URL)
+    throws -> (InklingMetadata, Int64?)
+  {
+    let processor = try Data(contentsOf: directory.appendingPathComponent("processor_config.json"))
+    let admitted = try InklingModelAdmission.mediaProfile(
+      configuration: metadata,
+      processor: processor,
+      directory: directory)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let profile = try decoder.decode(InklingMetadata.self, from: admitted.configuration)
+    try profile.validate(packed: admitted.packedExperts != nil)
+    guard let packed = admitted.packedExperts else { return (profile, nil) }
+    guard let shared = profile.textConfig.nSharedExperts, shared > 0 else {
+      throw EstimationError.invalid("Check the Inkling shared expert count.")
+    }
+    let selected = try sum(Int64(packed.expertsPerToken), shared)
+    let width = try product(selected, Int64(packed.intermediateSize))
+    return (profile, width)
+  }
+
+  private static func inklingWeightSizes(in directory: URL, packed: Bool) throws -> [Int64] {
     let tensors = try safetensorSizes(in: directory) { name, dtype, _, _ in
-      guard let dtype, ["F32", "F16", "BF16"].contains(dtype) else {
-        throw EstimationError.invalid("Use floating-point Inkling weights for \(name).")
+      guard let dtype,
+        ["F32", "F16", "BF16"].contains(dtype)
+          || (packed && inklingPackedTensor(name, dtype: dtype))
+      else {
+        throw EstimationError.invalid("Check the Inkling tensor precision for \(name).")
       }
     }
     guard tensors.keys.contains("model.llm.embed.weight"),
@@ -193,5 +219,14 @@ extension ChatMemoryEstimate {
       tensors.keys.contains("model.audio.encoder.weight")
     else { throw EstimationError.invalid("Supply the Inkling text, image and audio weights.") }
     return Array(tensors.values)
+  }
+
+  private static func inklingPackedTensor(_ name: String, dtype: String) -> Bool {
+    ["w13_weight", "w2_weight"].contains { weight in
+      let tensor = ".mlp.experts." + weight
+      return (dtype == "U8" && name.hasSuffix(tensor))
+        || (dtype == "F8_E4M3" && name.hasSuffix(tensor + ".scale"))
+        || (["I32", "I64"].contains(dtype) && name.hasSuffix(tensor + ".original_shape"))
+    }
   }
 }

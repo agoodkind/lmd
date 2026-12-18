@@ -250,6 +250,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Ornith 122B | **WIP** |
 | Flint text generation with global and sliding attention | **WIP** |
 | First-generation Inkling text, image and audio chat with dense floating-point checkpoints | **WIP** |
+| First-generation Inkling ModelOpt NVFP4 expert checkpoints | **WIP** |
 | Inkling 2 mixed-precision and fused checkpoint loading | **WIP** |
 | Image capability detection for Inkling 2 and Inkling 2 Loop | **WIP** |
 | Vision capability detection for Qwen3.5, Ornith and Prism checkpoints | **WIP** |

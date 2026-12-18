@@ -78,7 +78,10 @@ extension ModelCatalog {
         family: family, model: encodeModel(), modelDir: modelDir, fileManager: fileManager)
     } catch {
       log.debug("catalog.invalid_image_metadata path=\(modelDir, privacy: .public)")
-      return ModelCapabilities(text: family != "unlimited_ocr")
+      let supportsText =
+        family != "unlimited_ocr"
+        && !InklingModelAdmission.modelTypes.contains(family)
+      return ModelCapabilities(text: supportsText)
     }
   }
 
@@ -196,10 +199,12 @@ extension ModelCatalog {
   ) throws -> ModelCapabilities {
     let processor = try Data(contentsOf: directory.appendingPathComponent("processor_config.json"))
     let profile = try InklingModelAdmission.mediaProfile(
-      configuration: model, processor: processor)
+      configuration: model,
+      processor: processor,
+      directory: directory)
     guard
       try imageMarkersMatch(profile.markers, directory: directory, files: files, requireAll: true)
-    else { return .textOnly }
+    else { return ModelCapabilities(text: false) }
     return ModelCapabilities(vision: true, audio: true)
   }
 

@@ -148,6 +148,8 @@ final class SafetensorMemoryTests: XCTestCase {
   func testInklingAdmissionChargesBothAttentionGeometriesAndFourConvolutions() throws {
     let path = try directory()
     let model = ModelDescriptor(id: "inkling", displayName: "Inkling", path: path.path)
+    let processor = path.appendingPathComponent("processor_config.json")
+    try Data(inklingProcessorMetadata.utf8).write(to: processor)
     try write(
       """
       {"model.llm.embed.weight":{"dtype":"F32","data_offsets":[0,4]},
@@ -174,23 +176,19 @@ final class SafetensorMemoryTests: XCTestCase {
     expect(try estimate(self.packedInklingMetadata)).to(throwError())
   }
 
-  func testInklingCatalogRequiresBothMediaTokensAndUnquantizedConfiguration() throws {
+  func testInklingCatalogRequiresBothMediaTokensAndSupportedLayout() throws {
     let path = try directory()
     let config = path.appendingPathComponent("config.json")
     try Data(inklingMetadata.utf8).write(to: config)
-    let processor = """
-      {"processor_class":"InklingProcessor","image_token":"<image>","audio_token":"<audio>",
-       "image_processor":{"image_mean":[0.25,0.5,0.75],"image_std":[0.25,0.25,0.5]},
-       "feature_extractor":{"feature_size":3,"sampling_rate":16000}}
-      """
-    try Data(processor.utf8).write(to: path.appendingPathComponent("processor_config.json"))
+    let processor = path.appendingPathComponent("processor_config.json")
+    try Data(inklingProcessorMetadata.utf8).write(to: processor)
     let tokenizer = path.appendingPathComponent("tokenizer.json")
     func capabilities() -> ModelCapabilities {
       ModelCatalog.inferModelCapabilities(modelDir: path.path, kind: .chat, fileManager: .default)
     }
     try Data(#"{"added_tokens":[{"id":8,"content":"<image>","special":true}]}"#.utf8)
       .write(to: tokenizer)
-    expect(capabilities()) == .textOnly
+    expect(capabilities()) == ModelCapabilities(text: false)
     try Data(
       """
       {"added_tokens":[{"id":8,"content":"<image>","special":true},
@@ -199,7 +197,7 @@ final class SafetensorMemoryTests: XCTestCase {
     ).write(to: tokenizer)
     expect(capabilities()) == ModelCapabilities(vision: true, audio: true)
     try Data(packedInklingMetadata.utf8).write(to: config)
-    expect(capabilities()) == .textOnly
+    expect(capabilities()) == ModelCapabilities(text: false)
   }
 
   private let inklingMetadata = """
@@ -214,6 +212,12 @@ final class SafetensorMemoryTests: XCTestCase {
      "logits_mup_width_multiplier":1.25},
      "vision_config":{"patch_size":2,"temporal_patch_size":2,"num_channels":3,"n_layers":2},
      "audio_config":{"n_mel_bins":3,"mel_vocab_size":16}}
+    """
+
+  private let inklingProcessorMetadata = """
+    {"processor_class":"InklingProcessor","image_token":"<image>","audio_token":"<audio>",
+     "image_processor":{"image_mean":[0.25,0.5,0.75],"image_std":[0.25,0.25,0.5]},
+     "feature_extractor":{"feature_size":3,"sampling_rate":16000}}
     """
 
   private var packedInklingMetadata: String {
