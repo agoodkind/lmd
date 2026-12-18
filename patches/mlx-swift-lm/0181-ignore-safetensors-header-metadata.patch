@@ -1,0 +1,25 @@
+diff --git a/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift b/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift
+index 2725f65..e7c3c0f 100644
+--- a/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift
++++ b/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift
+@@ -280,6 +280,20 @@ public struct DeepseekV41VisionAdmission: Sendable {
+             case offsets = "data_offsets"
+         }
+
++        init(from decoder: any Decoder) throws {
++            // The writer emits null when the checkpoint lacks optional metadata.
++            if decoder.codingPath.last?.stringValue == "__metadata__" {
++                dtype = nil
++                shape = nil
++                offsets = nil
++                return
++            }
++            let fields = try decoder.container(keyedBy: CodingKeys.self)
++            dtype = try fields.decodeIfPresent(String.self, forKey: .dtype)
++            shape = try fields.decodeIfPresent([Int].self, forKey: .shape)
++            offsets = try fields.decodeIfPresent([UInt64].self, forKey: .offsets)
++        }
++
+         func validRange(in payload: UInt64) -> Bool {
+             guard let offsets, offsets.count == 2 else { return false }
+             return offsets[0] < offsets[1] && offsets[1] <= payload
