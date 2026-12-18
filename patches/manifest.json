@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "4040bd07088da083825b9b5ec70856bbb8399dfb",
+        "expected_tree": "d3bd9d6bccafd2f0c034e14aa93c140639feafc2",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "956663298edd94865090f2a7d7f241448a4479d5",
+      "expected_tree": "a826ea0381f1a75269329a8d6f097658eee193f5",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1150,6 +1150,11 @@
           "path": "SwiftLM/0102-coreml-query-tiles.patch",
           "sha256": "c95ba3daa03bb80294f223958c3f6568f788ce409e882f1aa97b2a1fde2cdfc7",
           "expected_tree": "956663298edd94865090f2a7d7f241448a4479d5"
+        },
+        {
+          "path": "SwiftLM/0103-coreml-single-tile-attention.patch",
+          "sha256": "8b65bbaa4caa67c99a0246e1666cff48cc551c0e1414bc25210d88740a106a85",
+          "expected_tree": "a826ea0381f1a75269329a8d6f097658eee193f5"
         }
       ],
       "profiles": []

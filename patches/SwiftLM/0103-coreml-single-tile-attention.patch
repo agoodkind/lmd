@@ -1,0 +1,113 @@
+diff --git a/Sources/SwiftLM/CoreMLPrefillExporter.swift b/Sources/SwiftLM/CoreMLPrefillExporter.swift
+index 623d9a2778886016bb67e14aeb32b0c1e6924c81..f51c041ca6a18133829afc99687589b69c78b495 100644
+--- a/Sources/SwiftLM/CoreMLPrefillExporter.swift
++++ b/Sources/SwiftLM/CoreMLPrefillExporter.swift
+@@ -239,7 +239,33 @@ struct PrefillNetwork {
+         return reshape(repeated, [1, config.numAttentionHeads, length, config.width])
+     }
+
+-    func attention(_ q: Tensor, _ k: Tensor, _ v: Tensor, positions: Tensor) -> Tensor {
++    private func attentionProduct(_ x: Tensor, _ y: Tensor, transpose: Bool, shape: [Int]) -> Tensor {
++        graph.op("matmul", ["x": x, "y": y,
++                            "transpose_x": graph.boolean(false), "transpose_y": graph.boolean(transpose)],
++                 shape, kind: .float)
++    }
++
++    private func causalMask(keys: Tensor, rows: Tensor, count: Int) -> Tensor {
++        graph.op("less_equal", ["x": keys, "y": rows], [1, 1, count, length], kind: .bool)
++    }
++
++    private func singleTileAttention(_ q: Tensor, _ k: Tensor, _ v: Tensor, mask: Tensor) -> Tensor {
++        let heads = config.numAttentionHeads
++        let scores = [1, heads, length, length]
++        let queries = graph.cast(q, to: .float)
++        let keys = graph.cast(repeatHeads(k), to: .float)
++        let raw = attentionProduct(queries, keys, transpose: true, shape: scores)
++        let scale = graph.scalar(1 / sqrt(Float(config.width)), kind: .float)
++        let scaled = graph.op("mul", ["x": raw, "y": scale], scores, kind: .float)
++        let masked = graph.op("select", ["cond": mask, "a": scaled,
++                                         "b": graph.scalar(-.infinity, kind: .float)], scores, kind: .float)
++        let probabilities = graph.op("softmax", ["x": masked, "axis": graph.number(3)], scores, kind: .float)
++        let values = graph.cast(repeatHeads(v), to: .float)
++        let context = attentionProduct(probabilities, values, transpose: false, shape: q.shape)
++        return reshape(transpose(graph.cast(context, to: .half)), [1, length, heads * config.width])
++    }
++
++    private func tiledAttention(_ q: Tensor, _ k: Tensor, _ v: Tensor, positions: Tensor) -> Tensor {
+         let heads = config.numAttentionHeads
+         let keys = graph.cast(repeatHeads(k), to: .float)
+         let values = graph.cast(repeatHeads(v), to: .float)
+@@ -248,36 +274,31 @@ struct PrefillNetwork {
+         let maskedScore = graph.scalar(-.infinity, kind: .float)
+         // Keep both matrix products and the masked softmax in FP32. A half-precision
+         // value product corrupted the context on Apple silicon with 64-token prompts.
+-        func multiply(_ x: Tensor, _ y: Tensor, transpose: Bool, shape: [Int]) -> Tensor {
+-            graph.op("matmul", ["x": x, "y": y,
+-                                "transpose_x": graph.boolean(false), "transpose_y": graph.boolean(transpose)],
+-                     shape, kind: .float)
+-        }
+         let queryRows = CoreMLPrefillExporter.attentionQueryRows
+         let tiles = stride(from: 0, to: length, by: queryRows).map { start in
+             let count = min(queryRows, length - start)
+             let indices = graph.vector(Array(start..<(start + count)))
+             let shape = [1, heads, count, config.width]
+-            let queries = count == length ? q : graph.op(
++            let queries = graph.op(
+                 "gather", ["x": q, "indices": indices, "axis": graph.number(2),
+                            "batch_dims": graph.number(0)], shape)
+-            let rows = count == length ? positions : graph.op(
++            let rows = graph.op(
+                 "gather", ["x": positions, "indices": indices, "axis": graph.number(1),
+                            "batch_dims": graph.number(0)], [1, count], kind: .int)
+             let queryPositions = reshape(rows, [1, 1, count, 1])
+-            let mask = graph.op("less_equal", ["x": keyPositions, "y": queryPositions],
+-                                [1, 1, count, length], kind: .bool)
++            let mask = causalMask(keys: keyPositions, rows: queryPositions, count: count)
+             let scores = [1, heads, count, length]
+-            let raw = multiply(graph.cast(queries, to: .float), keys, transpose: true, shape: scores)
++            let raw = attentionProduct(graph.cast(queries, to: .float), keys,
++                                       transpose: true, shape: scores)
+             let scaled = graph.op("mul", ["x": raw, "y": scale], scores, kind: .float)
+             let masked = graph.op("select", ["cond": mask, "a": scaled, "b": maskedScore],
+                                   scores, kind: .float)
+             let probabilities = graph.op("softmax", ["x": masked, "axis": graph.number(3)],
+                                          scores, kind: .float)
+-            let context = multiply(probabilities, values, transpose: false, shape: shape)
++            let context = attentionProduct(probabilities, values, transpose: false, shape: shape)
+             return graph.cast(context, to: .half)
+         }
+-        let context = tiles.count == 1 ? tiles[0] : graph.join(tiles, axis: 2, shape: q.shape)
++        let context = graph.join(tiles, axis: 2, shape: q.shape)
+         return reshape(transpose(context), [1, length, heads * config.width])
+     }
+
+@@ -288,6 +309,15 @@ struct PrefillNetwork {
+         var hidden = lookup(table, ids)
+         let cosine = try angles(positions, cos)
+         let sine = try angles(positions, sin)
++        // Keep the verified Core ML graph and shared mask for a prefix that fits one tile.
++        let mask: Tensor?
++        if length <= CoreMLPrefillExporter.attentionQueryRows {
++            let queryPositions = reshape(positions, [1, 1, length, 1])
++            let keyPositions = reshape(positions, [1, 1, 1, length])
++            mask = causalMask(keys: keyPositions, rows: queryPositions, count: length)
++        } else {
++            mask = nil
++        }
+
+         for index in 0..<config.numHiddenLayers {
+             let layer = "model.layers.\(index)"
+@@ -308,7 +338,12 @@ struct PrefillNetwork {
+             // MLX computes the suffix logits. The last layer only needs to populate its cache.
+             if index == config.numHiddenLayers - 1 { break }
+             let q = try rotate(project("q", heads: config.numAttentionHeads), cosine, sine)
+-            let context = attention(q, k, v, positions: positions)
++            let context: Tensor
++            if let mask {
++                context = singleTileAttention(q, k, v, mask: mask)
++            } else {
++                context = tiledAttention(q, k, v, positions: positions)
++            }
+             let output = try linear(context, prefix + "o_proj", config.hiddenSize, bias: config.attentionBias == true)
+             let residual = graph.op("add", ["x": hidden, "y": output], hidden.shape)
+             let post = try norm(residual, layer + ".post_attention_layernorm")
