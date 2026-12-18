@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "4f452b8edd9c975dbffb0daf7adf92edcffba633",
+        "expected_tree": "fe058745cf03ac1cf0feacc5f88678a56529e9bc",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "28efa58ed8db42343cc2e0896760ea8153592747",
+      "expected_tree": "90abddd3b475a8922380d59502e1043d09cfd9e1",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1060,6 +1060,11 @@
           "path": "mlx-swift-lm/0197-kimi-affine-checkpoint-factory.patch",
           "sha256": "1356f31ca36f3851d57c41bc1f2cd9921a754d9017cac62d926673973c29ad1e",
           "expected_tree": "28efa58ed8db42343cc2e0896760ea8153592747"
+        },
+        {
+          "path": "mlx-swift-lm/0198-fix-inkling-audio-offsets.patch",
+          "sha256": "bd57da09a64f0087249020c3632dee70bc418c8b3c55516416ec3142d3fdbca7",
+          "expected_tree": "90abddd3b475a8922380d59502e1043d09cfd9e1"
         }
       ],
       "profiles": []
