@@ -29,6 +29,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
 
   public enum PrefillBackend: String, Codable, Sendable {
     case coreML = "coreml"
+    case coreMLSplit = "coreml_split"
     case specPrefill = "specprefill"
     case mlx
   }
@@ -278,14 +279,18 @@ extension ChatLoadOptions {
   }
 
   public var supportsExpertStreaming: Bool {
-    (parallel ?? 1) == 1 && !preemption && !turboKV && prefillBackend != .coreML
+    (parallel ?? 1) == 1 && !preemption && !turboKV && !usesCoreMLPrefill
       && speculation == nil && draftModel == nil
   }
 
+  public var usesCoreMLPrefill: Bool {
+    prefillBackend == .coreML || prefillBackend == .coreMLSplit
+  }
+
   public func coreMLBundle(for modelPath: String) -> URL? {
-    guard prefillBackend == .coreML else { return nil }
+    guard usesCoreMLPrefill else { return nil }
     return URL(fileURLWithPath: modelPath, isDirectory: true).appendingPathComponent(
-      "prefill.mlmodelc")
+      prefillBackend == .coreMLSplit ? "prefill.swiftlmsplit" : "prefill.mlmodelc")
   }
 
   public var prefillDisplayName: String? {

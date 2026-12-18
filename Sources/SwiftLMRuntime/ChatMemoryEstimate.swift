@@ -117,6 +117,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       kvBits: kvBits,
       gguf: gguf,
       vision: vision,
+      checkpointBytes: modelBytes,
       float32Weights: float32Weights)
     let target = selection.model
     let bits = try target.cacheBits(
@@ -136,7 +137,6 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       bounded: contextLength != nil)
     let costs = try selection.costs(
       tokens: tokens, step: Int64(step), bits: bits, draft: draft, promptCaching: promptCaching)
-    let uncertainDraft = incompleteDraft(draft, options: options, bytes: draftBytes)
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
     // Text completions can save prompt state even when chat uses a draft.
@@ -163,7 +163,8 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       parallel: Int(slots),
       contextLength: length,
       kvBits: bits,
-      isLowerBound: length == nil || target.unknownPrecision || uncertainDraft)
+      isLowerBound: length == nil || target.unknownPrecision
+        || incompleteDraft(draft, options: options, bytes: draftBytes))
   }
 
 }
@@ -217,25 +218,6 @@ extension ChatMemoryEstimate {
     var inklingConfiguration: Inkling2DraftProfile?
 
     struct Rope: Decodable { let partialRotaryFactor: Float? }
-
-    func precision(requested: Int?, bounded: Bool, dflash: Bool, gguf: GGUFWorkspace?) throws -> Int
-    {
-      if dflash, !isQwen4, !isSerialDFlashTarget {
-        throw EstimationError.unsupported("Select a compatible Qwen, Flint or Inkling target.")
-      }
-      let native = try Int(elementBytes(gguf: gguf) * Limits.bitsPerByte)
-      guard let requested, requested != native else { return native }
-      guard Limits.affineBits.contains(requested) else {
-        throw EstimationError.unsupported("Use 4 or 8 bits for affine KV compression.")
-      }
-      if dflash { return native }
-      guard !hasIndexer else {
-        throw EstimationError.unsupported("Qwen4 requires uncompressed indexer history.")
-      }
-      // SwiftLM applies affine compression only to simple caches, never rotating caches.
-      if bounded { return native }
-      return requested
-    }
 
     // KVCacheSimple grows in 256-row steps. RotatingKVCache stops at the requested window.
     func costs(

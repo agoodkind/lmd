@@ -199,7 +199,7 @@ extension ModelLoadRequest {
   {
     if options.turboKV == true {
       guard options.speculation == nil, options.draftModel == nil, contextLength == nil,
-        options.prefillBackend != .coreML, !target.capabilities.vision || options.languageOnly
+        !options.usesCoreMLPrefill, !target.capabilities.vision || options.languageOnly
       else {
         throw BrokerError(
           kind: .invalidRequest,

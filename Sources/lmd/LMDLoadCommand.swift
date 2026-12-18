@@ -118,11 +118,15 @@ struct LMDLoadCommand: ParsableCommand {
   @Flag(name: .customLong("coreml-prefill"), help: "Use the model's prefill.mlmodelc bundle.")
   var coreMLPrefill = false
 
+  @Flag(name: .customLong("coreml-split-prefill"), help: "Use the split Core ML prefill bundle.")
+  var coreMLSplitPrefill = false
+
   @Flag(name: .customLong("spec-prefill"), help: "Use --draft-model to select long prompt chunks.")
   var specPrefill = false
 
   private var prefillBackend: ChatLoadOptions.PrefillBackend? {
     if specPrefill { return .specPrefill }
+    if coreMLSplitPrefill { return .coreMLSplit }
     return coreMLPrefill ? .coreML : nil
   }
 
@@ -194,8 +198,8 @@ struct LMDLoadCommand: ParsableCommand {
   }
 
   func validate() throws {
-    if specPrefill, coreMLPrefill {
-      throw ValidationError("Choose either --spec-prefill or --coreml-prefill.")
+    if [specPrefill, coreMLPrefill, coreMLSplitPrefill].count(where: { $0 }) > 1 {
+      throw ValidationError("Choose one prefill backend.")
     }
     if specPrefill, draftModel == nil {
       throw ValidationError("Select a local scoring model with --draft-model.")

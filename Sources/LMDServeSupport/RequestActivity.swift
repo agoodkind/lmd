@@ -249,7 +249,7 @@ public final class RequestActivity: Sendable {
         // Flint limits generation without turning full attention into a rotating cache.
         guard contextLength == nil || modelType == "flint",
           options?.activeKVDiskMB == nil, options?.kvFormat == nil,
-          options?.prefillBackend != .coreML, options?.prefillBackend != .specPrefill,
+          options?.usesCoreMLPrefill != true, options?.prefillBackend != .specPrefill,
           options?.usesDFlash != true
         else { return nil }
         mode = "affine\(affine.rawValue)"

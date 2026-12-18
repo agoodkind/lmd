@@ -358,6 +358,13 @@ extension BrokerProtocolTests {
     expect(config.chat?.swiftLMArguments(for: target.path)) == [
       "--coreml-prefill", "/local/test/prefill.mlmodelc",
     ]
+    let splitBody = #"{"model":"tiny","chat":{"prefill_backend":"coreml_split"}}"#
+    let split = try JSONDecoder().decode(ModelLoadRequest.self, from: Data(splitBody.utf8))
+    let splitConfig = try split.resolvedConfig(
+      for: target, maxParallel: 2, resolve: { _ in nil }, sameTokenizer: { _, _ in false })
+    expect(splitConfig.chat?.swiftLMArguments(for: target.path)) == [
+      "--coreml-prefill", "/local/test/prefill.swiftlmsplit",
+    ]
   }
 
   func testRejectInvalidChatOptionsBeforeLaunch() {

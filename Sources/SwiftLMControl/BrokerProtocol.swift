@@ -235,7 +235,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
 
   private func validatePrefill(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
     if options.preemption,
-      options.prefillBackend == .coreML || options.turboKV || options.speculation == .mtp
+      options.usesCoreMLPrefill || options.turboKV || options.speculation == .mtp
     {
       throw BrokerError(
         kind: .invalidRequest,
@@ -251,7 +251,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
         !target.capabilities.vision || options.languageOnly
       else { throw BrokerError(kind: .invalidRequest, message: "Check the SpecPrefill models.") }
     }
-    if options.prefillBackend == .coreML {
+    if options.usesCoreMLPrefill {
       guard options.speculation == nil, options.draftModel == nil, (options.parallel ?? 1) == 1,
         contextLength == nil, !target.capabilities.vision,
         !target.path.lowercased().hasSuffix(".gguf")
