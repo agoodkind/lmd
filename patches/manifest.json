@@ -639,12 +639,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "92fee850cac398aefa8ff056eb3c7c719565cfbb",
+        "expected_tree": "58a789c0bd05c1b3a532c6303826771ff7cdd37f",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "156ef692cca58cb380e8eb24589299e97dbe427b",
+      "expected_tree": "ca83d8ecc00061d0c16e069236459d4a5453ecd4",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1180,6 +1180,16 @@
           "path": "SwiftLM/0107-test-qwen4-automatic-dflash2-broker.patch",
           "sha256": "0751c9111462fb39c889822dd9dec6ff5d99eb09de0843127dd929aabc1665ba",
           "expected_tree": "156ef692cca58cb380e8eb24589299e97dbe427b"
+        },
+        {
+          "path": "SwiftLM/0108-test-inkling-dflash-http.patch",
+          "sha256": "27e1716797030388d34cf558cdf254290a201dd78af1ac2afde033785a3d391b",
+          "expected_tree": "468ea762261b2a5ec4655ff71a6b9b6dae417216"
+        },
+        {
+          "path": "SwiftLM/0109-test-ornith-sidecar-generation.patch",
+          "sha256": "d7154b525b4b3858319c490a1bb986f26bdf09338ce19ebf31051acc5aa04f30",
+          "expected_tree": "ca83d8ecc00061d0c16e069236459d4a5453ecd4"
         }
       ],
       "profiles": []

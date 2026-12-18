@@ -1,0 +1,117 @@
+diff --git a/tests/SwiftLMTests/InklingDFlashTests.swift b/tests/SwiftLMTests/InklingDFlashTests.swift
+--- a/tests/SwiftLMTests/InklingDFlashTests.swift
++++ b/tests/SwiftLMTests/InklingDFlashTests.swift
+@@ -2,4 +2,6 @@ import ArgumentParser
+ @testable import DFlash
+ import Foundation
++import HTTPTypes
++import Hummingbird
+ import MLX
+ import MLXInferenceCore
+@@ -7,4 +9,5 @@ import MLXLMCommon
+ import MLXNN
+ import MLXVLM
++import NIOCore
+ import XCTest
+
+@@ -47,16 +50,24 @@ final class InklingDFlashTests: XCTestCase {
+     }
+
+-    func testExplicitInklingDraftValidatesVisitsCapVocabAndOptions() async throws {
+-        let adapter = Inkling2DFlashTarget(try model())
++    private func draftCheckpoint() throws -> URL {
+         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+-        let file = directory.appendingPathComponent("config.json")
+-        try Data(draftJSON.utf8).write(to: file)
++        try Data(draftJSON.utf8).write(to: directory.appendingPathComponent("config.json"))
+         let weights = Dictionary(uniqueKeysWithValues: try draft().parameters().flattened())
+         try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
+-        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++        return directory
++    }
++
++    private var tokenizerFixture: URL {
++        URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+             .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
+-        let tokenizer = try await TransformersTokenizerLoader().load(from: fixture)
++    }
++
++    func testExplicitInklingDraftValidatesVisitsCapVocabAndOptions() async throws {
++        let adapter = Inkling2DFlashTarget(try model())
++        let directory = try draftCheckpoint()
++        let file = directory.appendingPathComponent("config.json")
++        let tokenizer = try await TransformersTokenizerLoader().load(from: tokenizerFixture)
+         let args = ["--model", "tiny", "--dflash", "--draft-model", directory.path]
+         let command = try MLXServer.parse(args)
+@@ -89,4 +100,69 @@ final class InklingDFlashTests: XCTestCase {
+     }
+
++    private struct TextPrompt: UserInputProcessor {
++        func prepare(input: UserInput) throws -> LMInput {
++            LMInput(tokens: MLXArray(Array(1...7)))
++        }
++    }
++
++    private struct DraftReply: ResponseBodyWriter {
++        private var data = Data()
++
++        mutating func write(_ buffer: ByteBuffer) async throws {
++            data.append(contentsOf: buffer.readableBytesView)
++        }
++
++        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {
++            struct Reply: Decodable {
++                struct Choice: Decodable { let finish_reason: String }
++                struct Timing: Decodable {
++                    let prompt_n: Int
++                    let predicted_n: Int
++                    let draft_n: Int
++                    let draft_n_accepted: Int
++                }
++                let choices: [Choice]
++                let timings: Timing
++            }
++            let reply = try JSONDecoder().decode(Reply.self, from: data)
++            XCTAssertEqual(reply.choices.map(\.finish_reason), ["length"])
++            XCTAssertEqual(reply.timings.prompt_n, 7)
++            XCTAssertEqual(reply.timings.predicted_n, 12)
++            XCTAssertGreaterThan(reply.timings.draft_n, 0)
++            XCTAssertLessThanOrEqual(reply.timings.draft_n_accepted, reply.timings.draft_n)
++        }
++    }
++
++    func testInklingTextChatRunsTheLoadedDFlash2Draft() async throws {
++        let target = try model()
++        let adapter = Inkling2DFlashTarget(target)
++        let tokenizer = try await TransformersTokenizerLoader().load(from: tokenizerFixture)
++        let directory = try draftCheckpoint()
++        let command = try MLXServer.parse([
++            "--model", "tiny", "--no-vision", "--dflash", "--draft-model", directory.path,
++            "--prefill-size", "5",
++        ])
++        let draft = try command.loadDFlashDraft(target: adapter, tokenizer: tokenizer).model
++        let container = ModelContainer(context: ModelContext(
++            configuration: .init(directory: tokenizerFixture), model: target,
++            processor: TextPrompt(), tokenizer: tokenizer))
++        let config = await command.serverConfig(
++            loadedAsVision: false, mtpDrafter: nil, target: container, modelType: "inkling2_loop")
++        let body = Data(
++            #"{"messages":[{"role":"user","content":"test"}],"temperature":0,"max_tokens":12,"ignore_eos":true}"#.utf8)
++        let request = Request(
++            head: .init(method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
++            body: .init(buffer: ByteBuffer(bytes: body)))
++        let stats = ServerStats()
++        let response = try await handleChatCompletion(
++            request: request, bodyData: body, config: config, container: container,
++            semaphore: AsyncSemaphore(limit: 1), stats: stats, promptCache: PromptCache(),
++            dflashModel: draft, dflashTargetModel: adapter)
++        XCTAssertEqual(response.status, .ok)
++        try await response.body.write(DraftReply())
++        let snapshot = await stats.snapshot()
++        XCTAssertEqual(snapshot.requestsActive, 0)
++    }
++
+     func testSelectorAddsCorrectionBeforeCappingAndPreservesSuppression() throws {
+         // Raw scores 30 and 24 become 30 and 28. Capping first would instead favor token 1.
