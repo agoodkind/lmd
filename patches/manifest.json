@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "b2a052ee6452a2c184d5f2fb0bd753f4cbdb4a2a",
+        "expected_tree": "847be15a5569750eb0eed788ad730e29ea06ab8b",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "1880d5fa3099270f6fc832f368865ee6265ba9e2",
+      "expected_tree": "1ad22bf2fabe2c00990fbece5c69e8795a7d07e1",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1175,6 +1175,46 @@
           "path": "mlx-swift-lm/0220-test-qwen35-expert-cancellation.patch",
           "sha256": "c79436a4068afdeeb446b30e9264ffa312f4fed4cf6b48941d04f2b0f1b26b2d",
           "expected_tree": "1880d5fa3099270f6fc832f368865ee6265ba9e2"
+        },
+        {
+          "path": "mlx-swift-lm/0221-resume-native-mtp-before-turboquant.patch",
+          "sha256": "5f0ac814f155c7e0b227c6e0dc948afab36f152d30483209f7865388aa7faf20",
+          "expected_tree": "16ad50540567011d2d7c7dc44d5894c3a0502e06"
+        },
+        {
+          "path": "mlx-swift-lm/0222-reserve-embedded-mtp-experts.patch",
+          "sha256": "220f33fac5d190f6dcd9d9427e5282c1ea9425de65f63e9a6a43d61ea4639ca4",
+          "expected_tree": "4347738a677f7ed3476b17ac477a16c28aea3399"
+        },
+        {
+          "path": "mlx-swift-lm/0223-enable-qwen3-omni-frame-video.patch",
+          "sha256": "be6e6260a11be45fff44136bc3d26ee4bdc0d42176057218485fb3b3f3755f22",
+          "expected_tree": "a7a983c715f598e127a35f056e32ca9845a03ef3"
+        },
+        {
+          "path": "mlx-swift-lm/0224-account-for-gguf-streamed-mtp.patch",
+          "sha256": "a3c549e47f2bc7af639365d5a6721f75ee63952a9c93d0bc966a4099bae60032",
+          "expected_tree": "735f49c5557784559708cf050c96811ff9f02263"
+        },
+        {
+          "path": "mlx-swift-lm/0225-pack-signed-batch-attention.patch",
+          "sha256": "07b1f96195f936a58003b1da7c54b8a05965e1c5e6b7d1208b56fb17e22ebff5",
+          "expected_tree": "2c7aefa818bf6be542c5b57694fe6cd732117611"
+        },
+        {
+          "path": "mlx-swift-lm/0226-export-gguf-streamed-mtp.patch",
+          "sha256": "f6e5eec504252080f15e818b83d6a9835c402d9f6cdec479ed2493ea9fd7972d",
+          "expected_tree": "3527aaaaa49839e13dcf7c10960b6303fc45a9ad"
+        },
+        {
+          "path": "mlx-swift-lm/0228-resume-stored-mtp-target.patch",
+          "sha256": "9336a035b4a0fefa0bc997810ef0d9b83bc1d0d2a871b9898695ba06143ba838",
+          "expected_tree": "18325aa221fd54e98de19bd07275e8a63a5888e1"
+        },
+        {
+          "path": "mlx-swift-lm/0229-enable-qwen3-next-int8-attention.patch",
+          "sha256": "99b0dd5ada12f18a2c5f8a1675d854e9e1958294de177fd599821371442e7005",
+          "expected_tree": "1ad22bf2fabe2c00990fbece5c69e8795a7d07e1"
         }
       ],
       "profiles": []
@@ -1189,12 +1229,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "c4c6c34fb53096c059bf2e94440e9f52980a26f3",
+        "expected_tree": "b00ab7e1a4f340c647e2055122b2e1eeda9e94aa",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "f0753a479e38384332477593429512a044afad15",
+      "expected_tree": "29b75b984e921290f3002019f931b3093bc30601",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -2070,6 +2110,66 @@
           "path": "SwiftLM/0175-restore-int8-paired-draft-prefix.patch",
           "sha256": "b443ecfe582b12ca984752a23c000cef6e5d0448bd5da2f2201fa1fc6d6fb3cc",
           "expected_tree": "f0753a479e38384332477593429512a044afad15"
+        },
+        {
+          "path": "SwiftLM/0176-combine-native-mtp-with-turboquant.patch",
+          "sha256": "f0235e5f0f93975e1555fcde205df95afc4eab1e1d3cfbcb1fd32a2d5171bacb",
+          "expected_tree": "4d43345bbcddc8150a27c74cd9d24e031ddd5231"
+        },
+        {
+          "path": "SwiftLM/0177-stream-qwen35-mtp-target.patch",
+          "sha256": "dd0c1c30c6e27d2ae2fe85741ea179edb30e3ff575fce2beacf0a3aa32b5ea01",
+          "expected_tree": "b9ef418f9fd248abffebdb1e897320c61c9a48ac"
+        },
+        {
+          "path": "SwiftLM/0179-inspect-gguf-streamed-mtp.patch",
+          "sha256": "959a10433faedfbe895ce976ee201132e86514af52134aa4bcf758cd6ac74d2e",
+          "expected_tree": "1626922460b4129792149d746a5712279e3faabb"
+        },
+        {
+          "path": "SwiftLM/0180-stream-native-mtp-with-turboquant.patch",
+          "sha256": "7ca52a8bcab7586f3bbed358c5a1748b905359623e90b4c1058ac148a1c6493e",
+          "expected_tree": "811cca3ec05573b0539cad4f5ca59a86b5a996bb"
+        },
+        {
+          "path": "SwiftLM/0181-batch-dense-stored-attention.patch",
+          "sha256": "0031c3e3e4be270a498b7a93a3456a153e0fae1e887bce3751041497bdfaa43a",
+          "expected_tree": "c4c7ac21ffb9d790cb166b972ff97be16ba283e3"
+        },
+        {
+          "path": "SwiftLM/0182-stream-qwen4-dflash2-cache-pages.patch",
+          "sha256": "71a8bcbbd8051eba0b023710beec83cdcbf711c825920a8af75a9ae398859779",
+          "expected_tree": "b1bc05d910343a4f49842b3e04c91e75e32ffc97"
+        },
+        {
+          "path": "SwiftLM/0183-store-native-mtp-target-attention.patch",
+          "sha256": "b6cec9fabada88f387f6cb617540f62321bb477da947ccd9569285bb9b689fa2",
+          "expected_tree": "17a363d0685e40a5f135d685bbc5f21a631d1aa9"
+        },
+        {
+          "path": "SwiftLM/0184-test-embedded-turbo-mtp-options.patch",
+          "sha256": "d6632b65d3752a68d66733053f9ef42d13600655227139ba3eb2aab2ae814fcc",
+          "expected_tree": "5cc930cce9104827e34377aa47054b517171a991"
+        },
+        {
+          "path": "SwiftLM/0185-restore-stored-batch-replies.patch",
+          "sha256": "dd91212411923507b3bfd8b666e9aa3e56ee2f66d5f39c5817947ada5c3d6581",
+          "expected_tree": "8526f4c25dcd063484064b7685a66925ab5631d5"
+        },
+        {
+          "path": "SwiftLM/0186-check-embedded-stored-mtp-options.patch",
+          "sha256": "666daac3f01e802e2df5be1459b4cbb4fa44fb944d65f4d865c165eaf1b89c6f",
+          "expected_tree": "ce723cf2785f5cce6efdf3fa8176b6d27443bbb5"
+        },
+        {
+          "path": "SwiftLM/0187-batch-hybrid-int8-attention.patch",
+          "sha256": "0d7834f1616d69c1d281145cce1cd9066165f972743ccb42215e678883da8ed0",
+          "expected_tree": "47e2d2de2b2ee509fc2bfbee29d92a79d900680b"
+        },
+        {
+          "path": "SwiftLM/0188-batch-stored-draft-prefixes.patch",
+          "sha256": "e1a6fbaeadc0f638c25bdccc97600154a36c60b2fdcb9cb63faa8bbefb56182a",
+          "expected_tree": "29b75b984e921290f3002019f931b3093bc30601"
         }
       ],
       "profiles": []

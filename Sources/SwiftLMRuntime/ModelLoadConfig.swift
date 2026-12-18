@@ -81,6 +81,7 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
   public static let `default` = ModelLoadConfig()
 
   public var chatContextLength: Int? {
+    if chat?.speculation == .mtp, chat?.turboKV == true { return contextLength }
     guard
       chat?.preemption == true || chat?.speculation == .mtp || chat?.usesDFlash == true
         || chat?.streamExperts == true

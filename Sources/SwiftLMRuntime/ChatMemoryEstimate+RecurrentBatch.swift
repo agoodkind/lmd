@@ -15,23 +15,32 @@ extension ChatMemoryEstimate {
   static func reserveRecurrentBatch(
     _ costs: inout Costs, model: Model, tokens: Int64, vision: Bool, options: ChatLoadOptions?
   ) throws {
-    guard model.usesQwenGatedDelta, tokens > 0, !vision, let options,
+    guard tokens > 0, !vision, let options,
       (options.parallel ?? 1) > 1 || (options.kvFormat == .bf16 && options.preemption),
       options.speculation == nil, options.draftModel == nil,
       !options.streamExperts, !options.turboKV, options.kvBits == nil,
-      options.kvFormat == nil || options.kvFormat == .bf16,
+      options.kvFormat != .nvfp4,
       options.activeKVDiskMB == nil,
       (options.prefillBackend ?? .mlx) == .mlx
     else { return }
-    let recurrent = try model.recurrentLayers()
-    guard recurrent > 0, recurrent < model.numHiddenLayers else { return }
+    let recurrent: Int64
+    if model.usesQwenGatedDelta {
+      recurrent = try model.recurrentLayers()
+      guard recurrent > 0, recurrent < model.numHiddenLayers else {
+        return
+      }
+    } else {
+      guard ["qwen2", "qwen3"].contains(model.modelType), options.kvFormat != nil,
+        (options.parallel ?? 1) > 1
+      else { return }
+      recurrent = 0
+    }
     // BatchLayer pads each attention row before concatenation. RecurrentBatchLayer
     // keeps the packed input and updated output state until it saves the rows.
     // Both copies use the selected storage precision. The workspace includes the FP32 cast.
     var packing = try product(Limits.pair, costs.cache)
-    if options.kvFormat == .bf16 {
-      // Rows stay in BF16 while the batch pads and joins them. Reserve one
-      // additional FP32 copy for the conversion to the query precision.
+    if options.kvFormat != nil {
+      // The batch expands packed rows before attention.
       let densePair = try product(Limits.pair, model.heads, model.dimension, Limits.floatBytes)
       let expanded = try product(tokens, model.numHiddenLayers - recurrent, densePair)
       packing = try sum(packing, expanded)

@@ -1,0 +1,45 @@
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -189,7 +189,7 @@
+             self.sampler = parameters.sampler()
+             self.progress = parameters.prefill.progress
+             self.prefill = prefill
+-            self.capturesReply = PromptCache.supportsReply(cache)
++            self.capturesReply = PromptCache.supportsReply(cache, allowStored: true)
+             self.cache = cache
+             self.output = output
+             self.handler = TextToolTokenLoopHandler(
+diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+--- a/tests/SwiftLMTests/SpeculativeBatcherTests.swift
++++ b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+@@ -77,6 +77,29 @@
+         return info
+     }
+
++    func testDenseStoredBatchRestoresGeneratedPageForFollowUp() async throws {
++        let target = try await fixture("qwen2", seed: 32)
++        for format in [AttentionCacheFormat.int8, .bf16] {
++            let batcher = ContinuousBatcher(
++                container: target, promptCache: PromptCache(), prefillSize: 8, attentionFormat: format)
++            let slots = AsyncSemaphore(limit: 1)
++            var settings = GenerateParameters(maxTokens: 4, temperature: 0)
++            settings.attentionFormat = format
++            let prompt = Array(repeating: 3, count: ReplyCheckpoint.pageSize - 4)
++            let generated = try await ordinary(target, prompt, settings)
++            let followUp = prompt + generated + [7]
++            for tokens in [prompt, followUp] {
++                await slots.wait()
++                let slot = GenerationSlot(semaphore: slots)
++                defer { slot.release() }
++                let expected = try await ordinary(target, tokens, settings)
++                let stream = try await batcher.generate(tokens: tokens, limit: 4, parameters: settings, slot: slot)
++                try await assertOutput(XCTUnwrap(stream), expected: expected, prompt: tokens)
++                XCTAssertEqual(slot.prefill.reuse.cachedTokens, tokens == prompt ? 0 : ReplyCheckpoint.pageSize)
++            }
++        }
++    }
++
+     func testDenseStoredRowsMatchSerialAfterLateAdmission() async throws {
+         for family in ["qwen2", "qwen3"] {
+             let target = try await fixture(family, seed: 32)

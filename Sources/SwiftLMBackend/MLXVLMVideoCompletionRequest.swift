@@ -277,7 +277,10 @@ public struct MLXVLMVideoMessage: Sendable, Equatable {
   public let content: String
   public let videoURLs: [URL]
 
-  public init(role: Role, content: String, videoURLs: [URL] = []) {
+  public let wavData: [Data]
+
+  public init(role: Role, content: String, videoURLs: [URL] = [], wavData: [Data] = []) {
+    self.wavData = wavData
     self.role = role
     self.content = content
     self.videoURLs = videoURLs
@@ -300,7 +303,7 @@ public struct MLXVLMVideoMessage: Sendable, Equatable {
     case .system:
       return .system(content)
     case .user:
-      return .user(content, videos: videos)
+      return .user(content, videos: videos, audios: wavData.map { .data($0, format: "wav") })
     case .assistant:
       return .assistant(content)
     }

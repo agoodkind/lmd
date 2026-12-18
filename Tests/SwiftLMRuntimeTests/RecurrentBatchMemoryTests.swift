@@ -14,6 +14,26 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class RecurrentBatchMemoryTests: XCTestCase {
+  func testDenseStoredBatchesReserveScalesAndExpandedRows() throws {
+    for format in [ChatLoadOptions.KVFormat.int8, .bf16] {
+      let source = try XCTUnwrap(String(data: ChatMemoryFixtures.dense, encoding: .utf8))
+      let metadata = Data(source.replacingOccurrences(of: "llama", with: "qwen2").utf8)
+      func estimate(_ slots: Int) throws -> ChatMemoryEstimate {
+        try ChatMemoryEstimate.estimate(
+          metadata: metadata,
+          modelBytes: 1_000,
+          contextLength: 256,
+          options: ChatLoadOptions(kvFormat: format, parallel: slots))
+      }
+      let serial = try estimate(1)
+      let batch = try estimate(2)
+      let expanded: Int64 = 256 * 2 * 64 * 4
+      let workspace = 2 * (2 * serial.cacheBytes + expanded)
+      expect(batch.prefillBytes) == 2 * serial.prefillBytes + workspace
+      expect(batch.decodeBytes) == 2 * serial.decodeBytes + workspace
+    }
+  }
+
   func testQwenParallelRecurrentBatchReservesPackingWorkspace() throws {
     for family in ["qwen3_5", "qwen3_5_moe", "qwen3_next"] {
       let metadata = Data(
@@ -60,14 +80,16 @@ final class RecurrentBatchMemoryTests: XCTestCase {
       expect(parallelBF16.prefillBytes) == 2 * serialBF16.prefillBytes + packingBF16
       expect(parallelBF16.decodeBytes) == 2 * serialBF16.decodeBytes + packingBF16
 
-      let serialStored = try estimate(1, state: .bf16, attention: .bf16)
-      let parallelStored = try estimate(2, state: .bf16, attention: .bf16)
-      // Each row can expand one FP32 copy of the 512-token key and value history.
-      let expandedPerRow: Int64 = 512 * 2 * 8 * 4
-      let storedPacking = 2 * (2 * serialStored.cacheBytes + expandedPerRow)
-      expect(parallelStored.cacheBytes) == 2 * serialStored.cacheBytes
-      expect(parallelStored.prefillBytes) == 2 * serialStored.prefillBytes + storedPacking
-      expect(parallelStored.decodeBytes) == 2 * serialStored.decodeBytes + storedPacking
+      for format in [ChatLoadOptions.KVFormat.bf16, .int8] {
+        let serialStored = try estimate(1, state: .bf16, attention: format)
+        let parallelStored = try estimate(2, state: .bf16, attention: format)
+        // Each row can expand one FP32 copy of the 512-token key and value history.
+        let expandedPerRow: Int64 = 512 * 2 * 8 * 4
+        let storedPacking = 2 * (2 * serialStored.cacheBytes + expandedPerRow)
+        expect(parallelStored.cacheBytes) == 2 * serialStored.cacheBytes
+        expect(parallelStored.prefillBytes) == 2 * serialStored.prefillBytes + storedPacking
+        expect(parallelStored.decodeBytes) == 2 * serialStored.decodeBytes + storedPacking
+      }
     }
   }
 }

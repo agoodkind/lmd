@@ -1,0 +1,222 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index e5969d2..c316649 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1208,8 +1208,13 @@ struct MLXServer: AsyncParsableCommand {
+         if mtp && audio {
+             throw ValidationError("Audio generation does not support --mtp.")
+         }
+-        if mtp && (preemption || streamExperts || turboKV || thinkingBudget != nil) {
+-            throw ValidationError("Use --mtp without --preemption, --stream-experts, --turbo-kv or --thinking-budget.")
++        if mtp && (preemption || streamExperts || thinkingBudget != nil) {
++            throw ValidationError("Use --mtp without --preemption, --stream-experts or --thinking-budget.")
++        }
++        if mtp && turboKV {
++            guard ctxSize == nil, !vision, mtpAssistantModel == nil else {
++                throw ValidationError("Use TurboQuant MTP with an embedded Qwen text head and omit --ctx-size.")
++            }
+         }
+         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
+             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
+@@ -2035,7 +2040,7 @@ struct MLXServer: AsyncParsableCommand {
+         let turboKVStr = config.turboKV ? config.turboKVPrecision.identifier : "disabled"
+         let mtpStr = config.mtp ? "enabled (\(config.numMtpTokens) tokens/round)" : "disabled"
+         print("[SwiftLM] Config: ctx_size=\(ctxSizeStr), temp=\(config.temp), top_p=\(config.topP), top_k=\(topKStr), min_p=\(minPStr), repeat_penalty=\(penaltyStr), parallel=\(parallelSlots), cors=\(corsStr), mem_limit=\(memLimitStr), auth=\(authStr), thinking=\(thinkingStr), ssd_stream=\(ssdStr), turbo_kv=\(turboKVStr), mtp=\(mtpStr), prompt_cache_entries=\(config.promptCacheEntries)")
+-        if config.turboKV, let ctx = config.ctxSize {
++        if config.turboKV, let ctx = config.rotatingCapacity {
+             print("[SwiftLM] ⚠️  --turbo-kv has no effect with --ctx-size \(ctx): a bounded context gives the attention layers a RotatingKVCache, and TurboKV only compresses KVCacheSimple. Drop --ctx-size to use --turbo-kv.")
+         }
+
+@@ -2377,6 +2382,9 @@ struct MLXServer: AsyncParsableCommand {
+         gguf: URL?, downloader: any Downloader
+     ) async throws -> MTPDrafterContainer? {
+         guard mtp else { return nil }
++        if turboKV, loadedAsVision || modelType.map(Qwen35MTPDraftModel.modelTypes.contains) != true {
++            throw ValidationError("TurboQuant MTP requires an embedded Qwen text head.")
++        }
+         if let gguf {
+             guard mtpAssistantModel == nil else {
+                 throw ValidationError("GGUF MTP uses its embedded prediction layer. Remove --mtp-assistant-model.")
+diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
+index afbbd3b..aa4728b 100644
+--- a/Sources/SwiftLM/NativeMTPPrompt.swift
++++ b/Sources/SwiftLM/NativeMTPPrompt.swift
+@@ -60,13 +60,19 @@ enum NativeMTPPrompt {
+         drafter: any MTPDrafterModel, parameters: GenerateParameters, blockSize: Int,
+         components: GenerationComponents, store: PromptCache, scope: PromptCacheScope, prefill: PrefillState
+     ) async throws -> MTPSpeculativeTokenIterator? {
+-        guard await store.hasNativeMTP,
++        guard await store.hasNativeMTP else { return nil }
++        // The paired prefix ends before TurboQuant converts the target cache.
++        var prefixParameters = parameters
++        if prefixParameters.kvCache?.strategy.identifier == .turboQuant {
++            prefixParameters.kvCache = nil
++        }
++        guard NativeMTPPromptState.maximumPrefix <= TurboKVPrecision.compressionStart,
+               let model = nativeTarget(target), let drafter = drafter as? Qwen35MTPDraftModel,
+               drafter.configuration.mtpNumHiddenLayers == 1,
+               case .compressed(let targetWidth) = model.kvCacheStart,
+               input.image == nil, input.video == nil, input.audio == nil,
+               input.text.mask == nil, input.text.tokens.ndim == 1, input.text.tokens.size == tokens.count,
+-              parameters.supportsContinuousBatching, parameters.attentionFormat == nil,
++              prefixParameters.supportsContinuousBatching, parameters.attentionFormat == nil,
+               parameters.maxKVSize == nil, parameters.prefill.chunking != .unchunked,
+               components.logitProcessorFactory == nil, components.parameterValidator == nil,
+               PromptCache.supportsReply(targetCache), targetCache.allSatisfy({ $0.offset == 0 })
+@@ -138,7 +144,7 @@ extension MLXServer {
+         guard let drafter = config.mtpDrafter, let modelType,
+               ["qwen3_5", "qwen3_5_text"].contains(modelType), mtpAssistantModel == nil,
+               !dflash, draftModel == nil,
+-              parallel == 1, !preemption, !config.isVision, !audio, !turboKV, !streamExperts,
++              parallel == 1, !preemption, !config.isVision, !audio, !streamExperts,
+               attentionFormat == nil, kvBits == nil, coreMLPrefillPath == nil, specPrefillDraft == nil,
+               execution.adapterDigest == nil, gpuLayers == nil, activeKVDiskMB == nil,
+               recurrentSnapshot == .exact, stateFormat == .fp32
+diff --git a/Sources/SwiftLM/TurboKVPrecision.swift b/Sources/SwiftLM/TurboKVPrecision.swift
+index ffb610a..1a27af7 100644
+--- a/Sources/SwiftLM/TurboKVPrecision.swift
++++ b/Sources/SwiftLM/TurboKVPrecision.swift
+@@ -40,7 +40,7 @@ enum TurboKVPrecision: Double, CaseIterable, ExpressibleByArgument, Sendable {
+             generation: base.generation)
+     }
+
+-    func configuration() throws -> KVCacheConfiguration {
++    func configuration(compressionStart: Int = Self.compressionStart) throws -> KVCacheConfiguration {
+         let key: TurboQuantKVCacheConfiguration.KeyPrecision
+         let value: TurboQuantKVCacheConfiguration.ValuePrecision
+         switch self {
+@@ -53,7 +53,7 @@ enum TurboKVPrecision: Double, CaseIterable, ExpressibleByArgument, Sendable {
+         case .eight: (key, value) = (.eightBit, .eightBit)
+         }
+         let selected = try TurboQuantKVCacheConfiguration(
+-            keyPrecision: key, valuePrecision: value, compressionStart: Self.compressionStart)
++            keyPrecision: key, valuePrecision: value, compressionStart: compressionStart)
+         return KVCacheConfiguration(strategy: .turboQuant(selected), compatibility: .allowPartial)
+     }
+ }
+@@ -62,7 +62,7 @@ extension ServerConfig {
+     func prepareTurbo(
+         parameters: inout GenerateParameters, scope: PromptCacheScope
+     ) throws -> (TurboKVPrecision?, PromptCacheScope) {
+-        guard turboKV, parameters.kvBits == nil, ctxSize == nil else { return (nil, scope) }
++        guard turboKV, parameters.kvBits == nil, ctxSize == nil || nativeMTPSnapshots else { return (nil, scope) }
+         parameters.kvCache = try turboKVPrecision.configuration()
+         return (turboKVPrecision, turboKVPrecision.scope(scope))
+     }
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index f2a8ca0..9876177 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -14,7 +14,7 @@ import HTTPTypes
+ import Hummingbird
+ import MLX
+ import MLXLLM
+-import MLXLMCommon
++@_spi(Testing) import MLXLMCommon
+ import MLXNN
+ import MLXVLM
+ import MLXInferenceCore
+@@ -78,7 +78,9 @@ final class NativeMTPTests: XCTestCase {
+         return directory
+     }
+
+-    private func checkpoint(includeHead: Bool, vocabulary: Int = 288, at destination: URL? = nil) throws -> URL {
++    private func checkpoint(
++        includeHead: Bool, vocabulary: Int = 288, at destination: URL? = nil, capacity: Int = 128
++    ) throws -> URL {
+         let directory = try destination ?? folder()
+         let tokenizer = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+             .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
+@@ -97,7 +99,7 @@ final class NativeMTPTests: XCTestCase {
+              "intermediate_size":32,"head_dim":8,"full_attention_interval":1,
+              "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":2,
+              "linear_key_head_dim":8,"linear_value_head_dim":8,"mtp_num_hidden_layers":1,
+-             "tie_word_embeddings":true,"max_position_embeddings":128}}
++             "tie_word_embeddings":true,"max_position_embeddings":\(capacity)}}
+             """.utf8)
+         try config.write(to: directory.appendingPathComponent("config.json"))
+         let configuration = try JSONDecoder().decode(MLXLLM.Qwen35Configuration.self, from: config)
+@@ -190,6 +192,45 @@ final class NativeMTPTests: XCTestCase {
+         XCTAssertEqual(predicted.timings.draft_n_accepted, predicted.timings.draft_n)
+     }
+
++    func testTurboMTPConvertsTargetAndKeepsDraftingAfterRestart() async throws {
++        let capacity = 16384
++        let directory = try checkpoint(includeHead: true, capacity: capacity)
++        let length = TurboKVPrecision.compressionStart + 8
++        let prompt = String(repeating: "A", count: length)
++        let body = Data("""
++            {"model":"\(Self.restartModel)","messages":[{"role":"user","content":"\(prompt)"}],
++             "temperature":0,"max_tokens":8}
++            """.utf8)
++        let reply = try await verifyEmbeddedMTPRestart(
++            target: directory, body: body, capacity: capacity, turbo: true)
++        XCTAssertGreaterThan(try XCTUnwrap(reply.timings.prompt_n), TurboKVPrecision.compressionStart)
++        XCTAssertEqual(reply.timings.draft_n, reply.timings.draft_n_accepted)
++    }
++
++    func testTurboMTPVerifiesAfterPackingAtEveryPrecision() throws {
++        let directory = try checkpoint(includeHead: true)
++        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
++        let config = try JSONDecoder().decode(MLXLLM.Qwen35Configuration.self, from: data)
++        let (target, head) = withRandomState(MLXRandom.RandomState(seed: 22)) {
++            (MLXLLM.Qwen35Model(config), MLXLLM.Qwen35MTPDraftModel(config))
++        }
++        let input = LMInput(tokens: MLXArray(Array(repeating: 36, count: 32)))
++        for width in TurboKVPrecision.allCases {
++            var parameters = GenerateParameters(maxTokens: 8, temperature: 0)
++            parameters.kvCache = try width.configuration(compressionStart: 16)
++            var iterator = try MTPSpeculativeTokenIterator(
++                input: input, mainModel: target, drafter: head, parameters: parameters, blockSize: 2)
++            XCTAssertEqual(iterator.turboQuantLayerCount, 1)
++            var result = [Int]()
++            while let token = iterator.next() { result.append(token) }
++            XCTAssertEqual(result.count, 8)
++            XCTAssertNil(iterator.passthroughReason)
++            XCTAssertGreaterThan(iterator.proposedCount, 0)
++            var reference = try TokenIterator(input: input, model: target, parameters: parameters)
++            XCTAssertEqual(result, Array(AnyIterator { reference.next() }))
++        }
++    }
++
+     func testEmbeddedMTPResumesSeededChatFromDisk() async throws {
+         let directory = try checkpoint(includeHead: true)
+         _ = try await verifyEmbeddedMTPRestart(target: directory, body: restartBody())
+@@ -260,14 +301,14 @@ final class NativeMTPTests: XCTestCase {
+     }
+
+     private func verifyEmbeddedMTPRestart(
+-        target directory: URL, body: Data, capacity: Int = 128, expectedTokens: Int = 8
++        target directory: URL, body: Data, capacity: Int = 128, expectedTokens: Int = 8, turbo: Bool = false
+     ) async throws -> Reply {
+         let root = try folder()
+         let server = try MLXServer.parse([
+             "--model", directory.path, "--no-vision", "--mtp", "--parallel", "1",
+-            "--prefill-size", String(Self.restartPrefix), "--prompt-cache-disk-mb", String(Self.restartQuota),
+-            "--ctx-size", String(capacity), "--generation-prompt-limit", String(capacity),
+-        ])
++            "--prefill-size", String(turbo ? NativeMTPPromptState.maximumPrefix : Self.restartPrefix),
++            "--prompt-cache-disk-mb", String(Self.restartQuota), "--generation-prompt-limit", String(capacity),
++        ] + (turbo ? ["--turbo-kv-bits", "3.5"] : ["--ctx-size", String(capacity)]))
+
+         func complete(_ name: String) async throws -> (Reply, PromptCache) {
+             let target = try await LLMModelFactory.shared.loadContainer(
+@@ -298,7 +339,8 @@ final class NativeMTPTests: XCTestCase {
+         let (cold, _) = try await complete("reference")
+         let (resumed, restarted) = try await complete("restart")
+         XCTAssertEqual(cold.usage?.prompt_tokens_details.cached_tokens, 0)
+-        XCTAssertEqual(resumed.usage?.prompt_tokens_details.cached_tokens, Self.restartPrefix)
++        XCTAssertEqual(resumed.usage?.prompt_tokens_details.cached_tokens,
++                       turbo ? NativeMTPPromptState.maximumPrefix : Self.restartPrefix)
+         XCTAssertEqual(resumed.usage?.prompt_tokens_details.state_source, "disk")
+         XCTAssertEqual(resumed.choices.first?.message.content, cold.choices.first?.message.content)
+         XCTAssertEqual(resumed.choices.first?.message.content, String(repeating: "A", count: expectedTokens))
+@@ -1026,7 +1068,7 @@ final class NativeMTPTests: XCTestCase {
+     }
+
+     func testMTPRejectsIncompatibleGenerationModes() throws {
+-        for flags in [["--preemption"], ["--turbo-kv"], ["--stream-experts"], ["--thinking-budget", "6"]] {
++        for flags in [["--preemption"], ["--stream-experts"], ["--thinking-budget", "6"]] {
+             XCTAssertThrowsError(try MLXServer.parse(["--model", "target", "--mtp"] + flags)) { error in
+                 XCTAssertTrue(MLXServer.message(for: error).contains(flags[0]))
+             }

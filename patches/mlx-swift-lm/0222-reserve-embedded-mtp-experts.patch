@@ -1,0 +1,16 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+--- a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
+@@ -444,7 +444,11 @@
+         let layerPrefix: String
+         if case .qwen35 = target {
+             layerPrefix = "language_model.model.layers"
+-            let resident = headers.filter { !$0.key.contains(".mlp.switch_mlp.") }
++            // The prediction head loads its own experts and never indexes the target cache.
++            tensors = tensors.filter { name, _ in
++                !Qwen35CheckpointPolicy.excludedTargetNamespaces.contains { name.hasPrefix($0 + ".") }
++            }
++            let resident = headers.filter { tensors[$0.key] == nil }
+             let types = Set(headers.values.map(\.dtype))
+             qwen35Storage = (
+                 resident.values.map { $0.dataOffsets[1] - $0.dataOffsets[0] },

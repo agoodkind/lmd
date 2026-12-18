@@ -1,0 +1,266 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1138,7 +1138,7 @@
+             guard bf16KV != int8KV, !nvfp4KV, !turboKV, kvBits == nil else {
+                 throw ValidationError("Select one attention cache format without additional KV compression.")
+             }
+-            let pairedDraft = promptCacheDiskMB > 0 && parallel == 1
++            let pairedDraft = promptCacheDiskMB > 0
+             let embedded = mtpAssistantModel == nil && parallel == 1 && stateFormat == .fp32
+             guard !vision, !audio, !mtp || embedded, !info, exportPrefill == nil, coreMLPrefillPath == nil,
+                   specPrefillDraft == nil, draftModel == nil || dflash || pairedDraft, !preemption || dflash else {
+@@ -2048,7 +2048,7 @@
+         let batchVision = loadedAsVision ? await ContinuousBatcher.supports(container) : false
+         let disk: PromptCacheDisk?
+         let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
+-        if let standardDraftDirectory, parallelSlots == 1, !preemption, !turboKV, !streamExperts,
++        if let standardDraftDirectory, !preemption, !turboKV, !streamExperts,
+            !loadedAsVision, !isAudio, !mtp, kvBits == nil,
+            ctxSize == nil || attentionFormat != nil,
+            StandardDraftPrompt.supports(attentionFormat: attentionFormat),
+@@ -2058,7 +2058,7 @@
+             cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
+         }
+         if bf16KV || int8KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
+-            throw ValidationError("Use local Qwen2 text checkpoints and one slot for paired disk snapshots.")
++            throw ValidationError("Use local Qwen2 text checkpoints for paired disk snapshots.")
+         }
+         if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
+            cacheExecution.nativeMTP != nil
+@@ -2109,7 +2109,7 @@
+            let draftModelRef, await SpeculativeBatcher.supports(container: container, draft: draftModelRef) {
+             speculativeBatcher = SpeculativeBatcher(
+                 container: container, draft: draftModelRef, numDraftTokens: numDraftTokensConfig,
+-                prefillSize: config.prefillSize)
++                prefillSize: config.prefillSize, attentionFormat: attentionFormat)
+         } else {
+             speculativeBatcher = nil
+         }
+@@ -4951,7 +4951,8 @@
+        !emitPrefillProgress, budgetComponents == nil, !enableThinking,
+        lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
+        let stream = try await speculativeBatcher.generate(
+-            tokens: promptTokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
++            tokens: promptTokens, limit: tokenLimit, parameters: params, permit: slot.permit,
++            store: promptCache, scope: cacheScope, prefill: slot.prefill) {
+         return (stream, nil)
+     }
+     if config.activeDisk == nil, let batcher, params.supportsContinuousBatching,
+@@ -7208,7 +7209,8 @@
+         if config.activeDisk == nil, !params.usesHistoryPenalty, params.kvBits == nil, !emitPrefillProgress {
+             if let speculativeBatcher,
+                let stream = try await speculativeBatcher.generate(
+-                    tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
++                    tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit,
++                    store: promptCache, scope: cacheScope, prefill: slot.prefill) {
+                 return (stream, nil)
+             }
+             if draftModelRef == nil, let batcher, params.supportsContinuousBatching,
+diff --git a/Sources/SwiftLM/StandardDraftPrompt.swift b/Sources/SwiftLM/StandardDraftPrompt.swift
+--- a/Sources/SwiftLM/StandardDraftPrompt.swift
++++ b/Sources/SwiftLM/StandardDraftPrompt.swift
+@@ -79,6 +79,28 @@
+         draft: any LanguageModel, parameters: GenerateParameters, draftTokens: Int,
+         store: PromptCache, scope: PromptCacheScope, prefill: PrefillState
+     ) async throws -> SpeculativeTokenIterator? {
++        let started = Date()
++        guard await store.hasStandardDraft else { return nil }
++        let draftCache = try draft.newCache(parameters: parameters)
++        guard let boundary = try await preparePrefix(
++            input: input, tokens: tokens, target: target, targetCache: targetCache,
++            draft: draft, draftCache: draftCache, parameters: parameters,
++            store: store, scope: scope, prefill: prefill)
++        else { return nil }
++        let suffix = LMInput(text: sliceText(input.text, from: boundary))
++        let preparationTime = Date().timeIntervalSince(started)
++        var iterator = try SpeculativeTokenIterator(
++            input: suffix, mainModel: target, draftModel: draft, mainCache: targetCache,
++            draftCache: draftCache, parameters: parameters, numDraftTokens: draftTokens)
++        iterator.promptPrefillTime += preparationTime
++        return iterator
++    }
++
++    static func preparePrefix(
++        input: LMInput, tokens: [Int], target: any LanguageModel, targetCache: [KVCache],
++        draft: any LanguageModel, draftCache: [KVCache], parameters: GenerateParameters,
++        store: PromptCache, scope: PromptCacheScope, prefill: PrefillState
++    ) async throws -> Int? {
+         guard await store.hasStandardDraft,
+               input.image == nil, input.audio == nil, input.video == nil,
+               input.text.mask == nil, input.text.tokens.ndim == 1, input.text.tokens.size == tokens.count,
+@@ -89,13 +111,11 @@
+         else { return nil }
+         let boundary = min(maximumPrefix, parameters.prefill.resolvedStepSize())
+         guard tokens.count > boundary else { return nil }
+-        let draftCache = try draft.newCache(parameters: parameters)
+         guard let pair = StandardDraftPromptLayers(
+             target: targetCache, draft: draftCache, targetModel: target, draftModel: draft,
+             attentionFormat: parameters.attentionFormat),
+               pair.isAt(0)
+         else { return nil }
+-        let started = Date()
+         let prefix = Array(tokens.prefix(boundary))
+         let key = pair.scope(scope)
+         let restored = await store.restoreStandardDraft(tokens: prefix, pair: pair, scope: key, prefill: prefill)
+@@ -110,12 +130,6 @@
+             await store.saveStandardDraft(tokens: prefix, pair: pair, scope: key)
+         }
+         try Task.checkCancellation()
+-        let suffix = LMInput(text: sliceText(input.text, from: boundary))
+-        let preparationTime = Date().timeIntervalSince(started)
+-        var iterator = try SpeculativeTokenIterator(
+-            input: suffix, mainModel: target, draftModel: draft, mainCache: targetCache,
+-            draftCache: draftCache, parameters: parameters, numDraftTokens: draftTokens)
+-        iterator.promptPrefillTime += preparationTime
+-        return iterator
++        return boundary
+     }
+ }
+diff --git a/Sources/SwiftLM/SpeculativeBatcher.swift b/Sources/SwiftLM/SpeculativeBatcher.swift
+--- a/Sources/SwiftLM/SpeculativeBatcher.swift
++++ b/Sources/SwiftLM/SpeculativeBatcher.swift
+@@ -24,6 +24,7 @@
+     private let draft: DraftModelRef
+     private let numDraftTokens: Int
+     private let prefillSize: Int
++    private let attentionFormat: AttentionCacheFormat?
+     private let afterStep: @Sendable (Step) async -> Void
+     private let signal = BatchSignal()
+     private var active: [Row] = []
+@@ -32,9 +33,11 @@
+
+     init(
+         container: ModelContainer, draft: DraftModelRef, numDraftTokens: Int, prefillSize: Int,
++        attentionFormat: AttentionCacheFormat? = nil,
+         afterStep: @escaping @Sendable (Step) async -> Void = { _ in await Task.yield() }
+     ) {
+         self.container = container
++        self.attentionFormat = attentionFormat
+         self.draft = draft
+         self.numDraftTokens = numDraftTokens
+         self.prefillSize = max(1, prefillSize)
+@@ -57,12 +60,14 @@
+     }
+
+     func generate(
+-        tokens: [Int], limit: Int, parameters: GenerateParameters, permit: BatchPermit? = nil
++        tokens: [Int], limit: Int, parameters: GenerateParameters, permit: BatchPermit? = nil,
++        store: PromptCache? = nil, scope: PromptCacheScope? = nil, prefill: PrefillState? = nil
+     ) async throws -> AsyncStream<Generation>? {
+         guard numDraftTokens > 0, !tokens.isEmpty, limit > 0,
+               limit <= Int(Int32.max) - tokens.count,
+               parameters.kvCache == nil, parameters.kvBits == nil, parameters.kvScheme == nil,
+-              !parameters.usesHistoryPenalty
++              !parameters.usesHistoryPenalty, parameters.attentionFormat == attentionFormat,
++              StandardDraftPrompt.supports(attentionFormat: attentionFormat)
+         else { return nil }
+         if let capacity = parameters.maxKVSize, tokens.count + limit > capacity { return nil }
+         let (stream, output) = AsyncStream<Generation>.makeStream()
+@@ -76,10 +81,22 @@
+             let maximumPrefix = tokens.count + limit - 1
+             guard !targetCache.isEmpty, !draftCache.isEmpty,
+                   (targetCache + draftCache).allSatisfy({ layer in
+-                      (type(of: layer) == KVCacheSimple.self || type(of: layer) == RotatingKVCache.self)
++                      if let format = parameters.attentionFormat {
++                          return (layer as? StoredAttentionCache)?.format == format
++                              && layer.isTrimmable(after: maximumPrefix)
++                      }
++                      return (type(of: layer) == KVCacheSimple.self || type(of: layer) == RotatingKVCache.self)
+                           && layer.isTrimmable(after: maximumPrefix)
+                   }) else { return nil }
+-            return Row(context: context, prompt: tokens, limit: limit, parameters: parameters,
++            var prefix = 0
++            if let store, let scope, let prefill, await store.hasStandardDraft {
++                prefix = try await StandardDraftPrompt.preparePrefix(
++                    input: LMInput(tokens: MLXArray(tokens)), tokens: tokens,
++                    target: context.model, targetCache: targetCache,
++                    draft: draft.model, draftCache: draftCache, parameters: parameters,
++                    store: store, scope: scope, prefill: prefill) ?? 0
++            }
++            return Row(context: context, prompt: tokens, prefix: prefix, limit: limit, parameters: parameters,
+                        target: targetCache, draft: draftCache, output: output, permit: permit)
+         }
+         guard let row = admitted else { return nil }
+diff --git a/Sources/SwiftLM/SpeculativeBatcher+Row.swift b/Sources/SwiftLM/SpeculativeBatcher+Row.swift
+--- a/Sources/SwiftLM/SpeculativeBatcher+Row.swift
++++ b/Sources/SwiftLM/SpeculativeBatcher+Row.swift
+@@ -49,12 +49,13 @@
+         }
+
+         init(
+-            context: ModelContext, prompt: [Int], limit: Int, parameters: GenerateParameters,
++            context: ModelContext, prompt: [Int], prefix: Int = 0, limit: Int, parameters: GenerateParameters,
+             target: [KVCache], draft: [KVCache], output: AsyncStream<Generation>.Continuation,
+             permit: BatchPermit?
+         ) {
+             self.permit = permit
+             self.prompt = prompt
++            cursor = prefix
+             self.limit = limit
+             self.target = target
+             self.draft = draft
+diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+--- a/tests/SwiftLMTests/SpeculativeBatcherTests.swift
++++ b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+@@ -206,13 +206,25 @@
+     }
+
+     func testJoiningRowsVerifyTogetherAndRejectIndependentlyAcrossCancellation() async throws {
++        try await checkJoiningDraftRows(format: nil)
++    }
++
++    func testStoredDraftRowsVerifyTogetherAndRejectIndependently() async throws {
++        for format in [AttentionCacheFormat.bf16, .int8] {
++            try await checkJoiningDraftRows(format: format)
++        }
++    }
++
++    private func checkJoiningDraftRows(format: AttentionCacheFormat?) async throws {
+         let target = try await fixture("qwen2", seed: 7)
+         let draft = await target.extractDraftModel()
+         let supported = await SpeculativeBatcher.supports(container: target, draft: draft)
+         XCTAssertTrue(supported)
+         let count = 17
+-        let greedy = GenerateParameters(maxTokens: count, temperature: 0)
+-        let sampled = GenerateParameters(maxTokens: count, temperature: 1.8, topK: 8, seed: 42)
++        var greedy = GenerateParameters(maxTokens: count, temperature: 0)
++        var sampled = GenerateParameters(maxTokens: count, temperature: 1.8, topK: 8, seed: 42)
++        greedy.attentionFormat = format
++        sampled.attentionFormat = format
+         let promptA = [1, 2, 3]
+         let promptB = [8, 6, 4, 3, 7, 2]
+         let expectedA = try await ordinary(target, promptA, greedy)
+@@ -228,7 +240,7 @@
+         }
+         var observed = steps.stream.makeAsyncIterator()
+         let batcher = SpeculativeBatcher(
+-            container: target, draft: draft, numDraftTokens: 3, prefillSize: 8
++            container: target, draft: draft, numDraftTokens: 3, prefillSize: 8, attentionFormat: format
+         ) { step in
+             steps.continuation.yield(step)
+             for await _ in resume.stream { break }
+@@ -600,6 +612,23 @@
+         XCTAssertEqual(resumed.0.count, 11)
+         XCTAssertEqual(resumed.1, reference.1)
+         XCTAssertGreaterThan(resumed.1.draftTokenCount, 0)
++        let batcher = SpeculativeBatcher(
++            container: freshTarget, draft: freshDraftRef, numDraftTokens: 3, prefillSize: 2,
++            attentionFormat: attentionFormat)
++        let serial = try await ordinary(freshTarget, prompt, settings)
++        for (location, expectedReuse) in [("warm", 2), ("batch", 0), ("batch", 2)] {
++            let diskStore = try store(location, execution: configuration)
++            let scope = await diskStore.scope(for: nil)
++            let progress = PrefillState()
++            let stream = try await batcher.generate(
++                tokens: prompt, limit: 11, parameters: settings,
++                store: diskStore, scope: scope, prefill: progress)
++            try await assertOutput(XCTUnwrap(stream), expected: serial, prompt: prompt)
++            XCTAssertEqual(progress.reuse.cachedTokens, expectedReuse)
++            if expectedReuse > 0 {
++                XCTAssertEqual(progress.reuse.stateSource, .disk)
++            }
++        }
+         let report = try await reopened.report()
+         XCTAssertEqual(report.entries, 0)
+

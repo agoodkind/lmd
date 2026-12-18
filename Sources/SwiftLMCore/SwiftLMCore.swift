@@ -278,6 +278,13 @@ extension ChatLoadOptions {
     draftModel != nil && speculation == nil && !preemption && !streamExperts && !turboKV
   }
 
+  public var supportsSerialEmbeddedMTP: Bool {
+    speculation == .mtp && !usesVisionMTP && draftModel == nil && !preemption
+      && (parallel ?? 1) == 1 && (prefillBackend ?? .mlx) == .mlx
+      && kvBits == nil && kvFormat != .nvfp4 && activeKVDiskMB == nil
+      && cluster == nil && adapter == nil && stateFormat != .bf16 && recurrentSnapshot != .int8
+  }
+
   public var supportsExpertStreaming: Bool {
     (parallel ?? 1) == 1 && !preemption && !turboKV && !usesCoreMLPrefill
       && speculation == nil && draftModel == nil
@@ -287,9 +294,7 @@ extension ChatLoadOptions {
     speculation == .dflash2 && streamExperts && !usesVisionDFlash
       && (parallel ?? 1) == 1 && !preemption && cluster == nil && adapter == nil
       && (prefillBackend == nil || prefillBackend == .mlx)
-      && !turboKV && kvBits == nil && kvFormat == nil && stateFormat != .bf16
-      && recurrentSnapshot != .int8 && activeKVDiskMB == nil
-      && (promptCacheDiskMB ?? 0) == 0 && (promptCacheEntries ?? 1) == 1
+      && !turboKV && kvBits == nil && activeKVDiskMB == nil
   }
 
   public static let pairedStoredDraftTokens = 4
@@ -297,7 +302,7 @@ extension ChatLoadOptions {
   public var usesPairedStoredDraftSnapshots: Bool {
     draftModel != nil && (speculation == nil || speculation == .standard)
       && (kvFormat == .bf16 || kvFormat == .int8) && (promptCacheDiskMB ?? 0) > 0
-      && (parallel ?? 1) == 1 && !preemption && !turboKV && !streamExperts
+      && !preemption && !turboKV && !streamExperts
       && kvBits == nil && (stateFormat ?? .fp32) == .fp32
       && (recurrentSnapshot ?? .exact) == .exact && activeKVDiskMB == nil
       && cluster == nil && adapter == nil && (prefillBackend ?? .mlx) == .mlx

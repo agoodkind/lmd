@@ -23,6 +23,12 @@ extension ChatMemoryEstimate {
     let path = URL(fileURLWithPath: model.path).appendingPathComponent("config.json")
     guard FileManager.default.isReadableFile(atPath: path.path) else { return nil }
     let data = try Data(contentsOf: path)
+    if model.capabilities.audio,
+      let estimate = try Qwen3OmniAdmission.videoEstimate(
+        configuration: data, directory: path.deletingLastPathComponent())
+    {
+      return estimate
+    }
     switch convertedText(data) {
     case .glm:
       return try estimateGLMVision(model: model, config: .default, metadata: data, video: true)

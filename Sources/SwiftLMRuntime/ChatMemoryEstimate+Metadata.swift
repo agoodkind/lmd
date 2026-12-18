@@ -310,7 +310,7 @@ extension ChatMemoryEstimate.Model {
     let indexed = ["qwen4_moe", "qwen4_moe_text"].contains(family)
     let next = family == "qwen3_next"
     if options.kvFormat != nil, !indexed, !qwen35.contains(family),
-      !["qwen2", "qwen3"].contains(family), !(next && options.kvFormat == .bf16)
+      !["qwen2", "qwen3"].contains(family), !next
     {
       throw EstimationError.invalid("Select a supported Qwen text model for kv_format.")
     }

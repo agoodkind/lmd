@@ -238,11 +238,12 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
       }
       return
     }
+    if options.supportsSerialEmbeddedMTP { return }
     guard options.supportsExpertStreaming else {
       throw BrokerError(
         kind: .invalidRequest,
         message:
-          "Use one MLX slot without speculation, preemption or TurboQuant for expert streaming.")
+          "Use one MLX slot with native Qwen3.5 MoE MTP or ordinary expert streaming.")
     }
   }
 

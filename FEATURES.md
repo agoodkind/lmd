@@ -108,6 +108,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | DFlash2 speculative decoding | **WIP** |
 | Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
+| Serial Qwen text MTP with TurboQuant and a native prediction cache | **WIP** |
+| Qwen3.5 MoE MTP with streamed target experts and a resident prediction head | **WIP** |
 | Qwen prediction heads in safetensors checkpoints | **WIP** |
 | Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
 | Target and assistant memory reservations for MTP | **WIP** |
@@ -117,6 +119,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Batched draft generation and target verification | **WIP** |
 | Partial acceptance and cache rollback | **WIP** |
 | Continuous batching | **WIP** |
+| Dense Qwen2 and Qwen3 batches with BF16 or INT8 attention | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |
 | Multi-token prediction for Qwen3.5 vision models in safetensors and GGUF formats | **WIP** |
@@ -343,7 +346,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Feature | Status |
 |---|---|
 | Multimodal chat with image inputs | Merged |
-| Qwen3 Omni Thinker text, still images and WAV input | **WIP** |
+| Qwen3 Omni Thinker text, still images, sampled video and WAV input | **WIP** |
 | Base64 image inputs | Merged |
 | Image URL inputs | Merged |
 | Local video file inference | Merged |

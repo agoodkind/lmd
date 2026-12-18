@@ -1,0 +1,104 @@
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -118,8 +118,8 @@
+         await container.perform { context in
+             let hybrid = RecurrentBatchLayer.supports(context.model)
+             let dense = context.model is Qwen2Model || context.model is Qwen3Model
+-            let stored = dense && (attentionFormat == .int8 || attentionFormat == .bf16)
+-            guard attentionFormat == nil || stored || (hybrid && attentionFormat == .bf16),
++            let stored = (dense || hybrid) && (attentionFormat == .int8 || attentionFormat == .bf16)
++            guard attentionFormat == nil || stored,
+                   recurrentState == .fp32 || hybrid else { return false }
+             guard context.model is Qwen2Model || context.model is Qwen3Model
+                   || hybrid
+diff --git a/Sources/SwiftLM/RecurrentBatch.swift b/Sources/SwiftLM/RecurrentBatch.swift
+--- a/Sources/SwiftLM/RecurrentBatch.swift
++++ b/Sources/SwiftLM/RecurrentBatch.swift
+@@ -13,7 +13,7 @@
+
+     static func accepts(_ cache: [KVCache], parameters: GenerateParameters) -> Bool {
+         guard parameters.kvBits == nil, parameters.kvScheme == nil, parameters.kvCache == nil,
+-              parameters.attentionFormat == nil || parameters.attentionFormat == .bf16
++              parameters.attentionFormat != .nvfp4
+         else { return false }
+         let recurrent = cache.compactMap { $0 as? MambaCache }
+         guard recurrent.allSatisfy({ $0.recurrentState == parameters.recurrentState }) else {
+@@ -22,8 +22,8 @@
+         return !recurrent.isEmpty && recurrent.count < cache.count
+             && cache.allSatisfy { layer in
+                 if type(of: layer) == MambaCache.self { return true }
+-                if parameters.attentionFormat == .bf16 {
+-                    return (layer as? StoredAttentionCache)?.format == .bf16
++                if let format = parameters.attentionFormat {
++                    return (layer as? StoredAttentionCache)?.format == format
+                 }
+                 return type(of: layer) == KVCacheSimple.self || type(of: layer) == RotatingKVCache.self
+             }
+diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4PromptState.swift
+--- a/Sources/SwiftLM/Qwen4PromptState.swift
++++ b/Sources/SwiftLM/Qwen4PromptState.swift
+@@ -21,9 +21,6 @@
+     guard format != .nvfp4, !dflash else {
+         throw ValidationError("NVFP4 and DFlash2 require a Qwen4 MoE text model.")
+     }
+-    if model is Qwen3NextModel, format != .bf16 {
+-        throw ValidationError("Use BF16 stored attention for Qwen3-Next.")
+-    }
+     guard model is Qwen2Model || model is Qwen3Model || RecurrentBatchLayer.supports(model) else {
+         throw ValidationError("Select a compatible Qwen text model for stored attention.")
+     }
+diff --git a/tests/SwiftLMTests/RecurrentBatchTests.swift b/tests/SwiftLMTests/RecurrentBatchTests.swift
+--- a/tests/SwiftLMTests/RecurrentBatchTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchTests.swift
+@@ -146,13 +146,21 @@
+
+     func testBF16AttentionLatePrefillMatchesSerialAndReusesCheckpoints() async throws {
+         try await checkLatePrefill(precision: .bf16, attentionFormat: .bf16)
++    }
++
++    func testSignedAttentionLatePrefillMatchesSerialAndReusesCheckpoints() async throws {
++        for precision in [RecurrentStatePrecision.fp32, .bf16] {
++            try await checkLatePrefill(
++                precision: precision, attentionFormat: .int8, families: [.qwen35Dense, .qwen35MoE, .qwen3Next])
++        }
+     }
+
+     func testQwen3NextLatePrefillMatchesSerialAndReusesCheckpoints() async throws {
+         let network = try model(family: .qwen3Next)
+         try RecurrentSnapshot.exact.validate(model: network, stateFormat: .bf16)
+         try configureAttentionCache(.bf16, model: network)
+-        XCTAssertThrowsError(try configureAttentionCache(.int8, model: network))
++        try configureAttentionCache(.int8, model: network)
++        XCTAssertThrowsError(try configureAttentionCache(.nvfp4, model: network))
+         XCTAssertThrowsError(try RecurrentSnapshot.int8.validate(model: network))
+         try await checkLatePrefill(precision: .fp32, families: [.qwen3Next])
+         try await checkLatePrefill(precision: .bf16, attentionFormat: .bf16, families: [.qwen3Next])
+diff --git a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+--- a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+@@ -64,6 +64,8 @@
+             let bf16 = try await admitted(["--parallel", "2", "--state-format", "bf16"], model: container)
+             let bf16Attention = try await admitted(
+                 ["--parallel", "2", "--bf16-kv", "--state-format", "bf16"], model: container)
++            let signedAttention = try await admitted(
++                ["--parallel", "2", "--int8-kv", "--state-format", "bf16"], model: container)
+             let disk = try await admitted(
+                 ["--parallel", "2", "--prompt-cache-disk-mb", "1", "--recurrent-snapshot", "int8"],
+                 model: container)
+@@ -72,6 +74,7 @@
+             XCTAssertTrue(preemption)
+             XCTAssertTrue(bf16)
+             XCTAssertTrue(bf16Attention)
++            XCTAssertTrue(signedAttention)
+             XCTAssertTrue(disk)
+         }
+     }
+@@ -79,7 +82,6 @@
+     func testIncompatibleExecutionModesKeepTheOrdinaryGenerator() async throws {
+         let container = try model(moe: false)
+         for flags in [
+-            ["--int8-kv"],
+             ["--kv-bits", "4"], ["--turbo-kv"], ["--dflash"], ["--mtp"],
+             ["--draft-model", "draft"],
+         ] {

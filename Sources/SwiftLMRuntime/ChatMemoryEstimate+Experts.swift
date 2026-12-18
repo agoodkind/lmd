@@ -56,6 +56,10 @@ extension ChatMemoryEstimate {
     model: ModelDescriptor, metadata: Data, contextLength: Int?, options: ChatLoadOptions
   ) throws -> ChatMemoryEstimate {
     let directory = URL(fileURLWithPath: model.path, isDirectory: true)
+    if options.speculation == .mtp {
+      return try streamedMTP(
+        model: model, metadata: metadata, contextLength: contextLength, options: options)
+    }
     if convertedText(metadata) == .deepSeek {
       guard options.streamExperts, options.supportsExpertStreaming else {
         throw EstimationError.invalid(
@@ -122,6 +126,35 @@ extension ChatMemoryEstimate {
     try streamedEstimate(
       metadata: metadata, modelBytes: modelBytes, contextLength: contextLength, options: options
     ) { _ in StreamingWeights(experts: try inspect(), padding: nil, float32: false) }
+  }
+
+  private static func streamedMTP(
+    model: ModelDescriptor, metadata: Data, contextLength: Int?, options: ChatLoadOptions
+  ) throws -> ChatMemoryEstimate {
+    let directory = URL(fileURLWithPath: model.path, isDirectory: true)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    guard options.streamExperts, options.supportsSerialEmbeddedMTP,
+      try decoder.decode(Discriminator.self, from: metadata).modelType == "qwen3_5_moe"
+    else {
+      throw EstimationError.invalid("Use a single Qwen3.5 MoE text slot with an embedded head.")
+    }
+    let storage = try Qwen4ExpertStreaming.inspectQwen35MoE(
+      directory: directory, metadata: metadata)
+    let weights = try checkedStreamingWeights(
+      storage.reservation,
+      residentSizes: storage.residentSizes,
+      modelBytes: model.sizeBytes,
+      float32: storage.float32)
+    return try estimate(
+      metadata: weights.float32 ? streamedFloat32Metadata(metadata) : metadata,
+      modelBytes: model.sizeBytes - weights.experts.streamedBytes,
+      contextLength: contextLength,
+      gguf: nil,
+      options: ChatLoadOptions(
+        languageOnly: true, speculation: .mtp, turboKV: options.turboKV, kvFormat: options.kvFormat),
+      allocatorPaddingBytes: weights.padding
+    ).includingExperts(weights.experts)
   }
 
   private struct StreamingWeights {

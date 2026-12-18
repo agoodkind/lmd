@@ -15,7 +15,9 @@ import SwiftLMCore
 private let log = AppLogger.logger(category: "MTPMemoryEstimate")
 
 extension ChatMemoryEstimate {
-  public static func supportsNativeMTPSnapshots(for target: ModelDescriptor) throws -> Bool {
+  public static func supportsNativeMTPSnapshots(
+    for target: ModelDescriptor, streamExperts: Bool = false
+  ) throws -> Bool {
     try Task.checkCancellation()
     let directory = URL(fileURLWithPath: target.path, isDirectory: true)
     guard directory.pathExtension.lowercased() != "gguf" else { return false }
@@ -23,11 +25,18 @@ extension ChatMemoryEstimate {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let metadata = try decoder.decode(MTPSelection.Metadata.self, from: data)
+    let moe = metadata.modelType == "qwen3_5_moe"
+    guard !streamExperts || moe else { return false }
     guard
-      metadata.modelType == "qwen3_5"
+      moe || metadata.modelType == "qwen3_5"
         || (metadata.modelType == "qwen3_5_text" && metadata.textConfig == nil)
     else { return false }
     let text = try MTPSelection.qwenText(data, metadata: metadata)
+    if moe {
+      guard text.numExperts > 0, text.numExpertsPerTok > 0,
+        text.numExpertsPerTok <= text.numExperts
+      else { return false }
+    }
     guard text.mtpNumHiddenLayers == 1, !text.resolvedLayerTypes.isEmpty,
       text.resolvedLayerTypes.allSatisfy({ $0 == "full_attention" }),
       hasLocalMTPTokenizer(in: directory)
@@ -205,9 +214,9 @@ extension ChatMemoryEstimate {
       return try decoder.decode(Qwen35TextConfiguration.self, from: data)
     }
 
-    private func qwen(target: Data, descriptor: Metadata, draft: Data?, drafter: Metadata?)
-      throws -> ChatMemoryEstimate
-    {
+    private func predictionLayer(
+      target: Data, descriptor: Metadata, draft: Data?, drafter: Metadata?
+    ) throws -> Qwen35TextConfiguration {
       let targetText = try Self.qwenText(target, metadata: descriptor)
       let prediction: Qwen35TextConfiguration
       if let draft, let drafter {
@@ -223,6 +232,19 @@ extension ChatMemoryEstimate {
         prediction.kvHeads > 0, prediction.attentionHeads > 0,
         prediction.mtpNumHiddenLayers >= 0
       else { throw EstimationError.invalid("Incompatible Qwen MTP dimensions.") }
+      return prediction
+    }
+
+    private func qwen(target: Data, descriptor: Metadata, draft: Data?, drafter: Metadata?)
+      throws -> ChatMemoryEstimate
+    {
+      if options.turboKV || options.kvFormat != nil,
+        !options.supportsSerialEmbeddedMTP || gguf != nil
+      {
+        throw EstimationError.invalid("Use compressed attention with one embedded Qwen text head.")
+      }
+      let prediction = try predictionLayer(
+        target: target, descriptor: descriptor, draft: draft, drafter: drafter)
       let limit = try contextLimit(target, descriptor)
       // Apply the vision workspace once after combining target and prediction head prefill.
       var textWorkspace = gguf
@@ -234,13 +256,15 @@ extension ChatMemoryEstimate {
         contextLength: limit,
         gguf: textWorkspace,
         options: ChatLoadOptions(
+          languageOnly: options.languageOnly,
           speculation: .mtp,
+          kvFormat: options.kvFormat,
           stateFormat: options.stateFormat,
           prefillSize: limit,
           parallel: options.parallel),
         allocatorPaddingBytes: padding,
         promptCaching: false)
-      let headBytes = try drafter?.bytes() ?? Int64(base.kvBits) / Limits.bitsPerByte
+      let headBytes = try drafter?.bytes() ?? descriptor.bytes()
       let tokens = Int64(limit)
       let width = prediction.headDim ?? prediction.hiddenSize / prediction.attentionHeads
       guard width > 0 else { throw EstimationError.invalid("Invalid MTP attention head size.") }
@@ -258,7 +282,10 @@ extension ChatMemoryEstimate {
         let image = try gguf?.image ?? qwenImageWorkspace(metadata: target, tokens: tokens)
         prefill = try product(slots, image.prefillBytes(text: prefill / slots))
       }
-      let decode = try sum(product(Limits.pair, base.decodeBytes), product(slots, row))
+      // Conversion can retain the native target while it packs the attention history.
+      let conversion = options.turboKV ? base.cacheBytes : 0
+      prefill = try sum(prefill, conversion)
+      let decode = try sum(product(Limits.pair, base.decodeBytes), product(slots, row), conversion)
       let buffers = Reservation(
         target: base.cacheBytes, draft: cache, prefill: prefill, decode: decode)
       return try result(

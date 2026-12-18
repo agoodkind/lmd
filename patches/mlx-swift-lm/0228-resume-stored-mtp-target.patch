@@ -1,0 +1,33 @@
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 9ff3f96..5b024b6 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -257,15 +257,21 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+                     && $0.strategy.compressionStart >= promptContinuation.targetProcessedTokenCount
+                     && kvCachePlan == KVCachePlan(configuration: $0)
+             } ?? false
+-            guard kvCachePlan == .disabled || nativePrefix, let mainCache, !mainCache.isEmpty,
+-                drafter is any ResumableMTPDrafterModel,
+-                mainCache.allSatisfy({
+-                    type(of: $0) == KVCacheSimple.self
+-                        && $0.offset == promptContinuation.targetProcessedTokenCount
+-                        && ($0 as? KVCacheSimple)?.turboQuantEnabled == false
++            let storedPrefix = kvCachePlan.attentionFormat.map {
++                $0 != .nvfp4 && kvCachePlan == KVCachePlan(configuration: nil, attentionFormat: $0)
++            } ?? false
++            guard kvCachePlan == .disabled || nativePrefix || storedPrefix,
++                let mainCache, !mainCache.isEmpty, drafter is any ResumableMTPDrafterModel,
++                mainCache.allSatisfy({ layer in
++                    guard layer.offset == promptContinuation.targetProcessedTokenCount else { return false }
++                    if let format = kvCachePlan.attentionFormat {
++                        return (layer as? StoredAttentionCache)?.format == format
++                    }
++                    return type(of: layer) == KVCacheSimple.self
++                        && (layer as? KVCacheSimple)?.turboQuantEnabled == false
+                 })
+             else {
+-                throw KVCacheError(message: "Restore the matching native target cache before continuing MTP.")
++                throw KVCacheError(message: "Restore the matching target cache before continuing MTP.")
+             }
+         }
+         try self.init(

@@ -21,7 +21,10 @@ extension ChatMemoryEstimate {
     let includeVision = options?.languageOnly != true && (ordinary || visionDFlash || visionMTP)
     let streaming = options?.streamExperts == true
     let info = try GGUFModelInfo.inspect(
-      url: url, includeVision: includeVision && !streaming, streamExperts: streaming)
+      url: url,
+      includeVision: includeVision && !streaming,
+      streamExperts: streaming,
+      includePrediction: streaming && options?.speculation == .mtp)
     if options?.speculation == .mtp, info.mtpLayers != 1 {
       throw EstimationError.invalid("MTP requires a GGUF checkpoint with a prediction head.")
     }
@@ -47,6 +50,12 @@ extension ChatMemoryEstimate {
     return info
   }
 
+  private static func castBytes(_ sizes: [Int64]) throws -> Int64 {
+    try sum(
+      sizes.reduce(Int64(0)) { try sum($0, $1) },
+      allocatorPadding(sizes, pageSize: Int64(getpagesize())))
+  }
+
   public static func estimate(
     ggufAt url: URL,
     contextLength: Int?,
@@ -58,11 +67,6 @@ extension ChatMemoryEstimate {
     let multipleImages = options?.usesVisionMTP == true || options?.usesVisionDFlash == true
     let pageSize = Int64(getpagesize())
     let padding = try allocatorPadding(info.decodedBufferSizes, pageSize: pageSize)
-    func castBytes(_ sizes: [Int64]) throws -> Int64 {
-      try sum(
-        sizes.reduce(Int64(0)) { try sum($0, $1) },
-        allocatorPadding(sizes, pageSize: pageSize))
-    }
     let image = try imageWorkspace(
       vision: info.visionConfiguration,
       processor: info.processorConfiguration,
@@ -79,6 +83,19 @@ extension ChatMemoryEstimate {
       image: image,
       embeddingWorkspace: info.embeddingWorkspaceBytes(tokens:))
     if let options, options.streamExperts {
+      if options.speculation == .mtp {
+        guard options.supportsSerialEmbeddedMTP, !options.turboKV, info.architecture == "qwen35moe",
+          let plan = info.expertStreaming, draftBytes == 0, draftMetadata == nil
+        else { throw EstimationError.invalid("Use Qwen3.5 MoE with an embedded GGUF head.") }
+        return try estimate(
+          metadata: info.configuration,
+          modelBytes: info.weightBytes,
+          contextLength: contextLength ?? info.contextLength,
+          gguf: workspace,
+          options: ChatLoadOptions(languageOnly: true, speculation: .mtp),
+          allocatorPaddingBytes: padding
+        ).includingExperts(ExpertStorage(plan))
+      }
       guard let plan = info.expertStreaming, options.supportsExpertStreaming,
         draftBytes == 0, draftMetadata == nil
       else {

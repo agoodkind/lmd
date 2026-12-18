@@ -210,7 +210,9 @@ public enum VideoFrameCodec {
   /// unrecognized description falls back to `invalidJSON`, which is still a 400.
   private static func decodeRequestBuildError(_ message: String) -> VideoChatRequestBuildError {
     let candidates: [VideoChatRequestBuildError] = [
+      .invalidAudio,
       .invalidIgnoreEOS,
+      .unsupportedImage,
       .invalidJSON,
       .invalidReturnProgress,
       .invalidStreamOptions,

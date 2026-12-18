@@ -58,20 +58,20 @@ extension ChatMemoryEstimate {
     let padding = try allocatorPadding(
       Array(residentSizes) + draftSizes, pageSize: Int64(getpagesize()))
     let estimate = try estimateOrdinary(
-      metadata: qwen4StreamedComputeMetadata(metadata),
+      metadata: streamedFloat32Metadata(metadata),
       modelBytes: max(residentPayload, model.sizeBytes - experts.streamedBytes),
       contextLength: length,
       gguf: nil,
       options: options,
       draftBytes: max(draftPayload, draftBytes),
-      draftMetadata: qwen4StreamedComputeMetadata(draftMetadata),
+      draftMetadata: streamedFloat32Metadata(draftMetadata),
       allocatorPaddingBytes: padding)
     let result = try estimate.includingExperts(experts)
     log.debug("memory.streamed_dflash_estimated bytes=\(result.totalBytes, privacy: .public)")
     return result
   }
 
-  private static func qwen4StreamedComputeMetadata(_ data: Data) throws -> Data {
+  static func streamedFloat32Metadata(_ data: Data) throws -> Data {
     var metadata = try JSONDecoder().decode([String: JSONValue].self, from: data)
     if case .object(var text)? = metadata["text_config"] {
       text["dtype"] = .string("float32")

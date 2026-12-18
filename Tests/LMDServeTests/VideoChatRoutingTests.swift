@@ -416,6 +416,27 @@ extension VideoChatRoutingTests {
     expect(request.stopSequences).to(beEmpty())
   }
 
+  func testVideoPreservesWAVAndRejectsStillImages() throws {
+    let videoFile = try writeFile(named: "clip.mov")
+    let wav = "UklGRjQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YRAAAAAAEADwACAA4ABAAMAAYACg"
+    func request(_ part: String) throws -> MLXVLMVideoCompletionRequest {
+      let body = """
+        {"messages":[{"role":"user","content":[
+          {"type":"video_url","video_url":{"url":"\(videoFile.absoluteString)"}},\(part)
+        ]}]}
+        """
+      return try makeMLXVLMVideoCompletionRequest(from: Data(body.utf8))
+    }
+    let audio = #"{"type":"input_audio","input_audio":{"format":"wav","data":"\#(wav)"}}"#
+    let message = try XCTUnwrap(request(audio).messages.first)
+    let data = try XCTUnwrap(Data(base64Encoded: wav))
+    expect(message.wavData) == [data]
+    expect(try request(#"{"type":"input_audio"}"#)).to(
+      throwError(VideoChatRequestBuildError.invalidAudio))
+    expect(try request(#"{"type":"image_url"}"#)).to(
+      throwError(VideoChatRequestBuildError.unsupportedImage))
+  }
+
   func testBuildsMLXVLMRequestFromRawHTTPJSONNumbers() throws {
     let videoFile = try writeFile(named: "clip.mov")
     let json = """

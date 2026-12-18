@@ -118,6 +118,7 @@ public enum ChatIngressError: Error, Equatable, CustomStringConvertible {
 
 public enum ChatDispatchFailure: Error, Equatable, CustomStringConvertible {
   case embeddingModel
+  case unsupportedVideoAudio
   case unsupportedVideoInput
   case unsupportedVideoEndpoint
 
@@ -125,6 +126,8 @@ public enum ChatDispatchFailure: Error, Equatable, CustomStringConvertible {
     switch self {
     case .embeddingModel:
       return "model is an embedding model; use POST /v1/embeddings"
+    case .unsupportedVideoAudio:
+      return "Choose a model that supports audio with video."
     case .unsupportedVideoInput:
       return "model does not support video input"
     case .unsupportedVideoEndpoint:
@@ -175,6 +178,10 @@ public let defaultChatDispatchRules: [ChatDispatchRule] = [
   ChatDispatchRule(name: "videoRequiresCapability", target: .failure(.unsupportedVideoInput)) {
     request in
     request.mediaInspection.containsVideo && !request.model.capabilities.video
+  },
+  ChatDispatchRule(name: "videoAudio", target: .failure(.unsupportedVideoAudio)) { request in
+    request.mediaInspection.containsVideo && request.mediaInspection.containsAudio
+      && !request.model.capabilities.audio
   },
   ChatDispatchRule(name: "mlxVideo", target: .mlxVideo) { request in
     request.endpoint == .chatCompletions

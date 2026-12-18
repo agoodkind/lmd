@@ -70,6 +70,35 @@ final class MTPMemoryEstimateTests: XCTestCase {
     expect(try self.estimate(target).contextLength) == 512
   }
 
+  func testTurboQuantConversionKeepsTheNativePredictionCache() throws {
+    let target = qwen("qwen3_5", layers: 1)
+    func estimate(compressed: Bool) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: target,
+        modelBytes: 1_000,
+        contextLength: nil,
+        options: ChatLoadOptions(speculation: .mtp, turboKV: compressed))
+    }
+    let native = try estimate(compressed: false)
+    let compressed = try estimate(compressed: true)
+    expect(compressed.draftCacheBytes) == native.draftCacheBytes
+    expect(compressed.totalBytes) == native.totalBytes + native.cacheBytes
+  }
+
+  func testStoredTargetKeepsNativePredictionPrecision() throws {
+    let target = qwen("qwen3_5", layers: 1)
+    for format in [ChatLoadOptions.KVFormat.bf16, .int8] {
+      let estimate = try ChatMemoryEstimate.estimate(
+        metadata: target,
+        modelBytes: 1_000,
+        contextLength: 256,
+        options: ChatLoadOptions(speculation: .mtp, kvFormat: format))
+      expect(estimate.draftCacheBytes) == 256 * 2 * 8 * 2
+      let row: Int64 = format == .bf16 ? 16 : 12
+      expect(estimate.cacheBytes) == 256 * 2 * row
+    }
+  }
+
   func testPredictionHeadDoesNotReserveReusablePromptCheckpoints() throws {
     let source = try XCTUnwrap(String(data: qwen("qwen3_5", layers: 1), encoding: .utf8))
     let hybrid = source.replacingOccurrences(

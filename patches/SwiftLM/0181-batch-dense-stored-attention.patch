@@ -1,0 +1,125 @@
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+index 93419e5..9d63227 100644
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -42,6 +42,10 @@ final class BatchLayer: BaseKVCache, KVCacheAttentionProtocol {
+     }
+
+     override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        if let stored = rows.first as? StoredAttentionCache, stored.format == .int8 {
++            return StoredAttentionCache.updateSignedBatch(
++                rows.map { $0 as! StoredAttentionCache }, lengths: lengths, keys: keys, values: values)
++        }
+         var batchKeys: [MLXArray] = []
+         var batchValues: [MLXArray] = []
+         for index in rows.indices {
+@@ -113,7 +117,9 @@ actor ContinuousBatcher {
+     ) async -> Bool {
+         await container.perform { context in
+             let hybrid = RecurrentBatchLayer.supports(context.model)
+-            guard attentionFormat == nil || (hybrid && attentionFormat == .bf16),
++            let dense = context.model is Qwen2Model || context.model is Qwen3Model
++            let stored = dense && (attentionFormat == .int8 || attentionFormat == .bf16)
++            guard attentionFormat == nil || stored || (hybrid && attentionFormat == .bf16),
+                   recurrentState == .fp32 || hybrid else { return false }
+             guard context.model is Qwen2Model || context.model is Qwen3Model
+                   || hybrid
+@@ -284,6 +290,11 @@ actor ContinuousBatcher {
+                           guard let capacity = layer.maxSize else { return true }
+                           return tokens.count <= capacity && limit <= capacity - tokens.count
+                       }) else { return nil }
++            } else if let format = parameters.attentionFormat {
++                guard context.model is Qwen2Model || context.model is Qwen3Model,
++                      format == .int8 || format == .bf16, !cache.isEmpty,
++                      cache.allSatisfy({ ($0 as? StoredAttentionCache)?.format == format })
++                else { return nil }
+             } else if cache.isEmpty || !cache.allSatisfy({
+                 type(of: $0) == KVCacheSimple.self || type(of: $0) == RotatingKVCache.self
+             }) { return nil }
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 803a2f7..f091f4f 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -4384,7 +4384,8 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+ extension GenerateParameters {
+     // Batch rows use a sampler without a history processor or an active cache store.
+     var supportsContinuousBatching: Bool {
+-        supportsDraftPrefix && (attentionFormat == nil || attentionFormat == .bf16)
++        supportsDraftPrefix && (attentionFormat == nil || attentionFormat == .bf16
++            || (attentionFormat == .int8 && maxKVSize == nil))
+     }
+
+     var supportsDraftPrefix: Bool {
+diff --git a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+index ce3cd43..f9ca9d4 100644
+--- a/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchAdmissionTests.swift
+@@ -96,6 +96,8 @@ final class RecurrentBatchAdmissionTests: XCTestCase {
+         parameters.kvBits = nil
+         parameters.attentionFormat = .int8
+         XCTAssertFalse(parameters.supportsContinuousBatching)
++        parameters.maxKVSize = nil
++        XCTAssertTrue(parameters.supportsContinuousBatching)
+         parameters.attentionFormat = nil
+         parameters.recurrentState = .bf16
+         XCTAssertTrue(parameters.supportsContinuousBatching)
+diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+index c30c922..52f9488 100644
+--- a/tests/SwiftLMTests/SpeculativeBatcherTests.swift
++++ b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+@@ -77,6 +77,55 @@ final class SpeculativeBatcherTests: XCTestCase {
+         return info
+     }
+
++    func testDenseStoredRowsMatchSerialAfterLateAdmission() async throws {
++        for family in ["qwen2", "qwen3"] {
++            let target = try await fixture(family, seed: 32)
++            for format in [AttentionCacheFormat.int8, .bf16] {
++                let eligible = await ContinuousBatcher.supports(target, attentionFormat: format)
++                XCTAssertTrue(eligible)
++                let first = [1, 2]
++                let second = [7, 4, 5, 1, 6]
++                var settings = GenerateParameters(maxTokens: 6, temperature: 0.7, topP: 0.9, seed: 13)
++                settings.attentionFormat = format
++                var other = settings
++                other.seed = 29
++                let firstReference = try await ordinary(target, first, settings)
++                let secondReference = try await ordinary(target, second, other)
++                let steps = AsyncStream<Int>.makeStream()
++                let resume = AsyncStream<Void>.makeStream()
++                let batcher = ContinuousBatcher(
++                    container: target, promptCache: PromptCache(), prefillSize: 2, attentionFormat: format
++                ) { count in
++                    steps.continuation.yield(count)
++                    for await _ in resume.stream { break }
++                }
++                let slots = AsyncSemaphore(limit: 2)
++                await slots.wait()
++                await slots.wait()
++                let one = GenerationSlot(semaphore: slots)
++                let two = GenerationSlot(semaphore: slots)
++                defer {
++                    one.release()
++                    two.release()
++                    resume.continuation.finish()
++                    steps.continuation.finish()
++                }
++                let a = try await batcher.generate(tokens: first, limit: 6, parameters: settings, slot: one)
++                let stream = try XCTUnwrap(a)
++                var sizes = steps.stream.makeAsyncIterator()
++                let initial = await sizes.next()
++                XCTAssertEqual(initial, 1)
++                let b = try await batcher.generate(tokens: second, limit: 6, parameters: other, slot: two)
++                let late = try XCTUnwrap(b)
++                resume.continuation.finish()
++                let joined = await sizes.next()
++                XCTAssertEqual(joined, 2)
++                try await assertOutput(stream, expected: firstReference, prompt: first)
++                try await assertOutput(late, expected: secondReference, prompt: second)
++            }
++        }
++    }
++
+     func testDraftCountsExcludeTargetDrawsAndStopBeforeEOS() async throws {
+         let eos = 7
+         let target = try await fixture("qwen2", seed: 7, stops: [eos])

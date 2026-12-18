@@ -80,6 +80,23 @@ struct Qwen3OmniAdmission: ChatMemoryEstimate.IndexedText, ChatMemoryEstimate.In
     }
   }
 
+  static func videoEstimate(configuration: Data, directory: URL) throws -> ChatMemoryEstimate? {
+    struct Family: Decodable { let modelType: String? }
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let family = try decoder.decode(Family.self, from: configuration)
+    guard family.modelType == Qwen3OmniChatAdmission.modelType else { return nil }
+    let omni = try inspect(configuration: configuration, directory: directory)
+    return try ChatMemoryEstimate.estimateIndexedText(
+      omni,
+      modelBytes: omni.loadBytes,
+      context: nil,
+      options: nil,
+      padding: nil,
+      media: omni,
+      video: true)
+  }
+
   static func inspect(configuration: Data, directory: URL) throws -> Self {
     _ = try Qwen3OmniChatAdmission.inspect(directory, configuration: configuration)
     let decoder = JSONDecoder()
@@ -133,9 +150,6 @@ struct Qwen3OmniAdmission: ChatMemoryEstimate.IndexedText, ChatMemoryEstimate.In
   }
 
   func workspace(tokens: Int64, video: Bool) throws -> Int64 {
-    guard !video else {
-      throw ChatMemoryEstimate.EstimationError.invalid("Use still images with Qwen3 Omni Thinker.")
-    }
     let samples = try product(Int64(processor.chunkLength), Int64(processor.samplingRate))
     let frames = samples / Int64(processor.hopLength)
     let spectrum = try product(frames, Int64(processor.fftSize), Workspace.spectrumComponents)
@@ -150,8 +164,10 @@ struct Qwen3OmniAdmission: ChatMemoryEstimate.IndexedText, ChatMemoryEstimate.In
     // Images use the complete text sequence for DeepStack and interleaved rotary positions.
     let imageText = try workspace(tokens: tokens, rows: tokens)
     let audioWorkspace = try product(sum(samples, spectrum, convolution, rows, attention), bytes)
+    // Decoded frames coexist with normalized pixels and any separate audio features.
+    let decoded = try video ? imageBytes(tokens) : 0
     let reservation = try sum(
-      pixelBytes(tokens: tokens), audioWorkspace, imageWorkspace(tokens), imageText)
+      pixelBytes(tokens: tokens), audioWorkspace, imageWorkspace(tokens), imageText, decoded)
     log.debug("qwen3_omni.workspace bytes=\(reservation, privacy: .public)")
     return reservation
   }

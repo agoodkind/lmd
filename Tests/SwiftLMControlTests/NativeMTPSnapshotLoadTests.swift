@@ -30,6 +30,11 @@ final class NativeMTPSnapshotLoadTests: XCTestCase {
       "--mtp", "--prompt-cache-disk-mb", "8",
     ]
     expect(config.draftBytes) == nil
+    let compressed = ChatLoadOptions(speculation: .mtp, turboKV: true, promptCacheDiskMB: 8)
+    let restored = try load(target, compressed)
+    expect(restored.chat?.swiftLMArguments(for: target.path)) == [
+      "--mtp", "--turbo-kv", "--prompt-cache-disk-mb", "8",
+    ]
 
     let wrapped = #"{"model_type":"qwen3_5","text_config":"# + text + "}"
     try Data(wrapped.utf8).write(to: path.appendingPathComponent("config.json"))
@@ -74,9 +79,9 @@ final class NativeMTPSnapshotLoadTests: XCTestCase {
       .init(speculation: .mtp, promptCacheDiskMB: 8, parallel: 2),
       .init(speculation: .mtp, promptCacheDiskMB: 8, preemption: true),
       .init(speculation: .mtp, streamExperts: true, promptCacheDiskMB: 8),
-      .init(speculation: .mtp, turboKV: true, promptCacheDiskMB: 8),
+      .init(speculation: .mtp, turboKV: true, promptCacheDiskMB: 8, parallel: 2),
       .init(speculation: .mtp, kvBits: .four, promptCacheDiskMB: 8),
-      .init(speculation: .mtp, kvFormat: .bf16, promptCacheDiskMB: 8),
+      .init(speculation: .mtp, kvFormat: .nvfp4, promptCacheDiskMB: 8),
       .init(speculation: .mtp, stateFormat: .bf16, promptCacheDiskMB: 8),
       .init(speculation: .mtp, recurrentSnapshot: .int8, promptCacheDiskMB: 8),
       .init(prefillBackend: .coreML, speculation: .mtp, promptCacheDiskMB: 8),

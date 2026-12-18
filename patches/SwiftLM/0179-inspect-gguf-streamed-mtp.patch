@@ -1,0 +1,13 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -2440,7 +2440,8 @@
+         }
+         let includeVision = !streamExperts && !noVision && !textDraft && (!mtp || vision)
+         let info = try GGUFModelInfo.inspect(
+-            url: url, includeVision: includeVision, streamExperts: streamExperts)
++            url: url, includeVision: includeVision, streamExperts: streamExperts,
++            includePrediction: streamExperts && mtp)
+         if streamExperts {
+             guard ["qwen4exp", "qwen35moe"].contains(info.architecture), info.expertStreaming != nil else {
+                 throw ValidationError("Select a Qwen4 or Qwen3.5 MoE text GGUF for expert streaming.")

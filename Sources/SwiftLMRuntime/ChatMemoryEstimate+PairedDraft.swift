@@ -71,6 +71,14 @@ extension ChatMemoryEstimate.Model {
       result.prefill = try ChatMemoryEstimate.sum(result.prefill, scores)
       result.decode = try ChatMemoryEstimate.sum(result.decode, scores)
     }
+    if (options.parallel ?? 1) > 1 {
+      let rows = try ChatMemoryEstimate.product(tokens, model.numHiddenLayers, model.heads)
+      let expanded = try ChatMemoryEstimate.product(
+        rows, model.dimension, ChatMemoryEstimate.Limits.pair, ChatMemoryEstimate.Limits.floatBytes)
+      let packing = try ChatMemoryEstimate.sum(result.cache, result.cache, expanded)
+      result.prefill = try ChatMemoryEstimate.sum(result.prefill, packing)
+      result.decode = try ChatMemoryEstimate.sum(result.decode, packing)
+    }
     // SwiftLM restores paired prefixes into request-owned caches.
     result.snapshots = nil
     result.retainsDraftWorkspace = !isDraft

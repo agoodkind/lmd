@@ -40,8 +40,12 @@ extension ModelCatalog {
     if family == Qwen3OmniChatAdmission.modelType {
       do {
         let directory = URL(fileURLWithPath: modelDir, isDirectory: true)
-        _ = try Qwen3OmniChatAdmission.inspect(directory, configuration: encodeModel())
-        return ModelCapabilities(vision: true, audio: true)
+        let omni = try Qwen3OmniChatAdmission.inspect(directory, configuration: encodeModel())
+        return ModelCapabilities(
+          vision: true,
+          video: omni.supportsVideo,
+          audio: true,
+          videoSamplingFPS: omni.supportsVideo ? qwenFamilySamplingFPS() : nil)
       } catch {
         log.debug("catalog.invalid_qwen3_omni path=\(modelDir, privacy: .public)")
         return ModelCapabilities(text: false)

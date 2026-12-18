@@ -296,7 +296,7 @@ extension BrokerProtocolTests {
       .init(prefillBackend: .coreML, streamExperts: true),
       .init(streamExperts: true, turboKV: true),
       .init(draftModel: "other", streamExperts: true),
-      .init(speculation: .mtp, streamExperts: true),
+      .init(speculation: .mtp, streamExperts: true, parallel: 2),
       .init(speculation: .dflash2, streamExperts: true),
     ]
     for selection in incompatible {

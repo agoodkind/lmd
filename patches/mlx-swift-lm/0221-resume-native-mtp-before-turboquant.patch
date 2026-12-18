@@ -1,0 +1,29 @@
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 3dfcade..9ff3f96 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -233,6 +233,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+     // emitted `.info` event.
+     public private(set) var passthroughReason: String?
+
++    @_spi(Testing) public var turboQuantLayerCount: Int {
++        mainCache.filter { $0 is TurboQuantKVCache }.count
++    }
++
+     public init(
+         input: LMInput,
+         mainModel: any LanguageModel,
+@@ -248,7 +252,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+
+         let kvCachePlan = try parameters.kvCachePlan()
+         if let promptContinuation {
+-            guard kvCachePlan == .disabled, let mainCache, !mainCache.isEmpty,
++            let nativePrefix = kvCachePlan.configuration.map {
++                $0.strategy.identifier == .turboQuant
++                    && $0.strategy.compressionStart >= promptContinuation.targetProcessedTokenCount
++                    && kvCachePlan == KVCachePlan(configuration: $0)
++            } ?? false
++            guard kvCachePlan == .disabled || nativePrefix, let mainCache, !mainCache.isEmpty,
+                 drafter is any ResumableMTPDrafterModel,
+                 mainCache.allSatisfy({
+                     type(of: $0) == KVCacheSimple.self

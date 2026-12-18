@@ -44,7 +44,10 @@ public struct OpenAIVideoInput: Equatable, Sendable {
 public struct OpenAIVideoInspection: Equatable, Sendable {
   public let videos: [OpenAIVideoInput]
 
-  public init(videos: [OpenAIVideoInput]) {
+  public let containsAudio: Bool
+
+  public init(videos: [OpenAIVideoInput], containsAudio: Bool = false) {
+    self.containsAudio = containsAudio
     self.videos = videos
   }
 
@@ -415,6 +418,7 @@ private func videoTraceContext(_ request: VideoChatRouteRequest) -> TraceContext
 }
 
 public enum VideoChatRequestBuildError: Error, Equatable, CustomStringConvertible {
+  case invalidAudio
   case invalidIgnoreEOS
   case invalidJSON
   case invalidMaxTokens
@@ -427,10 +431,15 @@ public enum VideoChatRequestBuildError: Error, Equatable, CustomStringConvertibl
   case missingMessages
   case noVideoContent
   case unsupportedContent
+  case unsupportedImage
   case unsupportedRole(String)
 
   public var description: String {
     switch self {
+    case .invalidAudio:
+      return "Provide Base64 WAV audio in a user message."
+    case .unsupportedImage:
+      return "Send still images and videos in separate requests."
     case .invalidIgnoreEOS:
       return "Set ignore_eos to true or false."
     case .invalidJSON:
@@ -482,12 +491,7 @@ public func makeMLXVLMVideoCompletionRequest(from bodyData: Data) throws
     let role = try videoMessageRole(roleName)
     let content = try videoMessageContent(message["content"])
     videos.append(contentsOf: content.videos)
-    videoMessages.append(
-      MLXVLMVideoMessage(
-        role: role,
-        content: content.text,
-        videoURLs: content.videos.map(\.fileURL)
-      ))
+    videoMessages.append(try content.message(role: role))
   }
 
   guard !videos.isEmpty else {
@@ -594,11 +598,13 @@ public func inspectOpenAIVideoInputs(in json: [String: Any]) throws -> OpenAIVid
   }
 
   var videos: [OpenAIVideoInput] = []
+  var containsAudio = false
   for message in messages {
     guard let contentParts = message["content"] as? [[String: Any]] else {
       continue
     }
     for contentPart in contentParts {
+      if contentPart["type"] as? String == "input_audio" { containsAudio = true }
       guard (contentPart["type"] as? String) == "video_url" else {
         continue
       }
@@ -607,12 +613,30 @@ public func inspectOpenAIVideoInputs(in json: [String: Any]) throws -> OpenAIVid
     }
   }
 
-  return OpenAIVideoInspection(videos: videos)
+  return OpenAIVideoInspection(videos: videos, containsAudio: containsAudio)
 }
 
 private struct ParsedVideoMessageContent {
   let text: String
   let videos: [OpenAIVideoInput]
+  var wavData: [Data] = []
+
+  func message(role: MLXVLMVideoMessage.Role) throws -> MLXVLMVideoMessage {
+    guard role == .user || wavData.isEmpty else {
+      throw VideoChatRequestBuildError.invalidAudio
+    }
+    return MLXVLMVideoMessage(
+      role: role, content: text, videoURLs: videos.map(\.fileURL), wavData: wavData)
+  }
+}
+
+private func videoWAV(_ audio: [String: String]?) throws -> Data {
+  let riffHeaderBytes = 8
+  guard let audio, audio["format"] == "wav", let encoded = audio["data"],
+    let data = Data(base64Encoded: String(encoded.trimmingPrefix("data:audio/wav;base64,"))),
+    data.starts(with: "RIFF".utf8), data.dropFirst(riffHeaderBytes).starts(with: "WAVE".utf8)
+  else { throw VideoChatRequestBuildError.invalidAudio }
+  return data
 }
 
 private func videoMessageRole(_ roleName: String) throws -> MLXVLMVideoMessage.Role {
@@ -637,6 +661,7 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
   }
 
   var textParts: [String] = []
+  var wavData: [Data] = []
   var videos: [OpenAIVideoInput] = []
   for contentPart in contentParts {
     switch contentPart["type"] as? String {
@@ -644,6 +669,10 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
       if let text = contentPart["text"] as? String {
         textParts.append(text)
       }
+    case "image_url", "input_image":
+      throw VideoChatRequestBuildError.unsupportedImage
+    case "input_audio":
+      wavData.append(try videoWAV(contentPart["input_audio"] as? [String: String]))
     case "video_url":
       videos.append(try parseOpenAIVideoContentPart(contentPart))
     default:
@@ -653,7 +682,8 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
 
   return ParsedVideoMessageContent(
     text: textParts.joined(separator: "\n"),
-    videos: videos
+    videos: videos,
+    wavData: wavData
   )
 }
 

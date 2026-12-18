@@ -36,8 +36,8 @@ extension ModelLoadRequest {
       message: "Use disk MTP snapshots with one uncapped MLX text slot and a local full-attention "
         + "Qwen3.5 checkpoint with one embedded prediction layer.")
     guard options.draftModel == nil, (options.parallel ?? 1) == 1, !options.preemption,
-      !options.usesVisionMTP, !target.capabilities.audio, !options.turboKV, !options.streamExperts,
-      contextLength == nil, options.kvFormat == nil, options.kvBits == nil,
+      !options.usesVisionMTP, !target.capabilities.audio,
+      contextLength == nil, options.kvFormat != .nvfp4, options.kvBits == nil,
       (options.prefillBackend ?? .mlx) == .mlx, options.adapter == nil,
       options.adapterDigest == nil,
       options.cluster == nil, options.activeKVDiskMB == nil, options.prefillSize != 1,
@@ -46,7 +46,8 @@ extension ModelLoadRequest {
 
     let eligible: Bool
     do {
-      eligible = try ChatMemoryEstimate.supportsNativeMTPSnapshots(for: target)
+      eligible = try ChatMemoryEstimate.supportsNativeMTPSnapshots(
+        for: target, streamExperts: options.streamExperts)
     } catch is CancellationError {
       throw CancellationError()
     } catch {
@@ -180,8 +181,8 @@ extension ModelLoadRequest {
   ) throws {
     let unsupported = BrokerError(
       kind: .invalidRequest,
-      message: "Use two local Qwen2 text checkpoints and one native slot for draft snapshots.")
-    guard contextLength == nil, (options.parallel ?? 1) == 1, !options.preemption,
+      message: "Use two local Qwen2 text checkpoints without preemption for draft snapshots.")
+    guard contextLength == nil, !options.preemption,
       !options.turboKV, !options.streamExperts, options.kvBits == nil,
       options.kvFormat == nil || options.usesPairedStoredDraftSnapshots,
       options.cluster == nil, options.adapter == nil, options.activeKVDiskMB == nil,
@@ -285,7 +286,8 @@ extension ModelLoadRequest {
       }
     }
     if options.kvFormat != nil {
-      let pairedSnapshots = options.usesPairedStoredDraftSnapshots
+      let embedded = options.supportsSerialEmbeddedMTP && !target.path.hasSuffix(".gguf")
+      let pairedSnapshots = options.usesPairedStoredDraftSnapshots || embedded
       guard options.kvBits == nil, !options.turboKV, !options.preemption,
         options.speculation == nil || options.speculation == .dflash2 || pairedSnapshots,
         options.draftModel == nil || options.speculation == .dflash2 || pairedSnapshots,
@@ -295,7 +297,7 @@ extension ModelLoadRequest {
       else {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "Use MLX text, Qwen4 DFlash2, or paired Qwen2 BF16 or INT8 snapshots.")
+          message: "Use MLX text, Qwen4 DFlash2, embedded Qwen MTP or paired Qwen2 snapshots.")
       }
     }
     if options.recurrentSnapshot == .int8 {
@@ -311,12 +313,14 @@ extension ModelLoadRequest {
     throws
   {
     if options.turboKV == true {
-      guard options.speculation == nil, options.draftModel == nil, contextLength == nil,
+      let embedded =
+        options.supportsSerialEmbeddedMTP && !target.path.lowercased().hasSuffix(".gguf")
+      guard options.speculation == nil || embedded, options.draftModel == nil, contextLength == nil,
         !options.usesCoreMLPrefill, !target.capabilities.vision || options.languageOnly
       else {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "Use TurboQuant with MLX text generation, without speculation or a context cap.")
+          message: "Use uncapped MLX text generation or serial embedded Qwen MTP with TurboQuant.")
       }
     }
     guard options.kvBits != nil else { return }
