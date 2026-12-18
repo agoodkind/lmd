@@ -1,0 +1,401 @@
+diff --git a/Libraries/MLXDecisions/Models/D1OmniAudio.swift b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
+index 1980480..9936bd2 100644
+--- a/Libraries/MLXDecisions/Models/D1OmniAudio.swift
++++ b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
+@@ -160,7 +160,10 @@ struct D1OmniMelFrontend {
+     /// librosa `filters.mel(sr, n_fft, n_mels, norm="slaney")`, row-major `[melBins, fftSize / 2 + 1]`.
+     ///
+     /// Computed in Double with librosa's float32 roundings, which reproduces it bit for bit.
+-    static func slaneyFilterbank(melBins: Int) -> [Float] {
++    static func slaneyFilterbank(
++        melBins: Int, fftSize: Int = D1OmniMelFrontend.fftSize,
++        roundTriangleToFloat32: Bool = true
++    ) -> [Float] {
+         let fSp = 200.0 / 3
+         let minLogHz = 1000.0
+         let minLogMel = minLogHz / fSp
+@@ -191,8 +194,9 @@ struct D1OmniMelFrontend {
+                 let f = Double(k) * binWidth
+                 let lower = -(hz[i] - f) / (hz[i + 1] - hz[i])
+                 let upper = (hz[i + 2] - f) / (hz[i + 2] - hz[i + 1])
+-                let triangle = Float(Swift.max(0, Swift.min(lower, upper)))
+-                weights[i * bins + k] = Float(Double(triangle) * norm)
++                let triangle = Swift.max(0, Swift.min(lower, upper))
++                let rounded = roundTriangleToFloat32 ? Double(Float(triangle)) : triangle
++                weights[i * bins + k] = Float(rounded * norm)
+             }
+         }
+         return weights
+diff --git a/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
+index 23ca135..19dd6e6 100644
+--- a/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
++++ b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
+@@ -52,8 +52,6 @@ struct LFM3OmniAudioInputConfiguration: Decodable {
+ }
+
+ private final class LFM3OmniAudioDownsampler: Module {
+-    static let reduction = 8
+-
+     @ModuleInfo(key: "conv_in") var convIn: Conv2d
+     @ModuleInfo(key: "conv_mid") var convMid: Conv2d
+     @ModuleInfo(key: "lin_mid") var linearMid: Conv2d
+@@ -129,6 +127,7 @@ private final class LFM3OmniAudioProjector: Module {
+
+ /// Encode one unpadded log-mel clip and replace its reserved positions before set attention.
+ final class LFM3OmniAudioInput: Module {
++    static let featureStride = 8
+     private let config: LFM3OmniAudioInputConfiguration
+     @ModuleInfo(key: "audio_encoder") private var encoder: LFM3OmniAudioEncoder
+     @ModuleInfo(key: "audio_projector") private var projector: LFM3OmniAudioProjector
+@@ -137,7 +136,7 @@ final class LFM3OmniAudioInput: Module {
+         let config = try JSONDecoder().decode(
+             LFM3OmniAudioInputConfiguration.self, from: configuration)
+         let encoder = config.audioEncoder
+-        let stride = LFM3OmniAudioDownsampler.reduction
++        let stride = Self.featureStride
+         let (flattenedWidth, overflow) = (encoder.numMelBins / stride)
+             .multipliedReportingOverflow(by: encoder.convChannels)
+         guard config.modelType == "lfm3_omni", config.text.modelType == "lfm3",
+@@ -153,6 +152,32 @@ final class LFM3OmniAudioInput: Module {
+             inputWidth: encoder.hiddenSize, outputWidth: config.text.hiddenSize)
+     }
+
++    static func audioPositions(forFrames frames: Int) -> Int {
++        1 + (frames - 1) / featureStride
++    }
++
++    func processor(configuration: Data) throws -> LFM3OmniAudioProcessor {
++        try LFM3OmniAudioProcessor(checkpoint: config, processor: configuration)
++    }
++
++    func inserting(
++        _ clip: LFM3OmniPreparedAudio, into embeddings: MLXArray, tokens: [Int], groups: [Int],
++        budget: Int
++    ) throws -> MLXArray {
++        guard let first = tokens.firstIndex(of: config.audioTokenID), first > 0,
++            groups.count == tokens.count, clip.tokenIDs.count <= tokens.count - first + 1
++        else {
++            throw DecisionError.invalidAudio("Include the expanded audio span in the shared state.")
++        }
++        let start = first - 1
++        let span = start ..< start + clip.tokenIDs.count
++        guard tokens[span].elementsEqual(clip.tokenIDs), groups[span].allSatisfy({ $0 < 0 }) else {
++            throw DecisionError.invalidAudio("Match the complete audio span to the shared state.")
++        }
++        return try inserting(
++            clip.features, into: embeddings, tokens: tokens, groups: groups, budget: budget)
++    }
++
+     /// The published checkpoint uses Torch layouts for all convolution weights.
+     func loadCheckpointTensors(_ weights: [String: MLXArray]) throws {
+         let prefixes = ["model.audio_encoder.", "model.audio_projector."]
+@@ -195,7 +220,7 @@ final class LFM3OmniAudioInput: Module {
+         guard features.ndim == 2, features.dim(0) == config.audioEncoder.numMelBins,
+             features.dim(1) > 0, features.dtype.isFloatingPoint
+         else { throw DecisionError.invalidAudio("Provide nonempty LFM3-Omni log-mel features.") }
+-        let count = 1 + (features.dim(1) - 1) / LFM3OmniAudioDownsampler.reduction
++        let count = Self.audioPositions(forFrames: features.dim(1))
+         let positions = tokens.indices.filter { tokens[$0] == config.audioTokenID }
+         guard budget > 0, embeddings.shape == [1, tokens.count, config.text.hiddenSize],
+             groups.count == tokens.count, positions.count == count,
+diff --git a/Tests/MLXLMTests/LFM3OmniAudioInputTests.swift b/Tests/MLXLMTests/LFM3OmniAudioInputTests.swift
+index 61b6056..4f475d2 100644
+--- a/Tests/MLXLMTests/LFM3OmniAudioInputTests.swift
++++ b/Tests/MLXLMTests/LFM3OmniAudioInputTests.swift
+@@ -2,12 +2,22 @@
+
+ import Foundation
+ import MLX
++import MLXLMCommon
+ import MLXNN
+ import XCTest
+
+ @testable import MLXDecisions
+
+ final class LFM3OmniAudioInputTests: XCTestCase {
++    private let processorConfiguration = Data(
++        """
++        {"processor_class":"Lfm3OmniProcessor","audio_token":"<|audio|>","audio_markers":true,
++         "vision_start_token":"<|vision_start|>","vision_end_token":"<|vision_end|>",
++         "feature_extractor":{"feature_extractor_type":"Lfm3OmniFeatureExtractor",
++           "feature_size":16,"sampling_rate":16000,"n_fft":400,"win_length":400,"hop_length":160,
++           "log_floor":-12.0,"normalization_offset":4.0,"normalization_divisor":4.0,"encoder_stride":8,
++           "padding_side":"right","padding_value":0.0,"return_attention_mask":true}}
++        """.utf8)
+     private let configuration = Data(
+         """
+         {"model_type":"lfm3_omni","audio_token_id":7,
+@@ -141,4 +151,124 @@ final class LFM3OmniAudioInputTests: XCTestCase {
+             XCTAssertThrowsError(try model.loadCheckpointTensors(incompatible))
+         }
+     }
++
++    func testWaveformFeaturesAndPromptSpanMatchPinnedOfflineProcessor() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let model = try LFM3OmniAudioInput(configuration: configuration)
++            let processor = try model.processor(configuration: processorConfiguration)
++            let tokenizer = AudioSpanTokenizer()
++            func prepare(_ samples: [Float], maximum: Int = 4) throws -> LFM3OmniPreparedAudio {
++                try processor.prepare(
++                    MLXArray(samples), sampleRate: 16000, tokenizer: tokenizer,
++                    maximumPositions: maximum)
++            }
++
++            let samples = (0 ..< 561).map {
++                Float(0.3 * sin(Double($0) * 0.071) + 0.1 * cos(Double($0) * 0.19))
++            }
++            let clip = try prepare(samples)
++            XCTAssertEqual(clip.features.shape, [16, 3])
++            let reference = scalarMelReference(samples: samples, frames: 3, mels: 16)
++            for (actual, expected) in zip(clip.features.asArray(Float.self), reference) {
++                XCTAssertEqual(actual, expected, accuracy: 8e-4)
++            }
++            XCTAssertEqual(clip.tokenIDs, [6, 7, 8])
++
++            for (count, frames) in [(0, 1), (17, 1), (400, 1), (401, 2), (1520, 8), (1521, 9)] {
++                let silent = try prepare(Array(repeating: 0, count: count))
++                XCTAssertEqual(silent.features.shape, [16, frames])
++                XCTAssertTrue(silent.features.asArray(Float.self).allSatisfy { $0 == -2 })
++                XCTAssertEqual(silent.tokenIDs, frames > 8 ? [6, 7, 7, 8] : [6, 7, 8])
++            }
++            let longer = samples + Array(repeating: 0, count: 960)
++            XCTAssertThrowsError(try prepare(longer, maximum: 3)) {
++                XCTAssertEqual($0 as? DecisionError, .mediaTooLong(positions: 4, maximum: 3))
++            }
++            let expanded = try prepare(longer)
++            XCTAssertEqual(expanded.markup, "<|vision_start|><|audio|><|audio|><|vision_end|>")
++            let row = [1] + expanded.tokenIDs + [2]
++            let embeddings = MLXArray.zeros([1, row.count, 4])
++            let groups = [-1, -1, -1, -1, -1, 0]
++            try model.loadCheckpointTensors(checkpoint(model))
++            let inserted = try model.inserting(
++                expanded, into: embeddings, tokens: row, groups: groups, budget: 1)
++            let direct = try model.inserting(
++                expanded.features, into: embeddings, tokens: row, groups: groups, budget: 1)
++            XCTAssertEqual(inserted.asArray(Float.self), direct.asArray(Float.self))
++            XCTAssertThrowsError(
++                try model.inserting(
++                    expanded, into: embeddings, tokens: [1, 8, 7, 7, 6, 2], groups: groups,
++                    budget: 1))
++        }
++    }
++
++    private func scalarMelReference(samples: [Float], frames: Int, mels: Int) -> [Float] {
++        let fft = 400
++        let step = log(6.4) / 27
++        let upperMel = 15 + log(8.0) / step
++        let edges = (0 ... mels + 1).map { index -> Double in
++            let mel = Double(index) * upperMel / Double(mels + 1)
++            return mel < 15 ? mel * (1000 / 15) : 1000 * exp((mel - 15) * step)
++        }
++        let spectrum = (0 ..< frames).map { frame in
++            (0 ... fft / 2).map { frequency -> Double in
++                var real = 0.0
++                var imaginary = 0.0
++                for index in 0 ..< fft {
++                    let offset = frame * 160 + index
++                    if offset >= samples.count { break }
++                    let phase = 2 * Double.pi * Double(index) / Double(fft)
++                    let value = Double(samples[offset]) * (1 - cos(phase)) / 2
++                    real += value * cos(Double(frequency) * phase)
++                    imaginary -= value * sin(Double(frequency) * phase)
++                }
++                return real * real + imaginary * imaginary
++            }
++        }
++        return (0 ..< mels).flatMap { mel in
++            let (low, middle, high) = (edges[mel], edges[mel + 1], edges[mel + 2])
++            return spectrum.map { power in
++                var energy = 0.0
++                for (bin, value) in power.enumerated() {
++                    let hz = Double(bin) * 40
++                    let triangle = max(
++                        0, min((hz - low) / (middle - low), (high - hz) / (high - middle)))
++                    energy += value * triangle * 2 / (high - low)
++                }
++                return Float((max(-12, log10(energy)) + 4) / 4)
++            }
++        }
++    }
++}
++
++private struct AudioSpanTokenizer: Tokenizer {
++    let bosToken: String? = nil
++    let eosToken: String? = nil
++    let unknownToken: String? = nil
++    let tokens = ["<|vision_start|>": 6, "<|audio|>": 7, "<|vision_end|>": 8]
++
++    func convertTokenToId(_ token: String) -> Int? { tokens[token] }
++    func convertIdToToken(_ id: Int) -> String? { tokens.first { $0.value == id }?.key }
++
++    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++        tokenIds.compactMap(convertIdToToken).joined()
++    }
++
++    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++        var input = text[...]
++        var result = [Int]()
++        while !input.isEmpty {
++            guard let match = tokens.first(where: { input.hasPrefix($0.key) }) else { return [] }
++            input = input.dropFirst(match.key.count)
++            result.append(match.value)
++        }
++        return result
++    }
++
++    func applyChatTemplate(
++        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++        additionalContext: [String: any Sendable]?
++    ) throws -> [Int] {
++        throw TokenizerError.missingChatTemplate
++    }
+ }
+diff --git a/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift b/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift
+new file mode 100644
+index 0000000..b23ba8f
+--- /dev/null
++++ b/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift
+@@ -0,0 +1,143 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++struct LFM3OmniPreparedAudio {
++    let features: MLXArray
++    let markup: String
++    let tokenIDs: [Int]
++}
++
++/// The offline single-clip feature extractor in LiquidAI/d1-Omni-2B's processor configuration.
++struct LFM3OmniAudioProcessor {
++    private static let sampleRate = 16_000
++    private static let fftSize = 400
++    private static let hop = 160
++    private static let logFloor: Float = -12
++    private static let offset: Float = 4
++    private static let divisor: Float = 4
++
++    private struct Configuration: Decodable {
++        struct Features: Decodable {
++            let featureExtractorType: String
++            let featureSize: Int
++            let samplingRate: Int
++            let nFft: Int
++            let winLength: Int
++            let hopLength: Int
++            let logFloor: Float
++            let normalizationOffset: Float
++            let normalizationDivisor: Float
++            let encoderStride: Int
++            let paddingSide: String
++            let paddingValue: Float
++            let returnAttentionMask: Bool
++        }
++        let processorClass: String
++        let featureExtractor: Features
++        let audioToken: String
++        let audioMarkers: Bool
++        let visionStartToken: String
++        let visionEndToken: String
++    }
++
++    private let config: Configuration
++    private let audioTokenID: Int
++    private let vocabulary: Range<Int>
++    private let window: [Float]
++    private let filters: [Float]
++
++    init(checkpoint: LFM3OmniAudioInputConfiguration, processor: Data) throws {
++        let decoder = JSONDecoder()
++        decoder.keyDecodingStrategy = .convertFromSnakeCase
++        let config = try decoder.decode(Configuration.self, from: processor)
++        let feature = config.featureExtractor
++        guard config.processorClass == "Lfm3OmniProcessor", config.audioToken == "<|audio|>",
++            config.audioMarkers, config.visionStartToken == "<|vision_start|>",
++            config.visionEndToken == "<|vision_end|>",
++            feature.featureExtractorType == "Lfm3OmniFeatureExtractor",
++            feature.featureSize == checkpoint.audioEncoder.numMelBins,
++            feature.samplingRate == Self.sampleRate, feature.nFft == Self.fftSize,
++            feature.winLength == Self.fftSize, feature.hopLength == Self.hop,
++            feature.logFloor == Self.logFloor, feature.normalizationOffset == Self.offset,
++            feature.normalizationDivisor == Self.divisor,
++            feature.encoderStride == LFM3OmniAudioInput.featureStride,
++            feature.paddingSide == "right", feature.paddingValue == 0, feature.returnAttentionMask
++        else {
++            throw DecisionError.unsupportedModel(
++                "Match the LFM3-Omni audio processor to its checkpoint.")
++        }
++        self.config = config
++        audioTokenID = checkpoint.audioTokenID
++        vocabulary = 0 ..< checkpoint.text.vocabularySize
++        window = (0 ..< Self.fftSize).map { index in
++            Float(0.5 - 0.5 * cos(2 * .pi * Double(index) / Double(Self.fftSize)))
++        }
++        filters = D1OmniMelFrontend.slaneyFilterbank(
++            melBins: feature.featureSize, fftSize: Self.fftSize, roundTriangleToFloat32: false)
++    }
++
++    func prepare(
++        _ waveform: MLXArray, sampleRate: Int, tokenizer: any Tokenizer, maximumPositions: Int
++    ) throws -> LFM3OmniPreparedAudio {
++        try Task.checkCancellation()
++        guard waveform.ndim == 1, waveform.dtype.isFloatingPoint, sampleRate == Self.sampleRate
++        else {
++            throw DecisionError.invalidAudio("Provide a mono floating-point waveform at 16 kHz.")
++        }
++        let tail = max(0, waveform.dim(0) - Self.fftSize)
++        let frames = 1 + tail / Self.hop + (tail.isMultiple(of: Self.hop) ? 0 : 1)
++        let positions = LFM3OmniAudioInput.audioPositions(forFrames: frames)
++        let spanLength = positions + 2
++        guard spanLength <= maximumPositions else {
++            throw DecisionError.mediaTooLong(positions: spanLength, maximum: maximumPositions)
++        }
++        let markup =
++            config.visionStartToken + String(repeating: config.audioToken, count: positions)
++            + config.visionEndToken
++        let tokens = try span(markup: markup, audioPositions: positions, tokenizer: tokenizer)
++        let features = try makeFeatures(waveform, frames: frames)
++        return LFM3OmniPreparedAudio(features: features, markup: markup, tokenIDs: tokens)
++    }
++
++    private func span(markup: String, audioPositions: Int, tokenizer: any Tokenizer) throws -> [Int]
++    {
++        guard let start = tokenizer.convertTokenToId(config.visionStartToken),
++            let end = tokenizer.convertTokenToId(config.visionEndToken),
++            tokenizer.convertTokenToId(config.audioToken) == audioTokenID,
++            Set([start, end, audioTokenID]).count == 3,
++            [start, end, audioTokenID].allSatisfy({
++                vocabulary.contains($0) && $0 != tokenizer.unknownTokenId
++            })
++        else { throw DecisionError.missingToken("Check the LFM3-Omni audio span token IDs.") }
++        let expected = [start] + Array(repeating: audioTokenID, count: audioPositions) + [end]
++        guard tokenizer.encode(text: markup, addSpecialTokens: false) == expected else {
++            throw DecisionError.missingToken(
++                "The LFM3-Omni tokenizer must preserve the expanded audio span.")
++        }
++        return expected
++    }
++
++    private func makeFeatures(_ waveform: MLXArray, frames: Int) throws -> MLXArray {
++        let paddedLength = (frames - 1) * Self.hop + Self.fftSize
++        let signal: MLXArray
++        if waveform.size == 0 {
++            signal = MLXArray.zeros([paddedLength])
++        } else {
++            let samples = waveform.asType(.float32)
++            guard all(isFinite(samples)).item(Bool.self) else {
++                throw DecisionError.invalidAudio("Provide finite LFM3-Omni waveform samples.")
++            }
++            signal = padded(samples, widths: [IntOrPair((0, paddedLength - samples.size))])
++        }
++        let windows = asStrided(signal, [frames, Self.fftSize], strides: [Self.hop, 1])
++        let power = abs(MLXFFT.rfft(windows * MLXArray(window), axis: -1)).square()
++        let bank = MLXArray(filters, [config.featureExtractor.featureSize, Self.fftSize / 2 + 1])
++        let mel = matmul(bank, power.transposed())
++        let normalized = (maximum(log10(mel), Self.logFloor) + Self.offset) / Self.divisor
++        try Task.checkCancellation()
++        return normalized
++    }
++}

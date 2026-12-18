@@ -1,0 +1,36 @@
+diff --git a/Sources/SwiftLM/D1SystemOne.swift b/Sources/SwiftLM/D1SystemOne.swift
+index 70f9f32..8ca41d1 100644
+--- a/Sources/SwiftLM/D1SystemOne.swift
++++ b/Sources/SwiftLM/D1SystemOne.swift
+@@ -26,12 +26,19 @@ struct D1Checkpoint {
+         case .directory(let url):
+             directory = url
+         case .id(let id, let revision):
++            if family == "lfm3_omni" {
++                throw ScoringError("model", "Load an installed local LFM3-Omni decision checkpoint.")
++            }
+             directory = try await downloader.download(
+                 id: id, revision: revision, matching: ["config.json"], useLatest: false
+             ) { _ in }
+         }
+         let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+-        guard try DecisionModelFactory.supportsD1(configuration: data) else { return nil }
++        let omni = try family == "lfm3_omni"
++            ? D1OmniAudioAdmission.inspect(configuration: data, directory: directory) : nil
++        if omni == nil {
++            guard try DecisionModelFactory.supportsD1(configuration: data) else { return nil }
++        }
+         for name in ["joint_head_config.json", "joint_head.safetensors", "decision_config.json", "readout.safetensors"]
+         where FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path) {
+             throw ScoringError("model", "Remove the conflicting \(name) from the D1 checkpoint.")
+@@ -39,8 +46,8 @@ struct D1Checkpoint {
+         let decoder = JSONDecoder()
+         decoder.allowsJSON5 = true
+         let metadata = try decoder.decode(Metadata.self, from: data)
+-        let limit = family == "d1_omni"
+-            ? metadata.max_length ?? 16_384 : metadata.text_config?.max_position_embeddings
++        let limit = omni?.contextLength ?? (family == "d1_omni"
++            ? metadata.max_length ?? 16_384 : metadata.text_config?.max_position_embeddings)
+         guard let limit, limit > 0 else {
+             throw ScoringError("model", "Provide a positive D1 context length.")
+         }
