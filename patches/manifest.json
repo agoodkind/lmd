@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "41e9f2487ca47dbc5915e0a055b1f9acfe82f6e5",
+        "expected_tree": "daf55ff34aa2e7a6105446f92974b4f95d56cf6f",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "b060e443c96783a2acb5599ac419def8c4724591",
+      "expected_tree": "f87ca6fa3199dd2ea8e721d185b37a16bca0e601",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -655,6 +655,11 @@
           "path": "mlx-swift-lm/0116-inkling-local-review-factory.patch",
           "sha256": "43be29d8d601c0f5570a84af8f9286a80e2583eed8ae0397f4686a55177a992c",
           "expected_tree": "b060e443c96783a2acb5599ac419def8c4724591"
+        },
+        {
+          "path": "mlx-swift-lm/0117-inkling-modelopt-nvfp4-experts.patch",
+          "sha256": "58ccd05f594966a2994572f4b5d69b0ae2870a2650b1e64401d434ad757e028d",
+          "expected_tree": "f87ca6fa3199dd2ea8e721d185b37a16bca0e601"
         }
       ],
       "profiles": []
