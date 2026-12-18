@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "0062f8ffdf243c02b9245a784402c04ee940224e",
+        "expected_tree": "b3e7f4ba4f4a079cf24e1ec0b26bedde8ce5a498",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "6b7c041d63f90afa9fabcb3fbd78d4304ed2ad56",
+      "expected_tree": "55e4fd4c22bb05b7d96e8b839bbd9f19a5d562de",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -740,6 +740,11 @@
           "path": "mlx-swift-lm/0133-deepseek-ocr-affine.patch",
           "sha256": "ef9f9488f2b56824122a85524e5496b742e9e9b6484b9eee823412781556801d",
           "expected_tree": "6b7c041d63f90afa9fabcb3fbd78d4304ed2ad56"
+        },
+        {
+          "path": "mlx-swift-lm/0134-deepseek-ocr-local-crops.patch",
+          "sha256": "05fb98c731a9f4bf191395df3b66e8332c0160538665a044acf089e0c5c47bb4",
+          "expected_tree": "55e4fd4c22bb05b7d96e8b839bbd9f19a5d562de"
         }
       ],
       "profiles": []
