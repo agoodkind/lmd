@@ -357,6 +357,11 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
   ) {
     BackendTrace.debug(phase: phase, context: context, snapshot: .current(), extras: extras)
   }
+
+  /// Copy the pooled rows in batch order.
+  private static func extractRows(_ result: MLXArray) -> [[Float]] {
+    (0..<result.shape[0]).map { result[$0].asArray(Float.self) }
+  }
 }
 
 // MARK: - MLXEmbeddingBackend
@@ -393,16 +398,6 @@ extension MLXEmbeddingBackend {
     return nil
   }
 
-  /// Copy the pooled rows in batch order.
-  private static func extractRows(_ result: MLXArray) -> [[Float]] {
-    let batchCount = result.shape[0]
-    var rows: [[Float]] = []
-    rows.reserveCapacity(batchCount)
-    for i in 0..<batchCount {
-      rows.append(result[i].asArray(Float.self))
-    }
-    return rows
-  }
 }
 
 // MARK: - LFM2Input

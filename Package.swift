@@ -428,9 +428,12 @@ let package = Package(
       dependencies: [
         "lmd-model-host",
         "LMDServeSupport",
+        "SwiftLMCore",
+        "SwiftLMHostProtocol",
         "SwiftLMRuntime",
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
+        .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
         .product(name: "Nimble", package: "Nimble"),
       ],
       path: "Tests/LMDModelHostTests",
