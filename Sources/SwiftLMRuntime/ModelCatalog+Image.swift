@@ -18,9 +18,38 @@ private let log = AppLogger.logger(category: "ImageCapabilities")
 // MARK: - ModelCatalog
 
 extension ModelCatalog {
+  static func validateDeepSeekV41ImageMarker(
+    _ model: DeepseekV41VisionAdmission, in directory: URL
+  ) throws {
+    guard
+      try imageMarkersMatch(
+        [DeepseekV41VisionAdmission.imageMarker: model.imageTokenID],
+        directory: directory,
+        files: .default,
+        requireAll: true,
+        vocabulary: model.textVocabulary)
+    else {
+      throw ChatMemoryEstimate.EstimationError.invalid(
+        "Provide the matching DeepSeek V4.1 image tokenizer.")
+    }
+  }
+
   static func checkpointMediaCapabilities(
     family: String?, encodeModel: () throws -> Data, modelDir: String, fileManager: FileManager
   ) -> ModelCapabilities? {
+    if family == "deepseek_v41" {
+      do {
+        let directory = URL(fileURLWithPath: modelDir, isDirectory: true)
+        let data = try encodeModel()
+        let vision = try DeepseekV41VisionAdmission(configuration: data)
+        guard try vision.hasLocalVisionWeights(in: directory) else { return .textOnly }
+        try validateDeepSeekV41ImageMarker(vision, in: directory)
+        return ModelCapabilities(vision: true)
+      } catch {
+        log.debug("catalog.invalid_v41_vision path=\(modelDir, privacy: .public)")
+        return .textOnly
+      }
+    }
     if family == "lfm3_omni" {
       do {
         let directory = URL(fileURLWithPath: modelDir, isDirectory: true)
@@ -98,6 +127,7 @@ extension ModelCatalog {
   static let imageFamilies: Set<String> = VisionMetadata.families.union([
     "d1_omni", "glm4v", "glm4v_moe", "glm5_next", "glm_ocr", "dots_ocr",
     "deepseekocr", "deepseekocr_2", "deepseek_vl_v2", "minimax_m3_vl", "unlimited_ocr",
+    "kimi_k3", "kimi_k31",
   ])
 
   static func imageCapabilities(
@@ -108,6 +138,7 @@ extension ModelCatalog {
     let directory = URL(fileURLWithPath: modelDir)
     let preprocessor = directory.appendingPathComponent("preprocessor_config.json")
     switch family {
+    case "kimi_k3", "kimi_k31": return .textOnly
     case "unlimited_ocr":
       let geometry = try UnlimitedOCRBase.inspect(directory: directory)
       let vision = try imageMarkersMatch(

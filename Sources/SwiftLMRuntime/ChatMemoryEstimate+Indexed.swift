@@ -47,6 +47,7 @@ extension ChatMemoryEstimate {
   static func indexedText(_ metadata: Data, floatWeights: Bool) throws -> (any IndexedText)? {
     switch convertedText(metadata) {
     case .glm, .glmText: try GLM5Next(metadata, floatWeights: floatWeights)
+    case .kimiK3, .kimiK31: try KimiK3(metadata, floatWeights: floatWeights)
     case .miniMax, .miniMaxVL: try MiniMaxM3(metadata, floatWeights: floatWeights)
     case .v41, .v41Text: try DeepSeekV41(metadata, floatWeights: floatWeights)
     case .deepSeek: try DeepSeekV4(metadata, floatWeights: floatWeights)

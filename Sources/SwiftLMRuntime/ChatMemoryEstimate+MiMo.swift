@@ -19,6 +19,8 @@ extension ChatMemoryEstimate {
     case deepSeek = "deepseek_v4"
     case glm = "glm5_next"
     case glmText = "glm5_next_text"
+    case kimiK3 = "kimi_k3"
+    case kimiK31 = "kimi_k31"
     case miMo = "mimo_v2"
     case miniMax = "minimax_m3"
     case miniMaxVL = "minimax_m3_vl"
@@ -29,6 +31,7 @@ extension ChatMemoryEstimate {
     var isGLM5Next: Bool { self == .glm || self == .glmText }
     var usesIndexedText: Bool {
       self == .deepSeek || isMiniMax || self == .v41 || self == .v41Text || isGLM5Next
+        || self == .kimiK3 || self == .kimiK31
     }
   }
 

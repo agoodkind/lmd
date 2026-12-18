@@ -58,6 +58,9 @@ extension ChatMemoryEstimate {
         let storage = try glmStorage(in: directory, metadata: metadata)
         sizes = storage.sizes
         float32Weights = storage.floatWeights
+      case .kimiK3, .kimiK31:
+        sizes = try Array(safetensorSizes(in: directory).values)
+        float32Weights = true
       case .miMo:
         let (storage, _) = try MiMoV2Storage.inspect(
           directory: directory, configuration: metadata, streamExperts: false)
@@ -113,6 +116,8 @@ extension ChatMemoryEstimate {
     }
     guard model.capabilities.vision else { return nil }
     switch convertedText(metadata) {
+    case .v41:
+      return try estimateDeepSeekV41Vision(model: model, config: config, metadata: metadata)
     case .glm:
       return try estimateGLMVision(model: model, config: config, metadata: metadata, video: false)
     case .miniMaxVL:

@@ -16,18 +16,28 @@ struct IndexedWeight {
   let name: String
   let dtype: String
   let size: Int
+  let shape: [Int]?
+
+  init(name: String, dtype: String, size: Int, shape: [Int]? = nil) {
+    self.name = name
+    self.dtype = dtype
+    self.size = size
+    self.shape = shape
+  }
 }
 
 func writeIndexedWeights(_ tensors: [IndexedWeight], in directory: URL) throws {
   struct Tensor: Encodable {
     let dtype: String
     let dataOffsets: [Int]
+    let shape: [Int]?
   }
   var payload = 0
   var fields: [String: Tensor] = [:]
   for weight in tensors {
     let end = payload + weight.size
-    fields[weight.name] = Tensor(dtype: weight.dtype, dataOffsets: [payload, end])
+    fields[weight.name] = Tensor(
+      dtype: weight.dtype, dataOffsets: [payload, end], shape: weight.shape)
     payload = end
   }
   let encoder = JSONEncoder()

@@ -174,9 +174,16 @@ extension ChatMemoryEstimate {
       ? ["mtp", "model.mtp"]
       : ["vision", "aligner", "image_start", "image_newline", "image_end", "mtp"]
     var wide = false
+    func normalized(_ name: String) -> String {
+      guard model != nil else { return name }
+      if name.hasPrefix("media.") { return String(name.dropFirst("media.".count)) }
+      guard name.hasPrefix("language_model.") else { return name }
+      return String(name.dropFirst("language_model.".count))
+    }
     func included(_ name: String) -> Bool {
       if model != nil, name.hasSuffix(".ffn.gate.bias_vl") { return false }
-      return !excluded.contains { name == $0 || name.hasPrefix($0 + ".") }
+      let path = normalized(name)
+      return !excluded.contains { path == $0 || path.hasPrefix($0 + ".") }
     }
     func observe(name: String, dtype: String?) {
       guard dtype == "F32", included(name), !hyperConnectionParameter(name),
@@ -189,7 +196,7 @@ extension ChatMemoryEstimate {
     let expert = #/layers\.([0-9]+)\.ffn\.experts\.[0-9]+\.(w[123])\.(weight|scales|biases)/#
     for (name, size) in try safetensorSizes(in: directory, observe: observe) where included(name) {
       // The loader combines the experts into one tensor per layer, projection and field.
-      if model != nil, let match = name.wholeMatch(of: expert) {
+      if model != nil, let match = normalized(name).wholeMatch(of: expert) {
         let key = "\(match.1).\(match.2).\(match.3)"
         stacked[key] = try sum(stacked[key] ?? 0, size)
       } else {

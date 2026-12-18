@@ -128,4 +128,73 @@ final class DeepSeekV41MemoryTests: XCTestCase {
     expect(wide.kvBits) == 32
     expect(wide.cacheBytes) == (try estimate(fixture, length: nil)).cacheBytes
   }
+
+  func testVisionEstimateRequiresCompleteWeightsAndMatchingImageToken() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    let vision = """
+      "image_token_id":63,
+      "vision_config":{"hidden_size":8,"num_attention_heads":2,"num_hidden_layers":1,
+       "intermediate_size":6,"patch_size":2,"downsample_ratio":2,"max_image_tokens":12}
+      """
+    let metadata = Data((fixture.dropLast() + "," + vision + "}").utf8)
+    try metadata.write(to: root.appendingPathComponent("config.json"))
+    try JSONEncoder().encode(Array(0..<64)).write(
+      to: root.appendingPathComponent("engram_token_map.json"))
+    let image = ModelDescriptor(
+      id: "tiny", displayName: "tiny", path: root.path, capabilities: .init(vision: true))
+    let text = ModelDescriptor(id: image.id, displayName: image.displayName, path: root.path)
+    let weights = reducedVisionWeights()
+    try writeIndexedWeights(weights, in: root)
+    expect(try ChatMemoryEstimate.defaultMLX(image)).to(throwError())
+
+    let tokenizer = root.appendingPathComponent("tokenizer.json")
+    let marker = "<｜deepseek_image｜>"
+    let matching = Data(#"{"added_tokens":[{"id":63,"content":"\#(marker)","special":true}]}"#.utf8)
+    try matching.write(to: tokenizer)
+    let visual = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(image))
+    let ordinary = try XCTUnwrap(ChatMemoryEstimate.defaultMLX(text))
+    expect(visual.modelBytes) > ordinary.modelBytes
+    expect(visual.prefillBytes) > ordinary.prefillBytes
+    expect(visual.cacheBytes) == ordinary.cacheBytes
+    expect(
+      ModelCatalog.inferModelCapabilities(modelDir: root.path, kind: .chat, fileManager: .default))
+      == ModelCapabilities(vision: true)
+
+    try writeIndexedWeights(Array(weights.dropLast()), in: root)
+    expect(try ChatMemoryEstimate.defaultMLX(image)).to(throwError())
+    expect(
+      ModelCatalog.inferModelCapabilities(
+        modelDir: root.path, kind: .chat, fileManager: .default)) == .textOnly
+  }
+
+  private func reducedVisionWeights() -> [IndexedWeight] {
+    let shapes: [String: [Int]] = [
+      "language_model.embed.weight": [64, 32],
+      "language_model.head.weight": [64, 32],
+      "vision.patch_embed.proj.weight": [8, 12],
+      "vision.patch_embed.proj.bias": [8],
+      "vision.blocks.0.norm1.weight": [8],
+      "vision.blocks.0.attn.wqkv.weight": [24, 8],
+      "vision.blocks.0.attn.wqkv.bias": [24],
+      "vision.blocks.0.attn.wo.weight": [8, 8],
+      "vision.blocks.0.attn.wo.bias": [8],
+      "vision.blocks.0.norm2.weight": [8],
+      "vision.blocks.0.ffn.w1.weight": [12, 8],
+      "vision.blocks.0.ffn.w2.weight": [8, 6],
+      "vision.norm.weight": [8],
+      "aligner.w1.weight": [32, 32],
+      "aligner.w1.bias": [32],
+      "aligner.w2.weight": [32, 32],
+      "aligner.w2.bias": [32],
+      "image_start": [32],
+      "image_newline": [32],
+    ]
+    let floatBytes = MemoryLayout<Float>.stride
+    let weight = IndexedWeight(name: "image_end", dtype: "F32", size: 32 * floatBytes, shape: [32])
+    return shapes.map { name, shape in
+      IndexedWeight(name: name, dtype: "F32", size: shape.reduce(floatBytes, *), shape: shape)
+    } + [weight]
+  }
 }
