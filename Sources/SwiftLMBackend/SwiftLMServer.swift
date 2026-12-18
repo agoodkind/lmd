@@ -10,6 +10,7 @@ import AppLogger
 import Darwin
 import Foundation
 import SwiftLMCore
+import Synchronization
 
 private let log = AppLogger.logger(category: "SwiftLMServer")
 
@@ -22,6 +23,8 @@ private let signposter = AppLogger.signposter()
 
 /// Immutable configuration for a SwiftLM subprocess.
 public struct SwiftLMServerConfig: Sendable {
+  public static let defaultReadyTimeout: TimeInterval = 300
+
   /// Absolute path to the SwiftLM binary.
   public let binaryPath: String
   /// localhost by default. Only change when binding to another interface.
@@ -39,7 +42,7 @@ public struct SwiftLMServerConfig: Sendable {
     host: String = "localhost",
     port: Int = 5_413,
     logFilePath: String? = nil,
-    readyTimeout: TimeInterval = 300,
+    readyTimeout: TimeInterval = SwiftLMServerConfig.defaultReadyTimeout,
     promptLimit: Int? = nil
   ) {
     self.binaryPath = binaryPath
@@ -64,13 +67,28 @@ public struct SwiftLMServerConfig: Sendable {
 // MARK: - Errors
 
 /// Failure modes for ``SwiftLMServer``.
-public enum SwiftLMServerError: Error, Equatable {
-  /// The server process exited before its HTTP surface became ready.
-  case exitedBeforeReady(model: String)
-  /// The server did not answer `/v1/models` within the timeout.
-  case readyTimeout(model: String, seconds: TimeInterval)
+public enum SwiftLMServerError: Error, Equatable, CustomStringConvertible {
   /// The binary path did not exist or was not executable.
   case binaryNotFound(String)
+  /// The server process exited before its HTTP surface became ready.
+  case exitedBeforeReady(model: String)
+  /// The child reported that the selected port was already in use.
+  case portConflict(port: Int)
+  /// The server did not answer `/v1/models` within the timeout.
+  case readyTimeout(model: String, seconds: TimeInterval)
+
+  public var description: String {
+    switch self {
+    case .exitedBeforeReady(let model):
+      return "SwiftLM child for \(model) exited before it became ready"
+    case .portConflict(let port):
+      return "SwiftLM child could not bind loopback port \(port) because it is in use"
+    case let .readyTimeout(model, seconds):
+      return "SwiftLM child for \(model) did not become ready within \(seconds)s"
+    case .binaryNotFound(let path):
+      return "SwiftLM binary is missing or cannot be run at \(path)"
+    }
+  }
 }
 
 // MARK: - SwiftLMServer
@@ -101,6 +119,8 @@ public final class SwiftLMServer {
   /// Pipe owning the server's stderr.
   public private(set) var stderrPipe: Pipe?
 
+  private let processExited = DispatchSemaphore(value: 0)
+
   /// Optional plain-text sink for lifecycle messages. Structured events
   /// for this class flow through the shared `os.Logger` under category
   /// `SwiftLMServer`.
@@ -124,6 +144,33 @@ public final class SwiftLMServer {
   }
 
   // MARK: - Lifecycle
+
+  /// Reserve a fresh port after a typed bind conflict within one startup deadline.
+  public static func startOnFreshPort(
+    model: String,
+    timeout: TimeInterval = SwiftLMServerConfig.defaultReadyTimeout,
+    now: () -> ContinuousClock.Instant = { .now },
+    reservePort: () throws -> Int,
+    launch: (Int, ContinuousClock.Instant) throws -> SwiftLMServer
+  ) throws -> SwiftLMServer {
+    let deadline = now() + .seconds(timeout)
+    var retries = 2
+    while true {
+      try Task.checkCancellation()
+      guard now() < deadline else {
+        throw SwiftLMServerError.readyTimeout(model: model, seconds: timeout)
+      }
+      let port = try reservePort()
+      do {
+        return try launch(port, deadline)
+      } catch SwiftLMServerError.portConflict(let port) where retries > 0 {
+        retries -= 1
+        log.notice(
+          "server.port_conflict port=\(port, privacy: .public) retries=\(retries, privacy: .public)"
+        )
+      }
+    }
+  }
 
   /// Spawn the SwiftLM process.
   ///
@@ -150,6 +197,10 @@ public final class SwiftLMServer {
       args += chatOptions.swiftLMArguments(for: model)
     }
     p.arguments = args
+    let exitSignal = processExited
+    p.terminationHandler = { _ in
+      _ = exitSignal.signal()
+    }
 
     let so = Pipe()
     let se = Pipe()
@@ -176,31 +227,55 @@ public final class SwiftLMServer {
   /// - Returns: `true` if the server became ready, `false` if the timeout
   ///   expired or the process exited first.
   public func waitReady() -> Bool {
-    let deadline = Date().addingTimeInterval(config.readyTimeout)
-    guard let url = URL(string: "http://\(config.host):\(config.port)/v1/models") else {
+    do {
+      try requireReady()
+      return true
+    } catch {
+      log.debug("server.readiness_failed error=\(String(describing: error), privacy: .public)")
       return false
     }
-    while Date() < deadline {
-      if process?.isRunning != true {
+  }
+
+  /// Poll `/v1/models` and report a child exit separately from a timeout.
+  public func requireReady(until startupDeadline: ContinuousClock.Instant? = nil) throws {
+    let deadline = startupDeadline ?? (ContinuousClock.now + .seconds(config.readyTimeout))
+    guard let url = URL(string: "http://\(config.host):\(config.port)/v1/models") else {
+      throw SwiftLMServerError.readyTimeout(model: model, seconds: config.readyTimeout)
+    }
+    while true {
+      try Task.checkCancellation()
+      guard isRunning else {
+        if let process, process.terminationReason == .exit, process.terminationStatus == EADDRINUSE
+        {
+          throw SwiftLMServerError.portConflict(port: config.port)
+        }
         log.error("server.exited_before_ready model=\(self.model, privacy: .public)")
         logSink("swiftlm-server exited before ready: model=\(model)")
-        return false
+        throw SwiftLMServerError.exitedBeforeReady(model: model)
+      }
+      let remaining = ContinuousClock.now.duration(to: deadline) / .seconds(1)
+      guard remaining > 0 else {
+        throw SwiftLMServerError.readyTimeout(model: model, seconds: config.readyTimeout)
       }
       let sem = DispatchSemaphore(value: 0)
-      let ok = SwiftLMServerMutableBox(false)
-      var req = URLRequest(url: url, timeoutInterval: 2)
+      let ok = Mutex(false)
+      let probeTimeout: TimeInterval = 2
+      var req = URLRequest(url: url, timeoutInterval: min(probeTimeout, remaining))
       req.httpMethod = "GET"
-      URLSession.shared.dataTask(with: req) { _, resp, _ in
+      let probe = URLSession.shared.dataTask(with: req) { _, resp, _ in
         if let http = resp as? HTTPURLResponse, (200..<500).contains(http.statusCode) {
-          ok.value = true
+          ok.withLock { $0 = true }
         }
         sem.signal()
-      }.resume()
-      _ = sem.wait(timeout: .now() + 3)
-      if ok.value { return true }
-      Thread.sleep(forTimeInterval: 1)
+      }
+      probe.resume()
+      let responseWait: TimeInterval = 3
+      if sem.wait(timeout: .now() + min(responseWait, remaining)) == .timedOut { probe.cancel() }
+      try Task.checkCancellation()
+      if ok.withLock({ $0 }), isRunning, ContinuousClock.now < deadline { return }
+      let pause = min(1, ContinuousClock.now.duration(to: deadline) / .seconds(1))
+      if pause > 0 { _ = processExited.wait(timeout: .now() + pause) }
     }
-    return false
   }
 
   /// Terminate the process. Sends SIGTERM, then SIGKILL after 30 seconds.
@@ -281,11 +356,6 @@ public final class SwiftLMServer {
     }
     log.notice("server.log_file_attached path=\(path, privacy: .public)")
   }
-}
-
-private final class SwiftLMServerMutableBox<T>: @unchecked Sendable {
-  var value: T
-  init(_ value: T) { self.value = value }
 }
 
 /// Append `data` to an open file descriptor best-effort. Unlike

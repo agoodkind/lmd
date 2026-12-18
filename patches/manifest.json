@@ -634,12 +634,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "5efa492beef2d291a87c627f4ae7719149e9bd39",
+        "expected_tree": "846e5a1654184ed7efd4a3d6a2f49e6397c967fa",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "1bc6cee9fc93ce5e3035648caf2ce37a986537c3",
+      "expected_tree": "389bdeb4bde9baeed2c21906081094150f9bf738",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1145,6 +1145,11 @@
           "path": "SwiftLM/0101-test-gpu-precision.patch",
           "sha256": "04f0613e170b2aaa3323e8015ecf7a0a1334cc0daed22ecd7ae4117e9548fa12",
           "expected_tree": "1bc6cee9fc93ce5e3035648caf2ce37a986537c3"
+        },
+        {
+          "path": "SwiftLM/0102-exit-with-swiftlm-bind-conflict.patch",
+          "sha256": "706ac553452f8436707489f86d3fea7fa74a7416c0d6b2249dd3dd568367d6cd",
+          "expected_tree": "389bdeb4bde9baeed2c21906081094150f9bf738"
         }
       ],
       "profiles": []
