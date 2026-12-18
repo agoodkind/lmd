@@ -153,6 +153,7 @@ extension ChatMemoryEstimate {
     let options: ChatLoadOptions?
     let metadata: Data?
     let bytes: Int64
+    let nativeText: Bool
 
     func prepare(
       target: Model, targetMetadata: Data, tokens: Int64, step: Int64, bounded: Bool
@@ -168,13 +169,14 @@ extension ChatMemoryEstimate {
         guard var draft, let metadata, bytes > 0, tokens > 0 else {
           throw EstimationError.invalid("Provide the DFlash draft metadata and weight size.")
         }
+        let profile = try serialProfile(target: target, metadata: targetMetadata, second: second)
         let settings = try validateDFlash(
           target: target,
           draft: draft,
           metadata: metadata,
           tokens: tokens,
           second: second,
-          family: second ? target.moeDraft(targetMetadata) : nil)
+          profile: profile)
         if second { draft.blockSize = settings.dflashConfig.blockSize }
         let costs = try dflashCosts(
           draft, tokens: tokens, target: target, selector: second ? settings.dflashConfig : nil)
@@ -186,6 +188,24 @@ extension ChatMemoryEstimate {
         : draft?.draftCosts(tokens: tokens, step: step, bounded: bounded, dflash: second)
       return (draft, extra)
     }
+
+    private func serialProfile(target: Model, metadata: Data, second: Bool) throws -> SerialProfile?
+    {
+      guard second else { return nil }
+      if target.isFlashNext { return .qwen(.flashNext) }
+      if let family = try target.moeDraft(metadata) { return .qwen(.moe(family)) }
+      if nativeText, options?.languageOnly == true, options?.draftModel != nil,
+        try Qwen35MoEDraft.supportsExplicitNativeTarget(metadata)
+      {
+        return .explicitNativeMoE
+      }
+      return nil
+    }
+  }
+
+  private enum SerialProfile {
+    case qwen(QwenDFlash2Profile)
+    case explicitNativeMoE
   }
 
   /// Read the target geometry once for the catalog search, including GGUF targets.
@@ -218,7 +238,7 @@ extension ChatMemoryEstimate {
     return matches
   }
 
-  private struct DraftMetadata: Decodable {
+  struct DraftMetadata: Decodable {
     struct Features: Decodable {
       let maskTokenId: Int64
       let causalHead: JSONValue?
@@ -365,9 +385,8 @@ extension ChatMemoryEstimate {
     metadata: Data,
     tokens: Int64,
     second: Bool,
-    family: Qwen35MoEDraft? = nil
+    profile: SerialProfile? = nil
   ) throws -> DraftMetadata {
-    let profile: QwenDFlash2Profile? = target.isFlashNext ? .flashNext : family.map { .moe($0) }
     let visits = target.inklingConfiguration.map { Int64($0.visits) }
     if !second || (profile == nil && target.modelType != "flint" && visits == nil) {
       try validateDFlashTarget(target)
@@ -397,8 +416,8 @@ extension ChatMemoryEstimate {
     if second {
       try settings.validateSliding(
         target: target, draft: draft, captures: captures, metadata: metadata)
-      if let profile {
-        guard settings.matches(profile, draft: draft, captures: captures) else {
+      if case .qwen(let released) = profile {
+        guard settings.matches(released, draft: draft, captures: captures) else {
           throw EstimationError.invalid("Select the matching Qwen DFlash2 draft.")
         }
       } else if target.modelType == "flint" {
