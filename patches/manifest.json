@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "a47777e0e5a0f9e9b4ea1eb90d397b28488e8804",
+        "expected_tree": "8c92b8fe3f09f9a6fb6ed34fa6b6921a9c719968",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "6aa2d75ae1406625190ad92a2d47b97d6df5cd5b",
+      "expected_tree": "e492c4aefe3989af565de75bbcfb3e3829af5df6",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1120,6 +1120,11 @@
           "path": "mlx-swift-lm/0209-export-qwen3-omni-chat-fixture.patch",
           "sha256": "6b6b187ef4eb5fb806f887e6c0e37a550d8ba146d8b641049b14900323bb6a93",
           "expected_tree": "6aa2d75ae1406625190ad92a2d47b97d6df5cd5b"
+        },
+        {
+          "path": "mlx-swift-lm/0210-transfer-inkling-registry-creators.patch",
+          "sha256": "fa56af98837ef788b91e395d4526588fd5b7da154bc8eb7098156f06c98213bf",
+          "expected_tree": "e492c4aefe3989af565de75bbcfb3e3829af5df6"
         }
       ],
       "profiles": []

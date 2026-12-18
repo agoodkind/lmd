@@ -1,0 +1,14 @@
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -140,7 +140,7 @@ public enum VLMTypeRegistry {
+         "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
+     ])
+
+-    private static func makeRegistry(_ creators: [String: (Data) throws -> LanguageModel])
+-        -> ModelTypeRegistry<LanguageModel>
+-    {
++    private static func makeRegistry(
++        _ creators: sending [String: (Data) throws -> LanguageModel]
++    ) -> ModelTypeRegistry<LanguageModel> {
+         .init(
