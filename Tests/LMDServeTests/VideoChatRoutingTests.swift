@@ -138,6 +138,10 @@ final class VideoChatRoutingTests: XCTestCase {
       .invalidMaxFrames,
       json: chatRequest(videoURL: videoFile.absoluteString, fps: 1, maxFrames: 1.5)
     )
+    assertVideoParseError(
+      .invalidMaxFrames,
+      json: chatRequest(videoURL: videoFile.absoluteString, fps: 1, maxFrames: 1e30)
+    )
   }
 
   func testRouteDecisionPreservesTypedVideoMetadataForBackend() throws {

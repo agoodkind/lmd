@@ -713,10 +713,7 @@ private func intValue(_ rawValue: Any?) -> Int? {
   guard let value = doubleValue(rawValue) else {
     return nil
   }
-  guard value.rounded(.towardZero) == value else {
-    return nil
-  }
-  return Int(value)
+  return Int(exactly: value)
 }
 
 private func doubleValue(_ rawValue: Any?) -> Double? {

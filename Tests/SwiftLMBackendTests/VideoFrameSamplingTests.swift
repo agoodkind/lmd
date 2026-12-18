@@ -13,6 +13,19 @@ import XCTest
 @testable import SwiftLMBackend
 
 final class VideoFrameSamplingTests: XCTestCase {
+  func testCancellationPreventsOpeningVideo() async {
+    let directory = FileManager.default.temporaryDirectory
+    let missingVideo = directory.appending(component: UUID().uuidString)
+    let request = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      _ = try await sampledVideoFrames(originalURL: missingVideo, targetFPS: 2)
+    }
+    switch await request.result {
+    case .success: fail("The sampler ignored cancellation.")
+    case .failure(let error): expect(error).to(beAKindOf(CancellationError.self))
+    }
+  }
+
   func testSamplesAtLeastOneFrameFromOneFrameFixture() async throws {
     let fixtureURL = try fixtureURL("red_32x32_1f.mp4")
 

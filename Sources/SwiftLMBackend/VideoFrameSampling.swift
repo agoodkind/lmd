@@ -48,6 +48,7 @@ public func sampledVideoFrames(
   targetFPS: Double,
   maxFrames: Int? = nil
 ) async throws -> [VideoFrame] {
+  try Task.checkCancellation()
   guard targetFPS > 0, targetFPS.isFinite else {
     throw VideoFrameSamplingError.invalidTargetFPS(targetFPS)
   }
@@ -60,6 +61,7 @@ public func sampledVideoFrames(
   do {
     duration = try await asset.load(.duration)
   } catch {
+    try Task.checkCancellation()
     throw VideoFrameSamplingError.assetLoadFailed(
       originalURL, reason: error.localizedDescription)
   }
@@ -68,6 +70,7 @@ public func sampledVideoFrames(
   do {
     videoTracks = try await asset.loadTracks(withMediaType: .video)
   } catch {
+    try Task.checkCancellation()
     throw VideoFrameSamplingError.assetLoadFailed(
       originalURL, reason: error.localizedDescription)
   }
@@ -84,6 +87,7 @@ public func sampledVideoFrames(
   do {
     transform = try await track.load(.preferredTransform)
   } catch {
+    try Task.checkCancellation()
     throw VideoFrameSamplingError.assetLoadFailed(
       originalURL, reason: error.localizedDescription)
   }
@@ -142,10 +146,12 @@ private func decodeVideoFrames(
   }
   defer { reader.cancelReading() }
 
-  while let sample = output.copyNextSampleBuffer() {
+  while !selection.reachedLimit {
+    try Task.checkCancellation()
+    guard let sample = output.copyNextSampleBuffer() else { break }
     try selection.append(sample, transform: transform)
-    if selection.reachedLimit { break }
   }
+  try Task.checkCancellation()
   return try selection.finish(reader: reader, transform: transform)
 }
 
