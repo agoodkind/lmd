@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "1f508c02c659498bd1f97780d71a7e078489aad4",
+        "expected_tree": "696b4e2738c1b208114744100d1f1fb19a284a8b",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "3c40dda3673f79722398e801a2de21631ed77320",
+      "expected_tree": "61169188377241fb51b0fd0f50865fd3ab0342ac",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -970,6 +970,11 @@
           "path": "mlx-swift-lm/0179-kimi-k3-dense-text.patch",
           "sha256": "19d8f87d2961755d4b0baf98d03e81c360231bef1c5273b2ed24e6d97769150b",
           "expected_tree": "3c40dda3673f79722398e801a2de21631ed77320"
+        },
+        {
+          "path": "mlx-swift-lm/0180-kimi-k3-latent-experts.patch",
+          "sha256": "0d1f33191e28c74182691c5ff47107386d49e9cd69da6cff79ef81c94e38935e",
+          "expected_tree": "61169188377241fb51b0fd0f50865fd3ab0342ac"
         }
       ],
       "profiles": []
