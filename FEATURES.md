@@ -124,6 +124,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Core ML prompt encoder export | **WIP** |
 | Core ML prompt processing with MLX generation | **WIP** |
 | Core ML prefill for dense Qwen3.5 text models with full attention | **WIP** |
+| Opt-in split Core ML prefill for a 256-token prefix with floating-point Qwen2 checkpoints | **WIP** |
 | Neural Engine inference | **WIP** |
 | Additional M5 attention and quantization optimizations | **WIP** |
 
