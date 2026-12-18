@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "74936cdb257fbf11aa8a40933c5278c28b4a7193",
+        "expected_tree": "d0b7b7a3518a5aa121b0b067ca1ff8f25fe72962",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "b8b508748d5b8322dde0c094cede5a9146a3a5db",
+      "expected_tree": "6603c756da3a1ff83f48ee8c8dbb14844cbe9226",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -625,6 +625,11 @@
           "path": "mlx-swift-lm/0110-inkling-hmlp-vision-tower.patch",
           "sha256": "e72683da39dd0b63e04888a2f49e951dfe1c38ed0dc1c30582d7b96a52151d88",
           "expected_tree": "b8b508748d5b8322dde0c094cede5a9146a3a5db"
+        },
+        {
+          "path": "mlx-swift-lm/0111-inkling-discrete-mel-audio-tower.patch",
+          "sha256": "32b822e0f31009933d71583ac24587942bac2a65a66ba8fd59c76bf4b37264e7",
+          "expected_tree": "6603c756da3a1ff83f48ee8c8dbb14844cbe9226"
         }
       ],
       "profiles": []
