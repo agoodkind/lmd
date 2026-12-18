@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "d7a8670a3f5237179f471c77621ce3e97b5c99eb",
+        "expected_tree": "5e0708e43d9fa002595ac920db68e064a137fe7b",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "e1d6470756218343a90120486cba18898109a491",
+      "expected_tree": "4ebf8a325dcccf2b22c57beba812f435c32867d1",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -635,6 +635,11 @@
           "path": "mlx-swift-lm/0112-test-mxfp8-group-scaled-projection.patch",
           "sha256": "e90ae6b74c16b519736d380cc48b6e7e3b7208ccc9296a35bfce29a5a3dd9e0d",
           "expected_tree": "e1d6470756218343a90120486cba18898109a491"
+        },
+        {
+          "path": "mlx-swift-lm/0113-test-prism-gguf-vision-continuation.patch",
+          "sha256": "557bd432ef690e762e8d626924510ce4c64f143c79be027b1a153ba300fcfe0e",
+          "expected_tree": "4ebf8a325dcccf2b22c57beba812f435c32867d1"
         }
       ],
       "profiles": []

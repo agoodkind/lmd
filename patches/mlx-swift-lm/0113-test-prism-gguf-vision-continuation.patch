@@ -1,0 +1,250 @@
+diff --git a/Tests/MLXLMTests/GGUFQwen4Tests.swift b/Tests/MLXLMTests/GGUFQwen4Tests.swift
+--- a/Tests/MLXLMTests/GGUFQwen4Tests.swift
++++ b/Tests/MLXLMTests/GGUFQwen4Tests.swift
+@@ -142,6 +142,19 @@
+         "ple.conv_kernel": 2, "ple.eos_token_id": 0, "embedding_length_per_layer_input": 8,
+     ]
+     let multipliers: [Int64]
++
++    init(prismWidth width: UInt32) {
++        architecture = "qwen35"
++        multipliers = []
++        recurrent = [0]
++        numbers = [
++            "context_length": 128, "embedding_length": width, "block_count": 1,
++            "attention.head_count": 16, "attention.head_count_kv": 1, "attention.key_length": 64,
++            "attention.value_length": 64, "rope.dimension_count": 6, "feed_forward_length": width,
++            "ssm.group_count": 1, "ssm.time_step_rank": 1, "ssm.state_size": 8, "ssm.inner_size": 8,
++            "ssm.conv_kernel": 3,
++        ]
++    }
+
+     init(deepstackLayers: UInt32) {
+         architecture = "qwen3vl"
+@@ -304,7 +317,7 @@
+     }
+
+     func encode(
+-        shard: Int? = nil, packed: [String: (GGUFStorage, Data)] = [:]
++        shard: Int? = nil, packed: [String: (GGUFStorage, Data)] = [:], prismSigns: [Int8]? = nil
+     ) -> Data {
+         let tensors = self.tensors.filter { name, _ in
+             guard let shard else { return true }
+@@ -359,10 +372,44 @@
+         }
+         put(UInt32(3))
+         put(UInt64(tensors.count))
+-        let fieldCount = strings.count + arrays.count + wide.count + numbers.count + 6
++        let fieldCount =
++            strings.count + arrays.count + wide.count + numbers.count + 6
++            + (prismSigns == nil ? 0 : 10)
+         put(UInt64(fieldCount + (recurrent == nil ? 0 : 1) + (shard == nil ? 0 : 3)))
++        if let prismSigns {
++            for (key, value) in [
++                "transform": "normalized-sylvester-walsh-hadamard",
++                "axis": "input-last-dimension", "sign_mode": "explicit",
++            ] {
++                string("prism.hadamard.\(key)")
++                put(UInt32(8))
++                string(value)
++            }
++            for (key, value) in ["version": 1, "block_size": 1024, "gdn_v_grouped": 1] {
++                string("prism.hadamard.\(key)")
++                put(UInt32(4))
++                put(UInt32(value))
++            }
++            func array(_ key: String, type: UInt32, count: Int) {
++                string("prism.hadamard.\(key)")
++                put(UInt32(9))
++                put(type)
++                put(UInt64(count))
++            }
++            array("sign_values", type: 1, count: prismSigns.count)
++            prismSigns.forEach { put($0) }
++            array("sign_widths", type: 5, count: 1)
++            put(Int32(prismSigns.count))
++            let forward = packed.keys.filter { $0 != "token_embd.weight" }.sorted()
++            array("weight_names", type: 8, count: forward.count)
++            forward.forEach(string)
++            array("inverse_weight_names", type: 8, count: 1)
++            string("token_embd.weight")
++        }
+         if let shard {
+-            for (key, value) in ["split.no": shard, "split.count": 2, "split.tensors.count": self.tensors.count] {
++            for (key, value) in [
++                "split.no": shard, "split.count": 2, "split.tensors.count": self.tensors.count,
++            ] {
+                 string(key)
+                 put(UInt32(4))
+                 put(UInt32(value))
+diff --git a/Tests/MLXLMTests/PrismGGUFVisionTests.swift b/Tests/MLXLMTests/PrismGGUFVisionTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/MLXLMTests/PrismGGUFVisionTests.swift
+@@ -0,0 +1,166 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import CoreImage
++import Foundation
++import MLX
++import MLXHuggingFace
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXVLM
++
++final class PrismGGUFVisionTests: XCTestCase {
++    private struct Fixture {
++        // Prism requires a full 1024-column Hadamard block.
++        static let width = 1024
++        static let vocabulary = 264
++        let signs: [Int8] = (0 ..< width).map { $0 % 7 < 3 ? -1 : 1 }
++        let dense: GGUFHybridFixture
++        let packed: [String: (GGUFStorage, Data)]
++
++        init() {
++            let width = Self.width
++            var reference = GGUFHybridFixture(prismWidth: UInt32(width))
++            reference.tensors["output_norm.weight"] = MLXArray.ones([width])
++            for (name, size) in [
++                ("attn_norm", width), ("post_attention_norm", width),
++                ("attn_q_norm", 64), ("attn_k_norm", 64),
++            ] {
++                reference.tensors["blk.0.\(name).weight"] = MLXArray.ones([size])
++            }
++            let matrices = [
++                ("token_embd", Self.vocabulary), ("output", Self.vocabulary),
++                ("blk.0.attn_q", 2 * width), ("blk.0.attn_k", 64), ("blk.0.attn_v", 64),
++                ("blk.0.attn_output", width), ("blk.0.ffn_gate", width),
++                ("blk.0.ffn_up", width), ("blk.0.ffn_down", width),
++            ]
++            var wire: [String: (GGUFStorage, Data)] = [:]
++            for (seed, (name, rows)) in matrices.enumerated() {
++                let key = name + ".weight"
++                let (encoded, matrix) = Self.matrix(rows: rows, seed: seed, signs: signs)
++                reference.tensors[key] = matrix
++                wire[key] = (.pq2Zero, encoded)
++            }
++            dense = reference
++            packed = wire
++        }
++
++        private static func matrix(rows: Int, seed: Int, signs: [Int8]) -> (Data, MLXArray) {
++            let block = 128
++            let scale = Float16(0.25)
++            var wire = Data()
++            var reference: [Float16] = []
++            reference.reserveCapacity(rows * width)
++            for row in 0 ..< rows {
++                let positive = (row * 13 + seed * 29) % width
++                let negative = (positive + 1 + (row * 5 + seed * 17) % (width - 1)) % width
++                for start in stride(from: 0, to: width, by: block) {
++                    withUnsafeBytes(of: scale.bitPattern.littleEndian) {
++                        wire.append(contentsOf: $0)
++                    }
++                    var bytes = [UInt8](repeating: 0x55, count: block / 4)
++                    for (column, value) in [(positive, UInt8(2)), (negative, UInt8(0))]
++                    where (start ..< start + block).contains(column) {
++                        let lane = column - start
++                        let shift = (lane % 4) * 2
++                        bytes[lane / 4] = (bytes[lane / 4] & ~(3 << shift)) | (value << shift)
++                    }
++                    wire.append(contentsOf: bytes)
++                }
++                // Evaluate the two nonzero coefficients with independent Walsh parity.
++                for column in 0 ..< width {
++                    let plus = (column & positive).nonzeroBitCount.isMultiple(of: 2) ? 1 : -1
++                    let minus = (column & negative).nonzeroBitCount.isMultiple(of: 2) ? 1 : -1
++                    reference.append(
++                        Float16((plus - minus) * Int(signs[column])) * scale / Float16(32))
++                }
++            }
++            return (wire, MLXArray(reference, [rows, width]))
++        }
++    }
++
++    func testPackedPrismAndQuantizedProjectorMatchDenseVisionGeneration() async throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        let text = Fixture()
++        let packedURL = directory.appendingPathComponent("Ternary-Bonsai-Reduced-PQ2_0.gguf")
++        let denseURL = directory.appendingPathComponent("Control-F16.gguf")
++        try text.dense.encode(packed: text.packed, prismSigns: text.signs).write(to: packedURL)
++        try text.dense.encode().write(to: denseURL)
++
++        var projector = GGUFVisionProjectorFixture(outputWidth: Fixture.width)
++        let merger = "mm.2.weight"
++        let shape = try XCTUnwrap(projector.tensors[merger]).shape
++        let (affine, denseMerger) = GGUFVisionProjectorFixture.affineMatrix(shape, bits: 4)
++        projector.tensors[merger] = denseMerger
++        let denseProjector = directory.appendingPathComponent("mmproj-Control-F16.gguf")
++        try projector.write(to: denseProjector)
++        projector.encoded[merger] = (GGUFStorage.q4Zero.rawValue, affine)
++        let packedProjector = directory.appendingPathComponent(
++            "Ternary-Bonsai-Reduced-mmproj-Q4_0.gguf")
++        try projector.write(to: packedProjector)
++
++        let packedInfo = try GGUFModelInfo.inspect(url: packedURL)
++        let denseInfo = try GGUFModelInfo.inspect(url: denseURL)
++        XCTAssertEqual(packedInfo.projectorURL, packedProjector)
++        XCTAssertEqual(denseInfo.projectorURL, denseProjector)
++        XCTAssertLessThan(packedInfo.weightBytes, denseInfo.weightBytes)
++        let loaded = try await VLMModelFactory.shared.load(
++            from: packedURL, using: #huggingFaceTokenizerLoader())
++        let control = try await VLMModelFactory.shared.load(
++            from: denseURL, using: #huggingFaceTokenizerLoader())
++        let model = try XCTUnwrap(loaded.model as? Qwen35)
++        let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        XCTAssertEqual(weights["vision_tower.merger.linear_fc2.weight"]?.dtype, .uint32)
++        XCTAssertTrue(weights.keys.contains { $0.hasSuffix(".q_proj.signs") })
++
++        var imageControls: [MLXArray] = []
++        let colors: [CIColor?] = [nil, .white, .black]
++        for color in colors {
++            let expected = try await run(control, color: color)
++            let actual = try await run(loaded, color: color)
++            XCTAssertEqual(actual.input, expected.input)
++            assertClose(actual.logits, expected.logits, atol: 0.003, reducedAtol: 0.01)
++            XCTAssertEqual(actual.generated, expected.generated)
++            if color != nil { imageControls.append(expected.logits) }
++        }
++        XCTAssertEqual(imageControls.count, 2)
++        XCTAssertGreaterThan(abs(imageControls[0] - imageControls[1]).max().item(Float.self), 1e-5)
++    }
++
++    private func run(_ context: ModelContext, color: CIColor?) async throws
++        -> (input: [Int], logits: MLXArray, generated: [Int])
++    {
++        var input = UserInput(prompt: "ab")
++        if let color {
++            let image = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 4, height: 4))
++            input = UserInput(prompt: "ab", images: [.ciImage(image)])
++            input.processing = .init(minPixels: 16, maxPixels: 16)
++        }
++        let prepared = try await context.processor.prepare(input: input)
++        let ids = prepared.text.tokens.asArray(Int.self)
++        if color != nil {
++            XCTAssertEqual(ids, [262, 260, 263, 1])
++            XCTAssertEqual(prepared.image?.pixels.shape, [4, 24])
++        }
++        let model = context.model
++        let result = try model.prepare(
++            prepared, cache: model.newCache(parameters: nil), state: nil, prefill: .init())
++        guard case .logits(let output) = result else {
++            throw VLMError.processing("Expected Prism prefill logits.")
++        }
++        let logits = output.logits[0..., (-1)...]
++        XCTAssertEqual(logits.shape, [1, 1, Fixture.vocabulary])
++        eval(logits)
++        let parameters = GenerateParameters(maxTokens: 4, temperature: 0)
++        var iterator = try TokenIterator(input: prepared, model: model, parameters: parameters)
++        var generated: [Int] = []
++        while let token = iterator.next() { generated.append(token) }
++        XCTAssertEqual(generated.count, 4)
++        return (ids, logits, generated)
++    }
++}
