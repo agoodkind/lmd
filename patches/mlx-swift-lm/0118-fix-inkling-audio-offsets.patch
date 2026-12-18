@@ -1,0 +1,27 @@
+diff --git a/Libraries/MLXVLM/Models/InklingAudio.swift b/Libraries/MLXVLM/Models/InklingAudio.swift
+--- a/Libraries/MLXVLM/Models/InklingAudio.swift
++++ b/Libraries/MLXVLM/Models/InklingAudio.swift
+@@ -31,7 +31,6 @@
+ final class InklingAudioModel: Module {
+     private let settings: InklingAudioConfiguration
+     private let textWidth: Int
+-    private let offsets: MLXArray
+     @ModuleInfo(key: "embed_audio_tokens") private var embedding: Embedding
+     @ModuleInfo(key: "norm") private var norm: RMSNorm
+
+@@ -51,7 +50,6 @@
+         }
+         self.settings = settings
+         self.textWidth = textWidth
+-        offsets = MLXArray.arange(settings.melBins, dtype: .int32) * settings.bucketCount
+         _embedding.wrappedValue = Embedding(embeddingCount: rows, dimensions: textWidth)
+         _norm.wrappedValue = RMSNorm(dimensions: textWidth, eps: settings.epsilon)
+         super.init()
+@@ -72,6 +70,7 @@
+         }
+         let shape = Array(bucketIDs.shape.dropLast()) + [textWidth]
+         let frames = bucketIDs.asType(.int32).reshaped(-1, settings.melBins)
++        let offsets = MLXArray.arange(settings.melBins, dtype: .int32) * Int32(settings.bucketCount)
+
+         func embed(_ frames: MLXArray) -> MLXArray {
+             norm(embedding(frames + offsets).sum(axis: -2))
