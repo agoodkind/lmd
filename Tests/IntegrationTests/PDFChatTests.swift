@@ -76,15 +76,38 @@ final class PDFChatTests: XCTestCase {
     var page = CGRect(x: 0, y: 0, width: 640, height: 200)
     let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &page, nil))
     let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 60, nil)
-    for label in ["SAMPLE 482", "ORANGE 975"] {
-      context.beginPDFPage(nil)
+
+    func draw(_ label: String, on canvas: CGContext) {
       let text = NSAttributedString(
         string: label,
         attributes: [.init(kCTFontAttributeName as String): font])
-      context.textPosition = CGPoint(x: 44, y: 72)
-      CTLineDraw(CTLineCreateWithAttributedString(text), context)
-      context.endPDFPage()
+      canvas.textPosition = CGPoint(x: 44, y: 72)
+      CTLineDraw(CTLineCreateWithAttributedString(text), canvas)
     }
+
+    context.beginPDFPage(nil)
+    draw("SAMPLE 482", on: context)
+    context.endPDFPage()
+
+    let scan = try XCTUnwrap(
+      CGContext(
+        data: nil,
+        width: Int(page.width),
+        height: Int(page.height),
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+    scan.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    scan.fill(page)
+    scan.setFillColor(red: 1, green: 0.5, blue: 0, alpha: 1)
+    scan.fill(CGRect(x: 526, y: 72, width: 64, height: 64))
+    scan.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+    draw("ORANGE 975", on: scan)
+
+    context.beginPDFPage(nil)
+    context.draw(try XCTUnwrap(scan.makeImage()), in: page)
+    context.endPDFPage()
     context.closePDF()
     return data as Data
   }
