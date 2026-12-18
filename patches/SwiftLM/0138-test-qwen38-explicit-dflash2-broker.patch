@@ -1,0 +1,178 @@
+diff --git a/tests/SwiftLMTests/Qwen35DFlashTests.swift b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+--- a/tests/SwiftLMTests/Qwen35DFlashTests.swift
++++ b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+@@ -367,15 +367,7 @@
+         XCTAssertEqual(loaded.targetLayerIDs, [0, 1])
+         XCTAssertEqual(DFlashDraftBackend().makeCache(draftModel: loaded).first?.windowSize, 4)
+         let prompt = [1, 5, 8, 11, 13, 15]
+-        let cache = try target.newCache(parameters: nil)
+-        var ids = MLXArray(prompt.map(UInt32.init), [1, prompt.count])
+-        var reference = [Int]()
+-        for _ in 0..<13 {
+-            let logits = target(ids, cache: cache)[0..., -1, 0...]
+-            let token = argMax(logits, axis: -1).item(Int.self)
+-            reference.append(token)
+-            ids = MLXArray([UInt32(token)], [1, 1])
+-        }
++        let reference = try greedyHybridTokens(target, prompt: prompt, count: 13)
+         let events = try DFlashRuntime.generateSync(
+             targetModel: target, draftModel: loaded, promptTokens: prompt, maxNewTokens: reference.count)
+         guard case .summary(let summary)? = events.last else { return XCTFail("Expected DFlash2 usage.") }
+@@ -559,9 +551,157 @@
+             "tokenizer_class": .string("PreTrainedTokenizerFast"), "bos_token": .string("<s>"),
+             "eos_token": .string("</s>"), "unk_token": .string("<unk>"),
+             "chat_template": .string("{{ bos_token }}{% for message in messages %}{{ message.content }}{% endfor %}"),
++        ]), name: "tokenizer_config.json", in: directory)
++    }
++
++    func testExportQwen38ExplicitDFlash2BrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_QWEN38_EXPLICIT_DFLASH2_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_QWEN38_EXPLICIT_DFLASH2_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_QWEN38_EXPLICIT_DFLASH2_FIXTURE_DIR to export the reduced pair.") }
++        guard path.hasPrefix("/") else {
++            throw ValidationError("Set LMD_QWEN38_EXPLICIT_DFLASH2_FIXTURE_DIR to a new absolute path.")
++        }
++        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(root.path, 0o700) == 0 else {
++            throw NSError(
++                domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: root.path])
++        }
++        let targetID = "fixture/Qwen3.8-27B-reduced"
++        let draftID = "fixture/qwen38-explicit-draft"
++        let targetURL = root.appendingPathComponent(targetID, isDirectory: true)
++        let draftURL = root.appendingPathComponent(draftID, isDirectory: true)
++        for directory in [targetURL, draftURL] {
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        }
++        try writeQwen38HybridPair(target: targetURL, draft: draftURL)
++        try writeQwen38FixtureTokenizer(to: targetURL)
++        let contextLength = 32
++        let prompt = "zabcde"
++        let summary = try await verifyQwen38HybridPair(
++            target: targetURL, draft: draftURL, prompt: prompt, contextLength: contextLength)
++        try writeQwen38BrokerRequests(
++            root: root, target: targetID, draft: draftID, prompt: prompt, contextLength: contextLength,
++            summary: summary.usage, content: summary.content)
++    }
++
++    private func writeQwen38HybridPair(target: URL, draft: URL) throws {
++        let decoder = JSONDecoder()
++        var targetMetadata = try decoder.decode([String: JSONValue].self, from: hybridTarget)
++        targetMetadata["model_type"] = .string("qwen3_8_text")
++        targetMetadata["dtype"] = .string("float32")
++        let targetConfig = try decoder.decode(
++            Qwen35TextConfiguration.self, from: JSONEncoder().encode(targetMetadata))
++        let draftData = Data(noncausal.utf8)
++        let draftConfig = try decoder.decode(DFlashDraftConfiguration.self, from: draftData)
++        var draftMetadata = try decoder.decode([String: JSONValue].self, from: draftData)
++        draftMetadata["rms_norm_eps"] = .double(Double(draftConfig.rmsNormEps))
++        draftMetadata["dtype"] = .string("float32")
++        let (targetModel, draftModel) = withRandomState(MLXRandom.RandomState(seed: 50)) {
++            (Qwen35TextModel(targetConfig), DFlashDraftModel(draftConfig))
++        }
++        try writeFixtureJSON(.object(targetMetadata), name: "config.json", in: target)
++        try writeFixtureJSON(.object(draftMetadata), name: "config.json", in: draft)
++        try MLX.save(
++            arrays: Dictionary(uniqueKeysWithValues: targetModel.parameters().flattened()),
++            url: target.appendingPathComponent("model.safetensors"))
++        try MLX.save(
++            arrays: Dictionary(uniqueKeysWithValues: draftModel.parameters().flattened()),
++            url: draft.appendingPathComponent("model.safetensors"))
++    }
++
++    private func writeQwen38FixtureTokenizer(to directory: URL) throws {
++        let vocabularySize = 512
++        let scalarBase = 0xE000
++        let promptTokens = [0: "p", 1: "z", 5: "a", 8: "b", 11: "c", 13: "d", 15: "e"]
++        var vocabulary: [String: JSONValue] = [:]
++        for id in 0..<vocabularySize {
++            let scalar = try XCTUnwrap(UnicodeScalar(scalarBase + id))
++            vocabulary[promptTokens[id] ?? String(scalar)] = .int(id)
++        }
++        try writeFixtureJSON(.object([
++            "version": .string("1.0"), "truncation": .null, "padding": .null,
++            "added_tokens": .array([]), "normalizer": .null, "pre_tokenizer": .null,
++            "post_processor": .null, "decoder": .object(["type": .string("Fuse")]),
++            "model": .object([
++                "type": .string("BPE"), "unk_token": .string("p"), "vocab": .object(vocabulary),
++                "merges": .array([]), "fuse_unk": .bool(false), "byte_fallback": .bool(false),
++            ]),
++        ]), name: "tokenizer.json", in: directory)
++        try writeFixtureJSON(.object([
++            "tokenizer_class": .string("PreTrainedTokenizerFast"), "unk_token": .string("p"),
++            "chat_template": .string("{% for message in messages %}{{ message.content }}{% endfor %}"),
+         ]), name: "tokenizer_config.json", in: directory)
+     }
+
++    private func verifyQwen38HybridPair(
++        target: URL, draft: URL, prompt: String, contextLength: Int
++    ) async throws -> (usage: DFlashSummary, content: String) {
++        let context = try await LLMModelFactory.shared.load(from: target, using: TransformersTokenizerLoader())
++        let loaded = try XCTUnwrap(context.model as? Qwen35TextModel)
++        let input = try await context.processor.prepare(input: UserInput(chat: [.user(prompt)]))
++        let tokens = input.text.tokens.asArray(Int.self)
++        XCTAssertEqual(tokens, [1, 5, 8, 11, 13, 15])
++        let server = try MLXServer.parse([
++            "--model", target.path, "--dflash", "--no-vision", "--draft-model", draft.path,
++            "--ctx-size", String(contextLength),
++        ])
++        let paired = try server.loadDFlashDraft(target: loaded, tokenizer: context.tokenizer).model
++        let reference = try greedyHybridTokens(loaded, prompt: tokens, count: 13)
++        let events = try DFlashRuntime.generateSync(
++            targetModel: loaded, draftModel: paired, promptTokens: tokens, maxNewTokens: reference.count)
++        guard case .summary(let usage)? = events.last, usage.generatedTokenIDs == reference,
++            usage.proposedTokens > usage.acceptedFromDraft, usage.cyclesCompleted > 2
++        else { throw ValidationError("The reduced Qwen3.8 draft did not match greedy tokens across rejection.") }
++        let content = context.tokenizer.decode(tokenIds: reference, skipSpecialTokens: true)
++        XCTAssertEqual(context.tokenizer.encode(text: content, addSpecialTokens: false), reference)
++        return (usage, content)
++    }
++
++    private func greedyHybridTokens(_ target: Qwen35TextModel, prompt: [Int], count: Int) throws -> [Int] {
++        let cache = try target.newCache(parameters: nil)
++        var ids = MLXArray(prompt.map(UInt32.init), [1, prompt.count])
++        var reference = [Int]()
++        for _ in 0..<count {
++            let logits = target(ids, cache: cache)[0..., -1, 0...]
++            let token = argMax(logits, axis: -1).item(Int.self)
++            reference.append(token)
++            ids = MLXArray([UInt32(token)], [1, 1])
++        }
++        return reference
++    }
++
++    private func writeQwen38BrokerRequests(
++        root: URL, target: String, draft: String, prompt: String, contextLength: Int,
++        summary: DFlashSummary, content: String
++    ) throws {
++        let text: [String: JSONValue] = ["language_only": .bool(true), "parallel": .int(1)]
++        var load: [String: JSONValue] = [
++            "model": .string(target), "context_length": .int(contextLength),
++            "echo_load_config": .bool(true), "chat": .object(text),
++        ]
++        try writeFixtureJSON(.object(load), name: "load-resident.json", in: root)
++        var speculative = text
++        speculative["speculation"] = .string("dflash2")
++        load["chat"] = .object(speculative)
++        try writeFixtureJSON(.object(load), name: "load-auto-dflash2.json", in: root)
++        speculative["draft_model"] = .string(draft)
++        load["chat"] = .object(speculative)
++        try writeFixtureJSON(.object(load), name: "load-explicit-dflash2.json", in: root)
++        try writeFixtureJSON(.object([
++            "model": .string(target), "temperature": .int(0), "ignore_eos": .bool(true),
++            "max_tokens": .int(summary.generatedTokenIDs.count),
++            "messages": .array([.object(["role": .string("user"), "content": .string(prompt)])]),
++        ]), name: "chat-request.json", in: root)
++        try writeFixtureJSON(.object(["model": .string(target)]), name: "unload.json", in: root)
++        try writeFixtureJSON(.object([
++            "draft": .string(draft), "content": .string(content),
++            "tokens": .array(summary.generatedTokenIDs.map(JSONValue.int)),
++            "prompt_tokens": .int(summary.promptTokenCount),
++            "proposed_tokens": .int(summary.proposedTokens), "accepted_tokens": .int(summary.acceptedFromDraft),
++        ]), name: "expected.json", in: root)
++    }
++
+     private func writeFixtureJSON(_ fields: JSONValue, name: String, in directory: URL) throws {
+         let encoder = JSONEncoder()
+         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

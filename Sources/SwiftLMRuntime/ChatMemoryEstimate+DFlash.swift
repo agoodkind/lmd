@@ -28,7 +28,7 @@ extension ChatMemoryEstimate.Model {
       || inklingConfiguration != nil
   }
 
-  private var isMoEDFlashTarget: Bool {
+  var isMoEDFlashTarget: Bool {
     ["qwen3_5_moe", "qwen3_5_moe_text"].contains(modelType)
   }
 
@@ -132,6 +132,7 @@ extension ChatMemoryEstimate {
     let options: ChatLoadOptions?
     let metadata: Data?
     let bytes: Int64
+    let nativeText: Bool
 
     func prepare(
       target: Model, targetMetadata: Data, tokens: Int64, step: Int64, bounded: Bool
@@ -161,13 +162,14 @@ extension ChatMemoryEstimate {
         guard var draft, let metadata, bytes > 0, tokens > 0 else {
           throw EstimationError.invalid("Provide the DFlash draft metadata and weight size.")
         }
+        let profile = try serialProfile(target: target, metadata: targetMetadata, second: second)
         let settings = try validateDFlash(
           target: target,
           draft: draft,
           metadata: metadata,
           tokens: tokens,
           second: second,
-          family: second ? target.moeDraft(targetMetadata) : nil)
+          profile: profile)
         if second { draft.blockSize = settings.dflashConfig.blockSize }
         let costs = try dflashCosts(
           draft, tokens: tokens, target: target, selector: second ? settings.dflashConfig : nil)
@@ -179,6 +181,27 @@ extension ChatMemoryEstimate {
         : draft?.draftCosts(tokens: tokens, step: step, bounded: bounded, dflash: second)
       return (draft, extra)
     }
+
+    private func serialProfile(target: Model, metadata: Data, second: Bool) throws -> SerialProfile?
+    {
+      guard second else { return nil }
+      let explicitText = nativeText && options?.languageOnly == true && options?.draftModel != nil
+      if target.isFlashNext {
+        let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: metadata)
+        if explicitText, config.explicitNativeDFlash2ContextLength != nil { return .explicitNative }
+        return .qwen(.flashNext)
+      }
+      if let family = try target.moeDraft(metadata) { return .qwen(.moe(family)) }
+      if explicitText, try Qwen35MoEDraft.supportsExplicitNativeTarget(metadata) {
+        return .explicitNative
+      }
+      return nil
+    }
+  }
+
+  private enum SerialProfile {
+    case qwen(QwenDFlash2Profile)
+    case explicitNative
   }
 
   /// Read the target geometry once for the catalog search, including GGUF targets.
@@ -211,9 +234,14 @@ extension ChatMemoryEstimate {
     return matches
   }
 
-  private struct DraftMetadata: Decodable {
+  struct DraftMetadata: Decodable {
+    static let ornithMaskWidth: Int64 = 3_072
+
+    enum MaskSource: String, Decodable { case sidecar }
+
     struct Features: Decodable {
       let maskTokenId: Int64
+      let maskSource: MaskSource?
       let causalHead: JSONValue?
       let blockSize: Int64?
       let convGroupSize: Int64?
@@ -273,7 +301,7 @@ extension ChatMemoryEstimate {
       let fields = try JSONDecoder().decode([String: JSONValue].self, from: metadata)
       let keys = [
         "block_size", "conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k",
-        "mask_token_id", "target_layer_ids", "causal_head", "output_multiplier",
+        "mask_token_id", "mask_source", "target_layer_ids", "causal_head", "output_multiplier",
         "final_logit_softcapping", "selector_softcap_mode",
       ]
       guard case .object(let nested)? = fields["dflash_config"],
@@ -346,9 +374,15 @@ extension ChatMemoryEstimate {
     }
   }
 
-  private static func validateDFlashTarget(_ target: Model) throws {
-    guard target.isDenseDFlashTarget else {
-      throw EstimationError.invalid("DFlash needs a dense Qwen3.5 target and a local draft.")
+  private static func validateExplicitMaskSidecar(
+    _ settings: DraftMetadata, target: Model, second: Bool, profile: SerialProfile?
+  ) throws {
+    guard settings.dflashConfig.maskSource == .sidecar else { return }
+    guard second, case .explicitNative = profile, target.isMoEDFlashTarget,
+      target.hiddenSize == DraftMetadata.ornithMaskWidth
+    else {
+      throw EstimationError.invalid(
+        "A declared mask sidecar requires an explicit native MoE target of width 3072.")
     }
   }
 
@@ -358,9 +392,8 @@ extension ChatMemoryEstimate {
     metadata: Data,
     tokens: Int64,
     second: Bool,
-    family: Qwen35MoEDraft? = nil
+    profile: SerialProfile? = nil
   ) throws -> DraftMetadata {
-    let profile: QwenDFlash2Profile? = target.isFlashNext ? .flashNext : family.map { .moe($0) }
     let visits = target.inklingConfiguration.map { Int64($0.visits) }
     if !second || (profile == nil && target.modelType != "flint" && visits == nil) {
       try validateDFlashTarget(target)
@@ -370,6 +403,7 @@ extension ChatMemoryEstimate {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let settings = try decoder.decode(DraftMetadata.self, from: metadata)
     try settings.validate(second: second)
+    try validateExplicitMaskSidecar(settings, target: target, second: second, profile: profile)
     let size = second ? settings.dflashConfig.blockSize : draft.blockSize
     guard let limit = target.maxPositionEmbeddings, let draftLimit = draft.maxPositionEmbeddings,
       tokens <= limit, tokens <= draftLimit, let block = size, block > 1,
@@ -390,8 +424,8 @@ extension ChatMemoryEstimate {
     if second {
       try settings.validateSliding(
         target: target, draft: draft, captures: captures, metadata: metadata)
-      if let profile {
-        guard settings.matches(profile, draft: draft, captures: captures) else {
+      if case .qwen(let released) = profile {
+        guard settings.matches(released, draft: draft, captures: captures) else {
           throw EstimationError.invalid("Select the matching Qwen DFlash2 draft.")
         }
       } else if target.modelType == "flint" {

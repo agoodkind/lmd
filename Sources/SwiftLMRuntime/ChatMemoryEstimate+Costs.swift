@@ -90,6 +90,14 @@ extension ChatMemoryEstimate {
       }
     }
 
+    func drafts(metadata: Data?, bytes: Int64, vision: Bool) -> DraftSelection {
+      DraftSelection(
+        options: options,
+        metadata: metadata,
+        bytes: bytes,
+        nativeText: gguf == nil && !vision)
+    }
+
     func costs(tokens: Int64, step: Int64, bits: Int, draft: Model?, promptCaching: Bool) throws
       -> Costs
     {

@@ -1,0 +1,286 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 8feb294..427c8c6 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -878,15 +878,19 @@ struct MLXServer: AsyncParsableCommand {
+             throw ValidationError("The target model does not support DFlash.")
+         }
+         let flashNext = target as? Qwen4ExpDFlashTarget
+-        if let flashNext {
+-            guard flashNext.target.dflash2ContextLength != nil,
++        let releasedFlashNextLimit = flashNext?.target.dflash2ContextLength
++        let explicitFlashNextLimit = draftModel != nil && noVision && !gguf
++            ? flashNext?.target.explicitNativeDFlash2ContextLength : nil
++        let flashNextLimit = releasedFlashNextLimit ?? explicitFlashNextLimit
++        if flashNext != nil {
++            guard flashNextLimit != nil,
+                 !vision, !audio, !streamExperts, !preemption, parallel == 1,
+                 !mtp, adapter == nil, coreMLPrefillPath == nil, specPrefillDraft == nil,
+                 activeKVDiskMB == nil else {
+-                throw ValidationError("Use the released Flash-Next text model and one native MLX slot for DFlash2.")
++                throw ValidationError("Use a compatible Flash-Next text checkpoint and one native MLX slot for DFlash2.")
+             }
+         }
+-        let automatic = flashNext == nil ? nil : Qwen4ExpConfiguration.dflash2Draft
++        let automatic = releasedFlashNextLimit == nil ? nil : Qwen4ExpConfiguration.dflash2Draft
+         let qwen35 = Self.qwen35DraftTarget(target)
+         let family = try (qwen35?.numExperts ?? 0) > 0 ? Self.moeDraftFamily(target) : nil
+         let selected = draftModel ?? automatic ?? family?.automaticReference(for: model)
+@@ -927,9 +931,22 @@ struct MLXServer: AsyncParsableCommand {
+             throw ValidationError("The Flint DFlash2 draft requires a Flint target.")
+         }
+         if let flashNext {
+-            guard let limit = flashNext.target.dflash2ContextLength, (ctxSize ?? limit) <= limit,
+-                let tokenizer, config.acceptsFlashNext(tokenizer: tokenizer, context: ctxSize ?? limit)
+-            else {
++            guard let limit = flashNextLimit, let tokenizer, (ctxSize ?? limit) <= limit else {
++                throw ValidationError("Check the Flash-Next DFlash2 context limit.")
++            }
++            let context = ctxSize ?? limit
++            let compatible: Bool
++            if releasedFlashNextLimit != nil {
++                compatible = config.acceptsFlashNext(tokenizer: tokenizer, context: context)
++            } else {
++                let target = flashNext.target
++                let width = target.embedTokens(MLXArray([0])).dim(-1)
++                compatible = config.isQwen35DFlash2 && config.acceptsTarget(
++                    width: width, vocabulary: target.vocabularySize, layers: target.kvHeads.count,
++                    contextLength: context)
++                try validateExplicitNativeDraftMask(config, tokenizer: tokenizer, directory: directory)
++            }
++            guard compatible else {
+                 throw ValidationError("Check the Flash-Next DFlash2 capture layers, mask, dimensions and context.")
+             }
+         } else if reference == Qwen4ExpConfiguration.dflash2Draft {
+@@ -963,12 +980,7 @@ struct MLXServer: AsyncParsableCommand {
+                     throw ValidationError("The target tokenizer does not match the DFlash2 mask token.")
+                 }
+                 if explicitMoE {
+-                    guard config.acceptsExplicitNativeMoETokenizer(tokenizer),
+-                        !FileManager.default.fileExists(atPath: directory.appendingPathComponent(
+-                            "mask_embedding.safetensors").path)
+-                    else {
+-                        throw ValidationError("Use the target's <|mask|> token for an explicit native MoE draft.")
+-                    }
++                    try validateExplicitNativeDraftMask(config, tokenizer: tokenizer, directory: directory)
+                 }
+             }
+         }
+@@ -1027,6 +1039,17 @@ struct MLXServer: AsyncParsableCommand {
+         }
+     }
+
++    private func validateExplicitNativeDraftMask(
++        _ config: DFlashDraftConfiguration, tokenizer: any MLXLMCommon.Tokenizer, directory: URL
++    ) throws {
++        let sidecar = directory.appendingPathComponent("mask_embedding.safetensors")
++        guard config.acceptsExplicitNativeTokenizer(tokenizer),
++            !FileManager.default.fileExists(atPath: sidecar.path)
++        else {
++            throw ValidationError("Use the target's <|mask|> token for an explicit native DFlash2 draft.")
++        }
++    }
++
+     func validateAdapter() throws {
+         guard adapter != nil || adapterDigest != nil else { return }
+         guard let adapter, adapter.hasPrefix("/"), let adapterDigest,
+@@ -2405,6 +2428,7 @@ struct MLXServer: AsyncParsableCommand {
+             modelLimit = await target.perform { context in
+                 Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
+                     ?? (context.model as? Qwen4ExpModel)?.dflash2ContextLength
++                    ?? (context.model as? Qwen4ExpModel)?.explicitNativeDFlash2ContextLength
+                     ?? (context.model as? Inkling2)?.config.textConfiguration.modelMaxLength
+             }
+         } else {
+diff --git a/Sources/DFlash/DFlashDraftModel.swift b/Sources/DFlash/DFlashDraftModel.swift
+index fa5c87b..7e58d5b 100644
+--- a/Sources/DFlash/DFlashDraftModel.swift
++++ b/Sources/DFlash/DFlashDraftModel.swift
+@@ -45,10 +45,11 @@ public struct DFlashDraftConfiguration: Codable, Sendable {
+         acceptsQwenDraft(.moe(family), tokenizer: tokenizer)
+     }
+
+-    package func acceptsExplicitNativeMoETokenizer(_ tokenizer: any Tokenizer) -> Bool {
++    package func acceptsExplicitNativeTokenizer(_ tokenizer: any Tokenizer) -> Bool {
+         let token = Qwen35MoEDraft.explicitMaskToken
+         guard let mask = dflashConfig?.maskTokenId,
+-              tokenizer.convertIdToToken(mask) == token, tokenizer.convertTokenToId(token) == mask
++              tokenizer.convertIdToToken(mask) == token, tokenizer.convertTokenToId(token) == mask,
++              tokenizer.encode(text: token, addSpecialTokens: false) == [mask]
+         else { return false }
+         return tokenizer.eosTokenId != mask && tokenizer.bosToken != token && tokenizer.unknownToken != token
+     }
+diff --git a/tests/SwiftLMTests/FlashNextRoutingTests.swift b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+index 0a7991e..5d86946 100644
+--- a/tests/SwiftLMTests/FlashNextRoutingTests.swift
++++ b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+@@ -2,6 +2,7 @@
+
+ import ArgumentParser
+ @testable import DFlash
++import Darwin
+ import Foundation
+ import MLX
+ import MLXLLM
+@@ -185,6 +186,161 @@ final class FlashNextRoutingTests: XCTestCase {
+         }
+     }
+
++    func testExportExplicitFlashNextDFlash2BrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR to export the reduced pair.") }
++        guard path.hasPrefix("/") else {
++            throw ValidationError("Set LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR to a new absolute path.")
++        }
++        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(root.path, 0o700) == 0 else {
++            throw NSError(
++                domain: NSPOSIXErrorDomain, code: Int(errno),
++                userInfo: [NSFilePathErrorKey: root.path])
++        }
++        try await Device.withDefaultDevice(.cpu) {
++            try await exportFlashNextPair(to: root)
++        }
++    }
++
++    private func exportFlashNextPair(to root: URL) async throws {
++        let targetURL = root.appending(component: "flash-next-target")
++        let draftURL = root.appending(component: "flash-next-dflash2")
++        for directory in [targetURL, draftURL] {
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        }
++        let decoder = JSONDecoder()
++        var native = try decoder.decode([String: JSONValue].self, from: Data(config.utf8))
++        guard case .object(var text) = native["text_config"] else {
++            throw ValidationError("The reduced Flash-Next fixture needs a text configuration.")
++        }
++        text["hc_count"] = .int(4)
++        text["max_position_embeddings"] = .int(128)
++        text["dtype"] = .string("float32")
++        native["text_config"] = .object(text)
++        native["eos_token_id"] = .int(0)
++        native["language_model_only"] = .bool(true)
++        native["vision_config"] = nil
++        let targetData = try JSONEncoder().encode(native)
++        let targetConfig = try decoder.decode(Qwen4ExpConfiguration.self, from: targetData)
++        try targetData.write(to: targetURL.appending(component: "config.json"), options: .withoutOverwriting)
++        let draftData = Data("""
++            {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":2,
++             "num_hidden_layers":1,"layer_types":["sliding_attention"],"vocab_size":64,
++             "hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,
++             "head_dim":8,"max_position_embeddings":128,"dtype":"float32","rms_norm_eps":1e-6,
++             "is_causal":false,"sliding_window":4,"use_sliding_window":true,
++             "rope_parameters":{"rope_type":"default","rope_theta":10000},
++             "dflash_config":{"block_size":4,"mask_token_id":31,"target_layer_ids":[1,0],
++              "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
++            """.utf8)
++        let draftConfig = try decoder.decode(DFlashDraftConfiguration.self, from: draftData)
++        let (target, draft) = withRandomState(MLXRandom.RandomState(seed: 93)) {
++            (Qwen4ExpModel(targetConfig), DFlashDraftModel(draftConfig))
++        }
++        try draftData.write(to: draftURL.appending(component: "config.json"), options: .withoutOverwriting)
++        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: target.parameters().flattened()),
++                     url: targetURL.appending(component: "model.safetensors"))
++        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: draft.parameters().flattened()),
++                     url: draftURL.appending(component: "model.safetensors"))
++        try writeFlashNextTokenizer(in: targetURL)
++        let count = try await verifyExplicitFlashNextPair(target: targetURL, draft: draftURL)
++        try writeFlashNextRequests(in: root, count: count)
++    }
++
++    private func verifyExplicitFlashNextPair(target: URL, draft: URL) async throws -> Int {
++        let context = try await LLMModelFactory.shared.load(from: target, using: TransformersTokenizerLoader())
++        let model = try XCTUnwrap(context.model as? Qwen4ExpModel)
++        let adapter = Qwen4ExpDFlashTarget(model)
++        let args = ["--model", target.path, "--no-vision", "--dflash", "--ctx-size", "32"]
++        let automatic = try MLXServer.parse(args)
++        XCTAssertThrowsError(try automatic.loadDFlashDraft(target: adapter, tokenizer: context.tokenizer))
++        let explicit = try MLXServer.parse(args + ["--draft-model", draft.path])
++        let proposal = try explicit.loadDFlashDraft(target: adapter, tokenizer: context.tokenizer).model
++        let input = try await context.processor.prepare(input: UserInput(chat: [.user("abcde")]))
++        let prompt = input.text.tokens.asArray(Int.self)
++        guard prompt == [3, 6, 9, 12, 17] else {
++            throw ValidationError("The Flash-Next fixture did not render the expected five prompt tokens.")
++        }
++        let cache = try model.newCache(parameters: nil)
++        let suppress = [0, 1]
++        let suppressed = MLXArray(0..<64) .< 2
++        var ids = MLXArray(prompt, [1, prompt.count])
++        let expected = (0..<12).map { _ in
++            let scores = model(ids, cache: cache)[0, -1]
++            let id = argMax(MLX.where(suppressed, -Float.infinity, scores), axis: -1).item(Int.self)
++            ids = MLXArray([id], [1, 1])
++            return id
++        }
++        let events = try DFlashRuntime.generateSync(
++            targetModel: adapter, draftModel: proposal, promptTokens: prompt,
++            maxNewTokens: expected.count, suppressTokenIDs: suppress)
++        guard case .summary(let summary)? = events.last, summary.generatedTokenIDs == expected,
++            summary.proposedTokens > 0 else {
++            throw ValidationError("The reduced Flash-Next draft did not match serial greedy generation.")
++        }
++        return expected.count
++    }
++
++    private func writeFlashNextTokenizer(in directory: URL) throws {
++        let marker = Qwen35MoEDraft.explicitMaskToken
++        let controls = ["</s>": 0, "<unk>": 1, "<s>": 2, marker: 31]
++        let text = ["a": 3, "b": 6, "c": 9, "d": 12, "e": 17]
++        var vocab = Dictionary(uniqueKeysWithValues: (0..<64).map { ("<token_\($0)>", JSONValue.int($0)) })
++        for (token, id) in Array(controls) + Array(text) {
++            vocab["<token_\(id)>"] = nil
++            vocab[token] = .int(id)
++        }
++        let added: [JSONValue] = controls.sorted { $0.value < $1.value }.map { token, id in
++            .object([
++                "id": .int(id), "content": .string(token), "single_word": .bool(false),
++                "lstrip": .bool(false), "rstrip": .bool(false), "normalized": .bool(false), "special": .bool(true),
++            ])
++        }
++        try writeFixtureJSON(.object([
++            "version": .string("1.0"), "truncation": .null, "padding": .null,
++            "added_tokens": .array(added), "normalizer": .null, "pre_tokenizer": .null,
++            "post_processor": .null, "decoder": .object(["type": .string("Fuse")]),
++            "model": .object([
++                "type": .string("BPE"), "unk_token": .string("<unk>"), "vocab": .object(vocab),
++                "merges": .array([]), "fuse_unk": .bool(false), "byte_fallback": .bool(false),
++            ]),
++        ]), name: "tokenizer.json", in: directory)
++        try writeFixtureJSON(.object([
++            "tokenizer_class": .string("PreTrainedTokenizerFast"), "bos_token": .string("<s>"),
++            "eos_token": .string("</s>"), "unk_token": .string("<unk>"),
++            "chat_template": .string("{%- for message in messages -%}{{ message.content }}{%- endfor -%}"),
++        ]), name: "tokenizer_config.json", in: directory)
++    }
++
++    private func writeFlashNextRequests(in directory: URL, count: Int) throws {
++        let model = "fixture/flash-next-target"
++        var chat: [String: JSONValue] = [
++            "speculation": .string("dflash2"), "parallel": .int(1), "language_only": .bool(true),
++        ]
++        var load: [String: JSONValue] = [
++            "model": .string(model), "context_length": .int(32), "echo_load_config": .bool(true),
++            "chat": .object(chat),
++        ]
++        try writeFixtureJSON(.object(load), name: "automatic-load-request.json", in: directory)
++        chat["draft_model"] = .string("fixture/flash-next-dflash2")
++        load["chat"] = .object(chat)
++        try writeFixtureJSON(.object(load), name: "explicit-load-request.json", in: directory)
++        try writeFixtureJSON(.object([
++            "model": .string(model), "temperature": .int(0), "max_tokens": .int(count),
++            "ignore_eos": .bool(true),
++            "messages": .array([.object(["role": .string("user"), "content": .string("abcde")])]),
++        ]), name: "chat-request.json", in: directory)
++    }
++
++    private func writeFixtureJSON(_ fields: JSONValue, name: String, in directory: URL) throws {
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        try encoder.encode(fields).write(to: directory.appending(component: name), options: .withoutOverwriting)
++    }
++
+     func testVisionRequiresMatchingTowerProcessorAndTokenIDs() async throws {
+         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

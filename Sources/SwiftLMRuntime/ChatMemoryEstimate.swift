@@ -127,7 +127,7 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       preemption: options?.preemption == true)
     // Budget the first image without imposing a context limit on an unbounded model.
     let tokens = length.map(Int64.init) ?? (vision ? ImageWorkspace.defaultTokens : 0)
-    let drafts = DraftSelection(options: options, metadata: draftMetadata, bytes: draftBytes)
+    let drafts = selection.drafts(metadata: draftMetadata, bytes: draftBytes, vision: vision)
     let (draft, extra) = try drafts.prepare(
       target: target,
       targetMetadata: metadata,

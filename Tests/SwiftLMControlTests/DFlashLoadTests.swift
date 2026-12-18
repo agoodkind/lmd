@@ -136,6 +136,29 @@ final class DFlashLoadTests: XCTestCase {
     expect(try select(target)).to(throwError())
     try write(header)
     expect(try select(target)) == draft
+    let mlxHeader = header.replacingOccurrences(of: #"{"format":"pt"}"#, with: "null")
+    try write(mlxHeader)
+    expect(try select(target)) == draft
+  }
+
+  func testDFlash2RejectsATargetDirectoryOfferedAsAnExplicitDraft() throws {
+    let root = try draftDirectory(["target", "draft"])
+    let targetDirectory = root.appendingPathComponent("target")
+    let alias = root.appendingPathComponent("alias")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: targetDirectory)
+    let target = ModelDescriptor(
+      id: "target", displayName: "Target", path: targetDirectory.path, sizeBytes: 64)
+    let options = ChatLoadOptions(draftModel: "math", speculation: .dflash2)
+    for path in [targetDirectory.path, alias.path] {
+      expect(try self.resolve(options, path: path, target: target)).to(
+        throwError { (error: BrokerError) in
+          expect(error.kind) == .invalidRequest
+          expect(error.message).to(contain("separate chat draft model"))
+        })
+    }
+    let draftDirectory = root.appendingPathComponent("draft")
+    let config = try resolve(options, path: draftDirectory.path, target: target)
+    expect(config.chat?.draftModel) == draftDirectory.path
   }
 
   private let targetConfig = """

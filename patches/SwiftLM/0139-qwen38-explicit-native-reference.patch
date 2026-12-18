@@ -1,0 +1,20 @@
+diff --git a/tests/SwiftLMTests/Qwen35DFlashTests.swift b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+--- a/tests/SwiftLMTests/Qwen35DFlashTests.swift
++++ b/tests/SwiftLMTests/Qwen35DFlashTests.swift
+@@ -679,12 +679,15 @@
+         root: URL, target: String, draft: String, prompt: String, contextLength: Int,
+         summary: DFlashSummary, content: String
+     ) throws {
++        XCTAssertLessThanOrEqual(summary.promptTokenCount + summary.generatedTokenIDs.count, contextLength)
+         let text: [String: JSONValue] = ["language_only": .bool(true), "parallel": .int(1)]
+         var load: [String: JSONValue] = [
+-            "model": .string(target), "context_length": .int(contextLength),
++            "model": .string(target),
+             "echo_load_config": .bool(true), "chat": .object(text),
+         ]
++        // The resident request uses the model's native attention cache.
+         try writeFixtureJSON(.object(load), name: "load-resident.json", in: root)
++        load["context_length"] = .int(contextLength)
+         var speculative = text
+         speculative["speculation"] = .string("dflash2")
+         load["chat"] = .object(speculative)
