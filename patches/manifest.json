@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "ff9bbb5b14deea31c0c5b8b22b0cfb581061490d",
+        "expected_tree": "acbc0d5b8d440d9e5adaf8bd95c3714d09e9861a",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "804c3837ae12cb8a92b5d988aac41fe43dc733f9",
+      "expected_tree": "190c4e0f21164378ca275aeb911fac6d127736d8",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1075,6 +1075,11 @@
           "path": "mlx-swift-lm/0200-qwen3-omni-whisper-features.patch",
           "sha256": "8688ef5d717ba0b9f0003c8840bd71b7d26a15a9d673d13a1f14376347fefbf5",
           "expected_tree": "804c3837ae12cb8a92b5d988aac41fe43dc733f9"
+        },
+        {
+          "path": "mlx-swift-lm/0201-activate-deepseek-v41-vision.patch",
+          "sha256": "8e4c84915ce36ca8ac02f4984190f35f3795fc95df98896286d51bd45b139adf",
+          "expected_tree": "190c4e0f21164378ca275aeb911fac6d127736d8"
         }
       ],
       "profiles": []
@@ -1089,12 +1094,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "006538fe7dd183ec022c6eb7732b84bc3ab2a3a4",
+        "expected_tree": "1069962df1e8f69418e210bf62fbe6b7d738e028",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "400fc69a6f7be7444221b9bf9b28485db7a93a47",
+      "expected_tree": "65c0910029a24b88aad963f28a407477495c43ee",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1915,6 +1920,11 @@
           "path": "SwiftLM/0164-export-qwen2-split-coreml-prefill.patch",
           "sha256": "599c2b05e6211fbbd1f295b9a5f55d79dfe570179ce0ded24439eea94b4682d3",
           "expected_tree": "400fc69a6f7be7444221b9bf9b28485db7a93a47"
+        },
+        {
+          "path": "SwiftLM/0165-activate-deepseek-v41-vision.patch",
+          "sha256": "3191bc947f29883e32a508cfb1ad30432913ff63d2e6f96794bdf28393bb9572",
+          "expected_tree": "65c0910029a24b88aad963f28a407477495c43ee"
         }
       ],
       "profiles": []

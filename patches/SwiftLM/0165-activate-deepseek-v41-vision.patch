@@ -1,0 +1,109 @@
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+index abfd95c..de23826 100644
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -99,6 +99,13 @@ public enum ModelArchitectureProbe {
+         let config = try readRequiredJSON(
+             at: modelDirectory.appendingPathComponent("config.json"),
+         )
++        if config["model_type"] as? String == "deepseek_v41" {
++            let compatible = try deepseekV41Vision(configuration, config: config, directory: modelDirectory)
++            return ModelArchitectureInfo(
++                modelType: "deepseek_v41",
++                processorClass: compatible ? "DeepseekV41VisionProcessor" : nil,
++                supportsVision: compatible)
++        }
+         if config["model_type"] as? String == "minimax_m3_vl" {
+             let compatible = try await miniMaxVision(
+                 configuration, downloader: downloader, config: config, directory: modelDirectory)
+@@ -207,6 +214,20 @@ public enum ModelArchitectureProbe {
+         }
+     }
+
++    private static func deepseekV41Vision(
++        _ configuration: ModelConfiguration, config: [String: Any], directory: URL
++    ) throws -> Bool {
++        guard case .directory = configuration.id,
++            config["language_model_only"] as? Bool != true, config["vision_config"] != nil
++        else { return false }
++        let data = try JSONSerialization.data(withJSONObject: config)
++        guard let vision = try? DeepseekV41VisionAdmission(configuration: data) else { return false }
++        guard try vision.hasLocalVisionWeights(in: directory) else { return false }
++        return try matchesTokenizer(
++            [DeepseekV41VisionAdmission.imageMarker: vision.imageTokenID], in: directory,
++            vocabulary: vision.textVocabulary)
++    }
++
+     private static func miniMaxVision(
+         _ configuration: ModelConfiguration, downloader: (any Downloader)?,
+         config: [String: Any], directory: URL
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index a5a717d..43f7c9d 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1571,6 +1571,10 @@ struct MLXServer: AsyncParsableCommand {
+             }
+         } else if isVision || (dflash && architecture.modelType == "inkling2_loop") {
+             print("[SwiftLM] Loading VLM (vision-language model)...")
++            if Self.isDeepSeekV41(architecture.modelType) {
++                modelConfig.toolCallFormat = .deepSeekV41
++                modelConfig.reasoningConfig = .thinkTagsWithEnableThinking
++            }
+             do {
+                 container = try await VLMModelFactory.shared.loadContainer(
+                     from: downloader,
+@@ -1581,6 +1585,7 @@ struct MLXServer: AsyncParsableCommand {
+                 }
+             } catch where gguf == nil && !self.vision && !self.mtp && !self.dflash
+                 && !architecture.isDeepseekOCR && !architecture.isGlm4V && !architecture.isGlm4VMoE
++                && !Self.isDeepSeekV41(architecture.modelType)
+                 && isVLMCheckpointMismatch(error) {
+                 // Vision was only auto-detected, and the vision side of the checkpoint
+                 // doesn't match the VLM code (e.g. a preprocessor_config.json without
+@@ -1643,6 +1648,9 @@ struct MLXServer: AsyncParsableCommand {
+                 if let model = context.model as? DeepseekV41Model {
+                     return model.maxPositionEmbeddings
+                 }
++                if let limit = VLMModelFactory.deepseekV41VisionContextLimit(for: context.model) {
++                    return limit
++                }
+                 if let model = context.model as? DeepseekV4Model {
+                     return model.maxPositionEmbeddings
+                 }
+@@ -2211,6 +2219,7 @@ struct MLXServer: AsyncParsableCommand {
+             switch architecture.modelType {
+             case "glm5_next": compatible = architecture.processorClass == "Glm5NextProcessor"
+             case "minimax_m3_vl": compatible = architecture.processorClass == "MiniMaxM3VLProcessor"
++            case "deepseek_v41": compatible = architecture.processorClass == "DeepseekV41VisionProcessor"
+             default: compatible = false
+             }
+             let media = compatible && architecture.supportsVision && !noVision
+@@ -4642,7 +4651,8 @@ func handleChatCompletion(
+         lmInput = try await stats.preparing(slot) {
+             if let deepseekPrompt {
+                 if config.isVision {
+-                    let rendered = UserInput(prompt: deepseekPrompt, images: chatMessages.flatMap(\.images))
++                    var rendered = UserInput(prompt: deepseekPrompt, images: chatMessages.flatMap(\.images))
++                    rendered.prompt = .text(deepseekPrompt)
+                     return try await container.prepare(input: rendered)
+                 }
+                 let tokenizer = await container.tokenizer
+diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+index 3d6a389..c9e0250 100644
+--- a/tests/SwiftLMTests/ChatToolForwardingTests.swift
++++ b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+@@ -215,10 +215,12 @@ final class ChatToolForwardingTests: XCTestCase {
+             request: request, bodyData: Data(bodyJSON.utf8), config: settings ?? config, container: container,
+             semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: promptCache,
+             draftModelRef: draft, numDraftTokens: 2)
+-        XCTAssertEqual(response.status, .ok)
+         let sink = BodySink()
+         try await response.body.write(CollectingWriter(sink: sink))
+-        return try stream ? parseStream(sink.data) : parseWhole(sink.data)
++        let data = try XCTUnwrap(
++            response.status == .ok ? sink.data : nil,
++            "Expected HTTP 200, received \(response.status). Body: \(String(decoding: sink.data, as: UTF8.self))")
++        return try stream ? parseStream(data) : parseWhole(data)
+     }
+
+     private func call(_ function: [String: Any]) throws -> (name: String, args: [String: Any]) {
