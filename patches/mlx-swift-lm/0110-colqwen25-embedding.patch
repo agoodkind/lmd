@@ -1,0 +1,423 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen25VL.swift b/Libraries/MLXVLM/Models/Qwen25VL.swift
+index 3e9796d..fc8f8c1 100644
+--- a/Libraries/MLXVLM/Models/Qwen25VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen25VL.swift
+@@ -985,6 +985,16 @@ public class Qwen25VL: Module, BatchedVisionDecoder, KVCacheDimensionProvider {
+         cache.first?.offset ?? 0
+     }
+
++    /// ColQwen2.5 projects the decoder's final hidden rows before the language head.
++    /// The reference MLX retriever uses the decoder's default positions for these rows.
++    func retrievalHiddenStates(_ tokens: MLXArray, image: LMInput.ProcessedImage?) -> MLXArray {
++        guard let image else { return languageModel.model(tokens) }
++        let embeddings = mergedVisionEmbeds(
++            inputIds: tokens, pixelValues: image.pixels.asType(visionModel.patchEmbed.proj.weight.dtype),
++            frames: image.frames)
++        return languageModel.model(nil, inputEmbedding: embeddings)
++    }
++
+     public func prepare(
+         _ input: LMInput, cache: [any KVCache], state: LMOutput.State?,
+         prefill: PrefillParameters
+diff --git a/Libraries/MLXVLM/ColQwen25Embedding.swift b/Libraries/MLXVLM/ColQwen25Embedding.swift
+new file mode 100644
+index 0000000..4e72937
+--- /dev/null
++++ b/Libraries/MLXVLM/ColQwen25Embedding.swift
+@@ -0,0 +1,257 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-17.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++/// The inputs of the ColQwen2.5 retrieval processor.
++public enum ColQwen25Input {
++    case query(String)
++    case text(String)
++    case image(UserInput.Image)
++}
++
++/// An item contains one normalized projection row per token.
++public struct ColQwen25Embedding: Sendable {
++    public let vectors: [[Float]]
++    public var tokenCount: Int { vectors.count }
++}
++
++/// Loads ColQwen2.5 retrieval weights. Callers use these vectors for MaxSim instead
++/// of the single-vector multimodal embedding interface.
++public final class ColQwen25EmbeddingFactory: GenericModelFactory {
++    public static let shared = ColQwen25EmbeddingFactory()
++    public let modelRegistry = AbstractModelRegistry(modelConfigurations: [
++        ModelConfiguration(id: "qnguyen3/colqwen2.5-v0.2-mlx")
++    ])
++
++    public func _load(
++        configuration: ResolvedModelConfiguration, tokenizerLoader: any TokenizerLoader
++    ) async throws -> ColQwen25Retriever {
++        let directory = configuration.modelDirectory
++        let data = try Data(contentsOf: directory.appending(component: "config.json"))
++        let decoder = JSONDecoder.json5()
++        let config = try decoder.decode(ColQwen25Configuration.self, from: data)
++        let base = try decoder.decode(BaseConfiguration.self, from: data)
++        let media = try decoder.decode(
++            Qwen25VLProcessorConfiguration.self,
++            from: Data(contentsOf: directory.appending(component: "preprocessor_config.json")))
++        try config.validate(processor: media)
++        let model = ColQwen25Model(config)
++        try Task.checkCancellation()
++        try await loadWeights(
++            modelDirectory: directory, model: model,
++            perLayerQuantization: base.perLayerQuantization,
++            weightFileSelection: configuration.weightFileSelection)
++        let tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
++        try Task.checkCancellation()
++        return ColQwen25Retriever(model: model, config: config, media: media, tokenizer: tokenizer)
++    }
++
++    public func _wrap(_ context: ColQwen25Retriever) -> ColQwen25Retriever { context }
++}
++
++enum ColQwen25Error: Error, LocalizedError {
++    case checkpoint(String)
++    case input(String)
++
++    var errorDescription: String? {
++        switch self {
++        case .checkpoint(let message), .input(let message): message
++        }
++    }
++}
++
++struct ColQwen25Configuration: Decodable {
++    let modelType: String
++    let vlm: Qwen25VLConfiguration
++    let dimension: Int
++
++    enum CodingKeys: String, CodingKey {
++        case modelType = "model_type"
++        case vlm = "vlm_config"
++        case dimension = "embedding_dim"
++    }
++
++    func validate(processor: Qwen25VLProcessorConfiguration) throws {
++        let text = vlm.textConfiguration
++        let vision = vlm.visionConfiguration
++        guard modelType == "colqwen2_5", vlm.baseConfiguration.modelType == "qwen2_5_vl",
++            dimension > 0, text.hiddenSize > 0, text.hiddenLayers > 0,
++            text.attentionHeads > 0, text.kvHeads > 0,
++            text.hiddenSize.isMultiple(of: text.attentionHeads),
++            text.attentionHeads.isMultiple(of: text.kvHeads),
++            text.intermediateSize > 0, text.vocabularySize > 0,
++            text.vocabularySize == vlm.baseConfiguration.vocabularySize,
++            text.maxPositionEmbeddings > 0, text.tieWordEmbeddings,
++            vision.outHiddenSize == text.hiddenSize,
++            vision.hiddenSize > 0, vision.numHeads > 0, vision.depth > 0,
++            vision.hiddenSize.isMultiple(of: vision.numHeads),
++            vision.intermediateSize > 0, vision.inChannels == 3, !vision.skipVision,
++            vision.patchSize > 0, vision.spatialMergeSize > 0, vision.temporalPatchSize > 0,
++            vision.patchSize == processor.patchSize, vision.spatialMergeSize == processor.mergeSize,
++            vision.temporalPatchSize == processor.temporalPatchSize,
++            processor.imageMean.count == 3, processor.imageStd.count == 3,
++            processor.imageMean.allSatisfy(\.isFinite),
++            processor.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
++            processor.minPixels > 0, processor.maxPixels >= processor.minPixels
++        else { throw ColQwen25Error.checkpoint("Check the converted ColQwen2.5 configuration.") }
++        let (factor, overflow) = vision.patchSize.multipliedReportingOverflow(
++            by: vision.spatialMergeSize)
++        guard !overflow, vision.windowSize >= factor else {
++            throw ColQwen25Error.checkpoint("Check the ColQwen2.5 vision window.")
++        }
++        try vlm.validateModelConfiguration()
++    }
++}
++
++final class ColQwen25Model: Module, BaseLanguageModel {
++    @ModuleInfo var vlm: Qwen25VL
++    @ModuleInfo(key: "embedding_proj_layer") var projector: Linear
++
++    init(_ config: ColQwen25Configuration) {
++        _vlm.wrappedValue = Qwen25VL(config.vlm)
++        _projector.wrappedValue = Linear(config.vlm.textConfiguration.hiddenSize, config.dimension)
++    }
++
++    func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
++        var backbone: [String: MLXArray] = [:]
++        var result: [String: MLXArray] = [:]
++        for (key, tensor) in weights {
++            if key.hasPrefix("embedding_proj_layer.") {
++                result[key] = tensor
++                continue
++            }
++            guard key.hasPrefix("vlm.") else {
++                throw ColQwen25Error.checkpoint("Unexpected ColQwen2.5 weight: \(key).")
++            }
++            let suffix = String(key.dropFirst("vlm.".count))
++            let name: String
++            if suffix.hasPrefix("model.visual.") {
++                name = "vision_tower." + suffix.dropFirst("model.visual.".count)
++            } else if suffix.hasPrefix("model.language_model.") {
++                name = "language_model.model." + suffix.dropFirst("model.language_model.".count)
++            } else if suffix.hasPrefix("language_model.") || suffix.hasPrefix("vision_tower.") {
++                name = suffix
++            } else if suffix == "lm_head.weight" {
++                continue
++            } else {
++                throw ColQwen25Error.checkpoint("Unexpected ColQwen2.5 backbone weight: \(key).")
++            }
++            guard backbone.updateValue(tensor, forKey: name) == nil else {
++                throw ColQwen25Error.checkpoint("Duplicate ColQwen2.5 backbone weight: \(name).")
++            }
++        }
++        for (name, tensor) in vlm.sanitize(weights: backbone) {
++            result["vlm." + name] = tensor
++        }
++        return result
++    }
++
++    func rows(tokens: [Int], image: LMInput.ProcessedImage?) throws -> ColQwen25Embedding {
++        let ids = MLXArray(tokens).expandedDimensions(axis: 0)
++        let hidden = vlm.retrievalHiddenStates(ids, image: image)
++        let projected = projector(hidden).asType(.float32)
++        let lengths = sqrt((projected * projected).sum(axis: -1, keepDims: true))
++        let normalized = projected / MLX.maximum(lengths, MLXArray(Float(1e-12)))
++        try MLX.checkedEval(normalized)
++        let vectors = (0 ..< tokens.count).map { normalized[0, $0].asArray(Float.self) }
++        guard
++            vectors.allSatisfy({ row in
++                row.allSatisfy(\.isFinite) && row.contains(where: { $0 != 0 })
++            })
++        else { throw ColQwen25Error.input("ColQwen2.5 returned an invalid token vector.") }
++        return ColQwen25Embedding(vectors: vectors)
++    }
++}
++
++public struct ColQwen25Retriever: Sendable {
++    static let imagePrompt =
++        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe the image.<|im_end|><|endoftext|>"
++    private let context: SerialAccessContainer<Context>
++
++    init(
++        model: consuming ColQwen25Model, config: ColQwen25Configuration,
++        media: Qwen25VLProcessorConfiguration, tokenizer: any Tokenizer
++    ) {
++        context = SerialAccessContainer(
++            Context(
++                model: model, config: config,
++                processor: Qwen25VLProcessor(media, tokenizer: tokenizer),
++                tokenizer: tokenizer))
++    }
++
++    public func embed(_ inputs: sending [ColQwen25Input]) async throws -> [ColQwen25Embedding] {
++        let transfer = SendableBox(inputs)
++        return try await context.read { context in
++            var output: [ColQwen25Embedding] = []
++            for input in transfer.consume() {
++                try Task.checkCancellation()
++                let prepared = try context.prepare(input)
++                try Task.checkCancellation()
++                output.append(
++                    try context.model.rows(tokens: prepared.tokens, image: prepared.image))
++            }
++            try Task.checkCancellation()
++            return output
++        }
++    }
++
++    private struct Context {
++        let model: ColQwen25Model
++        let config: ColQwen25Configuration
++        let processor: Qwen25VLProcessor
++        let tokenizer: any Tokenizer
++
++        func prepare(_ input: ColQwen25Input) throws -> (
++            tokens: [Int], image: LMInput.ProcessedImage?
++        ) {
++            let tokens: [Int]
++            let image: LMInput.ProcessedImage?
++            switch input {
++            case .query(let query):
++                tokens = try textTokens(
++                    query, suffix: String(repeating: "<|endoftext|>", count: 10))
++                image = nil
++            case .text(let text):
++                tokens = try textTokens(text, suffix: "")
++                image = nil
++            case .image(let source):
++                let (pixels, frame) = try processor.preprocess(
++                    images: [try source.asCIImage()], processing: nil)
++                tokens = try QwenVL.replacePaddingTokens(
++                    in: tokenizer.encode(
++                        text: ColQwen25Retriever.imagePrompt, addSpecialTokens: false),
++                    frames: [frame], paddingToken: "<|image_pad|>",
++                    mergeSize: config.vlm.visionConfiguration.spatialMergeSize, tokenizer: tokenizer
++                )
++                let merge = config.vlm.visionConfiguration.spatialMergeSize
++                let slots = tokens.filter { $0 == config.vlm.baseConfiguration.imageTokenId }.count
++                guard slots == frame.product / (merge * merge) else {
++                    throw ColQwen25Error.input(
++                        "ColQwen2.5 image placeholders do not match the image grid.")
++                }
++                image = .init(pixels: pixels, frames: [frame])
++            }
++            let text = config.vlm.textConfiguration
++            guard !tokens.isEmpty, tokens.count <= text.maxPositionEmbeddings,
++                tokens.allSatisfy({ (0 ..< text.vocabularySize).contains($0) })
++            else {
++                throw ColQwen25Error.input("Check the ColQwen2.5 input tokens and context length.")
++            }
++            return (tokens, image)
++        }
++
++        private func textTokens(_ text: String, suffix: String) throws -> [Int] {
++            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
++                throw ColQwen25Error.input("Provide text for ColQwen2.5.")
++            }
++            let tokens = tokenizer.encode(text: text + suffix, addSpecialTokens: true)
++            guard !tokens.contains(config.vlm.baseConfiguration.imageTokenId),
++                !tokens.contains(config.vlm.baseConfiguration.videoTokenId)
++            else { throw ColQwen25Error.input("Reserved media tokens require an image input.") }
++            return tokens
++        }
++    }
++}
+diff --git a/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+new file mode 100644
+index 0000000..7bb1b25
+--- /dev/null
++++ b/Tests/MLXLMTests/ColQwen25EmbeddingTests.swift
+@@ -0,0 +1,133 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-17.
++
++import CoreImage
++import Foundation
++import MLX
++import MLXLMCommon
++import Testing
++
++@testable import MLXVLM
++
++struct ColQwen25EmbeddingTests {
++    private static let config = """
++        {"model_type":"colqwen2_5","embedding_dim":8,"vlm_config":{
++          "model_type":"qwen2_5_vl","hidden_size":64,"num_hidden_layers":2,
++          "intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,
++          "vocab_size":512,"max_position_embeddings":128,"tie_word_embeddings":true,
++          "sliding_window":128,"use_sliding_window":false,"max_window_layers":2,
++          "image_token_id":500,"video_token_id":501,"vision_start_token_id":502,
++          "vision_end_token_id":503,"vision_token_id":504,
++          "rope_scaling":{"type":"mrope","mrope_section":[2,3,3]},
++          "vision_config":{
++            "depth":2,"hidden_size":32,"intermediate_size":64,"out_hidden_size":64,
++            "num_heads":2,"patch_size":16,"spatial_patch_size":16,"spatial_merge_size":2,
++            "temporal_patch_size":2,"window_size":64,"fullatt_block_indexes":[1],
++            "tokens_per_second":2,"in_chans":3
++          }
++        }}
++        """
++
++    private static let processor = """
++        {"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
++         "min_pixels":1024,"max_pixels":4096,"merge_size":2,"patch_size":16,
++         "temporal_patch_size":2,"image_processor_type":"Qwen2VLImageProcessor"}
++        """
++
++    @Test
++    func checkpointFactoryPreservesTextAndImageTokenRows() async throws {
++        try await Device.withDefaultDevice(.cpu) {
++            try await Self.checkFactory()
++        }
++    }
++
++    private static func checkFactory() async throws {
++        let directory = FileManager.default.temporaryDirectory.appending(
++            component: UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        defer {
++            do { try FileManager.default.removeItem(at: directory) } catch { Issue.record(error) }
++        }
++        try Data(config.utf8).write(to: directory.appending(component: "config.json"))
++        try Data(processor.utf8).write(
++            to: directory.appending(component: "preprocessor_config.json"))
++        let model = ColQwen25Model(
++            try JSONDecoder().decode(ColQwen25Configuration.self, from: Data(config.utf8)))
++        let weights = Dictionary(
++            uniqueKeysWithValues: model.parameters().flattened().map { name, value in
++                let key = name.replacingOccurrences(
++                    of: "vlm.language_model.model.", with: "vlm.model.language_model."
++                )
++                .replacingOccurrences(of: "vlm.vision_tower.", with: "vlm.model.visual.")
++                return (key, value)
++            })
++        try MLX.save(arrays: weights, url: directory.appending(component: "model.safetensors"))
++        let loader = FixtureLoader()
++        let retriever = try await ColQwen25EmbeddingFactory.shared.loadContainer(
++            from: directory, using: loader)
++        let red = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
++        let output = try await retriever.embed([
++            .text("read"), .query("read"), .image(.ciImage(red)),
++        ])
++        let tokenizer = FixtureTokenizer()
++        let ids = tokenizer.encode(text: "read", addSpecialTokens: true)
++        #expect(
++            output.map(\.tokenCount) == [
++                ids.count, ids.count + 10,
++                tokenizer.encode(text: ColQwen25Retriever.imagePrompt, addSpecialTokens: false)
++                    .count + 3,
++            ])
++        let direct = try model.rows(tokens: ids, image: nil)
++        #expect(output[0].vectors == direct.vectors)
++        #expect(Set(output[0].vectors).count > 1)
++        for item in output {
++            for vector in item.vectors {
++                #expect(vector.count == 8)
++                #expect(abs(vector.reduce(0) { $0 + $1 * $1 } - 1) < 1e-5)
++            }
++        }
++        await #expect(throws: ColQwen25Error.self) {
++            try await retriever.embed([.text("<|image_pad|>")])
++        }
++    }
++
++    private struct FixtureLoader: TokenizerLoader {
++        func load(from directory: URL) async throws -> any Tokenizer { FixtureTokenizer() }
++    }
++
++    private struct FixtureTokenizer: Tokenizer {
++        private let special: [String: Int] = [
++            "<|image_pad|>": 500, "<|video_pad|>": 501, "<|vision_start|>": 502,
++            "<|vision_end|>": 503, "<|endoftext|>": 505,
++        ]
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            var rest = text[...]
++            var ids = addSpecialTokens ? [1] : []
++            while let first = rest.first {
++                if let (label, id) = special.first(where: { rest.hasPrefix($0.key) }) {
++                    ids.append(id)
++                    rest = rest.dropFirst(label.count)
++                } else {
++                    ids.append(2 + Int(first.unicodeScalars.first!.value) % 200)
++                    rest = rest.dropFirst()
++                }
++            }
++            return ids
++        }
++
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
++        func convertTokenToId(_ token: String) -> Int? { special[token] }
++        func convertIdToToken(_ id: Int) -> String? { special.first { $0.value == id }?.key }
++        var bosToken: String? { nil }
++        var eosToken: String? { "<|endoftext|>" }
++        var unknownToken: String? { nil }
++
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            Issue.record("Retrieval inputs must not use a generative chat template.")
++            return []
++        }
++    }
++}
