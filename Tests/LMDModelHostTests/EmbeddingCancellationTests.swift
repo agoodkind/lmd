@@ -9,7 +9,9 @@
 import Foundation
 import Nimble
 import SwiftLMBackend
+import SwiftLMEmbed
 import SwiftLMHostProtocol
+import Synchronization
 import XCTest
 
 @testable import lmd_model_host
@@ -20,11 +22,13 @@ final class EmbeddingCancellationTests: XCTestCase {
     let sizeBytes: Int64 = 1
     let started = AsyncStream<Void>.makeStream()
     let resume = AsyncStream<Void>.makeStream()
+    let forwards = Mutex<[[String]]>([])
 
     func launch() { XCTFail("The host must reuse the loaded encoder.") }
     func shutdown() { resume.continuation.finish() }
 
     func embed(inputs: [String]) async -> EmbeddingForwardResult {
+      forwards.withLock { $0.append(inputs) }
       if inputs == ["pending"] {
         started.continuation.finish()
         for await _ in resume.stream { break }
@@ -36,13 +40,23 @@ final class EmbeddingCancellationTests: XCTestCase {
 
   func testHostCancellationDiscardsTheForwardAndReleasesTheRequestID() async throws {
     let encoder = Encoder()
-    let host = EmbeddingHost(modelPath: encoder.modelID, backend: encoder, gpuThread: nil)
+    let tuning = EmbeddingRuntimeTuning(
+      slotBudget: 8,
+      maxRows: 1,
+      priorityMaxInputs: 1,
+      priorityMaxTokens: 1,
+      sliceMaxTokens: 2,
+      priorityLaneEnabled: true,
+      maxConcurrentForwards: 1)
+    let host = EmbeddingHost(
+      modelPath: encoder.modelID, tuning: tuning, backend: encoder, gpuThread: nil)
     let registry = ChatRequestRegistry()
     let id = UUID()
     for text in ["pending", "next"] {
       let frames = AsyncStream<BackendFrame>.makeStream()
       let completed = AsyncStream<Void>.makeStream()
-      let body = try JSONEncoder().encode(["input": text])
+      let inputs = text == "pending" ? [text, "deferred"] : [text]
+      let body = try JSONEncoder().encode(["input": inputs])
       let request = BackendRequest(requestID: id, kind: .embedding, openAIBody: body, stream: false)
       let operation = try XCTUnwrap(
         registry.start(
@@ -76,6 +90,7 @@ final class EmbeddingCancellationTests: XCTestCase {
         ]
       }
     }
+    expect(encoder.forwards.withLock { $0 }) == [["pending"], ["next"]]
   }
 
   func testCancelledWaitersLeaveBothLanesBeforeTheRunningForwardFinishes() async {
