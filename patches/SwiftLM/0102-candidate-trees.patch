@@ -1,0 +1,713 @@
+diff --git a/Sources/DFlash/DFlash2.swift b/Sources/DFlash/DFlash2.swift
+index beeae5695c0944d008394864d79e00dfddba6791..6c9305db57521d96cba6028dd3bc64851a780cf4 100644
+--- a/Sources/DFlash/DFlash2.swift
++++ b/Sources/DFlash/DFlash2.swift
+@@ -86,9 +86,15 @@ final class DFlashCandidateSelector: Module {
+         _projection.wrappedValue = Linear(width, rank, bias: false)
+     }
+
+-    func callAsFunction(
+-        hidden: MLXArray, logits: MLXArray, anchor: MLXArray, suppress: MLXArray?
+-    ) -> MLXArray {
++    private struct Shortlist {
++        let ids: MLXArray
++        let candidates: MLXArray
++        let unary: MLXArray
++        let features: MLXArray
++        let keys: MLXArray
++    }
++
++    private func shortlist(hidden: MLXArray, logits: MLXArray, suppress: MLXArray?) -> Shortlist {
+         let scores = logits.asType(.float32)
+         let allowed = suppress.map { MLX.where($0, -Float.infinity, scores) } ?? scores
+         let ids = argPartition(-allowed, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+@@ -100,20 +106,76 @@ final class DFlashCandidateSelector: Module {
+         }
+         let features = projection(hidden)
+         let keys = successors[ids]
++        return Shortlist(ids: ids, candidates: candidates, unary: unary, features: features, keys: keys)
++    }
++
++    private func corrected(_ list: Shortlist, slot: Int, previous: MLXArray) -> MLXArray {
++        let state = predecessors[previous] * list.features[0..., slot]
++        let edges = (list.keys[0..., slot] * state.expandedDimensions(axis: 1)).sum(axis: -1)
++        var scores = list.unary[0..., slot] + edges
++        if let softcap, capAfterCorrection {
++            let capped = tanh(scores / softcap) * softcap
++            scores = MLX.where(list.candidates[0..., slot] .== -Float.infinity, -Float.infinity, capped)
++        }
++        return scores
++    }
++
++    func callAsFunction(
++        hidden: MLXArray, logits: MLXArray, anchor: MLXArray, suppress: MLXArray?
++    ) -> MLXArray {
++        let list = shortlist(hidden: hidden, logits: logits, suppress: suppress)
+         var previous = anchor.reshaped(-1)
+         var selected = [MLXArray]()
+         for slot in 0 ..< hidden.dim(1) {
+-            let state = predecessors[previous] * features[0..., slot]
+-            let edges = (keys[0..., slot] * state.expandedDimensions(axis: 1)).sum(axis: -1)
+-            var corrected = unary[0..., slot] + edges
+-            if let softcap, capAfterCorrection {
+-                let capped = tanh(corrected / softcap) * softcap
+-                corrected = MLX.where(candidates[0..., slot] .== -Float.infinity, -Float.infinity, capped)
+-            }
+-            let winner = argMax(corrected, axis: -1, keepDims: true)
+-            previous = takeAlong(ids[0..., slot], winner, axis: -1).squeezed(axis: -1)
++            let scores = corrected(list, slot: slot, previous: previous)
++            let winner = argMax(scores, axis: -1, keepDims: true)
++            previous = takeAlong(list.ids[0..., slot], winner, axis: -1).squeezed(axis: -1)
+             selected.append(previous)
+         }
+         return stacked(selected, axis: 1).asType(.uint32)
+     }
++
++    /// The first position uses the actual anchor. Later positions score each possible
++    /// token from the preceding shortlist without another call to the draft model.
++    func tree(
++        hidden: MLXArray, logits: MLXArray, anchor: MLXArray, suppress: MLXArray?, nodeBudget: Int
++    ) -> DFlashCandidateTree {
++        precondition(hidden.dim(0) == 1 && logits.dim(0) == 1 && anchor.size == 1)
++        let depth = min(hidden.dim(1), nodeBudget, DFlashCandidateTree.maximumNodes)
++        guard depth > 0 else { return DFlashCandidateTree() }
++        let list = shortlist(hidden: hidden, logits: logits, suppress: suppress)
++        let root = anchor.reshaped(-1)
++        // The released selectors use 16 candidates. Evaluate all their edges together.
++        // For wider custom selectors, evaluate only rows that the tree actually visits.
++        let table: [Float]?
++        if topK <= DFlashCandidateTree.maximumNodes {
++            let rows = (0 ..< depth).map { slot in
++                corrected(list, slot: slot, previous: slot == 0 ? root : list.ids[0, slot - 1])
++            }
++            let scores = concatenated(rows, axis: 0)
++            eval(list.ids, scores)
++            table = scores.asArray(Float.self)
++        } else {
++            table = nil
++        }
++        let ids = list.ids.asArray(Int.self)
++        return DFlashCandidateTree(depth: depth, nodeBudget: nodeBudget) { slot, previous in
++            let start = slot * topK
++            let scores: ArraySlice<Float>
++            if let table {
++                var row = 0
++                if let previous {
++                    guard let index = ids[(start - topK) ..< start].firstIndex(of: previous) else {
++                        return []
++                    }
++                    row = index + 1
++                }
++                scores = table[(row * topK) ..< ((row + 1) * topK)]
++            } else {
++                let token = previous.map { MLXArray([UInt32($0)]) } ?? root
++                scores = corrected(list, slot: slot, previous: token).asArray(Float.self)[...]
++            }
++            return zip(ids[start ..< (start + topK)], scores).map { (token: $0, score: $1) }
++        }
++    }
+ }
+diff --git a/Sources/DFlash/DFlashCandidateTree.swift b/Sources/DFlash/DFlashCandidateTree.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..10cba9f67d18027f1dc5d907b3cb6b397df006c0
+--- /dev/null
++++ b/Sources/DFlash/DFlashCandidateTree.swift
+@@ -0,0 +1,94 @@
++// Copyright 2026 SwiftLM Contributors
++// See LICENSE for the MIT license.
++
++import Foundation
++
++/// The anchor precedes every root. A parent index always refers to an earlier node.
++struct DFlashCandidateTree: Sendable {
++    static let maximumNodes = 16
++    static let maximumChildren = 4
++
++    struct Node: Equatable, Sendable {
++        let token: Int
++        let parent: Int?
++    }
++
++    typealias Candidate = (token: Int, score: Float)
++
++    private struct Proposal {
++        let node: Node
++        let depth: Int
++        let logProbability: Double
++    }
++
++    let nodes: [Node]
++
++    init() { nodes = [] }
++
++    /// A nil predecessor asks for scores conditioned on the verified anchor.
++    init(depth: Int, nodeBudget: Int, candidates: (Int, Int?) -> [Candidate]) {
++        let limit = min(nodeBudget, Self.maximumNodes)
++        guard limit > 0, depth > 0 else {
++            nodes = []
++            return
++        }
++        var selected = [Node]()
++        var pending = [Proposal]()
++
++        func expand(after parent: Int?, slot: Int, prefix: Double) -> [Proposal] {
++            guard slot < depth, selected.count < limit else { return [] }
++            let row = candidates(slot, parent.map { selected[$0].token })
++            // Keep the first occurrence on ties to match argMax.
++            let ranked = row.enumerated().filter { $0.element.score.isFinite }.sorted {
++                $0.element.score == $1.element.score
++                    ? $0.offset < $1.offset : $0.element.score > $1.element.score
++            }
++            guard let first = ranked.first else { return [] }
++            var seen = Set<Int>()
++            let choices = ranked.filter { seen.insert($0.element.token).inserted }
++            let maximum = Double(first.element.score)
++            // The whole shortlist contributes to the denominator before the fanout limit.
++            let denominator = log(choices.reduce(0.0) {
++                $0 + exp(Double($1.element.score) - maximum)
++            })
++            return choices.prefix(Self.maximumChildren).map { choice in
++                Proposal(
++                    node: Node(token: choice.element.token, parent: parent),
++                    depth: slot + 1,
++                    logProbability: prefix + (Double(choice.element.score) - maximum) - denominator)
++            }
++        }
++
++        // Reserve the greedy path before spending the remaining budget on alternatives.
++        var row = expand(after: nil, slot: 0, prefix: 0)
++        while let best = row.first {
++            pending.append(contentsOf: row.dropFirst())
++            selected.append(best.node)
++            row = expand(after: selected.count - 1, slot: best.depth, prefix: best.logProbability)
++        }
++        // A child cannot exceed its parent's probability. Select the most likely pending path.
++        while selected.count < limit, let index = pending.indices.max(by: {
++            pending[$0].logProbability < pending[$1].logProbability
++        }) {
++            let next = pending.remove(at: index)
++            selected.append(next.node)
++            pending.append(contentsOf: expand(
++                after: selected.count - 1, slot: next.depth, prefix: next.logProbability))
++        }
++        nodes = selected
++    }
++
++    func child(of parent: Int?, token: Int) -> Int? {
++        nodes.firstIndex { $0.parent == parent && $0.token == token }
++    }
++
++    func path(after parent: Int?) -> [Int] {
++        var path = [Int]()
++        var previous = parent
++        while let index = nodes.firstIndex(where: { $0.parent == previous }) {
++            path.append(index)
++            previous = index
++        }
++        return path
++    }
++}
+diff --git a/Sources/DFlash/DFlashDraftBackend.swift b/Sources/DFlash/DFlashDraftBackend.swift
+index 0e4cf21addb5aeb2708720ed739e1ee1990f11b0..ed1949732927de5f13d2df87c8d1d5c94b0e3ba5 100644
+--- a/Sources/DFlash/DFlashDraftBackend.swift
++++ b/Sources/DFlash/DFlashDraftBackend.swift
+@@ -86,6 +86,64 @@ public final class DFlashDraftBackend: @unchecked Sendable {
+     ) -> MLXArray {
+         precondition(blockLen > 1, "draftGreedy requires blockLen > 1")
+
++        let (hidden, draftLogits) = draftOutputs(
++            targetModel: targetModel, draftModel: draftModel, draftCache: draftCache,
++            stagedFirst: stagedFirst, targetHidden: targetHidden, blockLen: blockLen,
++            maskTokenTail: maskTokenTail)
++        if let selector = draftModel.selector {
++            let tokens = selector(
++                hidden: hidden, logits: draftLogits, anchor: stagedFirst, suppress: suppressTokenMask
++            ).squeezed(axis: 0)
++            asyncEval(tokens)
++            return tokens
++        }
++        let drafted = DFlashRuntime.greedyTokensWithMask(
++            logits: draftLogits, suppressTokenMask: suppressTokenMask
++        ).squeezed(axis: 0)
++        asyncEval(drafted)
++        return drafted
++    }
++
++    func draftTree(
++        targetModel: any DFlashTargetModel,
++        draftModel: DFlashDraftModel,
++        draftCache: [ContextOnlyDraftKVCache],
++        stagedFirst: MLXArray,
++        targetHidden: MLXArray,
++        blockLen: Int,
++        maskTokenTail: MLXArray,
++        suppressTokenMask: MLXArray? = nil,
++        nodeBudget: Int
++    ) -> DFlashCandidateTree {
++        guard blockLen > 1, nodeBudget > 0 else { return DFlashCandidateTree() }
++        let (hidden, logits) = draftOutputs(
++            targetModel: targetModel, draftModel: draftModel, draftCache: draftCache,
++            stagedFirst: stagedFirst, targetHidden: targetHidden, blockLen: blockLen,
++            maskTokenTail: maskTokenTail)
++        if let selector = draftModel.selector {
++            return selector.tree(
++                hidden: hidden, logits: logits, anchor: stagedFirst, suppress: suppressTokenMask,
++                nodeBudget: nodeBudget)
++        }
++
++        // A first-generation draft has no predecessor scores. Retain its greedy path.
++        let allowed = suppressTokenMask.map { MLX.where($0, -Float.infinity, logits) } ?? logits
++        let ids = argMax(allowed, axis: -1)
++        let scores = allowed.max(axis: -1)
++        eval(ids, scores)
++        let tokens = ids.asArray(Int.self)
++        let best = scores.asArray(Float.self)
++        return DFlashCandidateTree(depth: blockLen - 1, nodeBudget: nodeBudget) { slot, _ in
++            [(tokens[slot], best[slot])]
++        }
++    }
++
++    private func draftOutputs(
++        targetModel: any DFlashTargetModel, draftModel: DFlashDraftModel,
++        draftCache: [ContextOnlyDraftKVCache], stagedFirst: MLXArray, targetHidden: MLXArray,
++        blockLen: Int, maskTokenTail: MLXArray
++    ) -> (MLXArray, MLXArray) {
++
+         let blockTokenIDs = concatenated(
+             [stagedFirst[..<1], maskTokenTail[..<(blockLen - 1)]],
+             axis: 0
+@@ -108,29 +166,12 @@ public final class DFlashDraftBackend: @unchecked Sendable {
+             DFlashDumper.save("swift_draft_hidden", draftHidden)
+         }
+
+-        // Get draft logits via the target model's lm_head
+-        let draftLogits = targetModel.dflashLmHeadLogits(
+-            draftHidden[.ellipsis, 1..., 0...]
+-        )
++        let hidden = draftHidden[.ellipsis, 1..., 0...]
++        let draftLogits = targetModel.dflashLmHeadLogits(hidden)
+         if DFlashDumper.isEnabled {
+             DFlashDumper.save("swift_draft_logits", draftLogits)
+         }
+
+-        // Greedy decode
+-        if let selector = draftModel.selector {
+-            let tokens = selector(
+-                hidden: draftHidden[.ellipsis, 1..., 0...],
+-                logits: draftLogits, anchor: stagedFirst, suppress: suppressTokenMask
+-            ).squeezed(axis: 0)
+-            asyncEval(tokens)
+-            return tokens
+-        }
+-        let drafted = DFlashRuntime.greedyTokensWithMask(
+-            logits: draftLogits,
+-            suppressTokenMask: suppressTokenMask
+-        ).squeezed(axis: 0)
+-
+-        asyncEval(drafted)
+-        return drafted
++        return (hidden, draftLogits)
+     }
+ }
+diff --git a/Sources/DFlash/DFlashVerificationDepth.swift b/Sources/DFlash/DFlashVerificationDepth.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..07d3a4893a189446a3d567320a4d39f994525b7d
+--- /dev/null
++++ b/Sources/DFlash/DFlashVerificationDepth.swift
+@@ -0,0 +1,99 @@
++/// Estimates the time per committed token for one serial DFlash request.
++/// Each block includes an anchor. Proposal and acceptance counts exclude it.
++struct DFlashVerificationDepth {
++    private struct Cycle {
++        let committed: Int
++        let duration: Double
++    }
++
++    private struct Measurement {
++        let width: Int
++        let committed: Int
++        let cost: Double
++        let deviation: Double
++
++        init(width: Int, cycles: [Cycle]) {
++            let middle = cycles.count / 2
++            let times = cycles.map(\.duration).sorted()
++            let median = times[middle]
++            let spread = times.map { abs($0 - median) }.sorted()[middle]
++            // Cap only an isolated slow cycle. Every committed token counts, including
++            // long runs of accepted proposals in an otherwise low-acceptance window.
++            let ceiling = max(times[times.count - 2], median + 3 * spread)
++            let elapsed = times.reduce(0.0) { $0 + min($1, ceiling) }
++            let tokens = cycles.reduce(0.0) { $0 + Double($1.committed) }
++            self.width = width
++            committed = cycles.map(\.committed).sorted()[middle]
++            cost = elapsed / tokens
++            deviation = spread * Double(cycles.count) / tokens
++        }
++
++        func improves(on previous: Measurement) -> Bool {
++            // Keep the current width when normal timing variation covers the difference.
++            if cost + deviation < previous.cost - previous.deviation { return true }
++            // At equal cost, omit rows that the target consistently rejects.
++            return width < previous.width && previous.committed <= width
++                && committed >= previous.committed && cost == previous.cost
++        }
++    }
++
++    private let maximum: Int
++    private let window: Int
++    private var width: Int
++    private var cycles: [Cycle] = []
++    private var baseline: Measurement?
++    private var previousCommitted: Int?
++    private var windowsSinceProbe = 0
++
++    init(maximum: Int, sampled: Bool) {
++        precondition(maximum > 0, "DFlash needs at least one anchor.")
++        self.maximum = maximum
++        self.width = maximum
++        // Sampling adds variation to both acceptance and target draw time.
++        self.window = sampled ? 5 : 3
++    }
++
++    func blockLength(remaining: Int) -> Int {
++        min(width, max(0, remaining))
++    }
++
++    mutating func record(
++        proposed: Int, accepted: Int, draftNs: Int, verifyNs: Int, replayNs: Int
++    ) {
++        // An output limit can shorten a block. It gives no evidence about the intended width.
++        guard maximum > 2, proposed == width - 1, (0...proposed).contains(accepted),
++              draftNs >= 0, verifyNs >= 0, replayNs >= 0 else { return }
++        let duration = Double(draftNs) + Double(verifyNs) + Double(replayNs)
++        guard duration > 0 else { return }
++        let committed = accepted + 1
++        cycles.append(Cycle(committed: committed, duration: duration))
++        guard cycles.count == window else { return }
++
++        let measured = Measurement(width: width, cycles: cycles)
++        cycles.removeAll(keepingCapacity: true)
++        if let baseline {
++            let winner = measured.improves(on: baseline) ? measured : baseline
++            width = winner.width
++            previousCommitted = winner.committed
++            self.baseline = nil
++            windowsSinceProbe = 0
++            return
++        }
++
++        // Compare a shorter prefix after persistent rejection. When that prefix fills,
++        // try the full block again. Never skip a draft cache update between blocks.
++        let filled = measured.committed == width
++        let changed = previousCommitted.map { ($0 == width) != filled } ?? true
++        previousCommitted = measured.committed
++        windowsSinceProbe += 1
++        let probeDue = windowsSinceProbe >= 4
++        guard changed || probeDue else { return }
++
++        // Even a two-row block that keeps rejecting its proposal can become slower.
++        let shorter = max(2, measured.committed)
++        let candidate = filled || (probeDue && shorter == width) ? maximum : shorter
++        guard candidate != width else { return }
++        baseline = measured
++        width = candidate
++    }
++}
+diff --git a/tests/SwiftLMTests/DFlashCandidateTreeTests.swift b/tests/SwiftLMTests/DFlashCandidateTreeTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..db14bdf5222fbb11b744e86191e6002c7f5f1cd4
+--- /dev/null
++++ b/tests/SwiftLMTests/DFlashCandidateTreeTests.swift
+@@ -0,0 +1,167 @@
++//
++//  DFlashCandidateTreeTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-16.
++//
++
++@testable import DFlash
++import Foundation
++import MLX
++import MLXLLM
++import MLXNN
++import XCTest
++
++@testable import SwiftLM
++
++final class DFlashCandidateTreeTests: XCTestCase {
++    private func selector(
++        width: Int = 6, cap: Float? = nil, after: Bool = false
++    ) throws -> DFlashCandidateSelector {
++        let selector = DFlashCandidateSelector(
++            width: 1, vocabulary: width, rank: 1, topK: width, multiplier: 1,
++            softcap: cap, capAfterCorrection: after)
++        let padding = [Float](repeating: 0, count: width - 6)
++        let parents: [Float] = [0, 1, -1, 0, 0, 1] + padding
++        let children: [Float] = [0, 1, -1, 2, -2, 0] + padding
++        try selector.update(parameters: ModuleParameters.unflattened([
++            "predecessor_codebook": MLXArray(parents, [width, 1]),
++            "successor_codebook": MLXArray(children, [width, 1]),
++            "hidden_projection.weight": MLXArray.ones([1, 1]),
++        ]), verify: .all)
++        return selector
++    }
++
++    func testAnchorAndAlternativeParentsUseTheirOwnCorrections() throws {
++        try Device.withDefaultDevice(.cpu) {
++            for width in [6, 17] {
++                let selector = try self.selector(width: width)
++                let none = -Float.infinity
++                let tail = [Float](repeating: none, count: width - 6)
++                let first: [Float] = [100, 0, 0.25, none, none, none] + tail
++                let second: [Float] = [100, none, none, 0, 0, none] + tail
++                let logits = MLXArray(first + second, [1, 2, width])
++                let hidden = MLXArray.ones([1, 2, 1])
++                let mask = MLXArray((0 ..< width).map { $0 == 0 })
++                let anchor = MLXArray([UInt32(5)])
++                let tree = selector.tree(
++                    hidden: hidden, logits: logits, anchor: anchor, suppress: mask, nodeBudget: 4)
++                let best = tree.path(after: nil).map { tree.nodes[$0].token }
++                let greedy = selector(hidden: hidden, logits: logits, anchor: anchor, suppress: mask)
++                XCTAssertEqual(best, [1, 3])
++                XCTAssertEqual(best, greedy.asArray(Int.self))
++                let other = try XCTUnwrap(tree.child(of: nil, token: 2))
++                XCTAssertEqual(tree.path(after: other).map { tree.nodes[$0].token }, [4])
++                XCTAssertNil(tree.child(of: other, token: 3))
++                XCTAssertFalse(tree.nodes.contains { $0.token == 0 })
++                let blocked = selector.tree(
++                    hidden: hidden, logits: logits, anchor: anchor,
++                    suppress: MLXArray.ones([width], dtype: .bool), nodeBudget: 16)
++                XCTAssertTrue(blocked.nodes.isEmpty)
++            }
++        }
++    }
++
++    func testBothSoftcapOrdersPreserveSuppressionAndGreedySelection() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let hidden = MLXArray.ones([1, 1, 1])
++            let logits = MLXArray([100, 0, 4, -100, -100, -100] as [Float], [1, 1, 6])
++            let mask = MLXArray([true, false, false, true, true, true])
++            let anchor = MLXArray([UInt32(5)])
++            for after in [false, true] {
++                let selector = try self.selector(cap: 1, after: after)
++                let tree = selector.tree(
++                    hidden: hidden, logits: logits, anchor: anchor, suppress: mask, nodeBudget: 16)
++                let greedy = selector(hidden: hidden, logits: logits, anchor: anchor, suppress: mask)
++                XCTAssertEqual(tree.nodes.map(\.token), after ? [2, 1] : [1, 2])
++                XCTAssertEqual(tree.nodes.first?.token, greedy.item(Int.self))
++            }
++        }
++    }
++
++    func testCumulativeProbabilityCompetesAcrossParentsAfterTheGreedyPath() {
++        let tree = DFlashCandidateTree(depth: 2, nodeBudget: 4) { _, parent in
++            switch parent {
++            case nil: [(10, log(0.58)), (20, log(0.27)), (30, log(0.15))]
++            case 10: [(11, log(0.6)), (12, log(0.4))]
++            case 20: [(21, log(0.9)), (22, log(0.1))]
++            default: []
++            }
++        }
++        // The path through 20 and 21 has mass 0.243. The path through 10 and 12 has 0.232.
++        XCTAssertEqual(tree.nodes.map(\.token), [10, 11, 20, 21])
++        XCTAssertEqual(tree.nodes.map(\.parent), [nil, 0, nil, 2])
++        XCTAssertEqual(tree.path(after: nil), [0, 1])
++        XCTAssertEqual(tree.path(after: 2), [3])
++        XCTAssertTrue(tree.path(after: 3).isEmpty)
++        XCTAssertEqual(tree.child(of: nil, token: 20), 2)
++        XCTAssertNil(tree.child(of: 0, token: 21))
++    }
++
++    func testLimitsBoundDepthFanoutAndDuplicateSiblings() {
++        func build(depth: Int, budget: Int) -> DFlashCandidateTree {
++            DFlashCandidateTree(depth: depth, nodeBudget: budget) { _, _ in
++                [(5, 0), (2, 0), (2, -1), (3, 0), (4, -1), (6, -2), (7, -.infinity)]
++            }
++        }
++        XCTAssertTrue(build(depth: 0, budget: 4).nodes.isEmpty)
++        XCTAssertTrue(build(depth: 2, budget: 0).nodes.isEmpty)
++        XCTAssertEqual(build(depth: 1, budget: 99).nodes.map(\.token), [5, 2, 3, 4])
++        XCTAssertEqual(build(depth: 8, budget: 3).path(after: nil), [0, 1, 2])
++        let tree = build(depth: 3, budget: 99)
++        XCTAssertEqual(tree.nodes.count, 16)
++        XCTAssertEqual(tree.path(after: nil).count, 3)
++        for (index, node) in tree.nodes.enumerated() {
++            if let parent = node.parent { XCTAssertLessThan(parent, index) }
++            XCTAssertEqual(tree.child(of: node.parent, token: node.token), index)
++        }
++        for siblings in Dictionary(grouping: tree.nodes, by: \.parent).values {
++            XCTAssertLessThanOrEqual(siblings.count, 4)
++            XCTAssertEqual(Set(siblings.map(\.token)).count, siblings.count)
++        }
++    }
++
++    func testDraftBackendAppendsTheContextOnceForAllBranches() throws {
++        let targetJSON = """
++            {"model_type":"qwen3_5_text","vocab_size":32,"hidden_size":16,
++             "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
++             "intermediate_size":32,"head_dim":8,"full_attention_interval":1,
++             "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":2,
++             "linear_key_head_dim":8,"linear_value_head_dim":8,
++             "tie_word_embeddings":true,"max_position_embeddings":128}
++            """
++        let draftJSON = """
++            {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":2,
++             "num_hidden_layers":1,"layer_types":["sliding_attention"],"vocab_size":32,
++             "hidden_size":16,"intermediate_size":32,"num_attention_heads":2,
++             "num_key_value_heads":1,"head_dim":8,"max_position_embeddings":128,
++             "is_causal":false,"sliding_window":4,"use_sliding_window":true,"rope_theta":10000,
++             "dflash_config":{"block_size":4,"mask_token_id":31,"target_layer_ids":[0,1],
++              "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
++            """
++        let decoder = JSONDecoder()
++        let text = try decoder.decode(Qwen35TextConfiguration.self, from: Data(targetJSON.utf8))
++        let config = try decoder.decode(DFlashDraftConfiguration.self, from: Data(draftJSON.utf8))
++        Device.withDefaultDevice(.cpu) {
++            let (target, draft) = withRandomState(MLXRandom.RandomState(seed: 78)) {
++                (Qwen35TextModel(text), DFlashDraftModel(config))
++            }
++            let backend = DFlashDraftBackend()
++            let primary = backend.makeCache(draftModel: draft)
++            let branches = backend.makeCache(draftModel: draft)
++            let anchor = MLXArray([UInt32(9)])
++            let mask = MLXArray([UInt32(31), 31, 31])
++            let hidden = MLXArray.ones([1, 6, 32])
++            let greedy = backend.draftGreedy(
++                targetModel: target, draftModel: draft, draftCache: primary, stagedFirst: anchor,
++                targetHidden: hidden, blockLen: 4, maskTokenTail: mask)
++            let tree = backend.draftTree(
++                targetModel: target, draftModel: draft, draftCache: branches, stagedFirst: anchor,
++                targetHidden: hidden, blockLen: 4, maskTokenTail: mask, nodeBudget: 10)
++            XCTAssertEqual(tree.path(after: nil).map { tree.nodes[$0].token }, greedy.asArray(Int.self))
++            XCTAssertEqual(tree.nodes.count, 10)
++            XCTAssertEqual(branches.map(\.offset), [6])
++            XCTAssertEqual(branches.map(\.cacheLength), [4])
++        }
++    }
++}
+diff --git a/tests/SwiftLMTests/DFlashVerificationDepthTests.swift b/tests/SwiftLMTests/DFlashVerificationDepthTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..7aa8ad38c767386ed4f4712b41d453f1988118a6
+--- /dev/null
++++ b/tests/SwiftLMTests/DFlashVerificationDepthTests.swift
+@@ -0,0 +1,118 @@
++import XCTest
++
++@testable import DFlash
++
++final class DFlashVerificationDepthTests: XCTestCase {
++    private func observe(
++        _ depth: inout DFlashVerificationDepth, cycles: Int, accepting limit: Int,
++        draft: Int = 100, verify: Int = 100, replay: Int = 100
++    ) {
++        for _ in 0..<cycles {
++            let proposed = depth.blockLength(remaining: 100) - 1
++            depth.record(
++                proposed: proposed, accepted: min(proposed, limit),
++                draftNs: draft, verifyNs: verify, replayNs: replay)
++        }
++    }
++
++    func testIgnoresClippingAndPreservesAnchorOnlyConfiguration() {
++        let single = DFlashVerificationDepth(maximum: 1, sampled: false)
++        XCTAssertEqual(single.blockLength(remaining: 12), 1)
++        XCTAssertEqual(single.blockLength(remaining: 0), 0)
++        var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
++        for remaining in [7, 3, 2, 1, 4, 4, 4] {
++            let length = depth.blockLength(remaining: remaining)
++            XCTAssertEqual(length, remaining)
++            depth.record(proposed: length - 1, accepted: 0, draftNs: 100, verifyNs: 100, replayNs: 10)
++        }
++        XCTAssertEqual(depth.blockLength(remaining: 100), 8)
++        observe(&depth, cycles: 3, accepting: 2)
++        XCTAssertEqual(depth.blockLength(remaining: 100), 3)
++        XCTAssertEqual(depth.blockLength(remaining: 1), 1)
++    }
++
++    func testOneStallAndOneRejectedBlockDoNotShortenTheNextBlock() {
++        var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
++        observe(&depth, cycles: 1, accepting: 0, verify: 1_000_000)
++        XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++        observe(&depth, cycles: 2, accepting: 7)
++        XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++        observe(&depth, cycles: 3, accepting: 0, draft: 0, verify: 0, replay: 0)
++        XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++    }
++
++    func testDraftVerificationAndRollbackEachAffectTheMeasuredWinner() {
++        for (draft, verify, replay, expected) in [
++            (80, 80, 80, 2), (180, 80, 80, 8), (80, 180, 80, 8), (80, 80, 180, 8),
++        ] {
++            var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
++            observe(&depth, cycles: 3, accepting: 0)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
++            observe(&depth, cycles: 1, accepting: 0, verify: 1_000_000)
++            observe(&depth, cycles: 2, accepting: 0, draft: draft, verify: verify, replay: replay)
++            XCTAssertEqual(depth.blockLength(remaining: 20), expected)
++        }
++    }
++
++    func testUsesTimePerCommittedTokenIncludingTheAnchor() {
++        for (verify, expected) in [(180, 3), (220, 8)] {
++            var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
++            // The initial block commits three tokens in 300 ns.
++            observe(&depth, cycles: 3, accepting: 2)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 3)
++            // The shorter block commits two tokens in either 180 or 220 ns.
++            observe(&depth, cycles: 3, accepting: 1, draft: 0, verify: verify, replay: 0)
++            XCTAssertEqual(depth.blockLength(remaining: 20), expected)
++        }
++    }
++
++    func testEveryCommittedTokenCountsWhenMostRoundsReject() {
++        for sampled in [false, true] {
++            var depth = DFlashVerificationDepth(maximum: 8, sampled: sampled)
++            let accepted = sampled ? [0, 0, 0, 7, 7] : [0, 0, 7]
++            for count in accepted {
++                observe(&depth, cycles: 1, accepting: count, draft: 0, verify: 100, replay: 0)
++            }
++            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
++            // Both windows cost the same. Width eight commits 10 versus 4 tokens
++            // when greedy and 19 versus 7 when sampled.
++            for count in accepted {
++                observe(&depth, cycles: 1, accepting: count, draft: 0, verify: 100, replay: 0)
++            }
++            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++        }
++    }
++
++    func testSustainedSlowMinimumWidthRechecksTheFullBlock() {
++        for sampled in [false, true] {
++            let window = sampled ? 5 : 3
++            var depth = DFlashVerificationDepth(maximum: 8, sampled: sampled)
++            observe(&depth, cycles: window, accepting: 0)
++            observe(&depth, cycles: window, accepting: 0, verify: 50)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
++            observe(&depth, cycles: 4 * window - 1, accepting: 0, verify: 500)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
++            observe(&depth, cycles: 1, accepting: 0, verify: 500)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++            observe(&depth, cycles: window, accepting: 0)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++        }
++    }
++
++    func testSampledAndGreedyRequestsLearnAndRecoverIndependently() {
++        for sampled in [false, true] {
++            let window = sampled ? 5 : 3
++            var depth = DFlashVerificationDepth(maximum: 8, sampled: sampled)
++            observe(&depth, cycles: window - 1, accepting: 0)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++            observe(&depth, cycles: 1, accepting: 0)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
++            observe(&depth, cycles: window * 6, accepting: 0, verify: 50)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
++            observe(&depth, cycles: window, accepting: 1, verify: 50)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++            observe(&depth, cycles: window * 5, accepting: 7)
++            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
++        }
++    }
++}
