@@ -180,6 +180,31 @@ final class ModelCatalogKindTests: XCTestCase {
     expect(image.capabilities) == ModelCapabilities(vision: true)
   }
 
+  func testFixedSiglipAdvertisesImagesWithACompatibleResizeGrid() throws {
+    let path = try tempModelDir()
+    addTeardownBlock { try FileManager.default.removeItem(atPath: path) }
+    let directory = URL(fileURLWithPath: path)
+    let model = #"{"model_type":"siglip","vision_config":{"model_type":"siglip_vision_model"}}"#
+    try Data(model.utf8).write(to: directory.appendingPathComponent("config.json"))
+    let processor = """
+      {"image_processor_type":"SiglipImageProcessor","processor_class":"SiglipProcessor",
+       "size":{"height":224,"width":224},"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
+       "resample":2,"rescale_factor":0.00392156862745098,
+       "do_resize":true,"do_rescale":true,"do_normalize":true}
+      """
+    let file = directory.appendingPathComponent("preprocessor_config.json")
+    try Data(processor.utf8).write(to: file)
+    let kind = ModelCatalog.inferModelKind(
+      modelDir: path, displayName: "fixture", slug: nil, fileManager: .default)
+    expect(kind) == .embedding
+    expect(ModelCatalog.inferModelCapabilities(modelDir: path, kind: kind, fileManager: .default))
+      == ModelCapabilities(text: false, vision: true)
+    let wrong = processor.replacingOccurrences(of: #""width":224"#, with: #""width":192"#)
+    try Data(wrong.utf8).write(to: file)
+    expect(ModelCatalog.inferModelCapabilities(modelDir: path, kind: kind, fileManager: .default))
+      == ModelCapabilities(text: false)
+  }
+
   func testSiglip2NaFlexAdvertisesAvailableEmbeddingTowers() throws {
     let path = try tempModelDir()
     addTeardownBlock { try FileManager.default.removeItem(atPath: path) }

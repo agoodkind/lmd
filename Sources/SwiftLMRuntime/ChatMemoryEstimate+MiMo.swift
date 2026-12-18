@@ -51,7 +51,10 @@ extension ChatMemoryEstimate {
     let path = URL(fileURLWithPath: model.path).appendingPathComponent("config.json")
     guard FileManager.default.isReadableFile(atPath: path.path) else { return nil }
     let metadata = try Data(contentsOf: path)
-    guard convertedText(metadata) != nil || isGLM45VisionMoE(metadata) else { return nil }
+    guard
+      try convertedText(metadata) != nil || isDeepseekOCR2(metadata)
+        || isGLM45VisionMoE(metadata) || isUnlimitedOCR(metadata)
+    else { return nil }
     return try estimateMLX(model: model, config: .default, metadata: metadata, draftMetadata: nil)
   }
 

@@ -59,13 +59,13 @@ final class D1LFM3AudioAdmissionTests: XCTestCase {
 
     try Data(tokenizer.replacingOccurrences(of: #""id":303"#, with: #""id":304"#).utf8)
       .write(to: directory.appendingPathComponent("tokenizer.json"))
-    try rejects(directory)
+    rejects(directory)
     try Data(tokenizer.utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
     try Data(
       processor.replacingOccurrences(of: #""hop_length":160"#, with: #""hop_length":80"#).utf8
     )
     .write(to: directory.appendingPathComponent("processor_config.json"))
-    try rejects(directory)
+    rejects(directory)
   }
 
   private func fixture() throws -> URL {
@@ -89,17 +89,13 @@ final class D1LFM3AudioAdmissionTests: XCTestCase {
         directory: directory, modelBytes: Self.bytes, contextLength: nil, options: options))
   }
 
-  private func rejects(_ directory: URL) throws {
+  private func rejects(_ directory: URL) {
     let capabilities = ModelCatalog.inferModelCapabilities(
       modelDir: directory.path, kind: .chat, fileManager: .default)
     expect(capabilities.audio) == false
     expect(
       try ChatMemoryEstimate.estimateD1(
-        directory: directory,
-        modelBytes: Self.bytes,
-        contextLength: nil,
-        options: nil
-      )
+        directory: directory, modelBytes: Self.bytes, contextLength: nil, options: nil)
     ).to(throwError())
   }
 }

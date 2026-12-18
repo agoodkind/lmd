@@ -259,7 +259,7 @@ extension BrokerProtocolTests {
     expect(try resolve(gguf)).to(throwError())
   }
 
-  func testDiskCacheRequiresDFlash2ForAnExplicitDraft() throws {
+  func testDiskCacheRejectsAnUnverifiedStandardDraftPair() throws {
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
     let local = try draftDirectory(["draft"]).appendingPathComponent("draft")
     let draft = ModelDescriptor(id: "draft", displayName: "draft", path: local.path, sizeBytes: 16)
