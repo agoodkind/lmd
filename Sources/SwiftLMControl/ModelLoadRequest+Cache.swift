@@ -48,8 +48,12 @@ extension ModelLoadRequest {
     ggufConfiguration: ((ModelDescriptor) throws -> Data)? = nil
   ) throws -> ModelDescriptor? {
     func separate(_ model: ModelDescriptor) -> Bool {
-      model.kind == .chat && model.id != target.id
-        && model.sizeBytes > 0 && model.sizeBytes <= Int64.max - target.sizeBytes
+      guard model.kind == .chat, model.id != target.id,
+        model.sizeBytes > 0, model.sizeBytes <= Int64.max - target.sizeBytes
+      else { return false }
+      let targetURL = URL(fileURLWithPath: target.path).resolvingSymlinksInPath()
+      let draftURL = URL(fileURLWithPath: model.path).resolvingSymlinksInPath()
+      return draftURL.path != targetURL.path
     }
     if let id = try requestedDraft(for: target, options: options) {
       guard let draft = resolve(id) else {

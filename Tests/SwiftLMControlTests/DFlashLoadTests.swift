@@ -138,6 +138,26 @@ final class DFlashLoadTests: XCTestCase {
     expect(try select(target)) == draft
   }
 
+  func testDFlash2RejectsATargetDirectoryOfferedAsAnExplicitDraft() throws {
+    let root = try draftDirectory(["target", "draft"])
+    let targetDirectory = root.appendingPathComponent("target")
+    let alias = root.appendingPathComponent("alias")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: targetDirectory)
+    let target = ModelDescriptor(
+      id: "target", displayName: "Target", path: targetDirectory.path, sizeBytes: 64)
+    let options = ChatLoadOptions(draftModel: "math", speculation: .dflash2)
+    for path in [targetDirectory.path, alias.path] {
+      expect(try self.resolve(options, path: path, target: target)).to(
+        throwError { (error: BrokerError) in
+          expect(error.kind) == .invalidRequest
+          expect(error.message).to(contain("separate chat draft model"))
+        })
+    }
+    let draftDirectory = root.appendingPathComponent("draft")
+    let config = try resolve(options, path: draftDirectory.path, target: target)
+    expect(config.chat?.draftModel) == draftDirectory.path
+  }
+
   private let targetConfig = """
     {"model_type":"qwen3_5_text","hidden_size":16,"vocab_size":32,"num_hidden_layers":4,
      "num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"max_position_embeddings":256}
