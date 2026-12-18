@@ -1,0 +1,203 @@
+diff --git a/tests/SwiftLMTests/FlintDFlashTests.swift b/tests/SwiftLMTests/FlintDFlashTests.swift
+index 2785b00..1c6803b 100644
+--- a/tests/SwiftLMTests/FlintDFlashTests.swift
++++ b/tests/SwiftLMTests/FlintDFlashTests.swift
+@@ -1,5 +1,6 @@
+ import ArgumentParser
+ @testable import DFlash
++import Darwin
+ import Foundation
+ import HTTPTypes
+ import Hummingbird
+@@ -49,6 +50,33 @@ final class FlintDFlashTests: XCTestCase {
+         return withRandomState(MLXRandom.RandomState(seed: 155)) { DFlashDraftModel(config) }
+     }
+
++    private func greedyDraft() throws -> DFlashDraftModel {
++        let proposal = try draft()
++        var tensors = Dictionary(uniqueKeysWithValues: proposal.parameters().flattened())
++            .mapValues { MLXArray.zeros($0.shape) }
++        tensors["norm.weight"] = MLXArray.ones([32])
++        try proposal.update(parameters: ModuleParameters.unflattened(tensors), verify: .all)
++        return proposal
++    }
++
++    private func greedyTarget(maskPolarity: Float = 1, alternates: Bool = false) throws -> FlintModel {
++        let model = try target()
++        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++            .mapValues { MLXArray.zeros($0.shape) }
++        var input = [Float](repeating: 0, count: 64 * 32)
++        for row in 0..<64 { input[row * 32] = 1 }
++        input[31 * 32] = maskPolarity
++        if alternates { input[7 * 32] = -1 }
++        var head = [Float](repeating: 0, count: input.count)
++        head[7 * 32] = 1
++        head[8 * 32] = -1
++        weights["model.embed_tokens.weight"] = MLXArray(input, [64, 32])
++        weights["model.norm.weight"] = MLXArray.ones([32])
++        weights["lm_head.weight"] = MLXArray(head, [64, 32])
++        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++        return model
++    }
++
+     func testFlintRollbackKeepsTheAcceptedPrefixThroughMultipleWraps() throws {
+         let model = try target()
+         let cache = try DFlashRuntime.makeTargetCache(targetModel: model, blockSize: 4)
+@@ -89,27 +117,10 @@ final class FlintDFlashTests: XCTestCase {
+     }
+
+     func testFlintGreedyGenerationAcceptsRejectsAndPartiallyCommitsRealDrafts() throws {
+-        let proposal = try draft()
+-        var tensors = Dictionary(uniqueKeysWithValues: proposal.parameters().flattened())
+-            .mapValues { MLXArray.zeros($0.shape) }
+-        tensors["norm.weight"] = MLXArray.ones([32])
+-        try proposal.update(parameters: ModuleParameters.unflattened(tensors), verify: .all)
++        let proposal = try greedyDraft()
+         for mode in ["all", "none", "partial"] {
+-            let model = try target()
+-            var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+-                .mapValues { MLXArray.zeros($0.shape) }
+-            var input = [Float](repeating: 0, count: 64 * 32)
+-            for row in 0..<64 { input[row * 32] = 1 }
+             // The proposal reads the mask embedding. Only the partial case alternates the target.
+-            if mode == "none" { input[31 * 32] = -1 }
+-            if mode == "partial" { input[7 * 32] = -1 }
+-            var head = [Float](repeating: 0, count: input.count)
+-            head[7 * 32] = 1
+-            head[8 * 32] = -1
+-            weights["model.embed_tokens.weight"] = MLXArray(input, [64, 32])
+-            weights["model.norm.weight"] = MLXArray.ones([32])
+-            weights["lm_head.weight"] = MLXArray(head, [64, 32])
+-            try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
++            let model = try greedyTarget(maskPolarity: mode == "none" ? -1 : 1, alternates: mode == "partial")
+             let prompt = [1, 2, 3, 4, 5, 6, 7]
+             let cache = try model.newCache()
+             var ids = MLXArray(prompt, [1, prompt.count])
+@@ -134,6 +145,127 @@ final class FlintDFlashTests: XCTestCase {
+         }
+     }
+
++    func testExportFlintDFlash2BrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_FLINT_DFLASH2_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_FLINT_DFLASH2_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_FLINT_DFLASH2_FIXTURE_DIR to export the reduced Flint pair.") }
++        guard path.hasPrefix("/") else {
++            throw ValidationError("Set LMD_FLINT_DFLASH2_FIXTURE_DIR to a new absolute path.")
++        }
++        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(root.path, 0o700) == 0 else {
++            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: root.path])
++        }
++        let target = root.appending(component: "flint-target")
++        let proposal = root.appending(component: "flint-dflash2")
++        try writeCheckpoint(greedyTarget(), configuration: targetJSON, to: target)
++        try writeCheckpoint(greedyDraft(), configuration: draftJSON, to: proposal)
++        try writeBrokerTokenizer(to: target)
++        try await verifyBrokerPair(target: target, draft: proposal)
++        try writeBrokerRequests(to: root)
++    }
++
++    private func writeCheckpoint(_ model: Module, configuration: String, to directory: URL) throws {
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        try Data(configuration.utf8).write(
++            to: directory.appending(component: "config.json"), options: .withoutOverwriting)
++        let weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        try MLX.save(arrays: weights, url: directory.appending(component: "model.safetensors"))
++    }
++
++    private func verifyBrokerPair(target: URL, draft: URL) async throws {
++        let context = try await LLMModelFactory.shared.load(
++            from: target, using: TransformersTokenizerLoader(flint: true))
++        let model = try XCTUnwrap(context.model as? FlintModel)
++        let command = try MLXServer.parse([
++            "--model", target.path, "--no-vision", "--dflash", "--draft-model", draft.path, "--ctx-size", "32",
++        ])
++        let proposal = try command.loadDFlashDraft(target: model, tokenizer: context.tokenizer).model
++        let prompt = try await context.processor.prepare(input: UserInput(chat: [.user("abcde")]))
++        let ids = prompt.text.tokens.asArray(Int.self)
++        guard ids == [0, 3, 2, 4, 6, 7, 8, 20] else {
++            throw ValidationError("The Flint fixture did not render the expected eight prompt tokens.")
++        }
++        let events = try DFlashRuntime.generateSync(
++            targetModel: model, draftModel: proposal, promptTokens: ids, maxNewTokens: 12)
++        guard case .summary(let summary)? = events.last,
++            summary.generatedTokenIDs == Array(repeating: 7, count: 12),
++            summary.proposedTokens > 0, summary.acceptedFromDraft == summary.proposedTokens
++        else { throw ValidationError("The loaded Flint pair did not accept the expected greedy proposals.") }
++    }
++
++    private func writeBrokerTokenizer(to directory: URL) throws {
++        let controls = [
++            "<|begin_of_text|>": 0, "<|end_of_text|>": 1, "<|user|>": 3, "<|observation|>": 5,
++            "<|developer|>": 18, "<|system|>": 19, "<|assistant|>": 20, "<think>": 21, "</think>": 22,
++            "<tool_call>": 23, "</tool_call>": 24, "<arg_key>": 25, "</arg_key>": 26,
++            "<arg_value>": 27, "</arg_value>": 28, "<tools>": 29, "</tools>": 30,
++            "<|mask|>": 31, "<tool_response>": 32, "</tool_response>": 33, "<unk>": 63,
++        ]
++        var vocab = Dictionary(uniqueKeysWithValues: (0..<64).map { ("<token_\($0)>", JSONValue.int($0)) })
++        let text = ["a": 2, "b": 4, "c": 6, "d": 7, "e": 8]
++        for (token, id) in Array(controls) + Array(text) {
++            vocab["<token_\(id)>"] = nil
++            vocab[token] = .int(id)
++        }
++        let added: [JSONValue] = controls.sorted { $0.value < $1.value }.map { token, id in
++            .object([
++                "id": .int(id), "content": .string(token), "single_word": .bool(false),
++                "lstrip": .bool(false), "rstrip": .bool(false), "normalized": .bool(false), "special": .bool(true),
++            ])
++        }
++        try writeFixtureJSON(.object([
++            "version": .string("1.0"), "truncation": .null, "padding": .null,
++            "added_tokens": .array(added), "normalizer": .null, "pre_tokenizer": .null,
++            "post_processor": .null, "decoder": .object(["type": .string("Fuse")]),
++            "model": .object([
++                "type": .string("BPE"), "unk_token": .string("<unk>"), "vocab": .object(vocab),
++                "merges": .array([]), "fuse_unk": .bool(false), "byte_fallback": .bool(false),
++            ]),
++        ]), name: "tokenizer.json", in: directory)
++        let template = """
++            {{ bos_token }}{%- for message in messages -%}<|{{ message.role }}|>{{ message.content }}
++            {%- endfor -%}{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}
++            """
++        try writeFixtureJSON(.object([
++            "tokenizer_class": .string("PreTrainedTokenizerFast"), "bos_token": .string("<|begin_of_text|>"),
++            "eos_token": .string("<|end_of_text|>"), "pad_token": .string("<|end_of_text|>"),
++            "unk_token": .string("<unk>"), "chat_template": .string(template),
++        ]), name: "tokenizer_config.json", in: directory)
++    }
++
++    private func writeBrokerRequests(to directory: URL) throws {
++        let model = "fixture/flint-target"
++        var chat: [String: JSONValue] = [
++            "speculation": .string("dflash2"), "parallel": .int(1), "language_only": .bool(true),
++        ]
++        let options: [String: JSONValue] = [
++            "model": .string(model), "context_length": .int(32), "echo_load_config": .bool(true),
++        ]
++        var load = options
++        load["chat"] = .object(chat)
++        try writeFixtureJSON(.object(load), name: "automatic-load-request.json", in: directory)
++        chat["draft_model"] = .string("fixture/flint-dflash2")
++        load["chat"] = .object(chat)
++        try writeFixtureJSON(.object(load), name: "explicit-load-request.json", in: directory)
++        try writeFixtureJSON(.object([
++            "model": .string(model), "temperature": .int(0), "max_tokens": .int(12),
++            "ignore_eos": .bool(true),
++            "messages": .array([.object(["role": .string("user"), "content": .string("abcde")])]),
++        ]), name: "chat-request.json", in: directory)
++        try writeFixtureJSON(.object([
++            "content": .string(String(repeating: "d", count: 12)), "finish_reason": .string("length"),
++            "prompt_tokens": .int(8), "completion_tokens": .int(12),
++        ]), name: "chat-expected.json", in: directory)
++    }
++
++    private func writeFixtureJSON(_ fields: JSONValue, name: String, in directory: URL) throws {
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        try encoder.encode(fields).write(to: directory.appending(component: name), options: .withoutOverwriting)
++    }
++
+     func testAutomaticFlintPairingUsesTheLoadedCheckpointRatherThanItsPath() throws {
+         let full = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 48]
+         let layers = (0..<49).map { full.contains($0) ? #""full_attention""# : #""sliding_attention""# }

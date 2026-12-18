@@ -639,12 +639,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "58a789c0bd05c1b3a532c6303826771ff7cdd37f",
+        "expected_tree": "316b726ac77a866b0b43f392895f3edab64209e9",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "ca83d8ecc00061d0c16e069236459d4a5453ecd4",
+      "expected_tree": "54f9831fa77c97c0b2ca2eec13c7721bd3ae8027",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1190,6 +1190,11 @@
           "path": "SwiftLM/0109-test-ornith-sidecar-generation.patch",
           "sha256": "d7154b525b4b3858319c490a1bb986f26bdf09338ce19ebf31051acc5aa04f30",
           "expected_tree": "ca83d8ecc00061d0c16e069236459d4a5453ecd4"
+        },
+        {
+          "path": "SwiftLM/0110-test-flint-dflash-broker-fixture.patch",
+          "sha256": "b4e8872ca2c257c09087dccba018a57325ecb9f977d4c7c0639a561c8f4347eb",
+          "expected_tree": "54f9831fa77c97c0b2ca2eec13c7721bd3ae8027"
         }
       ],
       "profiles": []
