@@ -28,7 +28,7 @@ extension ChatMemoryEstimate.Model {
       || inklingConfiguration != nil
   }
 
-  private var isMoEDFlashTarget: Bool {
+  var isMoEDFlashTarget: Bool {
     ["qwen3_5_moe", "qwen3_5_moe_text"].contains(modelType)
   }
 
@@ -192,12 +192,15 @@ extension ChatMemoryEstimate {
     private func serialProfile(target: Model, metadata: Data, second: Bool) throws -> SerialProfile?
     {
       guard second else { return nil }
-      if target.isFlashNext { return .qwen(.flashNext) }
+      let explicitText = nativeText && options?.languageOnly == true && options?.draftModel != nil
+      if target.isFlashNext {
+        let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: metadata)
+        if explicitText, config.explicitNativeDFlash2ContextLength != nil { return .explicitNative }
+        return .qwen(.flashNext)
+      }
       if let family = try target.moeDraft(metadata) { return .qwen(.moe(family)) }
-      if nativeText, options?.languageOnly == true, options?.draftModel != nil,
-        try Qwen35MoEDraft.supportsExplicitNativeTarget(metadata)
-      {
-        return .explicitNativeMoE
+      if explicitText, try Qwen35MoEDraft.supportsExplicitNativeTarget(metadata) {
+        return .explicitNative
       }
       return nil
     }
@@ -205,7 +208,7 @@ extension ChatMemoryEstimate {
 
   private enum SerialProfile {
     case qwen(QwenDFlash2Profile)
-    case explicitNativeMoE
+    case explicitNative
   }
 
   /// Read the target geometry once for the catalog search, including GGUF targets.
@@ -239,8 +242,13 @@ extension ChatMemoryEstimate {
   }
 
   struct DraftMetadata: Decodable {
+    static let ornithMaskWidth: Int64 = 3_072
+
+    enum MaskSource: String, Decodable { case sidecar }
+
     struct Features: Decodable {
       let maskTokenId: Int64
+      let maskSource: MaskSource?
       let causalHead: JSONValue?
       let blockSize: Int64?
       let convGroupSize: Int64?
@@ -300,7 +308,7 @@ extension ChatMemoryEstimate {
       let fields = try JSONDecoder().decode([String: JSONValue].self, from: metadata)
       let keys = [
         "block_size", "conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k",
-        "mask_token_id", "target_layer_ids", "causal_head", "output_multiplier",
+        "mask_token_id", "mask_source", "target_layer_ids", "causal_head", "output_multiplier",
         "final_logit_softcapping", "selector_softcap_mode",
       ]
       guard case .object(let nested)? = fields["dflash_config"],
@@ -373,9 +381,15 @@ extension ChatMemoryEstimate {
     }
   }
 
-  private static func validateDFlashTarget(_ target: Model) throws {
-    guard target.isDenseDFlashTarget else {
-      throw EstimationError.invalid("DFlash needs a dense Qwen3.5 target and a local draft.")
+  private static func validateExplicitMaskSidecar(
+    _ settings: DraftMetadata, target: Model, second: Bool, profile: SerialProfile?
+  ) throws {
+    guard settings.dflashConfig.maskSource == .sidecar else { return }
+    guard second, case .explicitNative = profile, target.isMoEDFlashTarget,
+      target.hiddenSize == DraftMetadata.ornithMaskWidth
+    else {
+      throw EstimationError.invalid(
+        "A declared mask sidecar requires an explicit native MoE target of width 3072.")
     }
   }
 
@@ -396,6 +410,7 @@ extension ChatMemoryEstimate {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let settings = try decoder.decode(DraftMetadata.self, from: metadata)
     try settings.validate(second: second)
+    try validateExplicitMaskSidecar(settings, target: target, second: second, profile: profile)
     let size = second ? settings.dflashConfig.blockSize : draft.blockSize
     guard let limit = target.maxPositionEmbeddings, let draftLimit = draft.maxPositionEmbeddings,
       tokens <= limit, tokens <= draftLimit, let block = size, block > 1,

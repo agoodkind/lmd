@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "691a60c3079ead7afe33b4abc3c4f7d710d8c06e",
+        "expected_tree": "da02325e2bcd70b46ab5df42d4c072cf52cb5277",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "c9741e5213e495fb3ed02bcef97e6539ed869b22",
+      "expected_tree": "1805770f2c9d839e4007687b79f3032f2e5914de",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -625,6 +625,11 @@
           "path": "mlx-swift-lm/0110-explicit-native-moe-dflash2.patch",
           "sha256": "32b270b82995650d6e556a1c04dd43ec13b299f759d8c45eb018c495929904e6",
           "expected_tree": "c9741e5213e495fb3ed02bcef97e6539ed869b22"
+        },
+        {
+          "path": "mlx-swift-lm/0111-explicit-native-flash-next-dflash2.patch",
+          "sha256": "dfd3d39375309e296db605f58bbaa5d0901b5c01d05c521eb17b315c4f69ab59",
+          "expected_tree": "1805770f2c9d839e4007687b79f3032f2e5914de"
         }
       ],
       "profiles": []
@@ -639,12 +644,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "316b726ac77a866b0b43f392895f3edab64209e9",
+        "expected_tree": "fb58be30858531b936d116ee0133984d751f3fcf",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "54f9831fa77c97c0b2ca2eec13c7721bd3ae8027",
+      "expected_tree": "7dbbe425bb7a859645bc538dd9cf3ceb411813cc",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1195,6 +1200,16 @@
           "path": "SwiftLM/0110-test-flint-dflash-broker-fixture.patch",
           "sha256": "b4e8872ca2c257c09087dccba018a57325ecb9f977d4c7c0639a561c8f4347eb",
           "expected_tree": "54f9831fa77c97c0b2ca2eec13c7721bd3ae8027"
+        },
+        {
+          "path": "SwiftLM/0111-explicit-native-flash-next-dflash2.patch",
+          "sha256": "985b7ba2a551e20fb9d5e9934ec2f9b90aab776a901a64de91a1f164dc9bc2a1",
+          "expected_tree": "5ac6067f1ee7ccf3a050c286dfe3627ac39b1b2a"
+        },
+        {
+          "path": "SwiftLM/0112-native-ornith-mask-sidecar.patch",
+          "sha256": "7d60f68f18b9db40d806306e8d0f5944c62a1f6217b79ba17cf14033fcb3421a",
+          "expected_tree": "7dbbe425bb7a859645bc538dd9cf3ceb411813cc"
         }
       ],
       "profiles": []

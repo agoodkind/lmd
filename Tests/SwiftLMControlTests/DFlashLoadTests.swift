@@ -136,6 +136,9 @@ final class DFlashLoadTests: XCTestCase {
     expect(try select(target)).to(throwError())
     try write(header)
     expect(try select(target)) == draft
+    let mlxHeader = header.replacingOccurrences(of: #"{"format":"pt"}"#, with: "null")
+    try write(mlxHeader)
+    expect(try select(target)) == draft
   }
 
   func testDFlash2RejectsATargetDirectoryOfferedAsAnExplicitDraft() throws {

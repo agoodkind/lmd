@@ -1,0 +1,40 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+index a333981..88ee91f 100644
+--- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+@@ -56,6 +56,19 @@ extension Qwen4ExpConfiguration {
+         else { return nil }
+         return text.maxPositionEmbeddings
+     }
++
++    /// Reduced native text checkpoints can pair with an explicit draft using a dedicated mask token.
++    public var explicitNativeDFlash2ContextLength: Int? {
++        guard modelType == "qwen4_exp", text.modelType == "qwen4_exp_text",
++            (2..<248_320).contains(text.vocabularySize), text.hiddenSize > 0,
++            text.hcCount == 4, text.hcLowrank > 0, !text.pleLayerIds.isEmpty,
++            text.layerTypes.contains("linear_attention"), text.layerTypes.contains("full_attention"),
++            text.kvHeads > 0, text.attentionHeads >= text.kvHeads,
++            text.attentionHeads.isMultiple(of: text.kvHeads), text.headDim > 0,
++            let context = text.maxPositionEmbeddings, (1...Int(Int32.max)).contains(context)
++        else { return nil }
++        return context
++    }
+ }
+
+ struct Qwen4ExpTextConfiguration: Codable, Sendable {
+@@ -1208,6 +1221,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+
+     let configuration: Qwen4ExpTextConfiguration
+     public let dflash2ContextLength: Int?
++    public let explicitNativeDFlash2ContextLength: Int?
+     @ModuleInfo(key: "model") private var model: Qwen4ExpModelInner
+     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
+
+@@ -1215,6 +1229,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+         let text = args.text
+         configuration = text
+         dflash2ContextLength = args.dflash2ContextLength
++        explicitNativeDFlash2ContextLength = args.explicitNativeDFlash2ContextLength
+         vocabularySize = text.vocabularySize
+         kvHeads = Array(repeating: text.kvHeads, count: text.hiddenLayers)
+         _model.wrappedValue = Qwen4ExpModelInner(text)

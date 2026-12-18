@@ -15,6 +15,12 @@ import SwiftLMCore
 private let log = AppLogger.logger(category: "ChatMemoryMetadata")
 
 extension ChatMemoryEstimate {
+  static func validateDFlashTarget(_ target: Model) throws {
+    guard target.isDenseDFlashTarget else {
+      throw EstimationError.invalid("DFlash needs a dense Qwen3.5 target and a local draft.")
+    }
+  }
+
   struct Discriminator: Decodable {
     let modelType: String
   }
@@ -141,13 +147,16 @@ extension ChatMemoryEstimate.Model {
       throw EstimationError.invalid("Check the Flash-Next text configuration. \(error)")
     }
     if let options, options.usesDFlash {
-      guard options.speculation == .dflash2, config.dflash2ContextLength != nil,
+      let explicitText =
+        options.languageOnly && options.draftModel != nil
+        && config.explicitNativeDFlash2ContextLength != nil
+      guard options.speculation == .dflash2, config.dflash2ContextLength != nil || explicitText,
         (options.parallel ?? 1) == 1, !options.preemption, !options.streamExperts,
         !options.usesVisionDFlash, options.cluster == nil,
         options.prefillBackend == nil || options.prefillBackend == .mlx
       else {
         throw EstimationError.invalid(
-          "Use the released Flash-Next text model with one native MLX slot for DFlash2.")
+          "Use a compatible Flash-Next text model with one native MLX slot for DFlash2.")
       }
     }
   }

@@ -107,12 +107,12 @@ extension ModelLoadRequest {
     if !target.path.lowercased().hasSuffix(".gguf") {
       if options.languageOnly {
         do {
-          try ModelCatalog.validateExplicitNativeMoEDraft(draft, for: target)
+          try ModelCatalog.validateExplicitNativeDFlash2(draft, for: target)
         } catch is CancellationError {
           throw CancellationError()
         } catch {
           throw BrokerError(
-            kind: .invalidRequest, message: "Check the explicit native MoE draft. \(error)")
+            kind: .invalidRequest, message: "Check the explicit native DFlash2 draft. \(error)")
         }
       }
       return

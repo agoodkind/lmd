@@ -224,4 +224,71 @@ final class FlashNextTests: XCTestCase {
       expect(try estimate(metadata, options: options)).to(throwError())
     }
   }
+
+  func testReducedFlashNextDFlash2RequiresAnExplicitNativeTextDraft() throws {
+    let metadata =
+      model
+      .replacingOccurrences(of: #""hc_count":2"#, with: #""hc_count":4"#)
+      .replacingOccurrences(
+        of: #""model_type":"qwen4_exp_text""#,
+        with: #""model_type":"qwen4_exp_text","max_position_embeddings":128"#)
+    let draft = """
+      {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":2,
+       "num_hidden_layers":1,"layer_types":["sliding_attention"],"vocab_size":64,
+       "hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,
+       "head_dim":8,"max_position_embeddings":128,"dtype":"bfloat16",
+       "is_causal":false,"sliding_window":4,"use_sliding_window":true,
+       "rope_parameters":{"rope_type":"default","rope_theta":10000},"rms_norm_eps":1e-6,
+       "dflash_config":{"block_size":4,"mask_token_id":31,"target_layer_ids":[1,0],
+        "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
+      """
+    func estimate(_ options: ChatLoadOptions, proposal: String? = nil) throws -> ChatMemoryEstimate
+    {
+      try ChatMemoryEstimate.estimate(
+        metadata: Data(metadata.utf8),
+        modelBytes: 1_000_000,
+        contextLength: 32,
+        options: options,
+        draftBytes: 100_000,
+        draftMetadata: Data((proposal ?? draft).utf8))
+    }
+    let explicit = ChatLoadOptions(languageOnly: true, draftModel: "local", speculation: .dflash2)
+    expect(try estimate(explicit).draftCacheBytes) == 128
+    expect(try estimate(.init(languageOnly: true, speculation: .dflash2))).to(throwError())
+    expect(try estimate(.init(draftModel: "local", speculation: .dflash2))).to(throwError())
+    let wrongTaps = draft.replacingOccurrences(of: "[1,0]", with: "[2,0]")
+    expect(try estimate(explicit, proposal: wrongTaps)).to(throwError())
+    try validateReducedExplicitDraft(target: metadata, draft: draft)
+  }
+
+  private func validateReducedExplicitDraft(target: String, draft: String) throws {
+    let targetDirectory = try directory()
+    let draftDirectory = try directory()
+    try Data(target.utf8).write(to: targetDirectory.appendingPathComponent("config.json"))
+    try Data(draft.utf8).write(to: draftDirectory.appendingPathComponent("config.json"))
+    let mask = #"{"added_tokens":[{"id":31,"content":"<|mask|>","special":true}]}"#
+    let tokenizer = targetDirectory.appendingPathComponent("tokenizer.json")
+    try Data(mask.utf8).write(to: tokenizer)
+    let header = """
+      {"fc.weight":{"dtype":"BF16","shape":[16,32],"data_offsets":[0,1024]},
+       "hidden_norm.weight":{"dtype":"BF16","shape":[16],"data_offsets":[1024,1056]},
+       "norm.weight":{"dtype":"BF16","shape":[16],"data_offsets":[1056,1088]},
+       "candidate_selector.hidden_projection.weight":{
+         "dtype":"BF16","shape":[8,16],"data_offsets":[1088,1344]},
+       "candidate_selector.predecessor_codebook":{
+         "dtype":"BF16","shape":[64,8],"data_offsets":[1344,2368]},
+       "candidate_selector.successor_codebook":{
+         "dtype":"BF16","shape":[64,8],"data_offsets":[2368,3392]}}
+      """
+    let fields = Data(header.utf8)
+    let prefix = withUnsafeBytes(of: UInt64(fields.count).littleEndian) { Data($0) }
+    try (prefix + fields + Data(count: 3_392)).write(
+      to: draftDirectory.appendingPathComponent("weights.safetensors"))
+    let selected = ModelDescriptor(id: "target", displayName: "Target", path: targetDirectory.path)
+    let proposal = ModelDescriptor(id: "draft", displayName: "Draft", path: draftDirectory.path)
+    try ModelCatalog.validateExplicitNativeDFlash2(proposal, for: selected)
+    let wrongMask = mask.replacingOccurrences(of: "31", with: "30")
+    try Data(wrongMask.utf8).write(to: tokenizer)
+    expect(try ModelCatalog.validateExplicitNativeDFlash2(proposal, for: selected)).to(throwError())
+  }
 }

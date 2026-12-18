@@ -36,6 +36,36 @@ enum ReducedDFlashFixture {
 // MARK: - DFlashMemoryTests
 
 extension DFlashMemoryTests {
+  func testDeclaredOrnithSidecarRequiresAnExplicitNativeMoETargetOfWidth3072() throws {
+    let target = ReducedDFlashFixture.target.replacingOccurrences(
+      of: #""model_type":"qwen3_8_text""#,
+      with: #""model_type":"qwen3_5_moe","num_experts":4,"num_experts_per_tok":2,"#
+        + #""moe_intermediate_size":16,"shared_expert_intermediate_size":16"#)
+    let draft = ReducedDFlashFixture.draft.replacingOccurrences(
+      of: #""mask_token_id":1000"#, with: #""mask_token_id":1000,"mask_source":"sidecar""#)
+    let modelBytes: Int64 = 1_000_000
+    let draftBytes: Int64 = 100_000
+    let contextLength = 32
+    func estimate(width: Int, options: ChatLoadOptions) throws -> ChatMemoryEstimate {
+      let dimensions = #""hidden_size":16"#
+      let resized = "\"hidden_size\":\(width)"
+      return try ChatMemoryEstimate.estimate(
+        metadata: Data(target.replacingOccurrences(of: dimensions, with: resized).utf8),
+        modelBytes: modelBytes,
+        contextLength: contextLength,
+        options: options,
+        draftBytes: draftBytes,
+        draftMetadata: Data(draft.replacingOccurrences(of: dimensions, with: resized).utf8))
+    }
+    let explicit = ChatLoadOptions(languageOnly: true, draftModel: "/draft", speculation: .dflash2)
+    let implicit = ChatLoadOptions(languageOnly: true, speculation: .dflash2)
+    let ornithWidth = 3_072
+    let incompatibleWidth = 16
+    expect(try estimate(width: ornithWidth, options: explicit).draftCacheBytes) > 0
+    expect(try estimate(width: incompatibleWidth, options: explicit)).to(throwError())
+    expect(try estimate(width: ornithWidth, options: implicit)).to(throwError())
+  }
+
   func testReducedMoEDFlash2RequiresAnExplicitNativeTextDraft() throws {
     let target = ReducedDFlashFixture.target.replacingOccurrences(
       of: #""model_type":"qwen3_8_text""#,
