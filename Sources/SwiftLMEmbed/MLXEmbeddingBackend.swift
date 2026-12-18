@@ -314,6 +314,9 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     traceEmbed(TracePhase.Embedding.requestPostForward.rawValue, context: trace)
     // EmbeddingGemma2 already masks, pools, projects and normalizes its output.
     if model is EmbeddingGemma2 { return pooling(output, mask: mask) }
+    if model is Qwen2CodeEmbedding {
+      return Pooling(strategy: .last)(output, mask: mask).asType(.float32).l2Normalized()
+    }
     return pooling(output, mask: mask, normalize: true, applyLayerNorm: true)
   }
 
@@ -327,14 +330,26 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     BackendTrace.debug(phase: phase, context: context, snapshot: .current(), extras: extras)
   }
 
-  /// Tokenize and reject any input past the model's position limit. The pinned
-  /// MLXEmbedders models truncate over-length inputs internally, so without this
-  /// the response would embed a shortened input while reporting the full token
-  /// count. A model with no fixed limit (RoPE) returns nil and embeds any length.
+  /// Copy the pooled rows in batch order.
+  private static func extractRows(_ result: MLXArray) -> [[Float]] {
+    (0..<result.shape[0]).map { result[$0].asArray(Float.self) }
+  }
+}
+
+// MARK: - MLXEmbeddingBackend
+
+extension MLXEmbeddingBackend {
+  /// Reject over-length input before the model truncates it and returns an incorrect token count.
   private static func encodeAndValidate(
     _ inputs: [String], context: EmbedderModelContext
   ) throws -> [[Int]] {
     let encoded = inputs.map { context.tokenizer.encode(text: $0, addSpecialTokens: true) }
+    if let model = context.model as? Qwen2CodeEmbedding {
+      for tokens in encoded {
+        guard !tokens.isEmpty, tokens.allSatisfy({ (0..<model.vocabularySize).contains($0) })
+        else { throw EmbeddingMediaError.invalidItem }
+      }
+    }
     if let limit = context.model.maxPositionEmbeddings,
       let offending = firstOverLength(encoded, limit: limit)
     {
@@ -355,17 +370,6 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
     return nil
   }
 
-  /// Copy each pooled row out of the MLX result into a plain Float array. Split
-  /// out so `embed` stays within the body-length limit.
-  private static func extractRows(_ result: MLXArray) -> [[Float]] {
-    let batchCount = result.shape[0]
-    var rows: [[Float]] = []
-    rows.reserveCapacity(batchCount)
-    for i in 0..<batchCount {
-      rows.append(result[i].asArray(Float.self))
-    }
-    return rows
-  }
 }
 
 // MARK: - LFM2Input
