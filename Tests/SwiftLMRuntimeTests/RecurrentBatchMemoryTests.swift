@@ -14,8 +14,8 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class RecurrentBatchMemoryTests: XCTestCase {
-  func testQwen35ParallelRecurrentBatchReservesPackingWorkspace() throws {
-    for family in ["qwen3_5", "qwen3_5_moe"] {
+  func testQwenParallelRecurrentBatchReservesPackingWorkspace() throws {
+    for family in ["qwen3_5", "qwen3_5_moe", "qwen3_next"] {
       let metadata = Data(
         """
         {"model_type":"\(family)","hidden_size":16,"vocab_size":32,"intermediate_size":32,
@@ -39,6 +39,11 @@ final class RecurrentBatchMemoryTests: XCTestCase {
       }
       let serial = try estimate(1, state: .fp32)
       let batched = try estimate(2, state: .fp32)
+      // One full attention layer and three gated delta layers.
+      let attentionBytes: Int64 = 512 * 2 * 8 * 2
+      let convolutionBytes: Int64 = (2 * 8 + 2 * 8) * (3 - 1) * 2
+      let deltaBytes: Int64 = 2 * 8 * 8 * 4
+      expect(serial.cacheBytes) == attentionBytes + 3 * (convolutionBytes + deltaBytes)
       // Each row keeps its resident cache. The model also needs both temporary copies
       // while packing attention and updating the recurrent layer.
       let packing = 2 * 2 * serial.cacheBytes
@@ -50,6 +55,7 @@ final class RecurrentBatchMemoryTests: XCTestCase {
       let parallelBF16 = try estimate(2, state: .bf16)
       let packingBF16 = 2 * 2 * serialBF16.cacheBytes
       expect(serialBF16.cacheBytes) < serial.cacheBytes
+      expect(serialBF16.cacheBytes) == attentionBytes + 3 * (convolutionBytes + deltaBytes / 2)
       expect(parallelBF16.cacheBytes) == 2 * serialBF16.cacheBytes
       expect(parallelBF16.prefillBytes) == 2 * serialBF16.prefillBytes + packingBF16
       expect(parallelBF16.decodeBytes) == 2 * serialBF16.decodeBytes + packingBF16

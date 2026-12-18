@@ -269,7 +269,7 @@ extension ChatMemoryEstimate {
       let affineCache = layout.kvFormat == nil && Limits.affineBits.contains(bits)
       let vectorRows: Int64 = 8
       let dense = modelType == "qwen2" || modelType == "qwen3"
-      if isQwen35 || isFlashNext || (dense && layout.kvFormat != nil), gguf == nil,
+      if usesQwenGatedDelta || isFlashNext || (dense && layout.kvFormat != nil), gguf == nil,
         layout.attention > 0, chunk > vectorRows, !affineCache
       {
         let scores = try unfusedAttention(
@@ -301,7 +301,7 @@ extension ChatMemoryEstimate {
       // Only Qwen4 DFlash2 saves the draft features with the target state.
       var costs = try Costs(
         cache: cache, prefill: prefill, decode: sum(decode, replay), capture: capture)
-      if isQwen4 || isQwen35 || layout.kvFormat != nil {
+      if isQwen4 || usesQwenGatedDelta || layout.kvFormat != nil {
         let line = try sum(
           product(layout.attention, sum(pair, layout.index)), isQwen4 ? featureRow : 0)
         costs.snapshots = try SnapshotCosts(tokens: tokens, row: line, recurrent: layout.fixed)
@@ -338,14 +338,17 @@ extension ChatMemoryEstimate {
     func cacheLayout(bytes: Int64, stateFormat: ChatLoadOptions.StateFormat? = nil) throws -> Layout
     {
       let plain = Layout(attention: numHiddenLayers, index: 0, fixed: 0)
-      guard isQwen35 || hasIndexer else { return plain }
+      guard usesQwenGatedDelta || hasIndexer else { return plain }
       let recurrent = try recurrentLayers()
-      if isQwen35, recurrent == 0 { return plain }
+      if usesQwenGatedDelta, recurrent == 0 { return plain }
       guard let linearNumKeyHeads, let linearNumValueHeads, let linearKeyHeadDim,
         let linearValueHeadDim, let linearConvKernelDim
       else {
         if isQwen35 {
           throw EstimationError.unsupported("Incomplete Qwen3.5 recurrent dimensions.")
+        }
+        if isQwen3Next {
+          throw EstimationError.unsupported("Incomplete Qwen3-Next recurrent dimensions.")
         }
         throw EstimationError.invalid("Incomplete Qwen4 recurrent dimensions.")
       }
@@ -366,7 +369,7 @@ extension ChatMemoryEstimate {
       let cast = try stateFormat == .bf16 && recurrent > 0 ? product(state, Limits.pair) : 0
       // The QKV, Z, B and A projections have different widths from full attention.
       let width = try sum(channels, values, product(Limits.pair, linearNumValueHeads))
-      if isQwen35 {
+      if usesQwenGatedDelta {
         return Layout(
           attention: numHiddenLayers - recurrent,
           index: 0,
@@ -396,26 +399,6 @@ extension ChatMemoryEstimate {
       return try product(Int64(pleLayerIds.count), sum(history, ids))
     }
 
-    // Use the largest working set among layer projections, attention, and vocabulary output.
-    private func feedForwardWidth() throws -> Int64 {
-      guard isFlashNext || (isQwen35 && (modelType.contains("_moe") || (numExperts ?? 0) > 0))
-      else {
-        return intermediateSize ?? 0
-      }
-      guard let numExperts, let numExpertsPerTok, let moeIntermediateSize,
-        let sharedExpertIntermediateSize
-      else {
-        throw EstimationError.unsupported("Incomplete Qwen expert dimensions.")
-      }
-      guard numExpertsPerTok > 0, numExpertsPerTok <= numExperts, moeIntermediateSize > 0,
-        sharedExpertIntermediateSize > 0
-      else {
-        throw EstimationError.invalid("Invalid Qwen expert dimensions.")
-      }
-      return try max(
-        numExperts, sharedExpertIntermediateSize, product(numExpertsPerTok, moeIntermediateSize))
-    }
-
     private func packedWorkspace(
       length: Int64, history: Int64, bytes: Int64, bits: Int, format: ChatLoadOptions.KVFormat?
     ) throws -> Int64 {
@@ -440,7 +423,8 @@ extension ChatMemoryEstimate {
       // Metal retains input buffers until each command finishes. Budget one set
       // of layer casts per forward pass, including overlap with the output projection.
       let live = try sum(gguf?.layerCasts ?? 0, product(length, hiddenSize, hcCount ?? 1, bytes))
-      let queryHeads = try product(numAttentionHeads, hasIndexer || isQwen35 ? Limits.pair : 1)
+      let queryGroups = hasIndexer || usesQwenGatedDelta ? Limits.pair : 1
+      let queryHeads = try product(numAttentionHeads, queryGroups)
       let fullWidth = try product(sum(queryHeads, product(Limits.pair, heads)), dimension)
       let width = max(layout.linearWidth, layout.attention > 0 ? fullWidth : 0)
       let temporary = try packedWorkspace(

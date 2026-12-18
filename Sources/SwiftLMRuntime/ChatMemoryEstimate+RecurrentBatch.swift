@@ -15,7 +15,7 @@ extension ChatMemoryEstimate {
   static func reserveRecurrentBatch(
     _ costs: inout Costs, model: Model, tokens: Int64, vision: Bool, options: ChatLoadOptions?
   ) throws {
-    guard model.isQwen35, tokens > 0, !vision, let options,
+    guard model.usesQwenGatedDelta, tokens > 0, !vision, let options,
       (options.parallel ?? 1) > 1 || (options.kvFormat == .bf16 && options.preemption),
       options.speculation == nil, options.draftModel == nil,
       !options.streamExperts, !options.turboKV, options.kvBits == nil,

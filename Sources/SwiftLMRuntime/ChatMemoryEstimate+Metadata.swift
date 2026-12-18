@@ -41,6 +41,8 @@ extension ChatMemoryEstimate.Model {
   var isFlashNext: Bool { modelType == "qwen4_exp_text" }
   var hasIndexer: Bool { isQwen4 || isFlashNext }
   var isQwen35: Bool { Self.qwen35.contains(modelType) }
+  var isQwen3Next: Bool { modelType == "qwen3_next" }
+  var usesQwenGatedDelta: Bool { isQwen35 || isQwen3Next }
   var unknownPrecision: Bool { dtype == nil && torchDtype == nil }
 
   var heads: Int64 { numKeyValueHeads ?? numAttentionHeads }
@@ -78,7 +80,8 @@ extension ChatMemoryEstimate.Model {
         throw EstimationError.invalid("Disable cache compression for Qwen4 indexer history.")
       }
       isQwen35Root = qwen35.contains(root.modelType)
-      let supported = ["llama", "qwen2", "qwen3", "qwen4_moe", "qwen4_moe_text"] + qwen35
+      let supported =
+        ["llama", "qwen2", "qwen3", "qwen3_next", "qwen4_moe", "qwen4_moe_text"] + qwen35
       try validateFamily(root.modelType, options: options)
       let flashNext = root.modelType == "qwen4_exp"
       guard flashNext || supported.contains(root.modelType) else {
@@ -89,8 +92,10 @@ extension ChatMemoryEstimate.Model {
         throw EstimationError.unsupported("Expected a DFlash2DraftModel draft checkpoint.")
       }
       let model = try envelope.textConfig ?? decoder.decode(Self.self, from: data)
+      let next = root.modelType == "qwen3_next"
       guard flashNext == model.isFlashNext, flashNext || supported.contains(model.modelType),
-        !dflash || (!model.isQwen35 && !flashNext)
+        next == model.isQwen3Next, !next || envelope.textConfig == nil,
+        !dflash || (!model.usesQwenGatedDelta && !flashNext)
       else {
         throw EstimationError.unsupported(model.modelType)
       }
@@ -163,6 +168,13 @@ extension ChatMemoryEstimate.Model {
   }
 
   func recurrentLayers() throws -> Int64 {
+    if isQwen3Next {
+      let interval = fullAttentionInterval ?? Limits.fullAttentionInterval
+      guard interval > 0, interval <= numHiddenLayers else {
+        throw EstimationError.invalid("Use a Qwen3-Next attention interval within its layer count.")
+      }
+      return numHiddenLayers - numHiddenLayers / interval
+    }
     if let layerTypes {
       let allowed =
         ["linear_attention", "full_attention"] + (isQwen4 ? ["indexed_attention"] : [])
@@ -177,6 +189,29 @@ extension ChatMemoryEstimate.Model {
         "Supply layer_types or a positive Qwen3.5 attention interval.")
     }
     return numHiddenLayers - numHiddenLayers / interval
+  }
+
+  func feedForwardWidth() throws -> Int64 {
+    let hybridExperts =
+      usesQwenGatedDelta && (modelType.contains("_moe") || (numExperts ?? 0) > 0)
+    guard isFlashNext || hybridExperts else {
+      return intermediateSize ?? 0
+    }
+    guard let numExperts, let numExpertsPerTok, let moeIntermediateSize,
+      let sharedExpertIntermediateSize
+    else {
+      throw EstimationError.unsupported("Incomplete Qwen expert dimensions.")
+    }
+    guard numExpertsPerTok > 0, numExpertsPerTok <= numExperts, moeIntermediateSize > 0,
+      sharedExpertIntermediateSize > 0
+    else {
+      throw EstimationError.invalid("Invalid Qwen expert dimensions.")
+    }
+    let selected = try ChatMemoryEstimate.product(numExpertsPerTok, moeIntermediateSize)
+    if isQwen3Next {
+      return try ChatMemoryEstimate.sum(numExperts, sharedExpertIntermediateSize, selected)
+    }
+    return max(numExperts, sharedExpertIntermediateSize, selected)
   }
 
   func cacheBits(
@@ -244,8 +279,9 @@ extension ChatMemoryEstimate.Model {
   private static func validateFamily(_ family: String, options: ChatLoadOptions?) throws {
     guard let options else { return }
     let indexed = ["qwen4_moe", "qwen4_moe_text"].contains(family)
+    let next = family == "qwen3_next"
     if options.kvFormat != nil, !indexed, !qwen35.contains(family),
-      !["qwen2", "qwen3"].contains(family)
+      !["qwen2", "qwen3"].contains(family), !(next && options.kvFormat == .bf16)
     {
       throw EstimationError.invalid("Select a supported Qwen text model for kv_format.")
     }
@@ -253,7 +289,7 @@ extension ChatMemoryEstimate.Model {
       throw EstimationError.invalid("NVFP4 requires Qwen4 MoE attention.")
     }
     if options.recurrentSnapshot == .int8 || options.stateFormat == .bf16,
-      !indexed, !qwen35.contains(family)
+      !indexed, !qwen35.contains(family), !(next && options.recurrentSnapshot != .int8)
     {
       throw EstimationError.invalid("Select a supported Qwen model with recurrent state.")
     }
@@ -310,6 +346,9 @@ extension ChatMemoryEstimate.Model {
   private func validate() throws {
     if isQwen35, numKeyValueHeads == nil {
       throw EstimationError.unsupported("Missing Qwen3.5 KV head count.")
+    }
+    if isQwen3Next, numKeyValueHeads == nil {
+      throw EstimationError.invalid("Specify the Qwen3-Next key-value head count.")
     }
     guard numAttentionHeads > 0, heads > 0 else {
       throw EstimationError.invalid("Attention and KV head counts must be positive.")
