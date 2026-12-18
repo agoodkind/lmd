@@ -399,7 +399,7 @@ extension ChatMemoryEstimate {
       return try product(Int64(pleLayerIds.count), sum(history, ids))
     }
 
-    private func packedWorkspace(
+    func packedWorkspace(
       length: Int64, history: Int64, bytes: Int64, bits: Int, format: ChatLoadOptions.KVFormat?
     ) throws -> Int64 {
       if format == .bf16 || format == .int8 {

@@ -1,0 +1,194 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index d47d2ba..d8bee2d 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1965,3 +1965,3 @@ struct MLXServer: AsyncParsableCommand {
+         // ── Capture CLI defaults into a shared config ──
+-        let config = await serverConfig(
++        var startupConfig = await serverConfig(
+             loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
+@@ -1970,2 +1970,5 @@ struct MLXServer: AsyncParsableCommand {
+             indexedTextLimit: indexedTextLimit)
++        try await configureNativeMTPDisk(
++            target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
++        let config = startupConfig
+
+@@ -2019,16 +2022,6 @@ struct MLXServer: AsyncParsableCommand {
+         if bf16KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
+             throw ValidationError("Use local Qwen2 text checkpoints and one slot for paired BF16 disk snapshots.")
+         }
+-        if promptCacheDiskMB > 0, let mtpDrafter, gguf == nil, mtpAssistantModel == nil,
+-           let modelType = architecture.modelType, ["qwen3_5", "qwen3_5_text"].contains(modelType),
+-           parallelSlots == 1, !preemption, !loadedAsVision, !isAudio, !turboKV, !streamExperts,
+-           ctxSize == nil, attentionFormat == nil, kvBits == nil, coreMLPrefillPath == nil,
+-           specPrefillDraft == nil, loadedAdapter == nil, gpuLayers == nil,
+-           recurrentSnapshot == .exact, stateFormat == .fp32,
+-           await mtpDrafter.perform({ ($0.model as? Qwen35MTPDraftModel)?.configuration.mtpNumHiddenLayers == 1 }),
+-           try await container.perform({ try NativeMTPPrompt.supports($0.model) }) {
+-            cacheExecution.nativeMTP = config.numMtpTokens
+-        }
+         if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
+            cacheExecution.nativeMTP != nil
+                || (!mtp && (cacheableDraft || cacheExecution.standardDraft != nil || (draftModel == nil && !dflash))) {
+@@ -2038,3 +2031,4 @@ struct MLXServer: AsyncParsableCommand {
+             }
+-            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
++            let snapshotContext = config.nativeMTPSnapshots ? config.ctxSize : ctxSize
++            disk = try PromptCacheDisk(model: modelURL, contextSize: snapshotContext,
+                                        budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
+@@ -2789,3 +2783,3 @@ struct ServerConfig: Sendable {
+     let maxTokens: Int
+-    let ctxSize: Int?
++    var ctxSize: Int?
+     let temp: Float
+@@ -2824,2 +2818,3 @@ struct ServerConfig: Sendable {
+     var mtpDrafter: MTPDrafterContainer? = nil
++    var nativeMTPSnapshots = false
+     var streamExperts: Bool = false
+@@ -2838,3 +2833,3 @@ struct ServerConfig: Sendable {
+     var rotatingCapacity: Int? {
+-        if fullVisionContext || flint { return nil }
++        if fullVisionContext || flint || nativeMTPSnapshots { return nil }
+         return indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
+diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
+index a8434f4..afbbd3b 100644
+--- a/Sources/SwiftLM/NativeMTPPrompt.swift
++++ b/Sources/SwiftLM/NativeMTPPrompt.swift
+@@ -41,9 +41,12 @@ enum NativeMTPPrompt {
+         }
+     }
+
+-    static func supports(_ target: any LanguageModel) throws -> Bool {
+-        guard let target = nativeTarget(target) else { return false }
+-        return try PromptCache.supportsReply(target.newCache(parameters: nil))
++    static func contextLimit(_ target: any LanguageModel) throws -> Int? {
++        guard let target = nativeTarget(target),
++              target.configuration.maxPositionEmbeddings > 0,
++              try PromptCache.supportsReply(target.newCache(parameters: nil))
++        else { return nil }
++        return target.configuration.maxPositionEmbeddings
+     }
+
+     private static func nativeTarget(_ model: any LanguageModel) -> Qwen35TextModel? {
+@@ -122,3 +125,37 @@ enum NativeMTPPrompt {
+         return iterator
+     }
+ }
++
++extension MLXServer {
++    func configureNativeMTPDisk(
++        target: ModelContainer, modelType: String?, config: inout ServerConfig,
++        execution: inout PromptCacheDisk.Execution
++    ) async throws {
++        guard mtp, promptCacheDiskMB > 0 else { return }
++        let incompatible = ValidationError(
++            "Use a local full-attention Qwen3.5 text checkpoint with one embedded MTP layer, "
++                + "one native slot and exact disk snapshots.")
++        guard let drafter = config.mtpDrafter, let modelType,
++              ["qwen3_5", "qwen3_5_text"].contains(modelType), mtpAssistantModel == nil,
++              !dflash, draftModel == nil,
++              parallel == 1, !preemption, !config.isVision, !audio, !turboKV, !streamExperts,
++              attentionFormat == nil, kvBits == nil, coreMLPrefillPath == nil, specPrefillDraft == nil,
++              execution.adapterDigest == nil, gpuLayers == nil, activeKVDiskMB == nil,
++              recurrentSnapshot == .exact, stateFormat == .fp32
++        else { throw incompatible }
++        let loaded = await target.configuration
++        guard case .directory(let directory) = loaded.id, directory.isFileURL,
++              directory.pathExtension.lowercased() != "gguf", loaded.tokenizerSource == nil,
++              await drafter.perform({ ($0.model as? Qwen35MTPDraftModel)?.configuration.mtpNumHiddenLayers == 1 }),
++              let modelLimit = try await target.perform({ try NativeMTPPrompt.contextLimit($0.model) })
++        else { throw incompatible }
++        let capacity = config.ctxSize ?? modelLimit
++        let prefix = min(config.prefillSize, NativeMTPPromptState.maximumPrefix)
++        guard prefix > 1, capacity > prefix + 1, capacity <= modelLimit else {
++            throw ValidationError("Set the context to fit the native MTP prefix and reply within the model limit.")
++        }
++        config.ctxSize = capacity
++        config.nativeMTPSnapshots = true
++        execution.nativeMTP = config.numMtpTokens
++    }
++}
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+index bc60461..f2a8ca0 100644
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -195,6 +195,12 @@ final class NativeMTPTests: XCTestCase {
+         _ = try await verifyEmbeddedMTPRestart(target: directory, body: restartBody())
+     }
+
++    func testEmbeddedMTPDiskRestartHonorsTheLogicalContextLimit() async throws {
++        let directory = try checkpoint(includeHead: true)
++        _ = try await verifyEmbeddedMTPRestart(
++            target: directory, body: restartBody(), capacity: 24, expectedTokens: 4)
++    }
++
+     func testExportNativeMTPRestartBrokerFixture() async throws {
+         let environment = ProcessInfo.processInfo.environment
+         guard let path = environment["LMD_NATIVE_MTP_RESTART_FIXTURE_DIR"]
+@@ -253,44 +259,50 @@ final class NativeMTPTests: XCTestCase {
+         }
+     }
+
+-    private func verifyEmbeddedMTPRestart(target directory: URL, body: Data) async throws -> Reply {
++    private func verifyEmbeddedMTPRestart(
++        target directory: URL, body: Data, capacity: Int = 128, expectedTokens: Int = 8
++    ) async throws -> Reply {
+         let root = try folder()
+         let server = try MLXServer.parse([
+             "--model", directory.path, "--no-vision", "--mtp", "--parallel", "1",
+             "--prefill-size", String(Self.restartPrefix), "--prompt-cache-disk-mb", String(Self.restartQuota),
++            "--ctx-size", String(capacity), "--generation-prompt-limit", String(capacity),
+         ])
+
+-        func cache(_ name: String) throws -> PromptCache {
+-            PromptCache(disk: try PromptCacheDisk(
+-                model: directory, contextSize: nil, budget: Int64(Self.restartQuota) * 1_048_576,
+-                execution: .init(nativeMTP: 1), root: root.appendingPathComponent(name)))
+-        }
+-        func complete(_ store: PromptCache) async throws -> Reply {
++        func complete(_ name: String) async throws -> (Reply, PromptCache) {
+             let target = try await LLMModelFactory.shared.loadContainer(
+                 from: directory, using: TransformersTokenizerLoader())
+             let head = try await server.loadMTPDrafter(
+                 target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
+             XCTAssertNotNil(head)
+-            let config = await server.serverConfig(loadedAsVision: false, mtpDrafter: head)
+-            return try await reply(to: body, target: target, config: config, promptCache: store)
++            var config = await server.serverConfig(loadedAsVision: false, mtpDrafter: head)
++            var execution = PromptCacheDisk.Execution()
++            try await server.configureNativeMTPDisk(
++                target: target, modelType: "qwen3_5", config: &config, execution: &execution)
++            XCTAssertEqual(config.ctxSize, capacity)
++            XCTAssertNil(config.rotatingCapacity)
++            XCTAssertEqual(execution.nativeMTP, 1)
++            let store = PromptCache(disk: try PromptCacheDisk(
++                model: directory, contextSize: config.ctxSize, budget: Int64(Self.restartQuota) * 1_048_576,
++                execution: execution, root: root.appendingPathComponent(name)))
++            let result = try await reply(to: body, target: target, config: config, promptCache: store)
++            return (result, store)
+         }
+
+         do {
+-            let first = try cache("restart")
+-            let response = try await complete(first)
++            let (response, first) = try await complete("restart")
+             XCTAssertEqual(response.usage?.prompt_tokens_details.cached_tokens, 0)
+             let report = try await first.report()
+             XCTAssertEqual(report.diskEntries, 1)
+         }
+-        let cold = try await complete(cache("reference"))
+-        let restarted = try cache("restart")
+-        let resumed = try await complete(restarted)
++        let (cold, _) = try await complete("reference")
++        let (resumed, restarted) = try await complete("restart")
+         XCTAssertEqual(cold.usage?.prompt_tokens_details.cached_tokens, 0)
+         XCTAssertEqual(resumed.usage?.prompt_tokens_details.cached_tokens, Self.restartPrefix)
+         XCTAssertEqual(resumed.usage?.prompt_tokens_details.state_source, "disk")
+         XCTAssertEqual(resumed.choices.first?.message.content, cold.choices.first?.message.content)
+-        XCTAssertEqual(resumed.choices.first?.message.content, "AAAAAAAA")
+-        XCTAssertEqual(resumed.timings.predicted_n, 8)
++        XCTAssertEqual(resumed.choices.first?.message.content, String(repeating: "A", count: expectedTokens))
++        XCTAssertEqual(resumed.timings.predicted_n, expectedTokens)
+         XCTAssertGreaterThan(try XCTUnwrap(resumed.timings.draft_n), 0)
+         XCTAssertEqual(resumed.timings.draft_n, cold.timings.draft_n)
+         XCTAssertEqual(resumed.timings.draft_n_accepted, cold.timings.draft_n_accepted)

@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "635a4e753fa686aec1ce4c9e183aae79e1ff3d87",
+        "expected_tree": "649123cdb280a5b5262f14a2dab6291b86531640",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "b57d45909c6b76143385e6f340d2e5c7c5ef8c45",
+      "expected_tree": "1b43df1c89cc35a94572ec5741ba784ce13c0aab",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -715,6 +715,16 @@
           "path": "mlx-swift-lm/0128-qwen3-next-bf16-attention-cache.patch",
           "sha256": "0ad77a2d65803c708cbc3d8e1502316f8d241afda2898480a45599b697e95844",
           "expected_tree": "b57d45909c6b76143385e6f340d2e5c7c5ef8c45"
+        },
+        {
+          "path": "mlx-swift-lm/0129-native-mtp-prompt-continuation.patch",
+          "sha256": "0d8eae6929644f2052bf47aa1534f0ab6efbaca3c0007fa8c1cb6da821c49e2d",
+          "expected_tree": "e2cf2fb4484d9903b5dedcfcd2b638d2dd56c759"
+        },
+        {
+          "path": "mlx-swift-lm/0130-record-loaded-gguf-projector.patch",
+          "sha256": "dbab505f97560faa5910b9b32b2cade0fd82921bd8373b1c449ca4ada3969d5f",
+          "expected_tree": "1b43df1c89cc35a94572ec5741ba784ce13c0aab"
         }
       ],
       "profiles": []
@@ -729,12 +739,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "ca8aa505e7ce7ba17619cac7fbf84e2bb55f2c51",
+        "expected_tree": "16bce8ccee9a454205534ed8a4b6ea165772444f",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "d476414b1c3028822f8147c2d53a3381ea43e42e",
+      "expected_tree": "24d042117f24d91f4ebaa3473633caf1d3f6d407",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1295,6 +1305,46 @@
           "path": "SwiftLM/0112-qwen3-next-bf16-batch-fixture.patch",
           "sha256": "493ee01f2f666b7642ffde745d9d3f476e6f66c5f217dfb401bf16a875a7b10b",
           "expected_tree": "d476414b1c3028822f8147c2d53a3381ea43e42e"
+        },
+        {
+          "path": "SwiftLM/0113-standard-draft-prefix-restart.patch",
+          "sha256": "20d4707a1e9f709d8fa65dc1efa53ca3f1538821580f01ce6551b9f78076eac5",
+          "expected_tree": "fd2adf6c2bb95742f5a2fcefc5734a6ced568e0b"
+        },
+        {
+          "path": "SwiftLM/0114-test-compressed-dflash-restart.patch",
+          "sha256": "52c86233b7c0607bec389e61cdaa61056629777aa36db1b73b13b0483bd29071",
+          "expected_tree": "cf4a1567b0805087636843f663bad2fa290607cb"
+        },
+        {
+          "path": "SwiftLM/0115-dflash-int8-recurrent-continuation.patch",
+          "sha256": "4020f3f1bd7dce479d6638e16169e1b278e35f5ba221bca66416ff15a9967895",
+          "expected_tree": "443dcc0c07862696b87421c35e838208003663a5"
+        },
+        {
+          "path": "SwiftLM/0116-native-mtp-prompt-restart.patch",
+          "sha256": "ffb2a427b7269ef44e814364d5cb8e086b965274bfbe6a302b232a87e0065050",
+          "expected_tree": "e4a43629dfab802813930bd0d30e90127cd71ba6"
+        },
+        {
+          "path": "SwiftLM/0117-test-native-mtp-broker-restart-fixture.patch",
+          "sha256": "9e27352a0a23586c23b96e0ae490085ef1a878fbd3ac832c4ed31c0af0386aae",
+          "expected_tree": "7ec3178fec687a66226de8d04832f6c2547127f5"
+        },
+        {
+          "path": "SwiftLM/0118-bf16-paired-draft-restart.patch",
+          "sha256": "fe60fe10a8a1725f182c09174a92bac30ee0abbdfc567272505ac30f2a45e014",
+          "expected_tree": "d3a85887b5b33911f188f8b2ba207dfed1daa6d9"
+        },
+        {
+          "path": "SwiftLM/0119-native-mtp-capped-restart.patch",
+          "sha256": "9d49ea86d43c1085d331407fc42765a81c23d3fafcfa26c42099416a38ebbe8d",
+          "expected_tree": "161def46a9d9dde2d55411f0a7489848514602cf"
+        },
+        {
+          "path": "SwiftLM/0120-include-gguf-projectors-in-prompt-cache-identity.patch",
+          "sha256": "b7fa444f15d6f378360345b93f12ca762f20179facb845ada697598212ed02d7",
+          "expected_tree": "24d042117f24d91f4ebaa3473633caf1d3f6d407"
         }
       ],
       "profiles": []

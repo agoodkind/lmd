@@ -14,6 +14,22 @@ import SwiftLMRuntime
 private let log = AppLogger.logger(category: "CacheLoadOptions")
 
 extension ModelLoadRequest {
+  func validatePromptCacheQuota(
+    _ options: ChatLoadOptions, for target: ModelDescriptor, maximumMiB: Int
+  ) throws {
+    guard let quota = options.promptCacheDiskMB else { return }
+    guard (0...maximumMiB).contains(quota) else {
+      throw BrokerError(kind: .invalidRequest, message: "prompt_cache_disk_mb is out of range")
+    }
+    guard quota > 0 else { return }
+    if options.speculation == .mtp {
+      try validateNativeMTPSnapshots(options, for: target)
+    } else if options.speculation == .dflash {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Disable disk caching for this speculation mode.")
+    }
+  }
+
   func visionOptions(for target: ModelDescriptor) throws -> ChatLoadOptions? {
     guard var chat else { return nil }
     try chat.resolveMTPVision(for: target, hasSafetensors: ModelCatalog.hasSafetensors)
@@ -94,6 +110,11 @@ extension ModelLoadRequest {
     options: ChatLoadOptions,
     ggufConfiguration: ((ModelDescriptor) throws -> Data)?
   ) throws {
+    if (options.promptCacheDiskMB ?? 0) > 0, options.prefillBackend != .specPrefill,
+      options.speculation == nil || options.speculation == .standard
+    {
+      try validateStandardDraftSnapshots(draft, for: target, options: options)
+    }
     if options.usesDFlash, !ModelCatalog.hasDFlashWeights(in: draft.path) {
       throw BrokerError(
         kind: .invalidRequest,
@@ -111,6 +132,82 @@ extension ModelLoadRequest {
       throw BrokerError(
         kind: .invalidRequest, message: "Check the GGUF target and DFlash2 mask. \(error)")
     }
+  }
+
+  private func validateStandardDraftSnapshots(
+    _ draft: ModelDescriptor, for target: ModelDescriptor, options: ChatLoadOptions
+  ) throws {
+    let unsupported = BrokerError(
+      kind: .invalidRequest,
+      message: "Use two local Qwen2 text checkpoints and one native slot for draft snapshots.")
+    guard contextLength == nil, (options.parallel ?? 1) == 1, !options.preemption,
+      !options.turboKV, !options.streamExperts, options.kvBits == nil,
+      options.kvFormat == nil || options.usesPairedBF16DraftSnapshots,
+      options.cluster == nil, options.adapter == nil, options.activeKVDiskMB == nil,
+      (options.prefillBackend ?? .mlx) == .mlx, (options.stateFormat ?? .fp32) == .fp32,
+      (options.recurrentSnapshot ?? .exact) == .exact
+    else { throw unsupported }
+    do {
+      guard try Self.isNativeQwen2Text(target), try Self.isNativeQwen2Text(draft) else {
+        throw unsupported
+      }
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      log.debug(
+        "draft.snapshot_model_invalid error=\(error.localizedDescription, privacy: .public)")
+      throw unsupported
+    }
+  }
+
+  private static func isNativeQwen2Text(_ model: ModelDescriptor) throws -> Bool {
+    guard !model.capabilities.vision, !model.capabilities.video, !model.capabilities.audio,
+      !model.path.lowercased().hasSuffix(".gguf")
+    else { return false }
+    let url = URL(fileURLWithPath: model.path, isDirectory: true)
+      .appending(component: "config.json")
+    struct Declaration: Decodable {
+      private enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
+        case textConfig = "text_config"
+      }
+
+      let isNativeQwen2Text: Bool
+
+      init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let family = try fields.decode(String.self, forKey: .modelType)
+        isNativeQwen2Text = family == "qwen2" && !fields.contains(.textConfig)
+      }
+    }
+    let data = try Data(contentsOf: url)
+    return try JSONDecoder().decode(Declaration.self, from: data).isNativeQwen2Text
+  }
+
+  func validateNativeMTPSnapshots(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    let unsupported = BrokerError(
+      kind: .invalidRequest,
+      message: "Use disk MTP snapshots with one uncapped MLX text slot and a local full-attention "
+        + "Qwen3.5 checkpoint with one embedded prediction layer.")
+    guard options.draftModel == nil, (options.parallel ?? 1) == 1, !options.preemption,
+      !options.usesVisionMTP, !target.capabilities.audio, !options.turboKV, !options.streamExperts,
+      contextLength == nil, options.kvFormat == nil, options.kvBits == nil,
+      (options.prefillBackend ?? .mlx) == .mlx, options.adapter == nil,
+      options.adapterDigest == nil,
+      options.cluster == nil, options.activeKVDiskMB == nil, options.prefillSize != 1,
+      (options.stateFormat ?? .fp32) == .fp32, (options.recurrentSnapshot ?? .exact) == .exact
+    else { throw unsupported }
+
+    let eligible: Bool
+    do {
+      eligible = try ChatMemoryEstimate.supportsNativeMTPSnapshots(for: target)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      log.debug("mtp.snapshot_model_invalid error=\(error.localizedDescription, privacy: .public)")
+      throw unsupported
+    }
+    guard eligible else { throw unsupported }
   }
 
   func validateCache(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
@@ -173,16 +270,17 @@ extension ModelLoadRequest {
       }
     }
     if options.kvFormat != nil {
+      let pairedBF16 = options.usesPairedBF16DraftSnapshots
       guard options.kvBits == nil, !options.turboKV, !options.preemption,
-        options.speculation == nil || options.speculation == .dflash2,
-        options.draftModel == nil || options.speculation == .dflash2,
+        options.speculation == nil || options.speculation == .dflash2 || pairedBF16,
+        options.draftModel == nil || options.speculation == .dflash2 || pairedBF16,
         options.prefillBackend == nil || options.prefillBackend == .mlx,
         !target.capabilities.vision || options.languageOnly || options.streamExperts
           || options.speculation == .dflash2
       else {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "Select one attention format with MLX text decoding or Qwen4 DFlash2.")
+          message: "Use MLX text, Qwen4 DFlash2, or paired Qwen2 BF16 snapshots.")
       }
     }
     if options.recurrentSnapshot == .int8 {

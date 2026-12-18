@@ -83,27 +83,6 @@ extension ChatMemoryEstimate {
     return try model.isDenseDFlashTarget || model.moeDraft(data) != nil
   }
 
-  struct DFlashVision {
-    let image: ImageWorkspace
-    let tokens: Int64
-    let step: Int64
-
-    // The caller can retain the pixels during generation. The target keeps one rotary delta.
-    var retained: Int64 {
-      get throws { try sum(image.input, Int64(MemoryLayout<Int32>.stride)) }
-    }
-
-    func prefill(text: Int64, capture: Int64, projecting: Int64) throws -> Int64 {
-      let axes: Int64 = 3
-      let positions = try product(tokens, axes, Int64(MemoryLayout<Int32>.stride))
-      // Joining the chunk features creates one extra buffer before the draft projection.
-      let join = tokens > step ? capture : 0
-      let target = try sum(image.merged, positions, max(text, join))
-      let draft = try sum(capture, max(target, projecting))
-      return try sum(retained, max(image.vision, draft))
-    }
-  }
-
   public static func defaultDFlash2Draft(for target: ModelDescriptor) throws -> String {
     let metadata = try configuration(target)
     let decoder = JSONDecoder()
@@ -163,6 +142,20 @@ extension ChatMemoryEstimate {
       let scoring = options?.prefillBackend == .specPrefill
       let draft = try metadata.map { data in
         try Model.read(data, dflash: second, options: scoring ? options : nil)
+      }
+      if let options, options.usesPairedBF16DraftSnapshots {
+        guard nativeText, target.modelType == "qwen2", let draft, draft.modelType == "qwen2",
+          bytes > 0, tokens > 0
+        else {
+          throw EstimationError.invalid(
+            "Provide two native Qwen2 checkpoints and a BF16 context budget.")
+        }
+        let costs = try draft.pairedBF16Costs(
+          tokens: tokens,
+          step: step,
+          options: options,
+          isDraft: true)
+        return (draft, costs)
       }
       if options?.speculation == .dflash || (second && target.isSerialDFlashTarget) {
         guard var draft, let metadata, bytes > 0, tokens > 0 else {

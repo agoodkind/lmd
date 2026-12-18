@@ -1,0 +1,139 @@
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+index df6d14d..9ebe0cc 100644
+--- a/Sources/SwiftLM/PromptCacheDisk.swift
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -224,6 +224,7 @@ struct PromptCacheDisk: Sendable {
+
+     struct Execution: Sendable {
+         var vision = false
++        var ggufProjectorURL: URL?
+         var streamExperts = false
+         var adapterDigest: String?
+         var coreMLPrefill: URL?
+@@ -273,6 +274,12 @@ struct PromptCacheDisk: Sendable {
+             } else {
+                 files = [path]
+             }
++            if execution.vision {
++                guard let projector = execution.ggufProjectorURL else {
++                    throw StoreError.incompleteModel
++                }
++                files.append(projector)
++            }
+         } else {
+             files = try manager.contentsOfDirectory(at: path, includingPropertiesForKeys: nil)
+                 .filter { ["json", "model", "tiktoken", "jinja", "txt", "safetensors", "bin", "npz"]
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 8f7c9d8..2ef1f34 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -2030,6 +2030,7 @@ struct MLXServer: AsyncParsableCommand {
+                 throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
+             }
+             let snapshotContext = config.nativeMTPSnapshots ? config.ctxSize : ctxSize
++            cacheExecution.ggufProjectorURL = await container.perform { $0.ggufProjectorURL }
+             disk = try PromptCacheDisk(model: modelURL, contextSize: snapshotContext,
+                                        budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
+         } else {
+diff --git a/tests/SwiftLMTests/GGUFFixture.swift b/tests/SwiftLMTests/GGUFFixture.swift
+index 817049a..28db105 100644
+--- a/tests/SwiftLMTests/GGUFFixture.swift
++++ b/tests/SwiftLMTests/GGUFFixture.swift
+@@ -117,6 +117,42 @@ enum GGUFFixture {
+             vocabulary: vocabulary)
+     }
+
++    static func qwen3VLCheckpoint() -> Data {
++        let markers = ["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"]
++        let printable = (Array(33 ... 126) + Array(161 ... 172) + Array(174 ... 323))
++            .compactMap(Unicode.Scalar.init).map(String.init)
++        let vocabulary = ["ab", "</s>"] + printable + markers
++        var shapes = [
++            "token_embd.weight": [vocabulary.count, 16], "output_norm.weight": [16],
++        ]
++        for (name, shape) in [
++            ("attn_norm", [16]), ("ffn_norm", [16]), ("attn_q_norm", [8]), ("attn_k_norm", [8]),
++            ("attn_q", [16, 16]), ("attn_k", [8, 16]), ("attn_v", [8, 16]),
++            ("attn_output", [16, 16]), ("ffn_gate", [32, 16]),
++            ("ffn_up", [32, 16]), ("ffn_down", [16, 32]),
++        ] {
++            shapes["blk.0.\(name).weight"] = shape
++        }
++        let geometry: [String: UInt32] = [
++            "context_length": 512, "embedding_length": 16, "block_count": 1,
++            "attention.head_count": 2, "attention.head_count_kv": 1, "attention.key_length": 8,
++            "attention.value_length": 8, "rope.dimension_count": 8, "feed_forward_length": 32,
++            "n_deepstack_layers": 0,
++        ]
++        var integers = Dictionary(uniqueKeysWithValues: geometry.map { ("qwen3vl.\($0.key)", $0.value) })
++        integers["tokenizer.ggml.eos_token_id"] = 1
++        return encode(
++            integers: integers,
++            strings: [
++                "general.architecture": "qwen3vl", "tokenizer.ggml.model": "gpt2",
++                "tokenizer.ggml.pre": "qwen2", "tokenizer.chat_template": "{{ 'a' }}",
++            ],
++            floats: [
++                "qwen3vl.attention.layer_norm_rms_epsilon": 0.00001, "qwen3vl.rope.freq_base": 10000,
++            ],
++            arrays: ["rope.dimension_sections": [2, 1, 1, 0]], shapes: shapes, vocabulary: vocabulary)
++    }
++
+     static func projector(width: Int = 16) -> Data {
+         var shapes = [
+             "v.patch_embd.weight": [16, 3, 2, 2], "v.patch_embd.weight.1": [16, 3, 2, 2],
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+index 439d40b..44a5373 100644
+--- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -142,6 +142,50 @@ final class PromptCacheDiskTests: XCTestCase {
+         }
+     }
+
++    func testGGUFVisionDiskRestartRejectsRecreatedSelectedProjector() async throws {
++        let directory = try fixture()
++        let model = directory.appendingPathComponent("vision.gguf")
++        let selected = directory.appendingPathComponent("mmproj-lmd-vision.gguf")
++        let fallback = directory.appendingPathComponent("mmproj-vision.gguf")
++        try GGUFFixture.qwen3VLCheckpoint().write(to: model)
++        let weights = GGUFFixture.projector()
++        try weights.write(to: selected)
++        try weights.write(to: fallback)
++        let server = try MLXServer.parse([
++            "--model", model.path, "--vision", "--prompt-cache-disk-mb", "1",
++        ])
++
++        func restart() async throws -> PromptCache {
++            let inspected = try server.ggufCheckpoint(at: model)
++            XCTAssertEqual(inspected.info.projectorURL, selected)
++            let container = try await VLMModelFactory.shared.loadContainer(
++                from: model, using: TransformersTokenizerLoader())
++            let batchVision = await ContinuousBatcher.supports(container)
++            XCTAssertTrue(batchVision)
++            let projector = await container.perform { $0.ggufProjectorURL }
++            XCTAssertEqual(projector, selected)
++            return PromptCache(disk: try PromptCacheDisk(
++                model: model, contextSize: nil, budget: 1_048_576,
++                execution: .init(vision: batchVision, ggufProjectorURL: projector),
++                root: directory.appendingPathComponent("cache")))
++        }
++
++        let tokens = [1, 2]
++        let original = try await restart()
++        await original.save(tokens: tokens, cache: [layer(tokens.count, value: 1)])
++        var changed = weights
++        changed[changed.count - 1] = 63
++        try changed.write(to: fallback, options: .atomic)
++        let retained = try await restart().restore(newTokens: tokens, into: [KVCacheSimple()])
++        XCTAssertEqual(retained, tokens.count)
++
++        let date = try XCTUnwrap(selected.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
++        try changed.write(to: selected, options: .atomic)
++        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: selected.path)
++        let replacement = try await restart().restore(newTokens: tokens, into: [KVCacheSimple()])
++        XCTAssertNil(replacement)
++    }
++
+     func testGenerationExposesTheConvertedLayersForPromptReuse() async throws {
+         let root = try fixture()
+         let config = Data("""
