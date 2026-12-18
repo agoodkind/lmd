@@ -1,0 +1,14 @@
+diff --git a/tests/SwiftLMTests/CoreMLExportTests.swift b/tests/SwiftLMTests/CoreMLExportTests.swift
+--- a/tests/SwiftLMTests/CoreMLExportTests.swift
++++ b/tests/SwiftLMTests/CoreMLExportTests.swift
+@@ -209,7 +209,9 @@
+                    "messages": [["role": "user", "content": prompt]]], "chat-request.json")
+         try write(["prompt_token_ids": tokens, "next_token_id": nextToken,
+                    "prompt_tokens": tokens.count, "completion_tokens": 1, "finish_reason": "length",
+-                   "coreml_prefix_tokens": 256, "coreml_predictions": 1], "expected.json")
++                   "native_health_path": "/health",
++                   "coreml_prefill": ["prefix_tokens": 256, "predictions": 1, "skipped_short": 0, "failures": 0]],
++                  "expected.json")
+         try manager.moveItem(at: staged, to: output)
+     }
+ 
