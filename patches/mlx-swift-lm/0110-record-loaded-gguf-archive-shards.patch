@@ -1,0 +1,39 @@
+diff --git a/Libraries/MLXLLM/GGUFArchive.swift b/Libraries/MLXLLM/GGUFArchive.swift
+index ac32585..631a6fa 100644
+--- a/Libraries/MLXLLM/GGUFArchive.swift
++++ b/Libraries/MLXLLM/GGUFArchive.swift
+@@ -122,6 +122,7 @@ struct GGUFArchive: Sendable {
+
+     var metadata: [String: Value] = [:]
+     var tensors: [String: Tensor] = [:]
++    private(set) var shardURLs: [URL] = []
+
+     let streamExperts: Bool
+
+@@ -251,5 +252,6 @@ struct GGUFArchive: Sendable {
+             }
+         }
+         try shard?.validate()
++        shardURLs.append(url)
+     }
+ }
+diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
+index 28bc78f..bb16d0e 100644
+--- a/Libraries/MLXLLM/GGUFModelInfo.swift
++++ b/Libraries/MLXLLM/GGUFModelInfo.swift
+@@ -9,6 +9,7 @@ public struct GGUFModelInfo: Sendable {
+     public let architecture: String
+     public internal(set) var weightBytes: Int64
+     public internal(set) var projectorURL: URL?
++    public internal(set) var textShardURLs: [URL] = []
+     public let contextLength: Int
+     public let hiddenSize: Int
+     public let layers: Int
+@@ -53,6 +54,7 @@ public struct GGUFModelInfo: Sendable {
+             info.processorConfiguration = checkpoint.projector.processorConfiguration
+             info.float32Vision = checkpoint.projector.float32Vision
+         }
++        info.textShardURLs = text.archive.shardURLs
+         let tensors = text.archive.tensors
+         // Residual additions preserve FP32 embedding rows even when the norm weights use FP16.
+         let float32Embedding = tensors["token_embd.weight"]?.rowDtype == .float32

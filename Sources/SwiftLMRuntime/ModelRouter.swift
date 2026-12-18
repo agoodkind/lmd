@@ -35,6 +35,7 @@ private struct LoadedEntry: Sendable {
   let loadID: UUID
   let backendObjectID: String
   let loadConfig: ModelLoadConfig
+  let checkpointRevision: String?
   var lastUsed: Date
   var inFlight: Int
 
@@ -42,13 +43,15 @@ private struct LoadedEntry: Sendable {
     server: ModelServer,
     kind: RouteKind,
     loadID: UUID = UUID(),
-    loadConfig: ModelLoadConfig
+    loadConfig: ModelLoadConfig,
+    checkpointRevision: String?
   ) {
     self.server = server
     self.kind = kind
     self.loadID = loadID
     self.backendObjectID = TraceContext.backendObjectID(of: server)
     self.loadConfig = loadConfig
+    self.checkpointRevision = checkpointRevision
     self.lastUsed = Date()
     self.inFlight = 0
   }
@@ -63,11 +66,17 @@ private final class LoadingEntry: Sendable {
   let task: Task<ModelServer, Error>
 
   let config: ModelLoadConfig
+  let checkpointRevision: String?
 
   init(
-    kind: RouteKind, needingBytes: Int64, config: ModelLoadConfig, task: Task<ModelServer, Error>
+    kind: RouteKind,
+    needingBytes: Int64,
+    config: ModelLoadConfig,
+    checkpointRevision: String?,
+    task: Task<ModelServer, Error>
   ) {
     self.config = config
+    self.checkpointRevision = checkpointRevision
     self.id = UUID()
     self.kind = kind
     self.needingBytes = needingBytes
@@ -238,6 +247,7 @@ public actor ModelRouter {
 
   private struct LoadSample {
     let weightBytes: Int64
+    let checkpointRevision: String?
     let chat: ChatLoadOptions?
     let contextLength: Int?
     let peakBytes: Int64
@@ -552,6 +562,7 @@ public actor ModelRouter {
       sample = lastChatLoads[model.id]
     }
     guard let sample, sample.weightBytes == config.weightBytes(for: model),
+      sample.checkpointRevision == model.checkpointRevision,
       sample.chat == config.chat, sample.contextLength == config.contextLength
     else { return estimate }
     return max(estimate, sample.peakBytes)
@@ -562,6 +573,7 @@ public actor ModelRouter {
     else { return nil }
     return LoadSample(
       weightBytes: entry.server.sizeBytes,
+      checkpointRevision: entry.checkpointRevision,
       chat: entry.loadConfig.chat,
       contextLength: entry.loadConfig.contextLength,
       peakBytes: peak)
@@ -952,7 +964,11 @@ public actor ModelRouter {
       try await spawner(model, kind, loadConfig)
     }
     let loading = LoadingEntry(
-      kind: kind, needingBytes: reservation, config: loadConfig, task: loadTask)
+      kind: kind,
+      needingBytes: reservation,
+      config: loadConfig,
+      checkpointRevision: model.checkpointRevision,
+      task: loadTask)
     routes[model.id] = .loading(loading)
     let server = try await finishLoad(
       model: model, kind: kind, loading: loading, loadConfig: loadConfig, deadline: deadline)
@@ -1613,7 +1629,8 @@ public actor ModelRouter {
         server: server,
         kind: kind,
         loadID: loading.id,
-        loadConfig: loadConfig
+        loadConfig: loadConfig,
+        checkpointRevision: loading.checkpointRevision
       )
       entry.inFlight = 1
       routes[model.id] = .loaded(entry)

@@ -24,10 +24,12 @@ extension ModelCatalog {
   /// The first file identifies a single model or a complete set of shards.
   public struct GGUFVariant: Sendable {
     public let firstPath: String
-    public let partCount: Int
+    public var partCount: Int { shardURLs.count }
+    let shardURLs: [URL]
 
     func descriptor() throws -> ModelDescriptor {
       let file = URL(fileURLWithPath: firstPath)
+      let beforeInspection = ModelCatalog.checkpointStamp(shards: shardURLs)
       let metadata = try GGUFModelInfo.inspect(url: file)
       let capabilities: ModelCapabilities
       if metadata.projectorURL != nil {
@@ -36,13 +38,23 @@ extension ModelCatalog {
       } else {
         capabilities = .textOnly
       }
-      return ModelDescriptor(
+      var model = ModelDescriptor(
         id: firstPath,
         displayName: file.deletingPathExtension().lastPathComponent,
         path: firstPath,
         sizeBytes: metadata.weightBytes,
         capabilities: capabilities
       )
+      // These architectures use only the text archive even when a projector is present.
+      let textArchitectures = ["llama", "qwen2", "qwen3"]
+      if let beforeInspection, textArchitectures.contains(metadata.architecture),
+        metadata.projectorURL == nil,
+        shardURLs == metadata.textShardURLs,
+        beforeInspection == ModelCatalog.checkpointStamp(shards: shardURLs)
+      {
+        model.checkpointRevision = beforeInspection
+      }
+      return model
     }
   }
 
@@ -86,17 +98,18 @@ extension ModelCatalog {
       return nil
     }
     guard let split = name.wholeMatch(of: #/(.+)-([0-9]{5})-of-([0-9]{5})/#) else {
-      return GGUFVariant(firstPath: file.path, partCount: 1)
+      return GGUFVariant(firstPath: file.path, shardURLs: [file])
     }
     guard split.2 == "00001", let count = Int(split.3), count > 0 else { return nil }
+    var shardURLs = [file]
     for index in 1..<count {
       let number = String(format: "%05d", index + 1)
       let part = "\(split.1)-\(number)-of-\(split.3).\(file.pathExtension)"
-      guard Self.isWeightFile(file.deletingLastPathComponent().appendingPathComponent(part)) else {
-        return nil
-      }
+      let shardURL = file.deletingLastPathComponent().appendingPathComponent(part)
+      guard Self.isWeightFile(shardURL) else { return nil }
+      shardURLs.append(shardURL)
     }
-    return GGUFVariant(firstPath: file.path, partCount: count)
+    return GGUFVariant(firstPath: file.path, shardURLs: shardURLs)
   }
 
   static func isWeightFile(_ file: URL) -> Bool {

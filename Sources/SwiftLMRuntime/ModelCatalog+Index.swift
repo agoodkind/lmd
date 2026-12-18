@@ -66,12 +66,15 @@ extension ModelCatalog {
     else { throw invalid }
   }
 
-  private func isAvailable(_ model: ModelDescriptor) -> Bool {
+  private func isCurrent(_ model: ModelDescriptor) -> Bool {
     if model.path.lowercased().hasSuffix(".gguf") {
-      return ggufVariant(at: URL(fileURLWithPath: model.path)) != nil
+      guard let variant = ggufVariant(at: URL(fileURLWithPath: model.path)) else { return false }
+      guard let revision = model.checkpointRevision else { return true }
+      return revision == Self.checkpointStamp(shards: variant.shardURLs)
     }
     return fileManager.fileExists(atPath: "\(model.path)/config.json")
       && Self.hasWeightFiles(in: model.path, fileManager: fileManager)
+      && model.checkpointRevision == checkpointRevision(for: model)
   }
 
   /// Keep one snapshot per broker. A lookup checks the selected directory
@@ -100,7 +103,7 @@ extension ModelCatalog {
 
     public mutating func resolve(id: String, aliasID: String? = nil) -> ModelDescriptor? {
       if let model = find(id: id) ?? aliasID.flatMap({ find(id: $0) }),
-        catalog.isAvailable(model)
+        catalog.isCurrent(model)
       {
         return model
       }

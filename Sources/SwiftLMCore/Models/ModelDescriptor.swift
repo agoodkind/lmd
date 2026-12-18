@@ -106,6 +106,7 @@ public struct ModelDescriptor: Hashable, Sendable {
   public let kind: ModelKind
   /// Modalities the model advertises through structured metadata.
   public private(set) var capabilities: ModelCapabilities
+  package var checkpointRevision: String?
 
   public init(
     id: String,

@@ -216,6 +216,7 @@ final class ModelRouterTests: XCTestCase {
   private func makeRouter(
     reserveGB: Int64 = 0,
     model: MemoryModel? = nil,
+    requestWaitTimeoutMillis: UInt64 = 200,
     eventSink: @escaping @Sendable (RouterLifecycleEvent) -> Void = { _ in }
   ) -> (ModelRouter, () -> [FakeModelServer]) {
     let created = FakesBox()
@@ -227,7 +228,7 @@ final class ModelRouterTests: XCTestCase {
       spawner: spawner,
       settleAttempts: 3,
       settleIntervalMillis: 1,
-      requestWaitTimeoutMillis: 200,
+      requestWaitTimeoutMillis: requestWaitTimeoutMillis,
       eventSink: eventSink
     )
     return (router, created.getAll)
@@ -293,6 +294,137 @@ final class ModelRouterTests: XCTestCase {
     expect(observed) == 6 * gb
     expect(changed) == gb
     expect(replaced) == 2 * gb
+  }
+
+  func testMeasuredPeakControlsMatchingReloadAdmission() async throws {
+    let reserveGB: Int64 = 20
+    let peakGB: Int64 = 6
+    let externalUseGB: Int64 = 2
+    let totalGB = reserveGB + peakGB
+    let peakBytes = peakGB * gb
+    let memory = MemoryModel(totalGB: totalGB)
+    let (router, created) = makeRouter(
+      reserveGB: reserveGB, model: memory, requestWaitTimeoutMillis: 0)
+    let model = desc("observed-reload", 1)
+    let config = ModelLoadConfig(chat: ChatLoadOptions(kvFormat: .bf16))
+
+    _ = try await router.routeAndBegin(model, loadConfig: config)
+    let firstServer = try XCTUnwrap(created().first)
+    firstServer.reportedMemory = BackendStats(
+      rssBytes: model.sizeBytes,
+      gpuActiveBytes: 0,
+      gpuCacheBytes: 0,
+      allocator: .init(peakBytes: peakBytes, loadPeakBytes: peakBytes, limitBytes: peakBytes))
+    await router.requestDone(modelID: model.id)
+    await router.unload(modelID: model.id)
+
+    memory.setExternalUsed(gb: externalUseGB)
+    do {
+      _ = try await router.routeAndBegin(model, loadConfig: config)
+      fail("The matching reload must reserve the measured peak.")
+    } catch let error as ModelRouter.RouteError {
+      expect(error)
+        == .insufficientHeadroom(
+          modelID: model.id, needing: peakBytes, availableBytes: (totalGB - externalUseGB) * gb)
+    }
+    expect(created().count) == 1
+
+    let alternatePrecision = ModelLoadConfig(chat: ChatLoadOptions(kvFormat: .int8))
+    _ = try await router.routeAndBegin(model, loadConfig: alternatePrecision)
+    await router.requestDone(modelID: model.id)
+    await router.unload(modelID: model.id)
+    let replacement = desc(model.id, 3)
+    _ = try await router.routeAndBegin(replacement, loadConfig: config)
+    await router.requestDone(modelID: model.id)
+    await router.unload(modelID: model.id)
+
+    memory.setExternalUsed(gb: 0)
+    _ = try await router.routeAndBegin(model, loadConfig: config)
+    expect(created().count) == 4
+    await router.requestDone(modelID: model.id)
+    await router.unload(modelID: model.id)
+  }
+
+  func testMeasuredPeakExcludesSameSizeCheckpointReplacement() async throws {
+    let fileManager = FileManager.default
+    let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { expect { try fileManager.removeItem(at: directory) }.toNot(throwError()) }
+    let weights = directory.appendingPathComponent("model.safetensors")
+    try Data("{}".utf8).write(to: directory.appendingPathComponent("config.json"))
+    try Data("old".utf8).write(to: weights)
+    try await verifyMeasuredPeakAfterReplacement(
+      originalID: directory.path, weights: weights, replacement: Data("new".utf8))
+  }
+
+  func testMeasuredPeakExcludesSameSizeGGUFReplacement() async throws {
+    let fileManager = FileManager.default
+    let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { expect { try fileManager.removeItem(at: directory) }.toNot(throwError()) }
+    let weights = directory.appendingPathComponent("text.gguf")
+    try ChatMemoryFixtures.qwen2GGUF(weight: 0).write(to: weights)
+    try await verifyMeasuredPeakAfterReplacement(
+      originalID: weights.deletingPathExtension().lastPathComponent,
+      weights: weights,
+      replacement: ChatMemoryFixtures.qwen2GGUF(weight: 1))
+  }
+
+  func testMeasuredPeakExcludesSameSizeGGUFShardReplacement() async throws {
+    let fileManager = FileManager.default
+    let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { expect { try fileManager.removeItem(at: directory) }.toNot(throwError()) }
+    let firstShard = directory.appendingPathComponent("text-00001-of-00002.gguf")
+    let secondShard = directory.appendingPathComponent("text-00002-of-00002.gguf")
+    try ChatMemoryFixtures.qwen2GGUF(weight: 0, part: .first).write(to: firstShard)
+    try ChatMemoryFixtures.qwen2GGUF(weight: 0, part: .second).write(to: secondShard)
+    try await verifyMeasuredPeakAfterReplacement(
+      originalID: firstShard.deletingPathExtension().lastPathComponent,
+      weights: secondShard,
+      replacement: ChatMemoryFixtures.qwen2GGUF(weight: 1, part: .second))
+  }
+
+  private func verifyMeasuredPeakAfterReplacement(
+    originalID: String, weights: URL, replacement replacementBytes: Data
+  ) async throws {
+    let fileManager = FileManager.default
+    let modifiedAt = Date(timeIntervalSince1970: 0)
+    try fileManager.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: weights.path)
+    let directory = weights.deletingLastPathComponent()
+    var index = ModelCatalog.Index(catalog: ModelCatalog(roots: [directory.path]))
+    let model = try XCTUnwrap(index.resolve(id: originalID))
+    let reserveGB: Int64 = 20
+    let totalGB: Int64 = 21
+    let peakBytes = (totalGB - reserveGB + 1) * gb
+    let memory = MemoryModel(totalGB: totalGB)
+    let (router, created) = makeRouter(
+      reserveGB: reserveGB, model: memory, requestWaitTimeoutMillis: 0)
+
+    _ = try await router.routeAndBegin(model)
+    let firstServer = try XCTUnwrap(created().first)
+    firstServer.reportedMemory = BackendStats(
+      rssBytes: model.sizeBytes,
+      gpuActiveBytes: 0,
+      gpuCacheBytes: 0,
+      allocator: .init(peakBytes: peakBytes, loadPeakBytes: peakBytes, limitBytes: peakBytes))
+    await router.requestDone(modelID: model.id)
+    await router.unload(modelID: model.id)
+    let unchanged = try XCTUnwrap(index.resolve(id: model.id))
+    let unchangedReservation = await router.reservationBytes(for: unchanged, config: .default)
+    expect(unchangedReservation) == peakBytes
+
+    let originalFileSize = try weights.resourceValues(forKeys: [.fileSizeKey]).fileSize
+    expect(originalFileSize) == replacementBytes.count
+    try replacementBytes.write(to: weights, options: .atomic)
+    try fileManager.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: weights.path)
+    let replacement = try XCTUnwrap(index.resolve(id: model.id))
+    expect(replacement.path) == model.path
+    expect(replacement.sizeBytes) == model.sizeBytes
+    _ = try await router.routeAndBegin(replacement)
+    expect(created().count) == 2
+    await router.requestDone(modelID: model.id)
+    await router.unload(modelID: model.id)
   }
 
   func testWeightReleaseChecksEveryRouteBeforeStoppingPinnedOrIdleServers() async throws {
