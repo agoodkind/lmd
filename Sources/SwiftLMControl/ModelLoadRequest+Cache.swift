@@ -183,7 +183,7 @@ extension ModelLoadRequest {
       message: "Use two local Qwen2 text checkpoints and one native slot for draft snapshots.")
     guard contextLength == nil, (options.parallel ?? 1) == 1, !options.preemption,
       !options.turboKV, !options.streamExperts, options.kvBits == nil,
-      options.kvFormat == nil || options.usesPairedBF16DraftSnapshots,
+      options.kvFormat == nil || options.usesPairedStoredDraftSnapshots,
       options.cluster == nil, options.adapter == nil, options.activeKVDiskMB == nil,
       (options.prefillBackend ?? .mlx) == .mlx, (options.stateFormat ?? .fp32) == .fp32,
       (options.recurrentSnapshot ?? .exact) == .exact
@@ -285,17 +285,17 @@ extension ModelLoadRequest {
       }
     }
     if options.kvFormat != nil {
-      let pairedBF16 = options.usesPairedBF16DraftSnapshots
+      let pairedSnapshots = options.usesPairedStoredDraftSnapshots
       guard options.kvBits == nil, !options.turboKV, !options.preemption,
-        options.speculation == nil || options.speculation == .dflash2 || pairedBF16,
-        options.draftModel == nil || options.speculation == .dflash2 || pairedBF16,
+        options.speculation == nil || options.speculation == .dflash2 || pairedSnapshots,
+        options.draftModel == nil || options.speculation == .dflash2 || pairedSnapshots,
         options.prefillBackend == nil || options.prefillBackend == .mlx,
         !target.capabilities.vision || options.languageOnly || options.streamExperts
           || options.speculation == .dflash2
       else {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "Use MLX text, Qwen4 DFlash2, or paired Qwen2 BF16 snapshots.")
+          message: "Use MLX text, Qwen4 DFlash2, or paired Qwen2 BF16 or INT8 snapshots.")
       }
     }
     if options.recurrentSnapshot == .int8 {

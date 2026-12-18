@@ -292,11 +292,11 @@ extension ChatLoadOptions {
       && (promptCacheDiskMB ?? 0) == 0 && (promptCacheEntries ?? 1) == 1
   }
 
-  public static let pairedBF16DraftTokens = 4
+  public static let pairedStoredDraftTokens = 4
 
-  public var usesPairedBF16DraftSnapshots: Bool {
+  public var usesPairedStoredDraftSnapshots: Bool {
     draftModel != nil && (speculation == nil || speculation == .standard)
-      && kvFormat == .bf16 && (promptCacheDiskMB ?? 0) > 0
+      && (kvFormat == .bf16 || kvFormat == .int8) && (promptCacheDiskMB ?? 0) > 0
       && (parallel ?? 1) == 1 && !preemption && !turboKV && !streamExperts
       && kvBits == nil && (stateFormat ?? .fp32) == .fp32
       && (recurrentSnapshot ?? .exact) == .exact && activeKVDiskMB == nil
@@ -405,8 +405,8 @@ extension ChatLoadOptions {
   private var draftArguments: [String] {
     guard let draftModel else { return [] }
     let arguments = [draftOption.argument, draftModel]
-    guard usesPairedBF16DraftSnapshots else { return arguments }
-    return arguments + ["--num-draft-tokens", String(Self.pairedBF16DraftTokens)]
+    guard usesPairedStoredDraftSnapshots else { return arguments }
+    return arguments + ["--num-draft-tokens", String(Self.pairedStoredDraftTokens)]
   }
 
   private var reasoningArguments: [String] {

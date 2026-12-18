@@ -101,8 +101,8 @@ extension ChatMemoryEstimate {
     func costs(tokens: Int64, step: Int64, bits: Int, draft: Model?, promptCaching: Bool) throws
       -> Costs
     {
-      if let options, options.usesPairedBF16DraftSnapshots {
-        return try model.pairedBF16Costs(
+      if let options, options.usesPairedStoredDraftSnapshots {
+        return try model.pairedStoredCosts(
           tokens: tokens,
           step: step,
           options: options,

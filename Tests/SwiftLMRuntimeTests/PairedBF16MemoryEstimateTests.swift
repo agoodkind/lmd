@@ -14,18 +14,19 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class PairedBF16MemoryEstimateTests: XCTestCase {
+  private let target = Data(
+    """
+    {"model_type":"qwen2","hidden_size":128,"num_hidden_layers":2,"num_attention_heads":2,
+     "num_key_value_heads":1,"vocab_size":16,"intermediate_size":256,"dtype":"float32",
+     "max_position_embeddings":256}
+    """.utf8)
+  private let draft = Data(
+    """
+    {"model_type":"qwen2","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":1,
+     "num_key_value_heads":1,"vocab_size":16,"intermediate_size":128,"dtype":"float16"}
+    """.utf8)
+
   func testPairedBF16ReservesBothCachesAndVerificationWorkspace() throws {
-    let target = Data(
-      """
-      {"model_type":"qwen2","hidden_size":128,"num_hidden_layers":2,"num_attention_heads":2,
-       "num_key_value_heads":1,"vocab_size":16,"intermediate_size":256,"dtype":"float32",
-       "max_position_embeddings":256}
-      """.utf8)
-    let draft = Data(
-      """
-      {"model_type":"qwen2","hidden_size":64,"num_hidden_layers":1,"num_attention_heads":1,
-       "num_key_value_heads":1,"vocab_size":16,"intermediate_size":128,"dtype":"float16"}
-      """.utf8)
     let options = ChatLoadOptions(
       draftModel: "/draft",
       speculation: .standard,
@@ -63,5 +64,34 @@ final class PairedBF16MemoryEstimateTests: XCTestCase {
     expect(estimate.promptSnapshotBytes) == nil
     expect(estimate.historySnapshotBytes) == nil
     expect(estimate.totalBytes) == modelBytes + draftBytes + 3 * cachePerLayer + prefill
+  }
+
+  func testINT8ReservesScalesAndExpandedHistoryForBothModels() throws {
+    let modelBytes: Int64 = 1_000
+    let draftBytes: Int64 = 500
+    let context: Int64 = 256
+    let retainedScores: Int64 = 4 * 16 * 4
+    let targetRow = (128 + (2 + 2) * 64) * Int64(4)
+    let draftRow = (64 + (1 + 2) * 64) * Int64(2)
+    let compressed = try ChatMemoryEstimate.estimate(
+      metadata: target,
+      modelBytes: modelBytes,
+      contextLength: nil,
+      options: ChatLoadOptions(
+        draftModel: "/draft",
+        speculation: .standard,
+        kvFormat: .int8,
+        promptCacheDiskMB: 4,
+        prefillSize: 2),
+      draftBytes: draftBytes,
+      draftMetadata: draft)
+    // Each key and value row stores 64 bytes and one Float32 scale.
+    let scaledLayer = context * 2 * (64 + 4)
+    expect(compressed.kvBits) == 8
+    expect(compressed.cacheBytes) == 2 * scaledLayer
+    expect(compressed.draftCacheBytes) == scaledLayer
+    let expanded = context * 2 * 64 * 4
+    let workspace = 2 * expanded + 3 * scaledLayer + retainedScores
+    expect(compressed.prefillBytes) == workspace + 6 * targetRow + 2 * draftRow
   }
 }

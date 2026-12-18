@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "7fd01e62cd55dfddf85c325d47bc3a7694d31e25",
+        "expected_tree": "b2a052ee6452a2c184d5f2fb0bd753f4cbdb4a2a",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "28badf1632e00fb5485ab313de7716bf1dc51265",
+      "expected_tree": "1880d5fa3099270f6fc832f368865ee6265ba9e2",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1170,6 +1170,11 @@
           "path": "mlx-swift-lm/0219-allow-one-ulp-in-omni-video-patch-fixture.patch",
           "sha256": "ba59ddcc4e3f0bf9492713d6cc2e112d1d0c615b21df4ced79c4c45c9a015f83",
           "expected_tree": "28badf1632e00fb5485ab313de7716bf1dc51265"
+        },
+        {
+          "path": "mlx-swift-lm/0220-test-qwen35-expert-cancellation.patch",
+          "sha256": "c79436a4068afdeeb446b30e9264ffa312f4fed4cf6b48941d04f2b0f1b26b2d",
+          "expected_tree": "1880d5fa3099270f6fc832f368865ee6265ba9e2"
         }
       ],
       "profiles": []
@@ -1184,12 +1189,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "6b65ec537e0c155d32edbf8be09b2126936979ce",
+        "expected_tree": "c4c6c34fb53096c059bf2e94440e9f52980a26f3",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "90514b558c5359dc0e55c735231f2d79bd0d03c3",
+      "expected_tree": "f0753a479e38384332477593429512a044afad15",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -2060,6 +2065,11 @@
           "path": "SwiftLM/0174-resolve-inkling-tokenizer-directory.patch",
           "sha256": "d2c7ba88e58c699a7897def49d66d195745c2b4c4cd261458b39843736b74171",
           "expected_tree": "90514b558c5359dc0e55c735231f2d79bd0d03c3"
+        },
+        {
+          "path": "SwiftLM/0175-restore-int8-paired-draft-prefix.patch",
+          "sha256": "b443ecfe582b12ca984752a23c000cef6e5d0448bd5da2f2201fa1fc6d6fb3cc",
+          "expected_tree": "f0753a479e38384332477593429512a044afad15"
         }
       ],
       "profiles": []

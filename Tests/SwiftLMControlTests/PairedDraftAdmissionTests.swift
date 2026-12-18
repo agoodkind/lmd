@@ -38,7 +38,7 @@ final class PairedDraftAdmissionTests: XCTestCase {
     expect(try self.resolved(request, target: target, draft: draft)).to(throwError())
   }
 
-  func testDiskCacheAcceptsBF16Qwen2PairAndPinsProposalWidth() throws {
+  func testDiskCachePinsProposalWidthForStoredQwen2Pairs() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     addTeardownBlock { try FileManager.default.removeItem(at: directory) }
@@ -62,7 +62,13 @@ final class PairedDraftAdmissionTests: XCTestCase {
     let noDisk = ModelLoadRequest(model: target.id, chat: options(.bf16))
     expect(try self.resolved(noDisk, target: target, draft: draft)).to(throwError())
     let int8 = ModelLoadRequest(model: target.id, chat: options(.int8, quota: quota))
-    expect(try self.resolved(int8, target: target, draft: draft)).to(throwError())
+    let stored = try resolved(int8, target: target, draft: draft)
+    let flags = try XCTUnwrap(stored.chat).swiftLMArguments(for: target.path)
+    expect(flags).to(contain("--int8-kv"))
+    let width = try XCTUnwrap(flags.firstIndex(of: "--num-draft-tokens"))
+    expect(Array(flags.dropFirst(width).prefix(2))) == ["--num-draft-tokens", "4"]
+    let packed = ModelLoadRequest(model: target.id, chat: options(.nvfp4, quota: quota))
+    expect(try self.resolved(packed, target: target, draft: draft)).to(throwError())
     let configuration = URL(fileURLWithPath: draft.path).appending(component: "config.json")
     try Data(#"{"model_type":"qwen3"}"#.utf8).write(to: configuration)
     expect(try self.resolved(request, target: target, draft: draft)).to(throwError())

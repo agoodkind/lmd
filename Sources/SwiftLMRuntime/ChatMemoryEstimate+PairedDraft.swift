@@ -25,13 +25,13 @@ extension ChatMemoryEstimate {
 // MARK: - ChatMemoryEstimate.Model
 
 extension ChatMemoryEstimate.Model {
-  func pairedBF16Costs(
+  func pairedStoredCosts(
     tokens: Int64, step: Int64, options: ChatLoadOptions, isDraft: Bool
   ) throws -> ChatMemoryEstimate.Costs {
     var model = self
     if model.unknownPrecision { model.dtype = "float32" }
     let bits = try model.cacheBits(options, request: nil, bounded: false, gguf: nil)
-    let proposals = Int64(ChatLoadOptions.pairedBF16DraftTokens)
+    let proposals = Int64(ChatLoadOptions.pairedStoredDraftTokens)
     let promptRows = min(step, tokens)
     let draftContinuationRows: Int64 = 2
     let decodeRows = min(tokens, isDraft ? draftContinuationRows : proposals + 1)
@@ -57,7 +57,7 @@ extension ChatMemoryEstimate.Model {
           history: tokens,
           bytes: model.elementBytes(),
           bits: bits,
-          format: .bf16)
+          format: options.kvFormat)
         costs.prefill = try max(costs.prefill, ChatMemoryEstimate.sum(scores, expanded))
       }
       return try costs.includingHistory(model, tokens: tokens, bits: bits, diskStep: nil)
@@ -74,7 +74,7 @@ extension ChatMemoryEstimate.Model {
     // SwiftLM restores paired prefixes into request-owned caches.
     result.snapshots = nil
     result.retainsDraftWorkspace = !isDraft
-    log.debug("memory.paired_bf16_estimated cache_bytes=\(result.cache, privacy: .public)")
+    log.debug("memory.paired_cache_estimated cache_bytes=\(result.cache, privacy: .public)")
     return result
   }
 }
