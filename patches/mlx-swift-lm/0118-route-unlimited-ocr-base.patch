@@ -1,0 +1,224 @@
+diff --git a/Libraries/MLXVLM/Models/UnlimitedOCRBase.swift b/Libraries/MLXVLM/Models/UnlimitedOCRBase.swift
+index 0638597..990d73a 100644
+--- a/Libraries/MLXVLM/Models/UnlimitedOCRBase.swift
++++ b/Libraries/MLXVLM/Models/UnlimitedOCRBase.swift
+@@ -5,11 +5,57 @@ import MLXLLM
+ import MLXLMCommon
+
+ /// Loads one global page without local crops from an Unlimited-OCR checkpoint.
+-enum UnlimitedOCRBase {
++public enum UnlimitedOCRBase {
++    public static let maximumRequestBytes = 8 * 1024 * 1024
++    public static let maximumPromptBytes = 4 * 32_768
++    public static let maximumSourcePixels = 16_777_216
++
++    public struct Geometry: Sendable {
++        let checkpoint: DeepseekOCRConfiguration
++        public let generatedWindow: Int
++        public var context: Int { checkpoint.maxPositionEmbeddings }
++        public var pageSize: Int { checkpoint.imageSize }
++        public var pageSlots: Int { checkpoint.slots }
++        public var imageTokenID: Int { checkpoint.imageTokenId }
++        public var vocabulary: Int { checkpoint.text.vocabulary }
++        public var decoder: (layers: Int, width: Int, heads: Int, headWidth: Int) {
++            let text = checkpoint.text
++            return (text.layers, text.width, text.heads, text.headDim)
++        }
++        public var feedForward: (dense: Int, intermediate: Int, experts: Int, routed: Int, shared: Int) {
++            let text = checkpoint.text
++            return (text.intermediate, text.expertIntermediate, text.experts, text.activeExperts, text.sharedExperts)
++        }
++        public var sam: (layers: Int, width: Int, heads: Int, window: Int, neck: Int, downsample: Int) {
++            let sam = checkpoint.sam
++            return (sam.layers, sam.width, sam.heads, sam.window, sam.neck, sam.downsample_channels.reduce(0, +))
++        }
++        public var clip: (layers: Int, width: Int, heads: Int) {
++            let clip = checkpoint.clip
++            return (clip.layers, clip.width, clip.heads)
++        }
++    }
++
++    public static func matches(modelType: String?, architectures: [String]?) -> Bool {
++        modelType == "unlimited_ocr" && architectures == ["UnlimitedOCRForCausalLM"]
++    }
++
++    public static func inspect(directory: URL) throws -> Geometry {
++        let (checkpoint, _) = try settings(at: directory)
++        guard let window = checkpoint.referenceWindow else {
++            throw ModelFactoryError.invalidConfiguration("Provide the Unlimited-OCR reference window.")
++        }
++        return Geometry(checkpoint: checkpoint, generatedWindow: window)
++    }
++
+     private struct ModelMetadata: Decodable {
+         let configuration: DeepseekOCRConfiguration
+
+         init(from decoder: Decoder) throws {
++            let base = try BaseConfiguration(from: decoder)
++            guard base.perLayerQuantization == nil else {
++                throw ModelFactoryError.invalidConfiguration("Use floating-point Unlimited-OCR weights.")
++            }
+             configuration = try DeepseekOCRConfiguration(from: decoder, unlimited: true)
+         }
+     }
+@@ -52,9 +98,8 @@ enum UnlimitedOCRBase {
+         }
+     }
+
+-    static func load(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws
+-        -> ModelContext
+-    {
++    private static func settings(at directory: URL) throws
++        -> (DeepseekOCRConfiguration, DeepseekOCRProcessorConfiguration) {
+         let decoder = JSONDecoder()
+         let modelData = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+         let processorData = try Data(
+@@ -68,7 +113,13 @@ enum UnlimitedOCRBase {
+         try decoder.decode(ImageMetadata.self, from: imageData).validate(
+             pageSize: checkpoint.imageSize)
+         try checkpoint.validate(processor: processor)
++        return (checkpoint, processor)
++    }
+
++    static func load(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws
++        -> sending ModelContext
++    {
++        let (checkpoint, processor) = try settings(at: directory)
+         let tokenizer = try await tokenizerLoader.load(from: directory)
+         guard let pad = processor.padToken, let padID = tokenizer.convertTokenToId(pad),
+             (2 ..< checkpoint.text.vocabulary).contains(padID), padID != checkpoint.imageTokenId
+diff --git a/Libraries/MLXVLM/Models/DeepseekOCR.swift b/Libraries/MLXVLM/Models/DeepseekOCR.swift
+index bbcab70..5a9aa9c 100644
+--- a/Libraries/MLXVLM/Models/DeepseekOCR.swift
++++ b/Libraries/MLXVLM/Models/DeepseekOCR.swift
+@@ -54,6 +54,9 @@ public struct DeepseekOCRProcessor: UserInputProcessor {
+         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
+             throw VLMError.imageProcessingFailure("DeepSeek-OCR requires a page with finite dimensions.")
+         }
++        if unlimitedBaseMode, size.width * size.height > CGFloat(UnlimitedOCRBase.maximumSourcePixels) {
++            throw VLMError.imageProcessingFailure("Use an Unlimited-OCR base page within the source pixel limit.")
++        }
+         guard !oversized || config.size == 1024 else {
+             throw VLMError.imageProcessingFailure("Use the 1024-pixel DeepSeek-OCR encoder for local crops.")
+         }
+@@ -275,6 +278,9 @@ public final class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider, Inpu
+             let frames = image.frames, frames.count == 1, frames[0].t == 1,
+             frames[0].h == config.side, frames[0].w == config.side
+         else { throw VLMError.processing("Check the DeepSeek-OCR page dimensions and context length.") }
++        guard config.referenceWindow == nil || image.localTiles == nil else {
++            throw VLMError.processing("Use one global page without local crops for Unlimited-OCR base mode.")
++        }
+         let slots = config.slots + (try image.localTiles.map { try Self.tileGeometry($0).slots } ?? 0)
+         guard ids.size > slots + 1 else {
+             throw VLMError.processing("Check the DeepSeek-OCR page dimensions and context length.")
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index 218a512..9ddd30b 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -501,6 +501,18 @@ public final class VLMModelFactory: GenericModelFactory {
+                 configurationURL.lastPathComponent, configuration.name, error)
+         }
+
++        if baseConfig.modelType == "unlimited_ocr" {
++            guard configuration.excludedComponents.isEmpty,
++                configuration.weightFileSelection == .automatic,
++                configuration.tokenizerDirectory.standardizedFileURL == modelDirectory.standardizedFileURL
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Load the complete Unlimited-OCR checkpoint with its local tokenizer.")
++            }
++            return try await UnlimitedOCRBase.load(
++                from: modelDirectory, tokenizerLoader: tokenizerLoader)
++        }
++
+         let model: LanguageModel
+         do {
+             model = try await typeRegistry.createModel(
+diff --git a/Tests/MLXLMTests/DeepseekOCRTests.swift b/Tests/MLXLMTests/DeepseekOCRTests.swift
+index ecbb17c..10de7db 100644
+--- a/Tests/MLXLMTests/DeepseekOCRTests.swift
++++ b/Tests/MLXLMTests/DeepseekOCRTests.swift
+@@ -73,11 +73,13 @@ final class DeepseekOCRTests: XCTestCase {
+         return withRandomState(MLXRandom.RandomState(seed: 71)) { DeepseekOCR(config) }
+     }
+
+-    private func unlimitedBaseFixture(from model: DeepseekOCR) throws -> URL {
+-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++    private func unlimitedBaseFixture(from model: DeepseekOCR, destination: URL? = nil) throws -> URL {
++        let directory = destination ?? FileManager.default.temporaryDirectory.appendingPathComponent(
+             UUID().uuidString)
+-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+-        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        if destination == nil {
++            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        }
+         let modelJSON =
+             configuration
+             .replacingOccurrences(
+@@ -166,8 +168,8 @@ final class DeepseekOCRTests: XCTestCase {
+             let reference = try model()
+             reference.train(false)
+             let directory = try unlimitedBaseFixture(from: reference)
+-            let context = try await UnlimitedOCRBase.load(
+-                from: directory, tokenizerLoader: #huggingFaceTokenizerLoader())
++            let context = try await VLMModelFactory.shared.load(
++                from: directory, using: #huggingFaceTokenizerLoader())
+             let candidate = try XCTUnwrap(context.model as? DeepseekOCR)
+             XCTAssertEqual(candidate.config.referenceWindow, 4)
+             XCTAssertThrowsError(try candidate.newCache(parameters: .init(kvBits: 4)))
+@@ -199,6 +201,39 @@ final class DeepseekOCRTests: XCTestCase {
+         }
+     }
+
++    func testExportUnlimitedOCRBaseBrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let output = environment["LMD_UNLIMITED_OCR_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_UNLIMITED_OCR_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_UNLIMITED_OCR_FIXTURE_DIR to export the broker fixture.") }
++        try await Device.withDefaultDevice(.cpu) {
++            let root = URL(fileURLWithPath: output, isDirectory: true)
++            let modelID = "unlimited-ocr-base-fixture"
++            let directory = try unlimitedBaseFixture(
++                from: model(), destination: root.appendingPathComponent(modelID))
++            let context = try await VLMModelFactory.shared.load(
++                from: directory, using: #huggingFaceTokenizerLoader())
++            let page = try page(64).asCIImage()
++            let input = try await context.processor.prepare(
++                input: UserInput(prompt: "Read.", images: [.ciImage(page)]))
++            XCTAssertEqual(input.text.tokens.size, 13)
++            let color = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
++            let png = try XCTUnwrap(
++                CIContext().pngRepresentation(
++                    of: page, format: .RGBA8, colorSpace: color, options: [:]))
++            let image = "data:image/png;base64," + png.base64EncodedString()
++            let request: [String: Any] = [
++                "model": modelID, "max_tokens": 3, "temperature": 0,
++                "messages": [["role": "user", "content": [
++                    ["type": "text", "text": "Read."],
++                    ["type": "image_url", "image_url": ["url": image]],
++                ]]],
++            ]
++            try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
++                .write(to: root.appendingPathComponent("base-chat-request.json"))
++        }
++    }
++
+     private final class FullHistoryReferenceCache: KVCacheSimple {
+         private let prefix: Int
+         private let window: Int
+diff --git a/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift b/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
+index 4d6d987..782b81e 100644
+--- a/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
++++ b/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
+@@ -21,6 +21,10 @@ package struct DeepseekOCRTextConfiguration: Decodable, Sendable {
+     package var heads: Int { text.numKeyValueHeads }
+     package var headDim: Int { text.hiddenSize / text.numAttentionHeads }
+     package var experts: Int { text.nRoutedExperts ?? 0 }
++    package var intermediate: Int { text.intermediateSize }
++    package var expertIntermediate: Int { text.moeIntermediateSize }
++    package var activeExperts: Int { text.numExpertsPerTok ?? 0 }
++    package var sharedExperts: Int { text.nSharedExperts ?? 0 }
+
+     private enum Key: String, CodingKey {
+         case mla = "use_mla"

@@ -69,12 +69,12 @@
       "archive_sha256": "731e18b7bf77968e6ebd145ba0a431b97515e245d9b717433f6c94986a00e72a",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "17dc82ae96340ba464151c11a7ab92ba82aec924",
+        "expected_tree": "586b5154441dec32cc1e75d076d41065d11449b0",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "c56b1b6cb45d4cb648f3cb1916f4bc0b41ab4e5a",
+      "expected_tree": "ffbbbe68f10a603d1264701b203ae128849ae37c",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -660,6 +660,11 @@
           "path": "mlx-swift-lm/0117-expose-reference-sliding-cache-window.patch",
           "sha256": "43c38ab4afd43c694e0f93ab5df3095dbcddf08b9d53cc05c905eeda146691c6",
           "expected_tree": "c56b1b6cb45d4cb648f3cb1916f4bc0b41ab4e5a"
+        },
+        {
+          "path": "mlx-swift-lm/0118-route-unlimited-ocr-base.patch",
+          "sha256": "f38d7b27f4de3aeacdc9726d00f04608eba767b1abd51d383a0168ede3421cd7",
+          "expected_tree": "ffbbbe68f10a603d1264701b203ae128849ae37c"
         }
       ],
       "profiles": []
