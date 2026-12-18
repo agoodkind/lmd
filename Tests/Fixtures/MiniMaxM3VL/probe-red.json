@@ -1,0 +1,27 @@
+{
+  "enable_thinking" : false,
+  "ignore_eos" : true,
+  "max_tokens" : 8,
+  "messages" : [
+    {
+      "content" : [
+        {
+          "image_url" : {
+            "url" : "data:image\/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAACKADAAQAAAABAAAACAAAAACVhHtSAAAAFElEQVQIHWP8z4AdMGEXZmAYnBIAzUEBDzlqieAAAAAASUVORK5CYII="
+          },
+          "type" : "image_url"
+        },
+        {
+          "text" : "Look",
+          "type" : "text"
+        }
+      ],
+      "role" : "user"
+    }
+  ],
+  "model" : "fixture\/minimax-m3-vl",
+  "repeat_penalty" : 1,
+  "seed" : 13,
+  "stream" : false,
+  "temperature" : 0
+}
