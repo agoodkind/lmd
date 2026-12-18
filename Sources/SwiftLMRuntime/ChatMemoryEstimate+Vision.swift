@@ -107,6 +107,21 @@ extension ChatMemoryEstimate {
     if let family, InklingModelAdmission.modelTypes.contains(family) {
       return try estimateInkling(model: model, config: config, metadata: metadata)
     }
+    if family == Qwen3OmniChatAdmission.modelType {
+      guard model.capabilities.vision, model.capabilities.audio, (config.draftBytes ?? 0) == 0
+      else {
+        throw EstimationError.invalid("Use Qwen3 Omni with media enabled and without a draft.")
+      }
+      let omni = try Qwen3OmniAdmission.inspect(
+        configuration: metadata, directory: URL(fileURLWithPath: model.path))
+      return try estimateIndexedText(
+        omni,
+        modelBytes: omni.loadBytes,
+        context: config.contextLength,
+        options: config.chat,
+        padding: nil,
+        media: omni)
+    }
     if try isUnlimitedOCR(metadata) {
       return try estimateUnlimitedOCR(model: model, config: config)
     }

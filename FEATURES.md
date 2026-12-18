@@ -254,7 +254,8 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Image capability detection for Inkling 2 and Inkling 2 Loop | **WIP** |
 | Vision capability detection for Qwen3.5, Ornith and Prism checkpoints | **WIP** |
 | Ternary Bonsai 2 and 2.5 | **WIP** |
-| DeepSeek V4 and V4.1 | **WIP** |
+| DeepSeek V4 text and DeepSeek V4.1 text and image input | **WIP** |
+| Kimi K3 and K3.1 text input | **WIP** |
 | GLM-5 Next | **WIP** |
 | MiniMax M3 | **WIP** |
 | Additional Kimi and MiMo V2 variants | **WIP** |
@@ -341,6 +342,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Feature | Status |
 |---|---|
 | Multimodal chat with image inputs | Merged |
+| Qwen3 Omni Thinker text, still images and WAV input | **WIP** |
 | Base64 image inputs | Merged |
 | Image URL inputs | Merged |
 | Local video file inference | Merged |

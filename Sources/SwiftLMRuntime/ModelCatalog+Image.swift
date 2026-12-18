@@ -37,6 +37,16 @@ extension ModelCatalog {
   static func checkpointMediaCapabilities(
     family: String?, encodeModel: () throws -> Data, modelDir: String, fileManager: FileManager
   ) -> ModelCapabilities? {
+    if family == Qwen3OmniChatAdmission.modelType {
+      do {
+        let directory = URL(fileURLWithPath: modelDir, isDirectory: true)
+        _ = try Qwen3OmniChatAdmission.inspect(directory, configuration: encodeModel())
+        return ModelCapabilities(vision: true, audio: true)
+      } catch {
+        log.debug("catalog.invalid_qwen3_omni path=\(modelDir, privacy: .public)")
+        return ModelCapabilities(text: false)
+      }
+    }
     if family == "deepseek_v41" {
       do {
         let directory = URL(fileURLWithPath: modelDir, isDirectory: true)

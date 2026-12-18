@@ -94,7 +94,13 @@ public struct ModelCatalog {
         log.debug("catalog.skipped_no_weights path=\(dir, privacy: .public)")
         return .keepWalking
       }
-      out.append(makeDescriptor(path: dir))
+      let descriptor = makeDescriptor(path: dir)
+      let capabilities = descriptor.capabilities
+      guard
+        descriptor.kind != .chat || capabilities.text || capabilities.vision
+          || capabilities.audio || capabilities.video
+      else { return .keepWalking }
+      out.append(descriptor)
       // Stop descending once we found a model directory.
       return .stopDescending
     }
