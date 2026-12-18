@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "b596071a2a04bef9dae2ff021c83eb33da9f6a80",
+        "expected_tree": "ae9ee491291021045249d41d9425a57c24265f79",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "31a3b216ae4bc39140b7197a3e06db7a653abd12",
+      "expected_tree": "d6a3e2ca9d33cce2ce18f082c1c91964e88f16ec",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1025,6 +1025,26 @@
           "path": "mlx-swift-lm/0190-inkling-waveform-dmel-prompt.patch",
           "sha256": "275340e3faee2c9e31d2990584ae0e8c01106ec0f13161be6f6fd7c0e9027f04",
           "expected_tree": "31a3b216ae4bc39140b7197a3e06db7a653abd12"
+        },
+        {
+          "path": "mlx-swift-lm/0191-deepseek-v41-vision-encoder.patch",
+          "sha256": "432086cfbbe0acae7cbc395b8827b1d5f9a9e19d539e44882c52ceb3c7b85f06",
+          "expected_tree": "5ce05efb24d21d7306cdb54dce990003902f2201"
+        },
+        {
+          "path": "mlx-swift-lm/0192-deepseek-v41-image-prompt.patch",
+          "sha256": "988cb2e00d8c16c972c3ab7d85eba63538692e13b1a821b6d237fec9088fa0a2",
+          "expected_tree": "ece0c03d085d92dc87b79c88b253f652e3cc8353"
+        },
+        {
+          "path": "mlx-swift-lm/0193-deepseek-v41-vision-factory.patch",
+          "sha256": "909f4a6b205641336f059afe77417282b574180863367555f95dce01525e4f52",
+          "expected_tree": "a35d182bff3d96aae9559cca47c0ea1f80ba1b10"
+        },
+        {
+          "path": "mlx-swift-lm/0194-deepseek-v41-vision-admission.patch",
+          "sha256": "fd455e20002d259ebadd6dc9d5959572fd4978cef0498041998da6d16848e72a",
+          "expected_tree": "d6a3e2ca9d33cce2ce18f082c1c91964e88f16ec"
         }
       ],
       "profiles": []
@@ -1039,12 +1059,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "e43e7ac7b6f0327a72d38d23b76d70e55161fcd1",
+        "expected_tree": "ba35fdb23cfcc4db865ec3bdda7f5c30bf36cf6b",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "ffe3bab7495ef6ce468ff1f54c1e57b59c786b83",
+      "expected_tree": "56c4801f0ec8f279881419dc2e5617ac5941991f",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1850,6 +1870,11 @@
           "path": "SwiftLM/0161-qwen38-explicit-native-reference.patch",
           "sha256": "76c19d0b1ea29a5c751f024526a2c8ba7b2bace97fc0b5e4ca2c72546b28edc3",
           "expected_tree": "ffe3bab7495ef6ce468ff1f54c1e57b59c786b83"
+        },
+        {
+          "path": "SwiftLM/0162-deepseek-v41-vision-route.patch",
+          "sha256": "8a073ad3fcf8019f9f252e460af3437026c68463ca1da072e5ea34ce3d0d49ef",
+          "expected_tree": "56c4801f0ec8f279881419dc2e5617ac5941991f"
         }
       ],
       "profiles": []

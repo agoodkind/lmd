@@ -1,0 +1,132 @@
+diff --git a/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift b/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift
+index 40e6d9c..0185ef8 100644
+--- a/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift
++++ b/Libraries/MLXVLM/Models/DeepseekV41VisionCheckpoint.swift
+@@ -110,23 +110,13 @@ final class DeepseekV41VisionModel: Module, VLMModel {
+     }
+
+     func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        func mediaName(_ key: String) -> String? {
+-            let name = key.hasPrefix("media.") ? String(key.dropFirst("media.".count)) : key
+-            if name.hasPrefix("vision.") {
+-                return name.replacingOccurrences(of: ".ffn.", with: ".mlp.")
+-            }
+-            if name.hasPrefix("aligner.") || ["image_start", "image_newline", "image_end"].contains(name) {
+-                return name
+-            }
+-            return nil
+-        }
+         let text = try checkpoint.mapNames { key in
+-            if mediaName(key) != nil { return nil }
++            if DeepseekV41VisionAdmission.visualTensorName(key) != nil { return nil }
+             return key.hasPrefix("language_model.")
+                 ? String(key.dropFirst("language_model.".count)) : key
+         }
+         var result = try language.prepareCheckpoint(text).mapNames { "language_model." + $0 }
+-        let visual = try checkpoint.mapNames(mediaName)
++        let visual = try checkpoint.mapNames(DeepseekV41VisionAdmission.visualTensorName)
+         let expected = Dictionary(uniqueKeysWithValues: media.parameters().flattened())
+         guard visual.weights.count == expected.count else {
+             throw VLMError.processing("Provide the complete DeepSeek V4.1 vision tensor set.")
+@@ -188,6 +178,71 @@ final class DeepseekV41VisionModel: Module, VLMModel {
+     }
+ }
+
++/// Vision tensor and geometry requirements for checking local checkpoint headers.
++public struct DeepseekV41VisionAdmission: Sendable {
++    public let imageTokenID: Int
++    public let visionWidth: Int
++    public let attentionHeads: Int
++    public let intermediateWidth: Int
++    public let patchWidth: Int
++    public let mergeWidth: Int
++    public let spatialMerge: Int
++    public let textWidth: Int
++    public let textVocabulary: Int
++    public let maximumImageTokens: Int
++    public let tensorShapes: [String: [Int]]
++
++    public static var imageMarker: String { DeepseekV41VisionCheckpoint.imageMarker }
++
++    public init(configuration data: Data) throws {
++        let config = try JSONDecoder().decode(DeepseekV41VisionCheckpoint.self, from: data)
++        let geometry = config.geometry
++        imageTokenID = config.imageToken
++        visionWidth = geometry.width
++        attentionHeads = geometry.heads
++        intermediateWidth = geometry.intermediate
++        patchWidth = geometry.patchWidth
++        mergeWidth = geometry.mergeWidth
++        spatialMerge = geometry.merge
++        textWidth = geometry.languageWidth
++        textVocabulary = config.language.text.vocabulary
++        maximumImageTokens = config.preprocessor.maximumImageTokens
++
++        var shapes: [String: [Int]] = [:]
++        func linear(_ name: String, output: Int, input: Int, bias: Bool = true) {
++            shapes[name + ".weight"] = [output, input]
++            if bias { shapes[name + ".bias"] = [output] }
++        }
++        let width = geometry.width
++        linear("vision.patch_embed.proj", output: width, input: geometry.patchWidth)
++        shapes["vision.norm.weight"] = [width]
++        for index in 0 ..< geometry.depth {
++            let prefix = "vision.blocks.\(index)."
++            shapes[prefix + "norm1.weight"] = [width]
++            shapes[prefix + "norm2.weight"] = [width]
++            linear(prefix + "attn.wqkv", output: 3 * width, input: width)
++            linear(prefix + "attn.wo", output: width, input: width)
++            linear(prefix + "mlp.w1", output: 2 * geometry.intermediate, input: width, bias: false)
++            linear(prefix + "mlp.w2", output: width, input: geometry.intermediate, bias: false)
++        }
++        linear("aligner.w1", output: textWidth, input: geometry.mergeWidth)
++        linear("aligner.w2", output: textWidth, input: textWidth)
++        for key in ["image_start", "image_newline", "image_end"] { shapes[key] = [textWidth] }
++        tensorShapes = shapes
++    }
++
++    public static func visualTensorName(_ key: String) -> String? {
++        let name = key.hasPrefix("media.") ? String(key.dropFirst("media.".count)) : key
++        if name.hasPrefix("vision.") {
++            return name.replacingOccurrences(of: ".ffn.", with: ".mlp.")
++        }
++        if name.hasPrefix("aligner.") || ["image_start", "image_newline", "image_end"].contains(name) {
++            return name
++        }
++        return nil
++    }
++}
++
+ struct DeepseekV41VisionProcessor: UserInputProcessor {
+     let configuration: DeepseekV41VisionCheckpoint
+     let tokenizer: any Tokenizer
+@@ -196,9 +251,14 @@ struct DeepseekV41VisionProcessor: UserInputProcessor {
+         guard input.videos.isEmpty, input.audios.isEmpty else {
+             throw VLMError.processing("DeepSeek V4.1 accepts text and images.")
+         }
+-        let messages = Qwen2VLMessageGenerator().generate(from: input)
+-        let ids = try tokenizer.applyChatTemplate(
+-            messages: messages, tools: input.tools, additionalContext: input.additionalContext)
++        let ids: [Int]
++        if case .text(let rendered) = input.prompt {
++            ids = tokenizer.encode(text: rendered, addSpecialTokens: false)
++        } else {
++            let messages = Qwen2VLMessageGenerator().generate(from: input)
++            ids = try tokenizer.applyChatTemplate(
++                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
++        }
+         try Task.checkCancellation()
+         let images = try input.images.map {
+             try Task.checkCancellation()
+diff --git a/Libraries/MLXVLM/Models/DeepseekV41ImagePrompt.swift b/Libraries/MLXVLM/Models/DeepseekV41ImagePrompt.swift
+index 5e71a3d..bc37050 100644
+--- a/Libraries/MLXVLM/Models/DeepseekV41ImagePrompt.swift
++++ b/Libraries/MLXVLM/Models/DeepseekV41ImagePrompt.swift
+@@ -23,6 +23,7 @@ struct DeepseekV41ImagePreprocessor {
+     private let minimumPixels: Int
+     private let maximumTokens: Int
+     private let maximumAspectRatio: Double?
++    var maximumImageTokens: Int { maximumTokens }
+
+     init(
+         geometry: DeepseekV41VisionGeometry, minimumPixels: Int,

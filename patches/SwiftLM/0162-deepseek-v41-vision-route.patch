@@ -1,0 +1,129 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index a10a66a..a5a717d 100644
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -4635,10 +4635,16 @@ func handleChatCompletion(
+     let lmInput: LMInput
+     do {
+         let deepseekPrompt = config.deepseekV41
+-            ? try DeepSeekV41Chat.render(chatReq.messages, tools: toolSpecs, context: templateContext)
++            ? try DeepSeekV41Chat.render(
++                chatReq.messages, tools: toolSpecs, context: templateContext,
++                includeImageMarkers: config.isVision)
+             : nil
+         lmInput = try await stats.preparing(slot) {
+             if let deepseekPrompt {
++                if config.isVision {
++                    let rendered = UserInput(prompt: deepseekPrompt, images: chatMessages.flatMap(\.images))
++                    return try await container.prepare(input: rendered)
++                }
+                 let tokenizer = await container.tokenizer
+                 let ids = tokenizer.encode(text: deepseekPrompt, addSpecialTokens: false)
+                 return LMInput(tokens: MLXArray(ids.map(Int32.init)))
+diff --git a/Sources/SwiftLM/DeepSeekV41Chat.swift b/Sources/SwiftLM/DeepSeekV41Chat.swift
+index d26adcd..fb268fe 100644
+--- a/Sources/SwiftLM/DeepSeekV41Chat.swift
++++ b/Sources/SwiftLM/DeepSeekV41Chat.swift
+@@ -10,6 +10,7 @@ enum DeepSeekV41Chat {
+     private static let system = "<｜System｜>"
+     private static let user = "<｜User｜>"
+     private static let assistant = "<｜Assistant｜>"
++    static let imageMarker = "<｜deepseek_image｜>"
+
+     private struct Turn {
+         let role: String
+@@ -19,9 +20,10 @@ enum DeepSeekV41Chat {
+
+     static func render(
+         _ messages: [ChatCompletionRequest.Message],
+-        tools: [[String: any Sendable]]?, context: [String: any Sendable]
++        tools: [[String: any Sendable]]?, context: [String: any Sendable],
++        includeImageMarkers: Bool = false
+     ) throws -> String {
+-        var turns = try history(messages)
++        var turns = try history(messages, includeImageMarkers: includeImageMarkers)
+         let thinking = context["enable_thinking"] as? Bool == true
+         let hasTools = tools?.isEmpty == false
+         if let tools, !tools.isEmpty {
+@@ -69,7 +71,9 @@ enum DeepSeekV41Chat {
+         }
+     }
+
+-    private static func history(_ messages: [ChatCompletionRequest.Message]) throws -> [Turn] {
++    private static func history(
++        _ messages: [ChatCompletionRequest.Message], includeImageMarkers: Bool
++    ) throws -> [Turn] {
+         var turns: [Turn] = []
+         var order: [String: Int] = [:]
+         var start = 0
+@@ -100,7 +104,7 @@ enum DeepSeekV41Chat {
+                         }
+                         results.append((blocks.count, rank, "<tool_result>" + part.textContent + "</tool_result>"))
+                     }
+-                    blocks.append(part.textContent)
++                    blocks.append(try userContent(part, includeImageMarkers: includeImageMarkers))
+                     start += 1
+                 }
+                 // The wire protocol omits IDs. Keep text in place and order results by the original calls.
+@@ -117,6 +121,23 @@ enum DeepSeekV41Chat {
+         return turns
+     }
+
++    private static func userContent(
++        _ message: ChatCompletionRequest.Message, includeImageMarkers: Bool
++    ) throws -> String {
++        guard includeImageMarkers, message.role == "user", case .parts(let parts) = message.content
++        else { return message.textContent }
++        return try parts.map { part in
++            switch part.type {
++            case "image_url" where part.imageUrl?.url.isEmpty == false:
++                return imageMarker
++            case "text" where part.text != nil:
++                return part.text ?? ""
++            default:
++                throw ChatConstraint.invalid(.messages, "Use text or image_url parts for DeepSeek V4.1 vision.")
++            }
++        }.joined(separator: "\n\n")
++    }
++
+     private static func toolPrompt(_ tools: [[String: any Sendable]]) throws -> String {
+         let schemas = try tools.map { tool -> String in
+             guard let function = tool["function"], JSONSerialization.isValidJSONObject(function) else {
+diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+index 9b2c419..3d6a389 100644
+--- a/tests/SwiftLMTests/ChatToolForwardingTests.swift
++++ b/tests/SwiftLMTests/ChatToolForwardingTests.swift
+@@ -758,6 +758,33 @@ final class ChatToolForwardingTests: XCTestCase {
+         }
+     }
+
++    func testDeepSeekV41VisionRetainsDSMLPromptAndUsesExpandedWindow() async throws {
++        struct RenderedImage: UserInputProcessor {
++            func prepare(input: UserInput) throws -> LMInput {
++                guard case .text(let prompt) = input.prompt, input.images.count == 1,
++                    prompt.contains("first\n\n<｜deepseek_image｜>\n\nnext"),
++                    prompt.contains("## Tools"), prompt.hasSuffix("<｜Assistant｜></think>")
++                else { throw VLMError.processing("The V4.1 media prompt lost its DSML message order.") }
++                return LMInput(tokens: MLXArray([3, 63, 63, 63, 63, 4]))
++            }
++        }
++        let messages = """
++            [{"role":"user","content":[{"type":"text","text":"first"},
++             {"type":"image_url","image_url":{"url":"file:///photo.png"}},
++             {"type":"text","text":"next"}]}]
++            """
++        let container = makeContainer(output: "AB", format: .deepSeekV41)
++        await container.update { $0.processor = RenderedImage() }
++        let server = try MLXServer.parse(["--model", "tiny"])
++        let settings = await server.serverConfig(
++            loadedAsVision: true, mtpDrafter: nil, modelType: "deepseek_v41", indexedTextLimit: 7)
++        let reply = try await run(
++            body(stream: false, messages: messages), container: container, stream: false, settings: settings)
++        XCTAssertEqual(reply.content, "A")
++        XCTAssertEqual(reply.finishReason, "length")
++        XCTAssertTrue(reply.toolCalls.isEmpty)
++    }
++
+     func testFlintHonorsConfiguredStopIDsAndTheRemainingLogicalWindow() async throws {
+         for (capacity, expected, finish) in [(8, "AB", "length"), (64, "ABC", "stop")] {
+             let command = try MLXServer.parse(["--model", "tiny", "--ctx-size", String(capacity)])
