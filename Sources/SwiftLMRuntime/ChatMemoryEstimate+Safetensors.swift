@@ -14,8 +14,16 @@ extension ChatMemoryEstimate {
     validate: ((String, String?, [Int]?, Int64) throws -> Void)? = nil,
     observe: ((String, String?) -> Void)? = nil
   ) throws -> [String: Int64] {
+    try safetensorSizes(files: weightFiles(in: directory), validate: validate, observe: observe)
+  }
+
+  static func safetensorSizes(
+    files: [URL],
+    validate: ((String, String?, [Int]?, Int64) throws -> Void)? = nil,
+    observe: ((String, String?) -> Void)? = nil
+  ) throws -> [String: Int64] {
     var sizes: [String: Int64] = [:]
-    for file in try weightFiles(in: directory) {
+    for file in files {
       let shard = try safetensorHeader(file)
       let fields = try JSONDecoder().decode([String: TensorSpan].self, from: shard.data)
       let tensors = fields.compactMapValues(\.range).sorted { left, right in

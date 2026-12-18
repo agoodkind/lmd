@@ -644,12 +644,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "d43c9dbce6915c2a9b36610189c7bb0a1ce071fd",
+        "expected_tree": "9d1092e0ae715964cf99082fd7ee00d2bbbc5104",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "8fb44c29713f692f38d871dc7a70e153a50cf832",
+      "expected_tree": "1dfdd9f80d3cf1d4fd02e6c859871837df4be0d6",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -1185,6 +1185,11 @@
           "path": "SwiftLM/0104-cover-qwen35-streaming-admission.patch",
           "sha256": "b92655fb84448291e40168a17da4daedb9fd89506eb6bb7d1c1ab592ed8473eb",
           "expected_tree": "8fb44c29713f692f38d871dc7a70e153a50cf832"
+        },
+        {
+          "path": "SwiftLM/0105-qwen4-streamed-dflash2.patch",
+          "sha256": "2cd7126e7f57e6e602b3916cab49ab55ecd92e26b09a671583fb20768e113f1a",
+          "expected_tree": "1dfdd9f80d3cf1d4fd02e6c859871837df4be0d6"
         }
       ],
       "profiles": []

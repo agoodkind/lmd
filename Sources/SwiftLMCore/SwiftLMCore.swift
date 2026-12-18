@@ -282,6 +282,15 @@ extension ChatLoadOptions {
       && speculation == nil && draftModel == nil
   }
 
+  public var supportsQwen4ExpertDFlash2: Bool {
+    speculation == .dflash2 && streamExperts && !usesVisionDFlash
+      && (parallel ?? 1) == 1 && !preemption && cluster == nil && adapter == nil
+      && (prefillBackend == nil || prefillBackend == .mlx)
+      && !turboKV && kvBits == nil && kvFormat == nil && stateFormat != .bf16
+      && recurrentSnapshot != .int8 && activeKVDiskMB == nil
+      && (promptCacheDiskMB ?? 0) == 0 && (promptCacheEntries ?? 1) == 1
+  }
+
   public func coreMLBundle(for modelPath: String) -> URL? {
     guard prefillBackend == .coreML else { return nil }
     return URL(fileURLWithPath: modelPath, isDirectory: true).appendingPathComponent(
