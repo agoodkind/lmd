@@ -153,6 +153,7 @@ public struct OpenAIDecisions: Sendable {
     private var texts: [String] = []
     private var parts: [JSONValue] = []
     private var images: [JSONValue] = []
+    private var audio: String?
 
     init(_ input: JSONValue) throws {
       if case .string(let text) = input {
@@ -170,7 +171,7 @@ public struct OpenAIDecisions: Sendable {
         case .string(let text): append(text)
         case .array(let content) where !content.isEmpty:
           for part in content { try append(part) }
-        default: throw Invalid("Provide text or images for each user message.")
+        default: throw Invalid("Provide text, images, or audio for each user message.")
         }
       }
     }
@@ -182,7 +183,7 @@ public struct OpenAIDecisions: Sendable {
 
     private mutating func append(_ part: JSONValue) throws {
       guard case .object(let fields) = part else {
-        throw Invalid("Provide an input_text or input_image object.")
+        throw Invalid("Provide an input_text, input_image, or input_audio object.")
       }
       switch fields["type"] {
       case .string("input_text"):
@@ -191,17 +192,45 @@ public struct OpenAIDecisions: Sendable {
         }
         append(text)
       case .string("input_image"):
+        guard audio == nil else {
+          throw Invalid("Use either images or audio in a decision request.")
+        }
         guard case .string(let url) = fields["image_url"], url.hasPrefix("data:image/"),
           let comma = url.firstIndex(of: ","), url[..<comma].hasSuffix(";base64"),
           url.index(after: comma) < url.endIndex
         else { throw Invalid("Provide a base64 image data URL for each input_image part.") }
         images.append(.string(url))
         parts.append(.null)
-      default: throw Invalid("Use input_text or input_image parts for decisions.")
+      case .string("input_audio"):
+        try appendAudio(fields["input_audio"])
+      default: throw Invalid("Use input_text, input_image, or input_audio parts for decisions.")
       }
     }
 
+    private mutating func appendAudio(_ input: JSONValue?) throws {
+      guard audio == nil, images.isEmpty else {
+        throw Invalid("Provide one audio clip without images.")
+      }
+      guard case .object(let fields) = input, case .string(let data) = fields["data"],
+        !data.isEmpty
+      else { throw Invalid("Provide base64 data for input_audio.") }
+      let mime: String
+      switch fields["format"] {
+      case .string("wav"): mime = "audio/wav"
+      case .string("mp3"): mime = "audio/mpeg"
+      case .string("flac"): mime = "audio/flac"
+      case .string("m4a"): mime = "audio/mp4"
+      default: throw Invalid("Use WAV, MP3, FLAC, or M4A audio for decisions.")
+      }
+      audio = "data:\(mime);base64,\(data)"
+    }
+
     func add(to body: inout Fields) {
+      if let audio {
+        body["audio"] = .string(audio)
+        if !texts.isEmpty { body["state"] = .string(texts.joined(separator: "\n\n")) }
+        return
+      }
       let state = texts.isEmpty ? "(see image)" : texts.joined(separator: "\n\n")
       body["state"] = .string(state)
       guard !images.isEmpty else { return }

@@ -29,8 +29,13 @@ extension ChatMemoryEstimate {
     try validateD1(directory, options: options)
     let decoder = JSONDecoder()
     decoder.allowsJSON5 = true
-    let config = try decoder.decode(D1Metadata.self, from: metadata)
-    let maximum = config.text.maxPositionEmbeddings
+    let family = try decoder.decode(D1Family.self, from: metadata)
+    let omni =
+      try family.modelType == "d1_omni" ? decoder.decode(D1OmniMetadata.self, from: metadata) : nil
+    let config = try omni == nil ? decoder.decode(D1Metadata.self, from: metadata) : nil
+    guard let maximum = omni?.maximum ?? config?.text.maxPositionEmbeddings else {
+      throw EstimationError.invalid("Check the D1 context length.")
+    }
     let length = min(contextLength ?? maximum, maximum)
     let step = min(options?.prefillSize ?? Limits.defaultPrefill, length)
     guard modelBytes > 0, length > 0, step > 0 else {
@@ -38,7 +43,14 @@ extension ChatMemoryEstimate {
     }
     let budget = D1Budget(
       tokens: Int64(length), step: Int64(step), images: options?.languageOnly != true)
-    let costs = try budget.costs(config, metadata: metadata, directory: directory, decoder: decoder)
+    let costs: D1Budget.Costs
+    if let omni {
+      costs = try budget.omniCosts(omni)
+    } else if let config {
+      costs = try budget.costs(config, metadata: metadata, directory: directory, decoder: decoder)
+    } else {
+      throw EstimationError.invalid("Check the D1 model metadata.")
+    }
     let total = try sum(modelBytes, costs.cache, costs.prefill)
     log.debug("decision.d1_estimated bytes=\(total, privacy: .public)")
     return ChatMemoryEstimate(
@@ -58,6 +70,14 @@ extension ChatMemoryEstimate {
       contextLength: length,
       kvBits: Int(costs.bytes * Limits.bitsPerByte),
       isLowerBound: false)
+  }
+
+  private struct D1Family: Decodable {
+    let modelType: String
+
+    enum CodingKeys: String, CodingKey {
+      case modelType = "model_type"
+    }
   }
 
   private static func validateD1(_ directory: URL, options: ChatLoadOptions?) throws {
