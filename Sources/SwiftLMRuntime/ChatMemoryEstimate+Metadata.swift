@@ -392,13 +392,15 @@ extension ChatMemoryEstimate.Model {
   }
 }
 
+// MARK: - ChatMemoryEstimate.Costs
+
 extension ChatMemoryEstimate.Costs {
   private typealias Estimate = ChatMemoryEstimate
 
-  func reservingCoreMLSplit(
+  mutating func reserveCoreMLSplit(
     options: ChatLoadOptions?, model: ChatMemoryEstimate.Model, checkpointBytes: Int64
-  ) throws -> Self {
-    guard options?.prefillBackend == .coreMLSplit else { return self }
+  ) throws {
+    guard options?.prefillBackend == .coreMLSplit else { return }
     let prefix: Int64 = 256
     let minimumLayers: Int64 = 2
     guard model.modelType == "qwen2", model.quantization == nil,
@@ -421,9 +423,9 @@ extension ChatMemoryEstimate.Costs {
     let hidden = try Estimate.sum(model.hiddenSize, model.intermediateSize ?? 0)
     let activations = try Estimate.product(
       activationCopies, model.numHiddenLayers, prefix, hidden, scalar)
-    var costs = self
-    costs.prefill = try Estimate.sum(prefill, resident, caches, scores, activations)
-    costs.decode = try Estimate.sum(decode, resident)
-    return costs
+    let splitPrefill = try Estimate.sum(prefill, resident, caches, scores, activations)
+    let splitDecode = try Estimate.sum(decode, resident)
+    prefill = splitPrefill
+    decode = splitDecode
   }
 }

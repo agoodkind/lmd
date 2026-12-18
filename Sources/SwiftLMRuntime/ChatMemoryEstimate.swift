@@ -117,7 +117,6 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       kvBits: kvBits,
       gguf: gguf,
       vision: vision,
-      checkpointBytes: modelBytes,
       float32Weights: float32Weights)
     let target = selection.model
     let bits = try target.cacheBits(
@@ -135,8 +134,9 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
       tokens: tokens,
       step: Int64(step),
       bounded: contextLength != nil)
-    let costs = try selection.costs(
+    var costs = try selection.costs(
       tokens: tokens, step: Int64(step), bits: bits, draft: draft, promptCaching: promptCaching)
+    try costs.reserveCoreMLSplit(options: options, model: target, checkpointBytes: modelBytes)
     let reservation = try costs.reservation(
       slots: slots, suspended: Int64(options?.suspendedSlots ?? 0), draft: extra)
     // Text completions can save prompt state even when chat uses a draft.
