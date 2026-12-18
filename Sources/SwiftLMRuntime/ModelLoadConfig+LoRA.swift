@@ -27,17 +27,17 @@ extension ModelLoadConfig {
   public mutating func resolveAdapter(for model: ModelDescriptor) throws {
     guard var chat else { return }
     guard let path = chat.adapter else {
-      if chat.adapterDigest != nil { throw InvalidAdapter("Specify an adapter directory.") }
+      if chat.adapterDigest != nil { throw InvalidAdapter("Specify a local adapter path.") }
       return
     }
     guard model.kind == .chat, path.hasPrefix("/"), chat.draftModel == nil,
       chat.speculation == nil, !chat.streamExperts, (chat.prefillBackend ?? .mlx) == .mlx
     else {
-      throw InvalidAdapter("Choose an absolute adapter directory and ordinary MLX generation.")
+      throw InvalidAdapter("Choose an absolute adapter path and ordinary MLX generation.")
     }
     let span = signposter.beginInterval("adapter.inspect", id: signposter.makeSignpostID())
     defer { signposter.endInterval("adapter.inspect", span) }
-    let revision = try LocalLoRAAdapter.inspect(directory: URL(fileURLWithPath: path))
+    let revision = try GGUFModelInfo.inspectLocalAdapter(at: URL(fileURLWithPath: path))
     if let expected = chat.adapterDigest, expected != revision.digest {
       throw InvalidAdapter("The adapter revision changed. Reload it with the current digest.")
     }
@@ -56,7 +56,7 @@ extension ModelLoadConfig {
       try estimate.includeAdapter(revision, bytes: bytes, step: chat.prefillSize)
       memoryEstimate = estimate
     }
-    chat.adapter = revision.directory.path
+    chat.adapter = revision.sourceURL.path
     chat.adapterDigest = revision.digest
     self.chat = chat
     adapterBytes = bytes
