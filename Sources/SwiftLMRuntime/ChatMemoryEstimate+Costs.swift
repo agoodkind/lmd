@@ -127,6 +127,7 @@ extension ChatMemoryEstimate {
         guard let image else { throw EstimationError.invalid("Provide a DFlash vision tower.") }
         costs.dflashVision = DFlashVision(image: image, tokens: tokens, step: step)
       }
+      try costs.reserveRecurrentBatch(model, tokens: tokens, vision: image != nil, options: options)
       let diskStep = options?.activeKVDiskMB == nil ? nil : step
       return try costs.includingHistory(model, tokens: tokens, bits: bits, diskStep: diskStep)
     }
@@ -318,7 +319,7 @@ extension ChatMemoryEstimate {
   struct Costs {
     let cache: Int64
     var prefill: Int64
-    let decode: Int64
+    var decode: Int64
     var capture: Int64 = 0
     var dflashVision: DFlashVision?
     var snapshots: SnapshotCosts?
@@ -418,6 +419,24 @@ extension ChatMemoryEstimate {
       return Reservation(
         target: targetCache, draft: draftCache, prefill: workspace.prefill, decode: workspace.decode
       )
+    }
+
+    mutating func reserveRecurrentBatch(
+      _ model: Model, tokens: Int64, vision: Bool, options: ChatLoadOptions?
+    ) throws {
+      guard model.isQwen35, tokens > 0, !vision, let options, (options.parallel ?? 1) > 1,
+        options.speculation == nil, options.draftModel == nil,
+        !options.streamExperts, !options.turboKV, options.kvBits == nil, options.kvFormat == nil,
+        options.activeKVDiskMB == nil, (options.stateFormat ?? .fp32) == .fp32,
+        (options.prefillBackend ?? .mlx) == .mlx
+      else { return }
+      let recurrent = try model.recurrentLayers()
+      guard recurrent > 0, recurrent < model.numHiddenLayers else { return }
+      // BatchLayer pads each attention row before concatenation. RecurrentBatchLayer
+      // keeps the packed input and updated output state until it saves the rows.
+      let packing = try product(Limits.pair, cache)
+      prefill = try sum(prefill, packing)
+      decode = try sum(decode, packing)
     }
 
     func retainedBytes(entries: Int) throws -> SnapshotCosts? {

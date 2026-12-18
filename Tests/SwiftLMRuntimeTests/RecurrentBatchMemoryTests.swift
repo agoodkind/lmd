@@ -1,0 +1,53 @@
+//
+//  RecurrentBatchMemoryTests.swift
+//  SwiftLMRuntimeTests
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-17.
+//  Copyright © 2026, all rights reserved.
+//
+
+import Foundation
+import Nimble
+import SwiftLMCore
+import XCTest
+
+@testable import SwiftLMRuntime
+
+final class RecurrentBatchMemoryTests: XCTestCase {
+  func testQwen35ParallelRecurrentBatchReservesPackingWorkspace() throws {
+    for family in ["qwen3_5", "qwen3_5_moe"] {
+      let metadata = Data(
+        """
+        {"model_type":"\(family)","hidden_size":16,"vocab_size":32,"intermediate_size":32,
+         "num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,
+         "linear_num_value_heads":2,"linear_num_key_heads":1,"linear_conv_kernel_dim":3,
+         "linear_value_head_dim":8,"linear_key_head_dim":8,"full_attention_interval":4,
+         "num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":16,
+         "shared_expert_intermediate_size":16}
+        """.utf8)
+
+      func estimate(_ parallel: Int, state: ChatLoadOptions.StateFormat) throws
+        -> ChatMemoryEstimate
+      {
+        try ChatMemoryEstimate.estimate(
+          metadata: metadata,
+          modelBytes: 1_000,
+          contextLength: 512,
+          options: ChatLoadOptions(stateFormat: state, parallel: parallel))
+      }
+      let serial = try estimate(1, state: .fp32)
+      let batched = try estimate(2, state: .fp32)
+      // Each row keeps its resident cache. The model also needs both temporary copies
+      // while packing attention and updating the recurrent layer.
+      let packing = 2 * 2 * serial.cacheBytes
+      expect(batched.cacheBytes) == 2 * serial.cacheBytes
+      expect(batched.prefillBytes) == 2 * serial.prefillBytes + packing
+      expect(batched.decodeBytes) == 2 * serial.decodeBytes + packing
+
+      let serialBF16 = try estimate(1, state: .bf16)
+      let parallelBF16 = try estimate(2, state: .bf16)
+      expect(parallelBF16.prefillBytes) == 2 * serialBF16.prefillBytes
+      expect(parallelBF16.decodeBytes) == 2 * serialBF16.decodeBytes
+    }
+  }
+}
