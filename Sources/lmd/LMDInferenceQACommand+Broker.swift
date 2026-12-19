@@ -107,20 +107,36 @@ extension LMDInferenceQACommand {
     let files = FileManager.default
     let retired = InferenceProcess.scratch.appending(component: ".lmd-inference-cleanup-\(UUID())")
     log.debug("inference.removing_work_directory path=\(work.path, privacy: .public)")
-    try files.moveItem(at: work, to: retired)
+    try files.createDirectory(
+      at: retired, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    do {
+      try files.moveItem(at: work, to: retired.appending(component: "workspace"))
+    } catch {
+      let failure = error
+      do { try files.removeItem(at: retired) } catch {
+        log.error(
+          "inference.staging_cleanup_failed error=\(error.localizedDescription, privacy: .public)")
+      }
+      throw failure
+    }
     do {
       try files.removeItem(at: retired)
     } catch {
       log.error(
         "inference.remove_failed path=\(retired.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
       )
-      let remove = Process()
-      remove.executableURL = URL(fileURLWithPath: "/bin/rm")
-      remove.arguments = ["-r", "--", retired.path]
-      remove.standardInput = FileHandle.nullDevice
-      try remove.run()
-      remove.waitUntilExit()
-      guard remove.terminationStatus == 0, !files.fileExists(atPath: retired.path) else {
+      // Finder can recreate directory metadata during recursive removal.
+      let maximumAttempts = 5
+      for _ in 0..<maximumAttempts {
+        if !files.fileExists(atPath: retired.path) { return }
+        let remove = Process()
+        remove.executableURL = URL(fileURLWithPath: "/bin/rm")
+        remove.arguments = ["-r", "--", retired.path]
+        remove.standardInput = FileHandle.nullDevice
+        try remove.run()
+        remove.waitUntilExit()
+      }
+      guard !files.fileExists(atPath: retired.path) else {
         throw InferenceFailure("Cannot remove inference QA files at \(retired.path).")
       }
     }
