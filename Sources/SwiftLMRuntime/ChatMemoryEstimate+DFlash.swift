@@ -144,7 +144,7 @@ extension ChatMemoryEstimate {
       let draft = try metadata.map { data in
         try Model.read(data, dflash: second, options: scoring ? options : nil)
       }
-      if let options, options.usesPairedStoredDraftSnapshots || options.usesActiveDraft {
+      if let options, options.usesPairedCacheEstimate {
         let active = options.activeKVDiskMB != nil
         guard nativeText, let draft, bytes > 0, tokens > 0,
           active || (target.modelType == "qwen2" && draft.modelType == "qwen2")

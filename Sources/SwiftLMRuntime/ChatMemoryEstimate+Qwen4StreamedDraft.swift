@@ -66,9 +66,31 @@ extension ChatMemoryEstimate {
       draftBytes: max(draftPayload, draftBytes),
       draftMetadata: streamedFloat32Metadata(draftMetadata),
       allocatorPaddingBytes: padding)
-    let result = try estimate.includingExperts(experts)
+    var result = try estimate.includingExperts(experts)
+    try result.reserveCandidateTrees(draftOptions, block: draft.blockSize)
     log.debug("memory.streamed_dflash_estimated bytes=\(result.totalBytes, privacy: .public)")
     return result
+  }
+
+  private mutating func reserveCandidateTrees(_ draft: [String: JSONValue], block: Int64?) throws {
+    guard case .object(let settings) = draft["dflash_config"],
+      case .int(let top) = settings["selector_top_k"]
+    else { return }
+    let maximum: Int64 = 16
+    guard let block, block > 1, top > 0 else {
+      throw EstimationError.invalid("Check the candidate selector width and draft block size.")
+    }
+    let depth = min(maximum, block - 1)
+    let width = min(maximum, Int64(top))
+    // The anchor has one score row. Later positions score each possible predecessor.
+    let scoreRows = try Self.sum(1, Self.product(depth - 1, width))
+    let scores = try Self.product(scoreRows, width, Limits.floatBytes)
+    let nodes = min(maximum, Limits.pair * depth)
+    let paths = try Self.product(nodes, Int64(MemoryLayout<(Int, Int?)>.stride))
+    let extra = try Self.product(Int64(parallel), Self.sum(scores, paths))
+    let previous = max(prefillBytes, decodeBytes)
+    decodeBytes = try Self.sum(decodeBytes, extra)
+    totalBytes = try Self.sum(totalBytes - previous, max(prefillBytes, decodeBytes))
   }
 
   static func streamedFloat32Metadata(_ data: Data) throws -> Data {

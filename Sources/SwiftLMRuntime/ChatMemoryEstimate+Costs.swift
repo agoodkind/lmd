@@ -85,7 +85,7 @@ extension ChatMemoryEstimate {
         model = text.model
         mimo = text
       } else {
-        model = try Model.read(metadata, options: options)
+        model = try Model.read(vision ? visionText(metadata) : metadata, options: options)
         mimo = nil
       }
     }
@@ -101,7 +101,7 @@ extension ChatMemoryEstimate {
     func costs(tokens: Int64, step: Int64, bits: Int, draft: Model?, promptCaching: Bool) throws
       -> Costs
     {
-      if let options, options.usesPairedStoredDraftSnapshots || options.usesActiveDraft {
+      if let options, options.usesPairedCacheEstimate {
         return try model.pairedStoredCosts(
           tokens: tokens,
           step: step,

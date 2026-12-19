@@ -122,6 +122,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | Continuous batching | **WIP** |
 | Qwen2, Qwen3, Qwen3.5 and Qwen3-Next batches with BF16 or INT8 attention | **WIP** |
 | Dense Qwen2, Qwen3 and Llama batches with affine or TurboQuant attention | **WIP** |
+| Qwen2.5-VL and Qwen3-VL batches with compressed attention and separate media positions | **WIP** |
+| Qwen2 targets with affine or TurboQuant attention and native external draft caches | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |
 | Multi-token prediction for Qwen3.5 vision models in safetensors and GGUF formats | **WIP** |
@@ -199,6 +201,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Quantized checkpoint quality comparisons | **WIP** |
 | SSD expert streaming for stacked Qwen4 MoE safetensors | **WIP** |
 | Qwen4 MoE DFlash2 with concurrent expert streaming, compressed attention and disk snapshots | **WIP** |
+| Candidate trees with streamed Qwen4 MoE experts and a DFlash2 selector | **WIP** |
 | Bounded expert cache for Qwen4 and Qwen3.5 MoE GGUF files and split checkpoints | **WIP** |
 | SSD expert streaming for stacked Qwen3.5 MoE safetensors and indexed shards | **WIP** |
 | Expert read counts, cache hits and evictions | **WIP** |

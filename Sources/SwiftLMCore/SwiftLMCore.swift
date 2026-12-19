@@ -276,6 +276,7 @@ extension ChatLoadOptions {
 
   public var supportsSparsePrefill: Bool {
     draftModel != nil && speculation == nil && !preemption && !streamExperts && !turboKV
+      && (parallel ?? 1) == 1
   }
 
   public var supportsBatchedMTP: Bool {
@@ -302,6 +303,17 @@ extension ChatLoadOptions {
   }
 
   public var usesActiveDraft: Bool { activeKVDiskMB != nil && draftModel != nil }
+
+  public var usesCompressedDraftTarget: Bool {
+    draftModel != nil && (speculation == .standard || speculation == nil)
+      && (kvBits != nil || turboKV) && kvFormat == nil && !preemption && !streamExperts
+      && activeKVDiskMB == nil && cluster == nil && adapter == nil
+      && (prefillBackend ?? .mlx) == .mlx && stateFormat == nil && recurrentSnapshot == nil
+  }
+
+  public var usesPairedCacheEstimate: Bool {
+    usesPairedStoredDraftSnapshots || usesActiveDraft || usesCompressedDraftTarget
+  }
 
   public static let pairedStoredDraftTokens = 4
 
@@ -416,7 +428,9 @@ extension ChatLoadOptions {
   private var draftArguments: [String] {
     guard let draftModel else { return [] }
     let arguments = [draftOption.argument, draftModel]
-    guard usesPairedStoredDraftSnapshots || activeKVDiskMB != nil else { return arguments }
+    guard usesPairedStoredDraftSnapshots || usesCompressedDraftTarget || usesActiveDraft else {
+      return arguments
+    }
     return arguments + ["--num-draft-tokens", String(Self.pairedStoredDraftTokens)]
   }
 

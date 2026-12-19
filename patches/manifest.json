@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "78ce7045143c59fd20d53ebd46bd96948a8251bd",
+        "expected_tree": "17286a608020ccad99de0dc5e28fc829d2b8f6be",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "56ab8e728be933958c10c93cf26b9573aa385abf",
+      "expected_tree": "5fd9891fcfed7a901aa2398f676ee9705d9606c8",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1230,6 +1230,16 @@
           "path": "mlx-swift-lm/0237-pack-mtp-before-multi-token-verification.patch",
           "sha256": "912f737c4a07b0df46a739356a8c5da8fc18a7c1c02a6b23a7bea8001333ac91",
           "expected_tree": "56ab8e728be933958c10c93cf26b9573aa385abf"
+        },
+        {
+          "path": "mlx-swift-lm/0239-create-compressed-qwen-vision-caches.patch",
+          "sha256": "6b14a1e1213358c10f4355891a4b51a5de3a78d36f09182d734ac7917da1baf1",
+          "expected_tree": "878b251a161898a2d0b7e3253fcb18841d01e7d0"
+        },
+        {
+          "path": "mlx-swift-lm/0240-separate-native-draft-cache-plan.patch",
+          "sha256": "b50cf4eb4a433e66984444dc7e2017da52a144a3a8dc8622d0d327db409eb64b",
+          "expected_tree": "5fd9891fcfed7a901aa2398f676ee9705d9606c8"
         }
       ],
       "profiles": []
@@ -1244,12 +1254,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "87c2e650983ea9a0f744bc1a891a1147373ec039",
+        "expected_tree": "7d2791bace5b88e376b3fb14f92a999eb21b98e0",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "4bb5233d70f5522eddac76e9b2cb3122545b4b0e",
+      "expected_tree": "7178d18510a6782030466a1374abfcc821c25f44",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -2230,6 +2240,26 @@
           "path": "SwiftLM/0198-batch-turboquant-mtp.patch",
           "sha256": "774801270e4e63cd9908ad7c76e7dda0f39eb8d2680d5029a836c39baddd6a1c",
           "expected_tree": "4bb5233d70f5522eddac76e9b2cb3122545b4b0e"
+        },
+        {
+          "path": "SwiftLM/0199-verify-streamed-candidate-trees.patch",
+          "sha256": "48f5991cd2ce2317e11f8b82bd8da408c99ba2c5d2e812a8fc931f6b20f7bb0f",
+          "expected_tree": "0f45bbd4f14ecb233e8ee5a92d0ee0051f94069c"
+        },
+        {
+          "path": "SwiftLM/0200-batch-compressed-vision-requests.patch",
+          "sha256": "e1808e55697c8c48fdc83c09ceebef758babf4250f65f3e2a13360536e31e0de",
+          "expected_tree": "0d6273ac5954ef601976c7ed22ee680556217823"
+        },
+        {
+          "path": "SwiftLM/0201-speculate-with-packed-target-and-native-draft.patch",
+          "sha256": "88ad30d24162f96fd621af5ba69099bc9bf74f0401d9843ea2c023bc74c5de69",
+          "expected_tree": "fd1adbc806c4200a8eff9e5ef808b6ea97f91f41"
+        },
+        {
+          "path": "SwiftLM/0202-test-affine-draft-admission.patch",
+          "sha256": "6d18ca5d0f2e1751f3a3323c5d0f9247f75ec3b6fe47944b0bdfa65268b13a7e",
+          "expected_tree": "7178d18510a6782030466a1374abfcc821c25f44"
         }
       ],
       "profiles": []

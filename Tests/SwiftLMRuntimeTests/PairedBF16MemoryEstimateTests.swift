@@ -26,6 +26,27 @@ final class PairedBF16MemoryEstimateTests: XCTestCase {
      "num_key_value_heads":1,"vocab_size":16,"intermediate_size":128,"dtype":"float16"}
     """.utf8)
 
+  func testCompressedTargetsReserveNativeDraftRows() throws {
+    let selections = [
+      ChatLoadOptions(draftModel: "/draft", kvBits: .four, parallel: 2),
+      ChatLoadOptions(draftModel: "/draft", kvBits: .eight, parallel: 2),
+      ChatLoadOptions(draftModel: "/draft", turboKV: true, parallel: 2),
+    ]
+    for options in selections {
+      let estimate = try ChatMemoryEstimate.estimate(
+        metadata: target,
+        modelBytes: 1_000,
+        contextLength: nil,
+        options: options,
+        draftBytes: 500,
+        draftMetadata: draft)
+      // Both slots retain a 256-row FP16 key and value cache in the draft.
+      expect(estimate.draftCacheBytes) == 2 * 256 * 2 * 64 * 2
+      expect(estimate.parallel) == 2
+      expect(estimate.prefillBytes) > estimate.cacheBytes + estimate.draftCacheBytes
+    }
+  }
+
   func testPairedBF16ReservesBothCachesAndVerificationWorkspace() throws {
     let options = ChatLoadOptions(
       draftModel: "/draft",

@@ -9,6 +9,7 @@
 import AppLogger
 import Foundation
 import MLXLLM
+import MLXLMCommon
 import MLXVLM
 import SwiftLMCore
 
@@ -168,12 +169,44 @@ extension ChatMemoryEstimate {
     return (Array(text.values), wide)
   }
 
+  static let batchedVisionFamilies = ["qwen2_5_vl": "qwen2", "qwen3_vl": "qwen3"]
+
+  public static func supportsCompressedVision(_ model: ModelDescriptor) throws -> Bool {
+    guard !model.path.lowercased().hasSuffix(".gguf") else { return false }
+    let family = try JSONDecoder().decode(VisionFamily.self, from: configuration(model))
+    guard let type = family.modelType else { return false }
+    return batchedVisionFamilies[type] != nil
+  }
+
+  static func visionText(_ data: Data) throws -> Data {
+    let family = try JSONDecoder().decode(VisionFamily.self, from: data)
+    guard let type = family.modelType, let mapped = batchedVisionFamilies[type] else {
+      return data
+    }
+    let root = try JSONDecoder().decode([String: JSONValue].self, from: data)
+    var text: [String: JSONValue]
+    if case .object(let nested) = root["text_config"] {
+      text = nested
+    } else {
+      guard mapped == "qwen2", root["text_config"] == nil else {
+        throw EstimationError.invalid("Provide text_config for the Qwen vision checkpoint.")
+      }
+      text = root
+      text.removeValue(forKey: "vision_config")
+    }
+    text["model_type"] = .string(mapped)
+    if text["dtype"] == nil { text["dtype"] = root["dtype"] }
+    if text["torch_dtype"] == nil { text["torch_dtype"] = root["torch_dtype"] }
+    return try JSONEncoder().encode(text)
+  }
+
   private static func usesQwenVision(_ model: ModelDescriptor, metadata: Data) throws -> Bool {
     guard model.capabilities.vision else { return false }
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let root = try decoder.decode(Discriminator.self, from: metadata)
     return Model.qwen35.contains(root.modelType) || root.modelType == "qwen4_exp"
+      || batchedVisionFamilies[root.modelType] != nil
   }
 
   private static func visionWeightPadding(model: ModelDescriptor) throws -> Int64? {

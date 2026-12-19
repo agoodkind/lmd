@@ -141,7 +141,8 @@ extension ModelLoadRequest {
     options: ChatLoadOptions,
     ggufConfiguration: ((ModelDescriptor) throws -> Data)?
   ) throws {
-    if (options.promptCacheDiskMB ?? 0) > 0, options.prefillBackend != .specPrefill,
+    let snapshots = (options.promptCacheDiskMB ?? 0) > 0 && options.prefillBackend != .specPrefill
+    if snapshots || options.usesCompressedDraftTarget,
       options.speculation == nil || options.speculation == .standard
     {
       try validateStandardDraftSnapshots(draft, for: target, options: options)
@@ -183,7 +184,8 @@ extension ModelLoadRequest {
       kind: .invalidRequest,
       message: "Use two local Qwen2 text checkpoints without preemption for draft snapshots.")
     guard contextLength == nil, !options.preemption,
-      !options.turboKV, !options.streamExperts, options.kvBits == nil,
+      (!options.turboKV && options.kvBits == nil) || options.usesCompressedDraftTarget,
+      !options.streamExperts,
       options.kvFormat == nil || options.usesPairedStoredDraftSnapshots,
       options.cluster == nil, options.adapter == nil, options.activeKVDiskMB == nil,
       (options.prefillBackend ?? .mlx) == .mlx, (options.stateFormat ?? .fp32) == .fp32,
@@ -244,8 +246,29 @@ extension ModelLoadRequest {
     if let quota = options.activeKVDiskMB {
       try validateActiveStorage(quota, options: options, target: target)
     }
+    if target.capabilities.vision, !options.languageOnly, options.speculation == nil,
+      options.turboKV || options.kvBits != nil || options.kvFormat != nil
+    {
+      try validateVisionCompression(options, target: target)
+      return
+    }
     try validateRecurrentOptions(options, for: target)
     try validateAttentionOptions(options, for: target)
+  }
+
+  private func validateVisionCompression(_ options: ChatLoadOptions, target: ModelDescriptor) throws
+  {
+    let formats = [options.kvBits != nil, options.turboKV, options.kvFormat != nil]
+    guard formats.count(where: { $0 }) == 1, options.kvFormat != .nvfp4,
+      contextLength == nil, !options.streamExperts, !options.preemption, options.draftModel == nil,
+      options.activeKVDiskMB == nil, options.stateFormat == nil, options.recurrentSnapshot == nil,
+      (options.prefillBackend ?? .mlx) == .mlx,
+      try ChatMemoryEstimate.supportsCompressedVision(target)
+    else {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message: "Use one cache format on an uncapped Qwen2.5-VL or Qwen3-VL checkpoint.")
+    }
   }
 
   private func validateActiveStorage(
@@ -314,7 +337,9 @@ extension ModelLoadRequest {
   {
     if options.turboKV == true {
       let embedded = options.supportsEmbeddedTextMTP && !target.path.lowercased().hasSuffix(".gguf")
-      guard options.speculation == nil || embedded, options.draftModel == nil, contextLength == nil,
+      let paired = options.usesCompressedDraftTarget
+      guard options.speculation == nil || embedded || paired, options.draftModel == nil || paired,
+        contextLength == nil,
         !options.usesCoreMLPrefill, !target.capabilities.vision || options.languageOnly
       else {
         throw BrokerError(
@@ -329,7 +354,8 @@ extension ModelLoadRequest {
         kind: .invalidRequest, message: "Select language_only for an affine text cache.")
     }
     guard contextLength == nil, !options.turboKV, !options.preemption, !options.streamExperts,
-      options.speculation == nil, options.draftModel == nil,
+      (options.speculation == nil && options.draftModel == nil)
+        || options.usesCompressedDraftTarget,
       options.prefillBackend == nil || options.prefillBackend == .mlx
     else {
       throw BrokerError(

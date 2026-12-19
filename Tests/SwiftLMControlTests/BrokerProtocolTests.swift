@@ -225,6 +225,7 @@ extension BrokerProtocolTests {
       .init(prefillBackend: .specPrefill),
       .init(prefillBackend: .specPrefill, draftModel: "draft", speculation: .mtp),
       .init(prefillBackend: .specPrefill, draftModel: "draft", preemption: true),
+      .init(prefillBackend: .specPrefill, draftModel: "draft", parallel: 2),
     ]
     for options in invalid {
       let conflict = ModelLoadRequest(model: "target", chat: options)

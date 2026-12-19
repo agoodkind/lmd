@@ -58,6 +58,28 @@ final class Qwen4StreamedDraftMemoryTests: XCTestCase {
     }.to(throwError())
   }
 
+  func testStreamedSelectorReservesCandidateScoresAndPaths() throws {
+    let root = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    let fixture = try qwen4StreamedDraftFixture(in: root)
+    func estimate() throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimateQwen4ExpertDFlash2(
+        model: fixture.model, metadata: fixture.metadata, config: fixture.config)
+    }
+    let linear = try estimate()
+    let path = root.appending(component: "draft/config.json")
+    let metadata = try String(contentsOf: path, encoding: .utf8)
+    let selector = metadata.replacingOccurrences(
+      of: #""mask_token_id":15"#, with: #""mask_token_id":15,"selector_top_k":3,"selector_rank":2"#)
+    try Data(selector.utf8).write(to: path)
+    let trees = try estimate()
+    let scores: Int64 = 4 * 3 * (1 + 2 * 3)
+    let nodes = 6 * Int64(MemoryLayout<(Int, Int?)>.stride)
+    expect(trees.decodeBytes) == linear.decodeBytes + scores + nodes
+    expect(trees.expertStreaming) == linear.expertStreaming
+  }
+
   private struct Fixture {
     let model: ModelDescriptor
     let metadata: Data

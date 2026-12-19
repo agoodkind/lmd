@@ -39,6 +39,33 @@ final class ModelCatalogTests: XCTestCase {
     try Data(repeating: 0, count: sizeBytes).write(to: dir.appendingPathComponent("weights.bin"))
   }
 
+  func testQwen3VLDiscoveryRequiresMatchingPatchGeometry() throws {
+    let model = """
+      {"model_type":"qwen3_vl","image_token_id":500,"video_token_id":501,
+       "vision_start_token_id":502,"vision_end_token_id":503,
+       "text_config":{"model_type":"qwen3_vl","hidden_size":64,"intermediate_size":128,
+       "num_hidden_layers":3,"num_attention_heads":1,"num_key_value_heads":1,
+       "head_dim":64,"vocab_size":512,"max_position_embeddings":16384},
+       "vision_config":{"model_type":"qwen3_vl","depth":2,"hidden_size":32,
+       "intermediate_size":64,"out_hidden_size":64,"num_heads":2,"patch_size":16,
+       "spatial_merge_size":2,"temporal_patch_size":2,"num_position_embeddings":64}}
+      """
+    let processor = """
+      {"processor_class":"Qwen3VLProcessor","image_processor_type":"Qwen2VLImageProcessor",
+       "patch_size":16,"merge_size":2,"temporal_patch_size":2,
+       "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}
+      """
+    try Data(processor.utf8).write(to: tempDir.appending(component: "preprocessor_config.json"))
+    func discover(_ json: String) throws -> ModelCapabilities {
+      try Data(json.utf8).write(to: tempDir.appending(component: "config.json"))
+      return ModelCatalog.inferModelCapabilities(
+        modelDir: tempDir.path, kind: .chat, fileManager: .default)
+    }
+    expect(try discover(model).vision) == true
+    let mismatch = model.replacingOccurrences(of: #""patch_size":16"#, with: #""patch_size":32"#)
+    expect(try discover(mismatch).vision) == false
+  }
+
   func testFindsModelsUnderRoot() throws {
     try makeFakeModel(publisher: "mlx-community", name: "Qwen-Tiny", sizeBytes: 1_024)
     try makeFakeModel(publisher: "mlx-community", name: "Qwen-Small", sizeBytes: 2_048)

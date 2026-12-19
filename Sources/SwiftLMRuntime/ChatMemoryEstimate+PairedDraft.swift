@@ -34,7 +34,9 @@ extension ChatMemoryEstimate.Model {
     }
     var model = self
     if model.unknownPrecision { model.dtype = "float32" }
-    let bits = try model.cacheBits(options, request: nil, bounded: false, gguf: nil)
+    let nativeDraft = isDraft && options.usesCompressedDraftTarget
+    let cacheOptions = nativeDraft ? nil : options
+    let bits = try model.cacheBits(cacheOptions, request: nil, bounded: false, gguf: nil)
     let proposals = Int64(ChatLoadOptions.pairedStoredDraftTokens)
     let promptRows = min(step, tokens)
     let draftContinuationRows: Int64 = 2
@@ -48,7 +50,7 @@ extension ChatMemoryEstimate.Model {
         bits: bits,
         bounded: false,
         dflash: nil,
-        options: options,
+        options: cacheOptions,
         promptCaching: false)
       let scores = try ChatMemoryEstimate.unfusedAttention(
         model,
@@ -61,7 +63,7 @@ extension ChatMemoryEstimate.Model {
           history: tokens,
           bytes: model.elementBytes(),
           bits: bits,
-          format: options.kvFormat)
+          format: cacheOptions?.kvFormat)
         costs.prefill = try max(costs.prefill, ChatMemoryEstimate.sum(scores, expanded))
       }
       return try costs.includingHistory(model, tokens: tokens, bits: bits, diskStep: nil)
@@ -75,18 +77,26 @@ extension ChatMemoryEstimate.Model {
       result.prefill = try ChatMemoryEstimate.sum(result.prefill, scores)
       result.decode = try ChatMemoryEstimate.sum(result.decode, scores)
     }
+    if !isDraft, options.turboKV {
+      result.prefill = try ChatMemoryEstimate.sum(result.prefill, result.cache)
+      result.decode = try ChatMemoryEstimate.sum(result.decode, result.cache)
+    }
     if (options.parallel ?? 1) > 1 {
-      let rows = try ChatMemoryEstimate.product(tokens, model.numHiddenLayers, model.heads)
-      let expanded = try ChatMemoryEstimate.product(
-        rows, model.dimension, ChatMemoryEstimate.Limits.pair, ChatMemoryEstimate.Limits.floatBytes)
-      let packing = try ChatMemoryEstimate.sum(result.cache, result.cache, expanded)
-      result.prefill = try ChatMemoryEstimate.sum(result.prefill, packing)
-      result.decode = try ChatMemoryEstimate.sum(result.decode, packing)
+      try model.reservePairedBatch(&result, tokens: tokens)
     }
     // SwiftLM restores paired prefixes into request-owned caches.
     result.snapshots = nil
     result.retainsDraftWorkspace = !isDraft
     log.debug("memory.paired_cache_estimated cache_bytes=\(result.cache, privacy: .public)")
     return result
+  }
+
+  private func reservePairedBatch(_ result: inout ChatMemoryEstimate.Costs, tokens: Int64) throws {
+    let rows = try ChatMemoryEstimate.product(tokens, numHiddenLayers, heads)
+    let expanded = try ChatMemoryEstimate.product(
+      rows, dimension, ChatMemoryEstimate.Limits.pair, ChatMemoryEstimate.Limits.floatBytes)
+    let packing = try ChatMemoryEstimate.sum(result.cache, result.cache, expanded)
+    result.prefill = try ChatMemoryEstimate.sum(result.prefill, packing)
+    result.decode = try ChatMemoryEstimate.sum(result.decode, packing)
   }
 }

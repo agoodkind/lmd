@@ -17,7 +17,7 @@ private let log = AppLogger.logger(category: "VisionMetadata")
 extension ModelCatalog {
   struct VisionMetadata {
     static let families = Inkling2ProcessorLoadingResolver.modelTypes.union([
-      "qwen3_5", "qwen3_5_moe", "qwen3_8", "prism_hadamard_qwen35", "qwen4_exp",
+      "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen3_8", "prism_hadamard_qwen35", "qwen4_exp",
     ])
     let markers: [String: Int]
     let capabilities: ModelCapabilities
@@ -70,10 +70,35 @@ extension ModelCatalog {
       let decoder = JSONDecoder()
       decoder.allowsJSON5 = true
       log.debug("catalog.checking_vision family=\(family, privacy: .public)")
+      if family == "qwen3_vl" {
+        guard let processor else { return nil }
+        return try qwen3VL(fields, model: model, processor: processor)
+      }
       if Inkling2ProcessorLoadingResolver.modelTypes.contains(family) {
         return try inkling(fields, context: context, processor: processor, decoder: decoder)
       }
       return try qwen(fields, context: context, processor: processor, decoder: decoder)
+    }
+
+    private static func qwen3VL(_ fields: Metadata, model: Data, processor: Data) throws -> Self? {
+      let decoder = JSONDecoder()
+      let config = try decoder.decode(Qwen3VLConfiguration.self, from: model)
+      let tower = config.visionConfiguration
+      let text = config.textConfiguration
+      let settings = try decoder.decode(Qwen3VLProcessorConfiguration.self, from: processor)
+      let declared = try decoder.decode(BaseProcessorConfiguration.self, from: processor)
+      guard declared.processorClass == "Qwen3VLProcessor", tower.patchSize > 0,
+        tower.spatialMergeSize > 0, tower.temporalPatchSize > 0, tower.numHeads > 0,
+        tower.hiddenSize > 0, tower.hiddenSize.isMultiple(of: tower.numHeads),
+        tower.outHiddenSize == text.hiddenSize, text.numKeyValueHeads > 0,
+        text.numAttentionHeads.isMultiple(of: text.numKeyValueHeads),
+        fields.imageTokenId == config.imageTokenIndex,
+        fields.videoTokenId == nil || fields.videoTokenId == config.videoTokenIndex,
+        settings.patchSize == tower.patchSize, settings.mergeSize == tower.spatialMergeSize,
+        settings.temporalPatchSize == tower.temporalPatchSize,
+        settings.imageMean.count == tower.inChannels, settings.imageStd.count == tower.inChannels
+      else { return nil }
+      return qwenCapabilities(fields)
     }
 
     private static func settings(

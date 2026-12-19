@@ -1,0 +1,68 @@
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -1917,6 +1917,7 @@
+         mainState: LMOutput.State? = nil,
+         parameters: GenerateParameters,
+         numDraftTokens: Int,
++        nativeDraftCache: Bool = false,
+         components: GenerationComponents = .init()
+     ) throws {
+         guard !mainModel.capabilities.contains(.blockDiffusion) else {
+@@ -1929,12 +1930,23 @@
+         }
+
+         let plan = try parameters.kvCachePlan()
++        var draftParameters = parameters
++        if nativeDraftCache {
++            guard parameters.activeAttention == nil, parameters.attentionFormat == nil,
++                  parameters.maxKVSize == nil, parameters.recurrentState == .fp32,
++                  parameters.kvScheme == nil,
++                  parameters.kvBits != nil || parameters.kvCache?.strategy.identifier == .turboQuant
++            else { throw KVCacheError(message: "Select an unbounded affine or TurboQuant target for a native draft.") }
++            draftParameters.kvBits = nil
++            draftParameters.kvCache = nil
++        }
++        let draftPlan = try draftParameters.kvCachePlan()
+         try self.init(
+             input: input, mainModel: mainModel, draftModel: draftModel,
+             mainCacheStorage: KVCacheStorage(
+                 mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: plan),
+             draftCacheStorage: KVCacheStorage(
+-                draftCache ?? (try draftModel.newCache(parameters: parameters)), plan: plan),
++                draftCache ?? (try draftModel.newCache(parameters: draftParameters)), plan: draftPlan),
+             mainState: mainState,
+             parameters: parameters, numDraftTokens: numDraftTokens,
+             components: components)
+@@ -1954,10 +1966,10 @@
+         try parameters.validateGreedySelection(ordinary: false)
+         let kvCachePlan = mainCacheStorage.plan
+         precondition(
+-            draftCacheStorage.plan == kvCachePlan,
+-            "Speculative caches must use the same KV-cache plan")
++            draftCacheStorage.plan == kvCachePlan || draftCacheStorage.plan == .disabled,
++            "The draft must use either the target plan or native storage.")
+         let mainCacheStorage = try kvCachePlan.validated(mainCacheStorage, owner: mainModel)
+-        let draftCacheStorage = try kvCachePlan.validated(draftCacheStorage, owner: draftModel)
++        let draftCacheStorage = try draftCacheStorage.plan.validated(draftCacheStorage, owner: draftModel)
+         if parameters.activeAttention != nil {
+             guard (1...4).contains(numDraftTokens), mainCacheStorage.processedTokenCount == 0,
+                   let main = mainCacheStorage.cache.first as? ActiveAttentionCache,
+@@ -2079,7 +2091,7 @@
+         }
+
+         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+-        try kvCachePlan.applyAndValidate(to: draftCacheStorage)
++        try draftCacheStorage.plan.applyAndValidate(to: draftCacheStorage)
+     }
+
+     /// Run one round of speculative decoding: draft, verify, accept/reject
+@@ -2193,7 +2205,7 @@
+
+         // Apply dynamic cache quantization after rewind
+         kvCachePlan.apply(to: mainCacheStorage)
+-        kvCachePlan.apply(to: draftCacheStorage)
++        draftCacheStorage.plan.apply(to: draftCacheStorage)
+
+         // Set y/draftY for the next round
+         y = .init(tokens: finalToken)

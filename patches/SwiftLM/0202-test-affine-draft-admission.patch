@@ -1,0 +1,17 @@
+diff --git a/tests/SwiftLMTests/RequestValidationTests.swift b/tests/SwiftLMTests/RequestValidationTests.swift
+--- a/tests/SwiftLMTests/RequestValidationTests.swift
++++ b/tests/SwiftLMTests/RequestValidationTests.swift
+@@ -79,9 +79,12 @@
+             XCTAssertThrowsError(try MLXServer.parse(base + [invalid]))
+         }
+         let flags = base + ["4"]
++        let paired = try MLXServer.parse(flags + ["--draft-model", "draft", "--parallel", "2"])
++        XCTAssertEqual(paired.kvBits, 4)
++        XCTAssertEqual(paired.draftModel, "draft")
+         for conflict in [
+             ["--turbo-kv"], ["--turbo-kv-bits", "8"], ["--ctx-size", "256"], ["--preemption"],
+-            ["--stream-experts"], ["--audio"], ["--draft-model", "draft"],
++            ["--stream-experts"], ["--audio"], ["--draft-model", "draft", "--vision"],
+             ["--dflash"], ["--mtp"], ["--coreml-prefill", "sidecar"], ["--spec-prefill-draft", "draft"],
+         ] {
+             XCTAssertThrowsError(try MLXServer.parse(flags + conflict), "\(conflict)")

@@ -82,6 +82,7 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
 
   public var chatContextLength: Int? {
     if chat?.speculation == .mtp, chat?.turboKV == true { return contextLength }
+    if chat?.usesCompressedDraftTarget == true { return contextLength }
     guard
       chat?.preemption == true || chat?.speculation == .mtp || chat?.usesDFlash == true
         || chat?.streamExperts == true

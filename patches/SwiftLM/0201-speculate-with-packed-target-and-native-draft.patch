@@ -1,0 +1,406 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1158,13 +1158,14 @@
+                 throw ValidationError("Use --kv-bits 4 or 8.")
+             }
+             guard !turboKV, ctxSize == nil, !preemption, !streamExperts, !audio,
+-                  !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
++                  !dflash, !mtp, !vision || draftModel == nil, specPrefillDraft == nil,
+                   coreMLPrefillPath == nil, exportPrefill == nil, !info else {
+                 throw ValidationError("Use --kv-bits with ordinary unbounded MLX text generation and without TurboQuant.")
+             }
+         }
+         if turboKVBits != nil {
+-            guard ctxSize == nil, !preemption, !streamExperts || mtp, !audio, !dflash, draftModel == nil else {
++            guard ctxSize == nil, !preemption, !streamExperts || mtp, !audio, !dflash,
++                  !vision || draftModel == nil else {
+                 throw ValidationError("Use --turbo-kv-bits with ordinary text generation and no context cap.")
+             }
+         }
+@@ -2059,14 +2060,22 @@
+         }
+         let disk: PromptCacheDisk?
+         let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
+-        if let standardDraftDirectory, !preemption, !turboKV, !streamExperts,
+-           !loadedAsVision, !isAudio, !mtp, kvBits == nil,
++        if let standardDraftDirectory, !preemption, !streamExperts,
++           !loadedAsVision, !isAudio, !mtp,
+            ctxSize == nil || attentionFormat != nil,
+            StandardDraftPrompt.supports(attentionFormat: attentionFormat),
+            coreMLPrefillPath == nil, specPrefillDraft == nil, loadedAdapter == nil, gpuLayers == nil,
+            recurrentSnapshot == .exact, stateFormat == .fp32,
+            await container.perform({ type(of: $0.model) == Qwen2Model.self }) {
+             cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
++        }
++        if draftModel != nil, !dflash, turboKV || kvBits != nil {
++            guard !preemption, ctxSize == nil, !loadedAsVision, !isAudio, !streamExperts,
++                  gguf == nil, mtpAssistantModel == nil, loadedAdapter == nil, specPrefillDraft == nil,
++                  let draftModelRef, type(of: draftModelRef.model) == Qwen2Model.self,
++                  await container.perform({ type(of: $0.model) == Qwen2Model.self }),
++                  promptCacheDiskMB == 0 || cacheExecution.standardDraft != nil
++            else { throw ValidationError("Use two uncapped Qwen2 text checkpoints for a compressed target and native draft.") }
+         }
+         if bf16KV || int8KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
+             throw ValidationError("Use local Qwen2 text checkpoints for paired disk snapshots.")
+@@ -2117,11 +2126,12 @@
+             dflashBatcher = nil
+         }
+         let speculativeBatcher: SpeculativeBatcher?
+-        if parallelSlots > 1 || preemption, !isAudio, !loadedAsVision, !turboKV, !mtp, !dflash, !streamExperts,
++        if parallelSlots > 1 || preemption, !isAudio, !loadedAsVision, !mtp, !dflash, !streamExperts,
+            let draftModelRef, await SpeculativeBatcher.supports(container: container, draft: draftModelRef) {
+             speculativeBatcher = SpeculativeBatcher(
+                 container: container, draft: draftModelRef, numDraftTokens: numDraftTokensConfig,
+-                prefillSize: config.prefillSize, attentionFormat: attentionFormat)
++                prefillSize: config.prefillSize, attentionFormat: attentionFormat,
++                turbo: config.turboKV ? config.turboKVPrecision : nil)
+         } else {
+             speculativeBatcher = nil
+         }
+@@ -3342,7 +3352,10 @@
+             return false
+         }
+         // The request owns these arrays. The server does not retain a second copy in RAM.
+-        for (var layer, state) in zip(layers, match.state.states) { layer.state = state }
++        for (index, var layer) in layers.enumerated() {
++            layer.state = match.state.states[index]
++            if layer is QuantizedKVCache { layer.metaState = match.state.metaStates[index] }
++        }
+         hits += 1
+         diskHits += 1
+         prefill.reuse = search.result(restored: tokens.count, fromDisk: true)
+@@ -4987,7 +5000,7 @@
+             store: promptCache, scope: cacheScope, prefill: slot.prefill) {
+         return (stream, nil)
+     }
+-    if config.activeDisk == nil, params.kvBits == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
++    if config.activeDisk == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
+        !emitPrefillProgress, budgetComponents == nil, !enableThinking,
+        lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
+        let stream = try await speculativeBatcher.generate(
+@@ -6065,6 +6078,7 @@
+                 mainState: state,
+                 parameters: parameters,
+                 numDraftTokens: numDraftTokens,
++                nativeDraftCache: StandardDraftPrompt.usesNativeDraft(parameters),
+                 components: components
+             )
+         }
+@@ -7254,7 +7268,7 @@
+                     store: promptCache, scope: cacheScope, prefill: slot.prefill) {
+                 return (stream, nil)
+             }
+-            if params.kvBits == nil, let speculativeBatcher,
++            if let speculativeBatcher,
+                let stream = try await speculativeBatcher.generate(
+                     tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit,
+                     store: promptCache, scope: cacheScope, prefill: slot.prefill) {
+diff --git a/Sources/SwiftLM/StandardDraftPrompt.swift b/Sources/SwiftLM/StandardDraftPrompt.swift
+--- a/Sources/SwiftLM/StandardDraftPrompt.swift
++++ b/Sources/SwiftLM/StandardDraftPrompt.swift
+@@ -21,7 +21,8 @@
+     ) {
+         let stored = attentionFormat != nil
+         guard StandardDraftPrompt.supports(attentionFormat: attentionFormat),
+-              PromptCache.supportsReply(target, allowStored: stored),
++              PromptCache.supportsReply(target, allowStored: stored)
++                || target.allSatisfy({ $0 is QuantizedKVCache && CompressedPromptLayer($0) != nil }),
+               PromptCache.supportsReply(draft, allowStored: stored),
+               !stored || (target + draft).allSatisfy({ ($0 as? StoredAttentionCache)?.format == attentionFormat }),
+               target.count == targetModel.kvHeads.count, draft.count == draftModel.kvHeads.count,
+@@ -38,6 +39,12 @@
+
+     func scope(_ request: PromptCacheScope) -> PromptCacheScope {
+         let precision = attentionFormat?.promptPrefix ?? ""
++        if let first = target.first as? QuantizedKVCache,
++           let layout = AffinePromptLayout(cache: target, bits: first.bits) {
++            return layout.scope(PromptCacheScope(
++                digest: "paired-target-v1:\(target.count):\(draft.count):\(request.digest ?? "")",
++                generation: request.generation))
++        }
+         return PromptCacheScope(
+             digest: "standard-draft-v1:\(precision)\(target.count):\(draft.count):\(request.digest ?? "")",
+             generation: request.generation)
+@@ -55,6 +62,14 @@
+             let width = index < target.count ? targetWidth : draftWidth
+             let shape = [1, heads[index], length, width]
+             let pair = states[index]
++            if let affine = layers[index] as? QuantizedKVCache {
++                let format = CompressedPromptLayer.affine(affine)
++                guard format.accepts(pair, metadata: format.metadata(affine.metaState, length: length), length: length)
++                else { return false }
++                return [0, 3].allSatisfy {
++                    pair[$0].dim(1) == heads[index] && pair[$0].dim(3) * (32 / affine.bits) == width
++                }
++            }
+             if let stored = layers[index] as? StoredAttentionCache {
+                 guard pair.first?.shape == shape else { return false }
+                 return stored.accepts(pair, metadata: stored.metadata(length: length), length: length)
+@@ -70,6 +85,19 @@
+     // Persist one complete prefill chunk. Keep the final token for speculative verification.
+     private static let maximumPrefix = 64
+
++    static func usesNativeDraft(_ settings: GenerateParameters) -> Bool {
++        settings.kvBits != nil || settings.kvCache?.strategy.identifier == .turboQuant
++    }
++
++    static func draftSettings(_ settings: GenerateParameters) -> GenerateParameters {
++        var draft = settings
++        if usesNativeDraft(settings) {
++            draft.kvBits = nil
++            draft.kvCache = nil
++        }
++        return draft
++    }
++
+     static func supports(attentionFormat: AttentionCacheFormat?) -> Bool {
+         attentionFormat == nil || attentionFormat == .bf16 || attentionFormat == .int8
+     }
+@@ -81,7 +109,7 @@
+     ) async throws -> SpeculativeTokenIterator? {
+         let started = Date()
+         guard await store.hasStandardDraft else { return nil }
+-        let draftCache = try draft.newCache(parameters: parameters)
++        let draftCache = try draft.newCache(parameters: draftSettings(parameters))
+         guard let boundary = try await preparePrefix(
+             input: input, tokens: tokens, target: target, targetCache: targetCache,
+             draft: draft, draftCache: draftCache, parameters: parameters,
+@@ -91,7 +119,8 @@
+         let preparationTime = Date().timeIntervalSince(started)
+         var iterator = try SpeculativeTokenIterator(
+             input: suffix, mainModel: target, draftModel: draft, mainCache: targetCache,
+-            draftCache: draftCache, parameters: parameters, numDraftTokens: draftTokens)
++            draftCache: draftCache, parameters: parameters, numDraftTokens: draftTokens,
++            nativeDraftCache: usesNativeDraft(parameters))
+         iterator.promptPrefillTime += preparationTime
+         return iterator
+     }
+@@ -104,7 +133,7 @@
+         guard await store.hasStandardDraft,
+               input.image == nil, input.audio == nil, input.video == nil,
+               input.text.mask == nil, input.text.tokens.ndim == 1, input.text.tokens.size == tokens.count,
+-              parameters.supportsDraftPrefix, supports(attentionFormat: parameters.attentionFormat),
++              draftSettings(parameters).supportsDraftPrefix, supports(attentionFormat: parameters.attentionFormat),
+               parameters.maxKVSize == nil, parameters.prefill.chunking != .unchunked,
+               type(of: target) == Qwen2Model.self, type(of: draft) == Qwen2Model.self,
+               let target = target as? Qwen2Model, let draft = draft as? Qwen2Model
+diff --git a/Sources/SwiftLM/SpeculativeBatcher.swift b/Sources/SwiftLM/SpeculativeBatcher.swift
+--- a/Sources/SwiftLM/SpeculativeBatcher.swift
++++ b/Sources/SwiftLM/SpeculativeBatcher.swift
+@@ -25,6 +25,8 @@
+     private let numDraftTokens: Int
+     private let prefillSize: Int
+     private let attentionFormat: AttentionCacheFormat?
++    private let turbo: TurboKVPrecision?
++    private(set) var compressedTargetRows = 0
+     private let afterStep: @Sendable (Step) async -> Void
+     private let signal = BatchSignal()
+     private var active: [Row] = []
+@@ -33,11 +35,12 @@
+
+     init(
+         container: ModelContainer, draft: DraftModelRef, numDraftTokens: Int, prefillSize: Int,
+-        attentionFormat: AttentionCacheFormat? = nil,
++        attentionFormat: AttentionCacheFormat? = nil, turbo: TurboKVPrecision? = nil,
+         afterStep: @escaping @Sendable (Step) async -> Void = { _ in await Task.yield() }
+     ) {
+         self.container = container
+         self.attentionFormat = attentionFormat
++        self.turbo = turbo
+         self.draft = draft
+         self.numDraftTokens = numDraftTokens
+         self.prefillSize = max(1, prefillSize)
+@@ -65,22 +68,35 @@
+     ) async throws -> AsyncStream<Generation>? {
+         guard numDraftTokens > 0, !tokens.isEmpty, limit > 0,
+               limit <= Int(Int32.max) - tokens.count,
+-              parameters.kvCache == nil, parameters.kvBits == nil, parameters.kvScheme == nil,
++              parameters.kvCache == nil, parameters.kvScheme == nil,
++              parameters.kvBits == nil || (turbo == nil && attentionFormat == nil),
+               !parameters.usesHistoryPenalty, parameters.attentionFormat == attentionFormat,
+               StandardDraftPrompt.supports(attentionFormat: attentionFormat)
+         else { return nil }
+         if let capacity = parameters.maxKVSize, tokens.count + limit > capacity { return nil }
+         let (stream, output) = AsyncStream<Generation>.makeStream()
+         let draft = self.draft
++        let turbo = self.turbo
+         let admitted = try await container.perform { context -> Row? in
+             guard let size = Self.vocabulary(context.model), size == Self.vocabulary(draft.model),
+                   tokens.allSatisfy({ (0..<size).contains($0) }) else { return nil }
+             let targetCache = try context.model.newCache(parameters: parameters)
+-            let draftCache = try draft.model.newCache(parameters: parameters)
++            let draftCache = try draft.model.newCache(parameters: StandardDraftPrompt.draftSettings(parameters))
++            if turbo != nil || parameters.kvBits != nil {
++                guard type(of: context.model) == Qwen2Model.self, type(of: draft.model) == Qwen2Model.self,
++                      parameters.maxKVSize == nil, draftCache.allSatisfy({ type(of: $0) == KVCacheSimple.self })
++                else { return nil }
++                if let bits = parameters.kvBits, AffinePromptLayout(cache: targetCache, bits: bits) == nil {
++                    return nil
++                }
++            }
+             // Never let verification rotate away history that a rejected suffix would need.
+             let maximumPrefix = tokens.count + limit - 1
+             guard !targetCache.isEmpty, !draftCache.isEmpty,
+                   (targetCache + draftCache).allSatisfy({ layer in
++                      if let packed = layer as? QuantizedKVCache {
++                          return packed.bits == parameters.kvBits && packed.isTrimmable(after: maximumPrefix)
++                      }
+                       if let format = parameters.attentionFormat {
+                           return (layer as? StoredAttentionCache)?.format == format
+                               && layer.isTrimmable(after: maximumPrefix)
+@@ -94,7 +110,7 @@
+                     input: LMInput(tokens: MLXArray(tokens)), tokens: tokens,
+                     target: context.model, targetCache: targetCache,
+                     draft: draft.model, draftCache: draftCache, parameters: parameters,
+-                    store: store, scope: scope, prefill: prefill) ?? 0
++                    store: store, scope: turbo?.scope(scope) ?? scope, prefill: prefill) ?? 0
+             }
+             return Row(context: context, prompt: tokens, prefix: prefix, limit: limit, parameters: parameters,
+                        target: targetCache, draft: draftCache, output: output, permit: permit)
+@@ -129,10 +145,15 @@
+             let draft = self.draft
+             let width = numDraftTokens
+             let chunk = prefillSize
++            let turbo = self.turbo
+             let step = await container.perform { context in
+                 Self.advance(rows: rows, target: context.model, draft: draft.model,
+-                             width: width, chunk: chunk)
++                             width: width, chunk: chunk, turbo: turbo)
+             }
++            compressedTargetRows = max(compressedTargetRows, rows.filter { row in
++                row.target.contains { $0 is QuantizedKVCache || ($0 as? TurboQuantKVCache)?.isCompressed == true }
++                    && row.draft.allSatisfy { type(of: $0) == KVCacheSimple.self }
++            }.count)
+             peakBatchSize = max(peakBatchSize, step.proposed.count)
+             active.removeAll { $0.cancelled || $0.finished }
+             await afterStep(step)
+@@ -141,7 +162,8 @@
+     }
+
+     private static func advance(
+-        rows: [Row], target: any LanguageModel, draft: any LanguageModel, width: Int, chunk: Int
++        rows: [Row], target: any LanguageModel, draft: any LanguageModel, width: Int, chunk: Int,
++        turbo: TurboKVPrecision?
+     ) -> Step {
+         // Keep the last prompt token as the first verifier input. Later rounds
+         // begin with the last target draw that neither cache has consumed yet.
+@@ -156,6 +178,15 @@
+         let ready = rows.filter { !$0.needsPrefill && !$0.cancelled }
+         guard !ready.isEmpty else { return Step(proposed: [], accepted: []) }
+
++        func packCommitted(_ row: Row) {
++            guard let turbo, let first = row.target.first, type(of: first) == KVCacheSimple.self,
++                  first.offset > TurboKVPrecision.compressionStart else { return }
++            _ = maybeTurboQuantizeKVCache(
++                cache: &row.target, keyBits: turbo.keyBits, valueBits: turbo.valueBits,
++                quantizedKVStart: TurboKVPrecision.compressionStart, mseEightBitKeys: turbo.keyBits == 8)
++            for case let layer as TurboQuantKVCache in row.target { layer.compressRawCache() }
++        }
++        ready.forEach(packCommitted)
+         for _ in 0..<width {
+             let live = ready.filter { $0.canPropose }
+             if live.isEmpty { break }
+@@ -177,6 +208,7 @@
+         let accepted = verifying.indices.map { row in
+             verifying[row].verify(logits: logits[row..<(row + 1)])
+         }
++        verifying.forEach(packCommitted)
+         return Step(proposed: blocks.map { $0.count - 1 }, accepted: accepted)
+     }
+
+diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+--- a/tests/SwiftLMTests/SpeculativeBatcherTests.swift
++++ b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+@@ -628,6 +628,91 @@
+         }
+     }
+
++    func testNativeDraftRollsBackAgainstAffineAndTurboTargets() async throws {
++        for bits in [4, 8, 0] {
++            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++            let directory = root.appendingPathComponent("target")
++            let draftDirectory = root.appendingPathComponent("draft")
++            let turbo: TurboKVPrecision? = bits == 0 ? .threeAndHalf : nil
++            let target = try await fixture(
++                "qwen2", seed: 13, layers: 1, directory: directory, headDim: 64, capacity: 16384)
++            let draft = try await fixture(
++                "qwen2", seed: 31, layers: 1, directory: draftDirectory, headDim: 64, capacity: 16384)
++            addTeardownBlock { try FileManager.default.removeItem(at: root) }
++            let flags = bits == 0 ? ["--turbo-kv-bits", "3.5"] : ["--kv-bits", String(bits)]
++            let command = try MLXServer.parse([
++                "--model", directory.path, "--draft-model", draftDirectory.path,
++                "--prompt-cache-disk-mb", "8", "--parallel", "2",
++            ] + flags)
++            XCTAssertEqual(command.parallel, 2)
++            let prompt = Array(repeating: 3, count: bits == 0 ? TurboKVPrecision.compressionStart + 9 : 72)
++            let other = [2, 3, 7, 1, 5]
++            func store() throws -> PromptCache {
++                try PromptCache(disk: PromptCacheDisk(
++                    model: directory, contextSize: nil, budget: 8 * 1_048_576,
++                    execution: .init(standardDraft: (draftDirectory, 3)), root: root.appendingPathComponent("disk")))
++            }
++            var settings = GenerateParameters(maxTokens: 8, temperature: 0, prefill: .init(stepSize: 128))
++            if bits > 0 { settings.kvBits = bits }
++            let batched = settings
++            settings.kvCache = try turbo?.configuration()
++            let serial = settings
++            let expected = try await ordinary(target, prompt, serial)
++            let short = try await ordinary(target, other, serial)
++            let draftRef = await draft.extractDraftModel()
++            let cold = try store()
++            let requestScope = await cold.scope(for: nil)
++            let coldScope = turbo?.scope(requestScope) ?? requestScope
++            let result = try await target.perform { context in
++                let history = try context.model.newCache(parameters: serial)
++                let prepared = try await StandardDraftPrompt.prepare(
++                    input: LMInput(tokens: MLXArray(prompt)), tokens: prompt,
++                    target: context.model, targetCache: history, draft: draftRef.model,
++                    parameters: serial, draftTokens: 3, store: cold, scope: coldScope, prefill: PrefillState())
++                var iterator = try XCTUnwrap(prepared)
++                var tokens = [Int]()
++                while let token = iterator.next() { tokens.append(token) }
++                let metrics = try XCTUnwrap(iterator.speculativeDecodingTelemetry)
++                XCTAssertGreaterThan(metrics.draftTokenCount, metrics.acceptedDraftTokenCount)
++                return tokens
++            }
++            XCTAssertEqual(result, expected)
++            let reopened = try store()
++            let scope = await reopened.scope(for: nil)
++            let progress = PrefillState()
++            let pause = AsyncStream<Void>.makeStream()
++            let resume = AsyncStream<Void>.makeStream()
++            defer {
++                pause.continuation.finish()
++                resume.continuation.finish()
++            }
++            let batch = SpeculativeBatcher(
++                container: target, draft: draftRef, numDraftTokens: 3, prefillSize: 128, turbo: turbo
++            ) { step in
++                if !step.proposed.isEmpty {
++                    pause.continuation.yield(())
++                    for await _ in resume.stream { break }
++                }
++            }
++            var observer = pause.stream.makeAsyncIterator()
++            let main = try await batch.generate(
++                tokens: prompt, limit: 8, parameters: batched, store: reopened, scope: scope, prefill: progress)
++            let first = try XCTUnwrap(main)
++            XCTAssertEqual(progress.reuse.cachedTokens, 64)
++            XCTAssertEqual(progress.reuse.stateSource, .disk)
++            _ = await observer.next()
++            let late = try await batch.generate(tokens: other, limit: 8, parameters: batched)
++            resume.continuation.finish()
++            let info = try await assertOutput(first, expected: expected, prompt: prompt)
++            try await assertOutput(XCTUnwrap(late), expected: short, prompt: other)
++            XCTAssertGreaterThan(try XCTUnwrap(info.proposedDraftTokens), try XCTUnwrap(info.acceptedDraftTokens))
++            let width = await batch.peakBatchSize
++            let packed = await batch.compressedTargetRows
++            XCTAssertEqual(width, 2)
++            XCTAssertEqual(packed, bits == 0 ? 1 : 2)
++        }
++    }
++
+     func testSerialDraftPrefixRestoresBothModelsAcrossRestart() async throws {
+         try await checkSerialDraftRestart(attentionFormat: nil)
+     }

@@ -1,0 +1,48 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen25VL.swift b/Libraries/MLXVLM/Models/Qwen25VL.swift
+--- a/Libraries/MLXVLM/Models/Qwen25VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen25VL.swift
+@@ -957,8 +957,19 @@
+
+     public var vocabularySize: Int { config.baseConfiguration.vocabularySize }
+     public var kvHeads: [Int] { languageModel.kvHeads }
+-    public var kvCacheStart: KVCacheStart { .deferred }
++    public var kvCacheStart: KVCacheStart {
++        .compressed(headDim: config.textConfiguration.hiddenSize / config.textConfiguration.attentionHeads)
++    }
+
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        try kvHeads.map { heads -> KVCache in
++            if let format = parameters?.attentionFormat {
++                return try format.denseLayer(heads: heads, start: kvCacheStart, parameters: parameters)
++            }
++            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
++        }
++    }
++
+     public var loraLayers: [Module] {
+         languageModel.model.layers
+     }
+diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
+--- a/Libraries/MLXVLM/Models/Qwen3VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
+@@ -1826,8 +1826,19 @@
+
+     public var vocabularySize: Int { config.vocabSize }
+     public var kvHeads: [Int] { languageModel.kvHeads }
+-    public var kvCacheStart: KVCacheStart { .deferred }
++    public var kvCacheStart: KVCacheStart {
++        .compressed(headDim: config.textConfiguration.headDim)
++    }
+
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        try kvHeads.map { heads -> KVCache in
++            if let format = parameters?.attentionFormat {
++                return try format.denseLayer(heads: heads, start: kvCacheStart, parameters: parameters)
++            }
++            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
++        }
++    }
++
+     public var visionTokenIDs: Set<Int> { [config.imageTokenIndex, config.videoTokenIndex] }
+
+     public var visionDeltaKey: LMOutput.Key<MLXArray> { ropeDeltasKey }
