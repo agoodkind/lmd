@@ -4,6 +4,12 @@ The external Phase 1 harness supplies the baseline for these checks. The IDs ind
 
 The inventory found 42 script paths and 36 distinct SHA-256 digests in the LMD recovery tree. Source keys use the first 12 hexadecimal digits. The inventory excludes dependency checkouts, generated build files and standalone copies of patch sources. The sibling export.swift source defines GGUFQwen35MTPTests and contributes to the GGUF fixture checks.
 
+## Verification and retirement
+
+Clean Debug and Release checkouts of `6ec224a` passed all nine native suites and exited successfully after removing their workspaces. Both runs exercised the optional DeepSeek V4.1 streams and saved four structured cache comparisons. The negative probes verified missing-input cleanup, continuation after a deliberate Kimi mismatch, and cleanup after SIGTERM. The audit accounted for all 66 baseline checks.
+
+The verified inventory retired 38 superseded script copies. The two independent Kimi exporters, the external memory guard, and the patch-authoring utility remain available as local references. The native suites and development tools provide the routine verification commands below.
+
 ## Run the native harness
 
 Build the selected configuration with `make build CONFIG=Debug` or `make build CONFIG=Release`. Run `lmd qa inference --list-suites` to list the suite names. From the checkout, run the staged executable with the same `--configuration` value. The command accepts repeated `--suite` flags and runs every suite when none are present.
