@@ -28,11 +28,11 @@ Installed binaries:
 | `lmd-bench` | Runs long benchmark jobs that survive terminal disconnects. | Runs in foreground or detached with `nohup`. |
 | `lmd-qa` | Drives terminal interface tests across tmux, pty, and iTerm drivers. | Runs in CI. |
 
-Read [operations.md](Documentation/operations.md) to operate and inspect a running `lmd` instance from another tool or agent.
+Read [Operations.md](Documentation/Guides/Operations.md) to operate and inspect a running `lmd` instance from another tool or agent.
 
 ## Configuration
 
-LMD reads `config.toml` from its user configuration directory and uses built-in defaults for omitted settings. The [configuration reference](Documentation/configuration.md) lists the settings and explains when edits take effect.
+LMD reads `config.toml` from its user configuration directory and uses built-in defaults for omitted settings. The [configuration reference](Documentation/Reference/Configuration.md) lists the settings and explains when edits take effect.
 
 ## Embeddings
 
@@ -48,7 +48,7 @@ Run `lmd embed -h` followed by `lmd embed -m <id> -t "hello"` to test an embeddi
 
 ## Observability
 
-`lmd` exposes runtime state over HTTP on `localhost:5400` at `/swiftlmd/loaded`, `/swiftlmd/metrics`, and `/swiftlmd/traces`. Read [metrics.md](Documentation/metrics.md) for a field-by-field HTTP metrics reference.
+`lmd` exposes runtime state over HTTP on `localhost:5400` at `/swiftlmd/loaded`, `/swiftlmd/metrics`, and `/swiftlmd/traces`. Read [Metrics.md](Documentation/Reference/Metrics.md) for a field-by-field HTTP metrics reference.
 
 Every component writes structured diagnostic logs to `os.Logger` under subsystem `io.goodkind.lmd`.
 
@@ -67,8 +67,8 @@ log show --subsystem io.goodkind.lmd --last 30m --style ndjson
 
 Additional technical documentation:
 
-- [nax.md](Documentation/nax.md) explains M5 accelerator (NAX) kernels and a 16-bit Metal JIT workaround.
-- [quantization.md](Documentation/quantization.md) explains quantized embedding weights and deployment steps.
+- [NAX.md](Documentation/Explanation/NAX.md) explains M5 accelerator (NAX) kernels and a 16-bit Metal JIT workaround.
+- [Quantization.md](Documentation/Explanation/Quantization.md) explains quantized embedding weights and deployment steps.
 
 ## Develop
 
