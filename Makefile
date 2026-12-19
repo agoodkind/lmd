@@ -137,6 +137,20 @@ debug:
 
 # Testing and maintenance
 
+.PHONY: verify-build-reuse verify-package verify-archives verify-registry
+verify-build-reuse verify-package verify-archives verify-registry: swift-mk-bin
+verify-build-reuse:
+	@$(LMD_DEV) verify-build-reuse $(CONFIG)
+
+verify-package:
+	@$(LMD_DEV) verify-package
+
+verify-archives: prepare-sources
+	@$(LMD_DEV) verify-archives
+
+verify-registry: prepare-sources
+	@$(LMD_DEV) verify-registry
+
 test verify-test: test-tools
 
 test-integration:

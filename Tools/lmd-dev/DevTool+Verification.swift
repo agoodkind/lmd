@@ -1,0 +1,181 @@
+//
+//  DevTool+Verification.swift
+//  lmd-dev
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
+//  Copyright © 2026, all rights reserved.
+//
+
+import Darwin
+import Foundation
+import LMDToolSupport
+
+extension DevTool {
+  private struct Fingerprint: Equatable {
+    let seconds: Int
+    let nanoseconds: Int
+    let digest: String
+
+    init(_ path: URL, tool: DevTool) throws {
+      var attributes = stat()
+      guard lstat(path.path, &attributes) == 0 else {
+        throw ToolError.failure("Cannot read modification time for \(path.path).")
+      }
+      seconds = attributes.st_mtimespec.tv_sec
+      nanoseconds = attributes.st_mtimespec.tv_nsec
+      digest = try tool.verifyDigest(path)
+    }
+  }
+
+  func verifyDigest(_ path: URL) throws -> String {
+    let data = try Data(contentsOf: path, options: .mappedIfSafe)
+    guard !data.isEmpty else {
+      throw ToolError.failure("Empty verification input at \(path.path).")
+    }
+    return sha256Hex(of: data)
+  }
+
+  func verificationDirectory() throws -> URL {
+    let root = URL(fileURLWithPath: "/Volumes/Scratch/tmp", isDirectory: true)
+    let directory = root.appending(component: "lmd-verify.\(UUID().uuidString)")
+    try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+    return directory
+  }
+
+  func removeVerificationDirectory(_ directory: URL) {
+    do {
+      try fileManager.removeItem(at: directory)
+    } catch {
+      Output.warning("Cannot remove \(directory.path). \(error.localizedDescription)")
+    }
+  }
+
+  private func accelerators(_ directory: URL) throws -> [URL] {
+    let shaders = try fileManager.contentsOfDirectory(
+      at: directory, includingPropertiesForKeys: nil
+    )
+    .filter { $0.pathExtension == "metallib" }
+    let required = Set(
+      naxKernelSources.map { URL(fileURLWithPath: $0).lastPathComponent + ".metallib" })
+    let expectedCount = 8
+    guard shaders.count == expectedCount, Set(shaders.map(\.lastPathComponent)) == required else {
+      throw ToolError.failure("Expected eight NAX libraries in \(directory.path).")
+    }
+    return shaders
+  }
+
+  private func fingerprint(_ root: URL) throws -> [URL: Fingerprint] {
+    var paths = (productBinaries + ["default.metallib", "swiftlm/SwiftLM"]).map { name in
+      root.appending(path: name)
+    }
+    for directory in ["nax", "swiftlm/nax"] {
+      paths += try accelerators(root.appending(path: directory))
+    }
+    return try Dictionary(uniqueKeysWithValues: paths.map { ($0, try Fingerprint($0, tool: self)) })
+  }
+
+  func verifyBuildReuse(_ configuration: String) throws {
+    let root = buildDirectory(configuration: configuration)
+    let before = try fingerprint(root)
+    let result = try runCapturedStdout("make", ["build", "CONFIG=\(configuration)"])
+    try write(result.output)
+    guard result.output.contains("build up to date, skipping") else {
+      throw ToolError.failure("Make rebuilt the \(configuration) products.")
+    }
+    guard try fingerprint(root) == before else {
+      throw ToolError.failure("A \(configuration) product changed its hash or modification time.")
+    }
+    try writeLine("Verified \(before.count) unchanged \(configuration) files.")
+  }
+
+  private func contents(_ directory: URL) throws -> [String: String] {
+    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
+    var result: [String: String] = [:]
+    for file in try fileManager.contentsOfDirectory(
+      at: directory, includingPropertiesForKeys: Array(keys))
+    {
+      let attributes = try file.resourceValues(forKeys: keys)
+      let name = file.lastPathComponent
+      if attributes.isSymbolicLink == true {
+        let path = try fileManager.destinationOfSymbolicLink(atPath: file.path)
+        result[name] = "link:" + path
+      } else if attributes.isDirectory == true {
+        for (child, hash) in try contents(file) { result[name + "/" + child] = hash }
+      } else if attributes.isRegularFile == true {
+        result[name] = try verifyDigest(file)
+      } else {
+        throw ToolError.failure("Unexpected package entry at \(file.path).")
+      }
+    }
+    return result
+  }
+
+  private func checkRelease(_ root: URL) throws {
+    for name in productBinaries + ["swiftlm/SwiftLM"] {
+      let file = root.appending(path: name)
+      guard fileManager.isExecutableFile(atPath: file.path) else {
+        throw ToolError.failure("Expected an executable at \(file.path).")
+      }
+      _ = try runPassthrough("codesign", ["--verify", "--strict", file.path])
+    }
+    let resources = [
+      "default.metallib", "swiftlm/default.metallib", "swiftlm/LICENSE.ggml",
+      "mlx-swift_Cmlx.bundle/Contents/Info.plist",
+      "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib", "pdf.sb",
+    ]
+    for name in resources { _ = try verifyDigest(root.appending(path: name)) }
+    for name in ["nax", "swiftlm/nax"] { _ = try accelerators(root.appending(path: name)) }
+    for (name, command) in compatibilityCommandLinks {
+      let link = root.appending(component: name)
+      guard
+        link.resolvingSymlinksInPath()
+          == root.appending(component: command).resolvingSymlinksInPath(),
+        try fileManager.destinationOfSymbolicLink(atPath: link.path) == command
+      else { throw ToolError.failure("Expected \(name) to link to \(command).") }
+    }
+  }
+
+  func verifyReleasePackage() throws {
+    Output.debug("release.verification_started")
+    let revision = try runCapturedStdout("git", ["rev-parse", "HEAD"]).output
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard try runCapturedStdout("git", ["status", "--porcelain"]).output.isEmpty else {
+      throw ToolError.failure("Verify the Release package from a clean worktree.")
+    }
+    let staged = buildDirectory(configuration: "Release")
+    let original = try contents(staged)
+    let expectedCount = 30
+    guard original.count == expectedCount else {
+      throw ToolError.failure("Expected \(expectedCount) Release entries. Found \(original.count).")
+    }
+    let work = try verificationDirectory()
+    defer { removeVerificationDirectory(work) }
+    let archive = work.appending(component: "lmd-\(revision).zip")
+    let extraction = work.appending(component: "extracted")
+    _ = try runPassthrough("ditto", ["-c", "-k", "--keepParent", staged.path, archive.path])
+    _ = try runPassthrough("unzip", ["-tq", archive.path])
+    _ = try runPassthrough("ditto", ["-x", "-k", archive.path, extraction.path])
+    let result = extraction.appending(component: "Release")
+    guard try contents(result) == original else {
+      throw ToolError.failure("The extracted package differs from the staged Release.")
+    }
+    try checkRelease(result)
+    func version(_ root: URL) throws -> String {
+      try runCapturedStdout(root.appending(component: "lmd").path, ["--version"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let extracted = try version(result)
+    guard !extracted.isEmpty, try version(staged) == extracted else {
+      throw ToolError.failure("The extracted command did not report the staged version.")
+    }
+    let digest = try verifyDigest(archive)
+    let saved = work.appending(component: "copy.zip")
+    try fileManager.copyItem(at: archive, to: saved)
+    guard try verifyDigest(saved) == digest else {
+      throw ToolError.failure("The copied Release archive changed its SHA-256 digest.")
+    }
+    try writeLine(
+      "Verified \(original.count) Release entries for \(revision) (\(extracted)). SHA-256 \(digest)"
+    )
+  }
+}

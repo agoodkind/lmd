@@ -162,6 +162,14 @@ final class DevTool: @unchecked Sendable {
     case "smoke", "video-smoke":
       let build = try configuration(from: rest.first, defaultValue: "Release")
       try await smoke(requireVideo: command == "video-smoke", build: build)
+    case "verify-build-reuse":
+      try verifyBuildReuse(configuration(from: rest.first, defaultValue: "Debug"))
+    case "verify-package":
+      try verifyReleasePackage()
+    case "verify-archives":
+      try verifyArchives()
+    case "verify-registry":
+      try verifyRegistry()
     case "tui-qa":
       try tuiQA(target: rest.first)
     case "log-smoke":
@@ -243,6 +251,10 @@ final class DevTool: @unchecked Sendable {
         test-integration        run integration tests against the isolated launchd test daemon
         test-daemon ACTION      drive the isolated :5401 test daemon: up, down, status, restart, logs
         smoke                   check the staged or running broker over HTTP
+        verify-build-reuse      check unchanged staged hashes and modification times
+        verify-package          check the staged Release ZIP and signatures
+        verify-archives         check package restoration and reject corrupt inputs
+        verify-registry         compare factory keys with the pinned registry reference
         video-smoke             verify video acceptance with LMD_VIDEO_SAMPLE_FILE
         log-smoke               exercise CLI logging and check redactions
         sign                    build and codesign product CLIs and shader bundle
