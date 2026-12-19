@@ -50,30 +50,26 @@ struct InferenceLifecycleChecksCoreML {
     try client.check(
       body.dField("chat").dMap()["prefill_backend"] == backend, "Invalid backend for \(label).")
     let previous = try childEvents()
-    let loaded = try await client.context.request(
+    let data = try await client.context.exchange(
       InferenceDraftSuites.load,
       label: "\(label)-load",
       body: body,
       status: InferenceDraftSuites.successStatus)
-    let reply: JSONValue
-    do {
+    var instance: JSONValue?
+    let reply = try await withInferenceModel(label) {
+      let loaded = try JSONDecoder().decode(JSONValue.self, from: data)
+      instance = try loaded.dField("instance_id")
       try client.check(loaded.dString("status") == "loaded", "The broker did not load \(label).")
       let options = try loaded.dField("load_config").dField("chat").dMap()
       try client.check(options["prefill_backend"] == backend, "Unexpected backend for \(label).")
       let port = try await childPort(previous, label: label)
       let response = try await client.chat(request, "\(label)-chat")
-      reply = try verifyReply(response, label)
+      let reply = try verifyReply(response, label)
       try await verifyHealth(port, label: label, enabled: backend != nil)
-    } catch {
-      let failure = error
-      do { try await unload(label, loaded) } catch {
-        throw InferenceFailure(
-          "\(label) failed. \(failure.localizedDescription) Unload failed. \(error.localizedDescription)"
-        )
-      }
-      throw failure
+      return reply
+    } unload: {
+      try await unload(label, instance: instance)
     }
-    try await unload(label, loaded)
     log.notice("coreml.verified mode=\(name, privacy: .public)")
     return reply
   }
@@ -114,7 +110,7 @@ struct InferenceLifecycleChecksCoreML {
     }
   }
 
-  private func unload(_ label: String, _ loaded: JSONValue) async throws {
+  private func unload(_ label: String, instance: JSONValue?) async throws {
     let response = try await client.context.request(
       "/api/v1/models/unload",
       label: "\(label)-unload",
@@ -123,13 +119,13 @@ struct InferenceLifecycleChecksCoreML {
     guard try response.dString("status") == "unloaded", ids.count == 1, let id = ids.first else {
       throw InferenceFailure("Expected a single unloaded model for \(label).")
     }
-    let instance = try loaded.dField("instance_id")
     let result = try await client.context.request(
       "/swiftlmd/loaded", label: "\(label)-after-unload")
     for entry in try result.dList("models") {
       let fields = try entry.dMap()
+      let catalogMatch = instance.map { fields["catalog_id"] == $0 } ?? false
       try client.check(
-        entry.dField("model_id") != id && fields["catalog_id"] != instance,
+        entry.dField("model_id") != id && !catalogMatch,
         "The broker still lists \(label) after unload.")
     }
   }

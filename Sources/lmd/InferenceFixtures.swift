@@ -28,7 +28,7 @@ enum InferenceFixtures {
       try await checks.attempt("kitten") { try plan.kitten() }
     }
     try await checks.attempt("server") { try plan.server() }
-    try await checks.attempt("normalize") { try plan.normalize() }
+    try await checks.attempt("normalize") { try await plan.normalize() }
     log.notice("fixtures.attempted path=\(fixtures.path, privacy: .public)")
     return (fixtures, checks)
   }

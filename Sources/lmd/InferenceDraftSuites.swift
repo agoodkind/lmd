@@ -171,27 +171,15 @@ struct InferenceDraftSuites: Sendable {
     let release = unload ?? .object(["model": .string(model)])
     let data = try await context.exchange(
       Self.load, label: "\(label)-load", body: body, status: Self.successStatus, timeout: timeout)
-    func close() async throws {
-      _ = try await context.request(
-        "/api/v1/models/unload", label: "\(label)-unload", body: release, timeout: timeout)
-    }
-    let result: Result
-    do {
+    return try await withInferenceModel(label) {
       let loaded = try JSONDecoder().decode(JSONValue.self, from: data)
       try check(
         loaded.dString("status") == "loaded", "The broker did not load \(model) for \(label).")
-      result = try await perform(loaded)
-    } catch {
-      let failure = error
-      do { try await close() } catch {
-        throw DraftFailure(
-          "\(label) failed. \(failure.localizedDescription) Unload failed. \(error.localizedDescription)"
-        )
-      }
-      throw DraftFailure("\(label) failed. \(error.localizedDescription)")
+      return try await perform(loaded)
+    } unload: {
+      _ = try await context.request(
+        "/api/v1/models/unload", label: "\(label)-unload", body: release, timeout: timeout)
     }
-    try await close()
-    return result
   }
 
   func restart(

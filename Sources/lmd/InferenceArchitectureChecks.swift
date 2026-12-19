@@ -182,13 +182,7 @@ enum InferenceArchitectureChecks {
     guard FileManager.default.isReadableFile(atPath: clip.path) else {
       throw InferenceFailure("Provide the Qwen3 Omni video fixture at \(clip.path).")
     }
-    func unload() async throws {
-      _ = try await client.context.request(
-        "/api/v1/models/unload",
-        label: "omni-video-unload",
-        body: .object(["model": .string(model)]))
-    }
-    do {
+    try await withInferenceModel("omni-video") {
       let longClip = 4
       let shortTokens = 8
       let longTokens = 12
@@ -206,20 +200,11 @@ enum InferenceArchitectureChecks {
         try client.check(reply.dList("choices").count == 1, "Expected one choice for \(label).")
         if frames == shortClip { try await mixedVideo(client, parts: parts) }
       }
-    } catch {
-      let failure = error
-      do { try await unload() } catch {
-        let message =
-          "\(failure.localizedDescription) Omni video unload failed. \(error.localizedDescription)"
-        if failure is InferenceRunInterruption { throw InferenceRunInterruption(message) }
-        throw InferenceFailure(message)
-      }
-      throw failure
-    }
-    do {
-      try await unload()
-    } catch {
-      throw InferenceFailure("Omni video unload failed. \(error.localizedDescription)")
+    } unload: {
+      _ = try await client.context.request(
+        "/api/v1/models/unload",
+        label: "omni-video-unload",
+        body: .object(["model": .string(model)]))
     }
   }
 

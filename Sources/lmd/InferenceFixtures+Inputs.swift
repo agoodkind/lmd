@@ -138,27 +138,40 @@ extension InferenceFixtures {
 // MARK: - InferenceFixtures.ExportPlan
 
 extension InferenceFixtures.ExportPlan {
-  func normalize() throws {
+  func normalize() async throws {
     log.debug("fixtures.normalizing path=\(fixtures.path, privacy: .public)")
+    var checks = InferenceChecks()
     if suites.contains("draft") {
-      try InferenceFixtures.normalizeDraft(fixtures.appending(path: "qwen36"))
+      try await checks.attempt("draft-epsilon") {
+        try InferenceFixtures.normalizeDraft(fixtures.appending(path: "qwen36"))
+      }
     }
     if suites.contains("media") {
-      try InferenceFixtures.normalizeOCR(fixtures.appending(path: "ocr2/model/model.safetensors"))
+      try await checks.attempt("ocr-position-grid") {
+        try InferenceFixtures.normalizeOCR(fixtures.appending(path: "ocr2/model/model.safetensors"))
+      }
     }
     if !suites.isDisjoint(with: ["lifecycle", "media"]) {
       for name in ["video/video", "long-video/long", "long-video/control"] {
-        let request = fixtures.appending(path: "\(name)-request.json")
-        let clip = name.hasPrefix("video/") ? "video/red.mp4" : "long-video/four-colors-120s.mp4"
-        let data = try String(contentsOf: request, encoding: .utf8)
-        let media = fixtures.appending(path: clip)
-        guard FileManager.default.isReadableFile(atPath: media.path), data.contains("{CLIP_URL}")
-        else {
-          throw InferenceFailure("Check the clip and URL placeholder for \(name).")
+        try await checks.attempt(name) {
+          try normalizeClip(name)
         }
-        try data.replacingOccurrences(of: "{CLIP_URL}", with: media.absoluteString)
-          .write(to: request, atomically: true, encoding: .utf8)
       }
     }
+    try checks.requireSuccess()
+  }
+
+  private func normalizeClip(_ name: String) throws {
+    let request = fixtures.appending(path: "\(name)-request.json")
+    let clip = name.hasPrefix("video/") ? "video/red.mp4" : "long-video/four-colors-120s.mp4"
+    let data = try String(contentsOf: request, encoding: .utf8)
+    let media = fixtures.appending(path: clip)
+    guard FileManager.default.isReadableFile(atPath: media.path), data.contains("{CLIP_URL}")
+    else {
+      throw InferenceFailure("Check the clip and URL placeholder for \(name).")
+    }
+    log.debug("fixtures.resolving_clip path=\(media.path, privacy: .public)")
+    try data.replacingOccurrences(of: "{CLIP_URL}", with: media.absoluteString)
+      .write(to: request, atomically: true, encoding: .utf8)
   }
 }

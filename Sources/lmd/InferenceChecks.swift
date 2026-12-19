@@ -30,6 +30,50 @@ struct InferenceWorkspaceCleanupFailure: LocalizedError {
 
 // MARK: - InferenceChecks
 
+struct InferenceModelCleanupFailure: LocalizedError {
+  let errorDescription: String?
+
+  init(_ message: String) { errorDescription = message }
+}
+
+// MARK: - Model cleanup
+
+func withInferenceModel<Result>(
+  _ label: String,
+  operation: () async throws -> Result,
+  unload: () async throws -> Void
+) async throws -> Result {
+  let result: Result
+  do {
+    result = try await operation()
+  } catch {
+    let failure = error
+    try Task.checkCancellation()
+    if failure is InferenceRunInterruption || failure is CancellationError { throw failure }
+    try await unloadInferenceModel(label, primary: failure, unload: unload)
+    throw failure
+  }
+  try await unloadInferenceModel(label, primary: nil, unload: unload)
+  return result
+}
+
+private func unloadInferenceModel(
+  _ label: String, primary: Error?, unload: () async throws -> Void
+) async throws {
+  log.debug("inference.unloading_model label=\(label, privacy: .public)")
+  do { try await unload() } catch {
+    let failure = "\(label) unload failed. \(error.localizedDescription)"
+    let message = [primary?.localizedDescription, failure].compactMap(\.self).joined(
+      separator: "\n")
+    if error is InferenceRunInterruption || error is CancellationError {
+      throw InferenceRunInterruption(message)
+    }
+    throw InferenceModelCleanupFailure(message)
+  }
+}
+
+// MARK: - InferenceChecks
+
 struct InferenceChecks {
   struct Outcome: Encodable {
     let check: String
@@ -47,6 +91,8 @@ struct InferenceChecks {
     } catch let interruption as InferenceRunInterruption {
       throw interruption
     } catch let cleanup as InferenceWorkspaceCleanupFailure {
+      throw cleanup
+    } catch let cleanup as InferenceModelCleanupFailure {
       throw cleanup
     } catch {
       try Task.checkCancellation()

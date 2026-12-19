@@ -41,6 +41,9 @@ extension LMDInferenceQACommand {
         }
         try stopBroker(broker, evidence: evidence, failure: failure)
       }
+      if failure is InferenceModelCleanupFailure {
+        throw InferenceFailure(failure.localizedDescription)
+      }
       throw failure
     }
     try stopBroker(broker, evidence: evidence, failure: nil)
