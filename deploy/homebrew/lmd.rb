@@ -44,7 +44,7 @@ class Lmd < Formula
     # ~/Library/LaunchAgents/ and bootstrap manually. Homebrew does
     # not install into that path on its own.
     (share/"lmd").install "deploy/io.goodkind.lmd.serve.plist.example"
-    (share/"lmd").install "plan" => "plan"
+    (share/"lmd").install "Documentation/plan" => "plan"
   end
 
   def caveats
