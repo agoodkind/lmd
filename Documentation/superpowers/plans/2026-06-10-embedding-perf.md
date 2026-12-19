@@ -8,7 +8,7 @@
 
 **Tech Stack:** Swift for lmd (SwiftPM, XCTest with Nimble). Go for lm-semantic-search (stdlib testing). Python via uv for the one-off parity script.
 
-**Spec:** `docs/superpowers/specs/2026-06-10-embedding-perf-design.md` in the lmd repo. The spec's Phase 2 weight conversion is complete; this plan covers everything else.
+**Spec:** `Documentation/superpowers/specs/2026-06-10-embedding-perf-design.md` in the lmd repo. The spec's Phase 2 weight conversion is complete; this plan covers everything else.
 
 **Repos:**
 - lmd: `/Users/agoodkind/Sites/lmd` (Tasks 1 through 15)
@@ -194,7 +194,7 @@ Expected: FAIL (type does not exist).
 //  Resolves the embedding host's tuning values. Explicit configuration always
 //  wins; auto values derive from free unified memory and a worst-case
 //  per-slot transient estimate. The cache cap resolves first, then the slot
-//  budget fits inside it (spec: docs/superpowers/specs/2026-06-10-embedding-perf-design.md).
+//  budget fits inside it (spec: Documentation/superpowers/specs/2026-06-10-embedding-perf-design.md).
 //
 
 import Foundation
@@ -1374,7 +1374,7 @@ git commit -m "Add embed mode to lmd bench with synthetic corpus and server metr
 **Files:**
 - Modify: `deploy/io.goodkind.lmd.serve.plist.example`
 - Modify: `deploy/io.goodkind.lmd.serve.test.plist.template`
-- Modify: `docs/configuration.md`
+- Modify: `Documentation/configuration.md`
 - Modify: any key-conformance test fixtures (locate with `search_code`: "allCases plist example configuration docs conformance test")
 
 - [ ] **Step 1: Update the example plist**
@@ -1395,7 +1395,7 @@ Apply the same keys with the same literal values to the test template (no new pl
 
 - [ ] **Step 2: Document the knobs**
 
-Add a section to `docs/configuration.md` matching the spec's Configuration table: each key, its default, the auto semantics (blank means auto for budget and cache), and the FIFO escape hatch (`LMD_EMBED_PRIORITY_LANE=false`).
+Add a section to `Documentation/configuration.md` matching the spec's Configuration table: each key, its default, the auto semantics (blank means auto for budget and cache), and the FIFO escape hatch (`LMD_EMBED_PRIORITY_LANE=false`).
 
 - [ ] **Step 3: Run the conformance and full suites**
 
@@ -1405,7 +1405,7 @@ Expected: PASS, including the BrokerConfig key-conformance check against the pli
 - [ ] **Step 4: Commit**
 
 ```bash
-git add deploy/ docs/configuration.md
+git add deploy/ Documentation/configuration.md
 git commit -m "Add embedding tuning knobs to plists and configuration docs"
 ```
 
@@ -1915,7 +1915,7 @@ Run 20 known-answer queries through `search_code` (10 code, 10 conversation) and
 
 - [ ] **Step 4: Record results and close out**
 
-Write the measured numbers into `docs/superpowers/specs/2026-06-10-embedding-perf-design.md` under a new "Measured outcomes" section, commit, and report.
+Write the measured numbers into `Documentation/superpowers/specs/2026-06-10-embedding-perf-design.md` under a new "Measured outcomes" section, commit, and report.
 
 ---
 
