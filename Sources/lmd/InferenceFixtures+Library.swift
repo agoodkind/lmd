@@ -90,6 +90,13 @@ extension InferenceFixtures.ExportPlan {
         Export("KOKORO", "kokoro", "KokoroLocalTests/KokoroLocalTests"),
         Export("GRANITE_CTC", "granite", "GraniteCTCLocalTests/GraniteCTCLocalTests"),
       ])
+  }
+
+  func kitten() throws {
+    let package = root.appending(path: "Products/Patched/mlx-audio-swift")
+    let pronunciation = fixtures.appending(path: "kokoro/kokoro/g2p")
+    let assets = ["us_gold.json", "us_silver.json", "us_bart_config.json", "us_bart.safetensors"]
+    for asset in assets { try requireNonemptyFile(pronunciation.appending(component: asset)) }
     try xcode(
       "kitten",
       scheme: "MLXAudio-Package",
@@ -134,7 +141,13 @@ extension InferenceFixtures.ExportPlan {
     }
     let isolated = try isolatedPackage(package)
     try run(label, arguments, at: isolated, exports: environment)
-    for export in exports { try check(export.folder) }
+    let requestExports: Set<String> = [
+      "omni", "ocr2", "unlimited-crops", "colqwen25", "gemma2", "siglip2",
+      "siglip-fixed", "qwen3-vl", "kokoro", "kitten",
+    ]
+    for export in exports {
+      try check(export.folder, requiresRequest: requestExports.contains(export.folder))
+    }
     log.info("fixtures.library_exported name=\(label, privacy: .public)")
   }
 
@@ -154,13 +167,15 @@ extension InferenceFixtures.ExportPlan {
       ? dependency.deletingLastPathComponent() : packages
     let target = parent.appending(path: package.lastPathComponent)
     if fileManager.fileExists(atPath: target.path) { return target }
-    try fileManager.createDirectory(at: target, withIntermediateDirectories: false)
+    let staging = parent.appending(component: "\(package.lastPathComponent).\(UUID().uuidString)")
+    try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
     log.debug("fixtures.package_staged path=\(target.path, privacy: .public)")
     for item in try fileManager.contentsOfDirectory(
       at: package, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
     where item.pathExtension != "xcodeproj" && item.pathExtension != "xcworkspace" {
-      try fileManager.copyItem(at: item, to: target.appending(path: item.lastPathComponent))
+      try fileManager.copyItem(at: item, to: staging.appending(component: item.lastPathComponent))
     }
+    try fileManager.moveItem(at: staging, to: target)
     return target
   }
 }

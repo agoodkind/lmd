@@ -17,21 +17,39 @@ extension InferenceDraftSuites {
 
   func standard() async throws {
     log.info("draft.pairs_started")
-    try discover(Self.paired)
+    var checks = InferenceChecks()
+    try await checks.attempt("paired-target-catalog") { try discover(Self.paired) }
     for format in ["bf16", "int8"] {
-      let serial = try await stored(format, slots: 1)
-      let concurrent = try await stored(format, slots: Self.concurrentSlots)
-      try check(serial == concurrent, "Qwen2 \(format) batching changed the replies.")
+      try await checks.attempt("stored-batch-\(format)") {
+        let serial = try await stored(format, slots: 1)
+        let concurrent = try await stored(format, slots: Self.concurrentSlots)
+        try check(serial == concurrent, "Qwen2 \(format) batching changed the replies.")
+      }
     }
-    for format in [nil, "bf16", "int8"] { try await prefix(format: format) }
+    for format in [nil, "bf16", "int8"] {
+      try await checks.attempt("paired-restart-\(format ?? "native")") {
+        try await prefix(format: format)
+      }
+    }
     let shortLength = 80
     let narrow = 4
     let wide = 8
     let precision = 3.5
-    try await packed("affine-4", precision: ["kv_bits": .int(narrow)], length: shortLength)
-    try await packed("affine-8", precision: ["kv_bits": .int(wide)], length: shortLength)
-    try await packed(
-      "turbo-3.5", precision: ["turbo_kv_bits": .double(precision)], length: Self.turboLength)
+    try await checks.attempt("affine-4") {
+      try await packed("affine-4", precision: ["kv_bits": .int(narrow)], length: shortLength)
+    }
+    try await checks.attempt("affine-8") {
+      try await packed("affine-8", precision: ["kv_bits": .int(wide)], length: shortLength)
+    }
+    try await checks.attempt("turbo-3.5") {
+      try await packed(
+        "turbo-3.5", precision: ["turbo_kv_bits": .double(precision)], length: Self.turboLength)
+    }
+    try await checks.attempt("active-disk-attention") { try await activeParity() }
+    try checks.finish(at: context.evidence.appending(component: "paired-draft-checks.json"))
+  }
+
+  private func activeParity() async throws {
     let baseline = try await active(slots: 1, paired: false)
     let concurrent = try await active(slots: Self.concurrentSlots, paired: false)
     let speculative = try await active(slots: Self.concurrentSlots, paired: true)

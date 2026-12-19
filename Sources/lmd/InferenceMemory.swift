@@ -45,9 +45,26 @@ actor InferenceMemory {
         throw CancellationError()
       }
       defer { group.cancelAll() }
-      guard let result = try await group.next() else { throw CancellationError() }
-      return result
+      do {
+        guard let result = try await group.next() else { throw CancellationError() }
+        return result
+      } catch {
+        let failure = error
+        group.cancelAll()
+        while !group.isEmpty {
+          do { _ = try await group.next() } catch {
+            log.debug(
+              "inference.cancelled_task_finished error=\(error.localizedDescription, privacy: .public)"
+            )
+            if let cleanup = error as? InferenceWorkspaceCleanupFailure {
+              throw InferenceWorkspaceCleanupFailure(cleanup.localizedDescription, primary: failure)
+            }
+          }
+        }
+        throw failure
+      }
     }
+    try Task.checkCancellation()
     try measure()
     return result
   }
@@ -57,7 +74,7 @@ actor InferenceMemory {
       try Task.checkCancellation()
       try measure()
       guard clock.now < deadline else {
-        throw InferenceFailure("Inference QA exceeded its two-hour deadline.")
+        throw InferenceRunInterruption("Inference QA exceeded its two-hour deadline.")
       }
     }
   }

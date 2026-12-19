@@ -42,20 +42,13 @@ enum InferenceArchitectureChecks {
   static func run(context: InferenceContext) async throws {
     let catalog = try await context.request("/v1/models", label: "architecture-catalog")
     let client = InferenceDraftSuites(context: context, catalog: try catalog.dList("data"))
-    var failures: [String] = []
+    var checks = InferenceChecks()
     for checkpoint in Checkpoint.allCases {
-      try Task.checkCancellation()
-      do {
+      try await checks.attempt(checkpoint.rawValue) {
         try await verify(checkpoint, client)
-      } catch is CancellationError {
-        throw CancellationError()
-      } catch {
-        let reason = "\(checkpoint.rawValue) failed. \(error.localizedDescription)"
-        log.error("architecture.failed reason=\(reason, privacy: .public)")
-        failures.append(reason)
       }
     }
-    guard failures.isEmpty else { throw InferenceFailure(failures.joined(separator: "\n")) }
+    try checks.finish(at: context.evidence.appending(component: "architecture-checks.json"))
   }
 
   private static func verify(_ checkpoint: Checkpoint, _ client: InferenceDraftSuites) async throws
@@ -77,14 +70,19 @@ enum InferenceArchitectureChecks {
       try client.check(!incomplete, "The catalog advertised an incomplete Qwen3 Omni checkpoint.")
     }
     let body = client.loadBody(model, ["parallel": .int(1)])
-    try await client.loaded(body, label) { _ in
+    try await client.loaded(body, label) { result in
+      let memory = try result.dField("load_config").dField("memory_estimate")
+      try client.check(memory.dInt("parallel") == 1, "Expected one slot for \(model).")
       switch checkpoint {
       case .kimi, .kimi31: try await kimi(checkpoint, client)
       case .deepSeek: try await deepSeek(checkpoint, client)
       case .inkling, .packed: try await inkling(checkpoint, client)
       case .omni: try await omni(checkpoint, client)
       }
-      _ = try await client.context.request("/swiftlmd/loaded", label: "\(label)-loaded")
+      let loaded = try await client.context.request("/swiftlmd/loaded", label: "\(label)-loaded")
+      let models = try loaded.dList("models")
+      let isResident = try models.contains { try $0.dMap()["catalog_id"] == .string(model) }
+      try client.check(isResident, "The broker did not report \(model) as loaded.")
     }
     if checkpoint == .omni { try await video(client) }
     log.notice("architecture.verified model=\(model, privacy: .public)")
@@ -211,13 +209,18 @@ enum InferenceArchitectureChecks {
     } catch {
       let failure = error
       do { try await unload() } catch {
-        throw InferenceFailure(
-          "Omni video failed. \(failure.localizedDescription) Unload failed. \(error.localizedDescription)"
-        )
+        let message =
+          "\(failure.localizedDescription) Omni video unload failed. \(error.localizedDescription)"
+        if failure is InferenceRunInterruption { throw InferenceRunInterruption(message) }
+        throw InferenceFailure(message)
       }
       throw failure
     }
-    try await unload()
+    do {
+      try await unload()
+    } catch {
+      throw InferenceFailure("Omni video unload failed. \(error.localizedDescription)")
+    }
   }
 
   private static func videoPrompt(_ parts: [JSONValue]) -> JSONValue {

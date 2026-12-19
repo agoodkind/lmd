@@ -169,7 +169,7 @@ struct InferenceDraftSuites: Sendable {
   ) async throws -> Result {
     let model = try body.dString("model")
     let release = unload ?? .object(["model": .string(model)])
-    let loaded = try await context.request(
+    let data = try await context.exchange(
       Self.load, label: "\(label)-load", body: body, status: Self.successStatus, timeout: timeout)
     func close() async throws {
       _ = try await context.request(
@@ -177,6 +177,7 @@ struct InferenceDraftSuites: Sendable {
     }
     let result: Result
     do {
+      let loaded = try JSONDecoder().decode(JSONValue.self, from: data)
       try check(
         loaded.dString("status") == "loaded", "The broker did not load \(model) for \(label).")
       result = try await perform(loaded)

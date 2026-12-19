@@ -63,6 +63,7 @@ struct InferenceBroker: Sendable {
     try Data(contents.utf8).write(to: config)
     let plist = work.appendingPathComponent("broker.plist")
     try renderPlist(server: server, config: config).write(to: plist)
+    _ = try InferenceProcess.run(URL(fileURLWithPath: "/usr/bin/plutil"), ["-lint", plist.path])
     _ = try InferenceProcess.run(Self.launchctl, ["bootstrap", domain, plist.path])
     log.notice("inference.broker_started label=\(label, privacy: .public)")
   }
@@ -88,20 +89,26 @@ struct InferenceBroker: Sendable {
 
   var serviceTarget: String { "\(domain)/\(label)" }
 
-  func isLoaded() -> Bool {
+  func isLoaded() throws -> Bool {
+    log.debug("inference.broker_probe_started label=\(label, privacy: .public)")
+    let missingService: Int32 = 113
     let query = Process()
     query.executableURL = Self.launchctl
     query.arguments = ["print", serviceTarget]
     query.standardOutput = FileHandle.nullDevice
     query.standardError = FileHandle.nullDevice
-    do {
-      try query.run()
-      query.waitUntilExit()
-      return query.terminationStatus == 0
-    } catch {
-      log.error(
-        "inference.broker_probe_failed error=\(error.localizedDescription, privacy: .public)")
-      return true
+    try query.run()
+    query.waitUntilExit()
+    guard query.terminationReason == .exit else {
+      throw InferenceFailure("The launchd status probe terminated for \(label).")
+    }
+    switch query.terminationStatus {
+    case 0: return true
+    case missingService: return false
+    default:
+      throw InferenceFailure(
+        "Cannot confirm the isolated broker's state. Launchd returned status \(query.terminationStatus) for \(label)."
+      )
     }
   }
 

@@ -15,18 +15,31 @@ private let log = AppLogger.logger(category: "InferenceEmbeddingChecks")
 enum InferenceEmbeddingChecks {
   static func run(context: InferenceContext) async throws {
     let suite = Checks(context: context)
-    try await suite.catalog()
-    try await suite.colqwen()
-    try await suite.gemma()
-    try await suite.qwenVision()
-    try await suite.lfm()
-    try await suite.referenceBatch(.code, "batch-embedding", width: Checks.fullWidth)
-    try await suite.siglip()
-    try await suite.fixedSiglip()
+    let catalog = try await context.request("/v1/models", label: "embedding-catalog").dList(
+      "data")
+    let models: [(Model, () async throws -> Void)] = [
+      (.colqwen, suite.colqwen),
+      (.gemma, suite.gemma),
+      (.qwen, suite.qwenVision),
+      (.lfm, suite.lfm),
+      (
+        .code, { try await suite.referenceBatch(.code, "batch-embedding", width: Checks.fullWidth) }
+      ),
+      (.siglip, suite.siglip),
+      (.fixed, suite.fixedSiglip),
+    ]
+    var checks = InferenceChecks()
+    for (model, verify) in models {
+      try await checks.attempt(model.id) {
+        try suite.discover(model, in: catalog)
+        try await verify()
+      }
+    }
+    try checks.finish(at: context.evidence.appending(component: "embedding-checks.json"))
     log.notice("inference.embeddings_verified")
   }
 
-  enum Model: String, CaseIterable {
+  enum Model: String {
     case code = "qwen2-code"
     case colqwen = "colqwen25"
     case fixed = "siglip-fixed"
@@ -65,24 +78,20 @@ enum InferenceEmbeddingChecks {
     private let referenceTolerance = 5e-4
     private let normalizationTolerance = 1e-4
 
-    func catalog() async throws {
-      let entries = try await context.request("/v1/models", label: "embedding-catalog").dList(
-        "data")
-      for model in Model.allCases {
-        guard let row = try entries.first(where: { try $0.dString("id") == model.id }),
-          try row.dString("kind") == "embedding"
-        else { throw InferenceFailure("Missing embedding model \(model.id).") }
-        let capabilities = try row.dField("capabilities")
-        for key in model.required {
-          try context.require(
-            try capabilities.dField(key) == .bool(true), "\(model.id) lacks \(key).")
-        }
-        let excluded =
-          model == .lfm ? ["vision", "audio", "video"] : model == .fixed ? ["text"] : []
-        for key in excluded {
-          try context.require(
-            try capabilities.dField(key) == .bool(false), "\(model.id) advertised \(key).")
-        }
+    func discover(_ model: Model, in entries: [JSONValue]) throws {
+      guard let row = try entries.first(where: { try $0.dString("id") == model.id }),
+        try row.dString("kind") == "embedding"
+      else { throw InferenceFailure("Missing embedding model \(model.id).") }
+      let capabilities = try row.dField("capabilities")
+      for key in model.required {
+        try context.require(
+          try capabilities.dField(key) == .bool(true), "\(model.id) lacks \(key).")
+      }
+      let excluded =
+        model == .lfm ? ["vision", "audio", "video"] : model == .fixed ? ["text"] : []
+      for key in excluded {
+        try context.require(
+          try capabilities.dField(key) == .bool(false), "\(model.id) advertised \(key).")
       }
     }
 

@@ -22,11 +22,18 @@ struct InferenceSpeechChecks {
   static func run(context: InferenceContext) async throws {
     log.info("speech_checks.started")
     let suite = Self(context: context)
-    try await suite.synthesis("kokoro", model: "fixture/kokoro")
-    try await suite.synthesis("kitten", model: "fixture/kitten-tts")
-    try await suite.overlap()
-    try await suite.transcripts()
-    try await suite.realtime()
+    var checks = InferenceChecks()
+    try await checks.attempt("kokoro") {
+      try await suite.synthesis("kokoro", model: "fixture/kokoro")
+    }
+    try await checks.attempt("kitten") {
+      try await suite.synthesis("kitten", model: "fixture/kitten-tts")
+    }
+    try await checks.attempt("apple-speech-overlap") { try await suite.overlap() }
+    try await checks.attempt("whisper-http") { try await suite.whisperTranscripts() }
+    try await checks.attempt("granite-http") { try await suite.graniteTranscripts() }
+    try await checks.attempt("whisper-realtime") { try await suite.realtime() }
+    try checks.finish(at: context.evidence.appending(component: "speech-checks.json"))
   }
 
   private func fixture(_ path: String) throws -> JSONValue {
@@ -124,7 +131,7 @@ struct InferenceSpeechChecks {
       status: model == "fixture/granite-ctc" && stream ? Self.invalid : Self.success)
   }
 
-  private func transcripts() async throws {
+  private func whisperTranscripts() async throws {
     let audio = "whisper/upload.wav"
     let expected = try String(
       contentsOf: context.fixtures.appending(path: "whisper/expected-transcript.txt"),
@@ -149,6 +156,9 @@ struct InferenceSpeechChecks {
       .object(["type": .string("transcript.text.done"), "text": .string(expected)]),
     ]
     try context.require(events == reference, "Whisper returned unexpected transcript events.")
+  }
+
+  private func graniteTranscripts() async throws {
     let model = "fixture/granite-ctc"
     for stream in [false, true] {
       let payload = try await upload(
@@ -176,9 +186,16 @@ struct InferenceSpeechChecks {
     let transcript = try JSONDecoder().decode(JSONValue.self, from: audio).dString("text")
     let lines = try fixture("speech/overlap.reference.json").dList("lines")
     let reference = try lines.map { try $0.dString("words") }.joined(separator: " ")
+    let wordPattern = try NSRegularExpression(pattern: "[[:alnum:]']+")
     func words(_ text: String) -> [String: Int] {
-      let tokens = text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }
-      return tokens.reduce(into: [:]) { counts, word in counts[String(word), default: 0] += 1 }
+      let lowered = text.lowercased()
+      let contents = lowered as NSString
+      let matches = wordPattern.matches(
+        in: lowered, range: NSRange(location: 0, length: contents.length))
+      return matches.reduce(into: [:]) { counts, match in
+        let word = contents.substring(with: match.range)
+        counts[word, default: 0] += 1
+      }
     }
     let truth = words(reference)
     let observed = words(transcript)

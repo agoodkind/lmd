@@ -18,18 +18,25 @@ extension InferenceDraftSuites {
   func experts() async throws {
     log.info("experts.checks_started")
     let model = "fixture/qwen35-streaming"
-    try discover(model, text: false)
-    try await expertEstimates()
-    let resident = try await generatedExperts("resident")
-    let streamed = try await generatedExperts("streamed")
-    try check(resident == streamed, "Streaming changed the selected expert token sequence.")
-    for (target, format) in [(Self.moe, "int8"), (Self.qwen4, "nvfp4")] {
-      let serial = try await ordinaryExperts(target, format: format, slots: 1)
-      let parallel = try await ordinaryExperts(target, format: format, slots: Self.concurrentSlots)
-      try check(
-        serial == parallel,
-        "Concurrent \(target) requests changed replies or duplicated the expert cache.")
+    var checks = InferenceChecks()
+    try await checks.attempt("expert-catalog") { try discover(model, text: false) }
+    try await checks.attempt("expert-reservations") { try await expertEstimates() }
+    try await checks.attempt("expert-token-parity") {
+      let resident = try await generatedExperts("resident")
+      let streamed = try await generatedExperts("streamed")
+      try check(resident == streamed, "Streaming changed the selected expert token sequence.")
     }
+    for (target, format) in [(Self.moe, "int8"), (Self.qwen4, "nvfp4")] {
+      try await checks.attempt(target) {
+        let serial = try await ordinaryExperts(target, format: format, slots: 1)
+        let parallel = try await ordinaryExperts(
+          target, format: format, slots: Self.concurrentSlots)
+        try check(
+          serial == parallel,
+          "Concurrent \(target) requests changed replies or duplicated the expert cache.")
+      }
+    }
+    try checks.finish(at: context.evidence.appending(component: "expert-checks.json"))
   }
 
   private func expertEstimates() async throws {

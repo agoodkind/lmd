@@ -131,8 +131,12 @@ extension DevTool {
 
   func verifyArchives() throws {
     Output.debug("archive.verification_started")
-    let root = try verificationDirectory()
-    defer { removeVerificationDirectory(root) }
+    try withVerificationDirectory(verifyArchives(in:))
+    try writeLine("Verified all four package manifests after both invalid inputs.")
+  }
+
+  private func verifyArchives(in root: URL) throws {
+    Output.debug("archive.verifying path=\(root.path)")
     try copyVerificationInputs(to: root)
     let prepared = root.appending(path: "Products/Patched")
     let packages = ["SwiftLM", "SwiftLM/mlx-swift", "SwiftLM/mlx-swift-lm", "mlx-audio-swift"]
@@ -155,6 +159,5 @@ extension DevTool {
       try checkManifests()
     }
     try checkInvalidArchives(root, checkManifests: checkManifests)
-    try writeLine("Verified all four package manifests after both invalid inputs.")
   }
 }

@@ -15,14 +15,20 @@ private let log = AppLogger.logger(category: "InferenceDraftDFlash")
 extension InferenceDraftSuites {
   func drafts() async throws {
     log.info("draft.families_started")
-    try await explicitCases()
-    try await checkpoint(
-      "qwen4", model: Self.qwen4, modes: ["resident", "auto-dflash2", "streamed-dflash2"])
-    try await checkpoint(
-      "qwen38", model: "fixture/Qwen3.8-27B-reduced", modes: ["resident", "explicit-dflash2"])
-    try await streamedTrees()
-    try await streamedRestarts()
-    try await standard()
+    var checks = InferenceChecks()
+    try await checks.attempt("explicit-drafts") { try await explicitCases() }
+    try await checks.attempt("qwen4") {
+      try await checkpoint(
+        "qwen4", model: Self.qwen4, modes: ["resident", "auto-dflash2", "streamed-dflash2"])
+    }
+    try await checks.attempt("qwen38") {
+      try await checkpoint(
+        "qwen38", model: "fixture/Qwen3.8-27B-reduced", modes: ["resident", "explicit-dflash2"])
+    }
+    try await checks.attempt("streamed-candidate-trees") { try await streamedTrees() }
+    try await checks.attempt("streamed-restarts") { try await streamedRestarts() }
+    try await checks.attempt("standard-drafts") { try await standard() }
+    try checks.finish(at: context.evidence.appending(component: "draft-checks.json"))
   }
 
   private func rejected(_ body: JSONValue, _ label: String, message: String) async throws {
@@ -48,7 +54,6 @@ extension InferenceDraftSuites {
 
   private func explicitCases() async throws {
     let generic = "Select a compatible DFlash2 draft with --draft-model."
-    let flint = try read("flint", "chat-expected")
     let inklingPrompt = 7
     let moePrompt = 6
     let flashPrompt = 5
@@ -69,12 +74,6 @@ extension InferenceDraftSuites {
         completion: moeCompletion,
         diagnostic: generic),
       ExplicitCase(
-        folder: "flint",
-        model: "fixture/flint-target",
-        prompt: try flint.dInt("prompt_tokens"),
-        completion: try flint.dInt("completion_tokens"),
-        diagnostic: "Select a compatible Flint DFlash2 draft with --draft-model."),
-      ExplicitCase(
         folder: "flash-next",
         model: "fixture/flash-next-target",
         prompt: flashPrompt,
@@ -87,24 +86,40 @@ extension InferenceDraftSuites {
         completion: ornithCompletion,
         diagnostic: generic),
     ]
+    var checks = InferenceChecks()
     for item in cases {
-      try discover(item.model)
-      let automatic = try explicitLoad(item, mode: "automatic")
-      try await rejected(automatic, item.folder, message: item.diagnostic)
-      if item.folder == "ornith" {
-        let positive = try await selected(item, mode: "positive")
-        let negative = try await selected(item, mode: "negative")
+      try await checks.attempt(item.folder) { try await verifyExplicit(item) }
+    }
+    try await checks.attempt("flint") {
+      let expected = try read("flint", "chat-expected")
+      let item = ExplicitCase(
+        folder: "flint",
+        model: "fixture/flint-target",
+        prompt: try expected.dInt("prompt_tokens"),
+        completion: try expected.dInt("completion_tokens"),
+        diagnostic: "Select a compatible Flint DFlash2 draft with --draft-model.")
+      try await verifyExplicit(item, reference: expected)
+    }
+    try checks.finish(at: context.evidence.appending(component: "explicit-draft-checks.json"))
+  }
+
+  private func verifyExplicit(_ item: ExplicitCase, reference: JSONValue? = nil) async throws {
+    try discover(item.model)
+    let automatic = try explicitLoad(item, mode: "automatic")
+    try await rejected(automatic, item.folder, message: item.diagnostic)
+    if item.folder == "ornith" {
+      let positive = try await selected(item, mode: "positive")
+      let negative = try await selected(item, mode: "negative")
+      try check(
+        !positive.text.isEmpty && positive.text == negative.text
+          && positive.accepted > 0 && negative.accepted == 0,
+        "Ornith sidecar parity or acceptance failed.")
+    } else {
+      let result = try await selected(item, mode: "explicit")
+      if let reference {
         try check(
-          !positive.text.isEmpty && positive.text == negative.text
-            && positive.accepted > 0 && negative.accepted == 0,
-          "Ornith sidecar parity or acceptance failed.")
-      } else {
-        let result = try await selected(item, mode: "explicit")
-        if item.folder == "flint" {
-          try check(
-            result.text == flint.dString("content") && result.accepted > 0,
-            "Flint did not reproduce the reference and accept a draft.")
-        }
+          result.text == reference.dString("content") && result.accepted > 0,
+          "Flint did not reproduce the reference and accept a draft.")
       }
     }
   }
@@ -254,40 +269,64 @@ extension InferenceDraftSuites {
   }
 
   private func streamedRestarts() async throws {
+    var checks = InferenceChecks()
     for (format, snapshot) in [
       ("bf16", "exact"), ("int8", "exact"), ("nvfp4", "exact"), ("int8", "int8"),
     ] {
       let label = "streamed-\(format)-\(snapshot)"
-      let body = try read("qwen4", "load-auto-dflash2").dOptions([
-        "stream_experts": .bool(true), "kv_format": .string(format),
-        "state_format": .string("bf16"),
-        "recurrent_snapshot": .string(snapshot), "prompt_cache_disk_mb": .int(Self.diskQuota),
-      ])
-      let request = try read("qwen4", "chat-request")
-      let replies = try await restart(body, chat: request, label: label) { [self] config in
-        let storage = try config.dField("memory_estimate").dField("expert_streaming")
-        try check(
-          storage.dInt("streamed_bytes") > 0
-            && config.dField("chat").dString("speculation") == "dflash2",
-          "Missing \(label) expert reservation or draft.")
+      try await checks.attempt(label) {
+        try await streamedRestart(format: format, snapshot: snapshot, label: label)
       }
-      for reply in replies {
-        let usage = try reply.dField("usage")
-        try check(
-          usage.dInt("completion_tokens") == request.dInt("max_tokens")
-            && usage.dField("dflash").dInt("proposed_tokens") > 0,
-          "Incomplete \(label) generation."
-        )
-      }
-      let prefix = 2
-      try restored(replies[1], count: prefix, label: label)
-      let cold = try replies[0].dContent()
-      let warm = try replies[1].dContent()
-      let changed = zip(cold, warm).count { $0 != $1 } + abs(cold.count - warm.count)
-      try check(snapshot != "exact" || changed == 0, "\(label) changed \(changed) tokens.")
-      log.notice(
-        "draft.restart_differences label=\(label, privacy: .public) count=\(changed, privacy: .public)"
+    }
+    try checks.finish(at: context.evidence.appending(component: "streamed-restart-checks.json"))
+  }
+
+  private func streamedRestart(format: String, snapshot: String, label: String) async throws {
+    let body = try read("qwen4", "load-auto-dflash2").dOptions([
+      "stream_experts": .bool(true), "kv_format": .string(format),
+      "state_format": .string("bf16"),
+      "recurrent_snapshot": .string(snapshot), "prompt_cache_disk_mb": .int(Self.diskQuota),
+    ])
+    let request = try read("qwen4", "chat-request")
+    let replies = try await restart(body, chat: request, label: label) { [self] config in
+      let storage = try config.dField("memory_estimate").dField("expert_streaming")
+      try check(
+        storage.dInt("streamed_bytes") > 0
+          && config.dField("chat").dString("speculation") == "dflash2",
+        "Missing \(label) expert reservation or draft.")
+    }
+    for reply in replies {
+      let usage = try reply.dField("usage")
+      try check(
+        usage.dInt("completion_tokens") == request.dInt("max_tokens")
+          && usage.dField("dflash").dInt("proposed_tokens") > 0,
+        "Incomplete \(label) generation."
       )
     }
+    let prefix = 2
+    try restored(replies[1], count: prefix, label: label)
+    let cold = try replies[0].dContent().unicodeScalars
+    let warm = try replies[1].dContent().unicodeScalars
+    let changed = zip(cold, warm).count { $0 != $1 } + abs(cold.count - warm.count)
+    let difference = RestartDifference(
+      attention: format,
+      snapshot: snapshot,
+      changedCharacters: changed,
+      coldCharacters: cold.count,
+      warmCharacters: warm.count)
+    try JSONEncoder().encode(difference).write(
+      to: context.evidence.appending(path: "\(label)-difference.json"), options: .atomic)
+    try check(snapshot != "exact" || changed == 0, "\(label) changed \(changed) characters.")
+    log.notice(
+      "draft.restart_differences label=\(label, privacy: .public) count=\(changed, privacy: .public)"
+    )
+  }
+
+  private struct RestartDifference: Encodable {
+    let attention: String
+    let snapshot: String
+    let changedCharacters: Int
+    let coldCharacters: Int
+    let warmCharacters: Int
   }
 }

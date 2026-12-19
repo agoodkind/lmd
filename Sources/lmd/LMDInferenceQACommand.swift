@@ -72,8 +72,12 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
             selection: selection)
         }
       } catch {
-        try await Self.saveRunResult(monitor, error: error, evidence: evidence)
-        throw error
+        let failure = error
+        do { try await Self.saveRunResult(monitor, error: failure, evidence: evidence) } catch {
+          log.error(
+            "inference.run_report_failed error=\(error.localizedDescription, privacy: .public)")
+        }
+        throw failure
       }
       try await Self.saveRunResult(monitor, error: nil, evidence: evidence)
     }
@@ -110,100 +114,40 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     repository: URL, evidence: URL, configuration: String, selection: [String]
   ) async throws {
     let work = InferenceProcess.scratch.appendingPathComponent("lmd-inference-\(UUID())")
-    let broker = try InferenceBroker(root: repository, work: work, configuration: configuration)
     try FileManager.default.createDirectory(
       at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     do {
-      try await verifyInBroker(
-        broker, evidence: evidence, configuration: configuration, selection: selection)
+      try Data((work.path + "\n").utf8).write(
+        to: evidence.appending(component: "workspace.txt"), options: .atomic)
+      let products = repository.appending(path: "Products/Build/\(configuration)")
+      try InferenceEvidence.capture(root: repository, products: products, evidence: evidence)
+      let (fixtures, exporters) = try await InferenceFixtures.generate(
+        root: repository, work: work, configuration: configuration, suites: Set(selection))
+      var checks = exporters
+      try await checks.attempt("fixture-evidence") {
+        try InferenceEvidence.captureFixtures(fixtures, evidence: evidence)
+      }
+      try await checks.attempt("suites") {
+        try await verifySuites(
+          selection,
+          root: repository,
+          fixtures: fixtures,
+          evidence: evidence,
+          configuration: configuration)
+      }
+      try checks.finish(at: evidence.appending(component: "checks.json"))
+    } catch let interruption as InferenceWorkspaceCleanupFailure {
+      throw InferenceWorkspaceCleanupFailure(
+        "The workspace remains at \(work.path).", primary: interruption)
     } catch {
       let failure = error
-      do { try finalizeWork(broker, evidence: evidence) } catch {
+      do { try finalizeWork(work, evidence: evidence) } catch {
         throw InferenceFailure(
           "\(failure.localizedDescription) Cleanup failed. \(error.localizedDescription)")
       }
       throw failure
     }
-    try finalizeWork(broker, evidence: evidence)
-  }
-
-  private static func verifyInBroker(
-    _ broker: InferenceBroker, evidence: URL, configuration: String, selection: [String]
-  ) async throws {
-    try InferenceEvidence.capture(root: broker.root, products: broker.products, evidence: evidence)
-    let selectedSuites = Set(selection)
-    let fixtures = try InferenceFixtures.generate(
-      root: broker.root, work: broker.work, configuration: configuration, suites: selectedSuites)
-    try InferenceFixtures.install(
-      fixtures: fixtures, catalog: broker.catalog, suites: selectedSuites)
-    let context = try broker.context(fixtures: fixtures, evidence: evidence)
-    do {
-      try broker.start()
-      for file in ["data/config.toml", "broker.plist"] {
-        let source = broker.work.appending(path: file)
-        try FileManager.default.copyItem(
-          at: source, to: evidence.appending(component: source.lastPathComponent))
-      }
-      try await waitForHealth(context)
-      try await verifySuites(selection, context: context, broker: broker)
-    } catch {
-      do {
-        if broker.isLoaded() { try broker.stop() }
-        try captureBrokerLog(broker, evidence: evidence)
-      } catch {
-        log.error(
-          "inference.broker_cleanup_failed error=\(error.localizedDescription, privacy: .public)")
-      }
-      throw error
-    }
-    try broker.stop()
-    try captureBrokerLog(broker, evidence: evidence)
-  }
-
-  private static func finalizeWork(_ broker: InferenceBroker, evidence: URL) throws {
-    try captureExportLogs(work: broker.work, evidence: evidence)
-    guard !broker.isLoaded() else {
-      throw InferenceFailure("The isolated broker is active. Its files are at \(broker.work.path).")
-    }
-    let files = FileManager.default
-    let retired = InferenceProcess.scratch.appending(component: ".lmd-inference-cleanup-\(UUID())")
-    log.debug("inference.removing_work_directory path=\(broker.work.path, privacy: .public)")
-    try files.moveItem(at: broker.work, to: retired)
-    do {
-      try files.removeItem(at: retired)
-    } catch {
-      log.error(
-        "inference.remove_failed path=\(retired.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
-      )
-      let remove = Process()
-      remove.executableURL = URL(fileURLWithPath: "/bin/rm")
-      remove.arguments = ["-r", "--", retired.path]
-      remove.standardInput = FileHandle.nullDevice
-      try remove.run()
-      remove.waitUntilExit()
-      guard remove.terminationStatus == 0, !files.fileExists(atPath: retired.path) else {
-        throw InferenceFailure("Cannot remove inference QA files at \(retired.path).")
-      }
-    }
-  }
-
-  private static func captureExportLogs(work: URL, evidence: URL) throws {
-    log.debug("inference.collecting_export_logs path=\(work.path, privacy: .public)")
-    for source in try FileManager.default.contentsOfDirectory(
-      at: work, includingPropertiesForKeys: nil)
-    where source.lastPathComponent.hasPrefix("export-") && source.pathExtension == "log" {
-      try FileManager.default.copyItem(
-        at: source, to: evidence.appendingPathComponent(source.lastPathComponent))
-    }
-  }
-
-  private static func captureBrokerLog(_ broker: InferenceBroker, evidence: URL) throws {
-    log.debug("inference.collecting_broker_log label=\(broker.label, privacy: .public)")
-    let source = broker.work.appendingPathComponent("broker.log")
-    if FileManager.default.fileExists(atPath: source.path) {
-      try FileManager.default.copyItem(
-        at: source, to: evidence.appendingPathComponent("broker.log"))
-    }
+    try finalizeWork(work, evidence: evidence)
   }
 
   static func waitForHealth(
@@ -214,6 +158,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     var nextAttempt = clock.now
     var retries = Self.healthRetryDelays.makeIterator()
     for await _ in InferenceProcess.ticks(every: healthInterval) {
+      try Task.checkCancellation()
       _ = try InferenceProcess.checkMemory()
       if clock.now >= deadline { break }
       if clock.now < nextAttempt { continue }
@@ -228,7 +173,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       } catch {
         log.debug(
           "inference.waiting_for_broker error=\(error.localizedDescription, privacy: .public)")
-        if error is CancellationError { throw error }
+        if error is CancellationError || error is InferenceRunInterruption { throw error }
         guard let delay = retries.next() else { break }
         nextAttempt = clock.now + .seconds(delay)
       }
@@ -258,24 +203,55 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   }
 
   private static func verifySuites(
-    _ selection: [String], context: InferenceContext, broker: InferenceBroker
+    _ selection: [String], root: URL, fixtures: URL, evidence: URL, configuration: String
   ) async throws {
     let monitor = InferenceMemory()
-    var active = context
+    var failures: [String] = []
     for name in selection {
+      try Task.checkCancellation()
       let start = Date()
-      let current = active
       do {
-        active = try await monitor.watch {
-          try await runSuite(name, context: current, broker: broker)
+        try await monitor.watch {
+          let directory = evidence.appending(component: name)
+          try runSuiteDirectory(directory)
+          try await runSuite(
+            name, root: root, fixtures: fixtures, evidence: directory, configuration: configuration)
         }
       } catch {
-        try await saveResult(name, from: start, monitor: monitor, error: error, context: context)
-        throw error
+        failures.append("\(name). \(error.localizedDescription)")
+        let interruption = error
+        do {
+          try await saveResult(
+            name, from: start, monitor: monitor, error: interruption, evidence: evidence)
+        } catch {
+          log.error(
+            "inference.suite_report_failed suite=\(name, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+          )
+          failures.append("\(name) report. \(error.localizedDescription)")
+        }
+        if interruption is InferenceWorkspaceCleanupFailure
+          || interruption is InferenceRunInterruption
+          || interruption is CancellationError || Task.isCancelled
+        {
+          throw interruption
+        }
+        continue
       }
-      try await saveResult(name, from: start, monitor: monitor, error: nil, context: context)
-      log.notice("inference.suite_passed suite=\(name, privacy: .public)")
+      do {
+        try await saveResult(name, from: start, monitor: monitor, error: nil, evidence: evidence)
+        log.notice("inference.suite_passed suite=\(name, privacy: .public)")
+      } catch {
+        log.error(
+          "inference.suite_report_failed suite=\(name, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+        )
+        failures.append("\(name) report. \(error.localizedDescription)")
+      }
     }
+    guard failures.isEmpty else { throw InferenceFailure(failures.joined(separator: "\n")) }
+  }
+
+  private static func runSuiteDirectory(_ directory: URL) throws {
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
   }
 
   private static func saveResult(
@@ -283,7 +259,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     from start: Date,
     monitor: InferenceMemory,
     error: Error?,
-    context: InferenceContext
+    evidence: URL
   ) async throws {
     let result = SuiteResult(
       suite: name,
@@ -292,13 +268,43 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       failure: error?.localizedDescription)
     log.debug("inference.saving_suite_report suite=\(name, privacy: .public)")
     let data = try JSONEncoder().encode(result)
-    let path = context.evidence.appendingPathComponent("\(name)-result.json")
+    let path = evidence.appendingPathComponent("\(name)-result.json")
     try data.write(to: path, options: .atomic)
   }
 
   private static func runSuite(
+    _ name: String, root: URL, fixtures: URL, evidence: URL, configuration: String
+  ) async throws {
+    let probes = ["long-video", "coreml", "smoke", "dense", "integration", "terminal", "reload"]
+    let cases = name == "lifecycle" ? probes : [name]
+    var checks = InferenceChecks()
+    let report = evidence.appending(component: "checks.json")
+    do {
+      for probe in cases {
+        try await checks.attempt(probe) {
+          let work = fixtures.deletingLastPathComponent().appending(component: probe)
+          let broker = try InferenceBroker(root: root, work: work, configuration: configuration)
+          try await verifyInBroker(
+            broker, fixtures: fixtures, evidence: evidence.appending(component: probe), suite: name
+          ) { context in
+            try await runProbe(probe, context: context, broker: broker)
+          }
+        }
+      }
+    } catch {
+      let failure = error
+      do { try checks.save(to: report) } catch {
+        log.error(
+          "inference.probe_report_failed error=\(error.localizedDescription, privacy: .public)")
+      }
+      throw failure
+    }
+    try checks.finish(at: report)
+  }
+
+  private static func runProbe(
     _ name: String, context: InferenceContext, broker: InferenceBroker
-  ) async throws -> InferenceContext {
+  ) async throws {
     log.debug("inference.suite_started suite=\(name, privacy: .public)")
     switch name {
     case "draft", "mtp", "experts":
@@ -311,17 +317,17 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       try await InferenceEmbeddingChecks.run(context: context)
     case "cluster":
       try InferenceClusterChecks(context: context, broker: broker).run()
-    case "lifecycle":
-      try await InferenceLifecycleChecks.run(context: context, broker: broker)
-      try InferenceIntegration.lifecycle(context: context, broker: broker)
-      try InferenceTerminalChecks.run(context: context, broker: broker)
-      return try await InferenceReloadChecks.run(context: context, broker: broker)
+    case "long-video": try await InferenceLifecycleChecks.longVideo(context)
+    case "coreml": try await InferenceLifecycleChecksCoreML(context: context, broker: broker).run()
+    case "smoke": try await InferenceLifecycleChecks.runSmoke(context: context, broker: broker)
+    case "dense", "integration":
+      try InferenceIntegration.lifecycle(context: context, broker: broker, dense: name == "dense")
+    case "terminal": try await InferenceTerminalChecks.run(context: context, broker: broker)
+    case "reload": _ = try await InferenceReloadChecks.run(context: context, broker: broker)
     case "media":
       try await InferenceMediaChecks.run(context: context)
-      try await InferenceVisionChecks(context: context).run()
     default:
       throw InferenceFailure("Unknown inference suite \(name).")
     }
-    return context
   }
 }

@@ -12,21 +12,25 @@ import Foundation
 private let log = AppLogger.logger(category: "InferenceFixtures")
 
 enum InferenceFixtures {
-  static func generate(root: URL, work: URL, configuration: String, suites: Set<String>) throws
-    -> URL
-  {
+  static func generate(
+    root: URL, work: URL, configuration: String, suites: Set<String>
+  ) async throws -> (URL, InferenceChecks) {
     let fixtures = work.appending(path: "fixtures")
     try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: false)
     let plan = ExportPlan(root: root, work: work, fixtures: fixtures, suites: suites)
     log.notice("fixtures.generating count=\(suites.count, privacy: .public)")
-    try plan.copyReferences()
-    try plan.application(configuration: configuration)
-    try plan.library()
-    try plan.audio()
-    try plan.server()
-    try plan.normalize()
-    log.notice("fixtures.generated path=\(fixtures.path, privacy: .public)")
-    return fixtures
+    var checks = InferenceChecks()
+    try await checks.attempt("copy-references") { try plan.copyReferences() }
+    try await checks.attempt("application") { try plan.application(configuration: configuration) }
+    try await checks.attempt("library") { try plan.library() }
+    try await checks.attempt("audio") { try plan.audio() }
+    if suites.contains("speech") {
+      try await checks.attempt("kitten") { try plan.kitten() }
+    }
+    try await checks.attempt("server") { try plan.server() }
+    try await checks.attempt("normalize") { try plan.normalize() }
+    log.notice("fixtures.attempted path=\(fixtures.path, privacy: .public)")
+    return (fixtures, checks)
   }
 
   struct ExportPlan {
@@ -45,11 +49,6 @@ enum InferenceFixtures {
         names.formUnion(["kimi", "inkling", "inkling-packed", "v41"])
       }
       if !suites.isDisjoint(with: ["architectures", "media"]) { names.insert("qwen3-omni") }
-      if suites.contains("architectures") {
-        try FileManager.default.copyItem(
-          at: root.appending(path: "red_32x32_2s.mp4"),
-          to: fixtures.appending(path: "red_32x32_2s.mp4"))
-      }
       if !suites.isDisjoint(with: ["lifecycle", "draft"]) { names.insert("dense") }
       if !suites.isDisjoint(with: ["lifecycle", "media"]) {
         names.formUnion(["video", "long-video"])
@@ -57,10 +56,29 @@ enum InferenceFixtures {
       if suites.contains("lifecycle") { names.insert("utf17") }
       if suites.contains("cluster") { names.insert("cluster") }
       if suites.contains("speech") { names.insert("speech") }
-      for name in names.sorted() {
-        try FileManager.default.copyItem(
-          at: inputs.appending(path: name), to: fixtures.appending(path: name))
+      var sources = names.sorted().map { inputs.appending(path: $0) }
+      if suites.contains("architectures") {
+        sources.append(root.appending(path: "red_32x32_2s.mp4"))
       }
+      try copyInputs(sources)
+    }
+
+    private func copyInputs(_ sources: [URL]) throws {
+      log.debug("fixtures.copying_inputs count=\(sources.count, privacy: .public)")
+      var failures: [String] = []
+      for source in sources {
+        try Task.checkCancellation()
+        do {
+          try FileManager.default.copyItem(
+            at: source, to: fixtures.appending(component: source.lastPathComponent))
+        } catch {
+          log.error(
+            "fixtures.copy_failed source=\(source.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+          )
+          failures.append("\(source.lastPathComponent). \(error.localizedDescription)")
+        }
+      }
+      guard failures.isEmpty else { throw InferenceFailure(failures.joined(separator: "\n")) }
     }
 
     func application(configuration: String) throws {
@@ -122,7 +140,14 @@ enum InferenceFixtures {
         ["make", "test-filter", "FILTER=\(serverTests().joined(separator: "|"))"],
         at: serverDirectory,
         exports: environment)
-      for folder in exports.values { try check(folder) }
+      let chatExports: Set<String> = [
+        "INKLING_DFLASH2", "QWEN36_MOE_DFLASH2", "FLINT_DFLASH2", "FLASH_NEXT_DFLASH2",
+        "ORNITH_SIDECAR", "NATIVE_MTP_RESTART", "COREML_SPLIT_BROKER",
+      ]
+      for (key, folder) in exports.sorted(by: { $0.key < $1.key }) {
+        let required = chatExports.contains(key) ? ["chat-request.json"] : []
+        try check(folder, requiredRequests: required)
+      }
     }
 
     private func serverTests() -> [String] {
@@ -148,7 +173,9 @@ enum InferenceFixtures {
 
     func path(_ folder: String) -> String { fixtures.appending(path: folder).path }
 
-    func check(_ folder: String) throws {
+    func check(
+      _ folder: String, requiredRequests: [String] = [], requiresRequest: Bool = false
+    ) throws {
       let directory = fixtures.appending(path: folder)
       let contents = try FileManager.default.subpathsOfDirectory(atPath: directory.path)
       let weights = contents.filter { $0.hasSuffix(".safetensors") || $0.hasSuffix(".gguf") }
@@ -156,11 +183,29 @@ enum InferenceFixtures {
         throw InferenceFailure("The \(folder) exporter did not produce checkpoint weights.")
       }
       for weight in weights {
-        let details = try directory.appending(path: weight).resourceValues(
-          forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard details.isRegularFile == true, let size = details.fileSize, size > 0 else {
-          throw InferenceFailure("The \(folder) exporter produced invalid weights at \(weight).")
+        try requireNonemptyFile(directory.appending(path: weight))
+      }
+      let requests = contents.filter { $0.hasSuffix("-request.json") }
+      if requiresRequest, !requests.contains(where: { !$0.contains("/") }) {
+        throw InferenceFailure("The \(folder) exporter did not produce a request.")
+      }
+      for request in Set(requests + requiredRequests).sorted() {
+        let file = directory.appending(path: request)
+        try requireNonemptyFile(file)
+        do {
+          _ = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: file), options: .fragmentsAllowed)
+        } catch {
+          throw InferenceFailure(
+            "Cannot parse the fixture request at \(file.path). \(error.localizedDescription)")
         }
+      }
+    }
+
+    func requireNonemptyFile(_ file: URL) throws {
+      let details = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+      guard details.isRegularFile == true, let size = details.fileSize, size > 0 else {
+        throw InferenceFailure("Expected a nonempty regular fixture file at \(file.path).")
       }
     }
 

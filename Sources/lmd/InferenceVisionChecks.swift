@@ -26,7 +26,6 @@ struct InferenceVisionChecks: Sendable {
   private static let concurrentSlots = 2
   private static let promptEntries = 4
   private static let diskMiB = 32
-  private static let loadStatus = 202
 
   func run() async throws {
     let paths = ["qwen3-vl/image.png", "omni/image.png"]
@@ -39,16 +38,20 @@ struct InferenceVisionChecks: Sendable {
       ("affine8", ["kv_bits": .int(Self.affineHigh)]),
       ("turbo", ["turbo_kv_bits": .double(Self.turboBits)]),
     ]
+    var checks = InferenceChecks()
     for (mode, options) in modes {
-      let count = mode == "turbo" ? Self.longPrompt : Self.shortPrompt
-      let prompts = images.map { Self.prompt(image: $0, length: count) }
-      let serial = try await replies(mode, options: options, prompts: prompts, slots: 1)
-      let parallel = try await replies(
-        mode, options: options, prompts: prompts, slots: Self.concurrentSlots)
-      try context.require(
-        serial == parallel, "Compressed vision \(mode) changed the serial replies.")
-      log.info("inference.vision_verified mode=\(mode, privacy: .public)")
+      try await checks.attempt(mode) {
+        let count = mode == "turbo" ? Self.longPrompt : Self.shortPrompt
+        let prompts = images.map { Self.prompt(image: $0, length: count) }
+        let serial = try await replies(mode, options: options, prompts: prompts, slots: 1)
+        let parallel = try await replies(
+          mode, options: options, prompts: prompts, slots: Self.concurrentSlots)
+        try context.require(
+          serial == parallel, "Compressed vision \(mode) changed the serial replies.")
+        log.info("inference.vision_verified mode=\(mode, privacy: .public)")
+      }
     }
+    try checks.finish(at: context.evidence.appending(component: "vision-checks.json"))
   }
 
   private static func prompt(image: Data, length: Int) -> JSONValue {
@@ -81,17 +84,13 @@ struct InferenceVisionChecks: Sendable {
       "model": .string(Self.model), "echo_load_config": .bool(true),
       "chat": .object(options.merging(cache) { _, selected in selected }),
     ])
-    let loaded = try await context.request(
-      "/api/v1/models/load", label: "\(label)-load", body: body, status: Self.loadStatus)
-    let estimate = try loaded.dField("load_config").dField("memory_estimate")
-    let reservedSlots = try estimate.dInt("parallel")
-    try context.require(reservedSlots == slots, "Unexpected slot reservation for \(label).")
-    let messages = try await complete(prompts, mode: mode, label: label, slots: slots)
-    _ = try await context.request(
-      "/api/v1/models/unload",
-      label: "\(label)-unload",
-      body: .object(["model": .string(Self.model)]))
-    return messages
+    let client = InferenceDraftSuites(context: context, catalog: [])
+    return try await client.loaded(body, label) { loaded in
+      let estimate = try loaded.dField("load_config").dField("memory_estimate")
+      let reservedSlots = try estimate.dInt("parallel")
+      try context.require(reservedSlots == slots, "Unexpected slot reservation for \(label).")
+      return try await complete(prompts, mode: mode, label: label, slots: slots)
+    }
   }
 
   private func complete(_ prompts: [JSONValue], mode: String, label: String, slots: Int)

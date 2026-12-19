@@ -47,6 +47,35 @@ enum InferenceEvidence {
     try data.write(to: evidence.appendingPathComponent("input-hashes.json"), options: .atomic)
   }
 
+  static func captureFixtures(_ fixtures: URL, evidence: URL) throws {
+    let keys: Set<URLResourceKey> = [.isRegularFileKey]
+    let prefix = fixtures.path + "/"
+    var enumerationFailure: Error?
+    guard
+      let files = FileManager.default.enumerator(
+        at: fixtures,
+        includingPropertiesForKeys: Array(keys),
+        errorHandler: { _, error in
+          enumerationFailure = error
+          return false
+        })
+    else { throw InferenceFailure("Cannot list the inference fixtures at \(fixtures.path).") }
+    var hashes: [String: String] = [:]
+    for case let file as URL in files {
+      try Task.checkCancellation()
+      let values = try file.resourceValues(forKeys: keys)
+      if values.isRegularFile == true {
+        hashes[String(file.path.dropFirst(prefix.count))] = try digest(file)
+      }
+    }
+    if let enumerationFailure { throw enumerationFailure }
+    log.debug("inference.fixtures_hashed count=\(hashes.count, privacy: .public)")
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    try encoder.encode(hashes).write(
+      to: evidence.appending(component: "fixture-hashes.json"), options: .atomic)
+  }
+
   private static func digest(_ path: URL) throws -> String {
     let data = try Data(contentsOf: path, options: .mappedIfSafe)
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

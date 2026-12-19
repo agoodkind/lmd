@@ -15,23 +15,33 @@ private let log = AppLogger.logger(category: "InferenceDraftMTP")
 extension InferenceDraftSuites {
   func predict() async throws {
     log.info("prediction.checks_started")
-    try discover(Self.prediction)
+    var checks = InferenceChecks()
+    try await checks.attempt("native-mtp-catalog") { try discover(Self.prediction) }
     for format in [nil, "bf16", "int8"] {
-      let serial = try await parallelPrediction(format, slots: 1)
-      let batched = try await parallelPrediction(format, slots: Self.concurrentSlots)
-      try check(
-        serial == batched && serial == ["AAAAAAAA", "AAAAAAAA"],
-        "MTP changed the mixed-prompt replies.")
+      try await checks.attempt("parallel-mtp-\(format ?? "native")") {
+        let serial = try await parallelPrediction(format, slots: 1)
+        let batched = try await parallelPrediction(format, slots: Self.concurrentSlots)
+        try check(
+          serial == batched && serial == ["AAAAAAAA", "AAAAAAAA"],
+          "MTP changed the mixed-prompt replies.")
+      }
     }
     for streamed in [false, true] {
-      for format in ["bf16", "int8"] { try await storedPrediction(format, streamed: streamed) }
-      try await turboPrediction(streamed)
+      for format in ["bf16", "int8"] {
+        try await checks.attempt("stored-mtp-\(format)-\(streamed)") {
+          try await storedPrediction(format, streamed: streamed)
+        }
+      }
+      try await checks.attempt("turbo-mtp-\(streamed)") { try await turboPrediction(streamed) }
     }
-    let resident = try await expertPrediction(false)
-    let streamed = try await expertPrediction(true)
-    try check(resident == streamed, "Streaming experts changed the MTP output or counts.")
-    try await nativePrediction()
-    try await ggufPrediction()
+    try await checks.attempt("mtp-expert-parity") {
+      let resident = try await expertPrediction(false)
+      let streamed = try await expertPrediction(true)
+      try check(resident == streamed, "Streaming experts changed the MTP output or counts.")
+    }
+    try await checks.attempt("native-mtp-restart") { try await nativePrediction() }
+    try await checks.attempt("gguf-mtp") { try await ggufPrediction() }
+    try checks.finish(at: context.evidence.appending(component: "mtp-checks.json"))
   }
 
   private func parallelPrediction(_ format: String?, slots: Int) async throws -> [String] {

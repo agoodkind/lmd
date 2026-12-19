@@ -12,7 +12,7 @@ import Foundation
 private let log = AppLogger.logger(category: "InferenceIntegration")
 
 enum InferenceIntegration {
-  static func lifecycle(context: InferenceContext, broker: InferenceBroker) throws {
+  static func lifecycle(context: InferenceContext, broker: InferenceBroker, dense: Bool) throws {
     let environment = [
       "LMD_XPC_USE_LAUNCHD_DAEMON": "1",
       "LMD_INTEGRATION": "1",
@@ -27,19 +27,14 @@ enum InferenceIntegration {
       "LMD_BINARY_DIR": broker.products.path,
       "LMD_SWIFTLM_BINARY": broker.products.appendingPathComponent("swiftlm/SwiftLM").path,
     ]
-    try test(
-      Self.denseCase,
-      context: context,
-      broker: broker,
-      environment: environment,
-      expected: [Self.denseCase])
-    let filter = "IntegrationTests.*(\(Self.lifecycleCases.joined(separator: "|")))"
+    let selected = dense ? [Self.denseCase] : Self.lifecycleCases
+    let filter = "IntegrationTests.*(\(selected.joined(separator: "|")))"
     try test(
       filter,
       context: context,
       broker: broker,
       environment: environment,
-      expected: Self.lifecycleCases)
+      expected: selected)
   }
 
   private static let denseCase = "testReleaseAndAliasReloadKeepDenseModelConfigurationAndDiskCache"

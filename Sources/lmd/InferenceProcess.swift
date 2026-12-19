@@ -33,7 +33,8 @@ enum InferenceProcess {
 
   static func availableMemory() throws -> Int64 {
     guard let snapshot = AvailableMemory.readKernel() else {
-      throw InferenceFailure("Cannot read the kernel memory counters. Inference QA stopped.")
+      throw InferenceRunInterruption(
+        "Cannot read the kernel memory counters. Inference QA stopped.")
     }
     return snapshot.availableBytes
   }
@@ -48,21 +49,24 @@ enum InferenceProcess {
     var size = MemoryLayout<UInt32>.size
     guard sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nil, 0) == 0,
       size == MemoryLayout<UInt32>.size
-    else { throw InferenceFailure("Cannot read the host memory pressure. System error \(errno).") }
+    else {
+      throw InferenceRunInterruption("Cannot read the host memory pressure. System error \(errno).")
+    }
     return pressure
   }
 
   @discardableResult
   static func checkMemory(_ available: Int64, pressure: UInt32) throws -> Int64 {
     guard available >= reserve else {
-      throw InferenceFailure("Inference QA requires 20 GiB available. Measured \(available) bytes.")
+      throw InferenceRunInterruption(
+        "Inference QA requires 20 GiB available. Measured \(available) bytes.")
     }
     guard pressure == normalPressure else {
-      throw InferenceFailure(
+      throw InferenceRunInterruption(
         "Host memory pressure reached level \(pressure). Inference QA stopped.")
     }
     guard available > warningGiB * bytesPerGiB else {
-      throw InferenceFailure(
+      throw InferenceRunInterruption(
         "Available memory is within 2 GiB of the reserve. Inference QA stopped.")
     }
     return available
@@ -141,8 +145,9 @@ enum InferenceProcess {
       } catch {
         let failure = error
         do { try children.stop() } catch {
-          throw InferenceFailure(
-            "\(failure.localizedDescription) Cleanup failed. \(error.localizedDescription)")
+          throw InferenceWorkspaceCleanupFailure(
+            "Cannot verify that the test subprocess stopped. \(error.localizedDescription)",
+            primary: failure)
         }
         throw failure
       }

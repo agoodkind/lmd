@@ -35,19 +35,29 @@ extension DevTool {
     return sha256Hex(of: data)
   }
 
-  func verificationDirectory() throws -> URL {
+  private func verificationDirectory() throws -> URL {
     let root = URL(fileURLWithPath: "/Volumes/Scratch/tmp", isDirectory: true)
     let directory = root.appending(component: "lmd-verify.\(UUID().uuidString)")
     try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
     return directory
   }
 
-  func removeVerificationDirectory(_ directory: URL) {
+  func withVerificationDirectory<Value>(_ verify: (URL) throws -> Value) throws -> Value {
+    let directory = try verificationDirectory()
+    Output.debug("verification.directory_created path=\(directory.path)")
+    let result = Result { try verify(directory) }
     do {
       try fileManager.removeItem(at: directory)
     } catch {
-      Output.warning("Cannot remove \(directory.path). \(error.localizedDescription)")
+      let cleanup =
+        "Cannot remove verification directory \(directory.path). \(error.localizedDescription)"
+      if case .failure(let primary) = result {
+        let message = (primary as? ToolError)?.description ?? primary.localizedDescription
+        throw ToolError.failure("\(message)\n\(cleanup)")
+      }
+      throw ToolError.failure(cleanup)
     }
+    return try result.get()
   }
 
   private func accelerators(_ directory: URL) throws -> [URL] {
@@ -148,8 +158,16 @@ extension DevTool {
     guard original.count == expectedCount else {
       throw ToolError.failure("Expected \(expectedCount) Release entries. Found \(original.count).")
     }
-    let work = try verificationDirectory()
-    defer { removeVerificationDirectory(work) }
+    let report = try withVerificationDirectory { work in
+      try verifyReleasePackage(staged: staged, original: original, revision: revision, work: work)
+    }
+    try writeLine(report)
+  }
+
+  private func verifyReleasePackage(
+    staged: URL, original: [String: String], revision: String, work: URL
+  ) throws -> String {
+    Output.debug("package.verifying revision=\(revision)")
     let archive = work.appending(component: "lmd-\(revision).zip")
     let extraction = work.appending(component: "extracted")
     _ = try runPassthrough("ditto", ["-c", "-k", "--keepParent", staged.path, archive.path])
@@ -174,8 +192,7 @@ extension DevTool {
     guard try verifyDigest(saved) == digest else {
       throw ToolError.failure("The copied Release archive changed its SHA-256 digest.")
     }
-    try writeLine(
+    return
       "Verified \(original.count) Release entries for \(revision) (\(extracted)). SHA-256 \(digest)"
-    )
   }
 }

@@ -25,33 +25,47 @@ struct InferenceMediaChecks {
   let context: InferenceContext
 
   static func run(context: InferenceContext) async throws {
-    let checks = Self(context: context)
-    try await checks.discover()
-    try await checks.omniDecisions()
-    try await checks.audioDecisions()
-    try await checks.recognition()
-    try await checks.visualChat()
+    let suite = Self(context: context)
+    let result = try await context.request("/v1/models", label: "media-catalog")
+    let catalog = try result.dList("data")
+    var checks = InferenceChecks()
+    try await checks.attempt(Self.omni) {
+      try suite.discover(Self.omni, features: ["text", "vision", "audio"], in: catalog)
+      try await suite.omniDecisions()
+    }
+    try await checks.attempt(Self.audioModel) {
+      try suite.discover(Self.audioModel, features: ["text", "audio"], in: catalog)
+      try await suite.audioDecisions()
+    }
+    try await checks.attempt(Self.ocr) {
+      try suite.discover(Self.ocr, features: ["text", "vision"], in: catalog)
+      try await suite.ocrCrops()
+    }
+    try await checks.attempt(Self.unlimited) {
+      try suite.discover(Self.unlimited, features: ["vision"], in: catalog)
+      try await suite.unlimitedOCR()
+    }
+    try await checks.attempt(Self.glm) {
+      try suite.discover(Self.glm, features: ["text", "vision"], in: catalog)
+      try await suite.visualChat()
+    }
+    try await checks.attempt("compressed-vision") {
+      try await InferenceVisionChecks(context: context).run()
+    }
+    try checks.finish(at: context.evidence.appending(component: "media-checks.json"))
     log.notice("media.models_verified")
   }
 
-  private func discover() async throws {
-    let result = try await context.request("/v1/models", label: "media-catalog")
-    let models = try result.dList("data")
-    let required = [
-      Self.omni: ["text", "vision", "audio"], Self.audioModel: ["text", "audio"],
-      Self.ocr: ["text", "vision"], Self.unlimited: ["vision"], Self.glm: ["text", "vision"],
-    ]
-    for (model, features) in required {
-      guard let entry = try models.first(where: { try $0.dString("id") == model }) else {
-        throw InferenceFailure("Missing \(model) in the broker catalog.")
-      }
+  private func discover(_ model: String, features: [String], in catalog: [JSONValue]) throws {
+    guard let entry = try catalog.first(where: { try $0.dString("id") == model }) else {
+      throw InferenceFailure("Missing \(model) in the broker catalog.")
+    }
+    try context.require(
+      entry.dString("kind") == "chat", "Expected a chat checkpoint for \(model).")
+    let capabilities = try entry.dField("capabilities")
+    for key in features {
       try context.require(
-        entry.dString("kind") == "chat", "Expected a chat checkpoint for \(model).")
-      let capabilities = try entry.dField("capabilities")
-      for key in features {
-        try context.require(
-          capabilities.dField(key) == .bool(true), "\(model) did not advertise \(key).")
-      }
+        capabilities.dField(key) == .bool(true), "\(model) did not advertise \(key).")
     }
   }
 
@@ -155,7 +169,7 @@ struct InferenceMediaChecks {
     return count
   }
 
-  private func recognition() async throws {
+  private func ocrCrops() async throws {
     let maximum = 2
     let expectedDelta = 288
     let full = try await tokenCount(
@@ -165,6 +179,9 @@ struct InferenceMediaChecks {
     try context.require(
       local - full == expectedDelta,
       "OCR2 crops added \(local - full) tokens. Expected \(expectedDelta).")
+  }
+
+  private func unlimitedOCR() async throws {
     let base = 13
     let crop = 16
     let limit = 3

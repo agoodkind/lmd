@@ -21,23 +21,43 @@ enum InferenceTerminalChecks {
   private static let height: UInt16 = 40
   private static let width: UInt16 = 120
 
-  static func run(context: InferenceContext, broker: InferenceBroker) throws {
+  static func run(context: InferenceContext, broker: InferenceBroker) async throws {
+    log.debug("terminal.checks_started label=\(broker.label, privacy: .public)")
+    var checks = InferenceChecks()
     for (signal, name) in [(SIGINT, "INT"), (SIGTERM, "TERM")] {
-      log.info("terminal.starting signal=\(name, privacy: .public)")
-      let output = context.evidence.appending(path: "tui-\(name).log")
-      var captured = Data()
-      do {
-        try launch(broker, signal: signal, captured: &captured)
-      } catch {
-        try captured.write(to: output, options: .atomic)
-        throw error
+      try await checks.attempt(name) {
+        try checkSignal(signal, name: name, context: context, broker: broker)
       }
-      try captured.write(to: output, options: .atomic)
-      try context.require(
-        captured.contains(restore), "The TUI did not restore the terminal after SIG\(name)."
-      )
-      log.notice("terminal.restored signal=\(name, privacy: .public)")
     }
+    let report = try JSONEncoder().encode(checks.outcomes)
+    try report.write(to: context.evidence.appending(path: "tui-checks.json"), options: .atomic)
+    try checks.requireSuccess()
+  }
+
+  private static func checkSignal(
+    _ signal: Int32, name: String, context: InferenceContext, broker: InferenceBroker
+  ) throws {
+    log.info("terminal.starting signal=\(name, privacy: .public)")
+    let output = context.evidence.appending(path: "tui-\(name).log")
+    var captured = Data()
+    do {
+      try launch(broker, signal: signal, captured: &captured)
+    } catch {
+      let failure = error
+      do {
+        try captured.write(to: output, options: .atomic)
+      } catch {
+        log.error(
+          "terminal.transcript_write_failed signal=\(name, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+        )
+      }
+      throw failure
+    }
+    try captured.write(to: output, options: .atomic)
+    try context.require(
+      captured.contains(restore), "The TUI did not restore the terminal after SIG\(name)."
+    )
+    log.notice("terminal.restored signal=\(name, privacy: .public)")
   }
 
   private static func launch(_ broker: InferenceBroker, signal: Int32, captured: inout Data) throws
@@ -63,21 +83,34 @@ enum InferenceTerminalChecks {
     process.environment = environment
     try process.run()
     log.debug("terminal.launched pid=\(process.processIdentifier, privacy: .public)")
-    defer {
-      if process.isRunning {
-        if kill(process.processIdentifier, SIGKILL) != 0, errno != ESRCH {
-          log.error("terminal.kill_failed errno=\(errno, privacy: .public)")
-        }
-        process.waitUntilExit()
+    var children = InferenceChildTree(process)
+    do {
+      try terminal.close()
+      try awaitExit(process, reader: reader, signal: signal, finished: finished, output: &captured)
+    } catch {
+      let failure = error
+      do { try children.stop() } catch {
+        throw InferenceRunInterruption(
+          "\(failure.localizedDescription) TUI cleanup failed. \(error.localizedDescription)")
       }
+      throw failure
     }
-    try terminal.close()
+  }
+
+  private static func awaitExit(
+    _ process: Process,
+    reader: Int32,
+    signal: Int32,
+    finished: DispatchSemaphore,
+    output: inout Data
+  ) throws {
+    log.debug("terminal.awaiting_exit pid=\(process.processIdentifier, privacy: .public)")
     let deadline = DispatchTime.now() + .seconds(timeoutSeconds)
-    try capture(reader, until: deadline, output: &captured, stopAtTitle: true)
+    try capture(reader, until: deadline, output: &output, stopAtTitle: true)
     guard process.isRunning, kill(process.processIdentifier, signal) == 0 else {
       throw InferenceFailure("The TUI did not accept signal \(signal).")
     }
-    try capture(reader, until: deadline, output: &captured, stopAtTitle: false)
+    try capture(reader, until: deadline, output: &output, stopAtTitle: false)
     guard finished.wait(timeout: deadline) == .success else {
       throw InferenceFailure("The TUI did not exit within 12 seconds.")
     }

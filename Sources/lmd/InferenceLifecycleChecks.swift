@@ -24,29 +24,51 @@ enum InferenceLifecycleChecks {
   private static let projectedBytes: Int64 = 4_294_967_296
   private static let reserveBytes: Int64 = 21_474_836_480
 
-  static func run(context: InferenceContext, broker: InferenceBroker) async throws {
-    let minimumPort: UInt16 = 1_024
-    let productionPort: UInt16 = 5_400
-    guard broker.port >= minimumPort, broker.port != productionPort,
-      context.endpoint.port == Int(broker.port), context.endpoint.host == "localhost"
+  static func runSmoke(context: InferenceContext, broker: InferenceBroker) async throws {
+    try checkPort(context)
+    try context.require(context.endpoint.port == Int(broker.port), "The smoke broker port differs.")
+    log.info("inference.smoke_started port=\(broker.port, privacy: .public)")
+    var checks = InferenceChecks()
+    for target in ["smoke", "video-smoke"] {
+      try await checks.attempt(target) {
+        try smokeCommand(target, context: context, broker: broker)
+      }
+    }
+    try await checks.attempt("video-reply") {
+      try await smokeReply(context)
+    }
+    try await checks.attempt("video-unload") {
+      try await unloadVideo(context, label: "video-smoke")
+    }
+    try await checks.attempt("memory-telemetry") {
+      try verifyTelemetry(context, broker: broker)
+    }
+    try checks.requireSuccess()
+    log.notice("inference.lifecycle_verified port=\(broker.port, privacy: .public)")
+  }
+
+  private static func checkPort(_ context: InferenceContext) throws {
+    let minimumPort = 1_024
+    let productionPort = 5_400
+    guard let port = context.endpoint.port, port >= minimumPort, port != productionPort,
+      context.endpoint.host == "localhost"
     else { throw InferenceFailure("Use the isolated broker's loopback port for lifecycle checks.") }
-    try await longVideo(context)
-    try await InferenceLifecycleChecksCoreML(context: context, broker: broker).run()
-    try await smoke(context, broker)
+  }
+
+  private static func verifyTelemetry(_ context: InferenceContext, broker: InferenceBroker) throws {
+    log.debug("inference.telemetry_check_started label=\(broker.label, privacy: .public)")
     let telemetry = broker.work.appending(path: "data/memory.jsonl")
     let data = try Data(contentsOf: telemetry)
     guard let last = data.split(separator: UInt8(ascii: "\n")).last,
       try !JSONDecoder().decode([String: JSONValue].self, from: Data(last)).isEmpty
     else { throw InferenceFailure("The broker did not record memory telemetry.") }
     try data.write(to: context.evidence.appending(path: "memory.jsonl"), options: .atomic)
-    log.notice("inference.lifecycle_verified port=\(broker.port, privacy: .public)")
   }
 
-  private static func smoke(_ context: InferenceContext, _ broker: InferenceBroker) async throws {
-    log.info("inference.smoke_started port=\(broker.port, privacy: .public)")
-    let client = InferenceDraftSuites(context: context, catalog: [])
-    let expected = try client.read("video", "expected")
-    let request = try client.read("video", "video-request")
+  private static func smokeCommand(
+    _ target: String, context: InferenceContext, broker: InferenceBroker
+  ) throws {
+    log.debug("inference.smoke_command_started target=\(target, privacy: .public)")
     let environment = [
       "SWIFT_MK_BIN": broker.root.appending(path: ".make/swift-mk").path,
       "LMD_PORT": String(broker.port),
@@ -58,14 +80,18 @@ enum InferenceLifecycleChecks {
       "LMD_VIDEO_MAX_TOKENS": String(completionTokens),
       "LMD_VIDEO_TIMEOUT_SECONDS": String(Int(videoDeadline)),
     ]
-    for target in ["smoke", "video-smoke"] {
-      _ = try InferenceProcess.run(
-        URL(fileURLWithPath: "/usr/bin/env"),
-        ["swift", "Tools/lmd-dev.swift", target, broker.products.lastPathComponent],
-        directory: broker.root,
-        environment: environment,
-        output: context.evidence.appending(path: "\(target).log"))
-    }
+    _ = try InferenceProcess.run(
+      URL(fileURLWithPath: "/usr/bin/env"),
+      ["swift", "Tools/lmd-dev.swift", target, broker.products.lastPathComponent],
+      directory: broker.root,
+      environment: environment,
+      output: context.evidence.appending(path: "\(target).log"))
+  }
+
+  private static func smokeReply(_ context: InferenceContext) async throws {
+    let client = InferenceDraftSuites(context: context, catalog: [])
+    let expected = try client.read("video", "expected")
+    let request = try client.read("video", "video-request")
     let reply = try await fetch(
       context, route: "/v1/chat/completions", label: "video", timeout: videoDeadline, body: request)
     let choice = try reply.dChoice()
@@ -76,12 +102,6 @@ enum InferenceLifecycleChecks {
         && usage.dInt("prompt_tokens") == expected.dInt("prompt_tokens")
         && usage.dInt("completion_tokens") == expected.dInt("completion_tokens"),
       "The video smoke reply differs from the exported reference.")
-    _ = try await fetch(
-      context,
-      route: "/api/v1/models/unload",
-      label: "video-smoke-unload",
-      timeout: unloadDeadline,
-      body: .object(["model": .string(model)]))
   }
 
   private static func snapshot(_ context: InferenceContext, _ stage: String) async throws
@@ -92,7 +112,21 @@ enum InferenceLifecycleChecks {
     return try result.dList("models")
   }
 
-  private static func longVideo(_ context: InferenceContext) async throws {
+  static func longVideo(_ context: InferenceContext) async throws {
+    try checkPort(context)
+    var checks = InferenceChecks()
+    try await checks.attempt("long-video-replies") {
+      try await longVideoReplies(context)
+    }
+    try await checks.attempt("long-video-unload") {
+      try await unloadVideo(context, label: "long-video")
+      let remaining = try await snapshot(context, "unloaded")
+      try context.require(remaining.isEmpty, "The video model remained resident after unload.")
+    }
+    try checks.requireSuccess()
+  }
+
+  private static func longVideoReplies(_ context: InferenceContext) async throws {
     let catalog = try await fetch(
       context, route: "/v1/models", label: "long-video-catalog", timeout: statusDeadline)
     let client = InferenceDraftSuites(context: context, catalog: try catalog.dList("data"))
@@ -115,21 +149,29 @@ enum InferenceLifecycleChecks {
     let loaded = try await snapshot(context, "resident")
     let resident = try loaded.contains { modelEntry in
       let fields = try modelEntry.dMap()
-      return try modelEntry.dField("capabilities").dField("video") == .bool(true)
+      return try modelEntry.dString("kind") == "chat"
+        && modelEntry.dField("capabilities").dField("video") == .bool(true)
         && (fields["model_id"] == .string(model) || fields["catalog_id"] == .string(model))
     }
     try client.check(resident, "The cold request did not leave the video model resident.")
     try await complete(client, stage: "warm", frames: frames, prompt: prompt)
     try await complete(client, stage: "control", frames: controlFrames, prompt: controlTokens)
     _ = try await snapshot(context, "done")
+  }
+
+  private static func unloadVideo(_ context: InferenceContext, label: String) async throws {
+    let loaded = try await snapshot(context, "\(label)-cleanup")
+    let resident = try loaded.contains { entry in
+      let fields = try entry.dMap()
+      return fields["catalog_id"] == .string(model) || fields["model_id"] == .string(model)
+    }
+    guard resident else { return }
     _ = try await fetch(
       context,
       route: "/api/v1/models/unload",
-      label: "long-video-unload",
+      label: "\(label)-unload",
       timeout: unloadDeadline,
       body: .object(["model": .string(model)]))
-    let remaining = try await snapshot(context, "unloaded")
-    try client.check(remaining.isEmpty, "The video model remained resident after unload.")
   }
 
   private static func complete(
@@ -185,13 +227,11 @@ enum InferenceLifecycleChecks {
   ) async throws -> JSONValue {
     _ = try InferenceProcess.checkMemory()
     log.debug("inference.video_request label=\(label, privacy: .public)")
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForResource = timeout
-    let session = URLSession(configuration: configuration)
+    let configuration = InferenceContext.sessionConfiguration(timeout: timeout)
+    let metrics = VideoMetrics()
+    let session = URLSession(configuration: configuration, delegate: metrics, delegateQueue: nil)
     defer { session.invalidateAndCancel() }
-    guard let url = URL(string: route, relativeTo: context.endpoint)?.absoluteURL else {
-      throw InferenceFailure("Invalid URL for \(label).")
-    }
+    let url = try context.url(for: route)
     var request = URLRequest(url: url, timeoutInterval: timeout)
     if let body {
       request.httpMethod = "POST"
@@ -201,8 +241,7 @@ enum InferenceLifecycleChecks {
       try bytes.write(
         to: context.evidence.appending(path: "\(label)-request.json"), options: .atomic)
     }
-    let metrics = VideoMetrics()
-    let (data, response) = try await session.data(for: request, delegate: metrics)
+    let (data, response) = try await session.data(for: request)
     try data.write(to: context.evidence.appending(path: "\(label)-response"), options: .atomic)
     guard let http = response as? HTTPURLResponse else {
       throw InferenceFailure("Expected an HTTP response for \(label).")
@@ -216,7 +255,7 @@ enum InferenceLifecycleChecks {
 
 // MARK: - VideoMetrics
 
-private final class VideoMetrics: NSObject, URLSessionTaskDelegate {
+private final class VideoMetrics: InferenceHTTPDelegate, @unchecked Sendable {
   struct Sample: Sendable {
     let connect: TimeInterval
     let startTransfer: TimeInterval
