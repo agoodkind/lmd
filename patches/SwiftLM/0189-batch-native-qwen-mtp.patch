@@ -1,0 +1,353 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1139,7 +1139,7 @@
+                 throw ValidationError("Select one attention cache format without additional KV compression.")
+             }
+             let pairedDraft = promptCacheDiskMB > 0
+-            let embedded = mtpAssistantModel == nil && parallel == 1 && stateFormat == .fp32
++            let embedded = mtpAssistantModel == nil && stateFormat == .fp32
+             guard !vision, !audio, !mtp || embedded, !info, exportPrefill == nil, coreMLPrefillPath == nil,
+                   specPrefillDraft == nil, draftModel == nil || dflash || pairedDraft, !preemption || dflash else {
+                 throw ValidationError(
+@@ -2008,6 +2008,11 @@
+             qwen3OmniContextLimit: architecture.qwen3OmniContextLimit)
+         try await configureNativeMTPDisk(
+             target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
++        if parallel > 1, startupConfig.numMtpTokens == 1, let mtpDrafter, mtpAssistantModel == nil,
++           !loadedAsVision, !streamExperts, !turboKV, promptCacheDiskMB == 0,
++           await mtpDrafter.perform({ $0.model is Qwen35MTPDraftModel }) {
++            startupConfig.nativeBatch = NativeMTPBatcher(target: container, head: mtpDrafter)
++        }
+         let config = startupConfig
+
+         let parallelSlots = self.parallel
+@@ -2916,6 +2921,7 @@
+     let mtpAssistantModel: String?
+     var mtpDrafter: MTPDrafterContainer? = nil
+     var nativeMTPSnapshots = false
++    var nativeBatch: NativeMTPBatcher?
+     var streamExperts: Bool = false
+     var experts: Qwen4ExpertStreaming? = nil
+     var indexedAttention = false
+@@ -4947,6 +4953,12 @@
+         return (genStream, nil)
+     }
+
++    if let native = config.nativeBatch, chatReq.allowsBatching(parameters: params),
++       !emitPrefillProgress, budgetComponents == nil, !enableThinking,
++       lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
++       let stream = try await native.generate(tokens: promptTokens, limit: tokenLimit, parameters: params) {
++        return (stream, nil)
++    }
+     if config.activeDisk == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
+        !emitPrefillProgress, budgetComponents == nil, !enableThinking,
+        lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
+@@ -7207,6 +7219,10 @@
+     let startGeneration: () async throws -> PreparedGeneration = {
+         defer { preparation?.release() }
+         if config.activeDisk == nil, !params.usesHistoryPenalty, params.kvBits == nil, !emitPrefillProgress {
++            if let native = config.nativeBatch,
++               let stream = try await native.generate(tokens: tokens, limit: tokenLimit, parameters: params) {
++                return (stream, nil)
++            }
+             if let speculativeBatcher,
+                let stream = try await speculativeBatcher.generate(
+                     tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit,
+diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
+--- a/Sources/SwiftLM/NativeMTPPrompt.swift
++++ b/Sources/SwiftLM/NativeMTPPrompt.swift
+@@ -178,3 +178,174 @@
+         execution.nativeMTP = config.numMtpTokens
+     }
+ }
++
++/// Each row owns the prediction cache for its committed prefix.
++/// The target verifies the pending proposals for all ready rows in one forward.
++actor NativeMTPBatcher {
++    // Only the serialized model context reads and updates these MLX buffers.
++    private final class Entry: @unchecked Sendable {
++        let row: SpeculativeBatcher.Row
++        var prompt: [Int]
++        var prediction: MTPDrafterState
++
++        init(row: SpeculativeBatcher.Row, prompt: [Int], prediction: MTPDrafterState) {
++            self.row = row
++            self.prompt = prompt
++            self.prediction = prediction
++        }
++    }
++
++    private let target: ModelContainer
++    private let head: MTPDrafterContainer
++    private let afterStep: @Sendable ([Int]) async -> Void
++    private var active = [Entry]()
++    private var running = false
++    private(set) var peakVerificationRows = 0
++
++    init(target: ModelContainer, head: MTPDrafterContainer,
++         afterStep: @escaping @Sendable ([Int]) async -> Void = { _ in await Task.yield() }) {
++        self.target = target
++        self.head = head
++        self.afterStep = afterStep
++    }
++
++    func generate(tokens: [Int], limit: Int, parameters: GenerateParameters) async throws -> AsyncStream<Generation>? {
++        guard !tokens.isEmpty, limit > 0, tokens.count <= Int(Int32.max) - limit,
++              parameters.supportsContinuousBatching, parameters.recurrentState == .fp32,
++              parameters.maxKVSize.map({ tokens.count + limit <= $0 }) ?? true else { return nil }
++        let (stream, output) = AsyncStream<Generation>.makeStream()
++        let head = self.head
++        let entry = try await target.perform { context -> Entry? in
++            guard context.model is Qwen35TextModel || context.model is Qwen35Model else { return nil }
++            var settings = parameters
++            // The complete request fits the declared context, including the last verification.
++            settings.maxKVSize = nil
++            let cache = try context.model.newCache(parameters: settings)
++            guard !cache.isEmpty, cache.allSatisfy({
++                $0 is KVCacheSimple || $0 is StoredAttentionCache || $0 is MambaCache
++            }) else { return nil }
++            let row = SpeculativeBatcher.Row(
++                context: context, prompt: tokens, limit: limit, parameters: settings,
++                target: cache, draft: [], output: output, permit: nil)
++            return try await head.perform { draft -> Entry? in
++                guard let model = draft.model as? Qwen35MTPDraftModel else { return nil }
++                try model.validateCompatibility(with: context.model)
++                let state = model.makeState(parameters: nil)
++                return Entry(row: row, prompt: tokens, prediction: state)
++            }
++        }
++        guard let entry else { return nil }
++        try Task.checkCancellation()
++        output.onTermination = { [weak entry] reason in
++            if case .cancelled = reason { entry?.row.cancel() }
++        }
++        active.append(entry)
++        if !running {
++            running = true
++            Task { await self.run() }
++        }
++        return stream
++    }
++
++    private func run() async {
++        while !active.isEmpty {
++            let current = active.filter { !$0.row.cancelled }
++            let head = self.head
++            let accepted = await target.perform { context in
++                await head.perform { draft in
++                    Self.advance(current, target: context.model, head: draft.model as! Qwen35MTPDraftModel)
++                }
++            }
++            peakVerificationRows = max(peakVerificationRows, accepted.count)
++            active.removeAll { $0.row.finished || $0.row.cancelled }
++            await afterStep(accepted)
++        }
++        running = false
++    }
++
++    private static func advance(
++        _ entries: [Entry], target: any LanguageModel, head: Qwen35MTPDraftModel
++    ) -> [Int] {
++        let joining = entries.filter { !$0.prompt.isEmpty }
++        let ready = entries.filter { $0.prompt.isEmpty }
++        if !joining.isEmpty {
++            let inputs = joining.map { $0.prompt }
++            let (logits, hidden) = forward(target, joining, inputs)
++            for (i, entry) in joining.enumerated() {
++                let count = inputs[i].count
++                let row = entry.row
++                _ = row.verify(logits: logits[i..<(i + 1), (count - 1)..<count, 0...])
++                entry.prompt.removeAll()
++                if row.finished || row.cancelled { continue }
++                head.prepareDrafterState(
++                    target: target, promptTokens: MLXArray(inputs[i], [1, count]),
++                    targetHidden: hidden[i..<(i + 1), 0..<count, 0...],
++                    firstBonus: MLXArray([Int32(row.anchor)]), positionDeltas: nil,
++                    state: &entry.prediction, sampler: row.draftSampler)
++            }
++        }
++        guard !ready.isEmpty else { return [] }
++        let inputs = ready.map { entry -> [Int] in
++            let row = entry.row
++            if row.canPropose, let token = entry.prediction.seedToken {
++                row.proposals.append(token.item(Int.self))
++            }
++            for case let recurrent as MambaCache in row.target { recurrent.checkpoint() }
++            return [row.anchor] + row.proposals
++        }
++        let (logits, hidden) = forward(target, ready, inputs)
++        var replay = [Entry]()
++        var anchors = [[Int]]()
++        var counts = [Int]()
++        for (i, entry) in ready.enumerated() {
++            let row = entry.row
++            let accepted = row.verify(logits: logits[i..<(i + 1)])
++            counts.append(accepted)
++            if row.finished || row.cancelled { continue }
++            if accepted == 0, inputs[i].count > 1, row.target.contains(where: { $0 is MambaCache }) {
++                // Rejection restores the recurrent checkpoint before the anchor. Remove the
++                // anchor from attention too, then recompute it for just the affected rows.
++                for layer in row.target where !(layer is MambaCache) { _ = layer.trim(1) }
++                replay.append(entry)
++                anchors.append([inputs[i][0]])
++            } else {
++                for case let recurrent as MambaCache in row.target { _ = recurrent.trim(0) }
++            }
++            head.commitDrafterState(
++                target: target, targetHidden: hidden[i..<(i + 1)],
++                draftTokens: MLXArray(Array(inputs[i].dropFirst()), [1, inputs[i].count - 1]),
++                acceptedCount: accepted, finalToken: MLXArray([Int32(row.anchor)]), positionDeltas: nil,
++                state: &entry.prediction, sampler: row.draftSampler)
++        }
++        if !replay.isEmpty { _ = forward(target, replay, anchors) }
++        return counts
++    }
++
++    private static func forward(
++        _ target: any LanguageModel, _ entries: [Entry], _ inputs: [[Int]]
++    ) -> (MLXArray, MLXArray) {
++        let lengths = inputs.map(\.count)
++        let width = lengths.max()!
++        let ids = inputs.flatMap { row in
++            row.map(Int32.init) + [Int32](repeating: 0, count: width - row.count)
++        }
++        var recurrent = [RecurrentBatchLayer]()
++        let layers: [KVCache] = entries[0].row.target.indices.map { index in
++            let rows = entries.map { $0.row.target[index] }
++            if rows.first is MambaCache {
++                let combined = RecurrentBatchLayer(rows: rows.map { $0 as! MambaCache }, lengths: lengths)
++                recurrent.append(combined)
++                return combined.cache
++            }
++            return BatchLayer(rows: rows, lengths: lengths)
++        }
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        let output = target(LMInput.Text(tokens: MLXArray(ids, [entries.count, width])), cache: layers, state: state)
++        let hidden = output.state![mtpLastHiddenStatesKey]!
++        let indices = inputs.indices.map { MLXArray([Int32($0)]) }
++        let saved = recurrent.flatMap { $0.commit(indices: indices) }
++        eval([hidden, output.logits] + saved)
++        return (output.logits, hidden)
++    }
++}
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -79,7 +79,8 @@
+     }
+
+     private func checkpoint(
+-        includeHead: Bool, vocabulary: Int = 288, at destination: URL? = nil, capacity: Int = 128, experts: Bool = false
++        includeHead: Bool, vocabulary: Int = 288, at destination: URL? = nil, capacity: Int = 128,
++        experts: Bool = false, hybrid: Bool = false, alternatives: Bool = false
+     ) throws -> URL {
+         let directory = try destination ?? folder()
+         let tokenizer = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+@@ -99,8 +100,8 @@
+              "out_hidden_size":16,"num_heads":2,"patch_size":2,"spatial_merge_size":1,
+              "temporal_patch_size":1,"num_position_embeddings":16},"text_config":{
+              \(routing)"model_type":"qwen3_5_text","vocab_size":\(vocabulary),"hidden_size":16,
+-             "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
+-             "intermediate_size":32,"head_dim":8,"full_attention_interval":1,
++             "num_hidden_layers":\(hybrid ? 2 : 1),"num_attention_heads":2,"num_key_value_heads":1,
++             "intermediate_size":32,"head_dim":8,"full_attention_interval":\(hybrid ? 2 : 1),
+              "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":2,
+              "linear_key_head_dim":8,"linear_value_head_dim":8,"mtp_num_hidden_layers":1,
+              "tie_word_embeddings":true,"max_position_embeddings":\(capacity)}}
+@@ -119,6 +120,9 @@
+             if key.hasSuffix("embed_tokens.weight") {
+                 var values = [Float](repeating: 1, count: tensor.size)
+                 for index in 36 * 16 ..< 37 * 16 { values[index] = 2 }
++                if alternatives {
++                    for index in 37 * 16 ..< 44 * 16 { values[index] = 1.98 }
++                }
+                 weights[key] = MLXArray(values, tensor.shape)
+             } else if experts && key.contains(".switch_mlp.") {
+                 weights[key] = MLXArray.ones(tensor.shape) * Float(0.01)
+@@ -133,6 +137,67 @@
+         return directory
+     }
+
++    func testEmbeddedTargetVerifiesMixedRowsAndRollsBackRejections() async throws {
++        for format in [AttentionCacheFormat?.none, .bf16, .int8] {
++            let directory = try checkpoint(includeHead: true, hybrid: format == nil, alternatives: true)
++            let server = try MLXServer.parse(["--model", directory.path, "--mtp", "--parallel", "2"])
++            let target = try await LLMModelFactory.shared.loadContainer(
++                from: directory, using: TransformersTokenizerLoader())
++            let loaded = try await server.loadMTPDrafter(
++                target: target, modelType: "qwen3_5", loadedAsVision: false, gguf: nil, downloader: Offline())
++            let head = try XCTUnwrap(loaded)
++            let steps = AsyncStream<[Int]>.makeStream()
++            let resume = AsyncStream<Void>.makeStream()
++            defer {
++                steps.continuation.finish()
++                resume.continuation.finish()
++            }
++            let batch = NativeMTPBatcher(target: target, head: head) { counts in
++                steps.continuation.yield(counts)
++                for await _ in resume.stream { break }
++            }
++            var observed = steps.stream.makeAsyncIterator()
++            func check(_ tokens: [Int], temperature: Float) async throws -> (AsyncStream<Generation>, String) {
++                var params = GenerateParameters(maxTokens: 10, temperature: temperature, topK: 8, seed: 97)
++                params.attentionFormat = format
++                let settings = params
++                let expected = try await target.perform { context in
++                    var iterator = try TokenIterator(
++                        input: LMInput(tokens: MLXArray(tokens)), model: context.model, parameters: settings)
++                    let ids = Array(AnyIterator { iterator.next() })
++                    return context.tokenizer.decode(tokenIds: ids)
++                }
++                let stream = try await batch.generate(tokens: tokens, limit: 10, parameters: settings)
++                return (try XCTUnwrap(stream), expected)
++            }
++            let first = try await check([36, 37, 38], temperature: 0)
++            _ = await observed.next()
++            let next = try await check([36, 37, 38, 37, 36], temperature: 2)
++            resume.continuation.yield(())
++            _ = await observed.next()
++            resume.continuation.yield(())
++            _ = await observed.next()
++            resume.continuation.finish()
++            for (index, (stream, expected)) in [first, next].enumerated() {
++                var text = ""
++                var summary: GenerateCompletionInfo?
++                for await part in stream {
++                    text += part.chunk ?? ""
++                    if let info = part.info { summary = info }
++                }
++                XCTAssertEqual(text, expected)
++                let info = try XCTUnwrap(summary)
++                let proposed = try XCTUnwrap(info.proposedDraftTokens)
++                let accepted = try XCTUnwrap(info.acceptedDraftTokens)
++                XCTAssertGreaterThan(proposed, 0)
++                if index == 0 { XCTAssertEqual(accepted, proposed) }
++                else { XCTAssertLessThan(accepted, proposed) }
++            }
++            let peak = await batch.peakVerificationRows
++            XCTAssertEqual(peak, 2)
++        }
++    }
++
+     private func complete(directory: URL, prediction: Bool) async throws -> Reply {
+         var arguments = ["--model", directory.path]
+         if prediction { arguments.append("--mtp") }
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+--- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -867,8 +867,12 @@
+             let embedded = try MLXServer.parse(model + [option, "--mtp"])
+             XCTAssertTrue(embedded.mtp)
+             XCTAssertNotNil(embedded.attentionFormat)
++            let parallel = try MLXServer.parse(model + [option, "--mtp", "--parallel", "2"])
++            XCTAssertEqual(parallel.parallel, 2)
++            XCTAssertEqual(parallel.attentionFormat, embedded.attentionFormat)
+             for conflict in [
+-                ["--kv-bits", "8"], ["--turbo-kv"], ["--nvfp4-kv"], ["--mtp", "--parallel", "2"], ["--vision"],
++                ["--kv-bits", "8"], ["--turbo-kv"], ["--nvfp4-kv"], ["--vision"],
++                ["--mtp", "--mtp-assistant-model", "/draft"],
+                 ["--audio"], ["--draft-model", "other"], ["--spec-prefill-draft", "/draft"],
+             ] {
+                 XCTAssertThrowsError(try MLXServer.parse(model + [option] + conflict))

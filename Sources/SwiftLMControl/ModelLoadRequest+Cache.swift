@@ -256,13 +256,13 @@ extension ModelLoadRequest {
       throw BrokerError(
         kind: .invalidRequest, message: "Set active_kv_disk_mb to a positive size in MiB.")
     }
-    guard (options.parallel ?? 1) == 1, !options.preemption, !options.streamExperts,
-      options.speculation == nil, options.draftModel == nil,
+    guard !options.preemption, !options.streamExperts,
+      options.speculation == nil || options.speculation == .standard,
       options.prefillBackend == nil || options.prefillBackend == .mlx,
       !target.capabilities.vision || options.languageOnly
     else {
       throw BrokerError(
-        kind: .invalidRequest, message: "Use active disk storage with one ordinary MLX text slot.")
+        kind: .invalidRequest, message: "Use MLX text or a standard draft for disk attention.")
     }
     guard !options.turboKV, options.kvBits == nil, options.kvFormat == nil,
       options.recurrentSnapshot == nil, options.stateFormat == nil,
@@ -286,7 +286,9 @@ extension ModelLoadRequest {
       }
     }
     if options.kvFormat != nil {
-      let embedded = options.supportsSerialEmbeddedMTP && !target.path.hasSuffix(".gguf")
+      let embedded =
+        (options.supportsSerialEmbeddedMTP || options.supportsBatchedMTP)
+        && !target.path.lowercased().hasSuffix(".gguf")
       let pairedSnapshots = options.usesPairedStoredDraftSnapshots || embedded
       guard options.kvBits == nil, !options.turboKV, !options.preemption,
         options.speculation == nil || options.speculation == .dflash2 || pairedSnapshots,

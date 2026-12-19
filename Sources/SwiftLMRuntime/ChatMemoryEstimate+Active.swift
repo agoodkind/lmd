@@ -8,6 +8,7 @@
 
 import AppLogger
 import MLXLMCommon
+import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ActiveAttentionMemory")
 
@@ -32,6 +33,32 @@ extension ChatMemoryEstimate.Model {
 // MARK: - ChatMemoryEstimate
 
 extension ChatMemoryEstimate {
+  static func activeDraftCosts(
+    _ model: Model, tokens: Int64, step: Int64, options: ChatLoadOptions
+  ) throws -> Costs {
+    let bytes = try model.activeElementBytes(gguf: nil)
+    let bits = Int(bytes * Limits.bitsPerByte)
+    let proposals = Int64(ChatLoadOptions.pairedStoredDraftTokens)
+    let length = try sum(step, proposals)
+    let base = try model.costs(
+      tokens: tokens,
+      step: length,
+      bits: bits,
+      bounded: false,
+      dflash: nil,
+      options: options,
+      promptCaching: false)
+    let costs = try activeCosts(model, tokens: tokens, step: length, bytes: bytes, base: base)
+    // Unverified proposals can still change after a tile fills.
+    let extra = min(proposals, max(0, tokens - Int64(ActiveAttentionCache.tileSize)))
+    let row = try model.keyValuePair(bytes: bytes, bits: bits)
+    return try Costs(
+      cache: sum(costs.cache, product(extra, model.numHiddenLayers, row)),
+      prefill: costs.prefill,
+      decode: max(costs.decode, costs.prefill),
+      retainsDraftWorkspace: true)
+  }
+
   static func activeCosts(
     _ model: Model, tokens: Int64, step: Int64, bytes: Int64, base: Costs
   ) throws -> Costs {

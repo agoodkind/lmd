@@ -278,9 +278,18 @@ extension ChatLoadOptions {
     draftModel != nil && speculation == nil && !preemption && !streamExperts && !turboKV
   }
 
+  public var supportsBatchedMTP: Bool {
+    (parallel ?? 1) > 1 && !streamExperts && !turboKV && (promptCacheDiskMB ?? 0) == 0
+      && supportsEmbeddedTextMTP
+  }
+
   public var supportsSerialEmbeddedMTP: Bool {
+    (parallel ?? 1) == 1 && supportsEmbeddedTextMTP
+  }
+
+  private var supportsEmbeddedTextMTP: Bool {
     speculation == .mtp && !usesVisionMTP && draftModel == nil && !preemption
-      && (parallel ?? 1) == 1 && (prefillBackend ?? .mlx) == .mlx
+      && (prefillBackend ?? .mlx) == .mlx
       && kvBits == nil && kvFormat != .nvfp4 && activeKVDiskMB == nil
       && cluster == nil && adapter == nil && stateFormat != .bf16 && recurrentSnapshot != .int8
   }
@@ -292,10 +301,12 @@ extension ChatLoadOptions {
 
   public var supportsQwen4ExpertDFlash2: Bool {
     speculation == .dflash2 && streamExperts && !usesVisionDFlash
-      && (parallel ?? 1) == 1 && !preemption && cluster == nil && adapter == nil
+      && !preemption && cluster == nil && adapter == nil
       && (prefillBackend == nil || prefillBackend == .mlx)
       && !turboKV && kvBits == nil && activeKVDiskMB == nil
   }
+
+  public var usesActiveDraft: Bool { activeKVDiskMB != nil && draftModel != nil }
 
   public static let pairedStoredDraftTokens = 4
 
@@ -410,7 +421,7 @@ extension ChatLoadOptions {
   private var draftArguments: [String] {
     guard let draftModel else { return [] }
     let arguments = [draftOption.argument, draftModel]
-    guard usesPairedStoredDraftSnapshots else { return arguments }
+    guard usesPairedStoredDraftSnapshots || activeKVDiskMB != nil else { return arguments }
     return arguments + ["--num-draft-tokens", String(Self.pairedStoredDraftTokens)]
   }
 

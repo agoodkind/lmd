@@ -85,6 +85,22 @@ final class MTPMemoryEstimateTests: XCTestCase {
     expect(compressed.totalBytes) == native.totalBytes + native.cacheBytes
   }
 
+  func testParallelPredictionReservesPackedAndExpandedTargetRows() throws {
+    let target = qwen("qwen3_5", layers: 1)
+    func estimate(_ slots: Int) throws -> ChatMemoryEstimate {
+      try ChatMemoryEstimate.estimate(
+        metadata: target,
+        modelBytes: 1_000,
+        contextLength: 256,
+        options: ChatLoadOptions(speculation: .mtp, kvFormat: .int8, parallel: slots))
+    }
+    let serial = try estimate(1)
+    let batch = try estimate(2)
+    let expanded: Int64 = 256 * 2 * 8 * 4
+    expect(batch.draftCacheBytes) == 2 * serial.draftCacheBytes
+    expect(batch.prefillBytes) >= 2 * (serial.prefillBytes + 2 * serial.cacheBytes + expanded)
+  }
+
   func testStoredTargetKeepsNativePredictionPrecision() throws {
     let target = qwen("qwen3_5", layers: 1)
     for format in [ChatLoadOptions.KVFormat.bf16, .int8] {
@@ -111,7 +127,9 @@ final class MTPMemoryEstimateTests: XCTestCase {
     let reference = try estimate(Data(longer.utf8), context: 128)
     expect(result.promptSnapshotBytes) == nil
     expect(reference.cacheBytes) > result.cacheBytes
-    expect(result.prefillBytes) == reference.prefillBytes
+    // Two packed rows and a rollback copy grow with each slot's convolution history.
+    let extraHistory = reference.cacheBytes - result.cacheBytes
+    expect(reference.prefillBytes - result.prefillBytes) == 3 * extraHistory
   }
 
   func testVisionMTPReservesPixelsAndTheEncoderForEachSlot() throws {

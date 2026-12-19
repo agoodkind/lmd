@@ -229,7 +229,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     if options.speculation == .dflash2 {
       guard options.supportsQwen4ExpertDFlash2 else {
         throw BrokerError(
-          kind: .invalidRequest, message: "Use one native Qwen4 text slot for streamed DFlash2.")
+          kind: .invalidRequest, message: "Use Qwen4 text with MLX for streamed DFlash2.")
       }
       do {
         try ChatMemoryEstimate.validateQwen4ExpertDFlash2Target(target)

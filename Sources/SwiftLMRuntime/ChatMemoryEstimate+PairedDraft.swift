@@ -28,6 +28,10 @@ extension ChatMemoryEstimate.Model {
   func pairedStoredCosts(
     tokens: Int64, step: Int64, options: ChatLoadOptions, isDraft: Bool
   ) throws -> ChatMemoryEstimate.Costs {
+    if options.activeKVDiskMB != nil {
+      return try ChatMemoryEstimate.activeDraftCosts(
+        self, tokens: tokens, step: step, options: options)
+    }
     var model = self
     if model.unknownPrecision { model.dtype = "float32" }
     let bits = try model.cacheBits(options, request: nil, bounded: false, gguf: nil)

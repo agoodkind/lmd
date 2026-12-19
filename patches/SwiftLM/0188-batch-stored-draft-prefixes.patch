@@ -240,7 +240,7 @@ diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTes
          ) { step in
              steps.continuation.yield(step)
              for await _ in resume.stream { break }
-@@ -600,6 +612,23 @@
+@@ -600,7 +612,24 @@
          XCTAssertEqual(resumed.0.count, 11)
          XCTAssertEqual(resumed.1, reference.1)
          XCTAssertGreaterThan(resumed.1.draftTokenCount, 0)
@@ -264,3 +264,4 @@ diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTes
          let report = try await reopened.report()
          XCTAssertEqual(report.entries, 0)
 
+         if let attentionFormat {

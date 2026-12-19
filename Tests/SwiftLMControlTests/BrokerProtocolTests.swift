@@ -18,7 +18,7 @@ import XCTest
 @testable import SwiftLMRuntime
 
 final class BrokerProtocolTests: XCTestCase {
-  func testActiveAttentionDiskQuotaAppliesOnlyToOrdinarySingleSlotText() throws {
+  func testActiveAttentionDiskQuotaAllowsConcurrentText() throws {
     let target = ModelDescriptor(id: "tiny", displayName: "tiny", path: "/tiny", sizeBytes: 64)
     func arguments(_ settings: String) throws -> [String]? {
       let json = #"{"model":"tiny","chat":{"active_kv_disk_mb":\#(settings)}}"#
@@ -31,8 +31,9 @@ final class BrokerProtocolTests: XCTestCase {
       return config.chat?.swiftLMArguments(for: target.path)
     }
     expect(try arguments("8")) == ["--active-kv-disk-mb", "8"]
+    expect(try arguments(#"8,"parallel":2"#)) == ["--active-kv-disk-mb", "8", "--parallel", "2"]
     for invalid in [
-      "0", "-1", String(Int.max), #"8,"parallel":2"#, #"8,"prompt_cache_disk_mb":4"#,
+      "0", "-1", String(Int.max), #"8,"speculation":"mtp""#, #"8,"prompt_cache_disk_mb":4"#,
       #"8,"kv_format":"bf16""#, #"8,"kv_bits":4"#, #"8,"preemption":true"#,
     ] {
       expect(try arguments(invalid)).to(throwError())

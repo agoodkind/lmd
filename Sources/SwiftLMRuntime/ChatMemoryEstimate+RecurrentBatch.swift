@@ -15,9 +15,15 @@ extension ChatMemoryEstimate {
   static func reserveRecurrentBatch(
     _ costs: inout Costs, model: Model, tokens: Int64, vision: Bool, options: ChatLoadOptions?
   ) throws {
+    if let options, options.turboKV, (options.parallel ?? 1) > 1 {
+      // Conversion can retain the native and packed histories at the same time.
+      costs.prefill = try sum(costs.prefill, costs.cache)
+      costs.decode = try sum(costs.decode, costs.cache)
+      return
+    }
     guard tokens > 0, !vision, let options,
       (options.parallel ?? 1) > 1 || (options.kvFormat == .bf16 && options.preemption),
-      options.speculation == nil, options.draftModel == nil,
+      options.speculation == nil || options.supportsBatchedMTP, options.draftModel == nil,
       !options.streamExperts, !options.turboKV, options.kvBits == nil,
       options.kvFormat != .nvfp4,
       options.activeKVDiskMB == nil,
@@ -26,7 +32,7 @@ extension ChatMemoryEstimate {
     let recurrent: Int64
     if model.usesQwenGatedDelta {
       recurrent = try model.recurrentLayers()
-      guard recurrent > 0, recurrent < model.numHiddenLayers else {
+      guard recurrent > 0 || options.supportsBatchedMTP, recurrent < model.numHiddenLayers else {
         return
       }
     } else {
@@ -39,6 +45,10 @@ extension ChatMemoryEstimate {
     // keeps the packed input and updated output state until it saves the rows.
     // Both copies use the selected storage precision. The workspace includes the FP32 cast.
     var packing = try product(Limits.pair, costs.cache)
+    if options.supportsBatchedMTP {
+      let layout = try model.cacheLayout(bytes: model.elementBytes())
+      packing = try sum(packing, layout.fixed)
+    }
     if options.kvFormat != nil {
       // The batch expands packed rows before attention.
       let densePair = try product(Limits.pair, model.heads, model.dimension, Limits.floatBytes)

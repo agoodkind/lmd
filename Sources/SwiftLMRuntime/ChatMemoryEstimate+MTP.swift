@@ -239,7 +239,7 @@ extension ChatMemoryEstimate {
       throws -> ChatMemoryEstimate
     {
       if options.turboKV || options.kvFormat != nil,
-        !options.supportsSerialEmbeddedMTP || gguf != nil
+        !(options.supportsSerialEmbeddedMTP || options.supportsBatchedMTP) || gguf != nil
       {
         throw EstimationError.invalid("Use compressed attention with one embedded Qwen text head.")
       }

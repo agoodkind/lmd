@@ -144,12 +144,13 @@ extension ChatMemoryEstimate {
       let draft = try metadata.map { data in
         try Model.read(data, dflash: second, options: scoring ? options : nil)
       }
-      if let options, options.usesPairedStoredDraftSnapshots {
-        guard nativeText, target.modelType == "qwen2", let draft, draft.modelType == "qwen2",
-          bytes > 0, tokens > 0
+      if let options, options.usesPairedStoredDraftSnapshots || options.usesActiveDraft {
+        let active = options.activeKVDiskMB != nil
+        guard nativeText, let draft, bytes > 0, tokens > 0,
+          active || (target.modelType == "qwen2" && draft.modelType == "qwen2")
         else {
           throw EstimationError.invalid(
-            "Provide two native Qwen2 checkpoints and a BF16 context budget.")
+            "Provide both local text checkpoints and a positive context budget.")
         }
         let costs = try draft.pairedStoredCosts(
           tokens: tokens,

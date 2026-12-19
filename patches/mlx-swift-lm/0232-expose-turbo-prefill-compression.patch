@@ -1,0 +1,12 @@
+diff --git a/Libraries/MLXLMCommon/TurboQuantKVCache.swift b/Libraries/MLXLMCommon/TurboQuantKVCache.swift
+--- a/Libraries/MLXLMCommon/TurboQuantKVCache.swift
++++ b/Libraries/MLXLMCommon/TurboQuantKVCache.swift
+@@ -941,7 +941,7 @@
+     ///
+     /// In rawKeyMode: only compress values. Keys stay as raw FP16 in rawKeys buffer.
+     /// This is the highest-quality TurboQuant+ mode, K precision dominates quality.
+-    private func compressRawCache() {
++    public func compressRawCache() {
+         guard !isCompressed, let rk = rawKeys, let rv = rawValues, offset > 0 else { return }
+         let allKeys = rk[.ellipsis, ..<offset, 0...]
+         let allValues = rv[.ellipsis, ..<offset, 0...]

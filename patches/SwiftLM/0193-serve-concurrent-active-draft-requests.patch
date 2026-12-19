@@ -1,0 +1,189 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -1121,10 +1121,10 @@
+             guard (1...(Int.max / 1_048_576)).contains(activeKVDiskMB) else {
+                 throw ValidationError("--active-kv-disk-mb requires a positive MiB quota.")
+             }
+-            guard parallel == 1, !preemption, !vision, !audio, !streamExperts, !ssdPrefetch,
+-                  !mtp, !dflash, draftModel == nil, coreMLPrefillPath == nil, exportPrefill == nil,
+-                  specPrefillDraft == nil, !info else {
+-                throw ValidationError("Use active disk KV storage with one ordinary text generation slot.")
++            guard parallel > 0, !preemption, !vision, !audio, !streamExperts, !ssdPrefetch,
++                  !mtp, !dflash, draftModel == nil || (1...4).contains(numDraftTokens),
++                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil, !info else {
++                throw ValidationError("Use active disk KV storage with ordinary text or one to four draft proposals.")
+             }
+             guard attentionFormat == nil, kvBits == nil, !turboKV, stateFormat == .fp32,
+                   recurrentSnapshot == .exact, promptCacheDiskMB == 0 else {
+@@ -1814,6 +1814,7 @@
+             else {
+                 throw ValidationError("Use the indexed text model without speculative decoding.")
+             }
++            if activeKVDiskMB != nil { try validateActiveAttentionModel(draft.model) }
+             draftModelRef = draft
+             let loaded = await draftContainer.configuration
+             if promptCacheDiskMB > 0, type(of: draft.model) == Qwen2Model.self,
+@@ -5059,6 +5060,7 @@
+             // The store owns this request's cache. Never restore or save a reusable prompt from it.
+             let stream = try slot.activeGeneration(
+                 disk: disk, input: lmInput, parameters: params, context: context,
++                draft: draftModelRef, proposals: numDraftTokens,
+                 components: genComponents, handler: replyHandler)
+             return .ready((stream, nil))
+         }
+diff --git a/Sources/SwiftLM/ActiveAttention.swift b/Sources/SwiftLM/ActiveAttention.swift
+--- a/Sources/SwiftLM/ActiveAttention.swift
++++ b/Sources/SwiftLM/ActiveAttention.swift
+@@ -25,17 +25,19 @@
+
+     let quotaBytes: Int64
+     private let directory: URL
++    private let quota: ActiveAttentionQuota
+     private let counters = OSAllocatedUnfairLock(initialState: Totals())
+     var totals: Totals { counters.withLock { $0 } }
+
+     init(quotaBytes: Int64, directory: URL = FileManager.default.temporaryDirectory) {
+         self.quotaBytes = quotaBytes
+         self.directory = directory
++        self.quota = ActiveAttentionQuota(limit: quotaBytes)
+     }
+
+     func open() throws -> ActiveAttentionStore {
+         do {
+-            return try ActiveAttentionStore(directory: directory, quotaBytes: quotaBytes)
++            return try ActiveAttentionStore(directory: directory, quota: quota)
+         } catch is CancellationError {
+             throw CancellationError()
+         } catch {
+@@ -87,15 +89,23 @@
+ extension GenerationSlot {
+     func activeGeneration(
+         disk: ActiveAttentionDisk, input: LMInput, parameters: GenerateParameters,
+-        context: ModelContext, components: GenerationComponents, handler: ChatTokenLoopHandler
++        context: ModelContext, draft: DraftModelRef?, proposals: Int,
++        components: GenerationComponents, handler: ChatTokenLoopHandler
+     ) throws -> AsyncStream<Generation> {
+         try Task.checkCancellation()
+         let store = try disk.open()
+         activeAttention = (disk, store)
+         var parameters = parameters
+         parameters.activeAttention = store
+-        let iterator = try TokenIterator(
+-            input: input, model: context.model, parameters: parameters, components: components)
++        let iterator: any TokenIteratorProtocol
++        if let draft {
++            iterator = try SpeculativeTokenIterator(
++                input: input, mainModel: context.model, draftModel: draft.model,
++                parameters: parameters, numDraftTokens: proposals, components: components)
++        } else {
++            iterator = try TokenIterator(
++                input: input, model: context.model, parameters: parameters, components: components)
++        }
+         try store.check()
+         let (stream, producer) = generateLoopTask(
+             promptTokenCount: input.text.tokens.size, modelConfiguration: context.configuration,
+diff --git a/tests/SwiftLMTests/ActiveAttentionTests.swift b/tests/SwiftLMTests/ActiveAttentionTests.swift
+--- a/tests/SwiftLMTests/ActiveAttentionTests.swift
++++ b/tests/SwiftLMTests/ActiveAttentionTests.swift
+@@ -68,14 +68,14 @@
+
+     private let options = ["--model", "tiny", "--prefill-size", "128"]
+
+-    private func container(_ count: Int) throws -> ModelContainer {
++    private func container(_ count: Int, seed: UInt64 = 42) throws -> ModelContainer {
+         let metadata = Data("""
+             {"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":1,
+              "num_key_value_heads":1,"intermediate_size":128,"vocab_size":16,
+              "rms_norm_eps":1e-6,"rope_theta":10000,"tie_word_embeddings":false}
+             """.utf8)
+         let settings = try JSONDecoder().decode(Qwen2Configuration.self, from: metadata)
+-        let model = withRandomState(MLXRandom.RandomState(seed: 42)) { Qwen2Model(settings) }
++        let model = withRandomState(MLXRandom.RandomState(seed: seed)) { Qwen2Model(settings) }
+         try validateActiveAttentionModel(model)
+         let input = Prompt(count: count)
+         return ModelContainer(context: ModelContext(
+@@ -90,7 +90,8 @@
+     private func request(
+         _ model: ModelContainer, config: ServerConfig, chat: Bool, stream: Bool = false,
+         maximum: Int = 6, status: HTTPResponse.Status = .ok, extra: String = "", prompts: PromptCache = PromptCache(),
+-        stats: ServerStats = ServerStats(), semaphore: AsyncSemaphore = AsyncSemaphore(limit: 1)
++        stats: ServerStats = ServerStats(), semaphore: AsyncSemaphore = AsyncSemaphore(limit: 1),
++        draft: DraftModelRef? = nil
+     ) async throws -> Data {
+         let input = chat ? #""messages":[{"role":"user","content":"read"}]"# : #""prompt":"read""#
+         let data = Data("""
+@@ -104,11 +105,11 @@
+         if chat {
+             response = try await handleChatCompletion(
+                 request: request, bodyData: data, config: config, container: model,
+-                semaphore: semaphore, stats: stats, promptCache: prompts)
++                semaphore: semaphore, stats: stats, promptCache: prompts, draftModelRef: draft)
+         } else {
+             response = try await handleTextCompletion(
+                 request: request, bodyData: data, config: config, container: model,
+-                semaphore: semaphore, stats: stats, promptCache: prompts)
++                semaphore: semaphore, stats: stats, promptCache: prompts, draftModelRef: draft)
+         }
+         let result = OSAllocatedUnfairLock(initialState: Data())
+         try await response.body.write(Sink(result: result))
+@@ -123,14 +124,57 @@
+             XCTAssertThrowsError(try MLXServer.parse(options + ["--active-kv-disk-mb", bad]))
+         }
+         let active = options + ["--active-kv-disk-mb", "1"]
++        XCTAssertEqual(try MLXServer.parse(active + ["--parallel", "2"]).parallel, 2)
++        XCTAssertEqual(try MLXServer.parse(active + ["--draft-model", "other"]).draftModel, "other")
+         for conflict in [
+-            ["--parallel", "2"], ["--preemption"], ["--kv-bits", "4"], ["--turbo-kv"],
++            ["--draft-model", "other", "--num-draft-tokens", "5"], ["--preemption"], ["--kv-bits", "4"], ["--turbo-kv"],
+             ["--nvfp4-kv"], ["--bf16-kv"], ["--int8-kv"], ["--mtp"], ["--dflash"],
+-            ["--vision"], ["--audio"], ["--draft-model", "other"], ["--stream-experts"],
++            ["--vision"], ["--audio"], ["--stream-experts"],
+             ["--prompt-cache-disk-mb", "1"], ["--state-format", "bf16"],
+         ] {
+             XCTAssertThrowsError(try MLXServer.parse(active + conflict), "\(conflict)")
++        }
++    }
++
++    func testConcurrentStoresShareQuotaAndReleaseClosedTiles() throws {
++        let tile = try ActiveAttentionStore.tileBytes(kvHeads: 1, headDim: 64, dtype: .float32)
++        let disk = ActiveAttentionDisk(quotaBytes: tile)
++        let first = try disk.open()
++        let second = try disk.open()
++        let data = MLXArray.ones([1, 1, ActiveAttentionStore.tileTokens, 64], dtype: .float32)
++        try first.write(layer: 0, tile: 0, keys: data, values: data)
++        XCTAssertThrowsError(try second.write(layer: 0, tile: 0, keys: data, values: data)) { failure in
++            XCTAssertEqual(failure as? ActiveAttentionStoreError, .quotaExceeded)
++        }
++        disk.finish(second)
++        try first.checkOpen()
++        disk.finish(first)
++        let replacement = try disk.open()
++        try replacement.write(layer: 0, tile: 0, keys: data, values: data)
++        disk.finish(replacement)
++        XCTAssertEqual(disk.totals.writeBytes, 2 * tile)
++        XCTAssertEqual(disk.totals.failures, 1)
++    }
++
++    func testActiveDraftRewindsAcrossSecondTileWithoutChangingOutput() async throws {
++        let model = try container(507)
++        let assistant = try container(507, seed: 31)
++        let draft = await assistant.extractDraftModel()
++        let active = try await configuration(capacity: 521)
++        let tile = try ActiveAttentionStore.tileBytes(kvHeads: 1, headDim: 64, dtype: .float32)
++        for chat in [true, false] {
++            let baseline = try await request(model, config: active, chat: chat, maximum: 14)
++            let reference = try JSONDecoder().decode(Payload.self, from: baseline)
++            let data = try await request(model, config: active, chat: chat, maximum: 14, draft: draft)
++            let result = try JSONDecoder().decode(Payload.self, from: data)
++            let choice = try XCTUnwrap(result.choices.first)
++            let expected = try XCTUnwrap(reference.choices.first)
++            XCTAssertEqual(choice.message?.content ?? choice.text, expected.message?.content ?? expected.text)
++            XCTAssertEqual(result.usage.completion_tokens, 14)
++            XCTAssertEqual(result.timings["active_kv_write_bytes"], Double(8 * tile))
++            let proposed = try XCTUnwrap(result.timings["draft_n"])
++            XCTAssertGreaterThan(proposed, try XCTUnwrap(result.timings["draft_n_accepted"]))
+         }
+     }
+
+     func testActiveDiskMatchesOrdinaryGreedyAndBypassesSnapshots() async throws {

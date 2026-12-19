@@ -109,6 +109,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
 | Serial Qwen text MTP with TurboQuant and a native prediction cache | **WIP** |
+| Parallel Qwen3.5 text MTP with native, BF16 or INT8 target attention | **WIP** |
 | Qwen3.5 MoE MTP with streamed target experts and a resident prediction head | **WIP** |
 | Qwen prediction heads in safetensors checkpoints | **WIP** |
 | Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
@@ -119,7 +120,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | Batched draft generation and target verification | **WIP** |
 | Partial acceptance and cache rollback | **WIP** |
 | Continuous batching | **WIP** |
-| Dense Qwen2 and Qwen3 batches with BF16 or INT8 attention | **WIP** |
+| Qwen2, Qwen3, Qwen3.5 and Qwen3-Next batches with BF16 or INT8 attention | **WIP** |
+| Dense Qwen2, Qwen3 and Llama batches with affine or TurboQuant attention | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |
 | Multi-token prediction for Qwen3.5 vision models in safetensors and GGUF formats | **WIP** |
@@ -163,7 +165,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | TurboQuant at 2, 2.5, 3, 3.5, 4, 6 and 8 bits with `--turbo-kv-bits` | **WIP** |
 | FP32 and BF16 active recurrent state | **WIP** |
 | Exact and INT8 recurrent disk snapshots for Qwen3.5 and Qwen4 MoE | **WIP** |
-| Disk prompt-prefix snapshots for serial Qwen2 target and draft pairs with native, BF16 or INT8 attention | **WIP** |
+| Disk prompt-prefix snapshots for serial and parallel Qwen2 pairs with native, BF16 or INT8 attention | **WIP** |
 | Disk prompt-prefix snapshots for serial Qwen3.5 full-attention text with an embedded MTP head | **WIP** |
 | Compressed snapshot persistence and restoration | **WIP** |
 
@@ -196,7 +198,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Local MLX text model conversion to affine, MXFP4, MXFP8 or NVFP4 weights | **WIP** |
 | Quantized checkpoint quality comparisons | **WIP** |
 | SSD expert streaming for stacked Qwen4 MoE safetensors | **WIP** |
-| Serial DFlash2 with Qwen4 MoE expert streaming and native attention | **WIP** |
+| Qwen4 MoE DFlash2 with concurrent expert streaming, compressed attention and disk snapshots | **WIP** |
 | Bounded expert cache for Qwen4 and Qwen3.5 MoE GGUF files and split checkpoints | **WIP** |
 | SSD expert streaming for stacked Qwen3.5 MoE safetensors and indexed shards | **WIP** |
 | Expert read counts, cache hits and evictions | **WIP** |
