@@ -17,7 +17,9 @@ enum InferenceReloadChecks {
   private static let portTimeoutSeconds = 25
   private static let pollInterval = DispatchTimeInterval.seconds(1)
 
-  static func run(context: InferenceContext, broker: InferenceBroker) async throws {
+  static func run(context: InferenceContext, broker: InferenceBroker) async throws
+    -> InferenceContext
+  {
     let path = broker.work.appendingPathComponent("data/config.toml")
     let originalPID = try pid(broker)
     let settings = try String(contentsOf: path, encoding: .utf8) + "\nidle_minutes = 19\n"
@@ -42,10 +44,8 @@ enum InferenceReloadChecks {
       relocated, label: "after-port-reload", budget: .seconds(portTimeoutSeconds))
     try refused(port: broker.port, family: AF_INET)
     try refused(port: broker.port, family: AF_INET6)
-    try Data(settings.utf8).write(to: path, options: .atomic)
-    try await LMDInferenceQACommand.waitForHealth(
-      context, label: "after-port-restoration", budget: .seconds(portTimeoutSeconds))
     log.info("inference.reload_verified port=\(port, privacy: .public)")
+    return relocated
   }
 
   private static func pid(_ broker: InferenceBroker) throws -> Int {

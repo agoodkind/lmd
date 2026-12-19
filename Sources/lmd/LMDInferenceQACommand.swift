@@ -169,7 +169,22 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     let retired = InferenceProcess.scratch.appending(component: ".lmd-inference-cleanup-\(UUID())")
     log.debug("inference.removing_work_directory path=\(broker.work.path, privacy: .public)")
     try files.moveItem(at: broker.work, to: retired)
-    try files.removeItem(at: retired)
+    do {
+      try files.removeItem(at: retired)
+    } catch {
+      log.error(
+        "inference.remove_failed path=\(retired.path, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+      )
+      let remove = Process()
+      remove.executableURL = URL(fileURLWithPath: "/bin/rm")
+      remove.arguments = ["-r", "--", retired.path]
+      remove.standardInput = FileHandle.nullDevice
+      try remove.run()
+      remove.waitUntilExit()
+      guard remove.terminationStatus == 0, !files.fileExists(atPath: retired.path) else {
+        throw InferenceFailure("Cannot remove inference QA files at \(retired.path).")
+      }
+    }
   }
 
   private static func captureExportLogs(work: URL, evidence: URL) throws {
@@ -246,11 +261,13 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     _ selection: [String], context: InferenceContext, broker: InferenceBroker
   ) async throws {
     let monitor = InferenceMemory()
+    var active = context
     for name in selection {
       let start = Date()
+      let current = active
       do {
-        try await monitor.watch {
-          try await runSuite(name, context: context, broker: broker)
+        active = try await monitor.watch {
+          try await runSuite(name, context: current, broker: broker)
         }
       } catch {
         try await saveResult(name, from: start, monitor: monitor, error: error, context: context)
@@ -281,7 +298,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
 
   private static func runSuite(
     _ name: String, context: InferenceContext, broker: InferenceBroker
-  ) async throws {
+  ) async throws -> InferenceContext {
     log.debug("inference.suite_started suite=\(name, privacy: .public)")
     switch name {
     case "draft", "mtp", "experts":
@@ -298,12 +315,13 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       try await InferenceLifecycleChecks.run(context: context, broker: broker)
       try InferenceIntegration.lifecycle(context: context, broker: broker)
       try InferenceTerminalChecks.run(context: context, broker: broker)
-      try await InferenceReloadChecks.run(context: context, broker: broker)
+      return try await InferenceReloadChecks.run(context: context, broker: broker)
     case "media":
       try await InferenceMediaChecks.run(context: context)
       try await InferenceVisionChecks(context: context).run()
     default:
       throw InferenceFailure("Unknown inference suite \(name).")
     }
+    return context
   }
 }

@@ -31,18 +31,25 @@ actor InferenceMemory {
   private var previous: (time: ContinuousClock.Instant, available: Int64)?
   private(set) var samples = Samples()
 
-  func watch(_ operation: @escaping @Sendable () async throws -> Void) async throws {
+  func watch<Result: Sendable>(
+    _ operation: @escaping @Sendable () async throws -> Result
+  ) async throws -> Result {
     samples = Samples()
     previous = nil
     try measure()
     let deadline = clock.now + .seconds(Self.maximumSeconds)
-    try await withThrowingTaskGroup(of: Void.self) { group in
+    let result = try await withThrowingTaskGroup(of: Result.self) { group in
       group.addTask(operation: operation)
-      group.addTask { try await self.sample(until: deadline) }
+      group.addTask {
+        try await self.sample(until: deadline)
+        throw CancellationError()
+      }
       defer { group.cancelAll() }
-      try await group.next()
+      guard let result = try await group.next() else { throw CancellationError() }
+      return result
     }
     try measure()
+    return result
   }
 
   private func sample(until deadline: ContinuousClock.Instant) async throws {

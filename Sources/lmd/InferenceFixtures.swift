@@ -140,7 +140,9 @@ enum InferenceFixtures {
         selectors.append("testStreamedDFlash2ReadFailureStopsBothRowsBeforeOutput")
       }
       if suites.contains("mtp") { selectors.append("NativeMTPTests") }
-      if suites.contains("lifecycle") { selectors.append("CoreMLExportTests") }
+      if suites.contains("lifecycle") {
+        selectors += ["CoreMLExportTests", "BatchAdmissionPromotionTests"]
+      }
       return selectors
     }
 
