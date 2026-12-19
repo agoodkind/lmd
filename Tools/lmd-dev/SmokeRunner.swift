@@ -193,7 +193,7 @@ final class SmokeRunner {
     )
     let responseText = bodySnippet(response.data)
 
-    // The spec at plan/VIDEO_ROUTING_FINAL_DECISION.md requires HTTP 200 with a
+    // The spec at Documentation/plan/VIDEO_ROUTING_FINAL_DECISION.md requires HTTP 200 with a
     // populated assistant message because frame sampling at infinite tolerance
     // succeeds against both the 1-frame and 2-second fixtures.
     guard response.statusCode == httpStatusOK else {

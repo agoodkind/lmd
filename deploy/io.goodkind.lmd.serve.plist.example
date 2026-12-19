@@ -41,7 +41,7 @@
     </dict>
 
     <!--
-        See docs/configuration.md for broker configuration.
+        See Documentation/configuration.md for broker configuration.
     -->
     <key>EnvironmentVariables</key>
     <dict>

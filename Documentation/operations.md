@@ -1,6 +1,6 @@
 # Operating a running lmd
 
-This guide is for any tool or agent that calls a running lmd and needs to know what it is doing. It covers how to reach lmd, call a model, prove what lmd is doing, and recognize why a request was refused. For install and service lifecycle, see [AGENTS.md](../AGENTS.md). For the metric and endpoint reference, see [docs/metrics.md](metrics.md).
+This guide is for any tool or agent that calls a running lmd and needs to know what it is doing. It covers how to reach lmd, call a model, prove what lmd is doing, and recognize why a request was refused. For install and service lifecycle, see [AGENTS.md](../AGENTS.md). For the metric and endpoint reference, see [Documentation/metrics.md](metrics.md).
 
 ## Overview
 
@@ -68,7 +68,7 @@ Its trace records carry `mlx_active` and `mlx_peak`, the live and high-water GPU
 
 For an OS-level cross-check of GPU activity, use macmon, or `sudo powermetrics --samplers gpu_power`. Read lmd's own signals first, and treat the OS view as secondary confirmation.
 
-The field-by-field reference for every metric, phase, and trace attribute lives in [docs/metrics.md](metrics.md).
+The field-by-field reference for every metric, phase, and trace attribute lives in [Documentation/metrics.md](metrics.md).
 
 ## Export to a collector
 
@@ -89,7 +89,7 @@ Each state below has a cause and a recovery. Recognize the symptom, then apply t
 - **Model unloaded after idle.** lmd uses `idle_minutes` for chat models and `embedding_idle_minutes` for embedding models. The first request after an idle unload waits for the model to load.
 - Free memory or unload another model if loading would take free memory below the configured `reserve_gb`.
 
-The thresholds and every configuration key live in [docs/configuration.md](configuration.md).
+The thresholds and every configuration key live in [Documentation/configuration.md](configuration.md).
 
 ## Read the logs
 
@@ -103,6 +103,6 @@ Each source logs under a PascalCase category such as `Broker`, `ModelRouter`, or
 
 ## See Also
 
-- [docs/metrics.md](metrics.md): the metric, endpoint, and trace reference.
-- [docs/configuration.md](configuration.md): every `lmd-serve` configuration key.
+- [Documentation/metrics.md](metrics.md): the metric, endpoint, and trace reference.
+- [Documentation/configuration.md](configuration.md): every `lmd-serve` configuration key.
 - [README.md](../README.md): install, the OpenAI surface, and log recipes.
