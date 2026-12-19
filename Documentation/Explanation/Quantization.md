@@ -36,7 +36,7 @@ Only the linear layers are quantized. They hold 6.98 of the model's 7.11 billion
 
 ### Run the converter from the staged build
 
-The converter needs the Metal library and the accelerator kernels that the build stages under `Products/Build/Debug`. Run it from that directory and point `LMD_AOT_LIB` at the `nax` directory beside it. Without this the first GPU call fails with an MLX error naming `stream.cpp`, which reports a missing GPU stream rather than a missing library. See [NAX accelerator kernels](nax.md) for what those prebuilt kernels do.
+The converter needs the Metal library and the accelerator kernels that the build stages under `Products/Build/Debug`. Run it from that directory and point `LMD_AOT_LIB` at the `nax` directory beside it. Without this the first GPU call fails with an MLX error naming `stream.cpp`, which reports a missing GPU stream rather than a missing library. See [NAX accelerator kernels](NAX.md) for what those prebuilt kernels do.
 
 ## How the loader picks precision
 
