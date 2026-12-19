@@ -185,28 +185,63 @@ private final class QueueClock: Sendable {
 // MARK: - ReclaimGate
 
 private final class ReclaimGate: Sendable {
-  // Keep the admission suspended after cancellation until the test releases it.
-  private let pending = OSAllocatedUnfairLock(initialState: [CheckedContinuation<Void, Never>]?([]))
+  private struct State: Sendable {
+    // Keep the admission suspended after cancellation until the test releases it.
+    var waiters: [CheckedContinuation<Void, Never>]? = []
+    var observers: [CheckedContinuation<Void, Never>] = []
+    var observing = true
 
-  var started: Bool { pending.withLock { $0?.isEmpty != true } }
+    var started: Bool { waiters?.isEmpty != true }
+
+    mutating func takeObservers() -> [CheckedContinuation<Void, Never>] {
+      defer { observers = [] }
+      return observers
+    }
+  }
+
+  private let state = OSAllocatedUnfairLock(initialState: State())
+
+  var started: Bool { state.withLock { $0.started } }
 
   func wait() async {
     await withCheckedContinuation { continuation in
-      let released = pending.withLock { waiters in
-        guard waiters != nil else { return true }
-        waiters?.append(continuation)
-        return false
+      let (released, observers) = state.withLock { current in
+        let observers = current.takeObservers()
+        guard current.waiters != nil else { return (true, observers) }
+        current.waiters?.append(continuation)
+        return (false, observers)
       }
+      for observer in observers { observer.resume() }
       if released { continuation.resume() }
     }
   }
 
-  func release() {
-    let waiting = pending.withLock { waiters in
-      defer { waiters = nil }
-      return waiters ?? []
+  /// Return once an admission waits here, the gate opens, or observation stops.
+  func arrival() async {
+    await withCheckedContinuation { continuation in
+      let ready = state.withLock { current in
+        guard !current.started, current.observing else { return true }
+        current.observers.append(continuation)
+        return false
+      }
+      if ready { continuation.resume() }
     }
-    for waiter in waiting { waiter.resume() }
+  }
+
+  func stopObserving() {
+    let observers = state.withLock { current in
+      current.observing = false
+      return current.takeObservers()
+    }
+    for observer in observers { observer.resume() }
+  }
+
+  func release() {
+    let (waiting, observers) = state.withLock { current in
+      defer { current.waiters = nil }
+      return (current.waiters ?? [], current.takeObservers())
+    }
+    for waiter in waiting + observers { waiter.resume() }
   }
 }
 
@@ -906,7 +941,7 @@ final class ModelRouterTests: XCTestCase {
       gate.release()
       chat.cancel()
     }
-    try await waitForQueueState("embedding draining", router: router) { gate.started }
+    try await waitForGate("embedding draining", gate, admission: chat, router: router)
     await router.embeddingRequestDone(modelID: "embed")
     gate.release()
     _ = try await chat.value
@@ -934,7 +969,7 @@ final class ModelRouterTests: XCTestCase {
       chat.cancel()
       gate.release()
     }
-    try await waitForQueueState("chat waiting for reclaim", router: router) { gate.started }
+    try await waitForGate("chat waiting for reclaim", gate, admission: chat, router: router)
     let retry = Task { try await router.routeEmbeddingAndBegin(embedding) }
     defer { retry.cancel() }
     try await waitForQueued(1, router: router)
@@ -967,7 +1002,7 @@ final class ModelRouterTests: XCTestCase {
       chat.cancel()
       gate.release()
     }
-    try await waitForQueueState("chat waiting for reclaim", router: router) { gate.started }
+    try await waitForGate("chat waiting for reclaim", gate, admission: chat, router: router)
     chat.cancel()
     await router.embeddingRequestDone(modelID: embedding.id)
     expect(created.getAll().first?.didStop) == false
@@ -995,7 +1030,7 @@ final class ModelRouterTests: XCTestCase {
         chat.cancel()
         gate.release()
       }
-      try await waitForQueueState("chat waiting for reclaim", router: router) { gate.started }
+      try await waitForGate("chat waiting for reclaim", gate, admission: chat, router: router)
       await router.applyPowerThrottle(.hard, haltReason: "low_power_mode")
       if finishEmbedding {
         await router.embeddingRequestDone(modelID: "embed")
@@ -1034,13 +1069,13 @@ final class ModelRouterTests: XCTestCase {
       canceled.cancel()
       first.release()
     }
-    try await waitForQueueState("first drain started", router: router) { first.started }
+    try await waitForGate("first drain started", first, admission: canceled, router: router)
     let continuing = Task { try await router.routeAndBegin(secondModel) }
     defer {
       continuing.cancel()
       second.release()
     }
-    try await waitForQueueState("second drain started", router: router) { second.started }
+    try await waitForGate("second drain started", second, admission: continuing, router: router)
     canceled.cancel()
     first.release()
     guard case .failure(is CancellationError) = await canceled.result else {
@@ -1092,15 +1127,15 @@ final class ModelRouterTests: XCTestCase {
       first.release()
       loading.release()
     }
-    try await waitForQueueState("first drain started", router: router) { first.started }
+    try await waitForGate("first drain started", first, admission: earlier, router: router)
     let later = Task { try await router.routeAndBegin(secondModel) }
     defer {
       later.cancel()
       second.release()
     }
-    try await waitForQueueState("second drain started", router: router) { second.started }
+    try await waitForGate("second drain started", second, admission: later, router: router)
     first.release()
-    try await waitForQueueState("first model loading", router: router) { loading.started }
+    try await waitForGate("first model loading", loading, admission: earlier, router: router)
     second.release()
     try await waitForQueued(1, router: router)
     let status = await router.weightStatus()
@@ -1435,10 +1470,31 @@ final class ModelRouterTests: XCTestCase {
       if await observed() { return }
       await Task.yield()
     }
+    throw await abandonQueueState(description, router: router)
+  }
+
+  /// Wait until `admission` suspends at `gate`, and fail if the admission finishes first.
+  private func waitForGate<Success: Sendable>(
+    _ description: String,
+    _ gate: ReclaimGate,
+    admission: Task<Success, any Error>,
+    router: ModelRouter
+  ) async throws {
+    Task {
+      _ = await admission.result
+      gate.stopObserving()
+    }
+    await gate.arrival()
+    if !gate.started {
+      throw await abandonQueueState(description, router: router)
+    }
+  }
+
+  private func abandonQueueState(_ description: String, router: ModelRouter) async -> any Error {
     // Drain existing waiters and reject late arrivals before awaiting child task cleanup.
     await router.applyPowerThrottle(.hard)
     await router.shutdownAll()
-    throw TestModelServerError.missingQueueState(description)
+    return TestModelServerError.missingQueueState(description)
   }
 
   func testPreemptionReservesAdmissionForHigherPriorities() async throws {
