@@ -29,7 +29,6 @@ enum InferenceProcess {
   private static let reserve = reserveGiB * bytesPerGiB
   private static let warningGiB: Int64 = 22
   private static let normalPressure: UInt32 = 1
-  private static let terminationGraceSeconds = 5
   private static let sampleInterval = 0.1
 
   static func availableMemory() throws -> Int64 {
@@ -127,54 +126,27 @@ enum InferenceProcess {
 
   static func wait(_ process: Process) throws {
     _ = try checkMemory()
+    try Task.checkCancellation()
     log.debug(
       "inference.process_started executable=\(process.executableURL?.path ?? "", privacy: .public)")
     let completion = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in completion.signal() }
     try process.run()
-    let pid = process.processIdentifier
-    let ownsGroup = Darwin.getpgid(pid) == pid
+    var children = InferenceChildTree(process)
     while completion.wait(timeout: .now() + sampleInterval) == .timedOut {
       do {
+        try children.capture()
         try Task.checkCancellation()
         _ = try checkMemory()
       } catch {
-        try stop(process, ownsGroup: ownsGroup)
-        throw error
+        let failure = error
+        do { try children.stop() } catch {
+          throw InferenceFailure(
+            "\(failure.localizedDescription) Cleanup failed. \(error.localizedDescription)")
+        }
+        throw failure
       }
     }
-  }
-
-  private static func stop(_ process: Process, ownsGroup: Bool) throws {
-    let pid = process.processIdentifier
-    if !ownsGroup, !process.isRunning { return }
-    let target = ownsGroup ? -pid : pid
-    log.debug("inference.process_stopping pid=\(pid, privacy: .public)")
-    try signalProcess(target, with: SIGTERM)
-    if waitForExit(target) { return }
-    try signalProcess(target, with: SIGKILL)
-    guard waitForExit(target) else {
-      throw InferenceFailure("Inference QA could not stop process \(pid) and its children.")
-    }
-  }
-
-  private static func signalProcess(_ target: pid_t, with signal: Int32) throws {
-    guard Darwin.kill(target, signal) == 0 || errno == ESRCH else {
-      throw InferenceFailure(
-        "Cannot send signal \(signal) to process target \(target). System error \(errno).")
-    }
-  }
-
-  private static func waitForExit(_ target: pid_t) -> Bool {
-    let completed = DispatchSemaphore(value: 0)
-    let timer = DispatchSource.makeTimerSource()
-    timer.schedule(deadline: .now(), repeating: sampleInterval)
-    timer.setEventHandler {
-      if Darwin.kill(target, 0) != 0, errno == ESRCH { completed.signal() }
-    }
-    timer.resume()
-    defer { timer.cancel() }
-    return completed.wait(timeout: .now() + .seconds(terminationGraceSeconds)) == .success
   }
 
   static func close(_ handle: FileHandle) {

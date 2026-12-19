@@ -27,11 +27,13 @@ enum InferenceIntegration {
       "LMD_BINARY_DIR": broker.products.path,
       "LMD_SWIFTLM_BINARY": broker.products.appendingPathComponent("swiftlm/SwiftLM").path,
     ]
-    let tests = [
-      "EngineRoutesTests", "HubPullTests", "PDFChatTests",
-      "EmbeddingsRouteTests", "XPCBrokerTests", "HostSpawnTests",
-    ]
-    let filter = "IntegrationTests.(\(tests.joined(separator: "|")))"
+    try test(
+      Self.denseCase,
+      context: context,
+      broker: broker,
+      environment: environment,
+      expected: [Self.denseCase])
+    let filter = "IntegrationTests.*(\(Self.lifecycleCases.joined(separator: "|")))"
     try test(
       filter,
       context: context,
@@ -40,9 +42,10 @@ enum InferenceIntegration {
       expected: Self.lifecycleCases)
   }
 
+  private static let denseCase = "testReleaseAndAliasReloadKeepDenseModelConfigurationAndDiskCache"
+
   private static let lifecycleCases = [
     "testReadinessStatusAndInvalidReleaseRequests",
-    "testReleaseAndAliasReloadKeepDenseModelConfigurationAndDiskCache",
     "testRepeatedParallelBatchesFinishEveryRequest",
     "testSelectedGGUFCreatesOneCatalogEntry",
     "testRepeatedInvalidPDFsReleaseTheRenderer",
@@ -63,8 +66,9 @@ enum InferenceIntegration {
   ) throws {
     var settings = environment
     settings["LMD_TEST_FILTER"] = filter
-    let label = expected.isEmpty ? "integration-worker" : "integration-lifecycle"
-    let output = context.evidence.appendingPathComponent("\(label)-tests.log")
+    let label = expected == [Self.denseCase] ? "integration-dense" : "integration-lifecycle"
+    let result = expected.isEmpty ? "integration-worker" : label
+    let output = context.evidence.appendingPathComponent("\(result)-tests.log")
     log.debug("inference.integration_started filter=\(filter, privacy: .public)")
     let data = try InferenceProcess.run(
       URL(fileURLWithPath: "/usr/bin/make"),

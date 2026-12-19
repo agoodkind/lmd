@@ -113,18 +113,34 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     let broker = try InferenceBroker(root: repository, work: work, configuration: configuration)
     try FileManager.default.createDirectory(
       at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    defer { finalizeWork(broker, evidence: evidence) }
-    try InferenceEvidence.capture(root: repository, products: broker.products, evidence: evidence)
+    do {
+      try await verifyInBroker(
+        broker, evidence: evidence, configuration: configuration, selection: selection)
+    } catch {
+      let failure = error
+      do { try finalizeWork(broker, evidence: evidence) } catch {
+        throw InferenceFailure(
+          "\(failure.localizedDescription) Cleanup failed. \(error.localizedDescription)")
+      }
+      throw failure
+    }
+    try finalizeWork(broker, evidence: evidence)
+  }
+
+  private static func verifyInBroker(
+    _ broker: InferenceBroker, evidence: URL, configuration: String, selection: [String]
+  ) async throws {
+    try InferenceEvidence.capture(root: broker.root, products: broker.products, evidence: evidence)
     let selectedSuites = Set(selection)
     let fixtures = try InferenceFixtures.generate(
-      root: repository, work: work, configuration: configuration, suites: selectedSuites)
+      root: broker.root, work: broker.work, configuration: configuration, suites: selectedSuites)
     try InferenceFixtures.install(
       fixtures: fixtures, catalog: broker.catalog, suites: selectedSuites)
     let context = try broker.context(fixtures: fixtures, evidence: evidence)
     do {
       try broker.start()
       for file in ["data/config.toml", "broker.plist"] {
-        let source = work.appending(path: file)
+        let source = broker.work.appending(path: file)
         try FileManager.default.copyItem(
           at: source, to: evidence.appending(component: source.lastPathComponent))
       }
@@ -144,23 +160,16 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     try captureBrokerLog(broker, evidence: evidence)
   }
 
-  private static func finalizeWork(_ broker: InferenceBroker, evidence: URL) {
-    do {
-      try captureExportLogs(work: broker.work, evidence: evidence)
-    } catch {
-      log.error(
-        "inference.export_log_collection_failed error=\(error.localizedDescription, privacy: .public)"
-      )
-    }
+  private static func finalizeWork(_ broker: InferenceBroker, evidence: URL) throws {
+    try captureExportLogs(work: broker.work, evidence: evidence)
     guard !broker.isLoaded() else {
-      log.error("inference.kept_active_broker_directory path=\(broker.work.path, privacy: .public)")
-      return
+      throw InferenceFailure("The isolated broker is active. Its files are at \(broker.work.path).")
     }
-    do {
-      try FileManager.default.removeItem(at: broker.work)
-    } catch {
-      log.error("inference.cleanup_failed path=\(broker.work.path, privacy: .public)")
-    }
+    let files = FileManager.default
+    let retired = InferenceProcess.scratch.appending(component: ".lmd-inference-cleanup-\(UUID())")
+    log.debug("inference.removing_work_directory path=\(broker.work.path, privacy: .public)")
+    try files.moveItem(at: broker.work, to: retired)
+    try files.removeItem(at: retired)
   }
 
   private static func captureExportLogs(work: URL, evidence: URL) throws {

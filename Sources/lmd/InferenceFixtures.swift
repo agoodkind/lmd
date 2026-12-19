@@ -72,7 +72,9 @@ enum InferenceFixtures {
       }
       if suites.contains("embeddings") {
         exports["LMD_LFM2_FIXTURE_DIR"] = path("lfm2")
-        tests.append("LFM2BrokerFixtureTests")
+        tests += [
+          "LFM2BrokerFixtureTests", "testCancelledPackedForwardThrowsBeforeEvaluatingSubBatches",
+        ]
       }
       if suites.contains("speech") {
         exports["LMD_WHISPER_FIXTURE_DIR"] = path("whisper")
@@ -82,7 +84,7 @@ enum InferenceFixtures {
         exports["LMD_MINIMAX_FIXTURE_DIR"] = path("minimax")
         tests.append("MiniMaxM3VLFixtureTests")
         exports["LMD_QWEN35_VIDEO_SMOKE_FIXTURE_DIR"] = path("video")
-        tests.append("Qwen35VideoSmokeTests")
+        tests += ["Qwen35VideoSmokeTests", "testMeasuredPeakControlsMatchingReloadAdmission"]
       }
       guard !tests.isEmpty else { return }
       exports["LMD_TEST_FILTER"] = tests.joined(separator: "|")
@@ -129,7 +131,13 @@ enum InferenceFixtures {
         selectors += [
           "testNativeDraftRollsBackAgainstAffineAndTurboTargets", "FlintDFlashTests",
           "DFlashVerificationDepthTests", "SpecPrefillServingTests",
+          "testSampledQwen4AcceptanceAndRollbackMatchDirectDecoding",
+          "testTurboWidthsPreserveContinuationAcrossMemoryAndDiskRestores",
+          "testINT8DiskRestoreRejectsCorruptionBeforeUpdatingAnyLayer",
         ]
+      }
+      if suites.contains("experts") {
+        selectors.append("testStreamedDFlash2ReadFailureStopsBothRowsBeforeOutput")
       }
       if suites.contains("mtp") { selectors.append("NativeMTPTests") }
       if suites.contains("lifecycle") { selectors.append("CoreMLExportTests") }

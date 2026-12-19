@@ -577,6 +577,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | `lmd bench run --measure-device` | Sample host activity during benchmark trials | **WIP** |
 | `lmd bench embed` | Benchmark embeddings | Merged |
 | `lmd qa` | Exercise the terminal interface | Merged |
+| `lmd qa inference` | Verify reduced model checkpoints with an isolated broker | **WIP** |
 | `lmd search` | Search Hugging Face | **WIP** |
 | `lmd profile save` | Create or replace a profile | **WIP** |
 | `lmd profile list` | List profiles | **WIP** |

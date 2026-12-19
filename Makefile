@@ -140,7 +140,7 @@ debug:
 .PHONY: verify-build-reuse verify-package verify-archives verify-registry
 verify-build-reuse verify-package verify-archives verify-registry: swift-mk-bin
 verify-build-reuse:
-	@$(LMD_DEV) verify-build-reuse $(CONFIG)
+	@$(if $(strip $(SWIFT_MK_API_REF_PINNED)),,env -u SWIFT_MK_API_REF )$(LMD_DEV) verify-build-reuse $(CONFIG)
 
 verify-package:
 	@$(LMD_DEV) verify-package

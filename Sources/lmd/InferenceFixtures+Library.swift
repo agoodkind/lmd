@@ -71,7 +71,7 @@ extension InferenceFixtures.ExportPlan {
           "qwen35-experts",
           "Qwen4ExpertStreamingTests/testExportQwen35ExpertStreamingBrokerFixture"))
     }
-    guard !exports.isEmpty else { return }
+    guard !exports.isEmpty || suites.contains("architectures") else { return }
     try xcode(
       "mlx-swift-lm",
       scheme: "mlx-swift-lm-Package",
@@ -122,6 +122,12 @@ extension InferenceFixtures.ExportPlan {
       arguments.append(
         "-only-testing:MLXLMTests/Qwen4ExpertStreamingTests/testQwen35MixedShardsRecoverAfterCancelledPrefill"
       )
+    }
+    if label == "mlx-swift-lm", suites.contains("architectures") {
+      arguments += [
+        "-only-testing:MLXLMTests/KimiK3DeltaTests",
+        "-only-testing:MLXLMTests/KimiK31IndexerTests",
+      ]
     }
     if label == "kitten" {
       environment["TEST_RUNNER_LMD_KITTEN_TTS_PRONUNCIATION_DIR"] = path("kokoro/kokoro/g2p")
