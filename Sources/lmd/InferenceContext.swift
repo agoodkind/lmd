@@ -1,0 +1,57 @@
+//
+//  InferenceContext.swift
+//  lmd
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import MLXLMCommon
+
+private let log = AppLogger.logger(category: "InferenceContext")
+
+struct InferenceContext: Sendable {
+  let fixtures: URL
+  let endpoint: URL
+  let evidence: URL
+  private static let requestTimeout: TimeInterval = 180
+
+  func require(_ condition: Bool, _ message: String) throws {
+    guard condition else { throw InferenceFailure(message) }
+  }
+
+  func request(
+    _ route: String, label: String, body: JSONValue? = nil, status: Int = 200
+  ) async throws -> JSONValue {
+    let data = try await exchange(route, label: label, body: body, status: status)
+    return try JSONDecoder().decode(JSONValue.self, from: data)
+  }
+
+  func exchange(
+    _ route: String, label: String, body: JSONValue? = nil, status: Int = 200
+  ) async throws -> Data {
+    _ = try InferenceProcess.checkMemory()
+    guard route.hasPrefix("/"), let url = URL(string: endpoint.absoluteString + route) else {
+      throw InferenceFailure("Invalid isolated broker route \(route).")
+    }
+    var request = URLRequest(url: url, timeoutInterval: Self.requestTimeout)
+    if let body {
+      request.httpMethod = "POST"
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      let bytes = try JSONEncoder().encode(body)
+      request.httpBody = bytes
+      let destination = evidence.appendingPathComponent("\(label)-request.json")
+      try bytes.write(to: destination, options: .atomic)
+    }
+    let (data, response) = try await URLSession.shared.data(for: request)
+    let path = evidence.appendingPathComponent("\(label)-response")
+    try data.write(to: path, options: .atomic)
+    guard let http = response as? HTTPURLResponse, http.statusCode == status else {
+      throw InferenceFailure("\(label) expected HTTP \(status). See \(path.path).")
+    }
+    log.debug("inference.request_verified label=\(label, privacy: .public)")
+    return data
+  }
+}

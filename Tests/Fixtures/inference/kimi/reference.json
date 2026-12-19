@@ -1,0 +1,30 @@
+{
+  "request": {
+    "model": "kimi-review/k31",
+    "messages": [
+      {
+        "role": "user",
+        "content": "cdab"
+      }
+    ],
+    "temperature": 0,
+    "max_tokens": 1
+  },
+  "prompt_ids": [
+    5,
+    6,
+    3,
+    4
+  ],
+  "expected_token": 5,
+  "expected_text": "c",
+  "final_logits": [
+    -0.10209136456251144,
+    -0.006390359252691269,
+    -0.07816611230373383,
+    0.11355970799922943,
+    -0.05424086004495621,
+    0.1576445996761322,
+    -0.030315609648823738
+  ]
+}

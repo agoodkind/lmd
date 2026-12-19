@@ -303,6 +303,7 @@ let project = Project(
         .target(name: "SwiftLMControl"),
         .target(name: "SwiftLMMonitor"),
         .external(name: "MLX"),
+        .external(name: "MLXLMCommon"),
         .target(name: "LMDTUIHost"),
         .target(name: "LMDBenchTool"),
         .target(name: "LMDQATool"),

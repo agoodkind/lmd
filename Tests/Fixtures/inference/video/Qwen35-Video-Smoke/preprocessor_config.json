@@ -1,0 +1,3 @@
+{"processor_class":"Qwen3VLProcessor","image_processor_type":"Qwen2VLImageProcessor",
+ "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"patch_size":16,
+ "temporal_patch_size":2,"merge_size":2,"min_pixels":1024,"max_pixels":1024}

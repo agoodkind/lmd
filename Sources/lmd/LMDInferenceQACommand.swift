@@ -1,0 +1,241 @@
+//
+//  LMDInferenceQACommand.swift
+//  lmd
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import ArgumentParser
+import Darwin
+import Foundation
+
+private let log = AppLogger.logger(category: "InferenceQA")
+
+struct LMDInferenceQACommand: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "inference",
+    abstract: "Verify reduced inference checkpoints with an isolated broker.")
+
+  @Option(name: .long, help: "LMD checkout containing the prepared sources and staged products.")
+  var root = "."
+
+  @Option(name: .customLong("configuration"), help: "Staged build configuration, Debug or Release.")
+  var buildConfiguration = "Debug"
+
+  @Option(name: .long, help: "Repeat for each suite. Omit to run all suites.")
+  var suite: [String] = []
+
+  @Flag(name: .long, help: "List the available suites.")
+  var listSuites = false
+
+  private static let suites = [
+    "lifecycle", "architectures", "cluster", "draft", "embeddings", "experts", "media", "mtp",
+    "speech",
+  ]
+
+  private static let healthTimeoutSeconds = 45
+  private static let healthIntervalMilliseconds = 200
+  private static let healthTimeout = Duration.seconds(healthTimeoutSeconds)
+  private static let healthInterval = DispatchTimeInterval.milliseconds(healthIntervalMilliseconds)
+
+  mutating func run() async throws {
+    if listSuites {
+      FileHandle.standardOutput.write(Data((Self.suites.joined(separator: "\n") + "\n").utf8))
+      return
+    }
+    let selection = suite.isEmpty ? Self.suites : suite
+    guard selection.allSatisfy(Self.suites.contains), Set(selection).count == selection.count else {
+      throw ValidationError("Select distinct suites listed by lmd qa inference --list-suites.")
+    }
+    guard ["Debug", "Release"].contains(buildConfiguration) else {
+      throw ValidationError("Select Debug or Release.")
+    }
+    let repository = URL(fileURLWithPath: root, isDirectory: true).standardizedFileURL
+    let directory = try Self.makeDirectory("lmd-inference")
+    let evidence = try Self.makeDirectory("lmd-inference-results")
+    FileHandle.standardOutput.write(Data((evidence.path + "\n").utf8))
+    let config = buildConfiguration
+    let run = Task {
+      try await Self.verify(
+        repository: repository,
+        work: directory,
+        evidence: evidence,
+        configuration: config,
+        selection: selection)
+    }
+    let restoreSignals: [() -> Void] = [SIGINT, SIGTERM].map { number in
+      let previous = signal(number) { _ in
+        // Dispatch cancels verification outside the signal handler.
+      }
+      let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+      source.setEventHandler { run.cancel() }
+      source.activate()
+      return {
+        source.cancel()
+        signal(number, previous)
+      }
+    }
+    defer {
+      for restore in restoreSignals { restore() }
+    }
+    try await withTaskCancellationHandler {
+      try await run.value
+    } onCancel: {
+      run.cancel()
+    }
+  }
+
+  private static func makeDirectory(_ prefix: String) throws -> URL {
+    let path = InferenceProcess.scratch.appendingPathComponent("\(prefix)-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(
+      at: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    return path
+  }
+
+  private static func verify(
+    repository: URL, work: URL, evidence: URL, configuration: String, selection: [String]
+  ) async throws {
+    let broker = try InferenceBroker(root: repository, work: work, configuration: configuration)
+    defer {
+      do {
+        try Self.captureExportLogs(work: work, evidence: evidence)
+        try FileManager.default.removeItem(at: work)
+      } catch {
+        log.error("inference.cleanup_failed path=\(work.path, privacy: .public)")
+      }
+    }
+    let selectedSuites = Set(selection)
+    let fixtures = try InferenceFixtures.generate(
+      root: repository, work: work, configuration: configuration, suites: selectedSuites)
+    try InferenceFixtures.install(
+      fixtures: fixtures, catalog: broker.catalog, suites: selectedSuites)
+    let context = try broker.context(fixtures: fixtures, evidence: evidence)
+    try broker.start()
+    do {
+      try await waitForHealth(context)
+      try await verifySuites(selection, context: context, broker: broker)
+    } catch {
+      do {
+        try broker.stop()
+        try captureBrokerLog(broker, evidence: evidence)
+      } catch {
+        log.error(
+          "inference.broker_cleanup_failed error=\(error.localizedDescription, privacy: .public)")
+      }
+      throw error
+    }
+    try broker.stop()
+    try captureBrokerLog(broker, evidence: evidence)
+  }
+
+  private static func captureExportLogs(work: URL, evidence: URL) throws {
+    log.debug("inference.collecting_export_logs path=\(work.path, privacy: .public)")
+    for source in try FileManager.default.contentsOfDirectory(
+      at: work, includingPropertiesForKeys: nil)
+    where source.lastPathComponent.hasPrefix("export-") && source.pathExtension == "log" {
+      try FileManager.default.copyItem(
+        at: source, to: evidence.appendingPathComponent(source.lastPathComponent))
+    }
+  }
+
+  private static func captureBrokerLog(_ broker: InferenceBroker, evidence: URL) throws {
+    log.debug("inference.collecting_broker_log label=\(broker.label, privacy: .public)")
+    let source = broker.work.appendingPathComponent("broker.log")
+    if FileManager.default.fileExists(atPath: source.path) {
+      try FileManager.default.copyItem(
+        at: source, to: evidence.appendingPathComponent("broker.log"))
+    }
+  }
+
+  static func waitForHealth(_ context: InferenceContext, label: String = "health") async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + healthTimeout
+    for await _ in InferenceProcess.ticks(every: healthInterval) {
+      _ = try InferenceProcess.checkMemory()
+      if clock.now >= deadline { break }
+      do {
+        _ = try await context.request("/health", label: label)
+        return
+      } catch {
+        log.debug(
+          "inference.waiting_for_broker error=\(error.localizedDescription, privacy: .public)")
+        if error is CancellationError { throw error }
+      }
+    }
+    throw InferenceFailure("The isolated broker did not pass its health check within 45 seconds.")
+  }
+
+  private struct SuiteResult: Codable {
+    let suite: String
+    let elapsedSeconds: Double
+    let minimumAvailableBytes: Int64
+    let failure: String?
+  }
+
+  private static func verifySuites(
+    _ selection: [String], context: InferenceContext, broker: InferenceBroker
+  ) async throws {
+    let monitor = InferenceMemory()
+    for name in selection {
+      let start = Date()
+      do {
+        try await monitor.watch {
+          try await runSuite(name, context: context, broker: broker)
+        }
+      } catch {
+        try await saveResult(name, from: start, monitor: monitor, error: error, context: context)
+        throw error
+      }
+      try await saveResult(name, from: start, monitor: monitor, error: nil, context: context)
+      log.notice("inference.suite_passed suite=\(name, privacy: .public)")
+    }
+  }
+
+  private static func saveResult(
+    _ name: String,
+    from start: Date,
+    monitor: InferenceMemory,
+    error: Error?,
+    context: InferenceContext
+  ) async throws {
+    let result = SuiteResult(
+      suite: name,
+      elapsedSeconds: Date().timeIntervalSince(start),
+      minimumAvailableBytes: await monitor.minimum,
+      failure: error?.localizedDescription)
+    log.debug("inference.saving_suite_report suite=\(name, privacy: .public)")
+    let data = try JSONEncoder().encode(result)
+    let path = context.evidence.appendingPathComponent("\(name)-result.json")
+    try data.write(to: path, options: .atomic)
+  }
+
+  private static func runSuite(
+    _ name: String, context: InferenceContext, broker: InferenceBroker
+  ) async throws {
+    log.debug("inference.suite_started suite=\(name, privacy: .public)")
+    switch name {
+    case "draft", "mtp", "experts":
+      try await InferenceDraftSuites.run(name, context: context)
+    case "architectures":
+      try await InferenceArchitectureChecks.run(context: context)
+    case "speech":
+      try await InferenceSpeechChecks.run(context: context)
+    case "embeddings":
+      try await InferenceEmbeddingChecks.run(context: context)
+    case "cluster":
+      try InferenceClusterChecks(context: context, broker: broker).run()
+    case "lifecycle":
+      try await InferenceLifecycleChecks.run(context: context, broker: broker)
+      try InferenceIntegration.lifecycle(context: context, broker: broker)
+      try InferenceTerminalChecks.run(context: context, broker: broker)
+      try await InferenceReloadChecks.run(context: context, broker: broker)
+    case "media":
+      try await InferenceMediaChecks.run(context: context)
+      try await InferenceVisionChecks(context: context).run()
+    default:
+      throw InferenceFailure("Unknown inference suite \(name).")
+    }
+  }
+}

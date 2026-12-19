@@ -1,0 +1,160 @@
+//
+//  InferenceBroker.swift
+//  lmd
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Darwin
+import Foundation
+
+private let log = AppLogger.logger(category: "InferenceBroker")
+
+struct InferenceBroker: Sendable {
+  let root: URL
+  let work: URL
+  let products: URL
+  let label: String
+  let port: UInt16
+
+  var home: URL { work.appendingPathComponent("home", isDirectory: true) }
+  var catalog: URL { home.appendingPathComponent(".lmstudio/models", isDirectory: true) }
+  var domain: String { "gui/\(getuid())" }
+  var controlService: String { "io.goodkind.lmd.control.test.\(identity)" }
+  var hostService: String { "io.goodkind.lmd.host.test.\(identity)" }
+  private let identity: String
+
+  init(root: URL, work: URL, configuration: String) throws {
+    self.root = root
+    self.work = work
+    products = root.appendingPathComponent("Products/Build/\(configuration)", isDirectory: true)
+    identity = UUID().uuidString.lowercased()
+    label = "io.goodkind.lmd.serve.test.\(identity)"
+    port = try Self.allocatePort()
+  }
+
+  func start() throws {
+    let data = work.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+    let server = try executable("lmd-serve")
+    _ = try executable("lmd-model-host")
+    let swiftLM = try executable("swiftlm/SwiftLM")
+    let config = data.appendingPathComponent("config.toml")
+    let quoted = try Self.quote(swiftLM.path)
+    let dataPath = try Self.quote(data.path)
+    let contents = """
+      [broker]
+      host = "localhost"
+      port = \(port)
+      data_dir = \(dataPath)
+      swiftlm_binary = \(quoted)
+      reserve_gb = 20
+      chat_max_concurrency = 8
+      battery_throttle_pct = 0
+      battery_mild_pct = 1
+      battery_resume_pct = 2
+      battery_highpower_override = true
+      macmon_binary = ""
+      usage_enabled = false
+      sample_interval = 1
+      """
+    try Data(contents.utf8).write(to: config)
+    let plist = work.appendingPathComponent("broker.plist")
+    try renderPlist(server: server, config: config).write(to: plist)
+    _ = try InferenceProcess.run(Self.launchctl, ["bootstrap", domain, plist.path])
+    log.notice("inference.broker_started label=\(label, privacy: .public)")
+  }
+
+  func stop() throws {
+    log.debug("inference.broker_stopping label=\(label, privacy: .public)")
+    let process = Process()
+    process.executableURL = Self.launchctl
+    process.arguments = ["bootout", "\(domain)/\(label)"]
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+      throw InferenceFailure("Cannot stop the isolated broker \(label).")
+    }
+  }
+
+  func context(fixtures: URL, evidence: URL) throws -> InferenceContext {
+    guard let endpoint = URL(string: "http://localhost:\(port)") else {
+      throw InferenceFailure("Invalid isolated broker port.")
+    }
+    return InferenceContext(fixtures: fixtures, endpoint: endpoint, evidence: evidence)
+  }
+
+  private static let launchctl = URL(fileURLWithPath: "/bin/launchctl")
+
+  private func executable(_ name: String) throws -> URL {
+    let path = products.appendingPathComponent(name)
+    guard FileManager.default.isExecutableFile(atPath: path.path) else {
+      throw InferenceFailure("Build the selected configuration to create \(path.path).")
+    }
+    return path
+  }
+
+  private static func quote(_ value: String) throws -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .withoutEscapingSlashes
+    guard let encoded = String(bytes: try encoder.encode(value), encoding: .utf8) else {
+      throw InferenceFailure("Cannot encode the broker path.")
+    }
+    return encoded
+  }
+
+  private func renderPlist(server: URL, config: URL) throws -> Data {
+    let path = root.appendingPathComponent("deploy/io.goodkind.lmd.serve.test.plist.template")
+    var template = try String(contentsOf: path, encoding: .utf8)
+    let values = [
+      "LABEL": label, "CONTROL_SERVICE": controlService, "HOST_SERVICE": hostService,
+      "LMD_SERVE_PATH": server.path, "LMD_CONFIG_PATH": config.path,
+      "OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
+      "OTEL_METRIC_EXPORT_INTERVAL": "2000",
+      "STDERR_LOG": work.appendingPathComponent("broker.log").path,
+    ]
+    for (key, value) in values {
+      template = template.replacingOccurrences(of: "{{\(key)}}", with: Self.xml(value))
+    }
+    let environmentKey = "<key>LMD_HOST_SERVICE</key>"
+    guard let range = template.range(of: environmentKey), !template.contains("{{") else {
+      throw InferenceFailure("The isolated broker template is missing environment fields.")
+    }
+    let extra = ["HOME", "CFFIXED_USER_HOME", "TMPDIR"].map { key in
+      let location = key == "TMPDIR" ? InferenceProcess.scratch.path : home.path
+      return "<key>\(key)</key><string>\(Self.xml(location))</string>"
+    }
+    template.replaceSubrange(range, with: extra.joined() + environmentKey)
+    return Data(template.utf8)
+  }
+
+  private static func xml(_ value: String) -> String {
+    value
+      .replacingOccurrences(of: "&", with: "&amp;")
+      .replacingOccurrences(of: "<", with: "&lt;")
+      .replacingOccurrences(of: ">", with: "&gt;")
+  }
+
+  static func allocatePort() throws -> UInt16 {
+    let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+    guard descriptor >= 0 else {
+      throw InferenceFailure("Cannot open a loopback socket. System error \(errno).")
+    }
+    defer { Darwin.close(descriptor) }
+    var address = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    address.sin_len = UInt8(length)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    try withUnsafeMutablePointer(to: &address) { pointer in
+      try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { endpoint in
+        guard Darwin.bind(descriptor, endpoint, length) == 0,
+          getsockname(descriptor, endpoint, &length) == 0
+        else { throw InferenceFailure("Cannot allocate a loopback port. System error \(errno).") }
+      }
+    }
+    return UInt16(bigEndian: address.sin_port)
+  }
+}

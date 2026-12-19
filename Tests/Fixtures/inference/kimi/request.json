@@ -1,0 +1,11 @@
+{
+  "model": "kimi-review/k31",
+  "messages": [
+    {
+      "role": "user",
+      "content": "one two blue green"
+    }
+  ],
+  "temperature": 0,
+  "max_tokens": 1
+}

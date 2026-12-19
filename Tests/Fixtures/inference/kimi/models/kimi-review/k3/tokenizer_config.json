@@ -1,0 +1,1 @@
+{"tokenizer_class": "PreTrainedTokenizerFast", "bos_token": "[BOS]", "eos_token": "[EOS]", "unk_token": "[UNK]", "chat_template": "{% for message in messages %}{{ message['content'] }}{% endfor %}"}

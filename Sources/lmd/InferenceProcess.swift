@@ -1,0 +1,129 @@
+//
+//  InferenceProcess.swift
+//  lmd
+//
+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
+//  Copyright © 2026, all rights reserved.
+//
+
+import AppLogger
+import Foundation
+import SwiftLMMonitor
+
+private let log = AppLogger.logger(category: "InferenceProcess")
+
+struct InferenceFailure: LocalizedError {
+  let errorDescription: String?
+
+  init(_ message: String) { errorDescription = message }
+}
+
+// MARK: - InferenceProcess
+
+enum InferenceProcess {
+  static let scratch = URL(fileURLWithPath: "/Volumes/Scratch/tmp", isDirectory: true)
+  private static let reserveGiB: Int64 = 20
+  private static let bytesPerGiB: Int64 = 1_073_741_824
+  private static let errorTailBytes = 8_192
+  private static let reserve = reserveGiB * bytesPerGiB
+  private static let sampleInterval = 0.1
+
+  static func checkMemory() throws -> Int64 {
+    let available = AvailableMemory.read().availableBytes
+    guard available >= reserve else {
+      throw InferenceFailure("Inference QA requires 20 GiB available. Measured \(available) bytes.")
+    }
+    return available
+  }
+
+  static func run(
+    _ executable: URL,
+    _ arguments: [String],
+    directory: URL? = nil,
+    environment: [String: String] = [:],
+    output: URL? = nil
+  ) throws -> Data {
+    _ = try checkMemory()
+    log.debug("inference.process_capture executable=\(executable.path, privacy: .public)")
+    let captured = scratch.appendingPathComponent(UUID().uuidString)
+    let destination = output ?? captured
+    defer {
+      if output == nil {
+        do { try FileManager.default.removeItem(at: captured) } catch {
+          log.error(
+            "inference.capture_cleanup_failed error=\(error.localizedDescription, privacy: .public)"
+          )
+        }
+      }
+    }
+    guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+      throw InferenceFailure("Cannot create process output at \(destination.path).")
+    }
+    let handle = try FileHandle(forWritingTo: destination)
+    defer { close(handle) }
+    let process = configured(executable, arguments, directory: directory, environment: environment)
+    process.standardOutput = handle
+    process.standardError = handle
+    try wait(process)
+    let data = try Data(contentsOf: destination)
+    guard process.terminationStatus == 0 else {
+      throw InferenceFailure(
+        "\(executable.lastPathComponent) exited with status \(process.terminationStatus). "
+          + (String(bytes: data.suffix(errorTailBytes), encoding: .utf8)
+            ?? "Read \(destination.path)."))
+    }
+    return data
+  }
+
+  static func configured(
+    _ executable: URL,
+    _ arguments: [String],
+    directory: URL? = nil,
+    environment: [String: String] = [:]
+  ) -> Process {
+    log.debug("inference.process_configured executable=\(executable.path, privacy: .public)")
+    let process = Process()
+    process.executableURL = executable
+    process.arguments = arguments
+    process.currentDirectoryURL = directory
+    var settings = ProcessInfo.processInfo.environment.merging(environment) { _, value in value }
+    settings["TMPDIR"] = scratch.path
+    process.environment = settings
+    return process
+  }
+
+  static func wait(_ process: Process) throws {
+    _ = try checkMemory()
+    log.debug(
+      "inference.process_started executable=\(process.executableURL?.path ?? "", privacy: .public)")
+    let completion = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in completion.signal() }
+    try process.run()
+    while completion.wait(timeout: .now() + sampleInterval) == .timedOut {
+      do {
+        try Task.checkCancellation()
+        _ = try checkMemory()
+      } catch {
+        process.terminate()
+        process.waitUntilExit()
+        throw error
+      }
+    }
+  }
+
+  static func close(_ handle: FileHandle) {
+    do { try handle.close() } catch {
+      log.error("inference.file_close_failed error=\(error.localizedDescription, privacy: .public)")
+    }
+  }
+
+  static func ticks(every interval: DispatchTimeInterval) -> AsyncStream<Void> {
+    AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+      let timer = DispatchSource.makeTimerSource()
+      timer.schedule(deadline: .now() + interval, repeating: interval)
+      timer.setEventHandler { continuation.yield(()) }
+      continuation.onTermination = { _ in timer.cancel() }
+      timer.resume()
+    }
+  }
+}

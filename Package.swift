@@ -236,6 +236,7 @@ let package = Package(
         "SwiftLMControl",
         "SwiftLMMonitor",
         .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         "LMDTUIHost",
         "LMDBenchTool",
         "LMDQATool",

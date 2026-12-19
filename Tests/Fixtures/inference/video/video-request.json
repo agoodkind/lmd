@@ -1,0 +1,4 @@
+{"model":"lmd-fixtures/Qwen35-Video-Smoke","messages":[{"role":"user","content":[
+  {"type":"text","text":"Describe the visible motion in this video in one concise sentence."},
+  {"type":"video_url","video_url":{"url":"{CLIP_URL}","fps":1,"max_frames":16}}
+]}],"temperature":0,"max_tokens":4}

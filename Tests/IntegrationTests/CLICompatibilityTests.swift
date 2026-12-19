@@ -225,7 +225,22 @@ final class CLICompatibilityTests: XCTestCase {
     let binary = try resolveBinary("lmd-qa")
     let result = try run(binary: binary, arguments: ["--help"])
     expect(result.status) == 0
-    expect(result.output.contains("Run the TUI QA harness.")) == true
+    expect(result.output).to(contain("Run terminal or inference verification."))
+  }
+
+  func testInferenceQAListsSuitesWithoutARepositoryAndRejectsUnknownNames() throws {
+    let binary = try resolveBinary("lmd")
+    let command = ["qa", "inference", "--root", "/unavailable-inference-checkout"]
+    let listed = try run(binary: binary, arguments: command + ["--list-suites"])
+    expect(listed.status) == 0
+    expect(Set(listed.output.split(separator: "\n").map(String.init)))
+      == Set([
+        "architectures", "cluster", "draft", "embeddings", "experts", "lifecycle", "media", "mtp",
+        "speech",
+      ])
+    let invalid = try run(binary: binary, arguments: command + ["--suite", "unknown"])
+    expect(invalid.status) != 0
+    expect(invalid.output).to(contain("Select distinct suites"))
   }
 
   private func run(binary: URL, arguments: [String]) throws -> (status: Int32, output: String) {
