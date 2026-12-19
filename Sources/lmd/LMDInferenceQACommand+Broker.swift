@@ -64,9 +64,7 @@ extension LMDInferenceQACommand {
   private static func stopBroker(_ broker: InferenceBroker, evidence: URL, failure: Error?) throws {
     do {
       if try broker.isLoaded() { try broker.stop() }
-      guard try !broker.isLoaded() else {
-        throw InferenceFailure("The isolated broker \(broker.label) is still registered.")
-      }
+      try broker.waitForDeregistration()
     } catch {
       let cleanup = error
       do { try captureBrokerLogs(broker, evidence: evidence) } catch {

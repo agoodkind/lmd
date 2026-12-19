@@ -11,6 +11,10 @@ import Foundation
 import LMDToolSupport
 
 extension DevTool {
+  private static let verificationRoot = URL(
+    fileURLWithPath: "/Volumes/Scratch/tmp", isDirectory: true)
+  private static let verificationPrefix = "lmd-verify."
+
   private struct Fingerprint: Equatable {
     let seconds: Int
     let nanoseconds: Int
@@ -36,9 +40,10 @@ extension DevTool {
   }
 
   private func verificationDirectory() throws -> URL {
-    let root = URL(fileURLWithPath: "/Volumes/Scratch/tmp", isDirectory: true)
-    let directory = root.appending(component: "lmd-verify.\(UUID().uuidString)")
-    try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+    let directory = Self.verificationRoot.appending(
+      component: Self.verificationPrefix + UUID().uuidString)
+    try fileManager.createDirectory(
+      at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     return directory
   }
 
@@ -47,10 +52,9 @@ extension DevTool {
     Output.debug("verification.directory_created path=\(directory.path)")
     let result = Result { try verify(directory) }
     do {
-      try fileManager.removeItem(at: directory)
+      try removeVerificationDirectory(directory)
     } catch {
-      let cleanup =
-        "Cannot remove verification directory \(directory.path). \(error.localizedDescription)"
+      let cleanup = (error as? ToolError)?.description ?? error.localizedDescription
       if case .failure(let primary) = result {
         let message = (primary as? ToolError)?.description ?? primary.localizedDescription
         throw ToolError.failure("\(message)\n\(cleanup)")
@@ -58,6 +62,66 @@ extension DevTool {
       throw ToolError.failure(cleanup)
     }
     return try result.get()
+  }
+
+  private func removeVerificationDirectory(_ directory: URL) throws {
+    let name = directory.lastPathComponent
+    guard directory.deletingLastPathComponent().path == Self.verificationRoot.path,
+      name.hasPrefix(Self.verificationPrefix),
+      UUID(uuidString: String(name.dropFirst(Self.verificationPrefix.count))) != nil
+    else { throw ToolError.failure("Invalid verification directory \(directory.path).") }
+
+    do {
+      try fileManager.removeItem(at: directory)
+    } catch {
+      let primary = error.localizedDescription
+      Output.warning("verification.remove_item_failed path=\(directory.path) error=\(primary)")
+      do {
+        if !verificationDirectoryIsAbsent(directory) {
+          try removeVerificationTree(directory)
+        }
+      } catch {
+        let fallback = (error as? ToolError)?.description ?? error.localizedDescription
+        throw ToolError.failure(
+          "Cannot remove verification directory \(directory.path). \(primary)\n\(fallback)")
+      }
+    }
+    guard verificationDirectoryIsAbsent(directory) else {
+      throw ToolError.failure("Cannot confirm removal of verification directory \(directory.path).")
+    }
+  }
+
+  private func verificationDirectoryIsAbsent(_ directory: URL) -> Bool {
+    var attributes = stat()
+    return lstat(directory.path, &attributes) == -1 && errno == ENOENT
+  }
+
+  private func removeVerificationTree(_ directory: URL) throws {
+    Output.debug("verification.remove_tree_started path=\(directory.path)")
+    let cleanupTimeout: TimeInterval = 30
+    let terminationTimeout: TimeInterval = 2
+    let remove = Process()
+    remove.executableURL = URL(fileURLWithPath: "/bin/rm")
+    remove.arguments = ["-r", "--", directory.path]
+    remove.standardInput = FileHandle.nullDevice
+    try remove.run()
+    guard waitForProcessExit(remove, timeout: cleanupTimeout) else {
+      remove.terminate()
+      if !waitForProcessExit(remove, timeout: terminationTimeout), remove.isRunning {
+        _ = kill(remove.processIdentifier, SIGKILL)
+        if !waitForProcessExit(remove, timeout: terminationTimeout) {
+          throw ToolError.failure("Recursive removal timed out and did not stop.")
+        }
+      }
+      throw ToolError.failure(
+        "Recursive removal did not finish within \(Int(cleanupTimeout)) seconds.")
+    }
+    guard remove.terminationReason == .exit, remove.terminationStatus == 0 else {
+      throw ToolError.failure("Recursive removal failed with status \(remove.terminationStatus).")
+    }
+    guard verificationDirectoryIsAbsent(directory) else {
+      throw ToolError.failure("Recursive removal left a filesystem entry at \(directory.path).")
+    }
   }
 
   private func accelerators(_ directory: URL) throws -> [URL] {

@@ -112,6 +112,25 @@ struct InferenceBroker: Sendable {
     }
   }
 
+  func waitForDeregistration() throws {
+    log.debug("inference.waiting_for_deregistration label=\(label, privacy: .public)")
+    let interval = DispatchTimeInterval.milliseconds(100)
+    let timeoutSeconds = 10
+    let deadline = DispatchTime.now() + .seconds(timeoutSeconds)
+    let ticks = DispatchSemaphore(value: 0)
+    let timer = DispatchSource.makeTimerSource()
+    timer.schedule(deadline: .now() + interval, repeating: interval)
+    timer.setEventHandler { ticks.signal() }
+    timer.resume()
+    defer { timer.cancel() }
+    while try isLoaded() {
+      guard DispatchTime.now() < deadline, ticks.wait(timeout: deadline) == .success else {
+        throw InferenceFailure(
+          "Launchd did not unregister the isolated broker \(label) before the deadline.")
+      }
+    }
+  }
+
   private static let launchctl = URL(fileURLWithPath: "/bin/launchctl")
 
   private func executable(_ name: String) throws -> URL {
