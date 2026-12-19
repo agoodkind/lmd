@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import Darwin
 import Foundation
 import SwiftLMMonitor
 
@@ -26,12 +27,28 @@ enum InferenceProcess {
   private static let bytesPerGiB: Int64 = 1_073_741_824
   private static let errorTailBytes = 8_192
   private static let reserve = reserveGiB * bytesPerGiB
+  private static let warningGiB: Int64 = 22
+  private static let normalPressure: UInt32 = 1
+  private static let terminationGraceSeconds = 5
   private static let sampleInterval = 0.1
 
   static func checkMemory() throws -> Int64 {
     let available = AvailableMemory.read().availableBytes
     guard available >= reserve else {
       throw InferenceFailure("Inference QA requires 20 GiB available. Measured \(available) bytes.")
+    }
+    var pressure: UInt32 = 0
+    var size = MemoryLayout<UInt32>.size
+    guard sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nil, 0) == 0,
+      size == MemoryLayout<UInt32>.size
+    else { throw InferenceFailure("Cannot read the host memory pressure. System error \(errno).") }
+    guard pressure == normalPressure else {
+      throw InferenceFailure(
+        "Host memory pressure reached level \(pressure). Inference QA stopped.")
+    }
+    guard available >= warningGiB * bytesPerGiB else {
+      throw InferenceFailure(
+        "Available memory is within 2 GiB of the reserve. Inference QA stopped.")
     }
     return available
   }
@@ -104,10 +121,21 @@ enum InferenceProcess {
         try Task.checkCancellation()
         _ = try checkMemory()
       } catch {
-        process.terminate()
-        process.waitUntilExit()
+        stop(process, completion: completion)
         throw error
       }
+    }
+  }
+
+  private static func stop(_ process: Process, completion: DispatchSemaphore) {
+    guard process.isRunning else { return }
+    log.debug("inference.process_stopping pid=\(process.processIdentifier, privacy: .public)")
+    process.terminate()
+    if completion.wait(timeout: .now() + .seconds(terminationGraceSeconds)) == .timedOut,
+      process.isRunning
+    {
+      Darwin.kill(process.processIdentifier, SIGKILL)
+      process.waitUntilExit()
     }
   }
 

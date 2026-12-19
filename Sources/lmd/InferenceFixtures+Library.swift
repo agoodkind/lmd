@@ -110,11 +110,46 @@ extension InferenceFixtures.ExportPlan {
       arguments.append("-only-testing:\(prefix)\(export.test)")
       environment["TEST_RUNNER_LMD_\(export.key)_FIXTURE_DIR"] = path(export.folder)
     }
+    if label == "mlx-swift-lm", suites.contains("media") {
+      let selectors = [
+        "DeepseekOCRTests/testOCRDecoderRetainsImagePromptAndSlidesGeneratedTokens",
+        "DeepseekOCRTests/testFactoryRejectsUnlimitedOCRWindowInDeepSeekOCRMetadata",
+        "DeepseekOCR2VisionTests/testFactoryRejectsUnlimitedOCRWindowInDeepSeekOCR2Metadata",
+      ]
+      arguments += selectors.map { "-only-testing:MLXLMTests/\($0)" }
+    }
     if label == "kitten" {
       environment["TEST_RUNNER_LMD_KITTEN_TTS_PRONUNCIATION_DIR"] = path("kokoro/kokoro/g2p")
     }
-    try run(label, arguments, at: package, exports: environment)
+    let isolated = try isolatedPackage(package)
+    try run(label, arguments, at: isolated, exports: environment)
     for export in exports { try check(export.folder) }
     log.info("fixtures.library_exported name=\(label, privacy: .public)")
+  }
+
+  private func isolatedPackage(_ package: URL) throws -> URL {
+    // Other development commands can generate an Xcode project beside Package.swift.
+    let fileManager = FileManager.default
+    let packages = work.appending(path: "Packages")
+    let source = serverDirectory.appending(path: "mlx-swift")
+    let dependency = packages.appending(path: "SwiftLM/mlx-swift")
+    try fileManager.createDirectory(
+      at: dependency.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if !fileManager.fileExists(atPath: dependency.path) {
+      try fileManager.createSymbolicLink(at: dependency, withDestinationURL: source)
+    }
+    let parent =
+      package.lastPathComponent == "mlx-swift-lm"
+      ? dependency.deletingLastPathComponent() : packages
+    let target = parent.appending(path: package.lastPathComponent)
+    if fileManager.fileExists(atPath: target.path) { return target }
+    try fileManager.createDirectory(at: target, withIntermediateDirectories: false)
+    log.debug("fixtures.package_staged path=\(target.path, privacy: .public)")
+    for item in try fileManager.contentsOfDirectory(
+      at: package, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+    where item.pathExtension != "xcodeproj" && item.pathExtension != "xcworkspace" {
+      try fileManager.copyItem(at: item, to: target.appending(path: item.lastPathComponent))
+    }
+    return target
   }
 }

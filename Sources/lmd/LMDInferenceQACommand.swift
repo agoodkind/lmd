@@ -35,7 +35,9 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     "speech",
   ]
 
-  private static let healthTimeoutSeconds = 45
+  private static let healthTimeoutSeconds = 35
+  private static let healthRequestSeconds: TimeInterval = 5
+  private static let attosecondsPerSecond = 1e18
   private static let healthIntervalMilliseconds = 200
   private static let healthTimeout = Duration.seconds(healthTimeoutSeconds)
   private static let healthInterval = DispatchTimeInterval.milliseconds(healthIntervalMilliseconds)
@@ -98,27 +100,21 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     repository: URL, work: URL, evidence: URL, configuration: String, selection: [String]
   ) async throws {
     let broker = try InferenceBroker(root: repository, work: work, configuration: configuration)
-    defer {
-      do {
-        try Self.captureExportLogs(work: work, evidence: evidence)
-        try FileManager.default.removeItem(at: work)
-      } catch {
-        log.error("inference.cleanup_failed path=\(work.path, privacy: .public)")
-      }
-    }
+    defer { finalizeWork(broker, evidence: evidence) }
+    try InferenceEvidence.capture(root: repository, products: broker.products, evidence: evidence)
     let selectedSuites = Set(selection)
     let fixtures = try InferenceFixtures.generate(
       root: repository, work: work, configuration: configuration, suites: selectedSuites)
     try InferenceFixtures.install(
       fixtures: fixtures, catalog: broker.catalog, suites: selectedSuites)
     let context = try broker.context(fixtures: fixtures, evidence: evidence)
-    try broker.start()
     do {
+      try broker.start()
       try await waitForHealth(context)
       try await verifySuites(selection, context: context, broker: broker)
     } catch {
       do {
-        try broker.stop()
+        if broker.isLoaded() { try broker.stop() }
         try captureBrokerLog(broker, evidence: evidence)
       } catch {
         log.error(
@@ -128,6 +124,25 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     }
     try broker.stop()
     try captureBrokerLog(broker, evidence: evidence)
+  }
+
+  private static func finalizeWork(_ broker: InferenceBroker, evidence: URL) {
+    do {
+      try captureExportLogs(work: broker.work, evidence: evidence)
+    } catch {
+      log.error(
+        "inference.export_log_collection_failed error=\(error.localizedDescription, privacy: .public)"
+      )
+    }
+    guard !broker.isLoaded() else {
+      log.error("inference.kept_active_broker_directory path=\(broker.work.path, privacy: .public)")
+      return
+    }
+    do {
+      try FileManager.default.removeItem(at: broker.work)
+    } catch {
+      log.error("inference.cleanup_failed path=\(broker.work.path, privacy: .public)")
+    }
   }
 
   private static func captureExportLogs(work: URL, evidence: URL) throws {
@@ -149,14 +164,21 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     }
   }
 
-  static func waitForHealth(_ context: InferenceContext, label: String = "health") async throws {
+  static func waitForHealth(
+    _ context: InferenceContext, label: String = "health", budget: Duration = healthTimeout
+  ) async throws {
     let clock = ContinuousClock()
-    let deadline = clock.now + healthTimeout
+    let deadline = clock.now + budget
     for await _ in InferenceProcess.ticks(every: healthInterval) {
       _ = try InferenceProcess.checkMemory()
       if clock.now >= deadline { break }
       do {
-        _ = try await context.request("/health", label: label)
+        let remaining = clock.now.duration(to: deadline).components
+        let seconds =
+          Double(remaining.seconds) + Double(remaining.attoseconds) / attosecondsPerSecond
+        if seconds <= 0 { break }
+        let timeout = min(seconds, healthRequestSeconds)
+        _ = try await context.exchange("/health", label: label, timeout: timeout)
         return
       } catch {
         log.debug(
@@ -164,7 +186,8 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
         if error is CancellationError { throw error }
       }
     }
-    throw InferenceFailure("The isolated broker did not pass its health check within 45 seconds.")
+    throw InferenceFailure(
+      "The isolated broker did not pass its health check before its readiness deadline.")
   }
 
   private struct SuiteResult: Codable {

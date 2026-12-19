@@ -16,7 +16,12 @@ struct InferenceContext: Sendable {
   let fixtures: URL
   let endpoint: URL
   let evidence: URL
-  private static let requestTimeout: TimeInterval = 180
+  static let requestTimeout: TimeInterval = 180
+
+  private struct ResponseMetadata: Codable {
+    let status: Int
+    let contentType: String?
+  }
 
   func require(_ condition: Bool, _ message: String) throws {
     guard condition else { throw InferenceFailure(message) }
@@ -30,13 +35,17 @@ struct InferenceContext: Sendable {
   }
 
   func exchange(
-    _ route: String, label: String, body: JSONValue? = nil, status: Int = 200
+    _ route: String,
+    label: String,
+    body: JSONValue? = nil,
+    status: Int = 200,
+    timeout: TimeInterval = Self.requestTimeout
   ) async throws -> Data {
     _ = try InferenceProcess.checkMemory()
     guard route.hasPrefix("/"), let url = URL(string: endpoint.absoluteString + route) else {
       throw InferenceFailure("Invalid isolated broker route \(route).")
     }
-    var request = URLRequest(url: url, timeoutInterval: Self.requestTimeout)
+    var request = URLRequest(url: url, timeoutInterval: timeout)
     if let body {
       request.httpMethod = "POST"
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -48,7 +57,14 @@ struct InferenceContext: Sendable {
     let (data, response) = try await URLSession.shared.data(for: request)
     let path = evidence.appendingPathComponent("\(label)-response")
     try data.write(to: path, options: .atomic)
-    guard let http = response as? HTTPURLResponse, http.statusCode == status else {
+    guard let http = response as? HTTPURLResponse else {
+      throw InferenceFailure("\(label) did not receive an HTTP response. See \(path.path).")
+    }
+    let metadata = ResponseMetadata(
+      status: http.statusCode, contentType: http.value(forHTTPHeaderField: "Content-Type"))
+    let descriptor = evidence.appendingPathComponent("\(label)-http.json")
+    try JSONEncoder().encode(metadata).write(to: descriptor, options: .atomic)
+    guard http.statusCode == status else {
       throw InferenceFailure("\(label) expected HTTP \(status). See \(path.path).")
     }
     log.debug("inference.request_verified label=\(label, privacy: .public)")

@@ -86,6 +86,25 @@ struct InferenceBroker: Sendable {
     return InferenceContext(fixtures: fixtures, endpoint: endpoint, evidence: evidence)
   }
 
+  var serviceTarget: String { "\(domain)/\(label)" }
+
+  func isLoaded() -> Bool {
+    let query = Process()
+    query.executableURL = Self.launchctl
+    query.arguments = ["print", serviceTarget]
+    query.standardOutput = FileHandle.nullDevice
+    query.standardError = FileHandle.nullDevice
+    do {
+      try query.run()
+      query.waitUntilExit()
+      return query.terminationStatus == 0
+    } catch {
+      log.error(
+        "inference.broker_probe_failed error=\(error.localizedDescription, privacy: .public)")
+      return true
+    }
+  }
+
   private static let launchctl = URL(fileURLWithPath: "/bin/launchctl")
 
   private func executable(_ name: String) throws -> URL {

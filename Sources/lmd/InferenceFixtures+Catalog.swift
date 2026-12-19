@@ -71,6 +71,7 @@ extension InferenceFixtures {
       "fixture/gguf-mtp/qwen35-moe-mtp.gguf": "gguf-mtp/qwen35-moe-mtp.gguf",
     ],
     "lifecycle": [
+      "fixture/minimax-m3-vl": "minimax/fixture/minimax-m3-vl",
       "fixture/dense": "dense",
       "fixture/utf17": "utf17",
       "fixture/qwen2-code-embedding": "qwen2-code/qwen2-code-embedding",

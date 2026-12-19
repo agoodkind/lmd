@@ -14,6 +14,7 @@ private let log = AppLogger.logger(category: "InferenceReloadChecks")
 
 enum InferenceReloadChecks {
   private static let reloadTimeoutSeconds = 15
+  private static let portTimeoutSeconds = 25
   private static let pollInterval = DispatchTimeInterval.seconds(1)
 
   static func run(context: InferenceContext, broker: InferenceBroker) async throws {
@@ -37,9 +38,13 @@ enum InferenceReloadChecks {
     }
     let relocated = InferenceContext(
       fixtures: context.fixtures, endpoint: endpoint, evidence: context.evidence)
-    try await LMDInferenceQACommand.waitForHealth(relocated, label: "after-port-reload")
+    try await LMDInferenceQACommand.waitForHealth(
+      relocated, label: "after-port-reload", budget: .seconds(portTimeoutSeconds))
     try refused(port: broker.port, family: AF_INET)
     try refused(port: broker.port, family: AF_INET6)
+    try Data(settings.utf8).write(to: path, options: .atomic)
+    try await LMDInferenceQACommand.waitForHealth(
+      context, label: "after-port-restoration", budget: .seconds(portTimeoutSeconds))
     log.info("inference.reload_verified port=\(port, privacy: .public)")
   }
 

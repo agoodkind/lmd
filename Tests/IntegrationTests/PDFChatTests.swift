@@ -10,6 +10,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 import Nimble
+import PDFKit
 import XCTest
 
 final class PDFChatTests: XCTestCase {
@@ -17,7 +18,14 @@ final class PDFChatTests: XCTestCase {
     guard let base = ProcessInfo.processInfo.environment["LMD_TEST_BASE_URL"], !base.isEmpty else {
       throw XCTSkip("Run make test-integration with the launchd test daemon.")
     }
-    let encoded = try document().base64EncodedString()
+    let fixture = try document()
+    let pages = try XCTUnwrap(PDFDocument(data: fixture))
+    expect(pages.pageCount) == 2
+    let selectable = try XCTUnwrap(pages.page(at: 0))
+    expect(selectable.string).to(contain("SAMPLE 482"))
+    let raster = try XCTUnwrap(pages.page(at: 1))
+    expect(raster.string ?? "").to(beEmpty())
+    let encoded = fixture.base64EncodedString()
     let url = "data:application/pdf;base64,\(encoded)"
     let chat = #"{"type":"file","file":{"file_data":"\#(url)"}}"#
     let file = #"{"type":"input_file","file_data":"\#(url)"}"#

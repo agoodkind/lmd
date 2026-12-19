@@ -79,6 +79,8 @@ enum InferenceFixtures {
         tests.append("WhisperFixtureTests")
       }
       if suites.contains("lifecycle") {
+        exports["LMD_MINIMAX_FIXTURE_DIR"] = path("minimax")
+        tests.append("MiniMaxM3VLFixtureTests")
         exports["LMD_QWEN35_VIDEO_SMOKE_FIXTURE_DIR"] = path("video")
         tests.append("Qwen35VideoSmokeTests")
       }
