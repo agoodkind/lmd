@@ -1,6 +1,6 @@
 # Operating a running lmd
 
-This guide is for any tool or agent that calls a running lmd and needs to know what it is doing. It covers how to reach lmd, call a model, prove what lmd is doing, and recognize why a request was refused. For install and service lifecycle, see [AGENTS.md](../AGENTS.md). For the metric and endpoint reference, see [Documentation/metrics.md](metrics.md).
+This guide is for any tool or agent that calls a running lmd and needs to know what it is doing. It covers how to reach lmd, call a model, prove what lmd is doing, and recognize why a request was refused. For install and service lifecycle, see [AGENTS.md](../../AGENTS.md). For the metric and endpoint reference, see [Documentation/Reference/Metrics.md](../Reference/Metrics.md).
 
 ## Overview
 
@@ -343,7 +343,7 @@ Its trace records carry `mlx_active` and `mlx_peak`, the live and high-water GPU
 
 For an OS-level cross-check of GPU activity, use macmon, or `sudo powermetrics --samplers gpu_power`. Read lmd's own signals first, and treat the OS view as secondary confirmation.
 
-The field-by-field reference for every metric, phase, and trace attribute lives in [Documentation/metrics.md](metrics.md).
+The field-by-field reference for every metric, phase, and trace attribute lives in [Documentation/Reference/Metrics.md](../Reference/Metrics.md).
 
 ## Export to a collector
 
@@ -352,7 +352,7 @@ lmd can push its telemetry to external systems. Both are off by default:
 - **OpenTelemetry**: set `OTEL_EXPORTER_OTLP_ENDPOINT` to export metrics and per-request spans to an OTLP collector. Each process identifies as `service.name` (`lmd-serve` or `lmd-model-host`) with `service.instance.id` set to its metrics source.
 - **Prometheus**: enable `prometheus_metrics` in the broker configuration to serve Prometheus text at `GET /metrics`.
 
-lmd writes temperature, battery, and power samples to `memory.jsonl` in the configured data directory. [Metrics reference](metrics.md)
+lmd writes temperature, battery, and power samples to `memory.jsonl` in the configured data directory. [Metrics reference](../Reference/Metrics.md)
 
 ## Handle a refusal or slowdown
 
@@ -364,7 +364,7 @@ Each state below has a cause and a recovery. Recognize the symptom, then apply t
 - **Model unloaded after idle.** lmd uses `idle_minutes` for chat models and `embedding_idle_minutes` for embedding models. The first request after an idle unload waits for the model to load.
 - Free memory or unload another model if loading would take free memory below the configured `reserve_gb`.
 
-The thresholds and every configuration key live in [Documentation/configuration.md](configuration.md).
+The thresholds and every configuration key live in [Documentation/Reference/Configuration.md](../Reference/Configuration.md).
 
 ## Read the logs
 
@@ -374,10 +374,10 @@ For a narrative of what lmd did, tail the unified log:
 log stream --subsystem io.goodkind.lmd --info
 ```
 
-Each source logs under a PascalCase category such as `Broker`, `ModelRouter`, or `BackendTrace`, so you can filter the stream by category. The logs are the narrative plane, and the metrics endpoints above are the state plane. [README.md](../README.md) has more log recipes.
+Each source logs under a PascalCase category such as `Broker`, `ModelRouter`, or `BackendTrace`, so you can filter the stream by category. The logs are the narrative plane, and the metrics endpoints above are the state plane. [README.md](../../README.md) has more log recipes.
 
 ## See Also
 
-- [Documentation/metrics.md](metrics.md): the metric, endpoint, and trace reference.
-- [Documentation/configuration.md](configuration.md): every `lmd-serve` configuration key.
-- [README.md](../README.md): install, the OpenAI surface, and log recipes.
+- [Documentation/Reference/Metrics.md](../Reference/Metrics.md): the metric, endpoint, and trace reference.
+- [Documentation/Reference/Configuration.md](../Reference/Configuration.md): every `lmd-serve` configuration key.
+- [README.md](../../README.md): install, the OpenAI surface, and log recipes.
