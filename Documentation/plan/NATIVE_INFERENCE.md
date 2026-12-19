@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Archive migration
 
-The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean export of `df19e75` verified all 194 patches against the cached archives and reproduced the source and test trees in 11.27 seconds. Make skipped preparation in 0.02 seconds on the next run. The cleanup step could not remove a hidden Finder file in a temporary directory. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
+The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean export of `df19e75` verified all 194 patches against the cached archives and reproduced the source and test trees in 11.27 seconds. Make skipped preparation in 0.02 seconds on the next run. The cleanup step could not remove a hidden Finder file in a temporary directory. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
 
 ### SwiftLM integration
 
