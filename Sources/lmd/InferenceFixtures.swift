@@ -117,10 +117,23 @@ enum InferenceFixtures {
       }
       try run(
         "swiftlm",
-        ["make", "test-filter", "FILTER=testExport"],
+        ["make", "test-filter", "FILTER=\(serverTests().joined(separator: "|"))"],
         at: serverDirectory,
         exports: environment)
       for folder in exports.values { try check(folder) }
+    }
+
+    private func serverTests() -> [String] {
+      var selectors = ["testExport"]
+      if suites.contains("draft") {
+        selectors += [
+          "testNativeDraftRollsBackAgainstAffineAndTurboTargets", "FlintDFlashTests",
+          "DFlashVerificationDepthTests", "SpecPrefillServingTests",
+        ]
+      }
+      if suites.contains("mtp") { selectors.append("NativeMTPTests") }
+      if suites.contains("lifecycle") { selectors.append("CoreMLExportTests") }
+      return selectors
     }
 
     func path(_ folder: String) -> String { fixtures.appending(path: folder).path }
@@ -128,9 +141,16 @@ enum InferenceFixtures {
     func check(_ folder: String) throws {
       let directory = fixtures.appending(path: folder)
       let contents = try FileManager.default.subpathsOfDirectory(atPath: directory.path)
-      guard contents.contains(where: { $0.hasSuffix(".safetensors") || $0.hasSuffix(".gguf") })
-      else {
-        throw InferenceFailure("The \(folder) exporter did not produce a checkpoint.")
+      let weights = contents.filter { $0.hasSuffix(".safetensors") || $0.hasSuffix(".gguf") }
+      guard !weights.isEmpty else {
+        throw InferenceFailure("The \(folder) exporter did not produce checkpoint weights.")
+      }
+      for weight in weights {
+        let details = try directory.appending(path: weight).resourceValues(
+          forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard details.isRegularFile == true, let size = details.fileSize, size > 0 else {
+          throw InferenceFailure("The \(folder) exporter produced invalid weights at \(weight).")
+        }
       }
     }
 

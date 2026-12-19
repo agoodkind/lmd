@@ -88,7 +88,7 @@ extension DevTool {
     }
   }
 
-  private func checkInvalidArchives(_ root: URL) throws {
+  private func checkInvalidArchives(_ root: URL, checkManifests: () throws -> Void) throws {
     Output.debug("archive.testing_invalid_inputs directory=\(root.path)")
     let patches = root.appending(component: "patches")
     let decoder = JSONDecoder()
@@ -121,10 +121,12 @@ extension DevTool {
       [.modificationDate: Date(timeIntervalSince1970: second + patchFraction)],
       ofItemAtPath: patch.path)
     try prepareCheck("same-second patch rejection", in: root, expectMismatch: true)
+    try checkManifests()
     try original.write(to: patch, options: .atomic)
     try invalid.write(to: archive, options: .atomic)
     try fileManager.moveItem(at: stamp, to: root.appending(component: "original-inputs"))
     try prepareCheck("corrupt archive rejection", in: root, expectMismatch: true)
+    try checkManifests()
   }
 
   func verifyArchives() throws {
@@ -152,8 +154,7 @@ extension DevTool {
         "restoration of \(file.deletingLastPathComponent().lastPathComponent)", in: root)
       try checkManifests()
     }
-    try checkInvalidArchives(root)
-    try checkManifests()
+    try checkInvalidArchives(root, checkManifests: checkManifests)
     try writeLine("Verified all four package manifests after both invalid inputs.")
   }
 }

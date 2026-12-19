@@ -44,18 +44,10 @@ struct InferenceSpeechChecks {
     request.setValue(type, forHTTPHeaderField: "Content-Type")
     request.httpBody = data
     log.debug("inference.speech_request route=\(path, privacy: .public)")
-    let (response, metadata) = try await URLSession.shared.data(for: request)
-    let file = context.evidence.appending(component: "\(label)-response")
-    try response.write(to: file, options: .atomic)
-    guard let http = metadata as? HTTPURLResponse, http.statusCode == status else {
-      throw InferenceFailure("\(label) expected HTTP \(status). See \(file.path).")
-    }
-    if path == "v1/audio/speech" {
-      try context.require(
-        http.value(forHTTPHeaderField: "Content-Type") == "audio/wav",
-        "Expected a WAV response for \(label).")
-    }
-    return response
+    try data.write(
+      to: context.evidence.appending(component: "\(label)-request"), options: .atomic)
+    let contentType = path == "v1/audio/speech" ? "audio/wav" : nil
+    return try await context.send(request, label: label, status: status, contentType: contentType)
   }
 
   private func synthesis(_ folder: String, model: String) async throws {

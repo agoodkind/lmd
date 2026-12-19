@@ -39,6 +39,8 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   private static let healthRequestSeconds: TimeInterval = 5
   private static let attosecondsPerSecond = 1e18
   private static let healthIntervalMilliseconds = 200
+  private static let healthRetryCount = 5
+  private static let healthRetryDelays = (0..<healthRetryCount).map { 1 << $0 }
   private static let healthTimeout = Duration.seconds(healthTimeoutSeconds)
   private static let healthInterval = DispatchTimeInterval.milliseconds(healthIntervalMilliseconds)
 
@@ -47,25 +49,33 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       FileHandle.standardOutput.write(Data((Self.suites.joined(separator: "\n") + "\n").utf8))
       return
     }
-    let selection = suite.isEmpty ? Self.suites : suite
-    guard selection.allSatisfy(Self.suites.contains), Set(selection).count == selection.count else {
+    let requested = suite.isEmpty ? Self.suites : suite
+    guard requested.allSatisfy(Self.suites.contains), Set(requested).count == requested.count else {
       throw ValidationError("Select distinct suites listed by lmd qa inference --list-suites.")
     }
+    let selection = Self.suites.filter(requested.contains)
     guard ["Debug", "Release"].contains(buildConfiguration) else {
       throw ValidationError("Select Debug or Release.")
     }
     let repository = URL(fileURLWithPath: root, isDirectory: true).standardizedFileURL
-    let directory = try Self.makeDirectory("lmd-inference")
     let evidence = try Self.makeDirectory("lmd-inference-results")
     FileHandle.standardOutput.write(Data((evidence.path + "\n").utf8))
     let config = buildConfiguration
     let run = Task {
-      try await Self.verify(
-        repository: repository,
-        work: directory,
-        evidence: evidence,
-        configuration: config,
-        selection: selection)
+      let monitor = InferenceMemory()
+      do {
+        try await monitor.watch {
+          try await Self.verify(
+            repository: repository,
+            evidence: evidence,
+            configuration: config,
+            selection: selection)
+        }
+      } catch {
+        try await Self.saveRunResult(monitor, error: error, evidence: evidence)
+        throw error
+      }
+      try await Self.saveRunResult(monitor, error: nil, evidence: evidence)
     }
     let restoreSignals: [() -> Void] = [SIGINT, SIGTERM].map { number in
       let previous = signal(number) { _ in
@@ -97,9 +107,12 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   }
 
   private static func verify(
-    repository: URL, work: URL, evidence: URL, configuration: String, selection: [String]
+    repository: URL, evidence: URL, configuration: String, selection: [String]
   ) async throws {
+    let work = InferenceProcess.scratch.appendingPathComponent("lmd-inference-\(UUID())")
     let broker = try InferenceBroker(root: repository, work: work, configuration: configuration)
+    try FileManager.default.createDirectory(
+      at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { finalizeWork(broker, evidence: evidence) }
     try InferenceEvidence.capture(root: repository, products: broker.products, evidence: evidence)
     let selectedSuites = Set(selection)
@@ -110,6 +123,11 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     let context = try broker.context(fixtures: fixtures, evidence: evidence)
     do {
       try broker.start()
+      for file in ["data/config.toml", "broker.plist"] {
+        let source = work.appending(path: file)
+        try FileManager.default.copyItem(
+          at: source, to: evidence.appending(component: source.lastPathComponent))
+      }
       try await waitForHealth(context)
       try await verifySuites(selection, context: context, broker: broker)
     } catch {
@@ -169,9 +187,12 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   ) async throws {
     let clock = ContinuousClock()
     let deadline = clock.now + budget
+    var nextAttempt = clock.now
+    var retries = Self.healthRetryDelays.makeIterator()
     for await _ in InferenceProcess.ticks(every: healthInterval) {
       _ = try InferenceProcess.checkMemory()
       if clock.now >= deadline { break }
+      if clock.now < nextAttempt { continue }
       do {
         let remaining = clock.now.duration(to: deadline).components
         let seconds =
@@ -184,6 +205,8 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
         log.debug(
           "inference.waiting_for_broker error=\(error.localizedDescription, privacy: .public)")
         if error is CancellationError { throw error }
+        guard let delay = retries.next() else { break }
+        nextAttempt = clock.now + .seconds(delay)
       }
     }
     throw InferenceFailure(
@@ -193,8 +216,21 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   private struct SuiteResult: Codable {
     let suite: String
     let elapsedSeconds: Double
-    let minimumAvailableBytes: Int64
+    let minimumAvailableBytes: Int64?
     let failure: String?
+  }
+
+  private struct RunResult: Codable {
+    let memory: InferenceMemory.Samples
+    let failure: String?
+  }
+
+  private static func saveRunResult(
+    _ monitor: InferenceMemory, error: Error?, evidence: URL
+  ) async throws {
+    let report = RunResult(memory: await monitor.samples, failure: error?.localizedDescription)
+    try JSONEncoder().encode(report).write(
+      to: evidence.appendingPathComponent("run-result.json"), options: .atomic)
   }
 
   private static func verifySuites(
@@ -226,7 +262,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
     let result = SuiteResult(
       suite: name,
       elapsedSeconds: Date().timeIntervalSince(start),
-      minimumAvailableBytes: await monitor.minimum,
+      minimumAvailableBytes: await monitor.samples.minimumAvailableBytes,
       failure: error?.localizedDescription)
     log.debug("inference.saving_suite_report suite=\(name, privacy: .public)")
     let data = try JSONEncoder().encode(result)

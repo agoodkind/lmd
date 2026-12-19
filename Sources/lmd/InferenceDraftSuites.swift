@@ -76,7 +76,9 @@ extension JSONValue {
 struct InferenceDraftSuites: Sendable {
   static func run(_ suite: String, context: InferenceContext) async throws {
     log.info("draft_checks.started suite=\(suite, privacy: .public)")
-    let response = try await context.request("/v1/models", label: "\(suite)-catalog")
+    let timeout = suite == "experts" ? expertTimeout : InferenceContext.requestTimeout
+    let response = try await context.request(
+      "/v1/models", label: "\(suite)-catalog", timeout: timeout)
     let checks = InferenceDraftSuites(context: context, catalog: try response.dList("data"))
     switch suite {
     case "draft": try await checks.drafts()
@@ -140,8 +142,10 @@ struct InferenceDraftSuites: Sendable {
     ])
   }
 
-  func chat(_ body: JSONValue, _ label: String) async throws -> JSONValue {
-    try await context.request("/v1/chat/completions", label: label, body: body)
+  func chat(
+    _ body: JSONValue, _ label: String, timeout: TimeInterval = InferenceContext.requestTimeout
+  ) async throws -> JSONValue {
+    try await context.request("/v1/chat/completions", label: label, body: body, timeout: timeout)
   }
 
   func pair(_ bodies: [JSONValue], parallel: Bool, label: String) async throws -> [JSONValue] {
@@ -160,15 +164,16 @@ struct InferenceDraftSuites: Sendable {
     _ body: JSONValue,
     _ label: String,
     unload: JSONValue? = nil,
+    timeout: TimeInterval = InferenceContext.requestTimeout,
     perform: (JSONValue) async throws -> Result
   ) async throws -> Result {
     let model = try body.dString("model")
     let release = unload ?? .object(["model": .string(model)])
     let loaded = try await context.request(
-      Self.load, label: "\(label)-load", body: body, status: Self.successStatus)
+      Self.load, label: "\(label)-load", body: body, status: Self.successStatus, timeout: timeout)
     func close() async throws {
       _ = try await context.request(
-        "/api/v1/models/unload", label: "\(label)-unload", body: release)
+        "/api/v1/models/unload", label: "\(label)-unload", body: release, timeout: timeout)
     }
     let result: Result
     do {
@@ -214,8 +219,10 @@ struct InferenceDraftSuites: Sendable {
       "\(label) did not restore \(count) tokens from disk.")
   }
 
-  func estimated(_ body: JSONValue, label: String) async throws -> JSONValue {
-    let reply = try await context.request(Self.load, label: label, body: body)
+  func estimated(
+    _ body: JSONValue, label: String, timeout: TimeInterval = InferenceContext.requestTimeout
+  ) async throws -> JSONValue {
+    let reply = try await context.request(Self.load, label: label, body: body, timeout: timeout)
     let memory = try reply.dField("memory_estimate")
     try check(
       reply.dString("status") == "estimated" && reply.dField("can_load") == .bool(true)

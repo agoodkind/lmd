@@ -54,6 +54,24 @@ public enum AvailableMemory {
         purgeablePages: 0,
         pageSizeBytes: pageSizeBytes)
     }
+
+    /// Read kernel counters without estimating availability from the free percentage.
+    public static func readKernel() -> AvailableMemorySnapshot? {
+      var stats = vm_statistics64_data_t()
+      let result = VMStat.readStatistics(into: &stats)
+      guard result == KERN_SUCCESS else {
+        log.error("available_memory.host_statistics64_failed kr=\(result, privacy: .public)")
+        return nil
+      }
+      let pageSize = Int64(sysconf(_SC_PAGESIZE))
+      guard pageSize > 0 else {
+        log.error("available_memory.page_size_failed")
+        return nil
+      }
+      return AvailableMemorySnapshot(
+        availableBytes: availableBytes(stats, pageSizeBytes: pageSize),
+        totalBytes: Int64(ProcessInfo.processInfo.physicalMemory))
+    }
   #endif
 
   /// Use the system free percentage when the kernel cannot supply page counts.
@@ -61,21 +79,11 @@ public enum AvailableMemory {
     let total = Int64(ProcessInfo.processInfo.physicalMemory)
 
     #if canImport(Darwin)
-      var stats = vm_statistics64_data_t()
-      let result = VMStat.readStatistics(into: &stats)
-
-      guard result == KERN_SUCCESS else {
-        let freePercent = MemoryPressure.freePercent()
-        let approximate = Int64(Double(total) * Double(freePercent) / 100.0)
-        log.error(
-          "available_memory.host_statistics64_failed kr=\(result, privacy: .public) fallback_free_pct=\(freePercent, privacy: .public)"
-        )
-        return AvailableMemorySnapshot(availableBytes: approximate, totalBytes: total)
-      }
-
-      let pageSize = Int64(sysconf(_SC_PAGESIZE))
-      let available = availableBytes(stats, pageSizeBytes: pageSize)
-      return AvailableMemorySnapshot(availableBytes: available, totalBytes: total)
+      if let measured = readKernel() { return measured }
+      let freePercent = MemoryPressure.freePercent()
+      let approximate = Int64(Double(total) * Double(freePercent) / 100.0)
+      log.error("available_memory.fallback_used free_pct=\(freePercent, privacy: .public)")
+      return AvailableMemorySnapshot(availableBytes: approximate, totalBytes: total)
     #else
       return AvailableMemorySnapshot(availableBytes: total, totalBytes: total)
     #endif

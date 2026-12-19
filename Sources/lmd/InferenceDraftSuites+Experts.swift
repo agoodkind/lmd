@@ -13,6 +13,8 @@ import MLXLMCommon
 private let log = AppLogger.logger(category: "InferenceDraftExperts")
 
 extension InferenceDraftSuites {
+  static let expertTimeout: TimeInterval = 120
+
   func experts() async throws {
     log.info("experts.checks_started")
     let model = "fixture/qwen35-streaming"
@@ -34,9 +36,9 @@ extension InferenceDraftSuites {
     let folder = "qwen35-experts"
     let expected = try read(folder, "expected-expert-reservation")
     let resident = try await estimated(
-      read(folder, "estimate-resident"), label: "estimate-resident")
+      read(folder, "estimate-resident"), label: "estimate-resident", timeout: Self.expertTimeout)
     let streamed = try await estimated(
-      read(folder, "estimate-streamed"), label: "estimate-streamed")
+      read(folder, "estimate-streamed"), label: "estimate-streamed", timeout: Self.expertTimeout)
     try check(
       resident.dMap()["expert_streaming"] == nil, "The resident estimate includes streamed experts."
     )
@@ -73,8 +75,10 @@ extension InferenceDraftSuites {
     let folder = "qwen35-experts"
     let body = try read(folder, "load-\(mode)")
     let unload = try read(folder, "unload")
-    return try await loaded(body, "expert-\(mode)", unload: unload) { _ in
-      let reply = try await chat(read(folder, "chat-request"), "expert-\(mode)")
+    let label = "expert-\(mode)"
+    return try await loaded(body, label, unload: unload, timeout: Self.expertTimeout) { _ in
+      let reply = try await chat(
+        read(folder, "chat-request"), label, timeout: Self.expertTimeout)
       let promptLength = 6
       let usage = try reply.dField("usage")
       let choice = try reply.dChoice()

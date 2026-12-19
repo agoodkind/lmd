@@ -118,6 +118,11 @@ extension InferenceFixtures.ExportPlan {
       ]
       arguments += selectors.map { "-only-testing:MLXLMTests/\($0)" }
     }
+    if label == "mlx-swift-lm", suites.contains("experts") {
+      arguments.append(
+        "-only-testing:MLXLMTests/Qwen4ExpertStreamingTests/testQwen35MixedShardsRecoverAfterCancelledPrefill"
+      )
+    }
     if label == "kitten" {
       environment["TEST_RUNNER_LMD_KITTEN_TTS_PRONUNCIATION_DIR"] = path("kokoro/kokoro/g2p")
     }

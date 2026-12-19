@@ -48,6 +48,7 @@ enum InferenceLifecycleChecks {
     let expected = try client.read("video", "expected")
     let request = try client.read("video", "video-request")
     let environment = [
+      "SWIFT_MK_BIN": broker.root.appending(path: ".make/swift-mk").path,
       "LMD_PORT": String(broker.port),
       "LMD_HOST": "localhost",
       "LMD_BINARY_DIR": broker.products.path,
@@ -59,8 +60,8 @@ enum InferenceLifecycleChecks {
     ]
     for target in ["smoke", "video-smoke"] {
       _ = try InferenceProcess.run(
-        URL(fileURLWithPath: "/usr/bin/make"),
-        [target, "CONFIG=\(broker.products.lastPathComponent)"],
+        URL(fileURLWithPath: "/usr/bin/env"),
+        ["swift", "Tools/lmd-dev.swift", target, broker.products.lastPathComponent],
         directory: broker.root,
         environment: environment,
         output: context.evidence.appending(path: "\(target).log"))
@@ -75,6 +76,12 @@ enum InferenceLifecycleChecks {
         && usage.dInt("prompt_tokens") == expected.dInt("prompt_tokens")
         && usage.dInt("completion_tokens") == expected.dInt("completion_tokens"),
       "The video smoke reply differs from the exported reference.")
+    _ = try await fetch(
+      context,
+      route: "/api/v1/models/unload",
+      label: "video-smoke-unload",
+      timeout: unloadDeadline,
+      body: .object(["model": .string(model)]))
   }
 
   private static func snapshot(_ context: InferenceContext, _ stage: String) async throws

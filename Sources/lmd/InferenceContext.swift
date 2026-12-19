@@ -28,9 +28,13 @@ struct InferenceContext: Sendable {
   }
 
   func request(
-    _ route: String, label: String, body: JSONValue? = nil, status: Int = 200
+    _ route: String,
+    label: String,
+    body: JSONValue? = nil,
+    status: Int = 200,
+    timeout: TimeInterval = Self.requestTimeout
   ) async throws -> JSONValue {
-    let data = try await exchange(route, label: label, body: body, status: status)
+    let data = try await exchange(route, label: label, body: body, status: status, timeout: timeout)
     return try JSONDecoder().decode(JSONValue.self, from: data)
   }
 
@@ -54,6 +58,13 @@ struct InferenceContext: Sendable {
       let destination = evidence.appendingPathComponent("\(label)-request.json")
       try bytes.write(to: destination, options: .atomic)
     }
+    log.debug("inference.request_prepared label=\(label, privacy: .public)")
+    return try await send(request, label: label, status: status)
+  }
+
+  func send(
+    _ request: URLRequest, label: String, status: Int, contentType: String? = nil
+  ) async throws -> Data {
     let (data, response) = try await URLSession.shared.data(for: request)
     let path = evidence.appendingPathComponent("\(label)-response")
     try data.write(to: path, options: .atomic)
@@ -66,6 +77,9 @@ struct InferenceContext: Sendable {
     try JSONEncoder().encode(metadata).write(to: descriptor, options: .atomic)
     guard http.statusCode == status else {
       throw InferenceFailure("\(label) expected HTTP \(status). See \(path.path).")
+    }
+    if let contentType {
+      try require(metadata.contentType == contentType, "\(label) expected \(contentType).")
     }
     log.debug("inference.request_verified label=\(label, privacy: .public)")
     return data

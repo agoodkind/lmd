@@ -157,6 +157,14 @@ struct InferenceBroker: Sendable {
   }
 
   static func allocatePort() throws -> UInt16 {
+    let attempts = 8
+    for _ in 0..<attempts {
+      if let availablePort = try probeLoopbackPort() { return availablePort }
+    }
+    throw InferenceFailure("Cannot allocate a port available on both loopback addresses.")
+  }
+
+  private static func probeLoopbackPort() throws -> UInt16? {
     let descriptor = socket(AF_INET, SOCK_STREAM, 0)
     guard descriptor >= 0 else {
       throw InferenceFailure("Cannot open a loopback socket. System error \(errno).")
@@ -174,6 +182,29 @@ struct InferenceBroker: Sendable {
         else { throw InferenceFailure("Cannot allocate a loopback port. System error \(errno).") }
       }
     }
-    return UInt16(bigEndian: address.sin_port)
+    let descriptor6 = socket(AF_INET6, SOCK_STREAM, 0)
+    guard descriptor6 >= 0 else {
+      throw InferenceFailure("Cannot open an IPv6 loopback socket. System error \(errno).")
+    }
+    defer { Darwin.close(descriptor6) }
+    var address6 = sockaddr_in6()
+    let length6 = socklen_t(MemoryLayout<sockaddr_in6>.size)
+    address6.sin6_len = UInt8(length6)
+    address6.sin6_family = sa_family_t(AF_INET6)
+    address6.sin6_port = address.sin_port
+    address6.sin6_addr = in6addr_loopback
+    let result = withUnsafePointer(to: address6) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { endpoint in
+        Darwin.bind(descriptor6, endpoint, length6)
+      }
+    }
+    if result == 0 { return UInt16(bigEndian: address.sin_port) }
+    let failure = errno
+    guard failure == EADDRINUSE else {
+      throw InferenceFailure("Cannot bind the IPv6 loopback socket. System error \(failure).")
+    }
+    log.debug(
+      "inference.loopback_port_busy port=\(UInt16(bigEndian: address.sin_port), privacy: .public)")
+    return nil
   }
 }

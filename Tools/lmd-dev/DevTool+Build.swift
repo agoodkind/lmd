@@ -173,11 +173,12 @@ extension DevTool {
       throw ToolError.failure("LMD_TEST_FILTER must contain a test name or pattern.")
     }
     let configuration = "Debug"
+    let binaries = environment.values["LMD_BINARY_DIR"] ?? releaseBuildDirectory().path
     try buildMetallib(configuration: configuration)
     try runSwiftPackageTests(
       configuration: configuration,
       filter: testFilter,
-      extraEnvironment: ["LMD_BINARY_DIR": releaseBuildDirectory().path])
+      extraEnvironment: ["LMD_BINARY_DIR": binaries])
   }
 
   func testIntegration() throws {

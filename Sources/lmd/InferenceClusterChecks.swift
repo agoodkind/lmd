@@ -133,6 +133,9 @@ struct InferenceClusterChecks {
         Include ~/.ssh/config
       """.utf8
     ).write(to: config)
+    for file in [hosts, config] {
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
     return Transport(
       label: "ssh-loopback",
       flags: ["--ssh", "localhost", "--ssh-config", config.path, "--ssh-executable", binary.path],
