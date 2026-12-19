@@ -235,7 +235,7 @@ where they appear:
   `status_code`, `response_bytes`, `content_type`, and `stream`.
 
 Set `LMD_TRACE_DISABLE_MLX_SNAPSHOT=1` to force the memory fields to zero in
-environments without Metal (see `Documentation/configuration.md`).
+environments without Metal (see `Documentation/Reference/Configuration.md`).
 
 ## Prometheus exposition
 
@@ -273,7 +273,7 @@ endpoint degrades to no export rather than failing startup.
 Thermal, battery, and power time series are a separate plane from metrics and
 logs. The sampler writes one JSON object per line to `memory.jsonl` under
 the configured `data_dir` every `sample_interval` seconds (see
-`Documentation/configuration.md`). Each sample
+`Documentation/Reference/Configuration.md`). Each sample
 (`Sources/SwiftLMMonitor/SensorSampler.swift`) carries:
 
 - **Identity and time**: `ts` (ISO 8601 UTC), `source` (`lmd-serve`).
