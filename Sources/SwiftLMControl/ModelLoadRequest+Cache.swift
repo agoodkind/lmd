@@ -33,9 +33,9 @@ extension ModelLoadRequest {
   func validateNativeMTPSnapshots(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
     let unsupported = BrokerError(
       kind: .invalidRequest,
-      message: "Use disk MTP snapshots with one uncapped MLX text slot and a local full-attention "
+      message: "Use disk MTP snapshots with uncapped MLX text and a local full-attention "
         + "Qwen3.5 checkpoint with one embedded prediction layer.")
-    guard options.draftModel == nil, (options.parallel ?? 1) == 1, !options.preemption,
+    guard options.draftModel == nil, !options.preemption,
       !options.usesVisionMTP, !target.capabilities.audio,
       contextLength == nil, options.kvFormat != .nvfp4, options.kvBits == nil,
       (options.prefillBackend ?? .mlx) == .mlx, options.adapter == nil,
@@ -286,9 +286,7 @@ extension ModelLoadRequest {
       }
     }
     if options.kvFormat != nil {
-      let embedded =
-        (options.supportsSerialEmbeddedMTP || options.supportsBatchedMTP)
-        && !target.path.lowercased().hasSuffix(".gguf")
+      let embedded = options.supportsEmbeddedTextMTP && !target.path.lowercased().hasSuffix(".gguf")
       let pairedSnapshots = options.usesPairedStoredDraftSnapshots || embedded
       guard options.kvBits == nil, !options.turboKV, !options.preemption,
         options.speculation == nil || options.speculation == .dflash2 || pairedSnapshots,
@@ -315,14 +313,13 @@ extension ModelLoadRequest {
     throws
   {
     if options.turboKV == true {
-      let embedded =
-        options.supportsSerialEmbeddedMTP && !target.path.lowercased().hasSuffix(".gguf")
+      let embedded = options.supportsEmbeddedTextMTP && !target.path.lowercased().hasSuffix(".gguf")
       guard options.speculation == nil || embedded, options.draftModel == nil, contextLength == nil,
         !options.usesCoreMLPrefill, !target.capabilities.vision || options.languageOnly
       else {
         throw BrokerError(
           kind: .invalidRequest,
-          message: "Use uncapped MLX text generation or serial embedded Qwen MTP with TurboQuant.")
+          message: "Use uncapped MLX text generation or embedded Qwen MTP with TurboQuant.")
       }
     }
     guard options.kvBits != nil else { return }

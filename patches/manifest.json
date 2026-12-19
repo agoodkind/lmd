@@ -69,12 +69,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "e172c242cf6b956e20fa220095baa0fccc4bb457",
+        "expected_tree": "78ce7045143c59fd20d53ebd46bd96948a8251bd",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "22d8040f7f8ce9e70ecc34722bbbd2c8ddd71494",
+      "expected_tree": "56ab8e728be933958c10c93cf26b9573aa385abf",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1225,6 +1225,11 @@
           "path": "mlx-swift-lm/0234-share-active-quota-and-retain-speculative-tail.patch",
           "sha256": "928f23951c12919366ef92665e88150273554663917ed82924c1cc6a115d068c",
           "expected_tree": "22d8040f7f8ce9e70ecc34722bbbd2c8ddd71494"
+        },
+        {
+          "path": "mlx-swift-lm/0237-pack-mtp-before-multi-token-verification.patch",
+          "sha256": "912f737c4a07b0df46a739356a8c5da8fc18a7c1c02a6b23a7bea8001333ac91",
+          "expected_tree": "56ab8e728be933958c10c93cf26b9573aa385abf"
         }
       ],
       "profiles": []
@@ -1239,12 +1244,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "b5383865c3aff999be2983796d00963472c70573",
+        "expected_tree": "87c2e650983ea9a0f744bc1a891a1147373ec039",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "775d5a1a23340a025b932b80da8bfa2d096dd1c9",
+      "expected_tree": "4bb5233d70f5522eddac76e9b2cb3122545b4b0e",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -2210,6 +2215,21 @@
           "path": "SwiftLM/0195-pack-turbo-prefix-before-snapshot.patch",
           "sha256": "f47bd5a6fe5d4983f17ee2a5b035db452d928359236df83e189efd13d7082dc2",
           "expected_tree": "775d5a1a23340a025b932b80da8bfa2d096dd1c9"
+        },
+        {
+          "path": "SwiftLM/0196-stream-batched-mtp-prefixes.patch",
+          "sha256": "7779a7c9a9cac14a615f3be6a1c0933805599253501f4cf5be6954101b10e367",
+          "expected_tree": "90495cbb6c8755575e312376d5801b7b2b327354"
+        },
+        {
+          "path": "SwiftLM/0197-batch-ordinary-streamed-experts.patch",
+          "sha256": "f41c88cb715e2860d67366c6fac273305fd3de1d679d5b30b3097682e0a9d633",
+          "expected_tree": "a4039f200299d1e6cf787555df74bdd58fd49df2"
+        },
+        {
+          "path": "SwiftLM/0198-batch-turboquant-mtp.patch",
+          "sha256": "774801270e4e63cd9908ad7c76e7dda0f39eb8d2680d5029a836c39baddd6a1c",
+          "expected_tree": "4bb5233d70f5522eddac76e9b2cb3122545b4b0e"
         }
       ],
       "profiles": []

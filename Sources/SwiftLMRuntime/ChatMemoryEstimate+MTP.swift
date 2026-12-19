@@ -140,7 +140,7 @@ extension ChatMemoryEstimate {
     enum CodingKeys: String, CodingKey { case text = "text_config" }
   }
 
-  private struct MTPSelection {
+  struct MTPSelection {
     let options: ChatLoadOptions
     let context: Int?
     let weights: Int64
@@ -239,7 +239,7 @@ extension ChatMemoryEstimate {
       throws -> ChatMemoryEstimate
     {
       if options.turboKV || options.kvFormat != nil,
-        !(options.supportsSerialEmbeddedMTP || options.supportsBatchedMTP) || gguf != nil
+        !options.supportsEmbeddedTextMTP || gguf != nil
       {
         throw EstimationError.invalid("Use compressed attention with one embedded Qwen text head.")
       }
@@ -258,6 +258,7 @@ extension ChatMemoryEstimate {
         options: ChatLoadOptions(
           languageOnly: options.languageOnly,
           speculation: .mtp,
+          streamExperts: options.streamExperts,
           kvFormat: options.kvFormat,
           stateFormat: options.stateFormat,
           prefillSize: limit,

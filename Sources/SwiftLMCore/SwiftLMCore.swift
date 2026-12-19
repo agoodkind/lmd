@@ -279,15 +279,10 @@ extension ChatLoadOptions {
   }
 
   public var supportsBatchedMTP: Bool {
-    (parallel ?? 1) > 1 && !streamExperts && !turboKV && (promptCacheDiskMB ?? 0) == 0
-      && supportsEmbeddedTextMTP
+    (parallel ?? 1) > 1 && supportsEmbeddedTextMTP
   }
 
-  public var supportsSerialEmbeddedMTP: Bool {
-    (parallel ?? 1) == 1 && supportsEmbeddedTextMTP
-  }
-
-  private var supportsEmbeddedTextMTP: Bool {
+  public var supportsEmbeddedTextMTP: Bool {
     speculation == .mtp && !usesVisionMTP && draftModel == nil && !preemption
       && (prefillBackend ?? .mlx) == .mlx
       && kvBits == nil && kvFormat != .nvfp4 && activeKVDiskMB == nil
@@ -295,7 +290,7 @@ extension ChatLoadOptions {
   }
 
   public var supportsExpertStreaming: Bool {
-    (parallel ?? 1) == 1 && !preemption && !turboKV && !usesCoreMLPrefill
+    !preemption && !turboKV && !usesCoreMLPrefill
       && speculation == nil && draftModel == nil
   }
 

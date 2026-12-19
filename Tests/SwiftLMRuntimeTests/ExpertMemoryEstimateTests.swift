@@ -219,16 +219,22 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     expect(streamed.cacheBytes) == resident.cacheBytes
     expect(streamed.promptSnapshotBytes) == resident.promptSnapshotBytes
     expect(streamed.expertStreaming?.cacheLimitBytes) == 100
-    expect {
+    func signed(_ slots: Int) throws -> ChatMemoryEstimate {
       try ChatMemoryEstimate.estimateStreaming(
         metadata: metadata,
         modelBytes: 1_000,
         contextLength: 128,
-        options: ChatLoadOptions(streamExperts: true, kvFormat: .int8)
+        options: ChatLoadOptions(streamExperts: true, kvFormat: .int8, parallel: slots)
       ) {
         try self.storage()
       }
-    }.to(throwError())
+    }
+    let single = try signed(1)
+    let pair = try signed(2)
+    expect(pair.parallel) == 2
+    expect(pair.expertStreaming) == single.expertStreaming
+    expect(pair.cacheBytes) == 2 * single.cacheBytes
+    expect(pair.prefillBytes) > 2 * single.prefillBytes
   }
 
   func testStreamedExpertPrefillIncludesEachChunkAndItsConcatenatedOutput() throws {

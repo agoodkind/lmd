@@ -24,7 +24,7 @@ extension ChatMemoryEstimate {
     guard tokens > 0, !vision, let options,
       (options.parallel ?? 1) > 1 || (options.kvFormat == .bf16 && options.preemption),
       options.speculation == nil || options.supportsBatchedMTP, options.draftModel == nil,
-      !options.streamExperts, !options.turboKV, options.kvBits == nil,
+      !options.turboKV, options.kvBits == nil,
       options.kvFormat != .nvfp4,
       options.activeKVDiskMB == nil,
       (options.prefillBackend ?? .mlx) == .mlx
@@ -32,7 +32,9 @@ extension ChatMemoryEstimate {
     let recurrent: Int64
     if model.usesQwenGatedDelta {
       recurrent = try model.recurrentLayers()
-      guard recurrent > 0 || options.supportsBatchedMTP, recurrent < model.numHiddenLayers else {
+      guard recurrent > 0 || options.supportsBatchedMTP || options.streamExperts,
+        recurrent < model.numHiddenLayers
+      else {
         return
       }
     } else {

@@ -1,0 +1,374 @@
+diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+--- a/Sources/SwiftLM/Server.swift
++++ b/Sources/SwiftLM/Server.swift
+@@ -2486,10 +2486,14 @@
+         switch architecture.modelType {
+         case "qwen4_moe", "qwen4_moe_text":
+             return
+-        case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
+-            guard !dflash, !turboKV || mtp, kvBits == nil, attentionFormat == nil || mtp,
++        case "qwen3_5_moe":
++            guard !dflash, !turboKV || mtp, kvBits == nil, attentionFormat != .nvfp4 else {
++                throw ValidationError("Use native, BF16 or INT8 attention with Qwen3.5 experts, or TurboQuant with MTP.")
++            }
++        case "mimo_v2", "deepseek_v4":
++            guard parallel == 1, !dflash, !turboKV, kvBits == nil, attentionFormat == nil,
+                   stateFormat == .fp32, recurrentSnapshot == .exact else {
+-                throw ValidationError("Use native attention or select compressed attention with streamed Qwen3.5 MTP.")
++                throw ValidationError("Use one native text slot with streamed MiMo or DeepSeek experts.")
+             }
+         default:
+             throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
+@@ -2529,7 +2533,7 @@
+         _ container: ModelContainer, batchVision: Bool, audioEnabled: Bool
+     ) async -> Bool {
+         guard parallel > 1 || batchVision || preemption,
+-              !audioEnabled, !streamExperts, !mtp, !dflash, draftModel == nil,
++              !audioEnabled, !mtp, !dflash, draftModel == nil,
+               coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
+         else { return false }
+         // The vision path already checked this container before opening its prompt cache.
+@@ -2547,9 +2551,9 @@
+
+     func validateExpertOptions() throws {
+         guard streamExperts else { return }
+-        guard parallel == 1 || (parallel > 1 && (dflash || mtp)), !preemption, !ssdPrefetch,
++        guard parallel > 0, !preemption, !ssdPrefetch,
+               !vision, !audio, (dflash || draftModel == nil) else {
+-            throw ValidationError("Use text without preemption, prefetch or a standard draft. Parallel expert streaming requires Qwen4 DFlash2 or Qwen3.5 MTP.")
++            throw ValidationError("Use positive text slot counts without preemption, prefetch or a standard draft.")
+         }
+         if mtp {
+             guard mtpAssistantModel == nil, kvBits == nil, attentionFormat != .nvfp4, stateFormat == .fp32 else {
+diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/ContinuousBatcher.swift
+--- a/Sources/SwiftLM/ContinuousBatcher.swift
++++ b/Sources/SwiftLM/ContinuousBatcher.swift
+@@ -138,10 +138,11 @@
+             let hybrid = RecurrentBatchLayer.supports(context.model)
+             let dense = context.model is Qwen2Model || context.model is Qwen3Model
+             let stored = (dense || hybrid) && (attentionFormat == .int8 || attentionFormat == .bf16)
+-            guard attentionFormat == nil || stored,
+-                  recurrentState == .fp32 || hybrid else { return false }
++            let indexed = (context.model as? Qwen4MoEModel)?.expertStreaming != nil
++            guard attentionFormat == nil || stored || indexed,
++                  recurrentState == .fp32 || hybrid || indexed else { return false }
+             guard context.model is Qwen2Model || context.model is Qwen3Model
+-                  || hybrid
++                  || hybrid || indexed
+                   || context.model is LlamaModel || context.model is any BatchedVisionDecoder
+             else { return false }
+             if let qwen = context.model as? Qwen25VL, qwen.config.textConfiguration.ropeTraditional {
+@@ -169,6 +170,9 @@
+         var visionDelta: Int?
+         let limit: Int
+         var cache: [KVCache]
++        var snapshotLayers: [KVCache] { indexed?.layers ?? cache }
++        var indexed: Qwen4PromptState?
++        let storage: Qwen4ExpertStreaming?
+         let sampler: any LogitSampler
+         let progress: (@Sendable (Int, Int) -> Void)?
+         let prefill: PrefillState
+@@ -210,6 +214,8 @@
+             self.prefill = prefill
+             self.capturesReply = PromptCache.supportsReply(cache, allowStored: true)
+             self.cache = cache
++            self.storage = (context.model as? Qwen4MoEModel)?.expertStreaming
++                ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
+             self.output = output
+             self.handler = TextToolTokenLoopHandler(
+                 tokenizer: context.tokenizer, stopStrings: context.configuration.effectiveStopStrings,
+@@ -262,9 +268,21 @@
+             return false
+         }
+
++        func validStorage() -> Bool {
++            do {
++                try storage?.throwIfFailed()
++                return true
++            } catch {
++                // The HTTP handler reports the stored error when it observes the end of the stream.
++                lock.withLock { finished = true }
++                output.finish()
++                return false
++            }
++        }
++
+         // Both the batch loop and HTTP finalizer run this under container.perform.
+         func finish(model: any LanguageModel, store: PromptCache) async {
+-            guard !lock.withLock({ finished }) else { return }
++            guard !lock.withLock({ finished }), validStorage() else { return }
+             if capturesReply, let boundary = PromptCache.replyBoundary(
+                 promptCount: prompt.count, generatedCount: generatedIDs.count) {
+                 // A length stop can leave just the last draw outside the cache.
+@@ -272,6 +290,7 @@
+                    cache.allSatisfy({ $0.recurrentPromptState || $0.offset == boundary - 1 }), !isCancelled {
+                     _ = ContinuousBatcher.evaluate(
+                         model: model, inputs: [[previousToken]], caches: [cache], states: [visionState])
++                    guard validStorage() else { return }
+                     eval(cache)
+                     recurrent?.reply?.observe(generated: generatedIDs.count)
+                 }
+@@ -302,7 +321,10 @@
+         let turbo = self.turbo
+         let admission = try await container.perform { context -> (Row, Bool)? in
+             let cache = try context.model.newCache(parameters: parameters)
+-            let hybrid = RecurrentBatchLayer.supports(context.model)
++            let indexed = (context.model as? Qwen4MoEModel)?.expertStreaming == nil ? nil : Qwen4PromptState(cache)
++            let streamedDense = (context.model as? MLXLLM.Qwen35Model)?.expertStreaming != nil
++                && !cache.contains(where: { $0.recurrentPromptState })
++            let hybrid = RecurrentBatchLayer.supports(context.model) && !streamedDense
+             let scope: PromptCacheScope?
+             if let turbo {
+                 guard parameters.kvBits == nil, parameters.kvCache == nil, parameters.maxKVSize == nil,
+@@ -314,6 +336,9 @@
+                       let layout = AffinePromptLayout(cache: cache, bits: bits),
+                       let requestScope else { return nil }
+                 scope = layout.scope(requestScope)
++            } else if indexed != nil {
++                guard input?.image == nil, input?.video == nil else { return nil }
++                scope = requestScope
+             } else if hybrid {
+                 scope = requestScope
+                 guard input?.image == nil, input?.video == nil,
+@@ -324,7 +349,7 @@
+                       }) else { return nil }
+             } else if let format = parameters.attentionFormat {
+                 scope = requestScope
+-                guard context.model is Qwen2Model || context.model is Qwen3Model,
++                guard streamedDense || context.model is Qwen2Model || context.model is Qwen3Model,
+                       format == .int8 || format == .bf16, !cache.isEmpty,
+                       cache.allSatisfy({ ($0 as? StoredAttentionCache)?.format == format })
+                 else { return nil }
+@@ -334,12 +359,17 @@
+             else { scope = requestScope }
+             let row = Row(context: context, prompt: tokens, limit: limit, parameters: parameters, cache: cache,
+                           scope: scope, prefill: slot.prefill, output: continuation, permit: slot.permit)
+-            if hybrid {
++            try row.storage?.throwIfFailed()
++            row.indexed = indexed
++            if hybrid || indexed != nil {
++                let cache = row.snapshotLayers
+                 let marker = context.tokenizer.convertTokenToId("<|im_start|>")
+-                if let boundary = hybridCacheBoundary(promptTokens: tokens, imStartId: marker, cache: cache) {
++                let turn = hybridCacheBoundary(promptTokens: tokens, imStartId: marker, cache: cache)
++                if let boundary = turn ?? (indexed != nil && tokens.count > 1 ? tokens.count - 1 : nil) {
+                     let prefix = await cacheStore.restoreForPrefill(
+                         newTokens: tokens, limit: boundary, into: cache, scope: scope, prefill: slot.prefill)
+                     row.promptIndex = prefix.length
++                    indexed?.synchronize(position: prefix.length)
+                     let plan = prefix.length < boundary
+                         ? prefix.checkpointPlan(tokens: tokens, imStartId: marker, boundary: boundary) : nil
+                     let reply = scope == nil ? nil : RecurrentReply(layers: cache, promptCount: tokens.count)
+@@ -440,10 +470,17 @@
+                 let logits = Self.evaluate(
+                     model: context.model, inputs: inputs, caches: rows.map(\.cache),
+                     states: rows.map(\.visionState))
++                if rows[0].storage != nil, !rows[0].validStorage() {
++                    for row in rows {
++                        completed.insert(row.id)
++                        row.output.finish()
++                    }
++                    return (completed, rows.count)
++                }
+                 for row in rows where !row.isCancelled {
+                     guard let recurrent = row.recurrent else { continue }
+                     if row.prefillEnd == nil {
+-                        await recurrent.record(position: row.promptIndex, prompt: row.prompt, cache: row.cache,
++                        await recurrent.record(position: row.promptIndex, prompt: row.prompt, cache: row.snapshotLayers,
+                                                scope: row.scope, store: cacheStore)
+                     } else {
+                         recurrent.reply?.observe(generated: row.generated)
+@@ -504,6 +541,19 @@
+     ) -> [MLXArray] {
+         let lengths = inputs.map(\.count)
+         guard let width = lengths.max(), let first = caches.first else { return [] }
++        if let indexed = model as? Qwen4MoEModel {
++            // Every Qwen4 row advances its own indexer by the exact number of valid tokens.
++            var result = [Int: MLXArray]()
++            for (length, group) in Dictionary(grouping: inputs.indices, by: { lengths[$0] }) {
++                let ids = MLXArray(group.flatMap { inputs[$0].map(Int32.init) }, [group.count, length])
++                let (output, _) = indexed.forwardBatchWithCapture(
++                    ids, caches: group.map { caches[$0] }, captureLayerIDs: [])
++                for (row, index) in group.enumerated() {
++                    result[index] = output[row..<(row + 1), -1, 0...]
++                }
++            }
++            return inputs.indices.map { result[$0]! }
++        }
+         var recurrent = [RecurrentBatchLayer]()
+         let layers: [KVCache] = inputs.count == 1 ? first : first.indices.map { layer in
+             if first[layer] is MambaCache {
+diff --git a/tests/SwiftLMTests/ExpertServingTests.swift b/tests/SwiftLMTests/ExpertServingTests.swift
+--- a/tests/SwiftLMTests/ExpertServingTests.swift
++++ b/tests/SwiftLMTests/ExpertServingTests.swift
+@@ -76,7 +76,7 @@
+     }
+
+     func testStreamOptionsRejectUnsupportedCombinationsBeforeLoading() throws {
+-        for option in [["--parallel","2"], ["--preemption"], ["--ssd-prefetch"], ["--vision"]] {
++        for option in [["--parallel","0"], ["--preemption"], ["--ssd-prefetch"], ["--vision"]] {
+             XCTAssertThrowsError(try MLXServer.parse(["--model","tiny","--stream-experts"] + option)
+                 .validateExpertOptions())
+         }
+@@ -113,7 +113,16 @@
+         for type in ["mimo_v2", "qwen3_5_moe", "deepseek_v4"] {
+             let converted = ModelArchitectureInfo(modelType: type, processorClass: nil, supportsVision: false)
+             try native.validateStreamedSafetensors(for: converted)
+-            for option in ["--turbo-kv", "--int8-kv", "--bf16-kv", "--nvfp4-kv"] {
++            let parallel = try MLXServer.parse(args + ["--parallel", "2", "--int8-kv"])
++            if type == "qwen3_5_moe" {
++                try parallel.validateExpertOptions()
++                try parallel.validateStreamedSafetensors(for: converted)
++            } else {
++                XCTAssertThrowsError(try parallel.validateStreamedSafetensors(for: converted))
++            }
++            let incompatible = type == "qwen3_5_moe" ? ["--turbo-kv", "--nvfp4-kv"]
++                : ["--turbo-kv", "--int8-kv", "--bf16-kv", "--nvfp4-kv"]
++            for option in incompatible {
+                 XCTAssertThrowsError(
+                     try MLXServer.parse(args + [option]).validateStreamedSafetensors(for: converted))
+             }
+diff --git a/tests/SwiftLMTests/RecurrentBatchTests.swift b/tests/SwiftLMTests/RecurrentBatchTests.swift
+--- a/tests/SwiftLMTests/RecurrentBatchTests.swift
++++ b/tests/SwiftLMTests/RecurrentBatchTests.swift
+@@ -27,6 +27,94 @@
+             messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+             additionalContext: [String: any Sendable]?
+         ) throws -> [Int] { [] }
++    }
++
++    static func checkExpertBatch(
++        _ target: sending any LanguageModel, format: AttentionCacheFormat?, cancel: Bool = false,
++        truncate: URL? = nil
++    ) async throws {
++        if let format { try configureAttentionCache(format, model: target) }
++        let reader = try XCTUnwrap(
++            (target as? Qwen4MoEModel)?.expertStreaming ?? (target as? Qwen35Model)?.expertStreaming)
++        let context = ModelContext(
++            configuration: .init(directory: URL(fileURLWithPath: #filePath).deletingLastPathComponent()),
++            model: target, processor: StandInUserInputProcessor(), tokenizer: Tokenizer())
++        let container = ModelContainer(context: context)
++        let supported = await ContinuousBatcher.supports(container, attentionFormat: format)
++        XCTAssertTrue(supported)
++        let store = PromptCache(maxEntries: 4)
++        let scope = await store.scope(for: nil)
++        let steps = AsyncStream<Int>.makeStream()
++        let resume = AsyncStream<Void>.makeStream()
++        defer { steps.continuation.finish(); resume.continuation.finish() }
++        let batcher = ContinuousBatcher(
++            container: container, promptCache: store, prefillSize: 2, attentionFormat: format
++        ) { count in
++            steps.continuation.yield(count)
++            for await _ in resume.stream { break }
++        }
++        let slots = AsyncSemaphore(limit: 2)
++        await slots.wait()
++        await slots.wait()
++        let a = GenerationSlot(semaphore: slots)
++        let b = GenerationSlot(semaphore: slots)
++        defer { a.release(); b.release() }
++        let first = [1, 2, 3, 4, 5]
++        let second = [6, 7, 8, 9, 10, 11, 12]
++        var settings = GenerateParameters(maxTokens: 6, temperature: 0)
++        settings.attentionFormat = format
++        let parameters = settings
++        func submit(_ tokens: [Int], _ slot: GenerationSlot) async throws -> AsyncStream<Generation> {
++            let stream = try await batcher.generate(
++                tokens: tokens, limit: 6, parameters: parameters, slot: slot, scope: scope)
++            return try XCTUnwrap(stream)
++        }
++        func compare(_ tokens: [Int], _ stream: AsyncStream<Generation>) async throws {
++            var output = ""
++            var count = 0
++            for await event in stream {
++                output += event.chunk ?? ""
++                if let info = event.info { count = info.generationTokenCount }
++            }
++            let reference = try await container.perform { context in
++                var iterator = try TokenIterator(
++                    input: LMInput(tokens: MLXArray(tokens)), model: context.model, parameters: parameters)
++                return context.tokenizer.decode(tokenIds: Array(AnyIterator { iterator.next() }))
++            }
++            XCTAssertEqual(output, reference)
++            XCTAssertEqual(count, 6)
++        }
++        if let truncate {
++            let file = try FileHandle(forWritingTo: truncate)
++            try file.truncate(atOffset: 0)
++            try file.close()
++            resume.continuation.finish()
++            let failed = try await submit(first, a)
++            for await _ in failed { XCTFail("Failed expert reads must stop output.") }
++            XCTAssertThrowsError(try reader.throwIfFailed())
++            let report = try await store.report()
++            XCTAssertEqual(report.entries, 0)
++            return
++        }
++        var sizes = steps.stream.makeAsyncIterator()
++        let early = try await submit(first, a)
++        let initial = await sizes.next()
++        XCTAssertEqual(initial, 1)
++        let late = try await submit(second, b)
++        resume.continuation.yield(())
++        let joined = await sizes.next()
++        XCTAssertEqual(joined, 2)
++        if cancel {
++            let consumer = Task { for await _ in early {} }
++            consumer.cancel()
++            await consumer.value
++        }
++        resume.continuation.finish()
++        if !cancel { try await compare(first, early) }
++        try await compare(second, late)
++        try reader.throwIfFailed()
++        XCTAssertGreaterThan(reader.metrics().bytesRead, 0)
++        XCTAssertLessThanOrEqual(reader.metrics().peakResidentBytes, reader.reservation.cacheLimitBytes)
+     }
+
+     private func model(family: Family) throws -> any LanguageModel {
+diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
+--- a/tests/SwiftLMTests/DFlash2Tests.swift
++++ b/tests/SwiftLMTests/DFlash2Tests.swift
+@@ -967,6 +967,18 @@
+     private func batchDraft() throws -> DFlashDraftModel {
+         let config = try JSONDecoder().decode(DFlashDraftConfiguration.self, from: Data(json.utf8))
+         return withRandomState(MLXRandom.RandomState(seed: 11)) { DFlashDraftModel(config) }
++    }
++
++    func testStreamedQwen4OrdinaryBatchesAndReadFailures() async throws {
++        let fixture = try await streamedQwen4Fixture(headDim: 16)
++        for format in [AttentionCacheFormat?.none, .bf16, .int8, .nvfp4] {
++            let target = try await loadStreamedQwen4(at: fixture.root)
++            try await RecurrentBatchTests.checkExpertBatch(target, format: format)
++        }
++        let cancelled = try await loadStreamedQwen4(at: fixture.root)
++        try await RecurrentBatchTests.checkExpertBatch(cancelled, format: .int8, cancel: true)
++        let broken = try await loadStreamedQwen4(at: fixture.root)
++        try await RecurrentBatchTests.checkExpertBatch(broken, format: .bf16, truncate: fixture.checkpoint)
+     }
+
+     func testStreamedExpertTruncationAbortsDFlash2PrefillBeforePublishingOrSaving() async throws {
+diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
+--- a/tests/SwiftLMTests/NativeMTPTests.swift
++++ b/tests/SwiftLMTests/NativeMTPTests.swift
+@@ -1202,6 +1202,20 @@
+         for flags in [["--preemption"], ["--thinking-budget", "6"]] {
+             XCTAssertThrowsError(try MLXServer.parse(["--model", "target", "--mtp"] + flags)) { error in
+                 XCTAssertTrue(MLXServer.message(for: error).contains(flags[0]))
++            }
++        }
++    }
++
++    func testStreamedQwen35OrdinaryBatchesMatchSerial() async throws {
++        for hybrid in [false, true] {
++            let directory = try checkpoint(includeHead: false, experts: true, hybrid: hybrid)
++            var configuration = ModelConfiguration(directory: directory)
++            configuration.streamExperts = true
++            for format in [AttentionCacheFormat?.none, .bf16, .int8] {
++                let context = try await LLMModelFactory.shared._load(
++                    configuration: configuration.resolved(modelDirectory: directory, tokenizerDirectory: directory),
++                    tokenizerLoader: TransformersTokenizerLoader())
++                try await RecurrentBatchTests.checkExpertBatch(context.model, format: format)
+             }
+         }
+     }

@@ -30,6 +30,11 @@ final class NativeMTPSnapshotLoadTests: XCTestCase {
       "--mtp", "--prompt-cache-disk-mb", "8",
     ]
     expect(config.draftBytes) == nil
+    for turbo in [true, false] {
+      let concurrent = ChatLoadOptions(
+        speculation: .mtp, turboKV: turbo, promptCacheDiskMB: 8, parallel: 2)
+      expect(try self.load(target, concurrent).chat?.parallel) == 2
+    }
     let compressed = ChatLoadOptions(speculation: .mtp, turboKV: true, promptCacheDiskMB: 8)
     let restored = try load(target, compressed)
     expect(restored.chat?.swiftLMArguments(for: target.path)) == [
@@ -76,10 +81,8 @@ final class NativeMTPSnapshotLoadTests: XCTestCase {
     expect(try self.load(gguf, options)).to(throwError(errorType: BrokerError.self))
     for incompatible in [
       ChatLoadOptions(draftModel: "assistant", speculation: .mtp, promptCacheDiskMB: 8),
-      .init(speculation: .mtp, promptCacheDiskMB: 8, parallel: 2),
       .init(speculation: .mtp, promptCacheDiskMB: 8, preemption: true),
       .init(speculation: .mtp, streamExperts: true, promptCacheDiskMB: 8),
-      .init(speculation: .mtp, turboKV: true, promptCacheDiskMB: 8, parallel: 2),
       .init(speculation: .mtp, kvBits: .four, promptCacheDiskMB: 8),
       .init(speculation: .mtp, kvFormat: .nvfp4, promptCacheDiskMB: 8),
       .init(speculation: .mtp, stateFormat: .bf16, promptCacheDiskMB: 8),

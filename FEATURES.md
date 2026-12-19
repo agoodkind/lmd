@@ -108,9 +108,9 @@ This inventory covers the entire repository and the intended capabilities of the
 | DFlash2 speculative decoding | **WIP** |
 | Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
-| Serial Qwen text MTP with TurboQuant and a native prediction cache | **WIP** |
+| Serial and parallel Qwen text MTP with TurboQuant and a native prediction cache | **WIP** |
 | Parallel Qwen3.5 text MTP with native, BF16 or INT8 target attention | **WIP** |
-| Qwen3.5 MoE MTP with streamed target experts and a resident prediction head | **WIP** |
+| Qwen3.5 MoE MTP with streamed target experts, a resident prediction head and per-request disk snapshots | **WIP** |
 | Qwen prediction heads in safetensors checkpoints | **WIP** |
 | Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
 | Target and assistant memory reservations for MTP | **WIP** |
@@ -166,7 +166,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | FP32 and BF16 active recurrent state | **WIP** |
 | Exact and INT8 recurrent disk snapshots for Qwen3.5 and Qwen4 MoE | **WIP** |
 | Disk prompt-prefix snapshots for serial and parallel Qwen2 pairs with native, BF16 or INT8 attention | **WIP** |
-| Disk prompt-prefix snapshots for serial Qwen3.5 full-attention text with an embedded MTP head | **WIP** |
+| Disk prompt-prefix snapshots for serial and parallel Qwen3.5 full-attention text with an embedded MTP head | **WIP** |
 | Compressed snapshot persistence and restoration | **WIP** |
 
 ## 6. Model formats and quantization

@@ -84,17 +84,18 @@ extension ChatMemoryEstimate {
       embeddingWorkspace: info.embeddingWorkspaceBytes(tokens:))
     if let options, options.streamExperts {
       if options.speculation == .mtp {
-        guard options.supportsSerialEmbeddedMTP, !options.turboKV, info.architecture == "qwen35moe",
+        guard options.supportsEmbeddedTextMTP, !options.turboKV, info.architecture == "qwen35moe",
           let plan = info.expertStreaming, draftBytes == 0, draftMetadata == nil
         else { throw EstimationError.invalid("Use Qwen3.5 MoE with an embedded GGUF head.") }
-        return try estimate(
-          metadata: info.configuration,
-          modelBytes: info.weightBytes,
-          contextLength: contextLength ?? info.contextLength,
-          gguf: workspace,
-          options: ChatLoadOptions(languageOnly: true, speculation: .mtp),
-          allocatorPaddingBytes: padding
-        ).includingExperts(ExpertStorage(plan))
+        let prediction = MTPSelection(
+          options: options,
+          context: contextLength ?? info.contextLength,
+          weights: info.weightBytes,
+          assistant: 0,
+          padding: padding,
+          gguf: workspace)
+        return try prediction.estimate(target: info.configuration, draft: nil)
+          .includingExperts(ExpertStorage(plan))
       }
       guard let plan = info.expertStreaming, options.supportsExpertStreaming,
         draftBytes == 0, draftMetadata == nil

@@ -292,12 +292,12 @@ extension BrokerProtocolTests {
     let encoded = try JSONEncoder().encode(options)
     expect(try decoder.decode(ChatLoadOptions.self, from: encoded)) == options
     let incompatible: [ChatLoadOptions] = [
-      .init(streamExperts: true, parallel: 2),
+      .init(streamExperts: true, parallel: 9),
       .init(streamExperts: true, preemption: true),
       .init(prefillBackend: .coreML, streamExperts: true),
       .init(streamExperts: true, turboKV: true),
       .init(draftModel: "other", streamExperts: true),
-      .init(speculation: .mtp, streamExperts: true, parallel: 2),
+      .init(speculation: .mtp, streamExperts: true, preemption: true),
       .init(speculation: .dflash2, streamExperts: true),
     ]
     for selection in incompatible {

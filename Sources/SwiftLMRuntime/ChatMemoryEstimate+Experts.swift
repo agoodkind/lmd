@@ -61,7 +61,8 @@ extension ChatMemoryEstimate {
         model: model, metadata: metadata, contextLength: contextLength, options: options)
     }
     if convertedText(metadata) == .deepSeek {
-      guard options.streamExperts, options.supportsExpertStreaming else {
+      guard options.streamExperts, options.supportsExpertStreaming, (options.parallel ?? 1) == 1
+      else {
         throw EstimationError.invalid(
           "Use one native MLX text slot for DeepSeek V4 expert streaming.")
       }
@@ -134,10 +135,10 @@ extension ChatMemoryEstimate {
     let directory = URL(fileURLWithPath: model.path, isDirectory: true)
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
-    guard options.streamExperts, options.supportsSerialEmbeddedMTP,
+    guard options.streamExperts, options.supportsEmbeddedTextMTP,
       try decoder.decode(Discriminator.self, from: metadata).modelType == "qwen3_5_moe"
     else {
-      throw EstimationError.invalid("Use a single Qwen3.5 MoE text slot with an embedded head.")
+      throw EstimationError.invalid("Use Qwen3.5 MoE text with an embedded prediction head.")
     }
     let storage = try Qwen4ExpertStreaming.inspectQwen35MoE(
       directory: directory, metadata: metadata)
@@ -146,21 +147,34 @@ extension ChatMemoryEstimate {
       residentSizes: storage.residentSizes,
       modelBytes: model.sizeBytes,
       float32: storage.float32)
-    return try estimate(
-      metadata: weights.float32 ? streamedFloat32Metadata(metadata) : metadata,
-      modelBytes: model.sizeBytes - weights.experts.streamedBytes,
-      contextLength: contextLength,
-      gguf: nil,
-      options: ChatLoadOptions(
-        languageOnly: true, speculation: .mtp, turboKV: options.turboKV, kvFormat: options.kvFormat),
-      allocatorPaddingBytes: weights.padding
-    ).includingExperts(weights.experts)
+    let prediction = MTPSelection(
+      options: options,
+      context: contextLength,
+      weights: model.sizeBytes - weights.experts.streamedBytes,
+      assistant: 0,
+      padding: weights.padding,
+      gguf: nil)
+    let data = try weights.float32 ? streamedFloat32Metadata(metadata) : metadata
+    return try prediction.estimate(target: data, draft: nil).includingExperts(weights.experts)
   }
 
   private struct StreamingWeights {
     let experts: ExpertStorage
     let padding: Int64?
     let float32: Bool
+
+    func concurrent(_ metadata: Data, bytes: Int64, length: Int, options: ChatLoadOptions) throws
+      -> ChatMemoryEstimate
+    {
+      try estimateOrdinary(
+        metadata: float32 ? streamedFloat32Metadata(metadata) : metadata,
+        modelBytes: bytes - experts.streamedBytes,
+        contextLength: length,
+        gguf: nil,
+        options: options,
+        allocatorPaddingBytes: padding
+      ).includingExperts(experts)
+    }
   }
 
   private static func checkedStreamingWeights(
@@ -178,6 +192,7 @@ extension ChatMemoryEstimate {
 
   private static func qwen35MoESafetensors(_ target: Model) -> Bool {
     ["qwen3_5_moe", "qwen3_5_moe_text"].contains(target.modelType)
+      || (target.modelType == "qwen3_5_text" && (target.numExperts ?? 0) > 0)
   }
 
   private static func validateStreamingFamily(
@@ -190,10 +205,10 @@ extension ChatMemoryEstimate {
     }
     if qwen35 {
       guard (target.numExperts ?? 0) > 0, options.adapter == nil,
-        options.kvBits == nil, options.kvFormat == nil, options.stateFormat != .bf16,
+        options.kvBits == nil, options.kvFormat != .nvfp4,
         options.activeKVDiskMB == nil, options.recurrentSnapshot != .int8
       else {
-        throw EstimationError.invalid("Use native attention and recurrent caches for Qwen3.5 MoE.")
+        throw EstimationError.invalid("Use native, BF16 or INT8 attention with Qwen3.5 MoE.")
       }
     }
   }
@@ -222,6 +237,9 @@ extension ChatMemoryEstimate {
       experts.streamedBytes > 0, experts.streamedBytes < modelBytes,
       experts.cacheLimitBytes > 0, experts.workspaceBytes > 0
     else { throw EstimationError.invalid("Check the expert layout and streaming options.") }
+    if (options.parallel ?? 1) > 1 {
+      return try storage.concurrent(metadata, bytes: modelBytes, length: length, options: options)
+    }
     let unknown = target.unknownPrecision
     // Budget FP32 activations when the checkpoint does not declare its activation precision.
     if unknown || storage.float32 { target.dtype = "float32" }

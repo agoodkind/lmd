@@ -1,0 +1,46 @@
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -234,7 +234,7 @@
+     public private(set) var passthroughReason: String?
+
+     @_spi(Testing) public var turboQuantLayerCount: Int {
+-        mainCache.filter { $0 is TurboQuantKVCache }.count
++        mainCache.filter { ($0 as? TurboQuantKVCache)?.isCompressed == true }.count
+     }
+
+     public init(
+@@ -648,8 +648,17 @@
+         }
+
+         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
++        packVerificationHistory()
+     }
+
++    private func packVerificationHistory() {
++        // Multi-token verification would otherwise use TurboQuant's raw prefill path.
++        guard kvCachePlan.configuration?.strategy.identifier == .turboQuant else { return }
++        for case let layer as TurboQuantKVCache in mainCache where !layer.isCompressed {
++            layer.compressRawCache()
++        }
++    }
++
+     /// Build both target steps before evaluating either prediction. The second step
+     /// consumes the draft even when the first step will ultimately reject it.
+     private func verifyPair(
+@@ -1004,6 +1013,7 @@
+         // at which point the target's emit-hook cannot provide full_attention
+         // shared K/V and the next round transitions to passthrough.
+         kvCachePlan.apply(to: mainCacheStorage)
++        packVerificationHistory()
+         blockSizer?.record(
+             drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
+
+@@ -1181,6 +1191,7 @@
+
+         y = .init(tokens: token)
+         kvCachePlan.apply(to: mainCacheStorage)
++        packVerificationHistory()
+         return (
+             tokenInt,
+             DeferredTokenLogProbabilities.recording(
