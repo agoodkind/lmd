@@ -8,7 +8,7 @@
 //  Resolves the embedding host's tuning values. Explicit configuration always
 //  wins; auto values derive from free unified memory and a worst-case
 //  per-slot transient estimate. The cache cap resolves first, then the slot
-//  budget fits inside it (spec: Documentation/superpowers/specs/2026-06-10-embedding-perf-design.md).
+//  budget fits inside it.
 //
 
 import Foundation
