@@ -20,7 +20,7 @@ extension DevTool {
   /// this xcodebuild call exists for that one capability.
   func buildMetallib(configuration: String) throws {
     Output.debug("buildMetallib configuration=\(configuration)")
-    let expectedStamp = metallibStampInputs()
+    let expectedStamp = try metallibStampInputs()
     if let expectedStamp,
       hasValidMetallibBundle(configuration: configuration, expectedStamp: expectedStamp)
     {
@@ -59,7 +59,7 @@ extension DevTool {
       ],
       environment: xcodeBuildEnvironment()
     )
-    if let stamp = metallibStampInputs() {
+    if let stamp = try metallibStampInputs() {
       try writeStamp(stamp, to: metallibStampURL(configuration: configuration))
       saveMetallibToPoolCache(configuration: configuration, stamp: stamp)
     }
@@ -249,7 +249,7 @@ struct NaxBuildContext: Sendable {
   let includeRoot: URL
   let output: URL
   let compileFlags: [String]
-  let deploymentTarget: String
+  let linkFlags: [String]
 }
 
 // MARK: - NaxCompileAccumulator
@@ -316,34 +316,32 @@ extension DevTool {
       try writeLine("  nax: mlx-swift kernel source not found, runtime will JIT")
       return
     }
-    _ = try buildNaxMetallibs(kernelsDirectory: kernelsDirectory, into: naxLibraryDirectory())
+    try buildNaxMetallibs(kernelsDirectory: kernelsDirectory, into: naxLibraryDirectory())
   }
 
   /// Compile the AOT NAX metallibs in parallel from an mlx-swift kernel source
   /// directory into `output`. Skips compilation when the stamp and every
-  /// expected `.metallib` file already match. Returns the number of kernels
-  /// newly compiled (zero when skipped as up to date).
-  @discardableResult
-  func buildNaxMetallibs(kernelsDirectory: URL, into output: URL) throws -> Int {
-    let presentSources = naxKernelSources.filter { source in
-      fileManager.fileExists(
-        atPath: kernelsDirectory.appendingPathComponent(source + ".metal").path)
-    }
+  /// expected `.metallib` file already match.
+  func buildNaxMetallibs(kernelsDirectory: URL, into output: URL) throws {
+    let presentSources = presentNaxSources(in: kernelsDirectory)
     if presentSources.isEmpty {
       try removeIfExists(output)
       try writeLine("  nax: no kernels built, runtime will JIT")
-      return 0
+      return
     }
 
     // Match mlx-core's CMake metal command exactly: no -std (the default metal
     // version is correct), and -mmacosx-version-min set to the host OS. The
     // macOS 26.5 metal4.0 codegen miscompiles the M5 NAX bf16 GEMM; forcing
     // -std=metal4.0 or omitting the deployment target produces wrong bf16.
-    let osVersion = ProcessInfo.processInfo.operatingSystemVersion
-    let deploymentTarget =
-      "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
-    let expectedStamp = naxStampInputs(
-      deploymentTarget: deploymentTarget,
+    let deploymentTarget = hostDeploymentTarget
+    let context = makeNaxBuildContext(
+      kernelsDirectory: kernelsDirectory,
+      output: output,
+      deploymentTarget: deploymentTarget
+    )
+    let expectedStamp = try naxStampInputs(
+      context: context,
       presentSources: presentSources
     )
     if let expectedStamp,
@@ -351,7 +349,14 @@ extension DevTool {
         in: output, presentSources: presentSources, expectedStamp: expectedStamp)
     {
       try writeLine("  nax: metallibs up to date")
-      return 0
+      return
+    }
+    if let expectedStamp,
+      try restoreNaxFromPoolCache(
+        into: output, presentSources: presentSources, expectedStamp: expectedStamp)
+    {
+      try writeLine("  nax: restored from pool cache")
+      return
     }
 
     try ensureMetalToolchain()
@@ -360,11 +365,6 @@ extension DevTool {
     }
     try fileManager.createDirectory(at: output, withIntermediateDirectories: true)
 
-    let context = makeNaxBuildContext(
-      kernelsDirectory: kernelsDirectory,
-      output: output,
-      deploymentTarget: deploymentTarget
-    )
     Output.notice(
       "nax build kernels=\(presentSources.count) deploymentTarget=\(deploymentTarget)")
     try writeLine(
@@ -375,13 +375,41 @@ extension DevTool {
       Output.debug("nax kernel built=\(stem)")
       try writeLine("  nax: built \(stem).metallib")
     }
-    if let expectedStamp {
-      try writeStamp(expectedStamp, to: naxStampURL(in: output))
+    if let completedStamp = try expectedStamp
+      ?? naxStampInputs(
+        context: context, presentSources: presentSources)
+    {
+      try writeStamp(completedStamp, to: naxStampURL(in: output))
+      if let poolDir = poolArtifactDirectory(namespace: "lmd-nax", key: completedStamp) {
+        publishPoolDirectory(from: output, to: poolDir)
+      }
     }
-    return builtStems.count
   }
 
-  private func makeNaxBuildContext(
+  private func restoreNaxFromPoolCache(
+    into output: URL,
+    presentSources: [String],
+    expectedStamp: String
+  ) throws -> Bool {
+    guard let poolDir = poolArtifactDirectory(namespace: "lmd-nax", key: expectedStamp),
+      naxOutputIsCurrent(in: poolDir, presentSources: presentSources, expectedStamp: expectedStamp)
+    else {
+      return false
+    }
+    try fileManager.createDirectory(
+      at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try copyReplacingItem(at: poolDir, to: output)
+    return true
+  }
+
+  func presentNaxSources(in kernelsDirectory: URL) -> [String] {
+    naxKernelSources.filter { source in
+      fileManager.fileExists(
+        atPath: kernelsDirectory.appendingPathComponent(source + ".metal").path)
+    }
+  }
+
+  func makeNaxBuildContext(
     kernelsDirectory: URL,
     output: URL,
     deploymentTarget: String
@@ -402,7 +430,7 @@ extension DevTool {
       includeRoot: includeRoot,
       output: output,
       compileFlags: compileFlags,
-      deploymentTarget: deploymentTarget
+      linkFlags: ["-mmacosx-version-min=\(deploymentTarget)"]
     )
   }
 
@@ -445,10 +473,7 @@ extension DevTool {
         ])
     _ = try runCaptured(
       "xcrun",
-      [
-        "-sdk", "macosx", "metal", "-mmacosx-version-min=\(context.deploymentTarget)",
-        airFile.path, "-o", libraryFile.path,
-      ])
+      ["-sdk", "macosx", "metal"] + context.linkFlags + [airFile.path, "-o", libraryFile.path])
     let localFileManager = FileManager()
     if localFileManager.fileExists(atPath: airFile.path) {
       try localFileManager.removeItem(at: airFile)
@@ -457,8 +482,7 @@ extension DevTool {
   }
 
   private func forkMlxKernelsDirectory() -> URL? {
-    let kernels = patchedSwiftLM.appendingPathComponent(
-      "mlx-swift/Source/Cmlx/mlx/mlx/backend/metal/kernels")
+    let kernels = mlxKernels
     let probe = kernels.appendingPathComponent("steel/gemm/kernels/steel_gemm_fused_nax.metal")
     guard fileManager.fileExists(atPath: probe.path) else { return nil }
     return kernels

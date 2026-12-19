@@ -41,12 +41,35 @@ extension DevTool {
 
   func currentReleaseBuildStamp() -> String? {
     do {
-      let head = try runCaptured("git", ["rev-parse", "HEAD"]).output
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      let status = try runCaptured("git", ["status", "--porcelain"]).output
+      let trackedChanges = try runCapturedStdout(
+        "git", ["status", "--porcelain", "--untracked-files=no"]
+      ).output
+      // The shared workflow puts its swift-makefile checkout next to the LMD sources.
+      let untrackedInputs = try runCapturedStdout(
+        "git",
+        ["ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude,top).swift-makefile"]
+      ).output
+      guard trackedChanges.isEmpty, untrackedInputs.isEmpty else {
+        Output.debug("release build stamp unavailable for a modified checkout")
+        return nil
+      }
       let dependencies = try dependencyStamp()
       let tag = environment.values["RELEASE_TAG"] ?? ""
-      let payload = "\(head)\n\(dependencies)\n\(status)\n\(tag)"
+      guard let shader = try swiftLMMetalStamp(dependencies: dependencies),
+        let metal = try metallibStampInputs(),
+        let nax = try naxStampInputs(
+          context: makeNaxBuildContext(
+            kernelsDirectory: mlxKernels,
+            output: naxLibraryDirectory(),
+            deploymentTarget: hostDeploymentTarget),
+          presentSources: presentNaxSources(in: mlxKernels))
+      else {
+        return nil
+      }
+      let swiftLMStamp = swiftLMArtifactStamp(dependencies: dependencies, shader: shader)
+      let head = try runCapturedStdout("git", ["rev-parse", "HEAD"]).output
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let payload = "\(head)\n\(swiftLMStamp)\n\(metal)\n\(nax)\n\(tag)"
       return sha256Hex(of: Data(payload.utf8))
     } catch {
       Output.debug("release build stamp unavailable error=\(error)")
@@ -60,8 +83,12 @@ extension DevTool {
     else {
       return false
     }
+    let kernels = presentNaxSources(in: mlxKernels).flatMap { source in
+      let stem = (source as NSString).lastPathComponent
+      return ["nax/\(stem).metallib", "swiftlm/nax/\(stem).metallib"]
+    }
     let requiredPaths =
-      productBinaries + [
+      productBinaries + kernels + [
         "swiftlm/SwiftLM",
         "swiftlm/default.metallib",
         "default.metallib",
@@ -106,10 +133,7 @@ extension DevTool {
     else {
       return nil
     }
-    guard let toolchain = currentToolchainIdentity() else {
-      return nil
-    }
-    let digest = sha256Hex(of: Data("\(key)\n\(toolchain)".utf8))
+    let digest = sha256Hex(of: Data(key.utf8))
     return URL(fileURLWithPath: poolRoot)
       .appendingPathComponent(namespace)
       .appendingPathComponent(digest)
@@ -140,21 +164,19 @@ extension DevTool {
     }
   }
 
-  private func currentToolchainIdentity() -> String? {
-    guard let metalVersion = metalCompilerVersion() else {
+  func currentToolchainIdentity() -> String? {
+    guard let metalVersion = metalCompilerIdentity() else {
       return nil
     }
     do {
-      let devDir = try runCapturedStdout("xcode-select", ["-p"]).output
-        .trimmingCharacters(in: .whitespacesAndNewlines)
       let swiftVersion = try runCapturedStdout("swift", ["--version"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !devDir.isEmpty, !swiftVersion.isEmpty else {
+      guard !swiftVersion.isEmpty else {
         return nil
       }
-      return "\(devDir)\n\(swiftVersion)\n\(metalVersion)"
+      return "\(swiftVersion)\n\(metalVersion)"
     } catch {
-      Output.notice("pool cache toolchain identity unavailable error=\(error)")
+      Output.notice("artifact cache toolchain identity unavailable error=\(error)")
       return nil
     }
   }
@@ -163,29 +185,36 @@ extension DevTool {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }
 
-  func metalCompilerVersion() -> String? {
-    Output.debug("metalCompilerVersion")
+  func metalCompilerIdentity() -> String? {
+    Output.debug("metalCompilerIdentity")
     do {
       let output = try runCaptured("xcrun", ["-sdk", "macosx", "metal", "--version"]).output
-      let firstLine = output.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-      let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-      return trimmed.isEmpty ? nil : trimmed
+      guard let compiler = Self.metalVersion(from: output) else { return nil }
+      return try "\(compiler)\nxcode=\(xcodeBuildVersion())\nsdk=\(sdkBuildVersion("macosx"))"
     } catch {
       Output.debug("metal version probe failed error=\(error)")
       return nil
     }
   }
 
-  func tuistStampInputs() -> String? {
+  static func metalVersion(from output: String) -> String? {
+    // The compiler reports its version before the runner-specific InstalledDir.
+    output.split(whereSeparator: \.isNewline)
+      .lazy
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .first { $0.hasPrefix("Apple metal version ") }
+  }
+
+  func tuistStampInputs(metalDependencies: String? = nil) -> String? {
     let trackedFiles = [
-      "Products/Patched/inputs",
       "Tuist/Package.swift",
       "Tuist/Package.resolved",
       "Project.swift",
       "Tuist.swift",
     ]
-    var lines: [String] = []
-    for relative in trackedFiles {
+    let inputs = metalDependencies == nil ? ["Products/Patched/inputs"] : []
+    var lines = metalDependencies.map { [$0] } ?? []
+    for relative in inputs + trackedFiles {
       let url = repoRoot.appendingPathComponent(relative)
       do {
         let data = try Data(contentsOf: url)
@@ -198,19 +227,17 @@ extension DevTool {
     return lines.joined(separator: "\n") + "\n"
   }
 
-  func metallibStampInputs() -> String? {
-    let resolvedURL = repoRoot.appendingPathComponent("Tuist/Package.resolved")
-    guard let metalVersion = metalCompilerVersion() else {
+  func metallibStampInputs() throws -> String? {
+    let dependencies = try metalDependencyStamp(root: repoRoot, prepared: dependencyStamp())
+    let sources = patchedSwiftLM.appendingPathComponent("mlx-swift/Source/Cmlx/mlx-generated/metal")
+    let digest = try shaderTreeDigest(in: sources)
+    guard let projectInputs = tuistStampInputs(metalDependencies: dependencies),
+      let toolchain = currentToolchainIdentity()
+    else {
       return nil
     }
-    do {
-      let data = try Data(contentsOf: resolvedURL)
-      return try dependencyStamp()
-        + "\ntuist_resolved=\(sha256Hex(of: data))\nmetal=\(metalVersion)\n"
-    } catch {
-      Output.debug("metallib stamp missing Tuist/Package.resolved error=\(error)")
-      return nil
-    }
+    let deployment = environment.values["MACOSX_DEPLOYMENT_TARGET", default: ""]
+    return "\(projectInputs)\n\(toolchain)\nsources=\(digest)\ndeployment=\(deployment)"
   }
 
   func hasValidMetallibBundle(configuration: String, expectedStamp: String) -> Bool {
@@ -240,26 +267,26 @@ extension DevTool {
   }
 
   func naxStampInputs(
-    deploymentTarget: String,
+    context: NaxBuildContext,
     presentSources: [String]
-  ) -> String? {
+  ) throws -> String? {
     Output.debug("naxStampInputs kernels=\(presentSources.count)")
-    guard let metalVersion = metalCompilerVersion() else {
-      return nil
-    }
-    do {
-      let inputs = try dependencyStamp()
-      let kernelList = presentSources.sorted().joined(separator: ",")
-      return [
-        "mlx-swift=\(inputs)",
-        "deployment=\(deploymentTarget)",
-        "metal=\(metalVersion)",
-        "kernels=\(kernelList)",
-      ].joined(separator: "\n") + "\n"
-    } catch {
-      Output.debug("nax stamp input missing error=\(error)")
-      return nil
-    }
+    let inputs = try metalDependencyStamp(root: repoRoot, prepared: dependencyStamp())
+    guard let compiler = metalCompilerIdentity() else { return nil }
+    return try naxStamp(
+      context: context, presentSources: presentSources, dependencies: inputs, compiler: compiler)
+  }
+
+  func naxStamp(
+    context: NaxBuildContext, presentSources: [String], dependencies: String, compiler: String
+  ) throws -> String {
+    let sources = try shaderTreeDigest(in: context.kernelsDirectory)
+    return [
+      dependencies, compiler, "sources=\(sources)",
+      "compile=\(context.compileFlags.joined(separator: " "))",
+      "link=\(context.linkFlags.joined(separator: " "))",
+      "kernels=\(presentSources.sorted().joined(separator: ","))",
+    ].joined(separator: "\n") + "\n"
   }
 
   func naxOutputIsCurrent(
