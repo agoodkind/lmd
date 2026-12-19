@@ -25,12 +25,12 @@ Edit the source of truth, not this file.
 | LaunchAgent plist | `deploy/io.goodkind.lmd.serve.plist.example` |
 | CI build and test pipeline | `.github/workflows/ci.yml` |
 | CI release pipeline (sign, notarize, tag, release) | `.github/workflows/release.yml` |
-| Active design notes | `Documentation/plan/*.md` |
+| Active design notes | `Documentation/Plans/*.md` |
 | User-facing overview | `README.md` |
 | Feature inventory | Update [FEATURES.md](FEATURES.md) when a feature changes or its merge status changes. |
-| Using and observing a running lmd | `Documentation/operations.md` |
-| M5 accelerator (NAX) kernels and the 16-bit miscompile workaround | `Documentation/nax.md` |
-| Quantized embedding weights and how to put them in production | `Documentation/quantization.md` |
+| Using and observing a running lmd | `Documentation/Guides/Operations.md` |
+| M5 accelerator (NAX) kernels and the 16-bit miscompile workaround | `Documentation/Explanation/NAX.md` |
+| Quantized embedding weights and how to put them in production | `Documentation/Explanation/Quantization.md` |
 
 If you find yourself enumerating targets, categories, or filenames in prose, link to the source of truth instead.
 
@@ -198,7 +198,7 @@ The .p12 must contain exactly one identity, because a full keychain export excee
 - A new library target needs a `.target` in `Package.swift` and a `frameworkTarget` in `Project.swift`, plus a `.testTarget` in both when it needs tests. No other ceremony.
 - A new file starts with `private let log = AppLogger.logger(category: "...")`, before any other declaration.
 - A new plist under `deploy/` sets `StandardOutPath` to `/dev/null` and `StandardErrorPath` to a real file under `~/Library/Logs/`, so Swift runtime crash banners survive.
-- Cross-language scripts live in their own files with the matching extension, such as `.sh` or `.py`, and are invoked from Swift, Make, or another shell. Do not inline a script through a heredoc. The lmd codebase itself targets pure Swift with no shell driver, per `Documentation/plan/VIDEO_ROUTING_FINAL_DECISION.md`, so this rule covers only the cases where calling another language is unavoidable.
+- Cross-language scripts live in their own files with the matching extension, such as `.sh` or `.py`, and are invoked from Swift, Make, or another shell. Do not inline a script through a heredoc. The lmd codebase itself targets pure Swift with no shell driver, per `Documentation/Plans/VideoRoutingFinalDecision.md`, so this rule covers only the cases where calling another language is unavoidable.
 
 ## 11. Anti-patterns to reject on sight
 
@@ -216,5 +216,5 @@ The .p12 must contain exactly one identity, because a full keychain export excee
 1. Read `Package.swift` for the target graph.
 2. Read `Makefile` for the canonical commands.
 3. Read `.github/workflows/*.yml` for the canonical CI commands.
-4. Read `Documentation/plan/*.md` for the latest design intent on the subsystem you are touching.
+4. Read `Documentation/Plans/*.md` for the latest design intent on the subsystem you are touching.
 5. Re-read this file and find the rule you were about to violate.

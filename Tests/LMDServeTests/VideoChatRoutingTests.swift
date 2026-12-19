@@ -466,7 +466,7 @@ extension VideoChatRoutingTests {
     // into the response envelope's `message` field. A typed error that
     // produces an empty string under `\(error)` would emit an envelope with
     // an empty `message`, which violates the "no empty reply" guarantee in
-    // Documentation/plan/VIDEO_ROUTING_FINAL_DECISION.md. Guard the property here so any
+    // Documentation/Plans/VideoRoutingFinalDecision.md. Guard the property here so any
     // new error case must ship a non-empty description.
     let buildErrors: [VideoChatRequestBuildError] = [
       .invalidJSON,
