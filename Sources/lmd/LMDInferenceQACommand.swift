@@ -30,46 +30,46 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   @Flag(name: .long, help: "List the available suites.")
   var listSuites = false
 
+  @Option(
+    name: .long,
+    help: "Checkpoint store manifest. Required to select the trained-embeddings suite.")
+  var checkpoints: String?
+
+  @Option(
+    name: .customLong("reserve-gib"),
+    help: "GiB of memory that must remain available after each trained checkpoint load.")
+  var reserveGiB = 20
+
+  @Option(
+    name: .customLong("memory-watch-seconds"),
+    help: "Seconds the memory watch allows the run and each suite before it stops them.")
+  var memoryWatchSeconds = InferenceMemory.defaultMaximumSeconds
+
+  @Option(name: .long, help: "Existing folder for run folders, evidence and child TMPDIR.")
+  var scratch = InferenceProcess.defaultScratch
+
   private static let suites = [
     "lifecycle", "architectures", "cluster", "draft", "embeddings", "experts", "media", "mtp",
     "speech",
   ]
 
-  private static let healthTimeoutSeconds = 35
-  private static let healthRequestSeconds: TimeInterval = 5
-  private static let attosecondsPerSecond = 1e18
-  private static let healthIntervalMilliseconds = 200
-  private static let healthRetryCount = 5
-  private static let healthRetryDelays = (0..<healthRetryCount).map { 1 << $0 }
-  private static let healthTimeout = Duration.seconds(healthTimeoutSeconds)
-  private static let healthInterval = DispatchTimeInterval.milliseconds(healthIntervalMilliseconds)
-
   mutating func run() async throws {
+    let available = checkpoints == nil ? Self.suites : Self.suites + Self.trainedSuites
     if listSuites {
-      FileHandle.standardOutput.write(Data((Self.suites.joined(separator: "\n") + "\n").utf8))
+      FileHandle.standardOutput.write(Data((available.joined(separator: "\n") + "\n").utf8))
       return
     }
-    let requested = suite.isEmpty ? Self.suites : suite
-    guard requested.allSatisfy(Self.suites.contains), Set(requested).count == requested.count else {
-      throw ValidationError("Select distinct suites listed by lmd qa inference --list-suites.")
-    }
-    let selection = Self.suites.filter(requested.contains)
-    guard ["Debug", "Release"].contains(buildConfiguration) else {
-      throw ValidationError("Select Debug or Release.")
-    }
+    let selection = try select(from: available, defaults: Self.suites)
+    let settings = try configure()
     let repository = URL(fileURLWithPath: root, isDirectory: true).standardizedFileURL
     let evidence = try Self.makeDirectory("lmd-inference-results")
     FileHandle.standardOutput.write(Data((evidence.path + "\n").utf8))
-    let config = buildConfiguration
     let run = Task {
-      let monitor = InferenceMemory()
+      let monitor = InferenceMemory(maximumSeconds: settings.memoryWatchSeconds)
       do {
         try await monitor.watch {
           try await Self.verify(
-            repository: repository,
-            evidence: evidence,
-            configuration: config,
-            selection: selection)
+            repository: repository, evidence: evidence, selection: selection, settings: settings)
         }
       } catch {
         let failure = error
@@ -111,18 +111,19 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   }
 
   private static func verify(
-    repository: URL, evidence: URL, configuration: String, selection: [String]
+    repository: URL, evidence: URL, selection: [String], settings: InferenceRunSettings
   ) async throws {
+    let build = settings.configuration
     let work = InferenceProcess.scratch.appendingPathComponent("lmd-inference-\(UUID())")
     try FileManager.default.createDirectory(
       at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     do {
       try Data((work.path + "\n").utf8).write(
         to: evidence.appending(component: "workspace.txt"), options: .atomic)
-      let products = repository.appending(path: "Products/Build/\(configuration)")
+      let products = repository.appending(path: "Products/Build/\(build)")
       try InferenceEvidence.capture(root: repository, products: products, evidence: evidence)
       let (fixtures, exporters) = try await InferenceFixtures.generate(
-        root: repository, work: work, configuration: configuration, suites: Set(selection))
+        root: repository, work: work, configuration: build, suites: Set(selection))
       var checks = exporters
       try await checks.attempt("fixture-evidence") {
         try InferenceEvidence.captureFixtures(fixtures, evidence: evidence)
@@ -133,7 +134,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
           root: repository,
           fixtures: fixtures,
           evidence: evidence,
-          configuration: configuration)
+          settings: settings)
       }
       try checks.finish(at: evidence.appending(component: "checks.json"))
     } catch let interruption as InferenceWorkspaceCleanupFailure {
@@ -148,38 +149,6 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       throw failure
     }
     try finalizeWork(work, evidence: evidence)
-  }
-
-  static func waitForHealth(
-    _ context: InferenceContext, label: String = "health", budget: Duration = healthTimeout
-  ) async throws {
-    let clock = ContinuousClock()
-    let deadline = clock.now + budget
-    var nextAttempt = clock.now
-    var retries = Self.healthRetryDelays.makeIterator()
-    for await _ in InferenceProcess.ticks(every: healthInterval) {
-      try Task.checkCancellation()
-      _ = try InferenceProcess.checkMemory()
-      if clock.now >= deadline { break }
-      if clock.now < nextAttempt { continue }
-      do {
-        let remaining = clock.now.duration(to: deadline).components
-        let seconds =
-          Double(remaining.seconds) + Double(remaining.attoseconds) / attosecondsPerSecond
-        if seconds <= 0 { break }
-        let timeout = min(seconds, healthRequestSeconds)
-        _ = try await context.exchange("/health", label: label, timeout: timeout)
-        return
-      } catch {
-        log.debug(
-          "inference.waiting_for_broker error=\(error.localizedDescription, privacy: .public)")
-        if error is CancellationError || error is InferenceRunInterruption { throw error }
-        guard let delay = retries.next() else { break }
-        nextAttempt = clock.now + .seconds(delay)
-      }
-    }
-    throw InferenceFailure(
-      "The isolated broker did not pass its health check before its readiness deadline.")
   }
 
   private struct SuiteResult: Codable {
@@ -203,9 +172,13 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   }
 
   private static func verifySuites(
-    _ selection: [String], root: URL, fixtures: URL, evidence: URL, configuration: String
+    _ selection: [String],
+    root: URL,
+    fixtures: URL,
+    evidence: URL,
+    settings: InferenceRunSettings
   ) async throws {
-    let monitor = InferenceMemory()
+    let monitor = InferenceMemory(maximumSeconds: settings.memoryWatchSeconds)
     var failures: [String] = []
     for name in selection {
       try Task.checkCancellation()
@@ -214,8 +187,21 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
         try await monitor.watch {
           let directory = evidence.appending(component: name)
           try runSuiteDirectory(directory)
-          try await runSuite(
-            name, root: root, fixtures: fixtures, evidence: directory, configuration: configuration)
+          if Self.trainedSuites.contains(name) {
+            try await runTrainedSuite(
+              name,
+              root: root,
+              fixtures: fixtures,
+              evidence: directory,
+              settings: settings)
+          } else {
+            try await runSuite(
+              name,
+              root: root,
+              fixtures: fixtures,
+              evidence: directory,
+              configuration: settings.configuration)
+          }
         }
       } catch {
         failures.append("\(name). \(error.localizedDescription)")

@@ -4,15 +4,15 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Work tracker
 
-The current work reduces the changes LMD maintains in its dependencies. [Draft pull request #165](https://github.com/agoodkind/lmd/pull/165) combines the original eight pull requests and removes unused code and tests without a runner. The local branch `agoodkind/lmd-swiftlm-trial` adds the model, serving, scoring and prompt storage changes below.
+Use `agoodkind/lmd-restructure` for all native inference work. [Draft pull request #165](https://github.com/agoodkind/lmd/pull/165) tracks this branch. Update it directly. Voice and distributed inference remain outside the current work.
 
 | Phase | Status | Evidence and remaining work |
 | --- | --- | --- |
-| 0. Reconcile branches | Complete | The integration branch combines the native inference work. |
+| 0. Reconcile branches | Complete | The draft combines the eight original pull requests, the SwiftLM changes and the trained embedding checks. |
 | 1. Implement and test with small models | Complete locally | All nine [inference suites](InferenceQA.md) passed in Debug and Release at `6ec224a`. The latest Debug run passed all nine at `cf23853a`. The new code still needs a Release run. |
 | 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
 | 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
-| 4. Verify and prepare for review | Pending | Run the complete regression and performance checks on the final code. Publish the results and split the work into independently verifiable pull requests. |
+| 4. Verify and prepare for review | Pending | Run the full regression and performance checks on the final code. Publish the results in the existing draft. |
 
 ### Dependency changes
 
@@ -22,10 +22,10 @@ The current work reduces the changes LMD maintains in its dependencies. [Draft p
 | Serving | LMD validates generation settings, prepares compressed prompts, and implements Core ML prefill, draft adapters, prompt lookup, tokenization and stream monitoring. |
 | Scoring | LMD computes rankings and decision scores. SwiftLM handles HTTP requests and concurrency. |
 | Prompt storage | LMD reads, validates, writes and evicts snapshots. SwiftLM chooses when to save or restore live model state. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
-| Audio | Pending. Use the full upstream package. Remove the patches that exclude unused models and keep local file checks in LMD. |
+| Server integration | LMD implements draft selection, model detection, batching and request validation. SwiftLM compiles the extensions with the server and model types they use. |
 | Patch review | In progress. Limit dependency patches to fixes and small changes that LMD cannot implement directly. Rebuild the patch series by feature and verify that later patches do not rewrite earlier additions. |
 
-The local branch `agoodkind/lmd-phase2-trained-verification` contains the trained-model checks. Integrate them after reorganizing the patches. The measurements below cover individual revisions and do not establish performance for the current branch.
+The trained embedding checks require an explicit suite selection and a checkpoint manifest. The measurements below apply only to the revisions that produced them.
 
 ## Archive migration
 

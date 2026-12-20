@@ -508,7 +508,7 @@ extension ModelCatalog {
     ]
     guard
       let enumerator = fileManager.enumerator(
-        at: URL(fileURLWithPath: path),
+        at: URL(fileURLWithPath: path).resolvingSymlinksInPath(),
         includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey, .isRegularFileKey],
         options: options
       )

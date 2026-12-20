@@ -1,0 +1,182 @@
+diff --git a/Libraries/MLXDecisions/Models/D1OmniAudio.swift b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
+index 1980480b0cbb229e7ba82ac3c50b172882284126..113f1c1a86d492d3afcfb99c274be608cf7ffcd9 100644
+--- a/Libraries/MLXDecisions/Models/D1OmniAudio.swift
++++ b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
+@@ -161,41 +161,8 @@ struct D1OmniMelFrontend {
+     ///
+     /// Computed in Double with librosa's float32 roundings, which reproduces it bit for bit.
+     static func slaneyFilterbank(melBins: Int) -> [Float] {
+-        let fSp = 200.0 / 3
+-        let minLogHz = 1000.0
+-        let minLogMel = minLogHz / fSp
+-        let logStep = Foundation.log(6.4) / 27.0
+-        func hzToMel(_ f: Double) -> Double {
+-            f >= minLogHz ? minLogMel + Foundation.log(f / minLogHz) / logStep : f / fSp
+-        }
+-        func melToHz(_ m: Double) -> Double {
+-            m >= minLogMel ? minLogHz * Foundation.exp(logStep * (m - minLogMel)) : fSp * m
+-        }
+-
+-        // np.linspace: i * step + start, with the last point set to stop.
+-        let low = hzToMel(0)
+-        let high = hzToMel(Double(sampleRate) / 2)
+-        let points = melBins + 2
+-        let step = (high - low) / Double(points - 1)
+-        var mels = (0 ..< points).map { Double($0) * step + low }
+-        mels[points - 1] = high
+-        let hz = mels.map(melToHz)
+-
+-        // np.fft.rfftfreq
+-        let binWidth = 1.0 / (Double(fftSize) * (1.0 / Double(sampleRate)))
+-        let bins = fftSize / 2 + 1
+-        var weights = [Float](repeating: 0, count: melBins * bins)
+-        for i in 0 ..< melBins {
+-            let norm = 2.0 / (hz[i + 2] - hz[i])
+-            for k in 0 ..< bins {
+-                let f = Double(k) * binWidth
+-                let lower = -(hz[i] - f) / (hz[i + 1] - hz[i])
+-                let upper = (hz[i + 2] - f) / (hz[i + 2] - hz[i + 1])
+                 let triangle = Float(Swift.max(0, Swift.min(lower, upper)))
+                 weights[i * bins + k] = Float(Double(triangle) * norm)
+-            }
+-        }
+-        return weights
+     }
+
+     /// A waveform `[N]` -> features `[1, N / 160 + 1, melBins]` and the number of valid frames.
+diff --git a/Libraries/MLXLMCommon/SlaneyFilterbank.swift b/Libraries/MLXLMCommon/SlaneyFilterbank.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d6d5c96ed4ffd761b6698abed0404175ea97f5f
+--- /dev/null
++++ b/Libraries/MLXLMCommon/SlaneyFilterbank.swift
+@@ -0,0 +1,46 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++
++package enum SlaneyFilterbank {
++    package static func weights(
++        melBins: Int, fftSize: Int, sampleRate: Int, roundTriangleToFloat32: Bool
++    ) -> [Float] {
++        let fSp = 200.0 / 3
++        let minLogHz = 1000.0
++        let minLogMel = minLogHz / fSp
++        let logStep = Foundation.log(6.4) / 27.0
++        func hzToMel(_ f: Double) -> Double {
++            f >= minLogHz ? minLogMel + Foundation.log(f / minLogHz) / logStep : f / fSp
++        }
++        func melToHz(_ m: Double) -> Double {
++            m >= minLogMel ? minLogHz * Foundation.exp(logStep * (m - minLogMel)) : fSp * m
++        }
++
++        // np.linspace: i * step + start, with the last point set to stop.
++        let low = hzToMel(0)
++        let high = hzToMel(Double(sampleRate) / 2)
++        let points = melBins + 2
++        let step = (high - low) / Double(points - 1)
++        var mels = (0 ..< points).map { Double($0) * step + low }
++        mels[points - 1] = high
++        let hz = mels.map(melToHz)
++
++        // np.fft.rfftfreq
++        let binWidth = 1.0 / (Double(fftSize) * (1.0 / Double(sampleRate)))
++        let bins = fftSize / 2 + 1
++        var weights = [Float](repeating: 0, count: melBins * bins)
++        for i in 0 ..< melBins {
++            let norm = 2.0 / (hz[i + 2] - hz[i])
++            for k in 0 ..< bins {
++                let f = Double(k) * binWidth
++                let lower = -(hz[i] - f) / (hz[i + 1] - hz[i])
++                let upper = (hz[i + 2] - f) / (hz[i + 2] - hz[i + 1])
++                let triangle = Swift.max(0, Swift.min(lower, upper))
++                let rounded = roundTriangleToFloat32 ? Double(Float(triangle)) : triangle
++                weights[i * bins + k] = Float(rounded * norm)
++            }
++        }
++        return weights
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Qwen3OmniWaveformProcessor.swift b/Libraries/MLXVLM/Models/Qwen3OmniWaveformProcessor.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..421bd4781b5ec6d9aa675ad3c8bd505986a91eaf
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Qwen3OmniWaveformProcessor.swift
+@@ -0,0 +1,78 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++/// Whisper log-mel features used by the Qwen3 Omni Thinker.
++struct Qwen3OmniWaveformProcessor: Sendable {
++    static let sampleRate = 16_000
++    private static let fftSize = 400
++    private static let hopLength = 160
++
++    private let melBins: Int
++    private let maximumSamples: Int
++    private let filterbank: [Float]
++    private let window: [Float]
++
++    init(melBins: Int, maximumSamples: Int) throws {
++        guard melBins > 0, melBins <= Self.fftSize / 2 + 1,
++            maximumSamples > Self.fftSize / 2,
++            maximumSamples <= Int(Int32.max) - Self.fftSize,
++            maximumSamples.isMultiple(of: Self.hopLength)
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the Qwen3 Omni audio feature geometry.")
++        }
++        self.melBins = melBins
++        self.maximumSamples = maximumSamples
++        filterbank = SlaneyFilterbank.weights(
++            melBins: melBins, fftSize: Self.fftSize, sampleRate: Self.sampleRate,
++            roundTriangleToFloat32: false)
++        window = (0 ..< Self.fftSize).map { index in
++            Float(0.5 - 0.5 * cos(2 * .pi * Double(index) / Double(Self.fftSize)))
++        }
++    }
++
++    func callAsFunction(_ audio: UserInput.Audio) async throws -> MaterializedArray {
++        var processing = UserInput.AudioProcessing()
++        processing.sampleRate = Double(Self.sampleRate)
++        let waveform = try await audio.asMLXArray(processing: processing)
++        return try features(from: waveform).materialized()
++    }
++
++    func features(from waveform: MLXArray) throws -> MLXArray {
++        try Task.checkCancellation()
++        guard waveform.ndim == 1, waveform.size > 0, waveform.dtype.isFloatingPoint else {
++            throw ModelFactoryError.invalidConfiguration("Provide mono Qwen3 Omni audio samples.")
++        }
++        let count = min(waveform.size, maximumSamples)
++        let samples = waveform[..<count].asType(.float32)
++        guard all(isFinite(samples)).item(Bool.self) else {
++            throw ModelFactoryError.invalidConfiguration("Provide finite Qwen3 Omni audio samples.")
++        }
++
++        let zeroPadded = padded(samples, widths: [IntOrPair((0, maximumSamples - count))])
++        let half = Self.fftSize / 2
++        let leading = MLXArray((1 ... half).reversed().map(Int32.init))
++        let trailing = MLXArray(
++            ((maximumSamples - half - 1) ..< (maximumSamples - 1)).reversed().map(Int32.init))
++        let reflected = concatenated([
++            take(zeroPadded, leading, axis: 0),
++            zeroPadded,
++            take(zeroPadded, trailing, axis: 0),
++        ])
++        let frames = asStrided(
++            reflected, [maximumSamples / Self.hopLength, Self.fftSize],
++            strides: [Self.hopLength, 1])
++        let power = abs(MLXFFT.rfft(frames * MLXArray(window), axis: -1)).square()
++        let filters = MLXArray(filterbank, [melBins, half + 1])
++        let mel = matmul(filters, power.transposed())
++        let logged = log10(maximum(mel, 1e-10))
++        let normalized = (maximum(logged, max(logged) - 8) + 4) / 4
++
++        let validFrames = 1 + (count - 1) / Self.hopLength
++        try Task.checkCancellation()
++        return normalized[0..., ..<validFrames]
++    }
++}

@@ -1,0 +1,22 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen3Next.swift b/Libraries/MLXLLM/Models/Qwen3Next.swift
+index 9957ed2862119686a595cab0a931cc604f008bc2..dfa9872ea4ff894b544a6cd463df5616b0c26938 100644
+--- a/Libraries/MLXLLM/Models/Qwen3Next.swift
++++ b/Libraries/MLXLLM/Models/Qwen3Next.swift
+@@ -808,10 +808,17 @@ public class Qwen3NextModel: Module, LLMModel, KVCacheDimensionProvider {
+     }
+
+     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        let storedFormat = parameters?.attentionFormat
++        let headDim = configuration.headDim ?? configuration.hiddenSize / configuration.attentionHeads
+         let cache: [KVCache] = try model.layers.map { layer in
+             if layer.isLinear {
+                 return MambaCache()
+             }
++            if let storedFormat {
++                return try storedFormat.denseLayer(
++                    heads: configuration.kvHeads, start: .compressed(headDim: headDim),
++                    parameters: parameters)
++            }
+             return try makeAttentionKVCache(parameters: parameters, start: .deferred)
+         }
+         return try (parameters?.recurrentState ?? .fp32).configureGatedDelta(cache)

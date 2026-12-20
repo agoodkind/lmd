@@ -22,14 +22,19 @@ actor InferenceMemory {
     var pressureFlags: UInt32 = 0
   }
 
+  static let defaultMaximumSeconds = 7_200
   private static let intervalMilliseconds = 100
-  private static let maximumSeconds = 7_200
   private static let millisecondsPerSecond = 1_000.0
   private static let attosecondsPerMillisecond = 1e15
 
   private let clock = ContinuousClock()
+  private let maximumSeconds: Int
   private var previous: (time: ContinuousClock.Instant, available: Int64)?
   private(set) var samples = Samples()
+
+  init(maximumSeconds: Int) {
+    self.maximumSeconds = maximumSeconds
+  }
 
   func watch<Result: Sendable>(
     _ operation: @escaping @Sendable () async throws -> Result
@@ -37,7 +42,7 @@ actor InferenceMemory {
     samples = Samples()
     previous = nil
     try measure()
-    let deadline = clock.now + .seconds(Self.maximumSeconds)
+    let deadline = clock.now + .seconds(maximumSeconds)
     let result = try await withThrowingTaskGroup(of: Result.self) { group in
       group.addTask(operation: operation)
       group.addTask {
@@ -74,7 +79,8 @@ actor InferenceMemory {
       try Task.checkCancellation()
       try measure()
       guard clock.now < deadline else {
-        throw InferenceRunInterruption("Inference QA exceeded its two-hour deadline.")
+        throw InferenceRunInterruption(
+          "Inference QA exceeded its memory watch limit of \(maximumSeconds) seconds.")
       }
     }
   }

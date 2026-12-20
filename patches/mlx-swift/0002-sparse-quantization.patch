@@ -1,0 +1,38 @@
+diff --git a/Source/MLXNN/Module.swift b/Source/MLXNN/Module.swift
+index f1f7ea0af6b6140ff1fb9ac22c7422692102af02..71f5f80015ed793eab461a862be0242fe3835189 100644
+--- a/Source/MLXNN/Module.swift
++++ b/Source/MLXNN/Module.swift
+@@ -814,8 +814,17 @@ open class Module {
+                 // - var modules: [TransformerBlock]
+                 //      - recurse into
+
+-                switch values.first {
+-                case .value:
++                // A filtered update can omit the first layers. Only nested updates
++                // can start after index zero because a direct update replaces the array.
++                guard let first = values.firstIndex(where: { value in
++                    if case .none = value { return false }
++                    return true
++                }) else {
++                    throw UpdateError.unexpectedStructure(key: key, item: self.description)
++                }
++
++                switch values[first] {
++                case .value where first == 0:
+                     // update array
+                     var newModules = [Module]()
+                     for (index, value) in values.enumerated() {
+@@ -849,10 +858,12 @@ open class Module {
+
+                     try self.updateModule(key: key, newModules)
+
+-                case .dictionary:
++                case .dictionary where values.count <= items.count:
+                     // recurse
+                     for (i, v) in zip(items, values) {
+                         switch (i, v) {
++                        case (.value(.module), .none):
++                            continue
+                         case (.value(.module(let m)), .dictionary(let d)):
+                             try m.update(modules: NestedDictionary(values: d), verify: verify)
+

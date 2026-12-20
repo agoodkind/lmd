@@ -1,0 +1,85 @@
+diff --git a/Libraries/MLXLLM/Models/MiMoV2Flash.swift b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..44c018438e0e1e32c27a2ab8a3b76c1814786f5d 100644
+--- a/Libraries/MLXLLM/Models/MiMoV2Flash.swift
++++ b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
+@@ -413,7 +413,7 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
+         return lmHead(out)
+     }
+
+-    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
++    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+         func dequant(weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
+             let dtype = weight.dtype
+             let bs = 128
+@@ -444,28 +444,55 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
+
+         var sanitizedWeights = newWeights.isEmpty ? weights : newWeights
+
+-        for layerIndex in 0 ..< configuration.hiddenLayers {
+-            let prefix = "model.layers.\(layerIndex)"
+-            for (_, projName) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
+-                for key in ["weight", "scales", "biases"] {
+-                    let firstKey = "\(prefix).mlp.experts.0.\(projName).\(key)"
+-                    if sanitizedWeights[firstKey] != nil {
+-                        let toJoin = (0 ..< (configuration.nRoutedExperts ?? 1)).map {
+-                            sanitizedWeights.removeValue(
+-                                forKey: "\(prefix).mlp.experts.\($0).\(projName).\(key)")!
+-                        }
+-                        sanitizedWeights["\(prefix).mlp.switch_mlp.\(projName).\(key)"] =
+-                            MLX.stacked(toJoin)
+-                    }
+-                }
+-            }
+-        }
++        try mergeSplitExperts(&sanitizedWeights)
+
+         return sanitizedWeights.filter { key, _ in
+             !key.hasPrefix("model.mtp")
+         }
+     }
+
++    private func mergeSplitExperts(_ weights: inout [String: MLXArray]) throws {
++        for index in 0 ..< configuration.hiddenLayers {
++            let prefix = "model.layers.\(index).mlp."
++            let source = prefix + "experts."
++            let keys = weights.keys.filter { $0.hasPrefix(source) }
++            guard !keys.isEmpty else { continue }
++            guard let expertCount = configuration.nRoutedExperts, expertCount > 0 else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Missing MiMo V2 Flash expert count for layer \(index).")
++            }
++
++            for projection in ["gate_proj", "down_proj", "up_proj"] {
++                for field in ["weight", "scales", "biases"] {
++                    let suffix = ".\(projection).\(field)"
++                    let split = keys.filter { $0.hasSuffix(suffix) }
++                    guard !split.isEmpty else { continue }
++                    let destination = prefix + "switch_mlp" + suffix
++                    guard weights[destination] == nil, split.count <= expertCount else {
++                        throw ModelFactoryError.invalidConfiguration(
++                            "Conflicting MiMo V2 Flash expert tensors for \(destination).")
++                    }
++                    let names = (0 ..< expertCount).map { "\(source)\($0)\(suffix)" }
++                    let tensors = try names.map { name in
++                        guard let tensor = weights[name] else {
++                            throw ModelFactoryError.invalidConfiguration(
++                                "Missing MiMo V2 Flash expert tensor \(name).")
++                        }
++                        return tensor
++                    }
++                    guard let first = tensors.first, first.ndim == 2,
++                        tensors.allSatisfy({ $0.shape == first.shape && $0.dtype == first.dtype })
++                    else {
++                        throw ModelFactoryError.invalidConfiguration(
++                            "Incompatible MiMo V2 Flash expert shapes or types for \(destination).")
++                    }
++                    for name in names { weights.removeValue(forKey: name) }
++                    weights[destination] = MLX.stacked(tensors)
++                }
++            }
++        }
++    }
++
+     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+         try model.layers.map { layer in
+             try makeHybridAttentionKVCache(

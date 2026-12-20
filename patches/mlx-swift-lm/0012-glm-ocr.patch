@@ -1,0 +1,102 @@
+diff --git a/Libraries/MLXVLM/Models/GlmOcr.swift b/Libraries/MLXVLM/Models/GlmOcr.swift
+index d9948f022cd3431328dfdafe7974ab376095e3ad..48fd70d17274345b33ff8d0e13f538de6a6edde8 100644
+--- a/Libraries/MLXVLM/Models/GlmOcr.swift
++++ b/Libraries/MLXVLM/Models/GlmOcr.swift
+@@ -768,6 +768,7 @@ private enum Vision {
+ public struct GlmOcrProcessor: UserInputProcessor {
+     private let config: GlmOcrProcessorConfiguration
+     private let tokenizer: any Tokenizer
++    var imageOnlyPrompt: String?
+
+     public init(_ config: GlmOcrProcessorConfiguration, tokenizer: any Tokenizer) {
+         self.config = config
+@@ -838,9 +839,38 @@ public struct GlmOcrProcessor: UserInputProcessor {
+         return result
+     }
+
+-    public func prepare(input: UserInput) async throws -> LMInput {
+-        let messages = GlmOcrMessageGenerator().generate(
++    static func recognitionMessages(
++        for input: UserInput, tokenizer: any Tokenizer, imageOnlyPrompt: String?
++    ) -> [MLXLMCommon.Message] {
++        var messages = GlmOcrMessageGenerator().generate(
+             from: input.removingSpecialTokenLabels(using: tokenizer))
++        guard let imageOnlyPrompt, !input.images.isEmpty,
++            let index = messages.lastIndex(where: { $0["role"] as? String == "user" }),
++            let parts = messages[index]["content"] as? [MLXLMCommon.Message],
++            parts.contains(where: {
++                let type = $0["type"] as? String
++                return type == "image" || type == "image_url"
++            })
++        else { return messages }
++
++        func isText(_ part: MLXLMCommon.Message) -> Bool {
++            let type = part["type"] as? String
++            return type == "text" || type == "input_text"
++        }
++        for part in parts where isText(part) {
++            guard let text = part["text"] as? String, text.allSatisfy(\.isWhitespace) else {
++                return messages
++            }
++        }
++        // GLM-OCR renders image placeholders before its recognition instruction.
++        var content = parts.filter { !isText($0) }
++        content.append(["type": "text", "text": imageOnlyPrompt])
++        messages[index]["content"] = content
++        return messages
++    }
++
++    public func prepare(input: UserInput) async throws -> LMInput {
++        let messages = Self.recognitionMessages(
+
+         var promptTokens = try tokenizer.applyChatTemplate(
+             messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+@@ -895,6 +925,22 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+         self._languageModel.wrappedValue = Language.LanguageModel(config.textConfiguration)
+     }
+
++    static func recognitionStopIDs(using tokenizer: any Tokenizer, vocabularySize: Int) -> Set<Int> {
++        let markers = [
++            "<|user|>", "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|endofassistant|>",
++        ]
++        let unknown = tokenizer.unknownTokenId
++        return Set(markers.compactMap { marker -> Int? in
++            guard let id = tokenizer.convertTokenToId(marker), id != unknown,
++                id >= 0, id < vocabularySize,
++                tokenizer.convertIdToToken(id) == marker,
++                tokenizer.encode(text: marker, addSpecialTokens: false) == [id],
++                tokenizer.decode(tokenIds: [id], skipSpecialTokens: false) == marker
++            else { return nil }
++            return id
++        })
++    }
++
+     /// Compute 3D M-RoPE position IDs for prefill with images.
+     /// Returns position_ids (3, batch, seq) and rope_deltas.
+     ///
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..e4e5f2db452ad908f5d27fcb379d28d30f3c592f 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -545,13 +545,20 @@ public final class VLMModelFactory: GenericModelFactory {
+         let baseProcessor = try await processorRegistry.createModel(
+             configuration: processorConfiguration.data,
+             processorType: processorConfiguration.processorType, tokenizer: tokenizer)
+-        let processor: any UserInputProcessor
++        var processor: any UserInputProcessor
+         if let messageGenerator = mutableConfiguration.messageGenerator {
+             processor = MessageGeneratorUserInputProcessor(
+                 processor: baseProcessor, messageGenerator: messageGenerator, tokenizer: tokenizer)
+         } else {
+             processor = baseProcessor
+         }
++        if baseConfig.modelType == "glm_ocr", let ocr = model as? GlmOcr {
++            mutableConfiguration.eosTokenIds.formUnion(
++            if var recognition = processor as? GlmOcrProcessor {
++                recognition.imageOnlyPrompt = "Text Recognition:"
++                processor = recognition
++            }
++        }
+
+         // Build a ModelConfiguration for the ModelContext
+         let tokenizerSource: TokenizerSource? =

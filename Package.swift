@@ -13,6 +13,20 @@ let strictConcurrency: [SwiftSetting] = [
   .enableUpcomingFeature("StrictConcurrency")
 ]
 
+func nimbleTests(
+  _ name: String,
+  dependencies: [Target.Dependency],
+  exclude: [String] = [],
+  resources: [Resource]? = nil
+) -> Target {
+  .testTarget(
+    name: name,
+    dependencies: dependencies + [.product(name: "Nimble", package: "Nimble")],
+    exclude: exclude,
+    resources: resources,
+    swiftSettings: strictConcurrency)
+}
+
 let package = Package(
   name: "lmd",
   platforms: [.macOS(.v26)],
@@ -61,16 +75,60 @@ let package = Package(
     .package(url: "https://github.com/agoodkind/macos-smc-fan.git", branch: "main"),
   ],
   targets: [
+    // Compile the prepared server with LMD's sources for package checks.
+    // The release build stages SwiftLM from its own package.
     .target(
       name: "DFlash",
       dependencies: [
+        "AppLogger",
         .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "LMDModels", package: "LMDModels"),
       ],
       path: "Products/Patched/SwiftLM/Sources/DFlash",
       exclude: ["DFlashKernelsOptimized.swift"],
+      swiftSettings: [.swiftLanguageMode(.v5)]
+    ),
+    .target(
+      name: "MLXInferenceCore",
+      dependencies: [
+        "AppLogger",
+        .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXNN", package: "mlx-swift"),
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
+        .product(name: "MLXVLM", package: "mlx-swift-lm"),
+        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+        .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
+        .product(name: "Hub", package: "swift-transformers"),
+        .product(name: "Tokenizers", package: "swift-transformers"),
+      ],
+      path: "Products/Patched/SwiftLM/Sources/MLXInferenceCore",
+      swiftSettings: [.swiftLanguageMode(.v5), .enableExperimentalFeature("StrictConcurrency")]
+    ),
+    .executableTarget(
+      name: "SwiftLM",
+      dependencies: [
+        "AppLogger",
+        "DFlash",
+        "LMDServing",
+        "MLXInferenceCore",
+        .product(name: "LMDModels", package: "LMDModels"),
+        .product(name: "ArgumentParser", package: "swift-argument-parser"),
+        .product(name: "Hummingbird", package: "hummingbird"),
+        .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXNN", package: "mlx-swift"),
+        .product(name: "MLXDecisions", package: "mlx-swift-lm"),
+        .product(name: "MLXGuidedGeneration", package: "mlx-swift-lm"),
+        .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
+        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+        .product(name: "MLXRerankers", package: "mlx-swift-lm"),
+        .product(name: "MLXVLM", package: "mlx-swift-lm"),
+        .product(name: "Transformers", package: "swift-transformers"),
+      ],
+      path: "Products/Patched/SwiftLM/Sources/SwiftLM",
       swiftSettings: [.swiftLanguageMode(.v5)]
     ),
     .target(
@@ -311,21 +369,11 @@ let package = Package(
       dependencies: ["AppLogger"],
       swiftSettings: strictConcurrency
     ),
-    .testTarget(
-      name: "SwiftLMCoreTests",
+    nimbleTests("SwiftLMCoreTests", dependencies: ["SwiftLMCore"]),
+    nimbleTests(
+      "SwiftLMBackendTests",
       dependencies: [
-        "SwiftLMCore",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMBackendTests",
-      dependencies: [
-        "AppLogger",
-        "LMDServing",
-        "SwiftLMBackend",
-        "SwiftLMCore",
+        "AppLogger", "LMDServing", "SwiftLMBackend", "SwiftLMCore",
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
@@ -333,130 +381,56 @@ let package = Package(
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
         .product(name: "Tokenizers", package: "swift-transformers"),
-        .product(name: "Nimble", package: "Nimble"),
       ],
-      resources: [.copy("Fixtures/GemmaVideoTokenizer")],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMEmbedTests",
+      resources: [.copy("Fixtures/GemmaVideoTokenizer")]),
+    nimbleTests(
+      "SwiftLMEmbedTests",
       dependencies: [
-        "SwiftLMEmbed",
-        "SwiftLMCore",
-        "SwiftLMHostProtocol",
-        "SwiftLMTrace",
+        "SwiftLMEmbed", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace",
         .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "MLX", package: "mlx-swift"),
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMMonitorTests",
-      dependencies: [
-        "SwiftLMMonitor",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "LMDBenchToolTests",
-      dependencies: [
-        "LMDBenchTool",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMMetricsTests",
+      ]),
+    nimbleTests("SwiftLMMonitorTests", dependencies: ["SwiftLMMonitor"]),
+    nimbleTests("LMDBenchToolTests", dependencies: ["LMDBenchTool"]),
+    nimbleTests(
+      "SwiftLMMetricsTests",
       dependencies: [
         "SwiftLMMetrics",
         .product(name: "Metrics", package: "swift-metrics"),
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMRuntimeTests",
+      ]),
+    nimbleTests(
+      "SwiftLMRuntimeTests",
       dependencies: [
-        "SwiftLMRuntime",
-        "SwiftLMCore",
-        "SwiftLMHostProtocol",
-        "SwiftLMTrace",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMControlTests",
+        "SwiftLMRuntime", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace",
+      ]),
+    nimbleTests(
+      "SwiftLMControlTests", dependencies: ["SwiftLMControl", "SwiftLMCore", "SwiftLMRuntime"]),
+    nimbleTests("SwiftLMTUITests", dependencies: ["SwiftLMTUI"], exclude: ["Snapshots"]),
+    nimbleTests(
+      "LMDServeTests",
       dependencies: [
-        "SwiftLMControl",
-        "SwiftLMCore",
-        "SwiftLMRuntime",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMTUITests",
-      dependencies: [
-        "SwiftLMTUI",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      exclude: ["Snapshots"],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "LMDServeTests",
-      dependencies: [
-        "lmd-serve",
-        "LMDServeSupport",
-        "SwiftLMCore",
-        "SwiftLMRuntime",
-        "SwiftLMHostProtocol",
+        "lmd-serve", "LMDServeSupport", "SwiftLMCore", "SwiftLMRuntime", "SwiftLMHostProtocol",
         "BrokerConfigKeys",
         .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "HummingbirdTesting", package: "hummingbird"),
-        .product(name: "Nimble", package: "Nimble"),
       ],
-      resources: [.copy("Fixtures/mcp_conversation_peer.rb")],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "SwiftLMHostProtocolTests",
+      resources: [.copy("Fixtures/mcp_conversation_peer.rb")]),
+    nimbleTests("SwiftLMHostProtocolTests", dependencies: ["SwiftLMHostProtocol"]),
+    nimbleTests(
+      "LMDModelHostTests",
       dependencies: [
-        "SwiftLMHostProtocol",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "LMDModelHostTests",
-      dependencies: [
-        "lmd-model-host",
-        "LMDServeSupport",
-        "SwiftLMCore",
-        "SwiftLMHostProtocol",
-        "SwiftLMRuntime",
+        "lmd-model-host", "LMDServeSupport", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMRuntime",
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
         .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
-    .testTarget(
-      name: "IntegrationTests",
+      ]),
+    nimbleTests("LMDTests", dependencies: ["lmd"]),
+    nimbleTests(
+      "IntegrationTests",
       dependencies: [
-        "SwiftLMControl",
-        "SwiftLMCore",
-        "SwiftLMRuntime",
-        "SwiftLMHostProtocol",
-        .product(name: "Nimble", package: "Nimble"),
-      ],
-      swiftSettings: strictConcurrency
-    ),
+        "SwiftLMControl", "SwiftLMCore", "SwiftLMRuntime", "SwiftLMHostProtocol",
+      ]),
   ]
 )

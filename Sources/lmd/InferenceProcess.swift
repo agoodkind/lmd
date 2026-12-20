@@ -10,6 +10,7 @@ import AppLogger
 import Darwin
 import Foundation
 import SwiftLMMonitor
+import Synchronization
 
 private let log = AppLogger.logger(category: "InferenceProcess")
 
@@ -22,13 +23,23 @@ struct InferenceFailure: LocalizedError {
 // MARK: - InferenceProcess
 
 enum InferenceProcess {
-  static let scratch = URL(fileURLWithPath: "/Volumes/Scratch/tmp", isDirectory: true)
+  static let defaultScratch = "/Volumes/Scratch/tmp"
+  private static let configuredScratch = Mutex(
+    URL(fileURLWithPath: defaultScratch, isDirectory: true))
+
+  static var scratch: URL { configuredScratch.withLock { $0 } }
+
+  static func useScratch(_ directory: URL) {
+    log.info("inference.scratch_selected path=\(directory.path, privacy: .public)")
+    configuredScratch.withLock { $0 = directory }
+  }
+
+  static let bytesPerGiB: Int64 = 1_073_741_824
   private static let reserveGiB: Int64 = 20
-  private static let bytesPerGiB: Int64 = 1_073_741_824
   private static let errorTailBytes = 8_192
   private static let reserve = reserveGiB * bytesPerGiB
   private static let warningGiB: Int64 = 22
-  private static let normalPressure: UInt32 = 1
+  static let normalPressure: UInt32 = 1
   private static let sampleInterval = 0.1
 
   static func availableMemory() throws -> Int64 {

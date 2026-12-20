@@ -1,0 +1,293 @@
+diff --git a/Libraries/MLXVLM/Models/Inkling2.swift b/Libraries/MLXVLM/Models/Inkling2.swift
+index a907f492573244809374fc10616a99cada8241f6..d88354cb8a5ac9d9f4ee6b64d559c80675e7f991 100644
+--- a/Libraries/MLXVLM/Models/Inkling2.swift
++++ b/Libraries/MLXVLM/Models/Inkling2.swift
+@@ -2097,18 +2097,11 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
+         }
+     }
+
+-    /// Converts Thinking Machines' layout, strips the `model.` scope and sets each expert layer to
+-    /// its checkpoint's quantization.
++    /// Normalize checkpoint layouts before selecting each layer's expert format.
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        var checkpoint = try Inkling2Checkpoint.convertingOriginalLayout(checkpoint)
+-        var weights = [String: MLXArray](minimumCapacity: checkpoint.weights.count)
+-        for (key, value) in checkpoint.weights {
+-            var key = key
+-            if key.hasPrefix("model.") { key = String(key.dropFirst("model.".count)) }
+-            weights[key] = value
+-        }
+-
+         let text = config.textConfiguration
++        let checkpoint = try Inkling2Checkpoint.convert(checkpoint, text: text)
++        let weights = checkpoint.weights
+         for layer in 0 ..< text.hiddenLayers {
+             let path = "language_model.layers.\(layer).mlp.experts"
+             guard
+@@ -2125,7 +2118,6 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
+                     modules: ModuleChildren(values: ["experts": .value(experts)]), verify: .none)
+             }
+         }
+-        checkpoint.weights = weights
+         return checkpoint
+     }
+ }
+diff --git a/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift b/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift
+index bd9fecb326eb912cff8f9949ef87320adf31d386..9b965e34f057c171539f3006d504e93635f53262 100644
+--- a/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift
++++ b/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift
+@@ -8,7 +8,7 @@ import MLXLMCommon
+ ///
+ /// Thinking Machines' own checkpoints keep the text model under `model.llm` and the vision
+ /// tower under `model.visual`, with their own names. Their routed experts are NVFP4 or MXFP8
+-/// with separate global-scale factors. A converted checkpoint passes through unchanged.
++/// with separate global-scale factors. mlx-lm and oMLX group projections differently.
+ enum Inkling2Checkpoint {
+     /// The vision tower, in either layout.
+     static let components: [ModelComponent: [CheckpointComponent]] = [
+@@ -111,6 +111,245 @@ enum Inkling2Checkpoint {
+         return checkpoint
+     }
+
++    /// mlx-lm stores split experts. oMLX fuses attention and loop controllers.
++    /// Both can supply a separate vision component without the text tensors.
++    static func convert(
++        _ checkpoint: ModelCheckpoint, text: Inkling2TextConfiguration
++    ) throws -> ModelCheckpoint {
++        let separate = checkpoint.weights["language_model.model.embed_tokens.weight"] != nil
++        let fused = checkpoint.weights["model.embed.weight"] != nil
++        let vision = checkpoint.weights["vision_tower.proj_in.weight"] != nil
++        let strip = CheckpointNameMapping([.replacePrefix("model", with: "")])
++        guard separate || fused || vision else {
++            return try convertingOriginalLayout(checkpoint).mapNames(using: strip)
++        }
++        let settings = checkpoint.perLayerQuantization?.perLayerQuantization
++        let mapped = try checkpoint.mapNames { name in
++            // Quantization settings refer to modules. Map each module's weight so
++            // tensor rules for the release cannot change the module path.
++            let suffix = settings?[name] == nil ? "" : ".weight"
++            guard let alias = aliases.mapName(name + suffix), let path = convertedName(alias) else {
++                return nil
++            }
++            return strip.mapName(String(path.dropLast(suffix.count)))
++        }
++        var layout = Layout(mapped)
++        if fused {
++            try layout.unpack(text)
++        }
++        if separate {
++            try layout.joinExperts(text)
++        }
++        return layout.result
++    }
++
++    // Reuse the original layout's controller, layer norm and vision mappings.
++    private static let aliases = CheckpointNameMapping([
++        .replacePrefix("vision_tower.backbone", with: "model.visual.backbone"),
++        .replacePrefix("vision_tower.proj_in", with: "model.visual.proj_in"),
++        .replacePrefix("vision_tower.proj_out", with: "model.visual.proj_out"),
++        .replacePrefix("language_model.lm_head", with: "lm_head"),
++        .replacePrefix("language_model.model", with: "language_model"),
++        .replacePrefix("language_model.message_queries", with: "language_model.message_input.query"),
++        .replacePrefix("model.embed", with: "language_model.embed_tokens"),
++        .replacePrefix("model.embed_norm", with: "language_model.embed_norm"),
++        .replacePrefix("model.final_input", with: "language_model.final_input"),
++        .replacePrefix("model.norm", with: "language_model.norm"),
++        .replacePrefix("model.layers", with: "language_model.layers"),
++        .replaceMatches(#"\.attn_input\."#, with: ".attention_input."),
++        .replaceMatches(#"\.attn_conv$"#, with: ".post_attention_convolution.conv1d.weight"),
++        .replaceMatches(#"\.mlp_conv$"#, with: ".post_mlp_convolution.conv1d.weight"),
++        .replaceMatches(#"\.attn\.(k|v)_conv$"#, with: ".self_attn.$1_sconv.conv1d.weight"),
++        .replaceMatches(#"\.attn\.(k|v)_static$"#, with: ".self_attn.$1_sconv.static_weight"),
++        .replaceMatches(#"sconv\.conv\.weight$"#, with: "sconv.conv1d.weight"),
++        .replaceMatches(#"\.q_scale$"#, with: ".q_l2_clip.scale"),
++        .replaceMatches(#"\.(r|rel)_scale$"#, with: ".rel_l2_clip.scale"),
++        .replaceMatches(#"\.rel_proj$"#, with: ".rel_logits_proj.proj"),
++        .replaceMatches(#"\.mlp\.(router_weight|gate_weight)$"#, with: ".mlp.gate.weight"),
++        .replaceMatches(
++            #"\.mlp\.(router_bias|e_score_correction_bias)$"#, with: ".mlp.gate.e_score_correction_bias"),
++        .replaceMatches(#"\.mlp\.switch_mlp\."#, with: ".mlp.experts."),
++        .replaceMatches(#"\.experts\.w13\b"#, with: ".experts.gate_up_proj"),
++        .replaceMatches(#"\.experts\.w2\b"#, with: ".experts.down_proj"),
++    ])
++
++    private struct Layout {
++        let source: ModelCheckpoint
++        var weights: [String: MLXArray]
++        var settings: BaseConfiguration.PerLayerQuantization?
++        var origins = [String: String]()
++
++        init(_ checkpoint: ModelCheckpoint) {
++            source = checkpoint
++            weights = checkpoint.weights
++            settings = checkpoint.perLayerQuantization
++        }
++
++        var result: ModelCheckpoint {
++            let metadata = Dictionary(uniqueKeysWithValues: weights.keys.map { name in
++                (name, source.metadata(forWeight: origins[name] ?? name))
++            })
++            return ModelCheckpoint(
++                weights: weights, metadata: source.metadata, weightMetadata: metadata,
++                perLayerQuantization: settings)
++        }
++
++        mutating func insert(_ value: MLXArray, at name: String, from origin: String) throws {
++            guard weights[name] == nil else {
++                throw ModelCheckpoint.MappingError.collision(origin, name, destination: name)
++            }
++            weights[name] = value
++            origins[name] = origin
++        }
++
++        mutating func take(_ name: String, shape: [Int]) throws -> MLXArray {
++            guard let value = weights.removeValue(forKey: name), value.shape == shape else {
++                throw ModelFactoryError.invalidConfiguration("Inkling 2 needs \(name) with shape \(shape).")
++            }
++            return value
++        }
++
++        mutating func unpack(_ text: Inkling2TextConfiguration) throws {
++            for (name, value) in weights {
++                if name.hasSuffix(".conv1d.weight"), value.ndim == 2 {
++                    weights[name] = value.expandedDimensions(axis: 2)
++                } else if name.hasSuffix("_input.query"), value.shape == [1, text.hiddenSize] {
++                    weights[name] = value[0]
++                }
++            }
++            var queries = [MLXArray]()
++            for layer in 0 ..< text.hiddenLayers {
++                let path = "language_model.layers.\(layer)"
++                let sliding = text.isSliding(layer)
++                let heads = sliding ? text.slidingAttentionHeads : text.attentionHeads
++                let kv = sliding ? text.slidingKVHeads : text.kvHeads
++                let width = sliding ? text.slidingHeadDim : text.headDim
++                let q = heads * width
++                let suffix = [
++                    ("r_proj", heads * text.relativeDim), ("gate_proj", q), ("sink_proj", heads),
++                ]
++                let attention = "\(path).self_attn"
++                if sliding {
++                    let first = [("q_proj", q), ("k_proj", kv * width), ("v_proj", kv * width)]
++                    try split(attention, "in_proj", first + suffix)
++                } else {
++                    try split(attention, "q_proj", [("q_proj", q)] + suffix)
++                    for axis in ["k", "v"] {
++                        try split(attention, "\(axis)_proj", [
++                            ("\(axis)_proj", kv * width),
++                            ("\(axis)_sconv.weight_proj", kv * text.convolutionKernelSize),
++                        ])
++                    }
++                }
++                if let loop = text.loop, loop.core.contains(layer) {
++                    queries.append(try take("\(path).loop_message.query", shape: [4, text.hiddenSize]))
++                    if weights["\(path).loop_down"] != nil || weights["\(path).loop_gain_forget"] != nil {
++                        try controllers(path, width: text.hiddenSize, rank: loop.gateRank)
++                    }
++                }
++            }
++            if let first = text.loop?.core.first {
++                try insert(stacked(queries), at: "language_model.message_input.query",
++                    from: "language_model.layers.\(first).loop_message.query")
++            }
++        }
++
++        /// Each row of a packed weight shares its range with the corresponding scales and biases.
++        mutating func split(_ path: String, _ input: String, _ parts: [(String, Int)]) throws {
++            let module = "\(path).\(input)"
++            let rows = parts.reduce(0) { $0 + $1.1 }
++            let option = settings?.perLayerQuantization.removeValue(forKey: module)
++            for suffix in ["weight", "scales", "biases"] {
++                let name = "\(module).\(suffix)"
++                guard let value = weights.removeValue(forKey: name) else {
++                    if suffix != "weight" { continue }
++                    throw ModelFactoryError.invalidConfiguration("Missing Inkling 2 tensor \(name).")
++                }
++                guard value.ndim == 2, value.dim(0) == rows else {
++                    throw ModelFactoryError.invalidConfiguration("Inkling 2 needs \(rows) rows in \(name).")
++                }
++                var first = 0
++                for (part, count) in parts {
++                    let target = "\(path).\(part)"
++                    try insert(value[first ..< first + count], at: "\(target).\(suffix)", from: name)
++                    if suffix == "weight", let option {
++                        settings?.perLayerQuantization[target] = option
++                    }
++                    first += count
++                }
++            }
++        }
++
++        mutating func controllers(_ path: String, width: Int, rank: Int) throws {
++            let down = try take("\(path).loop_down", shape: [4, 2, width, rank])
++            let pair = try take("\(path).loop_gain_forget", shape: [4, rank, 2 * width])
++            for (index, gate) in ["q", "k", "v", "mlp"].enumerated() {
++                let prefix = "\(path).\(gate)_message_gate"
++                try insert(down[index].reshaped(2 * width, rank).T.contiguous(),
++                    at: "\(prefix).down_proj.weight", from: "\(path).loop_down")
++                for (part, label) in ["message", "forget"].enumerated() {
++                    let rows = (part * width) ..< ((part + 1) * width)
++                    try insert(pair[index, 0..., rows].T.contiguous(),
++                        at: "\(prefix).\(label)_gate_proj.weight", from: "\(path).loop_gain_forget")
++                }
++            }
++        }
++
++        mutating func joinExperts(_ text: Inkling2TextConfiguration) throws {
++            for (name, value) in weights where Inkling2Checkpoint.float32Suffixes.contains(where: name.hasSuffix) {
++                weights[name] = value.asType(.float32)
++            }
++            for layer in 0 ..< text.hiddenLayers {
++                let path = "language_model.layers.\(layer).mlp.experts"
++                let gate = "\(path).gate_proj"
++                let up = "\(path).up_proj"
++                let fused = "\(path).gate_up_proj"
++                let down = "\(path).down_proj"
++                guard settings?.quantization(layer: gate) == settings?.quantization(layer: up) else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Use matching gate and up quantization for \(path).")
++                }
++                let option = settings?.perLayerQuantization.removeValue(forKey: gate)
++                settings?.perLayerQuantization[up] = nil
++                settings?.perLayerQuantization[fused] = option
++                for suffix in ["weight", "scales", "biases"] {
++                    let left = weights.removeValue(forKey: "\(gate).\(suffix)")
++                    let right = weights.removeValue(forKey: "\(up).\(suffix)")
++                    if suffix == "biases", left == nil, right == nil { continue }
++                    guard let left, let right, left.ndim == 3, right.shape == left.shape,
++                        left.dtype == right.dtype, left.dim(0) == text.experts,
++                        left.dim(1) == text.intermediateSize
++                    else {
++                        throw ModelFactoryError.invalidConfiguration(
++                            "Check both gate and up \(suffix) tensors for \(path).")
++                    }
++                    let joined = stacked([left, right], axis: 2).reshaped(
++                        text.experts, 2 * text.intermediateSize, left.dim(2))
++                    try insert(joined, at: "\(fused).\(suffix)", from: "\(gate).\(suffix)")
++                }
++                // mlx-lm divides amax by the product of the FP4 and FP8 maxima.
++                for suffix in ["weight_scale_2", "global_scale"] {
++                    let factor: Float = suffix == "weight_scale_2" ? 6 * 448 : 1
++                    if weights["\(gate).\(suffix)"] != nil || weights["\(up).\(suffix)"] != nil {
++                        let left = try take("\(gate).\(suffix)", shape: [text.experts])
++                        let right = try take("\(up).\(suffix)", shape: [text.experts])
++                        guard arrayEqual(left, right).item(Bool.self) else {
++                            throw ModelFactoryError.invalidConfiguration(
++                                "Use equal gate and up expert scales for \(path).")
++                        }
++                        try insert(left.asType(.float32) * factor, at: "\(fused).global_scale",
++                            from: "\(gate).\(suffix)")
++                    }
++                }
++                if weights["\(down).weight_scale_2"] != nil {
++                    let scale = try take("\(down).weight_scale_2", shape: [text.experts])
++                    try insert(scale.asType(.float32) * Float(6 * 448),
++                        at: "\(down).global_scale", from: "\(down).weight_scale_2")
++                }
++            }
++        }
++    }
++
+     /// The converted name of a tensor of Thinking Machines' layout.
+     static func convertedName(_ name: String) -> String? {
+         // Layer 0 reads no attention input, so query i is for layer i + 1.

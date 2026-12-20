@@ -1,0 +1,18 @@
+diff --git a/Libraries/MLXEmbedders/Pooling.swift b/Libraries/MLXEmbedders/Pooling.swift
+index 27fad9ac357917d69d1f1ffacdae86e8f2f85f90..dcef6e5480da209693f254aa7372b2b58b4cca54 100644
+--- a/Libraries/MLXEmbedders/Pooling.swift
++++ b/Libraries/MLXEmbedders/Pooling.swift
+@@ -165,8 +165,11 @@ open class Pooling: Module {
+                     axis: 1)
+                 / sum(_mask, axis: -1, keepDims: true)
+         case .max:
+-            pooled = MLX.max(
+-                inputs.hiddenStates! * _mask.expandedDimensions(axes: [-1]), axis: 1)
++            let hidden = inputs.hiddenStates!
++            let keep = _mask.asType(.bool).expandedDimensions(axis: -1)
++            let floor = MLXArray(-Float.infinity).asType(hidden.dtype)
++            let maximum = MLX.max(MLX.where(keep, hidden, floor), axis: 1)
++            pooled = MLX.where(keep.any(axis: 1), maximum, MLXArray.zeros(like: maximum))
+         case .first:
+             pooled = inputs.hiddenStates![0..., 0, 0...]
+         case .last:

@@ -1,0 +1,50 @@
+diff --git a/Libraries/MLXLMCommon/Tool/Parsers/InklingStreamAdapter.swift b/Libraries/MLXLMCommon/Tool/Parsers/InklingStreamAdapter.swift
+index e13e98e8306e0c281d8c0f9f43cc45dfff6ee984..f79eae8020ae98d933948ce7afa63b0512cfef02 100644
+--- a/Libraries/MLXLMCommon/Tool/Parsers/InklingStreamAdapter.swift
++++ b/Libraries/MLXLMCommon/Tool/Parsers/InklingStreamAdapter.swift
+@@ -46,21 +46,36 @@ private struct InklingFrameParser {
+     private let maximumHeaderTokens = 64
+
+     init?(tokenizer: any Tokenizer) {
+-        guard let messageModel = tokenizer.convertTokenToId("<|message_model|>"),
+-            let endMessage = tokenizer.convertTokenToId("<|end_message|>"),
+-            let endSampling = tokenizer.convertTokenToId("<|content_model_end_sampling|>"),
+-            let thinking = tokenizer.convertTokenToId("<|content_thinking|>"),
+-            let text = tokenizer.convertTokenToId("<|content_text|>"),
+-            let toolJSON = tokenizer.convertTokenToId("<|content_invoke_tool_json|>")
++        let unknown = tokenizer.unknownTokenId
++        func markerID(_ token: String) -> Int? {
++            guard let id = tokenizer.convertTokenToId(token), id >= 0, id != unknown,
++                tokenizer.convertIdToToken(id) == token
++            else { return nil }
++            return id
++        }
++        guard let messageModel = markerID("<|message_model|>"),
++            let endMessage = markerID("<|end_message|>"),
++            let endSampling = markerID("<|content_model_end_sampling|>"),
++            let thinking = markerID("<|content_thinking|>"),
++            let text = markerID("<|content_text|>"),
++            let toolJSON = markerID("<|content_invoke_tool_json|>")
+         else { return nil }
++        let optionalMarker = "<|content_invoke_tool_text|>"
++        let toolText = markerID(optionalMarker)
++        if let reported = tokenizer.convertTokenToId(optionalMarker), reported != unknown,
++            toolText == nil
++        {
++            return nil
++        }
++        let ids = [messageModel, endMessage, endSampling, thinking, text, toolJSON]
++            + [toolText].compactMap { $0 }
++        guard Set(ids).count == ids.count else { return nil }
+         var kinds: [Int: InklingContentKind] = [
+             thinking: .thinking, text: .text, toolJSON: .toolJSON,
+         ]
+-        if let toolText = tokenizer.convertTokenToId("<|content_invoke_tool_text|>") {
++        if let toolText {
+             kinds[toolText] = .toolText
+         }
+-        guard Set([messageModel, endMessage, endSampling] + kinds.keys).count == kinds.count + 3
+-        else { return nil }
+         self.tokenizer = tokenizer
+         self.controls = Controls(
+             messageModel: messageModel, endMessage: endMessage, endSampling: endSampling,

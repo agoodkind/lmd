@@ -82,6 +82,24 @@ final class ModelCatalogTests: XCTestCase {
     expect(tiny?.sizeBytes ?? 0) >= 1_024
   }
 
+  func testSymlinkedModelDirectoryReportsDestinationSize() throws {
+    let store = tempDir.appendingPathComponent("store/Qwen-Linked")
+    try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+    try Data("{}".utf8).write(to: store.appendingPathComponent("config.json"))
+    let weightBytes = 4_096
+    try Data(repeating: 0, count: weightBytes).write(
+      to: store.appendingPathComponent("model.safetensors"))
+    let root = tempDir.appendingPathComponent("catalog")
+    let publisher = root.appendingPathComponent("mlx-community")
+    try FileManager.default.createDirectory(at: publisher, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(
+      at: publisher.appendingPathComponent("Qwen-Linked"), withDestinationURL: store)
+
+    let model = try XCTUnwrap(ModelCatalog(roots: [root.path]).allModels().first)
+    expect(model.slug) == "mlx-community/Qwen-Linked"
+    expect(model.sizeBytes) >= Int64(weightBytes)
+  }
+
   func testLookupDiscoversNewModelsAndDropsDeletedAliases() throws {
     var index = ModelCatalog.Index(catalog: ModelCatalog(roots: [tempDir.path]))
     try makeFakeModel(publisher: "sample", name: "Tiny", sizeBytes: 32)

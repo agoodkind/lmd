@@ -74,9 +74,9 @@ enum InferenceEmbeddingChecks {
     let context: InferenceContext
     static let fullWidth = 16
     static let compactWidth = 8
-    private let tolerance = 1e-5
-    private let referenceTolerance = 5e-4
-    private let normalizationTolerance = 1e-4
+    static let tolerance = 1e-5
+    static let referenceTolerance = 5e-4
+    static let normalizationTolerance = 1e-4
 
     func discover(_ model: Model, in entries: [JSONValue]) throws {
       guard let row = try entries.first(where: { try $0.dString("id") == model.id }),
@@ -151,7 +151,7 @@ enum InferenceEmbeddingChecks {
         let values = try encoded ? unpack(row, width: width) : vector(row.dField("embedding"))
         let norm = values.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
         guard try row.dInt("index") == index, values.count == width,
-          values.allSatisfy(\.isFinite), abs(norm - 1) < normalizationTolerance
+          values.allSatisfy(\.isFinite), abs(norm - 1) < Self.normalizationTolerance
         else { throw InferenceFailure("Invalid embedding shape or norm at row \(index).") }
         return values
       }
@@ -160,7 +160,7 @@ enum InferenceEmbeddingChecks {
     func compare(_ actual: [Double], _ expected: [Double], _ label: String, reference: Bool = false)
       throws
     {
-      let limit = reference ? referenceTolerance : tolerance
+      let limit = reference ? Self.referenceTolerance : Self.tolerance
       guard actual.count == expected.count,
         zip(actual, expected).allSatisfy({ abs($0 - $1) < limit })
       else { throw InferenceFailure("\(label) differs from its reference vector.") }

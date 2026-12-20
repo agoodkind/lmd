@@ -114,7 +114,11 @@ public final class Inkling2DFlashTarget: Module, DFlashPreparedTarget {
     eval(output.logits, cache, captures)
     try Task.checkCancellation()
     let result = Inkling2DFlashTarget(target)
-    result.prompt = (cache, output.logits, indexed(captures, visits: layers), start)
+    result.prompt = .init(
+      cache: cache,
+      logits: output.logits,
+      features: indexed(captures, visits: layers),
+      start: start)
     return result
   }
 

@@ -22,7 +22,10 @@ final class BuildStampsTests: XCTestCase {
   func testSwiftLMRebuildsAfterChangesToLinkedSources() throws {
     let tool = try DevTool()
     let root = try workspace(tool)
-    let directories = ["Packages/LMDModels/Sources", "Packages/LMDServing", "Sources/AppLogger"]
+    let directories = [
+      "Packages/LMDModels/Sources", "Packages/LMDServing", "Packages/SwiftLM/Sources",
+      "Sources/AppLogger",
+    ]
     let files = try directories.map { path in
       let directory = root.appendingPathComponent(path)
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

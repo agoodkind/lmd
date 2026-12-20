@@ -1,0 +1,47 @@
+diff --git a/Libraries/MLXLMCommon/ModelFactory.swift b/Libraries/MLXLMCommon/ModelFactory.swift
+index 356f5eef0fb71e701f6a13cfa8622e83ff99fc08..e4433f828525aaed0e51a15dc141ab2ab08c2a6c 100644
+--- a/Libraries/MLXLMCommon/ModelFactory.swift
++++ b/Libraries/MLXLMCommon/ModelFactory.swift
+@@ -78,10 +78,12 @@ public struct ModelContext {
+     public var model: any LanguageModel
+     public var processor: any UserInputProcessor
+     public var tokenizer: Tokenizer
++    public let ggufProjectorURL: URL?
+
+     public init(
+         configuration: ModelConfiguration, model: any LanguageModel,
+-        processor: any UserInputProcessor, tokenizer: any Tokenizer
++        processor: any UserInputProcessor, tokenizer: any Tokenizer,
++        ggufProjectorURL: URL? = nil
+     ) {
+         // MLX modules default to training mode.  A ModelContext is the inference boundary used by
+         // generation, so normalize the complete module tree to evaluation mode.  Training APIs
+@@ -91,6 +93,7 @@ public struct ModelContext {
+         self.model = model
+         self.processor = processor
+         self.tokenizer = tokenizer
++        self.ggufProjectorURL = ggufProjectorURL
+     }
+ }
+
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index c5eb8ae26280706a9c40d7ed5868936cda0409c7..3b6466f7aa808ca68ad643006056253cbb99c02a 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -491,6 +491,7 @@ public final class VLMModelFactory: GenericModelFactory {
+                 configuration: configuration, baseConfig: baseConfig,
+                 eosTokenIds: baseConfig.effectiveEOSTokenIds, model: model,
+                 baseProcessor: processor, tokenizer: tokenizer,
++                ggufProjectorURL: checkpoint.info.projectorURL)
+         }
+
+         // Load config.json once and decode for both base config and model-specific config
+@@ -738,7 +739,7 @@ public final class VLMModelFactory: GenericModelFactory {
+
+         return .init(
+             configuration: modelConfig, model: model, processor: processor,
+-            tokenizer: tokenizer)
++            tokenizer: tokenizer, ggufProjectorURL: ggufProjectorURL)
+     }
+
+ }

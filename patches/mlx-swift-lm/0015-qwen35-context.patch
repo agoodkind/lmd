@@ -1,0 +1,13 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 482f8ad4a8fbf9977510735e78c0d25d0ad10702..06b67cc20a3eac77ed4ba58bea5e34cbe9892b3e 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -34,7 +34,7 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
+     public internal(set) var vocabularySize: Int = 151_936
+     var ropeTheta: Float = 100000.0
+     var partialRotaryFactor: Float = 0.25
+-    var maxPositionEmbeddings: Int = 131072
++    public internal(set) var maxPositionEmbeddings: Int = 131072
+     var tieWordEmbeddings: Bool = false
+     var attentionBias: Bool = false
+     public internal(set) var headDim: Int?

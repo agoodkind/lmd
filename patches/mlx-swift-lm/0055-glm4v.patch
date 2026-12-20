@@ -1,0 +1,1389 @@
+diff --git a/Libraries/MLXVLM/Models/Glm4V.swift b/Libraries/MLXVLM/Models/Glm4V.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..3668f92d65c413b8007c5dcbdceb1fc407d6f964
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Glm4V.swift
+@@ -0,0 +1,258 @@
++//
++//  Glm4V.swift
++//  MLXVLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import CoreImage
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++/// The GLM-4V tower adds a learned square grid to the normalized patch embeddings.
++/// mlx-vlm's grid_sample uses bilinear weights and zero padding at half-pixel centers.
++final class Glm4VPositionEmbeddings: Module {
++    enum Sampling {
++        case bilinearZero
++        case bicubicBorder
++    }
++
++    let side: Int
++    private let sampling: Sampling
++    @ModuleInfo(key: "position_embedding") var positions: Embedding
++
++    init(side: Int, width: Int, sampling: Sampling = .bilinearZero) {
++        self.side = side
++        self.sampling = sampling
++        _positions.wrappedValue = Embedding(embeddingCount: side * side, dimensions: width)
++    }
++
++    func callAsFunction(_ coordinates: MLXArray, frame: THW) -> MLXArray {
++        switch sampling {
++        case .bilinearZero: bilinearZero(coordinates, frame: frame)
++        case .bicubicBorder: bicubicBorder(coordinates, frame: frame)
++        }
++    }
++
++    private func bilinearZero(_ coordinates: MLXArray, frame: THW) -> MLXArray {
++        let row = (coordinates[0..., 0].asType(.float32) + 0.5) * Float(side) / Float(frame.h) - 0.5
++        let col = (coordinates[0..., 1].asType(.float32) + 0.5) * Float(side) / Float(frame.w) - 0.5
++        let top = MLX.floor(row)
++        let left = MLX.floor(col)
++        let dy = (row - top).expandedDimensions(axis: -1)
++        let dx = (col - left).expandedDimensions(axis: -1)
++        func sample(_ y: MLXArray, _ x: MLXArray) -> MLXArray {
++            let yy = clip(y, min: 0, max: side - 1)
++            let xx = clip(x, min: 0, max: side - 1)
++            let valid = logicalAnd(y .== yy, x .== xx).expandedDimensions(axis: -1)
++            let index = (yy * Float(side) + xx).asType(.int32)
++            return MLX.where(valid, positions(index).asType(.float32), 0)
++        }
++        let first = sample(top, left) * (1 - dx) + sample(top, left + 1) * dx
++        let last = sample(top + 1, left) * (1 - dx) + sample(top + 1, left + 1) * dx
++        return first * (1 - dy) + last * dy
++    }
++
++    private func bicubicBorder(_ coordinates: MLXArray, frame: THW) -> MLXArray {
++        let weight = positions.weight
++        let table = weight.asType(.float32).reshaped(side, side, weight.dim(1))
++        let horizontal = cubicResize(table.transposed(1, 0, 2), length: frame.w)
++            .transposed(1, 0, 2)
++        let grid = cubicResize(horizontal, length: frame.h).reshaped(frame.h * frame.w, -1)
++        let indices = (coordinates[0..., 0] * frame.w + coordinates[0..., 1]).asType(.int32)
++        return grid[indices].asType(weight.dtype)
++    }
++
++    private func cubicResize(_ input: MLXArray, length: Int) -> MLXArray {
++        let centers =
++            (MLXArray(0 ..< length).asType(.float32) + 0.5)
++            * Float(input.dim(0)) / Float(length) - 0.5
++        let origins = MLX.floor(centers)
++        func sample(_ tap: Int) -> MLXArray {
++            let index = origins + Float(tap)
++            let weights = cubicWeight(MLX.abs(centers - index)).reshaped(length, 1, 1)
++            let bounded = clip(index, min: 0, max: input.dim(0) - 1).asType(.int32)
++            return input[bounded] * weights
++        }
++        return sample(-1) + sample(0) + sample(1) + sample(2)
++    }
++
++    private func cubicWeight(_ distance: MLXArray) -> MLXArray {
++        let a: Float = -0.75
++        let inner = ((a + 2) * distance - (a + 3)) * distance * distance + 1
++        let outer = ((a * distance - 5 * a) * distance + 8 * a) * distance - 4 * a
++        return MLX.where(distance .<= 1, inner, MLX.where(distance .< 2, outer, 0))
++    }
++}
++
++extension Glm4VConfiguration {
++    private var imageMarkers: [Int] { [imageStartTokenId, imageTokenId, imageEndTokenId] }
++
++    func validate(tokenizer: any Tokenizer) throws {
++        let names = ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"]
++        for (name, id) in zip(names, imageMarkers) {
++            guard tokenizer.convertTokenToId(name) == id, tokenizer.convertIdToToken(id) == name,
++                id != tokenizer.unknownTokenId,
++                tokenizer.encode(text: name, addSpecialTokens: false) == [id],
++                tokenizer.decode(tokenIds: [id], skipSpecialTokens: false) == name
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Check GLM-4V tokenizer marker \(name).")
++            }
++        }
++    }
++
++    func prepare(
++        _ input: UserInput, processor: GlmOcrProcessor, tokenizer: any Tokenizer
++    ) async throws -> LMInput {
++        try Task.checkCancellation()
++        guard input.images.count <= 1, input.videos.isEmpty, input.audios.isEmpty else {
++            throw VLMError.processing("GLM-4V accepts text and at most one image.")
++        }
++        let messages = GlmOcrMessageGenerator().generate(
++            from: input.removingSpecialTokenLabels(using: tokenizer))
++        let tokens = try tokenizer.applyChatTemplate(
++            messages: messages, tools: input.tools, additionalContext: input.additionalContext)
++        guard !tokens.isEmpty, tokens.count <= maxPositionEmbeddings,
++            tokens.allSatisfy({ (0 ..< text.vocab_size).contains($0) && !videoMarkers.contains($0) }
++            ),
++            tokens.filter({ imageMarkers.contains($0) })
++                == (input.images.isEmpty ? [] : imageMarkers)
++        else { throw VLMError.processing("Check the GLM-4V prompt length and media markers.") }
++        guard let source = input.images.first else { return LMInput(tokens: MLXArray(tokens)) }
++        guard let start = tokens.firstIndex(of: imageStartTokenId),
++            tokens[start...].starts(with: imageMarkers)
++        else { throw VLMError.processing("The GLM-4V template must delimit one image token.") }
++        let image: CIImage
++        do {
++            image = try source.asCIImage()
++        } catch is CancellationError {
++            throw CancellationError()
++        } catch {
++            throw VLMError.imageProcessingFailure("Cannot read the GLM-4V image.")
++        }
++        let (pixels, frame) = try processor.preprocess(
++            images: [image], processing: input.processing)
++        try Task.checkCancellation()
++        var expanded = tokens
++        let index = start + 1
++        expanded.replaceSubrange(
++            index ... index, with: repeatElement(imageTokenId, count: frame.product / 4))
++        guard expanded.count <= maxPositionEmbeddings else {
++            throw VLMError.processing("The GLM-4V image and prompt exceed the context length.")
++        }
++        return LMInput(
++            text: .init(tokens: MLXArray(expanded, [1, expanded.count])),
++            image: .init(pixels: pixels, frames: [frame]))
++    }
++
++    func validate(input: LMInput, offset: Int) throws {
++        let ids = input.text.tokens
++        guard input.audio == nil, input.video == nil, input.text.masksNothing,
++            ids.ndim == 1 || (ids.ndim == 2 && ids.dim(0) == 1), ids.dtype.isInteger,
++            ids.size > 0, offset >= 0, offset <= maxPositionEmbeddings - ids.size
++        else { throw VLMError.processing("Check the GLM-4V input dimensions and context length.") }
++        let tokens = ids.asArray(Int.self)
++        guard
++            tokens.allSatisfy({ (0 ..< text.vocab_size).contains($0) && !videoMarkers.contains($0) }
++            )
++        else {
++            throw VLMError.processing("GLM-4V received invalid text or video tokens.")
++        }
++        guard let image = input.image else {
++            guard !tokens.contains(where: imageMarkers.contains) else {
++                throw VLMError.processing("Provide an image for the GLM-4V image markers.")
++            }
++            return
++        }
++        guard let frames = image.frames, frames.count == 1, let frame = frames.first,
++            frame.t == 1, (2 ... 8192).contains(frame.h), (2 ... 8192).contains(frame.w),
++            frame.h.isMultiple(of: 2), frame.w.isMultiple(of: 2),
++            image.pixels.shape == [frame.product, 3 * 2 * 14 * 14],
++            image.pixels.dtype.isFloatingPoint,
++            let start = tokens.firstIndex(of: imageStartTokenId),
++            tokens.count(where: imageMarkers.contains) == frame.product / 4 + 2,
++            tokens[start...].starts(
++                with: [imageStartTokenId] + Array(repeating: imageTokenId, count: frame.product / 4)
++                    + [imageEndTokenId])
++        else { throw VLMError.processing("GLM-4V requires one image grid and matching tokens.") }
++    }
++}
++
++public final class Glm4V: GlmOcr {
++    public let glm4v: Glm4VConfiguration
++
++    public init(_ configuration: Glm4VConfiguration) {
++        glm4v = configuration
++        super.init(GlmOcrConfiguration(glm4v: configuration))
++    }
++
++    public override func validate(tokenizer: any Tokenizer) throws {
++        try glm4v.validate(tokenizer: tokenizer)
++    }
++
++    public override func prepare(
++        _ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        try glm4v.validate(input: input, offset: cache.first?.offset ?? 0)
++        return try super.prepare(input, cache: cache, state: state, prefill: prefill)
++    }
++
++    public override func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint
++    {
++        try Glm4VCheckpoint.validate(Glm4VCheckpoint.canonical(checkpoint), model: self)
++    }
++}
++
++enum Glm4VCheckpoint {
++    static func canonical(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        guard checkpoint.perLayerQuantization == nil else {
++            throw ModelFactoryError.invalidConfiguration("Use floating-point GLM-4V weights.")
++        }
++        return try checkpoint.mapNames { key in
++            if key.hasSuffix(".rotary_emb.inv_freq") || key.hasSuffix(".embeddings.position_ids") {
++                return nil
++            }
++            if key.hasPrefix("model.visual.") {
++                return "vision_tower." + key.dropFirst("model.visual.".count)
++            }
++            if key.hasPrefix("model.language_model.") {
++                return "language_model.model." + key.dropFirst("model.language_model.".count)
++            }
++            if key.hasPrefix("lm_head.") { return "language_model." + key }
++            return key
++        }
++    }
++
++    static func validate(_ checkpoint: ModelCheckpoint, model: Module) throws -> ModelCheckpoint {
++        var result = checkpoint
++        let expected = Dictionary(
++            uniqueKeysWithValues: model.parameters().flattened().map { ($0.0, $0.1.shape) })
++        for (key, shape) in expected {
++            guard var tensor = result.weights[key],
++                [.float16, .bfloat16, .float32].contains(tensor.dtype)
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Missing or invalid GLM-4V tensor \(key).")
++            }
++            if tensor.shape != shape {
++                if key == "vision_tower.patch_embed.proj.weight", tensor.ndim == 5 {
++                    tensor = tensor.transposed(0, 2, 3, 4, 1)
++                } else if key == "vision_tower.downsample.weight", tensor.ndim == 4 {
++                    tensor = tensor.transposed(0, 2, 3, 1)
++                }
++                guard tensor.shape == shape else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "Incorrect GLM-4V shape for \(key).")
++                }
++                result.weights[key] = tensor
++            }
++        }
++        if let extra = result.weights.keys.first(where: { expected[$0] == nil }) {
++            throw ModelFactoryError.invalidConfiguration("Unexpected GLM-4V tensor \(extra).")
++        }
++        return result
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Glm4VConfiguration.swift b/Libraries/MLXVLM/Models/Glm4VConfiguration.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaeae3035c32cdbd741e55f630329890954e647a
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Glm4VConfiguration.swift
+@@ -0,0 +1,218 @@
++//
++//  Glm4VConfiguration.swift
++//  MLXVLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Foundation
++import MLXLMCommon
++
++/// Dense GLM-4.1V and GLM-4.6V-Flash image checkpoints.
++public struct Glm4VConfiguration: Decodable, Sendable {
++    struct Rope: Decodable, Sendable {
++        let rope_type: String
++        let mrope_section: [Int]
++        let rope_theta: Float?
++        let partial_rotary_factor: Float?
++    }
++
++    struct Text: Decodable, Sendable {
++        let model_type: String
++        let hidden_size: Int
++        let intermediate_size: Int
++        let num_hidden_layers: Int
++        let num_attention_heads: Int
++        let num_key_value_heads: Int
++        let head_dim: Int?
++        let vocab_size: Int
++        let max_position_embeddings: Int
++        let rms_norm_eps: Float
++        let hidden_act: String
++        let attention_bias: Bool
++        let tie_word_embeddings: Bool?
++        let n_routed_experts: Int?
++        let use_qk_norm: Bool?
++        let qk_layernorm: Bool?
++        let quantization: JSONValue?
++        let quantization_config: JSONValue?
++        let rope_parameters: Rope?
++        let rope_scaling: Rope?
++        let rope_theta: Float?
++        let partial_rotary_factor: Float?
++        let eos_token_id: [Int]
++    }
++
++    private struct Vision: Decodable {
++        let model_type: String
++        let image_size: Int
++        let attention_bias: Bool
++        let hidden_act: String
++    }
++
++    private struct Metadata: Decodable {
++        let model_type: String
++        let architectures: [String]
++        let text_config: Text
++        let vision_config: Vision
++        let image_token_id: Int
++        let video_token_id: Int
++        let image_start_token_id: Int
++        let image_end_token_id: Int
++        let video_start_token_id: Int?
++        let video_end_token_id: Int?
++        let tie_word_embeddings: Bool?
++        let quantization: JSONValue?
++        let quantization_config: JSONValue?
++        let vocab_size: Int?
++        let hidden_size: Int?
++    }
++
++    private enum Key: String, CodingKey { case vision_config }
++    let text: Text
++    let vision: GlmOcrConfiguration.VisionConfiguration
++    let sections: [Int]
++    let partial: Float
++    let theta: Float
++    let headDimension: Int
++    let modelType: String
++    let videoTokenId: Int
++    let videoMarkers: Set<Int>
++    public let imageTokenId: Int
++    public let imageStartTokenId: Int
++    public let imageEndTokenId: Int
++    public var maxPositionEmbeddings: Int { text.max_position_embeddings }
++
++    public init(from decoder: Decoder) throws {
++        try self.init(from: decoder, moe: false)
++    }
++
++    init(from decoder: Decoder, moe: Bool) throws {
++        let metadata = try Metadata(from: decoder)
++        let t = metadata.text_config
++        let modelType = moe ? "glm4v_moe" : "glm4v"
++        let architecture =
++            moe ? "Glm4vMoeForConditionalGeneration" : "Glm4vForConditionalGeneration"
++        let textType = moe ? "glm4v_moe_text" : "glm4v_text"
++        let visionType = moe ? "glm4v_moe" : "glm4v_vision"
++        guard metadata.model_type == modelType, metadata.architectures == [architecture],
++            metadata.quantization == nil, metadata.quantization_config == nil,
++            metadata.tie_word_embeddings != true, t.tie_word_embeddings != true,
++            metadata.vocab_size == nil || metadata.vocab_size == t.vocab_size,
++            metadata.hidden_size == nil || metadata.hidden_size == t.hidden_size,
++            t.model_type == textType, t.hidden_act == "silu",
++            t.attention_bias, t.rms_norm_eps > 0,
++            (1 ... (moe ? 46 : 40)).contains(t.num_hidden_layers),
++            (1 ... 4096).contains(t.hidden_size), (1 ... 13696).contains(t.intermediate_size),
++            (1 ... 151552).contains(t.vocab_size),
++            (1 ... 131072).contains(t.max_position_embeddings),
++            (1 ... (moe ? 96 : 32)).contains(t.num_attention_heads), t.num_key_value_heads > 0,
++            t.num_attention_heads.isMultiple(of: t.num_key_value_heads)
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                moe
++                    ? "Choose an unfused floating-point GLM-4.5V checkpoint."
++                    : "Choose a dense floating-point GLM-4V checkpoint.")
++        }
++        self.modelType = modelType
++        text = t
++        let head: Int
++        if moe {
++            guard let declaredHead = t.head_dim, (4 ... 128).contains(declaredHead),
++                t.n_routed_experts != nil, t.use_qk_norm == false, t.qk_layernorm != true,
++                t.quantization == nil, t.quantization_config == nil,
++                t.rope_scaling != nil, t.rope_parameters == nil
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Check GLM-4.5V MoE heads, rotary metadata, and weight precision.")
++            }
++            head = declaredHead
++        } else {
++            let inferred = t.hidden_size / t.num_attention_heads
++            guard t.n_routed_experts == nil, t.hidden_size.isMultiple(of: t.num_attention_heads),
++                t.head_dim == nil || t.head_dim == inferred
++            else {
++                throw ModelFactoryError.invalidConfiguration("Check dense GLM-4V attention heads.")
++            }
++            head = inferred
++        }
++        headDimension = head
++        guard (t.rope_parameters == nil) != (t.rope_scaling == nil),
++            let rope = t.rope_parameters ?? t.rope_scaling, rope.rope_type == "default",
++            let factor = rope.partial_rotary_factor ?? t.partial_rotary_factor, factor == 0.5,
++            let base = rope.rope_theta ?? t.rope_theta, base > 0, head.isMultiple(of: 4),
++            rope.mrope_section.count == 3,
++            rope.mrope_section.allSatisfy({ (1 ... head).contains($0) }),
++            rope.mrope_section.reduce(0, +) == head / 4
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check GLM-4V rotary dimensions and sections.")
++        }
++        partial = factor
++        theta = base
++        sections = rope.mrope_section
++
++        let fields = try decoder.container(keyedBy: Key.self)
++        var v = try fields.decode(
++            GlmOcrConfiguration.VisionConfiguration.self, forKey: .vision_config)
++        let details = metadata.vision_config
++        guard details.model_type == visionType, !details.attention_bias,
++            details.hidden_act == "silu",
++            (1 ... 24).contains(v.depth), (1 ... 1536).contains(v.hiddenSize),
++            (1 ... 12).contains(v.numHeads),
++            v.hiddenSize.isMultiple(of: v.numHeads), (v.hiddenSize / v.numHeads).isMultiple(of: 4),
++            v.inChannels == 3, v.patchSize == 14, v.temporalPatchSize == 2, v.spatialMergeSize == 2,
++            (28 ... 336).contains(details.image_size),
++            details.image_size.isMultiple(of: v.patchSize),
++            v.outHiddenSize == t.hidden_size, (1 ... 13696).contains(v.intermediateSize),
++            v.rmsNormEps > 0
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check GLM-4V vision and projector dimensions.")
++        }
++        v.learnedPositionSide = details.image_size / v.patchSize
++        vision = v
++
++        imageTokenId = metadata.image_token_id
++        imageStartTokenId = metadata.image_start_token_id
++        imageEndTokenId = metadata.image_end_token_id
++        videoTokenId = metadata.video_token_id
++        let videos =
++            [metadata.video_start_token_id, metadata.video_end_token_id].compactMap { $0 }
++            + [metadata.video_token_id]
++        videoMarkers = Set(videos)
++        let markers =
++            videos + [
++                metadata.image_token_id, metadata.image_start_token_id, metadata.image_end_token_id,
++            ]
++        guard Set(markers).count == markers.count, !t.eos_token_id.isEmpty,
++            Set(markers).isDisjoint(with: t.eos_token_id),
++            (markers + t.eos_token_id).allSatisfy({ (0 ..< t.vocab_size).contains($0) })
++        else {
++            throw ModelFactoryError.invalidConfiguration("Check GLM-4V image, video and stop IDs.")
++        }
++    }
++
++    public func validate(processor: GlmOcrProcessorConfiguration) throws {
++        let imageClass: String
++        switch processor.processorClass {
++        case "Glm4vProcessor": imageClass = "Glm4vImageProcessor"
++        case "Glm46VProcessor" where modelType == "glm4v": imageClass = "Glm46VImageProcessor"
++        default:
++            throw ModelFactoryError.invalidConfiguration(
++                "Select the processor for the GLM-4V checkpoint.")
++        }
++        guard processor.imageProcessorType == imageClass, processor.doNormalize != false,
++            processor.doRescale != false, processor.patchSize == vision.patchSize,
++            processor.temporalPatchSize == vision.temporalPatchSize,
++            processor.mergeSize == vision.spatialMergeSize,
++            processor.imageMean.count == 3, processor.imageMean.allSatisfy(\.isFinite),
++            processor.imageStd.count == 3, processor.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
++            processor.minPixels >= 2 * 28 * 28, processor.maxPixels >= processor.minPixels,
++            processor.maxPixels <= 9_633_792
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Check the GLM-4V image processor and bounds.")
++        }
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Glm4VMoE.swift b/Libraries/MLXVLM/Models/Glm4VMoE.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..15df64e6d86c344caa66b43738f76ae6affca147
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Glm4VMoE.swift
+@@ -0,0 +1,157 @@
++//
++//  Glm4VMoE.swift
++//  MLXVLM
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++public struct Glm4VMoEConfiguration: Decodable, Sendable {
++    let media: Glm4VConfiguration
++    let geometry: Glm4VMoEAttentionGeometry
++    let feedForward: Glm4VMoEFeedForwardConfiguration
++    let visionImageSize: Int
++
++    private enum Keys: String, CodingKey {
++        case vision = "vision_config"
++        case text = "text_config"
++    }
++
++    private struct Vision: Decodable {
++        let imageSize: Int
++        enum CodingKeys: String, CodingKey { case imageSize = "image_size" }
++    }
++
++    public var maxPositionEmbeddings: Int { media.maxPositionEmbeddings }
++    public var vision: GlmOcrConfiguration.VisionConfiguration { media.vision }
++    public var imageMarkers: [String: Int] {
++        [
++            "<|image|>": media.imageTokenId, "<|begin_of_image|>": media.imageStartTokenId,
++            "<|end_of_image|>": media.imageEndTokenId,
++        ]
++    }
++    public var textGeometry:
++        (
++            hiddenSize: Int, layers: Int, queryHeads: Int, keyValueHeads: Int, headDimension: Int,
++            expertsPerToken: Int, feedForwardWidth: Int, vocabularySize: Int
++        )
++    {
++        (
++            geometry.hiddenSize, media.text.num_hidden_layers,
++            geometry.queryHeads, geometry.keyValueHeads, geometry.headDimension,
++            feedForward.expertsPerToken, feedForward.activeExpertWidth, media.text.vocab_size
++        )
++    }
++
++    public init(from decoder: any Decoder) throws {
++        let media = try Glm4VConfiguration(from: decoder, moe: true)
++        let fields = try decoder.container(keyedBy: Keys.self)
++        let feedForward = try fields.decode(Glm4VMoEFeedForwardConfiguration.self, forKey: .text)
++        let text = media.text
++        let geometry = try Glm4VMoEAttentionGeometry(
++            hiddenSize: text.hidden_size, queryHeads: text.num_attention_heads,
++            keyValueHeads: text.num_key_value_heads, headDimension: media.headDimension,
++            sections: media.sections, theta: media.theta)
++        self.media = media
++        self.feedForward = feedForward
++        self.geometry = geometry
++        visionImageSize = try fields.decode(Vision.self, forKey: .vision).imageSize
++    }
++
++    public func validate(processor: GlmOcrProcessorConfiguration) throws {
++        try media.validate(processor: processor)
++    }
++}
++
++public final class Glm4VMoE: GlmOcr {
++    let configuration: Glm4VMoEConfiguration
++    public var maxPositionEmbeddings: Int { configuration.maxPositionEmbeddings }
++
++    init(_ configuration: Glm4VMoEConfiguration) throws {
++        let decoder = try Glm4VMoETextDecoder(configuration)
++        let encoder = try makeGlm4VMoEVisionEncoder(
++            configuration.media.vision, imageSize: configuration.visionImageSize)
++        self.configuration = configuration
++        super.init(GlmOcrConfiguration(glm4v: configuration.media), vision: encoder, text: decoder)
++    }
++
++    public override func validate(tokenizer: any Tokenizer) throws {
++        try configuration.media.validate(tokenizer: tokenizer)
++    }
++
++    public override func prepare(
++        _ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        try configuration.media.validate(input: input, offset: cache.first?.offset ?? 0)
++        return try super.prepare(input, cache: cache, state: state, prefill: prefill)
++    }
++
++    public override func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint
++    {
++        guard let decoder = textDecoder as? Glm4VMoETextDecoder else {
++            throw ModelFactoryError.invalidConfiguration("GLM-4.5V requires its own MoE decoder.")
++        }
++        var result = try Glm4VCheckpoint.canonical(checkpoint)
++        for (index, layer) in decoder.layers.enumerated() {
++            let path = "language_model.model.layers.\(index)"
++            if configuration.feedForward.usesExperts(at: index),
++                result.weights[path + ".mlp.experts.0.gate_proj.weight"] == nil
++            {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Use unfused GLM-4.5V expert projections at \(path).")
++            }
++            result = try layer.prepareCheckpoint(result, layerPath: path)
++        }
++        return try Glm4VCheckpoint.validate(result, model: self)
++    }
++}
++
++private final class Glm4VMoETextDecoder: Module, GlmTextDecoder {
++    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
++    let layers: [Glm4VMoELanguageDecoderLayer]
++    let norm: RMSNorm
++    var adapterLayers: [Module] { layers }
++
++    init(_ configuration: Glm4VMoEConfiguration) throws {
++        let text = configuration.media.text
++        _embedTokens.wrappedValue = Embedding(
++            embeddingCount: text.vocab_size, dimensions: text.hidden_size)
++        layers = try (0 ..< text.num_hidden_layers).map { index in
++            try Glm4VMoELanguageDecoderLayer(
++                geometry: configuration.geometry, normEps: text.rms_norm_eps,
++                feedForward: configuration.feedForward, layerIndex: index)
++        }
++        norm = RMSNorm(dimensions: text.hidden_size, eps: text.rms_norm_eps)
++    }
++
++    func callAsFunction(
++        _ inputs: MLXArray?, cache: [KVCache]?, inputEmbedding: MLXArray?, positionIds: MLXArray?
++    ) -> MLXArray {
++        var hidden: MLXArray
++        if let inputEmbedding {
++            hidden = inputEmbedding
++        } else if let inputs {
++            hidden = embedTokens(inputs)
++        } else {
++            preconditionFailure("Provide GLM-4V MoE tokens or prepared embeddings.")
++        }
++        let positions: MLXArray
++        if let positionIds {
++            positions = positionIds
++        } else {
++            let (batch, length) = (hidden.dim(0), hidden.dim(1))
++            let offset = cache?.first?.offset ?? 0
++            let sequential = MLXArray(Int32(offset) ..< Int32(offset + length))
++            positions = broadcast(sequential.reshaped(1, 1, length), to: [3, batch, length])
++        }
++        let mask = createAttentionMask(h: hidden, cache: cache?.first)
++        for (index, layer) in layers.enumerated() {
++            hidden = layer(hidden, positions: positions, mask: mask, cache: cache?[index])
++        }
++        return norm(hidden)
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Glm4VMoEFeedForward.swift b/Libraries/MLXVLM/Models/Glm4VMoEFeedForward.swift
+index 8fac6e86de089a42e4e31ef486ae24b51cb316c1..4f2f8ef699a87fdddaf953bd8c2c18475402e1bf 100644
+--- a/Libraries/MLXVLM/Models/Glm4VMoEFeedForward.swift
++++ b/Libraries/MLXVLM/Models/Glm4VMoEFeedForward.swift
+@@ -48,6 +48,12 @@ struct Glm4VMoEFeedForwardConfiguration: Decodable, Sendable {
+     }
+
+     var hiddenSize: Int { metadata.hiddenSize }
++    var activeExpertWidth: Int {
++        max(
++            metadata.intermediateSize,
++            metadata.expertSize * (metadata.expertsPerToken + metadata.sharedExperts))
++    }
++    var expertsPerToken: Int { metadata.expertsPerToken }
+
+     init(from decoder: any Decoder) throws {
+         let metadata = try Metadata(from: decoder)
+@@ -55,6 +61,7 @@ struct Glm4VMoEFeedForwardConfiguration: Decodable, Sendable {
+             metadata.hiddenSize > 0, metadata.layerCount > 0,
+             (0 ..< metadata.layerCount).contains(metadata.denseLayerCount),
+             (1 ... 13696).contains(metadata.intermediateSize),
++            (1 ... 13696).contains(metadata.expertSize),
+             (2 ... 128).contains(metadata.routedExperts),
+             (1 ... 8).contains(metadata.sharedExperts),
+             (1 ... metadata.routedExperts).contains(metadata.expertsPerToken),
+diff --git a/Libraries/MLXVLM/Models/GlmOcr.swift b/Libraries/MLXVLM/Models/GlmOcr.swift
+index 5a916f724c074275410109526cbca8c877a4f53e..07b4d9b215384cfed394f74e4da8201422669e0d 100644
+--- a/Libraries/MLXVLM/Models/GlmOcr.swift
++++ b/Libraries/MLXVLM/Models/GlmOcr.swift
+@@ -18,6 +18,14 @@ private let precomputedPositionIdsKey = LMOutput.Key<MLXArray>(
+ private let ropeDeltasKey = LMOutput.Key<MLXArray>(
+     "glmocr.ropeDeltas")
+
++protocol GlmTextDecoder: Module {
++    var embedTokens: Embedding { get }
++    var adapterLayers: [Module] { get }
++    func callAsFunction(
++        _ inputs: MLXArray?, cache: [KVCache]?, inputEmbedding: MLXArray?, positionIds: MLXArray?
++    ) -> MLXArray
++}
++
+ // MARK: - Language
+
+ private enum Language {
+@@ -163,9 +171,9 @@ private enum Language {
+             self.headDim = args.headDim
+             self.scale = pow(Float(headDim), -0.5)
+
+-            self._wq.wrappedValue = Linear(dim, heads * headDim, bias: false)
+-            self._wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: false)
+-            self._wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: false)
++            self._wq.wrappedValue = Linear(dim, heads * headDim, bias: args.attentionBias)
++            self._wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
++            self._wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
+             self._wo.wrappedValue = Linear(heads * headDim, dim, bias: false)
+         }
+
+@@ -267,13 +275,14 @@ private enum Language {
+
+     // MARK: Text Model
+
+-    fileprivate class GlmOcrTextModel: Module {
++    fileprivate class GlmOcrTextModel: Module, GlmTextDecoder {
+
+         @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+
+         fileprivate let layers: [GlmOcrDecoderLayer]
+         fileprivate let norm: RMSNorm
+         let rotaryEmb: GlmOcrRotaryEmbedding
++        var adapterLayers: [Module] { layers }
+
+         public init(_ args: GlmOcrConfiguration.TextConfiguration) {
+             precondition(args.vocabularySize > 0)
+@@ -328,14 +337,18 @@ private enum Language {
+     // MARK: Language Model
+
+     fileprivate class LanguageModel: Module, KVCacheDimensionProvider {
+-        @ModuleInfo var model: GlmOcrTextModel
++        @ModuleInfo var model: any GlmTextDecoder
+         @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+         var kvHeads: [Int]
+         var kvCacheStart: KVCacheStart { .deferred }
+
+-        public init(_ args: GlmOcrConfiguration.TextConfiguration) {
+-            self.model = GlmOcrTextModel(args)
++        convenience init(_ args: GlmOcrConfiguration.TextConfiguration) {
++            self.init(args, model: GlmOcrTextModel(args))
++        }
++
++        init(_ args: GlmOcrConfiguration.TextConfiguration, model: any GlmTextDecoder) {
++            self._model.wrappedValue = model
+
+             if !args.tieWordEmbeddings {
+                 _lmHead.wrappedValue = Linear(
+@@ -475,22 +488,21 @@ private enum Vision {
+
+         @ModuleInfo var qkv: Linear
+         @ModuleInfo var proj: Linear
+-        @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
+-        @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
++        @ModuleInfo(key: "q_norm") var qNorm: RMSNorm?
++        @ModuleInfo(key: "k_norm") var kNorm: RMSNorm?
+
+         public init(_ config: GlmOcrConfiguration.VisionConfiguration) {
+             self.numHeads = config.numHeads
+             self.headDim = config.hiddenSize / config.numHeads
+             self.scale = pow(Float(headDim), -0.5)
+
+-            self._qkv.wrappedValue = Linear(
+-                config.hiddenSize, config.hiddenSize * 3, bias: true)
+-            self._proj.wrappedValue = Linear(
+-                config.hiddenSize, config.hiddenSize, bias: true)
+-            self._qNorm.wrappedValue = RMSNorm(
+-                dimensions: headDim, eps: config.rmsNormEps)
+-            self._kNorm.wrappedValue = RMSNorm(
+-                dimensions: headDim, eps: config.rmsNormEps)
++            let ocr = config.learnedPositionSide == nil
++            self._qkv.wrappedValue = Linear(config.hiddenSize, config.hiddenSize * 3, bias: ocr)
++            self._proj.wrappedValue = Linear(config.hiddenSize, config.hiddenSize, bias: ocr)
++            if ocr {
++                self._qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.rmsNormEps)
++                self._kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.rmsNormEps)
++            }
+         }
+
+         public func callAsFunction(
+@@ -506,8 +518,8 @@ private enum Vision {
+             var k = parts[1].squeezed(axis: 0)
+             let v = parts[2].squeezed(axis: 0)
+
+-            q = qNorm(q)
+-            k = kNorm(k)
++            if let qNorm { q = qNorm(q) }
++            if let kNorm { k = kNorm(k) }
+
+             q = applyRotaryPosEmbVision(q, freqs: rotaryPositionEmbedding)
+             k = applyRotaryPosEmbVision(k, freqs: rotaryPositionEmbedding)
+@@ -548,12 +560,11 @@ private enum Vision {
+
+         public init(_ config: GlmOcrConfiguration.VisionConfiguration, limit: Float?) {
+             self.limit = limit
+-            self._gate.wrappedValue = Linear(
+-                config.hiddenSize, config.intermediateSize, bias: true)
+-            self._up.wrappedValue = Linear(
+-                config.hiddenSize, config.intermediateSize, bias: true)
+-            self._down.wrappedValue = Linear(
+-                config.intermediateSize, config.hiddenSize, bias: true)
++            let ocr = config.learnedPositionSide == nil
++            let inner = ocr ? config.intermediateSize : config.outHiddenSize
++            self._gate.wrappedValue = Linear(config.hiddenSize, inner, bias: ocr)
++            self._up.wrappedValue = Linear(config.hiddenSize, inner, bias: ocr)
++            self._down.wrappedValue = Linear(inner, config.hiddenSize, bias: ocr)
+         }
+
+         public func callAsFunction(_ x: MLXArray) -> MLXArray {
+@@ -568,9 +579,10 @@ private enum Vision {
+         @ModuleInfo(key: "attn") var attention: Attention
+         @ModuleInfo var mlp: MLP
+
+-            self.norm1 = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+-            self.norm2 = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+         public init(_ config: GlmOcrConfiguration.VisionConfiguration, limit: Float?, moe: Bool) {
++            let eps: Float = config.learnedPositionSide == nil || moe ? config.rmsNormEps : 1e-6
++            self.norm1 = RMSNorm(dimensions: config.hiddenSize, eps: eps)
++            self.norm2 = RMSNorm(dimensions: config.hiddenSize, eps: eps)
+             self._attention.wrappedValue = Attention(config)
+             self.mlp = MLP(config, limit: limit)
+         }
+@@ -625,6 +637,8 @@ private enum Vision {
+         @ModuleInfo var downsample: Conv2d
+         @ModuleInfo var merger: PatchMerger
+         @ModuleInfo(key: "post_layernorm") var postLayernorm: RMSNorm
++        @ModuleInfo(key: "post_conv_layernorm") var postConvNorm: RMSNorm?
++        @ModuleInfo var embeddings: Glm4VPositionEmbeddings?
+
+         let spatialMergeSize: Int
+
+@@ -651,15 +665,25 @@ private enum Vision {
+                 stride: IntOrPair(config.spatialMergeSize),
+                 bias: true)
+
++            let contextDim: Int
++            if let side = config.learnedPositionSide {
++                _postConvNorm.wrappedValue = RMSNorm(
++                    dimensions: config.hiddenSize, eps: config.rmsNormEps)
++                _embeddings.wrappedValue = Glm4VPositionEmbeddings(
++                    side: side, width: config.hiddenSize,
++                    sampling: moe ? .bicubicBorder : .bilinearZero)
++                contextDim = config.intermediateSize
++            } else {
++                contextDim = projectionWidth ?? config.outHiddenSize * config.inChannels
++            }
+             self._merger.wrappedValue = PatchMerger(
+-                dim: config.outHiddenSize,
+-                contextDim: config.outHiddenSize * config.inChannels)
++                dim: config.outHiddenSize, contextDim: contextDim, limit: limit)
+
+             self._postLayernorm.wrappedValue = RMSNorm(
+                 dimensions: config.hiddenSize, eps: config.rmsNormEps)
+         }
+
+-        func rotaryPositionEmbedding(_ frames: [THW]) -> MLXArray {
++        func rotaryPositionEmbedding(_ frames: [THW]) -> (MLXArray, MLXArray) {
+             var positionIds = [MLXArray]()
+
+             for row in frames {
+@@ -699,12 +723,23 @@ private enum Vision {
+             let maxFrameSize = frames.lazy.map { max($0.h, $0.w) }.max() ?? 0
+             let rotaryPosEmbFull = rotaryPosEmb(sequenceLength: maxFrameSize)[indices]
+
+-            return rotaryPosEmbFull.reshaped(indices.dim(0), -1)
++            return (rotaryPosEmbFull.reshaped(indices.dim(0), -1), indices)
+         }
+
+         public func callAsFunction(_ hiddenStates: MLXArray, frames: [THW]) -> MLXArray {
+             var hiddenStates = patchEmbed(hiddenStates)
+-            let rotaryPosEmbedding = rotaryPositionEmbedding(frames)
++            let (rotaryPosEmbedding, coordinates) = rotaryPositionEmbedding(frames)
++            if let postConvNorm, let embeddings {
++                hiddenStates = postConvNorm(hiddenStates)
++                var start = 0
++                let positions = frames.map { frame in
++                    let end = start + frame.product
++                    let positioned = embeddings(coordinates[start ..< end], frame: frame)
++                    start = end
++                    return positioned
++                }
++                hiddenStates = hiddenStates + concatenated(positions).asType(hiddenStates.dtype)
++            }
+
+             // Compute cu_seqlens from frames
+             var cuSeqlens = [0]
+@@ -779,6 +814,7 @@ private enum Vision {
+ protocol GlmVisionEncoder: Module {
+     var patchDType: DType { get }
+     func callAsFunction(_ hiddenStates: MLXArray, frames: [THW]) -> MLXArray
++    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray]
+ }
+
+ func makeGlmVisionEncoder(
+@@ -787,13 +823,33 @@ func makeGlmVisionEncoder(
+     Vision.VisionModel(config, projectionWidth: projectionWidth, limit: limit)
+ }
+
++func makeGlm4VMoEVisionEncoder(
++    _ configuration: GlmOcrConfiguration.VisionConfiguration, imageSize: Int
++) throws -> any GlmVisionEncoder {
++    guard configuration.patchSize == 14, configuration.temporalPatchSize == 2,
++        configuration.spatialMergeSize == 2, configuration.inChannels == 3,
++        configuration.depth > 0, configuration.hiddenSize > 0, configuration.numHeads > 0,
++        configuration.hiddenSize.isMultiple(of: configuration.numHeads),
++        (configuration.hiddenSize / configuration.numHeads).isMultiple(of: 4),
++        configuration.intermediateSize > 0, configuration.outHiddenSize > 0,
++        configuration.rmsNormEps.isFinite, configuration.rmsNormEps > 0,
++        (28 ... 336).contains(imageSize), imageSize.isMultiple(of: configuration.patchSize)
++    else {
++        throw ModelFactoryError.invalidConfiguration("Check GLM-4V MoE vision geometry.")
++    }
++    var config = configuration
++    config.learnedPositionSide = imageSize / config.patchSize
++    return Vision.VisionModel(config, moe: true)
++}
++
+ // MARK: - Processor
+
+ /// GlmOcr VLM `UserInputProcessor`.
+ public struct GlmOcrProcessor: UserInputProcessor {
+-    private let config: GlmOcrProcessorConfiguration
++    let config: GlmOcrProcessorConfiguration
+     private let tokenizer: any Tokenizer
+     var imageOnlyPrompt: String?
++    var glm4v: Glm4VConfiguration?
+
+     public init(_ config: GlmOcrProcessorConfiguration, tokenizer: any Tokenizer) {
+         self.config = config
+@@ -895,6 +951,9 @@ public struct GlmOcrProcessor: UserInputProcessor {
+     }
+
+     public func prepare(input: UserInput) async throws -> LMInput {
++        if let glm4v {
++            return try await glm4v.prepare(input, processor: self, tokenizer: tokenizer)
++        }
+         let messages = Self.recognitionMessages(
+             for: input, tokenizer: tokenizer, imageOnlyPrompt: imageOnlyPrompt)
+
+@@ -932,7 +991,7 @@ public struct GlmOcrProcessor: UserInputProcessor {
+ /// GlmOcr VLM
+ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+
+-    @ModuleInfo(key: "vision_tower") private var visionModel: Vision.VisionModel
++    @ModuleInfo(key: "vision_tower") private var visionModel: any GlmVisionEncoder
+     @ModuleInfo(key: "language_model") private var languageModel: Language.LanguageModel
+
+     public let config: GlmOcrConfiguration
+@@ -942,15 +1001,31 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+     public var kvCacheStart: KVCacheStart { .deferred }
+
+     public var loraLayers: [Module] {
+-        languageModel.model.layers
++        languageModel.model.adapterLayers
+     }
+
++    var textDecoder: any GlmTextDecoder { languageModel.model }
++
+     public init(_ config: GlmOcrConfiguration) {
+         self.config = config
+         self._visionModel.wrappedValue = Vision.VisionModel(config.visionConfiguration)
+         self._languageModel.wrappedValue = Language.LanguageModel(config.textConfiguration)
+     }
+
++    init(_ config: GlmOcrConfiguration, vision: any GlmVisionEncoder, text: any GlmTextDecoder) {
++        self.config = config
++        self._visionModel.wrappedValue = vision
++        self._languageModel.wrappedValue = Language.LanguageModel(config.textConfiguration, model: text)
++    }
++
++    public func validate(tokenizer: any Tokenizer) throws {}
++
++    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        var checkpoint = checkpoint
++        checkpoint.weights = try sanitize(weights: checkpoint.weights, metadata: checkpoint.metadata)
++        return checkpoint
++    }
++
+     static func recognitionStopIDs(using tokenizer: any Tokenizer, vocabularySize: Int) -> Set<Int> {
+         let markers = [
+             "<|user|>", "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|endofassistant|>",
+@@ -975,7 +1050,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+     /// cache continues from where the cached prefix left off (cache offset plus
+     /// the rope delta the cached images accumulated). The returned delta is in
+     /// the same anchored frame.
+-    private func getRopeIndex(
++    func getRopeIndex(
+         inputIds: MLXArray, imageGridThw: [THW]?, positionOffset: Int = 0
+     ) -> (MLXArray, MLXArray) {
+         let batchSize = inputIds.dim(0)
+@@ -1117,7 +1192,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+         guard let image = input.image, let frames = image.frames, !frames.isEmpty else {
+             return nil
+         }
+-        let dtype = visionModel.patchEmbed.proj.weight.dtype
++        let dtype = visionModel.patchDType
+         return (image.pixels.asType(dtype), frames)
+     }
+
+@@ -1279,9 +1354,9 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+
+     public struct RopeParameters: Codable, Sendable {
+         public let mropeSection: [Int]
+-        private let _partialRotaryFactor: Float?
++        fileprivate let _partialRotaryFactor: Float?
+         public var partialRotaryFactor: Float { _partialRotaryFactor ?? 1.0 }
+-        private let _ropeTheta: Float?
++        fileprivate let _ropeTheta: Float?
+         public var ropeTheta: Float { _ropeTheta ?? 10_000 }
+
+         enum CodingKeys: String, CodingKey {
+@@ -1300,10 +1375,11 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+         public let headDim: Int
+         public let vocabularySize: Int
+         public let ropeParameters: RopeParameters
+-        private let _rmsNormEps: Float?
++        var attentionBias = false
++        fileprivate let _rmsNormEps: Float?
+         public var rmsNormEps: Float { _rmsNormEps ?? 1e-5 }
+         public var ropeTheta: Float { ropeParameters.ropeTheta }
+-        private let _tieWordEmbeddings: Bool?
++        fileprivate let _tieWordEmbeddings: Bool?
+         public var tieWordEmbeddings: Bool { _tieWordEmbeddings ?? false }
+
+         enum CodingKeys: String, CodingKey {
+@@ -1329,6 +1405,7 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+         public let outHiddenSize: Int
+         public let spatialMergeSize: Int
+         public let temporalPatchSize: Int
++        var learnedPositionSide: Int?
+         private let _inChannels: Int?
+         public var inChannels: Int { _inChannels ?? 3 }
+         private let _rmsNormEps: Float?
+@@ -1350,11 +1427,11 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+
+     public struct BaseConfiguration: Codable, Sendable {
+         public let modelType: String
+-        private let _vocabularySize: Int?
+-        private let _imageTokenId: Int?
+-        private let _videoTokenId: Int?
+-        private let _imageStartTokenId: Int?
+-        private let _hiddenSize: Int?
++        fileprivate let _vocabularySize: Int?
++        fileprivate let _imageTokenId: Int?
++        fileprivate let _videoTokenId: Int?
++        fileprivate let _imageStartTokenId: Int?
++        fileprivate let _hiddenSize: Int?
+
+         public var vocabularySize: Int { _vocabularySize ?? 59392 }
+         public var imageTokenId: Int { _imageTokenId ?? 59280 }
+@@ -1376,6 +1453,23 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+     public let visionConfiguration: VisionConfiguration
+     public let baseConfiguration: BaseConfiguration
+
++    init(glm4v: Glm4VConfiguration) {
++        let text = glm4v.text
++        let rope = RopeParameters(
++            mropeSection: glm4v.sections, _partialRotaryFactor: glm4v.partial, _ropeTheta: glm4v.theta)
++        textConfiguration = TextConfiguration(
++            hiddenSize: text.hidden_size, hiddenLayers: text.num_hidden_layers,
++            intermediateSize: text.intermediate_size, attentionHeads: text.num_attention_heads,
++            kvHeads: text.num_key_value_heads, headDim: glm4v.headDimension,
++            vocabularySize: text.vocab_size, ropeParameters: rope, attentionBias: true,
++            _rmsNormEps: text.rms_norm_eps, _tieWordEmbeddings: false)
++        visionConfiguration = glm4v.vision
++        baseConfiguration = BaseConfiguration(
++            modelType: glm4v.modelType, _vocabularySize: text.vocab_size, _imageTokenId: glm4v.imageTokenId,
++            _videoTokenId: glm4v.videoTokenId, _imageStartTokenId: glm4v.imageStartTokenId,
++            _hiddenSize: text.hidden_size)
++    }
++
+     enum CodingKeys: String, CodingKey {
+         case textConfiguration = "text_config"
+         case visionConfiguration = "vision_config"
+@@ -1413,6 +1507,10 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
+     public let patchSize: Int
+     public let temporalPatchSize: Int
+     public let size: Size
++    let processorClass: String?
++    let imageProcessorType: String?
++    let doRescale: Bool?
++    let doNormalize: Bool?
+
+     public var minPixels: Int { size.shortestEdge }
+     public var maxPixels: Int { size.longestEdge }
+@@ -1431,6 +1529,10 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
+         case patchSize = "patch_size"
+         case temporalPatchSize = "temporal_patch_size"
+         case size
++        case processorClass = "processor_class"
++        case imageProcessorType = "image_processor_type"
++        case doRescale = "do_rescale"
++        case doNormalize = "do_normalize"
+     }
+ }
+
+@@ -1458,11 +1560,21 @@ extension GlmOcr: PreparedInputSplitting {
+     public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+         -> LMInput?
+     {
+-        QwenVL.splitPreparedInput(
++        let suffix = QwenVL.splitPreparedInput(
+             input,
+             droppingFirst: prefixTokenCount,
+             imageTokenId: config.baseConfiguration.imageTokenId,
+             videoTokenId: config.baseConfiguration.videoTokenId,
+             mergeSize: config.visionConfiguration.spatialMergeSize)
++        let glm4v = (self as? Glm4V)?.glm4v ?? (self as? Glm4VMoE)?.configuration.media
++        if let glm4v, let suffix {
++            // A split cannot separate either GLM-4V delimiter from its patch tokens.
++            do {
++                try glm4v.validate(input: suffix, offset: prefixTokenCount)
++            } catch {
++                return nil
++            }
++        }
++        return suffix
+     }
+ }
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index a53739841f020d014c48fc0eb3c6047f2b074054..c5eb8ae26280706a9c40d7ed5868936cda0409c7 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -116,6 +116,10 @@ public enum VLMTypeRegistry {
+         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
+         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
+         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
++        "glm4v": create(Glm4VConfiguration.self, Glm4V.init),
++        "glm4v_moe": { data in
++            try Glm4VMoE(JSONDecoder.json5().decode(Glm4VMoEConfiguration.self, from: data))
++        },
+         "glm5_next": create(GLM5NextVisionConfiguration.self, GLM5NextVision.init),
+         "dots_ocr": create(DotsOcrConfiguration.self, DotsOcr.init),
+         "deepseekocr": create(DeepseekOCRConfiguration.self, DeepseekOCR.init),
+@@ -185,6 +189,8 @@ public enum VLMProcessorTypeRegistry {
+             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
+         "Glm46VProcessor": create(
+             GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
++        "Glm4vProcessor": create(
++            GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
+         "Glm5NextProcessor": create(
+             GLM5NextImageConfiguration.self, GLM5NextProcessor.init),
+         "DotsVLProcessor": create(DotsOcrProcessorConfiguration.self, DotsOcrProcessor.init),
+@@ -612,6 +618,16 @@ public final class VLMModelFactory: GenericModelFactory {
+             throw ModelFactoryError.invalidConfiguration(
+                 "Glm5NextProcessor requires a GLM-5 Next model.")
+         }
++        if let glm4v = (model as? Glm4V)?.glm4v ?? (model as? Glm4VMoE)?.configuration.media {
++            guard var processor = baseProcessor as? GlmOcrProcessor else {
++                throw ModelFactoryError.invalidConfiguration("Select a GLM-4V image processor.")
++            }
++            try glm4v.validate(processor: processor.config)
++            processor.glm4v = glm4v
++            baseProcessor = processor
++        } else if processorConfiguration.processorType == "Glm4vProcessor" {
++            throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")
++        }
+         if let ocr = model as? DeepseekOCR {
+             guard let processor = baseProcessor as? DeepseekOCRProcessor else {
+                 throw ModelFactoryError.invalidConfiguration("DeepSeek-OCR requires DeepseekOCRProcessor.")
+diff --git a/Tests/MLXLMTests/Glm4VMoECheckpointTests.swift b/Tests/MLXLMTests/Glm4VMoECheckpointTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..20ed65cd70a1635ac55745048785fac8ac583497
+--- /dev/null
++++ b/Tests/MLXLMTests/Glm4VMoECheckpointTests.swift
+@@ -0,0 +1,225 @@
++//
++//  Glm4VMoECheckpointTests.swift
++//  MLXLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++//
++
++import CoreImage
++import Foundation
++import MLX
++import MLXHuggingFace
++import MLXLMCommon
++import Tokenizers
++import XCTest
++
++@testable import MLXVLM
++
++final class Glm4VMoECheckpointTests: XCTestCase {
++    private static let metadata = """
++        {"model_type":"glm4v_moe","architectures":["Glm4vMoeForConditionalGeneration"],
++         "image_token_id":48,"video_token_id":49,"image_start_token_id":50,"image_end_token_id":51,
++         "video_start_token_id":52,"video_end_token_id":53,"tie_word_embeddings":false,
++         "text_config":{"model_type":"glm4v_moe_text","hidden_size":8,"intermediate_size":12,
++           "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,
++           "vocab_size":64,"rms_norm_eps":0.00001,"attention_bias":true,"use_qk_norm":false,
++           "hidden_act":"silu","max_position_embeddings":128,"eos_token_id":[2,5],
++           "rope_theta":10000,"partial_rotary_factor":0.5,
++           "rope_scaling":{"rope_type":"default","mrope_section":[1,1,2]},
++           "first_k_dense_replace":1,"moe_intermediate_size":4,"n_routed_experts":4,
++           "n_shared_experts":1,"num_experts_per_tok":2,"n_group":1,"topk_group":1,
++           "norm_topk_prob":true,"routed_scaling_factor":1.0},
++         "vision_config":{"model_type":"glm4v_moe","hidden_size":8,"depth":1,"num_heads":2,
++           "attention_bias":false,"hidden_act":"silu","rms_norm_eps":0.00001,"image_size":56,
++           "intermediate_size":12,"out_hidden_size":8,"patch_size":14,
++           "spatial_merge_size":2,"temporal_patch_size":2}}
++        """
++
++    private static let processorMetadata = """
++        {"processor_class":"Glm4vProcessor","image_processor_type":"Glm4vImageProcessor",
++         "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"merge_size":2,
++         "patch_size":14,"temporal_patch_size":2,"size":{"shortest_edge":1568,"longest_edge":12544}}
++        """
++
++    func testUnfusedImageAndTextCheckpointRoundTrip() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        let export =
++            environment["LMD_GLM45V_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_GLM45V_FIXTURE_DIR"]
++        let directory: URL
++        if let export {
++            guard export.hasPrefix("/") else { throw CocoaError(.fileWriteInvalidFileName) }
++            directory = URL(fileURLWithPath: export, isDirectory: true)
++        } else {
++            directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++                UUID().uuidString)
++            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        }
++        guard !FileManager.default.fileExists(atPath: directory.path) else {
++            throw CocoaError(.fileWriteFileExists)
++        }
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        try await Device.withDefaultDevice(.cpu) {
++            try await Self.checkRoundTrip(directory)
++            if export != nil { try Self.writeBrokerRequests(directory) }
++        }
++    }
++
++    private static func checkRoundTrip(_ directory: URL) async throws {
++        let decoder = JSONDecoder()
++        let config = try decoder.decode(Glm4VMoEConfiguration.self, from: Data(metadata.utf8))
++        let source = try withRandomState(MLXRandom.RandomState(seed: 45)) { try Glm4VMoE(config) }
++        let raw = checkpoint(source)
++        XCTAssertEqual(
++            raw["model.language_model.layers.1.mlp.experts.3.up_proj.weight"]?.shape, [4, 8])
++        var missing = raw
++        missing["model.language_model.layers.1.mlp.experts.3.up_proj.weight"] = nil
++        XCTAssertThrowsError(try source.prepareCheckpoint(.init(weights: missing)))
++        try Data(metadata.utf8).write(to: directory.appending(component: "config.json"))
++        try Data(processorMetadata.utf8).write(
++            to: directory.appending(component: "preprocessor_config.json"))
++        try save(arrays: raw, url: directory.appending(component: "model.safetensors"))
++        try writeTokenizer(directory)
++        let context = try await VLMModelFactory.shared.load(
++            from: directory, using: #huggingFaceTokenizerLoader())
++        let loaded = try XCTUnwrap(context.model as? Glm4VMoE)
++        XCTAssertEqual(context.configuration.eosTokenIds, [2, 5])
++        let text = try await context.processor.prepare(input: UserInput(prompt: "Read"))
++        XCTAssertEqual(text.text.tokens.asArray(Int.self), [3, 4])
++        let image = try await context.processor.prepare(
++            input: UserInput(prompt: "Read", images: [.ciImage(page(.red))]))
++        XCTAssertEqual(image.text.tokens.asArray(Int.self), [3, 50, 48, 48, 48, 48, 51, 4])
++        XCTAssertEqual(image.image?.pixels.shape, [16, 1176])
++        XCTAssertNil(loaded.splitPreparedInput(image, droppingFirst: 3))
++        XCTAssertNotNil(loaded.splitPreparedInput(image, droppingFirst: 7))
++        let blue = try await context.processor.prepare(
++            input: UserInput(prompt: "Read", images: [.ciImage(page(.blue))]))
++        XCTAssertEqual(blue.text.tokens.asArray(Int.self), image.text.tokens.asArray(Int.self))
++        let firstImage = try continuation(loaded, input: image, step: 3)
++        XCTAssertFalse(
++            allClose(firstImage, try continuation(loaded, input: blue, step: 3)).item(Bool.self))
++        for input in [text, image] {
++            let expected = try continuation(source, input: input, step: 128)
++            let actual = try continuation(loaded, input: input, step: 3)
++            XCTAssertEqual(actual.shape, [1, 1, 64])
++            XCTAssertTrue(all(isFinite(actual)).item(Bool.self))
++            XCTAssertTrue(allClose(actual, expected, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++        }
++    }
++
++    private static func continuation(_ model: Glm4VMoE, input: LMInput, step: Int) throws
++        -> MLXArray
++    {
++        let cache = try model.newCache(parameters: nil)
++        let result = try model.prepare(
++            input, cache: cache, state: nil, prefill: .init(stepSize: step))
++        guard case .logits(let output) = result else {
++            throw VLMError.processing("Expected logits.")
++        }
++        XCTAssertEqual(cache.map(\.offset), [input.text.tokens.size, input.text.tokens.size])
++        let next = model(.init(tokens: MLXArray([6], [1, 1])), cache: cache, state: output.state)
++        return next.logits
++    }
++
++    private static func checkpoint(_ model: Glm4VMoE) -> [String: MLXArray] {
++        var weights: [String: MLXArray] = [:]
++        for (key, tensor) in model.parameters().flattened() {
++            let name = key.replacingOccurrences(of: "vision_tower.", with: "model.visual.")
++                .replacingOccurrences(of: "language_model.model.", with: "model.language_model.")
++                .replacingOccurrences(of: "language_model.lm_head.", with: "lm_head.")
++            if let experts = name.range(of: ".switch_mlp.") {
++                for index in 0 ..< tensor.dim(0) {
++                    let unstacked =
++                        name[..<experts.lowerBound] + ".experts.\(index)."
++                        + name[experts.upperBound...]
++                    weights[String(unstacked)] = tensor[index]
++                }
++            } else if name.hasSuffix(".patch_embed.proj.weight") {
++                weights[name] = tensor.transposed(0, 4, 1, 2, 3)
++            } else if name.hasSuffix(".downsample.weight") {
++                weights[name] = tensor.transposed(0, 3, 1, 2)
++            } else {
++                weights[name] = tensor
++            }
++        }
++        return weights
++    }
++
++    private static func page(_ color: CIColor) -> CIImage {
++        CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 56, height: 56))
++    }
++
++    private static func writeTokenizer(_ directory: URL) throws {
++        let markers = [
++            "<|endoftext|>": 2, "<|endofassistant|>": 5, "<|image|>": 48, "<|video|>": 49,
++            "<|begin_of_image|>": 50, "<|end_of_image|>": 51, "<|begin_of_video|>": 52,
++            "<|end_of_video|>": 53,
++        ]
++        var vocabulary = markers
++        vocabulary["<unk>"] = 0
++        vocabulary["a"] = 3
++        vocabulary["b"] = 4
++        let used = Set(vocabulary.values)
++        for index in 0 ..< 64 where !used.contains(index) {
++            vocabulary["<unused\(index)>"] = index
++        }
++        let added = markers.sorted { $0.value < $1.value }.map { content, id in
++            [
++                "id": id, "content": content, "single_word": false, "lstrip": false,
++                "rstrip": false, "normalized": false, "special": true,
++            ] as [String: Any]
++        }
++        try writeJSON(
++            [
++                "version": "1.0", "truncation": NSNull(), "padding": NSNull(),
++                "added_tokens": added, "normalizer": NSNull(), "pre_tokenizer": NSNull(),
++                "post_processor": NSNull(), "decoder": ["type": "Fuse"],
++                "model": [
++                    "type": "BPE", "unk_token": "<unk>", "vocab": vocabulary,
++                    "merges": [String](), "fuse_unk": false, "byte_fallback": false,
++                ],
++            ], as: "tokenizer.json", in: directory)
++        let template =
++            "a{% for message in messages %}{% for part in message.content %}"
++            + "{% if part.type == 'image' %}<|begin_of_image|><|image|><|end_of_image|>{% endif %}"
++            + "{% endfor %}{% endfor %}b"
++        try writeJSON(
++            [
++                "tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "<unk>",
++                "eos_token": "<|endoftext|>", "chat_template": template,
++            ], as: "tokenizer_config.json", in: directory)
++    }
++
++    private static func writeBrokerRequests(_ directory: URL) throws {
++        let renderer = CIContext(options: [.useSoftwareRenderer: true])
++        let image = try XCTUnwrap(
++            renderer.pngRepresentation(
++                of: page(.red), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
++        try image.write(
++            to: directory.appending(component: "image.png"), options: .withoutOverwriting)
++        let url = "data:image/png;base64," + image.base64EncodedString()
++        let text = ["role": "user", "content": "Read"]
++        let vision: [String: Any] = [
++            "role": "user",
++            "content": [
++                ["type": "text", "text": "Read"],
++                ["type": "image_url", "image_url": ["url": url]],
++            ],
++        ]
++        for (name, message) in [("text", text), ("image", vision)] {
++            try writeJSON(
++                [
++                    "model": directory.path, "messages": [message], "max_tokens": 4,
++                    "temperature": 0, "stream": false,
++                ], as: "\(name)-request.json", in: directory)
++        }
++    }
++
++    private static func writeJSON(_ object: [String: Any], as name: String, in directory: URL)
++        throws
++    {
++        let data = try JSONSerialization.data(
++            withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
++        try data.write(to: directory.appending(component: name), options: .withoutOverwriting)
++    }
++}

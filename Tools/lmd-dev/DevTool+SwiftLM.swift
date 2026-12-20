@@ -101,11 +101,12 @@ extension DevTool {
     let package = root.appendingPathComponent("Packages/LMDModels")
     let sources = try shaderTreeDigest(in: package.appendingPathComponent("Sources"))
     let serving = try shaderTreeDigest(in: root.appendingPathComponent("Packages/LMDServing"))
+    let backend = try shaderTreeDigest(in: root.appendingPathComponent("Packages/SwiftLM/Sources"))
     let logger = try shaderTreeDigest(in: root.appendingPathComponent("Sources/AppLogger"))
     let manifestData = try Data(contentsOf: package.appendingPathComponent("Package.swift"))
     let manifest = sha256Hex(of: manifestData)
     return "\(dependencies)\n\(shader)\nmodels=\(sources)\nmodels-manifest=\(manifest)"
-      + "\nserving=\(serving)\nlogger=\(logger)"
+      + "\nserving=\(serving)\nbackend=\(backend)\nlogger=\(logger)"
   }
 
   func swiftLMMetalStamp(dependencies: String) throws -> String? {

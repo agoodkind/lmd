@@ -1,0 +1,89 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 92bff2bfe2127243b0be35c252cea3c2438cf40c..c9df228d7fab42d427b147479f989ffa4a683a87 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -204,6 +204,13 @@ public struct Qwen35Configuration: Codable, Sendable {
+     public let textConfiguration: TextConfiguration
+     public let visionConfiguration: VisionConfiguration
+     public let modelType: String
++    private let architectures: [String]?
++
++    /// Transformers saves the base model without a vocabulary head, even for untied embeddings.
++    public var isHeadless: Bool {
++        modelType == "qwen3_5" && architectures == ["Qwen3_5Model"]
++    }
++
+     private let _ignoreIndex: Int?
+     public var ignoreIndex: Int { _ignoreIndex ?? -100 }
+     private let _imageTokenId: Int?
+@@ -227,6 +234,7 @@ public struct Qwen35Configuration: Codable, Sendable {
+         case textConfiguration = "text_config"
+         case visionConfiguration = "vision_config"
+         case modelType = "model_type"
++        case architectures
+         case _ignoreIndex = "ignore_index"
+         case _imageTokenId = "image_token_id"
+         case _videoTokenId = "video_token_id"
+@@ -1450,7 +1458,7 @@ public enum Qwen35Language {
+                 count: config.textConfiguration.hiddenLayers
+             )
+
+-            if !config.textConfiguration.tieWordEmbeddings {
++            if !config.isHeadless && !config.textConfiguration.tieWordEmbeddings {
+                 _lmHead.wrappedValue = Linear(
+                     config.textConfiguration.hiddenSize,
+                     config.textConfiguration.vocabularySize,
+@@ -1991,12 +1999,26 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+         Qwen35CheckpointPolicy.excludedTargetNamespaces
+     }
+
++    private func prepareTarget(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        var target = checkpoint
++        if config.isHeadless {
++            // Only the base layout omits the model wrapper below language_model.
++            target = try checkpoint.mapNames(using: .init([
++                .replacePrefix("language_model.embed_tokens", with: "language_model.model.embed_tokens"),
++                .replacePrefix("language_model.layers", with: "language_model.model.layers"),
++                .replacePrefix("language_model.norm", with: "language_model.model.norm"),
++            ]))
++        }
++        return try Qwen35CheckpointPolicy.prepareTarget(
++            target, layout: .vision,
++            tiedWordEmbeddings: !config.isHeadless && config.textConfiguration.tieWordEmbeddings)
++    }
++
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        var checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
+-            checkpoint, layout: .vision,
+-            tiedWordEmbeddings: config.textConfiguration.tieWordEmbeddings)
+-        checkpoint.weights = try sanitize(
+-            weights: checkpoint.weights, metadata: checkpoint.metadata)
++        var checkpoint = try prepareTarget(checkpoint)
++        if checkpoint.metadata["format"]?.lowercased() != "mlx" {
++            checkpoint.weights = try sanitize(weights: checkpoint.weights)
++        }
+         return checkpoint
+     }
+
+@@ -2004,6 +2026,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+         MLXArray]
+     {
+         if metadata["format"]?.lowercased() == "mlx" {
++            if config.isHeadless {
++                return try prepareTarget(.init(weights: weights)).weights
++            }
+             // Converted checkpoints can keep the MTP head; the drafter loads it, not this model.
+             return Qwen35CheckpointPolicy.targetWeights(weights)
+         }
+@@ -2027,10 +2052,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+         // layout is the reliable signal on its own.
+         let shouldShiftNormWeights = hasUnsanitizedConv1d
+
+-        let checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
+-            .init(weights: weights), layout: .vision,
+-            tiedWordEmbeddings: config.textConfiguration.tieWordEmbeddings)
+-        let weights = checkpoint.weights
++        let weights = try prepareTarget(.init(weights: weights)).weights
+
+         var sanitized: [String: MLXArray] = [:]
+         sanitized.reserveCapacity(weights.count)

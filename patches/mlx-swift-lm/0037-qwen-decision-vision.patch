@@ -1,0 +1,87 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
+index 730a704ed428769b549a5a7c7c579b952defd199..de8f6384607e4b2ad58bd8a2a8eb1e8b3b1e65cb 100644
+--- a/Libraries/MLXVLM/Models/Qwen3VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
+@@ -51,7 +51,13 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+         MLXArray, THW
+     ) {
+         let processed = images.map { MediaProcessing.apply($0, processing: processing) }
++        let size = try imageTargetSize(processed, processing: processing)
++        return try imagePatches(processed, targetSize: size)
++    }
+
++    private func imageTargetSize(_ processed: [CIImage], processing: UserInput.Processing?) throws
++        -> CGSize
++    {
+         guard let first = processed.first else {
+             throw VLMError.imageProcessingFailure("No image provided")
+         }
+@@ -76,8 +82,67 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+             minPixels: processing?.minPixels ?? config.minPixels,
+             maxPixels: maxPixels)
+
+-        let targetSize = CGSize(width: resizedWidth, height: resizedHeight)
++        return CGSize(width: resizedWidth, height: resizedHeight)
++    }
++
++    /// Decision 3.0 applies its area budget to the original aspect ratio even when
++    /// one side is smaller than a merged patch. Resize only once before normalization.
++    public func preprocessDecisionImage(
++        _ image: CIImage, minPixels: Int, maxPixels: Int
++    ) throws -> (MLXArray, THW) {
++        let plan = try decisionMediaPlan(
++            images: [image], processing: .init(minPixels: minPixels, maxPixels: maxPixels))
++        return try plan.materialize()
++    }
++
++    /// One still image or temporal patch. Constructing the plan does not render pixels.
++    public struct DecisionMediaPlan {
++        fileprivate let processor: Qwen3VLProcessor
++        fileprivate let images: [CIImage]
++        fileprivate let size: CGSize
++        public let tokenCount: Int
++
++        public func materialize() throws -> (MLXArray, THW) {
+             try processor.imagePatches(images, targetSize: size)
++        }
++    }
++
++    /// Resolve the merged token count before the caller reserves space in its prompt.
++    public func decisionMediaPlan(
++        images: [CIImage], processing: UserInput.Processing?
++    ) throws -> DecisionMediaPlan {
++        let (factor, overflow) = config.patchSize.multipliedReportingOverflow(by: config.mergeSize)
++        guard !overflow, config.patchSize > 0, config.mergeSize > 0,
++            !images.isEmpty, images.count <= config.temporalPatchSize,
++            config.imageMean.count == 3, config.imageStd.count == 3,
++            let first = images.first,
++            let height = Int(exactly: first.extent.height),
++            let width = Int(exactly: first.extent.width),
++            height > 0, width > 0, height <= Int(Int32.max), width <= Int(Int32.max)
++        else {
++            throw VLMError.imageProcessingFailure("Check the decision image and patch dimensions.")
++        }
++        let frames: [CIImage]
++        let target: CGSize
++        if images.count == 1, let minimum = processing?.minPixels, let maximum = processing?.maxPixels {
++            guard minimum > 0, maximum >= minimum, factor <= maximum / factor else {
++                throw VLMError.imageProcessingFailure("Check the decision image pixel limits.")
++            }
++            let (h, w) = try QwenVL.roundedTargetSize(
++                height: height, width: width, factor: factor, minPixels: minimum, maxPixels: maximum)
++            frames = images
++            target = CGSize(width: w, height: h)
++        } else {
++            frames = images.map { MediaProcessing.apply($0, processing: processing) }
++            target = try imageTargetSize(frames, processing: processing)
++        }
++        let rows = Int(target.height) / factor
++        let columns = Int(target.width) / factor
++        let (count, tooLarge) = rows.multipliedReportingOverflow(by: columns)
++        guard !tooLarge, count > 0 else {
++            throw VLMError.imageProcessingFailure("Check the decision image grid.")
++        }
++        return DecisionMediaPlan(processor: self, images: frames, size: target, tokenCount: count)
+     }
+
+     func imagePatches(_ processed: [CIImage], targetSize: CGSize) throws -> (MLXArray, THW) {

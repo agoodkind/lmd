@@ -1,0 +1,161 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35MTP.swift b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+index b676689b237057f77fb3be2caa5239be65cde019..8b38856fa43e79f8e140dfa396eb6e17798645da 100644
+--- a/Libraries/MLXLLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+@@ -142,6 +142,31 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+         MTPDrafterState(cache: mtp.newCache())
+     }
+
++    /// Evaluate the shifted prompt up to the last known token, without sampling a bonus.
++    public func prepareNativePromptCache(
++        target: any LanguageModel, tokens: MLXArray, targetHidden: MLXArray
++    ) throws -> MTPDrafterState {
++        try validateCompatibility(with: target)
++        let prompt = normalizedMTPTokenBatch(tokens)
++        let length = prompt.dim(1)
++        guard prompt.dim(0) == 1, length > 1,
++            targetHidden.shape == [1, length, configuration.hiddenSize]
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Provide one target hidden row per token for the Qwen MTP prompt.")
++        }
++        let (targetEmbedTokens, _) = targetEmbeddingAndHead(target)
++        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
++        var state = makeState(parameters: nil)
++        _ = mtp(
++            inputsEmbeds: inputEmbedding(prompt[0..., 1...]),
++            hiddenStates: targetHidden[0..., ..<(length - 1), 0...],
++            cache: state.cache, positionOffset: 0)
++        state.nextPosition = length - 1
++        eval(state.cache)
++        return state
++    }
++
+     public func prepareDrafterState(
+         target: any LanguageModel,
+         promptTokens: MLXArray,
+diff --git a/Libraries/MLXLMCommon/MTPDrafterModel.swift b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+index 6219ed556beb55795c353c60b3429670c56d833b..f6be4d172e66ac8565e6a55a0daf55d42fc39fc6 100644
+--- a/Libraries/MLXLMCommon/MTPDrafterModel.swift
++++ b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+@@ -354,11 +354,29 @@ package func finalizeShiftedMTPDrafterState(
+ ///
+ /// `targetProcessedTokenCount` is only an alignment witness. The authoritative
+ /// position remains `KVCacheStorage.processedTokenCount`.
+-package struct MTPDrafterContinuation {
++public struct MTPDrafterContinuation {
+     package var state: MTPDrafterState
+     package let targetBoundaryHidden: MLXArray
+     package let targetProcessedTokenCount: Int
+
++    /// Restore a native attention prompt boundary for a shifted MTP drafter.
++    /// The assistant represents one fewer position than the target.
++    public init?(
++        nativePromptCache: [KVCache], targetBoundaryHidden: MLXArray, targetProcessedTokenCount: Int
++    ) {
++        guard targetProcessedTokenCount > 1, !nativePromptCache.isEmpty,
++            targetBoundaryHidden.ndim == 3, targetBoundaryHidden.dim(0) == 1,
++            targetBoundaryHidden.dim(1) == 1, targetBoundaryHidden.dim(2) > 0,
++            nativePromptCache.allSatisfy({
++                type(of: $0) == KVCacheSimple.self && $0.offset == targetProcessedTokenCount - 1
++                    && ($0 as? KVCacheSimple)?.turboQuantEnabled == false
++            })
++        else { return nil }
++        self.init(
++            state: MTPDrafterState(cache: nativePromptCache, nextPosition: targetProcessedTokenCount - 1),
++            targetBoundaryHidden: targetBoundaryHidden, targetProcessedTokenCount: targetProcessedTokenCount)
++    }
++
+     package init(
+         state: consuming MTPDrafterState,
+         targetBoundaryHidden: MLXArray,
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 8dd6a5d0abc48517f1717b28fcc53225b2f8c693..f04ec0d4054102d443682eb8f5ad9f1ce0690200 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -233,11 +233,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+     // emitted `.info` event.
+     public private(set) var passthroughReason: String?
+
++    @_spi(Testing) public var turboQuantLayerCount: Int {
++        mainCache.filter { ($0 as? TurboQuantKVCache)?.isCompressed == true }.count
++    }
++
+     public init(
+         input: LMInput,
+         mainModel: any LanguageModel,
+         drafter: any MTPDrafterModel,
+         mainCache: [KVCache]? = nil,
++        promptContinuation: MTPDrafterContinuation? = nil,
+         parameters: GenerateParameters,
+         blockSize: Int,
+         blockSizing: MTPBlockSizing = .fixed,
+@@ -246,12 +251,36 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         try drafter.validateCompatibility(with: mainModel)
+
+         let kvCachePlan = try parameters.kvCachePlan()
++        if let promptContinuation {
++            let nativePrefix = kvCachePlan.configuration.map {
++                $0.strategy.identifier == .turboQuant
++                    && $0.strategy.compressionStart >= promptContinuation.targetProcessedTokenCount
++                    && kvCachePlan == KVCachePlan(configuration: $0)
++            } ?? false
++            let storedPrefix = kvCachePlan.attentionFormat.map {
++                $0 != .nvfp4 && kvCachePlan == KVCachePlan(configuration: nil, attentionFormat: $0)
++            } ?? false
++            guard kvCachePlan == .disabled || nativePrefix || storedPrefix,
++                let mainCache, !mainCache.isEmpty, drafter is any ResumableMTPDrafterModel,
++                mainCache.allSatisfy({ layer in
++                    guard layer.offset == promptContinuation.targetProcessedTokenCount else { return false }
++                    if let format = kvCachePlan.attentionFormat {
++                        return (layer as? StoredAttentionCache)?.format == format
++                    }
++                    return type(of: layer) == KVCacheSimple.self
++                        && (layer as? KVCacheSimple)?.turboQuantEnabled == false
++                })
++            else {
++                throw KVCacheError(message: "Restore the matching target cache before continuing MTP.")
++            }
++        }
+         try self.init(
+             input: input,
+             mainModel: mainModel,
+             drafter: drafter,
+             mainCacheStorage: KVCacheStorage(
+                 mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan),
++            mtpContinuation: promptContinuation,
+             parameters: parameters,
+             blockSize: blockSize,
+             blockSizing: blockSizing,
+@@ -619,6 +648,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         }
+
+         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
++        packVerificationHistory()
++    }
++
++    private func packVerificationHistory() {
++        // Multi-token verification would otherwise use TurboQuant's raw prefill path.
++        guard kvCachePlan.configuration?.strategy.identifier == .turboQuant else { return }
++        for case let layer as TurboQuantKVCache in mainCache where !layer.isCompressed {
++            layer.compressRawCache()
++        }
+     }
+
+     /// Build both target steps before evaluating either prediction. The second step
+@@ -975,6 +1013,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         // at which point the target's emit-hook cannot provide full_attention
+         // shared K/V and the next round transitions to passthrough.
+         kvCachePlan.apply(to: mainCacheStorage)
++        packVerificationHistory()
+         blockSizer?.record(
+             drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
+
+@@ -1152,6 +1191,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+
+         y = .init(tokens: token)
+         kvCachePlan.apply(to: mainCacheStorage)
++        packVerificationHistory()
+         return (
+             tokenInt,
+             DeferredTokenLogProbabilities.recording(

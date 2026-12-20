@@ -1,0 +1,1350 @@
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+index de7d2aad1c12128d86d17ce447d36e4b9f6b9177..70f78f747ec1086c41d9af30b4e44cf9ee1c85fe 100644
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -89,6 +89,8 @@ public enum LLMTypeRegistry {
+         "deepseek_v41": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
+         "deepseek_v41_text": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
+         "kimi_k2": KimiK2.create,
++        "kimi_k3": KimiK3TextModel.create,
++        "kimi_k31": KimiK3TextModel.create,
+         "granite": create(GraniteConfiguration.self, GraniteModel.init),
+         "helium": create(HeliumConfiguration.self, HeliumModel.init),
+         "granitemoehybrid": create(
+diff --git a/Libraries/MLXLLM/Models/KimiK31Indexer.swift b/Libraries/MLXLLM/Models/KimiK31Indexer.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..1683824f7e364904663750725e49034255a58206
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK31Indexer.swift
+@@ -0,0 +1,84 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++struct KimiK31IndexerConfiguration: Decodable {
++    let heads: Int
++    let width: Int
++    let topK: Int
++    let layers: [Int]
++    let ropeWidth: Int?
++    let reuseFrequency: Int?
++    let keyNorm: String?
++
++    enum CodingKeys: String, CodingKey {
++        case heads = "index_num_heads"
++        case width = "index_head_dim"
++        case topK = "index_topk"
++        case layers = "dsa_layers"
++        case ropeWidth = "index_rope_dim"
++        case reuseFrequency = "index_topk_freq"
++        case keyNorm = "index_k_norm_type"
++    }
++
++    func validate(queryRank: Int?) throws {
++        guard let queryRank, queryRank > 0, heads > 0, width > 0, topK > 0,
++            heads <= Int.max / width, (ropeWidth ?? 0) == 0, (reuseFrequency ?? 1) == 1,
++            keyNorm == nil || keyNorm == "layernorm"
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Kimi K3.1 needs factored queries and unrotated LayerNorm index keys without index reuse.")
++        }
++    }
++}
++
++final class KimiK31Indexer: Module {
++    let config: KimiK31IndexerConfiguration
++    let scale: Float
++    @ModuleInfo(key: "wq_b") var query: Linear
++    @ModuleInfo(key: "wk") var key: Linear
++    @ModuleInfo(key: "k_norm") var norm: LayerNorm
++    @ModuleInfo(key: "weights_proj") var weights: Linear
++
++    init(_ config: KimiK31IndexerConfiguration, hidden: Int, queryRank: Int, epsilon: Float) {
++        self.config = config
++        scale = (1 / sqrt(Float(config.heads))) * (1 / sqrt(Float(config.width)))
++        _query.wrappedValue = Linear(queryRank, config.heads * config.width, bias: false)
++        _key.wrappedValue = Linear(hidden, config.width, bias: false)
++        _norm.wrappedValue = LayerNorm(dimensions: config.width, eps: epsilon)
++        _weights.wrappedValue = Linear(hidden, config.heads, bias: false)
++        super.init()
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, queryStates: MLXArray, mask: MLXArray?, cache: (any KVCache)?
++    ) -> MLXArray? {
++        let (batch, count) = (input.dim(0), input.dim(1))
++        let queries = query(queryStates).reshaped(batch, count, config.heads, config.width)
++            .swappedAxes(1, 2)
++        let keys = norm(key(input)).reshaped(batch, 1, count, config.width)
++        let unused = MLXArray.zeros([batch, 1, count, 0], dtype: keys.dtype)
++        let history = cache?.update(keys: keys, values: unused).0 ?? keys
++        let length = history.dim(2)
++        guard length > config.topK else { return nil }
++        let activation = maximum(queries.matmul(history.swappedAxes(-1, -2)), 0)
++        let projected = (weights(input) * scale).swappedAxes(-1, -2)
++        let weighted = activation * expandedDimensions(projected, axis: -1)
++        let total: MLXArray
++        if count > 1 {
++            var rows = weighted[0..., 0..<1, 0..., 0...]
++            for head in 1..<config.heads {
++                rows = rows + weighted[0..., head..<(head + 1), 0..., 0...]
++            }
++            total = rows
++        } else {
++            total = weighted.sum(axis: 1, keepDims: true)
++        }
++        let scores = mask.map { MLX.where($0, total, -Float.infinity) } ?? total
++        let cutoff = length - config.topK
++        return stopGradient(argPartition(scores, kth: cutoff, axis: -1)[.ellipsis, cutoff..<length])
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3Affine.swift b/Libraries/MLXLLM/Models/KimiK3Affine.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7549c0c24a896861bc4fe32cf61da1695c4f20e
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3Affine.swift
+@@ -0,0 +1,96 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++enum KimiK3Affine {
++    typealias Settings = BaseConfiguration.PerLayerQuantization
++    typealias Quantization = BaseConfiguration.Quantization
++
++    static func validate(_ metadata: Settings) throws {
++        if let fallback = metadata.quantization { try validate(fallback, at: "quantization") }
++        for (name, option) in metadata.perLayerQuantization {
++            if case .quantize(let config) = option { try validate(config, at: name) }
++        }
++    }
++
++    private static func validate(_ config: Quantization, at name: String) throws {
++        guard config.mode == .affine, [32, 64, 128].contains(config.groupSize),
++            [2, 3, 4, 5, 6, 8].contains(config.bits)
++        else { throw invalid(name) }
++    }
++
++    static func canonicalSettings(
++        parameters: [(String, MLXArray)], source: [String: MLXArray],
++        weights: [String: MLXArray], metadata: Settings?
++    ) throws -> Settings? {
++        var mapped = [String: BaseConfiguration.QuantizationOption]()
++        for (name, tensor) in parameters {
++            guard let weight = weights[name] else { throw invalid(name) }
++            if weight.dtype.isFloatingPoint {
++                guard weight.shape == tensor.shape else { throw invalid(name) }
++                continue
++            }
++            guard let metadata, name.hasSuffix(".weight"), !name.hasSuffix("_res_proj.weight"),
++                tensor.ndim >= 2, weight.dtype == .uint32
++            else { throw invalid(name) }
++            let module = String(name.dropLast(".weight".count))
++            let originals = sourceModules(module, source: source, experts: tensor.dim(0))
++            guard let sourceModule = originals.first,
++                let config = metadata.quantization(layer: sourceModule),
++                originals.allSatisfy({ path in
++                    guard let other = metadata.quantization(layer: path) else { return false }
++                    return other.mode == config.mode && other.groupSize == config.groupSize
++                        && other.bits == config.bits
++                })
++            else { throw invalid(name) }
++            try validatePacked(weight, denseShape: tensor.shape, weights: weights, module: module, config: config)
++            mapped[module] = .quantize(config)
++        }
++        return metadata.map { _ in Settings(perLayerQuantization: mapped) }
++    }
++
++    private static func sourceModules(
++        _ module: String, source: [String: MLXArray], experts: Int
++    ) -> [String] {
++        if source[module + ".weight"] != nil { return [module] }
++        guard let separator = module.lastIndex(of: ".") else { return [module] }
++        let root = String(module[...separator])
++        let leaf = String(module[module.index(after: separator)...])
++        switch leaf {
++        case "qkv_proj":
++            return ["q_proj", "k_proj", "v_proj"].map { root + $0 }
++        case "embed_q", "unembed_out":
++            return [root + "kv_b_proj"]
++        default:
++            let expertMarker = "switch_mlp."
++            let aliases = ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"]
++            if root.hasSuffix(expertMarker), let alias = aliases[leaf] {
++                let mixture = root.dropLast(expertMarker.count)
++                return (0..<experts).map { "\(mixture)experts.\($0).\(alias)" }
++            }
++            return [module]
++        }
++    }
++
++    private static func validatePacked(
++        _ weight: MLXArray, denseShape: [Int], weights: [String: MLXArray],
++        module: String, config: Quantization
++    ) throws {
++        guard let width = denseShape.last, width.isMultiple(of: config.groupSize) else {
++            throw invalid(module)
++        }
++        let (bits, overflow) = width.multipliedReportingOverflow(by: config.bits)
++        guard !overflow, bits.isMultiple(of: 32),
++            weight.shape == Array(denseShape.dropLast()) + [bits / 32],
++            let scales = weights[module + ".scales"], let biases = weights[module + ".biases"],
++            scales.shape == Array(denseShape.dropLast()) + [width / config.groupSize],
++            scales.shape == biases.shape, scales.dtype.isFloatingPoint, biases.dtype == scales.dtype
++        else { throw invalid(module) }
++    }
++
++    private static func invalid(_ name: String) -> ModelFactoryError {
++        .invalidConfiguration("Kimi K3 checkpoint is missing a compatible tensor or affine layout at \(name).")
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3Decoder.swift b/Libraries/MLXLLM/Models/KimiK3Decoder.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..d39cb4448cbedd7e59953d7c6e4c955c0f4134da
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3Decoder.swift
+@@ -0,0 +1,133 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++import MLXLMCommon
++import MLXNN
++
++final class KimiK3DenseMLP: Module {
++    let activation: KimiK3SiTU
++    @ModuleInfo(key: "gate_proj") var gate: Linear
++    @ModuleInfo(key: "up_proj") var up: Linear
++    @ModuleInfo(key: "down_proj") var down: Linear
++
++    init(_ config: KimiK3TextConfiguration, intermediate: Int? = nil) {
++        let width = intermediate ?? config.intermediate
++        activation = KimiK3SiTU(beta: config.activationBeta, linearBeta: config.activationLinearBeta)
++        _gate.wrappedValue = Linear(config.hidden, width, bias: false)
++        _up.wrappedValue = Linear(config.hidden, width, bias: false)
++        _down.wrappedValue = Linear(width, config.hidden, bias: false)
++        super.init()
++    }
++
++    func callAsFunction(_ input: MLXArray) -> MLXArray {
++        down(activation(gate(input), up(input)))
++    }
++}
++
++struct KimiK3ResidualBlocks {
++    let epsilon: Float
++    private var history: [(values: MLXArray, inverseRMS: MLXArray)] = []
++
++    init(epsilon: Float) {
++        self.epsilon = epsilon
++    }
++
++    mutating func append(_ input: MLXArray) {
++        history.append((input, inverseRMS(input.asType(.float32))))
++    }
++
++    func combined(_ current: MLXArray, projection: Linear, norm: RMSNorm) -> MLXArray {
++        guard !history.isEmpty else { return current }
++        let weight = projection.weight.reshaped(-1).asType(.float32) * norm.weight.asType(.float32)
++        let partial = current.asType(.float32)
++        let partialScore = partial.matmul(weight) * inverseRMS(partial)
++        let scores = history.map { $0.values.asType(.float32).matmul(weight) * $0.inverseRMS }
++        let probabilities = softmax(stacked(scores + [partialScore], axis: 0), axis: 0, precise: true)
++        let values = stacked(history.map { $0.values.asType(.float32) } + [partial], axis: 0)
++        return (values * expandedDimensions(probabilities, axis: -1)).sum(axis: 0).asType(current.dtype)
++    }
++
++    private func inverseRMS(_ values: MLXArray) -> MLXArray {
++        rsqrt((values * values).mean(axis: -1) + epsilon)
++    }
++}
++
++final class KimiK3DecoderLayer: Module {
++    let startsBlock: Bool
++    @ModuleInfo(key: "self_attn") var attention: Module
++    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
++    @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
++    @ModuleInfo(key: "self_attention_res_proj") var attentionProjection: Linear?
++    @ModuleInfo(key: "self_attention_res_norm") var attentionNorm: RMSNorm?
++    @ModuleInfo(key: "mlp_res_proj") var feedForwardProjection: Linear?
++    @ModuleInfo(key: "mlp_res_norm") var feedForwardNorm: RMSNorm?
++    @ModuleInfo var mlp: Module
++
++    init(_ config: KimiK3TextConfiguration, index: Int) throws {
++        startsBlock = config.residualBlockSize.map { index.isMultiple(of: $0) } ?? false
++        if config.recurrentLayers.contains(index + 1) {
++            _attention.wrappedValue = try KimiK3DeltaAttention(
++                config.delta, hidden: config.hidden, epsilon: config.epsilon)
++        } else {
++            let sparse = config.sparseIndexer.flatMap { $0.layers.contains(index + 1) ? $0 : nil }
++            _attention.wrappedValue = try KimiK3MLAAttention(
++                config.latent, indexer: sparse, epsilon: config.epsilon)
++        }
++        _inputNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        _postNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        if config.residualBlockSize != nil {
++            _attentionProjection.wrappedValue = Linear(config.hidden, 1, bias: false)
++            _attentionNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++            _feedForwardProjection.wrappedValue = Linear(config.hidden, 1, bias: false)
++            _feedForwardNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        }
++        if let layout = config.expertLayout, layout.includesLayer(index) {
++            _mlp.wrappedValue = KimiK3MoE(config, layout: layout)
++        } else {
++            _mlp.wrappedValue = KimiK3DenseMLP(config)
++        }
++        super.init()
++    }
++
++    func makeCache() -> any KVCache {
++        if let latent = attention as? KimiK3MLAAttention { return latent.makeCache() }
++        return MambaCache()
++    }
++
++    private func attend(_ input: MLXArray, cache: (any KVCache)?) -> MLXArray {
++        if let delta = attention as? KimiK3DeltaAttention {
++            precondition(cache == nil || cache is MambaCache, "Kimi K3 KDA requires recurrent state.")
++            return delta(input, cache: cache as? MambaCache)
++        }
++        return (attention as! KimiK3MLAAttention)(input, cache: cache)
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, cache: (any KVCache)?, blocks: inout KimiK3ResidualBlocks
++    ) -> MLXArray {
++        guard let attentionProjection, let attentionNorm, let feedForwardProjection,
++            let feedForwardNorm
++        else {
++            let attended = input + attend(inputNorm(input), cache: cache)
++            return attended + feedForward(postNorm(attended))
++        }
++        let mixed = blocks.combined(input, projection: attentionProjection, norm: attentionNorm)
++        if startsBlock { blocks.append(input) }
++        let attended = attend(inputNorm(mixed), cache: cache)
++        let partial = startsBlock ? attended : input + attended
++        let mixedFFN = blocks.combined(partial, projection: feedForwardProjection, norm: feedForwardNorm)
++        return partial + feedForward(postNorm(mixedFFN))
++    }
++
++    func checkpointWeights(_ weights: [String: MLXArray]) throws -> [String: MLXArray] {
++        if let delta = attention as? KimiK3DeltaAttention {
++            return try delta.checkpointWeights(weights)
++        }
++        return try (attention as! KimiK3MLAAttention).checkpointWeights(weights)
++    }
++
++    private func feedForward(_ input: MLXArray) -> MLXArray {
++        if let experts = mlp as? KimiK3MoE { return experts(input) }
++        return (mlp as! KimiK3DenseMLP)(input)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3ExpertConfiguration.swift b/Libraries/MLXLLM/Models/KimiK3ExpertConfiguration.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3f16d70a1910dbea2ce389654f3dd7493522586
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3ExpertConfiguration.swift
+@@ -0,0 +1,91 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLXLMCommon
++
++struct KimiK3ExpertConfiguration: Decodable {
++    let count: Int?
++    let perToken: Int?
++    let shared: Int?
++    let intermediate: Int?
++    let activation: String?
++    let renormalize: Bool?
++    let scaling: Float?
++    let firstDense: Int?
++    let frequency: Int?
++    let groups: Int?
++    let selectedGroups: Int?
++    let latentWidth: Int?
++    let useLatentNorm: Bool?
++
++    enum CodingKeys: String, CodingKey {
++        case count = "num_experts"
++        case perToken = "num_experts_per_token"
++        case shared = "num_shared_experts"
++        case intermediate = "moe_intermediate_size"
++        case activation = "moe_router_activation_func"
++        case renormalize = "moe_renormalize"
++        case scaling = "routed_scaling_factor"
++        case firstDense = "first_k_dense_replace"
++        case frequency = "moe_layer_freq"
++        case groups = "num_expert_group"
++        case selectedGroups = "topk_group"
++        case latentWidth = "routed_expert_hidden_size"
++        case useLatentNorm = "latent_moe_use_norm"
++    }
++
++    struct Layout {
++        let count: Int
++        let perToken: Int
++        let intermediate: Int
++        let sharedWidth: Int
++        let scaling: Float
++        let groupCount: Int
++        let selectedGroups: Int
++        let renormalize: Bool
++        let latentWidth: Int?
++        let useLatentNorm: Bool
++        let firstDense: Int
++        let frequency: Int
++
++        func includesLayer(_ index: Int) -> Bool {
++            index >= firstDense && index.isMultiple(of: frequency)
++        }
++    }
++
++    func layout(layerCount: Int) throws -> Layout? {
++        let count = self.count ?? 0
++        let shared = self.shared ?? 0
++        let perToken = self.perToken ?? 16
++        let firstDense = self.firstDense ?? 0
++        let frequency = self.frequency ?? 1
++        let scaling = self.scaling ?? 1
++        let groups = self.groups ?? 1
++        let selected = selectedGroups ?? 1
++        let latentNorm = useLatentNorm ?? false
++        guard count >= 0, shared >= 0, firstDense >= 0, firstDense <= layerCount, frequency > 0,
++            activation == nil || activation == "sigmoid"
++        else { throw invalidExperts() }
++        if count == 0 {
++            guard shared == 0, latentWidth == nil, !latentNorm else { throw invalidExperts() }
++            return nil
++        }
++        guard let intermediate, intermediate > 0, groups > 0, selected > 0, selected <= groups,
++            count.isMultiple(of: groups), scaling.isFinite, scaling > 0,
++            (latentWidth ?? 1) > 0, !latentNorm || latentWidth != nil
++        else { throw invalidExperts() }
++        let perGroup = count / groups
++        guard (groups == 1 || perGroup >= 2), perToken > 0, perToken <= selected * perGroup
++        else { throw invalidExperts() }
++        let (sharedWidth, overflow) = intermediate.multipliedReportingOverflow(by: shared)
++        guard !overflow else { throw invalidExperts() }
++        return Layout(
++            count: count, perToken: perToken, intermediate: intermediate, sharedWidth: sharedWidth,
++            scaling: scaling, groupCount: groups, selectedGroups: selected,
++            renormalize: renormalize ?? true, latentWidth: latentWidth, useLatentNorm: latentNorm,
++            firstDense: firstDense, frequency: frequency)
++    }
++
++    private func invalidExperts() -> ModelFactoryError {
++        .invalidConfiguration("Check the Kimi K3 expert schedule, groups, or latent dimensions.")
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3MLAAttention.swift b/Libraries/MLXLLM/Models/KimiK3MLAAttention.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..68333d95fd52d3e2df2535e7e69fee908019aee1
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3MLAAttention.swift
+@@ -0,0 +1,211 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++struct KimiK3MLAConfiguration: Decodable {
++    let hidden: Int
++    let heads: Int
++    let qRank: Int?
++    let kvRank: Int
++    let contentWidth: Int
++    let positionWidth: Int
++    let valueWidth: Int
++    let noPE: Bool?
++    let outputGate: Bool?
++
++    enum CodingKeys: String, CodingKey {
++        case hidden = "hidden_size"
++        case heads = "num_attention_heads"
++        case qRank = "q_lora_rank"
++        case kvRank = "kv_lora_rank"
++        case contentWidth = "qk_nope_head_dim"
++        case positionWidth = "qk_rope_head_dim"
++        case valueWidth = "v_head_dim"
++        case noPE = "mla_use_nope"
++        case outputGate = "mla_use_output_gate"
++    }
++
++    func validateGeometry() throws {
++        let (query, queryOverflow) = contentWidth.addingReportingOverflow(positionWidth)
++        let (_, latentOverflow) = kvRank.addingReportingOverflow(positionWidth)
++        let (source, sourceOverflow) = contentWidth.addingReportingOverflow(valueWidth)
++        guard noPE != false, hidden > 0, heads > 0, contentWidth > 0, positionWidth >= 0,
++            valueWidth > 0, kvRank > 0, (qRank ?? 1) > 0, !queryOverflow, !latentOverflow,
++            !sourceOverflow, query <= Int.max / heads, source <= Int.max / heads
++        else { throw KimiK3MLAError.invalidConfiguration }
++    }
++}
++
++enum KimiK3MLAError: LocalizedError {
++    case invalidConfiguration
++    case invalidWeight(String)
++
++    var errorDescription: String? {
++        switch self {
++        case .invalidConfiguration: "Kimi K3 latent attention requires valid NoPE dimensions."
++        case .invalidWeight(let name): "Kimi K3 latent attention has an incompatible tensor \(name)."
++        }
++    }
++}
++
++/// The cache stores compressed latent rows and their unrotated positional keys.
++final class KimiK3MLAAttention: Module {
++    let config: KimiK3MLAConfiguration
++    let queryWidth: Int
++    let scale: Float
++
++    @ModuleInfo(key: "q_proj") var query: Linear?
++    @ModuleInfo(key: "q_a_proj") var queryA: Linear?
++    @ModuleInfo(key: "q_a_layernorm") var queryNorm: RMSNorm?
++    @ModuleInfo(key: "q_b_proj") var queryB: Linear?
++    @ModuleInfo(key: "kv_a_proj_with_mqa") var latent: Linear
++    @ModuleInfo(key: "kv_a_layernorm") var latentNorm: RMSNorm
++    @ModuleInfo(key: "embed_q") var embedQuery: Module
++    @ModuleInfo(key: "unembed_out") var unembedOutput: Module
++    @ModuleInfo(key: "g_proj") var gate: Linear?
++    @ModuleInfo(key: "o_proj") var output: Linear
++    @ModuleInfo var indexer: KimiK31Indexer?
++
++    init(
++        _ config: KimiK3MLAConfiguration, indexer: KimiK31IndexerConfiguration? = nil,
++        epsilon: Float = 1e-5
++    ) throws {
++        try config.validateGeometry()
++        let queryWidth = config.contentWidth + config.positionWidth
++        let latentWidth = config.kvRank + config.positionWidth
++        self.config = config
++        self.queryWidth = queryWidth
++        self.scale = 1 / sqrt(Float(queryWidth))
++        let projectionWidth = config.heads * queryWidth
++        let outputWidth = config.heads * config.valueWidth
++        if let rank = config.qRank {
++            _queryA.wrappedValue = Linear(config.hidden, rank, bias: false)
++            _queryNorm.wrappedValue = RMSNorm(dimensions: rank, eps: 1e-6)
++            _queryB.wrappedValue = Linear(rank, projectionWidth, bias: false)
++        } else {
++            _query.wrappedValue = Linear(config.hidden, projectionWidth, bias: false)
++        }
++        _latent.wrappedValue = Linear(config.hidden, latentWidth, bias: false)
++        _latentNorm.wrappedValue = RMSNorm(dimensions: config.kvRank, eps: 1e-6)
++        _embedQuery.wrappedValue = MultiLinear(
++            inputDims: config.contentWidth, outputDims: config.kvRank, numHeads: config.heads)
++        _unembedOutput.wrappedValue = MultiLinear(
++            inputDims: config.kvRank, outputDims: config.valueWidth, numHeads: config.heads)
++        if config.outputGate == true {
++            _gate.wrappedValue = Linear(config.hidden, outputWidth, bias: false)
++        }
++        if let indexer {
++            try indexer.validate(queryRank: config.qRank)
++            guard let rank = config.qRank else { throw KimiK3MLAError.invalidConfiguration }
++            _indexer.wrappedValue = KimiK31Indexer(
++                indexer, hidden: config.hidden, queryRank: rank, epsilon: epsilon)
++        }
++        _output.wrappedValue = Linear(outputWidth, config.hidden, bias: false)
++        super.init()
++    }
++
++    func makeCache() -> any KVCache {
++        if indexer != nil { return CacheList(KVCacheSimple(), KVCacheSimple()) }
++        return KVCacheSimple()
++    }
++
++    private func project(_ module: Module, _ x: MLXArray, transpose: Bool = true) -> MLXArray {
++        if let linear = module as? MultiLinear {
++            return x.matmul(transpose ? linear.weight.swappedAxes(-1, -2) : linear.weight)
++        }
++        if let linear = module as? QuantizedMultiLinear {
++            return quantizedMM(
++                x, linear.weight, scales: linear.scales, biases: linear.biases,
++                transpose: transpose, groupSize: linear.groupSize, bits: linear.bits,
++                mode: linear.mode)
++        }
++        preconditionFailure("Kimi K3 MLA requires a per-head projection.")
++    }
++
++    func callAsFunction(_ x: MLXArray, cache: (any KVCache)? = nil) -> MLXArray {
++        let batch = x.dim(0)
++        let count = x.dim(1)
++        let queryStates = queryA.map { queryNorm!($0(x)) }
++        let queryRows = queryStates.map { queryB!($0) } ?? query!(x)
++        let queries = queryRows.reshaped(batch, count, config.heads, queryWidth)
++            .transposed(0, 2, 1, 3)
++        let contentQueries = queries[.ellipsis, 0..<config.contentWidth]
++        let positionQueries = queries[.ellipsis, config.contentWidth..<queryWidth]
++        let rows = latent(x)
++        let latentRows = expandedDimensions(latentNorm(rows[.ellipsis, 0..<config.kvRank]), axis: 1)
++        let position = config.kvRank..<(config.kvRank + config.positionWidth)
++        let positionRows = expandedDimensions(rows[.ellipsis, position], axis: 1)
++
++        let history = cachedRows(
++            x, queries: queryStates, latents: latentRows, positions: positionRows, cache: cache)
++        let (latents, positions, visible) = history
++        let positionScores: MLXArray
++        if config.positionWidth > 0 {
++            positionScores = (positionQueries * scale).matmul(positions.swappedAxes(-1, -2))
++        } else {
++            positionScores = MLXArray.zeros([count, latents.dim(2)], dtype: x.dtype)
++        }
++        let scores = visible.map {
++            MLX.where($0, positionScores, -positionScores.dtype.greatestFiniteMagnitudeArray)
++        } ?? positionScores
++
++        let attended: MLXArray
++        if count == 1 {
++            let projectedQueries = project(embedQuery, contentQueries)
++            let latentOutput = MLXFast.scaledDotProductAttention(
++                queries: projectedQueries, keys: latents, values: latents, scale: scale, mask: scores)
++            attended = project(unembedOutput, latentOutput)
++        } else {
++            let keys = project(embedQuery, latents, transpose: false)
++            let values = project(unembedOutput, latents)
++            attended = MLXFast.scaledDotProductAttention(
++                queries: contentQueries, keys: keys, values: values, scale: scale, mask: scores)
++        }
++        let result = attended.transposed(0, 2, 1, 3).reshaped(batch, count, -1)
++        return output(gate.map { result * sigmoid($0(x)) } ?? result)
++    }
++
++    private func cachedRows(
++        _ x: MLXArray, queries: MLXArray?, latents: MLXArray, positions: MLXArray,
++        cache: (any KVCache)?
++    ) -> (MLXArray, MLXArray, MLXArray?) {
++        let composite = cache as? CacheList
++        if indexer == nil {
++            precondition(cache == nil || cache is KVCacheSimple, "Kimi K3 requires native latent history.")
++        } else {
++            precondition(cache == nil || composite != nil, "Kimi K3.1 requires index and latent history.")
++        }
++        let latentCache = composite?[0] ?? cache
++        let indexCache = composite?[1]
++        let causal = createAttentionMask(h: x, cache: latentCache, returnArray: true).mask
++        let (keys, positionKeys) = latentCache?.update(keys: latents, values: positions)
++            ?? (latents, positions)
++        guard let indexer, let queries else { return (keys, positionKeys, causal) }
++        let selected = indexer(x, queryStates: queries, mask: causal, cache: indexCache)
++        if let composite {
++            precondition(composite[0].offset == composite[1].offset, "Kimi K3.1 history must advance together.")
++            composite.offset = composite[0].offset
++        }
++        guard let selected else { return (keys, positionKeys, causal) }
++        if x.dim(1) == 1 {
++            let rows = expandedDimensions(squeezed(selected, axis: 2), axis: -1)
++            let selectedKeys = gatherRows(keys, rows: rows)
++            let selectedPositions = gatherRows(positionKeys, rows: rows)
++            return (selectedKeys, selectedPositions, causal.map { takeAlong($0, selected, axis: -1) })
++        }
++        var shape = selected.shape
++        shape[shape.count - 1] = keys.dim(2)
++        let visible = putAlong(
++            MLXArray.zeros(shape, dtype: .bool), selected, values: MLXArray(true), axis: -1)
++        return (keys, positionKeys, causal.map { $0 & visible } ?? visible)
++    }
++
++    private func gatherRows(_ source: MLXArray, rows: MLXArray) -> MLXArray {
++        var shape = rows.shape
++        shape[shape.count - 1] = source.dim(-1)
++        return takeAlong(source, broadcast(rows, to: shape), axis: 2)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3MLAWeights.swift b/Libraries/MLXLLM/Models/KimiK3MLAWeights.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..e120bd9c0241d5109514c7b540a39c45012d1e3f
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3MLAWeights.swift
+@@ -0,0 +1,88 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++
++extension KimiK3MLAAttention {
++    /// Convert the source checkpoint's fused per-head projection into loader keys.
++    func checkpointWeights(_ source: [String: MLXArray]) throws -> [String: MLXArray] {
++        var weights = source
++        let fusedKey = "kv_b_proj.weight"
++        let rows = config.heads * (config.contentWidth + config.valueWidth)
++        if let fused = weights.removeValue(forKey: fusedKey) {
++            guard fused.ndim == 2, fused.dim(0) == rows,
++                weights["embed_q.weight"] == nil, weights["unembed_out.weight"] == nil
++            else { throw KimiK3MLAError.invalidWeight(fusedKey) }
++            if fused.dtype == .uint32 {
++                try splitQuantized(fused, weights: &weights)
++            } else {
++                guard fused.dtype.isFloatingPoint, fused.dim(1) == config.kvRank,
++                    weights["kv_b_proj.scales"] == nil, weights["kv_b_proj.biases"] == nil
++                else { throw KimiK3MLAError.invalidWeight(fusedKey) }
++                for (name, part) in splitProjection(fused) { weights["\(name).weight"] = part }
++            }
++        }
++        try validateProjection("embed_q", weights: weights, output: config.kvRank, input: config.contentWidth)
++        try validateProjection("unembed_out", weights: weights, output: config.valueWidth, input: config.kvRank)
++        return weights
++    }
++
++    private func splitProjection(_ fused: MLXArray) -> [(String, MLXArray)] {
++        let width = config.contentWidth + config.valueWidth
++        let heads = fused.reshaped(config.heads, width, config.kvRank)
++        let key = contiguous(heads[0..., 0..<config.contentWidth, 0...].swappedAxes(-1, -2))
++        let value = contiguous(heads[0..., config.contentWidth..<width, 0...])
++        return [("embed_q", key), ("unembed_out", value)]
++    }
++
++    private func splitQuantized(_ fused: MLXArray, weights: inout [String: MLXArray]) throws {
++        let key = "kv_b_proj.weight"
++        let scales = weights.removeValue(forKey: "kv_b_proj.scales")
++        let biases = weights.removeValue(forKey: "kv_b_proj.biases")
++        let metadata = try affineGeometry(fused, scales: scales, biases: biases, input: config.kvRank, key: key)
++        let dense = dequantized(
++            fused, scales: metadata.scales, biases: metadata.biases,
++            groupSize: metadata.group, bits: metadata.bits)
++        // Transposing the key projection changes the axis that carries quantization groups.
++        guard config.contentWidth.isMultiple(of: metadata.group)
++        else { throw KimiK3MLAError.invalidWeight(key) }
++        for (name, part) in splitProjection(dense) {
++            let (weight, scales, biases) = quantized(part, groupSize: metadata.group, bits: metadata.bits)
++            weights["\(name).weight"] = weight
++            weights["\(name).scales"] = scales
++            weights["\(name).biases"] = biases
++        }
++    }
++
++    private func validateProjection(
++        _ name: String, weights: [String: MLXArray], output: Int, input: Int
++    ) throws {
++        let key = "\(name).weight"
++        guard let weight = weights[key], weight.ndim == 3,
++            weight.dim(0) == config.heads, weight.dim(1) == output
++        else { throw KimiK3MLAError.invalidWeight(key) }
++        let scales = weights["\(name).scales"]
++        let biases = weights["\(name).biases"]
++        if weight.dtype == .uint32 {
++            _ = try affineGeometry(weight, scales: scales, biases: biases, input: input, key: key)
++        } else {
++            guard weight.dtype.isFloatingPoint, weight.dim(-1) == input, scales == nil, biases == nil
++            else { throw KimiK3MLAError.invalidWeight(key) }
++        }
++    }
++
++    private func affineGeometry(
++        _ weight: MLXArray, scales: MLXArray?, biases: MLXArray?, input: Int, key: String
++    ) throws -> (scales: MLXArray, biases: MLXArray, group: Int, bits: Int) {
++        let (packedBits, overflow) = weight.dim(-1).multipliedReportingOverflow(by: 32)
++        guard !overflow, packedBits.isMultiple(of: input), let scales, let biases,
++            scales.ndim == weight.ndim, scales.shape.dropLast() == weight.shape.dropLast(),
++            scales.shape == biases.shape, scales.dtype == biases.dtype, scales.dtype.isFloatingPoint,
++            scales.dim(-1) > 0, input.isMultiple(of: scales.dim(-1))
++        else { throw KimiK3MLAError.invalidWeight(key) }
++        let group = input / scales.dim(-1)
++        let bits = packedBits / input
++        guard [32, 64, 128].contains(group), [2, 3, 4, 5, 6, 8].contains(bits)
++        else { throw KimiK3MLAError.invalidWeight(key) }
++        return (scales, biases, group, bits)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3MemoryGeometry.swift b/Libraries/MLXLLM/Models/KimiK3MemoryGeometry.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..e894a520525f41bf4d56d26964c435390223a83b
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3MemoryGeometry.swift
+@@ -0,0 +1,58 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLXLMCommon
++
++/// The text checkpoint dimensions used to budget Kimi K3 execution.
++public struct KimiK3MemoryGeometry: Sendable {
++    public let limit: Int
++    public let vocabulary: Int
++    public let hidden: Int64
++    public let layers: Int64
++    public let recurrentLayers: Int64
++    public let recurrentHeads: Int64
++    public let recurrentWidth: Int64
++    public let convolution: Int64
++    public let heads: Int64
++    public let latentWidth: Int64
++    public let positionalWidth: Int64
++    public let contentWidth: Int64
++    public let valueWidth: Int64
++    public let indexedLayers: Int64
++    public let indexWidth: Int64
++    public let indexHeads: Int64
++    public let intermediateWidth: Int64
++    public let expertIntermediateWidth: Int64
++    public let expertsPerToken: Int64
++    public let sharedIntermediateWidth: Int64
++    public let residualBlocks: Int64
++    public let affine: Bool
++
++    public init(configuration data: Data) throws {
++        let (config, affine) = try KimiK3TextModel.checkedConfiguration(data)
++        _ = try config.delta.projectionWidth(hidden: config.hidden, epsilon: config.epsilon)
++        try config.latent.validateGeometry()
++        limit = config.maximumContext
++        vocabulary = config.vocabulary
++        hidden = Int64(config.hidden)
++        layers = Int64(config.layers)
++        recurrentLayers = Int64(config.recurrentLayers.count)
++        recurrentHeads = Int64(config.delta.heads)
++        recurrentWidth = Int64(config.delta.dimension)
++        convolution = Int64(config.delta.kernel)
++        heads = Int64(config.latent.heads)
++        latentWidth = Int64(config.latent.kvRank)
++        positionalWidth = Int64(config.latent.positionWidth)
++        contentWidth = Int64(config.latent.contentWidth)
++        valueWidth = Int64(config.latent.valueWidth)
++        indexedLayers = Int64(config.sparseIndexer?.layers.count ?? 0)
++        indexWidth = Int64(config.sparseIndexer?.width ?? 0)
++        indexHeads = Int64(config.sparseIndexer?.heads ?? 0)
++        intermediateWidth = Int64(config.intermediate)
++        expertIntermediateWidth = Int64(config.expertLayout?.intermediate ?? 0)
++        expertsPerToken = Int64(config.expertLayout?.perToken ?? 0)
++        sharedIntermediateWidth = Int64(config.expertLayout?.sharedWidth ?? 0)
++        residualBlocks = Int64(config.residualBlockSize.map { (config.layers - 1) / $0 + 1 } ?? 0)
++        self.affine = affine
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3MoE.swift b/Libraries/MLXLLM/Models/KimiK3MoE.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e5c463e1eb857d8f3695c11232bfb1a21dab60c
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3MoE.swift
+@@ -0,0 +1,145 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import MLX
++import MLXLMCommon
++import MLXNN
++
++struct KimiK3SiTU: Sendable {
++    let beta: Float
++    let linearBeta: Float?
++
++    func callAsFunction(_ gate: MLXArray, _ up: MLXArray) -> MLXArray {
++        let gate = gate.asType(.float32)
++        let value = up.asType(.float32)
++        let bounded = linearBeta.map { $0 * tanh(value / $0) } ?? value
++        return ((beta * tanh(gate / beta)) * sigmoid(gate) * bounded).asType(up.dtype)
++    }
++}
++
++final class KimiK3MoE: Module {
++    let layout: KimiK3ExpertConfiguration.Layout
++    let expertWidth: Int
++    @ModuleInfo var gate: Linear
++    @ParameterInfo(key: "e_score_correction_bias") var correctionBias: MLXArray
++    @ModuleInfo(key: "switch_mlp") var routed: SwitchGLU
++    @ModuleInfo(key: "routed_expert_down_proj") var down: Linear?
++    @ModuleInfo(key: "routed_expert_up_proj") var up: Linear?
++    @ModuleInfo(key: "routed_expert_norm") var norm: RMSNorm?
++    @ModuleInfo(key: "shared_experts") var shared: KimiK3DenseMLP?
++
++    init(_ config: KimiK3TextConfiguration, layout: KimiK3ExpertConfiguration.Layout) {
++        self.layout = layout
++        let width = layout.latentWidth ?? config.hidden
++        expertWidth = width
++        _gate.wrappedValue = Linear(config.hidden, layout.count, bias: false)
++        _correctionBias.wrappedValue = MLXArray.zeros([layout.count], dtype: .float32)
++        let activation = KimiK3SiTU(beta: config.activationBeta, linearBeta: config.activationLinearBeta)
++        _routed.wrappedValue = SwitchGLU(
++            inputDims: width, hiddenDims: layout.intermediate, numExperts: layout.count,
++            activation: MLXNN.silu, activationProduct: { gate, up in activation(gate, up) })
++        if let latent = layout.latentWidth {
++            _down.wrappedValue = Linear(config.hidden, latent, bias: false)
++            _up.wrappedValue = Linear(latent, config.hidden, bias: false)
++            if layout.useLatentNorm {
++                _norm.wrappedValue = RMSNorm(dimensions: latent, eps: config.epsilon)
++            }
++        }
++        if layout.sharedWidth > 0 {
++            _shared.wrappedValue = KimiK3DenseMLP(config, intermediate: layout.sharedWidth)
++        }
++        super.init()
++    }
++
++    func route(logits: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
++        let scores = sigmoid(logits.asType(.float32))
++        let corrected = scores + correctionBias.asType(.float32)
++        let candidates = retainGroups(corrected)
++        let indices = stopGradient(
++            argPartition(-candidates, kth: layout.perToken - 1, axis: -1)[.ellipsis, 0..<layout.perToken])
++        var weights = takeAlong(scores, indices, axis: -1)
++        if layout.perToken > 1 && layout.renormalize {
++            weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
++        }
++        return (indices, (weights * layout.scaling).asType(logits.dtype))
++    }
++
++    private func retainGroups(_ scores: MLXArray) -> MLXArray {
++        let dropped = layout.groupCount - layout.selectedGroups
++        guard dropped > 0 else { return scores }
++        let perGroup = layout.count / layout.groupCount
++        let grouped = scores.reshaped(scores.dim(0), scores.dim(1), layout.groupCount, perGroup)
++        let groupScore = top(grouped, k: 2, axis: -1).sum(axis: -1, keepDims: true)
++        let toDrop = argPartition(groupScore, kth: dropped - 1, axis: -2)[.ellipsis, 0..<dropped, 0...]
++        let indices = broadcast(stopGradient(toDrop), to: [scores.dim(0), scores.dim(1), dropped, perGroup])
++        let retained = putAlong(grouped, indices, values: MLXArray(Float.zero), axis: -2)
++        return flattened(retained, start: -2, end: -1)
++    }
++
++    func callAsFunction(_ input: MLXArray) -> MLXArray {
++        let route = route(logits: gate(input))
++        let expertInput = down.map { $0(input) } ?? input
++        let activated = routed(expertInput, route.indices)
++        let combined = (activated * expandedDimensions(route.weights, axis: -1)).sum(axis: -2)
++        let normalized = norm.map { $0(combined) } ?? combined
++        let restored = up.map { $0(normalized) } ?? normalized
++        return shared.map { restored + $0(input) } ?? restored
++    }
++
++    func checkpointWeights(_ source: [String: MLXArray]) throws -> [String: MLXArray] {
++        var weights = source
++        for (original, canonical, shape) in [
++            ("w1", "gate_proj", [layout.intermediate, expertWidth]),
++            ("w2", "down_proj", [expertWidth, layout.intermediate]),
++            ("w3", "up_proj", [layout.intermediate, expertWidth]),
++        ] {
++            let name = "switch_mlp.\(canonical).weight"
++            if let packed = weights[name] {
++                guard packed.ndim == 3, packed.dim(0) == layout.count, packed.dim(1) == shape[0],
++                    (packed.dtype.isFloatingPoint && packed.shape == [layout.count] + shape)
++                        || packed.dtype == .uint32
++                else { throw invalidWeight(name) }
++                continue
++            }
++            let shards = try (0..<layout.count).map { index in
++                let key = "experts.\(index).\(original).weight"
++                guard let tensor = weights.removeValue(forKey: key), tensor.ndim == 2,
++                    tensor.dim(0) == shape[0],
++                    (tensor.dtype.isFloatingPoint && tensor.shape == shape) || tensor.dtype == .uint32
++                else { throw invalidWeight(key) }
++                return tensor
++            }
++            guard shards.allSatisfy({ $0.dtype == shards[0].dtype && $0.shape == shards[0].shape })
++            else { throw invalidWeight(name) }
++            weights[name] = stacked(shards, axis: 0)
++            if shards[0].dtype == .uint32 {
++                try stackAffineMetadata(original, canonical: canonical, weights: &weights)
++            }
++        }
++        let name = "e_score_correction_bias"
++        guard let bias = weights[name], bias.dtype.isFloatingPoint, bias.shape == [layout.count]
++        else { throw invalidWeight(name) }
++        weights[name] = bias.asType(.float32)
++        return weights
++    }
++
++    private func stackAffineMetadata(
++        _ original: String, canonical: String, weights: inout [String: MLXArray]
++    ) throws {
++        for suffix in ["scales", "biases"] {
++            let key = "switch_mlp.\(canonical).\(suffix)"
++            let parts = try (0..<layout.count).map { index in
++                let path = "experts.\(index).\(original).\(suffix)"
++                guard let part = weights.removeValue(forKey: path), part.dtype.isFloatingPoint
++                else { throw invalidWeight(path) }
++                return part
++            }
++            guard parts.allSatisfy({ $0.shape == parts[0].shape && $0.dtype == parts[0].dtype })
++            else { throw invalidWeight(key) }
++            weights[key] = stacked(parts, axis: 0)
++        }
++    }
++
++    private func invalidWeight(_ name: String) -> ModelFactoryError {
++        .invalidConfiguration("Kimi K3 expert checkpoint has a missing or incompatible tensor \(name).")
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift b/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c42b236d36bd553486176bfa5f6b69cc6bf12306
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3TextConfiguration.swift
+@@ -0,0 +1,111 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++struct KimiK3TextConfiguration: Decodable {
++    private struct Schedule: Decodable {
++        let recurrent: [Int]
++        let attention: [Int]?
++
++        enum CodingKeys: String, CodingKey {
++            case recurrent = "kda_layers"
++            case attention = "full_attn_layers"
++        }
++    }
++
++    let vocabulary: Int
++    let hidden: Int
++    let layers: Int
++    let intermediate: Int
++    let maximumContext: Int
++    let epsilon: Float
++    let tied: Bool
++    let activationBeta: Float
++    let activationLinearBeta: Float?
++    let residualBlockSize: Int?
++    let recurrentLayers: Set<Int>
++    let delta: KimiK3DeltaConfiguration
++    let latent: KimiK3MLAConfiguration
++    let expertLayout: KimiK3ExpertConfiguration.Layout?
++    let sparseIndexer: KimiK31IndexerConfiguration?
++
++    enum CodingKeys: String, CodingKey {
++        case text = "text_config"
++        case vocabulary = "vocab_size"
++        case hidden = "hidden_size"
++        case layers = "num_hidden_layers"
++        case intermediate = "intermediate_size"
++        case maximumContext = "max_position_embeddings"
++        case epsilon = "rms_norm_eps"
++        case tied = "tie_word_embeddings"
++        case activation = "hidden_act"
++        case activationBeta = "activation_situ_beta"
++        case activationLinearBeta = "activation_situ_linear_beta"
++        case residualBlockSize = "attn_res_block_size"
++        case linearAttention = "linear_attn_config"
++        case sparseAttention = "dsa_config"
++        case quantization
++        case quantizationConfig = "quantization_config"
++    }
++
++    init(from decoder: any Decoder) throws {
++        let values = try decoder.container(keyedBy: CodingKeys.self)
++        let unsupportedQuantization: [CodingKeys] =
++            decoder.codingPath.isEmpty ? [.quantizationConfig] : [.quantization, .quantizationConfig]
++        for field in unsupportedQuantization where values.contains(field) {
++            guard try values.decodeNil(forKey: field) else {
++                throw ModelFactoryError.invalidConfiguration("Put MLX affine settings in the root quantization field.")
++            }
++        }
++        if values.contains(.text) {
++            self = try values.decode(Self.self, forKey: .text)
++            return
++        }
++        vocabulary = try values.decode(Int.self, forKey: .vocabulary)
++        hidden = try values.decode(Int.self, forKey: .hidden)
++        layers = try values.decode(Int.self, forKey: .layers)
++        intermediate = try values.decode(Int.self, forKey: .intermediate)
++        maximumContext = try values.decodeIfPresent(Int.self, forKey: .maximumContext) ?? 1_048_576
++        epsilon = try values.decodeIfPresent(Float.self, forKey: .epsilon) ?? 1e-5
++        tied = try values.decodeIfPresent(Bool.self, forKey: .tied) ?? false
++        activationBeta = try values.decodeIfPresent(Float.self, forKey: .activationBeta) ?? 1
++        activationLinearBeta = try values.decodeIfPresent(Float.self, forKey: .activationLinearBeta)
++        residualBlockSize = try values.decodeIfPresent(Int.self, forKey: .residualBlockSize)
++        let activation = try values.decodeIfPresent(String.self, forKey: .activation) ?? "situ"
++        guard vocabulary > 0, hidden > 0, layers > 0, intermediate > 0,
++            maximumContext > 0, maximumContext <= Int32.max,
++            epsilon.isFinite, epsilon > 0, activation == "situ", activationBeta.isFinite,
++            activationBeta > 0, activationLinearBeta.map({ $0.isFinite && $0 > 0 }) ?? true,
++            (residualBlockSize ?? 1) > 0
++        else { throw ModelFactoryError.invalidConfiguration("Check the Kimi K3 text configuration.") }
++        delta = try values.decode(KimiK3DeltaConfiguration.self, forKey: .linearAttention)
++        latent = try KimiK3MLAConfiguration(from: decoder)
++        expertLayout = try KimiK3ExpertConfiguration(from: decoder).layout(layerCount: layers)
++        let schedule = try values.decode(Schedule.self, forKey: .linearAttention)
++        let recurrent = Set(schedule.recurrent)
++        let allLayers = 1...layers
++        guard recurrent.count == schedule.recurrent.count,
++            recurrent.allSatisfy(allLayers.contains)
++        else { throw ModelFactoryError.invalidConfiguration("Kimi K3 needs unique one-based KDA layer numbers.") }
++        if let attention = schedule.attention {
++            let full = Set(attention)
++            guard full.count == attention.count, full.allSatisfy(allLayers.contains),
++                full.isDisjoint(with: recurrent), full.count + recurrent.count == layers
++            else { throw ModelFactoryError.invalidConfiguration("Kimi K3 attention schedules must cover every layer.") }
++        }
++        recurrentLayers = recurrent
++        sparseIndexer = try values.decodeIfPresent(KimiK31IndexerConfiguration.self, forKey: .sparseAttention)
++        if let sparseIndexer {
++            try sparseIndexer.validate(queryRank: latent.qRank)
++            let selected = Set(sparseIndexer.layers)
++            guard !selected.isEmpty, selected.count == sparseIndexer.layers.count,
++                selected.allSatisfy(allLayers.contains), selected.isDisjoint(with: recurrent)
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Kimi K3.1 indexed layers must be unique one-based full attention layers.")
++            }
++        }
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/KimiK3TextModel.swift b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..d416afb9df809e2af94a9bfef55b8a3fa2df86ec
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
+@@ -0,0 +1,174 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++final class KimiK3TextBackbone: Module {
++    @ModuleInfo(key: "embed_tokens") var embeddings: Embedding
++    @ModuleInfo var layers: [KimiK3DecoderLayer]
++    @ModuleInfo var norm: RMSNorm
++    @ModuleInfo(key: "output_attn_res_proj") var residualProjection: Linear?
++    @ModuleInfo(key: "output_attn_res_norm") var residualNorm: RMSNorm?
++    let epsilon: Float
++
++    init(_ config: KimiK3TextConfiguration) throws {
++        epsilon = config.epsilon
++        _embeddings.wrappedValue = Embedding(embeddingCount: config.vocabulary, dimensions: config.hidden)
++        _layers.wrappedValue = try (0..<config.layers).map { try KimiK3DecoderLayer(config, index: $0) }
++        _norm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        if config.residualBlockSize != nil {
++            _residualProjection.wrappedValue = Linear(config.hidden, 1, bias: false)
++            _residualNorm.wrappedValue = RMSNorm(dimensions: config.hidden, eps: config.epsilon)
++        }
++        super.init()
++    }
++
++    func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
++        precondition(cache == nil || cache?.count == layers.count, "Kimi K3 requires a cache per layer.")
++        var hidden = embeddings(tokens)
++        var blocks = KimiK3ResidualBlocks(epsilon: epsilon)
++        for (index, layer) in layers.enumerated() {
++            hidden = layer(hidden, cache: cache?[index], blocks: &blocks)
++        }
++        if let residualProjection, let residualNorm {
++            hidden = blocks.combined(hidden, projection: residualProjection, norm: residualNorm)
++        }
++        return norm(hidden)
++    }
++}
++
++public final class KimiK3TextModel: Module, LLMModel {
++    let model: KimiK3TextBackbone
++    let configuration: KimiK3TextConfiguration
++    let acceptsAffine: Bool
++    public var loraLayers: [Module] { model.layers }
++    public var maxPositionEmbeddings: Int { configuration.maximumContext }
++    var vocabularySize: Int { configuration.vocabulary }
++
++    @ModuleInfo(key: "lm_head") var head: Linear?
++
++    init(_ configuration: KimiK3TextConfiguration, acceptsAffine: Bool = false) throws {
++        self.configuration = configuration
++        self.acceptsAffine = acceptsAffine
++        self.model = try KimiK3TextBackbone(configuration)
++        if !configuration.tied {
++            _head.wrappedValue = Linear(configuration.hidden, configuration.vocabulary, bias: false)
++        }
++        super.init()
++    }
++
++    static func makeUnquantized(configuration data: Data) throws -> KimiK3TextModel {
++        try makeCheckpointModel(data, acceptsAffine: false)
++    }
++
++    static func makeAffine(configuration data: Data) throws -> KimiK3TextModel {
++        try makeCheckpointModel(data, acceptsAffine: true)
++    }
++
++    static func create(configuration data: Data) throws -> any LanguageModel {
++        let (config, affine) = try checkedConfiguration(data)
++        return try KimiK3TextModel(config, acceptsAffine: affine)
++    }
++
++    private static func makeCheckpointModel(
++        _ data: Data, acceptsAffine: Bool
++    ) throws -> KimiK3TextModel {
++        let (config, affine) = try checkedConfiguration(data)
++        guard affine == acceptsAffine else {
++            throw ModelFactoryError.invalidConfiguration(
++                "The selected Kimi K3 loader requires matching checkpoint quantization metadata.")
++        }
++        return try KimiK3TextModel(config, acceptsAffine: affine)
++    }
++
++    static func checkedConfiguration(_ data: Data) throws -> (KimiK3TextConfiguration, Bool) {
++        let decoder = JSONDecoder.json5()
++        let metadata = try decoder.decode(BaseConfiguration.self, from: data)
++        if let settings = metadata.perLayerQuantization {
++            try KimiK3Affine.validate(settings)
++        }
++        guard metadata.modelType == "kimi_k3" || metadata.modelType == "kimi_k31" else {
++            throw ModelFactoryError.unsupportedModelType(metadata.modelType)
++        }
++        let configuration = try decoder.decode(KimiK3TextConfiguration.self, from: data)
++        guard (metadata.modelType == "kimi_k31") == (configuration.sparseIndexer != nil) else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Kimi K3.1 needs an indexed attention schedule. Omit that schedule for Kimi K3.")
++        }
++        return (configuration, metadata.perLayerQuantization != nil)
++    }
++
++    public func callAsFunction(_ tokens: MLXArray, cache: [KVCache]?) -> MLXArray {
++        let hidden = model(tokens, cache: cache)
++        return head.map { $0(hidden) } ?? model.embeddings.asLinear(hidden)
++    }
++
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        guard parameters?.maxKVSize == nil, parameters?.kvBits == nil, parameters?.kvScheme == nil,
++            parameters?.kvCache == nil, parameters?.attentionFormat == nil,
++            parameters?.activeAttention == nil, parameters?.recurrentState != .bf16
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Use native Kimi K3 latent history and FP32 recurrent state.")
++        }
++        return model.layers.map { $0.makeCache() }
++    }
++
++    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        var checkpoint = try checkpoint.mapNames { key in
++            let prefix = "language_model."
++            let source = key.hasPrefix(prefix) ? String(key.dropFirst(prefix.count)) : key
++            let name = source.replacingOccurrences(of: ".block_sparse_moe.", with: ".mlp.")
++            guard !name.hasPrefix("mtp."), !name.hasPrefix("model.mtp."),
++                name.hasPrefix("model.") || name.hasPrefix("lm_head.")
++            else { return nil }
++            if configuration.tied, name.hasPrefix("lm_head.") { return nil }
++            let nestedBias = ".gate.e_score_correction_bias"
++            if name.hasSuffix(".mlp" + nestedBias) {
++                return String(name.dropLast(nestedBias.count)) + ".e_score_correction_bias"
++            }
++            let residuals = ["self_attention_res", "mlp_res", "output_attn_res"]
++            for residual in residuals {
++                for field in ["proj", "norm"] {
++                    let old = "\(residual).\(field)_weight"
++                    if name.hasSuffix(old) {
++                        return String(name.dropLast(old.count)) + "\(residual)_\(field).weight"
++                    }
++                }
++            }
++            return name
++        }
++        let metadata = checkpoint.perLayerQuantization
++        guard (metadata != nil) == acceptsAffine else {
++            throw ModelFactoryError.invalidConfiguration(
++                "The selected Kimi K3 loader requires matching checkpoint quantization metadata.")
++        }
++        if let metadata { try KimiK3Affine.validate(metadata) }
++        let source = checkpoint.weights
++        var weights = checkpoint.weights
++        for (index, layer) in model.layers.enumerated() {
++            let prefix = "model.layers.\(index)."
++            try rewriteTensors(under: prefix + "self_attn.", in: &weights, using: layer.checkpointWeights)
++            if let experts = layer.mlp as? KimiK3MoE {
++                try rewriteTensors(under: prefix + "mlp.", in: &weights, using: experts.checkpointWeights)
++            }
++        }
++        checkpoint.perLayerQuantization = try KimiK3Affine.canonicalSettings(
++            parameters: parameters().flattened(), source: source, weights: weights, metadata: metadata)
++        checkpoint.weights = weights
++        return checkpoint
++    }
++
++    private func rewriteTensors(
++        under prefix: String, in weights: inout [String: MLXArray],
++        using rewrite: ([String: MLXArray]) throws -> [String: MLXArray]
++    ) throws {
++        let names = weights.keys.filter { $0.hasPrefix(prefix) }
++        let tensors = Dictionary(uniqueKeysWithValues: names.compactMap { name in
++            weights.removeValue(forKey: name).map { (String(name.dropFirst(prefix.count)), $0) }
++        })
++        for (name, value) in try rewrite(tensors) { weights[prefix + name] = value }
++    }
++}
+diff --git a/Tests/MLXLMTests/KimiK31IndexerTests.swift b/Tests/MLXLMTests/KimiK31IndexerTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c2a318e8125ff0c08c2beea52ee44120fa1ba8f
+--- /dev/null
++++ b/Tests/MLXLMTests/KimiK31IndexerTests.swift
+@@ -0,0 +1,80 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++
++final class KimiK31IndexerTests: XCTestCase {
++    private func attention() throws -> KimiK3MLAAttention {
++        let json = """
++            {"hidden_size":4,"num_attention_heads":2,"q_lora_rank":3,"kv_lora_rank":3,
++             "qk_nope_head_dim":2,"qk_rope_head_dim":1,"v_head_dim":2,"mla_use_output_gate":true,
++             "dsa_layers":[2],"index_num_heads":2,"index_head_dim":3,"index_topk":2}
++            """
++        let bytes = Data(json.utf8)
++        let decoder = JSONDecoder()
++        let latent = try decoder.decode(KimiK3MLAConfiguration.self, from: bytes)
++        let indexer = try decoder.decode(KimiK31IndexerConfiguration.self, from: bytes)
++        return try KimiK3MLAAttention(latent, indexer: indexer)
++    }
++
++    func testIndexedCausalPrefillAndRollbackMatchPinnedPython() throws {
++        try Device.withDefaultDevice(.cpu) {
++            let layer = try attention()
++            let weights = Dictionary(uniqueKeysWithValues: layer.parameters().flattened().map { key, tensor in
++                let bias = key == "indexer.weights_proj.weight" ? 1 : -3
++                let values = (0..<tensor.size).map { Float($0 % 7 + bias) / 8 }
++                return (key, MLXArray(values, tensor.shape))
++            })
++            try layer.update(parameters: .unflattened(weights), verify: .all)
++            let input = MLXArray(
++                [1.0, -0.5, 0.75, 0.25, -0.3, 0.1, 0.2, 0.4,
++                 0.6, -0.2, 0.5, -0.1, -0.7, 0.2, 0.1, 0.9] as [Float],
++                [1, 4, 4])
++            let expected = MLXArray(
++                [0.011067264, 0.043539964, 0.013900201, -0.054779470,
++                 0.007539652, 0.009286400, 0.005882215, -0.015250567,
++                 0.002244847, 0.007848441, 0.002151464, -0.011186305,
++                 0.001953853, -0.035089899, -0.005853646, 0.040967863] as [Float],
++                [1, 4, 4])
++            let indexer = try XCTUnwrap(layer.indexer)
++            let query = try XCTUnwrap(layer.queryA)
++            let norm = try XCTUnwrap(layer.queryNorm)
++            let mask = createCausalMask(n: 4, offset: 0)
++            let selected = try XCTUnwrap(
++                indexer(input, queryStates: norm(query(input)), mask: mask, cache: nil))
++            XCTAssertEqual(selected[0, 0, 3].asArray(Int.self).sorted(), [1, 3])
++
++            let wholeCache = try XCTUnwrap(layer.makeCache() as? CacheList)
++            let whole = layer(input, cache: wholeCache)
++            XCTAssertTrue(allClose(whole, expected, atol: 1e-6).item(Bool.self))
++            XCTAssertEqual(wholeCache.offset, 4)
++            XCTAssertEqual(wholeCache[0].offset, 4)
++            XCTAssertEqual(wholeCache[1].offset, 4)
++
++            let continued = try XCTUnwrap(layer.makeCache() as? CacheList)
++            let prefix = layer(input[0..., 0..<2], cache: continued)
++            let rejected = layer(
++                MLXArray([0.9, 1, -1, 0.2] as [Float], [1, 1, 4]), cache: continued)
++            eval(rejected, continued)
++            XCTAssertEqual(continued.trim(1), 1)
++            XCTAssertEqual(continued.offset, 2)
++            XCTAssertEqual(continued[0].offset, 2)
++            XCTAssertEqual(continued[1].offset, 2)
++            let middle = layer(input[0..., 2..<3], cache: continued)
++            let tail = layer(input[0..., 3..<4], cache: continued)
++            XCTAssertTrue(allClose(concatenated([prefix, middle, tail], axis: 1), expected, atol: 1e-6)
++                .item(Bool.self))
++            XCTAssertEqual(continued.offset, 4)
++            XCTAssertEqual(continued[0].offset, 4)
++            XCTAssertEqual(continued[1].offset, 4)
++            let indexed = try XCTUnwrap(continued[1].state.first)
++            let fullIndexed = try XCTUnwrap(wholeCache[1].state.first)
++            XCTAssertTrue(allClose(indexed, fullIndexed, atol: 1e-6).item(Bool.self))
++        }
++    }
++}

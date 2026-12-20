@@ -12,9 +12,15 @@ The verified inventory retired 38 superseded script copies. The two independent 
 
 ## Run the native harness
 
-Build the selected configuration with `make build CONFIG=Debug` or `make build CONFIG=Release`. Run `lmd qa inference --list-suites` to list the suite names. From the checkout, run the staged executable with the same `--configuration` value. The command accepts repeated `--suite` flags and runs every suite when none are present.
+Build the selected configuration with `make build CONFIG=Debug` or `make build CONFIG=Release`. Run `lmd qa inference --list-suites` to list the suite names. From the checkout, run the staged executable with the same `--configuration` value. The command accepts repeated `--suite` flags and runs every synthetic suite when none are present.
 
-The harness generates fixtures under `/Volumes/Scratch/tmp` and records their checksums. Each suite uses its own isolated broker. Lifecycle probes also use separate brokers, so a failed reload or a loaded model cannot affect another probe. The command prints the evidence directory. Suite reports record independent failures and preserve responses from failed assertions. The cluster suite uses the Mac's SSH loopback setup.
+- `--scratch <directory>`: folder for run folders and the child `TMPDIR`, default `/Volumes/Scratch/tmp`.
+- `--memory-watch-seconds <seconds>`: memory watch limit for the run and for each suite, default 7,200.
+- `--checkpoints <manifest path>`: checkpoint store manifest that `trained-embeddings` requires.
+- `--reserve-gib <GiB>`: memory that must remain available after each trained checkpoint load, default 20.
+- `trained-embeddings`: compares three downloaded BF16 embedding checkpoints with FP32 CPU references.
+
+The harness generates fixtures in the scratch folder and records their checksums. Each suite uses its own isolated broker. Lifecycle probes also use separate brokers, so a failed reload or a loaded model cannot affect another probe. The command prints the evidence directory. Suite reports record independent failures and preserve responses from failed assertions. The cluster suite uses the Mac's SSH loopback setup.
 
 Run `make verify-build-reuse CONFIG=Debug` and `make verify-build-reuse CONFIG=Release` after the matching builds. Run `make verify-package` after the Release build from a clean checkout. `make verify-archives` exercises archive recovery and rejection in a separate scratch directory. `make verify-registry` compares the prepared model factories with the pinned reference inventory.
 

@@ -752,6 +752,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | LaunchAgent installation, restart and removal | Merged |
 | Homebrew formula template | Merged |
 | Complete native inference regression matrix | **WIP** |
+| Compare trained embedding models with full-precision reference vectors | **WIP** |
 | Cross-engine correctness and performance verification | **WIP** |
 
 ## Hardware testing

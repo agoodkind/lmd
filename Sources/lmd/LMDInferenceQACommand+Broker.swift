@@ -12,11 +12,53 @@ import Foundation
 private let log = AppLogger.logger(category: "InferenceQABroker")
 
 extension LMDInferenceQACommand {
+  private static let healthTimeoutSeconds = 35
+  private static let healthRequestSeconds: TimeInterval = 5
+  private static let attosecondsPerSecond = 1e18
+  private static let healthIntervalMilliseconds = 200
+  private static let healthRetryCount = 5
+  private static let healthRetryDelays = (0..<healthRetryCount).map { 1 << $0 }
+  private static let healthTimeout = Duration.seconds(healthTimeoutSeconds)
+  private static let healthInterval = DispatchTimeInterval.milliseconds(healthIntervalMilliseconds)
+
+  static func waitForHealth(
+    _ context: InferenceContext, label: String = "health", budget: Duration = healthTimeout
+  ) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + budget
+    var nextAttempt = clock.now
+    var retries = Self.healthRetryDelays.makeIterator()
+    for await _ in InferenceProcess.ticks(every: healthInterval) {
+      try Task.checkCancellation()
+      _ = try InferenceProcess.checkMemory()
+      if clock.now >= deadline { break }
+      if clock.now < nextAttempt { continue }
+      do {
+        let remaining = clock.now.duration(to: deadline).components
+        let seconds =
+          Double(remaining.seconds) + Double(remaining.attoseconds) / attosecondsPerSecond
+        if seconds <= 0 { break }
+        let timeout = min(seconds, healthRequestSeconds)
+        _ = try await context.exchange("/health", label: label, timeout: timeout)
+        return
+      } catch {
+        log.debug(
+          "inference.waiting_for_broker error=\(error.localizedDescription, privacy: .public)")
+        if error is CancellationError || error is InferenceRunInterruption { throw error }
+        guard let delay = retries.next() else { break }
+        nextAttempt = clock.now + .seconds(delay)
+      }
+    }
+    throw InferenceFailure(
+      "The isolated broker did not pass its health check before its readiness deadline.")
+  }
+
   static func verifyInBroker(
     _ broker: InferenceBroker,
     fixtures: URL,
     evidence: URL,
     suite: String,
+    checkpoints: [InferenceCheckpoint] = [],
     operation: (InferenceContext) async throws -> Void
   ) async throws {
     let files = FileManager.default
@@ -25,6 +67,7 @@ extension LMDInferenceQACommand {
     do {
       try files.createDirectory(at: broker.home, withIntermediateDirectories: true)
       try InferenceFixtures.install(fixtures: fixtures, catalog: broker.catalog, suites: [suite])
+      try InferenceCheckpointManifest.link(checkpoints, into: broker.catalog)
       let context = try broker.context(fixtures: fixtures, evidence: evidence)
       running = true
       try broker.start()

@@ -1,0 +1,85 @@
+diff --git a/Libraries/MLXEmbedders/ModelFactory.swift b/Libraries/MLXEmbedders/ModelFactory.swift
+index 4d9b17be283fe3d69b7590808bc3a270c5194f46..766fe167cd77d560cb300ecb1a2802760b98bd4a 100644
+--- a/Libraries/MLXEmbedders/ModelFactory.swift
++++ b/Libraries/MLXEmbedders/ModelFactory.swift
+@@ -36,6 +36,7 @@ public enum EmbedderTypeRegistry {
+
+         "nomic_bert": create(NomicBertConfiguration.self) { NomicBertModel($0, pooler: false) },
+         "qwen3": create(Qwen3Configuration.self) { Qwen3Model($0) },
++        "qwen2": createQwen2CodeEmbedding,
+         "embedding_gemma2": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
+         "embedding_gemma2_text": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
+
+diff --git a/Libraries/MLXEmbedders/Models/Qwen2CodeEmbedding.swift b/Libraries/MLXEmbedders/Models/Qwen2CodeEmbedding.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a9d983f98904d2af01c817a0cfea90a9cd68991
+--- /dev/null
++++ b/Libraries/MLXEmbedders/Models/Qwen2CodeEmbedding.swift
+@@ -0,0 +1,55 @@
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++
++func createQwen2CodeEmbedding(configuration data: Data) throws -> any EmbeddingModel {
++    let decoder = JSONDecoder.json5()
++    let metadata = try decoder.decode(Qwen2CodeEmbeddingMetadata.self, from: data)
++    return Qwen2CodeEmbedding(
++        try decoder.decode(Qwen2Configuration.self, from: data),
++        vocabularySize: metadata.vocabularySize, limit: metadata.limit)
++}
++
++private struct Qwen2CodeEmbeddingMetadata: Decodable {
++    let vocabularySize: Int
++    let limit: Int
++
++    enum CodingKeys: String, CodingKey {
++        case vocabularySize = "vocab_size"
++        case limit = "max_position_embeddings"
++    }
++}
++
++/// Reuses causal Qwen2 without the vocabulary projection.
++public final class Qwen2CodeEmbedding: Module, EmbeddingModel {
++    let model: Qwen2ModelInner
++    public let vocabularySize: Int
++    public let maxPositionEmbeddings: Int?
++    public let poolingStrategy: Pooling.Strategy? = .last
++
++    public init(_ config: Qwen2Configuration, vocabularySize: Int, limit: Int) {
++        self.model = Qwen2ModelInner(config)
++        self.vocabularySize = vocabularySize
++        self.maxPositionEmbeddings = limit
++    }
++
++    public func callAsFunction(
++        _ inputs: MLXArray, positionIds: MLXArray?, tokenTypeIds: MLXArray?,
++        attentionMask: MLXArray?
++    ) -> EmbeddingModelOutput {
++        // The embedding host pads on the right. Causal attention already excludes
++        // those positions from every real token.
++        EmbeddingModelOutput(hiddenStates: model(inputs), pooledOutput: nil)
++    }
++
++    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
++        var result: [String: MLXArray] = [:]
++        for (key, value) in filterLMHeadWeights(from: weights, tiedWordEmbeddings: true) {
++            if key.contains("self_attn.rotary_emb.inv_freq") { continue }
++            result[key.hasPrefix("model.") ? key : "model." + key] = value
++        }
++        return result
++    }
++}
+diff --git a/Package.swift b/Package.swift
+index 5c8612fd14b208093d6c9daa2b4710a870e5705f..b16ae7a41e6b30c6a9f4f46b33bc5c17aa10786d 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -123,6 +123,7 @@ let package = Package(
+         .target(
+             name: "MLXEmbedders",
+             dependencies: [
++                "MLXLLM",
+                 .product(name: "MLX", package: "mlx-swift"),
+                 .product(name: "MLXNN", package: "mlx-swift"),
+                 .target(name: "MLXLMCommon"),

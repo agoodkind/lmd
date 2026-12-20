@@ -1,0 +1,218 @@
+diff --git a/Libraries/MLXLLM/KimiK2.swift b/Libraries/MLXLLM/KimiK2.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c434b400d64acf24e6ff352fc1f807c24cef7250
+--- /dev/null
++++ b/Libraries/MLXLLM/KimiK2.swift
+@@ -0,0 +1,189 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import Foundation
++import MLXLMCommon
++
++enum KimiK2 {
++    private static let reservedCount = 256
++
++    private struct Vocabulary: Decodable {
++        let vocabSize: Int
++        enum CodingKeys: String, CodingKey { case vocabSize = "vocab_size" }
++    }
++
++    private struct Layout: Decodable {
++        let architectures: [String]
++        let quantizationConfig: Quantization?
++
++        struct Quantization: Decodable {
++            let quantMethod: String?
++        }
++    }
++
++    static func create(_ data: Data) throws -> any LanguageModel {
++        let decoder = JSONDecoder.json5()
++        decoder.keyDecodingStrategy = .convertFromSnakeCase
++        let layout = try decoder.decode(Layout.self, from: data)
++        guard layout.architectures == ["DeepseekV3ForCausalLM"],
++            layout.quantizationConfig?.quantMethod != "fp8"
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Use a DeepSeek V3 Kimi K2 text checkpoint in MLX format.")
++        }
++        let config = try JSONDecoder.json5().decode(DeepseekV3Configuration.self, from: data)
++        return DeepseekV3Model(config)
++    }
++
++    // Kimi K2 publishes byte ranks and a separate chat template. Use the caller's
++    // tokenizer loader for both native tokenizer.json and converted ranks.
++    static func loadTokenizer(
++        from directory: URL, configuration: Data, using loader: any TokenizerLoader
++    ) async throws -> any Tokenizer {
++        let files = FileManager.default
++        if files.fileExists(atPath: directory.appendingPathComponent("tokenizer.json").path) {
++            return try await loader.load(from: directory)
++        }
++
++        let config = try Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json"))
++        guard var fields = try JSONSerialization.jsonObject(with: config) as? [String: Any],
++            fields["tokenizer_class"] as? String == "TikTokenTokenizer",
++            let added = fields["added_tokens_decoder"] as? [String: [String: Any]]
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Supply the Kimi K2 TikTokenTokenizer configuration and added token IDs.")
++        }
++        let source = directory.appendingPathComponent("tiktoken.model")
++        let ranks = try readRanks(source)
++        let size = try JSONDecoder.json5().decode(Vocabulary.self, from: configuration).vocabSize
++        guard ranks.count + reservedCount == size else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Kimi K2 needs 256 reserved IDs after the byte ranks within vocab_size.")
++        }
++        let tokenizer = try vocabulary(ranks, added: added)
++        fields["tokenizer_class"] = "GPT2Tokenizer"
++        if fields["chat_template"] == nil {
++            fields["chat_template"] = try String(
++                contentsOf: directory.appendingPathComponent("chat_template.jinja"), encoding: .utf8
++            )
++        }
++        let scratch = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try files.createDirectory(at: scratch, withIntermediateDirectories: false)
++        defer { try? files.removeItem(at: scratch) }
++        try JSONSerialization.data(withJSONObject: tokenizer).write(
++            to: scratch.appendingPathComponent("tokenizer.json"))
++        try JSONSerialization.data(withJSONObject: fields).write(
++            to: scratch.appendingPathComponent("tokenizer_config.json"))
++        return try await loader.load(from: scratch)
++    }
++
++    private static func readRanks(_ url: URL) throws -> [Data: Int] {
++        var ranks = [Data: Int]()
++        let contents = try String(contentsOf: url, encoding: .utf8)
++        for line in contents.split(whereSeparator: \.isNewline) {
++            let pair = line.split(whereSeparator: \.isWhitespace)
++            guard pair.count == 2, let bytes = Data(base64Encoded: String(pair[0])),
++                !bytes.isEmpty, let rank = Int(pair[1]), rank >= 0, String(rank) == pair[1],
++                ranks.updateValue(rank, forKey: bytes) == nil
++            else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Invalid Kimi K2 byte rank in \(url.path).")
++            }
++        }
++        guard Set(ranks.values) == Set(0 ..< ranks.count),
++            (UInt8.min ... UInt8.max).allSatisfy({ ranks[Data([$0])] != nil })
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Supply a complete Kimi K2 byte vocabulary with consecutive ranks.")
++        }
++        return ranks
++    }
++
++    private static func vocabulary(_ ranks: [Data: Int], added: [String: [String: Any]]) throws
++        -> [String: Any]
++    {
++        // ByteLevel uses the GPT-2 alphabet for nonprinting bytes.
++        var next: UInt16 = 256
++        let alphabet = (0 ... 255).map { byte -> UInt16 in
++            switch byte {
++            case 33 ... 126, 161 ... 172, 174 ... 255: return UInt16(byte)
++            default:
++                defer { next += 1 }
++                return next
++            }
++        }
++        let ordered = ranks.sorted { $0.value < $1.value }
++        let pieces = ordered.map { entry in
++            String(decoding: entry.key.map { alphabet[Int($0)] }, as: UTF16.self)
++        }
++        var vocab = [String: Int]()
++        var merges = [[String]]()
++        for (bytes, rank) in ordered {
++            vocab[pieces[rank]] = rank
++            guard bytes.count > 1 else { continue }
++            let previousCount = merges.count
++            // TikToken ranks the joined bytes. Every valid split shares that priority.
++            for split in 1 ..< bytes.count {
++                guard let left = ranks[bytes.prefix(split)],
++                    let right = ranks[bytes.dropFirst(split)],
++                    left < rank, right < rank
++                else { continue }
++                merges.append([pieces[left], pieces[right]])
++            }
++            guard merges.count > previousCount else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Kimi K2 rank \(rank) cannot merge two lower-ranked tokens.")
++            }
++        }
++        let reserved = ranks.count ..< (ranks.count + reservedCount)
++        for key in added.keys {
++            guard let id = Int(key), String(id) == key, reserved.contains(id) else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "Invalid Kimi K2 added token ID \(key).")
++            }
++        }
++        // Moonshot reserves the entire range even when the decoder lists only named markers.
++        var tokens = [[String: Any]]()
++        for id in reserved {
++            var token =
++                added[String(id)] ?? [
++                    "content": "<|reserved_token_\(id)|>", "normalized": false, "special": true,
++                    "single_word": false, "lstrip": false, "rstrip": false,
++                ]
++            guard let piece = token["content"] as? String,
++                token["id"] == nil || token["id"] as? Int == id,
++                !piece.isEmpty, vocab.updateValue(id, forKey: piece) == nil
++            else {
++                throw ModelFactoryError.invalidConfiguration("Invalid Kimi K2 added token \(id).")
++            }
++            token["id"] = id
++            tokens.append(token)
++        }
++        let split: [String: Any] = [
++            "type": "Split", "pattern": ["Regex": pattern], "behavior": "Isolated", "invert": false,
++        ]
++        let byteLevel: [String: Any] = [
++            "type": "ByteLevel", "add_prefix_space": false, "use_regex": false,
++            "trim_offsets": false,
++        ]
++        return [
++            "version": "1.0", "added_tokens": tokens,
++            "pre_tokenizer": ["type": "Sequence", "pretokenizers": [split, byteLevel]],
++            "decoder": byteLevel,
++            "model": ["type": "BPE", "vocab": vocab, "merges": merges, "byte_fallback": false],
++        ]
++    }
++
++    // Kimi separates Han runs, case transitions, and groups of up to three digits.
++    private static let pattern: String = {
++        let upper = #"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]"#
++        let lower = #"[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]"#
++        let prefix = #"[^\r\n\p{L}\p{N}]?"#
++        let suffix = #"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"#
++        return [
++            #"\p{Han}+"#, prefix + upper + "*" + lower + "+" + suffix,
++            prefix + upper + "+" + lower + "*" + suffix,
++            #"\p{N}{1,3}"#, #" ?[^\s\p{L}\p{N}]+[\r\n]*"#, #"\s*[\r\n]+"#,
++            #"\s+(?!\S)"#, #"\s+"#,
++        ].joined(separator: "|")
++    }()
++}
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+index d51bbd22b74a895c4207be72e87ba316770afc23..ffe44b9c56821e30a26f896848193838d6164b0b 100644
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -83,6 +83,7 @@ public enum LLMTypeRegistry {
+         "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
+         "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
+         "deepseek_v3": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
++        "kimi_k2": KimiK2.create,
+         "granite": create(GraniteConfiguration.self, GraniteModel.init),
+         "helium": create(HeliumConfiguration.self, HeliumModel.init),
+         "granitemoehybrid": create(
+@@ -832,6 +833,10 @@ public final class LLMModelFactory: GenericModelFactory {
+         // Load tokenizer and weights in parallel
+         async let tokenizerTask = tokenizerLoader.load(
+             from: configuration.tokenizerDirectory)
++                baseConfig.modelType == "kimi_k2"
++                ? KimiK2.loadTokenizer(
++                    from: directory, configuration: configData, using: tokenizerLoader)
++                : tokenizerLoader.load(from: directory)
+
+         try await loadWeights(
+             modelDirectory: modelDirectory, model: model,

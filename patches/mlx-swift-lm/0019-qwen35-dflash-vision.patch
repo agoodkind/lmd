@@ -1,0 +1,239 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index ace978d854792ae5a3c71060c30c63769d43b0d4..0ca327855da4bae733c7fbee558f66a4a467baae 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -21,6 +21,24 @@ private let precomputedPositionIdsKey = LMOutput.Key<MLXArray>(
+ private let ropeDeltasKey = LMOutput.Key<MLXArray>(
+     "qwen35.ropeDeltas")
+
++// Each request collects complete decoder outputs, including all image placeholders.
++private let captureKey = LMOutput.Key<Qwen35LayerCapture>("qwen35.layerCapture")
++
++final class Qwen35LayerCapture {
++    let layers: Set<Int>
++    var rows = [Int: [MLXArray]]()
++
++    init(_ layers: Set<Int>) { self.layers = layers }
++
++    func append(_ hidden: MLXArray, after index: Int) {
++        if layers.contains(index) { rows[index, default: []].append(hidden) }
++    }
++
++    var features: [Int: MLXArray] {
++        rows.mapValues { $0.count == 1 ? $0[0] : concatenated($0, axis: 1) }
++    }
++}
++
+ private func supportsExactCompiledDecode(_ dtype: DType) -> Bool {
+     dtype == .float16 || dtype == .bfloat16
+ }
+@@ -1179,6 +1197,7 @@ public enum Qwen35Language {
+
+         private let decodeSegments: [CompiledDecodeSegment]
+         private let compiledSegments: CompiledDecodeSegmentCache<Model>
++        private let captureSegments: CompiledDecodeSegmentCache<Model>
+
+         public init(_ args: Qwen35Configuration.TextConfiguration) {
+             precondition(args.vocabularySize > 0)
+@@ -1196,18 +1215,23 @@ public enum Qwen35Language {
+             let segments = CompiledDecodeSegment.schedule(
+                 linearLayers: layers.map(\.isLinear))
+             self.decodeSegments = segments
++            let state: CompiledDecodeSegmentCache<Model>.StateProvider = { model, index in
++                var modules = model.traceState(forLayers: segments[index].layerIndices)
++                if index == segments.count - 1 {
++                    modules.append(model.norm)
++                }
++                return modules
++            }
+             self.compiledSegments = CompiledDecodeSegmentCache(
+-                count: segments.count,
+-                state: { model, index in
+-                    var modules = model.traceState(forLayers: segments[index].layerIndices)
+-                    if index == segments.count - 1 {
+-                        modules.append(model.norm)
+-                    }
+-                    return modules
+-                },
++                count: segments.count, state: state,
+                 body: { model, index, arguments in
+                     model.segmentBody(at: index, arguments)
+                 })
++            self.captureSegments = CompiledDecodeSegmentCache(
++                count: segments.count, state: state,
++                body: { model, index, arguments in
++                    model.segmentBody(at: index, arguments, capture: true)
++                })
+             super.init()
+         }
+
+@@ -1237,12 +1261,13 @@ public enum Qwen35Language {
+             applyFinalNorm: Bool = true,
+             checkpointAfter: Int? = nil,
+             commitPromptHistory: Bool = false,
++            capture: Qwen35LayerCapture? = nil,
+             useCompiledDecode: Bool = true
+         ) -> MLXArray {
+             if useCompiledDecode, type(of: self) == Model.self, !training,
+                 inputsEmbeds == nil, applyFinalNorm, checkpointAfter == nil,
+                 inputs.dim(0) == 1, inputs.dim(1) == 1, let cache,
+-                let step = decodeStep(inputs, cache, positionIds: positionIds)
++                let step = decodeStep(inputs, cache, positionIds: positionIds, capture: capture)
+             {
+                 return step
+             }
+@@ -1314,6 +1339,7 @@ public enum Qwen35Language {
+                         positionIds: positionIds,
+                         checkpointAfter: checkpointAfter)
+                 }
++                capture?.append(hiddenStates, after: index)
+                 // Evaluate each short convolution history before the next layer so its
+                 // pending slice can release the full prompt input.
+                 if commitPromptHistory, let history = (cacheArray?[index] as? MambaCache)?[0] {
+@@ -1339,17 +1365,22 @@ public enum Qwen35Language {
+             indices.flatMap { index in
+                 let layer = layers[index]
+                 layer.linearAttn?.registerFusedProjectionTrace(compiledSegments)
++                layer.linearAttn?.registerFusedProjectionTrace(captureSegments)
+                 return [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? [])
+             }
+         }
+
+-        private func segmentBody(at index: Int, _ args: [MLXArray]) -> [MLXArray] {
++        private func segmentBody(at index: Int, _ args: [MLXArray], capture: Bool = false)
++            -> [MLXArray]
++        {
+             let segment = decodeSegments[index]
+             var hiddenStates = args[0]
++            var features = [MLXArray]()
+
+             if let post = segment.attentionPostLayer {
+                 hiddenStates = layers[post].attentionPostBody(
+                     x: hiddenStates, attention: args[1], gate: args[2])
++                if capture { features.append(hiddenStates) }
+             }
+
+             var states: [MLXArray] = []
+@@ -1358,6 +1389,7 @@ public enum Qwen35Language {
+                 let result = layers[layerIndex].linearLayerBody(
+                     x: hiddenStates, convState: args[slot], recState: args[slot + 1])
+                 hiddenStates = result.output
++                if capture { features.append(hiddenStates) }
+                 states.append(result.convState)
+                 states.append(result.recurrentState)
+             }
+@@ -1365,17 +1397,18 @@ public enum Qwen35Language {
+             if let pre = segment.attentionPreLayer {
+                 let (queries, gate, keys, values) = layers[pre].attentionPreBody(
+                     x: hiddenStates)
+-                return [hiddenStates] + states + [queries, gate, keys, values]
++                return [hiddenStates] + states + [queries, gate, keys, values] + features
+             }
+
+             if index == decodeSegments.count - 1 {
+                 hiddenStates = norm(hiddenStates)
+             }
+-            return [hiddenStates] + states
++            return [hiddenStates] + states + features
+         }
+
+         private func decodeStep(
+-            _ inputs: MLXArray, _ cache: [KVCache?], positionIds: MLXArray?
++            _ inputs: MLXArray, _ cache: [KVCache?], positionIds: MLXArray?,
++            capture: Qwen35LayerCapture?
+         ) -> MLXArray? {
+             let embedded = embedTokens(inputs)
+             guard supportsExactCompiledDecode(embedded.dtype) else { return nil }
+@@ -1418,7 +1451,16 @@ public enum Qwen35Language {
+                     args.append(mambaCache[1]!)
+                 }
+
+-                let outputs = compiledSegments(self, at: segmentIndex, args)
++                let trace = capture == nil ? compiledSegments : captureSegments
++                let outputs = trace(self, at: segmentIndex, args)
++                if let capture {
++                    let indices =
++                        (segment.attentionPostLayer.map { [$0] } ?? [])
++                        + segment.linearLayers
++                    for (index, hidden) in zip(indices, outputs.suffix(indices.count)) {
++                        capture.append(hidden, after: index)
++                    }
++                }
+                 carry = outputs[0]
+
+                 for (stateIndex, layerIndex) in segment.linearLayers.enumerated() {
+@@ -1558,6 +1600,7 @@ public enum Qwen35Language {
+                 : promptTailOnly
+             state[mtpPromptProjectionKey] = nil
+             let preNormHidden: MLXArray
++            let capture = state[captureKey]
+             if projectPrompt || capture != nil {
+                 preNormHidden = model.forward(
+                     inputs, inputsEmbeds: inputsEmbeds, cache: cache, positionIds: positionIds,
+@@ -1702,6 +1745,66 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+     }
+
+     private func vision() throws -> Qwen3VLVision.VisionModel {
++    public func draftEmbeddings(_ tokens: MLXArray) -> MLXArray {
++        languageModel.model.embedTokens(tokens)
++    }
++
++    public func draftLogits(_ hidden: MLXArray) -> MLXArray {
++        if let head = languageModel.lmHead { return head(hidden) }
++        return languageModel.model.embedTokens.asLinear(hidden)
++    }
++
++    /// Capture zero-based decoder outputs during normal image preparation.
++    public func prepareCapturing(
++        _ input: LMInput, cache: [KVCache], layers: Set<Int>, prefill: PrefillParameters
++    ) throws -> (LMOutput, [Int: MLXArray]) {
++        guard !layers.isEmpty, layers.allSatisfy(languageModel.model.layers.indices.contains),
++            cache.count == languageModel.model.layers.count,
++            anchorCacheOffset(cache) == 0, input.text.tokens.size > 0,
++            (1 ... 2).contains(input.text.tokens.ndim),
++            input.text.tokens.size == input.text.tokens.dim(-1)
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Select valid Qwen35 decoder layers and a single cold prompt.")
++        }
++        let capture = Qwen35LayerCapture(layers)
++        var request = LMOutput.State()
++        request[captureKey] = capture
++        var options = prefill
++        options.promptTailOnly = true
++        guard
++            case .logits(let output) = try prepare(
++                input, cache: cache, state: request, prefill: options),
++            var state = output.state, state[ropeDeltasKey] != nil
++        else {
++            throw ModelFactoryError.invalidConfiguration("Missing Qwen35 image position state.")
++        }
++        state[captureKey] = nil
++        state[precomputedPositionIdsKey] = nil
++        return (LMOutput(logits: output.logits, state: state), capture.features)
++    }
++
++    /// Use the ordinary one-token decode shape for every proposal and every replayed token.
++    public func decodeCapturing(
++        _ tokens: MLXArray, cache: [KVCache], state: LMOutput.State, layers: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        let capture = Qwen35LayerCapture(layers)
++        var request = state
++        request[captureKey] = capture
++        var logits = [MLXArray]()
++        for index in 0 ..< tokens.dim(1) {
++            let row = tokens[0..., index ..< (index + 1)]
++            let output = self(LMInput.Text(tokens: row), cache: cache, state: request)
++            if languageModel.isGGUF && index + 1 < tokens.dim(1) {
++                // Each GGUF projection can expand the entire vocabulary to FP32.
++                // Finish one row before the next projection allocates its temporary weights.
++                eval(output.logits, cache)
++            }
++            logits.append(output.logits)
++        }
++        return (logits.count == 1 ? logits[0] : concatenated(logits, axis: 1), capture.features)
++    }
++
+         if let visionModel { return visionModel }
+         return try onDemandVision.load().model
+     }

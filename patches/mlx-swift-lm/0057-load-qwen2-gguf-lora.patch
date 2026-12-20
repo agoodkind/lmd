@@ -1,0 +1,181 @@
+diff --git a/Libraries/MLXLLM/GGUFArchive.swift b/Libraries/MLXLLM/GGUFArchive.swift
+index dfc8782533255ce79d3dc74b575bbcbc7d5ac657..25506b4fc8b6584c9e123ff35f42e79684f0a7a3 100644
+--- a/Libraries/MLXLLM/GGUFArchive.swift
++++ b/Libraries/MLXLLM/GGUFArchive.swift
+@@ -162,6 +162,14 @@ struct GGUFArchive: Sendable {
+         return value
+     }
+
++    init(singleFile data: Data, source: URL) throws {
++        streamExperts = false
++        try parse(data, url: source, index: 0, shard: nil)
++        guard metadata["split.count"] == nil else {
++            throw GGUFError("Use a single GGUF LoRA file.")
++        }
++    }
++
+     private mutating func append(url: URL, index: Int) throws {
+         try Task.checkCancellation()
+         let shard: GGUFExpertShard?
+@@ -179,7 +187,12 @@ struct GGUFArchive: Sendable {
+             shard = nil
+             data = try Data(contentsOf: url, options: .alwaysMapped)
+         }
++        try parse(data, url: url, index: index, shard: shard)
++        try shard?.validate()
+         shardURLs.append(url)
++    }
++
++    private mutating func parse(_ data: Data, url: URL, index: Int, shard: GGUFExpertShard?) throws {
+         try data.withUnsafeBytes { bytes in
+             var reader = GGUFReader(bytes: bytes)
+             guard try reader.read(UInt32.self) == 0x4655_4747,
+diff --git a/Libraries/MLXLLM/GGUFLoRA.swift b/Libraries/MLXLLM/GGUFLoRA.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a593737408a302c3b6476a8a5156c094408699f
+--- /dev/null
++++ b/Libraries/MLXLLM/GGUFLoRA.swift
+@@ -0,0 +1,76 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++#if canImport(CryptoKit)
++import Foundation
++import MLX
++import MLXLMCommon
++
++extension GGUFModelInfo {
++    /// Inspect a local LoRA directory or a GGUF file before admitting the model.
++    public static func inspectLocalAdapter(at url: URL) throws -> LocalLoRAAdapter {
++        let source = url.standardizedFileURL.resolvingSymlinksInPath()
++        guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
++        else { return try LocalLoRAAdapter.inspect(directory: source) }
++        let data = try Data(contentsOf: source)
++        let archive = try GGUFArchive(singleFile: data, source: source)
++        let pairs = try GGUFLoRA.inspect(archive)
++        return try LocalLoRAAdapter.inspectedFile(
++            url: source, data: data, pairs: pairs,
++            bufferSizes: archive.tensors.values.map { Int64($0.data.count) }
++        ) { data in
++            let inspected = try GGUFArchive(singleFile: data, source: source)
++            return try inspected.tensors.mapValues { tensor in
++                try Task.checkCancellation()
++                let type: DType = tensor.storage == .f16 ? .float16 : .float32
++                return MLXArray(tensor.data, tensor.shape, dtype: type)
++            }
++        }
++    }
++}
++
++private enum GGUFLoRA {
++    private static let projections = [
++        "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
++        "attn_output": "self_attn.o_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj",
++        "ffn_down": "mlp.down_proj",
++    ]
++
++    static func inspect(_ archive: GGUFArchive) throws -> [LocalLoRAAdapter.Pair] {
++        let metadata = archive.metadata
++        guard case .text("adapter") = metadata["general.type"],
++            case .text("lora") = metadata["adapter.type"],
++            case .text("qwen2") = metadata["general.architecture"],
++            !metadata.keys.contains(where: { $0.hasPrefix("adapter.alora.") }),
++            case .float(let alpha) = metadata["adapter.lora.alpha"], alpha.isFinite
++        else { throw GGUFError("Use a plain Qwen2 LoRA adapter with finite alpha.") }
++        guard !archive.tensors.isEmpty, archive.tensors.values.allSatisfy({
++            $0.shape.count == 2 && [.f32, .f16].contains($0.storage)
++        }) else {
++            throw GGUFError("Use two-dimensional F32 or F16 GGUF LoRA tensors.")
++        }
++        var pairs = [LocalLoRAAdapter.Pair]()
++        for a in archive.tensors.keys.sorted() where a.hasSuffix(".lora_a") {
++            let fields = a.split(separator: ".", omittingEmptySubsequences: false)
++            guard fields.count == 5, fields[0] == "blk", fields[3] == "weight",
++                let layer = Int(fields[1]), layer >= 0, fields[1] == String(layer),
++                let name = projections[String(fields[2])],
++                let left = archive.tensors[a]
++            else { throw GGUFError("Unsupported LoRA tensor \(a).") }
++            let b = String(a.dropLast()) + "b"
++            let rank = left.shape[0]
++            guard let right = archive.tensors[b], right.shape[1] == rank else {
++                throw GGUFError("Check the GGUF LoRA A/B rank for \(a).")
++            }
++            // llama.cpp treats a zero alpha as unit scale.
++            let scale = alpha == 0 ? 1 : alpha / Float(rank)
++            pairs.append(.init(
++                layer: layer, name: name, a: a, b: b,
++                input: left.shape[1], output: right.shape[0], rank: rank, scale: scale))
++        }
++        guard pairs.count * 2 == archive.tensors.count else {
++            throw GGUFError("Supply only complete decoder LoRA A/B pairs.")
++        }
++        return pairs
++    }
++}
++#endif
+diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift
+index f827f71600a04419f2d3ca79d2ea7cb953a07690..5c0da034ac62cf23b7efe3053323601dcb1d2fdb 100644
+--- a/Libraries/MLXLLM/GGUFQwen4Weights.swift
++++ b/Libraries/MLXLLM/GGUFQwen4Weights.swift
+@@ -482,6 +482,9 @@ extension GGUFModelInfo {
+     /// Match the decoder names and logical dimensions that the GGUF loader binds to MLX.
+     public static func validateAdapter(_ adapter: LocalLoRAAdapter, at url: URL) throws {
+         let checkpoint = try GGUFCheckpoint(url: url)
++        guard adapter.sourceURL == adapter.directory || checkpoint.info.architecture == "qwen2" else {
++            throw GGUFError("Use a GGUF LoRA file with a dense Qwen2 GGUF checkpoint.")
++        }
+         try adapter.validateProjections { index, name in
+             let path = "model.layers.\(index).\(name)"
+             if let qwen = checkpoint.hybrid as? GGUFQwen35 {
+diff --git a/Libraries/MLXLMCommon/Adapters/LoRA/LocalLoRAAdapter.swift b/Libraries/MLXLMCommon/Adapters/LoRA/LocalLoRAAdapter.swift
+index 6b58145db6b6ea6bd0a928d7896e542a0f02cd74..4c7ac78499e746c82352430ebea322e043fc01c3 100644
+--- a/Libraries/MLXLMCommon/Adapters/LoRA/LocalLoRAAdapter.swift
++++ b/Libraries/MLXLMCommon/Adapters/LoRA/LocalLoRAAdapter.swift
+@@ -9,6 +9,7 @@ import MLXNN
+ /// A local adapter revision. Inspection validates the layout without creating MLX tensors.
+ public struct LocalLoRAAdapter: Sendable {
+     public let directory: URL
++    public let sourceURL: URL
+     public let digest: String
+     public let weightBytes: Int64
+     public let bufferSizes: [Int64]
+@@ -167,6 +168,20 @@ public struct LocalLoRAAdapter: Sendable {
+         let output: Int
+         let rank: Int
+         let scale: Float
++
++        package init(
++            layer: Int, name: String, a: String, b: String,
++            input: Int, output: Int, rank: Int, scale: Float
++        ) {
++            self.layer = layer
++            self.name = name
++            self.a = a
++            self.b = b
++            self.input = input
++            self.output = output
++            self.rank = rank
++            self.scale = scale
++        }
+     }
+
+     private let shards: [Shard]
+@@ -254,6 +269,9 @@ public struct LocalLoRAAdapter: Sendable {
+         let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+         return Self(
+             directory: root, sourceURL: root, digest: digest, weightBytes: total,
++            bufferSizes: sizes.sorted(by: >), largestShardBytes: largest, shards: shards,
++            pairs: pairs, numLayers: settings.num_layers, transposeWeights: settings.peft,
++            decodeWeights: { try MLX.loadArrays(data: $0) })
+     }
+
+     private static func tensorHeaders(_ data: Data) throws -> (entries: [String: Tensor], payload: Int) {
+@@ -344,6 +362,9 @@ public struct LocalLoRAAdapter: Sendable {
+
+     /// Check the checkpoint layout before admitting the model. Read only the safetensors headers.
+     public func validateTarget(directory: URL) throws {
++        guard sourceURL == self.directory else {
++            throw Failure("Use a GGUF LoRA file with a dense Qwen2 GGUF checkpoint.")
++        }
+         let config = try JSONDecoder.json5().decode(
+             BaseConfiguration.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+         let urls = try safetensorWeightURLs(in: directory)
