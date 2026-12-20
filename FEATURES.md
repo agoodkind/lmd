@@ -211,7 +211,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Local MLX and PEFT LoRA adapters with content-based revisions | **WIP** |
 | Local F32 and F16 GGUF LoRA files for dense Qwen2 | **WIP** |
 
-The merged MLX dependency already includes low-level SSD expert reads, prefetching and TurboKV primitives. The WIP entries cover their complete integration into LMD inference.
+The merged MLX dependency does not include low-level SSD expert reads, SSD expert prefetching or TurboKV primitives.
 
 ## 7. Model architectures
 
