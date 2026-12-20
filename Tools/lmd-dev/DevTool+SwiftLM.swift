@@ -42,7 +42,9 @@ extension DevTool {
     let swiftLMDirectory = patchedSwiftLM
     let dependencies = try dependencyStamp()
     let shader = try swiftLMMetalStamp(dependencies: dependencies)
-    let stampInputs = shader.map { swiftLMArtifactStamp(dependencies: dependencies, shader: $0) }
+    let stampInputs = try shader.map { stamp in
+      try swiftLMArtifactStamp(dependencies: dependencies, shader: stamp)
+    }
     let releaseDirectory = try swiftLMReleaseDirectory(swiftLMDirectory)
     let builtBinary = releaseDirectory.appendingPathComponent(swiftLMBinaryName)
     let builtMetallib = releaseDirectory.appendingPathComponent("default.metallib")
@@ -78,7 +80,8 @@ extension DevTool {
     if didHeavyBuild,
       let completedShader = try shader ?? swiftLMMetalStamp(dependencies: dependencies)
     {
-      let completedStamp = swiftLMArtifactStamp(dependencies: dependencies, shader: completedShader)
+      let completedStamp = try swiftLMArtifactStamp(
+        dependencies: dependencies, shader: completedShader)
       if metalSource != swiftLMMetalCache {
         try cacheSwiftLMMetal(at: builtMetallib, stamp: completedShader)
       }
@@ -90,8 +93,12 @@ extension DevTool {
       from: releaseDirectory, into: swiftLMStagingDirectory(configuration: configuration))
   }
 
-  func swiftLMArtifactStamp(dependencies: String, shader: String) -> String {
-    "\(dependencies)\n\(shader)"
+  func swiftLMArtifactStamp(dependencies: String, shader: String) throws -> String {
+    let package = repoRoot.appendingPathComponent("Packages/LMDModels")
+    let sources = try shaderTreeDigest(in: package.appendingPathComponent("Sources"))
+    let manifestData = try Data(contentsOf: package.appendingPathComponent("Package.swift"))
+    let manifest = sha256Hex(of: manifestData)
+    return "\(dependencies)\n\(shader)\nmodels=\(sources)\nmodels-manifest=\(manifest)"
   }
 
   func swiftLMMetalStamp(dependencies: String) throws -> String? {

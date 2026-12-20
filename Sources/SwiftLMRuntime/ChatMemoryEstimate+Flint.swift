@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import MLXLLM
+import LMDModels
 import SwiftLMCore
 
 extension ChatMemoryEstimate {

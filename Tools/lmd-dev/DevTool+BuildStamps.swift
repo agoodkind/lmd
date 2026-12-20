@@ -66,7 +66,7 @@ extension DevTool {
       else {
         return nil
       }
-      let swiftLMStamp = swiftLMArtifactStamp(dependencies: dependencies, shader: shader)
+      let swiftLMStamp = try swiftLMArtifactStamp(dependencies: dependencies, shader: shader)
       let head = try runCapturedStdout("git", ["rev-parse", "HEAD"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
       let payload = "\(head)\n\(swiftLMStamp)\n\(metal)\n\(nax)\n\(tag)"

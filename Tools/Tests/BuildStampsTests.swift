@@ -59,12 +59,12 @@ final class BuildStampsTests: XCTestCase {
     }
     let first = try inputs()
     let shader = try tool.metalDependencyStamp(root: root, prepared: first)
-    let binary = tool.swiftLMArtifactStamp(dependencies: first, shader: shader)
+    let binary = try tool.swiftLMArtifactStamp(dependencies: first, shader: shader)
     for (server, language) in [("next", "d"), ("c", "next")] {
       let next = try inputs(server: server, language: language)
       let updated = try tool.metalDependencyStamp(root: root, prepared: next)
       expect(updated) == shader
-      expect(tool.swiftLMArtifactStamp(dependencies: next, shader: updated)) != binary
+      expect(try tool.swiftLMArtifactStamp(dependencies: next, shader: updated)) != binary
       expect(try tool.metalDependencyStamp(root: root, prepared: first)).to(throwError())
     }
     expect(try tool.metalDependencyStamp(root: root, prepared: inputs(revision: "e"))) != shader

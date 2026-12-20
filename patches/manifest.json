@@ -74,12 +74,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "d09c727683e33d30cee62aa2d193271de0e368af",
+        "expected_tree": "2e6fe287151760b0d4ffc2969638e85c1f20786e",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "572142f0cb6839bebedd93fe3c83c745ce93a44a",
+      "expected_tree": "6244e7b1e42f82b35da390ce02f59c2c114e1135",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1255,6 +1255,11 @@
           "path": "mlx-swift-lm/9998-remove-tests-without-runner.patch",
           "sha256": "3944a78f729b1eb7dda2daa522181e2a9851da2e02eb4104c16491afb778ac76",
           "expected_tree": "572142f0cb6839bebedd93fe3c83c745ce93a44a"
+        },
+        {
+          "path": "mlx-swift-lm/9997-move-models-to-lmd.patch",
+          "sha256": "9bf96611f40126b8b9a1eaa98457be7779ceaf79e3a3aa5a840d24f12581eaeb",
+          "expected_tree": "6244e7b1e42f82b35da390ce02f59c2c114e1135"
         }
       ],
       "profiles": []
@@ -1269,12 +1274,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "6d591d6c53ce58de3bceb8061708a0d9a9bbed7e",
+        "expected_tree": "97693c9e80a16b727724d4616772f4eb2d2e9ab1",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "3b98a0c1baedea010b081ae2b4b30e954aedb27a",
+      "expected_tree": "c0a141ee3d8481ebfe390b1dafd39c69ba936ad7",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -2285,6 +2290,11 @@
           "path": "SwiftLM/9998-remove-tests-without-runner.patch",
           "sha256": "0567f4b3160d8e857574d46a6c49b70b062441988c8fe694d84cef7c342745ad",
           "expected_tree": "3b98a0c1baedea010b081ae2b4b30e954aedb27a"
+        },
+        {
+          "path": "SwiftLM/9997-move-models-to-lmd.patch",
+          "sha256": "f22459f149d4a90a32f752de6212201d0118febcd5ad9dd6d8d0c92f72eca5de",
+          "expected_tree": "c0a141ee3d8481ebfe390b1dafd39c69ba936ad7"
         }
       ],
       "profiles": []

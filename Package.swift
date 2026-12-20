@@ -50,6 +50,7 @@ let package = Package(
     .package(path: "Products/Patched/SwiftLM/mlx-swift-lm"),
     .package(path: "Products/Patched/SwiftLM/mlx-swift"),
     .package(path: "Products/Patched/mlx-audio-swift"),
+    .package(path: "Packages/LMDModels"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.2"),
     .package(
       url: "https://github.com/mattt/EventSource.git",
@@ -119,6 +120,7 @@ let package = Package(
       dependencies: [
         "AppLogger",
         "SwiftLMCore",
+        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
@@ -155,6 +157,7 @@ let package = Package(
         "SwiftLMCore",
         "SwiftLMTrace",
         "SwiftLMHostProtocol",
+        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLXDecisions", package: "mlx-swift-lm"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),

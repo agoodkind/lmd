@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import LMDModels
 import MLX
 import MLXLLM
 import MLXLMCommon
@@ -130,6 +131,7 @@ public struct ChatModelQuantizer: Sendable {
     defer { signposter.endInterval("QuantizeChatModel", interval) }
     try Task.checkCancellation()
     log.info("quantization.started source=\(source.directory.path, privacy: .public)")
+    await LMDModelTypes.register()
     let converted = try await LLMModelFactory.shared.convert(
       from: source.directory, to: staging, options: options)
     try Task.checkCancellation()

@@ -43,6 +43,7 @@ let package = Package(
     .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0"),
     .package(path: "../Products/Patched/SwiftLM/mlx-swift-lm"),
     .package(path: "../Products/Patched/SwiftLM/mlx-swift"),
+    .package(path: "../Packages/LMDModels"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.2"),
     .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.2"),
     .package(url: "https://github.com/agoodkind/macos-smc-fan.git", branch: "main"),

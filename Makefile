@@ -46,6 +46,7 @@ SWIFT_DEPLOY_CMD = $(LMD_DEV) install $(CONFIG)
 # SwiftLint and SwiftFormat skip the vendored swift-makefile checkout under
 # Tools/.build.
 SWIFT_SOURCE_ROOTS := \
+	Packages \
 	Sources \
 	Tests \
 	Tools/LMDToolSupport \
