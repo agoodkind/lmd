@@ -223,6 +223,16 @@ Each pull request in an unmerged stack is a layer. Each file under [patches/](pa
 - Compare each layer diff against the combined diff before submission. Collapse any pair of changes where one layer adds code and a later layer rewrites or deletes it.
 - A later layer may modify code that already exists on the base branch or upstream commit. A later layer may also call an interface from an earlier layer without rewriting that earlier layer's implementation.
 
+The table below contrasts violating and compliant layer splits.
+
+Layer examples:
+
+| Bad | Good |
+|---|---|
+| Add `0004-prompt-cache.patch` in the first layer with a hardcoded 512 MB disk limit, then add `0009-fix-cache-limit.patch` in the second layer to replace that constant with a configurable flag. | Edit `0004-prompt-cache.patch` in the first layer to accept the configurable flag directly. Rebase the second layer onto the updated branch and regenerate the patch manifest hashes. |
+| Split a stack into `day1-wip` and `day2-cleanup`, where the second layer deletes temporary logging added in the first. | Inspect the combined diff against `main`. Split the stack into one layer for prompt cache persistence and one layer for expert streaming, omitting intermediate code. |
+| Add `EvictionPolicy.swift` in the first layer using a linear scan, then rewrite that file into a heap in the second layer while the first layer remains open. | Add `EvictionPolicy.swift` in the first layer using a heap. In the second layer, edit `ModelRouter.swift` from `main` to invoke `EvictionPolicy` without changing the earlier file. |
+
 ### 12.2 Dependency patches
 
 - Inspect the upstream default branch directly before authoring a patch. If upstream already ships the change, update the pinned commit in the patch manifest instead of adding a patch.
@@ -231,6 +241,17 @@ Each pull request in an unmerged stack is a layer. Each file under [patches/](pa
 - When a patch adds a SwiftLM command-line option, `lmd` production code must pass that option.
 - Reject speculative code, unused helpers, and uncalled fallbacks in patches.
 - When a pull request adds, edits, or removes a patch under [patches/SwiftLM/](patches/SwiftLM/), update sections 3.1 and 3.2 in the same pull request to match the active patch set.
+
+The table below contrasts avoidable or stale patches with valid dependency changes.
+
+Dependency patch examples:
+
+| Bad | Good |
+|---|---|
+| Add `0012-qwen3-rope.patch` against an older `mlx-swift-lm` pin without checking the upstream default branch, duplicating a RoPE fix that upstream already merged. | Inspect the upstream default branch first. When upstream already contains the RoPE commit, advance `upstream_commit` in the patch manifest instead of adding a patch. |
+| Patch internal loader code in `mlx-swift-lm` to register a custom embedding architecture even though `ModelTypeRegistry` exposes a public registration method. | Register the custom embedding architecture from `lmd` startup code through `ModelTypeRegistry` without patching the dependency. |
+| Patch `Server.swift` to add `--turbo-kv-bits` and a fallback parser. Leave the flag unused in `lmd-model-host`. | Patch `Server.swift` to add `--prompt-cache-disk-mb`. Pass that option from `lmd-model-host` in the same pull request. |
+| Add `patches/SwiftLM/0002-batch-limits.patch` while section 3.2 still claims that `lmd` does not modify SwiftLM. | Update sections 3.1 and 3.2 in the same pull request that adds `patches/SwiftLM/0002-batch-limits.patch` to match the active patch set. |
 
 ### 12.3 Automated tests
 
@@ -243,6 +264,16 @@ Each pull request in an unmerged stack is a layer. Each file under [patches/](pa
   - a protection selector in the patch manifest
 - Run that command or protection selector to confirm it executes the test before claiming coverage. Delete any test that those runners do not execute, that tests removed behavior, or that still passes when the protected behavior breaks.
 - Inject dependencies at the boundary under test and replace clocks, timers, sleeps, retries, and backoff with controllable fakes. Do not sleep in tests or wait on real network, disk, or process latency when an injectable seam can run the same control flow.
+
+The table below contrasts ineffective tests with verified, deterministic tests.
+
+Test examples:
+
+| Bad | Good |
+|---|---|
+| Add a test that reads `Package.swift` from disk to check for a literal string, or asserts that a compiler-checked `enum` case exists. | Add a test that sends an oversized batch to `ModelRouter` and asserts that it rejects the request with the expected error. |
+| Add `ForkCacheTests.swift` inside a dependency patch without registering its selector in the patch manifest, or assert a non-nil result that passes on error paths too. | Register `MLXLMTests/MLXTestingSuite/ForkCacheCompatibilityTests` in the patch manifest and run the protection command. Assert decoded cache values that fail when the encoder breaks. |
+| Call `Task.sleep` for five seconds in a timeout test, or start a live HTTP server against a real model directory to test retry backoff. | Inject a fake clock and an in-memory stub client into the retry loop. Advance the fake clock past the deadline immediately and assert the retry count and error. |
 
 ## 13. When in doubt
 
