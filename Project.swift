@@ -39,17 +39,20 @@ let deploymentTargets: DeploymentTargets = .macOS("14.0")
 
 func frameworkTarget(
   _ name: String,
-  dependencies: [TargetDependency] = []
+  dependencies: [TargetDependency] = [],
+  sources: SourceFilesList? = nil,
+  platforms: DeploymentTargets = deploymentTargets,
+  settings: Settings = swiftSixSettings
 ) -> Target {
   .target(
     name: name,
     destinations: .macOS,
     product: .staticFramework,
     bundleId: "io.goodkind.lmd.\(name)",
-    deploymentTargets: deploymentTargets,
-    sources: ["Sources/\(name)/**/*.swift"],
+    deploymentTargets: platforms,
+    sources: sources ?? ["Sources/\(name)/**/*.swift"],
     dependencies: dependencies,
-    settings: swiftSixSettings
+    settings: settings
   )
 }
 
@@ -137,6 +140,44 @@ let project = Project(
     frameworkTarget(
       "AppLogger",
       dependencies: [.external(name: "Logging")]
+    ),
+    frameworkTarget(
+      "DFlash",
+      dependencies: [
+        .external(name: "MLX"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXLMCommon"),
+        .external(name: "LMDModels"),
+      ],
+      sources: [
+        .glob(
+          "Products/Patched/SwiftLM/Sources/DFlash/*.swift",
+          excluding: ["Products/Patched/SwiftLM/Sources/DFlash/DFlashKernelsOptimized.swift"])
+      ],
+      settings: .settings(base: [
+        "SWIFT_VERSION": "5.0",
+        "OTHER_SWIFT_FLAGS": "$(inherited) -package-name lmd",
+      ])
+    ),
+    frameworkTarget(
+      "LMDServing",
+      dependencies: [
+        .target(name: "AppLogger"),
+        .target(name: "DFlash"),
+        .external(name: "ArgumentParser"),
+        .external(name: "Hummingbird"),
+        .external(name: "MLX"),
+        .external(name: "MLXNN"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXLMCommon"),
+        .external(name: "MLXVLM"),
+      ],
+      sources: ["Packages/LMDServing/**/*.swift"],
+      platforms: .macOS("26.0"),
+      settings: .settings(base: [
+        "SWIFT_VERSION": "6.0",
+        "OTHER_SWIFT_FLAGS": "$(inherited) -package-name lmd",
+      ])
     ),
     frameworkTarget(
       "SwiftLMCore",

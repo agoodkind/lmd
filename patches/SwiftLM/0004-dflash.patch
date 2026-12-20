@@ -1600,50 +1600,6 @@ index 0000000000000000000000000000000000000000..7242afeb7424de3ac8060f55fa32267f
 +            scope: scope, prefill: prefill, features: suffix)
 +    }
 +}
-diff --git a/Sources/SwiftLM/Qwen4MoE+DFlash.swift b/Sources/SwiftLM/Qwen4MoE+DFlash.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..02e77eb38172882cc4ac2d8c9708be8e634d0e3c
---- /dev/null
-+++ b/Sources/SwiftLM/Qwen4MoE+DFlash.swift
-@@ -0,0 +1,38 @@
-+//
-+//  Qwen4MoE+DFlash.swift
-+//  SwiftLM
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
-+//
-+
-+import DFlash
-+import MLX
-+import MLXLLM
-+import MLXLMCommon
-+
-+extension Qwen4MoEModel: DFlashBatchTargetModel {
-+    public func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray {
-+        embedTokens(tokens)
-+    }
-+
-+    public func dflashLmHeadLogits(_ hiddenStates: MLXArray) -> MLXArray {
-+        projectLogits(hiddenStates)
-+    }
-+
-+    public func dflashForwardWithCapture(
-+        inputIDs: MLXArray,
-+        cache: [KVCache],
-+        captureLayerIDs: Set<Int>
-+    ) -> (MLXArray, [Int: MLXArray]) {
-+        forwardWithCapture(inputIDs, cache: cache, captureLayerIDs: captureLayerIDs)
-+    }
-+
-+    public var dflashIsHybridGDN: Bool { true }
-+    public var dflashUseTapeRollback: Bool { false }
-+}
-+
-+extension Qwen4RecurrentCache: DFlashRollbackCache {
-+    public func recordTape(tape: MLXArray, k: MLXArray, g: MLXArray, qkv: MLXArray) {
-+        // Qwen4 replays the accepted inputs to restore the n-gram and recurrent states together.
-+    }
-+}
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..0ff0b25b5b8f3265894615127ed6170cefbb959d

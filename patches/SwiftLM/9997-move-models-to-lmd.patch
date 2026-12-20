@@ -1,24 +1,47 @@
 diff --git a/Package.swift b/Package.swift
-index 8387eca..89c1ab3 100644
+index 2b744cc5fd892d4defa55d2f581b02d6b3c5d77d..165a303a3ac34eb4b4f400e1d1a42b8643f4451b 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -37,6 +37,7 @@ let package = Package(
+@@ -25,8 +25,28 @@ let package = Package(
          .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
          // SwiftSoup for HTML parsing
          .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.7.0"),
 +        .package(path: "../../../Packages/LMDModels"),
++        .package(url: "https://github.com/apple/swift-log.git", from: "1.12.0"),
      ],
      targets: [
++        .target(
++            name: "AppLogger",
++            dependencies: [.product(name: "Logging", package: "swift-log")]
++        ),
++        .target(
++            name: "LMDServing",
++            dependencies: [
++                "AppLogger",
++                "DFlash",
++                .product(name: "ArgumentParser", package: "swift-argument-parser"),
++                .product(name: "Hummingbird", package: "hummingbird"),
++                .product(name: "MLX", package: "mlx-swift"),
++                .product(name: "MLXNN", package: "mlx-swift"),
++                .product(name: "MLXLLM", package: "mlx-swift-lm"),
++                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
++                .product(name: "MLXVLM", package: "mlx-swift-lm"),
++            ]
++        ),
          // ── CLI HTTP server (macOS only) ──────────────────────────────
-@@ -56,6 +57,7 @@ let package = Package(
+         .executableTarget(
+             name: "SwiftLM",
+@@ -43,6 +63,9 @@ let package = Package(
                  .product(name: "Transformers", package: "swift-transformers"),
                  .product(name: "Hummingbird", package: "hummingbird"),
                  .product(name: "ArgumentParser", package: "swift-argument-parser"),
++                "AppLogger",
++                "LMDServing",
 +                .product(name: "LMDModels", package: "LMDModels"),
              ],
              path: "Sources/SwiftLM"
          ),
-@@ -134,6 +136,7 @@ let package = Package(
+@@ -121,6 +144,7 @@ let package = Package(
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXLLM", package: "mlx-swift-lm"),
                  .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -26,16 +49,28 @@ index 8387eca..89c1ab3 100644
              ],
              path: "Sources/DFlash",
              exclude: ["DFlashKernelsOptimized.swift"]
-@@ -149,6 +152,7 @@ let package = Package(
-                 "SwiftLM", "MLXInferenceCore", "DFlash",
+@@ -133,9 +157,10 @@ let package = Package(
+         .testTarget(
+             name: "SwiftLMTests",
+             dependencies: [
+-                "SwiftLM", "MLXInferenceCore", "DFlash",
++                "SwiftLM", "MLXInferenceCore", "DFlash", "LMDServing",
                  .product(name: "MLXDecisions", package: "mlx-swift-lm"),
                  .product(name: "MLXRandom", package: "mlx-swift"),
 +                .product(name: "LMDModels", package: "LMDModels"),
              ]
          )
      ]
+diff --git a/Sources/AppLogger b/Sources/AppLogger
+new file mode 120000
+index 0000000000000000000000000000000000000000..0ceb391ca2dc972e9686dedf8a81fb36ad819595
+--- /dev/null
++++ b/Sources/AppLogger
+@@ -0,0 +1 @@
++../../../../Sources/AppLogger
+\ No newline at end of file
 diff --git a/Sources/DFlash/DFlashDraftRegistry.swift b/Sources/DFlash/DFlashDraftRegistry.swift
-index a86f37b..1166e8e 100644
+index a86f37b07407386343766e81007ab785ca7f9b5a..1166e8ea029abfbcaa3b7bc027720c692be8402d 100644
 --- a/Sources/DFlash/DFlashDraftRegistry.swift
 +++ b/Sources/DFlash/DFlashDraftRegistry.swift
 @@ -3,6 +3,7 @@
@@ -47,7 +82,7 @@ index a86f37b..1166e8e 100644
  import MLXLLM
  import MLXLMCommon
 diff --git a/Sources/DFlash/Flint+DFlash.swift b/Sources/DFlash/Flint+DFlash.swift
-index a0dbf21..39fb52a 100644
+index a0dbf21dbab83de980c9a056da374253b3a76de9..39fb52a87e32ba23abe004822b668bb2fae69280 100644
 --- a/Sources/DFlash/Flint+DFlash.swift
 +++ b/Sources/DFlash/Flint+DFlash.swift
 @@ -1,4 +1,5 @@
@@ -56,8 +91,52 @@ index a0dbf21..39fb52a 100644
  import MLX
  import MLXLLM
  import MLXLMCommon
+diff --git a/Sources/LMDServing b/Sources/LMDServing
+new file mode 120000
+index 0000000000000000000000000000000000000000..96538fd929802d7448be495f5609ca852848b939
+--- /dev/null
++++ b/Sources/LMDServing
+@@ -0,0 +1 @@
++../../../../Packages/LMDServing
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/GuidedChatResponse.swift b/Sources/SwiftLM/GuidedChatResponse.swift
+index 72c9f5cf90baf6c5d40c22c1ac1706192ba1f7dd..3b14d8c278f271144dea036277f079e7cc52176f 100644
+--- a/Sources/SwiftLM/GuidedChatResponse.swift
++++ b/Sources/SwiftLM/GuidedChatResponse.swift
+@@ -9,6 +9,7 @@
+ import DFlash
+ import Foundation
+ import Hummingbird
++import LMDServing
+ import MLXLMCommon
+ import NIOCore
+
+diff --git a/Sources/SwiftLM/PrefillState.swift b/Sources/SwiftLM/PrefillState.swift
+index 90154a2391c3a3f4e17491954d9fac1e01aed17e..a0f5b2e40288ec3a288e378d5c637cd32d9736ff 100644
+--- a/Sources/SwiftLM/PrefillState.swift
++++ b/Sources/SwiftLM/PrefillState.swift
+@@ -7,6 +7,7 @@
+ //
+
+ import Foundation
++import LMDServing
+ import MLX
+ import MLXLMCommon
+
+diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
+index e8b71aaf234f8de0ec0ef2d79f33d9f9e97c0b8a..f6cbf5182f4eb1bd65f6d3cecfd5333a6c6ddb79 100644
+--- a/Sources/SwiftLM/PromptCacheDisk.swift
++++ b/Sources/SwiftLM/PromptCacheDisk.swift
+@@ -3,6 +3,7 @@
+ import CryptoKit
+ import Darwin
+ import Foundation
++import LMDServing
+ import MLX
+ import MLXLLM
+ import MLXLMCommon
 diff --git a/Sources/SwiftLM/SamplingRequest.swift b/Sources/SwiftLM/SamplingRequest.swift
-index d11034b..1df2e56 100644
+index d11034b88b814ce48dc771b4e8ef63cd4b966e19..1df2e56d25bf5789703f5e314bacdd4e388ccc72 100644
 --- a/Sources/SwiftLM/SamplingRequest.swift
 +++ b/Sources/SwiftLM/SamplingRequest.swift
 @@ -7,6 +7,7 @@
@@ -69,18 +148,27 @@ index d11034b..1df2e56 100644
  import MLXLMCommon
  
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index f9d08df72014740ed6e8fbfe47e2b9f56ddf6896..a26beecd933c3ece05cce4df02eeec01d8a0a28e 100644
+index f9d08df72014740ed6e8fbfe47e2b9f56ddf6896..895bfb9439fdc0bbb25572cce315c32f20293cf6 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -17,6 +17,7 @@ import HTTPTypes
+@@ -9,6 +9,7 @@
+ // Usage:
+ //   SwiftLM --model mlx-community/Qwen2.5-3B-Instruct-4bit --port 5413
+
++import AppLogger
+ import ArgumentParser
+ import CoreImage
+ import DFlash
+@@ -17,6 +18,8 @@ import HTTPTypes
  import Hummingbird
  import Hub
  import ImageIO
 +import LMDModels
++import LMDServing
  import MLX
  import MLXDecisions
  import MLXGuidedGeneration
-@@ -1110,9 +1111,21 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1110,9 +1113,21 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      func validate() throws {
@@ -102,7 +190,15 @@ index f9d08df72014740ed6e8fbfe47e2b9f56ddf6896..a26beecd933c3ece05cce4df02eeec01
          if vision && noVision {
              throw ValidationError("--vision and --no-vision are mutually exclusive.")
          }
-@@ -1140,6 +1153,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1124,6 +1139,7 @@ struct MLXServer: AsyncParsableCommand {
+     /// already had its own emit before this task; this handles every other
+     /// exit path — see `docs/AEGIS_INTEGRATION.md` for the full reason list.
+     mutating func run() async throws {
++        AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
+         var phase = LoadPhase.startup
+         do {
+             try await runInner(phase: &phase)
+@@ -1140,6 +1156,7 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      private mutating func runInner(phase: inout LoadPhase) async throws {
@@ -110,7 +206,7 @@ index f9d08df72014740ed6e8fbfe47e2b9f56ddf6896..a26beecd933c3ece05cce4df02eeec01
          if let length = exportPrefill {
              let directory = URL(fileURLWithPath: model, isDirectory: true)
              let result = try await CoreMLPrefillExporter.export(
-@@ -3425,6 +3439,9 @@ actor PromptCache {
+@@ -3425,6 +3442,9 @@ actor PromptCache {
          // Nothing can restore an empty prompt, and it would only take a slot.
          guard !tokens.isEmpty else { return }
          let P = tokens.count
@@ -120,7 +216,7 @@ index f9d08df72014740ed6e8fbfe47e2b9f56ddf6896..a26beecd933c3ece05cce4df02eeec01
          // For attention KVCacheSimple layers, the state tensor is [B, H, T, D] with a
          // pre-allocated T that can exceed the actual prompt length P. If we store the
          // full over-sized buffer, restore()'s trim() by (cached.tokens.count - matchLen)
-@@ -9211,3 +9228,16 @@ public final class OmniModelFactory: GenericModelFactory, @unchecked Sendable {
+@@ -9211,3 +9231,16 @@ public final class OmniModelFactory: GenericModelFactory, @unchecked Sendable {
          return (numAudio, boa, eoa)
      }
  }
@@ -137,8 +233,56 @@ index f9d08df72014740ed6e8fbfe47e2b9f56ddf6896..a26beecd933c3ece05cce4df02eeec01
 +}
 +
 +extension CompressedPromptLayer: PromptLayerFormat {}
+diff --git a/tests/SwiftLMTests/CoreMLExportTests.swift b/tests/SwiftLMTests/CoreMLExportTests.swift
+index b7d7d66a14d49304af514ccef21e4023b8ec2f72..5842faac9ac06c835695b1e9bda0b0532f47e5c8 100644
+--- a/tests/SwiftLMTests/CoreMLExportTests.swift
++++ b/tests/SwiftLMTests/CoreMLExportTests.swift
+@@ -8,6 +8,7 @@
+
+ import CoreML
+ import Foundation
++import LMDServing
+ import MLX
+ import MLXLLM
+ import MLXLMCommon
+diff --git a/tests/SwiftLMTests/CoreMLPrefillTests.swift b/tests/SwiftLMTests/CoreMLPrefillTests.swift
+index 336d05f9965ab43e5deeb0957c7d4a59410c49b2..707b9aa46a8dc6468f09b1b15c76160a357a4ab9 100644
+--- a/tests/SwiftLMTests/CoreMLPrefillTests.swift
++++ b/tests/SwiftLMTests/CoreMLPrefillTests.swift
+@@ -2,6 +2,7 @@
+
+ import CoreML
+ import Foundation
++import LMDServing
+ import MLX
+ import MLXLLM
+ import MLXLMCommon
+diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
+index a6d4f879f19c09f0a1eb51176b384b0cebe14270..cdadde3dd4f317183a1835b5d92dcc354efdf0f2 100644
+--- a/tests/SwiftLMTests/DFlash2Tests.swift
++++ b/tests/SwiftLMTests/DFlash2Tests.swift
+@@ -9,6 +9,7 @@ import ArgumentParser
+ import Foundation
+ import HTTPTypes
+ import Hummingbird
++import LMDServing
+ import MLX
+ import MLXLLM
+ import MLXLMCommon
+diff --git a/tests/SwiftLMTests/FlashNextRoutingTests.swift b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+index 9d3578c0a16f4e77c48a13b3c57e1b8069d19de7..16a88f3e566df5f186d2f2707af8cdb733d382bb 100644
+--- a/tests/SwiftLMTests/FlashNextRoutingTests.swift
++++ b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+@@ -4,6 +4,7 @@ import ArgumentParser
+ @testable import DFlash
+ import Darwin
+ import Foundation
++import LMDServing
+ import MLX
+ import MLXLLM
+ import MLXInferenceCore
 diff --git a/tests/SwiftLMTests/FlintDFlashTests.swift b/tests/SwiftLMTests/FlintDFlashTests.swift
-index 1c6803b..35c3429 100644
+index 1c6803bc6db0af88143456c7a7037e1a8ef21bae..35c3429e3026b2385b9230962200c81074ef599c 100644
 --- a/tests/SwiftLMTests/FlintDFlashTests.swift
 +++ b/tests/SwiftLMTests/FlintDFlashTests.swift
 @@ -4,6 +4,7 @@ import Darwin
@@ -157,3 +301,15 @@ index 1c6803b..35c3429 100644
          let context = try await LLMModelFactory.shared.load(
              from: target, using: TransformersTokenizerLoader(flint: true))
          let model = try XCTUnwrap(context.model as? FlintModel)
+diff --git a/tests/SwiftLMTests/InklingDFlashTests.swift b/tests/SwiftLMTests/InklingDFlashTests.swift
+index bb408e00755bc61f567a5e759f51333b12ef9e01..1ba886569c6934678376fca65e976e2ec35f0986 100644
+--- a/tests/SwiftLMTests/InklingDFlashTests.swift
++++ b/tests/SwiftLMTests/InklingDFlashTests.swift
+@@ -4,6 +4,7 @@ import Darwin
+ import Foundation
+ import HTTPTypes
+ import Hummingbird
++import LMDServing
+ import MLX
+ import MLXInferenceCore
+ import MLXLMCommon

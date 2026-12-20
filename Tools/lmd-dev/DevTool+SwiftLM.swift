@@ -94,11 +94,18 @@ extension DevTool {
   }
 
   func swiftLMArtifactStamp(dependencies: String, shader: String) throws -> String {
-    let package = repoRoot.appendingPathComponent("Packages/LMDModels")
+    try swiftLMArtifactStamp(root: repoRoot, dependencies: dependencies, shader: shader)
+  }
+
+  func swiftLMArtifactStamp(root: URL, dependencies: String, shader: String) throws -> String {
+    let package = root.appendingPathComponent("Packages/LMDModels")
     let sources = try shaderTreeDigest(in: package.appendingPathComponent("Sources"))
+    let serving = try shaderTreeDigest(in: root.appendingPathComponent("Packages/LMDServing"))
+    let logger = try shaderTreeDigest(in: root.appendingPathComponent("Sources/AppLogger"))
     let manifestData = try Data(contentsOf: package.appendingPathComponent("Package.swift"))
     let manifest = sha256Hex(of: manifestData)
     return "\(dependencies)\n\(shader)\nmodels=\(sources)\nmodels-manifest=\(manifest)"
+      + "\nserving=\(serving)\nlogger=\(logger)"
   }
 
   func swiftLMMetalStamp(dependencies: String) throws -> String? {

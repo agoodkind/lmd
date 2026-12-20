@@ -19,6 +19,28 @@ final class BuildStampsTests: XCTestCase {
     return root
   }
 
+  func testSwiftLMRebuildsAfterChangesToLinkedSources() throws {
+    let tool = try DevTool()
+    let root = try workspace(tool)
+    let directories = ["Packages/LMDModels/Sources", "Packages/LMDServing", "Sources/AppLogger"]
+    let files = try directories.map { path in
+      let directory = root.appendingPathComponent(path)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      let file = directory.appendingPathComponent("Model.swift")
+      try Data([1]).write(to: file)
+      return file
+    }
+    try Data([1]).write(to: root.appendingPathComponent("Packages/LMDModels/Package.swift"))
+    func stamp() throws -> String {
+      try tool.swiftLMArtifactStamp(root: root, dependencies: "deps", shader: "metal")
+    }
+    for file in files {
+      let previous = try stamp()
+      try Data([2]).write(to: file)
+      expect(try stamp()) != previous
+    }
+  }
+
   func testOnlyMLXSwiftAndPreparationChangeMetalDependencyIdentity() throws {
     let tool = try DevTool()
     let root = try workspace(tool)

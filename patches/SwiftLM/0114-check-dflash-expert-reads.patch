@@ -86,16 +86,6 @@ diff --git a/Sources/DFlash/DFlashBatcher+Row.swift b/Sources/DFlash/DFlashBatch
 +                return
 +            }
              await reply?.recorder.finish(cache: targetCache, generated: generated)
-diff --git a/Sources/SwiftLM/Qwen4MoE+DFlash.swift b/Sources/SwiftLM/Qwen4MoE+DFlash.swift
---- a/Sources/SwiftLM/Qwen4MoE+DFlash.swift
-+++ b/Sources/SwiftLM/Qwen4MoE+DFlash.swift
-@@ -13,2 +13,6 @@ import MLXLMCommon
- extension Qwen4MoEModel: DFlashBatchTargetModel {
-+    public func dflashCheckTargetStorage() throws {
-+        try expertStreaming?.throwIfFailed()
-+    }
-+
-     public func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 index 0b95c02020353fe5d9ed050554c07944817accc5..873c7d0cbe20b820e368ef6312321123ab914e6b 100644
 --- a/Sources/SwiftLM/Server.swift
