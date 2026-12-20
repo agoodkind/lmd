@@ -76,19 +76,8 @@ extension SpeculativeBatcher {
       draftSampler = greedy.sampler()
       progress = parameters.prefill.progress
       didVerify = parameters.textProgress?.didVerifyMTPRound
-      handler = TextToolTokenLoopHandler(
-        tokenizer: context.tokenizer,
-        stopStrings: context.configuration.effectiveStopStrings,
-        format: context.configuration.toolCallFormat ?? .json,
-        textProgress: parameters.textProgress)
-      var ids = Set(
-        stopTokenIDs(
-          eosTokenIDs: context.configuration.eosTokenIds,
-          tokenizerEOS: context.tokenizer.eosTokenId,
-          extraEOSTokens: context.configuration.extraEOSTokens,
-          tokenID: context.tokenizer.convertTokenToId))
-      if let unknown = context.tokenizer.unknownTokenId { ids.insert(unknown) }
-      stops = ids
+      handler = context.textHandler(progress: parameters.textProgress)
+      stops = context.generationStopIDs
     }
 
     func cancel() { lock.withLock { cancellationRequested = true } }
@@ -181,9 +170,7 @@ extension SpeculativeBatcher {
         // The target consumed every proposal. The draft consumed all but
         // its final proposal when it computed that proposal's logits.
         for layer in target { layer.trim(rejected) }
-        if rejected > 1 {
-          for layer in draft { layer.trim(rejected - 1) }
-        }
+        trimPromptCache(draft, numTokens: rejected - 1)
       } else {
         // On full acceptance the draft needs its last proposal before
         // the new anchor. Process both together on the next draft call.

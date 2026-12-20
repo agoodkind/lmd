@@ -1,8 +1,8 @@
 diff --git a/Sources/MLXInferenceCore/InferenceEngine.swift b/Sources/MLXInferenceCore/InferenceEngine.swift
-index e7551a0a94165dcb841bcac187933cd50954717b..fa17fda19611472ebee23a499f4e3d4a985e8a08 100644
+index cf54b8ec0626e2baf2a40440689cc12432e044ad..8c6bd61b6ac2c318abc2be34ed2e0e019df1cf0a 100644
 --- a/Sources/MLXInferenceCore/InferenceEngine.swift
 +++ b/Sources/MLXInferenceCore/InferenceEngine.swift
-@@ -1158,7 +1158,7 @@ extension InferenceEngine {
+@@ -1145,7 +1145,7 @@ extension InferenceEngine {
                          for await generation in handle.stream {
                              guard !Task.isCancelled, self.generationQueue.isValid(runID) else { break }
 
@@ -64,10 +64,10 @@ index 71425c39c59eeb004e090d3fc588107a37f6bd78..2983a0e089cf3f409ca25ba57ea6c9a4
 
      // Feature 14: Audio tokens interleaved with text tokens at correct positions
 diff --git a/tests/SwiftBuddyTests/VLMTests.swift b/tests/SwiftBuddyTests/VLMTests.swift
-index 0e4c82918d3357971405eb23690c38ae658293b6..0fa242ba44b2565ee98a2562e1e3fe78a3c50c04 100644
+index fd21c6de96bbcd811a9c60ae858b38af7436d5fb..9f0907b26d271f0a241705383eeb4a79b13249e9 100644
 --- a/tests/SwiftBuddyTests/VLMTests.swift
 +++ b/tests/SwiftBuddyTests/VLMTests.swift
-@@ -42,7 +42,9 @@ final class VLMTests: XCTestCase {
+@@ -47,7 +47,9 @@ final class VLMTests: XCTestCase {
              .deletingLastPathComponent()
              .deletingLastPathComponent()
 
@@ -76,5 +76,5 @@ index 0e4c82918d3357971405eb23690c38ae658293b6..0fa242ba44b2565ee98a2562e1e3fe78
 +            .deletingLastPathComponent()
 +            .appendingPathComponent("SwiftLM")
          let releaseExecutableURL = projectRoot.appendingPathComponent(".build/release/SwiftLM")
-         let executableURL = FileManager.default.fileExists(atPath: debugExecutableURL.path)
-             ? debugExecutableURL
+         // Prefer a binary with mlx.metallib next to it; otherwise the first existing one.
+         let candidates = [debugExecutableURL, releaseExecutableURL].filter {

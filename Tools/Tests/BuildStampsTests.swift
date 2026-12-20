@@ -23,8 +23,7 @@ final class BuildStampsTests: XCTestCase {
     let tool = try DevTool()
     let root = try workspace(tool)
     let directories = [
-      "Packages/LMDModels/Sources", "Packages/LMDServing", "Packages/SwiftLM/Sources",
-      "Sources/AppLogger",
+      "Packages/LMDModels/Sources", "Packages/Inference", "Sources/AppLogger",
     ]
     let files = try directories.map { path in
       let directory = root.appendingPathComponent(path)

@@ -1649,7 +1649,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..e44be198e93dad2f7eb9d3b16b84e04a
      public var maximumNativeTargetCacheRewind: Int { 1 }
  }
 diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
-index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596b552090c 100644
+index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b2473990f51bc7a 100644
 --- a/Libraries/MLXVLM/Models/Qwen3VL.swift
 +++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
 @@ -50,8 +50,28 @@ public struct Qwen3VLProcessor: UserInputProcessor {
@@ -1682,22 +1682,12 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
          guard let first = processed.first else {
              throw VLMError.imageProcessingFailure("No image provided")
          }
-@@ -76,7 +96,70 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -76,7 +96,60 @@ public struct Qwen3VLProcessor: UserInputProcessor {
              minPixels: processing?.minPixels ?? config.minPixels,
              maxPixels: maxPixels)
 
 -        let targetSize = CGSize(width: resizedWidth, height: resizedHeight)
 +        return CGSize(width: resizedWidth, height: resizedHeight)
-+    }
-+
-+    /// Decision 3.0 applies its area budget to the original aspect ratio even when
-+    /// one side is smaller than a merged patch. Resize only once before normalization.
-+    public func preprocessDecisionImage(
-+        _ image: CIImage, minPixels: Int, maxPixels: Int
-+    ) throws -> (MLXArray, THW) {
-+        let plan = try decisionMediaPlan(
-+            images: [image], processing: .init(minPixels: minPixels, maxPixels: maxPixels))
-+        return try plan.materialize()
 +    }
 +
 +    /// One still image or temporal patch. Constructing the plan does not render pixels.
@@ -1754,7 +1744,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
 
          // The sRGB tone-curve step must precede resample/normalize: CoreImage
          // filters run in a *linear-light* working space and `asMLXArray`
-@@ -109,6 +192,10 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -109,6 +182,10 @@ public struct Qwen3VLProcessor: UserInputProcessor {
      }
 
      public func prepare(input: UserInput) async throws -> LMInput {
@@ -1765,7 +1755,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
          let messages = Qwen3VLMessageGenerator().generate(
              from: input.removingSpecialTokenLabels(using: tokenizer))
          var promptTokens = try tokenizer.applyChatTemplate(
-@@ -143,14 +230,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -143,14 +220,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
          var processedVideo: LMInput.ProcessedVideo?
          if !input.videos.isEmpty {
              var accumulatedFrames: [[MLXArray]] = []
@@ -1782,7 +1772,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
                      let processed = MediaProcessing.apply(
                          try frame.image.asCIImage(), processing: input.processing)
                      if resizedSize == .zero {
-@@ -175,7 +259,21 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -175,7 +249,21 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                      let finalImage = preprocess(image: processed, resizedSize: resizedSize)
                      return VideoFrame(image: .ciImage(finalImage), timeStamp: frame.timeStamp)
                  }
@@ -1805,7 +1795,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
              }
 
              let videoFrames = try accumulatedFrames.map {
-@@ -189,7 +287,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -189,7 +277,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
              let concatenated = concatenated(videoFrames.map { $0.0 })
              processedVideo = .init(pixels: concatenated, frames: videoFrames.map { $0.1 })
 
@@ -1818,7 +1808,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
                  promptTokens = try QwenVL.replacePaddingTokens(
                      in: promptTokens,
                      frames: frames,
-@@ -260,8 +362,9 @@ public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
+@@ -260,8 +352,9 @@ public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
      public var minPixels: Int {
          _minPixels ?? _size?.minPixels ?? _size?.shortestEdge ?? 4 * 28 * 28
      }  // default 3,136
@@ -1829,7 +1819,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
      }  // default 12,845,056
 
      public var size: Size { .init(maxPixels: maxPixels, minPixels: minPixels) }
-@@ -1696,7 +1799,7 @@ private final class Qwen3VLVisionStack: Module {
+@@ -1696,7 +1789,7 @@ private final class Qwen3VLVisionStack: Module {
      }
  }
 
@@ -1838,7 +1828,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..1f012a24bb2a0cd79e5e910862a40596
 
      @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
      @ModuleInfo(key: "language_model") private var languageModel: Qwen3VLLanguage.LanguageModel
-@@ -1713,9 +1816,43 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -1713,9 +1806,43 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
          _languageModel.wrappedValue = Qwen3VLLanguage.LanguageModel(config)
      }
 

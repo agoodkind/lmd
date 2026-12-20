@@ -447,10 +447,10 @@ index 2576b78890c9a7df3f6e0e737bfbae39cda9364a..88ee91f83d9bc44c283ca85b0d0044e9
 
 diff --git a/Libraries/MLXLLM/Models/Qwen4MoE.swift b/Libraries/MLXLLM/Models/Qwen4MoE.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..78d39ecab858ff5a01c908462e0fd0d33892ac27
+index 0000000000000000000000000000000000000000..336fcb65417313e72370cc050038ae1ac0b19d82
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4MoE.swift
-@@ -0,0 +1,538 @@
+@@ -0,0 +1,534 @@
 +//
 +//  Qwen4MoE.swift
 +//  mlx-swift-lm
@@ -876,10 +876,6 @@ index 0000000000000000000000000000000000000000..78d39ecab858ff5a01c908462e0fd0d3
 +    private var attentionFormat: AttentionCacheFormat?
 +
 +    /// Select the target cache before ordinary or speculative generation creates any layers.
-+    public func enableNVFP4Cache() throws {
-+        try enableAttentionCache(.nvfp4)
-+    }
-+
 +    public func enableAttentionCache(_ format: AttentionCacheFormat) throws {
 +        try cacheLock.withLock {
 +            guard !madeCache, attentionFormat == nil || attentionFormat == format else {

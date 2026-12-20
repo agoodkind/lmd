@@ -3792,10 +3792,10 @@ index 0000000000000000000000000000000000000000..5c0da034ac62cf23b7efe3053323601d
 +}
 diff --git a/Libraries/MLXLLM/GGUFRowEmbedding.swift b/Libraries/MLXLLM/GGUFRowEmbedding.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a4f86470d2dbe4c9a2d14f1ab82255f83b581bb
+index 0000000000000000000000000000000000000000..5a598089cf0b9f38f63a796666f5b486cc3168a6
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFRowEmbedding.swift
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,185 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Foundation
@@ -3856,9 +3856,7 @@ index 0000000000000000000000000000000000000000..6a4f86470d2dbe4c9a2d14f1ab82255f
 +    private var owner: [Int]
 +    private var slots: [Int: Int] = [:]
 +    private var nextSlot = 0
-+    private var misses = 0
 +
-+    var decodedRows: Int { lock.withLock { misses } }
 +    override var shape: (Int, Int) { (tensor.shape[0], tensor.shape[1]) }
 +
 +    init(_ tensor: GGUFArchive.Tensor, signs: MLXArray? = nil) {
@@ -3958,7 +3956,6 @@ index 0000000000000000000000000000000000000000..6a4f86470d2dbe4c9a2d14f1ab82255f
 +            slots[id] = slot
 +        }
 +        nextSlot = cursor
-+        misses += writes.count
 +        return result
 +    }
 +

@@ -9,10 +9,10 @@ Use `agoodkind/lmd-restructure` for all native inference work. [Draft pull reque
 | Phase | Status | Evidence and remaining work |
 | --- | --- | --- |
 | 0. Reconcile branches | Complete | The draft combines the eight original pull requests, the SwiftLM changes and the trained embedding checks. |
-| 1. Implement and test with small models | Complete locally | All nine [inference suites](InferenceQA.md) passed in Debug and Release at `6ec224a`. The latest Debug run passed all nine at `cf23853a`. The new code still needs a Release run. |
+| 1. Implement and test with small models | Full rerun pending | All nine [inference suites](InferenceQA.md) passed in Debug and Release at `6ec224a` and in Debug at `cf23853a`. At `a90627ad`, the LMD test runner reported 1,141 tests, 20 skips and zero failures. |
 | 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
 | 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
-| 4. Verify and prepare for review | Pending | Run the full regression and performance checks on the final code. Publish the results in the existing draft. |
+| 4. Verify and prepare for review | In progress | With SwiftLM at `241262d`, lint passed and the server compiled. All 58 selected tests passed for disconnects, priority admission, generation slots, HTTP responses, prompt storage and prefill. The local build stopped before LMD finished compiling. Run the full regression and performance checks on the final code. |
 
 ### Dependency changes
 
@@ -22,8 +22,23 @@ Use `agoodkind/lmd-restructure` for all native inference work. [Draft pull reque
 | Serving | LMD validates generation settings, prepares compressed prompts, and implements Core ML prefill, draft adapters, prompt lookup, tokenization and stream monitoring. |
 | Scoring | LMD computes rankings and decision scores. SwiftLM handles HTTP requests and concurrency. |
 | Prompt storage | LMD reads, validates, writes and evicts snapshots. SwiftLM chooses when to save or restore live model state. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
-| Server integration | LMD implements draft selection, model detection, batching and request validation. SwiftLM compiles the extensions with the server and model types they use. |
-| Patch review | The original draft had 460 patch files. The current series has 37, including two build patches. A clean reconstruction verified all four dependencies. The full regression run remains pending. |
+| Server integration | Upstream SwiftLM cancels ordinary queued requests when a client disconnects. LMD handles priority preemption and monitors response streams. |
+| Source layout | [Inference features](../../Packages/Inference/) group related implementations. Each feature keeps its target directories. [SwiftLM integration](../../Packages/Inference/Integration/SwiftLM/) connects those implementations to the server. |
+
+### Patch counts and maintenance
+
+The comparison counts patch files and added production Swift lines separately. Each line count compares the final source tree with its upstream revision. It excludes tests, examples, benchmarks and package manifests.
+
+| Dependency | Patch files at `32f74cab` | Current files | Added lines at `32f74cab` | Current added lines |
+| --- | ---: | ---: | ---: | ---: |
+| SwiftLM | 201 | 9 | 11,070 | 2,859 |
+| mlx-swift-lm | 237 | 22 | 32,171 | 31,724 |
+| mlx-swift | 9 | 3 | 52 | 52 |
+| mlx-audio-swift | 13 | 3 | 922 | 922 |
+
+The 37 files include two build patches. Grouping related changes accounts for most of the reduction in file count. The core and audio libraries produce the same source trees as before.
+
+SwiftLM still needs edits to connect the server to request state, cache restoration and draft generation. The model library still needs internal access for model loading, attention kernels and cache layouts. The newer upstream ModernBERT encoder does not honor explicit position IDs or support all the activation functions LMD accepts.
 
 The trained embedding checks require an explicit suite selection and a checkpoint manifest. The measurements below apply only to the revisions that produced them.
 

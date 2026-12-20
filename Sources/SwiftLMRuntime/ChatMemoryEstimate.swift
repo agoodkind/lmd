@@ -9,7 +9,6 @@
 import AppLogger
 import Foundation
 import LMDModels
-import MLXLLM
 import MLXLMCommon
 import MLXVLM
 import SwiftLMCore

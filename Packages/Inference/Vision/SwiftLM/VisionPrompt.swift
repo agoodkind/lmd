@@ -118,7 +118,7 @@ struct VisionPrompt {
         reused = saved.count
         if exact {
           // Replay the last text token to compute the first output distribution.
-          guard layers.allSatisfy({ $0.trim(1) == 1 }) else { return nil }
+          guard trimPromptCache(layers, numTokens: 1) == 1 else { return nil }
           reused -= 1
         }
         guard layers.allSatisfy({ $0.offset == reused }) else { return nil }
@@ -134,13 +134,7 @@ struct VisionPrompt {
       guard case .logits(let output) = prepared else { return nil }
       try Task.checkCancellation()
       if let turbo, packed {
-        _ = maybeTurboQuantizeKVCache(
-          cache: &layers,
-          keyBits: turbo.keyBits,
-          valueBits: turbo.valueBits,
-          quantizedKVStart: TurboKVPrecision.compressionStart,
-          mseEightBitKeys: turbo.keyBits == UInt8.bitWidth)
-        for case let layer as TurboQuantKVCache in layers { layer.compressRawCache() }
+        turbo.pack(&layers)
       }
       return await save(prompt, output: output, cache: layers, exact: exact)
     }
@@ -150,12 +144,7 @@ struct VisionPrompt {
       let groupSize = 32
       var lookup = self.cache
       if let turbo, compressed {
-        _ = maybeTurboQuantizeKVCache(
-          cache: &lookup,
-          keyBits: turbo.keyBits,
-          valueBits: turbo.valueBits,
-          quantizedKVStart: -1,
-          mseEightBitKeys: turbo.keyBits == UInt8.bitWidth)
+        turbo.prepare(&lookup, start: -1)
         if let provider = model as? any KVCacheDimensionProvider,
           case .compressed(let width) = provider.kvCacheStart,
           !width.isMultiple(of: protectedWidth), width.isMultiple(of: groupSize)

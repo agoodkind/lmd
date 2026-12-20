@@ -182,13 +182,7 @@ actor NativeMTPBatcher {
       if row.target.contains(where: { layer in
         type(of: layer) == KVCacheSimple.self && layer.offset > TurboKVPrecision.compressionStart
       }) {
-        _ = maybeTurboQuantizeKVCache(
-          cache: &row.target,
-          keyBits: precision.keyBits,
-          valueBits: precision.valueBits,
-          quantizedKVStart: TurboKVPrecision.compressionStart,
-          mseEightBitKeys: precision.keyBits == UInt8.bitWidth)
-        for case let layer as TurboQuantKVCache in row.target { layer.compressRawCache() }
+        precision.pack(&row.target)
       }
       if row.target.contains(where: { ($0 as? TurboQuantKVCache)?.isCompressed == true }) {
         packed += 1

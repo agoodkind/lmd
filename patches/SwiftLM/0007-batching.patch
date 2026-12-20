@@ -1,6 +1,6 @@
 diff --git a/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift b/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..8092ccfd3df69ac4ad5cf0c67d893c48faa9090d
+index 0000000000000000000000000000000000000000..cb64f3cd831887383e75a36ef22f4ca441d92c53
 --- /dev/null
 +++ b/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift
 @@ -0,0 +1,54 @@
@@ -13,9 +13,9 @@ index 0000000000000000000000000000000000000000..8092ccfd3df69ac4ad5cf0c67d893c48
 +final class BatchAdmissionPromotionTests: XCTestCase {
 +    func testProgressRestartsThePromotionIntervalUnderContinuedContention() async throws {
 +        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
-+        let admission = BatchAdmission(limit: 1, preemption: true, now: { clock.withLock { $0 } })
-+        let foreground = try XCTUnwrap(admission.permit(priority: .foreground))
-+        let background = try XCTUnwrap(admission.permit(priority: .background))
++        let admission = BatchAdmission(limit: 1, now: { clock.withLock { $0 } })
++        let foreground = admission.permit(priority: .foreground)
++        let background = admission.permit(priority: .background)
 +        let signal = BatchSignal()
 +        let admitted = await admission.wait(foreground)
 +        XCTAssertTrue(admitted)

@@ -170,7 +170,7 @@ let project = Project(
         .external(name: "LMDModels"),
       ],
       sources: [
-        "Packages/SwiftLM/Sources/DFlash/**/*.swift",
+        "Packages/Inference/*/DFlash/**/*.swift",
         .glob(
           "Products/Patched/SwiftLM/Sources/DFlash/*.swift",
           excluding: ["Products/Patched/SwiftLM/Sources/DFlash/DFlashKernelsOptimized.swift"]),
@@ -194,7 +194,7 @@ let project = Project(
         .external(name: "Tokenizers"),
       ],
       sources: [
-        "Packages/SwiftLM/Sources/MLXInferenceCore/**/*.swift",
+        "Packages/Inference/*/MLXInferenceCore/**/*.swift",
         .glob(
           "Products/Patched/SwiftLM/Sources/MLXInferenceCore/**/*.swift",
           excluding: ["Products/Patched/SwiftLM/Sources/MLXInferenceCore/LMD/**"]),
@@ -212,7 +212,7 @@ let project = Project(
       bundleId: "io.goodkind.lmd.SwiftLM",
       deploymentTargets: .macOS("26.0"),
       sources: [
-        "Packages/SwiftLM/Sources/SwiftLM/**/*.swift",
+        "Packages/Inference/*/SwiftLM/**/*.swift",
         "Products/Patched/SwiftLM/Sources/SwiftLM/*.swift",
       ],
       dependencies: [
@@ -255,7 +255,7 @@ let project = Project(
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
       ],
-      sources: ["Packages/LMDServing/**/*.swift"],
+      sources: ["Packages/Inference/*/LMDServing/**/*.swift"],
       platforms: .macOS("26.0"),
       settings: .settings(base: [
         "SWIFT_VERSION": "6.0",

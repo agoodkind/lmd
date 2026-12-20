@@ -84,7 +84,6 @@ package actor BatchAdmission {
   }
 
   private let limit: Int
-  nonisolated private let preemption: Bool
   private let now: @Sendable () -> ContinuousClock.Instant
   private var availableSlots: Int
   private var pending: [Pending] = []
@@ -96,38 +95,34 @@ package actor BatchAdmission {
 
   package init(
     limit: Int,
-    preemption: Bool = false,
     now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
   ) {
     self.limit = limit
     availableSlots = limit
-    self.preemption = preemption
     self.now = now
   }
 
-  package var queued: Int { pending.count - suspended.count }
-
-  package nonisolated func permit(priority: GenerationPriority) -> BatchPermit? {
-    preemption ? BatchPermit(priority: priority, admission: self) : nil
+  package nonisolated func permit(priority: GenerationPriority) -> BatchPermit {
+    BatchPermit(priority: priority, admission: self)
   }
 
   @discardableResult
-  package func wait(_ permit: BatchPermit? = nil, onQueue: @Sendable () -> Void = { () }) async
+  package func wait(_ permit: BatchPermit, onQueue: @Sendable () -> Void = { () }) async
     -> Bool
   {
     guard !Task.isCancelled else { return false }
     if availableSlots > 0 {
       availableSlots -= 1
-      if let permit { admitted.insert(permit.id) }
+      admitted.insert(permit.id)
       return true
     }
-    let id = permit?.id ?? UUID()
+    let id = permit.id
     let granted = await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
         pending.append(
           Pending(
             id: id,
-            priority: permit?.priority ?? .normal,
+            priority: permit.priority,
             since: now(),
             destination: .queued(continuation)))
         onQueue()
@@ -136,10 +131,8 @@ package actor BatchAdmission {
       Task { await self.cancel(id) }
     }
     if granted {
-      if let permit {
-        admitted.insert(permit.id)
-        needsProgress.insert(permit.id)
-      }
+      admitted.insert(permit.id)
+      needsProgress.insert(permit.id)
       if Task.isCancelled {
         signal(permit)
         return false
@@ -159,7 +152,6 @@ package actor BatchAdmission {
   // Keep arrival order for ties. A suspended row can trade places with a
   // running row even when both suspension slots are in use.
   private func next(at instant: ContinuousClock.Instant, canStart: (Pending) -> Bool) -> Int? {
-    guard preemption else { return pending.indices.first }
     var best: Int?
     var highest = -1
     for (index, request) in pending.enumerated() {
@@ -223,19 +215,17 @@ package actor BatchAdmission {
     return suspended
   }
 
-  package func signal(_ permit: BatchPermit? = nil) {
-    if let permit {
-      guard admitted.remove(permit.id) != nil else { return }
-      needsProgress.remove(permit.id)
-      if suspended.remove(permit.id) != nil {
-        // The running request already owns this permit.
-        if let index = pending.firstIndex(where: { $0.id == permit.id }),
-          case .suspended(let signal) = pending.remove(at: index).destination
-        {
-          signal.wake()
-        }
-        return
+  package func signal(_ permit: BatchPermit) {
+    guard admitted.remove(permit.id) != nil else { return }
+    needsProgress.remove(permit.id)
+    if suspended.remove(permit.id) != nil {
+      // The running request already owns this permit.
+      if let index = pending.firstIndex(where: { $0.id == permit.id }),
+        case .suspended(let signal) = pending.remove(at: index).destination
+      {
+        signal.wake()
       }
+      return
     }
     if let index = next(at: now(), canStart: { _ in true }) {
       grant(index)

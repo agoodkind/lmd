@@ -42,9 +42,7 @@ struct ScoringRoutes {
     do {
       let data = try await collectBody(request)
       if systemOne { try backend.validateDecisionAudio(data) }
-      guard await semaphore.wait() else { throw CancellationError() }
-      let slot = GenerationSlot(semaphore: semaphore, stats: stats)
-      await stats.requestStarted()
+      let slot = try await acquireGenerationSlot(semaphore: semaphore, stats: stats)
       defer { slot.release() }
       try Task.checkCancellation()
       try config.experts?.throwIfFailed()

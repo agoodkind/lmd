@@ -99,12 +99,7 @@ extension ContinuousBatcher {
         guard let first = row.cache.first, type(of: first) == KVCacheSimple.self,
           first.offset > TurboKVPrecision.compressionStart
         else { continue }
-        _ = maybeTurboQuantizeKVCache(
-          cache: &row.cache,
-          keyBits: turbo.keyBits,
-          valueBits: turbo.valueBits,
-          quantizedKVStart: TurboKVPrecision.compressionStart,
-          mseEightBitKeys: turbo.keyBits == UInt8.bitWidth)
+        turbo.prepare(&row.cache)
       }
     }
     let draws = ready.map { rows[$0].sampler.sample(logits: logits[$0]) }

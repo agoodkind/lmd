@@ -437,10 +437,10 @@ index 8c5690190b95ac887275dbc4a438ce9ce31c0655..56e00eb8b8a4816a6cc1891f5e0085f2
      }
 
 diff --git a/Libraries/MLXLMCommon/ModelContainer.swift b/Libraries/MLXLMCommon/ModelContainer.swift
-index 73ee3f5a8a542b96be5474af3ce4ad59702d3b1e..ca28b521eeb72f70a29af3f5027eca83b00b9c07 100644
+index 73ee3f5a8a542b96be5474af3ce4ad59702d3b1e..7aa952aaae85d4e2a2f9469cfbc4afac9fcdba5c 100644
 --- a/Libraries/MLXLMCommon/ModelContainer.swift
 +++ b/Libraries/MLXLMCommon/ModelContainer.swift
-@@ -292,4 +292,45 @@ public final class ModelContainer: ModelMemoryReporting {
+@@ -292,4 +292,37 @@ public final class ModelContainer: ModelMemoryReporting {
          let tokenizer = await self.tokenizer
          return try tokenizer.applyChatTemplate(messages: messages)
      }
@@ -462,20 +462,12 @@ index 73ee3f5a8a542b96be5474af3ce4ad59702d3b1e..ca28b521eeb72f70a29af3f5027eca83
 +            if let model = ctx.model as? any CheckedExpertModel {
 +                return model.streamsExperts == stream
 +            }
-+            if let streamable = Self.findStreamable(in: ctx.model) {
-+                streamable.streamExperts = stream
-+                return true
-+            }
 +            return false
 +        }
 +    }
 +
 +    private static func findPartitionable(in module: Module) -> (any LayerPartitionable)? {
 +        module.modules().lazy.compactMap { $0 as? (any LayerPartitionable) }.first
-+    }
-+
-+    private static func findStreamable(in module: Module) -> (any StreamableMoE)? {
-+        module.modules().lazy.compactMap { $0 as? (any StreamableMoE) }.first
 +    }
 +
 +    public func extractDraftModel() async -> DraftModelRef {
@@ -595,10 +587,10 @@ index 625ce1b79ef8860e6054ff99bcf882e1427ad253..db7c256b3e2898f25d514f0fc4de495b
          if let family {
 diff --git a/Libraries/MLXVLM/Models/InklingReviewFactory.swift b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb4e3bedddced0d0c37ee08c57e6f38a4dcf150c
+index 0000000000000000000000000000000000000000..627956b6aca11006f3a6cae3afcf9651b66a8c0b
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,397 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
 +
 +import Foundation
@@ -996,37 +988,12 @@ index 0000000000000000000000000000000000000000..cb4e3bedddced0d0c37ee08c57e6f38a
 +            audio: sound.buckets.map { .init(features: $0) })
 +    }
 +}
-+
-+extension VLMModelFactory {
-+    /// An isolated registry for exercising first-generation Inkling checkpoint formats.
-+    static func inklingReview() -> VLMModelFactory {
-+        let model: (Data) throws -> any LanguageModel = { data in
-+            let configuration = try JSONDecoder.json5().decode(
-+                InklingCheckpointConfiguration.self, from: data)
-+            return try InklingMultimodalModel(configuration)
-+        }
-+        return VLMModelFactory(
-+            typeRegistry: ModelTypeRegistry<LanguageModel>(
-+                creators: Dictionary(
-+                    uniqueKeysWithValues: InklingCheckpointConfiguration.modelTypes.map {
-+                        ($0, model)
-+                    })),
-+            processorRegistry: ProcessorTypeRegistry(creators: [
-+                "InklingProcessor": { data, tokenizer in
-+                    try InklingReviewProcessor(
-+                        JSONDecoder.json5().decode(InklingFactoryInput.self, from: data),
-+                        tokenizer: tokenizer)
-+                }
-+            ]),
-+            modelRegistry: VLMRegistry.shared)
-+    }
-+}
 diff --git a/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1dddca4f81201252b07ea4f383f9bc4e2df6a42
+index 0000000000000000000000000000000000000000..c99f8c06926f29e05e31e9d9fa11cebd687f8c01
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,557 @@
 +// SPDX-License-Identifier: MIT
 +
 +import CoreImage
@@ -1582,32 +1549,6 @@ index 0000000000000000000000000000000000000000..d1dddca4f81201252b07ea4f383f9bc4
 +            lengths.append(count)
 +        }
 +        return AudioInput(features: concatenated(clips, axis: 1), clipLengths: lengths)
-+    }
-+}
-+
-+extension VLMModelFactory {
-+    /// An explicit factory for verifying the Thinker's native text and waveform path.
-+    static let qwen3OmniAudioReview = omniReview(stillImages: false)
-+    static let qwen3OmniImageReview = omniReview(stillImages: true)
-+    static let qwen3OmniVideoReview = omniReview(stillImages: true, frameVideo: true)
-+
-+    private static func omniReview(stillImages: Bool, frameVideo: Bool = false) -> VLMModelFactory {
-+      VLMModelFactory(
-+        typeRegistry: .init(creators: [
-+            "qwen3_omni_moe": {
-+                try Qwen3OmniThinker(JSONDecoder.json5().decode(
-+                    Qwen3OmniThinkerConfiguration.self, from: $0),
-+                    stillImages: stillImages, frameVideo: frameVideo)
-+            }
-+        ]),
-+        processorRegistry: .init(creators: [
-+            "Qwen3OmniMoeProcessor": {
-+                try Qwen3OmniChatProcessor(JSONDecoder.json5().decode(
-+                    Qwen3OmniChatConfiguration.self, from: $0),
-+                    tokenizer: $1, stillImages: stillImages, frameVideo: frameVideo)
-+            }
-+        ]),
-+        modelRegistry: VLMRegistry.shared)
 +    }
 +}
 diff --git a/Libraries/MLXVLM/MultimodalEmbeddingFactory.swift b/Libraries/MLXVLM/MultimodalEmbeddingFactory.swift

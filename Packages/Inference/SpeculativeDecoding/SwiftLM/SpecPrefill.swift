@@ -126,8 +126,7 @@ struct SpecPrefill: Sendable {
   let draft: ModelContainer
   let capacity: Int
   let targetLimit: Int
-  private let preparation = AsyncSemaphore(limit: 1)
-  private let onQueue: @Sendable () -> Void
+  private let preparation: AsyncSemaphore
   private let beforeScoring: @Sendable () async -> Void
 
   init(
@@ -140,14 +139,14 @@ struct SpecPrefill: Sendable {
     self.draft = draft
     self.capacity = capacity
     self.targetLimit = targetLimit
-    self.onQueue = onQueue
+    self.preparation = AsyncSemaphore(limit: 1, onQueue: onQueue)
     self.beforeScoring = beforeScoring
   }
 
   // ModelContainer serializes access through a queue that cannot cancel pending reads.
   // Wait here before requesting the tokenizer, processor or target model.
   func reservePreparation() async throws -> GenerationSlot {
-    guard await preparation.wait(onQueue: onQueue) else { throw CancellationError() }
+    try await preparation.waitCancellable()
     return GenerationSlot(semaphore: preparation)
   }
 

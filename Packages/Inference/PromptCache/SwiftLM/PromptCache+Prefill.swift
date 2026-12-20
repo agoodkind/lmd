@@ -72,12 +72,7 @@ extension PromptCache {
     var cache: [KVCache] = (0..<layers).map { _ in KVCacheSimple() }
     let boundaryBits = 8
     let narrowGroupSize = 32
-    _ = maybeTurboQuantizeKVCache(
-      cache: &cache,
-      keyBits: precision.keyBits,
-      valueBits: precision.valueBits,
-      quantizedKVStart: -1,
-      mseEightBitKeys: precision.keyBits == boundaryBits)
+    precision.prepare(&cache, start: -1)
     // Empty boundary layers use groups of 64. Prefill resolves widths such as 96 to groups of 32.
     let boundaries = cache.indices.filter { cache[$0] is QuantizedKVCache }
     if let hit = restoreSnapshot(

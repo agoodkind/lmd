@@ -1314,10 +1314,10 @@ index 0000000000000000000000000000000000000000..c42b236d36bd553486176bfa5f6b69cc
 +}
 diff --git a/Libraries/MLXLLM/Models/KimiK3TextModel.swift b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..d416afb9df809e2af94a9bfef55b8a3fa2df86ec
+index 0000000000000000000000000000000000000000..f6941bf56bb0c72f375fe9016d0339d995cc7d5f
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/KimiK3TextModel.swift
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,155 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
 +
 +import Foundation
@@ -1379,27 +1379,8 @@ index 0000000000000000000000000000000000000000..d416afb9df809e2af94a9bfef55b8a3f
 +        super.init()
 +    }
 +
-+    static func makeUnquantized(configuration data: Data) throws -> KimiK3TextModel {
-+        try makeCheckpointModel(data, acceptsAffine: false)
-+    }
-+
-+    static func makeAffine(configuration data: Data) throws -> KimiK3TextModel {
-+        try makeCheckpointModel(data, acceptsAffine: true)
-+    }
-+
 +    static func create(configuration data: Data) throws -> any LanguageModel {
 +        let (config, affine) = try checkedConfiguration(data)
-+        return try KimiK3TextModel(config, acceptsAffine: affine)
-+    }
-+
-+    private static func makeCheckpointModel(
-+        _ data: Data, acceptsAffine: Bool
-+    ) throws -> KimiK3TextModel {
-+        let (config, affine) = try checkedConfiguration(data)
-+        guard affine == acceptsAffine else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "The selected Kimi K3 loader requires matching checkpoint quantization metadata.")
-+        }
 +        return try KimiK3TextModel(config, acceptsAffine: affine)
 +    }
 +

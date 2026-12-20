@@ -49,7 +49,7 @@ The broker starts one model host per loaded model. Clients use the control servi
 
 Embedding and video hosts run their models directly. The chat host starts SwiftLM and sends OpenAI requests over loopback HTTP. SwiftLM implements the response stream in its executable. Its library does not expose that server.
 
-LMD registers Flint and Kimi K2 through the public model registry. LMD also implements scoring and prompt snapshot storage. Some LMD code needs direct access to the server's request types, live cache state or draft models. Compile those [extensions](Packages/SwiftLM/Sources/) in the corresponding SwiftLM targets. Keep upstream edits limited to the integration points and required compatibility fixes. The server still owns HTTP request handling and decides when to restore or save model state.
+LMD registers Flint and Kimi K2 through the public model registry. LMD also implements scoring and prompt snapshot storage. Some LMD code needs direct access to the server's request types, live cache state or draft models. Compile those [extensions](Packages/Inference/) in the corresponding SwiftLM targets. Keep upstream edits limited to the integration points and required compatibility fixes. The server still owns HTTP request handling and decides when to restore or save model state.
 
 ### 3.2 Build SwiftLM
 

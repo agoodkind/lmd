@@ -153,35 +153,155 @@ index 0000000000000000000000000000000000000000..0ceb391ca2dc972e9686dedf8a81fb36
 @@ -0,0 +1 @@
 +../../../../Sources/AppLogger
 \ No newline at end of file
-diff --git a/Sources/DFlash/LMD b/Sources/DFlash/LMD
+diff --git a/Sources/DFlash/LMD/Batching b/Sources/DFlash/LMD/Batching
 new file mode 120000
-index 0000000000000000000000000000000000000000..90e0184e7a0d8114254db9baffc71b936bd802c1
+index 0000000000000000000000000000000000000000..39750eed3b8493ffdd9db2290f35cfab9226da79
 --- /dev/null
-+++ b/Sources/DFlash/LMD
++++ b/Sources/DFlash/LMD/Batching
 @@ -0,0 +1 @@
-+../../../../../Packages/SwiftLM/Sources/DFlash
++../../../../../../Packages/Inference/Batching/DFlash
 \ No newline at end of file
-diff --git a/Sources/LMDServing b/Sources/LMDServing
+diff --git a/Sources/DFlash/LMD/Sampling b/Sources/DFlash/LMD/Sampling
 new file mode 120000
-index 0000000000000000000000000000000000000000..96538fd929802d7448be495f5609ca852848b939
+index 0000000000000000000000000000000000000000..c3644ace29479443dc95264f666777be06e59d2b
 --- /dev/null
-+++ b/Sources/LMDServing
++++ b/Sources/DFlash/LMD/Sampling
 @@ -0,0 +1 @@
-+../../../../Packages/LMDServing
++../../../../../../Packages/Inference/Sampling/DFlash
 \ No newline at end of file
-diff --git a/Sources/MLXInferenceCore/LMD b/Sources/MLXInferenceCore/LMD
+diff --git a/Sources/DFlash/LMD/SpeculativeDecoding b/Sources/DFlash/LMD/SpeculativeDecoding
 new file mode 120000
-index 0000000000000000000000000000000000000000..2d2d9132e078174e2a9a2ed046b3a6a94ba31a9f
+index 0000000000000000000000000000000000000000..ca0b7d5ea405e9118eade09d541a2e7c72a565aa
 --- /dev/null
-+++ b/Sources/MLXInferenceCore/LMD
++++ b/Sources/DFlash/LMD/SpeculativeDecoding
 @@ -0,0 +1 @@
-+../../../../../Packages/SwiftLM/Sources/MLXInferenceCore
++../../../../../../Packages/Inference/SpeculativeDecoding/DFlash
 \ No newline at end of file
-diff --git a/Sources/SwiftLM/LMD b/Sources/SwiftLM/LMD
+diff --git a/Sources/LMDServing/LMD/Chat b/Sources/LMDServing/LMD/Chat
 new file mode 120000
-index 0000000000000000000000000000000000000000..ef1e308fb3c702ce6e236d7e8a0856eea7daad62
+index 0000000000000000000000000000000000000000..7c7d189e454b3853a16f17275acb4163565bacd1
 --- /dev/null
-+++ b/Sources/SwiftLM/LMD
++++ b/Sources/LMDServing/LMD/Chat
 @@ -0,0 +1 @@
-+../../../../../Packages/SwiftLM/Sources/SwiftLM
++../../../../../../Packages/Inference/Chat/LMDServing
+\ No newline at end of file
+diff --git a/Sources/LMDServing/LMD/CoreML b/Sources/LMDServing/LMD/CoreML
+new file mode 120000
+index 0000000000000000000000000000000000000000..c518e5f500fe2c4cd21063d21c967d6debc731cc
+--- /dev/null
++++ b/Sources/LMDServing/LMD/CoreML
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/CoreML/LMDServing
+\ No newline at end of file
+diff --git a/Sources/LMDServing/LMD/PromptCache b/Sources/LMDServing/LMD/PromptCache
+new file mode 120000
+index 0000000000000000000000000000000000000000..06e0694dc4edf769498543c094aa611390645689
+--- /dev/null
++++ b/Sources/LMDServing/LMD/PromptCache
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/PromptCache/LMDServing
+\ No newline at end of file
+diff --git a/Sources/LMDServing/LMD/Scoring b/Sources/LMDServing/LMD/Scoring
+new file mode 120000
+index 0000000000000000000000000000000000000000..f4c64ca994eca5d14b41c05011f7d1acf2c39811
+--- /dev/null
++++ b/Sources/LMDServing/LMD/Scoring
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Scoring/LMDServing
+\ No newline at end of file
+diff --git a/Sources/LMDServing/LMD/SpeculativeDecoding b/Sources/LMDServing/LMD/SpeculativeDecoding
+new file mode 120000
+index 0000000000000000000000000000000000000000..73b5f011ead4f19505feaa5af8d44e9b8fdd6d04
+--- /dev/null
++++ b/Sources/LMDServing/LMD/SpeculativeDecoding
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/SpeculativeDecoding/LMDServing
+\ No newline at end of file
+diff --git a/Sources/MLXInferenceCore/LMD/Audio b/Sources/MLXInferenceCore/LMD/Audio
+new file mode 120000
+index 0000000000000000000000000000000000000000..f875428a3f5bc3cd7b32ab0671e8a0c7fb9ada03
+--- /dev/null
++++ b/Sources/MLXInferenceCore/LMD/Audio
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Audio/MLXInferenceCore
+\ No newline at end of file
+diff --git a/Sources/MLXInferenceCore/LMD/ModelLoading b/Sources/MLXInferenceCore/LMD/ModelLoading
+new file mode 120000
+index 0000000000000000000000000000000000000000..9599e9b0f028bc73ac31ed9ba07209745f7bc155
+--- /dev/null
++++ b/Sources/MLXInferenceCore/LMD/ModelLoading
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/ModelLoading/MLXInferenceCore
+\ No newline at end of file
+diff --git a/Sources/MLXInferenceCore/LMD/Vision b/Sources/MLXInferenceCore/LMD/Vision
+new file mode 120000
+index 0000000000000000000000000000000000000000..970cbf5b01ca61f206e607ace450956288435443
+--- /dev/null
++++ b/Sources/MLXInferenceCore/LMD/Vision
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Vision/MLXInferenceCore
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/Batching b/Sources/SwiftLM/LMD/Batching
+new file mode 120000
+index 0000000000000000000000000000000000000000..2cac32cf3cfa36d76caf53ef8a295371b2454d32
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/Batching
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Batching/SwiftLM
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/Chat b/Sources/SwiftLM/LMD/Chat
+new file mode 120000
+index 0000000000000000000000000000000000000000..c715657cd78451d0458e2f47a356fd29653f17cd
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/Chat
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Chat/SwiftLM
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/Integration b/Sources/SwiftLM/LMD/Integration
+new file mode 120000
+index 0000000000000000000000000000000000000000..e9d3e7778fc9c70afd2fe1daae0bf284f869fd4a
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/Integration
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Integration/SwiftLM
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/ModelLoading b/Sources/SwiftLM/LMD/ModelLoading
+new file mode 120000
+index 0000000000000000000000000000000000000000..2367c7baf9d04ba0e0bef4e3cfd5904e9435d846
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/ModelLoading
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/ModelLoading/SwiftLM
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/PromptCache b/Sources/SwiftLM/LMD/PromptCache
+new file mode 120000
+index 0000000000000000000000000000000000000000..4764b6c6f99d70ddba8ccb051a3ff30ece9865c4
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/PromptCache
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/PromptCache/SwiftLM
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/Sampling b/Sources/SwiftLM/LMD/Sampling
+new file mode 120000
+index 0000000000000000000000000000000000000000..46e365771bdb1d4df1a98828a9ed9f3a6efe7fea
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/Sampling
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Sampling/SwiftLM
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/SpeculativeDecoding b/Sources/SwiftLM/LMD/SpeculativeDecoding
+new file mode 120000
+index 0000000000000000000000000000000000000000..23f684103f4a8829279cdacf20ad7fb75286eed8
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/SpeculativeDecoding
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/SpeculativeDecoding/SwiftLM
+\ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/Vision b/Sources/SwiftLM/LMD/Vision
+new file mode 120000
+index 0000000000000000000000000000000000000000..779b5c6b775abae1afec36055fb8cd72edda01e8
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/Vision
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Vision/SwiftLM
 \ No newline at end of file

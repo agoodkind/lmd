@@ -22,6 +22,7 @@ enum InferenceQuality {
     let firstNorm = first.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
     let secondNorm = second.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
     guard firstNorm > 0, secondNorm > 0 else {
+      log.error("cosine.zero_norm dimensions=\(first.count, privacy: .public)")
       throw InferenceFailure("Cosine similarity requires nonzero vectors.")
     }
     return dot / (firstNorm * secondNorm)

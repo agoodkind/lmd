@@ -172,20 +172,8 @@ extension SamplingRequest {
   func suppression(in container: ModelContainer) async throws -> Set<Int> {
     guard ignoresEOS else { return [] }
     return try await container.perform { context in
-      let tokenizer = context.tokenizer
-      let config = context.configuration
-      var ids = Set(
-        stopTokenIDs(
-          eosTokenIDs: config.eosTokenIds,
-          tokenizerEOS: tokenizer.eosTokenId,
-          extraEOSTokens: config.extraEOSTokens,
-          tokenID: tokenizer.convertTokenToId))
-      if let id = tokenizer.unknownTokenId { ids.insert(id) }
-      let handler = TextToolTokenLoopHandler(
-        tokenizer: tokenizer,
-        stopStrings: config.effectiveStopStrings,
-        format: config.toolCallFormat ?? .json)
-      ids.formUnion(handler.additionalStopTokenIDs)
+      var ids = context.generationStopIDs
+      ids.formUnion(context.textHandler().additionalStopTokenIDs)
       let vocabulary: Int?
       switch context.model {
       case let model as FlintModel: vocabulary = model.vocabularySize
@@ -217,4 +205,27 @@ struct SamplingFilters {
   let topP: Float
   let topK: Int
   let minP: Float
+}
+
+// MARK: - ModelContext
+
+extension ModelContext {
+  var generationStopIDs: Set<Int> {
+    var ids = Set(
+      stopTokenIDs(
+        eosTokenIDs: configuration.eosTokenIds,
+        tokenizerEOS: tokenizer.eosTokenId,
+        extraEOSTokens: configuration.extraEOSTokens,
+        tokenID: tokenizer.convertTokenToId))
+    if let id = tokenizer.unknownTokenId { ids.insert(id) }
+    return ids
+  }
+
+  func textHandler(progress: TextTokenProgress? = nil) -> TextToolTokenLoopHandler {
+    TextToolTokenLoopHandler(
+      tokenizer: tokenizer,
+      stopStrings: configuration.effectiveStopStrings,
+      format: configuration.toolCallFormat ?? .json,
+      textProgress: progress)
+  }
 }

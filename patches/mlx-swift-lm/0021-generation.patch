@@ -281,7 +281,7 @@ index b64892b0a421af02d9736b4fe2ae963d03925322..2aaee8ed1545107312565c007c3a9e8c
 
          public static func assistant(
 diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
-index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4eebb287845a2d3fd1597f8733215d4ec2bd558f 100644
+index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d8ee158aa 100644
 --- a/Libraries/MLXLMCommon/Evaluate.swift
 +++ b/Libraries/MLXLMCommon/Evaluate.swift
 @@ -3,6 +3,7 @@
@@ -1284,7 +1284,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4eebb287845a2d3fd1597f8733215d4e
          case .reasoning: nil
          case .info: nil
          case .toolCall: nil
-@@ -3844,3 +4111,246 @@ public enum TokenGeneration: Sendable {
+@@ -3844,3 +4111,219 @@ public enum TokenGeneration: Sendable {
          (batch ?? []) + [element]
      }
  }
@@ -1503,33 +1503,6 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4eebb287845a2d3fd1597f8733215d4e
 +        tokenCount += 1
 +        return token
 +    }
-+}
-+
-+/// Generate tokens with the model's built-in prediction heads.
-+public func generateMTP(
-+    input: LMInput,
-+    cache: [KVCache]? = nil,
-+    parameters: GenerateParameters,
-+    context: ModelContext,
-+    numMTPTokens: Int = 1,
-+    wiredMemoryTicket: WiredMemoryTicket? = nil,
-+    tools: [[String: any Sendable]]? = nil
-+) throws -> AsyncStream<Generation> {
-+    guard let model = context.model as? any MTPLanguageModel else {
-+        return try generate(
-+            input: input, cache: cache, parameters: parameters, context: context,
-+            wiredMemoryTicket: wiredMemoryTicket, tools: tools)
-+    }
-+    let primed = promptPrimesReasoning(
-+        input: input, modelConfiguration: context.configuration, tokenizer: context.tokenizer)
-+    let iterator = try MTPTokenIterator(
-+        input: input, model: model, cache: cache,
-+        parameters: parameters, numMTPTokens: numMTPTokens)
-+    return generateTask(
-+        promptTokenCount: input.text.tokens.size, modelConfiguration: context.configuration,
-+        tokenizer: context.tokenizer, iterator: iterator, wiredMemoryTicket: wiredMemoryTicket,
-+        tools: tools, toolCallPolicy: parameters.toolCallPolicy,
-+        textProgress: parameters.textProgress, reasoningPrimedInside: primed).0
 +}
 diff --git a/Libraries/MLXLMCommon/GenerationEstimator.swift b/Libraries/MLXLMCommon/GenerationEstimator.swift
 index 8a71431ec46004e9b22e3da996e0ee52dcf6d145..805b84da0253212256b4ecd6edd15330aaccdb71 100644

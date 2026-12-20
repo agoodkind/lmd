@@ -23,3 +23,21 @@ extension ServerConfig {
     return (turboKVPrecision, turboKVPrecision.scope(scope))
   }
 }
+
+// MARK: - TurboKVPrecision
+
+extension TurboKVPrecision {
+  func prepare(_ cache: inout [KVCache], start: Int = Self.compressionStart) {
+    _ = maybeTurboQuantizeKVCache(
+      cache: &cache,
+      keyBits: keyBits,
+      valueBits: valueBits,
+      quantizedKVStart: start,
+      mseEightBitKeys: keyBits == UInt8.bitWidth)
+  }
+
+  func pack(_ cache: inout [KVCache]) {
+    prepare(&cache)
+    for case let layer as TurboQuantKVCache in cache { layer.compressRawCache() }
+  }
+}

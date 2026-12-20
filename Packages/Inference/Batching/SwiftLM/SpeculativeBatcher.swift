@@ -248,13 +248,7 @@ actor SpeculativeBatcher {
       guard let turbo, let first = row.target.first, type(of: first) == KVCacheSimple.self,
         first.offset > TurboKVPrecision.compressionStart
       else { return }
-      _ = maybeTurboQuantizeKVCache(
-        cache: &row.target,
-        keyBits: turbo.keyBits,
-        valueBits: turbo.valueBits,
-        quantizedKVStart: TurboKVPrecision.compressionStart,
-        mseEightBitKeys: turbo.keyBits == UInt8.bitWidth)
-      for case let layer as TurboQuantKVCache in row.target { layer.compressRawCache() }
+      turbo.pack(&row.target)
     }
     ready.forEach(packCommitted)
     for _ in 0..<sizes.width {

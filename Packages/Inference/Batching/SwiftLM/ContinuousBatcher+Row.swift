@@ -86,19 +86,8 @@ extension ContinuousBatcher {
         (context.model as? Qwen4MoEModel)?.expertStreaming
         ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
       self.output = output
-      self.handler = TextToolTokenLoopHandler(
-        tokenizer: context.tokenizer,
-        stopStrings: context.configuration.effectiveStopStrings,
-        format: context.configuration.toolCallFormat ?? .json,
-        textProgress: parameters.textProgress)
-      var stop = Set(
-        stopTokenIDs(
-          eosTokenIDs: context.configuration.eosTokenIds,
-          tokenizerEOS: context.tokenizer.eosTokenId,
-          extraEOSTokens: context.configuration.extraEOSTokens,
-          tokenID: context.tokenizer.convertTokenToId))
-      if let unknown = context.tokenizer.unknownTokenId { stop.insert(unknown) }
-      self.stopIDs = stop
+      self.handler = context.textHandler(progress: parameters.textProgress)
+      self.stopIDs = context.generationStopIDs
     }
 
     func nextInput(stepSize: Int) -> [Int] {

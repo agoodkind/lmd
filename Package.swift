@@ -146,7 +146,7 @@ let package = Package(
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
       ],
-      path: "Packages/LMDServing",
+      path: "Products/Patched/SwiftLM/Sources/LMDServing",
       swiftSettings: strictConcurrency
     ),
     .target(
