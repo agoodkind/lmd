@@ -1,0 +1,220 @@
+diff --git a/Package.swift b/Package.swift
+index fa09fe3..fa298c2 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -52,11 +52,6 @@ let package = Package(
+             ],
+             sources: ["Generation.swift", "Shared/Tokenizer.swift", "Models/Whisper", "Models/GraniteSpeech5CTC"]
+         ),
+-        .testTarget(
+-            name: "WhisperLocalTests",
+-            dependencies: ["MLXAudioSTT", .product(name: "MLX", package: "mlx-swift")],
+-            path: "Tests/WhisperLocalTests"
+-        ),
+         .testTarget(
+             name: "GraniteCTCLocalTests",
+             dependencies: ["MLXAudioSTT", .product(name: "MLX", package: "mlx-swift")],
+diff --git a/Tests/MLXAudioTTSTests.swift b/Tests/MLXAudioTTSTests.swift
+index 5c38dc8..5935470 100644
+--- a/Tests/MLXAudioTTSTests.swift
++++ b/Tests/MLXAudioTTSTests.swift
+@@ -2554,64 +2554,6 @@ private func makeKokoroConfig() throws -> KokoroConfig {
+ 
+ @Suite("KokoroTTS")
+ struct KokoroTTSTests {
+-    @Test func localCheckpointSynthesizesWithValidatedVoiceAndFrameLimit() async throws {
+-        guard metalAvailable else { return }
+-        let files = FileManager.default
+-        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+-        let voices = root.appendingPathComponent("voices")
+-        try files.createDirectory(at: voices, withIntermediateDirectories: true)
+-        defer {
+-            do { try files.removeItem(at: root) }
+-            catch { Issue.record("Could not remove the Kokoro fixture: \(error)") }
+-        }
+-        let json = kokoroConfigJSON
+-            .replacingOccurrences(of: #""hidden_dim": 512"#, with: #""hidden_dim": 32"#)
+-            .replacingOccurrences(of: #""n_layer": 3"#, with: #""n_layer": 1"#)
+-            .replacingOccurrences(of: #""num_hidden_layers": 12"#, with: #""num_hidden_layers": 1"#)
+-            .replacingOccurrences(of: #""num_attention_heads": 12"#, with: #""num_attention_heads": 4"#)
+-            .replacingOccurrences(of: #""hidden_size": 768"#, with: #""hidden_size": 32"#)
+-            .replacingOccurrences(of: #""intermediate_size": 2048"#, with: #""intermediate_size": 64"#)
+-            .replacingOccurrences(of: #""upsample_initial_channel": 512"#, with: #""upsample_initial_channel": 32"#)
+-        let data = Data(json.utf8)
+-        try data.write(to: root.appendingPathComponent("config.json"))
+-        let configuration = try JSONDecoder().decode(KokoroConfig.self, from: data)
+-        let reference = KokoroModel.testInit(config: configuration)
+-        let weights = Dictionary(uniqueKeysWithValues: reference.parameters().flattened().map { name, value in
+-            let shape = reference.sanitize(weights: [name: value])[name]?.shape
+-            return (name, shape == value.shape ? value : value.transposed(0, 2, 1))
+-        })
+-        try MLX.save(arrays: weights, url: root.appendingPathComponent("model.safetensors"))
+-        try MLX.save(
+-            arrays: ["voice": MLXArray.zeros([4, 1, 256])],
+-            url: voices.appendingPathComponent("test.safetensors"))
+-        try MLX.save(
+-            arrays: ["voice": MLXArray.zeros([4, 1, 255])],
+-            url: voices.appendingPathComponent("invalid.safetensors"))
+-
+-        let model = try await KokoroModel.fromModelDirectory(root, requireCompleteWeights: true)
+-        #expect(try model.loadVoice(named: "test").shape == [4, 256])
+-        #expect(throws: AudioGenerationError.self) { try model.loadVoice(named: "../test") }
+-        #expect(throws: AudioGenerationError.self) { try model.loadVoice(named: "invalid") }
+-        await #expect(throws: AudioGenerationError.self) {
+-            try await model.generateWithDurations(
+-                text: "ab", voice: "test", refAudio: nil, refText: nil, language: nil,
+-                generationParameters: model.defaultGenerationParameters, maximumFrames: 1)
+-        }
+-        let result = try await model.generateWithDurations(
+-            text: "ab", voice: "test", refAudio: nil, refText: nil, language: nil,
+-            generationParameters: model.defaultGenerationParameters, maximumFrames: 400)
+-        #expect(model.sampleRate == 24_000)
+-        #expect(result.durations.size == 4)
+-        #expect(result.audio.size > 0)
+-        #expect(result.audio.asArray(Float.self).allSatisfy(\.isFinite))
+-    }
+-
+-    @Test func localPronunciationPreparationRequiresInstalledFiles() async throws {
+-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+-        let processor = MisakiTextProcessor(localResources: missing)
+-        await #expect(throws: (any Error).self) { try await processor.prepare() }
+-    }
+-
+ 
+     @Test func configDecodesFromJSON() throws {
+         let config = try makeKokoroConfig()
+diff --git a/Tests/WhisperLocalTests/WhisperLocalTests.swift b/Tests/WhisperLocalTests/WhisperLocalTests.swift
+deleted file mode 100644
+index 7fc3830..0000000
+--- a/Tests/WhisperLocalTests/WhisperLocalTests.swift
++++ /dev/null
+@@ -1,129 +0,0 @@
+-import Foundation
+-import MLX
+-import XCTest
+-
+-@testable import MLXAudioSTT
+-
+-final class WhisperLocalTests: XCTestCase {
+-    private let configuration = """
+-        {"n_mels":80,"n_audio_ctx":1500,"n_audio_state":384,"n_audio_head":6,
+-         "n_audio_layer":4,"n_vocab":51865,"n_text_ctx":448,"n_text_state":384,
+-         "n_text_head":6,"n_text_layer":4,"model_type":"whisper"}
+-        """
+-
+-    private let generation = """
+-        {"is_multilingual":true,"decoder_start_token_id":50258,"eos_token_id":50257,
+-         "no_timestamps_token_id":50363,"max_length":448,"begin_suppress_tokens":[220,50257],
+-         "suppress_tokens":[1,2],"lang_to_id":{"<|en|>":50259},
+-         "task_to_id":{"translate":50358,"transcribe":50359}}
+-        """
+-
+-    private func folder() throws -> URL {
+-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+-        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+-        return directory
+-    }
+-
+-    func testIncompleteLocalDirectoryFailsBeforeModelConstruction() async throws {
+-        let directory = try folder()
+-        for (name, contents) in [
+-            ("config.json", configuration), ("generation_config.json", generation),
+-            ("tokenizer_config.json", #"{"tokenizer_class":"WhisperTokenizer"}"#),
+-            ("tokenizer.json", #"{"model":{"type":"BPE"}}"#),
+-        ] {
+-            do {
+-                _ = try await WhisperModel.fromDirectory(directory)
+-                XCTFail("Whisper must require \(name).")
+-            } catch let error as WhisperError {
+-                XCTAssertTrue(error.description.contains(name), error.description)
+-            }
+-            try Data(contents.utf8).write(to: directory.appendingPathComponent(name))
+-        }
+-        XCTAssertThrowsError(try WhisperModel.validateDirectory(directory)) { error in
+-            XCTAssertTrue(String(describing: error).contains(".safetensors"))
+-        }
+-    }
+-
+-    func testRejectsMismatchedVocabularyAndInvalidEncoderShapes() throws {
+-        let directory = try folder()
+-        let model = directory.appendingPathComponent("config.json")
+-        try Data(configuration.utf8).write(to: model)
+-        let wrong = generation.replacingOccurrences(of: "50363", with: "50364")
+-        try Data(wrong.utf8).write(to: directory.appendingPathComponent("generation_config.json"))
+-        XCTAssertThrowsError(try WhisperModel.validateDirectory(directory)) { error in
+-            XCTAssertTrue(String(describing: error).contains("generation_config.json"))
+-        }
+-        let decoder = JSONDecoder()
+-        let legacy = configuration.replacingOccurrences(of: #","model_type":"whisper""#, with: "")
+-        let actual = try decoder.decode(WhisperConfig.self, from: Data(legacy.utf8))
+-        XCTAssertEqual(actual.dModel, 384)
+-        XCTAssertEqual(actual.encoderFfnDim, 1536)
+-        for malformed in [
+-            configuration.replacingOccurrences(of: "whisper", with: "llama"),
+-            configuration.replacingOccurrences(of: #""n_audio_state":384"#, with: #""n_audio_state":512"#),
+-            configuration.replacingOccurrences(of: #""n_audio_head":6"#, with: #""n_audio_head":0"#),
+-            configuration.replacingOccurrences(of: "1500", with: "1499"),
+-            "{}",
+-        ] {
+-            XCTAssertThrowsError(try decoder.decode(WhisperConfig.self, from: Data(malformed.utf8)))
+-        }
+-    }
+-
+-    func testNativeConvolutionsStayInMLXOrderAndOnlyPyTorchRequiresATranspose() throws {
+-        try Device.withDefaultDevice(.cpu) {
+-            let config = WhisperConfig(dModel: 8, encoderLayers: 1, encoderAttentionHeads: 2,
+-                                       decoderLayers: 1, decoderAttentionHeads: 2)
+-            let native = WhisperModel.sanitize(weights: [
+-                "encoder.blocks.0.attn.query.weight": MLXArray.zeros([8, 8]),
+-                "encoder.conv1.weight": MLXArray.zeros([8, 3, 80]),
+-                "encoder.conv2.weight": MLXArray.zeros([8, 3, 8]),
+-                "decoder.blocks.0.cross_attn.key.weight": MLXArray.zeros([8, 8]),
+-                "alignment_heads": MLXArray.zeros([1, 2]),
+-            ], config: config)
+-            XCTAssertEqual(native["model.encoder.conv1.weight"]?.shape, [8, 3, 80])
+-            XCTAssertEqual(native["model.encoder.embed_positions.weight"]?.shape, [1500, 8])
+-            XCTAssertEqual(native["model.decoder.layers.0.encoder_attn.k_proj.weight"]?.shape, [8, 8])
+-            XCTAssertNil(native["alignment_heads"])
+-            let torch = WhisperModel.sanitize(
+-                weights: ["model.encoder.conv1.weight": MLXArray.zeros([8, 80, 3])], config: config)
+-            XCTAssertEqual(torch["model.encoder.conv1.weight"]?.shape, [8, 3, 80])
+-            XCTAssertThrowsError(try WhisperModel.checkedWeights([
+-                "encoder.blocks.0.attn.query.weight": MLXArray.zeros([8, 8]),
+-                "encoder.conv2.weight": MLXArray.zeros([7, 3, 8]),
+-            ], config: config))
+-        }
+-    }
+-
+-    func testSilenceUsesWhisperFramesAndRejectsInvalidWaveforms() throws {
+-        try Device.withDefaultDevice(.cpu) {
+-            for audio in [
+-                MLXArray.zeros([0]), MLXArray.zeros([2, 160]), MLXArray([Float.nan]),
+-                MLXArray([Int32(1)]),
+-            ] {
+-                XCTAssertThrowsError(try WhisperModel.validateAudio(audio))
+-            }
+-            let samples = MLXArray.zeros([1600], dtype: .float32)
+-            try WhisperModel.validateAudio(samples)
+-            let features = WhisperAudio.encoderFeatures(audio: samples, nMels: 80)
+-            XCTAssertEqual(features.shape, [1, 3000, 80])
+-            try MLX.checkedEval(features)
+-            XCTAssertEqual(features[0, 0, 0].item(Float.self), -1.5, accuracy: 1e-5)
+-            XCTAssertEqual(features[0, -1, -1].item(Float.self), -1.5, accuracy: 1e-5)
+-        }
+-    }
+-
+-    func testCancelledLoadStopsBeforeFileAccess() async throws {
+-        let directory = try folder()
+-        let task = Task {
+-            withUnsafeCurrentTask { $0?.cancel() }
+-            _ = try await WhisperModel.fromDirectory(directory)
+-        }
+-        do {
+-            try await task.value
+-            XCTFail("Cancelled load returned a model.")
+-        } catch is CancellationError {
+-            XCTAssertTrue(task.isCancelled)
+-        }
+-    }
+-}

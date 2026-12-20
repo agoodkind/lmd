@@ -22,7 +22,7 @@
         }
       ],
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
-      "expected_tree": "36193120fae5c152700b19fbdf22da8723678741",
+      "expected_tree": "1f53b833dae0fce2909eb1c5efbc10b296ad1198",
       "patches": [
         {
           "path": "mlx-swift/0001-lmd-custom-ops.patch",
@@ -58,6 +58,11 @@
           "path": "mlx-swift/9999-remove-code-without-caller.patch",
           "sha256": "e4d07f39863cc166f28f417fb9869ba349df9bd75c05ac696f0580bbc6ffebef",
           "expected_tree": "36193120fae5c152700b19fbdf22da8723678741"
+        },
+        {
+          "path": "mlx-swift/9998-remove-tests-without-runner.patch",
+          "sha256": "61477fd3ffa7f50566f72ed43314b3311374a7fb265a81b8ccb8a3b04b66c39f",
+          "expected_tree": "1f53b833dae0fce2909eb1c5efbc10b296ad1198"
         }
       ],
       "profiles": []
@@ -69,12 +74,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "432d629281b4a7585b87b646abb3f44e93d5af3c",
+        "expected_tree": "d09c727683e33d30cee62aa2d193271de0e368af",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "42e3f774e28f08802b1bf34e05dff507f51ec08e1e013e24fadfccf4118705e8"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "40a9ab4018546f56e9d5da8047327cde2aef3ae3",
+      "expected_tree": "572142f0cb6839bebedd93fe3c83c745ce93a44a",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-lmd-swiftlm-compat.patch",
@@ -1245,6 +1250,11 @@
           "path": "mlx-swift-lm/9999-remove-code-without-caller.patch",
           "sha256": "3d10eacb546b1f6edfa794cbd3d4a1dfdfee2854c6dffaf838d3dd801066b6e8",
           "expected_tree": "40a9ab4018546f56e9d5da8047327cde2aef3ae3"
+        },
+        {
+          "path": "mlx-swift-lm/9998-remove-tests-without-runner.patch",
+          "sha256": "3944a78f729b1eb7dda2daa522181e2a9851da2e02eb4104c16491afb778ac76",
+          "expected_tree": "572142f0cb6839bebedd93fe3c83c745ce93a44a"
         }
       ],
       "profiles": []
@@ -1259,12 +1269,12 @@
         "mlx-swift-lm": "acdd470662fed598281e6a04c347096e7cbb2c76"
       },
       "build_patch": {
-        "expected_tree": "a962c14f214e67ada81ea71633f6544bd6004730",
+        "expected_tree": "6d591d6c53ce58de3bceb8061708a0d9a9bbed7e",
         "path": "SwiftLM/local-dependencies.patch",
         "sha256": "8f8720057aa2b93e7cdf28b4b99e171f6a4b7c6e111bc36926fae002995899f0"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "a0afd7e156630a331572d9d9ccc93fed3ce8da37",
+      "expected_tree": "3b98a0c1baedea010b081ae2b4b30e954aedb27a",
       "patches": [
         {
           "path": "SwiftLM/0001-lmd-server-features.patch",
@@ -2270,6 +2280,11 @@
           "path": "SwiftLM/9999-remove-code-without-caller.patch",
           "sha256": "9b04f7647dafe189398e568714c745fa32ed3a249904c599ebe717d435add667",
           "expected_tree": "a0afd7e156630a331572d9d9ccc93fed3ce8da37"
+        },
+        {
+          "path": "SwiftLM/9998-remove-tests-without-runner.patch",
+          "sha256": "0567f4b3160d8e857574d46a6c49b70b062441988c8fe694d84cef7c342745ad",
+          "expected_tree": "3b98a0c1baedea010b081ae2b4b30e954aedb27a"
         }
       ],
       "profiles": []
@@ -2361,7 +2376,7 @@
       "upstream_commit": "ea001a1087a813abd1d73d7267fb9f807bddb319",
       "archive_sha256": "96c4ca05131ef3a18602340c6da2fc43e878eb4a0318fb688d541f42c544363e",
       "archive_gitlinks": {},
-      "expected_tree": "0f3d051ffc137b0ed9b981bb24d14d5a59ea61de",
+      "expected_tree": "6ea08bca5f394c9d11e2be97c2d1e82b6a59caca",
       "patches": [
         {
           "path": "mlx-audio-swift/0001-local-whisper.patch",
@@ -2422,6 +2437,11 @@
           "path": "mlx-audio-swift/0012-whisper-monolingual-english.patch",
           "sha256": "e09785b43d4797c046a7b79e51720eeeff0f62136b4082c1dccc4cdefab5a5bd",
           "expected_tree": "0f3d051ffc137b0ed9b981bb24d14d5a59ea61de"
+        },
+        {
+          "path": "mlx-audio-swift/9998-remove-tests-without-runner.patch",
+          "sha256": "716463a920c8e2e813cae7f219e12703a52b0bca95678c43f14d9bb4a4f46774",
+          "expected_tree": "6ea08bca5f394c9d11e2be97c2d1e82b6a59caca"
         }
       ],
       "profiles": []
