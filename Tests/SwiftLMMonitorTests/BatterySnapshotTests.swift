@@ -56,6 +56,25 @@ final class BatterySnapshotTests: XCTestCase {
     expect(snap.percent) == 0
   }
 
+  func testSignedWattsUsesInstantaneousCurrentAndPackVoltage() {
+    let properties: NSDictionary = [
+      "InstantAmperage": 1_500, "Voltage": 12_500, "Amperage": 0, "CellVoltage": 4_200,
+    ]
+    expect(Battery.signedWatts(from: properties)) == 18.75
+  }
+
+  func testSignedWattsPreservesNegativeCurrentInUnsignedStorage() {
+    let current = UInt64(bitPattern: -500)
+    let properties: NSDictionary = ["InstantAmperage": current, "Voltage": 12_000]
+    expect(Battery.signedWatts(from: properties)) == -6
+  }
+
+  func testSignedWattsDistinguishesIdleFromMissingReadings() {
+    expect(Battery.signedWatts(from: ["InstantAmperage": 0, "Voltage": 12_000])) == 0
+    expect(Battery.signedWatts(from: ["Voltage": 12_000])) == nil
+    expect(Battery.signedWatts(from: ["InstantAmperage": 500])) == nil
+  }
+
   func testActiveEnergyMode() {
     expect(Battery.isHighPowerMode(["LowPowerMode": 2, "HighPowerMode": 0])) == true
     expect(Battery.isHighPowerMode(["LowPowerMode": 1])) == false

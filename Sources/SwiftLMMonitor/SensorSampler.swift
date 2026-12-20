@@ -107,34 +107,6 @@ public final class SensorSampler: @unchecked Sendable {
     }
   }
 
-  // MARK: - Signed battery reader (ioreg-backed)
-
-  private func readBatteryWattsSigned() -> Double? {
-    let text = runCommandCaptureOut("/usr/sbin/ioreg", args: ["-rn", "AppleSmartBattery"])
-    if text.isEmpty { return nil }
-    var mA: Int64?
-    var mV: Int64?
-    for raw in text.split(separator: "\n") {
-      let line = String(raw)
-      if line.contains("\"InstantAmperage\""),
-        let r = line.range(of: #"=\s*(\d+)"#, options: .regularExpression)
-      {
-        let s = String(line[r]).replacingOccurrences(of: "=", with: "").trimmingCharacters(
-          in: .whitespaces)
-        if let n = UInt64(s) { mA = Int64(bitPattern: n) }
-      }
-      if line.contains("\"Voltage\""), !line.contains("Pack"), !line.contains("Cell"),
-        let r = line.range(of: #"=\s*(\d+)"#, options: .regularExpression)
-      {
-        let s = String(line[r]).replacingOccurrences(of: "=", with: "").trimmingCharacters(
-          in: .whitespaces)
-        mV = Int64(s)
-      }
-    }
-    guard let a = mA, let v = mV else { return nil }
-    return (Double(a) * Double(v)) / 1_000_000
-  }
-
   // MARK: - One sample pass
 
   private func sampleOnce() {
@@ -145,6 +117,7 @@ public final class SensorSampler: @unchecked Sendable {
     let swapFiles = SwapFiles.count()
     let load = LoadAverage.oneMinute()
     let battery = Battery.read()
+    let batteryWatts = Battery.signedWatts() ?? 0
     let mac = MacmonClient(port: config.macmonPort).fetch()
 
     let sample: [String: Any] = [
@@ -166,7 +139,7 @@ public final class SensorSampler: @unchecked Sendable {
       "load1": load,
       "batt_pct": battery.percent,
       "ac_state": battery.acState,
-      "batt_watts_signed": readBatteryWattsSigned() ?? 0,
+      "batt_watts_signed": batteryWatts,
       "power_source": battery.source,
       "cpu_temp_c": mac.cpuTempC,
       "gpu_temp_c": mac.gpuTempC,
@@ -182,7 +155,7 @@ public final class SensorSampler: @unchecked Sendable {
     writeSample(sample)
 
     log.debug(
-      "monitor.sampled cpu_c=\(mac.cpuTempC, privacy: .public) gpu_c=\(mac.gpuTempC, privacy: .public) batt_w=\(self.readBatteryWattsSigned() ?? 0, privacy: .public)"
+      "monitor.sampled cpu_c=\(mac.cpuTempC, privacy: .public) gpu_c=\(mac.gpuTempC, privacy: .public) batt_w=\(batteryWatts, privacy: .public)"
     )
   }
 
@@ -204,25 +177,6 @@ public final class SensorSampler: @unchecked Sendable {
       fh.write(Data(toWrite.utf8))
       try? fh.close()
     }
-  }
-
-  // MARK: - Shell helper
-
-  private func runCommandCaptureOut(_ path: String, args: [String]) -> String {
-    let p = Process()
-    p.launchPath = path
-    p.arguments = args
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = FileHandle(forWritingAtPath: "/dev/null")
-    do {
-      try p.run()
-    } catch {
-      return ""
-    }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    return String(data: data, encoding: .utf8) ?? ""
   }
 }
 

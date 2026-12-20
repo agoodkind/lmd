@@ -25,6 +25,7 @@ LMD_MAINTENANCE_SWIFTPM_ARGS := \
 
 SWIFT_MK_MODULES := swift-build.mk swift-release.mk
 SWIFT_MK_OWN_RUN := 1
+SWIFT_MK_FRESH_VARIANT := $(CONFIG)
 
 # swift-mk runs SWIFT_GENERATE_CMD before building or testing to prepare
 # patched dependency packages under Products/Patched/SwiftLM. Invoke Make
@@ -92,9 +93,6 @@ SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
 SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 SWIFT_MK_FRESH_CONFIG_KEY += RELEASE_TAG=$(RELEASE_TAG)
 
-# Check the selected configuration even when no source files have changed.
-.PHONY: lmd-build-inputs
-$(SWIFT_MK_FRESH_RECORD): lmd-build-inputs
 ifeq ($(origin SWIFT_BUILD_CMD),file)
 SWIFT_MK_FRESH_PRODUCTS += $(addprefix Products/Build/$(CONFIG)/,lmd lmd-serve lmd-model-host swiftlm/SwiftLM)
 endif
