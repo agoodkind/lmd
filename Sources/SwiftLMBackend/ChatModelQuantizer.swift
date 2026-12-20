@@ -136,7 +136,7 @@ public struct ChatModelQuantizer: Sendable {
       from: source.directory, to: staging, options: options)
     try Task.checkCancellation()
     let context = try await LLMModelFactory.shared.load(
-      from: staging, using: VideoTokenizerLoader())
+      from: staging, using: KimiK2TokenizerLoader(VideoTokenizerLoader(), log: log))
     let parameters = context.model.parameters().flattened()
     guard parameters.contains(where: { $0.0.hasSuffix(".scales") }) else {
       throw Invalid("MLX did not quantize any layers. Choose a compatible group size.")

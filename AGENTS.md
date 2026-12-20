@@ -49,11 +49,11 @@ The broker starts one model host per loaded model. Clients use the control servi
 
 Embedding and video hosts run their models directly. The chat host starts SwiftLM and sends OpenAI requests over loopback HTTP. SwiftLM implements the response stream in its executable. Its library does not expose that server.
 
-LMD implements model registration, scoring and prompt snapshot storage. Some LMD code needs direct access to the server's request types, live cache state or draft models. Compile those [extensions](Packages/SwiftLM/Sources/) in the corresponding SwiftLM targets. Keep upstream edits limited to the integration points and required compatibility fixes. The server still owns HTTP request handling and decides when to restore or save model state.
+LMD registers Flint and Kimi K2 through the public model registry. LMD also implements scoring and prompt snapshot storage. Some LMD code needs direct access to the server's request types, live cache state or draft models. Compile those [extensions](Packages/SwiftLM/Sources/) in the corresponding SwiftLM targets. Keep upstream edits limited to the integration points and required compatibility fixes. The server still owns HTTP request handling and decides when to restore or save model state.
 
 ### 3.2 Build SwiftLM
 
-Run `make prepare-sources` to reconstruct the dependencies from the pinned archives. The preparation tool checks each patch against its checksum and verifies the resulting Git tree. The local dependency patch links the LMD sources into the prepared package. Edit the original sources in LMD. The next preparation replaces the generated files.
+Run `make prepare-sources` to reconstruct the dependencies from the pinned archives. The preparation tool checks each patch against its checksum and verifies the resulting Git tree. The local dependency patch links the LMD sources into the prepared package. It excludes the upstream benchmark and audio profiling examples that require different model APIs. Edit the original sources in LMD. The next preparation replaces the generated files.
 
 Run `make build` to build and stage the SwiftLM executable and its Metal library. The build checks the dependency versions and hashes the linked LMD sources before it reuses a binary. Keep the model host and SwiftLM on the same MLX revisions.
 

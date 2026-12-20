@@ -1,0 +1,2456 @@
+diff --git a/Libraries/MLXLMCommon/ActiveAttentionCache.swift b/Libraries/MLXLMCommon/ActiveAttentionCache.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed522e07bf306fafc9eae1c13ada7bd0412d2f50
+--- /dev/null
++++ b/Libraries/MLXLMCommon/ActiveAttentionCache.swift
+@@ -0,0 +1,316 @@
++//
++//  ActiveAttentionCache.swift
++//  MLXLMCommon
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Foundation
++import MLX
++
++/// A single request owns the immutable SSD tiles and a mutable in-memory suffix per layer.
++public final class ActiveAttentionCache: BaseKVCache, KVCacheAttentionProtocol {
++    public static let tileSize = ActiveAttentionStore.tileTokens
++    public static let queryBlockSize = 64
++    public let store: ActiveAttentionStore
++    package let layer: Int
++    private let storageLayer: Int
++    var protectedTail = 0
++
++    private typealias Tile = (keys: MLXArray, values: MLXArray)
++    private var tail: Tile?
++    private var spilled = 0
++    private var geometry: (Int, Int, DType)?
++
++    private final class Binding {
++        weak var model: (any LanguageModel)?
++        let count: Int
++        let base: Int
++
++        init(model: any LanguageModel, count: Int, base: Int) {
++            self.base = base
++            self.model = model
++            self.count = count
++        }
++    }
++
++    private let binding: Binding
++
++    private init(store: ActiveAttentionStore, layer: Int, binding: Binding) {
++        self.store = store
++        self.layer = layer
++        self.storageLayer = binding.base + layer
++        self.binding = binding
++        super.init()
++    }
++
++    package static func layers(
++        for model: any LanguageModel & KVCacheDimensionProvider, store: ActiveAttentionStore
++    ) -> [KVCache] {
++        let binding = Binding(model: model, count: model.kvHeads.count,
++                              base: store.allocateLayers(model.kvHeads.count))
++        return (0..<binding.count).map { ActiveAttentionCache(store: store, layer: $0, binding: binding) }
++    }
++
++    static func contains(_ cache: [KVCache]) -> Bool {
++        cache.contains { entry in
++            if let pair = entry as? CacheList { return contains(pair.children) }
++            return entry is ActiveAttentionCache
++        }
++    }
++
++    package static func validate(
++        _ cache: [KVCache], storeID: ObjectIdentifier?, model: (any LanguageModel)? = nil,
++        position: Int? = nil
++    ) throws {
++        guard let storeID else {
++            if contains(cache) {
++                throw KVCacheError(message: "Supply the active SSD store for every cache layer.")
++            }
++            return
++        }
++        guard let first = cache.first as? ActiveAttentionCache,
++            ObjectIdentifier(first.store) == storeID, let owner = first.binding.model,
++            model == nil || owner === model, first.binding.count == cache.count,
++            position == nil || first.offset == position,
++            cache.enumerated().allSatisfy({ index, entry in
++                guard let live = entry as? ActiveAttentionCache else { return false }
++                return live.binding === first.binding && live.store === first.store
++                    && live.layer == index && live.offset == first.offset
++                    && live.offset == live.spilled * tileSize + live.residentTokens
++            })
++        else { throw KVCacheError(message: "Use all active SSD layers in order from this request and model.") }
++        try first.store.checkOpen()
++    }
++
++    public override func innerState() -> [MLXArray] {
++        guard let tail else { return [] }
++        return [tail.keys, tail.values]
++    }
++
++    public var residentTokens: Int { tail?.keys.dim(2) ?? 0 }
++    public override var maxTrimCount: Int { residentTokens }
++    public override var isTrimmable: Bool { spilled == 0 }
++
++    public override func isTrimmable(after positions: Int) -> Bool {
++        positions >= 0 && spilled == 0 && positions <= Self.tileSize - residentTokens
++    }
++
++    @discardableResult
++    public override func trim(_ n: Int) -> Int {
++        guard let tail, n > 0, n <= residentTokens else { return 0 }
++        let remaining = residentTokens - n
++        self.tail = remaining == 0 ? nil : (
++            tail.keys[.ellipsis, ..<remaining, 0...], tail.values[.ellipsis, ..<remaining, 0...])
++        offset -= n
++        return n
++    }
++
++    public override func copy() -> any KVCache {
++        store.recordFailure(KVCacheError(message: "Active SSD caches cannot fork request storage."))
++        return ActiveAttentionCache(store: store, layer: layer, binding: binding)
++    }
++
++    public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        store.recordFailure(KVCacheError(message: "Use attentionWithCacheUpdate for active SSD storage."))
++        return (keys, values)
++    }
++
++    public func updateAndAttend(
++        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
++        mask: MLXFast.ScaledDotProductAttentionMaskMode
++    ) -> MLXArray {
++        do {
++            return try attend(queries: queries, keys: keys, values: values, scale: scale, mask: mask)
++        } catch {
++            // The model forward cannot throw. The iterator checks the store before it emits a token.
++            store.recordFailure(error)
++            return MLXArray.zeros(like: queries)
++        }
++    }
++
++    private func attend(
++        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
++        mask: MLXFast.ScaledDotProductAttentionMaskMode
++    ) throws -> MLXArray {
++        try store.checkOpen()
++        guard keys.ndim == 4, queries.ndim == 4, keys.dim(0) == 1, queries.dim(0) == 1,
++            keys.shape == values.shape, keys.dim(2) == queries.dim(2), keys.dim(3) == queries.dim(3),
++            keys.shape.allSatisfy({ $0 > 0 }), queries.dim(1) > 0,
++            queries.dim(1).isMultiple(of: keys.dim(1)),
++            queries.dim(1) <= Int(Int32.max) / Self.queryBlockSize / Self.tileSize,
++            [queries.dtype, keys.dtype, values.dtype].allSatisfy({ [.float16, .bfloat16, .float32].contains($0) }),
++            scale.isFinite,
++            offset <= Int(Int32.max) - keys.dim(2), offset == spilled * Self.tileSize + residentTokens
++        else { throw KVCacheError(message: "Invalid active SSD attention geometry, precision or offset.") }
++        // MLX promotes mixed F16, BF16 and F32 projections to F32 before attention.
++        let dtype: DType = keys.dtype == queries.dtype && values.dtype == queries.dtype ? queries.dtype : .float32
++        let keys = keys.asType(dtype)
++        let values = values.asType(dtype)
++        let layout = (keys.dim(1), keys.dim(3), dtype)
++        if let geometry, geometry != layout {
++            throw KVCacheError(message: "The active attention layer changed its head dimensions or precision.")
++        }
++        _ = try ActiveAttentionStore.tileBytes(kvHeads: layout.0, headDim: layout.1, dtype: layout.2)
++        geometry = layout
++        let length = queries.dim(2)
++        let total = offset + length
++        let visibility = try Visibility(mask, heads: queries.dim(1), length: length, total: total)
++        var blocks = stride(from: 0, to: length, by: Self.queryBlockSize).map { start in
++            QueryBlock(
++                queries: queries, range: start..<min(start + Self.queryBlockSize, length),
++                kvHeads: keys.dim(1))
++        }
++        func reduce(_ tile: Tile, at start: Int) throws {
++            try Task.checkCancellation()
++            guard tile.keys.shape == tile.values.shape, tile.keys.ndim == 4,
++                tile.keys.dim(0) == 1, tile.keys.dim(1) == layout.0, tile.keys.dim(3) == layout.1,
++                tile.keys.dtype == layout.2, tile.values.dtype == layout.2,
++                tile.keys.dim(2) == min(Self.tileSize, total - start)
++            else { throw KVCacheError(message: "The active SSD tile does not match the current layer.") }
++            let k = tile.keys.asType(.float32).transposed(0, 1, 3, 2)
++            let v = tile.values.asType(.float32)
++            for index in blocks.indices {
++                try Task.checkCancellation()
++                try blocks[index].accumulate(
++                    keys: k, values: v, start: start, offset: offset, scale: scale, visibility: visibility)
++            }
++        }
++
++        // Finish every query block before loading another tile. A lazy reduction would retain
++        // all previous reads until the final output evaluation.
++        for index in 0..<spilled {
++            try Task.checkCancellation()
++            try autoreleasepool {
++                let tile = try store.read(layer: storageLayer, tile: index)
++                try reduce(tile, at: index * Self.tileSize)
++            }
++        }
++
++        // The verifier may reject any proposal in the current round. Keep that suffix
++        // mutable even when the anchor ends in the middle of an immutable disk tile.
++        let joinedK = tail.map { concatenated([$0.keys, keys], axis: 2) } ?? keys
++        let joinedV = tail.map { concatenated([$0.values, values], axis: 2) } ?? values
++        let count = joinedK.dim(2)
++        let base = spilled * Self.tileSize
++        var firstResident = 0
++        for start in stride(from: 0, to: count, by: Self.tileSize) {
++            let end = min(count, start + Self.tileSize)
++            let tile: Tile = (joinedK[.ellipsis, start..<end, 0...], joinedV[.ellipsis, start..<end, 0...])
++            try reduce(tile, at: base + start)
++            if end - start == Self.tileSize, count - end > protectedTail {
++                try store.write(layer: storageLayer, tile: spilled, keys: tile.keys, values: tile.values)
++                spilled += 1
++                firstResident = end
++            }
++        }
++        let retained = (
++            materializedCacheState(joinedK[.ellipsis, firstResident..., 0...]),
++            materializedCacheState(joinedV[.ellipsis, firstResident..., 0...]))
++        if case .mask = visibility {
++            let valid = all(stacked(blocks.map { $0.hasSupport }))
++            try checkedEval(valid)
++            guard valid.item(Bool.self) else {
++                throw KVCacheError(message: "An active attention query must see at least one key.")
++            }
++        }
++        let result = concatenated(blocks.map { $0.output }, axis: 2).asType(dtype)
++        try checkedEval(result, retained.0, retained.1)
++        tail = retained
++        offset = total
++        return result
++    }
++}
++
++private enum Visibility {
++    case full
++    case causal
++    case mask(MLXArray)
++
++    init(_ mask: MLXFast.ScaledDotProductAttentionMaskMode, heads: Int, length: Int, total: Int) throws {
++        let supplied: MLXArray
++        switch mask {
++        case .none:
++            self = .full
++            return
++        case .causal:
++            self = .causal
++            return
++        case .array(let array): supplied = array
++        case .arrays(let arrays):
++            guard arrays.count == 1, let array = arrays.first else {
++                throw KVCacheError(message: "Use one active attention mask.")
++            }
++            supplied = array
++        }
++        let shape = [1, heads, length, total]
++        guard supplied.ndim <= 4, supplied.dtype == .bool || supplied.dtype.isFloatingPoint,
++            zip(supplied.shape.reversed(), shape.reversed()).allSatisfy({ $0 == 1 || $0 == $1 })
++        else { throw KVCacheError(message: "The active attention mask does not match the prompt.") }
++        self = .mask(supplied.reshaped(Array(repeating: 1, count: 4 - supplied.ndim) + supplied.shape))
++    }
++
++    func apply(_ scores: MLXArray, query: Range<Int>, keys: Range<Int>, offset: Int) -> MLXArray {
++        switch self {
++        case .full:
++            return scores
++        case .causal:
++            guard keys.upperBound > offset + query.lowerBound + 1 else { return scores }
++            let positions = MLXArray(query).expandedDimensions(axis: -1) + offset
++            return MLX.where(positions .>= MLXArray(keys), scores, -Float.infinity)
++        case .mask(let array):
++            let q = array.dim(2) == 1 ? (0..<1) : query
++            let k = array.dim(3) == 1 ? (0..<1) : keys
++            let slice = array[.ellipsis, q, k]
++            if array.dtype == .bool { return MLX.where(slice, scores, -Float.infinity) }
++            return scores + slice.asType(.float32)
++        }
++    }
++}
++
++/// Merge softmax statistics in FP32. Each query head uses its own maximum and denominator.
++private struct QueryBlock {
++    let range: Range<Int>
++    let queries: MLXArray
++    let heads: Int
++    private var peak: MLXArray
++    private var denominator: MLXArray
++    private var weighted: MLXArray
++
++    init(queries: MLXArray, range: Range<Int>, kvHeads: Int) {
++        self.range = range
++        heads = queries.dim(1)
++        self.queries = queries[.ellipsis, range, 0...].asType(.float32)
++            .reshaped(1, kvHeads, (queries.dim(1) / kvHeads) * range.count, queries.dim(3))
++        peak = MLXArray.full([1, heads, range.count, 1], values: MLXArray(-Float.infinity))
++        denominator = MLXArray.zeros([1, heads, range.count, 1])
++        weighted = MLXArray.zeros([1, heads, range.count, queries.dim(3)])
++    }
++
++    mutating func accumulate(
++        keys: MLXArray, values: MLXArray, start: Int, offset: Int, scale: Float,
++        visibility: Visibility
++    ) throws {
++        if case .causal = visibility, start >= offset + range.upperBound { return }
++        let count = values.dim(2)
++        let logits = matmul(queries, keys).reshaped(1, heads, range.count, count) * scale
++        let scores = visibility.apply(logits, query: range, keys: start..<(start + count), offset: offset)
++        let next = maximum(peak, scores.max(axis: -1, keepDims: true))
++        // A mask may hide every row in a tile. Avoid subtracting two negative infinities.
++        let origin = MLX.where(isFinite(next), next, Float.zero)
++        let correction = exp(peak - origin)
++        let weights = exp(scores - origin)
++        let grouped = weights.reshaped(1, queries.dim(1), queries.dim(2), count)
++        let contribution = matmul(grouped, values).reshaped(weighted.shape)
++        weighted = weighted * correction + contribution
++        denominator = denominator * correction + weights.sum(axis: -1, keepDims: true)
++        peak = next
++        try checkedEval(peak, denominator, weighted)
++    }
++
++    var hasSupport: MLXArray { all(denominator .> Float.zero) }
++
++    var output: MLXArray {
++        weighted / MLX.where(denominator .> Float.zero, denominator, Float(1))
++    }
++}
+diff --git a/Libraries/MLXLMCommon/ActiveAttentionStore.swift b/Libraries/MLXLMCommon/ActiveAttentionStore.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5440854544fbff2df431e424709eabde2a6bec3
+--- /dev/null
++++ b/Libraries/MLXLMCommon/ActiveAttentionStore.swift
+@@ -0,0 +1,304 @@
++//
++//  ActiveAttentionStore.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import Darwin
++import Foundation
++import MLX
++
++public enum ActiveAttentionStoreError: LocalizedError, Equatable, Sendable {
++    case quotaExceeded
++    case invalidGeometry
++    case invalidTile
++    case closed
++    case io(Int32)
++
++    public var errorDescription: String? {
++        switch self {
++        case .quotaExceeded: "Active attention storage exceeded the disk quota or available space."
++        case .invalidGeometry: "Active attention requires matching floating-point key and value tiles."
++        case .invalidTile: "Read a completed attention tile or append the next tile in its layer."
++        case .closed: "The request closed its active attention storage."
++        case .io(let code): "Active attention storage failed. \(String(cString: strerror(code)))"
++        }
++    }
++
++    fileprivate static func posix(_ code: Int32) -> Self {
++        code == ENOSPC || code == EDQUOT ? .quotaExceeded : .io(code)
++    }
++}
++
++public struct ActiveAttentionMetrics: Sendable, Equatable {
++    /// Byte counts include successful partial transfers. Tile counts include only complete pairs.
++    public fileprivate(set) var bytesRead: Int64 = 0
++    public fileprivate(set) var bytesWritten: Int64 = 0
++    public fileprivate(set) var readCount: Int64 = 0
++    public fileprivate(set) var writeCount: Int64 = 0
++    public fileprivate(set) var storedBytes: Int64 = 0
++    public fileprivate(set) var peakStoredBytes: Int64 = 0
++    /// The largest temporary host buffer. Callers own the returned MLX arrays separately.
++    public fileprivate(set) var peakStagingBytes: Int64 = 0
++    public fileprivate(set) var failed = false
++
++    public init() {}
++}
++
++/// Concurrent requests charge a shared disk quota before writing a complete tile.
++public final class ActiveAttentionQuota: @unchecked Sendable {
++    public let limit: Int64
++    private let lock = NSLock()
++    private var reserved: Int64 = 0
++
++    public init(limit: Int64) { self.limit = limit }
++
++    fileprivate func charge(_ amount: Int64) throws {
++        try lock.withLock {
++            guard amount <= limit - reserved else { throw ActiveAttentionStoreError.quotaExceeded }
++            reserved += amount
++        }
++    }
++
++    fileprivate func release(_ amount: Int64) {
++        lock.withLock { reserved -= amount }
++    }
++}
++
++/// One request owns an append-only file. The lock serializes transfers, shutdown and telemetry.
++/// The index retains one byte offset per completed tile and never retains an MLX array.
++public final class ActiveAttentionStore: @unchecked Sendable {
++    public static let tileTokens = 256
++    public let quotaBytes: Int64
++
++    private typealias Failure = ActiveAttentionStoreError
++
++    struct IO: Sendable {
++        var read: @Sendable (Int32, UnsafeMutableRawPointer, Int, Int64) -> Int = {
++            Darwin.pread($0, $1, $2, $3)
++        }
++        var write: @Sendable (Int32, UnsafeRawPointer, Int, Int64) -> Int = {
++            Darwin.pwrite($0, $1, $2, $3)
++        }
++    }
++
++    private final class Layer {
++        let shape: [Int]
++        let dtype: DType
++        let bytes: Int
++        var offsets = [Int64]()
++
++        init(_ keys: MLXArray, bytes: Int) {
++            shape = keys.shape
++            dtype = keys.dtype
++            self.bytes = bytes
++        }
++    }
++
++    private let lock = NSLock()
++    private let io: IO
++    private var descriptor: Int32
++    private var layers = [Int: Layer]()
++    private var failure: (any Error)?
++    private var counters = ActiveAttentionMetrics()
++    private var quota: ActiveAttentionQuota?
++    private var charged: Int64 = 0
++    private var layerBase = 0
++
++    func allocateLayers(_ count: Int) -> Int {
++        lock.withLock {
++            defer { layerBase += count }
++            return layerBase
++        }
++    }
++
++    public static func tileBytes(kvHeads: Int, headDim: Int, dtype: DType) throws -> Int64 {
++        guard kvHeads > 0, headDim > 0, [.float16, .bfloat16, .float32].contains(dtype) else {
++            throw Failure.invalidGeometry
++        }
++        let (rows, overflow) = Int64(kvHeads).multipliedReportingOverflow(by: Int64(tileTokens))
++        let (elements, tooWide) = rows.multipliedReportingOverflow(by: Int64(headDim))
++        guard !overflow, !tooWide, elements <= Int64(Int32.max) else { throw Failure.invalidGeometry }
++        return elements * Int64(dtype.size) * 2
++    }
++
++    public convenience init(directory: URL, quota: ActiveAttentionQuota) throws {
++        try self.init(directory: directory, quotaBytes: quota.limit)
++        self.quota = quota
++    }
++
++    public convenience init(directory: URL, quotaBytes: Int64) throws {
++        try self.init(directory: directory, quotaBytes: quotaBytes, io: IO())
++    }
++
++    init(directory: URL, quotaBytes: Int64, io: IO) throws {
++        try Task.checkCancellation()
++        guard quotaBytes > 0 else { throw Failure.quotaExceeded }
++        guard directory.isFileURL, !directory.path.utf8.contains(0) else { throw Failure.io(EINVAL) }
++        var path = Array(directory.appendingPathComponent("mlx-active-kv-XXXXXX").path.utf8CString)
++        let fd = mkostemp(&path, O_CLOEXEC)
++        guard fd >= 0 else { throw Failure.posix(errno) }
++        do {
++            while unlink(path) != 0 {
++                let code = errno
++                if code != EINTR { throw Failure.posix(code) }
++            }
++            guard fchmod(fd, 0o600) == 0, fcntl(fd, F_NOCACHE, 1) == 0 else {
++                throw Failure.posix(errno)
++            }
++        } catch {
++            _ = Darwin.close(fd)
++            throw error
++        }
++        self.quotaBytes = quotaBytes
++        self.descriptor = fd
++        self.io = io
++    }
++
++    deinit { close() }
++
++    public var failed: Bool { lock.withLock { failure != nil } }
++
++    public func metrics() -> ActiveAttentionMetrics { lock.withLock { counters } }
++
++    /// The caller checks this after a nonthrowing attention operation and before publishing output.
++    public func check() throws {
++        if let error = lock.withLock({ failure }) { throw error }
++        try Task.checkCancellation()
++    }
++
++    /// Check the descriptor before a forward, even if this step only needs resident rows.
++    public func checkOpen() throws {
++        try access { _ in }
++    }
++
++    private func shutdown(_ error: (any Error)? = nil) {
++        if failure == nil { failure = error }
++        if descriptor >= 0 {
++            if Darwin.close(descriptor) != 0, failure == nil { failure = Failure.posix(errno) }
++            descriptor = -1
++            layers.removeAll()
++            quota?.release(charged)
++            charged = 0
++            counters.storedBytes = 0
++        }
++        counters.failed = failure != nil
++    }
++
++    public func recordFailure(_ error: any Error) {
++        lock.withLock { shutdown(error) }
++    }
++
++    public func close() {
++        lock.withLock { shutdown() }
++    }
++
++    private func access<T>(_ body: (Int32) throws -> T) throws -> T {
++        try lock.withLock {
++            if let failure { throw failure }
++            guard descriptor >= 0 else { throw Failure.closed }
++            do {
++                try Task.checkCancellation()
++                return try body(descriptor)
++            } catch {
++                shutdown(error)
++                throw error
++            }
++        }
++    }
++
++    /// Bound each syscall and check cancellation between partial transfers.
++    private func transfer(
++        bytes: Int, offset: Int64, writing: Bool,
++        _ operation: (Int, Int, Int64) -> Int
++    ) throws {
++        var done = 0
++        while done < bytes {
++            try Task.checkCancellation()
++            let count = min(bytes - done, 4 * 1024 * 1024)
++            let result = operation(done, count, offset + Int64(done))
++            if result < 0 {
++                let code = errno
++                if code == EINTR { continue }
++                throw Failure.posix(code)
++            }
++            guard result > 0, result <= count else { throw Failure.io(EIO) }
++            done += result
++            if writing {
++                // The whole tile passed the quota check before either tensor was written.
++                counters.bytesWritten += Int64(result)
++                counters.storedBytes += Int64(result)
++                counters.peakStoredBytes = max(counters.peakStoredBytes, counters.storedBytes)
++            } else {
++                let (total, overflow) = counters.bytesRead.addingReportingOverflow(Int64(result))
++                guard !overflow else { throw Failure.io(EOVERFLOW) }
++                counters.bytesRead = total
++            }
++        }
++    }
++
++    private func store(_ tensor: MLXArray, bytes: Int, fd: Int32) throws {
++        try Task.checkCancellation()
++        try checkedEval(tensor)
++        counters.peakStagingBytes = max(counters.peakStagingBytes, Int64(bytes))
++        let data = tensor.asData(access: .copy).data
++        guard data.count == bytes else { throw Failure.invalidGeometry }
++        try data.withUnsafeBytes { source in
++            guard let base = source.baseAddress else { throw Failure.invalidGeometry }
++            try transfer(bytes: bytes, offset: counters.storedBytes, writing: true) { done, count, position in
++                io.write(fd, base.advanced(by: done), count, position)
++            }
++        }
++    }
++
++    public func write(layer: Int, tile: Int, keys: MLXArray, values: MLXArray) throws {
++        try access { fd in
++            guard layer >= 0, tile >= 0, tile == (layers[layer]?.offsets.count ?? 0) else {
++                throw Failure.invalidTile
++            }
++            guard keys.ndim == 4, keys.dim(0) == 1, keys.dim(2) == Self.tileTokens,
++                keys.shape == values.shape, keys.dtype == values.dtype
++            else { throw Failure.invalidGeometry }
++            let bytes = try Self.tileBytes(kvHeads: keys.dim(1), headDim: keys.dim(3), dtype: keys.dtype)
++            let entry = layers[layer] ?? Layer(keys, bytes: Int(bytes / 2))
++            guard entry.shape == keys.shape, entry.dtype == keys.dtype else { throw Failure.invalidGeometry }
++            let offset = counters.storedBytes
++            guard bytes <= quotaBytes - offset else { throw Failure.quotaExceeded }
++            try quota?.charge(bytes)
++            charged += bytes
++            try store(keys, bytes: entry.bytes, fd: fd)
++            try store(values, bytes: entry.bytes, fd: fd)
++            try Task.checkCancellation()
++            entry.offsets.append(offset)
++            layers[layer] = entry
++            counters.writeCount += 1
++        }
++    }
++
++    private func load(_ entry: Layer, offset: Int64, fd: Int32) throws -> MLXArray {
++        counters.peakStagingBytes = max(counters.peakStagingBytes, Int64(entry.bytes))
++        var data = Data(count: entry.bytes)
++        try data.withUnsafeMutableBytes { target in
++            guard let base = target.baseAddress else { throw Failure.invalidGeometry }
++            try transfer(bytes: entry.bytes, offset: offset, writing: false) { done, count, position in
++                io.read(fd, base.advanced(by: done), count, position)
++            }
++        }
++        return MLXArray(data, entry.shape, dtype: entry.dtype)
++    }
++
++    public func read(layer: Int, tile: Int) throws -> (keys: MLXArray, values: MLXArray) {
++        try access { fd in
++            guard let entry = layers[layer], entry.offsets.indices.contains(tile) else {
++                throw Failure.invalidTile
++            }
++            let offset = entry.offsets[tile]
++            let keys = try load(entry, offset: offset, fd: fd)
++            let values = try load(entry, offset: offset + Int64(entry.bytes), fd: fd)
++            try Task.checkCancellation()
++            counters.readCount += 1
++            return (keys, values)
++        }
++    }
++}
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index 83623729883baff5e747c90a90861079b80f5a9f..76e33f6f534573252a611de2d3107a7e632862af 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -480,50 +480,60 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+             )
+         }
+         let cache = KVCacheSimple()
+-        if !state.isEmpty {
+-            cache.state = state
+-        }
++        try cache.restorePair(state)
+         return cache
+     }
+
+-    internal var keys: MLXArray?
+-    internal var values: MLXArray?
++    public var keys: MLXArray?
++    public var values: MLXArray?
++    public var turboQuantEnabled: Bool = false
++    public var turboSplitHeads: Bool = false
++    public var polarKeys: MLXArray?
++    public var polarValues: MLXArray?
++    public var residualKeys: MLXArray?
++    public var residualValues: MLXArray?
++    public var compressedOffset: Int = 0
+     public var step = 256
+
+     public override init() {
+         super.init()
+     }
+
++    fileprivate func restorePair(_ tensors: [MLXArray]) throws {
++        guard !tensors.isEmpty else { return }
++        guard tensors[0].shape.prefix(3) == tensors[1].shape.prefix(3) else {
++            throw KVCacheError(message: "Keys and values must match in batch, heads and tokens.")
++        }
++        state = tensors
++    }
++
++    // A chunked cache evicts old rows but keeps the absolute offset for rotary positions.
++    fileprivate var retainedCount: Int { offset - evictedTokenCount }
++
+     public override func innerState() -> [MLXArray] {
+         [self.keys, self.values].compactMap { $0 }
+     }
+
+     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+-        let previous = self.offset
+-
+-        let reset =
+-            if let currentKeys = self.keys, (previous + keys.dim(2)) > currentKeys.dim(2) {
+-                true
+-            } else {
+-                self.keys == nil
+-            }
+-        if reset {
+-            let B = keys.dim(0)
++        let previous = retainedCount
++        let required = previous + keys.dim(2)
++        let capacity = self.keys?.dim(2) ?? 0
++        if self.keys == nil || required > capacity {
++            let batch = keys.dim(0)
+             let kvHeads = keys.dim(1)
+             let kHeadDim = keys.dim(3)
+             let vHeadDim = values.dim(3)
+
+-            let nSteps = (step + keys.dim(2) - 1) / step
+-            let kShape = [B, kvHeads, nSteps * step, kHeadDim]
+-            let vShape = [B, kvHeads, nSteps * step, vHeadDim]
++            // A balanced prompt chunk can begin inside an existing page.
++            // The update below overwrites every unused row before the new page.
++            let pages = (required + step - 1) / step
++            let growth = pages * step - capacity
++            let kShape = [batch, kvHeads, growth, kHeadDim]
++            let vShape = [batch, kvHeads, growth, vHeadDim]
+             let newK = MLXArray.zeros(kShape, dtype: keys.dtype)
+             let newV = MLXArray.zeros(vShape, dtype: values.dtype)
+
+-            if var currentKeys = self.keys, var currentValues = self.values {
+-                if previous % step != 0 {
+-                    currentKeys = currentKeys[.ellipsis, ..<previous, 0...]
+-                    currentValues = currentValues[.ellipsis, ..<previous, 0...]
+-                }
++            if let currentKeys = self.keys, let currentValues = self.values {
+                 self.keys = concatenated([currentKeys, newK], axis: 2)
+                 self.values = concatenated([currentValues, newV], axis: 2)
+             } else {
+@@ -534,11 +544,11 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+
+         self.offset += keys.dim(2)
+
+-        self.keys?[.ellipsis, previous ..< self.offset, 0...] = keys
+-        self.values?[.ellipsis, previous ..< self.offset, 0...] = values
++        self.keys?[.ellipsis, previous ..< required, 0...] = keys
++        self.values?[.ellipsis, previous ..< required, 0...] = values
+
+-        let returnedKeys = self.keys![.ellipsis, ..<self.offset, 0...]
+-        let returnedValues = self.values![.ellipsis, ..<self.offset, 0...]
++        let returnedKeys = self.keys![.ellipsis, ..<required, 0...]
++        let returnedValues = self.values![.ellipsis, ..<required, 0...]
+
+         return (returnedKeys, returnedValues)
+     }
+@@ -546,12 +556,13 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+     public override var state: [MLXArray] {
+         get {
+             guard let keys = self.keys, let values = self.values else { return [] }
+-            if offset == keys.dim(2) {
++            let count = retainedCount
++            if count == keys.dim(2) {
+                 return [keys, values]
+             } else {
+                 return [
+-                    keys[.ellipsis, ..<offset, 0...],
+-                    values[.ellipsis, ..<offset, 0...],
++                    keys[.ellipsis, ..<count, 0...],
++                    values[.ellipsis, ..<count, 0...],
+                 ]
+             }
+         }
+@@ -561,13 +572,13 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+             }
+             self.keys = newValue[0]
+             self.values = newValue[1]
+-            self.offset = self.keys!.dim(2)
++            self.offset = evictedTokenCount + newValue[0].dim(2)
+         }
+     }
+
+     public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
+         guard let keys, let values else { return nil }
+-        let count = Swift.min(offset, keys.dim(2))
++        let count = Swift.min(retainedCount, keys.dim(2))
+         return (
+             keys[.ellipsis, ..<count, 0...],
+             values[.ellipsis, ..<count, 0...]
+@@ -578,7 +589,7 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+
+     @discardableResult
+     public override func trim(_ n: Int) -> Int {
+-        let trimmed = min(offset, n)
++        let trimmed = min(retainedCount, max(0, n))
+         offset -= trimmed
+         return trimmed
+     }
+@@ -590,6 +601,9 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+     /// - Throws: If neither the requested group size nor another supported group size can
+     ///   represent both the key and value head dimensions.
+     public func toQuantized(groupSize: Int = 64, bits: Int = 4) throws -> QuantizedKVCache {
++        guard evictedTokenCount == 0 else {
++            throw KVCacheError(message: "QuantizedKVCache requires the complete prefix.")
++        }
+         if let keys = self.keys, let values = self.values {
+             // Quantize the current keys and values
+             let currentKeys = keys[.ellipsis, ..<offset, 0...]
+@@ -657,9 +671,7 @@ public final class DirectAttentionKVCache: KVCacheSimple {
+             className: "DirectAttentionKVCache", state: state, stateCounts: [0, 2],
+             metadata: metaState, metadataCounts: [1])
+         let cache = DirectAttentionKVCache()
+-        if !state.isEmpty {
+-            cache.state = state
+-        }
++        try cache.restorePair(state)
+         return cache
+     }
+
+@@ -741,6 +753,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+     private var maxCacheSize: Int
+     private var step: Int
+     private var idx: Int = 0
++    private var usesReferenceWindow = false
+
+     /// Additional historical rows retained for exact prefix rewinds.
+     /// The attention window remains ``maxSize``. Zero preserves the usual memory bound.
+@@ -838,6 +851,11 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+
+     package var preservedPrefixTokens: Int { keep }
+
++    /// The generated-token capacity, excluding the pinned reference prompt.
++    package var referenceSlidingWindow: Int? {
++        usesReferenceWindow ? maxCacheSize - keep : nil
++    }
++
+     public override var maxSize: Int? { maxCacheSize }
+
+     public override var evictedTokenCount: Int {
+@@ -857,6 +875,37 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+         super.init()
+     }
+
++    /// Allocate the cache handle before the model prepares the complete prompt.
++    package static func referenceSliding(generatedWindow: Int) throws -> RotatingKVCache {
++        guard generatedWindow > 0 else {
++            throw KVCacheError(message: "Use a positive reference sliding window.")
++        }
++        let cache = RotatingKVCache(maxSize: generatedWindow)
++        cache.usesReferenceWindow = true
++        return cache
++    }
++
++    /// Pin the complete prompt before the first prefill chunk writes attention rows.
++    package static func bindReferencePrompt(in caches: [KVCache], tokens: Int) throws {
++        let reference = caches.compactMap { $0 as? RotatingKVCache }.filter(\.usesReferenceWindow)
++        guard !reference.isEmpty else { return }
++        guard reference.count == caches.count, tokens > 0,
++            Set(reference.map(ObjectIdentifier.init)).count == reference.count,
++            reference.allSatisfy({
++                $0.offset == 0 && $0.keys == nil && $0.values == nil
++                    && $0.rewindCapacity == 0 && $0.maxCacheSize > $0.keep
++                    && $0.maxCacheSize - $0.keep <= Int(Int32.max) - tokens
++            })
++        else {
++            throw KVCacheError(
++                message: "Bind the complete prompt to empty reference caches for every layer.")
++        }
++        for cache in reference {
++            cache.maxCacheSize = (cache.maxCacheSize - cache.keep) + tokens
++            cache.keep = tokens
++        }
++    }
++
+     public override func innerState() -> [MLXArray] {
+         [self.keys, self.values].compactMap { $0 }
+     }
+@@ -1068,6 +1117,9 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+     }
+
+     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        precondition(
++            !usesReferenceWindow || keep > 0,
++            "Bind the complete prompt before writing reference cache rows.")
+         wrappedFlag = wrapped
+         let count = keys.dim(2)
+         if rewindCapacity > 0, count == 0 {
+@@ -1345,6 +1397,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+
+     public override func copy() -> any KVCache {
+         let new = RotatingKVCache(maxSize: maxCacheSize, keep: keep, step: step)
++        new.usesReferenceWindow = usesReferenceWindow
+         let s = self.state
+         if !s.isEmpty {
+             new.state = s.map { $0[.ellipsis] }
+@@ -1743,9 +1796,7 @@ public class ChunkedKVCache: KVCacheSimple {
+         _ = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
+
+         let cache = ChunkedKVCache(chunkSize: chunkSize)
+-        if !state.isEmpty {
+-            cache.state = state
+-        }
++        try cache.restorePair(state)
+         cache.metaState = metaState
+         return cache
+     }
+@@ -1851,8 +1902,62 @@ public class ChunkedKVCache: KVCacheSimple {
+     }
+ }
+
++/// Precision of the gated delta matrix stored between forwards.
++public enum RecurrentStatePrecision: String, Codable, Sendable {
++    case fp32
++    case bf16
++
++    public var dtype: DType { self == .bf16 ? .bfloat16 : .float32 }
++
++    /// Only model factories that own gated delta layers opt into this storage layout.
++    package func configureGatedDelta(_ cache: [KVCache]) throws -> [KVCache] {
++        guard self == .bf16 else { return cache }
++        let recurrent = cache.compactMap { $0 as? ArraysCache }
++        guard !recurrent.isEmpty else {
++            throw KVCacheError(message: "BF16 recurrent storage requires a gated delta layer.")
++        }
++        for layer in recurrent { layer.setRecurrentState(self) }
++        return cache
++    }
++}
++
+ /// Base cache for array-based state storage
+-public class ArraysCache: BaseKVCache {
++open class ArraysCache: BaseKVCache {
++    /// Storage precision for the gated delta matrix at slot 1. The recurrence computes in FP32.
++    public var recurrentState: RecurrentStatePrecision { deltaStorage ?? .fp32 }
++    private var deltaStorage: RecurrentStatePrecision?
++
++    /// Configure a gated delta cache before the first forward or when adopting a saved state.
++    public func setRecurrentState(_ precision: RecurrentStatePrecision) {
++        deltaStorage = precision
++        normalizeDelta()
++    }
++
++    fileprivate func storedDelta(_ delta: MLXArray?) -> MLXArray? {
++        guard let deltaStorage, let delta, delta.ndim == 4, delta.dtype.isFloatingPoint else {
++            return delta
++        }
++        return delta.asType(deltaStorage.dtype)
++    }
++
++    fileprivate func normalizeDelta() {
++        if deltaStorage != nil, cache.indices.contains(1) {
++            cache[1] = storedDelta(cache[1])
++        }
++    }
++
++    /// Evaluating the forward must also realize the cast. Otherwise the lazy BF16 array
++    /// keeps the full FP32 source alive until the next request step.
++    package func committingDelta(_ output: MLXArray) -> MLXArray {
++        guard recurrentState == .bf16, cache.indices.contains(1), let matrix = cache[1] else {
++            return output
++        }
++        if let checkpoint = (self as? MambaCache)?.rollbackDelta {
++            return MLX.depends(input: output, dependencies: [matrix, checkpoint])
++        }
++        return MLX.depends(input: output, dependencies: [matrix])
++    }
++
+     public override class var serializedClassName: String? { "ArraysCache" }
+
+     public override class func restore(
+@@ -1877,27 +1982,29 @@ public class ArraysCache: BaseKVCache {
+         (cache + [leftPadding, lengths]).compactMap { $0 }
+     }
+
+-    public subscript(index: Int) -> MLXArray? {
++    open subscript(index: Int) -> MLXArray? {
+         get { cache[index] }
+-        set { cache[index] = newValue }
++        set { cache[index] = index == 1 ? storedDelta(newValue) : newValue }
+     }
+
+-    public override var state: [MLXArray] {
++    open override var state: [MLXArray] {
+         get {
+             return cache.compactMap { $0 }
+         }
+         set {
+             cache = newValue.map { $0 as MLXArray? }
++            normalizeDelta()
+         }
+     }
+
+-    public override func copy() -> any KVCache {
++    open override func copy() -> any KVCache {
+         let new = ArraysCache(size: cache.count)
+         copyContents(to: new)
+         return new
+     }
+
+-    internal func copyContents(to new: ArraysCache) {
++    package func copyContents(to new: ArraysCache) {
++        new.deltaStorage = deltaStorage
+         new.cache = cache.map { $0?[.ellipsis] }
+         new.offset = self.offset
+         new.leftPadding = self.leftPadding
+@@ -1945,6 +2052,7 @@ public class ArraysCache: BaseKVCache {
+         cache = zip(cache, other.cache).map { c, o in
+             concatenate(c, o)
+         }
++        normalizeDelta()
+         leftPadding = concatenate(leftPadding, other.leftPadding)
+         lengths = concatenate(lengths, other.lengths)
+     }
+@@ -2007,7 +2115,7 @@ public class ArraysCache: BaseKVCache {
+
+     /// metaState format: [slotCount, presentSlots, leftPadding?, lengths?]
+     /// Legacy format (BaseKVCache default): [""]
+-    public override var metaState: [String] {
++    open override var metaState: [String] {
+         get {
+             let leftPaddingState = Self.serializeMetadata(leftPadding)
+             let lengthsState = Self.serializeMetadata(lengths)
+@@ -2064,7 +2172,7 @@ public class ArraysCache: BaseKVCache {
+ }
+
+ /// Simple cache for Mamba-style state space models
+-public class MambaCache: ArraysCache {
++open class MambaCache: ArraysCache {
+     public override class var serializedClassName: String? { "MambaCache" }
+
+     public override class func restore(
+@@ -2075,6 +2183,8 @@ public class MambaCache: ArraysCache {
+         return cache
+     }
+
++    private var savedState: SpeculativeCheckpoint?
++
+     private struct SpeculativeCheckpoint {
+         var state: [MLXArray?]
+         var offset: Int
+@@ -2083,11 +2193,42 @@ public class MambaCache: ArraysCache {
+     }
+
+     private var speculativeCheckpoint: SpeculativeCheckpoint?
++    fileprivate var rollbackDelta: MLXArray? { speculativeCheckpoint?.state[1] }
+
+     public init(leftPadding: [Int]? = nil) {
+         super.init(size: 2, leftPadding: leftPadding)
+     }
+
++    // Only speculative verification saves a rollback point. An ordinary
++    // prompt edit needs a copy of the recurrent state at its prefix.
++    open override var isTrimmable: Bool { savedState != nil }
++
++    open func checkpoint() {
++        savedState = currentCheckpoint()
++    }
++
++    private func currentCheckpoint() -> SpeculativeCheckpoint {
++        SpeculativeCheckpoint(
++            state: cache.map { $0?[.ellipsis] }, offset: offset,
++            leftPadding: leftPadding, lengths: lengths)
++    }
++
++    /// Keep the committed bonus position before the target evaluates a speculative token.
++    package func checkpointAfterBonus() {
++        speculativeCheckpoint = currentCheckpoint()
++    }
++
++    @discardableResult
++    open override func trim(_ n: Int) -> Int {
++        if n > 0, let saved = savedState {
++            restore(saved)
++            savedState = nil
++            return n
++        }
++        savedState = nil
++        return 0
++    }
++
+     /// Save the recurrent state at the last unconditionally committed token
+     /// inside a speculative verification pass.
+     package func saveSpeculativeCheckpoint(
+@@ -2096,7 +2237,7 @@ public class MambaCache: ArraysCache {
+         advancedBy tokenCount: Int
+     ) {
+         speculativeCheckpoint = SpeculativeCheckpoint(
+-            state: [convState, recurrentState],
++            state: [convState, storedDelta(recurrentState)],
+             offset: offset,
+             leftPadding: leftPadding.map { $0 - tokenCount },
+             lengths: lengths.map { $0 - tokenCount })
+@@ -2109,19 +2250,24 @@ public class MambaCache: ArraysCache {
+     @discardableResult
+     package func restoreSpeculativeCheckpoint() -> Bool {
+         guard let checkpoint = speculativeCheckpoint else { return false }
++        restore(checkpoint)
++        speculativeCheckpoint = nil
++        return true
++    }
++
++    private func restore(_ checkpoint: SpeculativeCheckpoint) {
+         cache = checkpoint.state
++        normalizeDelta()
+         offset = checkpoint.offset
+         leftPadding = checkpoint.leftPadding
+         lengths = checkpoint.lengths
+-        speculativeCheckpoint = nil
+-        return true
+     }
+
+     package func discardSpeculativeCheckpoint() {
+         speculativeCheckpoint = nil
+     }
+
+-    public override func copy() -> any KVCache {
++    open override func copy() -> any KVCache {
+         let new = MambaCache()
+         copyContents(to: new)
+         return new
+@@ -2467,6 +2613,7 @@ public class CacheList: BaseKVCache {
+     public override func copy() -> any KVCache {
+         let copiedCaches = caches.map { $0.copy() }
+         let new = CacheList(caches: copiedCaches)
++        new.offset = offset
+         return new
+     }
+
+@@ -2533,11 +2680,12 @@ public class CacheList: BaseKVCache {
+
+     @discardableResult
+     public override func trim(_ n: Int) -> Int {
+-        guard caches.allSatisfy({ canRewindConvolutionCache($0, positions: n) }) else { return 0 }
++        guard n > 0, caches.allSatisfy({ canRewindConvolutionCache($0, positions: n) }) else { return 0 }
+         var result = 0
+         for cache in caches {
+             result = cache.trim(n)
+         }
++        offset = max(0, offset - result)
+         return result
+     }
+
+@@ -2679,7 +2827,13 @@ public func savePromptCache(
+             hasState: !stateArrays.isEmpty)
+     }
+     let cacheData = cache.map { $0.state }
+-    let cacheInfo = cache.map { $0.metaState }
++    let cacheInfo = cache.map { layer in
++        var info = layer.metaState
++        if let recurrent = layer as? ArraysCache, recurrent.recurrentState == .bf16 {
++            info.append("gated_delta_bf16_v1")
++        }
++        return info
++    }
+
+     // Flatten cache data using tree_flatten compatible structure: "i.j" format
+     var flattenedData: [String: MLXArray] = [:]
+@@ -2775,10 +2929,17 @@ public func loadPromptCacheSnapshot(url: URL) throws -> PromptCacheSnapshot {
+     var caches: [KVCache] = []
+     for i in 0 ..< cacheData.count {
+         let className = cacheClasses[i]
+-        let info = i < cacheInfo.count ? cacheInfo[i] : []
+-
++        var info = i < cacheInfo.count ? cacheInfo[i] : []
++        let bf16 = info.last == "gated_delta_bf16_v1"
++        if bf16 { info.removeLast() }
+         let cache = try restoreCacheFromMetaState(
+             className: className, state: cacheData[i], metaState: info)
++        if bf16 {
++            guard let recurrent = cache as? ArraysCache, recurrent.cache.indices.contains(1),
++                recurrent[1].map({ $0.ndim == 4 && $0.dtype == .bfloat16 }) ?? true
++            else { throw KVCacheError(message: "Invalid BF16 recurrent prompt cache.") }
++            recurrent.setRecurrentState(.bf16)
++        }
+         caches.append(cache)
+     }
+
+@@ -3117,28 +3278,31 @@ private func canRewindConvolutionCache(_ cache: KVCache, positions: Int) -> Bool
+ package func rewindSpeculativePromptCache(
+     _ cache: [KVCache], numTokens: Int
+ ) -> Int {
++    // MambaCache.trim restores a prompt checkpoint. Speculative verification
++    // saves a separate state after the bonus token. Convolution caches trim history.
++    func recurrentCheckpoint(_ entry: KVCache) -> MambaCache? {
++        guard !(entry is RewindableConvolutionCache) else { return nil }
++        return entry as? MambaCache
++    }
++
+     guard numTokens > 0,
+         cache.allSatisfy({ entry in
+-            if entry.isTrimmable {
+-                return entry.offset >= numTokens
+-                    && canRewindConvolutionCache(entry, positions: numTokens)
++            if let recurrent = recurrentCheckpoint(entry) {
++                return numTokens == 1 && recurrent.hasSpeculativeCheckpoint
+             }
+-            // A recurrent checkpoint records one atomic verify step. Models
+-            // that support wider rollback use bounded trimmable recurrent
+-            // caches (for example LFM's RewindableConvolutionCache).
+-            return numTokens == 1
+-                && (entry as? MambaCache)?.hasSpeculativeCheckpoint == true
++            return entry.isTrimmable && entry.offset >= numTokens
++                && canRewindConvolutionCache(entry, positions: numTokens)
+         })
+     else { return 0 }
+
+     for entry in cache {
+-        if entry.isTrimmable {
+-            guard entry.trim(numTokens) == numTokens else {
+-                preconditionFailure("Speculative cache validation and rewind diverged")
++        if let recurrent = recurrentCheckpoint(entry) {
++            guard recurrent.restoreSpeculativeCheckpoint() else {
++                preconditionFailure("Missing recurrent speculative checkpoint")
+             }
+         } else {
+-            guard (entry as? MambaCache)?.restoreSpeculativeCheckpoint() == true else {
+-                preconditionFailure("Missing recurrent speculative checkpoint")
++            guard entry.trim(numTokens) == numTokens else {
++                preconditionFailure("Speculative cache validation and rewind diverged")
+             }
+         }
+     }
+diff --git a/Libraries/MLXLMCommon/KVCacheConfiguration.swift b/Libraries/MLXLMCommon/KVCacheConfiguration.swift
+index 192d733d45064b7fab08d2fbb5295b3e76d4100d..f35662f2e66a5bd21ebc7307bc0d01a376b2f9c0 100644
+--- a/Libraries/MLXLMCommon/KVCacheConfiguration.swift
++++ b/Libraries/MLXLMCommon/KVCacheConfiguration.swift
+@@ -196,8 +196,11 @@ public struct TurboQuantKVCacheConfiguration: Sendable, Hashable {
+     public struct KeyPrecision: Sendable, Hashable {
+         package let bitWidth: Int
+
+-        private init(bitWidth: Int) {
++        package let mseEightBitKeys: Bool
++
++        private init(bitWidth: Int, mseEightBitKeys: Bool = false) {
+             self.bitWidth = bitWidth
++            self.mseEightBitKeys = mseEightBitKeys
+         }
+
+         /// Keep keys in FP16; only values are compressed.
+@@ -206,6 +209,8 @@ public struct TurboQuantKVCacheConfiguration: Sendable, Hashable {
+         public static let twoBit = KeyPrecision(bitWidth: 2)
+         public static let threeBit = KeyPrecision(bitWidth: 3)
+         public static let fourBit = KeyPrecision(bitWidth: 4)
++        public static let sixBit = KeyPrecision(bitWidth: 6)
++        public static let eightBit = KeyPrecision(bitWidth: 8, mseEightBitKeys: true)
+         /// Affine 8-bit keys with TurboQuant-compressed values.
+         public static let affineEightBit = KeyPrecision(bitWidth: 8)
+
+@@ -232,6 +237,8 @@ public struct TurboQuantKVCacheConfiguration: Sendable, Hashable {
+         public static let twoBit = ValuePrecision(bitWidth: 2)
+         public static let threeBit = ValuePrecision(bitWidth: 3)
+         public static let fourBit = ValuePrecision(bitWidth: 4)
++        public static let sixBit = ValuePrecision(bitWidth: 6)
++        public static let eightBit = ValuePrecision(bitWidth: 8)
+
+         package init?(legacyBitWidth: Int) {
+             switch legacyBitWidth {
+diff --git a/Libraries/MLXLMCommon/KVCachePlan.swift b/Libraries/MLXLMCommon/KVCachePlan.swift
+index 3a6d1a29388f7638111218fc377e2b8b095949c6..378cb1a903d5030f10136ddae55e97edc8d82e15 100644
+--- a/Libraries/MLXLMCommon/KVCachePlan.swift
++++ b/Libraries/MLXLMCommon/KVCachePlan.swift
+@@ -11,6 +11,9 @@ package struct KVCachePlan: Sendable, Equatable {
+
+     package let configuration: KVCacheConfiguration?
+     package let requestSource: KVCacheStatus.RequestSource?
++    package let recurrentState: RecurrentStatePrecision
++    package let attentionFormat: AttentionCacheFormat?
++    private let activeStore: ObjectIdentifier?
+
+     /// Tile compression must run before a checkpoint captures its mutable raw tail.
+     package var requiresRealizedCheckpoint: Bool {
+@@ -19,22 +22,54 @@ package struct KVCachePlan: Sendable, Equatable {
+
+     package init(
+         configuration: KVCacheConfiguration?,
+-        requestSource: KVCacheStatus.RequestSource? = nil
++        requestSource: KVCacheStatus.RequestSource? = nil,
++        recurrentState: RecurrentStatePrecision = .fp32,
++        attentionFormat: AttentionCacheFormat? = nil,
++        activeStore: ObjectIdentifier? = nil
+     ) {
++        self.recurrentState = recurrentState
++        self.attentionFormat = attentionFormat
++        self.activeStore = activeStore
+         self.configuration = configuration
+         self.requestSource = configuration == nil ? nil : requestSource ?? .typed
+     }
+
+     package func validated(_ cache: [KVCache]) throws -> [KVCache] {
++        try ActiveAttentionCache.validate(cache, storeID: activeStore)
++        if let attentionFormat {
++            let attention = cache.filter { !($0 is ArraysCache) }
++            guard !attention.isEmpty, attention.allSatisfy({ layer in
++                if let pair = layer as? CacheList {
++                    return pair.children.count == 2 && type(of: pair[1]) == KVCacheSimple.self
++                        && (pair[0] as? StoredAttentionCache)?.format == attentionFormat
++                }
++                return (layer as? StoredAttentionCache)?.format == attentionFormat
++            }) else {
++                throw KVCacheError(message: "The requested attention format differs from the model cache.")
++            }
++        }
++        if recurrentState == .bf16 {
++            let recurrent = KVCacheTree.leaves(in: cache).compactMap { $0.cache as? ArraysCache }
++            guard !recurrent.isEmpty, recurrent.allSatisfy({ $0.recurrentState == .bf16 }) else {
++                throw KVCacheError(message: "BF16 requires compatible gated delta caches for every recurrent layer.")
++            }
++        }
+         if let configuration {
+             try validateKVCacheCompatibility(cache, configuration: configuration)
+         }
+         return cache
+     }
+
+-    package func validated(_ storage: KVCacheStorage) throws -> KVCacheStorage {
++    package func validated(
++        _ storage: KVCacheStorage, owner: (any LanguageModel)? = nil
++    ) throws -> KVCacheStorage {
+         precondition(storage.plan == self, "KVCacheStorage used with a different plan")
+         precondition(!storage.roundIsOpen, "validated(_:) ran inside a staged round")
++        if let activeStore {
++            guard let owner else { throw KVCacheError(message: "Use active SSD attention with ordinary generation.") }
++            try ActiveAttentionCache.validate(
++                storage.cache, storeID: activeStore, model: owner, position: storage.processedTokenCount)
++        }
+         storage.cache = try validated(storage.cache)
+         return storage
+     }
+@@ -572,6 +607,8 @@ package final class KVCacheStorage {
+         let leaves = KVCacheTree.leaves(in: cache)
+         let attentionOffsets = leaves.filter(\.isAttentionCache).map { $0.cache.offset }
+         if let inferred = attentionOffsets.min() {
++            // Active layers validate all offsets against their request before prefill and throw on mismatch.
++            if leaves.contains(where: { $0.cache is ActiveAttentionCache }) { return inferred }
+             assert(
+                 attentionOffsets.allSatisfy { $0 == inferred },
+                 "Attention cache offsets diverged before storage adoption")
+@@ -614,6 +651,15 @@ extension GenerateParameters {
+     }
+
+     package func kvCachePlan() throws -> KVCachePlan {
++        if let activeAttention {
++            guard !hasLegacyKVCacheOverrides, kvCache == nil, attentionFormat == nil,
++                recurrentState == .fp32
++            else {
++                throw KVCacheError(message: "Active SSD attention requires unbounded native text attention.")
++            }
++            try activeAttention.checkOpen()
++        }
++        try attentionFormat?.validate(self)
+         let configuration = try resolvedKVCacheConfiguration()
+         let requestSource: KVCacheStatus.RequestSource? =
+             if configuration == nil {
+@@ -625,7 +671,8 @@ extension GenerateParameters {
+             }
+         return KVCachePlan(
+             configuration: configuration,
+-            requestSource: requestSource)
++            requestSource: requestSource, recurrentState: recurrentState, attentionFormat: attentionFormat,
++            activeStore: activeAttention.map { ObjectIdentifier($0) })
+     }
+
+     package func resolvedKVCacheConfiguration() throws -> KVCacheConfiguration? {
+diff --git a/Libraries/MLXLMCommon/KVCacheRuntime.swift b/Libraries/MLXLMCommon/KVCacheRuntime.swift
+index 49e001d7989d8fd5ca76d4570e3fc845f989fc1e..2bcfe32281199db412e451f2dcb9fbe1722e4906 100644
+--- a/Libraries/MLXLMCommon/KVCacheRuntime.swift
++++ b/Libraries/MLXLMCommon/KVCacheRuntime.swift
+@@ -73,7 +73,8 @@ package func applyKVCacheConfigurationFast(
+             cache: &cache,
+             keyBits: turbo.keyPrecision.bitWidth,
+             valueBits: turbo.valuePrecision.bitWidth,
+-            quantizedKVStart: compressionStart)
++            quantizedKVStart: compressionStart,
++            mseEightBitKeys: turbo.keyPrecision.mseEightBitKeys)
+     case .varianceNormalized(let varn):
+         maybeVarianceNormalizeKVCache(
+             cache: &cache,
+@@ -170,6 +171,16 @@ public func validateKVCacheCompatibility(
+         return
+     }
+
++    if case .turboQuant(let requested) = configuration.strategy.storage {
++        let mismatches = leaves.count { leaf in
++            guard case .turboQuant(let cache) = leaf.kind else { return false }
++            return !cache.matches(requested)
++        }
++        guard mismatches == 0 else {
++            throw KVCacheConfigurationError.incompatibleLayers(strategy: .turboQuant, count: mismatches)
++        }
++    }
++
+     let protectedPaths = protectedPaths(for: leaves, configuration: configuration)
+     let support = leaves.compactMap {
+         $0.supports(configuration, protectedPaths: protectedPaths)
+@@ -231,7 +242,8 @@ private func protectedPaths(
+     return KVCacheTree.turboQuantProtectedPaths(
+         in: leaves,
+         keyBits: turbo.keyPrecision.bitWidth,
+-        valueBits: turbo.valuePrecision.bitWidth)
++        valueBits: turbo.valuePrecision.bitWidth,
++        mseEightBitKeys: turbo.keyPrecision.mseEightBitKeys)
+ }
+
+ extension KVCacheLeaf {
+@@ -275,7 +287,7 @@ extension KVCacheLeaf {
+                 resolvedStrategy: nil,
+                 reason: .nonAttentionState)
+         case .turboQuant(let turbo):
+-            let matches = requested == .turboQuant
++            let matches = supports(configuration, protectedPaths: protectedPaths) == true
+             return status(
+                 state: matches ? (turbo.isCompressed ? .active : .pending) : .skipped,
+                 resolvedStrategy: .turboQuant,
+@@ -289,9 +301,8 @@ extension KVCacheLeaf {
+                 resolvedStrategy: .varianceNormalized,
+                 reason: matches ? nil : .differentStrategy)
+         case .affine:
+-            let isBoundaryProtection =
+-                requested == .turboQuant && protectedPaths.contains(path)
+-            let matches = requested == .affine || isBoundaryProtection
++            let matches = supports(configuration, protectedPaths: protectedPaths) == true
++            let isBoundaryProtection = requested == .turboQuant && matches
+             return status(
+                 state: matches ? .active : .skipped,
+                 resolvedStrategy: .affine,
+diff --git a/Libraries/MLXLMCommon/KVCacheTree.swift b/Libraries/MLXLMCommon/KVCacheTree.swift
+index 88f3951202c07c4b7b5ce19151d60730b8276d71..0ef56fcec03f8f3e6019fffd1f603c46918abb08 100644
+--- a/Libraries/MLXLMCommon/KVCacheTree.swift
++++ b/Libraries/MLXLMCommon/KVCacheTree.swift
+@@ -100,6 +100,11 @@ struct KVCacheLeaf {
+                 .varianceNormalized where simple is DirectAttentionKVCache:
+                 return false
+             case .turboQuant(let turbo):
++                if state.count >= 2, !protectedPaths.contains(path) {
++                    guard state[0].dim(3) == state[1].dim(3),
++                        TurboQuantKVCache.supports(width: state[0].dim(3))
++                    else { return false }
++                }
+                 guard protectedPaths.contains(path) || turbo.keyPrecision == .affineEightBit
+                 else { return true }
+                 guard state.count >= 2 else { return true }
+@@ -114,11 +119,13 @@ struct KVCacheLeaf {
+                     valueHeadDim: state[1].dim(3),
+                     tileSize: varn.tileSize)
+             }
+-        case .affine:
+-            return strategy == .affine
+-                || (strategy == .turboQuant && protectedPaths.contains(path))
+-        case .turboQuant:
+-            return strategy == .turboQuant
++        case .affine(let cache):
++            if strategy == .affine { return true }
++            return strategy == .turboQuant && protectedPaths.contains(path)
++                && cache.bits == 8 && cache.mode == .affine
++        case .turboQuant(let cache):
++            guard case .turboQuant(let requested) = configuration.strategy.storage else { return false }
++            return !protectedPaths.contains(path) && cache.matches(requested)
+         case .varianceNormalized:
+             return strategy == .varianceNormalized
+         }
+@@ -155,9 +162,10 @@ enum KVCacheTree {
+     static func turboQuantProtectedPaths(
+         in leaves: [KVCacheLeaf],
+         keyBits: Int,
+-        valueBits: Int
++        valueBits: Int,
++        mseEightBitKeys: Bool = false
+     ) -> Set<[Int]> {
+-        let fragile = (keyBits > 0 && keyBits < 8) || valueBits <= 2
++        let fragile = (keyBits > 0 && keyBits < 8) || mseEightBitKeys || valueBits <= 2
+         guard fragile else { return [] }
+
+         let eligiblePaths =
+diff --git a/Libraries/MLXLMCommon/Qwen4NVFP4Cache.swift b/Libraries/MLXLMCommon/Qwen4NVFP4Cache.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6de694db58d50119a1c74cf5ed7fc8335408442b
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Qwen4NVFP4Cache.swift
+@@ -0,0 +1,292 @@
++//
++//  Qwen4NVFP4Cache.swift
++//  MLXLMCommon
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
++//
++
++import MLX
++
++public enum AttentionCacheFormat: String, Codable, Sendable, CaseIterable {
++    case bf16
++    case int8
++    case nvfp4
++
++    package func denseLayer(
++        heads: Int, start: KVCacheStart, parameters: GenerateParameters?
++    ) throws -> StoredAttentionCache {
++        try validate(parameters)
++        guard self != .nvfp4, case .compressed(let width) = start else {
++            throw KVCacheError(message: "Select BF16 or INT8 for full attention in Qwen2, Qwen3 or Qwen3.5.")
++        }
++        return try StoredAttentionCache.make(kvHeads: heads, headDim: width, format: self)
++    }
++
++    package func validate(_ parameters: GenerateParameters?) throws {
++        guard let parameters else { return }
++        guard parameters.maxKVSize == nil, parameters.kvCache == nil,
++            parameters.kvScheme == nil, parameters.kvBits == nil,
++            parameters.kvGroupSize == 64, parameters.quantizedKVStart == 0
++        else {
++            throw KVCacheError(message: "Use one attention format without a rotating window or another cache configuration.")
++        }
++    }
++}
++
++/// Qwen4 uses NVFP4 only for attention. Its indexer stores uncompressed keys and values.
++public final class Qwen4NVFP4Cache: StoredAttentionCache {
++    fileprivate override class var encoding: AttentionCacheFormat { .nvfp4 }
++}
++
++final class SignedInt8AttentionCache: StoredAttentionCache {
++    fileprivate override class var encoding: AttentionCacheFormat { .int8 }
++}
++
++/// Store keys and values as BF16, or store each projection with its own scales.
++public class StoredAttentionCache: BaseKVCache, KVCacheAttentionProtocol {
++    fileprivate class var encoding: AttentionCacheFormat { .bf16 }
++    public var format: AttentionCacheFormat { Self.encoding }
++    public var arrayCount: Int { format == .bf16 ? 2 : 4 }
++    public let kvHeads: Int
++    public let headDim: Int
++    private let first = KVCacheSimple()
++    private let second = KVCacheSimple()
++
++    required init(validatedHeads: Int, headDim: Int) {
++        self.kvHeads = validatedHeads
++        self.headDim = headDim
++        super.init()
++    }
++
++    public convenience init(kvHeads: Int, headDim: Int) throws {
++        guard kvHeads > 0, headDim > 0, kvHeads <= Int(Int32.max) / headDim else {
++            throw KVCacheError(message: "Use positive attention head counts and widths within MLX tensor limits.")
++        }
++        if Self.encoding == .nvfp4, !headDim.isMultiple(of: 16) {
++            throw KVCacheError(message: "Qwen4 NVFP4 requires head widths divisible by 16.")
++        }
++        self.init(validatedHeads: kvHeads, headDim: headDim)
++    }
++
++    public static func make(
++        kvHeads: Int, headDim: Int, format: AttentionCacheFormat
++    ) throws -> StoredAttentionCache {
++        switch format {
++        case .bf16: return try StoredAttentionCache(kvHeads: kvHeads, headDim: headDim)
++        case .int8: return try SignedInt8AttentionCache(kvHeads: kvHeads, headDim: headDim)
++        case .nvfp4: return try Qwen4NVFP4Cache(kvHeads: kvHeads, headDim: headDim)
++        }
++    }
++
++    public override class var serializedClassName: String? {
++        switch encoding {
++        case .bf16: "BF16AttentionCache.v1"
++        case .int8: "SignedInt8AttentionCache.v1"
++        case .nvfp4: "Qwen4NVFP4Cache.v1"
++        }
++    }
++
++    public override class func restore(
++        state: [MLXArray], metaState: [String]
++    ) throws -> any KVCache {
++        guard metaState.count == 3, let length = Int(metaState[0]),
++            let heads = Int(metaState[1]), let width = Int(metaState[2])
++        else { throw KVCacheError(message: "Invalid attention cache metadata.") }
++        let result = try make(kvHeads: heads, headDim: width, format: encoding)
++        guard result.accepts(state, metadata: metaState, length: length) else {
++            throw KVCacheError(message: "Invalid attention cache tensors.")
++        }
++        if encoding == .bf16, length > 0 {
++            let valid = all(stacked(state.map { all(isFinite($0)) }))
++            try checkedEval(valid)
++            guard valid.item(Bool.self) else { throw KVCacheError(message: "Nonfinite BF16 attention state.") }
++        } else if encoding == .int8, length > 0 {
++            let checks = [0, 2].flatMap { index in
++                let scale = state[index + 1]
++                // A positive scale preserves order. Check both ends of each row without unpacking the history.
++                let low = state[index].min(axis: -1, keepDims: true).asType(.float32)
++                let high = state[index].max(axis: -1, keepDims: true).asType(.float32)
++                return [
++                    all(low .>= Float(-127)),
++                    all(isFinite(scale) & (scale .> Float.zero)),
++                    all(isFinite(maximum(-low, high) * scale)),
++                ]
++            }
++            let valid = all(stacked(checks))
++            try checkedEval(valid)
++            guard valid.item(Bool.self) else { throw KVCacheError(message: "Invalid INT8 codes or scales.") }
++        }
++        result.state = state
++        return result
++    }
++
++    private func valid(_ arrays: [MLXArray], length: Int) -> Bool {
++        guard length > 0, length <= Int32.max, arrays.count == arrayCount, arrays[0].ndim == 4,
++            arrays[0].dim(0) > 0
++        else { return false }
++        let shape = [arrays[0].dim(0), kvHeads, length]
++        if format == .bf16 {
++            return arrays.allSatisfy { $0.dtype == .bfloat16 && $0.shape == shape + [headDim] }
++        }
++        let fp4 = format == .nvfp4
++        for i in [0, 2] {
++            guard arrays[i].dtype == (fp4 ? .uint32 : .int8),
++                arrays[i].shape == shape + [fp4 ? headDim / 8 : headDim],
++                arrays[i + 1].dtype == (fp4 ? .uint8 : .float32),
++                arrays[i + 1].shape == shape + [fp4 ? headDim / 16 : 1]
++            else { return false }
++        }
++        return true
++    }
++
++    public func metadata(length: Int) -> [String] {
++        [String(length), String(kvHeads), String(headDim)]
++    }
++
++    public func accepts(_ state: [MLXArray], metadata: [String], length: Int) -> Bool {
++        guard metadata == self.metadata(length: length) else { return false }
++        return length == 0 ? state.isEmpty : valid(state, length: length)
++    }
++
++    public override var metaState: [String] {
++        get { metadata(length: offset) }
++        set { precondition(newValue == metadata(length: offset), "Cache metadata must match the restored state.") }
++    }
++
++    public override var state: [MLXArray] {
++        get { offset == 0 ? [] : first.state + second.state }
++        set {
++            if newValue.isEmpty {
++                _ = trim(offset)
++                return
++            }
++            precondition(newValue[0].ndim == 4 && valid(newValue, length: newValue[0].dim(2)))
++            first.state = [newValue[0], newValue[1]]
++            if arrayCount == 4 { second.state = [newValue[2], newValue[3]] }
++            offset = first.offset
++        }
++    }
++
++    public override func innerState() -> [MLXArray] { first.innerState() + second.innerState() }
++
++    public override func copy() -> any KVCache {
++        let clone = type(of: self).init(validatedHeads: kvHeads, headDim: headDim)
++        clone.state = state.map { $0[.ellipsis] }
++        return clone
++    }
++
++    public override var isTrimmable: Bool { true }
++
++    @discardableResult
++    public override func trim(_ n: Int) -> Int {
++        let count = first.trim(max(0, n))
++        if arrayCount == 4 { _ = second.trim(count) }
++        offset = first.offset
++        return count
++    }
++
++    /// Restore a validated reply suffix without rounding the values a second time.
++    public func appendPacked(_ state: [MLXArray]) {
++        precondition(state.count == arrayCount && state[0].ndim == 4 && valid(state, length: state[0].dim(2)))
++        precondition(offset <= Int(Int32.max) - state[0].dim(2))
++        precondition(first.keys == nil || first.keys?.dim(0) == state[0].dim(0))
++        _ = first.update(keys: state[0], values: state[1])
++        if arrayCount == 4 { _ = second.update(keys: state[2], values: state[3]) }
++        offset = first.offset
++    }
++
++    private func append(keys: MLXArray, values: MLXArray) {
++        switch format {
++        case .bf16:
++            appendPacked([keys.asType(.bfloat16), values.asType(.bfloat16)])
++        case .int8:
++            // Independent last-axis scales keep every token stable when later rows change.
++            func encode(_ input: MLXArray) -> [MLXArray] {
++                let row = input.asType(.float32)
++                let scale = maximum(abs(row).max(axis: -1, keepDims: true) / Float(127), Float(1e-12))
++                let codes = clip((row / scale).round(), min: Float(-127), max: Float(127)).asType(.int8)
++                return [codes, scale]
++            }
++            appendPacked(encode(keys) + encode(values))
++        case .nvfp4:
++            let key = quantized(keys, groupSize: 16, bits: 4, mode: .nvfp4)
++            let value = quantized(values, groupSize: 16, bits: 4, mode: .nvfp4)
++            appendPacked([key.wq, key.scales, value.wq, value.scales])
++        }
++    }
++
++    private func dense(_ arrays: [MLXArray], dtype: DType) -> (MLXArray, MLXArray) {
++        if format == .bf16 { return (arrays[0].asType(dtype), arrays[1].asType(dtype)) }
++        func unpack(_ index: Int) -> MLXArray {
++            if format == .int8 {
++                return (arrays[index].asType(.float32) * arrays[index + 1]).asType(dtype)
++            }
++            return dequantized(
++                arrays[index], scales: arrays[index + 1], biases: nil,
++                groupSize: 16, bits: 4, mode: .nvfp4, dtype: dtype)
++        }
++        return (unpack(0), unpack(2))
++    }
++
++    /// Append the valid part of each row and expand the joined codes and scales once.
++    public static func updateSignedBatch(
++        _ rows: [StoredAttentionCache], lengths: [Int], keys: MLXArray, values: MLXArray
++    ) -> (MLXArray, MLXArray) {
++        precondition(!rows.isEmpty && lengths.count == rows.count)
++        precondition(rows.allSatisfy { $0.format == .int8 })
++        let width = rows.indices.map { rows[$0].offset + lengths[$0] }.max()!
++        let histories = rows.indices.map { index -> [MLXArray] in
++            let row = index..<(index + 1)
++            let valid = 0..<lengths[index]
++            let cache = rows[index]
++            cache.append(keys: keys[row, 0..., valid, 0...], values: values[row, 0..., valid, 0...])
++            let extra = width - cache.offset
++            guard extra > 0 else { return cache.state }
++            let widths: [IntOrPair] = [0, 0, [0, extra], 0]
++            return cache.state.map { padded($0, widths: widths) }
++        }
++        let packed = (0..<4).map { plane in concatenated(histories.map { $0[plane] }) }
++        return rows[0].dense(packed, dtype: keys.dtype)
++    }
++
++    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
++        offset == 0 ? nil : dense(state, dtype: format == .bf16 ? .bfloat16 : .float32)
++    }
++
++    public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        append(keys: keys, values: values)
++        return dense(state, dtype: keys.dtype)
++    }
++
++    public func updateAndAttend(
++        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
++        mask: MLXFast.ScaledDotProductAttentionMaskMode
++    ) -> MLXArray {
++        append(keys: keys, values: values)
++        return attend(queries: queries, arrays: state, scale: scale, mask: mask)
++    }
++
++    package func updateAndAttend(
++        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, rows: MLXArray
++    ) -> MLXArray {
++        append(keys: keys, values: values)
++        let indices = rows[.ellipsis, .newAxis]
++        let selected = state.map { takeAlong($0, indices, axis: 2) }
++        return attend(queries: queries, arrays: selected, scale: scale, mask: .none)
++    }
++
++    private func attend(
++        queries: MLXArray, arrays: [MLXArray], scale: Float,
++        mask: MLXFast.ScaledDotProductAttentionMaskMode
++    ) -> MLXArray {
++        if format != .nvfp4 {
++            let (keys, values) = dense(arrays, dtype: queries.dtype)
++            return MLXFast.scaledDotProductAttention(
++                queries: queries, keys: keys, values: values, scale: scale, mask: mask)
++        }
++        return quantizedCacheAttention(
++            queries: queries, quantizedKeys: (arrays[0], arrays[1], nil),
++            quantizedValues: (arrays[2], arrays[3], nil), scale: scale, mask: mask,
++            groupSize: 16, bits: 4, mode: .nvfp4)
++    }
++}
+diff --git a/Libraries/MLXLMCommon/TurboQuantKVCache.swift b/Libraries/MLXLMCommon/TurboQuantKVCache.swift
+index 14c24cb01866bafefa8e8a2fd7635ebea5dfa6ad..9100fd954b11859566a48ca588ca020715633007 100644
+--- a/Libraries/MLXLMCommon/TurboQuantKVCache.swift
++++ b/Libraries/MLXLMCommon/TurboQuantKVCache.swift
+@@ -52,8 +52,7 @@ enum TurboQuantCodebook {
+     /// Generated offline via 100-iteration weighted k-means on 32K-point Beta PDF grid.
+     /// Avoids ~50ms runtime codebook generation per codec.
+     ///
+-    /// Additional dims (80, 96) are lazily generated on first access to support
+-    /// Qwen3-4B (head_dim=80) and similar models without startup cost for unused dims.
++    /// Generate additional dimensions and precision levels on first use.
+     nonisolated(unsafe) private static var precomputed: [Int: [Int: [Float]]] = [
+         64: [
+             2: [-0.18745463, -0.05649366, 0.05649367, 0.18745449],
+@@ -96,72 +95,22 @@ enum TurboQuantCodebook {
+     /// Lock for thread-safe lazy population of precomputed centroids.
+     private static let centroidLock = NSLock()
+
+-    /// Dims that should be lazily pre-populated (non-power-of-2 dims used by real models).
+-    /// These fall back to dense rotation path since WHT requires power-of-2, but still
+-    /// benefit from cached centroids to avoid ~50ms runtime k-means per codec init.
+-    ///
+-    /// - 80: Qwen3-4B (head_dim=80)
+-    /// - 96: Various smaller models
+-    private static let lazyDims: [Int] = [80, 96]
+-    private static let lazyBits: [Int] = [2, 3, 4]
+-
+-    /// Ensure centroids for a given dim are populated. Thread-safe, generates once.
+-    private static func ensureCentroidsPopulated(dim: Int) {
+-        centroidLock.lock()
+-        let exists = precomputed[dim] != nil
+-        centroidLock.unlock()
+-        guard !exists else { return }
+-
+-        // Generate all bit-widths for this dim
+-        var dimTable: [Int: [Float]] = [:]
+-        for bits in lazyBits {
+-            dimTable[bits] = generateCentroids(dim: dim, bits: bits)
++    // Compute only the requested width. Keys and values can share the same scalar codebook.
++    private static func centroids(dim: Int, bits: Int) -> [Float] {
++        centroidLock.withLock {
++            if let values = precomputed[dim]?[bits] { return values }
++            let values = generateCentroids(dim: dim, bits: bits)
++            precomputed[dim, default: [:]][bits] = values
++            return values
+         }
+-
+-        centroidLock.lock()
+-        // Double-check after lock (another thread may have populated)
+-        if precomputed[dim] == nil {
+-            precomputed[dim] = dimTable
+-        }
+-        centroidLock.unlock()
+     }
+
+-    // MARK: - Public API
+-
+-    /// Codebook centroids for (dim, bits). Uses pre-computed table for common configs,
+-    /// lazily generates and caches for known model dims (80, 96), falls back to
+-    /// runtime generation for truly uncommon ones.
+-    ///
+     static func codebook(dim: Int, bits: Int) -> MLXArray {
+-        if let dimTable = precomputed[dim], let centroids = dimTable[bits] {
+-            return MLXArray(centroids)
+-        }
+-        // Lazy populate for known model dims (Qwen3-4B dim=80, etc.)
+-        if lazyDims.contains(dim) {
+-            ensureCentroidsPopulated(dim: dim)
+-            if let dimTable = precomputed[dim], let centroids = dimTable[bits] {
+-                return MLXArray(centroids)
+-            }
+-        }
+-        let centroids = generateCentroids(dim: dim, bits: bits)
+-        return MLXArray(centroids)
++        MLXArray(centroids(dim: dim, bits: bits))
+     }
+
+-    /// Codebook boundaries (midpoints between adjacent centroids).
+     static func boundaries(dim: Int, bits: Int) -> MLXArray {
+-        let centroids: [Float]
+-        if let dimTable = precomputed[dim], let cached = dimTable[bits] {
+-            centroids = cached
+-        } else if lazyDims.contains(dim) {
+-            ensureCentroidsPopulated(dim: dim)
+-            if let dimTable = precomputed[dim], let cached = dimTable[bits] {
+-                centroids = cached
+-            } else {
+-                centroids = generateCentroids(dim: dim, bits: bits)
+-            }
+-        } else {
+-            centroids = generateCentroids(dim: dim, bits: bits)
+-        }
++        let centroids = Self.centroids(dim: dim, bits: bits)
+         var bounds = [Float]()
+         for i in 0 ..< centroids.count - 1 {
+             bounds.append((centroids[i] + centroids[i + 1]) / 2.0)
+@@ -211,15 +160,13 @@ enum TurboQuantCodebook {
+         for _ in 0 ..< 100 {
+             var sums = [Float](repeating: 0, count: levels)
+             var counts = [Float](repeating: 0, count: levels)
++            // A sorted grid visits nearest centroids in order. Leave ties at the lower index.
++            var bestJ = 0
+             for i in 0 ..< gridSize {
+-                var bestJ = 0
+-                var bestDist = Float.infinity
+-                for j in 0 ..< levels {
+-                    let d = abs(grid[i] - centroids[j])
+-                    if d < bestDist {
+-                        bestDist = d
+-                        bestJ = j
+-                    }
++                while bestJ + 1 < levels,
++                    abs(grid[i] - centroids[bestJ + 1]) < abs(grid[i] - centroids[bestJ])
++                {
++                    bestJ += 1
+                 }
+                 sums[bestJ] += grid[i] * weights[i]
+                 counts[bestJ] += weights[i]
+@@ -636,22 +583,102 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
+     public override class func restore(
+         state: [MLXArray], metaState: [String]
+     ) throws -> any KVCache {
++        // Numeric 8 denotes legacy affine keys. The MSE layout stores a separate tag.
++        let mseEightBitKeys = metaState.count > 2 && metaState[2] == "mse8"
+         guard metaState.count >= 5,
+             let bits = Int(metaState[1]),
+-            let keyBits = Int(metaState[2]),
++            let keyBits = mseEightBitKeys ? 8 : Int(metaState[2]),
+             let valueBits = Int(metaState[3]),
+-            let seed = UInt64(metaState[4])
++            (0 ... 8).contains(keyBits), (1 ... 8).contains(valueBits),
++            let seed = UInt64(metaState[4]), seed < UInt64.max
+         else {
+             throw KVCacheError(
+                 message: "Invalid TurboQuantKVCache metaState")
+         }
+         let cache = TurboQuantKVCache(
+-            bits: bits, keyBits: keyBits, valueBits: valueBits, seed: seed)
++            bits: bits, keyBits: keyBits, valueBits: valueBits, seed: seed,
++            mseEightBitKeys: mseEightBitKeys)
++        try cache.validateSnapshot(state, metadata: metaState)
+         cache.state = state
+         cache.metaState = metaState
+         return cache
+     }
+
++    private func validateSnapshot(_ state: [MLXArray], metadata: [String]) throws {
++        let invalid = KVCacheError(message: "The TurboQuant snapshot has incompatible dimensions or precision.")
++        guard let tokens = Int(metadata[0]), tokens >= 0 else { throw invalid }
++        if state.isEmpty && tokens == 0 { return }
++        guard let first = state.first, first.ndim == 4, first.dim(2) == tokens,
++            first.dim(0) > 0, first.dim(1) > 0
++        else { throw invalid }
++        if state.count == 2 {
++            guard metadata.count == 5 || metadata[5] == "None" || Int(metadata[5]) == first.dim(-1),
++                first.shape == state[1].shape, first.dtype.isFloatingPoint,
++                state[1].dtype.isFloatingPoint, Self.supports(width: first.dim(-1))
++            else { throw invalid }
++            if affineKeyMode {
++                guard let resolved = resolvedKVQuantizationGroupSize(
++                    requested: keyGroupSize, keyHeadDim: first.dim(3), valueHeadDim: state[1].dim(3))
++                else { throw invalid }
++                keyGroupSize = resolved
++            }
++            return
++        }
++
++        let shape = Array(first.shape.prefix(3))
++        // Packed rows include padding. Only legacy formats permit an inferred head dimension.
++        let wide = keyBits == 6 || (keyBits == 8 && !affineKeyMode) || valueBits == 6 || valueBits == 8
++        let width: Int
++        if metadata.count > 5, metadata[5] != "None" {
++            guard let stored = Int(metadata[5]) else { throw invalid }
++            width = stored
++        } else if wide {
++            throw invalid
++        } else if rawKeyMode {
++            width = first.dim(-1)
++        } else if keyBits > 0, first.dim(-1) * 32 % keyBits == 0 {
++            width = first.dim(-1) * 32 / keyBits
++        } else {
++            throw invalid
++        }
++        guard Self.supports(width: width) else { throw invalid }
++        func packed(_ index: Int, _ depth: Int) -> Bool {
++            let words = TurboQuantPacking.packedWidth(count: width, bits: depth)
++            return state[index].dtype == .uint32 && state[index].shape == shape + [words]
++                && state[index + 1].dtype == .float32 && state[index + 1].shape == shape
++        }
++        if rawKeyMode {
++            guard state.count == 3, first.dtype.isFloatingPoint, first.dim(3) == width,
++                packed(1, valueBits)
++            else { throw invalid }
++        } else if affineKeyMode {
++            guard state.count == 5, first.dtype == .uint32, first.dim(3) * 4 == width,
++                state[1].ndim == 4, state[1].dim(3) > 0,
++                state[1].shape == shape + [state[1].dim(3)], state[1].dtype.isFloatingPoint,
++                state[2].shape == state[1].shape, state[2].dtype == state[1].dtype,
++                packed(3, valueBits)
++            else { throw invalid }
++            let groups = state[1].dim(3)
++            guard width.isMultiple(of: groups), [32, 64, 128].contains(width / groups) else {
++                throw invalid
++            }
++            keyGroupSize = width / groups
++        } else {
++            guard state.count == 4 || state.count == 5,
++                packed(0, keyBits), packed(2, valueBits),
++                state.count == 4 || (state[4].shape == [width] && state[4].dtype == .float32)
++            else { throw invalid }
++        }
++        headDim = width
++    }
++
++    static func supports(width: Int) -> Bool { (1 ... 1024).contains(width) }
++
++    func matches(_ requested: TurboQuantKVCacheConfiguration) -> Bool {
++        keyBits == requested.keyPrecision.bitWidth && valueBits == requested.valuePrecision.bitWidth
++            && affineKeyMode == (requested.keyPrecision == .affineEightBit)
++    }
++
+     public let bits: Int  // Legacy: used when keyBits == valueBits
+     public let keyBits: Int  // Bit-width for key compression (0 = raw FP16, no compression)
+     public let valueBits: Int  // Bit-width for value compression (can be lower, V compression is nearly free)
+@@ -660,7 +687,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
+     /// Affine-K mode: keys stored as 8-bit affine-quantized (upstream QuantizedKVCache
+     /// layout, groupSize 64) while values are TurboQuant compressed. The efficient K per
+     /// the asymmetric-kv paper: near-lossless like FP16 keys at half the bytes.
+-    /// Enabled when keyBits == 8.
++    /// Eight-bit keys use this format unless the caller requests MSE explicitly.
+     public let affineKeyMode: Bool
+
+     /// Affine-K quantization group size. Defaults to 64, but callers that
+@@ -715,13 +742,13 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
+
+     public init(
+         bits: Int = 4, keyBits: Int? = nil, valueBits: Int? = nil, seed: UInt64 = 42,
+-        keyGroupSize: Int = 64
++        keyGroupSize: Int = 64, mseEightBitKeys: Bool = false
+     ) {
+         self.bits = bits
+         self.keyBits = keyBits ?? bits
+         self.valueBits = valueBits ?? bits
+         self.rawKeyMode = (keyBits ?? bits) == 0
+-        self.affineKeyMode = (keyBits ?? bits) == 8
++        self.affineKeyMode = (keyBits ?? bits) == 8 && !mseEightBitKeys
+         self.seed = seed
+         self.keyGroupSize = keyGroupSize
+         super.init()
+@@ -914,7 +941,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
+     ///
+     /// In rawKeyMode: only compress values. Keys stay as raw FP16 in rawKeys buffer.
+     /// This is the highest-quality TurboQuant+ mode, K precision dominates quality.
+-    private func compressRawCache() {
++    public func compressRawCache() {
+         guard !isCompressed, let rk = rawKeys, let rv = rawValues, offset > 0 else { return }
+         let allKeys = rk[.ellipsis, ..<offset, 0...]
+         let allValues = rv[.ellipsis, ..<offset, 0...]
+@@ -1725,7 +1752,8 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
+     override public var metaState: [String] {
+         get {
+             [
+-                "\(offset)", "\(bits)", "\(keyBits)", "\(valueBits)", "\(seed)",
++                "\(offset)", "\(bits)", keyBits == 8 && !affineKeyMode ? "mse8" : "\(keyBits)",
++                "\(valueBits)", "\(seed)",
+                 headDim.map(String.init) ?? "None",
+             ]
+         }
+@@ -1766,7 +1794,7 @@ public class TurboQuantKVCache: BaseKVCache, SharedAttentionKVCache {
+     override public func copy() -> any KVCache {
+         let new = TurboQuantKVCache(
+             bits: bits, keyBits: keyBits, valueBits: valueBits, seed: seed,
+-            keyGroupSize: keyGroupSize)
++            keyGroupSize: keyGroupSize, mseEightBitKeys: keyBits == 8 && !affineKeyMode)
+         new.offset = offset
+         new.headDim = headDim
+         new.keyMSECodec = keyMSECodec
+@@ -1879,7 +1907,8 @@ public func maybeTurboQuantizeKVCache(
+     cache: inout [KVCache],
+     keyBits: Int,
+     valueBits: Int,
+-    quantizedKVStart: Int
++    quantizedKVStart: Int,
++    mseEightBitKeys: Bool = false
+ ) -> Bool {
+     let leaves = KVCacheTree.leaves(in: cache)
+     logRotatingKVCacheSkipOnce(leaves: leaves)
+@@ -1891,7 +1920,7 @@ public func maybeTurboQuantizeKVCache(
+     // cache kinds are excluded from the rank count so mixed topologies protect
+     // the right global-attention layers.
+     let protectedPaths = KVCacheTree.turboQuantProtectedPaths(
+-        in: leaves, keyBits: keyBits, valueBits: valueBits)
++        in: leaves, keyBits: keyBits, valueBits: valueBits, mseEightBitKeys: mseEightBitKeys)
+
+     var awaitsCompressionStart = false
+     KVCacheTree.rewrite(&cache) { leaf in
+@@ -1907,7 +1936,14 @@ public func maybeTurboQuantizeKVCache(
+         let headDims: (key: Int, value: Int)? =
+             state.count >= 2 ? (state[0].dim(3), state[1].dim(3)) : nil
+
+-        if protectedPaths.contains(leaf.path) {
++        // The encoder uses one thread per coordinate and one width for both projections.
++        let protected = protectedPaths.contains(leaf.path)
++        if !protected, let headDims,
++            headDims.key != headDims.value || !TurboQuantKVCache.supports(width: headDims.key)
++        {
++            return simple
++        }
++        if protected {
+             // Boundary layers use 8-bit affine instead of the turbo scheme:
+             // near-lossless protection for the quantization-sensitive first
+             // and last layers at a quarter of the fp16 cost. An unsupported
+@@ -1926,7 +1962,7 @@ public func maybeTurboQuantizeKVCache(
+         // its first compress. Other modes (raw / symmetric turbo) don't
+         // group-quantize keys, so they carry the unused default unchanged.
+         var resolvedKeyGroupSize = 64
+-        if keyBits == 8 {
++        if keyBits == 8 && !mseEightBitKeys {
+             guard
+                 let headDims,
+                 let resolved = resolvedKVQuantizationGroupSize(
+@@ -1937,7 +1973,7 @@ public func maybeTurboQuantizeKVCache(
+
+         let turbo = TurboQuantKVCache(
+             bits: max(keyBits, valueBits), keyBits: keyBits, valueBits: valueBits,
+-            keyGroupSize: resolvedKeyGroupSize)
++            keyGroupSize: resolvedKeyGroupSize, mseEightBitKeys: mseEightBitKeys)
+         // Transfer existing KV data, trimmed to the live offset (the simple
+         // cache over-allocates in steps).
+         let offset = simple.offset
+diff --git a/Libraries/MLXLMCommon/TurboQuantKernels.swift b/Libraries/MLXLMCommon/TurboQuantKernels.swift
+index 93884b97ce02f09ed075c3479d46c7cd09666d03..de243d5df8c4d90f876e24b072393d2299a7bcc4 100644
+--- a/Libraries/MLXLMCommon/TurboQuantKernels.swift
++++ b/Libraries/MLXLMCommon/TurboQuantKernels.swift
+@@ -50,8 +50,8 @@ enum TurboQuantMetalKernels {
+         float norm_val = norms[kv_idx * token_count + k_idx];
+
+         // Load codebook into registers (small: 4-16 entries)
+-        float cb[LEVELS];
+-        for (uint i = 0; i < LEVELS; i++) {
++        float cb[LEVELS <= 16 ? LEVELS : 1];
++        for (uint i = 0; LEVELS <= 16 && i < LEVELS; i++) {
+             cb[i] = codebook[i];
+         }
+
+@@ -72,7 +72,7 @@ enum TurboQuantMetalKernels {
+             value &= MASK;
+
+             // Codebook lookup + accumulate dot product
+-            acc += q_ptr[d] * cb[value];
++            acc += q_ptr[d] * (LEVELS <= 16 ? cb[value] : codebook[value]);
+         }
+
+         // SIMD reduction across 32 lanes
+@@ -148,8 +148,14 @@ enum TurboQuantMetalKernels {
+         // Metal compiles (rotated > boundaries[b]) to a predicated 0/1, summing these
+         // is branchless and avoids SIMD lane divergence.
+         uint idx = 0;
+-        for (uint b = 0; b < LEVELS - 1; b++) {
+-            idx += (uint)(rotated > boundaries[b]);
++        if (Bits > 4) {
++            for (uint step = LEVELS >> 1; step > 0; step >>= 1) {
++                idx += rotated > boundaries[idx + step - 1] ? step : 0u;
++            }
++        } else {
++            for (uint b = 0; b < LEVELS - 1; b++) {
++                idx += (uint)(rotated > boundaries[b]);
++            }
+         }
+
+         // --- Step 6: Pack bits into uint32 word (atomic OR) ---
+@@ -160,7 +166,7 @@ enum TurboQuantMetalKernels {
+
+         // Pack bits, use threadgroup shared memory to avoid atomic contention
+         // Each thread writes its index bits to shared, then thread 0 per word writes output
+-        threadgroup uint shared_packed[64];  // max PackedWidth = 64 words
++        threadgroup uint shared_packed[PackedWidth];
+         if (d < PackedWidth) shared_packed[d] = 0;
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+@@ -308,8 +314,14 @@ enum TurboQuantMetalKernels {
+         // --- Step 5: Quantize via branchless boundary comparison ---
+         // V2.1 optimization: arithmetic sum avoids SIMD lane divergence
+         uint idx = 0;
+-        for (uint b = 0; b < LEVELS - 1; b++) {
+-            idx += (uint)(rotated > boundaries[b]);
++        if (Bits > 4) {
++            for (uint step = LEVELS >> 1; step > 0; step >>= 1) {
++                idx += rotated > boundaries[idx + step - 1] ? step : 0u;
++            }
++        } else {
++            for (uint b = 0; b < LEVELS - 1; b++) {
++                idx += (uint)(rotated > boundaries[b]);
++            }
+         }
+
+         // --- Step 6: Pack bits into uint32 word (atomic OR) ---
+@@ -318,7 +330,7 @@ enum TurboQuantMetalKernels {
+         uint shift = bit_offset % 32;
+         uint masked = idx & ((1u << Bits) - 1u);
+
+-        threadgroup uint shared_packed[64];
++        threadgroup uint shared_packed[PackedWidth];
+         if (d < PackedWidth) shared_packed[d] = 0;
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+@@ -363,8 +375,14 @@ enum TurboQuantMetalKernels {
+
+         float calibrated = rotated[row * Dim + d] / scale[d];
+         uint idx = 0;
+-        for (uint b = 0; b < LEVELS - 1; b++) {
+-            idx += (uint)(calibrated > boundaries[b]);
++        if (Bits > 4) {
++            for (uint step = LEVELS >> 1; step > 0; step >>= 1) {
++                idx += calibrated > boundaries[idx + step - 1] ? step : 0u;
++            }
++        } else {
++            for (uint b = 0; b < LEVELS - 1; b++) {
++                idx += (uint)(calibrated > boundaries[b]);
++            }
+         }
+
+         uint bit_offset = d * Bits;
+@@ -372,7 +390,7 @@ enum TurboQuantMetalKernels {
+         uint shift = bit_offset % 32;
+         uint masked = idx & ((1u << Bits) - 1u);
+
+-        threadgroup uint shared_packed[64];
++        threadgroup uint shared_packed[PackedWidth];
+         if (d < PackedWidth) shared_packed[d] = 0;
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+@@ -451,14 +469,14 @@ enum TurboQuantMetalKernels {
+         if (t_end > (uint)token_count) t_end = (uint)token_count;
+
+         // Load key codebook into registers
+-        float key_cb[KEY_LEVELS];
+-        for (uint i = 0; i < KEY_LEVELS; i++) {
++        float key_cb[KEY_LEVELS <= 16 ? KEY_LEVELS : 1];
++        for (uint i = 0; KEY_LEVELS <= 16 && i < KEY_LEVELS; i++) {
+             key_cb[i] = key_codebook[i];
+         }
+
+         // Load value codebook into registers
+-        float val_cb[VAL_LEVELS];
+-        for (uint i = 0; i < VAL_LEVELS; i++) {
++        float val_cb[VAL_LEVELS <= 16 ? VAL_LEVELS : 1];
++        for (uint i = 0; VAL_LEVELS <= 16 && i < VAL_LEVELS; i++) {
+             val_cb[i] = val_codebook[i];
+         }
+
+@@ -496,7 +514,7 @@ enum TurboQuantMetalKernels {
+                 }
+                 k_value &= KEY_MASK;
+
+-                dot_partial += q_vals[i] * key_cb[k_value];
++                dot_partial += q_vals[i] * (KEY_LEVELS <= 16 ? key_cb[k_value] : key_codebook[k_value]);
+             }
+
+             float score = simd_sum(dot_partial) * k_norm;
+@@ -523,7 +541,7 @@ enum TurboQuantMetalKernels {
+                 }
+                 v_value &= VAL_MASK;
+
+-                o[i] = o[i] * exp_diff + exp_score * (val_cb[v_value] * v_norm);
++                o[i] = o[i] * exp_diff + exp_score * ((VAL_LEVELS <= 16 ? val_cb[v_value] : val_codebook[v_value]) * v_norm);
+             }
+
+             l = l * exp_diff + exp_score;
+@@ -569,12 +587,12 @@ enum TurboQuantMetalKernels {
+         uint q_idx = thread_position_in_grid.y;
+         uint kv_idx = q_idx / repeat_count;
+
+-        float key_cb[KEY_LEVELS];
+-        for (uint i = 0; i < KEY_LEVELS; i++) {
++        float key_cb[KEY_LEVELS <= 16 ? KEY_LEVELS : 1];
++        for (uint i = 0; KEY_LEVELS <= 16 && i < KEY_LEVELS; i++) {
+             key_cb[i] = key_codebook[i];
+         }
+-        float val_cb[VAL_LEVELS];
+-        for (uint i = 0; i < VAL_LEVELS; i++) {
++        float val_cb[VAL_LEVELS <= 16 ? VAL_LEVELS : 1];
++        for (uint i = 0; VAL_LEVELS <= 16 && i < VAL_LEVELS; i++) {
+             val_cb[i] = val_codebook[i];
+         }
+
+@@ -607,7 +625,7 @@ enum TurboQuantMetalKernels {
+                     value |= k_packed_ptr[word_idx + 1] << ((uint)KeyBits - (uint)spill);
+                 }
+                 value &= KEY_MASK;
+-                dot_partial += q_vals[i] * key_cb[value];
++                dot_partial += q_vals[i] * (KEY_LEVELS <= 16 ? key_cb[value] : key_codebook[value]);
+             }
+             float score = simd_sum(dot_partial) * k_norm;
+
+@@ -630,7 +648,7 @@ enum TurboQuantMetalKernels {
+                     value |= v_packed_ptr[word_idx + 1] << ((uint)ValueBits - (uint)spill);
+                 }
+                 value &= VAL_MASK;
+-                o[i] = o[i] * exp_diff + exp_score * (val_cb[value] * v_norm);
++                o[i] = o[i] * exp_diff + exp_score * ((VAL_LEVELS <= 16 ? val_cb[value] : val_codebook[value]) * v_norm);
+             }
+             l = l * exp_diff + exp_score;
+             m = new_m;
+@@ -700,8 +718,8 @@ enum TurboQuantMetalKernels {
+         if (t_end > (uint)token_count) t_end = (uint)token_count;
+
+         // Load value codebook into registers
+-        float val_cb[VAL_LEVELS];
+-        for (uint i = 0; i < VAL_LEVELS; i++) {
++        float val_cb[VAL_LEVELS <= 16 ? VAL_LEVELS : 1];
++        for (uint i = 0; VAL_LEVELS <= 16 && i < VAL_LEVELS; i++) {
+             val_cb[i] = val_codebook[i];
+         }
+
+@@ -752,7 +770,7 @@ enum TurboQuantMetalKernels {
+                 }
+                 v_value &= VAL_MASK;
+
+-                o[i] = o[i] * exp_diff + exp_score * (val_cb[v_value] * v_norm);
++                o[i] = o[i] * exp_diff + exp_score * ((VAL_LEVELS <= 16 ? val_cb[v_value] : val_codebook[v_value]) * v_norm);
+             }
+
+             l = l * exp_diff + exp_score;
+@@ -800,8 +818,8 @@ enum TurboQuantMetalKernels {
+         if (t_end > (uint)token_count) t_end = (uint)token_count;
+
+         // Load value codebook into registers
+-        float val_cb[VAL_LEVELS];
+-        for (uint i = 0; i < VAL_LEVELS; i++) {
++        float val_cb[VAL_LEVELS <= 16 ? VAL_LEVELS : 1];
++        for (uint i = 0; VAL_LEVELS <= 16 && i < VAL_LEVELS; i++) {
+             val_cb[i] = val_codebook[i];
+         }
+
+@@ -858,7 +876,7 @@ enum TurboQuantMetalKernels {
+                 }
+                 v_value &= VAL_MASK;
+
+-                o[i] = o[i] * exp_diff + exp_score * (val_cb[v_value] * v_norm);
++                o[i] = o[i] * exp_diff + exp_score * ((VAL_LEVELS <= 16 ? val_cb[v_value] : val_codebook[v_value]) * v_norm);
+             }
+
+             l = l * exp_diff + exp_score;
+@@ -935,14 +953,14 @@ enum TurboQuantMetalKernels {
+         if (t_end > q_abs + 1) t_end = q_abs + 1;
+
+         // Load key codebook into registers
+-        float key_cb[KEY_LEVELS];
+-        for (uint i = 0; i < KEY_LEVELS; i++) {
++        float key_cb[KEY_LEVELS <= 16 ? KEY_LEVELS : 1];
++        for (uint i = 0; KEY_LEVELS <= 16 && i < KEY_LEVELS; i++) {
+             key_cb[i] = key_codebook[i];
+         }
+
+         // Load value codebook into registers
+-        float val_cb[VAL_LEVELS];
+-        for (uint i = 0; i < VAL_LEVELS; i++) {
++        float val_cb[VAL_LEVELS <= 16 ? VAL_LEVELS : 1];
++        for (uint i = 0; VAL_LEVELS <= 16 && i < VAL_LEVELS; i++) {
+             val_cb[i] = val_codebook[i];
+         }
+
+@@ -980,7 +998,7 @@ enum TurboQuantMetalKernels {
+                 }
+                 k_value &= KEY_MASK;
+
+-                dot_partial += q_vals[i] * key_cb[k_value];
++                dot_partial += q_vals[i] * (KEY_LEVELS <= 16 ? key_cb[k_value] : key_codebook[k_value]);
+             }
+
+             float score = simd_sum(dot_partial) * k_norm;
+@@ -1007,7 +1025,7 @@ enum TurboQuantMetalKernels {
+                 }
+                 v_value &= VAL_MASK;
+
+-                o[i] = o[i] * exp_diff + exp_score * (val_cb[v_value] * v_norm);
++                o[i] = o[i] * exp_diff + exp_score * ((VAL_LEVELS <= 16 ? val_cb[v_value] : val_codebook[v_value]) * v_norm);
+             }
+
+             l = l * exp_diff + exp_score;
+@@ -1077,14 +1095,14 @@ enum TurboQuantMetalKernels {
+         if (t_end > (uint)token_count) t_end = (uint)token_count;
+
+         // Load key codebook into registers (shared across all NR0 queries)
+-        float key_cb[KEY_LEVELS];
+-        for (uint i = 0; i < KEY_LEVELS; i++) {
++        float key_cb[KEY_LEVELS <= 16 ? KEY_LEVELS : 1];
++        for (uint i = 0; KEY_LEVELS <= 16 && i < KEY_LEVELS; i++) {
+             key_cb[i] = key_codebook[i];
+         }
+
+         // Load value codebook into registers (shared across all NR0 queries)
+-        float val_cb[VAL_LEVELS];
+-        for (uint i = 0; i < VAL_LEVELS; i++) {
++        float val_cb[VAL_LEVELS <= 16 ? VAL_LEVELS : 1];
++        for (uint i = 0; VAL_LEVELS <= 16 && i < VAL_LEVELS; i++) {
+             val_cb[i] = val_codebook[i];
+         }
+
+@@ -1141,7 +1159,7 @@ enum TurboQuantMetalKernels {
+                     k_value |= (k_packed_ptr[k_word_idx + 1] << ((uint)KeyBits - (uint)k_spill));
+                 }
+                 k_value &= KEY_MASK;
+-                k_decoded[i] = key_cb[k_value];
++                k_decoded[i] = (KEY_LEVELS <= 16 ? key_cb[k_value] : key_codebook[k_value]);
+             }
+             float k_norm = key_norms[kv_indices[0] * token_count + t];
+
+@@ -1162,7 +1180,7 @@ enum TurboQuantMetalKernels {
+                     v_value |= (v_packed_ptr[v_word_idx + 1] << ((uint)ValueBits - (uint)v_spill));
+                 }
+                 v_value &= VAL_MASK;
+-                v_decoded[i] = val_cb[v_value] * v_norm;
++                v_decoded[i] = (VAL_LEVELS <= 16 ? val_cb[v_value] : val_codebook[v_value]) * v_norm;
+             }
+
+             // --- Score + softmax + V accumulate for each of NR0 queries ---
+@@ -1279,10 +1297,10 @@ enum TurboQuantMetalKernels {
+         if (t_end > max_q_abs + 1) t_end = max_q_abs + 1;
+
+         // Load codebooks (shared across all NR0 queries)
+-        float key_cb[KEY_LEVELS];
+-        for (uint i = 0; i < KEY_LEVELS; i++) key_cb[i] = key_codebook[i];
+-        float val_cb[VAL_LEVELS];
+-        for (uint i = 0; i < VAL_LEVELS; i++) val_cb[i] = val_codebook[i];
++        float key_cb[KEY_LEVELS <= 16 ? KEY_LEVELS : 1];
++        for (uint i = 0; KEY_LEVELS <= 16 && i < KEY_LEVELS; i++) key_cb[i] = key_codebook[i];
++        float val_cb[VAL_LEVELS <= 16 ? VAL_LEVELS : 1];
++        for (uint i = 0; VAL_LEVELS <= 16 && i < VAL_LEVELS; i++) val_cb[i] = val_codebook[i];
+
+         // Load query values for all NR0 rows
+         float q_vals[NR0 * DIMS_PER_LANE];
+@@ -1325,7 +1343,7 @@ enum TurboQuantMetalKernels {
+                     k_value |= (k_packed_ptr[k_word_idx + 1] << ((uint)KeyBits - (uint)k_spill));
+                 }
+                 k_value &= KEY_MASK;
+-                k_decoded[i] = key_cb[k_value];
++                k_decoded[i] = (KEY_LEVELS <= 16 ? key_cb[k_value] : key_codebook[k_value]);
+             }
+             float k_norm = key_norms[kv_idx * token_count + t];
+
+@@ -1345,7 +1363,7 @@ enum TurboQuantMetalKernels {
+                     v_value |= (v_packed_ptr[v_word_idx + 1] << ((uint)ValueBits - (uint)v_spill));
+                 }
+                 v_value &= VAL_MASK;
+-                v_decoded[i] = val_cb[v_value] * v_norm;
++                v_decoded[i] = (VAL_LEVELS <= 16 ? val_cb[v_value] : val_codebook[v_value]) * v_norm;
+             }
+
+             // Score + softmax + V for each query row (with per-row causal mask)
+@@ -1551,8 +1569,8 @@ enum TurboQuantMetalKernels {
+         uint kv_head = (head_idx / chunk_len) / repeat_count;
+
+         // Load codebook
+-        float cb[LEVELS];
+-        for (uint i = 0; i < LEVELS; i++) {
++        float cb[LEVELS <= 16 ? LEVELS : 1];
++        for (uint i = 0; LEVELS <= 16 && i < LEVELS; i++) {
+             cb[i] = codebook[i];
+         }
+
+@@ -1575,7 +1593,7 @@ enum TurboQuantMetalKernels {
+             }
+             value &= MASK;
+
+-            acc += w * norm_val * cb[value];
++            acc += w * norm_val * (LEVELS <= 16 ? cb[value] : codebook[value]);
+         }
+
+         output[head_idx * Dim + d] = acc;
+diff --git a/Tests/MLXLMTests/ForkCacheCompatibilityTests.swift b/Tests/MLXLMTests/ForkCacheCompatibilityTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..87d668230815de61057bae037a057d8713c29f93
+--- /dev/null
++++ b/Tests/MLXLMTests/ForkCacheCompatibilityTests.swift
+@@ -0,0 +1,28 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import MLX
++import MLXLMCommon
++import Testing
++
++extension MLXTestingSuite {
++    @Suite
++    struct ForkCacheCompatibilityTests {
++        @Test func compressedHistoryParticipatesInAttention() throws {
++            let cache = TurboQuantKVCache(bits: 4)
++            let keys = MLXArray(0 ..< 384).asType(.float32).reshaped(1, 1, 3, 128) / 384
++            _ = cache.update(keys: keys, values: keys + 1)
++            let queries = MLXArray.ones([1, 1, 1, 128])
++            let next = MLXArray.zeros(like: queries)
++            let output = attentionWithCacheUpdate(
++                queries: queries, keys: next, values: next, cache: cache, scale: 0.125)
++            #expect(cache.isCompressed)
++            #expect(cache.offset == 4)
++            let history = try #require(cache.currentKeyValues())
++            let expected = MLXFast.scaledDotProductAttention(
++                queries: queries, keys: history.keys, values: history.values,
++                scale: 0.125, mask: .none)
++            #expect(allClose(output, expected, rtol: 1e-3, atol: 1e-3).item(Bool.self))
++            #expect(output.mean().item(Float.self) > 0.5)
++        }
++    }
++}

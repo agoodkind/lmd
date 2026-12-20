@@ -90,6 +90,38 @@ final class ChatModelQuantizerTests: XCTestCase {
     }
   }
 
+  func testKimiK2ReloadsWithByteRanksAfterQuantization() async throws {
+    let data = Data(
+      """
+      {"model_type":"kimi_k2","architectures":["DeepseekV3ForCausalLM"],
+       "vocab_size":513,"hidden_size":64,"intermediate_size":128,"moe_intermediate_size":64,
+       "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,
+       "norm_topk_prob":true,"routed_scaling_factor":1,"first_k_dense_replace":1,"moe_layer_freq":1,
+       "q_lora_rank":64,"kv_lora_rank":64,"qk_rope_head_dim":16,"qk_nope_head_dim":16,
+       "v_head_dim":32,"rms_norm_eps":0.00001,"rope_theta":10000,
+       "max_position_embeddings":128,"attention_bias":false}
+      """.utf8)
+    try await Device.withDefaultDevice(.cpu) {
+      let config = try JSONDecoder().decode(DeepseekV3Configuration.self, from: data)
+      let model = withRandomState(.init(seed: 42)) { DeepseekV3Model(config) }
+      let source = try fixture(configuration: data, model: model)
+      try FileManager.default.removeItem(
+        at: source.directory.appendingPathComponent("tokenizer.json"))
+      let tokenizer =
+        #"{"tokenizer_class":"TikTokenTokenizer","added_tokens_decoder":{},"chat_template":"{{ messages }}"}"#
+      try Data(tokenizer.utf8).write(
+        to: source.directory.appendingPathComponent("tokenizer_config.json"))
+      var ranks = (UInt8.min...UInt8.max).map { "\(Data([$0]).base64EncodedString()) \($0)" }
+      ranks.append("YWI= 256")
+      let bytes = Data(ranks.joined(separator: "\n").utf8)
+      try bytes.write(to: source.directory.appendingPathComponent("tiktoken.model"))
+      let output = source.directory.deletingLastPathComponent().appendingPathComponent("affine")
+      try await ChatModelQuantizer(mode: "affine").convert(from: source, to: output)
+      let converted = try Data(contentsOf: output.appendingPathComponent("tiktoken.model"))
+      expect(converted) == bytes
+    }
+  }
+
   func testGLM4KeepsNarrowMultiLinearWeightsAndQuantizesAlignedProjections() async throws {
     let data = Data(
       """

@@ -12,6 +12,9 @@ import MLXLMCommon
 
 public enum LMDModelTypes {
   public static func register() async {
+    await LLMTypeRegistry.shared.registerModelType(KimiK2.modelType) { data in
+      try KimiK2.create(data)
+    }
     await LLMTypeRegistry.shared.registerModelType("flint") { data in
       let configuration = try JSONDecoder.json5().decode(FlintConfiguration.self, from: data)
       try configuration.validateModelConfiguration()

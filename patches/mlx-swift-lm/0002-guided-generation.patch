@@ -1,0 +1,766 @@
+diff --git a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
+index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd610222c6eb4fb 100644
+--- a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
++++ b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
+@@ -55,6 +55,8 @@ public enum GuidedGenerationLoop {
+     ///     the embedding size). Used to correctly interpret the grammar bitmask.
+     ///   - kvCache: Typed KV-cache capacity and compression configuration. Prefer
+     ///     this over the legacy scalar quantization parameters.
++    ///   - recurrentState: Storage precision for gated delta caches.
++    ///   - attentionFormat: Optional storage format for supported attention layers.
+     ///   - kvBits: Bit width for KV-cache quantization, or nil to disable. When
+     ///     set, the KV cache is quantized after each forward pass to reduce
+     ///     memory use, mirroring the unconstrained `TokenIterator`. nil is a
+@@ -84,6 +86,7 @@ public enum GuidedGenerationLoop {
+     ///   - prefill: Prompt prefill parameters (step size, chunking strategy,
+     ///     progress callback). Defaults to a 512-token step with balanced
+     ///     chunking.
++    ///   - firstEmission: Reports the cumulative token count just before the first nonempty text delta.
+     ///   - emit: Callback for each text delta. Return `false` to stop.
+     /// - Returns: Total number of tokens generated (including FF tokens).
+     /// - Throws: `GuidedGenerationError.incompleteOutput` if maxTokens is
+@@ -98,6 +101,8 @@ public enum GuidedGenerationLoop {
+         maxTokens: Int,
+         vocabSize: Int,
+         kvCache: KVCacheConfiguration? = nil,
++        recurrentState: RecurrentStatePrecision = .fp32,
++        attentionFormat: AttentionCacheFormat? = nil,
+         kvBits: Int? = nil,
+         kvGroupSize: Int = 64,
+         quantizedKVStart: Int = 0,
+@@ -110,15 +115,135 @@ public enum GuidedGenerationLoop {
+         logitProcessor: (any LogitProcessor)? = nil,
+         logitSampler: (any LogitSampler)? = nil,
+         prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
++        firstEmission: (@Sendable (Int) -> Void)? = nil,
+         emit: (String) -> Bool
+     ) throws -> Int {
++        let session = try prepare(
++            input: input, context: context, constraint: constraint, maxTokens: maxTokens,
++            vocabSize: vocabSize, kvCache: kvCache, recurrentState: recurrentState,
++            attentionFormat: attentionFormat, kvBits: kvBits, kvGroupSize: kvGroupSize,
++            quantizedKVStart: quantizedKVStart, completionReserve: completionReserve,
++            hardReserve: hardReserve, closingBias: closingBias, whitespaceBias: whitespaceBias,
++            whitespaceTokenIDs: whitespaceTokenIDs, diagnosticLog: diagnosticLog,
++            logitProcessor: logitProcessor, logitSampler: logitSampler, prefill: prefill,
++            firstEmission: firstEmission, settleCache: false)
++        defer { session.finalize() }
++        while try session.canAdvance(), let tokens = try session.sample(emit) {
++            try session.forward(context.model, tokens)
++        }
++        return try session.finish(emit)
++    }
++
++    /// Release exclusive model access between grammar decisions. Each decision
++    /// includes the sampled token and any tokens that the grammar forces.
++    @discardableResult
++    public static func run(
++        input: LMInput,
++        container: ModelContainer,
++        constraint: GrammarConstraint,
++        maxTokens: Int,
++        vocabSize: Int,
++        kvCache: KVCacheConfiguration? = nil,
++        recurrentState: RecurrentStatePrecision = .fp32,
++        attentionFormat: AttentionCacheFormat? = nil,
++        kvBits: Int? = nil,
++        kvGroupSize: Int = 64,
++        quantizedKVStart: Int = 0,
++        completionReserve: Int = 64,
++        hardReserve: Int = 0,
++        closingBias: MLXArray? = nil,
++        whitespaceBias: MLXArray? = nil,
++        whitespaceTokenIDs: Set<Int> = [],
++        diagnosticLog: Bool = false,
++        logitProcessor: (any LogitProcessor)? = nil,
++        logitSampler: (any LogitSampler)? = nil,
++        prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
++        firstEmission: (@Sendable (Int) -> Void)? = nil,
++        beforeNextToken: @escaping @Sendable () async -> Void,
++        emit: (String) -> Bool
++    ) async throws -> Int {
++        let inputs = (input, closingBias, whitespaceBias, logitProcessor, logitSampler)
++        let (prepared, modelID) = try await container.perform(nonSendable: inputs) { context, values in
++            try Task.checkCancellation()
++            let (input, closingBias, whitespaceBias, logitProcessor, logitSampler) = values
++            let session = try prepare(
++                input: input, context: context, constraint: constraint, maxTokens: maxTokens,
++                vocabSize: vocabSize, kvCache: kvCache, recurrentState: recurrentState,
++                attentionFormat: attentionFormat, kvBits: kvBits, kvGroupSize: kvGroupSize,
++                quantizedKVStart: quantizedKVStart, completionReserve: completionReserve,
++                hardReserve: hardReserve, closingBias: closingBias, whitespaceBias: whitespaceBias,
++                whitespaceTokenIDs: whitespaceTokenIDs, diagnosticLog: diagnosticLog,
++                logitProcessor: logitProcessor, logitSampler: logitSampler, prefill: prefill,
++                firstEmission: firstEmission, settleCache: true)
++            return (SendableBox(session), ObjectIdentifier(context.model))
++        }
++        let checkModel: @Sendable (ModelContext) throws -> Void = { context in
++            guard ObjectIdentifier(context.model) == modelID else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "The model changed during guided generation. Restart the request.")
++            }
++        }
++        let session = prepared.consume()
++        defer { session.finalize() }
++        while try session.canAdvance() {
++            await beforeNextToken()
++            try Task.checkCancellation()
++            try await container.perform { try checkModel($0) }
++            try Task.checkCancellation()
++            guard let tokens = try session.sample(emit) else { break }
++            try await container.perform(nonSendable: session.forward) { context, forward in
++                try Task.checkCancellation()
++                // Another caller can replace the model during sampling or emission.
++                try checkModel(context)
++                try forward(context.model, tokens)
++            }
++        }
++        return try session.finish(emit)
++    }
++
++    // These closures share one request's mutable state. The caller supplies
++    // the model only during a forward pass and never stores it in the session.
++    private struct Session {
++        let canAdvance: () throws -> Bool
++        let sample: ((String) -> Bool) throws -> [Int32]?
++        let forward: (any LanguageModel, [Int32]) throws -> Void
++        let finish: ((String) -> Bool) throws -> Int
++        let finalize: () -> Void
++    }
++
++    private static func prepare(
++        input: LMInput,
++        context: ModelContext,
++        constraint: GrammarConstraint,
++        maxTokens: Int,
++        vocabSize: Int,
++        kvCache: KVCacheConfiguration?,
++        recurrentState: RecurrentStatePrecision,
++        attentionFormat: AttentionCacheFormat?,
++        kvBits: Int?,
++        kvGroupSize: Int,
++        quantizedKVStart: Int,
++        completionReserve: Int,
++        hardReserve: Int,
++        closingBias: MLXArray?,
++        whitespaceBias: MLXArray?,
++        whitespaceTokenIDs: Set<Int>,
++        diagnosticLog: Bool,
++        logitProcessor: (any LogitProcessor)?,
++        logitSampler: (any LogitSampler)?,
++        prefill: PrefillParameters,
++        firstEmission: (@Sendable (Int) -> Void)?,
++        settleCache: Bool
++    ) throws -> Session {
+         let model = context.model
+         let diagnosticSink = GuidedGenerationDiagnosticSink.current
+-        let generationParameters = GenerateParameters(
++        var generationParameters = GenerateParameters(
+             kvCache: kvCache,
+             kvBits: kvBits,
+             kvGroupSize: kvGroupSize,
+             quantizedKVStart: quantizedKVStart)
++        generationParameters.recurrentState = recurrentState
++        generationParameters.attentionFormat = attentionFormat
+         let kvCachePlan = try generationParameters.kvCachePlan()
+         let cacheStorage = try kvCachePlan.validated(
+             KVCacheStorage(
+@@ -126,7 +251,10 @@ public enum GuidedGenerationLoop {
+         var modelState: LMOutput.State?
+         var processor = logitProcessor
+         processor?.prompt(input.text.tokens)
+-        defer { processor?.finalizeGeneration() }
++        var prepared = false
++        defer {
++            if !prepared { processor?.finalizeGeneration() }
++        }
+
+         // Build EOS token set
+         let stopTokenIDs = Self.buildStopTokenIDs(
+@@ -134,6 +262,13 @@ public enum GuidedGenerationLoop {
+             configuration: context.configuration
+         )
+
++        // A slice can retain the entire prompt projection during a permit wait.
++        // Gathering a single position gives the pending row its own allocation.
++        func pendingLogits(_ rows: MLXArray) -> MLXArray {
++            guard settleCache else { return rows }
++            return take(rows, MLXArray([Int32(rows.dim(1) - 1)]), axis: 1)
++        }
++
+         // Prefill prompt and get first set of logits
+         var logits: MLXArray
+         let inputLength = input.text.cacheSequenceLength
+@@ -150,12 +285,12 @@ public enum GuidedGenerationLoop {
+                 tokens[text: .newAxis], cache: cacheStorage.cache, state: nil)
+             cacheStorage.commitProcessedTokens(remainingLength)
+             modelState = result.state
+-            logits = result.logits
++            logits = pendingLogits(result.logits)
+
+         case .logits(let result):
+             cacheStorage.commitProcessedTokens(inputLength)
+             modelState = result.state
+-            logits = result.logits
++            logits = pendingLogits(result.logits)
+         }
+
+         try kvCachePlan.applyAndValidate(to: cacheStorage)
+@@ -195,6 +330,12 @@ public enum GuidedGenerationLoop {
+         let startInstant = clock.now
+         var accumulatedText = ""
+
++        func emitText(_ text: String, generated: Int, emit: (String) -> Bool) -> Bool {
++            if accumulatedText.isEmpty && !text.isEmpty { firstEmission?(generated) }
++            accumulatedText += text
++            return emit(text)
++        }
++
+         // Logit dimension is constant across the generation; capture once so the
+         // grammar-mask array can be built outside applyMaskAndSample.
+         let logitDim = logits.shape[logits.ndim - 1]
+@@ -204,9 +345,8 @@ public enum GuidedGenerationLoop {
+         var mask = try constraint.computeMask()
+         var maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
+
+-        while tokenCount < maxTokens {
+-            // Cooperative cancellation: exit promptly when the enclosing Task
+-            // is cancelled (e.g. test timeout or user-initiated cancellation).
++        func canAdvance() throws -> Bool {
++            guard tokenCount < maxTokens else { return false }
+             try Task.checkCancellation()
+
+             // Diagnostic: capture mask state before sampling
+@@ -234,9 +374,13 @@ public enum GuidedGenerationLoop {
+                         "[GuidedGen] Stop reason: mask.isTerminated at token \(tokenCount)")
+                 }
+                 grammarStopped = true
+-                break
++                return false
+             }
++            return true
++        }
+
++        let unknownTokenID = context.tokenizer.unknownTokenId
++        func sample(_ emit: (String) -> Bool) throws -> [Int32]? {
+             // Zone policy for budget management:
+             //
+             //   Normal zone (tokenCount < maxTokens - completionReserve):
+@@ -323,14 +467,14 @@ public enum GuidedGenerationLoop {
+             // `applyMaskAndSample` set it to -inf, so the sampler could not
+             // have selected it.
+             if mask.needsApply {
+-                if tokenId == context.tokenizer.unknownTokenId || stopTokenIDs.contains(tokenId) {
++                if tokenId == unknownTokenID || stopTokenIDs.contains(tokenId) {
+                     if diagnosticLog {
+                         logger.info(
+                             "[GuidedGen] Stop reason: EOS/unk tokenId=\(tokenId) at token \(tokenCount)"
+                         )
+                     }
+                     grammarStopped = true
+-                    break
++                    return nil
+                 }
+             }
+
+@@ -341,12 +485,9 @@ public enum GuidedGenerationLoop {
+             // Yield the sampled token
+             detokenizer.append(token: tokenId)
+             processor?.didEmit(token: tokenId)
+-            if let text = detokenizer.next() {
+-                accumulatedText += text
+-                if !emit(text) {
+-                    consumerStopped = true
+-                    break
+-                }
++            if let text = detokenizer.next(), !emitText(text, generated: tokenCount + 1, emit: emit) {
++                consumerStopped = true
++                return nil
+             }
+             tokenCount += 1
+
+@@ -369,7 +510,7 @@ public enum GuidedGenerationLoop {
+                     )
+                 }
+                 grammarStopped = true
+-                break
++                return nil
+             }
+
+             // Handle fast-forward tokens. CommitResult.tokens carries
+@@ -377,39 +518,23 @@ public enum GuidedGenerationLoop {
+             // back by xgrammar), so use the array directly.
+             let ffTokens: [Int32] = commitResult.tokens
+
+-            if !ffTokens.isEmpty {
+-                // Yield FF tokens to output. The caller's `emit`
+-                // stop signal (`emit(text) == false`) must halt
+-                // generation immediately, just like on the sampled-
+-                // token path above. A bare `break` here would only
+-                // exit the inner `for`, leaving the outer `while` to
+-                // run another full iteration — wasting GPU work and
+-                // violating the caller's stop contract. Propagate
+-                // through `shouldStopAfterFF` and break the outer
+-                // `while` after the FF block.
+-                var shouldStopAfterFF = false
+-                for ffToken in ffTokens {
+-                    if tokenCount >= maxTokens {
+-                        shouldStopAfterFF = true
+-                        break
+-                    }
+-                    processor?.didSample(token: MLXArray([ffToken]))
+-                    diagnosticSink?.recordFastForwardToken(Int(ffToken))
+-                    detokenizer.append(token: Int(ffToken))
+-                    processor?.didEmit(token: Int(ffToken))
+-                    if let text = detokenizer.next() {
+-                        accumulatedText += text
+-                        if !emit(text) {
+-                            consumerStopped = true
+-                            shouldStopAfterFF = true
+-                            break
+-                        }
+-                    }
+-                    tokenCount += 1
++            for ffToken in ffTokens {
++                guard tokenCount < maxTokens else { return nil }
++                processor?.didSample(token: MLXArray([ffToken]))
++                diagnosticSink?.recordFastForwardToken(Int(ffToken))
++                detokenizer.append(token: Int(ffToken))
++                processor?.didEmit(token: Int(ffToken))
++                if let text = detokenizer.next(), !emitText(text, generated: tokenCount + 1, emit: emit) {
++                    consumerStopped = true
++                    return nil
+                 }
++                tokenCount += 1
++            }
++            return [Int32(tokenId)] + ffTokens
++        }
+
+-                if shouldStopAfterFF { break }
+-
++        func forward(_ model: any LanguageModel, _ fedTokens: [Int32]) throws {
++            if fedTokens.count > 1 {
+                 // Feed the sampled token before its FF tokens, so later logits
+                 // condition on the same tokens as the output.
+                 // Batching (T_q > 1 with populated cache) triggers an MLX
+@@ -418,7 +543,6 @@ public enum GuidedGenerationLoop {
+                 // a broadcast failure on models with global attention layers
+                 // (e.g., Gemma 3). Single-token passes (T_q=1) use the
+                 // optimized Metal kernel and skip the mask entirely.
+-                let fedTokens = [Int32(tokenId)] + ffTokens
+                 for (i, fedToken) in fedTokens.enumerated() {
+                     let tokenInput = LMInput.Text(tokens: MLXArray([fedToken]))
+                     let result = model(
+@@ -430,7 +554,7 @@ public enum GuidedGenerationLoop {
+                     modelState = result.state
+                     // Only need logits from the last FF token
+                     if i == fedTokens.count - 1 {
+-                        logits = result.logits
++                        logits = pendingLogits(result.logits)
+                     }
+                 }
+
+@@ -450,7 +574,7 @@ public enum GuidedGenerationLoop {
+                 eval(logits)
+             } else {
+                 // Normal single-token forward pass (lazy)
+-                let nextInput = LMInput.Text(tokens: MLXArray([Int32(token)]))
++                let nextInput = LMInput.Text(tokens: MLXArray(fedTokens))
+                 let result = model(
+                     nextInput[text: .newAxis],
+                     cache: cacheStorage.cache.isEmpty ? nil : cacheStorage.cache,
+@@ -458,7 +582,7 @@ public enum GuidedGenerationLoop {
+                 )
+                 cacheStorage.commitProcessedTokens(nextInput.cacheSequenceLength)
+                 modelState = result.state
+-                logits = result.logits
++                logits = pendingLogits(result.logits)
+
+                 // Quantize the KV cache after the forward pass, matching the
+                 // unconstrained TokenIterator. No-op unless `kvBits` is set.
+@@ -475,36 +599,44 @@ public enum GuidedGenerationLoop {
+                 // Wait for GPU to finish (may already be done)
+                 eval(logits)
+             }
++            if settleCache { eval(cacheStorage.cache) }
+         }
+
+-        if !consumerStopped, let text = detokenizer.finish(), !text.isEmpty {
+-            accumulatedText += text
+-            _ = emit(text)
++        func finish(_ emit: (String) -> Bool) throws -> Int {
++            if !consumerStopped, let text = detokenizer.finish(), !text.isEmpty {
++                _ = emitText(text, generated: tokenCount, emit: emit)
++            }
++
++            if diagnosticLog {
++                // Log final generation stats
++                let totalElapsed = clock.now - startInstant
++                let totalMs =
++                    totalElapsed.components.seconds * 1000 + totalElapsed.components.attoseconds
++                    / 1_000_000_000_000_000
++                logger.info("[GuidedGen] done tokens=\(tokenCount) elapsed=\(totalMs)ms")
++            }
++            // Flush any xgrammar warnings (limit exceedances, parser state)
++            if diagnosticLog, let logs = constraint.flushLogs() {
++                logger.warning("[GuidedGen] xgrammar logs:\n\(logs)")
++            }
++
++            diagnosticSink?.recordTermination(
++                grammarTerminated: grammarStopped, generatedTokenCount: tokenCount)
++
++            // If we exhausted maxTokens without the grammar reaching a stop state,
++            // the output is structurally incomplete (e.g., truncated JSON).
++            if !grammarStopped && tokenCount >= maxTokens {
++                throw GuidedGenerationError.incompleteOutput
++            }
++
++            return tokenCount
+         }
+
+-        if diagnosticLog {
+-            // Log final generation stats
+-            let totalElapsed = clock.now - startInstant
+-            let totalMs =
+-                totalElapsed.components.seconds * 1000 + totalElapsed.components.attoseconds
+-                / 1_000_000_000_000_000
+-            logger.info("[GuidedGen] done tokens=\(tokenCount) elapsed=\(totalMs)ms")
+-        }
+-        // Flush any xgrammar warnings (limit exceedances, parser state)
+-        if diagnosticLog, let logs = constraint.flushLogs() {
+-            logger.warning("[GuidedGen] xgrammar logs:\n\(logs)")
+-        }
+-
+-        diagnosticSink?.recordTermination(
+-            grammarTerminated: grammarStopped, generatedTokenCount: tokenCount)
+-
+-        // If we exhausted maxTokens without the grammar reaching a stop state,
+-        // the output is structurally incomplete (e.g., truncated JSON).
+-        if !grammarStopped && tokenCount >= maxTokens {
+-            throw GuidedGenerationError.incompleteOutput
+-        }
+-
+-        return tokenCount
++        if settleCache { eval(logits, cacheStorage.cache) }
++        prepared = true
++        return Session(
++            canAdvance: canAdvance, sample: sample, forward: forward, finish: finish,
++            finalize: { processor?.finalizeGeneration() })
+     }
+
+     // MARK: - Internal (visible for testing)
+@@ -542,7 +674,7 @@ public enum GuidedGenerationLoop {
+         return stopTokenIDs
+     }
+
+-    /// Apply a *prebuilt* grammar mask and optional bias to logits, then argmax.
++    /// Apply the grammar mask and optional bias before sampling.
+     ///
+     /// The mask is built once per token in the eval loop's overlap window (see
+     /// `buildMaskArray`) and passed in here, so this runs no `bitmaskToMLXArray`
+diff --git a/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift b/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift
+index 73972ee60b1c4bd84ca67e3482cc348a05d60820..7ac3bee44ceacad0612a99dbf94daba5a782af0d 100644
+--- a/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift
++++ b/Libraries/MLXGuidedGeneration/TokenizerVocabExtractor.swift
+@@ -178,7 +178,7 @@ public enum TokenizerVocabExtractor {
+     /// `WhitespaceTokenBias` (in MLXLMCommon) inlines an identical helper so
+     /// the bias's whitespace classification agrees with what this extractor
+     /// reports as a token's "real bytes".
+-    static func tokenToBytes(_ token: String) -> [UInt8] {
++    public static func tokenToBytes(_ token: String) -> [UInt8] {
+         // SentencePiece byte-fallback: <0x00> through <0xFF>
+         if token.count == 6,
+             token.hasPrefix("<0x"),
+diff --git a/Libraries/MLXLMCommon/ServerPenalties.swift b/Libraries/MLXLMCommon/ServerPenalties.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..62601531d7c2c7eb82c92a68f0116886c34bcb5e
+--- /dev/null
++++ b/Libraries/MLXLMCommon/ServerPenalties.swift
+@@ -0,0 +1,85 @@
++//
++//  ServerPenalties.swift
++//  MLXLMCommon
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import MLX
++
++/// Repetition uses the entire prompt and output. Additive penalties count only generated tokens.
++final class ServerPenalties: LogitProcessor {
++    private let repetition: Float
++    private let presence: Float
++    private let frequency: Float
++    private var promptIDs: MLXArray?
++    private var seenInPrompt: MLXArray?
++    private var counts: MLXArray?
++    private var pending: [MLXArray] = []
++
++    init(repetition: Float, presence: Float, frequency: Float) {
++        self.repetition = repetition
++        self.presence = presence
++        self.frequency = frequency
++    }
++
++    func prompt(_ prompt: MLXArray) {
++        promptIDs = repetition == 1 ? nil : prompt.flattened()
++        seenInPrompt = nil
++        counts = nil
++        pending = []
++    }
++
++    @discardableResult
++    func prepare(vocabularySize size: Int) -> MLXArray {
++        if let ids = promptIDs {
++            // Media placeholders may fall outside the output vocabulary.
++            let valid = MLX.where((ids .>= 0) .&& (ids .< size), ids, MLXArray(Int32(size)))
++            let hits = MLXArray.zeros([size + 1], type: Int32.self)
++                .at[valid.asType(.int32)].add(1)
++            seenInPrompt = (hits[..<size] .> 0)
++            promptIDs = nil
++        }
++        var histogram = counts ?? MLXArray.zeros([size], type: Float.self)
++        if !pending.isEmpty {
++            let ids = concatenated(pending).asType(.int32)
++            histogram = histogram.at[ids].add(MLXArray.ones([ids.size], type: Float.self))
++            pending = []
++        }
++        counts = histogram
++        return histogram
++    }
++
++    func process(logits: MLXArray) -> MLXArray {
++        let histogram = prepare(vocabularySize: logits.dim(-1))
++        let generated = histogram .> 0
++        var result = logits
++        if repetition != 1 {
++            let seen = seenInPrompt.map { $0 .|| generated } ?? generated
++            let adjusted = MLX.where(logits .< 0, logits * repetition, logits / repetition)
++            result = MLX.where(seen, adjusted, logits)
++        }
++        if presence != 0 { result = result - generated.asType(.float32) * presence }
++        if frequency != 0 { result = result - histogram * frequency }
++        return result
++    }
++
++    func didSample(token: MLXArray) {
++        // Verification can commit a proposal before the original processor sees logits.
++        if let counts {
++            self.counts = counts.at[token.flattened().asType(.int32)].add(1)
++        } else {
++            pending.append(token.flattened())
++        }
++    }
++
++    func copy() -> Self {
++        let other = Self(repetition: repetition, presence: presence, frequency: frequency)
++        other.promptIDs = promptIDs
++        other.seenInPrompt = seenInPrompt
++        other.counts = counts
++        other.pending = pending
++        return other
++    }
++}
+diff --git a/Libraries/MLXLMCommon/SuppressTokens.swift b/Libraries/MLXLMCommon/SuppressTokens.swift
+index 24e855b8e14cc0974439ea4d85ddf915392828ea..1a9f856cf6471c80a00393be068286e643fce4c6 100644
+--- a/Libraries/MLXLMCommon/SuppressTokens.swift
++++ b/Libraries/MLXLMCommon/SuppressTokens.swift
+@@ -52,7 +52,7 @@ public struct SuppressTokensProcessor: LogitProcessor {
+     /// Negative IDs are ignored. Returns `nil` when no valid IDs remain
+     /// (nothing to suppress).
+     public init?(tokenIds: Set<Int>) {
+-        let sorted = tokenIds.filter { $0 >= 0 }.sorted()
++        let sorted = tokenIds.filter { UInt32(exactly: $0) != nil }.sorted()
+         guard !sorted.isEmpty else { return nil }
+         self.sortedIds = sorted
+         self.broadcastIndices = MLXArray(sorted.map { UInt32($0) })[.newAxis, 0...]
+@@ -67,6 +67,10 @@ public struct SuppressTokensProcessor: LogitProcessor {
+
+     public func process(logits: MLXArray) -> MLXArray {
+         let vocabularySize = logits.dim(-1)
++        // putAlong requires the same rank for logits and indices.
++        if logits.ndim != 2, vocabularySize > 0 {
++            return process(logits: logits.reshaped(-1, vocabularySize)).reshaped(logits.shape)
++        }
+         if sortedIds.last! < vocabularySize {
+             return putAlong(
+                 logits, broadcastIndices, values: negInfValues.asType(logits.dtype), axis: -1)
+diff --git a/Libraries/MLXLMCommon/ThinkingBudget.swift b/Libraries/MLXLMCommon/ThinkingBudget.swift
+index 9e4d415317fd84fd474722b59881bb3387f97121..49cf4aba736028d7f273885f6d59fd8a0722378f 100644
+--- a/Libraries/MLXLMCommon/ThinkingBudget.swift
++++ b/Libraries/MLXLMCommon/ThinkingBudget.swift
+@@ -585,7 +585,7 @@ struct ThinkingBudgetPlan: Sendable {
+         self.exactTrackingWindow = (endTokenSequences.map(\.count).max() ?? 1) + 4
+     }
+
+-    private static func encodeBoundary(
++    fileprivate static func encodeBoundary(
+         _ boundary: String, tokenizer: any Tokenizer
+     ) throws -> [Int] {
+         let tokenIDs = tokenizer.encode(text: boundary, addSpecialTokens: false)
+@@ -603,6 +603,32 @@ struct ThinkingBudgetPlan: Sendable {
+     }
+ }
+
++/// Counts emitted token IDs without modifying logits or imposing a thinking budget.
++public struct ReasoningTokenCounter: Sendable {
++    private var boundaries: ReasoningBoundaryTracker
++    private var committed = 0
++
++    public init(reasoning: ReasoningConfig, tokenizer: any Tokenizer, primedInside: Bool) throws {
++        let start = try ThinkingBudgetPlan.encodeBoundary(
++            reasoning.startDelimiter, tokenizer: tokenizer)
++        let ends = try ([reasoning.endDelimiter] + reasoning.implicitEndDelimiters).map {
++            try ThinkingBudgetPlan.encodeBoundary($0, tokenizer: tokenizer)
++        }
++        boundaries = ReasoningBoundaryTracker(start: start, ends: ends)
++        if primedInside { boundaries.reset(with: start) }
++    }
++
++    public mutating func record(_ token: Int) {
++        committed += boundaries.observe(token).committedReasoningTokenCount
++    }
++
++    /// If generation stops inside a partial closing marker, its tokens remain reasoning.
++    public var count: Int {
++        var copy = boundaries
++        return committed + copy.finish()
++    }
++}
++
+ private struct ReasoningBoundaryTracker: Sendable {
+     struct Observation {
+         var startedReasoning = false
+diff --git a/Libraries/MLXLMCommon/TokenLoopHandler.swift b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+index f6ee69c99be0de0598aa57dfe727fcee40229c98..84e25b36dc0994dbf4a23830dc80daaf3215db0c 100644
+--- a/Libraries/MLXLMCommon/TokenLoopHandler.swift
++++ b/Libraries/MLXLMCommon/TokenLoopHandler.swift
+@@ -69,11 +69,45 @@ extension TokenLoopHandler {
+     public var receivesStopTokens: Bool { false }
+ }
+
++/// Counts accepted tokens even when a decoder buffers text or emits several fragments at once.
++public struct TextTokenProgress: Sendable {
++    /// The target verifies an entire round before the decoder emits any of its text.
++    public var didVerifyMTPRound: (@Sendable (SpeculativeDecodingTelemetry) -> Void)?
++
++    /// Report each token's probabilities before the decoder buffers or emits its text.
++    public var didSampleLogProbabilities: (@Sendable (GenerateTokenLogProbabilities) -> Void)?
++
++    private var generated = 0
++    private var reasoning: ReasoningTokenCounter?
++    private let publish: @Sendable (Int, Int) -> Void
++
++    public init(
++        reasoning: ReasoningTokenCounter? = nil,
++        publish: @escaping @Sendable (_ generated: Int, _ reasoning: Int) -> Void
++    ) {
++        self.reasoning = reasoning
++        self.publish = publish
++    }
++
++    public mutating func record(_ token: Int) {
++        generated += 1
++        reasoning?.record(token)
++    }
++
++    /// Publish the counts immediately before emitting a decoded text fragment.
++    public func willEmitText() {
++        publish(generated, reasoning?.count ?? 0)
++    }
++}
++
+ /// Decodes response text and tool calls into ``Generation`` events.
+ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+     public typealias Output = Generation
+
+     private static let logger = MLXLogger(label: "TokenStreamProtocol")
++    private var textProgress: TextTokenProgress?
++    private var currentToken: Int?
++    private var currentLogProbability: Float?
+     private var decoder: any TokenStreamDecoder
+     var cachedPromptTokenCount = 0
+     var speculativeDecodingFallbackReason: SpeculativeDecodingFallbackReason?
+@@ -89,8 +123,10 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+         tokenizer: Tokenizer, stopStrings: Set<String> = [], format: ToolCallFormat,
+         tools: [[String: any Sendable]]? = nil,
+         toolCallPolicy: ToolCallPolicy = .init(),
++        textProgress: TextTokenProgress? = nil,
+         reasoning: (config: ReasoningConfig, primedInside: Bool)? = nil
+     ) {
++        self.textProgress = textProgress
+         self.decoder = format.makeTokenStreamDecoder(
+             tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
+             toolCallPolicy: toolCallPolicy, reasoning: reasoning)
+@@ -104,7 +140,12 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+         logProbabilities: DeferredTokenLogProbabilities?,
+         emit: (sending Generation) -> Bool
+     ) -> TokenLoopDisposition {
+-        process(token, emit: emit)
++        textProgress?.record(token)
++        currentToken = token
++        let probabilities = logProbabilities?.materialize()
++        currentLogProbability = probabilities?.chosen.logProbability
++        if let probabilities { textProgress?.didSampleLogProbabilities?(probabilities) }
++        return process(token, emit: emit)
+     }
+
+     public mutating func onStopToken(
+@@ -164,6 +205,7 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+         switch event {
+         case .reasoning(let reasoning):
+             hasOutput = hasOutput || !reasoning.isEmpty
++            textProgress?.willEmitText()
+             if !emit(.reasoning(reasoning)) {
+                 return .cancelled
+             }
+@@ -171,7 +213,8 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
+
+         case .response(let response):
+             hasOutput = hasOutput || !response.isEmpty
+-            if !emit(.chunk(response)) {
++            textProgress?.willEmitText()
++            if !emit(.chunk(response, tokenId: currentToken, logprob: currentLogProbability)) {
+                 return .cancelled
+             }
+             return .more
+diff --git a/Tests/MLXLMTests/StreamingFinalizationTests.swift b/Tests/MLXLMTests/StreamingFinalizationTests.swift
+index 7d68aa626dc616d1835c2a2d99793f683d5a7cf8..b28298c3f98b5450be7b3a9dcdbef60cf080925d 100644
+--- a/Tests/MLXLMTests/StreamingFinalizationTests.swift
++++ b/Tests/MLXLMTests/StreamingFinalizationTests.swift
+@@ -147,7 +147,7 @@ import Testing
+         var info: GenerateCompletionInfo?
+         for await event in stream {
+             switch event {
+-            case .chunk(let text):
++            case .chunk(let text, _, _):
+                 #expect(info == nil)
+                 output += text
+             case .info(let value): info = value
+diff --git a/Tests/MLXLMTests/TokenLoopHandlerTests.swift b/Tests/MLXLMTests/TokenLoopHandlerTests.swift
+index 02ca42516f3b09ef0c9f80751accd44cdddc5dea..f358c7469f745247f5c11b8eed0f0d4cc1887f71 100644
+--- a/Tests/MLXLMTests/TokenLoopHandlerTests.swift
++++ b/Tests/MLXLMTests/TokenLoopHandlerTests.swift
+@@ -161,7 +161,7 @@ final class TokenLoopHandlerTests: XCTestCase {
+             case .probability(let value): observedTokens.append(value.chosen.token)
+             case .generation(let generation):
+                 switch generation {
+-                case .chunk(let text): response += text
++                case .chunk(let text, _, _): response += text
+                 case .reasoning: XCTFail("no reasoning protocol is configured")
+                 case .toolCall(let call): calls.append(call.function)
+                 case .rejectedToolCall: XCTFail("valid tool call was rejected")
+diff --git a/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift b/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift
+index aef88a8225249ea75db8b797cb6cecd2bd3be33c..767390cd3155efeed264793ee2aab9fc327f8e86 100644
+--- a/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift
++++ b/Tests/MLXLMTests/TokenizerStreamingFactoryTests.swift
+@@ -133,7 +133,7 @@ import Testing
+         var info: GenerateCompletionInfo?
+         for await event in stream {
+             switch event {
+-            case .chunk(let text):
++            case .chunk(let text, _, _):
+                 #expect(info == nil)
+                 output += text
+             case .info(let value): info = value

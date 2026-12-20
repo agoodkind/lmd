@@ -18,12 +18,12 @@ Use `agoodkind/lmd-restructure` for all native inference work. [Draft pull reque
 
 | Area | Current state |
 | --- | --- |
-| Model support | LMD implements Flint and registers it when SwiftLM starts. Other models still depend on code inside the model library. |
+| Model support | LMD registers Flint and Kimi K2. The Kimi K2 loader converts byte ranks for chat and quantization. Kimi K3 and MiniMax M3 still use model library internals. |
 | Serving | LMD validates generation settings, prepares compressed prompts, and implements Core ML prefill, draft adapters, prompt lookup, tokenization and stream monitoring. |
 | Scoring | LMD computes rankings and decision scores. SwiftLM handles HTTP requests and concurrency. |
 | Prompt storage | LMD reads, validates, writes and evicts snapshots. SwiftLM chooses when to save or restore live model state. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
 | Server integration | LMD implements draft selection, model detection, batching and request validation. SwiftLM compiles the extensions with the server and model types they use. |
-| Patch review | In progress. Limit dependency patches to fixes and small changes that LMD cannot implement directly. Rebuild the patch series by feature and verify that later patches do not rewrite earlier additions. |
+| Patch review | The original draft had 460 patch files. The current series has 37, including two build patches. A clean reconstruction verified all four dependencies. The full regression run remains pending. |
 
 The trained embedding checks require an explicit suite selection and a checkpoint manifest. The measurements below apply only to the revisions that produced them.
 

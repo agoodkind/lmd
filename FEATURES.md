@@ -266,6 +266,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Vision capability detection for Qwen3.5, Ornith and Prism checkpoints | **WIP** |
 | Ternary Bonsai 2 and 2.5 | **WIP** |
 | DeepSeek V4 text and DeepSeek V4.1 text and image input | **WIP** |
+| Kimi K2 text input and tokenizer conversion | **WIP** |
 | Kimi K3 and K3.1 text input | **WIP** |
 | GLM-5 Next | **WIP** |
 | MiniMax M3 | **WIP** |
