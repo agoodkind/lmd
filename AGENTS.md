@@ -36,12 +36,12 @@ If you find yourself enumerating targets, categories, or filenames in prose, lin
 
 ## 3. Architecture invariants
 
-- **One broker, many clients.** `lmd-serve` is a singleton LaunchAgent, registered under the `MachServices` entry `io.goodkind.lmd.control`. Every other executable is a short-lived client that reaches it over `XPCSession`. See `Sources/SwiftLMControl/BrokerClient.swift`.
-- **File headers use git config.** New Swift files stamp `Created by <name> <<email>> on YYYY-MM-DD` from `git config user.name` and `git config user.email`. Do not copy a commit `Co-authored-by` identity into a file header. Do not hardcode a person name.
-- **Clients close their session.** Every client calls `client.close()` before its process exits, which calls `session.cancel(reason:)`. Skipping this trips an `_xpc_api_misuse` SIGTRAP at deinit.
-- **`XPCListener(service:)` works only under launchd.** `Sources/lmd-serve/XPCControl.swift` guards on `XPC_SERVICE_NAME` and throws a typed skip error when the process runs outside launchd, such as in tests or a foreground `make run-serve`. Do not bypass that guard.
-- **No file logging anywhere.** Every plist sets `StandardOutPath` to `/dev/null`, and operators read logs with `log stream --subsystem io.goodkind.lmd`. `StandardErrorPath` points at a real file under `~/Library/Logs/` so Swift runtime crash banners survive long enough to diagnose, because the os.Logger pipeline does not capture stderr. Those banners include `Fatal error:`, `Precondition failed:`, and native `SIGSEGV` from MLX or NIO.
-- **Library targets are pure.** Long-lived state, sockets, file IO, and process spawning belong in `Sources/lmd-serve` or its dedicated subsystems, never in a `library` target.
+- `lmd-serve` runs as a singleton LaunchAgent registered under the `MachServices` entry `io.goodkind.lmd.control`. Every other executable connects to it over `XPCSession`, as defined in `Sources/SwiftLMControl/BrokerClient.swift`.
+- New Swift files stamp `Created by <name> <<email>> on YYYY-MM-DD` from `git config user.name` and `git config user.email`. Do not copy a commit `Co-authored-by` identity into a file header. Do not hardcode a person name.
+- Every client calls `client.close()` before its process exits, which calls `session.cancel(reason:)`. Skipping this call triggers an `_xpc_api_misuse` SIGTRAP at deinit.
+- `XPCListener(service:)` works only under launchd. `Sources/lmd-serve/XPCControl.swift` checks `XPC_SERVICE_NAME` and throws a typed skip error when the process runs outside launchd, such as in tests or a foreground `make run-serve`. Do not bypass that guard.
+- Do not write application logs to files. Every plist sets `StandardOutPath` to `/dev/null`, and operators read logs with `log stream --subsystem io.goodkind.lmd`. `StandardErrorPath` points at a real file under `~/Library/Logs/` so Swift runtime crash banners survive long enough to diagnose, because the os.Logger pipeline does not capture stderr. Those banners include `Fatal error:`, `Precondition failed:`, and native `SIGSEGV` from MLX or NIO.
+- Keep `library` targets pure. Put long-lived state, sockets, file IO, and process spawning in `Sources/lmd-serve` or its dedicated subsystems, never in a `library` target.
 
 ### 3.1 Model-host processes and the chat exception
 
@@ -49,9 +49,9 @@ The broker is a pure router. It spawns one `lmd-model-host` process per loaded m
 
 One resident model maps to exactly one process. Embedding and video honor that shape by loading their MLX model in-process inside the helper.
 
-**Chat is the deliberate exception.** Its helper spawns the prebuilt SwiftLM binary and proxies the OpenAI request to it over loopback HTTP inside the helper. Chat is therefore two processes, the helper plus its SwiftLM child, and it reintroduces a loopback HTTP hop behind the XPC boundary. That runs against the one-process, no-internal-HTTP ideal.
+Chat is the deliberate exception. Its helper spawns the prebuilt SwiftLM binary and proxies the OpenAI request to it over loopback HTTP inside the helper. Chat uses two processes, the helper plus its SwiftLM child, and it reintroduces a loopback HTTP hop behind the XPC boundary. That runs against the one-process, no-internal-HTTP ideal.
 
-Three reasons it diverges, so nobody folds it back into the broker without knowing the cost:
+Chat diverges from the single-process model for three reasons:
 
 - The OpenAI chat response code lives only in SwiftLM's executable target, `Sources/SwiftLM/Server.swift`, and not in its importable `MLXInferenceCore` library. That code covers streaming SSE envelopes, `chatcmpl` ids, tool-call deltas, usage, and the reasoning split. The library exposes request decoders and token-level generation only. An in-process chat path cannot reuse that response code without forking SwiftLM and lifting `Server.swift` into a library product.
 - SwiftLM churns hard. `Server.swift` changed about 74 times in the repo's first 80 days. A fork that restructures that file pays a recurring, conflict-prone merge cost on a hot file. Running the binary inherits upstream for free and stays byte-identical, because it is SwiftLM's own server.
@@ -75,7 +75,7 @@ Keep the submodule and its MLX submodules above the advisory fixes the osv audit
 
 `Package.swift` sets the Swift tools version. Match it locally by using the Xcode that bundles that Swift release, and match it in the CI runner choice.
 
-CI runs on the GitHub macOS runner whose Xcode matches our `swift-tools-version`. If you bump tools-version, bump `runs-on` in both workflows in the same commit. A mismatch surfaces as `sending` or strict-concurrency errors that pass locally and fail on CI.
+CI runs on the GitHub macOS runner that bundles the Xcode release matching `swift-tools-version`. When bumping `swift-tools-version`, update `runs-on` in both workflows in the same commit. A mismatch causes `sending` or strict-concurrency errors that pass locally and fail on CI.
 
 `make build` runs a hybrid build, because neither builder alone produces a usable binary:
 
@@ -87,7 +87,7 @@ CI runs on the GitHub macOS runner whose Xcode matches our `swift-tools-version`
 
 ## 5. Logging policy
 
-This is the most violated rule in the repo, so it lives here in full. It is not negotiable.
+Every target in this repository must follow this logging policy without exception.
 
 ### 5.1 Initialization
 
@@ -111,7 +111,7 @@ Construct `Logger(subsystem:...)` only inside `Sources/AppLogger/`. Constructing
 
 ### 5.3 Privacy annotations
 
-Every interpolated value carries an explicit privacy annotation. Default-private is forbidden, because it renders as `<private>` in release.
+Every interpolated value requires an explicit privacy annotation. Default-private is forbidden because it renders as `<private>` in release.
 
 - Use `.public` for model names, port numbers, file paths, durations, counts, enum values, error kinds, request IDs, and event names.
 - Use `.private` for prompt text, model outputs, and anything user-proprietary.
@@ -145,7 +145,7 @@ Any code path that can exceed roughly 50ms of wall time brackets itself with `OS
 
 ### 5.7 Verification
 
-The lint gates check the owned Swift sources, meaning `Sources`, `Tests`, and `Tools/lmd-dev` as listed in `SWIFT_SOURCE_ROOTS`, against the repo's shared SwiftLint, format, dead-code, and swiftcheck rules. They must exit clean before any commit that touches Swift files.
+The lint gates check the owned Swift sources, meaning `Sources`, `Tests`, and `Tools/lmd-dev` as listed in `SWIFT_SOURCE_ROOTS`, against the repo's shared SwiftLint, format, dead-code, and swiftcheck rules. They must exit clean before any commit that modifies Swift files.
 
 ## 6. Concurrency
 
@@ -164,11 +164,11 @@ Older Swift point releases enforce this more strictly than newer ones, so a clea
 
 Two parallel pipelines share one identity and one team, and both run through `Tools/lmd-dev.swift`.
 
-**Local.** `make dist` runs `make build`, then `lmd-dev sign`, then `lmd-dev notarize`. It reads identity, team, bundle prefix, and notary keychain profile from `config/signing.env`. Create the keychain profile once with `make notary-setup`.
+For local builds, `make dist` runs `make build`, then `lmd-dev sign`, then `lmd-dev notarize`. It reads identity, team, bundle prefix, and notary keychain profile from `config/signing.env`. Create the keychain profile once with `make notary-setup`.
 
-**CI.** `.github/workflows/release.yml` runs on every push to `main` and supports manual dispatch. It imports a single-identity `.p12` from secrets into a temporary keychain with `lmd-dev ci-import-cert`, signs with `lmd-dev ci-sign`, and notarizes with `lmd-dev ci-notarize` using App Store Connect API key credentials. Main pushes publish stable releases with UTC calendar tags in `yy.m.d` form. If that day's base tag exists, the workflow appends the next `-rN` revision. Manual dispatch can instead select a prerelease, tagged `<yy.m.d>-pre.<YYYYMMDDHHmm>+<sha>`. Each release attaches the notarized zip.
+In CI, `.github/workflows/release.yml` runs on every push to `main` and supports manual dispatch. It imports a single-identity `.p12` from secrets into a temporary keychain with `lmd-dev ci-import-cert`, signs with `lmd-dev ci-sign`, and notarizes with `lmd-dev ci-notarize` using App Store Connect API key credentials. Main pushes publish stable releases with UTC calendar tags in `yy.m.d` form. If that day's base tag exists, the workflow appends the next `-rN` revision. Manual dispatch can instead select a prerelease, tagged `<yy.m.d>-pre.<YYYYMMDDHHmm>+<sha>`. Each release attaches the notarized zip.
 
-Bare CLI binaries cannot be `stapler staple`d, so first-launch Gatekeeper checks reach the network. Wrapping into a `.pkg` would make distribution offline-friendly, and that remains an open task.
+Bare CLI binaries cannot run `stapler staple`, which causes first-launch Gatekeeper checks to query Apple servers over the network. Wrapping into a `.pkg` would allow offline distribution, and that remains an open task.
 
 ### 8.1 GitHub Actions secrets
 
@@ -198,7 +198,7 @@ The .p12 must contain exactly one identity, because a full keychain export excee
 - A new library target needs a `.target` in `Package.swift` and a `frameworkTarget` in `Project.swift`, plus a `.testTarget` in both when it needs tests. No other ceremony.
 - A new file starts with `private let log = AppLogger.logger(category: "...")`, before any other declaration.
 - A new plist under `deploy/` sets `StandardOutPath` to `/dev/null` and `StandardErrorPath` to a real file under `~/Library/Logs/`, so Swift runtime crash banners survive.
-- Cross-language scripts live in their own files with the matching extension, such as `.sh` or `.py`, and are invoked from Swift, Make, or another shell. Do not inline a script through a heredoc. The lmd codebase itself targets pure Swift with no shell driver, per `plan/VIDEO_ROUTING_FINAL_DECISION.md`, so this rule covers only the cases where calling another language is unavoidable.
+- Cross-language scripts live in their own files with the matching extension, such as `.sh` or `.py`, and are invoked from Swift, Make, or another shell. Do not inline a script through a heredoc. The lmd codebase itself targets pure Swift without a shell driver, per `plan/VIDEO_ROUTING_FINAL_DECISION.md`. This rule covers only the cases where calling another language is unavoidable.
 
 ## 11. Anti-patterns to reject on sight
 
@@ -211,10 +211,74 @@ The .p12 must contain exactly one identity, because a full keychain export excee
 - A certificate SHA1 typed inline in a script. The Make target reads from `config/signing.env` and CI reads from secrets. Never both.
 - An XPC client that does not call `close()`, or `defer { client.close() }`, before its enclosing scope exits.
 
-## 12. When in doubt
+## 12. Stacks, dependency patches, and tests
+
+Each pull request in an unmerged stack is a layer. Each file under [patches/](patches/) is also a layer in its dependency's patch series.
+
+### 12.1 Stack and patch layers
+
+- Introduce each new change, configuration, or design in its final shape on its first appearance in the stack.
+- Do not modify, fix, replace, or delete code or configuration that an earlier unmerged layer introduced. Edit or amend the owning layer directly, rebase every dependent layer above it, and regenerate affected entries in [patches/manifest.json](patches/manifest.json).
+- Split layers by feature according to the combined diff against the base branch or upstream commit. Do not split layers by work session or editing order.
+- Compare each layer diff against the combined diff before submission. Collapse any pair of changes where one layer adds code and a later layer rewrites or deletes it.
+- A later layer may modify code that already exists on the base branch or upstream commit. A later layer may also call an interface from an earlier layer without rewriting that earlier layer's implementation.
+
+The table below contrasts violating and compliant layer splits.
+
+Layer examples:
+
+| Bad | Good |
+|---|---|
+| Add `0004-prompt-cache.patch` in the first layer with a hardcoded 512 MB disk limit, then add `0009-fix-cache-limit.patch` in the second layer to replace that constant with a configurable flag. | Edit `0004-prompt-cache.patch` in the first layer to accept the configurable flag directly. Rebase the second layer onto the updated branch and regenerate the patch manifest hashes. |
+| Split a stack into `day1-wip` and `day2-cleanup`, where the second layer deletes temporary logging added in the first. | Inspect the combined diff against `main`. Split the stack into one layer for prompt cache persistence and one layer for expert streaming, omitting intermediate code. |
+| Add `EvictionPolicy.swift` in the first layer using a linear scan, then rewrite that file into a heap in the second layer while the first layer remains open. | Add `EvictionPolicy.swift` in the first layer using a heap. In the second layer, edit `ModelRouter.swift` from `main` to invoke `EvictionPolicy` without changing the earlier file. |
+
+### 12.2 Dependency patches
+
+- Inspect the upstream default branch directly before authoring a patch. If upstream already ships the change, update the pinned commit in the patch manifest instead of adding a patch.
+- Do not patch a dependency when `lmd` can perform the work through a public API, such as a model registry, or inside an `lmd` helper process.
+- Include a patch in the patch manifest only when `lmd` production code calls every symbol, behavior, and command-line option that the patch adds. Delete any patch that adds symbols, behavior, or options that `lmd` production code does not call.
+- When a patch adds a SwiftLM command-line option, `lmd` production code must pass that option.
+- Reject speculative code, unused helpers, and uncalled fallbacks in patches.
+- When a pull request adds, edits, or removes a patch under [patches/SwiftLM/](patches/SwiftLM/), update sections 3.1 and 3.2 in the same pull request to match the active patch set.
+
+The table below contrasts avoidable or stale patches with valid dependency changes.
+
+Dependency patch examples:
+
+| Bad | Good |
+|---|---|
+| Add `0012-qwen3-rope.patch` against an older `mlx-swift-lm` pin without checking the upstream default branch, duplicating a RoPE fix that upstream already merged. | Inspect the upstream default branch first. When upstream already contains the RoPE commit, advance `upstream_commit` in the patch manifest instead of adding a patch. |
+| Patch internal loader code in `mlx-swift-lm` to register a custom embedding architecture even though `ModelTypeRegistry` exposes a public registration method. | Register the custom embedding architecture from `lmd` startup code through `ModelTypeRegistry` without patching the dependency. |
+| Patch `Server.swift` to add `--turbo-kv-bits` and a fallback parser. Leave the flag unused in `lmd-model-host`. | Patch `Server.swift` to add `--prompt-cache-disk-mb`. Pass that option from `lmd-model-host` in the same pull request. |
+| Add `patches/SwiftLM/0002-batch-limits.patch` while section 3.2 still claims that `lmd` does not modify SwiftLM. | Update sections 3.1 and 3.2 in the same pull request that adds `patches/SwiftLM/0002-batch-limits.patch` to match the active patch set. |
+
+### 12.3 Automated tests
+
+- Add a test only when a change alters observable runtime behavior, fixes a confirmed defect that could recur, or changes a public contract. Do not add tests for documentation, formatting, metadata, mechanical refactors, static content checks, or guarantees that the compiler or linter already enforces.
+- Run the `lmd` production code path under review and assert an outcome visible to a caller, operator, or downstream system.
+- Every test must run under at least one of these runners:
+  - `make test`
+  - a CI workflow under [.github/workflows/](.github/workflows/)
+  - an `lmd` command
+  - a protection selector in the patch manifest
+- Run that command or protection selector to confirm it executes the test before claiming coverage. Delete any test that those runners do not execute, that tests removed behavior, or that still passes when the protected behavior breaks.
+- Inject dependencies at the boundary under test and replace clocks, timers, sleeps, retries, and backoff with controllable fakes. Do not sleep in tests or wait on real network, disk, or process latency when an injectable seam can run the same control flow.
+
+The table below contrasts ineffective tests with verified, deterministic tests.
+
+Test examples:
+
+| Bad | Good |
+|---|---|
+| Add a test that reads `Package.swift` from disk to check for a literal string, or asserts that a compiler-checked `enum` case exists. | Add a test that sends an oversized batch to `ModelRouter` and asserts that it rejects the request with the expected error. |
+| Add `ForkCacheTests.swift` inside a dependency patch without registering its selector in the patch manifest, or assert a non-nil result that passes on error paths too. | Register `MLXLMTests/MLXTestingSuite/ForkCacheCompatibilityTests` in the patch manifest and run the protection command. Assert decoded cache values that fail when the encoder breaks. |
+| Call `Task.sleep` for five seconds in a timeout test, or start a live HTTP server against a real model directory to test retry backoff. | Inject a fake clock and an in-memory stub client into the retry loop. Advance the fake clock past the deadline immediately and assert the retry count and error. |
+
+## 13. When in doubt
 
 1. Read `Package.swift` for the target graph.
 2. Read `Makefile` for the canonical commands.
 3. Read `.github/workflows/*.yml` for the canonical CI commands.
-4. Read `plan/*.md` for the latest design intent on the subsystem you are touching.
+4. Read `plan/*.md` for the latest design intent on the subsystem you are modifying.
 5. Re-read this file and find the rule you were about to violate.
