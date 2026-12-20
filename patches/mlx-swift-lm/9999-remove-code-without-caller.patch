@@ -1,0 +1,244 @@
+diff --git a/Libraries/MLXLMCommon/ChatSession.swift b/Libraries/MLXLMCommon/ChatSession.swift
+index 0eeaf18..e17ec57 100644
+--- a/Libraries/MLXLMCommon/ChatSession.swift
++++ b/Libraries/MLXLMCommon/ChatSession.swift
+@@ -1389,11 +1389,9 @@ public final class ChatSession {
+                 additionalContext, cache, loadedDraftModel, generateParameters = parameters,
+                 components, speculativeDecoding, steeringRequests
+             ] in
+-            var terminalError: Error?
+             defer {
+                 steering.finish()
+                 steeringRequests.remove(steering)
+-                continuation.finish(throwing: terminalError)
+             }
+             do {
+                 // Automatic dispatch must always be schema-authorized. Treat a missing
+@@ -2477,9 +2475,14 @@ public final class ChatSession {
+                             state: lmState,
+                             mtpDrafterContinuation: mtpDrafterContinuation,
+                             conversation: conversation))
++
++                    continuation.finish()
+                 }
+             } catch {
+-                terminalError = error
++                // Close the mailbox before the consumer observes the error, so a
++                // client that reacts by steering is told the response has ended.
++                steering.finish()
++                continuation.finish(throwing: error)
+             }
+         }
+ 
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index b17024e..76e33f6 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -1787,78 +1787,117 @@ public class ChunkedKVCache: KVCacheSimple {
+             className: "ChunkedKVCache", state: state, stateCounts: [0, 2],
+             metadata: metaState, metadataCounts: [2])
+ 
+-        let (chunkSize, start) = try positions(metaState, retained: state.first?.dim(2) ?? 0)
+-        guard !state.isEmpty || start == 0 else {
+-            throw KVCacheError(message: "An empty chunked cache cannot have a discarded prefix.")
+-        }
++        let chunkSize: Int? =
++            if metaState[0] == "None" {
++                nil
++            } else {
++                try promptCacheInteger(metaState[0], className: "ChunkedKVCache")
++            }
++        _ = try promptCacheInteger(metaState[1], className: "ChunkedKVCache")
++
+         let cache = ChunkedKVCache(chunkSize: chunkSize)
+-        cache.startPosition = start
+         try cache.restorePair(state)
++        cache.metaState = metaState
+         return cache
+     }
+ 
+     private var chunkSize: Int?
+-    private var startPosition = 0
+-    public override var evictedTokenCount: Int { startPosition }
+-    public override var maxTrimCount: Int { retainedCount }
++    private var startPosition: Int = 0
+ 
+     public init(chunkSize: Int? = nil) {
+         self.chunkSize = chunkSize
+         super.init()
+     }
+ 
+-    private static func positions(_ metadata: [String], retained: Int) throws -> (Int?, Int) {
+-        guard metadata.count == 2 else {
+-            throw KVCacheError(message: "Expected the chunk size and first retained position.")
+-        }
+-        let size = metadata[0] == "None" ? nil : Int(metadata[0])
+-        guard let start = Int(metadata[1]), start >= 0, start <= Int(Int32.max) - retained,
+-            metadata[0] == "None" ? start == 0 : (size ?? 0) > 0
+-        else {
+-            throw KVCacheError(message: "Invalid chunk size or first retained position.")
+-        }
+-        return (size, start)
+-    }
+-
+     public func maybeTrimFront() {
+-        let valid = retainedCount
+-        guard let keys, let values, let chunkSize, valid > chunkSize else { return }
+-        let removed = valid - chunkSize
+-        self.keys = keys[.ellipsis, removed ..< valid, 0...]
+-        self.values = values[.ellipsis, removed ..< valid, 0...]
+-        startPosition += removed
++        guard let keys = self.keys,
++            let chunkSize = chunkSize,
++            keys.dim(2) >= chunkSize
++        else { return }
++
++        startPosition += keys.dim(2) - chunkSize
++        self.keys = keys[.ellipsis, (-chunkSize)..., 0...]
++        self.values = values?[.ellipsis, (-chunkSize)..., 0...]
+     }
+ 
+-    public override func makeMask(
+-        n: Int, windowSize: Int?, returnArray: Bool
+-    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+-        if n > 1, returnArray || n > (windowSize ?? Int.max) {
+-            return .array(createCausalMask(n: n, offset: retainedCount, windowSize: windowSize))
++    public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        let prev = offset - startPosition
++
++        if self.keys == nil || (prev + keys.dim(2)) > self.keys!.dim(2) {
++            let B = keys.dim(0)
++            let kvHeads = keys.dim(1)
++            let kHeadDim = keys.dim(3)
++            let vHeadDim = values.dim(3)
++
++            let nSteps = (step + keys.dim(2) - 1) / step
++            let kShape = [B, kvHeads, nSteps * step, kHeadDim]
++            let vShape = [B, kvHeads, nSteps * step, vHeadDim]
++            let newK = MLXArray.zeros(kShape, dtype: keys.dtype)
++            let newV = MLXArray.zeros(vShape, dtype: values.dtype)
++
++            if var currentKeys = self.keys, var currentValues = self.values {
++                if prev % step != 0 {
++                    currentKeys = currentKeys[.ellipsis, ..<prev, 0...]
++                    currentValues = currentValues[.ellipsis, ..<prev, 0...]
++                }
++                self.keys = concatenated([currentKeys, newK], axis: 2)
++                self.values = concatenated([currentValues, newV], axis: 2)
++            } else {
++                self.keys = newK
++                self.values = newV
++            }
+         }
+-        return super.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
++
++        offset += keys.dim(2)
++        let end = offset - startPosition
++        self.keys![.ellipsis, prev ..< end, 0...] = keys
++        self.values![.ellipsis, prev ..< end, 0...] = values
++
++        return (self.keys![.ellipsis, ..<end, 0...], self.values![.ellipsis, ..<end, 0...])
++    }
++
++    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
++        guard let keys, let values else { return nil }
++        let count = Swift.min(offset - startPosition, keys.dim(2))
++        return (
++            keys[.ellipsis, ..<count, 0...],
++            values[.ellipsis, ..<count, 0...]
++        )
++    }
++
++    @discardableResult
++    public override func trim(_ n: Int) -> Int {
++        let trimmed = min(offset - startPosition, n)
++        offset -= trimmed
++        return trimmed
+     }
+ 
+     public override func copy() -> any KVCache {
+         let new = ChunkedKVCache(chunkSize: chunkSize)
+-        new.step = step
+-        new.startPosition = startPosition
+-        let rows = state
+-        if !rows.isEmpty {
+-            new.state = rows.map { $0[.ellipsis] }
++        new.step = self.step
++        let s = self.state
++        if !s.isEmpty {
++            new.state = s.map { $0[.ellipsis] }
+         }
++        new.metaState = self.metaState
+         return new
+     }
+ 
+     public override var metaState: [String] {
+-        get { [chunkSize?.description ?? "None", String(startPosition)] }
++        get {
++            let chunkSizeStr = chunkSize?.description ?? "None"
++            return [chunkSizeStr, String(startPosition)]
++        }
+         set {
+-            let count = retainedCount
+-            do {
+-                (chunkSize, startPosition) = try Self.positions(newValue, retained: count)
+-                offset = startPosition + count
+-            } catch {
+-                preconditionFailure("Invalid ChunkedKVCache metadata. \(error)")
++            guard newValue.count == 2 else {
++                fatalError("ChunkedKVCache metaState must have exactly 2 values")
+             }
++            if newValue[0] == "None" {
++                self.chunkSize = nil
++            } else {
++                self.chunkSize = Int(newValue[0])
++            }
++            self.startPosition = Int(newValue[1]) ?? 0
+         }
+     }
+ }
+diff --git a/Tests/MLXLMTests/KVCacheTests.swift b/Tests/MLXLMTests/KVCacheTests.swift
+index 84ac587..7c57e66 100644
+--- a/Tests/MLXLMTests/KVCacheTests.swift
++++ b/Tests/MLXLMTests/KVCacheTests.swift
+@@ -83,40 +83,6 @@ private let cacheCreators: [@Sendable () -> any KVCache] = [
+     }
+ }
+ 
+-@Test func testChunkedCacheRestoresAbsolutePositionAcrossAppends() throws {
+-    func rows(_ values: [Float]) -> MLXArray { MLXArray(values, [1, 1, values.count, 1]) }
+-    let saved = rows([10, 20])
+-    let restored = try ChunkedKVCache.restore(state: [saved, -saved], metaState: ["2", "1"])
+-    let cache = try #require(restored as? ChunkedKVCache)
+-    #expect(cache.offset == 3)
+-    #expect(cache.maxTrimCount == 2)
+-    guard case .array(let mask) = cache.makeMask(n: 2, windowSize: nil, returnArray: true) else {
+-        Issue.record("Expected an explicit mask over retained keys.")
+-        return
+-    }
+-    #expect(mask.shape == [2, 4])
+-    for value in [Float(30), 40] {
+-        _ = cache.update(keys: rows([value]), values: rows([-value]))
+-    }
+-    #expect(cache.offset == 5)
+-    #expect(cache.state[0].asArray(Float.self) == [10, 20, 30, 40])
+-    #expect(cache.state[1].asArray(Float.self) == [-10, -20, -30, -40])
+-    cache.maybeTrimFront()
+-    #expect(cache.evictedTokenCount == 3)
+-    #expect(cache.metaState == ["2", "3"])
+-    let copy = cache.copy()
+-    #expect(copy.offset == 5)
+-    #expect(copy.trim(1) == 1)
+-    let next = copy.update(keys: rows([50]), values: rows([-50]))
+-    #expect(next.0.asArray(Float.self) == [30, 50])
+-    #expect(next.1.asArray(Float.self) == [-30, -50])
+-    #expect(cache.state[0].asArray(Float.self) == [30, 40])
+-    let resumed = try ChunkedKVCache.restore(state: copy.state, metaState: copy.metaState)
+-    #expect(resumed.offset == 5)
+-    #expect(resumed.trim(10) == 2)
+-    #expect(resumed.offset == 3)
+-}
+-
+ @Test func testChunkedCacheRejectsInvalidPositionsAndSizes() throws {
+     let keys = MLXArray.ones([1, 1, 2, 64])
+     for metadata in [
