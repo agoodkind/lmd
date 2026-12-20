@@ -211,7 +211,19 @@ The .p12 must contain exactly one identity, because a full keychain export excee
 - A certificate SHA1 typed inline in a script. The Make target reads from `config/signing.env` and CI reads from secrets. Never both.
 - An XPC client that does not call `close()`, or `defer { client.close() }`, before its enclosing scope exits.
 
-## 12. When in doubt
+## 12. Stacks, dependency patches, and tests
+
+Each pull request in a stack is a layer. Each file under `patches/` is also a layer in its dependency's patch series.
+
+- Add each change in its final shape. A later layer must not modify, fix, or remove code that an earlier unmerged layer added. Edit the owning layer, then rebase the layers above it and regenerate their manifest entries.
+- Split layers by feature, as the squashed diff against the base shows them. Do not split layers by work session.
+- Check the upstream default branch before adding a patch. Move the pin when upstream already ships the change.
+- Do not patch a dependency when lmd can do the work through a public API, such as a model registry, or in its own helper process.
+- Keep a patch only when lmd production code calls what it adds. This includes each SwiftLM command-line option, which lmd must pass.
+- Add a test only when it runs an lmd production code path and `make test`, a CI workflow, an `lmd` command, or a manifest protection runs it. Delete tests that nothing runs.
+- Keep sections 3.1 and 3.2 accurate about how much lmd changes SwiftLM.
+
+## 13. When in doubt
 
 1. Read `Package.swift` for the target graph.
 2. Read `Makefile` for the canonical commands.
