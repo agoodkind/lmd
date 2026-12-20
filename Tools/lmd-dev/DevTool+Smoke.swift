@@ -41,6 +41,7 @@ struct HTTPResult {
 
 struct SmokeConfiguration {
   let binaryDirectory: URL
+  let buildConfiguration: String
   let host: String
   let port: Int
   let useRunningDaemon: Bool
@@ -50,8 +51,9 @@ struct SmokeConfiguration {
   let videoMaxTokens: Int
   let baseURL: URL
 
-  init(environment: [String: String], repoRoot: URL) throws {
-    let binaryDirectoryPath = environment["LMD_BINARY_DIR"] ?? "Products/Build/Release"
+  init(environment: [String: String], repoRoot: URL, build: String) throws {
+    buildConfiguration = build
+    let binaryDirectoryPath = environment["LMD_BINARY_DIR"] ?? "Products/Build/\(build)"
     binaryDirectory =
       URL(fileURLWithPath: binaryDirectoryPath, relativeTo: repoRoot)
       .standardizedFileURL
@@ -275,9 +277,10 @@ struct VideoChatRequest: Encodable {
 // MARK: - Smoke entry points
 
 extension DevTool {
-  func smoke(requireVideo: Bool) async throws {
+  func smoke(requireVideo: Bool, build: String) async throws {
     Output.debug("smoke requireVideo=\(requireVideo)")
-    let configuration = try SmokeConfiguration(environment: environment.values, repoRoot: repoRoot)
+    let configuration = try SmokeConfiguration(
+      environment: environment.values, repoRoot: repoRoot, build: build)
     if requireVideo, configuration.videoSampleFile == nil {
       throw ToolError.failure("video-smoke requires LMD_VIDEO_SAMPLE_FILE")
     }

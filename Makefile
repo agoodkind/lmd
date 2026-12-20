@@ -25,6 +25,7 @@ LMD_MAINTENANCE_SWIFTPM_ARGS := \
 
 SWIFT_MK_MODULES := swift-build.mk swift-release.mk
 SWIFT_MK_OWN_RUN := 1
+SWIFT_MK_FRESH_VARIANT := $(CONFIG)
 
 # swift-mk runs SWIFT_GENERATE_CMD before building or testing to prepare
 # patched dependency packages under Products/Patched/SwiftLM. Invoke Make
@@ -92,6 +93,10 @@ SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
 SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
 SWIFT_MK_FRESH_CONFIG_KEY += RELEASE_TAG=$(RELEASE_TAG)
 
+ifeq ($(origin SWIFT_BUILD_CMD),file)
+SWIFT_MK_FRESH_PRODUCTS += $(addprefix Products/Build/$(CONFIG)/,lmd lmd-serve lmd-model-host swiftlm/SwiftLM)
+endif
+
 # Disable the SwiftPM compile cache for targets that run Periphery because
 # dead-code analysis requires fresh Swift index records.
 lint check lint-deadcode build-check: SWIFT_MK_SWIFTPM_COMPILE_CACHE_ENABLED := NO
@@ -133,7 +138,7 @@ debug:
 test verify-test: test-tools
 
 test-integration:
-	@$(LMD_DEV) test-integration
+	@SWIFT_TEST_CMD='SWIFT_MK_BIN="$(SWIFT_MK_BIN)" swift Tools/lmd-dev.swift test-integration' "$(SWIFT_MK_BIN)" test
 
 test-tools: swift-mk-bin
 	@SWIFT_TEST_CMD='"$(SWIFT_MK_BIN)" toolchain swiftpm test --package-path Tools --filter LMDDevTests' "$(SWIFT_MK_BIN)" test
@@ -151,10 +156,10 @@ snapshot-update:
 	@$(LMD_DEV) snapshot-update
 
 smoke:
-	@$(LMD_DEV) smoke
+	@$(LMD_DEV) smoke $(CONFIG)
 
 video-smoke:
-	@$(LMD_DEV) video-smoke
+	@$(LMD_DEV) video-smoke $(CONFIG)
 
 tui-qa:
 	@$(LMD_DEV) tui-qa $(TARGET)

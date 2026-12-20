@@ -68,6 +68,7 @@ prompts and model test cases.
 Use `fan_indices = []` to observe without setting fan speeds. Use `full_blast_rpm` for the high temperature target. Set `curve` to an array of inline tables with `temp_c` and `rpm`.
 
 Under `[fan.activity]`, set `cpu`, `gpu`, `pressure`, or `inference_gpu` to arrays of inline tables with `percent` and `rpm`. CPU and GPU thresholds apply at or above the given load. Memory pressure thresholds apply at or below the given percentage of free memory.
+| `usage_enabled` | bool | true or false | false | The broker saves hourly chat totals by model and serves them at `GET /swiftlmd/usage`. |
 
 ## Diagnostic switches
 

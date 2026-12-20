@@ -159,12 +159,9 @@ final class DevTool: @unchecked Sendable {
   /// Smoke, QA, and logging checks that exercise the built daemon.
   private func runQualityCommand(_ command: String, rest: [String]) async throws -> Bool {
     switch command {
-    case "smoke":
-      try buildProduct("lmd-serve", configuration: "Release")
-      try await smoke(requireVideo: false)
-    case "video-smoke":
-      try buildProduct("lmd-serve", configuration: "Release")
-      try await smoke(requireVideo: true)
+    case "smoke", "video-smoke":
+      let build = try configuration(from: rest.first, defaultValue: "Release")
+      try await smoke(requireVideo: command == "video-smoke", build: build)
     case "tui-qa":
       try tuiQA(target: rest.first)
     case "log-smoke":
@@ -245,8 +242,8 @@ final class DevTool: @unchecked Sendable {
         test                    run Tuist test for LMDTests
         test-integration        run integration tests against the isolated launchd test daemon
         test-daemon ACTION      drive the isolated :5401 test daemon: up, down, status, restart, logs
-        smoke                   build and run the Swift HTTP smoke test
-        video-smoke             build and require real video acceptance via LMD_VIDEO_SAMPLE_FILE
+        smoke                   check the staged or running broker over HTTP
+        video-smoke             verify video acceptance with LMD_VIDEO_SAMPLE_FILE
         log-smoke               exercise CLI logging and check redactions
         sign                    build and codesign product CLIs and shader bundle
         notarize                build, sign, and notarize the staged release

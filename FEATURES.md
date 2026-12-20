@@ -20,8 +20,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | Automatic cleanup of orphaned model processes | Merged |
 | Configurable host, port and resource limits | Merged |
 | Typed configuration validation | Merged |
-| TOML broker defaults and live updates to idle timeouts and prompt caching | **WIP** |
-| Automatic broker restart after active HTTP and XPC requests finish | **WIP** |
+| TOML broker defaults and live updates to idle timeouts and prompt caching | Merged |
+| Automatic broker restart after active HTTP and XPC requests finish | Merged |
 | Engine readiness and detailed runtime status | **WIP** |
 | Graceful shutdown and request draining | **WIP** |
 | Idle weight release with automatic restoration of load settings | **WIP** |
@@ -48,7 +48,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | MLX and GGUF format filtering | **WIP** |
 | Selective quantization downloads | **WIP** |
 | Multi-file GGUF checkpoint discovery and downloads | **WIP** |
-| Vision projector discovery and downloads | **WIP** |
+| Vision projector discovery and downloads, including model-prefixed GGUF projectors | **WIP** |
 | Draft model discovery and downloads | **WIP** |
 | Automatic compatible draft selection | **WIP** |
 | Per-model inference profiles | **WIP** |
@@ -67,6 +67,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Multi-turn conversations | Merged |
 | System, user, assistant and tool messages | Merged |
 | Greedy decoding | Merged |
+| Optional log probability normalization for greedy decoding | **WIP** |
 | Temperature sampling | Merged |
 | Top-K, Top-P and Min-P sampling | Merged |
 | Repetition penalties | Merged |
@@ -86,7 +87,7 @@ This inventory covers the entire repository and the intended capabilities of the
 | Enforced reasoning limits | **WIP** |
 | Encrypted reasoning replay | **WIP** |
 | End-of-sequence suppression | **WIP** |
-| Per-token log probabilities | **WIP** |
+| Log probabilities for chosen tokens and ranked alternatives in Chat Completions | **WIP** |
 | Exact reasoning and generated token accounting | **WIP** |
 | Prompt processing and generation progress events | **WIP** |
 | Extended context scaling | **WIP** |
@@ -102,18 +103,23 @@ This inventory covers the entire repository and the intended capabilities of the
 | Ahead-of-time compilation of seven NAX kernels | Merged |
 | FP16 and BF16 Metal compiler workaround | Merged |
 | MLX allocator reuse and memory controls | Merged |
-| Standard speculative decoding through LMD | **WIP** |
-| DFlash speculative decoding | **WIP** |
+| Standard speculative decoding for chat and text completions | **WIP** |
+| Automatic and explicit local DFlash draft selection for Qwen3.5 | **WIP** |
 | DFlash2 speculative decoding | **WIP** |
+| Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
+| Qwen prediction heads in safetensors checkpoints | **WIP** |
+| Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
+| Target and assistant memory reservations for MTP | **WIP** |
 | SpecPrefill sparse prompt processing | **WIP** |
+| SpecPrefill targets and scorers for Qwen2, Qwen3, Qwen3.5, Qwen3.8 and Llama text models | **WIP** |
 | Automatic draft compatibility validation | **WIP** |
 | Batched draft generation and target verification | **WIP** |
 | Partial acceptance and cache rollback | **WIP** |
 | Continuous batching | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |
-| Multimodal speculative decoding | **WIP** |
+| Multi-token prediction for Qwen3.5 vision models in safetensors and GGUF formats | **WIP** |
 | Configurable prompt processing chunks | **WIP** |
 | Core ML prompt encoder export | **WIP** |
 | Core ML prompt processing with MLX generation | **WIP** |
@@ -145,12 +151,13 @@ This inventory covers the entire repository and the intended capabilities of the
 | Live cache inspection and clearing | **WIP** |
 | Disk cache inspection and clearing | **WIP** |
 | Cache hit, miss and invalidation diagnostics | **WIP** |
-| Active attention state storage on SSD | **WIP** |
-| BF16 and INT8 attention caches | **WIP** |
-| NVFP4 attention caches | **WIP** |
-| TurboQuant at 2, 2.5, 3, 3.5, 4, 6 and 8 bits | **WIP** |
+| Active attention storage on SSD for Qwen2, full-attention Qwen3 and Llama | **WIP** |
+| BF16 and symmetric INT8 attention caches for Qwen2, Qwen3, Qwen3.5 and Qwen4 MoE | **WIP** |
+| Affine 4-bit and 8-bit attention cache defaults and request overrides | **WIP** |
+| Qwen4 MoE NVFP4 attention caches for ordinary decoding and DFlash2 | **WIP** |
+| TurboQuant at 2, 2.5, 3, 3.5, 4, 6 and 8 bits with `--turbo-kv-bits` | **WIP** |
 | FP32 and BF16 active recurrent state | **WIP** |
-| Exact and INT8 saved recurrent state | **WIP** |
+| Exact and INT8 recurrent disk snapshots for Qwen3.5 and Qwen4 MoE | **WIP** |
 | Compressed snapshot persistence and restoration | **WIP** |
 
 ## 6. Model formats and quantization
@@ -179,11 +186,15 @@ This inventory covers the entire repository and the intended capabilities of the
 | Metal-accelerated GGUF decoding | **WIP** |
 | Quantized vision projectors | **WIP** |
 | GGUF prediction heads | **WIP** |
-| General model weight conversion | **WIP** |
+| Local MLX text model conversion to affine, MXFP4, MXFP8 or NVFP4 weights | **WIP** |
 | Quantized checkpoint quality comparisons | **WIP** |
-| SSD expert streaming | **WIP** |
+| SSD expert streaming for stacked Qwen4 MoE safetensors | **WIP** |
+| Bounded expert cache for Qwen4 and Qwen3.5 MoE GGUF files and split checkpoints | **WIP** |
+| Expert read counts, cache hits and evictions | **WIP** |
 | On-demand embedding row loading and caching | **WIP** |
+| Bounded GGUF input embedding caches and temporary decoding memory estimates | **WIP** |
 | LoRA inference and adapter-specific cache isolation | **WIP** |
+| Local MLX and PEFT LoRA adapters with content-based revisions | **WIP** |
 
 The merged MLX dependency already includes low-level SSD expert reads, prefetching and TurboKV primitives. The WIP entries cover their complete integration into LMD inference.
 
@@ -230,8 +241,10 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3.8 27B and Flash-Next compatibility | **WIP** |
 | Qwen4 MoE, recurrent state and sparse attention | **WIP** |
 | Ornith 122B | **WIP** |
-| Flint | **WIP** |
-| Extended Inkling compatibility | **WIP** |
+| Flint text generation with global and sliding attention | **WIP** |
+| Inkling 2 mixed-precision and fused checkpoint loading | **WIP** |
+| Image capability detection for Inkling 2 and Inkling 2 Loop | **WIP** |
+| Vision capability detection for Qwen3.5, Ornith and Prism checkpoints | **WIP** |
 | Ternary Bonsai 2 and 2.5 | **WIP** |
 | DeepSeek V4 and V4.1 | **WIP** |
 | GLM-5 Next | **WIP** |
@@ -248,19 +261,21 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3.5 and Qwen3.8 vision registrations | Merged |
 | Prism Hadamard vision registration | Merged |
 | Gemma 3, Gemma 4 and Diffusion Gemma | Merged |
+| Gemma 4 video inference with mixed frame sizes | **WIP** |
 | Idefics3 and SmolVLM | Merged |
 | FastVLM and LLaVA Qwen2 | Merged |
 | Pixtral and Mistral 3 | Merged |
 | LFM2-VL and LFM3-VL | Merged |
 | GLM-OCR | Merged |
+| GLM-OCR image capability detection in the broker catalog | **WIP** |
 | Muse Glimmer | Merged |
 | Inkling2 and Inkling2 Loop | Merged |
 | Granite Docling | Merged |
 | Qwen4 multimodal inference | **WIP** |
 | Qwen3.8 Flash-Next vision | **WIP** |
-| GLM-4V | **WIP** |
-| DeepSeek-OCR | **WIP** |
-| DOTS-OCR | **WIP** |
+| Dense GLM-4V text and single-image conversations | **WIP** |
+| DeepSeek-OCR v1 with floating-point weights and one image up to 640 × 640 pixels | **WIP** |
+| DOTS-OCR text and still images | **WIP** |
 | MiniMax M3 VL | **WIP** |
 | DeepStack intermediate vision features | **WIP** |
 
@@ -280,7 +295,9 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | XLM-RoBERTa reranking | **WIP** |
 | Jina reranking | **WIP** |
 | Qwen3 reranking | **WIP** |
-| Clef, OpenJev and Decision 3.0 | **WIP** |
+| Decision 3.0 text scoring on Qwen3.5 | **WIP** |
+| Clef joint text scoring and OpenJev calibrated text scoring | **WIP** |
+| Chat decisions with grouped choices and refusal detection | **WIP** |
 
 ## 8. Embeddings and scoring
 
@@ -334,6 +351,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Voice enumeration and selection | **WIP** |
 | WAV audio generation | **WIP** |
 | Audio transcription | **WIP** |
+| Incremental transcript events for uploaded audio | **WIP** |
 | Realtime transcription | **WIP** |
 | Speaker identification and diarization | **WIP** |
 | Overlapping speech recognition | **WIP** |
@@ -365,6 +383,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | MCP stdio transport | **WIP** |
 | MCP Streamable HTTP transport | **WIP** |
 | Authenticated MCP tool execution | **WIP** |
+| Required MCP calls with Draft 7 schemas and bounded integer arguments | **WIP** |
 
 ## 11. Memory management and scheduling
 
@@ -391,12 +410,13 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Historical peak-based reservation adjustments | **WIP** |
 | Per-model memory reclamation thresholds | **WIP** |
 | Foreground, normal and background request priorities | **WIP** |
-| Active generation suspension and resumption | **WIP** |
+| Prompt and generation suspension and resumption | **WIP** |
+| Memory reservations for suspended requests | **WIP** |
 | Preservation of sampling and attention state during suspension | **WIP** |
 | Priority promotion after ten seconds without progress | **WIP** |
 | Request deadlines | **WIP** |
 | Cancellation during loading, prefill, generation and suspension | **WIP** |
-| Per-request phase and progress inspection | **WIP** |
+| Per-request phase, progress and cache policy inspection | **WIP** |
 
 ## 12. Power and thermal management
 
@@ -416,7 +436,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | RAM, swap and virtual memory monitoring | Merged |
 | Time-series sensor recording | Merged |
 | Benchmark-specific fan coordination through the SMC helper | Merged |
-| Configurable benchmark fan priorities, temperature curves and activity thresholds | **WIP** |
+| Configurable benchmark fan priorities, temperature curves and activity thresholds | Merged |
 | Per-engine power and thermal performance comparisons | **WIP** |
 
 The regular `lmd-serve` broker currently disables fan control. The standalone benchmark harness has its own fan coordinator.
@@ -435,22 +455,24 @@ The regular `lmd-serve` broker currently disables fan control. The standalone be
 | Layer partition planning | **WIP** |
 | Unequal worker memory budgets | **WIP** |
 | Distributed Llama inference | **WIP** |
-| Additional transformer and hybrid architectures | **WIP** |
+| Distributed Qwen2 inference with query, key and value biases | **WIP** |
+| Distributed dense Qwen3 inference with full attention | **WIP** |
+| Distributed dense Qwen3.5 text inference with recurrent and full attention layers | **WIP** |
 | Quantized distributed inference | **WIP** |
 | Distributed prompt processing with local decoding | **WIP** |
-| Attention cache transfer | **WIP** |
+| Attention cache and recurrent state transfer | **WIP** |
 | Checkpoint integrity validation | **WIP** |
-| Persistent workers | **WIP** |
-| Prompt affinity | **WIP** |
-| Concurrent pipeline execution | **WIP** |
-| Performance-based layer rebalancing | **WIP** |
+| Persistent workers across token batches | **WIP** |
+| Shared prompt prefixes on every rank | **WIP** |
+| Concurrent pipeline execution over local and SSH connections | **WIP** |
+| Layer rebalancing from individual or batched decode timings | **WIP** |
 | Worker failure and cancellation handling | **WIP** |
-| Transport and serialization measurements | **WIP** |
-| Broker-managed distributed execution | **WIP** |
+| Worker computation, JSON processing, TCP Ring transfers and placement timing | **WIP** |
+| Broker-managed distributed execution over XPC with admission, cancellation and recovery | **WIP** |
 
 ## 14. HTTP API inventory
 
-The merged broker registers 14 HTTP method and path combinations. The current inference worktree adds 28, including aliases and optional endpoints. The completed plan also calls for realtime speech and extended response cancellation behavior.
+The merged broker registers 14 HTTP method and path combinations. The inference worktree adds 28 HTTP combinations and a WebSocket endpoint for live transcription.
 
 ### OpenAI and Anthropic APIs
 
@@ -484,6 +506,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | GET | `/v1/audio/voices` | **WIP** |
 | POST | `/v1/audio/speech` | **WIP** |
 | POST | `/v1/audio/transcriptions` | **WIP** |
+| GET | `/v1/audio/transcriptions/realtime` (WebSocket) | **WIP** |
 | GET | `/v1/mcp/servers` | **WIP** |
 | GET | `/v1/mcp/tools` | **WIP** |
 | POST | `/v1/mcp/execute` | **WIP** |
@@ -517,13 +540,19 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd ls` | List local models | Merged |
 | `lmd status` | Inspect loaded models and memory | Merged |
 | `lmd load` | Load or estimate a model | Merged |
+| `lmd load --adapter` | Apply a local LoRA adapter during loading | **WIP** |
+| `lmd load --preemption` | Allow higher-priority requests to interrupt prompt processing and generation | **WIP** |
+| `lmd load --spec-prefill` | Select long prompt chunks with a separate scoring model | **WIP** |
+| `lmd load --stream-experts` | Read selected Qwen4 expert weights from SSD | **WIP** |
 | `lmd unload` | Unload models | Merged |
 | `lmd pull` | Download models | Merged |
+| `lmd quantize` | Convert and reload a local text checkpoint | **WIP** |
 | `lmd rm` | Delete local models | Merged |
 | `lmd embed` | Generate embeddings | Merged |
 | `lmd tui` | Open the terminal interface | Merged |
 | `lmd bench` | Run the benchmark harness | Merged |
 | `lmd bench run` | Run a benchmark configuration | Merged |
+| `lmd bench run --measure-device` | Sample host activity during benchmark trials | **WIP** |
 | `lmd bench embed` | Benchmark embeddings | Merged |
 | `lmd qa` | Exercise the terminal interface | Merged |
 | `lmd search` | Search Hugging Face | **WIP** |
@@ -540,6 +569,9 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | `lmd cluster inventory` | Inspect checkpoint weights | **WIP** |
 | `lmd cluster plan` | Calculate layer assignments | **WIP** |
 | `lmd cluster infer` | Run partitioned inference | **WIP** |
+| `lmd load --cluster` | Load partitioned workers under the broker | **WIP** |
+| `lmd cluster generate` | Generate token batches with a loaded cluster | **WIP** |
+| `lmd cluster infer --ring` | Exchange activation tensors between local workers over TCP | **WIP** |
 | `lmd cluster worker` | Run an inference worker | **WIP** |
 | `lmd cluster ring` | Verify TCP Ring collectives | **WIP** |
 
@@ -592,7 +624,8 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | Prompt cache storage and reuse metrics | **WIP** |
 | Active request age, phase and priority | **WIP** |
 | Memory release and restoration metrics | **WIP** |
-| SSD read and write measurements | **WIP** |
+| Host disk read and write rates | **WIP** |
+| Per-model SSD reads and writes | **WIP** |
 
 ## 18. Benchmarking
 
@@ -613,6 +646,11 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | Median and 95th percentile embedding latency | Merged |
 | Thermal and memory sampling during benchmarks | Merged |
 | Concurrent chat benchmark execution | **WIP** |
+| Cold prompt cache trials that require zero cached tokens | **WIP** |
+| Warmup and measured batches for each prompt | **WIP** |
+| Median and 95th percentile chat latency | **WIP** |
+| Sampling controls and recorded model load settings | **WIP** |
+| Time-weighted host power, temperature, memory and disk activity | **WIP** |
 | Standalone oMLX comparisons | **WIP** |
 | Standalone Splash comparisons | **WIP** |
 | Model initialization and loading measurements | **WIP** |
@@ -621,7 +659,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | Generation throughput and token intervals | **WIP** |
 | Aggregate concurrent throughput | **WIP** |
 | Fixed-length generation tests | **WIP** |
-| Speculative acceptance and rollback measurements | **WIP** |
+| Draft acceptance, generation, verification and rollback measurements | **WIP** |
 | Cold, RAM, SSD and partial cache comparisons | **WIP** |
 | Long-context tests through 128K tokens | **WIP** |
 | Sustained 30-minute load tests | **WIP** |
@@ -637,7 +675,10 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | OpenAI Embeddings clients | Merged |
 | LM Studio-style model load and unload requests | Merged |
 | OpenAI Responses clients | **WIP** |
+| Least recently used eviction after response retrieval or continuation | **WIP** |
+| Consecutive developer instructions in OpenAI Responses requests | **WIP** |
 | Anthropic Messages clients | **WIP** |
+| Anthropic redacted thinking and Claude Code billing headers in replayed messages | **WIP** |
 | Claude Code | **WIP** |
 | Codex | **WIP** |
 | OpenCode | **WIP** |
@@ -661,6 +702,7 @@ The merged broker registers 14 HTTP method and path combinations. The current in
 | SwiftLM binary caching | Merged |
 | Metal library caching | Merged |
 | NAX kernel caching | Merged |
+| Metal and NAX cache reuse after SwiftLM and MLX Swift LM changes | **WIP** |
 | Compiler and build-setting cache invalidation | Merged |
 | Dependency regression protection tests | Merged |
 | SwiftLint, Swift formatting and complexity checks | Merged |

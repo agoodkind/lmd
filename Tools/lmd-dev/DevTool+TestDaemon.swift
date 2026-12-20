@@ -50,7 +50,8 @@ struct TestDaemonIdentity {
 
   var domain: String { "gui/\(getuid())" }
   var serviceTarget: String { "\(domain)/\(label)" }
-  var healthURL: String { "http://localhost:\(port)/health" }
+  var baseURL: String { "http://localhost:\(port)" }
+  var healthURL: String { "\(baseURL)/health" }
 }
 
 // MARK: - Test daemon control
@@ -241,11 +242,25 @@ extension DevTool {
     }
   }
 
-  func testDaemonUp() throws {
+  @discardableResult
+  func testDaemonUp(staged: URL? = nil) throws -> TestDaemonIdentity {
     Output.debug("testDaemonUp")
     let identity = try resolveTestDaemonIdentity()
-    let servePath = try resolveTestServeBinary()
-    let swiftLMBinary = try resolveTestSwiftLMBinary()
+    let servePath: URL
+    let swiftLMBinary: String
+    if let staged {
+      servePath = staged.appendingPathComponent("lmd-serve")
+      swiftLMBinary = staged.appendingPathComponent("swiftlm/SwiftLM").path
+      for name in ["lmd-serve", "lmd-model-host"] {
+        let path = staged.appendingPathComponent(name).path
+        guard fileManager.isExecutableFile(atPath: path) else {
+          throw ToolError.failure("Run make build CONFIG=Debug to create \(path)")
+        }
+      }
+    } else {
+      servePath = try resolveTestServeBinary()
+      swiftLMBinary = try resolveTestSwiftLMBinary()
+    }
     guard fileManager.isExecutableFile(atPath: swiftLMBinary) else {
       throw ToolError.failure("LMD_SWIFTLM_BINARY not executable: \(swiftLMBinary)")
     }
@@ -274,10 +289,11 @@ extension DevTool {
 
     if waitTestHealth(identity) {
       try writeLine("  healthy at \(identity.healthURL)")
-      return
+      return identity
     }
     try writeLine("  health timed out; recent stderr from \(identity.stderrLog.path):")
     printTestStderr(identity.stderrLog)
+    bootoutBestEffort(identity.serviceTarget)
     throw ToolError.failure("test daemon did not become healthy")
   }
 

@@ -41,7 +41,7 @@
     </dict>
 
     <!--
-        See docs/configuration.md for broker configuration.
+        See Documentation/Reference/Configuration.md for broker configuration.
     -->
     <key>EnvironmentVariables</key>
     <dict>
@@ -71,6 +71,6 @@
     <string>/Users/agoodkind/Library/Logs/lmd-serve.stderr.log</string>
 
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
 </dict>
 </plist>

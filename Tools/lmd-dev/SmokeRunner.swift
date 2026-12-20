@@ -97,7 +97,8 @@ final class SmokeRunner {
 
   private func resolveBrokerBinary() -> URL? {
     for candidateRelativePath in [
-      "lmd-serve", "lmd_serve", "Release/lmd-serve", "Release/lmd_serve",
+      "lmd-serve", "lmd_serve", "\(configuration.buildConfiguration)/lmd-serve",
+      "\(configuration.buildConfiguration)/lmd_serve",
     ] {
       let candidate = configuration.binaryDirectory.appendingPathComponent(candidateRelativePath)
       if fileManager.isExecutableFile(atPath: candidate.path) {
@@ -193,7 +194,7 @@ final class SmokeRunner {
     )
     let responseText = bodySnippet(response.data)
 
-    // The spec at plan/VIDEO_ROUTING_FINAL_DECISION.md requires HTTP 200 with a
+    // The spec at Documentation/Plans/VideoRoutingFinalDecision.md requires HTTP 200 with a
     // populated assistant message because frame sampling at infinite tolerance
     // succeeds against both the 1-frame and 2-second fixtures.
     guard response.statusCode == httpStatusOK else {
