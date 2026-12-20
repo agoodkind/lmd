@@ -106,10 +106,10 @@ diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/Continuou
                  let tokens = concatenated(draws).asArray(Int.self)
                  for row in rows where row.prefillEnd == nil && !row.isCancelled {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 76281a978a69bb29872fa6fd539ced4fd2d54954..7731cd5e56030ecc02b438b6bba9780b7d2075f7 100644
+index 0caa420df543f39733c4e44d9ddeb638bc74b552..655208e5b533f3f51f16b99d0260af3b2acfba4e 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1968,7 +1968,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1971,7 +1971,8 @@ struct MLXServer: AsyncParsableCommand {
          if await supportsContinuousBatching(container, batchVision: batchVision, audioEnabled: isAudio) {
              batcher = ContinuousBatcher(
                  container: container, promptCache: promptCache, prefillSize: config.prefillSize,
@@ -119,7 +119,7 @@ index 76281a978a69bb29872fa6fd539ced4fd2d54954..7731cd5e56030ecc02b438b6bba9780b
          } else {
              batcher = nil
          }
-@@ -2399,12 +2400,13 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2402,12 +2403,13 @@ struct MLXServer: AsyncParsableCommand {
          _ container: ModelContainer, batchVision: Bool, audioEnabled: Bool
      ) async -> Bool {
          guard parallel > 1 || batchVision || preemption,

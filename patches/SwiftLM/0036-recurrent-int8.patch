@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 1cf574c268de32ed2b74966a7af1d349ab380811..4db5dfa57eae098a91b55f920f811dd1177bb35b 100644
+index a1f84e832bbfd395d36bd31ba77966b60b2bd67b..00ad6a54411eb7abbdcdcbc62c4dfe2916c29a19 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -677,6 +677,9 @@ struct MLXServer: AsyncParsableCommand {
@@ -30,17 +30,15 @@ index 1cf574c268de32ed2b74966a7af1d349ab380811..4db5dfa57eae098a91b55f920f811dd1
                  throw ValidationError("Use decision models without generation options or adapters.")
              }
              tracker.finish()
-@@ -1350,7 +1353,8 @@ struct MLXServer: AsyncParsableCommand {
-         var cacheExecution = PromptCacheDisk.Execution(
-             vision: loadedAsVision, streamExperts: streamExperts,
-             adapterDigest: loadedAdapter,
--            coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) })
-+            coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) },
-+            recurrentSnapshot: recurrentSnapshot)
+@@ -1352,6 +1355,7 @@ struct MLXServer: AsyncParsableCommand {
+         cacheExecution.streamExperts = streamExperts
+         cacheExecution.adapterDigest = loadedAdapter
+         cacheExecution.coreMLPrefill = coreMLPrefillPath.map { URL(filePath: $0) }
++        cacheExecution.recurrentSnapshot = recurrentSnapshot
          if self.dflash {
              let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
              dflashModel = draft
-@@ -1542,9 +1546,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1543,9 +1547,17 @@ struct MLXServer: AsyncParsableCommand {
              guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
@@ -58,93 +56,12 @@ index 1cf574c268de32ed2b74966a7af1d349ab380811..4db5dfa57eae098a91b55f920f811dd1
              disk = nil
          }
          let promptCache = PromptCache(maxEntries: config.promptCacheEntries, disk: disk)
-diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
---- a/Sources/SwiftLM/PromptCacheDisk.swift
-+++ b/Sources/SwiftLM/PromptCacheDisk.swift
-@@ -14,6 +14,7 @@
-     let directory: URL
-     private let fingerprint: String
-     private let budget: Int64
-+    private let recurrentSnapshot: RecurrentSnapshot
-
-     private enum Recurrent: String {
-         case mamba
-@@ -72,5 +73,15 @@
-         var replyStart: Int?
-         // Missing in the original single-file format.
-         var blocks: [String]?
-+        var recurrentLayout: RecurrentSnapshot.Layout?
-+
-+        // Slot one is the delta state. Keep convolution histories, token IDs and attention tensors exact.
-+        var recurrentKeys: [String] {
-+            classes.indices.flatMap { index -> [String] in
-+                guard Recurrent(rawValue: classes[index]) != nil else { return [] }
-+                let key = "\(index).1"
-+                return [key] + checkpoints.map { "\($0).\(key)" }
-+            }
-+        }
-
-         var requiresFeatures: Bool { saltDigest?.hasPrefix("dflash2:") == true }
-@@ -181,6 +192,7 @@
-         var adapterDigest: String?
-         var coreMLPrefill: URL?
-         var dflash: (weights: URL, blockSize: Int)?
-+        var recurrentSnapshot: RecurrentSnapshot = .exact
-     }
-
-     init(model: URL, contextSize: Int?, budget: Int64, execution: Execution = .init(),
-@@ -189,6 +201,7 @@
-         let name = Self.digest(Data(path.path.utf8))
-         directory = root.appendingPathComponent(name)
-         self.budget = budget
-+        recurrentSnapshot = execution.recurrentSnapshot
-         fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
-         try FileManager.default.createDirectory(
-             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-@@ -245,6 +258,9 @@
-             let weights = ["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased())
-             try appendRevision(file, hashContents: !weights)
-         }
-+        if let codec = execution.recurrentSnapshot.codec {
-+            identity += ["recurrent", codec]
-+        }
-         if let digest = execution.adapterDigest {
-             identity += ["lora", digest]
-         }
-@@ -386,8 +402,11 @@
-                 }
-             }
-         }
--        guard arrays.values.reduce(Int64(0), { $0 + Int64($1.nbytes) }) < budget else { return }
--        do {
-+        do {
-+            if recurrentSnapshot == .int8 {
-+                record.recurrentLayout = try recurrentSnapshot.encode(&arrays, keys: record.recurrentKeys)
-+            }
-+            guard arrays.values.reduce(Int64(0), { $0 + Int64($1.nbytes) }) < budget else { return }
-             if state.features == nil, canShare(state, classes: classes) {
-                 arrays = try split(state, record: &record)
-             }
-@@ -544,7 +563,13 @@
-         let data = try Data(contentsOf: url, options: .alwaysMapped)
-         guard Self.digest(data) == url.deletingPathExtension().lastPathComponent,
-               record.metadata.count == cache.count else { throw StoreError.invalidSnapshot }
--        var arrays = try MLX.loadArrays(url: url)
-+        guard record.recurrentLayout?.codec == recurrentSnapshot.codec else {
-+            throw StoreError.invalidSnapshot
-+        }
-+        var arrays = try MLX.loadArrays(url: url)
-+        if let layout = record.recurrentLayout {
-+            try layout.restore(&arrays, keys: record.recurrentKeys)
-+        }
-         let features = arrays.removeValue(forKey: "features")
-         guard record.acceptsFeatures(features) else { throw StoreError.invalidSnapshot }
-         if let blocks = record.blocks {
 diff --git a/Sources/SwiftLM/RecurrentSnapshot.swift b/Sources/SwiftLM/RecurrentSnapshot.swift
 new file mode 100644
+index 0000000000000000000000000000000000000000..ea38c171e8c3069bc7532308d10002b0e047f29d
 --- /dev/null
 +++ b/Sources/SwiftLM/RecurrentSnapshot.swift
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,30 @@
 +//
 +//  RecurrentSnapshot.swift
 +//  SwiftLM
@@ -158,13 +75,7 @@ new file mode 100644
 +import MLXLLM
 +import MLXLMCommon
 +
-+enum RecurrentSnapshot: String, ExpressibleByArgument, Sendable {
-+    case exact
-+    case int8
-+
-+    // Legacy snapshots have neither a format tag nor a precision component in their fingerprint.
-+    var codec: String? { self == .int8 ? "int8_rowwise_last_axis_v1" : nil }
-+
++extension RecurrentSnapshot {
 +    func validate(model: any LanguageModel) throws {
 +        guard self == .int8 else { return }
 +        let cache = try model.newCache(parameters: nil)
@@ -179,62 +90,6 @@ new file mode 100644
 +              }) else {
 +            throw ValidationError("INT8 recurrent snapshots require Qwen3.5 or Qwen4 MoE gated delta state.")
 +        }
-+    }
-+
-+    private enum Invalid: Error { case geometry, values }
-+
-+    struct Layout: Codable {
-+        let codec: String
-+        let shapes: [String: [Int]]
-+
-+        func restore(_ arrays: inout [String: MLXArray], keys: [String]) throws {
-+            guard !keys.isEmpty, keys.count == shapes.count else { throw Invalid.geometry }
-+            var checks: [MLXArray] = []
-+            for key in keys {
-+                guard let shape = shapes[key], RecurrentSnapshot.valid(shape),
-+                      let codes = arrays[key], codes.dtype == .int8, codes.shape == shape,
-+                      let scale = arrays.removeValue(forKey: key + ".scale"),
-+                      scale.dtype == .float32, scale.shape == Array(shape.dropLast()) + [1]
-+                else { throw Invalid.geometry }
-+                let values = codes.asType(.float32)
-+                let decoded = values * scale
-+                checks.append(all(values .>= Float(-127)))
-+                checks.append(all(isFinite(scale) & (scale .> Float.zero)))
-+                checks.append(all(isFinite(decoded)))
-+                arrays[key] = decoded
-+            }
-+            try RecurrentSnapshot.validate(checks)
-+        }
-+    }
-+
-+    private static func valid(_ shape: [Int]) -> Bool {
-+        shape.count == 4 && shape.first == 1 && shape.allSatisfy { $0 > 0 }
-+    }
-+
-+    private static func validate(_ checks: [MLXArray]) throws {
-+        let valid = all(stacked(checks))
-+        try checkedEval(valid)
-+        guard valid.item(Bool.self) else { throw Invalid.values }
-+    }
-+
-+    func encode(_ arrays: inout [String: MLXArray], keys: [String]) throws -> Layout {
-+        guard let codec, !keys.isEmpty else { throw Invalid.geometry }
-+        var shapes: [String: [Int]] = [:]
-+        var checks: [MLXArray] = []
-+        for key in keys {
-+            guard let state = arrays[key], state.dtype == .float32, Self.valid(state.shape) else {
-+                throw Invalid.geometry
-+            }
-+            shapes[key] = state.shape
-+            let peak = abs(state).max(axis: -1, keepDims: true)
-+            let scale = maximum(peak / Float(127), Float(1e-12))
-+            checks.append(all(isFinite(state)))
-+            checks.append(all(isFinite(scale) & (scale .> Float.zero)))
-+            arrays[key] = clip((state / scale).round(), min: Float(-127), max: Float(127)).asType(.int8)
-+            arrays[key + ".scale"] = scale
-+        }
-+        try Self.validate(checks)
-+        return Layout(codec: codec, shapes: shapes)
 +    }
 +}
 diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift

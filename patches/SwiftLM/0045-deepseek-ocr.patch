@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89ed9c95388 100644
+index aef77a07679a7f4cdba554f49416515752e68ce6..c68499d460fa7172763d0060f0658ee4f7d9db6a 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -647,7 +647,7 @@ struct MLXServer: AsyncParsableCommand {
@@ -39,7 +39,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
          if activeKVDiskMB != nil {
              try await container.perform { context in
                  try validateActiveAttentionModel(context.model)
-@@ -1478,7 +1490,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1481,7 +1493,7 @@ struct MLXServer: AsyncParsableCommand {
                  tools: nil,
                  additionalContext: ["add_generation_prompt": true]
              )
@@ -48,7 +48,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
              print("[SwiftLM] ❌ \(error.description)")
              throw error
          } catch {
-@@ -1529,7 +1541,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1532,7 +1544,8 @@ struct MLXServer: AsyncParsableCommand {
          // ── Capture CLI defaults into a shared config ──
          let config = await serverConfig(
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
@@ -58,7 +58,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
  
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1722,6 +1735,20 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1725,6 +1738,20 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -79,7 +79,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
          if streamExperts { return false }
          if activeKVDiskMB != nil, architecture.supportsVision, !noVision {
              throw ValidationError("Select the text model with --no-vision for --active-kv-disk-mb.")
-@@ -1840,12 +1867,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1843,12 +1870,14 @@ struct MLXServer: AsyncParsableCommand {
  
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
@@ -95,7 +95,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
          default: defaults = (2048, 0.6, nil)
          }
          let indexed = await target?.perform { context in
-@@ -1857,7 +1886,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1860,7 +1889,7 @@ struct MLXServer: AsyncParsableCommand {
          return ServerConfig(
              modelId: model,
              maxTokens: self.maxTokens ?? defaults.maxTokens,
@@ -104,7 +104,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
              temp: self.temp ?? defaults.temperature,
              topP: self.topP,
              topK: self.topK,
-@@ -1869,6 +1898,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1872,6 +1901,7 @@ struct MLXServer: AsyncParsableCommand {
              promptCacheEntries: self.promptCacheEntries,
              tokenEcho: !self.noTokenEcho,
              isVision: loadedAsVision,
@@ -112,7 +112,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
-@@ -2150,6 +2180,7 @@ struct ServerConfig: Sendable {
+@@ -2153,6 +2183,7 @@ struct ServerConfig: Sendable {
      /// Echo each generated chunk to stdout (`--no-token-echo` turns it off).
      let tokenEcho: Bool
      let isVision: Bool
@@ -120,7 +120,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
      let prefillSize: Int
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
-@@ -2169,7 +2200,7 @@ struct ServerConfig: Sendable {
+@@ -2172,7 +2203,7 @@ struct ServerConfig: Sendable {
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
      var rotatingCapacity: Int? {
@@ -129,7 +129,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
      }
  
      var defaultReasoningEffort: ReasoningEffort? = nil
-@@ -3566,6 +3597,9 @@ func handleChatCompletion(
+@@ -3549,6 +3580,9 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -139,7 +139,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
          if generate, config.activeDisk != nil {
              if chatReq.kvBits != nil {
                  throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for active disk KV storage.")
-@@ -3613,7 +3647,7 @@ func handleChatCompletion(
+@@ -3596,7 +3630,7 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -148,7 +148,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
              turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
      } catch let error as DecodingError {
-@@ -3689,12 +3723,17 @@ func handleChatCompletion(
+@@ -3672,12 +3706,17 @@ func handleChatCompletion(
      generateParams.toolCallPolicy = chatToolCallPolicy
  
      // ── Parse messages with multipart content support (for VLM images) ──
@@ -167,7 +167,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3736,6 +3775,9 @@ func handleChatCompletion(
+@@ -3719,6 +3758,9 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              try await container.prepare(input: userInput)
          }
@@ -177,7 +177,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
      } catch let error as DecodingError {
          slot.release()
          return invalidRequestResponse(error)
-@@ -3779,7 +3821,7 @@ func handleChatCompletion(
+@@ -3762,7 +3804,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -186,7 +186,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -5967,6 +6009,10 @@ func handleTextCompletion(
+@@ -5950,6 +5992,10 @@ func handleTextCompletion(
      coreMLPrefill: CoreMLPrefill? = nil,
      channel: (any Channel)? = nil
  ) async throws -> Response {
@@ -197,7 +197,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
      let compReq: TextCompletionRequest
      let suppressed: Set<Int>
      let preparation: GenerationSlot?
-@@ -6869,7 +6915,7 @@ private func generationLimit(
+@@ -6852,7 +6898,7 @@ private func generationLimit(
      {
          return .reject(rejection)
      }
@@ -206,7 +206,7 @@ index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89e
              || config.sparse != nil || config.attentionFormat != nil || config.activeDisk != nil,
            let capacity = config.ctxSize else {
          return .allow(requested)
-@@ -7387,6 +7433,31 @@ struct ChatCompletionRequest: Decodable {
+@@ -7370,6 +7416,31 @@ struct ChatCompletionRequest: Decodable {
  
      }
  

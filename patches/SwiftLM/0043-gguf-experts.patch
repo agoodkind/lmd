@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index d9ce1adfc10381d681000205ef797e22249c422e..6bd0a4187c6b52a6e20a0dbd57d2d640130c9833 100644
+index 5f3e8478550d6c27087fa21ecf13c885fec09b21..6429d4c2d6aa2ea057060155abb7f7790b2d343f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -734,7 +734,7 @@ struct MLXServer: AsyncParsableCommand {
@@ -71,7 +71,7 @@ index d9ce1adfc10381d681000205ef797e22249c422e..6bd0a4187c6b52a6e20a0dbd57d2d640
          }
          let autoDetectedVision = try autoSelectVision(for: architecture)
          if nvfp4KV {
-@@ -1455,16 +1434,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1458,16 +1437,7 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
  
@@ -89,7 +89,7 @@ index d9ce1adfc10381d681000205ef797e22249c422e..6bd0a4187c6b52a6e20a0dbd57d2d640
  
          // ── Auto-calibration (Wisdom system) ──
          if let plan = partitionPlan, !self.streamExperts {
-@@ -1816,6 +1786,50 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1819,6 +1789,50 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
  

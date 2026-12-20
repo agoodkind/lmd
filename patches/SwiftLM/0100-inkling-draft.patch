@@ -147,7 +147,7 @@ index 0af5b1e..47b01fb 100644
                  let offset = cache.offset
                  if offset > targetLen {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index c68c69fab474be7af3297398bdb6d3367646fe7c..02733fc468d0b0308bcbda94f1824830decf4696 100644
+index 00dc22cfab31b8cd35bd0726f29082c86f5bcf48..903701276563acec0e131633397bb6afed3e7a6f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -884,8 +884,16 @@ struct MLXServer: AsyncParsableCommand {
@@ -236,7 +236,7 @@ index c68c69fab474be7af3297398bdb6d3367646fe7c..02733fc468d0b0308bcbda94f1824830
              if let vision = context.model as? MLXVLM.Qwen35 {
                  return Qwen35VisionDFlashTarget(vision)
              }
-@@ -1974,6 +1990,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1977,6 +1993,17 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -254,7 +254,7 @@ index c68c69fab474be7af3297398bdb6d3367646fe7c..02733fc468d0b0308bcbda94f1824830
          if let family = Self.indexedTextFamily(architecture.modelType) {
              let compatible: Bool
              switch architecture.modelType {
-@@ -2219,6 +2246,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2222,6 +2249,7 @@ struct MLXServer: AsyncParsableCommand {
              modelLimit = await target.perform { context in
                  Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
                      ?? (context.model as? Qwen4ExpModel)?.dflash2ContextLength
@@ -262,7 +262,7 @@ index c68c69fab474be7af3297398bdb6d3367646fe7c..02733fc468d0b0308bcbda94f1824830
              }
          } else {
              generation = nil
-@@ -4083,6 +4111,9 @@ func handleChatCompletion(
+@@ -4066,6 +4094,9 @@ func handleChatCompletion(
                  debugDescription: "Load the GGUF with a matching vision projector before sending images."))
          }
          if config.mtp, !config.isVision { try chatReq.validateTextOnly(for: "This MTP model") }
@@ -272,7 +272,7 @@ index c68c69fab474be7af3297398bdb6d3367646fe7c..02733fc468d0b0308bcbda94f1824830
          if !config.isVision, !config.fullVisionContext, chatReq.messages.contains(where: { $0.hasImagePart }) {
              // Omni can load a vision model with --audio alone.
              let acceptsImages = await container.perform { $0.model is any VLMModel }
-@@ -4422,7 +4453,11 @@ func handleChatCompletion(
+@@ -4405,7 +4436,11 @@ func handleChatCompletion(
              }
          } else {
              let requestTarget: any DFlashTargetModel

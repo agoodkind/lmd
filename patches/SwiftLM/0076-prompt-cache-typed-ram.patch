@@ -1,180 +1,8 @@
-diff --git a/Sources/SwiftLM/PromptCacheBlocks.swift b/Sources/SwiftLM/PromptCacheBlocks.swift
-index b249322..e76b014 100644
---- a/Sources/SwiftLM/PromptCacheBlocks.swift
-+++ b/Sources/SwiftLM/PromptCacheBlocks.swift
-@@ -64,21 +64,29 @@ final class PromptCacheBlock {
-     init(_ layers: [[MLXArray]], range: Range<Int>) {
-         self.layers = layers.map { arrays in
-             arrays.map { tensor in
--                let slice = tensor[.ellipsis, range, 0...]
--                return MLXArray(data: slice.asData(access: .noCopyIfContiguous))
-+                let slice = tensor[0..., 0..., range]
-+                return withExtendedLifetime(slice) {
-+                    MLXArray(data: slice.asData(access: .noCopyIfContiguous))
-+                }
-             }
-         }
-     }
-
-     var bytes: Int { layers.flatMap { $0 }.reduce(0) { $0 + $1.nbytes } }
-
--    func compatible(with states: [[MLXArray]]) -> Bool {
-+    // Equal token IDs can produce different attention bytes after recomputation or quantization.
-+    func matches(_ states: [[MLXArray]], range: Range<Int>) -> Bool {
-         guard layers.count == states.count else { return false }
-         for (layer, state) in zip(layers, states) {
-             guard layer.count == state.count else { return false }
--            for (old, new) in zip(layer, state) {
--                guard old.dtype == new.dtype, old.shape.prefix(2) == new.shape.prefix(2),
--                      old.dim(3) == new.dim(3) else { return false }
-+            for (old, tensor) in zip(layer, state) {
-+                let new = tensor[0..., 0..., range]
-+                guard old.dtype == new.dtype, old.shape == new.shape else { return false }
-+                let equal = withExtendedLifetime((old, new)) {
-+                    old.asData(access: .noCopyIfContiguous).data
-+                        == new.asData(access: .noCopyIfContiguous).data
-+                }
-+                guard equal else { return false }
-             }
-         }
-         return true
-@@ -132,6 +140,24 @@ enum CompressedPromptLayer {
-         }
-     }
-
-+    // TurboQuant stores its calibration vector after the four token tensors.
-+    var tokenTensorCount: Int {
-+        switch self {
-+        case .turbo: return 4
-+        case .affine: return 6
-+        case .stored(let layer): return layer.arrayCount
-+        }
-+    }
-+
-+    func metadata(_ saved: [String], length: Int) -> [String] {
-+        var result = saved
-+        switch self {
-+        case .affine: result[1] = String(length)
-+        case .turbo, .stored: result[0] = String(length)
-+        }
-+        return result
-+    }
-+
-     func accepts(_ state: [MLXArray], metadata: [String], length: Int) -> Bool {
-         guard length > 0, let first = state.first, first.ndim == 4, first.dim(1) > 0 else { return false }
-         let shape = [1, first.dim(1), length]
-@@ -170,34 +196,66 @@ enum CompressedPromptLayer {
- extension PromptCache.CachedState {
-     mutating func shareBlocks(with entries: [Self], cache: [KVCache]) {
-         let width = PromptCacheBlock.size
--        guard tokens.count >= width, !cache.isEmpty, cache.count == states.count,
--              cache.allSatisfy({ type(of: $0) == KVCacheSimple.self }),
--              states.allSatisfy({ arrays in
--                  arrays.count == 2 && arrays.allSatisfy { $0.ndim == 4 && $0.dim(2) == tokens.count }
--              }) else { return }
--        var shared = 0
--        for entry in entries where entry.digest == digest {
--            guard let first = entry.blocks.first, first.compatible(with: states) else { continue }
--            let common = zip(entry.tokens, tokens).prefix { $0 == $1 }.count / width
--            if common > shared {
--                blocks = Array(entry.blocks.prefix(common))
--                shared = common
-+        guard tokens.count >= width, cache.count == states.count, blocks.isEmpty else { return }
-+        var rows = [[MLXArray]](repeating: [], count: cache.count)
-+        for (i, layer) in cache.enumerated() where !layer.recurrentPromptState {
-+            if let format = CompressedPromptLayer(layer) {
-+                guard format.accepts(states[i], metadata: metaStates[i], length: tokens.count) else { return }
-+                rows[i] = Array(states[i].prefix(format.tokenTensorCount))
-+            } else if type(of: layer) == KVCacheSimple.self, states[i].count == 2,
-+                      states[i].allSatisfy({ $0.ndim == 4 && $0.dim(2) == tokens.count }) {
-+                rows[i] = states[i]
-+            } else {
-+                // A rotating layer can have a different token order or an incomplete prefix.
-+                return
-             }
-         }
--        for start in stride(from: shared * width, to: tokens.count, by: width) {
--            blocks.append(PromptCacheBlock(states, range: start ..< min(start + width, tokens.count)))
-+        guard rows.contains(where: { !$0.isEmpty }) else { return }
-+        let candidates = entries.compactMap { entry -> ArraySlice<PromptCacheBlock>? in
-+            guard !entry.blocks.isEmpty, entry.digest == digest, entry.visionDelta == visionDelta,
-+                  entry.compatible(with: cache) else { return nil }
-+            let common = zip(entry.tokens, tokens).prefix { $0 == $1 }.count / width
-+            return entry.blocks.prefix(common)
-         }
--        states = []
-+        for start in stride(from: 0, to: tokens.count, by: width) {
-+            let range = start ..< min(start + width, tokens.count)
-+            let index = blocks.count
-+            var seen = Set<ObjectIdentifier>()
-+            var shared: PromptCacheBlock?
-+            for prefix in candidates where index < prefix.count {
-+                let block = prefix[index]
-+                if seen.insert(ObjectIdentifier(block)).inserted, block.matches(rows, range: range) {
-+                    shared = block
-+                    break
-+                }
-+            }
-+            blocks.append(shared ?? PromptCacheBlock(rows, range: range))
-+        }
-+        // Keep only recurrent layers and calibration vectors in the branch's private arrays.
-+        states = states.indices.map { Array(states[$0].dropFirst(rows[$0].count)) }
-     }
-
--    func restoredLayers(length: Int) -> [[MLXArray]] {
--        guard let first = blocks.first else { return states }
-+    private func restoredLayer(_ layer: Int, length: Int) -> [MLXArray] {
-+        guard let first = blocks.first else { return states[layer] }
-         let count = (length + PromptCacheBlock.size - 1) / PromptCacheBlock.size
--        return first.layers.indices.map { layer in
--            first.layers[layer].indices.map { part in
--                let arrays = blocks.prefix(count).map { $0.layers[layer][part] }
--                let joined = concatenated(arrays, axis: 2)
--                return joined[.ellipsis, ..<length, 0...]
-+        let rows = first.layers[layer].indices.map { part in
-+            let arrays = blocks.prefix(count).map { $0.layers[layer][part] }
-+            return concatenated(arrays, axis: 2)[0..., 0..., ..<length]
-+        }
-+        return rows + states[layer]
-+    }
-+
-+    func restoreLayers(into cache: [KVCache], length: Int) {
-+        for i in cache.indices {
-+            var layer = cache[i]
-+            layer.state = restoredLayer(i, length: length).map(detachedArray)
-+            // ArraysCache rejects metadata assignments. Its state belongs to a single boundary.
-+            if layer.recurrentPromptState { continue }
-+            if !blocks.isEmpty, let format = CompressedPromptLayer(layer) {
-+                layer.metaState = format.metadata(metaStates[i], length: length)
-+            } else {
-+                layer.metaState = metaStates[i]
-+                if length < tokens.count, blocks.isEmpty { layer.trim(tokens.count - length) }
-             }
-         }
-     }
-@@ -208,8 +266,15 @@ extension PromptCache.CachedState {
-             guard classes[i] == ObjectIdentifier(type(of: layer)) else { return false }
-             if layer.recurrentPromptState, (layer as? ArraysCache)?.recurrentState != stateFormat { return false }
-             if layer is TurboQuantKVCache || layer is QuantizedKVCache || layer is StoredAttentionCache {
--                guard let format = CompressedPromptLayer(layer),
--                      format.accepts(states[i], metadata: metaStates[i], length: tokens.count) else { return false }
-+                guard let format = CompressedPromptLayer(layer) else { return false }
-+                if let first = blocks.first {
-+                    let size = PromptCacheBlock.size
-+                    let metadata = format.metadata(metaStates[i], length: size)
-+                    guard format.accepts(first.layers[i] + states[i], metadata: metadata, length: size)
-+                    else { return false }
-+                } else if !format.accepts(states[i], metadata: metaStates[i], length: tokens.count) {
-+                    return false
-+                }
-             }
-             // Keep and capacity affect token history. The allocation step comes from the snapshot.
-             if layer is RotatingKVCache, metaStates[i].prefix(2) != layer.metaState.prefix(2) { return false }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 9de336202858a2a87dec5bdcf87cd949d10f5a34..fdc24eb8688e07d5aaba4c495ffa001db95706e4 100644
+index 65e223b2e81634dc17a6a9fb03a53a12524da8ca..b0acda7fac4f80fcb53a69b28e123a5c27a7b34f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3187,15 +3187,7 @@ actor PromptCache {
+@@ -3170,15 +3170,7 @@ actor PromptCache {
          enforceLimit()
          let promptMatch = min(cached.tokens.count, matchLen)
          let excess = cached.tokens.count - promptMatch
@@ -191,9 +19,9 @@ index 9de336202858a2a87dec5bdcf87cd949d10f5a34..fdc24eb8688e07d5aaba4c495ffa001d
          if matchLen > promptMatch, let reply = cached.reply {
              guard reply.append(to: cache, count: matchLen - promptMatch) else {
                  restoredCount = promptMatch
-@@ -3287,9 +3279,10 @@ actor PromptCache {
-             tokens: newTokens, cache: cache, digest: scope?.digest, exceeding: best?.length ?? 0,
-             search: &search, limit: limit, score: { hybridResumePoint($0, cache: cache, shared: $1)?.length }),
+@@ -3270,9 +3262,10 @@ actor PromptCache {
+             .init(tokens: newTokens, digest: scope?.digest, exceeding: best?.length ?? 0, limit: limit),
+             cache: cache, search: &search, score: { hybridResumePoint($0, cache: cache, shared: $1)?.length }),
             let point = hybridResumePoint(found.state, cache: cache, shared: found.shared) {
 -            let candidate = found.state
 +            var candidate = found.state
@@ -203,7 +31,7 @@ index 9de336202858a2a87dec5bdcf87cd949d10f5a34..fdc24eb8688e07d5aaba4c495ffa001d
              entries.append(candidate)
              best = (entries.count - 1, point.length, point.checkpoint)
          }
-@@ -3300,22 +3293,12 @@ actor PromptCache {
+@@ -3283,22 +3276,12 @@ actor PromptCache {
          let cached = entries.remove(at: index)
          entries.insert(cached, at: 0)
          enforceLimit()

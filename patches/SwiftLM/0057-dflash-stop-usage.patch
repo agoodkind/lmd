@@ -59,10 +59,10 @@ index 783bafa..614f096 100644
      }
  }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf845b3b2701 100644
+index 54dea5bdcc7f52b660394bc5aa53f0296f7d03ff..7dff9caf79c94d9579dc8cc937426b49b19cad08 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3519,14 +3519,14 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -3502,14 +3502,14 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
      tokenLimit: Int,
      progress: PrefillState? = nil,
      reasoningCounter: ReasoningTokenCounter? = nil,
@@ -79,7 +79,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
              let emit: (sending Generation) -> Bool = { event in
                  if case .chunk = event { textCounts?.willEmitText() }
                  continuation.yield(event)
-@@ -3546,7 +3546,8 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -3529,7 +3529,8 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
                      prefillSeconds = prefillUs / 1_000_000.0
                  case .prefillProgress(let processed, _):
                      progress?.update(nPast: processed)
@@ -89,7 +89,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
                      generated = generatedTokens
                      textCounts?.record(tokenID)
                      counter?.record(tokenID)
-@@ -3573,6 +3574,7 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -3556,6 +3557,7 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
                      )))
                      withUnsafeCurrentTask { $0?.cancel() }
                  case .summary(let summary):
@@ -97,7 +97,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
                      print("[SwiftLM] DFlash summary: \(summary.generationTokens) tokens, \(String(format: "%.1f", summary.tokensPerSecond)) tok/s, acceptance=\(String(format: "%.1f%%", summary.acceptanceRatio * 100)), \(summary.cyclesCompleted) cycles")
                      // Text the handler is still holding (a tag it was watching) goes out
                      // before the end of the generation is announced.
-@@ -4036,7 +4038,7 @@ func handleChatCompletion(
+@@ -4019,7 +4021,7 @@ func handleChatCompletion(
              tokenID: dflashTokenizer.convertTokenToId)
          ).union(dflashHandler.additionalStopTokenIDs)
          let stops = Array(dflashStopTokenIDs)
@@ -106,7 +106,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
          let dflashStream: AsyncStream<DFlashEvent>
          if let dflashBatcher {
              let marker = dflashTokenizer.convertTokenToId("<|im_start|>")
-@@ -4061,7 +4063,7 @@ func handleChatCompletion(
+@@ -4044,7 +4046,7 @@ func handleChatCompletion(
          }
          let genStream = dflashGenerationStream(
              dflashStream, tokenLimit: tokenLimit, progress: slot.prefill, reasoningCounter: params.reasoningCounter,
@@ -115,7 +115,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
  
          return (genStream, nil)
      }
-@@ -5554,7 +5556,7 @@ func handleChatStreaming(
+@@ -5537,7 +5539,7 @@ func handleChatStreaming(
                                  finishReason: hasToolCalls ? "tool_calls" : "stop",
                                  timings: timings, id: streamId, created: streamCreated))
              if includeUsage {
@@ -124,7 +124,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
              }
              stopped = true
          }
-@@ -5753,7 +5755,7 @@ func handleChatStreaming(
+@@ -5736,7 +5738,7 @@ func handleChatStreaming(
                          modelId: modelId, reasoningContent: nil, content: nil, finishReason: "stop",
                          stopSequence: clientStops.contains(matched) ? matched : nil, timings: timings, id: streamId, created: streamCreated))
                      if includeUsage {
@@ -133,7 +133,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
                                                   reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
                      }
                      stopped = true
-@@ -5835,7 +5837,7 @@ func handleChatStreaming(
+@@ -5818,7 +5820,7 @@ func handleChatStreaming(
  
  
                      if includeUsage {
@@ -142,7 +142,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
                                                   reasoningTokens: info.reasoningTokenCount ?? 0, id: streamId, created: streamCreated))
                      }
                      // llama-server style: print newline then full response JSON
-@@ -6057,7 +6059,7 @@ func handleChatNonStreaming(
+@@ -6040,7 +6042,7 @@ func handleChatNonStreaming(
          ],
          usage: TokenUsage(promptTokens: promptTokenCount, completionTokens: completionTokenCount,
                            totalTokens: totalTokens, details: slot.prefill.reuse,
@@ -151,7 +151,7 @@ index 4c5b6a0546fba2f13dea938da3d08af491d05972..82c787d556770e548a11841030a7cf84
                            completionDetails: .init(reasoningTokens: reasoningTokens)),
          timings: timings
      )
-@@ -6555,11 +6557,6 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -6538,11 +6540,6 @@ final class GenerationSlot: @unchecked Sendable {
      private var statsFinished = false
      let prefill: PrefillState
      let textCounts = TextChunkUsage()

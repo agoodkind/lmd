@@ -48,10 +48,10 @@ index 1f81b38..c291fa2 100644
          temperature.map { $0 == 0 ? 0 : max(0.01, Float($0)) }
      }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f8459b134e3 100644
+index 5143387429282147a0f3bca708bf42a8be3d9b7a..6565dca054b07da5a985de546c191bd3ea91e1f1 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3376,6 +3376,10 @@ func handleChatCompletion(
+@@ -3358,6 +3358,10 @@ func handleChatCompletion(
              throw ChatConstraint.invalid(.ignoreEOS, "Remove ignore_eos with tool_choice none.")
          }
          preparation = try await config.sparse?.reservePreparation()
@@ -62,7 +62,7 @@ index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f84
          suppressed = try await chatReq.suppression(in: container)
          reasoning = try ChatReasoning(chatReq, config: config)
          if !config.isVision, config.modelId.lowercased().hasSuffix(".gguf"),
-@@ -3457,6 +3461,7 @@ func handleChatCompletion(
+@@ -3439,6 +3443,7 @@ func handleChatCompletion(
      )
      generateParams.suppressedTokenIDs = suppressed
      generateParams.useServerSampling = true
@@ -70,7 +70,7 @@ index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f84
      if chatReq.logprobs == true { generateParams.logProbabilities = 0 }
      chatReq.applyHistoryPenalties(to: &generateParams)
      let progress = PrefillState(report: chatReq.returnProgress == true)
-@@ -5742,6 +5747,7 @@ func handleTextCompletion(
+@@ -5724,6 +5729,7 @@ func handleTextCompletion(
          compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
          try compReq.validateSampling()
          preparation = try await config.sparse?.reservePreparation()
@@ -78,7 +78,7 @@ index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f84
          suppressed = try await compReq.suppression(in: container)
          try await validateKVCompression(compReq.kvBits, container: container, contextLength: config.ctxSize)
      } catch let error as DecodingError {
-@@ -5772,6 +5778,7 @@ func handleTextCompletion(
+@@ -5754,6 +5760,7 @@ func handleTextCompletion(
      )
      generateParams.suppressedTokenIDs = suppressed
      generateParams.useServerSampling = true
@@ -86,7 +86,7 @@ index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f84
      generateParams.frequencyPenalty = compReq.frequencyPenalty.map(Float.init)
      generateParams.presencePenalty = compReq.presencePenalty.map(Float.init)
      let progress = PrefillState(report: compReq.returnProgress == true)
-@@ -7042,6 +7049,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -7024,6 +7031,7 @@ struct ChatCompletionRequest: Decodable {
      }
      let model: String?
      let messages: [Message]
@@ -94,7 +94,7 @@ index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f84
      let cacheSalt: PromptCacheSalt?
      let ignoreEOS: Bool?
      let returnProgress: Bool?
-@@ -7089,6 +7097,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -7071,6 +7079,7 @@ struct ChatCompletionRequest: Decodable {
  
      enum CodingKeys: String, CodingKey {
          case model, messages, stream, temperature, tools, stop, seed, priority
@@ -102,7 +102,7 @@ index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f84
          case toolChoice = "tool_choice"
          case parallelToolCalls = "parallel_tool_calls"
          case structuredOutputs = "structured_outputs"
-@@ -7216,6 +7225,7 @@ struct TextCompletionRequest: Decodable {
+@@ -7198,6 +7207,7 @@ struct TextCompletionRequest: Decodable {
      let prompt: String
      let stream: Bool?
      let streamOptions: StreamOptions?
@@ -110,7 +110,7 @@ index 976b510c98cb76e841e12088aeac1c14b03f513a..5e9678c83d51d9e17e1461dedd713f84
      let ignoreEOS: Bool?
      let returnProgress: Bool?
      let cacheSalt: PromptCacheSalt?
-@@ -7234,6 +7244,7 @@ struct TextCompletionRequest: Decodable {
+@@ -7216,6 +7226,7 @@ struct TextCompletionRequest: Decodable {
  
      enum CodingKeys: String, CodingKey {
          case model, prompt, stream, temperature, stop, seed, priority

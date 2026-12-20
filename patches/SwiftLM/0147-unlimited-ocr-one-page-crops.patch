@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index c8435bb60a31f52ed509ad1e85c727e952a5f9c9..c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba 100644
+index eb8a51ec1c571af33e0ed04c5df0da8e7c4604c2..5a1bbec3afea7f886b1d10475f8b6be03edd0cc6 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -4424,8 +4424,10 @@ func handleChatCompletion(
+@@ -4409,8 +4409,10 @@ func handleChatCompletion(
  
      // `tool_choice` decides which of the request's tools the model gets to see.
      let offeredTools: [ChatCompletionRequest.ToolDef]?
@@ -13,7 +13,7 @@ index c8435bb60a31f52ed509ad1e85c727e952a5f9c9..c6d67d1d0d68638e7b5d4cb30a957f0d
          if config.deepseekOCR {
              chatMessages = [try chatReq.ocrMessage(unlimitedBase: config.unlimitedOCR)]
          } else if config.glm4v {
-@@ -4471,7 +4473,10 @@ func handleChatCompletion(
+@@ -4456,7 +4458,10 @@ func handleChatCompletion(
         await container.configuration.toolCallFormat == .gemma4 {
          enableThinking = true
      }
@@ -25,7 +25,7 @@ index c8435bb60a31f52ed509ad1e85c727e952a5f9c9..c6d67d1d0d68638e7b5d4cb30a957f0d
      let userInput: UserInput
      if config.flint {
          userInput = UserInput(
-@@ -8377,6 +8382,20 @@ struct ChatCompletionRequest: Decodable {
+@@ -8362,6 +8367,20 @@ struct ChatCompletionRequest: Decodable {
          return turns
      }
  
@@ -46,7 +46,7 @@ index c8435bb60a31f52ed509ad1e85c727e952a5f9c9..c6d67d1d0d68638e7b5d4cb30a957f0d
      func ocrMessage(unlimitedBase: Bool = false) throws -> Chat.Message {
          let family = unlimitedBase ? "Unlimited-OCR" : "DeepSeek-OCR"
          guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
-@@ -8393,12 +8412,6 @@ struct ChatCompletionRequest: Decodable {
+@@ -8378,12 +8397,6 @@ struct ChatCompletionRequest: Decodable {
              throw ChatConstraint.invalid(.messages, "Send one image_url and optional text for \(family).")
          }
          if unlimitedBase {

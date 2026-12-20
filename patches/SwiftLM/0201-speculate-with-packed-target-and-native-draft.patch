@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f56ddf6896 100644
+index db328cf3d201714a819db186667f0e1acd4b4a3a..24094a69f7e6a9d79cd2523f472242d560817fa4 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1930,8 +1930,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1933,8 +1933,8 @@ struct MLXServer: AsyncParsableCommand {
          }
          let disk: PromptCacheDisk?
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
@@ -13,7 +13,7 @@ index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f5
             ctxSize == nil || attentionFormat != nil,
             StandardDraftPrompt.supports(attentionFormat: attentionFormat),
             coreMLPrefillPath == nil, specPrefillDraft == nil, loadedAdapter == nil, gpuLayers == nil,
-@@ -1939,6 +1939,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1942,6 +1942,14 @@ struct MLXServer: AsyncParsableCommand {
             await container.perform({ type(of: $0.model) == Qwen2Model.self }) {
              cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
          }
@@ -28,7 +28,7 @@ index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f5
          if bf16KV || int8KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
              throw ValidationError("Use local Qwen2 text checkpoints for paired disk snapshots.")
          }
-@@ -1988,11 +1996,12 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1991,11 +1999,12 @@ struct MLXServer: AsyncParsableCommand {
              dflashBatcher = nil
          }
          let speculativeBatcher: SpeculativeBatcher?
@@ -43,7 +43,7 @@ index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f5
          } else {
              speculativeBatcher = nil
          }
-@@ -3213,7 +3222,10 @@ actor PromptCache {
+@@ -3195,7 +3204,10 @@ actor PromptCache {
              return false
          }
          // The request owns these arrays. The server does not retain a second copy in RAM.
@@ -55,7 +55,7 @@ index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f5
          hits += 1
          diskHits += 1
          prefill.reuse = search.result(restored: tokens.count, fromDisk: true)
-@@ -4839,7 +4851,7 @@ func handleChatCompletion(
+@@ -4824,7 +4836,7 @@ func handleChatCompletion(
              store: promptCache, scope: cacheScope, prefill: slot.prefill) {
          return (stream, nil)
      }
@@ -64,7 +64,7 @@ index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f5
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
         let stream = try await speculativeBatcher.generate(
-@@ -5917,6 +5929,7 @@ func chatGenerateStream(
+@@ -5902,6 +5914,7 @@ func chatGenerateStream(
                  mainState: state,
                  parameters: parameters,
                  numDraftTokens: numDraftTokens,
@@ -72,7 +72,7 @@ index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f5
                  components: components
              )
          }
-@@ -7106,7 +7119,7 @@ func handleTextCompletion(
+@@ -7091,7 +7104,7 @@ func handleTextCompletion(
                      store: promptCache, scope: cacheScope, prefill: slot.prefill) {
                  return (stream, nil)
              }

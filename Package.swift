@@ -78,6 +78,7 @@ let package = Package(
       dependencies: [
         "AppLogger",
         "DFlash",
+        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "MLX", package: "mlx-swift"),
@@ -259,8 +260,7 @@ let package = Package(
         "LMDTUIHost",
         "LMDBenchTool",
         "LMDQATool",
-      ],
-      path: "Sources/lmd"
+      ]
     ),
     .executableTarget(
       name: "lmd-model-host",

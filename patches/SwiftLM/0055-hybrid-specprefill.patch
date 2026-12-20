@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af491d05972 100644
+index 32cd7c504825248abc41a7ebe797b32a7ad9fed6..54dea5bdcc7f52b660394bc5aa53f0296f7d03ff 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -999,6 +999,10 @@ struct MLXServer: AsyncParsableCommand {
@@ -27,7 +27,7 @@ index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af4
          } else {
              sparse = nil
          }
-@@ -1839,7 +1841,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1842,7 +1844,8 @@ struct MLXServer: AsyncParsableCommand {
              return true
          }
          // A Qwen checkpoint can include vision weights even when the caller requests text speculation.
@@ -37,7 +37,7 @@ index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af4
      }
  
      func loadMTPDrafter(
-@@ -3696,7 +3699,8 @@ func handleChatCompletion(
+@@ -3679,7 +3682,8 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -47,7 +47,7 @@ index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af4
          if config.fullVisionContext, chatReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
          }
-@@ -4212,8 +4216,8 @@ private func cachedGeneration(
+@@ -4195,8 +4199,8 @@ private func cachedGeneration(
              promptTokens: promptTokens,
              imStartId: context.tokenizer.convertTokenToId("<|im_start|>"), cache: snapshotLayers) {
              hybridBoundary = turn
@@ -58,7 +58,7 @@ index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af4
              hybridBoundary = promptLength - 1
          } else {
              hybridBoundary = nil
-@@ -4234,7 +4238,12 @@ private func cachedGeneration(
+@@ -4217,7 +4221,12 @@ private func cachedGeneration(
                  ])
          var restored: Int?
          var prefilled: Int?
@@ -72,7 +72,7 @@ index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af4
              if let turbo, promptLength > TurboKVPrecision.compressionStart,
                 cache.allSatisfy({ type(of: $0) == KVCacheSimple.self }) {
                  if let hit = await promptCache.restoreTurbo(
-@@ -4251,27 +4260,21 @@ private func cachedGeneration(
+@@ -4234,27 +4243,21 @@ private func cachedGeneration(
                  prefilled = try coreMLPrefill?.apply(tokens: promptTokens, cache: cache)
              }
          }
@@ -114,7 +114,7 @@ index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af4
              if start < boundary {
                  // TokenIterator.init prefills its input into `cache` (same chunking and
                  // SSD-streaming error handling as a cold prefill), then samples one token
-@@ -4300,6 +4303,24 @@ private func cachedGeneration(
+@@ -4283,6 +4286,24 @@ private func cachedGeneration(
                      tokens: Array(promptTokens[..<boundary]), cache: snapshotLayers, allowRecurrent: true,
                      checkpoints: checkpoints, resumedFrom: start, scope: cacheScope)
              }
@@ -139,7 +139,7 @@ index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af4
              let input = LMInput(text: sliceText(lmInput.text, from: boundary))
              if let snapshot = RecurrentReply(layers: snapshotLayers, promptCount: promptLength) {
                  let reply = try ReplyGeneration(
-@@ -7556,14 +7577,14 @@ struct ChatCompletionRequest: Decodable {
+@@ -7539,14 +7560,14 @@ struct ChatCompletionRequest: Decodable {
  
      }
  

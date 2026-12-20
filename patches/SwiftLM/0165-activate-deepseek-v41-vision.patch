@@ -38,7 +38,7 @@ index abfd95c..de23826 100644
          _ configuration: ModelConfiguration, downloader: (any Downloader)?,
          config: [String: Any], directory: URL
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 15f32536f41ff01af26ff2773242722f1e5cbbc6..03d0ab78bc8b133f4a1ffc912504dd12df70ce3a 100644
+index 70ae7168864b2c3b8890238909ff36b37946671e..ed60b4f5291a5d58bc9d4e0bf9326c0851c34827 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1456,6 +1456,10 @@ struct MLXServer: AsyncParsableCommand {
@@ -70,7 +70,7 @@ index 15f32536f41ff01af26ff2773242722f1e5cbbc6..03d0ab78bc8b133f4a1ffc912504dd12
                  if let model = context.model as? DeepseekV4Model {
                      return model.maxPositionEmbeddings
                  }
-@@ -2097,6 +2105,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2100,6 +2108,7 @@ struct MLXServer: AsyncParsableCommand {
              switch architecture.modelType {
              case "glm5_next": compatible = architecture.processorClass == "Glm5NextProcessor"
              case "minimax_m3_vl": compatible = architecture.processorClass == "MiniMaxM3VLProcessor"
@@ -78,7 +78,7 @@ index 15f32536f41ff01af26ff2773242722f1e5cbbc6..03d0ab78bc8b133f4a1ffc912504dd12
              default: compatible = false
              }
              let media = compatible && architecture.supportsVision && !noVision
-@@ -4511,7 +4520,8 @@ func handleChatCompletion(
+@@ -4496,7 +4505,8 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              if let deepseekPrompt {
                  if config.isVision {

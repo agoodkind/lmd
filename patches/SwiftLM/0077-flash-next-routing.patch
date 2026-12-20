@@ -148,7 +148,7 @@ index 586a39e..c4c2fc9 100644
          configuration: ModelConfiguration,
          downloader: (any Downloader)?
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index fdc24eb8688e07d5aaba4c495ffa001db95706e4..290055dbf94b1ebad503bd128b2d82cf42bf2b25 100644
+index b0acda7fac4f80fcb53a69b28e123a5c27a7b34f..fde1a3a0d6ee330b3785c11d7e9ee7fba1438edd 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1199,11 +1199,9 @@ struct MLXServer: AsyncParsableCommand {

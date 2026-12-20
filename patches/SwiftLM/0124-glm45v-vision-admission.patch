@@ -52,7 +52,7 @@ index 9f3220c..9db9d20 100644
          _ configuration: ModelConfiguration, downloader: (any Downloader)?,
          config: [String: Any], directory: URL
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 1a8d96c8cc63a76b1c98b50ef9dc1bcd97ef27ac..8f4468c0c135bf3fd6dbc73f7e3467df278c2d0d 100644
+index 161ffdb355c86644c4c812d9b67d0afa74b5db73..cb9d3e71fbbaadf3c476f99bd2f175a60d5c0c00 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1407,7 +1407,8 @@ struct MLXServer: AsyncParsableCommand {
@@ -85,7 +85,7 @@ index 1a8d96c8cc63a76b1c98b50ef9dc1bcd97ef27ac..8f4468c0c135bf3fd6dbc73f7e3467df
              }
          } else {
              glm4vLimit = nil
-@@ -2056,11 +2060,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2059,11 +2063,14 @@ struct MLXServer: AsyncParsableCommand {
              if let ctxSize, ctxSize <= 0 { throw ValidationError("Set a positive --ctx-size for Flint.") }
              return false
          }

@@ -76,10 +76,10 @@ index b2b8593ce822497e509e16d626079629352b47c8..76c5dc65b60de4df91d9c5cc7c1287c3
              cache.prepare(lengths: lengths)
          }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 499282c6036f6e206fdc71ed959db3393394d9cb..d257218a843da5c5a97cf4fb94072133d781e968 100644
+index 66079a229ec75c0af7a66816eec6c533d0d0aa07..8d57c7051c0169fce9a6d2a043a5c7cf26ae92c1 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1849,7 +1849,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1852,7 +1852,8 @@ struct MLXServer: AsyncParsableCommand {
          let batcher: ContinuousBatcher?
          if await supportsContinuousBatching(container, batchVision: batchVision, audioEnabled: isAudio) {
              batcher = ContinuousBatcher(
@@ -89,7 +89,7 @@ index 499282c6036f6e206fdc71ed959db3393394d9cb..d257218a843da5c5a97cf4fb94072133
          } else {
              batcher = nil
          }
-@@ -2229,11 +2230,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2232,11 +2233,9 @@ struct MLXServer: AsyncParsableCommand {
                coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
          else { return false }
          // The vision path already checked this container before opening its prompt cache.
@@ -104,7 +104,7 @@ index 499282c6036f6e206fdc71ed959db3393394d9cb..d257218a843da5c5a97cf4fb94072133
      }
  
      func validateExpertOptions() throws {
-@@ -3963,7 +3962,7 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -3946,7 +3945,7 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
  extension GenerateParameters {
      // Batch rows use a sampler without a history processor or an active cache store.
      var supportsContinuousBatching: Bool {

@@ -56,7 +56,7 @@ index 02c01ab..200586b 100644
                  throw ModelFactoryError.invalidConfiguration(
                      "Provide the Ornith BF16 mask_embedding vector with 3072 elements.")
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index d96180dfdfd87f892245f0dbee03b57e9bd0c250..2b3b5cf7bad6139b6835491bd23e4f3b7c4cde1f 100644
+index 31b097dbe4b29b3f49203cab458580f4f1cb9138..49898fd2562734232749eb4ab315fe3cdc14b847 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -921,6 +921,13 @@ struct MLXServer: AsyncParsableCommand {

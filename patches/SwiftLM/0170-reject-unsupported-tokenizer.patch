@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 99bd14a43b8e82847cddee47836537c921f334e2..6692e9bfea61fc9408b5485fe57750306470a111 100644
+index c46ee5b19b365c86a6e361372aec9d6a7eca2d69..74498c563562dbd98f2680dc9708a9286a1bc107 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -84,7 +84,15 @@ struct TransformersTokenizerLoader: TokenizerLoader, Sendable {

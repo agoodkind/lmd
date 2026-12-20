@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index d28fa15ead0040299e5546cd31971aad63918073..47f2863f8e2af748c6554bc347a06959c14a1c7a 100644
+index 75f8da4dc9695645917b93cdcc8c92b5d1cc79e4..d2d60de0ee89ef1ed0fa4ab74459942dac2ac359 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -5055,8 +5055,6 @@ func handleChatStreaming(
+@@ -5036,8 +5036,6 @@ func handleChatStreaming(
              if includeUsage {
                  cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: slot.timings(prompt: promptTokenCount, generated: completionTokenCount), dflash: slot.dflashUsage, reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
              }
@@ -11,7 +11,7 @@ index d28fa15ead0040299e5546cd31971aad63918073..47f2863f8e2af748c6554bc347a06959
              stopped = true
          }
          // Hands the buffered text to the client, once: at the flush threshold, on an early
-@@ -5257,8 +5255,6 @@ func handleChatStreaming(
+@@ -5238,8 +5236,6 @@ func handleChatStreaming(
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: slot.dflashUsage,
                                                   reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
                      }
@@ -20,7 +20,7 @@ index d28fa15ead0040299e5546cd31971aad63918073..47f2863f8e2af748c6554bc347a06959
                      stopped = true
                      break generationLoop
                  } else {
-@@ -5341,8 +5337,6 @@ func handleChatStreaming(
+@@ -5322,8 +5318,6 @@ func handleChatStreaming(
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: slot.dflashUsage,
                                                   reasoningTokens: info.reasoningTokenCount ?? 0, id: streamId, created: streamCreated))
                      }
@@ -29,7 +29,7 @@ index d28fa15ead0040299e5546cd31971aad63918073..47f2863f8e2af748c6554bc347a06959
                      // llama-server style: print newline then full response JSON
                      print("")  // end the real-time token stream line
                      let postMemSnap = MemoryUtils.snapshot()
-@@ -5386,6 +5380,7 @@ func handleChatStreaming(
+@@ -5367,6 +5361,7 @@ func handleChatStreaming(
          }
          let duration = Date().timeIntervalSince(genStart)
          await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
@@ -37,7 +37,7 @@ index d28fa15ead0040299e5546cd31971aad63918073..47f2863f8e2af748c6554bc347a06959
          cont.finish()
      }
      // If the client disconnects, Hummingbird tears down the response body,
-@@ -5853,8 +5848,6 @@ private func handleTextStreaming(
+@@ -5834,8 +5829,6 @@ private func handleTextStreaming(
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount,
                                                   completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, text: true, id: streamId, created: streamCreated))
                      }
@@ -46,7 +46,7 @@ index d28fa15ead0040299e5546cd31971aad63918073..47f2863f8e2af748c6554bc347a06959
                      stopped = true
                      break generationLoop
                  } else {
-@@ -5898,8 +5891,6 @@ private func handleTextStreaming(
+@@ -5879,8 +5872,6 @@ private func handleTextStreaming(
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount,
                                                   completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, text: true, id: streamId, created: streamCreated))
                      }
@@ -55,7 +55,7 @@ index d28fa15ead0040299e5546cd31971aad63918073..47f2863f8e2af748c6554bc347a06959
                      stopped = true
                      break generationLoop
                  }
-@@ -5917,6 +5908,7 @@ private func handleTextStreaming(
+@@ -5898,6 +5889,7 @@ private func handleTextStreaming(
          }
          let duration = Date().timeIntervalSince(genStart)
          await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)

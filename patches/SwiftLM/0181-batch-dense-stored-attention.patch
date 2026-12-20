@@ -37,10 +37,10 @@ index 93419e5..9d63227 100644
                  type(of: $0) == KVCacheSimple.self || type(of: $0) == RotatingKVCache.self
              }) { return nil }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 12e4ec3c6b91a922ee6302dcef3ea71445095b8d..ad4e8a4221ee8fab483f085c622b9f37077addf0 100644
+index 6541d9e12ada655bb93ee0a1bbe899f7fad0961d..0599e50debcf61323df22cd19ccb165a5365c116 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -4239,7 +4239,8 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -4224,7 +4224,8 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
  extension GenerateParameters {
      // Batch rows use a sampler without a history processor or an active cache store.
      var supportsContinuousBatching: Bool {

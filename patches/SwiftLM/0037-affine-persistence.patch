@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068f3e111e3 100644
+index 00ad6a54411eb7abbdcdcbc62c4dfe2916c29a19..d2052f2d61f49d8afa918f4268aba0f2444bb139 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1258,8 +1258,9 @@ struct MLXServer: AsyncParsableCommand {
@@ -13,7 +13,7 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
              }
          }
          let loadedAdapter = try await loadAdapter(into: container)
-@@ -3209,9 +3210,9 @@ func prefillHybridPrompt(
+@@ -3191,9 +3192,9 @@ func prefillHybridPrompt(
  /// `textOnlyContinuationState`. Other VLMs need state that the cache does not store.
  func shouldSkipPromptCache(
      isMultimodalRequest: Bool, kvBitsSet: Bool, isVLM: Bool, vlmTextCacheSafe: Bool,
@@ -25,7 +25,7 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
  }
  
  /// Where a cache containing sliding-window (RotatingKVCache) layers may snapshot: the
-@@ -3397,9 +3398,18 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
+@@ -3379,9 +3380,18 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
      }
  }
  
@@ -46,7 +46,7 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
      if status.compressedLayerCount > 0 { return }
      // Deferred layers expose their head dimensions only after the first prefill.
      if status.pendingLayerCount > 0 {
-@@ -3836,7 +3846,7 @@ private typealias PreparedGeneration = (AsyncStream<Generation>, (() async -> Vo
+@@ -3818,7 +3828,7 @@ private typealias PreparedGeneration = (AsyncStream<Generation>, (() async -> Vo
  
  private func cachedGeneration(
      container: ModelContainer, config: ServerConfig, params: GenerateParameters,
@@ -55,7 +55,7 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
      slot: GenerationSlot, coreMLPrefill: CoreMLPrefill?, draftModelRef: DraftModelRef? = nil,
      numDraftTokens: Int = 4, mtpAssistant: (any DualModelMTP)? = nil,
      genComponents: GenerationComponents = GenerationComponents(),
-@@ -3852,7 +3862,7 @@ private func cachedGeneration(
+@@ -3834,7 +3844,7 @@ private func cachedGeneration(
              enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
              textProgress: params.textProgress)
          var params = params
@@ -64,7 +64,7 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
          let initialCache = try context.model.newCache(parameters: params)
          var cache = initialCache
          if turbo != nil, let configuration = params.kvCache,
-@@ -3872,10 +3882,6 @@ private func cachedGeneration(
+@@ -3854,10 +3864,6 @@ private func cachedGeneration(
          // corrupts the draft model's KV state (draft and main model cycle tokens
          // in lock-step). We'd rather pay the prefill than emit garbage.
          //
@@ -75,7 +75,7 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
          // Skip it for VLM/Omni-loaded models too, with two exceptions. Gemma 4's text-only
          // path is stateless. Qwen3.5/3.6 needs the cached prefix's position state, which is
          // rebuilt for text-only prompts, and only the hybrid path below passes it on, so the
-@@ -3889,10 +3895,20 @@ private func cachedGeneration(
+@@ -3871,10 +3877,20 @@ private func cachedGeneration(
                  promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
          let vlmTextCacheSafe = qwenHybridVLM
              || (context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
@@ -97,7 +97,7 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
          let promptLength = promptTokens.count
  
          // ── Hybrid (recurrent + attention) prompt cache ──
-@@ -4105,7 +4121,7 @@ private func cachedGeneration(
+@@ -4087,7 +4103,7 @@ private func cachedGeneration(
          let onPrefillDone: (() async -> Void)? = {
              do { try config.experts?.throwIfFailed() } catch { return }
              guard hybridBoundary == nil, rotatingBoundary == nil, !skipPromptCache,
@@ -106,64 +106,6 @@ index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068
              await promptCache.save(tokens: promptTokens, cache: promptLayers, scope: cacheScope)
          }
          return (stream, onPrefillDone)
-diff --git a/Sources/SwiftLM/PromptCacheBlocks.swift b/Sources/SwiftLM/PromptCacheBlocks.swift
---- a/Sources/SwiftLM/PromptCacheBlocks.swift
-+++ b/Sources/SwiftLM/PromptCacheBlocks.swift
-@@ -85,7 +85,26 @@
-     }
- }
-
--/// TurboQuant protects boundary layers with eight-bit affine quantization.
-+/// Each attention layer resolves its own group size from the head dimensions.
-+struct AffinePromptLayout {
-+    private let identity: String
-+
-+    init?(cache: [KVCache], bits: Int?) {
-+        guard let bits, !cache.isEmpty else { return nil }
-+        var groups = [String]()
-+        for entry in cache {
-+            guard case .affine(let layer)? = CompressedPromptLayer(entry), layer.bits == bits else { return nil }
-+            groups.append(String(layer.groupSize))
-+        }
-+        identity = "affine\(bits):v1:" + groups.joined(separator: ",")
-+    }
-+
-+    func scope(_ base: PromptCacheScope) -> PromptCacheScope {
-+        PromptCacheScope(digest: identity + ":" + (base.digest ?? ""), generation: base.generation)
-+    }
-+}
-+
-+/// TurboQuant also uses eight-bit affine storage for protected boundary layers.
- enum CompressedPromptLayer {
-     case turbo(TurboQuantKVCache, TurboKVPrecision)
-     case affine(QuantizedKVCache)
-@@ -95,7 +114,7 @@
-            let precision = TurboKVPrecision(layer: turbo) {
-             self = .turbo(turbo, precision)
-         } else if type(of: layer) == QuantizedKVCache.self, let affine = layer as? QuantizedKVCache,
--                  affine.bits == 8, affine.mode == .affine, [32, 64, 128].contains(affine.groupSize) {
-+                  [4, 8].contains(affine.bits), affine.mode == .affine, [32, 64, 128].contains(affine.groupSize) {
-             self = .affine(affine)
-         } else {
-             return nil
-@@ -105,7 +124,7 @@
-     var identifier: String {
-         switch self {
-         case .turbo(let layer, let precision): return precision.identifier + ":" + layer.metaState[4]
--        case .affine(let layer): return "affine8:v1:\(layer.groupSize)"
-+        case .affine(let layer): return "affine\(layer.bits):v1:\(layer.groupSize)"
-         }
-     }
-
-@@ -133,7 +152,7 @@
-                 guard weights.ndim == 4, weights.dim(3) > 0, weights.dtype == .uint32,
-                       weights.shape.prefix(3).elementsEqual(shape),
-                       scale.ndim == 4, scale.shape.prefix(3).elementsEqual(shape),
--                      scale.dim(3) * layer.groupSize == weights.dim(3) * 4,
-+                      scale.dim(3) * layer.groupSize == weights.dim(3) * (32 / layer.bits),
-                       [.float16, .bfloat16, .float32].contains(scale.dtype),
-                       bias.shape == scale.shape, bias.dtype == scale.dtype else { return false }
-             }
 diff --git a/tests/SwiftLMTests/RequestValidationTests.swift b/tests/SwiftLMTests/RequestValidationTests.swift
 --- a/tests/SwiftLMTests/RequestValidationTests.swift
 +++ b/tests/SwiftLMTests/RequestValidationTests.swift

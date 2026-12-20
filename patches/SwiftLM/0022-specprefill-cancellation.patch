@@ -32,10 +32,10 @@ index 39f7560ec33b9139e2d60ccde6aa0fd65030d00f..8f09290720c9044f6ea24fb54727ef04
                  sink.finish()
              }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index ad6734211ae8163882969a1708fea2a068bed9e9..a65fa38cd2afbed30ed933a49759209d890ec45a 100644
+index 88617bbbeeaa85dc6b9a55fe947074e17c97779a..3ef2b667a598d5032155166fd9ce8e6949cd3b58 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3313,6 +3313,7 @@ func handleChatCompletion(
+@@ -3295,6 +3295,7 @@ func handleChatCompletion(
      let chatReq: ChatCompletionRequest
      let suppressed: Set<Int>
      let reasoning: ChatReasoning
@@ -43,7 +43,7 @@ index ad6734211ae8163882969a1708fea2a068bed9e9..a65fa38cd2afbed30ed933a49759209d
      do {
          chatReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: bodyData)
          try chatReq.validateSampling(generation: request.uri.path == "/v1/chat/completions")
-@@ -3322,6 +3323,7 @@ func handleChatCompletion(
+@@ -3304,6 +3305,7 @@ func handleChatCompletion(
          if chatReq.ignoreEOS == true, chatReq.toolChoice == .noTools {
              throw ChatConstraint.invalid(.ignoreEOS, "Remove ignore_eos with tool_choice none.")
          }
@@ -51,7 +51,7 @@ index ad6734211ae8163882969a1708fea2a068bed9e9..a65fa38cd2afbed30ed933a49759209d
          suppressed = try await chatReq.suppression(in: container)
          reasoning = try ChatReasoning(chatReq, config: config)
          if !config.isVision, config.modelId.lowercased().hasSuffix(".gguf"),
-@@ -3510,7 +3512,8 @@ func handleChatCompletion(
+@@ -3492,7 +3494,8 @@ func handleChatCompletion(
      if let guided {
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
@@ -61,7 +61,7 @@ index ad6734211ae8163882969a1708fea2a068bed9e9..a65fa38cd2afbed30ed933a49759209d
          if isStream { return response.streaming(includeUsage: includeUsage) }
          return try await response.buffered()
      }
-@@ -3577,6 +3580,7 @@ func handleChatCompletion(
+@@ -3559,6 +3562,7 @@ func handleChatCompletion(
      // ECONNRESET → retry with an ever-grown payload). Non-streaming awaits it
      // inline, exactly as before. (Body indentation intentionally unchanged.)
      let startGeneration: () async throws -> (AsyncStream<Generation>, (() async -> Void)?) = {
@@ -69,7 +69,7 @@ index ad6734211ae8163882969a1708fea2a068bed9e9..a65fa38cd2afbed30ed933a49759209d
      // ── DFlash block-diffusion speculative decoding ──
      // When --dflash is enabled and both DFlash draft model and target model conform
      // to DFlashTargetModel, we use DFlashRuntime.generate instead of the standard path.
-@@ -5687,9 +5691,11 @@ func handleTextCompletion(
+@@ -5669,9 +5673,11 @@ func handleTextCompletion(
  ) async throws -> Response {
      let compReq: TextCompletionRequest
      let suppressed: Set<Int>
@@ -81,7 +81,7 @@ index ad6734211ae8163882969a1708fea2a068bed9e9..a65fa38cd2afbed30ed933a49759209d
          suppressed = try await compReq.suppression(in: container)
          try await validateKVCompression(compReq.kvBits, container: container, contextLength: config.ctxSize)
      } catch let error as DecodingError {
-@@ -5757,6 +5763,7 @@ func handleTextCompletion(
+@@ -5739,6 +5745,7 @@ func handleTextCompletion(
      let cacheScope = await promptCache.scope(for: compReq.cacheSalt)
      let tokens = lmInput.text.tokens.asArray(Int.self)
      let startGeneration: () async throws -> PreparedGeneration = {

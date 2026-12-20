@@ -36,9 +36,10 @@ diff --git a/Sources/SwiftLM/RecurrentBatch.swift b/Sources/SwiftLM/RecurrentBat
                  // A paused row must not retain the entire batch through a slice.
                  let value = take(state, index, axis: 0)
 diff --git a/Sources/SwiftLM/RecurrentSnapshot.swift b/Sources/SwiftLM/RecurrentSnapshot.swift
+index dc05665d74d94e4d7aa987e5a7538f00d597d0db..d1afaade569ca0151c30b1acffb13587d8676803 100644
 --- a/Sources/SwiftLM/RecurrentSnapshot.swift
 +++ b/Sources/SwiftLM/RecurrentSnapshot.swift
-@@ -32,13 +32,16 @@
+@@ -26,13 +26,16 @@ extension RecurrentSnapshot {
          if model is Qwen4MoEModel || model is MLXVLM.Qwen4MoE, Qwen4PromptState(cache) != nil { return }
 
          // Jamba also creates MambaCache entries, but its second slot has three dimensions.
@@ -56,11 +57,12 @@ diff --git a/Sources/SwiftLM/RecurrentSnapshot.swift b/Sources/SwiftLM/Recurrent
 +            throw ValidationError("Select a supported model with gated delta state for this recurrent format.")
          }
      }
-
+ }
 diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4PromptState.swift
+index f2fa5dc7c04f427f8382ec764159b89a20e3b38f..8d69a29205dd9efc59879889bf5b46b7db746c32 100644
 --- a/Sources/SwiftLM/Qwen4PromptState.swift
 +++ b/Sources/SwiftLM/Qwen4PromptState.swift
-@@ -21,9 +21,12 @@
+@@ -21,8 +21,11 @@ func configureAttentionCache(
      guard format != .nvfp4, !dflash else {
          throw ValidationError("NVFP4 and DFlash2 require a Qwen4 MoE text model.")
      }
@@ -68,13 +70,12 @@ diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4Promp
 -        throw ValidationError("Select a compatible Qwen2, Qwen3, Qwen3.5 or Qwen4 MoE text model.")
 +    if model is Qwen3NextModel, format != .bf16 {
 +        throw ValidationError("Use BF16 stored attention for Qwen3-Next.")
-     }
++    }
 +    guard model is Qwen2Model || model is Qwen3Model || RecurrentBatchLayer.supports(model) else {
 +        throw ValidationError("Select a compatible Qwen text model for stored attention.")
-+    }
+     }
      var parameters = GenerateParameters()
      parameters.attentionFormat = format
-     let layers = try model.newCache(parameters: parameters)
 diff --git a/tests/SwiftLMTests/RecurrentBatchTests.swift b/tests/SwiftLMTests/RecurrentBatchTests.swift
 --- a/tests/SwiftLMTests/RecurrentBatchTests.swift
 +++ b/tests/SwiftLMTests/RecurrentBatchTests.swift

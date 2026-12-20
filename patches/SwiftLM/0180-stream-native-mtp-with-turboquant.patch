@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 8d318e87ead9bb4a76883b6e08919e330b3b8e7f..12e4ec3c6b91a922ee6302dcef3ea71445095b8d 100644
+index 4dfa04b18bd1bcff43ea72e0d58838c02f916373..6541d9e12ada655bb93ee0a1bbe899f7fad0961d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2351,9 +2351,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2354,9 +2354,9 @@ struct MLXServer: AsyncParsableCommand {
          case "qwen4_moe", "qwen4_moe_text":
              return
          case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
@@ -14,7 +14,7 @@ index 8d318e87ead9bb4a76883b6e08919e330b3b8e7f..12e4ec3c6b91a922ee6302dcef3ea714
              }
          default:
              throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
-@@ -2410,9 +2410,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2413,9 +2413,8 @@ struct MLXServer: AsyncParsableCommand {
              throw ValidationError("Use one text slot without preemption, prefetch or a standard draft for streamed experts.")
          }
          if mtp {
@@ -27,10 +27,10 @@ index 8d318e87ead9bb4a76883b6e08919e330b3b8e7f..12e4ec3c6b91a922ee6302dcef3ea714
          }
          guard dflash else { return }
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
-index aa4728b..ac548f7 100644
+index f6c34132747803197e7004105f2ad1d9a51d28af..9e252fe5b50060b5d5f2515fe78b09f5bfca9cc8 100644
 --- a/Sources/SwiftLM/NativeMTPPrompt.swift
 +++ b/Sources/SwiftLM/NativeMTPPrompt.swift
-@@ -51,7 +51,7 @@ enum NativeMTPPrompt {
+@@ -37,7 +37,7 @@ enum NativeMTPPrompt {
 
      private static func nativeTarget(_ model: any LanguageModel) -> Qwen35TextModel? {
          if type(of: model) == Qwen35TextModel.self { return model as? Qwen35TextModel }
@@ -39,7 +39,7 @@ index aa4728b..ac548f7 100644
          return (model as? Qwen35Model)?.languageModel
      }
 
-@@ -103,6 +103,7 @@ enum NativeMTPPrompt {
+@@ -89,6 +89,7 @@ enum NativeMTPPrompt {
              var state = LMOutput.State()
              state[mtpEmitFlagKey] = true
              let output = target.nextTokenLogits(LMInput.Text(tokens: prompt), cache: targetCache, state: state)
@@ -47,7 +47,7 @@ index aa4728b..ac548f7 100644
              guard let hidden = output.state?[mtpLastHiddenStatesKey] else {
                  throw ValidationError("The Qwen MTP target did not return prompt hidden states.")
              }
-@@ -142,9 +143,9 @@ extension MLXServer {
+@@ -128,9 +129,9 @@ extension MLXServer {
              "Use a local full-attention Qwen3.5 text checkpoint with one embedded MTP layer, "
                  + "one native slot and exact disk snapshots.")
          guard let drafter = config.mtpDrafter, let modelType,

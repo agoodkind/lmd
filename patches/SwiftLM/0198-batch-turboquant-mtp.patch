@@ -1,7 +1,8 @@
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
+index b7f8da75ef2cef6e4b6991811da4b91f9ab0f00a..a86fb367fc996962d49de50b2deb38bfe7a8df2a 100644
 --- a/Sources/SwiftLM/NativeMTPPrompt.swift
 +++ b/Sources/SwiftLM/NativeMTPPrompt.swift
-@@ -212,15 +212,18 @@
+@@ -198,15 +198,18 @@ actor NativeMTPBatcher {
 
      private let target: ModelContainer
      private let head: MTPDrafterContainer
@@ -21,7 +22,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          self.afterStep = afterStep
      }
 
-@@ -233,6 +236,10 @@
+@@ -219,6 +222,10 @@ actor NativeMTPBatcher {
                parameters.maxKVSize.map({ tokens.count + limit <= $0 }) ?? true else { return nil }
          let (stream, output) = AsyncStream<Generation>.makeStream()
          let head = self.head
@@ -32,7 +33,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          let entry = try await target.perform { context -> Entry? in
              guard context.model is Qwen35TextModel || context.model is Qwen35Model else { return nil }
              var settings = parameters
-@@ -255,7 +262,8 @@
+@@ -241,7 +248,8 @@ actor NativeMTPBatcher {
                     let prefix = try await NativeMTPPrompt.preparePrefix(
                      input: LMInput(tokens: MLXArray(tokens)), tokens: tokens,
                      target: context.model, targetCache: cache, drafter: model,
@@ -42,7 +43,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
                      entry.prompt = Array(tokens.dropFirst(prefix.length))
                      entry.boundaryHidden = prefix.hidden
                      entry.prediction = MTPDrafterState(cache: prefix.assistant, nextPosition: prefix.length - 1)
-@@ -280,13 +288,17 @@
+@@ -266,13 +274,17 @@ actor NativeMTPBatcher {
          while !active.isEmpty {
              let current = active.filter { !$0.row.cancelled }
              let head = self.head
@@ -62,7 +63,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
              } catch {
                  // The shared reader records failures. Finish without a successful completion
                  // event so each HTTP consumer can report its generation slot's storage error.
-@@ -300,6 +312,27 @@
+@@ -286,6 +298,27 @@ actor NativeMTPBatcher {
          running = false
      }
 
@@ -91,10 +92,10 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          _ entries: [Entry], target: any LanguageModel, head: Qwen35MTPDraftModel
      ) throws -> [Int] {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 4bcb343954bea4226fbf54bce1a50ae923b67abe..bbb8d92ae6aea0e60da17d6bfc6c0a674c208fc5 100644
+index 999d57440c06826560a04636044985b9e1ce2b7f..feb820d0d3dd8a693b52f560cab5f55f45df345d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1882,9 +1882,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1885,9 +1885,10 @@ struct MLXServer: AsyncParsableCommand {
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
          if parallel > 1, startupConfig.numMtpTokens == 1, let mtpDrafter, mtpAssistantModel == nil,

@@ -400,7 +400,7 @@ index 273bbc8bfd5593240c743982aad4646087e8eaa2..9dc7e162ca227b07ccddcfa43f15eed3
              let width = stepSize
              let (finished, count) = await container.perform { context in
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997964c7873 100644
+index 855e3851a61705e10008a48b02fec1bc0d88ab2b..9c3cbfd0b32a9632b36f48c73b261e45f98308d8 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -652,6 +652,9 @@ struct MLXServer: AsyncParsableCommand {
@@ -440,7 +440,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
             let draftModelRef, await SpeculativeBatcher.supports(container: container, draft: draftModelRef) {
              speculativeBatcher = SpeculativeBatcher(
                  container: container, draft: draftModelRef, numDraftTokens: numDraftTokensConfig,
-@@ -3449,8 +3452,8 @@ func handleChatCompletion(
+@@ -3430,8 +3433,8 @@ func handleChatCompletion(
      }
  
      // ── Acquire slot (concurrency limiter) ──
@@ -451,7 +451,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
      await stats.requestStarted()
  
      let genStart = Date()
-@@ -3620,7 +3623,7 @@ func handleChatCompletion(
+@@ -3601,7 +3604,7 @@ func handleChatCompletion(
              dflashStream = try await dflashBatcher.generate(
                  promptTokens: promptTokens, maxNewTokens: tokenLimit, stopTokenIDs: stops,
                  suppressTokenIDs: Array(suppressed), parameters: params, prefix: plan?.prefix,
@@ -460,7 +460,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
              if let reply = plan?.reply {
                  slot.setReplyFinalizer { await reply.cancelAndWait() }
              }
-@@ -3642,7 +3645,7 @@ func handleChatCompletion(
+@@ -3623,7 +3626,7 @@ func handleChatCompletion(
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
         let stream = try await speculativeBatcher.generate(
@@ -469,7 +469,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
          return (stream, nil)
      }
      if let batcher, chatReq.allowsBatching(parameters: params),
-@@ -5700,8 +5703,8 @@ func handleTextCompletion(
+@@ -5681,8 +5684,8 @@ func handleTextCompletion(
      let seed = samplingSeed(compReq.seed)
      generateParams.seed = seed
      if let seed { MLXRandom.seed(seed) }
@@ -480,7 +480,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
      generateParams.textProgress = slot.textCounts.observer()
      let params = generateParams
      await stats.requestStarted()
-@@ -6029,58 +6032,7 @@ func handleTextNonStreaming(
+@@ -6010,58 +6013,7 @@ func handleTextNonStreaming(
  
  // ── AsyncSemaphore — lightweight concurrency limiter ─────────────────────────
  
@@ -540,7 +540,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
  
  /// Holds one slot acquired from ``AsyncSemaphore`` (and optionally the paired
  /// ``ServerStats`` active-request entry) and guarantees each is released/finished
-@@ -6092,6 +6044,7 @@ actor AsyncSemaphore {
+@@ -6073,6 +6025,7 @@ actor AsyncSemaphore {
  /// `swiftlm_requests_active` gauge on `/metrics`.
  final class GenerationSlot: @unchecked Sendable {
      private let semaphore: AsyncSemaphore
@@ -548,7 +548,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
      private let stats: ServerStats?
      private let lock = NSLock()
      private var released = false
-@@ -6118,8 +6071,18 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -6099,8 +6052,18 @@ final class GenerationSlot: @unchecked Sendable {
          await finalize?()
      }
  
@@ -568,7 +568,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
          self.stats = stats
          self.prefill = prefill
      }
-@@ -6134,7 +6097,8 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -6115,7 +6078,8 @@ final class GenerationSlot: @unchecked Sendable {
          // `self`, which the runtime rejects (dangling ref) when this is called
          // from `deinit`.
          let sem = semaphore
@@ -578,7 +578,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
      }
  
      /// Records the request as finished in the slot's `ServerStats` (or `fallback`
-@@ -6774,6 +6738,7 @@ struct StreamOptions: Decodable {
+@@ -6755,6 +6719,7 @@ struct StreamOptions: Decodable {
  }
  
  struct ChatCompletionRequest: Decodable {
@@ -586,7 +586,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
      /// Message content can be a plain string or an array of content parts (text + image_url)
      struct Message: Decodable {
          let role: String
-@@ -6996,7 +6961,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -6977,7 +6942,7 @@ struct ChatCompletionRequest: Decodable {
      let kvBits: Int?
  
      enum CodingKeys: String, CodingKey {
@@ -595,7 +595,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
          case toolChoice = "tool_choice"
          case parallelToolCalls = "parallel_tool_calls"
          case structuredOutputs = "structured_outputs"
-@@ -7118,6 +7083,7 @@ struct StopSequences: Decodable {
+@@ -7099,6 +7064,7 @@ struct StopSequences: Decodable {
  }
  
  struct TextCompletionRequest: Decodable {
@@ -603,7 +603,7 @@ index 324747eb16dcb1cd824987361a6fb63edd5783b0..942f83e03501b4181aadb585db68e997
      let model: String?
      let kvBits: Int?
      let prompt: String
-@@ -7140,7 +7106,7 @@ struct TextCompletionRequest: Decodable {
+@@ -7121,7 +7087,7 @@ struct TextCompletionRequest: Decodable {
  
  
      enum CodingKeys: String, CodingKey {

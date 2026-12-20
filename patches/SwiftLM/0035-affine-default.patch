@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349ab380811 100644
+index 11cd9051bea142f44bdc4099bdfd10e30a72ad06..a1f84e832bbfd395d36bd31ba77966b60b2bd67b 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -725,6 +725,9 @@ struct MLXServer: AsyncParsableCommand {
@@ -53,7 +53,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
          let loadedAdapter = try await loadAdapter(into: container)
          let sparse: SpecPrefill?
          if let path = specPrefillDraft {
-@@ -1675,6 +1687,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1676,6 +1688,9 @@ struct MLXServer: AsyncParsableCommand {
  
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if streamExperts { return false }
@@ -63,7 +63,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
          if mtp, gemmaAssistantTarget(architecture.modelType) {
              guard mtpAssistantModel != nil, !noVision else {
                  throw ValidationError("Gemma 4 MTP requires --mtp-assistant-model and the vision-language target.")
-@@ -1771,6 +1786,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1772,6 +1787,7 @@ struct MLXServer: AsyncParsableCommand {
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
@@ -71,7 +71,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
              mtp: self.mtp,
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
-@@ -2047,6 +2063,7 @@ struct ServerConfig: Sendable {
+@@ -2048,6 +2064,7 @@ struct ServerConfig: Sendable {
      let prefillSize: Int
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
@@ -79,7 +79,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
-@@ -3368,6 +3385,20 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
+@@ -3350,6 +3367,20 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
      }
  }
  
@@ -100,7 +100,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
  private func validateKVCompression(_ bits: Int?, container: ModelContainer, contextLength: Int?) async throws {
      guard bits != nil else { return }
      try await container.perform { context in
-@@ -3400,8 +3431,10 @@ func handleChatCompletion(
+@@ -3382,8 +3413,10 @@ func handleChatCompletion(
      let reasoning: ChatReasoning
      let preparation: GenerationSlot?
      do {
@@ -113,7 +113,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
          if let maximum = chatReq.maxCompletionTokens, maximum < 1 {
              throw ChatConstraint.invalid(.maxCompletionTokens, "Use a positive max_completion_tokens value.")
          }
-@@ -5776,6 +5809,7 @@ func handleTextCompletion(
+@@ -5758,6 +5791,7 @@ func handleTextCompletion(
      let preparation: GenerationSlot?
      do {
          compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
@@ -121,7 +121,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
          try compReq.validateSampling()
          preparation = try await config.sparse?.reservePreparation()
          try await compReq.validateNormalizedGreedy(config: config, container: container)
-@@ -7119,10 +7153,8 @@ struct ChatCompletionRequest: Decodable {
+@@ -7101,10 +7135,8 @@ struct ChatCompletionRequest: Decodable {
      let preserveThinking: Bool?
      /// Top-level thinking override emitted by Aegis-AI gateway
      let enableThinking: Bool?
@@ -134,7 +134,7 @@ index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349
  
      enum CodingKeys: String, CodingKey {
          case model, messages, stream, temperature, tools, stop, seed, priority
-@@ -7250,7 +7282,7 @@ struct StopSequences: Decodable {
+@@ -7232,7 +7264,7 @@ struct StopSequences: Decodable {
  struct TextCompletionRequest: Decodable {
      let priority: GenerationPriority?
      let model: String?

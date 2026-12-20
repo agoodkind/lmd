@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 08a38911dddf8e3a31e13b1d85e62c2ff24748d5..d2db1d908dc12460c2ca8a1d468646bc5dc69af6 100644
+index 023c415280ebc44fe199aa7422e3391e151caa90..941c53b3d25ef28f77b7c5357fc810b80de90fc3 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -740,10 +740,10 @@ struct MLXServer: AsyncParsableCommand {
@@ -237,7 +237,7 @@ index 08a38911dddf8e3a31e13b1d85e62c2ff24748d5..d2db1d908dc12460c2ca8a1d468646bc
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
  }
-@@ -3816,8 +3846,8 @@ private func cachedGeneration(
+@@ -3797,8 +3827,8 @@ private func cachedGeneration(
                  promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
          let vlmTextCacheSafe = qwenHybridVLM
              || (context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
@@ -248,7 +248,7 @@ index 08a38911dddf8e3a31e13b1d85e62c2ff24748d5..d2db1d908dc12460c2ca8a1d468646bc
              isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
              isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty)
          let promptLength = promptTokens.count
-@@ -3976,7 +4006,7 @@ private func cachedGeneration(
+@@ -3957,7 +3987,7 @@ private func cachedGeneration(
                  }
                  input = LMInput(text: sliceText(lmInput.text, from: start))
              }
@@ -257,7 +257,7 @@ index 08a38911dddf8e3a31e13b1d85e62c2ff24748d5..d2db1d908dc12460c2ca8a1d468646bc
                  stream = try await drafter.perform { [input, cache, params] draft in
                      try chatGenerateStream(
                          input: input, cache: cache, parameters: params, context: context,
-@@ -3988,7 +4018,9 @@ private func cachedGeneration(
+@@ -3969,7 +3999,9 @@ private func cachedGeneration(
                      input: input, cache: cache, parameters: params, context: mtpCtx,
                      mtp: true, numMTPTokens: config.numMtpTokens, tools: toolSpecs,
                      enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
@@ -268,7 +268,7 @@ index 08a38911dddf8e3a31e13b1d85e62c2ff24748d5..d2db1d908dc12460c2ca8a1d468646bc
                  let reply = try ReplyGeneration(
                      input: input, cache: cache, parameters: params, context: context,
                      components: genComponents, handler: replyHandler)
-@@ -6386,17 +6418,7 @@ func pendingStopPrefixLength(_ text: String, stopSequences: [String]) -> Int {
+@@ -6367,17 +6399,7 @@ func pendingStopPrefixLength(_ text: String, stopSequences: [String]) -> Int {
      return longest
  }
  

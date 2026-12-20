@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index f074b84b9d867f90f0ad9c186c734bc0bfd1def2..c8435bb60a31f52ed509ad1e85c727e952a5f9c9 100644
+index 3bb9c05bbafe30186ce3eeea885a35b1884e4084..eb8a51ec1c571af33e0ed04c5df0da8e7c4604c2 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1844,11 +1844,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1847,11 +1847,14 @@ struct MLXServer: AsyncParsableCommand {
          print("[SwiftLM] Model loaded. Starting HTTP server on \(host):\(port)")
  
          // ── Capture CLI defaults into a shared config ──
@@ -18,7 +18,7 @@ index f074b84b9d867f90f0ad9c186c734bc0bfd1def2..c8435bb60a31f52ed509ad1e85c727e9
  
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1900,16 +1903,6 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1903,16 +1906,6 @@ struct MLXServer: AsyncParsableCommand {
          if bf16KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
              throw ValidationError("Use local Qwen2 text checkpoints and one slot for paired BF16 disk snapshots.")
          }
@@ -35,7 +35,7 @@ index f074b84b9d867f90f0ad9c186c734bc0bfd1def2..c8435bb60a31f52ed509ad1e85c727e9
          if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
             cacheExecution.nativeMTP != nil
                 || (!mtp && (cacheableDraft || cacheExecution.standardDraft != nil || (draftModel == nil && !dflash))) {
-@@ -1917,7 +1910,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1920,7 +1913,8 @@ struct MLXServer: AsyncParsableCommand {
              guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
@@ -45,7 +45,7 @@ index f074b84b9d867f90f0ad9c186c734bc0bfd1def2..c8435bb60a31f52ed509ad1e85c727e9
                                         budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
          } else {
              guard recurrentSnapshot == .exact, promptCacheDiskMB == 0 || stateFormat == .fp32 else {
-@@ -2668,7 +2662,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2671,7 +2665,7 @@ struct MLXServer: AsyncParsableCommand {
  struct ServerConfig: Sendable {
      let modelId: String
      let maxTokens: Int
@@ -54,7 +54,7 @@ index f074b84b9d867f90f0ad9c186c734bc0bfd1def2..c8435bb60a31f52ed509ad1e85c727e9
      let temp: Float
      let topP: Float
      let topK: Int?
-@@ -2703,6 +2697,7 @@ struct ServerConfig: Sendable {
+@@ -2706,6 +2700,7 @@ struct ServerConfig: Sendable {
      let numMtpTokens: Int
      let mtpAssistantModel: String?
      var mtpDrafter: MTPDrafterContainer? = nil
@@ -62,7 +62,7 @@ index f074b84b9d867f90f0ad9c186c734bc0bfd1def2..c8435bb60a31f52ed509ad1e85c727e9
      var streamExperts: Bool = false
      var experts: Qwen4ExpertStreaming? = nil
      var indexedAttention = false
-@@ -2717,7 +2712,7 @@ struct ServerConfig: Sendable {
+@@ -2720,7 +2715,7 @@ struct ServerConfig: Sendable {
  
      // Indexed models enforce the context limit before generation and manage their own windows.
      var rotatingCapacity: Int? {
@@ -72,10 +72,10 @@ index f074b84b9d867f90f0ad9c186c734bc0bfd1def2..c8435bb60a31f52ed509ad1e85c727e9
      }
  
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
-index a8434f4..afbbd3b 100644
+index 864a4fe3330936082b4ee58e449de5e33086844c..b4135529884c63c64fc6bc093733c7fa2fa49112 100644
 --- a/Sources/SwiftLM/NativeMTPPrompt.swift
 +++ b/Sources/SwiftLM/NativeMTPPrompt.swift
-@@ -41,9 +41,12 @@ enum NativeMTPPrompt {
+@@ -27,9 +27,12 @@ enum NativeMTPPrompt {
          }
      }
 
@@ -91,7 +91,7 @@ index a8434f4..afbbd3b 100644
      }
 
      private static func nativeTarget(_ model: any LanguageModel) -> Qwen35TextModel? {
-@@ -122,3 +125,37 @@ enum NativeMTPPrompt {
+@@ -108,3 +111,37 @@ enum NativeMTPPrompt {
          return iterator
      }
  }

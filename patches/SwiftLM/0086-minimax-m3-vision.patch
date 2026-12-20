@@ -136,7 +136,7 @@ index c4c2fc9..e1b8ff7 100644
 
      private static func resolveModelDirectory(
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index a612be97f6001e67c99734a94990c9c2eb20cbf7..8e8a5cb6beb32b9277c1896f054eeb9c1faa704e 100644
+index 1c4aa829e44197b4427e6db6b85a123d141c3e31..3c93084748ca5fdc3256bc6a54492d846123e8ad 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1358,6 +1358,9 @@ struct MLXServer: AsyncParsableCommand {
@@ -149,7 +149,7 @@ index a612be97f6001e67c99734a94990c9c2eb20cbf7..8e8a5cb6beb32b9277c1896f054eeb9c
                  if let model = context.model as? MiniMaxM3Model {
                      return model.configuration.maxPositionEmbeddings
                  }
-@@ -1882,9 +1885,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1885,9 +1888,14 @@ struct MLXServer: AsyncParsableCommand {
      }
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if let family = Self.indexedTextFamily(architecture.modelType) {
@@ -166,7 +166,7 @@ index a612be97f6001e67c99734a94990c9c2eb20cbf7..8e8a5cb6beb32b9277c1896f054eeb9c
              }
              guard !turboKV, kvBits == nil, attentionFormat == nil, activeKVDiskMB == nil,
                    recurrentSnapshot == .exact, stateFormat == .fp32,
-@@ -1894,7 +1902,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1897,7 +1905,7 @@ struct MLXServer: AsyncParsableCommand {
              guard (ctxSize ?? 1) > 0, prefillSize > 0, parallel > 0 else {
                  throw ValidationError("Use positive context, prefill and parallel slot sizes.")
              }
@@ -175,7 +175,7 @@ index a612be97f6001e67c99734a94990c9c2eb20cbf7..8e8a5cb6beb32b9277c1896f054eeb9c
          }
          if vision && dflash {
              try validateVisionDFlash()
-@@ -3812,7 +3820,8 @@ extension ChatCompletionRequest {
+@@ -3795,7 +3803,8 @@ extension ChatCompletionRequest {
  func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextLength: Int? = nil) throws {
      guard let bits else { return }
      if model == DeepseekV4Model.self || model == DeepseekV41Model.self
@@ -185,7 +185,7 @@ index a612be97f6001e67c99734a94990c9c2eb20cbf7..8e8a5cb6beb32b9277c1896f054eeb9c
      {
          throw DecodingError.dataCorrupted(.init(
              codingPath: [ChatCompletionRequest.CodingKeys.kvBits],
-@@ -3900,7 +3909,7 @@ func handleChatCompletion(
+@@ -3883,7 +3892,7 @@ func handleChatCompletion(
          }
          if generate { try chatReq.validateAttentionFormat(config) }
          if config.flint { try chatReq.validateTextOnly(for: "Flint") }
@@ -194,7 +194,7 @@ index a612be97f6001e67c99734a94990c9c2eb20cbf7..8e8a5cb6beb32b9277c1896f054eeb9c
          if config.sparse != nil { try chatReq.validateTextOnly(for: "SpecPrefill") }
          if config.fullVisionContext, chatReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
-@@ -4060,6 +4069,8 @@ func handleChatCompletion(
+@@ -4043,6 +4052,8 @@ func handleChatCompletion(
              chatMessages = [try chatReq.ocrMessage()]
          } else if config.glm4v {
              chatMessages = try chatReq.glm4vMessages()
@@ -203,7 +203,7 @@ index a612be97f6001e67c99734a94990c9c2eb20cbf7..8e8a5cb6beb32b9277c1896f054eeb9c
          } else if config.isVision, config.mtp || dflashModel != nil {
              chatMessages = try chatReq.visionDraftMessages(decoder: config.mtp ? "MTP" : "DFlash")
          } else {
-@@ -4121,7 +4132,7 @@ func handleChatCompletion(
+@@ -4104,7 +4115,7 @@ func handleChatCompletion(
              return try await container.prepare(input: userInput)
          }
      } catch let error as MLXVLM.VLMError where config.fullVisionContext

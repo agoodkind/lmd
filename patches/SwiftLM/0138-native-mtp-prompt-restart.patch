@@ -1,9 +1,9 @@
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
 new file mode 100644
-index 0000000..a8434f4
+index 0000000000000000000000000000000000000000..864a4fe3330936082b4ee58e449de5e33086844c
 --- /dev/null
 +++ b/Sources/SwiftLM/NativeMTPPrompt.swift
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,110 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
 +
 +import ArgumentParser
@@ -11,20 +11,6 @@ index 0000000..a8434f4
 +import MLX
 +import MLXLLM
 +import MLXLMCommon
-+
-+struct NativeMTPPromptState {
-+    static let scopePrefix = "native-mtp-v1:"
-+    static let maximumPrefix = 64
-+
-+    let assistant: [MLXArray]
-+    let boundaryHidden: MLXArray
-+
-+    static func plainAttention(_ state: [MLXArray], heads: Int, length: Int, width: Int) -> Bool {
-+        let shape = [1, heads, length, width]
-+        return state.count == 2 && state[0].dtype == state[1].dtype
-+            && state.allSatisfy { $0.shape == shape && [.float16, .bfloat16, .float32].contains($0.dtype) }
-+    }
-+}
 +
 +enum NativeMTPPrompt {
 +    struct Layout {
@@ -128,113 +114,11 @@ index 0000000..a8434f4
 +        return iterator
 +    }
 +}
-diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
-index 773a3c8..cd8f135 100644
---- a/Sources/SwiftLM/PromptCacheDisk.swift
-+++ b/Sources/SwiftLM/PromptCacheDisk.swift
-@@ -17,6 +17,7 @@ struct PromptCacheDisk: Sendable {
-     private let recurrentSnapshot: RecurrentSnapshot
-     private let stateFormat: RecurrentStatePrecision
-     let storesStandardDraft: Bool
-+    let storesNativeMTP: Bool
-
-     private enum Recurrent: String {
-         case mamba
-@@ -93,6 +94,7 @@ struct PromptCacheDisk: Sendable {
-         }
-
-         var requiresFeatures: Bool { saltDigest?.hasPrefix("dflash2:") == true }
-+        var requiresNativeMTP: Bool { saltDigest?.hasPrefix(NativeMTPPromptState.scopePrefix) == true }
-
-         private func validStoredAttention(_ index: Int) -> Bool {
-             guard metadata.indices.contains(index), metadata[index].count == 3,
-@@ -135,6 +137,12 @@ struct PromptCacheDisk: Sendable {
-         }
-
-         var validBoundaries: Bool {
-+            if requiresNativeMTP {
-+                return (2...NativeMTPPromptState.maximumPrefix).contains(tokens.count)
-+                    && !classes.isEmpty && classes.allSatisfy { $0 == "simple" }
-+                    && checkpoints.isEmpty && lostPositions == nil && replyStart == nil
-+                    && blocks == nil && visionDelta == nil && (stateFormat ?? .fp32) == .fp32
-+            }
-             guard validPositions(checkpoints) else { return false }
-             if let lostPositions {
-                 guard validPositions(lostPositions), Set(checkpoints).isDisjoint(with: lostPositions)
-@@ -220,6 +228,7 @@ struct PromptCacheDisk: Sendable {
-         var coreMLPrefill: URL?
-         var dflash: (weights: URL, blockSize: Int)?
-         var standardDraft: (model: URL, tokens: Int)?
-+        var nativeMTP: Int?
-         var recurrentSnapshot: RecurrentSnapshot = .exact
-         var stateFormat: RecurrentStatePrecision = .fp32
-         var attentionFormat: AttentionCacheFormat?
-@@ -234,6 +243,7 @@ struct PromptCacheDisk: Sendable {
-         recurrentSnapshot = execution.recurrentSnapshot
-         stateFormat = execution.stateFormat
-         storesStandardDraft = execution.standardDraft != nil
-+        storesNativeMTP = execution.nativeMTP != nil
-         fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
-         try FileManager.default.createDirectory(
-             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-@@ -317,6 +327,9 @@ struct PromptCacheDisk: Sendable {
-                 path: draft.model.standardizedFileURL, contextSize: contextSize, execution: .init())
-             identity += ["standard-draft-v1", String(draft.tokens), revision]
-         }
-+        if let width = execution.nativeMTP {
-+            identity += ["native-mtp-v1", String(width)]
-+        }
-         return try digest(JSONEncoder().encode(identity))
-     }
-
-@@ -475,9 +488,16 @@ struct PromptCacheDisk: Sendable {
-                             visionDelta: state.visionDelta, replyStart: replyStart)
-         if stateFormat == .bf16 { record.stateFormat = .bf16 }
-         guard record.acceptsFeatures(state.features),
-+              record.requiresNativeMTP == (state.nativeMTP != nil),
-               record.validRecurrentState(state.states, checkpoints: state.checkpoints) else { return }
-         var arrays: [String: MLXArray] = [:]
-         arrays["features"] = state.features
-+        if let mtp = state.nativeMTP {
-+            guard storesNativeMTP, state.features == nil, mtp.assistant.count == 2 else { return }
-+            arrays["mtp.hidden"] = mtp.boundaryHidden
-+            arrays["mtp.keys"] = mtp.assistant[0]
-+            arrays["mtp.values"] = mtp.assistant[1]
-+        }
-         for (index, layer) in state.states.enumerated() {
-             for (part, array) in layer.enumerated() { arrays["\(index).\(part)"] = array }
-         }
-@@ -671,6 +691,17 @@ struct PromptCacheDisk: Sendable {
-         }
-         let features = arrays.removeValue(forKey: "features")
-         guard record.acceptsFeatures(features) else { throw StoreError.invalidSnapshot }
-+        let nativeMTP: NativeMTPPromptState?
-+        if record.requiresNativeMTP {
-+            guard storesNativeMTP, features == nil,
-+                  let hidden = arrays.removeValue(forKey: "mtp.hidden"),
-+                  let keys = arrays.removeValue(forKey: "mtp.keys"),
-+                  let values = arrays.removeValue(forKey: "mtp.values")
-+            else { throw StoreError.invalidSnapshot }
-+            nativeMTP = NativeMTPPromptState(assistant: [keys, values], boundaryHidden: hidden)
-+        } else {
-+            nativeMTP = nil
-+        }
-         if let blocks = record.blocks {
-             try reconstruct(blocks, record: record, cache: cache, arrays: &arrays)
-         }
-@@ -746,6 +777,7 @@ struct PromptCacheDisk: Sendable {
-             checkpoints: checkpoints, digest: record.saltDigest,
-             classes: cache.map { ObjectIdentifier(type(of: $0)) }, visionDelta: record.visionDelta)
-         state.stateFormat = stateFormat
-+        state.nativeMTP = nativeMTP
-         state.lostPositions = record.lostPositions ?? []
-         if let start = record.replyStart {
-             let previous = state.checkpoints.popLast()?.layers ?? [:]
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f7198c9c7f9 100644
+index 06636fb522f4cc7faffecadf6287ee2415f2fc1c..b8dd78e989d322b55db6e31926c589a59d2369dc 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1895,8 +1895,19 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1898,8 +1898,19 @@ struct MLXServer: AsyncParsableCommand {
             await container.perform({ type(of: $0.model) == Qwen2Model.self }) {
              cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
          }
@@ -256,15 +140,7 @@ index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f71
              let loaded = await container.configuration
              guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
-@@ -3006,6 +3017,7 @@ actor PromptCache {
-         var visionDelta: Int?
-         var reply: ReplyCheckpoint?
-         var features: MLXArray?
-+        var nativeMTP: NativeMTPPromptState?
-     }
- 
-     /// Most checkpoints kept per entry; each holds one small recurrent state per layer.
-@@ -3023,6 +3035,49 @@ actor PromptCache {
+@@ -3003,6 +3014,51 @@ actor PromptCache {
      private var evictions = 0
      private var diskHits = 0
  
@@ -278,8 +154,9 @@ index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f71
 +              !tokens.isEmpty, target.allSatisfy({ $0.offset == 0 })
 +        else { return nil }
 +        var search = PromptCacheSearch()
-+        let match = disk.best(tokens: tokens, cache: target, digest: scope.digest,
-+                              exceeding: tokens.count - 1, search: &search) { candidate, _ in
++        let match = disk.best(
++            .init(tokens: tokens, digest: scope.digest, exceeding: tokens.count - 1),
++            cache: target, search: &search) { candidate, _ in
 +            guard candidate.tokens == tokens, let snapshot = candidate.nativeMTP,
 +                  layout.accepts(target: candidate.states, state: snapshot, length: tokens.count)
 +            else { return nil }
@@ -306,15 +183,16 @@ index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f71
 +        else { return }
 +        let states = target.map(\.state)
 +        guard layout.accepts(target: states, state: state, length: tokens.count) else { return }
-+        disk.save(CachedState(
-+            tokens: tokens, states: states, metaStates: target.map(\.metaState),
-+            digest: scope.digest, nativeMTP: state), cache: target)
++        var snapshot = CachedState(
++            tokens: tokens, states: states, metaStates: target.map(\.metaState), digest: scope.digest)
++        snapshot.nativeMTP = state
++        disk.save(snapshot, cache: target)
 +    }
 +
      var hasStandardDraft: Bool { disk?.storesStandardDraft == true }
  
      func restoreStandardDraft(
-@@ -4960,10 +5015,16 @@ func cachedGeneration(
+@@ -4944,10 +5000,16 @@ func cachedGeneration(
              } else {
                  if let drafter = config.mtpDrafter {
                      stream = try await drafter.perform { [input, cache, params] draft in
@@ -333,7 +211,7 @@ index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f71
                      }
                  } else if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
                      stream = try chatGenerateStream(
-@@ -5645,6 +5706,11 @@ func makeChatTokenLoopHandler(
+@@ -5629,6 +5691,11 @@ func makeChatTokenLoopHandler(
      )
  }
  
@@ -345,7 +223,7 @@ index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f71
  /// Builds a `Generation` stream for chat completions using the same `ChatTokenLoopHandler`
  /// configuration across standard, block-diffusion, speculative-draft, and MTP paths, carrying
  /// `tools` and the caller-resolved inline thinking state across prompt-cache slices.
-@@ -5666,10 +5732,13 @@ func chatGenerateStream(
+@@ -5650,10 +5717,13 @@ func chatGenerateStream(
      suspensionSlot: GenerationSlot? = nil,
      preparedIterator: TokenIterator? = nil,
      preparedSpeculativeIterator: SpeculativeTokenIterator? = nil,
@@ -360,7 +238,7 @@ index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f71
          iterator = preparedSpeculativeIterator
      } else if let draftModel {
          if context.model.capabilities.contains(.blockDiffusion)
-@@ -5703,8 +5772,7 @@ func chatGenerateStream(
+@@ -5687,8 +5757,7 @@ func chatGenerateStream(
      } else if let mtpDrafter {
          // Prefill emits the first reply token. Each verification round needs one bonus position.
          // The iterator also reduces the width to fit the remaining budget before every cache write.

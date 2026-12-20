@@ -26,33 +26,11 @@ index 12d44a4..c174b8d 100644
 
      func noiseEmbedding(target: any DFlashTargetModel, tokens: MLXArray) -> MLXArray {
          guard let maskEmbedding else { return target.dflashEmbedTokens(tokens) }
-diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
-index 9ebe0cc..bbb854b 100644
---- a/Sources/SwiftLM/PromptCacheDisk.swift
-+++ b/Sources/SwiftLM/PromptCacheDisk.swift
-@@ -229,6 +229,7 @@ struct PromptCacheDisk: Sendable {
-         var adapterDigest: String?
-         var coreMLPrefill: URL?
-         var dflash: (weights: URL, blockSize: Int)?
-+        var dflashMaskURL: URL?
-         var standardDraft: (model: URL, tokens: Int)?
-         var nativeMTP: Int?
-         var recurrentSnapshot: RecurrentSnapshot = .exact
-@@ -330,6 +331,9 @@ struct PromptCacheDisk: Sendable {
-             let config = draft.weights.deletingLastPathComponent().appendingPathComponent("config.json")
-             try appendRevision(config, hashContents: true)
-             try appendRevision(draft.weights, hashContents: false)
-+            if let mask = execution.dflashMaskURL {
-+                try appendRevision(mask, hashContents: true)
-+            }
-         }
-         if let draft = execution.standardDraft {
-             let revision = try modelFingerprint(
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 501f07157f86e83926eef022a40a6dd9d8d412df..56dbd0b991e7e82a317acaae1ff9ca5e44120c27 100644
+index e31607c38eae0a2a1059ac1cc482252b7668d9b9..3666cac2c375fa46975d05d3b084c83c1097e2ce 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1716,6 +1716,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1719,6 +1719,7 @@ struct MLXServer: AsyncParsableCommand {
              dflashModel = draft
              let width = max(1, min(dflashBlockSizeConfig ?? draft.blockSize, draft.blockSize))
              cacheExecution.dflash = (weights, width)

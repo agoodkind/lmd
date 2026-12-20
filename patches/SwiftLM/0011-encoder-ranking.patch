@@ -7,7 +7,7 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..7bad888adeab6ea052aec910cd61ff01
 +                .product(name: "MLXRerankers", package: "mlx-swift-lm"),
                  .product(name: "Transformers", package: "swift-transformers"),
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 942f83e03501b4181aadb585db68e997964c7873..7ef7d1a8f50807a0f7b1d60cc99e7284e3fdc2bf 100644
+index 9c3cbfd0b32a9632b36f48c73b261e45f98308d8..6c7c7865cb574cda13390394b22f657cc411a52b 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -19,6 +19,7 @@ import Hub

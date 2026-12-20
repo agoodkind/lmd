@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc6c349f83 100644
+index 64c937eca68b5f34f5742b9f1abd2cfb818ab600..5e3022882342661852a724be6d99902ba59f73cd 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3744,12 +3744,11 @@ func handleChatCompletion(
+@@ -3727,12 +3727,11 @@ func handleChatCompletion(
                    !(draftModelRef?.model is DualModelMTP) else {
                  throw ChatConstraint.invalid(.logprobs, "This speculative decoder cannot report logprobs.")
              }
@@ -16,7 +16,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
              }
          } else {
              logprobTokenizer = nil
-@@ -5554,11 +5553,11 @@ func handleChatStreaming(
+@@ -5537,11 +5536,11 @@ func handleChatStreaming(
          // arriving in a later chunk merges with the previous one.
          var emittedTextCount = 0
          var unscannedStopChars = 0
@@ -33,7 +33,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
          }
          var heldStopTail = ""
          let stopWindow = stopScanWindow(stopSequences)
-@@ -5597,7 +5596,7 @@ func handleChatStreaming(
+@@ -5580,7 +5579,7 @@ func handleChatStreaming(
                  cont.yield(sseChunk(modelId: modelId,
                                      reasoningContent: reasoningText.isEmpty ? nil : reasoningText,
                                      content: contentText.isEmpty ? nil : contentText,
@@ -42,7 +42,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                                      id: streamId, created: streamCreated))
              }
              // Drain anything still held for a partial tag that never completed.
-@@ -5605,14 +5604,14 @@ func handleChatStreaming(
+@@ -5588,14 +5587,14 @@ func handleChatStreaming(
                  let (r, c) = tracker.flush()
                  if !r.isEmpty || !c.isEmpty {
                      cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
@@ -59,7 +59,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
              if includeUsage {
                  cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: timings.dflash, reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
              }
-@@ -5662,7 +5661,7 @@ func handleChatStreaming(
+@@ -5645,7 +5644,7 @@ func handleChatStreaming(
                      modelId: modelId,
                      reasoningContent: rText.isEmpty ? nil : rText,
                      content: cText.isEmpty ? nil : cText,
@@ -68,7 +68,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                      id: streamId, created: streamCreated
                  ))
              }
-@@ -5678,7 +5677,7 @@ func handleChatStreaming(
+@@ -5661,7 +5660,7 @@ func handleChatStreaming(
                  heldStopTail = ""
                  if !r.isEmpty || !c.isEmpty {
                      cont.yield(sseChunk(modelId: modelId, reasoningContent: r.isEmpty ? nil : r,
@@ -77,7 +77,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                                          id: streamId, created: streamCreated))
                  }
              }
-@@ -5688,7 +5687,7 @@ func handleChatStreaming(
+@@ -5671,7 +5670,7 @@ func handleChatStreaming(
                      cont.yield(sseChunk(modelId: modelId,
                                          reasoningContent: r.isEmpty ? nil : r,
                                          content: c.isEmpty ? nil : c,
@@ -86,7 +86,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                                          id: streamId, created: streamCreated))
                  }
              }
-@@ -5707,9 +5706,9 @@ func handleChatStreaming(
+@@ -5690,9 +5689,9 @@ func handleChatStreaming(
                  fullText += text
                  unscannedStopChars += text.count
                  if let entries = counts?.logprobs {
@@ -98,7 +98,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                  }
                  // GPU yield: prevent Metal from starving macOS WindowServer
                  if completionTokenCount % 8 == 0 {
-@@ -5792,14 +5791,14 @@ func handleChatStreaming(
+@@ -5775,14 +5774,14 @@ func handleChatStreaming(
                          cont.yield(sseChunk(modelId: modelId,
                                              reasoningContent: reasoningText.isEmpty ? nil : reasoningText,
                                              content: contentText.isEmpty ? nil : contentText,
@@ -115,7 +115,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                          }
                      }
                      let timings = await slot.finalTimings(prompt: promptTokenCount, generated: completionTokenCount)
-@@ -5808,7 +5807,7 @@ func handleChatStreaming(
+@@ -5791,7 +5790,7 @@ func handleChatStreaming(
                          modelId: modelId, reasoningContent: nil, content: nil,
                          finishReason: hasToolCalls ? "tool_calls" : "stop",
                          stopSequence: !hasToolCalls && clientStops.contains(matched) ? matched : nil,
@@ -124,7 +124,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                      if includeUsage {
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: timings.dflash,
                                                   reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
-@@ -5824,19 +5823,24 @@ func handleChatStreaming(
+@@ -5807,19 +5806,24 @@ func handleChatStreaming(
                              modelId: modelId,
                              reasoningContent: hasReasoning ? reasoningText : nil,
                              content: hasContent ? contentText : nil,
@@ -150,7 +150,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                  if firstToken {
                      heartbeatTask?.cancel()
                      heartbeatTask = nil
-@@ -5859,6 +5863,7 @@ func handleChatStreaming(
+@@ -5842,6 +5846,7 @@ func handleChatStreaming(
                  toolCallIndex += 1
  
              case .rejectedToolCall(let rejection):
@@ -158,7 +158,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                  // `.rejectedToolCall` is new as of mlx-swift-lm 348ff97: a tool-call-shaped
                  // model output that failed parsing/authorization. There's no OpenAI wire
                  // shape for it, so it isn't forwarded to the client — just logged. Per
-@@ -5888,9 +5893,8 @@ func handleChatStreaming(
+@@ -5871,9 +5876,8 @@ func handleChatStreaming(
                      // Flush any buffered JSON prefix, withheld stop-sequence tail, or
                      // partial thinking tag before the finish chunk (#108, #233).
                      flushPendingText()
@@ -169,7 +169,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
                                          timings: timings, id: streamId, created: streamCreated))
  
  
-@@ -5986,7 +5990,7 @@ func handleChatNonStreaming(
+@@ -5969,7 +5973,7 @@ func handleChatNonStreaming(
      var tcIndex = 0
      var generationStopReason: GenerateStopReason = .stop
      var completionInfo: GenerateCompletionInfo?
@@ -178,7 +178,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
      var firstToken = true
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
-@@ -5998,9 +6002,9 @@ func handleChatNonStreaming(
+@@ -5981,9 +5985,9 @@ func handleChatNonStreaming(
              reasoningTokens = counts?.reasoning ?? 0
              fullText += text
              if let entries = counts?.logprobs {
@@ -190,7 +190,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
              }
              // A client stop can end the loop before the producer's final usage event.
              if !stopSequences.isEmpty,
-@@ -6025,10 +6029,15 @@ func handleChatNonStreaming(
+@@ -6008,10 +6012,15 @@ func handleChatNonStreaming(
                  print(text, terminator: "")
                  fflush(stdout)
              }
@@ -206,7 +206,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
              // A stop string cannot span a tool call.
              textBeforeTools += fullText
              fullText = ""
-@@ -6041,11 +6050,11 @@ func handleChatNonStreaming(
+@@ -6024,11 +6033,11 @@ func handleChatNonStreaming(
              ))
              tcIndex += 1
          case .rejectedToolCall(let rejection):
@@ -219,7 +219,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
              // Other cache formats save only on normal completion.
              if let onPrefillDone { await onPrefillDone() }
              generationStopReason = info.stopReason
-@@ -6117,7 +6126,8 @@ func handleChatNonStreaming(
+@@ -6100,7 +6109,8 @@ func handleChatNonStreaming(
                  ),
                  finishReason: (hasToolCalls && finishReason != "length") ? "tool_calls" : finishReason,
                  stopSequence: hasToolCalls ? nil : stopSequence,
@@ -229,7 +229,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
              )
          ],
          usage: TokenUsage(promptTokens: promptTokenCount, completionTokens: completionTokenCount,
-@@ -7915,14 +7925,17 @@ struct LogprobsContent: Encodable {
+@@ -7898,14 +7908,17 @@ struct LogprobsContent: Encodable {
  /// Each candidate reports its own token bytes, even when several tokens form one character.
  struct LogprobEntry: Encodable, Sendable {
      struct Alternative: Encodable, Sendable {
@@ -250,7 +250,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
              } else {
                  bytes = Array(decoded.utf8)
              }
-@@ -7933,13 +7946,15 @@ struct LogprobEntry: Encodable, Sendable {
+@@ -7916,13 +7929,15 @@ struct LogprobEntry: Encodable, Sendable {
          var fields: [String: Any] { ["token": token, "logprob": logprob, "bytes": bytes] }
      }
  
@@ -269,7 +269,7 @@ index 96aa21fc52b77b50c7a25de0bf09f4ce72b94d57..172391747a9eea2055638bfe15d229fc
          token = selected.token
          logprob = selected.logprob
          bytes = selected.bytes
-@@ -7948,11 +7963,24 @@ struct LogprobEntry: Encodable, Sendable {
+@@ -7931,11 +7946,24 @@ struct LogprobEntry: Encodable, Sendable {
  
      init(text: String, probability: Float) {
          token = text

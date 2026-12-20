@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 82c787d556770e548a11841030a7cf845b3b2701..7b16494742279dcc917c57a2f966d19167426cd5 100644
+index 7dff9caf79c94d9579dc8cc937426b49b19cad08..314b1e4555c542c63792af6b9e9843bb47c43f1d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -5752,8 +5752,10 @@ func handleChatStreaming(
+@@ -5735,8 +5735,10 @@ func handleChatStreaming(
                      let timings = await slot.finalTimings(prompt: promptTokenCount, generated: completionTokenCount)
                      if slot.activeAttention != nil, await slot.rejectFailedRead(cont) { return }
                      cont.yield(sseChunk(
@@ -15,7 +15,7 @@ index 82c787d556770e548a11841030a7cf845b3b2701..7b16494742279dcc917c57a2f966d191
                      if includeUsage {
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: timings.dflash,
                                                   reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
-@@ -5924,6 +5926,7 @@ func handleChatNonStreaming(
+@@ -5907,6 +5909,7 @@ func handleChatNonStreaming(
      var completionTokenCount = 0
      var reasoningTokens = 0
      var collectedToolCalls: [ToolCallResponse] = []
@@ -23,7 +23,7 @@ index 82c787d556770e548a11841030a7cf845b3b2701..7b16494742279dcc917c57a2f966d191
      var tcIndex = 0
      var generationStopReason: GenerateStopReason = .stop
      var completionInfo: GenerateCompletionInfo?
-@@ -5972,6 +5975,9 @@ func handleChatNonStreaming(
+@@ -5955,6 +5958,9 @@ func handleChatNonStreaming(
              // See the matching comment in `handleChatStreaming`: ruled out by `tool_choice`.
              print("[SwiftLM] Dropped tool call: tool=\(tc.function.name) is not allowed by tool_choice")
          case .toolCall(let tc):
@@ -33,7 +33,7 @@ index 82c787d556770e548a11841030a7cf845b3b2701..7b16494742279dcc917c57a2f966d191
              guard collectedToolCalls.count < maximumCalls else { continue }
              let argsJson = serializeToolCallArgs(tc.function.arguments)
              collectedToolCalls.append(ToolCallResponse(
-@@ -6020,6 +6026,8 @@ func handleChatNonStreaming(
+@@ -6003,6 +6009,8 @@ func handleChatNonStreaming(
          finishReason = "stop"
      }
  

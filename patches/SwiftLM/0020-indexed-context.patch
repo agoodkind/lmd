@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b4ff216fd 100644
+index 80412d1c57c883e33db70719b7ddf38fbed1a0a8..74fdd27c552478bf5dce5af5eea380216b4bc497 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1395,7 +1395,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1396,7 +1396,7 @@ struct MLXServer: AsyncParsableCommand {
  
          // ── Capture CLI defaults into a shared config ──
          let config = await serverConfig(
@@ -11,7 +11,7 @@ index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b
  
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1649,8 +1649,13 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1650,8 +1650,13 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      func serverConfig(
@@ -26,7 +26,7 @@ index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b
          let maximumBlock = await mtpDrafter?.perform { $0.model.maximumBlockSize }
          let width = maximumBlock.map { min(numMtpTokens, $0 - 1) } ?? numMtpTokens
          return ServerConfig(
-@@ -1676,6 +1681,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1677,6 +1682,7 @@ struct MLXServer: AsyncParsableCommand {
              mtpDrafter: mtpDrafter,
              streamExperts: self.streamExperts,
              experts: experts,
@@ -34,7 +34,7 @@ index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b
              defaultReasoningEffort: self.defaultReasoningEffort,
              reasoningEffort: self.reasoningEffort
          )
-@@ -1950,6 +1956,12 @@ struct ServerConfig: Sendable {
+@@ -1951,6 +1957,12 @@ struct ServerConfig: Sendable {
      var mtpDrafter: MTPDrafterContainer? = nil
      var streamExperts: Bool = false
      var experts: Qwen4ExpertStreaming? = nil
@@ -47,7 +47,7 @@ index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
  }
-@@ -3365,7 +3377,7 @@ func handleChatCompletion(
+@@ -3347,7 +3359,7 @@ func handleChatCompletion(
  
      var generateParams = GenerateParameters(
          maxTokens: requestedTokens,
@@ -56,7 +56,7 @@ index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b
          kvBits: chatReq.kvBits,
          temperature: temperature,
          topP: topP,
-@@ -5661,7 +5673,7 @@ func handleTextCompletion(
+@@ -5643,7 +5655,7 @@ func handleTextCompletion(
  
      var generateParams = GenerateParameters(
          maxTokens: requestedTokens,
@@ -65,7 +65,7 @@ index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b
          kvBits: compReq.kvBits,
          temperature: temperature,
          topP: topP,
-@@ -6501,7 +6513,8 @@ private func generationLimit(
+@@ -6483,7 +6495,8 @@ private func generationLimit(
      {
          return .reject(rejection)
      }

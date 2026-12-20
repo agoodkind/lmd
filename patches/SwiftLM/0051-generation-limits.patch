@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index be29af1042124367d1a457145285a3023d11d1a2..e82ff5ed0548da5eed9ff89c8c12563c808afdfc 100644
+index d50fc21e1ea3107163cef501bff724847b7906c0..84432eb8360ed4fb8131f06bb0008643658df719 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -686,6 +686,9 @@ struct MLXServer: AsyncParsableCommand {
@@ -12,7 +12,7 @@ index be29af1042124367d1a457145285a3023d11d1a2..e82ff5ed0548da5eed9ff89c8c12563c
      @Option(name: .long, help: "Prompt cache entries kept in memory (LRU; values below 1 are raised to 1). More entries let interleaved sessions each keep their prefix, at the cost of one KV copy per entry. Under memory pressure the cache keeps only its most recent entry (warning) or is emptied (critical)")
      var promptCacheEntries: Int = 1
  
-@@ -1981,6 +1984,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1984,6 +1987,7 @@ struct MLXServer: AsyncParsableCommand {
              thinking: flint || self.thinking,
              thinkingBudget: self.thinkingBudget,
              maxPromptTokens: self.maxPromptTokens,
@@ -20,7 +20,7 @@ index be29af1042124367d1a457145285a3023d11d1a2..e82ff5ed0548da5eed9ff89c8c12563c
              promptCacheEntries: self.promptCacheEntries,
              tokenEcho: !self.noTokenEcho,
              isVision: loadedAsVision,
-@@ -2263,6 +2267,7 @@ struct ServerConfig: Sendable {
+@@ -2266,6 +2270,7 @@ struct ServerConfig: Sendable {
      let thinkingBudget: Int?
      /// `--max-prompt-tokens`: longer prompts are rejected before prefill. nil = no limit.
      let maxPromptTokens: Int?
@@ -28,7 +28,7 @@ index be29af1042124367d1a457145285a3023d11d1a2..e82ff5ed0548da5eed9ff89c8c12563c
      /// `--prompt-cache-entries`: LRU capacity of the prompt cache.
      let promptCacheEntries: Int
      /// Echo each generated chunk to stdout (`--no-token-echo` turns it off).
-@@ -3740,7 +3745,7 @@ func handleChatCompletion(
+@@ -3723,7 +3728,7 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -37,7 +37,7 @@ index be29af1042124367d1a457145285a3023d11d1a2..e82ff5ed0548da5eed9ff89c8c12563c
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
              turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat,
              samplingDefaults: config.flint ? config : nil)
-@@ -3921,7 +3926,7 @@ func handleChatCompletion(
+@@ -3904,7 +3909,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -46,7 +46,7 @@ index be29af1042124367d1a457145285a3023d11d1a2..e82ff5ed0548da5eed9ff89c8c12563c
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -7018,8 +7023,9 @@ private func generationLimit(
+@@ -7001,8 +7006,9 @@ private func generationLimit(
      requested: Int, prompt: Int, config: ServerConfig, dflash: Bool = false,
      slot: GenerationSlot, stats: ServerStats
  ) async -> GenerationLimit {

@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 4e77217b87195d4041e66422b528e9910dfe50ee..9de336202858a2a87dec5bdcf87cd949d10f5a34 100644
+index 3f15a8531fdf17698621cf3713bc3d8181de180b..65e223b2e81634dc17a6a9fb03a53a12524da8ca 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1854,8 +1854,11 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1857,8 +1857,11 @@ struct MLXServer: AsyncParsableCommand {
      ) async throws -> MTPDrafterContainer? {
          guard mtp else { return nil }
          if let gguf {
@@ -16,7 +16,7 @@ index 4e77217b87195d4041e66422b528e9910dfe50ee..9de336202858a2a87dec5bdcf87cd949
              }
              return try GGUFModelInfo.loadMTPDrafter(from: gguf)
          }
-@@ -1895,19 +1898,20 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1898,19 +1901,20 @@ struct MLXServer: AsyncParsableCommand {
      func ggufCheckpoint(at url: URL) throws -> (info: GGUFModelInfo, configuration: ModelConfiguration) {
          try validateExpertOptions()
          guard !audio else { throw ValidationError("GGUF loading does not support audio.") }

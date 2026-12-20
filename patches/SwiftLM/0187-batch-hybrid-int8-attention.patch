@@ -36,9 +36,10 @@ diff --git a/Sources/SwiftLM/RecurrentBatch.swift b/Sources/SwiftLM/RecurrentBat
                  return type(of: layer) == KVCacheSimple.self || type(of: layer) == RotatingKVCache.self
              }
 diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4PromptState.swift
+index 8d69a29205dd9efc59879889bf5b46b7db746c32..6a78ab244453f8f1a9618e250a19d8a41b175ae7 100644
 --- a/Sources/SwiftLM/Qwen4PromptState.swift
 +++ b/Sources/SwiftLM/Qwen4PromptState.swift
-@@ -21,9 +21,6 @@
+@@ -21,9 +21,6 @@ func configureAttentionCache(
      guard format != .nvfp4, !dflash else {
          throw ValidationError("NVFP4 and DFlash2 require a Qwen4 MoE text model.")
      }

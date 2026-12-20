@@ -49,7 +49,7 @@ index c4814f4..decfdab 100644
              let compatible = try await miniMaxVision(
                  configuration, downloader: downloader, config: config, directory: modelDirectory)
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea504b4842 100644
+index 74498c563562dbd98f2680dc9708a9286a1bc107..a65a5c4da0cbe3a492ba2ff6bbca1e0d457df732 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1431,7 +1431,8 @@ struct MLXServer: AsyncParsableCommand {
@@ -88,7 +88,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
                  && isVLMCheckpointMismatch(error) {
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
-@@ -1874,7 +1876,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1877,7 +1879,8 @@ struct MLXServer: AsyncParsableCommand {
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
              target: container, sparse: sparse, modelType: architecture.modelType,
              deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit,
@@ -98,7 +98,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
          let config = startupConfig
-@@ -2103,6 +2106,24 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2106,6 +2109,24 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -123,7 +123,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
          if architecture.inklingContextLimit != nil {
              guard !noVision, !streamExperts, !preemption, parallel == 1, adapter == nil,
                    !mtp, !dflash, draftModel == nil, coreMLPrefillPath == nil, exportPrefill == nil,
-@@ -2394,7 +2415,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2397,7 +2418,7 @@ struct MLXServer: AsyncParsableCommand {
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
          target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
          deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil, indexedTextLimit: Int? = nil,
@@ -132,7 +132,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
      ) async -> ServerConfig {
          let flint = modelType == "flint"
          let generation: GenerationConfigFile?
-@@ -2414,7 +2435,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2417,7 +2438,8 @@ struct MLXServer: AsyncParsableCommand {
              }
          } else {
              generation = nil
@@ -142,7 +142,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
          }
          let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
          switch modelType {
-@@ -2452,6 +2474,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2455,6 +2477,7 @@ struct MLXServer: AsyncParsableCommand {
              deepseekV41: Self.isDeepSeekV41(modelType),
              glm4v: glm4vLimit != nil,
              inkling: inklingContextLimit != nil,
@@ -150,7 +150,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
              flint: flint,
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
-@@ -2738,8 +2761,9 @@ struct ServerConfig: Sendable {
+@@ -2741,8 +2764,9 @@ struct ServerConfig: Sendable {
      var deepseekV41 = false
      var glm4v = false
      var inkling = false
@@ -161,7 +161,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
      let prefillSize: Int
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
-@@ -4487,6 +4511,8 @@ func handleChatCompletion(
+@@ -4472,6 +4496,8 @@ func handleChatCompletion(
              chatMessages = [try chatReq.ocrMessage(unlimitedBase: config.unlimitedOCR)]
          } else if config.glm4v {
              chatMessages = try chatReq.glm4vMessages()
@@ -170,7 +170,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
          } else if config.isVision, let family = config.indexedTextFamily {
              chatMessages = try chatReq.visionDraftMessages(decoder: family)
          } else if config.isVision, config.mtp || dflashModel != nil {
-@@ -8321,6 +8347,8 @@ struct ChatCompletionRequest: Decodable {
+@@ -8306,6 +8332,8 @@ struct ChatCompletionRequest: Decodable {
      let logprobs: Bool?
      let topLogprobs: Int?
      let responseFormat: ResponseFormat?
@@ -179,7 +179,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
      /// Per-request Jinja template kwargs, passed to the chat template as sent: any JSON
      /// value, since templates read more than booleans (`{"enable_thinking": false}` for
      /// Qwen3, `{"thinking": true}` for DeepSeek V3.1, `{"reasoning_effort": "high"}` for
-@@ -8361,6 +8389,8 @@ struct ChatCompletionRequest: Decodable {
+@@ -8346,6 +8374,8 @@ struct ChatCompletionRequest: Decodable {
          case logprobs
          case topLogprobs = "top_logprobs"
          case responseFormat = "response_format"
@@ -188,7 +188,7 @@ index 6692e9bfea61fc9408b5485fe57750306470a111..164da8eca15783a99b499a78f95e52ea
          case chatTemplateKwargs = "chat_template_kwargs"
          case cropToPatches = "crop_to_patches"
          case processorKwargs = "processor_kwargs"
-@@ -8422,6 +8452,65 @@ struct ChatCompletionRequest: Decodable {
+@@ -8407,6 +8437,65 @@ struct ChatCompletionRequest: Decodable {
          }
      }
  

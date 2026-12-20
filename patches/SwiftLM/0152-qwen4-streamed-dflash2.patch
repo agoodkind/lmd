@@ -102,10 +102,10 @@ diff --git a/Sources/DFlash/DFlashBatcher.swift b/Sources/DFlash/DFlashBatcher.s
      private let target: any DFlashBatchTargetModel
      private let draft: DFlashDraftModel
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba..8ae7644089ba878765ca6f099af417de2b02580e 100644
+index 5a1bbec3afea7f886b1d10475f8b6be03edd0cc6..af2f777f0f5303b24841a0af57e523071688ceaa 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1938,7 +1938,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1941,7 +1941,7 @@ struct MLXServer: AsyncParsableCommand {
              batcher = nil
          }
          let dflashBatcher: DFlashBatcher?
@@ -114,7 +114,7 @@ index c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba..8ae7644089ba878765ca6f099af417de
             let dflashModel, dflashModel.modelType == "dflash2" {
              dflashBatcher = DFlashBatcher(
                  targetModel: target, draftModel: dflashModel, blockTokens: dflashBlockSizeConfig,
-@@ -2237,6 +2237,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2240,6 +2240,9 @@ struct MLXServer: AsyncParsableCommand {
  
      func ggufCheckpoint(at url: URL) throws -> (info: GGUFModelInfo, configuration: ModelConfiguration) {
          try validateExpertOptions()
@@ -124,7 +124,7 @@ index c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba..8ae7644089ba878765ca6f099af417de
          guard !audio else { throw ValidationError("GGUF loading does not support audio.") }
          try validateVisionDFlash()
          let textDraft = dflash ? !vision : draftModel != nil
-@@ -2279,7 +2282,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2282,7 +2285,7 @@ struct MLXServer: AsyncParsableCommand {
          case "qwen4_moe", "qwen4_moe_text":
              return
          case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
@@ -133,7 +133,7 @@ index c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba..8ae7644089ba878765ca6f099af417de
                    stateFormat == .fp32, recurrentSnapshot == .exact else {
                  throw ValidationError("Use native attention caches with streamed experts.")
              }
-@@ -2334,8 +2337,15 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2337,8 +2340,15 @@ struct MLXServer: AsyncParsableCommand {
      func validateExpertOptions() throws {
          guard streamExperts else { return }
          guard parallel == 1, !preemption, !ssdPrefetch,
@@ -151,7 +151,7 @@ index c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba..8ae7644089ba878765ca6f099af417de
          }
      }
  
-@@ -4681,7 +4691,8 @@ func handleChatCompletion(
+@@ -4666,7 +4676,8 @@ func handleChatCompletion(
                  targetModel: requestTarget, draftModel: dflashDraft, promptTokens: promptTokens,
                  maxNewTokens: tokenLimit, blockTokens: dflashBlockSize,
                  stopTokenIDs: stops, suppressTokenIDs: Array(suppressed),

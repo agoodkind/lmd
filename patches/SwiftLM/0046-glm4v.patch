@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326b834d5f5 100644
+index c68499d460fa7172763d0060f0658ee4f7d9db6a..c16e0a861b61e7c6dd042a2b39d8edd9f263f244 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1220,8 +1220,8 @@ struct MLXServer: AsyncParsableCommand {
@@ -31,7 +31,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          let deepseekOCRLimit: Int?
          if architecture.isDeepseekOCR {
              deepseekOCRLimit = try await container.perform { context -> Int in
-@@ -1542,7 +1553,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1545,7 +1556,7 @@ struct MLXServer: AsyncParsableCommand {
          let config = await serverConfig(
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
              target: container, sparse: sparse, modelType: architecture.modelType,
@@ -40,7 +40,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
  
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1735,17 +1746,22 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1738,17 +1749,22 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -68,7 +68,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
              }
              return true
          }
-@@ -1868,8 +1884,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1871,8 +1887,9 @@ struct MLXServer: AsyncParsableCommand {
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
          target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
@@ -79,7 +79,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
          switch modelType {
          case "glm_ocr": defaults = (4096, 0, 1.1)
-@@ -1886,7 +1903,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1889,7 +1906,7 @@ struct MLXServer: AsyncParsableCommand {
          return ServerConfig(
              modelId: model,
              maxTokens: self.maxTokens ?? defaults.maxTokens,
@@ -88,7 +88,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
              temp: self.temp ?? defaults.temperature,
              topP: self.topP,
              topK: self.topK,
-@@ -1899,6 +1916,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1902,6 +1919,7 @@ struct MLXServer: AsyncParsableCommand {
              tokenEcho: !self.noTokenEcho,
              isVision: loadedAsVision,
              deepseekOCR: deepseekOCRLimit != nil,
@@ -96,7 +96,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
-@@ -2181,6 +2199,8 @@ struct ServerConfig: Sendable {
+@@ -2184,6 +2202,8 @@ struct ServerConfig: Sendable {
      let tokenEcho: Bool
      let isVision: Bool
      var deepseekOCR = false
@@ -105,7 +105,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
      let prefillSize: Int
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
-@@ -2200,7 +2220,8 @@ struct ServerConfig: Sendable {
+@@ -2203,7 +2223,8 @@ struct ServerConfig: Sendable {
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
      var rotatingCapacity: Int? {
@@ -115,7 +115,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
      }
  
      var defaultReasoningEffort: ReasoningEffort? = nil
-@@ -3597,8 +3618,8 @@ func handleChatCompletion(
+@@ -3580,8 +3601,8 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -126,7 +126,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          }
          if generate, config.activeDisk != nil {
              if chatReq.kvBits != nil {
-@@ -3647,7 +3668,7 @@ func handleChatCompletion(
+@@ -3630,7 +3651,7 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -135,7 +135,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
              turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
      } catch let error as DecodingError {
-@@ -3667,7 +3688,7 @@ func handleChatCompletion(
+@@ -3650,7 +3671,7 @@ func handleChatCompletion(
      let minP = chatReq.minP.map(Float.init) ?? config.minP ?? 0.0
      let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
      let stopSequences = chatReq.stop?.values ?? []
@@ -144,7 +144,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
      let includeUsage = chatReq.streamOptions?.includeUsage ?? false
  
      // ── chat_template_kwargs cannot replace what the server hands the template itself ──
-@@ -3731,6 +3752,8 @@ func handleChatCompletion(
+@@ -3714,6 +3735,8 @@ func handleChatCompletion(
          offeredTools = try chatReq.offeredTools()
          if config.deepseekOCR {
              chatMessages = [try chatReq.ocrMessage()]
@@ -153,7 +153,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          } else {
              chatMessages = chatReq.messages.map { $0.toChatMessage() }
          }
-@@ -3775,7 +3798,7 @@ func handleChatCompletion(
+@@ -3758,7 +3781,7 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              try await container.prepare(input: userInput)
          }
@@ -162,7 +162,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          slot.release()
          return invalidRequestResponse(ChatConstraint.invalid(.messages, error.localizedDescription))
      } catch let error as DecodingError {
-@@ -3821,7 +3844,7 @@ func handleChatCompletion(
+@@ -3804,7 +3827,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -171,7 +171,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -6021,6 +6044,9 @@ func handleTextCompletion(
+@@ -6004,6 +6027,9 @@ func handleTextCompletion(
              .applyingKVDefault(config)
          try compReq.validateSampling()
          try compReq.validateAttentionFormat(config)
@@ -181,7 +181,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          if config.activeDisk != nil, compReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for active disk KV storage.")
          }
-@@ -6074,8 +6100,15 @@ func handleTextCompletion(
+@@ -6057,8 +6083,15 @@ func handleTextCompletion(
      let genStart = Date()
  
      let userInput = UserInput(prompt: compReq.prompt)
@@ -199,7 +199,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
      }
  
      // ── Get actual prompt token count before generate() to avoid data race ──
-@@ -6915,7 +6948,7 @@ private func generationLimit(
+@@ -6898,7 +6931,7 @@ private func generationLimit(
      {
          return .reject(rejection)
      }
@@ -208,7 +208,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
              || config.sparse != nil || config.attentionFormat != nil || config.activeDisk != nil,
            let capacity = config.ctxSize else {
          return .allow(requested)
-@@ -7195,6 +7228,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -7178,6 +7211,7 @@ struct ChatCompletionRequest: Decodable {
              guard let content = content else { return "" }
              switch content {
              case .string(let s): return s
@@ -216,7 +216,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
              case .parts(let parts):
                  return parts.compactMap { part in
                      if part.type == "text" { return part.text }
-@@ -7309,6 +7343,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -7292,6 +7326,7 @@ struct ChatCompletionRequest: Decodable {
      enum MessageContent: Decodable {
          case string(String)
          case parts([ContentPart])
@@ -224,7 +224,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
  
          init(from decoder: Swift.Decoder) throws {
              let svc = try decoder.singleValueContainer()
-@@ -7317,7 +7352,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -7300,7 +7335,7 @@ struct ChatCompletionRequest: Decodable {
              } else if let parts = try? svc.decode([ContentPart].self) {
                  self = .parts(parts)
              } else {
@@ -233,7 +233,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
              }
          }
      }
-@@ -7328,6 +7363,11 @@ struct ChatCompletionRequest: Decodable {
+@@ -7311,6 +7346,11 @@ struct ChatCompletionRequest: Decodable {
          let imageUrl: ImageUrlContent?
          let inputAudio: InputAudioContent?
  
@@ -245,7 +245,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
          enum CodingKeys: String, CodingKey {
              case type, text
              case imageUrl = "image_url"
-@@ -7433,6 +7473,29 @@ struct ChatCompletionRequest: Decodable {
+@@ -7416,6 +7456,29 @@ struct ChatCompletionRequest: Decodable {
  
      }
  
@@ -275,7 +275,7 @@ index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326
      func ocrMessage() throws -> Chat.Message {
          guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
              throw ChatConstraint.invalid(.tools, "DeepSeek-OCR does not support tools.")
-@@ -7444,11 +7507,7 @@ struct ChatCompletionRequest: Decodable {
+@@ -7427,11 +7490,7 @@ struct ChatCompletionRequest: Decodable {
          }
          // Check the original parts before extracting images. Extraction omits invalid data URLs.
          guard parts.count(where: { $0.type == "image_url" }) == 1,

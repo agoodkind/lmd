@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c565ab6a1 100644
+index c16e0a861b61e7c6dd042a2b39d8edd9f263f244..df85353cb5fbe7fe8688567fe635c9362c70acb1 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -49,7 +49,19 @@ struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
@@ -60,7 +60,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
                  configuration: modelConfig
              ) { progress in
                  tracker.printProgress(progress)
-@@ -1746,6 +1761,18 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1749,6 +1764,18 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -79,7 +79,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
          if architecture.modelType == "glm4v_moe" || (architecture.modelType == "glm4v" && !architecture.isGlm4V) {
              throw ValidationError("Select a dense Glm4vForConditionalGeneration image checkpoint.")
          }
-@@ -1886,9 +1913,21 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1889,9 +1916,21 @@ struct MLXServer: AsyncParsableCommand {
          target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
          deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil
      ) async -> ServerConfig {
@@ -102,7 +102,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
          case "glm_ocr": defaults = (4096, 0, 1.1)
          case "dots_ocr": defaults = (8192, 0, nil)
          case _ where deepseekOCRLimit != nil: defaults = (8192, 0, nil)
-@@ -1903,13 +1942,13 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1906,13 +1945,13 @@ struct MLXServer: AsyncParsableCommand {
          return ServerConfig(
              modelId: model,
              maxTokens: self.maxTokens ?? defaults.maxTokens,
@@ -121,7 +121,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
              thinkingBudget: self.thinkingBudget,
              maxPromptTokens: self.maxPromptTokens,
              promptCacheEntries: self.promptCacheEntries,
-@@ -1917,6 +1956,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1920,6 +1959,7 @@ struct MLXServer: AsyncParsableCommand {
              isVision: loadedAsVision,
              deepseekOCR: deepseekOCRLimit != nil,
              glm4v: glm4vLimit != nil,
@@ -129,7 +129,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
-@@ -2200,6 +2240,7 @@ struct ServerConfig: Sendable {
+@@ -2203,6 +2243,7 @@ struct ServerConfig: Sendable {
      let isVision: Bool
      var deepseekOCR = false
      var glm4v = false
@@ -137,7 +137,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
      var fullVisionContext: Bool { deepseekOCR || glm4v }
      let prefillSize: Int
      let turboKV: Bool
-@@ -2220,7 +2261,7 @@ struct ServerConfig: Sendable {
+@@ -2223,7 +2264,7 @@ struct ServerConfig: Sendable {
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
      var rotatingCapacity: Int? {
@@ -146,7 +146,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
          return indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
      }
  
-@@ -3618,6 +3659,7 @@ func handleChatCompletion(
+@@ -3601,6 +3642,7 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -154,7 +154,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
          if config.fullVisionContext, chatReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
          }
-@@ -3654,7 +3696,7 @@ func handleChatCompletion(
+@@ -3637,7 +3679,7 @@ func handleChatCompletion(
                  codingPath: [ChatCompletionRequest.CodingKeys.messages],
                  debugDescription: "Load the GGUF with a matching vision projector before sending images."))
          }
@@ -163,7 +163,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3668,9 +3710,10 @@ func handleChatCompletion(
+@@ -3651,9 +3693,10 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -176,7 +176,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3683,12 +3726,10 @@ func handleChatCompletion(
+@@ -3666,12 +3709,10 @@ func handleChatCompletion(
          return Response(status: .badRequest, headers: jsonHeaders(),
                          body: .init(byteBuffer: ByteBuffer(string: errorJSON(reason))))
      }
@@ -191,7 +191,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
      let includeUsage = chatReq.streamOptions?.includeUsage ?? false
  
      // ── chat_template_kwargs cannot replace what the server hands the template itself ──
-@@ -3791,8 +3832,14 @@ func handleChatCompletion(
+@@ -3774,8 +3815,14 @@ func handleChatCompletion(
         await container.configuration.toolCallFormat == .gemma4 {
          enableThinking = true
      }
@@ -208,7 +208,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
      let lmInput: LMInput
      do {
          lmInput = try await stats.preparing(slot) {
-@@ -3844,7 +3891,7 @@ func handleChatCompletion(
+@@ -3827,7 +3874,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -217,7 +217,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -6053,7 +6100,7 @@ func handleTextCompletion(
+@@ -6036,7 +6083,7 @@ func handleTextCompletion(
          preparation = try await config.sparse?.reservePreparation()
          try await compReq.validateNormalizedGreedy(config: config, container: container)
          suppressed = try await compReq.suppression(in: container)
@@ -226,7 +226,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -6061,9 +6108,7 @@ func handleTextCompletion(
+@@ -6044,9 +6091,7 @@ func handleTextCompletion(
      let emitPrefillProgress = prefillProgressEnabled(in: request)
  
      let (requestedTokens, temperature, repeatPenalty) = compReq.generationSettings(in: config)
@@ -237,7 +237,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
      let stopSequences = compReq.stop?.values ?? []
      let includeUsage = compReq.streamOptions?.includeUsage ?? false
  
-@@ -6949,7 +6994,7 @@ private func generationLimit(
+@@ -6932,7 +6977,7 @@ private func generationLimit(
          return .reject(rejection)
      }
      guard config.mtp || dflash || config.streamExperts || config.indexedAttention || config.fullVisionContext
@@ -246,7 +246,7 @@ index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c
            let capacity = config.ctxSize else {
          return .allow(requested)
      }
-@@ -7473,6 +7518,31 @@ struct ChatCompletionRequest: Decodable {
+@@ -7456,6 +7501,31 @@ struct ChatCompletionRequest: Decodable {
  
      }
  

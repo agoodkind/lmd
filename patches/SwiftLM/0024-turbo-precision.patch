@@ -1,55 +1,5 @@
-diff --git a/Sources/SwiftLM/PromptCacheBlocks.swift b/Sources/SwiftLM/PromptCacheBlocks.swift
-index c9cd908627fd6d641d979effe74fa6f094ba9932..2936eff6d5c3dfb120d7708620250ea4ecc00211 100644
---- a/Sources/SwiftLM/PromptCacheBlocks.swift
-+++ b/Sources/SwiftLM/PromptCacheBlocks.swift
-@@ -85,15 +85,15 @@ final class PromptCacheBlock {
-     }
- }
-
--/// The turbo3 scheme protects boundary layers with eight-bit affine quantization.
-+/// TurboQuant protects boundary layers with eight-bit affine quantization.
- enum CompressedPromptLayer {
--    case turbo(TurboQuantKVCache)
-+    case turbo(TurboQuantKVCache, TurboKVPrecision)
-     case affine(QuantizedKVCache)
-
-     init?(_ layer: KVCache) {
-         if type(of: layer) == TurboQuantKVCache.self, let turbo = layer as? TurboQuantKVCache,
--           turbo.bits == 3, turbo.keyBits == 3, turbo.valueBits == 3 {
--            self = .turbo(turbo)
-+           let precision = TurboKVPrecision(layer: turbo) {
-+            self = .turbo(turbo, precision)
-         } else if type(of: layer) == QuantizedKVCache.self, let affine = layer as? QuantizedKVCache,
-                   affine.bits == 8, affine.mode == .affine, [32, 64, 128].contains(affine.groupSize) {
-             self = .affine(affine)
-@@ -104,7 +104,7 @@ enum CompressedPromptLayer {
-
-     var identifier: String {
-         switch self {
--        case .turbo(let layer): return "turbo3:v1:" + layer.metaState[4]
-+        case .turbo(let layer, let precision): return precision.identifier + ":" + layer.metaState[4]
-         case .affine(let layer): return "affine8:v1:\(layer.groupSize)"
-         }
-     }
-@@ -113,13 +113,13 @@ enum CompressedPromptLayer {
-         guard length > 0, let first = state.first, first.ndim == 4, first.dim(1) > 0 else { return false }
-         let shape = [1, first.dim(1), length]
-         switch self {
--        case .turbo(let layer):
-+        case .turbo(let layer, let precision):
-             guard metadata.count == 6, metadata[0] == String(length),
-                   metadata[1...4] == layer.metaState[1...4],
-                   let width = Int32(metadata[5]), width > 0,
-                   state.count == 4 || state.count == 5 else { return false }
--            let packed = shape + [(Int(width) * 3 + 31) / 32]
--            for index in [0, 2] {
-+            for (index, bits) in [(0, precision.keyBits), (2, precision.valueBits)] {
-+                let packed = shape + [(Int(width) * bits + 31) / 32]
-                 guard state[index].shape == packed, state[index].dtype == .uint32,
-                       state[index + 1].shape == shape, state[index + 1].dtype == .float32 else { return false }
-             }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14b03f513a 100644
+index fbf71e3d1a7923af0ae06049ec967db21cbd792c..5143387429282147a0f3bca708bf42a8be3d9b7a 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -713,8 +713,13 @@ struct MLXServer: AsyncParsableCommand {
@@ -78,7 +28,7 @@ index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14
          if streamExperts, architecture.modelType != "qwen4_moe", architecture.modelType != "qwen4_moe_text" {
              throw ValidationError("Select Qwen4 MoE safetensors for expert streaming.")
          }
-@@ -1480,7 +1488,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1481,7 +1489,7 @@ struct MLXServer: AsyncParsableCommand {
          let thinkingStr = ((config.reasoningEffort ?? config.defaultReasoningEffort)?.enabled
                             ?? config.thinking) ? "enabled" : "disabled"
          let ssdStr = self.streamExperts ? "enabled" : "disabled"
@@ -87,7 +37,7 @@ index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14
          let mtpStr = config.mtp ? "enabled (\(config.numMtpTokens) tokens/round)" : "disabled"
          print("[SwiftLM] Config: ctx_size=\(ctxSizeStr), temp=\(config.temp), top_p=\(config.topP), top_k=\(topKStr), min_p=\(minPStr), repeat_penalty=\(penaltyStr), parallel=\(parallelSlots), cors=\(corsStr), mem_limit=\(memLimitStr), auth=\(authStr), thinking=\(thinkingStr), ssd_stream=\(ssdStr), turbo_kv=\(turboKVStr), mtp=\(mtpStr), prompt_cache_entries=\(config.promptCacheEntries)")
          if config.turboKV, let ctx = config.ctxSize {
-@@ -1730,6 +1738,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1731,6 +1739,7 @@ struct MLXServer: AsyncParsableCommand {
              isVision: loadedAsVision,
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
@@ -95,7 +45,7 @@ index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14
              mtp: self.mtp,
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
-@@ -2004,8 +2013,8 @@ struct ServerConfig: Sendable {
+@@ -2005,8 +2014,8 @@ struct ServerConfig: Sendable {
      let tokenEcho: Bool
      let isVision: Bool
      let prefillSize: Int
@@ -105,7 +55,7 @@ index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
-@@ -2748,10 +2757,11 @@ actor PromptCache {
+@@ -2730,10 +2739,11 @@ actor PromptCache {
      }
  
      func restoreTurbo(newTokens: [Int], layers: Int, scope: PromptCacheScope,
@@ -119,7 +69,7 @@ index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14
          // Empty boundary layers use groups of 64. Prefill resolves widths such as 96 to groups of 32.
          let boundaries = cache.indices.filter { cache[$0] is QuantizedKVCache }
          if let hit = restoreSnapshot(newTokens: newTokens, into: cache, scope: scope,
-@@ -3761,17 +3771,10 @@ private func cachedGeneration(
+@@ -3743,17 +3753,10 @@ private func cachedGeneration(
              enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
              textProgress: params.textProgress)
          var params = params
@@ -139,7 +89,7 @@ index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14
              TurboKVNotice.warnedNoLayers = true
              print("[SwiftLM] TurboQuant cannot compress this model's cache layers.")
          }
-@@ -3852,10 +3855,11 @@ private func cachedGeneration(
+@@ -3834,10 +3837,11 @@ private func cachedGeneration(
          var restored: Int?
          var prefilled: Int?
          if !skipPromptCache, hybridBoundary == nil, rotatingBoundary == nil, draftModelRef == nil {
@@ -155,65 +105,11 @@ index 648cdc613fb26735201aa7e0fbf73dff80265871..976b510c98cb76e841e12088aeac1c14
                  }
 diff --git a/Sources/SwiftLM/TurboKVPrecision.swift b/Sources/SwiftLM/TurboKVPrecision.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8d018d2e3f180a0eaf0c0971640a0624bd2dd81
+index 0000000000000000000000000000000000000000..b384f3f5acc360c682c5962425d4a9e13771580c
 --- /dev/null
 +++ b/Sources/SwiftLM/TurboKVPrecision.swift
-@@ -0,0 +1,65 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
-+
-+import ArgumentParser
+@@ -0,0 +1,11 @@
 +import MLXLMCommon
-+
-+/// Fractional widths use the lower precision for keys and the higher precision for values.
-+enum TurboKVPrecision: Double, CaseIterable, ExpressibleByArgument, Sendable {
-+    case two = 2
-+    case twoAndHalf = 2.5
-+    case three = 3
-+    case threeAndHalf = 3.5
-+    case four = 4
-+
-+    static let compressionStart = 8192
-+
-+    init?(argument: String) {
-+        guard let width = Double(argument) else { return nil }
-+        self.init(rawValue: width)
-+    }
-+
-+    init?(layer: TurboQuantKVCache) {
-+        guard let match = Self.allCases.first(where: {
-+            $0.keyBits == layer.keyBits && $0.valueBits == layer.valueBits
-+        }), layer.bits == match.valueBits else { return nil }
-+        self = match
-+    }
-+
-+    var keyBits: Int { Int(rawValue.rounded(.down)) }
-+    var valueBits: Int { Int(rawValue.rounded(.up)) }
-+
-+    var identifier: String {
-+        keyBits == valueBits ? "turbo\(keyBits):v1" : "turbo\(keyBits)v\(valueBits):v1"
-+    }
-+
-+    func scope(_ base: PromptCacheScope) -> PromptCacheScope {
-+        PromptCacheScope(
-+            digest: "\(identifier):\(Self.compressionStart):" + (base.digest ?? ""),
-+            generation: base.generation)
-+    }
-+
-+    func configuration() throws -> KVCacheConfiguration {
-+        let key: TurboQuantKVCacheConfiguration.KeyPrecision
-+        let value: TurboQuantKVCacheConfiguration.ValuePrecision
-+        switch self {
-+        case .two: (key, value) = (.twoBit, .twoBit)
-+        case .twoAndHalf: (key, value) = (.twoBit, .threeBit)
-+        case .three: (key, value) = (.threeBit, .threeBit)
-+        case .threeAndHalf: (key, value) = (.threeBit, .fourBit)
-+        case .four: (key, value) = (.fourBit, .fourBit)
-+        }
-+        let selected = try TurboQuantKVCacheConfiguration(
-+            keyPrecision: key, valuePrecision: value, compressionStart: Self.compressionStart)
-+        return KVCacheConfiguration(strategy: .turboQuant(selected), compatibility: .allowPartial)
-+    }
-+}
 +
 +extension ServerConfig {
 +    func prepareTurbo(

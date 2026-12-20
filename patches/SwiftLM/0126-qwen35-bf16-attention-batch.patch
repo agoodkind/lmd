@@ -135,10 +135,10 @@ index 76c5dc6..22ab997 100644
      }
 
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index de953f9ab4c5847ec68eb5a44d0d5a50f31786de..ae4fecad1c61ef64f72316f8c504afc0617d7c1b 100644
+index 7e8dfa4c41459ca2a525305f5a55ad55c72d6e29..5260b366437d504cd195deba196e0eb202fc1667 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1878,7 +1878,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1881,7 +1881,7 @@ struct MLXServer: AsyncParsableCommand {
          if await supportsContinuousBatching(container, batchVision: batchVision, audioEnabled: isAudio) {
              batcher = ContinuousBatcher(
                  container: container, promptCache: promptCache, prefillSize: config.prefillSize,
@@ -147,7 +147,7 @@ index de953f9ab4c5847ec68eb5a44d0d5a50f31786de..ae4fecad1c61ef64f72316f8c504afc0
          } else {
              batcher = nil
          }
-@@ -2261,9 +2261,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2264,9 +2264,10 @@ struct MLXServer: AsyncParsableCommand {
                coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
          else { return false }
          // The vision path already checked this container before opening its prompt cache.
@@ -161,7 +161,7 @@ index de953f9ab4c5847ec68eb5a44d0d5a50f31786de..ae4fecad1c61ef64f72316f8c504afc0
      }
  
      func validateExpertOptions() throws {
-@@ -3994,7 +3995,7 @@ extension GenerateParameters {
+@@ -3977,7 +3978,7 @@ extension GenerateParameters {
      // Batch rows use a sampler without a history processor or an active cache store.
      var supportsContinuousBatching: Bool {
          !usesHistoryPenalty && logProbabilities == nil

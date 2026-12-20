@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d1350f04d 100644
+index 5ab0a903748d651fdbeddecc85c3dcdb90d5a5d9..d736e38e26891c536eba39f8123e9d2c000725be 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1882,7 +1882,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1885,7 +1885,7 @@ struct MLXServer: AsyncParsableCommand {
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
          if parallel > 1, startupConfig.numMtpTokens == 1, let mtpDrafter, mtpAssistantModel == nil,
@@ -11,7 +11,7 @@ index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d
             await mtpDrafter.perform({ $0.model is Qwen35MTPDraftModel }) {
              startupConfig.nativeBatch = NativeMTPBatcher(target: container, head: mtpDrafter)
          }
-@@ -2419,9 +2419,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2422,9 +2422,9 @@ struct MLXServer: AsyncParsableCommand {
  
      func validateExpertOptions() throws {
          guard streamExperts else { return }
@@ -23,7 +23,7 @@ index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d
          }
          if mtp {
              guard mtpAssistantModel == nil, kvBits == nil, attentionFormat != .nvfp4, stateFormat == .fp32 else {
-@@ -4825,7 +4825,9 @@ func handleChatCompletion(
+@@ -4810,7 +4810,9 @@ func handleChatCompletion(
      if let native = config.nativeBatch, chatReq.allowsBatching(parameters: params),
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
@@ -34,7 +34,7 @@ index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d
          return (stream, nil)
      }
      if config.activeDisk == nil, params.kvBits == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
-@@ -7090,7 +7092,9 @@ func handleTextCompletion(
+@@ -7075,7 +7077,9 @@ func handleTextCompletion(
          defer { preparation?.release() }
          if config.activeDisk == nil, !params.usesHistoryPenalty, !emitPrefillProgress {
              if let native = config.nativeBatch,
@@ -45,7 +45,7 @@ index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d
                  return (stream, nil)
              }
              if params.kvBits == nil, let speculativeBatcher,
-@@ -7295,7 +7299,7 @@ private func handleTextStreaming(
+@@ -7280,7 +7284,7 @@ private func handleTextStreaming(
              }
          }
          await slot.finishReply()
@@ -54,7 +54,7 @@ index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d
          // Release any pending text when the stream ends without a completion event.
          if !stopped && !heldStopTail.isEmpty {
              cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil, id: streamId, created: streamCreated))
-@@ -7362,7 +7366,7 @@ func handleTextNonStreaming(
+@@ -7347,7 +7351,7 @@ func handleTextNonStreaming(
          }
      }
      let timings = await slot.finalTimings(prompt: promptTokenCount, generated: completionTokenCount, info: completionInfo)
@@ -64,9 +64,10 @@ index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d
      await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
      slot.release()
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
+index ef13bde4352c95bf3aaa44c75b5efde989045063..b7f8da75ef2cef6e4b6991811da4b91f9ab0f00a 100644
 --- a/Sources/SwiftLM/NativeMTPPrompt.swift
 +++ b/Sources/SwiftLM/NativeMTPPrompt.swift
-@@ -63,11 +63,11 @@
+@@ -49,11 +49,11 @@ enum NativeMTPPrompt {
          return (model as? Qwen35Model)?.languageModel
      }
 
@@ -81,7 +82,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          guard await store.hasNativeMTP else { return nil }
          // The paired prefix ends before TurboQuant converts the target cache.
          var prefixParameters = parameters
-@@ -91,7 +91,6 @@
+@@ -77,7 +77,6 @@ enum NativeMTPPrompt {
          let length = min(NativeMTPPromptState.maximumPrefix, parameters.prefill.resolvedStepSize())
          guard length > 1, tokens.count > length else { return nil }
 
@@ -89,7 +90,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          let layout = Layout(
              targetHeads: model.kvHeads, targetWidth: targetWidth, assistantHeads: drafter.configuration.kvHeads,
              assistantWidth: drafter.configuration.headDim
-@@ -129,8 +128,23 @@
+@@ -115,8 +114,23 @@ enum NativeMTPPrompt {
              await store.saveNativeMTP(tokens: prefix, target: targetCache, state: snapshot, layout: layout, scope: key)
          }
          try Task.checkCancellation()
@@ -114,7 +115,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
              targetProcessedTokenCount: length)
          else {
              throw ValidationError("The native MTP target and assistant prefix positions do not match.")
-@@ -153,11 +167,11 @@
+@@ -139,11 +153,11 @@ extension MLXServer {
          guard mtp, promptCacheDiskMB > 0 else { return }
          let incompatible = ValidationError(
              "Use a local full-attention Qwen3.5 text checkpoint with one embedded MTP layer, "
@@ -128,7 +129,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
                attentionFormat != .nvfp4, kvBits == nil, coreMLPrefillPath == nil, specPrefillDraft == nil,
                execution.adapterDigest == nil, gpuLayers == nil, activeKVDiskMB == nil,
                recurrentSnapshot == .exact, stateFormat == .fp32
-@@ -187,6 +201,7 @@
+@@ -173,6 +187,7 @@ actor NativeMTPBatcher {
          let row: SpeculativeBatcher.Row
          var prompt: [Int]
          var prediction: MTPDrafterState
@@ -136,7 +137,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
 
          init(row: SpeculativeBatcher.Row, prompt: [Int], prediction: MTPDrafterState) {
              self.row = row
-@@ -209,7 +224,10 @@
+@@ -195,7 +210,10 @@ actor NativeMTPBatcher {
          self.afterStep = afterStep
      }
 
@@ -148,7 +149,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          guard !tokens.isEmpty, limit > 0, tokens.count <= Int(Int32.max) - limit,
                parameters.supportsContinuousBatching, parameters.recurrentState == .fp32,
                parameters.maxKVSize.map({ tokens.count + limit <= $0 }) ?? true else { return nil }
-@@ -224,6 +242,7 @@
+@@ -210,6 +228,7 @@ actor NativeMTPBatcher {
              guard !cache.isEmpty, cache.allSatisfy({
                  $0 is KVCacheSimple || $0 is StoredAttentionCache || $0 is MambaCache
              }) else { return nil }
@@ -156,7 +157,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
              let row = SpeculativeBatcher.Row(
                  context: context, prompt: tokens, limit: limit, parameters: settings,
                  target: cache, draft: [], output: output, permit: nil)
-@@ -231,7 +250,17 @@
+@@ -217,7 +236,17 @@ actor NativeMTPBatcher {
                  guard let model = draft.model as? Qwen35MTPDraftModel else { return nil }
                  try model.validateCompatibility(with: context.model)
                  let state = model.makeState(parameters: nil)
@@ -175,7 +176,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
              }
          }
          guard let entry else { return nil }
-@@ -251,10 +280,18 @@
+@@ -237,10 +266,18 @@ actor NativeMTPBatcher {
          while !active.isEmpty {
              let current = active.filter { !$0.row.cancelled }
              let head = self.head
@@ -197,7 +198,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
              }
              peakVerificationRows = max(peakVerificationRows, accepted.count)
              active.removeAll { $0.row.finished || $0.row.cancelled }
-@@ -265,23 +302,34 @@
+@@ -251,23 +288,34 @@ actor NativeMTPBatcher {
 
      private static func advance(
          _ entries: [Entry], target: any LanguageModel, head: Qwen35MTPDraftModel
@@ -239,7 +240,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
              }
          }
          guard !ready.isEmpty else { return [] }
-@@ -293,7 +341,7 @@
+@@ -279,7 +327,7 @@ actor NativeMTPBatcher {
              for case let recurrent as MambaCache in row.target { recurrent.checkpoint() }
              return [row.anchor] + row.proposals
          }
@@ -248,7 +249,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          var replay = [Entry]()
          var anchors = [[Int]]()
          var counts = [Int]()
-@@ -317,13 +365,15 @@
+@@ -303,13 +351,15 @@ actor NativeMTPBatcher {
                  acceptedCount: accepted, finalToken: MLXArray([Int32(row.anchor)]), positionDeltas: nil,
                  state: &entry.prediction, sampler: row.draftSampler)
          }
@@ -266,7 +267,7 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          let lengths = inputs.map(\.count)
          let width = lengths.max()!
          let ids = inputs.flatMap { row in
-@@ -346,6 +396,7 @@
+@@ -332,6 +382,7 @@ actor NativeMTPBatcher {
          let indices = inputs.indices.map { MLXArray([Int32($0)]) }
          let saved = recurrent.flatMap { $0.commit(indices: indices) }
          eval([hidden, output.logits] + saved)

@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e3876b515 100644
+index b097a65e730acb0e7aaf83fd8bd3ddbae517bb82..fa5c372fa06fdfb83476452b849fd8a245f8f8e8 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -739,6 +739,19 @@ struct MLXServer: AsyncParsableCommand {
@@ -53,16 +53,16 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
                  throw ValidationError("Use decision models without generation options or adapters.")
              }
              tracker.finish()
-@@ -1387,7 +1404,7 @@ struct MLXServer: AsyncParsableCommand {
-             vision: loadedAsVision, streamExperts: streamExperts,
-             adapterDigest: loadedAdapter,
-             coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) },
--            recurrentSnapshot: recurrentSnapshot, stateFormat: stateFormat, nvfp4KV: nvfp4KV)
-+            recurrentSnapshot: recurrentSnapshot, stateFormat: stateFormat, attentionFormat: attentionFormat)
+@@ -1390,7 +1407,7 @@ struct MLXServer: AsyncParsableCommand {
+         cacheExecution.coreMLPrefill = coreMLPrefillPath.map { URL(filePath: $0) }
+         cacheExecution.recurrentSnapshot = recurrentSnapshot
+         cacheExecution.stateFormat = stateFormat
+-        cacheExecution.nvfp4KV = nvfp4KV
++        cacheExecution.attentionFormat = attentionFormat
          if self.dflash {
              let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
              dflashModel = draft
-@@ -1727,6 +1744,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1730,6 +1747,9 @@ struct MLXServer: AsyncParsableCommand {
  
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if streamExperts { return false }
@@ -72,7 +72,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
          if kvBits != nil, architecture.supportsVision, !noVision {
              throw ValidationError("Add --no-vision to select text generation with --kv-bits.")
          }
-@@ -1828,7 +1848,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1831,7 +1851,7 @@ struct MLXServer: AsyncParsableCommand {
              turboKVPrecision: self.turboKVBits ?? .three,
              kvBits: self.kvBits,
              stateFormat: stateFormat,
@@ -81,7 +81,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
              mtp: self.mtp,
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
-@@ -2107,7 +2127,7 @@ struct ServerConfig: Sendable {
+@@ -2110,7 +2130,7 @@ struct ServerConfig: Sendable {
      var turboKVPrecision: TurboKVPrecision = .three
      var kvBits: Int? = nil
      var stateFormat: RecurrentStatePrecision = .fp32
@@ -90,7 +90,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
-@@ -2119,7 +2139,9 @@ struct ServerConfig: Sendable {
+@@ -2122,7 +2142,9 @@ struct ServerConfig: Sendable {
  
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
@@ -101,7 +101,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
  
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
-@@ -2725,8 +2747,8 @@ actor PromptCache {
+@@ -2705,8 +2727,8 @@ actor PromptCache {
              } else {
                  guard layer.offset >= last.position else { return }
                  let prefix = layer.state.map { $0[.ellipsis, ..<last.position, 0...] }
@@ -112,7 +112,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
                      guard packed.acceptsPrompt(prefix, metadata: metadata[i], length: last.position) else { return }
                  }
                  states.append(prefix)
-@@ -2751,13 +2773,13 @@ actor PromptCache {
+@@ -2733,13 +2755,13 @@ actor PromptCache {
          prefill: PrefillState, visionDelta: Int? = nil
      ) {
          if let scope, scope.generation != generation { return }
@@ -129,17 +129,17 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
          }) else { return }
  
          rememberReply(scope: scope, prompt: prompt, generated: generated)
-@@ -2775,7 +2797,8 @@ actor PromptCache {
+@@ -2757,7 +2779,8 @@ actor PromptCache {
          }
          guard durable, let disk else { return }
          let prefix = states.map { $0.map { $0[.ellipsis, ..<end, 0...] } }
--        let snapshot = CachedState(tokens: prompt + ids, states: prefix, metaStates: cache.map(\.metaState),
+-        var snapshot = CachedState(tokens: prompt + ids, states: prefix, metaStates: cache.map(\.metaState),
 +        let metadata = cache.map { ($0 as? StoredAttentionCache)?.metadata(length: end) ?? $0.metaState }
-+        let snapshot = CachedState(tokens: prompt + ids, states: prefix, metaStates: metadata,
-                                    digest: scope?.digest, visionDelta: visionDelta)
++        var snapshot = CachedState(tokens: prompt + ids, states: prefix, metaStates: metadata,
+                                    digest: scope?.digest)
+         snapshot.visionDelta = visionDelta
          disk.save(snapshot, cache: cache, replyStart: prompt.count)
-     }
-@@ -2958,7 +2981,11 @@ actor PromptCache {
+@@ -2941,7 +2964,11 @@ actor PromptCache {
              for layer in cache { layer.trim(excess) }
          }
          if matchLen > promptMatch, let reply = cached.reply {
@@ -152,7 +152,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
              prefill?.replayedReply = true
          }
          restoredCount = matchLen
-@@ -3118,7 +3145,7 @@ actor PromptCache {
+@@ -3101,7 +3128,7 @@ actor PromptCache {
      private func canRewindAttention(_ entry: CachedState, cache: [KVCache]) -> Bool {
          for (i, layer) in cache.enumerated() {
              if layer.recurrentPromptState || type(of: layer) == KVCacheSimple.self
@@ -161,7 +161,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
              guard layer is RotatingKVCache, entry.metaStates[i].count > 3,
                    let maxSize = Int(entry.metaStates[i][1]), let offset = Int(entry.metaStates[i][3]),
                    offset < maxSize
-@@ -3146,7 +3173,7 @@ func hybridCacheBoundary(promptTokens: [Int], imStartId: Int?, cache: [KVCache])
+@@ -3129,7 +3156,7 @@ func hybridCacheBoundary(promptTokens: [Int], imStartId: Int?, cache: [KVCache])
            cache.contains(where: { $0.recurrentPromptState }),
            cache.allSatisfy({
                $0.recurrentPromptState || type(of: $0) == KVCacheSimple.self
@@ -170,7 +170,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
            }),
            let boundary = promptTokens.lastIndex(of: imStartId), boundary > 0
      else { return nil }
-@@ -3505,6 +3532,7 @@ func handleChatCompletion(
+@@ -3488,6 +3515,7 @@ func handleChatCompletion(
          let decoded = try JSONDecoder().decode(ChatCompletionRequest.self, from: bodyData)
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
@@ -178,7 +178,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
          if let maximum = chatReq.maxCompletionTokens, maximum < 1 {
              throw ChatConstraint.invalid(.maxCompletionTokens, "Use a positive max_completion_tokens value.")
          }
-@@ -3538,9 +3566,9 @@ func handleChatCompletion(
+@@ -3521,9 +3549,9 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -190,7 +190,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3595,6 +3623,7 @@ func handleChatCompletion(
+@@ -3578,6 +3606,7 @@ func handleChatCompletion(
          prefillStepSize: config.prefillSize
      )
      generateParams.recurrentState = config.stateFormat
@@ -198,7 +198,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
      generateParams.suppressedTokenIDs = suppressed
      generateParams.useServerSampling = true
      generateParams.normalizeGreedy = chatReq.normalizeGreedy == true
-@@ -3702,7 +3731,8 @@ func handleChatCompletion(
+@@ -3685,7 +3714,8 @@ func handleChatCompletion(
      case .allow(let count): tokenLimit = count
      }
      generateParams.maxTokens = tokenLimit
@@ -208,7 +208,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -4146,7 +4176,7 @@ private func cachedGeneration(
+@@ -4129,7 +4159,7 @@ private func cachedGeneration(
                      enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
              } else if config.mtp {
                  throw ValidationError("The selected model does not provide a compatible MTP head.")
@@ -217,7 +217,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
                  let reply = try ReplyGeneration(
                      input: input, cache: cache, parameters: params, context: context,
                      components: genComponents, handler: replyHandler)
-@@ -5889,6 +5919,7 @@ func handleTextCompletion(
+@@ -5872,6 +5902,7 @@ func handleTextCompletion(
          compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
              .applyingKVDefault(config)
          try compReq.validateSampling()
@@ -225,7 +225,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
          preparation = try await config.sparse?.reservePreparation()
          try await compReq.validateNormalizedGreedy(config: config, container: container)
          suppressed = try await compReq.suppression(in: container)
-@@ -5918,6 +5949,7 @@ func handleTextCompletion(
+@@ -5901,6 +5932,7 @@ func handleTextCompletion(
          prefillStepSize: config.prefillSize
      )
      generateParams.recurrentState = config.stateFormat
@@ -233,7 +233,7 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
      generateParams.suppressedTokenIDs = suppressed
      generateParams.useServerSampling = true
      generateParams.normalizeGreedy = compReq.normalizeGreedy == true
-@@ -6751,7 +6783,8 @@ private func generationLimit(
+@@ -6734,7 +6766,8 @@ private func generationLimit(
      {
          return .reject(rejection)
      }
@@ -243,148 +243,24 @@ index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e
            let capacity = config.ctxSize else {
          return .allow(requested)
      }
-diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
---- a/Sources/SwiftLM/PromptCacheDisk.swift
-+++ b/Sources/SwiftLM/PromptCacheDisk.swift
-@@ -91,11 +91,17 @@
-
-         var requiresFeatures: Bool { saltDigest?.hasPrefix("dflash2:") == true }
-
--        private func validNVFP4(_ index: Int) -> Bool {
--            guard metadata.indices.contains(index), metadata[index].count == 3,
--                  metadata[index][0] == String(tokens.count), classes.indices.contains(index + 1),
--                  classes[index + 1] == "simple" else { return false }
--            return classes[index] == Qwen4NVFP4Cache.promptPrefix + metadata[index].dropFirst().joined(separator: ":")
-+        private func validStoredAttention(_ index: Int) -> Bool {
-+            guard metadata.indices.contains(index), metadata[index].count == 3,
-+                  metadata[index][0] == String(tokens.count) else { return false }
-+            let geometry = metadata[index].dropFirst().joined(separator: ":")
-+            guard let format = AttentionCacheFormat.allCases.first(where: {
-+                classes[index] == $0.promptPrefix + geometry
-+            }) else { return false }
-+            if requiresFeatures || format == .nvfp4 {
-+                return classes.indices.contains(index + 1) && classes[index + 1] == "simple"
-+            }
-+            return true
-         }
-
-         func validFeatureShape(_ shape: [Int]) -> Bool {
-@@ -105,7 +111,7 @@
-             else { return false }
-             return classes.indices.allSatisfy { index in
-                 if classes[index] == "simple" { return metadata[index] == [""] }
--                if validNVFP4(index) { return true }
-+                if validStoredAttention(index) { return true }
-                 guard let kind = Recurrent(rawValue: classes[index]), kind != .mamba else { return false }
-                 return kind.accepts(metadata: metadata[index])
-             }
-@@ -134,7 +140,7 @@
-             guard let start = replyStart else { return true }
-             guard start > 0, start < tokens.count, tokens.count.isMultiple(of: ReplyCheckpoint.pageSize),
-                   classes.indices.allSatisfy({ classes[$0] == "simple" || Recurrent(rawValue: classes[$0]) != nil
--                      || validNVFP4($0) })
-+                      || validStoredAttention($0) })
-             else { return false }
-             if classes.contains(where: { Recurrent(rawValue: $0) != nil }) {
-                 return checkpoints.last == start && (lostPositions?.last ?? 0) < start
-@@ -209,7 +215,7 @@
-         var dflash: (weights: URL, blockSize: Int)?
-         var recurrentSnapshot: RecurrentSnapshot = .exact
-         var stateFormat: RecurrentStatePrecision = .fp32
--        var nvfp4KV = false
-+        var attentionFormat: AttentionCacheFormat?
-     }
-
-     init(model: URL, contextSize: Int?, budget: Int64, execution: Execution = .init(),
-@@ -276,7 +282,7 @@
-             let weights = ["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased())
-             try appendRevision(file, hashContents: !weights)
-         }
--        if execution.nvfp4KV { identity.append(Qwen4NVFP4Cache.promptPrefix) }
-+        if let format = execution.attentionFormat { identity.append(format.promptPrefix) }
-         if execution.stateFormat == .bf16 { identity += ["recurrent-state", "bf16-v1"] }
-         if let codec = execution.recurrentSnapshot.codec {
-             identity += ["recurrent", codec]
-@@ -616,7 +622,7 @@
-                 switch compressed {
-                 case .turbo: count = arrays["\(index).4"] == nil ? 4 : 5
-                 case .affine: count = 6
--                case .nvfp4: count = 4
-+                case .stored(let packed): count = packed.arrayCount
-                 }
-                 let packed = try tensors("\(index)", count: count)
-                 guard compressed.accepts(packed, metadata: metadata, length: record.tokens.count) else {
-@@ -660,8 +666,8 @@
-         var metadata = record.metadata
-         if let start = record.replyStart {
-             for (index, layer) in cache.enumerated() {
--                if let packed = layer as? Qwen4NVFP4Cache {
--                    metadata[index] = packed.promptMetadata(length: start)
-+                if let packed = layer as? StoredAttentionCache {
-+                    metadata[index] = packed.metadata(length: start)
-                 }
-             }
-         }
-diff --git a/Sources/SwiftLM/PromptCacheBlocks.swift b/Sources/SwiftLM/PromptCacheBlocks.swift
---- a/Sources/SwiftLM/PromptCacheBlocks.swift
-+++ b/Sources/SwiftLM/PromptCacheBlocks.swift
-@@ -108,7 +108,7 @@
- enum CompressedPromptLayer {
-     case turbo(TurboQuantKVCache, TurboKVPrecision)
-     case affine(QuantizedKVCache)
--    case nvfp4(Qwen4NVFP4Cache)
-+    case stored(StoredAttentionCache)
-
-     init?(_ layer: KVCache) {
-         if type(of: layer) == TurboQuantKVCache.self, let turbo = layer as? TurboQuantKVCache,
-@@ -117,8 +117,8 @@
-         } else if type(of: layer) == QuantizedKVCache.self, let affine = layer as? QuantizedKVCache,
-                   [4, 8].contains(affine.bits), affine.mode == .affine, [32, 64, 128].contains(affine.groupSize) {
-             self = .affine(affine)
--        } else if let packed = layer as? Qwen4NVFP4Cache {
--            self = .nvfp4(packed)
-+        } else if let packed = layer as? StoredAttentionCache {
-+            self = .stored(packed)
-         } else {
-             return nil
-         }
-@@ -128,6 +128,6 @@
-         switch self {
-         case .turbo(let layer, let precision): return precision.identifier + ":" + layer.metaState[4]
-         case .affine(let layer): return "affine\(layer.bits):v1:\(layer.groupSize)"
--        case .nvfp4(let layer): return Qwen4NVFP4Cache.promptPrefix + "\(layer.kvHeads):\(layer.headDim)"
-+        case .stored(let layer): return layer.format.promptPrefix + "\(layer.kvHeads):\(layer.headDim)"
-         }
-     }
-@@ -147,7 +147,7 @@
-                       state[index + 1].shape == shape, state[index + 1].dtype == .float32 else { return false }
-             }
-             return state.count == 4 || (state[4].shape == [Int(width)] && state[4].dtype == .float32)
--        case .nvfp4(let layer):
-+        case .stored(let layer):
-             return layer.acceptsPrompt(state, metadata: metadata, length: length)
-         case .affine(let layer):
-             var expected = layer.metaState
-@@ -207,7 +207,7 @@
-         for (i, layer) in cache.enumerated() {
-             guard classes[i] == ObjectIdentifier(type(of: layer)) else { return false }
-             if layer.recurrentPromptState, (layer as? ArraysCache)?.recurrentState != stateFormat { return false }
--            if layer is TurboQuantKVCache || layer is QuantizedKVCache || layer is Qwen4NVFP4Cache {
-+            if layer is TurboQuantKVCache || layer is QuantizedKVCache || layer is StoredAttentionCache {
-                 guard let format = CompressedPromptLayer(layer),
-                       format.accepts(states[i], metadata: metaStates[i], length: tokens.count) else { return false }
-             }
 diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4PromptState.swift
+index d041fb2e095aef76ed61b0ec3146abcc894a6160..f2fa5dc7c04f427f8382ec764159b89a20e3b38f 100644
 --- a/Sources/SwiftLM/Qwen4PromptState.swift
 +++ b/Sources/SwiftLM/Qwen4PromptState.swift
-@@ -11,26 +11,46 @@
+@@ -11,23 +11,25 @@ import MLX
  import MLXLLM
  import MLXLMCommon
 
 -func configureNVFP4Cache(model: any LanguageModel) throws {
 -    guard let target = model as? Qwen4MoEModel else {
 -        throw ValidationError("--nvfp4-kv requires a Qwen4 MoE text model.")
--    }
++func configureAttentionCache(
++    _ format: AttentionCacheFormat, model: any LanguageModel, dflash: Bool = false
++) throws {
++    if let target = model as? Qwen4MoEModel {
++        try target.enableAttentionCache(format)
++        return
+     }
 -    try target.enableNVFP4Cache()
 -}
 -
@@ -393,21 +269,13 @@ diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4Promp
 -
 -    func promptMetadata(length: Int) -> [String] {
 -        [String(length), String(kvHeads), String(headDim)]
--    }
++    guard format != .nvfp4, !dflash else {
++        throw ValidationError("NVFP4 and DFlash2 require a Qwen4 MoE text model.")
+     }
 -
 -    func acceptsPrompt(_ arrays: [MLXArray], metadata: [String], length: Int) -> Bool {
 -        guard let first = arrays.first, first.ndim == 4, first.dim(0) == 1 else { return false }
 -        return accepts(arrays, metadata: metadata, length: length)
-+func configureAttentionCache(
-+    _ format: AttentionCacheFormat, model: any LanguageModel, dflash: Bool = false
-+) throws {
-+    if let target = model as? Qwen4MoEModel {
-+        try target.enableAttentionCache(format)
-+        return
-+    }
-+    guard format != .nvfp4, !dflash else {
-+        throw ValidationError("NVFP4 and DFlash2 require a Qwen4 MoE text model.")
-+    }
 +    guard model is Qwen2Model || model is Qwen3Model || model is Qwen35Model || model is Qwen35TextModel else {
 +        throw ValidationError("Select a compatible Qwen2, Qwen3, Qwen3.5 or Qwen4 MoE text model.")
 +    }
@@ -420,28 +288,7 @@ diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4Promp
      }
  }
 
-+extension AttentionCacheFormat {
-+    var promptPrefix: String {
-+        switch self {
-+        case .bf16: "bf16:v1:"
-+        case .int8: "int8-symmetric:v1:"
-+        case .nvfp4: "qwen4-nvfp4:v1:"
-+        }
-+    }
-+}
-+
-+extension StoredAttentionCache {
-+
-+    func acceptsPrompt(_ arrays: [MLXArray], metadata: [String], length: Int) -> Bool {
-+        guard let first = arrays.first, first.ndim == 4, first.dim(0) == 1 else { return false }
-+        return accepts(arrays, metadata: metadata, length: length)
-+    }
-+}
-+
- extension KVCache {
-     var recurrentPromptState: Bool { self is MambaCache || self is Qwen4RecurrentCache }
- }
-@@ -52,7 +72,7 @@
+@@ -48,7 +50,7 @@ struct Qwen4PromptState {
                  layers.append(state)
                  recurrent.append(state)
              } else if let pair = layer as? CacheList, pair.metaState.first == "2",
@@ -451,9 +298,10 @@ diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4Promp
                  layers += [pair[0], pair[1]]
                  indexed.append(pair)
 diff --git a/Sources/SwiftLM/ReplyCheckpoint.swift b/Sources/SwiftLM/ReplyCheckpoint.swift
+index d0fd42be244c14e741f1b920b9db99a7a9f14e28..8af278b7bb404582f3eb2eb1433da9cd379418e5 100644
 --- a/Sources/SwiftLM/ReplyCheckpoint.swift
 +++ b/Sources/SwiftLM/ReplyCheckpoint.swift
-@@ -20,8 +20,7 @@
+@@ -19,8 +19,7 @@ struct ReplySnapshot: @unchecked Sendable {
          guard let offset = cache.first?.offset, offset >= prompt.count,
                cache.allSatisfy({ layer in
                    let values = layer.state
@@ -463,31 +311,7 @@ diff --git a/Sources/SwiftLM/ReplyCheckpoint.swift b/Sources/SwiftLM/ReplyCheckp
                }) else { return }
          await store.save(tokens: prompt, cache: cache, scope: scope)
          await store.saveReply(prompt: prompt, generated: generated, cache: cache, scope: scope, prefill: prefill)
-@@ -69,18 +68,17 @@
-         guard cache.count == layers.count, count > 0, count <= tokens.count else { return false }
-         // Check every packed tail before changing the recurrent state or the indexer.
-         for (layer, extra) in zip(cache, layers) {
--            guard let packed = layer as? Qwen4NVFP4Cache else { continue }
--            guard count == tokens.count, packed.offset == promptCount,
--                  count <= Int(Int32.max) - promptCount,
--                  packed.acceptsPrompt(extra, metadata: packed.promptMetadata(length: count), length: count)
-+            guard let packed = layer as? StoredAttentionCache else { continue }
-+            guard packed.offset == promptCount, count <= Int(Int32.max) - promptCount,
-+                  packed.acceptsPrompt(extra, metadata: packed.metadata(length: tokens.count), length: tokens.count)
-             else { return false }
-         }
-         for (layer, extra) in zip(cache, layers) {
-             if layer.recurrentPromptState {
-                 var target = layer
-                 target.state = extra.map(detachedArray)
--            } else if let packed = layer as? Qwen4NVFP4Cache {
--                packed.appendPacked(extra)
-+            } else if let packed = layer as? StoredAttentionCache {
-+                packed.appendPacked(count == tokens.count ? extra : extra.map { $0[.ellipsis, ..<count, 0...] })
-             } else {
-                 _ = layer.update(keys: extra[0][.ellipsis, ..<count, 0...],
-                                  values: extra[1][.ellipsis, ..<count, 0...])
-@@ -99,7 +97,7 @@
+@@ -36,7 +35,7 @@ final class RecurrentReply: @unchecked Sendable {
 
      init?(layers: [KVCache], promptCount: Int, last: RecurrentCheckpoint? = nil) {
          guard layers.contains(where: { $0.recurrentPromptState }),
@@ -496,13 +320,11 @@ diff --git a/Sources/SwiftLM/ReplyCheckpoint.swift b/Sources/SwiftLM/ReplyCheckp
          else { return nil }
          self.layers = layers
          self.promptCount = promptCount
-@@ -148,9 +146,16 @@
+@@ -59,9 +58,16 @@ extension PromptCache {
          return end > promptCount ? end : nil
      }
 
 -    nonisolated static func supportsReply(_ cache: [KVCache], allowNVFP4: Bool = false) -> Bool {
--        !cache.isEmpty && cache.allSatisfy {
--            (allowNVFP4 && $0 is Qwen4NVFP4Cache)
 +    nonisolated static func validReply(layer: KVCache, state: [MLXArray], length: Int) -> Bool {
 +        if let stored = layer as? StoredAttentionCache {
 +            return stored.acceptsPrompt(state, metadata: layer.metaState, length: length)
@@ -511,7 +333,8 @@ diff --git a/Sources/SwiftLM/ReplyCheckpoint.swift b/Sources/SwiftLM/ReplyCheckp
 +    }
 +
 +    nonisolated static func supportsReply(_ cache: [KVCache], allowStored: Bool = false) -> Bool {
-+        !cache.isEmpty && cache.allSatisfy {
+         !cache.isEmpty && cache.allSatisfy {
+-            (allowNVFP4 && $0 is Qwen4NVFP4Cache)
 +            (allowStored && $0 is StoredAttentionCache)
                  || (type(of: $0) == KVCacheSimple.self && ($0 as? KVCacheSimple)?.turboQuantEnabled == false)
          }

@@ -189,7 +189,7 @@ index ca895b8..6de8b21 100644
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e4b27358b 100644
+index 801349623bf4c3b685b8eef4b2582fd0c454c721..e862f71bb4c24015b036c3a4d8e8bbee8582cec7 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -825,8 +825,27 @@ struct MLXServer: AsyncParsableCommand {
@@ -250,7 +250,7 @@ index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e
          }
  
          // ── Load draft model for speculative decoding ──
-@@ -1810,6 +1837,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1813,6 +1840,14 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -265,7 +265,7 @@ index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e
          if architecture.modelType == "flint" {
              guard !vision, !audio, !streamExperts, !preemption, !mtp, !dflash, draftModel == nil,
                    coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil else {
-@@ -1912,9 +1947,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1915,9 +1950,10 @@ struct MLXServer: AsyncParsableCommand {
      func ggufCheckpoint(at url: URL) throws -> (info: GGUFModelInfo, configuration: ModelConfiguration) {
          try validateExpertOptions()
          guard !audio else { throw ValidationError("GGUF loading does not support audio.") }
@@ -278,7 +278,7 @@ index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e
          }
          let includeVision = !streamExperts && !noVision && !textDraft && (!mtp || vision)
          let info = try GGUFModelInfo.inspect(
-@@ -1932,6 +1968,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1935,6 +1971,9 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("GGUF --mtp uses its embedded prediction layer. Remove the separate draft or assistant model.")
              }
          }
@@ -288,7 +288,7 @@ index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e
          if vision, info.projectorURL == nil {
              throw ValidationError("Place a matching mmproj GGUF beside the selected language checkpoint.")
          }
-@@ -3951,8 +3990,8 @@ func handleChatCompletion(
+@@ -3934,8 +3973,8 @@ func handleChatCompletion(
              chatMessages = [try chatReq.ocrMessage()]
          } else if config.glm4v {
              chatMessages = try chatReq.glm4vMessages()
@@ -299,7 +299,7 @@ index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e
          } else {
              chatMessages = chatReq.messages.map { $0.toChatMessage() }
          }
-@@ -4003,7 +4042,8 @@ func handleChatCompletion(
+@@ -3986,7 +4025,8 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              try await container.prepare(input: userInput)
          }
@@ -309,7 +309,7 @@ index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e
          slot.release()
          return invalidRequestResponse(ChatConstraint.invalid(.messages, error.localizedDescription))
      } catch let error as DecodingError {
-@@ -4171,8 +4211,15 @@ func handleChatCompletion(
+@@ -4154,8 +4194,15 @@ func handleChatCompletion(
                  slot.setReplyFinalizer { await reply.cancelAndWait() }
              }
          } else {
@@ -326,7 +326,7 @@ index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e
                  maxNewTokens: tokenLimit, blockTokens: dflashBlockSize,
                  stopTokenIDs: stops, suppressTokenIDs: Array(suppressed),
                  parameters: params, beforeStep: slot.permit?.beforeNextToken(),
-@@ -7804,14 +7851,14 @@ struct ChatCompletionRequest: Decodable {
+@@ -7787,14 +7834,14 @@ struct ChatCompletionRequest: Decodable {
          return rendered
      }
  

@@ -18,10 +18,10 @@ index 762a78111fab10e164e1a245621ba2c6b7a297b8..07441d8b0a5f5fa0db0bf24a2600863e
      }
  }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 47f2863f8e2af748c6554bc347a06959c14a1c7a..1b83ffed0dbbfc9b269b1c88581ab8b739e2c7f9 100644
+index d2d60de0ee89ef1ed0fa4ab74459942dac2ac359..b45f66c3d2e8541fa0e532400c80a9690159bf77 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -5045,15 +5045,12 @@ func handleChatStreaming(
+@@ -5026,15 +5026,12 @@ func handleChatStreaming(
                                          id: streamId, created: streamCreated))
                  }
              }

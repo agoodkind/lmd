@@ -248,10 +248,10 @@ index 0000000000000000000000000000000000000000..b2b8593ce822497e509e16d626079629
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 02733fc468d0b0308bcbda94f1824830decf4696..a9ec026b2458831e30fd2d77cc3b9c0e521abb92 100644
+index 903701276563acec0e131633397bb6afed3e7a6f..a891269eee2ef0154822ab32036b8e9badaf32cd 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1847,8 +1847,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1850,8 +1850,7 @@ struct MLXServer: AsyncParsableCommand {
              coreMLPrefill = nil
          }
          let batcher: ContinuousBatcher?
@@ -261,7 +261,7 @@ index 02733fc468d0b0308bcbda94f1824830decf4696..a9ec026b2458831e30fd2d77cc3b9c0e
              batcher = ContinuousBatcher(
                  container: container, promptCache: promptCache, prefillSize: config.prefillSize)
          } else {
-@@ -2220,6 +2219,21 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2223,6 +2222,21 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
  
@@ -283,7 +283,7 @@ index 02733fc468d0b0308bcbda94f1824830decf4696..a9ec026b2458831e30fd2d77cc3b9c0e
      func validateExpertOptions() throws {
          guard streamExperts else { return }
          guard parallel == 1, !preemption, !ssdPrefetch,
-@@ -3945,6 +3959,13 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -3928,6 +3942,13 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
  // ── Chat Completions Handler ─────────────────────────────────────────────────
  
  extension GenerateParameters {
@@ -297,7 +297,7 @@ index 02733fc468d0b0308bcbda94f1824830decf4696..a9ec026b2458831e30fd2d77cc3b9c0e
      var usesHistoryPenalty: Bool {
          let repetition = repetitionPenalty ?? 1
          return (repetition != 0 && repetition != 1) || (frequencyPenalty ?? 0) != 0
-@@ -4489,7 +4510,8 @@ func handleChatCompletion(
+@@ -4472,7 +4493,8 @@ func handleChatCompletion(
              tokens: promptTokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
          return (stream, nil)
      }
@@ -307,7 +307,7 @@ index 02733fc468d0b0308bcbda94f1824830decf4696..a9ec026b2458831e30fd2d77cc3b9c0e
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil,
         let stream = try await batcher.generate(
-@@ -6727,7 +6749,7 @@ func handleTextCompletion(
+@@ -6710,7 +6732,7 @@ func handleTextCompletion(
                      tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
                  return (stream, nil)
              }

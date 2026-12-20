@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index e459c3468a88d08a2cfd7e3cd596e1b4a7154e3d..142973d0b2a0cbeff785a286c6df8a195ccd4d77 100644
+index eb493636d130b4085d011c2ef6bd495ac16b1588..ac268d56d9b2c4d57154e271b8bd6a883bbbee1f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2279,13 +2279,13 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2282,13 +2282,13 @@ struct MLXServer: AsyncParsableCommand {
          switch architecture.modelType {
          case "qwen4_moe", "qwen4_moe_text":
              return

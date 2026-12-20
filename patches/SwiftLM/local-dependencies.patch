@@ -1,5 +1,5 @@
 diff --git a/Package.swift b/Package.swift
-index 7e211c369dc9f8271c41ea6b63e057b2a0831847..1b3a271af6c1bc354bd30c9801185af5b635d7fc 100644
+index 7a6a580d6120f4790e6c83c27d08385c71281f4e..5b62d5c8b8c5f4676ce2d3c9d6e2ed9025e842e3 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -13,9 +13,21 @@ let package = Package(
@@ -26,7 +26,7 @@ index 7e211c369dc9f8271c41ea6b63e057b2a0831847..1b3a271af6c1bc354bd30c9801185af5
          .package(path: "./mlx-swift-lm"),
          // HuggingFace tokenizers + model download
          .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.2.0")),
-@@ -55,6 +67,7 @@ let package = Package(
+@@ -56,6 +68,7 @@ let package = Package(
                  "MLXInferenceCore",
                  "DFlash",
                  .product(name: "MLX", package: "mlx-swift"),

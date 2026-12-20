@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 0d00ad5cb6cd5744ba4ce47f5f1e4c2c0729f45f..bea89a7c67186a7298cfe078ded1ba38b8c606a8 100644
+index 75a841f9c0025e48a80aa100ab4a64a233287a2a..ec0cd4a953ba56c76e7e9d4778ff0eb848069cd6 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1880,6 +1880,11 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1883,6 +1883,11 @@ struct MLXServer: AsyncParsableCommand {
              qwen3OmniContextLimit: architecture.qwen3OmniContextLimit)
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
@@ -14,7 +14,7 @@ index 0d00ad5cb6cd5744ba4ce47f5f1e4c2c0729f45f..bea89a7c67186a7298cfe078ded1ba38
          let config = startupConfig
  
          let parallelSlots = self.parallel
-@@ -2788,6 +2793,7 @@ struct ServerConfig: Sendable {
+@@ -2791,6 +2796,7 @@ struct ServerConfig: Sendable {
      let mtpAssistantModel: String?
      var mtpDrafter: MTPDrafterContainer? = nil
      var nativeMTPSnapshots = false
@@ -22,7 +22,7 @@ index 0d00ad5cb6cd5744ba4ce47f5f1e4c2c0729f45f..bea89a7c67186a7298cfe078ded1ba38
      var streamExperts: Bool = false
      var experts: Qwen4ExpertStreaming? = nil
      var indexedAttention = false
-@@ -4802,6 +4808,12 @@ func handleChatCompletion(
+@@ -4787,6 +4793,12 @@ func handleChatCompletion(
          return (genStream, nil)
      }
  
@@ -35,7 +35,7 @@ index 0d00ad5cb6cd5744ba4ce47f5f1e4c2c0729f45f..bea89a7c67186a7298cfe078ded1ba38
      if config.activeDisk == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
-@@ -7062,6 +7074,10 @@ func handleTextCompletion(
+@@ -7047,6 +7059,10 @@ func handleTextCompletion(
      let startGeneration: () async throws -> PreparedGeneration = {
          defer { preparation?.release() }
          if config.activeDisk == nil, !params.usesHistoryPenalty, params.kvBits == nil, !emitPrefillProgress {
@@ -47,9 +47,10 @@ index 0d00ad5cb6cd5744ba4ce47f5f1e4c2c0729f45f..bea89a7c67186a7298cfe078ded1ba38
                 let stream = try await speculativeBatcher.generate(
                      tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit,
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
+index dc4cbe368c9764fc150c2dbbf9d1476add12b06b..ef13bde4352c95bf3aaa44c75b5efde989045063 100644
 --- a/Sources/SwiftLM/NativeMTPPrompt.swift
 +++ b/Sources/SwiftLM/NativeMTPPrompt.swift
-@@ -178,3 +178,174 @@
+@@ -164,3 +164,174 @@ extension MLXServer {
          execution.nativeMTP = config.numMtpTokens
      }
  }

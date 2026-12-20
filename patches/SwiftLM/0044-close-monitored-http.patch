@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 6bd0a4187c6b52a6e20a0dbd57d2d640130c9833..80bee1316821aac6560f93ef6c5641feac945ae4 100644
+index 6429d4c2d6aa2ea057060155abb7f7790b2d343f..aef77a07679a7f4cdba554f49416515752e68ce6 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3335,11 +3335,15 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
+@@ -3318,11 +3318,15 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
  private func monitorClient(
      _ request: Request, operation: (Request) async throws -> Response
  ) async throws -> Response {

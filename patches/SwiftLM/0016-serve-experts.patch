@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad63918073 100644
+index 4c630aad6edc265c48525cc783b70810da9e7b3a..75f8da4dc9695645917b93cdcc8c92b5d1cc79e4 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -849,12 +849,7 @@ struct MLXServer: AsyncParsableCommand {
@@ -359,7 +359,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
  }
-@@ -3439,6 +3317,10 @@ func handleChatCompletion(
+@@ -3420,6 +3298,10 @@ func handleChatCompletion(
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
@@ -370,7 +370,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
      if coreMLPrefill != nil, chatReq.kvBits != nil || guided != nil {
          let reason = ValidationError("Core ML prefill requires unquantized KV and ordinary text generation.")
          return Response(status: .badRequest, headers: jsonHeaders(),
-@@ -3532,7 +3414,8 @@ func handleChatCompletion(
+@@ -3513,7 +3395,8 @@ func handleChatCompletion(
  
      // ── Acquire slot (concurrency limiter) ──
      let slot = try await GenerationSlot.acquire(
@@ -380,7 +380,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
      await stats.requestStarted()
  
      let genStart = Date()
-@@ -3784,6 +3667,7 @@ private func cachedGeneration(
+@@ -3765,6 +3648,7 @@ private func cachedGeneration(
      enableThinking: Bool = false, thinkingPreOpened: Bool = false
  ) async throws -> PreparedGeneration {
      try await container.perform { context -> PreparedGeneration in
@@ -388,7 +388,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
          let context = context.withInlineReasoning
          let replyHandler = makeChatTokenLoopHandler(
              tokenizer: context.tokenizer, configuration: context.configuration,
-@@ -3928,6 +3812,7 @@ private func cachedGeneration(
+@@ -3909,6 +3793,7 @@ private func cachedGeneration(
                      }
                      from = stop
                  }
@@ -396,7 +396,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
                  await promptCache.save(
                      tokens: Array(promptTokens[..<boundary]), cache: snapshotLayers, allowRecurrent: true,
                      checkpoints: checkpoints, resumedFrom: start, scope: cacheScope)
-@@ -3940,6 +3825,7 @@ private func cachedGeneration(
+@@ -3921,6 +3806,7 @@ private func cachedGeneration(
                  let prefill = slot.prefill
                  slot.setReplyFinalizer {
                      let tokens = await reply.finish()
@@ -404,7 +404,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
                      await promptCache.saveRecurrentReply(
                          prompt: promptTokens, boundary: boundary, generated: tokens,
                          snapshot: snapshot, scope: cacheScope, prefill: prefill)
-@@ -3963,6 +3849,7 @@ private func cachedGeneration(
+@@ -3944,6 +3830,7 @@ private func cachedGeneration(
                  _ = try TokenIterator(
                      input: LMInput(text: sliceText(lmInput.text, from: start, to: boundary)),
                      model: context.model, cache: cache, parameters: params)
@@ -412,7 +412,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
                  await promptCache.save(tokens: Array(promptTokens[..<boundary]), cache: cache, scope: cacheScope)
                  start = boundary
              }
-@@ -4017,6 +3904,7 @@ private func cachedGeneration(
+@@ -3998,6 +3885,7 @@ private func cachedGeneration(
                  let snapshot = ReplySnapshot(cache: cache)
                  slot.setReplyFinalizer {
                      let tokens = await reply.finish()
@@ -420,7 +420,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
                      await snapshot.save(prompt: promptTokens, generated: tokens, to: promptCache,
                                          scope: cacheScope, prefill: prefill)
                  }
-@@ -4031,6 +3919,7 @@ private func cachedGeneration(
+@@ -4012,6 +3900,7 @@ private func cachedGeneration(
          }
  
          let onPrefillDone: (() async -> Void)? = {
@@ -428,7 +428,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
              guard hybridBoundary == nil, rotatingBoundary == nil, !skipPromptCache,
                    !hasRotatingLayer, draftModelRef == nil, params.kvBits == nil else { return }
              await promptCache.save(tokens: promptTokens, cache: promptLayers, scope: cacheScope)
-@@ -5247,6 +5136,7 @@ func handleChatStreaming(
+@@ -5228,6 +5117,7 @@ func handleChatStreaming(
          }
  
          generationLoop: for await generation in stream {
@@ -436,7 +436,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
              if firstToken { prefillState.finish() }
              if stopped { break }
              switch generation {
-@@ -5542,6 +5432,7 @@ func handleChatNonStreaming(
+@@ -5523,6 +5413,7 @@ func handleChatNonStreaming(
      var firstToken = true
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
@@ -444,7 +444,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
          switch generation {
          case .chunk(let text, _, let tokenLogprob):
              let counts = slot.textCounts.next()
-@@ -5793,7 +5684,8 @@ func handleTextCompletion(
+@@ -5774,7 +5665,8 @@ func handleTextCompletion(
      generateParams.seed = seed
      if let seed { MLXRandom.seed(seed) }
      let slot = try await GenerationSlot.acquire(
@@ -454,7 +454,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
      generateParams.textProgress = slot.textCounts.observer()
      await stats.requestStarted()
  
-@@ -5923,6 +5815,7 @@ private func handleTextStreaming(
+@@ -5904,6 +5796,7 @@ private func handleTextStreaming(
              return
          }
          generationLoop: for await generation in stream {
@@ -462,7 +462,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
              if firstToken { prefillState.finish() }
              switch generation {
              case .chunk(let text, _, _):
-@@ -6052,6 +5945,7 @@ func handleTextNonStreaming(
+@@ -6033,6 +5926,7 @@ func handleTextNonStreaming(
      var completionInfo: GenerateCompletionInfo?
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
@@ -470,7 +470,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
          switch generation {
          case .chunk(let text, _, _):
              fullText += text
-@@ -6136,6 +6030,7 @@ typealias AsyncSemaphore = BatchAdmission
+@@ -6117,6 +6011,7 @@ typealias AsyncSemaphore = BatchAdmission
  /// `swiftlm_requests_active` gauge on `/metrics`.
  final class GenerationSlot: @unchecked Sendable {
      private let semaphore: AsyncSemaphore
@@ -478,7 +478,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
      let permit: BatchPermit?
      private let stats: ServerStats?
      private let lock = NSLock()
-@@ -6155,6 +6050,23 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -6136,6 +6031,23 @@ final class GenerationSlot: @unchecked Sendable {
          lock.withLock { replyFinalizer = finalize }
      }
  
@@ -502,7 +502,7 @@ index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad
      func finishReply() async {
          let finalize = lock.withLock {
              defer { replyFinalizer = nil }
-@@ -6164,15 +6076,21 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -6145,15 +6057,21 @@ final class GenerationSlot: @unchecked Sendable {
      }
  
      static func acquire(

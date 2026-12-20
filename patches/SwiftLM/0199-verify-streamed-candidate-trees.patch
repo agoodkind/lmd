@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index bbb8d92ae6aea0e60da17d6bfc6c0a674c208fc5..1112a15717ad251869b85114250a98e546e950c5 100644
+index feb820d0d3dd8a693b52f560cab5f55f45df345d..5eb4f7fd80799a26817735354287b8d9ae6b9f34 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1980,7 +1980,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1983,7 +1983,7 @@ struct MLXServer: AsyncParsableCommand {
             let dflashModel, dflashModel.modelType == "dflash2" {
              dflashBatcher = DFlashBatcher(
                  targetModel: target, draftModel: dflashModel, blockTokens: dflashBlockSizeConfig,

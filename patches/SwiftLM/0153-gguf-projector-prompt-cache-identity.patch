@@ -1,33 +1,8 @@
-diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
-index df6d14d..9ebe0cc 100644
---- a/Sources/SwiftLM/PromptCacheDisk.swift
-+++ b/Sources/SwiftLM/PromptCacheDisk.swift
-@@ -224,6 +224,7 @@ struct PromptCacheDisk: Sendable {
-
-     struct Execution: Sendable {
-         var vision = false
-+        var ggufProjectorURL: URL?
-         var streamExperts = false
-         var adapterDigest: String?
-         var coreMLPrefill: URL?
-@@ -273,6 +274,12 @@ struct PromptCacheDisk: Sendable {
-             } else {
-                 files = [path]
-             }
-+            if execution.vision {
-+                guard let projector = execution.ggufProjectorURL else {
-+                    throw StoreError.incompleteModel
-+                }
-+                files.append(projector)
-+            }
-         } else {
-             files = try manager.contentsOfDirectory(at: path, includingPropertiesForKeys: nil)
-                 .filter { ["json", "model", "tiktoken", "jinja", "txt", "safetensors", "bin", "npz"]
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 8ae7644089ba878765ca6f099af417de2b02580e..627efafd7be3cf246dcff30cf15266e9486625c0 100644
+index af2f777f0f5303b24841a0af57e523071688ceaa..f8889f83a821f580d207c7b39115ce567bee99b8 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1911,6 +1911,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1914,6 +1914,7 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
              let snapshotContext = config.nativeMTPSnapshots ? config.ctxSize : ctxSize

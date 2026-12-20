@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 164da8eca15783a99b499a78f95e52ea504b4842..9ffadfdbf38fb10c7d089879b7c133672205a3b6 100644
+index a65a5c4da0cbe3a492ba2ff6bbca1e0d457df732..bb42a94c55a940952f4e649fba0dcff426fe5455 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1922,15 +1922,15 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1925,15 +1925,15 @@ struct MLXServer: AsyncParsableCommand {
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
          if let standardDraftDirectory, parallelSlots == 1, !preemption, !turboKV, !streamExperts,
             !loadedAsVision, !isAudio, !mtp, kvBits == nil,
@@ -21,7 +21,7 @@ index 164da8eca15783a99b499a78f95e52ea504b4842..9ffadfdbf38fb10c7d089879b7c13367
          }
          if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
             cacheExecution.nativeMTP != nil
-@@ -4227,8 +4227,11 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -4212,8 +4212,11 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
  extension GenerateParameters {
      // Batch rows use a sampler without a history processor or an active cache store.
      var supportsContinuousBatching: Bool {

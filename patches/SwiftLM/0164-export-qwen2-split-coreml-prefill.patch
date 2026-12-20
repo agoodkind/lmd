@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 56dbd0b991e7e82a317acaae1ff9ca5e44120c27..15f32536f41ff01af26ff2773242722f1e5cbbc6 100644
+index 3666cac2c375fa46975d05d3b084c83c1097e2ce..70ae7168864b2c3b8890238909ff36b37946671e 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -791,7 +791,7 @@ struct MLXServer: AsyncParsableCommand {

@@ -190,7 +190,7 @@ index 0000000..d26adcd
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 3b6b820539b61817d67c2f4631e6a6a349d89abb..782d93fcea98435e117dd42b3854492b03379ea1 100644
+index 8bb1e11022d2cebafb04d985b7dea78db986f986..f972e2dc3abaadbd4c9b687130108e3be86eedda 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -1337,6 +1337,10 @@ struct MLXServer: AsyncParsableCommand {
@@ -225,7 +225,7 @@ index 3b6b820539b61817d67c2f4631e6a6a349d89abb..782d93fcea98435e117dd42b3854492b
                  throw ValidationError("Use the indexed text model without speculative decoding.")
              }
              draftModelRef = draft
-@@ -1855,14 +1864,18 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1858,14 +1867,18 @@ struct MLXServer: AsyncParsableCommand {
          type == "gemma4" || type == "gemma4_unified"
      }
  
@@ -245,7 +245,7 @@ index 3b6b820539b61817d67c2f4631e6a6a349d89abb..782d93fcea98435e117dd42b3854492b
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if let family = Self.indexedTextFamily(architecture.modelType) {
              guard !vision, !audio, !streamExperts, !mtp, !dflash, draftModel == nil,
-@@ -2113,6 +2126,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2116,6 +2129,7 @@ struct MLXServer: AsyncParsableCommand {
              isVision: loadedAsVision,
              deepseekOCR: deepseekOCRLimit != nil,
              indexedTextFamily: Self.indexedTextFamily(modelType),
@@ -253,7 +253,7 @@ index 3b6b820539b61817d67c2f4631e6a6a349d89abb..782d93fcea98435e117dd42b3854492b
              glm4v: glm4vLimit != nil,
              flint: flint,
              prefillSize: self.prefillSize,
-@@ -2396,6 +2410,7 @@ struct ServerConfig: Sendable {
+@@ -2399,6 +2413,7 @@ struct ServerConfig: Sendable {
      let isVision: Bool
      var deepseekOCR = false
      var indexedTextFamily: String? = nil
@@ -261,7 +261,7 @@ index 3b6b820539b61817d67c2f4631e6a6a349d89abb..782d93fcea98435e117dd42b3854492b
      var glm4v = false
      var flint = false
      var fullVisionContext: Bool { deepseekOCR || glm4v }
-@@ -3792,7 +3807,7 @@ extension ChatCompletionRequest {
+@@ -3775,7 +3790,7 @@ extension ChatCompletionRequest {
  
  func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextLength: Int? = nil) throws {
      guard let bits else { return }
@@ -270,7 +270,7 @@ index 3b6b820539b61817d67c2f4631e6a6a349d89abb..782d93fcea98435e117dd42b3854492b
          throw DecodingError.dataCorrupted(.init(
              codingPath: [ChatCompletionRequest.CodingKeys.kvBits],
              debugDescription: "The model manages its own indexed history. Omit kv_bits."))
-@@ -4088,8 +4103,16 @@ func handleChatCompletion(
+@@ -4071,8 +4086,16 @@ func handleChatCompletion(
      }
      let lmInput: LMInput
      do {

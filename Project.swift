@@ -164,6 +164,7 @@ let project = Project(
       dependencies: [
         .target(name: "AppLogger"),
         .target(name: "DFlash"),
+        .external(name: "LMDModels"),
         .external(name: "ArgumentParser"),
         .external(name: "Hummingbird"),
         .external(name: "MLX"),

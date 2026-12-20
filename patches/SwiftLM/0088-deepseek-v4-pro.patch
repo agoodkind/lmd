@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 10a9da3f4388d5eb91f7b77b225ba3f3a77f8ff4..48e9e45632aba4d9546af3b0801464243a0ba280 100644
+index 08ea49abf1ff4892ac5a43528f6dac20025e515a..a0a58badae84a32b9820012e1c30dd50de1b964f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1880,7 +1880,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1883,7 +1883,7 @@ struct MLXServer: AsyncParsableCommand {
      private static func indexedTextFamily(_ type: String?) -> String? {
          switch type {
          case "deepseek_v41", "deepseek_v41_text": "DeepSeek V4.1 Flash"

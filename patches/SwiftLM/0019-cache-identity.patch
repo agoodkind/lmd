@@ -1,102 +1,5 @@
-diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
-index 3b73357fab3c715d63b2604f6efab0fb08628591..35a02633e927d5146e6621820ccd81345f04c4d2 100644
---- a/Sources/SwiftLM/PromptCacheDisk.swift
-+++ b/Sources/SwiftLM/PromptCacheDisk.swift
-@@ -1,6 +1,7 @@
- // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
-
- import CryptoKit
-+import Darwin
- import Foundation
- import MLX
- import MLXLLM
-@@ -174,13 +175,20 @@ struct PromptCacheDisk: Sendable {
-         var id: String { String(url.lastPathComponent.prefix(64)) }
-     }
-
--    init(model: URL, contextSize: Int?, budget: Int64,
-+    struct Execution: Sendable {
-+        var vision = false
-+        var streamExperts = false
-+        var coreMLPrefill: URL?
-+        var dflash: (weights: URL, blockSize: Int)?
-+    }
-+
-+    init(model: URL, contextSize: Int?, budget: Int64, execution: Execution = .init(),
-          root: URL = URL.cachesDirectory.appendingPathComponent("io.goodkind.lmd/prompts")) throws {
-         let path = model.standardizedFileURL
-         let name = Self.digest(Data(path.path.utf8))
-         directory = root.appendingPathComponent(name)
-         self.budget = budget
--        fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize)
-+        fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
-         try FileManager.default.createDirectory(
-             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-         try trim()
-@@ -190,9 +198,10 @@ struct PromptCacheDisk: Sendable {
-         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-     }
-
--    private static func modelFingerprint(path: URL, contextSize: Int?) throws -> String {
-+    private static func modelFingerprint(path: URL, contextSize: Int?, execution: Execution) throws -> String {
-         let manager = FileManager.default
--        var identity = ["swiftlm-prompt-v1", path.path, contextSize.map(String.init) ?? "default"]
-+        var identity = ["swiftlm-prompt-v2", path.path, contextSize.map(String.init) ?? "default",
-+                        execution.vision ? "vision" : "text", execution.streamExperts ? "stream" : "resident"]
-         var files: [URL]
-         if path.pathExtension.lowercased() == "gguf" && !path.hasDirectoryPath {
-             let filename = path.deletingPathExtension().lastPathComponent
-@@ -216,19 +225,39 @@ struct PromptCacheDisk: Sendable {
-                   files.contains(where: { $0.lastPathComponent.hasPrefix("tokenizer.") })
-             else { throw StoreError.incompleteModel }
-         }
--        // Weights can be many GB. Use their filesystem identity and timestamps.
--        for file in files {
-+        // A writer can restore the modification time after an in-place edit.
-+        // The filesystem updates the change time even when the size stays constant.
-+        func appendRevision(_ file: URL, hashContents: Bool) throws {
-             let resolved = file.resolvingSymlinksInPath()
--            let info = try manager.attributesOfItem(atPath: resolved.path)
--            guard let size = info[.size] as? NSNumber, let inode = info[.systemFileNumber] as? NSNumber,
--                  let modified = info[.modificationDate] as? Date
--            else { throw StoreError.incompleteModel }
--            identity += [file.lastPathComponent, resolved.path, inode.stringValue, size.stringValue,
--                         String(modified.timeIntervalSince1970.bitPattern)]
--            if !["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased()) {
-+            var info = stat()
-+            guard lstat(resolved.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-+                throw StoreError.incompleteModel
-+            }
-+            identity += [file.path, resolved.path, String(info.st_dev), String(info.st_ino), String(info.st_size),
-+                         String(info.st_mtimespec.tv_sec), String(info.st_mtimespec.tv_nsec),
-+                         String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
-+            if hashContents {
-                 identity.append(try digest(Data(contentsOf: resolved, options: .mappedIfSafe)))
-             }
-         }
-+        for file in files {
-+            let weights = ["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased())
-+            try appendRevision(file, hashContents: !weights)
-+        }
-+        if let bundle = execution.coreMLPrefill {
-+            identity += ["coreml", bundle.standardizedFileURL.path]
-+            for name in try manager.subpathsOfDirectory(atPath: bundle.path).sorted() {
-+                let file = bundle.appendingPathComponent(name)
-+                if try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true { continue }
-+                try appendRevision(file, hashContents: false)
-+            }
-+        }
-+        if let draft = execution.dflash {
-+            identity += ["dflash2", String(draft.blockSize)]
-+            let config = draft.weights.deletingLastPathComponent().appendingPathComponent("config.json")
-+            try appendRevision(config, hashContents: true)
-+            try appendRevision(draft.weights, hashContents: false)
-+        }
-         return try digest(JSONEncoder().encode(identity))
-     }
-
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 1b83ffed0dbbfc9b269b1c88581ab8b739e2c7f9..c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba 100644
+index b45f66c3d2e8541fa0e532400c80a9690159bf77..80412d1c57c883e33db70719b7ddf38fbed1a0a8 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -746,7 +746,7 @@ struct MLXServer: AsyncParsableCommand {
@@ -117,13 +20,14 @@ index 1b83ffed0dbbfc9b269b1c88581ab8b739e2c7f9..c73c8cf09eca79dd0a05fa6fd71b5da2
          } catch {
              throw ValidationError("Cannot load DFlash weights from \(url.path): \(error)")
          }
-@@ -1248,9 +1248,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1248,9 +1248,15 @@ struct MLXServer: AsyncParsableCommand {
          // ── Load DFlash draft model for block-diffusion speculative decoding ──
          let dflashModel: DFlashDraftModel?
          let dflashBlockSizeConfig = self.dflashBlockSize
-+        var cacheExecution = PromptCacheDisk.Execution(
-+            vision: loadedAsVision, streamExperts: streamExperts,
-+            coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) })
++        var cacheExecution = PromptCacheDisk.Execution()
++        cacheExecution.vision = loadedAsVision
++        cacheExecution.streamExperts = streamExperts
++        cacheExecution.coreMLPrefill = coreMLPrefillPath.map { URL(filePath: $0) }
          if self.dflash {
 -            let draft = try loadDFlashDraft(target: dflashTargetModel)
 +            let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
@@ -133,7 +37,7 @@ index 1b83ffed0dbbfc9b269b1c88581ab8b739e2c7f9..c73c8cf09eca79dd0a05fa6fd71b5da2
              DFlashKernelRegistry.provider = DFlashKernels.shared
              DFlashDumper.setup()
              print("[SwiftLM] Draft model loaded successfully (\(draft.blockSize) block size, DFlash mode)")
-@@ -1437,7 +1442,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1437,7 +1443,7 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
              disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,

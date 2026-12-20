@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index a65fa38cd2afbed30ed933a49759209d890ec45a..648cdc613fb26735201aa7e0fbf73dff80265871 100644
+index 3ef2b667a598d5032155166fd9ce8e6949cd3b58..fbf71e3d1a7923af0ae06049ec967db21cbd792c 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -725,6 +725,12 @@ struct MLXServer: AsyncParsableCommand {
@@ -73,35 +73,14 @@ index a65fa38cd2afbed30ed933a49759209d890ec45a..648cdc613fb26735201aa7e0fbf73dff
          let sparse: SpecPrefill?
          if let path = specPrefillDraft {
              phase = .draftModelLoad
-@@ -1262,6 +1303,7 @@ struct MLXServer: AsyncParsableCommand {
-         let dflashBlockSizeConfig = self.dflashBlockSize
-         var cacheExecution = PromptCacheDisk.Execution(
-             vision: loadedAsVision, streamExperts: streamExperts,
-+            adapterDigest: loadedAdapter,
-             coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) })
+@@ -1263,6 +1304,7 @@ struct MLXServer: AsyncParsableCommand {
+         var cacheExecution = PromptCacheDisk.Execution()
+         cacheExecution.vision = loadedAsVision
+         cacheExecution.streamExperts = streamExperts
++        cacheExecution.adapterDigest = loadedAdapter
+         cacheExecution.coreMLPrefill = coreMLPrefillPath.map { URL(filePath: $0) }
          if self.dflash {
              let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
-diff --git a/Sources/SwiftLM/PromptCacheDisk.swift b/Sources/SwiftLM/PromptCacheDisk.swift
---- a/Sources/SwiftLM/PromptCacheDisk.swift
-+++ b/Sources/SwiftLM/PromptCacheDisk.swift
-@@ -178,6 +178,7 @@
-     struct Execution: Sendable {
-         var vision = false
-         var streamExperts = false
-+        var adapterDigest: String?
-         var coreMLPrefill: URL?
-         var dflash: (weights: URL, blockSize: Int)?
-     }
-@@ -243,6 +244,9 @@
-         for file in files {
-             let weights = ["gguf", "safetensors", "bin", "npz"].contains(file.pathExtension.lowercased())
-             try appendRevision(file, hashContents: !weights)
-+        }
-+        if let digest = execution.adapterDigest {
-+            identity += ["lora", digest]
-         }
-         if let bundle = execution.coreMLPrefill {
-             identity += ["coreml", bundle.standardizedFileURL.path]
 diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
 --- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
 +++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift

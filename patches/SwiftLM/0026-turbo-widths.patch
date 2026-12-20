@@ -1,35 +1,5 @@
-diff --git a/Sources/SwiftLM/TurboKVPrecision.swift b/Sources/SwiftLM/TurboKVPrecision.swift
---- a/Sources/SwiftLM/TurboKVPrecision.swift
-+++ b/Sources/SwiftLM/TurboKVPrecision.swift
-@@ -10,6 +10,8 @@
-     case three = 3
-     case threeAndHalf = 3.5
-     case four = 4
-+    case six = 6
-+    case eight = 8
-
-     static let compressionStart = 8192
-
-@@ -19,7 +21,7 @@
-     }
-
-     init?(layer: TurboQuantKVCache) {
--        guard let match = Self.allCases.first(where: {
-+        guard !layer.affineKeyMode, let match = Self.allCases.first(where: {
-             $0.keyBits == layer.keyBits && $0.valueBits == layer.valueBits
-         }), layer.bits == match.valueBits else { return nil }
-         self = match
-@@ -47,6 +49,8 @@
-         case .three: (key, value) = (.threeBit, .threeBit)
-         case .threeAndHalf: (key, value) = (.threeBit, .fourBit)
-         case .four: (key, value) = (.fourBit, .fourBit)
-+        case .six: (key, value) = (.sixBit, .sixBit)
-+        case .eight: (key, value) = (.eightBit, .eightBit)
-         }
-         let selected = try TurboQuantKVCacheConfiguration(
-             keyPrecision: key, valuePrecision: value, compressionStart: Self.compressionStart)
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 5e9678c83d51d9e17e1461dedd713f8459b134e3..f72f33d314a365600c0152ceb1da10cfaac1e005 100644
+index 6565dca054b07da5a985de546c191bd3ea91e1f1..e1ebc8c3b5b7a2452c023f3fdcf4618bf1d0a88e 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -25,6 +25,7 @@ import MLXVLM
@@ -73,7 +43,7 @@ index 5e9678c83d51d9e17e1461dedd713f8459b134e3..f72f33d314a365600c0152ceb1da10cf
      var turboKVBits: TurboKVPrecision?
  
      var turboKV: Bool { defaultTurboKV || turboKVBits != nil }
-@@ -2761,7 +2773,8 @@ actor PromptCache {
+@@ -2743,7 +2755,8 @@ actor PromptCache {
          guard scope.generation == generation else { return nil }
          var cache: [KVCache] = (0..<layers).map { _ in KVCacheSimple() }
          _ = maybeTurboQuantizeKVCache(
@@ -83,7 +53,7 @@ index 5e9678c83d51d9e17e1461dedd713f8459b134e3..f72f33d314a365600c0152ceb1da10cf
          // Empty boundary layers use groups of 64. Prefill resolves widths such as 96 to groups of 32.
          let boundaries = cache.indices.filter { cache[$0] is QuantizedKVCache }
          if let hit = restoreSnapshot(newTokens: newTokens, into: cache, scope: scope,
-@@ -3779,8 +3792,8 @@ private func cachedGeneration(
+@@ -3761,8 +3774,8 @@ private func cachedGeneration(
          let (turbo, cacheScope) = try config.prepareTurbo(parameters: &params, scope: cacheScope)
          let initialCache = try context.model.newCache(parameters: params)
          var cache = initialCache

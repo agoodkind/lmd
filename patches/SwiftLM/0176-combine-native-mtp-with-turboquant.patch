@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 9ffadfdbf38fb10c7d089879b7c133672205a3b6..26b590682f3e5b08eaa25045d324b9c9b99e36d5 100644
+index bb42a94c55a940952f4e649fba0dcff426fe5455..39bb6471ddb5673d851aa5856300dfe17a97c294 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1913,7 +1913,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1916,7 +1916,7 @@ struct MLXServer: AsyncParsableCommand {
          let turboKVStr = config.turboKV ? config.turboKVPrecision.identifier : "disabled"
          let mtpStr = config.mtp ? "enabled (\(config.numMtpTokens) tokens/round)" : "disabled"
          print("[SwiftLM] Config: ctx_size=\(ctxSizeStr), temp=\(config.temp), top_p=\(config.topP), top_k=\(topKStr), min_p=\(minPStr), repeat_penalty=\(penaltyStr), parallel=\(parallelSlots), cors=\(corsStr), mem_limit=\(memLimitStr), auth=\(authStr), thinking=\(thinkingStr), ssd_stream=\(ssdStr), turbo_kv=\(turboKVStr), mtp=\(mtpStr), prompt_cache_entries=\(config.promptCacheEntries)")
@@ -11,7 +11,7 @@ index 9ffadfdbf38fb10c7d089879b7c133672205a3b6..26b590682f3e5b08eaa25045d324b9c9
              print("[SwiftLM] ⚠️  --turbo-kv has no effect with --ctx-size \(ctx): a bounded context gives the attention layers a RotatingKVCache, and TurboKV only compresses KVCacheSimple. Drop --ctx-size to use --turbo-kv.")
          }
  
-@@ -2255,6 +2255,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2258,6 +2258,9 @@ struct MLXServer: AsyncParsableCommand {
          gguf: URL?, downloader: any Downloader
      ) async throws -> MTPDrafterContainer? {
          guard mtp else { return nil }
@@ -22,10 +22,10 @@ index 9ffadfdbf38fb10c7d089879b7c133672205a3b6..26b590682f3e5b08eaa25045d324b9c9
              guard mtpAssistantModel == nil else {
                  throw ValidationError("GGUF MTP uses its embedded prediction layer. Remove --mtp-assistant-model.")
 diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPrompt.swift
-index afbbd3b..aa4728b 100644
+index b4135529884c63c64fc6bc093733c7fa2fa49112..f6c34132747803197e7004105f2ad1d9a51d28af 100644
 --- a/Sources/SwiftLM/NativeMTPPrompt.swift
 +++ b/Sources/SwiftLM/NativeMTPPrompt.swift
-@@ -60,13 +60,19 @@ enum NativeMTPPrompt {
+@@ -46,13 +46,19 @@ enum NativeMTPPrompt {
          drafter: any MTPDrafterModel, parameters: GenerateParameters, blockSize: Int,
          components: GenerationComponents, store: PromptCache, scope: PromptCacheScope, prefill: PrefillState
      ) async throws -> MTPSpeculativeTokenIterator? {
@@ -47,7 +47,7 @@ index afbbd3b..aa4728b 100644
                parameters.maxKVSize == nil, parameters.prefill.chunking != .unchunked,
                components.logitProcessorFactory == nil, components.parameterValidator == nil,
                PromptCache.supportsReply(targetCache), targetCache.allSatisfy({ $0.offset == 0 })
-@@ -138,7 +144,7 @@ extension MLXServer {
+@@ -124,7 +130,7 @@ extension MLXServer {
          guard let drafter = config.mtpDrafter, let modelType,
                ["qwen3_5", "qwen3_5_text"].contains(modelType), mtpAssistantModel == nil,
                !dflash, draftModel == nil,
@@ -57,28 +57,10 @@ index afbbd3b..aa4728b 100644
                execution.adapterDigest == nil, gpuLayers == nil, activeKVDiskMB == nil,
                recurrentSnapshot == .exact, stateFormat == .fp32
 diff --git a/Sources/SwiftLM/TurboKVPrecision.swift b/Sources/SwiftLM/TurboKVPrecision.swift
-index ffb610a..1a27af7 100644
+index b384f3f5acc360c682c5962425d4a9e13771580c..79f3bfe0905ddf3ae0ed073f50fb3ac017c054bc 100644
 --- a/Sources/SwiftLM/TurboKVPrecision.swift
 +++ b/Sources/SwiftLM/TurboKVPrecision.swift
-@@ -40,7 +40,7 @@ enum TurboKVPrecision: Double, CaseIterable, ExpressibleByArgument, Sendable {
-             generation: base.generation)
-     }
-
--    func configuration() throws -> KVCacheConfiguration {
-+    func configuration(compressionStart: Int = Self.compressionStart) throws -> KVCacheConfiguration {
-         let key: TurboQuantKVCacheConfiguration.KeyPrecision
-         let value: TurboQuantKVCacheConfiguration.ValuePrecision
-         switch self {
-@@ -53,7 +53,7 @@ enum TurboKVPrecision: Double, CaseIterable, ExpressibleByArgument, Sendable {
-         case .eight: (key, value) = (.eightBit, .eightBit)
-         }
-         let selected = try TurboQuantKVCacheConfiguration(
--            keyPrecision: key, valuePrecision: value, compressionStart: Self.compressionStart)
-+            keyPrecision: key, valuePrecision: value, compressionStart: compressionStart)
-         return KVCacheConfiguration(strategy: .turboQuant(selected), compatibility: .allowPartial)
-     }
- }
-@@ -62,7 +62,7 @@ extension ServerConfig {
+@@ -4,7 +4,7 @@ extension ServerConfig {
      func prepareTurbo(
          parameters: inout GenerateParameters, scope: PromptCacheScope
      ) throws -> (TurboKVPrecision?, PromptCacheScope) {

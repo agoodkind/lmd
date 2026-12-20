@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 7e89c486289d1305e9df25f5f2f87011ccacf055..e6238c43379dc99f08dcd5cee23af7f1365389ba 100644
+index d69ade5ce2594fb59d9335b9826175a78b1ebd2d..98dcdce14878f58021f115498be0ea896fb9fe2f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3741,6 +3741,7 @@ func handleChatCompletion(
+@@ -3724,6 +3724,7 @@ func handleChatCompletion(
                  codingPath: [ChatCompletionRequest.CodingKeys.messages],
                  debugDescription: "Load the GGUF with a matching vision projector before sending images."))
          }
@@ -10,7 +10,7 @@ index 7e89c486289d1305e9df25f5f2f87011ccacf055..e6238c43379dc99f08dcd5cee23af7f1
          try await validateKVCompression(chatReq.kvBits, container: container, contextLength: config.flint ? nil : config.ctxSize)
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
-@@ -3840,6 +3841,8 @@ func handleChatCompletion(
+@@ -3823,6 +3824,8 @@ func handleChatCompletion(
              chatMessages = [try chatReq.ocrMessage()]
          } else if config.glm4v {
              chatMessages = try chatReq.glm4vMessages()
@@ -19,7 +19,7 @@ index 7e89c486289d1305e9df25f5f2f87011ccacf055..e6238c43379dc99f08dcd5cee23af7f1
          } else {
              chatMessages = chatReq.messages.map { $0.toChatMessage() }
          }
-@@ -3890,7 +3893,7 @@ func handleChatCompletion(
+@@ -3873,7 +3876,7 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              try await container.prepare(input: userInput)
          }
@@ -28,7 +28,7 @@ index 7e89c486289d1305e9df25f5f2f87011ccacf055..e6238c43379dc99f08dcd5cee23af7f1
          slot.release()
          return invalidRequestResponse(ChatConstraint.invalid(.messages, error.localizedDescription))
      } catch let error as DecodingError {
-@@ -7621,6 +7624,30 @@ struct ChatCompletionRequest: Decodable {
+@@ -7604,6 +7607,30 @@ struct ChatCompletionRequest: Decodable {
          return rendered
      }
  

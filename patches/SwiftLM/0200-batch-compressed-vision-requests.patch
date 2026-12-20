@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 1112a15717ad251869b85114250a98e546e950c5..ae01f7e4cafbdd497a9eda192b99ad75f2a20008 100644
+index 5eb4f7fd80799a26817735354287b8d9ae6b9f34..db328cf3d201714a819db186667f0e1acd4b4a3a 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1925,6 +1925,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1928,6 +1928,9 @@ struct MLXServer: AsyncParsableCommand {
          }
  
          let batchVision = loadedAsVision ? await ContinuousBatcher.supports(container) : false
@@ -12,7 +12,7 @@ index 1112a15717ad251869b85114250a98e546e950c5..ae01f7e4cafbdd497a9eda192b99ad75
          let disk: PromptCacheDisk?
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
          if let standardDraftDirectory, !preemption, !turboKV, !streamExperts,
-@@ -2241,11 +2244,11 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2244,11 +2247,11 @@ struct MLXServer: AsyncParsableCommand {
          if activeKVDiskMB != nil, architecture.supportsVision, !noVision {
              throw ValidationError("Select the text model with --no-vision for --active-kv-disk-mb.")
          }
@@ -29,7 +29,7 @@ index 1112a15717ad251869b85114250a98e546e950c5..ae01f7e4cafbdd497a9eda192b99ad75
          }
          if mtp, gemmaAssistantTarget(architecture.modelType) {
              guard mtpAssistantModel != nil, !noVision else {
-@@ -2410,7 +2413,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2413,7 +2416,7 @@ struct MLXServer: AsyncParsableCommand {
                coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
          else { return false }
          // The vision path already checked this container before opening its prompt cache.
@@ -38,7 +38,7 @@ index 1112a15717ad251869b85114250a98e546e950c5..ae01f7e4cafbdd497a9eda192b99ad75
          if turboKV, ctxSize != nil || kvBits != nil || preemption { return false }
          if kvBits != nil || turboKV {
              let dense = await container.perform {
-@@ -4319,7 +4322,8 @@ func validateAffineDefault(_ bits: Int, model: any LanguageModel, persist: Bool
+@@ -4304,7 +4307,8 @@ func validateAffineDefault(_ bits: Int, model: any LanguageModel, persist: Bool
      let parameters = GenerateParameters(kvBits: bits)
      if persist {
          let cache = try model.newCache(parameters: parameters)
@@ -97,9 +97,10 @@ diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/Continuou
                  let first = row.sampler.sample(logits: output.logits[0..., -1, 0...]).item(Int.self)
                  row.prefillEnd = Date()
 diff --git a/Sources/SwiftLM/VisionPrompt.swift b/Sources/SwiftLM/VisionPrompt.swift
+index e139d746dd5f89ef9308dc8fdf520ffffa33a8d1..8b883a56a400dc07994af086a932091a60830667 100644
 --- a/Sources/SwiftLM/VisionPrompt.swift
 +++ b/Sources/SwiftLM/VisionPrompt.swift
-@@ -64,24 +64,42 @@
+@@ -64,24 +64,42 @@ struct VisionPrompt {
 
      struct Prepared {
          let output: LMOutput
@@ -145,7 +146,7 @@ diff --git a/Sources/SwiftLM/VisionPrompt.swift b/Sources/SwiftLM/VisionPrompt.s
              guard let delta = saved.visionDelta, let offset = Int32(exactly: delta),
                    saved.count >= prompt.mediaEnd else { return nil }
              exact = saved.count == tokens.count
-@@ -103,17 +121,23 @@
+@@ -103,17 +121,23 @@ struct VisionPrompt {
          let prepared = try model.prepare(remainder, cache: cache, state: state, prefill: prefill)
          guard case .logits(let output) = prepared else { return nil }
          try Task.checkCancellation()
@@ -173,9 +174,10 @@ diff --git a/Sources/SwiftLM/VisionPrompt.swift b/Sources/SwiftLM/VisionPrompt.s
      }
  }
 diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4PromptState.swift
+index 6a78ab244453f8f1a9618e250a19d8a41b175ae7..f0319d3a876ba703f3f9f82d0977252f85999f3a 100644
 --- a/Sources/SwiftLM/Qwen4PromptState.swift
 +++ b/Sources/SwiftLM/Qwen4PromptState.swift
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,7 @@ import ArgumentParser
  import MLX
  import MLXLLM
  import MLXLMCommon
@@ -183,7 +185,7 @@ diff --git a/Sources/SwiftLM/Qwen4PromptState.swift b/Sources/SwiftLM/Qwen4Promp
 
  func configureAttentionCache(
      _ format: AttentionCacheFormat, model: any LanguageModel, dflash: Bool = false
-@@ -21,8 +22,9 @@
+@@ -21,8 +22,9 @@ func configureAttentionCache(
      guard format != .nvfp4, !dflash else {
          throw ValidationError("NVFP4 and DFlash2 require a Qwen4 MoE text model.")
      }

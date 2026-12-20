@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 7ddf13977510a101a6d24d2532473a01237c8f7d..4919b11fe17d333324b0af9f40db37451335cdfd 100644
+index 6f13856bc0abf78bce55ec38b40e67739a2b4772..baad4e728d998b0763790cdb03193bad9753ef41 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -8264,7 +8264,11 @@ struct LogprobEntry: Encodable, Sendable {
+@@ -8247,7 +8247,11 @@ struct LogprobEntry: Encodable, Sendable {
          token = selected.token
          logprob = selected.logprob
          bytes = selected.bytes

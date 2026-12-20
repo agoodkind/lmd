@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 26b590682f3e5b08eaa25045d324b9c9b99e36d5..164b7be0c201547bb06ded0bc023fa0d4efe643f 100644
+index 39bb6471ddb5673d851aa5856300dfe17a97c294..331479b7da61c4d8187eefe5c99567632974dd53 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2343,6 +2343,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2346,6 +2346,9 @@ struct MLXServer: AsyncParsableCommand {
  
      func validateStreamedSafetensors(for architecture: ModelArchitectureInfo) throws {
          guard streamExperts else { return }
@@ -12,7 +12,7 @@ index 26b590682f3e5b08eaa25045d324b9c9b99e36d5..164b7be0c201547bb06ded0bc023fa0d
          switch architecture.modelType {
          case "qwen4_moe", "qwen4_moe_text":
              return
-@@ -2402,8 +2405,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2405,8 +2408,14 @@ struct MLXServer: AsyncParsableCommand {
      func validateExpertOptions() throws {
          guard streamExperts else { return }
          guard parallel == 1, !preemption, !ssdPrefetch,

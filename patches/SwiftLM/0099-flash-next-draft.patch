@@ -49,7 +49,7 @@ index ce1d901..a86f37b 100644
          "Qwen3.5-9B": "z-lab/Qwen3.5-9B-DFlash",
          "Qwen3.5-27B": "z-lab/Qwen3.5-27B-DFlash",
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 36922cf3db96a37366ea1974eb46772aebab3542..c68c69fab474be7af3297398bdb6d3367646fe7c 100644
+index 048c684c95a61071e6210789058de24a0ea6f092..00dc22cfab31b8cd35bd0726f29082c86f5bcf48 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -870,9 +870,19 @@ struct MLXServer: AsyncParsableCommand {
@@ -125,7 +125,7 @@ index 36922cf3db96a37366ea1974eb46772aebab3542..c68c69fab474be7af3297398bdb6d336
              return context.model as? any DFlashTargetModel
          }
  
-@@ -2196,6 +2218,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2199,6 +2221,7 @@ struct MLXServer: AsyncParsableCommand {
              generation = nil
              modelLimit = await target.perform { context in
                  Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
