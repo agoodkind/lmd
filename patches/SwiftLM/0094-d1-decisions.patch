@@ -266,7 +266,7 @@ index 8e77828..e693269 100644
              return try contextLimit("The images exceed the decision context limit.", headers: headers)
          } catch is DecisionScorer.ClefContextLimit {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 7b703a8..6b30566 100644
+index 48e9e45632aba4d9546af3b0801464243a0ba280..7ddf13977510a101a6d24d2532473a01237c8f7d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -17,6 +17,7 @@ import HTTPTypes
@@ -277,7 +277,7 @@ index 7b703a8..6b30566 100644
  import MLXGuidedGeneration
  import MLXLLM
  import MLXLMCommon
-@@ -1329,6 +1330,34 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1212,6 +1213,34 @@ struct MLXServer: AsyncParsableCommand {
              architecture = try await ModelArchitectureProbe.inspect(
                  configuration: modelConfig, downloader: downloader)
          }
@@ -312,10 +312,10 @@ index 7b703a8..6b30566 100644
          // architecture is probed above for both paths; the CLI previously discarded it
          // here (`let isVision = self.vision`), so a known VLM checkpoint loaded as a
          // plain LLM unless the user remembered `--vision` — confirmed by running
-@@ -2201,6 +2230,19 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2084,6 +2113,19 @@ struct MLXServer: AsyncParsableCommand {
          return storage
      }
-
+ 
 +    func validateD1Options() throws {
 +        guard !audio, !streamExperts, !ssdPrefetch, gpuLayers == nil, !preemption, parallel == 1,
 +              !mtp, !dflash, draftModel == nil, specPrefillDraft == nil, adapter == nil,

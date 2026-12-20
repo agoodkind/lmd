@@ -91,13 +91,13 @@ index 279ef19..72c9f5c 100644
          return Response(status: .ok, headers: sseHeaders(),
                          body: .init(asyncSequence: stream.map { ByteBuffer(string: $0) }))
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index d61c4c0..6c8ffd6 100644
+index 9f70da2f674a9818ff587159a2d11892fc5724d8..4e77217b87195d4041e66422b528e9910dfe50ee 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3658,19 +3658,18 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
-
+@@ -3525,19 +3525,18 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
+ 
  // ── Request Body Extraction ──────────────────────────────────────────────────
-
+ 
 -/// A buffered reply cannot detect a disconnected client by writing output.
  private func monitorClient(
 -    _ request: Request, operation: (Request) async throws -> Response
@@ -121,9 +121,9 @@ index d61c4c0..6c8ffd6 100644
 -    response.headers[.connection] = "close"
 -    return response
  }
-
+ 
  func collectBody(_ request: Request) async throws -> Data {
-@@ -6175,6 +6174,7 @@ func handleChatStreaming(
+@@ -6042,6 +6041,7 @@ func handleChatStreaming(
      // If the client disconnects, Hummingbird tears down the response body,
      // terminating sseStream — cancel the consumer so the generation loop stops
      // and the defer above returns the slot instead of finishing a dead download.
@@ -131,7 +131,7 @@ index d61c4c0..6c8ffd6 100644
      cont.onTermination = { _ in consumerTask.cancel() }
      return Response(
          status: .ok,
-@@ -6746,6 +6746,7 @@ private func handleTextStreaming(
+@@ -6613,6 +6613,7 @@ private func handleTextStreaming(
          if stopped { cont.yield("data: [DONE]\r\n\r\n") }
          cont.finish()
      }

@@ -1,10 +1,10 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 51438a745ebeff9d3622bac2202f4e7bcf1ddc62..e2a384af81d14caa9b39a495796a6b57b2ee8f8d 100644
+index 7ef7d1a8f50807a0f7b1d60cc99e7284e3fdc2bf..08a38911dddf8e3a31e13b1d85e62c2ff24748d5 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3445,11 +3445,11 @@ func handleChatCompletion(
+@@ -3397,11 +3397,11 @@ func handleChatCompletion(
      let emitPrefillProgress = prefillProgressEnabled(in: request)
-
+ 
      // ── Merge per-request overrides with CLI defaults ──
 -    let tokenLimit = chatReq.maxTokens ?? chatReq.maxCompletionTokens ?? config.maxTokens
 +    let requestedTokens = chatReq.maxTokens ?? chatReq.maxCompletionTokens ?? config.maxTokens
@@ -16,16 +16,16 @@ index 51438a745ebeff9d3622bac2202f4e7bcf1ddc62..e2a384af81d14caa9b39a495796a6b57
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
              turboKV: config.turboKV)
      } catch let error as DecodingError {
-@@ -3493,7 +3493,7 @@ func handleChatCompletion(
+@@ -3445,7 +3445,7 @@ func handleChatCompletion(
      }
-
+ 
      var generateParams = GenerateParameters(
 -        maxTokens: tokenLimit,
 +        maxTokens: requestedTokens,
          maxKVSize: config.ctxSize,
          kvBits: chatReq.kvBits,
          temperature: temperature,
-@@ -3604,6 +3604,23 @@ func handleChatCompletion(
+@@ -3556,6 +3556,23 @@ func handleChatCompletion(
      {
          return rejection
      }

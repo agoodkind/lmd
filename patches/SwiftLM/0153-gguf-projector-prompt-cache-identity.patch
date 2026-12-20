@@ -24,10 +24,10 @@ index df6d14d..9ebe0cc 100644
              files = try manager.contentsOfDirectory(at: path, includingPropertiesForKeys: nil)
                  .filter { ["json", "model", "tiktoken", "jinja", "txt", "safetensors", "bin", "npz"]
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 8f7c9d8..2ef1f34 100644
+index 8ae7644089ba878765ca6f099af417de2b02580e..627efafd7be3cf246dcff30cf15266e9486625c0 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2030,6 +2030,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1911,6 +1911,7 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
              let snapshotContext = config.nativeMTPSnapshots ? config.ctxSize : ctxSize

@@ -1,16 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 2a6cc93fb83367c0c31d4f78681af589265b1dc4..0d00ad5cb6cd5744ba4ce47f5f1e4c2c0729f45f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1138,7 +1138,7 @@
-             guard bf16KV != int8KV, !nvfp4KV, !turboKV, kvBits == nil else {
-                 throw ValidationError("Select one attention cache format without additional KV compression.")
-             }
--            let pairedDraft = promptCacheDiskMB > 0 && parallel == 1
-+            let pairedDraft = promptCacheDiskMB > 0
-             let embedded = mtpAssistantModel == nil && parallel == 1 && stateFormat == .fp32
-             guard !vision, !audio, !mtp || embedded, !info, exportPrefill == nil, coreMLPrefillPath == nil,
-                   specPrefillDraft == nil, draftModel == nil || dflash || pairedDraft, !preemption || dflash else {
-@@ -2048,7 +2048,7 @@
+@@ -1920,7 +1920,7 @@ struct MLXServer: AsyncParsableCommand {
          let batchVision = loadedAsVision ? await ContinuousBatcher.supports(container) : false
          let disk: PromptCacheDisk?
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
@@ -19,7 +11,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
             !loadedAsVision, !isAudio, !mtp, kvBits == nil,
             ctxSize == nil || attentionFormat != nil,
             StandardDraftPrompt.supports(attentionFormat: attentionFormat),
-@@ -2058,7 +2058,7 @@
+@@ -1930,7 +1930,7 @@ struct MLXServer: AsyncParsableCommand {
              cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
          }
          if bf16KV || int8KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
@@ -28,7 +20,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          }
          if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
             cacheExecution.nativeMTP != nil
-@@ -2109,7 +2109,7 @@
+@@ -1981,7 +1981,7 @@ struct MLXServer: AsyncParsableCommand {
             let draftModelRef, await SpeculativeBatcher.supports(container: container, draft: draftModelRef) {
              speculativeBatcher = SpeculativeBatcher(
                  container: container, draft: draftModelRef, numDraftTokens: numDraftTokensConfig,
@@ -37,7 +29,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          } else {
              speculativeBatcher = nil
          }
-@@ -4951,7 +4951,8 @@
+@@ -4806,7 +4806,8 @@ func handleChatCompletion(
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
         let stream = try await speculativeBatcher.generate(
@@ -47,7 +39,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          return (stream, nil)
      }
      if config.activeDisk == nil, let batcher, params.supportsContinuousBatching,
-@@ -7208,7 +7209,8 @@
+@@ -7063,7 +7064,8 @@ func handleTextCompletion(
          if config.activeDisk == nil, !params.usesHistoryPenalty, params.kvBits == nil, !emitPrefillProgress {
              if let speculativeBatcher,
                 let stream = try await speculativeBatcher.generate(

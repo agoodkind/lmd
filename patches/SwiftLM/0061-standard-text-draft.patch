@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index f8b649d..f62e6e9 100644
+index 7b16494742279dcc917c57a2f966d19167426cd5..7e89c486289d1305e9df25f5f2f87011ccacf055 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1885,7 +1885,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1769,7 +1769,9 @@ struct MLXServer: AsyncParsableCommand {
                      let bodyData = try await collectBody(request)
                      return try await handleTextCompletion(
                          request: request, bodyData: bodyData, config: config, container: container, semaphore: semaphore, stats: stats,
@@ -13,7 +13,7 @@ index f8b649d..f62e6e9 100644
                      )
                  }
              } catch {
-@@ -6277,7 +6279,10 @@ func handleTextCompletion(
+@@ -6144,7 +6146,10 @@ func handleTextCompletion(
      stats: ServerStats,
      promptCache: PromptCache = PromptCache(),
      batcher: ContinuousBatcher? = nil,
@@ -24,7 +24,7 @@ index f8b649d..f62e6e9 100644
      channel: (any Channel)? = nil
  ) async throws -> Response {
      if config.deepseekOCR {
-@@ -6299,7 +6304,8 @@ func handleTextCompletion(
+@@ -6166,7 +6171,8 @@ func handleTextCompletion(
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for active disk KV storage.")
          }
          preparation = try await config.sparse?.reservePreparation()
@@ -34,7 +34,7 @@ index f8b649d..f62e6e9 100644
          suppressed = try await compReq.suppression(in: container)
          try await validateKVCompression(compReq.kvBits, container: container, contextLength: config.flint ? nil : config.ctxSize)
      } catch let error as DecodingError {
-@@ -6374,15 +6380,23 @@ func handleTextCompletion(
+@@ -6241,15 +6247,23 @@ func handleTextCompletion(
      let tokens = lmInput.text.tokens.asArray(Int.self)
      let startGeneration: () async throws -> PreparedGeneration = {
          defer { preparation?.release() }
@@ -62,7 +62,7 @@ index f8b649d..f62e6e9 100644
 +            promptCache: promptCache, cacheScope: cacheScope, slot: slot, coreMLPrefill: coreMLPrefill,
 +            draftModelRef: draftModelRef, numDraftTokens: numDraftTokens)
      }
-
+ 
      if isStream {
 diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
 index 0566d73..23e593b 100644

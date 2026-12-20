@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 6b30566c09535c33141b5d79f4455099ecb587e3..01aaf9de16d2201e1b86aa1d2575d07372aac992 100644
+index 7ddf13977510a101a6d24d2532473a01237c8f7d..4919b11fe17d333324b0af9f40db37451335cdfd 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -8398,7 +8398,11 @@ struct LogprobEntry: Encodable, Sendable {
+@@ -8264,7 +8264,11 @@ struct LogprobEntry: Encodable, Sendable {
          token = selected.token
          logprob = selected.logprob
          bytes = selected.bytes
@@ -13,7 +13,7 @@ index 6b30566c09535c33141b5d79f4455099ecb587e3..01aaf9de16d2201e1b86aa1d2575d073
 +            return Alternative(candidate, tokenizer: tokenizer)
 +        }
      }
-
+ 
      init(text: String, probability: Float) {
 diff --git a/tests/SwiftLMTests/ChatToolForwardingTests.swift b/tests/SwiftLMTests/ChatToolForwardingTests.swift
 index 635713ab26f206186a21dceeec4ca1c3a187b65a..9b2c4194257b4e42f03e362076cf7ad8fe451292 100644

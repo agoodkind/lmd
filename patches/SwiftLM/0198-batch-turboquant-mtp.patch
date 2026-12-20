@@ -91,9 +91,10 @@ diff --git a/Sources/SwiftLM/NativeMTPPrompt.swift b/Sources/SwiftLM/NativeMTPPr
          _ entries: [Entry], target: any LanguageModel, head: Qwen35MTPDraftModel
      ) throws -> [Int] {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 4bcb343954bea4226fbf54bce1a50ae923b67abe..bbb8d92ae6aea0e60da17d6bfc6c0a674c208fc5 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2010,8 +2010,9 @@
+@@ -1882,9 +1882,10 @@ struct MLXServer: AsyncParsableCommand {
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
          if parallel > 1, startupConfig.numMtpTokens == 1, let mtpDrafter, mtpAssistantModel == nil,
@@ -105,6 +106,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +                target: container, head: mtpDrafter, turbo: turboKV ? startupConfig.turboKVPrecision : nil)
          }
          let config = startupConfig
+ 
 diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
 --- a/tests/SwiftLMTests/NativeMTPTests.swift
 +++ b/tests/SwiftLMTests/NativeMTPTests.swift

@@ -1,18 +1,19 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 192e8662295b4be34c7657ba978bb47c565ab6a1..be29af1042124367d1a457145285a3023d11d1a2 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -820,6 +820,10 @@
-
+@@ -821,6 +821,10 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Load a separate MTP assistant. Qwen defaults to the prediction head in its target checkpoint.")
      var mtpAssistantModel: String?
-+
+ 
 +    private static func qwen35DraftTarget(_ model: any MLXLMCommon.LanguageModel) -> MLXLLM.Qwen35TextConfiguration? {
 +        (model as? MLXLLM.Qwen35Model)?.configuration ?? (model as? MLXLLM.Qwen35TextModel)?.configuration
 +    }
-
++
      func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> (model: DFlashDraftModel, weights: URL) {
          guard let target else {
-@@ -840,6 +844,7 @@
+             throw ValidationError("The target model does not support DFlash.")
+@@ -840,6 +844,7 @@ struct MLXServer: AsyncParsableCommand {
          } catch {
              throw ValidationError("Cannot read the DFlash configuration for \(reference): \(error)")
          }
@@ -20,7 +21,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if config.isDFlash2 {
              guard let qwen = target as? Qwen4MoEModel,
                  config.acceptsTarget(
-@@ -850,6 +855,15 @@
+@@ -850,6 +855,15 @@ struct MLXServer: AsyncParsableCommand {
              }
          } else if target is Qwen4MoEModel {
              throw ValidationError("Qwen4 MoE requires a DFlash2 draft model.")
@@ -36,7 +37,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          }
          let files = ["weights.safetensors", "model.safetensors"]
          guard let url = files.map({ directory.appendingPathComponent($0) }).first(where: {
-@@ -860,7 +874,18 @@
+@@ -860,7 +874,18 @@ struct MLXServer: AsyncParsableCommand {
          do {
              let weights = try loadArrays(url: url)
              let draft = DFlashDraftModel(config)
@@ -56,7 +57,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              try draft.update(parameters: parameters, verify: config.isDFlash2 ? .all : [.allModelKeysSet, .shapeMismatch])
              return (draft, url)
          } catch {
-@@ -2034,6 +2059,11 @@
+@@ -1921,6 +1946,11 @@ struct MLXServer: AsyncParsableCommand {
              modelLimit = await target.perform { context in
                  (context.model as? FlintModel)?.configuration.maxPositionEmbeddings
              }

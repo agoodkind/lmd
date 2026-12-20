@@ -277,7 +277,7 @@ index 0000000..c5770f3
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 007833c..92d003d 100644
+index c68c69fab474be7af3297398bdb6d3367646fe7c..02733fc468d0b0308bcbda94f1824830decf4696 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -884,8 +884,16 @@ struct MLXServer: AsyncParsableCommand {
@@ -340,7 +340,7 @@ index 007833c..92d003d 100644
                  let expected = Set(draft.parameters().flattened().map { $0.0 })
                  guard expected == Set(tensors.keys) else {
                      throw ValidationError("Match the DFlash weight keys to the configured projections and biases.")
-@@ -1498,7 +1513,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1381,7 +1396,7 @@ struct MLXServer: AsyncParsableCommand {
              ) { progress in
                  tracker.printProgress(progress)
              }
@@ -349,7 +349,7 @@ index 007833c..92d003d 100644
              print("[SwiftLM] Loading VLM (vision-language model)...")
              do {
                  container = try await VLMModelFactory.shared.loadContainer(
-@@ -1508,7 +1523,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1391,7 +1406,7 @@ struct MLXServer: AsyncParsableCommand {
                  ) { progress in
                      tracker.printProgress(progress)
                  }
@@ -358,15 +358,15 @@ index 007833c..92d003d 100644
                  && !architecture.isDeepseekOCR && !architecture.isGlm4V && isVLMCheckpointMismatch(error) {
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
-@@ -1658,6 +1673,7 @@ struct MLXServer: AsyncParsableCommand {
-
+@@ -1541,6 +1556,7 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // ── Check if target model supports DFlash ──
          let dflashTargetModel: (any DFlashTargetModel)? = await container.perform { context -> (any DFlashTargetModel)? in
 +            if let inkling = context.model as? Inkling2 { return Inkling2DFlashTarget(inkling) }
              if let vision = context.model as? MLXVLM.Qwen35 {
                  return Qwen35VisionDFlashTarget(vision)
              }
-@@ -2091,6 +2107,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1974,6 +1990,17 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -384,7 +384,7 @@ index 007833c..92d003d 100644
          if let family = Self.indexedTextFamily(architecture.modelType) {
              let compatible: Bool
              switch architecture.modelType {
-@@ -2336,6 +2363,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2219,6 +2246,7 @@ struct MLXServer: AsyncParsableCommand {
              modelLimit = await target.perform { context in
                  Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
                      ?? (context.model as? Qwen4ExpModel)?.dflash2ContextLength
@@ -392,7 +392,7 @@ index 007833c..92d003d 100644
              }
          } else {
              generation = nil
-@@ -4217,6 +4245,9 @@ func handleChatCompletion(
+@@ -4083,6 +4111,9 @@ func handleChatCompletion(
                  debugDescription: "Load the GGUF with a matching vision projector before sending images."))
          }
          if config.mtp, !config.isVision { try chatReq.validateTextOnly(for: "This MTP model") }
@@ -402,7 +402,7 @@ index 007833c..92d003d 100644
          if !config.isVision, !config.fullVisionContext, chatReq.messages.contains(where: { $0.hasImagePart }) {
              // Omni can load a vision model with --audio alone.
              let acceptsImages = await container.perform { $0.model is any VLMModel }
-@@ -4556,7 +4587,11 @@ func handleChatCompletion(
+@@ -4422,7 +4453,11 @@ func handleChatCompletion(
              }
          } else {
              let requestTarget: any DFlashTargetModel

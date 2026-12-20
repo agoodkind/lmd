@@ -38,10 +38,10 @@ index abfd95c..de23826 100644
          _ configuration: ModelConfiguration, downloader: (any Downloader)?,
          config: [String: Any], directory: URL
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index a5a717d..43f7c9d 100644
+index 15f32536f41ff01af26ff2773242722f1e5cbbc6..03d0ab78bc8b133f4a1ffc912504dd12df70ce3a 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1571,6 +1571,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1456,6 +1456,10 @@ struct MLXServer: AsyncParsableCommand {
              }
          } else if isVision || (dflash && architecture.modelType == "inkling2_loop") {
              print("[SwiftLM] Loading VLM (vision-language model)...")
@@ -52,7 +52,7 @@ index a5a717d..43f7c9d 100644
              do {
                  container = try await VLMModelFactory.shared.loadContainer(
                      from: downloader,
-@@ -1581,6 +1585,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1466,6 +1470,7 @@ struct MLXServer: AsyncParsableCommand {
                  }
              } catch where gguf == nil && !self.vision && !self.mtp && !self.dflash
                  && !architecture.isDeepseekOCR && !architecture.isGlm4V && !architecture.isGlm4VMoE
@@ -60,7 +60,7 @@ index a5a717d..43f7c9d 100644
                  && isVLMCheckpointMismatch(error) {
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
-@@ -1643,6 +1648,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1528,6 +1533,9 @@ struct MLXServer: AsyncParsableCommand {
                  if let model = context.model as? DeepseekV41Model {
                      return model.maxPositionEmbeddings
                  }
@@ -70,7 +70,7 @@ index a5a717d..43f7c9d 100644
                  if let model = context.model as? DeepseekV4Model {
                      return model.maxPositionEmbeddings
                  }
-@@ -2211,6 +2219,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2097,6 +2105,7 @@ struct MLXServer: AsyncParsableCommand {
              switch architecture.modelType {
              case "glm5_next": compatible = architecture.processorClass == "Glm5NextProcessor"
              case "minimax_m3_vl": compatible = architecture.processorClass == "MiniMaxM3VLProcessor"
@@ -78,7 +78,7 @@ index a5a717d..43f7c9d 100644
              default: compatible = false
              }
              let media = compatible && architecture.supportsVision && !noVision
-@@ -4642,7 +4651,8 @@ func handleChatCompletion(
+@@ -4511,7 +4520,8 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              if let deepseekPrompt {
                  if config.isVision {

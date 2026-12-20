@@ -1,23 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 09552c9..e5969d2 100644
+index 164da8eca15783a99b499a78f95e52ea504b4842..9ffadfdbf38fb10c7d089879b7c133672205a3b6 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1138,11 +1138,11 @@ struct MLXServer: AsyncParsableCommand {
-             guard bf16KV != int8KV, !nvfp4KV, !turboKV, kvBits == nil else {
-                 throw ValidationError("Select one attention cache format without additional KV compression.")
-             }
--            let pairedBF16 = bf16KV && promptCacheDiskMB > 0 && parallel == 1
-+            let pairedDraft = promptCacheDiskMB > 0 && parallel == 1
-             guard !vision, !audio, !mtp, !info, exportPrefill == nil, coreMLPrefillPath == nil,
--                  specPrefillDraft == nil, draftModel == nil || dflash || pairedBF16, !preemption || dflash else {
-+                  specPrefillDraft == nil, draftModel == nil || dflash || pairedDraft, !preemption || dflash else {
-                 throw ValidationError(
--                    "Use stored attention with ordinary text, Qwen4 DFlash2, or paired Qwen2 BF16 disk snapshots.")
-+                    "Use stored attention with ordinary text, Qwen4 DFlash2, or paired Qwen2 disk snapshots.")
-             }
-         }
-         if nvfp4KV {
-@@ -2044,15 +2044,15 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1922,15 +1922,15 @@ struct MLXServer: AsyncParsableCommand {
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
          if let standardDraftDirectory, parallelSlots == 1, !preemption, !turboKV, !streamExperts,
             !loadedAsVision, !isAudio, !mtp, kvBits == nil,
@@ -36,7 +21,7 @@ index 09552c9..e5969d2 100644
          }
          if promptCacheDiskMB > 0, !loadedAsVision || batchVision, !isAudio,
             cacheExecution.nativeMTP != nil
-@@ -4366,8 +4366,11 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -4227,8 +4227,11 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
  extension GenerateParameters {
      // Batch rows use a sampler without a history processor or an active cache store.
      var supportsContinuousBatching: Bool {
@@ -49,7 +34,7 @@ index 09552c9..e5969d2 100644
 +        !usesHistoryPenalty && logProbabilities == nil && kvBits == nil && kvCache == nil
              && kvScheme == nil && activeAttention == nil
      }
-
+ 
 diff --git a/Sources/SwiftLM/StandardDraftPrompt.swift b/Sources/SwiftLM/StandardDraftPrompt.swift
 index 794e46e..e266f09 100644
 --- a/Sources/SwiftLM/StandardDraftPrompt.swift

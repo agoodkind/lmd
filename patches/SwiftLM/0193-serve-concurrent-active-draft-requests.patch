@@ -1,22 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index df188315a78832f3d49bdf5dc603361fed9f04f2..4dd7d663a018cf5e479747775106691b8441c705 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1121,10 +1121,10 @@
-             guard (1...(Int.max / 1_048_576)).contains(activeKVDiskMB) else {
-                 throw ValidationError("--active-kv-disk-mb requires a positive MiB quota.")
-             }
--            guard parallel == 1, !preemption, !vision, !audio, !streamExperts, !ssdPrefetch,
--                  !mtp, !dflash, draftModel == nil, coreMLPrefillPath == nil, exportPrefill == nil,
--                  specPrefillDraft == nil, !info else {
--                throw ValidationError("Use active disk KV storage with one ordinary text generation slot.")
-+            guard parallel > 0, !preemption, !vision, !audio, !streamExperts, !ssdPrefetch,
-+                  !mtp, !dflash, draftModel == nil || (1...4).contains(numDraftTokens),
-+                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil, !info else {
-+                throw ValidationError("Use active disk KV storage with ordinary text or one to four draft proposals.")
-             }
-             guard attentionFormat == nil, kvBits == nil, !turboKV, stateFormat == .fp32,
-                   recurrentSnapshot == .exact, promptCacheDiskMB == 0 else {
-@@ -1814,6 +1814,7 @@
+@@ -1686,6 +1686,7 @@ struct MLXServer: AsyncParsableCommand {
              else {
                  throw ValidationError("Use the indexed text model without speculative decoding.")
              }
@@ -24,7 +10,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              draftModelRef = draft
              let loaded = await draftContainer.configuration
              if promptCacheDiskMB > 0, type(of: draft.model) == Qwen2Model.self,
-@@ -5059,6 +5060,7 @@
+@@ -4914,6 +4915,7 @@ func cachedGeneration(
              // The store owns this request's cache. Never restore or save a reusable prompt from it.
              let stream = try slot.activeGeneration(
                  disk: disk, input: lmInput, parameters: params, context: context,

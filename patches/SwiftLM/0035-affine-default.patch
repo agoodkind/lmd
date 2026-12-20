@@ -1,37 +1,18 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 800dd15c2c2d5919e8c8b1507ba009bfe8161b15..1cf574c268de32ed2b74966a7af1d349ab380811 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -725,6 +725,9 @@
+@@ -725,6 +725,9 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable 16-worker background SSD thread pool queue (PAPPS). Requires --stream-experts.")
      var ssdPrefetch: Bool = false
-
+ 
 +    @Option(name: .customLong("kv-bits"), help: "Use 4-bit or 8-bit affine KV compression when a text request omits kv_bits.")
 +    var kvBits: Int?
 +
      @Flag(name: .customLong("turbo-kv"), help: "Use three-bit TurboQuant after 8192 tokens unless --turbo-kv-bits selects another precision.")
      var defaultTurboKV = false
-
-@@ -854,6 +857,19 @@
-
-     func validate() throws {
-         try validateAdapter()
-+        if let kvBits {
-+            guard kvBits == 4 || kvBits == 8 else {
-+                throw ValidationError("Use --kv-bits 4 or 8.")
-+            }
-+            guard !turboKV, ctxSize == nil, !preemption, !streamExperts, !vision, !audio,
-+                  !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
-+                  coreMLPrefillPath == nil, exportPrefill == nil, !info else {
-+                throw ValidationError("Use --kv-bits with ordinary unbounded MLX text generation and without TurboQuant.")
-+            }
-+            guard promptCacheDiskMB == 0 else {
-+                throw ValidationError("Disable disk prompt caching when using --kv-bits.")
-+            }
-+        }
-         if turboKVBits != nil {
-             guard ctxSize == nil, !preemption, !streamExperts, !vision, !audio, !dflash, draftModel == nil else {
-                 throw ValidationError("Use --turbo-kv-bits with ordinary text generation and no context cap.")
-@@ -1179,6 +1195,10 @@
+ 
+@@ -1119,6 +1122,10 @@ struct MLXServer: AsyncParsableCommand {
          if turboKV, let type = architecture.modelType, ["qwen4_moe", "qwen4_moe_text", "qwen4exp"].contains(type) {
              throw ValidationError("Qwen4 requires uncompressed indexer history. Omit TurboQuant.")
          }
@@ -42,7 +23,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if streamExperts, architecture.modelType != "qwen4_moe", architecture.modelType != "qwen4_moe_text" {
              throw ValidationError("Select Qwen4 MoE safetensors for expert streaming.")
          }
-@@ -1217,7 +1237,7 @@
+@@ -1157,7 +1164,7 @@ struct MLXServer: AsyncParsableCommand {
          phase = .mainModelLoad
          if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
              guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
@@ -51,7 +32,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use text-only encoder reranking without generation options.")
              }
              let reranker = try await RerankerModelFactory.shared.loadContainer(
-@@ -1295,7 +1315,7 @@
+@@ -1235,7 +1242,7 @@ struct MLXServer: AsyncParsableCommand {
          let loadedAsVision = isVision
          if let decision = try await ScoringRoutes.Backend.decision(in: container) {
              guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
@@ -60,7 +41,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use decision models without generation options or adapters.")
              }
              tracker.finish()
-@@ -1307,6 +1327,11 @@
+@@ -1247,6 +1254,11 @@ struct MLXServer: AsyncParsableCommand {
                  partitionPlan: partitionPlan, phase: &phase)
              return
          }
@@ -72,8 +53,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let loadedAdapter = try await loadAdapter(into: container)
          let sparse: SpecPrefill?
          if let path = specPrefillDraft {
-@@ -1735,6 +1760,9 @@
-
+@@ -1675,6 +1687,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if streamExperts { return false }
 +        if kvBits != nil, architecture.supportsVision, !noVision {
@@ -82,7 +63,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if mtp, gemmaAssistantTarget(architecture.modelType) {
              guard mtpAssistantModel != nil, !noVision else {
                  throw ValidationError("Gemma 4 MTP requires --mtp-assistant-model and the vision-language target.")
-@@ -1831,6 +1859,7 @@
+@@ -1771,6 +1786,7 @@ struct MLXServer: AsyncParsableCommand {
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
@@ -90,7 +71,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              mtp: self.mtp,
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
-@@ -2107,6 +2136,7 @@
+@@ -2047,6 +2063,7 @@ struct ServerConfig: Sendable {
      let prefillSize: Int
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
@@ -98,10 +79,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
-@@ -3444,6 +3474,20 @@
+@@ -3368,6 +3385,20 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
      }
  }
-
+ 
 +func validateAffineDefault(_ bits: Int, model: any LanguageModel) throws {
 +    try validateKVCompression(bits, model: type(of: model))
 +    let status = try model.cacheStatus(parameters: GenerateParameters(kvBits: bits))
@@ -119,7 +100,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
  private func validateKVCompression(_ bits: Int?, container: ModelContainer, contextLength: Int?) async throws {
      guard bits != nil else { return }
      try await container.perform { context in
-@@ -3476,8 +3520,10 @@
+@@ -3400,8 +3431,10 @@ func handleChatCompletion(
      let reasoning: ChatReasoning
      let preparation: GenerationSlot?
      do {
@@ -132,17 +113,15 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if let maximum = chatReq.maxCompletionTokens, maximum < 1 {
              throw ChatConstraint.invalid(.maxCompletionTokens, "Use a positive max_completion_tokens value.")
          }
-@@ -5851,7 +5897,8 @@
-     let suppressed: Set<Int>
+@@ -5776,6 +5809,7 @@ func handleTextCompletion(
      let preparation: GenerationSlot?
      do {
--        compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
-+        compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
+         compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
 +            .applyingKVDefault(config)
          try compReq.validateSampling()
          preparation = try await config.sparse?.reservePreparation()
          try await compReq.validateNormalizedGreedy(config: config, container: container)
-@@ -7195,10 +7242,8 @@
+@@ -7119,10 +7153,8 @@ struct ChatCompletionRequest: Decodable {
      let preserveThinking: Bool?
      /// Top-level thinking override emitted by Aegis-AI gateway
      let enableThinking: Bool?
@@ -152,10 +131,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -    let kvBits: Int?
 +    /// The request can override the server's affine KV precision.
 +    var kvBits: Int?
-
+ 
      enum CodingKeys: String, CodingKey {
          case model, messages, stream, temperature, tools, stop, seed, priority
-@@ -7326,7 +7371,7 @@
+@@ -7250,7 +7282,7 @@ struct StopSequences: Decodable {
  struct TextCompletionRequest: Decodable {
      let priority: GenerationPriority?
      let model: String?

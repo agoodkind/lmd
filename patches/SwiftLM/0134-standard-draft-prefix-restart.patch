@@ -39,18 +39,18 @@ index 92241be..773a3c8 100644
      }
 
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 8feb294..ebe975b 100644
+index 2b3b5cf7bad6139b6835491bd23e4f3b7c4cde1f..eb6cae570c95157aca995273b3bd2db0b81f19e7 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1708,6 +1708,7 @@ struct MLXServer: AsyncParsableCommand {
-
+@@ -1629,6 +1629,7 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // ── Load draft model for speculative decoding ──
          let draftModelRef: DraftModelRef?
 +        var standardDraftDirectory: URL?
          let numDraftTokensConfig = self.numDraftTokens
          if let draftModelPath = self.draftModel, !self.dflash {
              print("[SwiftLM] Loading draft model for speculative decoding: \(draftModelPath)")
-@@ -1739,6 +1740,11 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1660,6 +1661,11 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("Use the indexed text model without speculative decoding.")
              }
              draftModelRef = draft
@@ -62,7 +62,7 @@ index 8feb294..ebe975b 100644
              print("[SwiftLM] Draft model loaded successfully (\(numDraftTokensConfig) tokens/round)")
              print("[SwiftLM] Using speculative decoding: \(draftModelPath) → \(modelId) (\(numDraftTokensConfig) draft tokens/round)")
          } else {
-@@ -1962,8 +1968,15 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1883,8 +1889,15 @@ struct MLXServer: AsyncParsableCommand {
          let batchVision = loadedAsVision ? await ContinuousBatcher.supports(container) : false
          let disk: PromptCacheDisk?
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
@@ -79,10 +79,10 @@ index 8feb294..ebe975b 100644
              let loaded = await container.configuration
              guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
-@@ -3078,6 +3091,47 @@ actor PromptCache {
+@@ -3011,6 +3024,47 @@ actor PromptCache {
      private var evictions = 0
      private var diskHits = 0
-
+ 
 +    var hasStandardDraft: Bool { disk?.storesStandardDraft == true }
 +
 +    func restoreStandardDraft(
@@ -127,10 +127,10 @@ index 8feb294..ebe975b 100644
      func scope(for salt: PromptCacheSalt?) -> PromptCacheScope {
          PromptCacheScope(digest: salt?.digest, generation: generation)
      }
-@@ -4771,11 +4825,8 @@ func cachedGeneration(
+@@ -4687,11 +4741,8 @@ func cachedGeneration(
          // raw <|image|>/<|audio|> token embeddings instead of the projected features.
          let isMultimodalRequest = lmInput.image != nil || lmInput.video != nil || lmInput.audio != nil
-
+ 
 -        // ── Decision branch ──
 -        // Speculative decoding is CHECKED FIRST because a cache-hit rollback
 -        // corrupts the draft model's KV state (draft and main model cycle tokens
@@ -141,7 +141,7 @@ index 8feb294..ebe975b 100644
          // Skip it for VLM/Omni-loaded models too, with two exceptions. Gemma 4's text-only
          // path is stateless. Qwen3.5/3.6 needs the cached prefix's position state, which is
          // rebuilt for text-only prompts, and only the hybrid path below passes it on, so the
-@@ -4978,13 +5029,17 @@ func cachedGeneration(
+@@ -4895,13 +4946,17 @@ func cachedGeneration(
                      suspensionSlot: suspensionSlot, preparedIterator: iterator)
              } else if let draftRef = draftModelRef {
                  // Speculative decoding path: draft model generates candidates, main model verifies.
@@ -161,7 +161,7 @@ index 8feb294..ebe975b 100644
                  )
              } else {
                  if let drafter = config.mtpDrafter {
-@@ -5694,10 +5749,13 @@ func chatGenerateStream(
+@@ -5611,10 +5666,13 @@ func chatGenerateStream(
      thinkingPreOpened: Bool = false,
      suspensionSlot: GenerationSlot? = nil,
      preparedIterator: TokenIterator? = nil,

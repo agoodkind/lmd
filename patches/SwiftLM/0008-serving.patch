@@ -479,20 +479,20 @@ index 0000000000000000000000000000000000000000..1f81b381b483525209ac0ce03259aded
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500db37b6c95 100644
+index 63405c56bc7908ff55a97b67fb872b69df9ff665..324747eb16dcb1cd824987361a6fb63edd5783b0 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -43,17 +43,41 @@ private struct HubDownloader: Downloader, Sendable {
      }
  }
-
+ 
 -private struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
 +struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
      /// Carried purely so template diagnostics can name the offending checkpoint; the
      /// on-disk directory is a snapshot hash and means nothing to the person reading it.
      let modelId: String
      init(modelId: String = "this model") { self.modelId = modelId }
-
+ 
      func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
 -        let unigramRemapped = Self.remappingUnigramTokenizerClassIfNeeded(in: directory, modelId: modelId)
 +        let tokenizerDirectory = Self.tokenizerDirectory(in: directory)
@@ -526,7 +526,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        else { return directory }
 +        return compatibility
      }
-
+ 
      /// swift-transformers' `TokenizerModel.from(...)` picks a concrete tokenizer
 @@ -217,9 +241,11 @@ private struct TransformersTokenizerBridge: MLXLMCommon.Tokenizer, Sendable {
      let upstream: any Tokenizers.Tokenizer
@@ -570,13 +570,13 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 @@ -627,9 +658,18 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Prompt cache entries kept in memory (LRU; values below 1 are raised to 1). More entries let interleaved sessions each keep their prefix, at the cost of one KV copy per entry. Under memory pressure the cache keeps only its most recent entry (warning) or is emptied (critical)")
      var promptCacheEntries: Int = 1
-
+ 
 +    @Option(name: .customLong("prompt-cache-disk-mb"), help: "Keep up to this many MiB of prompt state per model on disk. Zero disables persistence.")
 +    var promptCacheDiskMB: Int = 0
 +
      @Flag(name: .long, help: "Enable thinking/reasoning mode (Qwen3.5 etc). Default: disabled")
      var thinking: Bool = false
-
+ 
 +    @Option(name: .long, help: "Set the reasoning effort when a request omits both effort and enable_thinking.")
 +    var defaultReasoningEffort: ReasoningEffort?
 +
@@ -585,27 +585,27 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +
      @Option(name: .long, help: "Hard cap on reasoning tokens per request (overridable per request with thinking_budget). After N thinking tokens the server closes the thinking block and the model answers. 0 closes it immediately. Needs thinking enabled and --max-tokens (or the request's max_tokens) large enough to hold the budget plus the answer. Default: no cap")
      var thinkingBudget: Int?
-
+ 
 @@ -645,7 +685,7 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable ALM (audio-language model) mode for audio inputs")
      var audio: Bool = false
-
+ 
 -    @Option(name: .long, help: "GPU memory limit in MB (default: system limit)")
 +    @Option(name: .long, help: "MLX memory reclamation threshold in MiB, including model loading.")
      var memLimit: Int?
-
+ 
      @Option(name: .long, help: "API key for bearer token authentication")
 @@ -669,12 +709,18 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable 16-worker background SSD thread pool queue (PAPPS). Requires --stream-experts.")
      var ssdPrefetch: Bool = false
-
+ 
 -    @Flag(name: .long, help: "Enable TurboQuant KV-cache compression (3-bit PolarQuant+QJL). Compresses KV history > 8192 tokens to ~3.5 bits/token — recommended for 100k+ context. Default: disabled")
 +    @Flag(name: .long, help: "Use TurboQuant after 8192 tokens. The turbo3 scheme uses eight-bit affine quantization on boundary layers.")
      var turboKV: Bool = false
-
+ 
      @Option(name: .long, help: "Chunk size for prefill evaluation (default: 512, lower to prevent GPU timeout on large models)")
      var prefillSize: Int = 512
-
+ 
 +    @Option(name: .customLong("coreml-prefill"), help: "Use a checkpoint-matched prefill.mlmodelc on cold text chat prompts. Core ML can select CPU or Neural Engine.")
 +    var coreMLPrefillPath: String?
 +
@@ -614,18 +614,18 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +
      @Option(name: .long, help: "Draft model for speculative decoding (local path or HuggingFace ID). Must share tokenizer with main model.")
      var draftModel: String?
-
-@@ -690,16 +736,95 @@ struct MLXServer: AsyncParsableCommand {
+ 
+@@ -690,12 +736,59 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable Multi-Token Prediction (MTP) Speculative Decoding.")
      var mtp: Bool = false
-
+ 
 -    @Option(name: .long, help: "Number of MTP tokens to generate per speculation round (default: 3)")
 +    @Option(name: .long, help: "Draft tokens per MTP round. Qwen3.5 GGUF uses one. Other models default to three.")
      var numMtpTokens: Int = 3
-
+ 
      @Option(name: .long, help: "Assistant checkpoint providing MTP heads, for model families that ship them separately instead of in the main checkpoint (Gemma 4). Ignored when the main model carries its own MTP heads (Qwen3.5, DeepSeek V4).")
      var mtpAssistantModel: String?
-
+ 
 +    func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> DFlashDraftModel {
 +        guard let target else {
 +            throw ValidationError("The target model does not support DFlash.")
@@ -674,47 +674,11 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +    }
 +
      func validate() throws {
-+        if let memLimit, !(1...(Int.max / 1_048_576)).contains(memLimit) {
-+            throw ValidationError("--mem-limit requires a positive MiB value within the supported range.")
-+        }
-+        if let coreMLPrefillPath {
-+            guard !coreMLPrefillPath.isEmpty, ModelStorage.isLocalDirectoryPath(model) else {
-+                throw ValidationError("--coreml-prefill requires a compiled sidecar and a local model directory.")
-+            }
-+            guard parallel == 1, ctxSize == nil, !turboKV, !streamExperts, !vision, !audio,
-+                  !mtp, draftModel == nil, !dflash else {
-+                throw ValidationError("--coreml-prefill requires one text slot and an ordinary unbounded MLX KV cache.")
-+            }
-+        }
-+        if let dflashBlockSize {
-+            guard dflash else {
-+                throw ValidationError("--dflash-block-size requires --dflash.")
-+            }
-+            guard dflashBlockSize > 0 else {
-+                throw ValidationError("--dflash-block-size must be positive.")
-+            }
-+        }
-+        if dflash && mtp {
-+            throw ValidationError("Choose either --dflash or --mtp.")
-+        }
-+        guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
-+            throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
-+        }
          if let thinkingBudget, thinkingBudget < 0 {
              throw ValidationError("--thinking-budget must be 0 or more.")
-         }
-+        if reasoningEffort != nil, defaultReasoningEffort != nil {
-+            throw ValidationError("Choose either --reasoning-effort or --default-reasoning-effort.")
-+        }
-+        if thinkingBudget != nil, (reasoningEffort ?? defaultReasoningEffort)?.enabled == false {
-+            throw ValidationError("--thinking-budget requires an effort that enables thinking.")
-+        }
-         if vision && noVision {
-             throw ValidationError("--vision and --no-vision are mutually exclusive.")
-         }
-@@ -728,6 +853,12 @@ struct MLXServer: AsyncParsableCommand {
+@@ -728,6 +821,12 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      private mutating func runInner(phase: inout LoadPhase) async throws {
 +        if let length = exportPrefill {
 +            let directory = URL(fileURLWithPath: model, isDirectory: true)
@@ -725,10 +689,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // Raise the open-file limit: large sharded models (e.g. Kimi K2.5, 182 safetensor
          // shards) + draft model + metallib + dylibs can exhaust the default macOS FD limit of 256.
          var rl = rlimit()
-@@ -777,19 +908,40 @@ struct MLXServer: AsyncParsableCommand {
+@@ -777,19 +876,40 @@ struct MLXServer: AsyncParsableCommand {
          let isHubId = !ModelStorage.isLocalDirectoryPath(modelId)
              && !FileManager.default.fileExists(atPath: modelId)
-
+ 
 -        var modelConfig = resolveModelConfiguration(for: modelId)
 -        if case .directory(let localDirectory) = modelConfig.id {
 -            if ModelStorage.isLocalDirectoryPath(modelId) {
@@ -748,11 +712,11 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            phase = .architectureProbe
 +            guard !streamExperts, !audio else {
 +                throw ValidationError("GGUF loading does not support audio or expert streaming.")
-+            }
+             }
 +            let speculative = draftModel != nil || dflash || mtp
 +            guard !vision || !speculative else {
 +                throw ValidationError("Choose either vision or speculative decoding for GGUF.")
-             }
++            }
 +            gguf = try GGUFModelInfo.inspect(url: ggufURL, includeVision: !noVision && !speculative)
 +            if mtp {
 +                guard gguf?.mtpLayers == 1 else {
@@ -778,7 +742,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          }
          
          // ── Pre-load profiling (only when needed) ──
-@@ -817,6 +969,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -817,6 +937,17 @@ struct MLXServer: AsyncParsableCommand {
              modelDirectoryComplete = resolved.complete
          }
          var mainModelProfile: ModelProfile? = nil
@@ -795,11 +759,11 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        }
          if self.streamExperts, let dir = modelDirectory {
              mainModelProfile = ModelProfiler.profile(modelDirectory: dir, modelId: modelId)
-
-@@ -1041,16 +1204,26 @@ struct MLXServer: AsyncParsableCommand {
+ 
+@@ -1041,16 +1172,26 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
-
+ 
 +        // Set the explicit threshold before the loader materializes the weights.
 +        if let memLimit {
 +            Memory.memoryLimit = memLimit * 1_048_576
@@ -827,7 +791,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // architecture is probed above for both paths; the CLI previously discarded it
          // here (`let isVision = self.vision`), so a known VLM checkpoint loaded as a
          // plain LLM unless the user remembered `--vision` — confirmed by running
-@@ -1120,7 +1293,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1120,7 +1261,7 @@ struct MLXServer: AsyncParsableCommand {
                  ) { progress in
                      tracker.printProgress(progress)
                  }
@@ -836,7 +800,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
                  // image_mean). The text model can still serve, so fall back rather than
-@@ -1171,13 +1344,6 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1171,13 +1312,6 @@ struct MLXServer: AsyncParsableCommand {
          let dflashTargetModel: (any DFlashTargetModel)? = await container.perform { context -> (any DFlashTargetModel)? in
              context.model as? any DFlashTargetModel
          }
@@ -847,13 +811,13 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -                print("[SwiftLM] ⚠️  DFlash enabled but target model does NOT conform to DFlashTargetModel")
 -            }
 -        }
-
+ 
          // ── Load draft model for speculative decoding ──
          let draftModelRef: DraftModelRef?
-@@ -1212,6 +1378,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1212,6 +1346,14 @@ struct MLXServer: AsyncParsableCommand {
              draftModelRef = nil
          }
-
+ 
 +        let ggufDrafter: MTPDrafterContainer?
 +        if self.mtp, gguf != nil {
 +            phase = .mtpAssistantLoad
@@ -865,7 +829,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // ── Load the MTP assistant, for families that ship MTP heads separately ──
          // Qwen3.5 and DeepSeek V4 carry their MTP heads inside the main checkpoint and
          // conform to MTPLanguageModel directly, so generateMTP already works for them.
-@@ -1252,59 +1426,13 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1252,59 +1394,13 @@ struct MLXServer: AsyncParsableCommand {
          // ── Load DFlash draft model for block-diffusion speculative decoding ──
          let dflashModel: DFlashDraftModel?
          let dflashBlockSizeConfig = self.dflashBlockSize
@@ -931,7 +895,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          } else {
              dflashModel = nil
          }
-@@ -1460,8 +1588,11 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1460,8 +1556,11 @@ struct MLXServer: AsyncParsableCommand {
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              mtp: self.mtp,
@@ -943,9 +907,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            defaultReasoningEffort: self.defaultReasoningEffort,
 +            reasoningEffort: self.reasoningEffort
          )
-
+ 
          let parallelSlots = self.parallel
-@@ -1489,7 +1620,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1489,7 +1588,8 @@ struct MLXServer: AsyncParsableCommand {
          let corsStr = corsOrigin ?? "disabled"
          let memLimitStr = self.memLimit.map { "\($0)MB" } ?? "system_default"
          let authStr = apiKeyValue != nil ? "enabled" : "disabled"
@@ -955,10 +919,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          let ssdStr = self.streamExperts ? "enabled" : "disabled"
          let turboKVStr = config.turboKV ? "enabled" : "disabled"
          let mtpStr = config.mtp ? "enabled (\(config.numMtpTokens) tokens/round)" : "disabled"
-@@ -1498,6 +1630,57 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1498,6 +1598,57 @@ struct MLXServer: AsyncParsableCommand {
              print("[SwiftLM] ⚠️  --turbo-kv has no effect with --ctx-size \(ctx): a bounded context gives the attention layers a RotatingKVCache, and TurboKV only compresses KVCacheSimple. Drop --ctx-size to use --turbo-kv.")
          }
-
+ 
 +        let batchVision = loadedAsVision ? await ContinuousBatcher.supports(container) : false
 +        let disk: PromptCacheDisk?
 +        let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
@@ -1013,8 +977,8 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // ── Build Hummingbird router ──
          // The non-streaming handlers need the connection to notice a client leaving.
          let router = Router(context: ConnectionRequestContext.self)
-@@ -1514,13 +1697,27 @@ struct MLXServer: AsyncParsableCommand {
-
+@@ -1514,13 +1665,27 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Health (enhanced v3 with memory + stats + partition plan)
          let isSSDStream = self.streamExperts  // capture before escaping closure
 +        registerPromptCacheRoutes(router, cache: promptCache)
@@ -1041,7 +1005,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              // Build partition info string
              var partitionJson = ""
              if let plan = partitionPlan {
-@@ -1545,7 +1742,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1545,7 +1710,7 @@ struct MLXServer: AsyncParsableCommand {
                  }
              }
              let payload = """
@@ -1050,7 +1014,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
  """
              return Response(
                  status: .ok,
-@@ -1557,7 +1754,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1557,7 +1722,7 @@ struct MLXServer: AsyncParsableCommand {
          // Models list
          router.get("/v1/models") { _, _ -> Response in
              let payload = """
@@ -1059,15 +1023,15 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              """
              return Response(
                  status: .ok,
-@@ -1567,7 +1764,6 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1567,7 +1732,6 @@ struct MLXServer: AsyncParsableCommand {
          }
-
+ 
          // Chat completions — handler extracted to avoid type-checker timeout
 -        let promptCache = PromptCache(maxEntries: config.promptCacheEntries)
          // Cached KV is the largest evictable allocation; give it back before the OS has to
          // compress or kill. A warning drops every entry but the most recent one (the live
          // conversation), so with the default --prompt-cache-entries 1 it drops nothing; a
-@@ -1589,34 +1785,66 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1589,34 +1753,66 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
          memoryPressure.resume()
@@ -1137,7 +1101,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +                }
              }
          }
-
+ 
          // Text completions — handler extracted to avoid type-checker timeout
          router.post("/v1/completions") { request, context -> Response in
              do {
@@ -1156,7 +1120,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              } catch {
                  return Response(
                      status: .internalServerError,
-@@ -1788,6 +2016,9 @@ struct ServerConfig: Sendable {
+@@ -1788,6 +1984,9 @@ struct ServerConfig: Sendable {
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
@@ -1164,12 +1128,12 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +    var defaultReasoningEffort: ReasoningEffort? = nil
 +    var reasoningEffort: ReasoningEffort? = nil
  }
-
+ 
  // ── SSD Memory Budget ────────────────────────────────────────────────────────
-@@ -2032,6 +2263,17 @@ actor ServerStats {
+@@ -2032,6 +2231,17 @@ actor ServerStats {
          requestsActive += 1
      }
-
+ 
 +    /// Preparation and the first model step can fail before a response owns completion.
 +    nonisolated func preparing<Value>(_ slot: GenerationSlot, _ operation: () async throws -> Value) async throws -> Value {
 +        do {
@@ -1184,7 +1148,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      func requestFinished(tokens: Int, duration: TimeInterval) {
          requestsActive -= 1
          tokensGenerated += tokens
-@@ -2063,11 +2305,18 @@ struct RecurrentCheckpoint {
+@@ -2063,11 +2273,18 @@ struct RecurrentCheckpoint {
  actor PromptCache {
      struct CachedState {
          let tokens: [Int]            // Full token sequence that generated this KV state
@@ -1202,17 +1166,17 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        var reply: ReplyCheckpoint?
 +        var features: MLXArray?
      }
-
+ 
      /// Most checkpoints kept per entry; each holds one small recurrent state per layer.
-@@ -2075,11 +2324,93 @@ actor PromptCache {
-
+@@ -2075,11 +2292,93 @@ actor PromptCache {
+ 
      /// Most recently used first. Holds at most `maxEntries`.
      private var entries: [CachedState] = []
 +    private var replyFingerprints: [ReplyFingerprint] = []
      private let maxEntries: Int
      private var hits: Int = 0
      private var misses: Int = 0
-
+ 
 -    init(maxEntries: Int = 1) { self.maxEntries = max(1, maxEntries) }
 +    private let disk: PromptCacheDisk?
 +    private var generation: UInt64 = 0
@@ -1296,10 +1260,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        self.maxEntries = max(1, maxEntries)
 +        self.disk = disk
 +    }
-
+ 
      /// How many trailing tokens of a saved prompt a newer prompt may drop or rewrite and
      /// still replace it (see `isSuperseded`).
-@@ -2150,7 +2481,7 @@ actor PromptCache {
+@@ -2150,7 +2449,7 @@ actor PromptCache {
      /// restoring.
      private static func canRewindToAnyPrefix(cache: [KVCache], metaStates: [[String]]) -> Bool {
          for (layer, meta) in zip(cache, metaStates) {
@@ -1308,7 +1272,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              if layer is RotatingKVCache, ringHasDroppedTokens(metaState: meta) { return false }
          }
          return true
-@@ -2172,14 +2503,32 @@ actor PromptCache {
+@@ -2172,9 +2471,11 @@ actor PromptCache {
      /// passes its own checkpoints (and, for an exact hit, its end state) on to this one.
      func save(
          tokens: [Int], cache: [KVCache], allowRecurrent: Bool = false,
@@ -1322,33 +1286,14 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              return
          }
          // Nothing can restore an empty prompt, and it would only take a slot.
-         guard !tokens.isEmpty else { return }
-         let P = tokens.count
-+        if let features {
-+            guard features.ndim == 3, features.dim(0) == 1, features.dim(1) == P,
-+                  [.float16, .bfloat16, .float32].contains(features.dtype),
-+                  scope?.digest?.hasPrefix("dflash2:\(features.dim(2)):") == true else { return }
-+        } else if scope?.digest?.hasPrefix("dflash2:") == true {
-+            return
-+        }
-+        var cache = cache
-+        for (index, layer) in cache.enumerated() where layer is TurboQuantKVCache || layer is QuantizedKVCache {
-+            guard let format = CompressedPromptLayer(layer), layer.offset >= P else { return }
-+            // Decode can append tokens before the completion callback. Keep the prompt only.
-+            let prefix = layer.copy()
-+            prefix.trim(layer.offset - P)
-+            guard format.accepts(prefix.state, metadata: prefix.metaState, length: P) else { return }
-+            cache[index] = prefix
-+        }
-         // For attention KVCacheSimple layers, the state tensor is [B, H, T, D] with a
-         // pre-allocated T that can exceed the actual prompt length P. If we store the
-         // full over-sized buffer, restore()'s trim() by (cached.tokens.count - matchLen)
-@@ -2213,36 +2562,155 @@ actor PromptCache {
+@@ -2213,36 +2514,155 @@ actor PromptCache {
              || !Self.canRewindToAnyPrefix(cache: cache, metaStates: metaStates)
          // Read the resumed-from entry before the removal below drops it.
          let carried = allowRecurrent
 -            ? inheritedCheckpoints(tokens: tokens, resumedFrom: resumedFrom, cache: cache) : []
 -        let merged = Self.mergedCheckpoints(carried + checkpoints, before: P)
+-        entries.removeAll {
+-            Self.isSuperseded($0.tokens, by: tokens, exactPrefixOnly: exactPrefixOnly)
 +            ? inheritedCheckpoints(tokens: tokens, resumedFrom: resumedFrom, cache: cache, digest: scope?.digest) : []
 +        let combined = carried + checkpoints
 +        let merged = Self.mergedCheckpoints(combined, before: P)
@@ -1362,9 +1307,12 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            }
 +            lost.formUnion(combined.map(\.position))
 +            lost.subtract(merged.map(\.position))
-+        }
-         entries.removeAll {
--            Self.isSuperseded($0.tokens, by: tokens, exactPrefixOnly: exactPrefixOnly)
+         }
+-        entries.insert(
+-            CachedState(tokens: tokens, states: states, metaStates: metaStates, checkpoints: merged),
+-            at: 0)
+-        if entries.count > maxEntries { entries.removeLast(entries.count - maxEntries) }
++        entries.removeAll {
 +            $0.digest == scope?.digest && $0.compatible(with: cache)
 +                && Self.isSuperseded($0.tokens, by: tokens, exactPrefixOnly: exactPrefixOnly)
 +        }
@@ -1421,11 +1369,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +                guard layer.offset >= last.position else { return }
 +                states.append(layer.state.map { $0[.ellipsis, ..<last.position, 0...] })
 +            }
-         }
--        entries.insert(
--            CachedState(tokens: tokens, states: states, metaStates: metaStates, checkpoints: merged),
--            at: 0)
--        if entries.count > maxEntries { entries.removeLast(entries.count - maxEntries) }
++        }
 +        rememberReply(scope: scope, prompt: prompt, generated: generated)
 +        entries[index].reply = ReplyCheckpoint(tokens: ids[...], states: states,
 +            promptCount: boundary, durable: durable, recurrent: indices, features: features)
@@ -1472,7 +1416,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +                                   digest: scope?.digest, visionDelta: visionDelta)
 +        disk.save(snapshot, cache: cache, replyStart: prompt.count)
      }
-
+ 
      /// Checkpoints of the entry a restore resumed from, up to `resumedFrom`, plus that
      /// entry's end state when the restore took all of it. Both are valid for `tokens`
      /// because they lie inside the prefix it shares with the entry.
@@ -1514,7 +1458,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          }
          return inherited
      }
-@@ -2274,19 +2742,60 @@ actor PromptCache {
+@@ -2274,19 +2694,60 @@ actor PromptCache {
      @discardableResult
      func evict(keepMostRecent: Bool) -> Int {
          let keep = keepMostRecent ? 1 : 0
@@ -1529,7 +1473,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        }
          return dropped
      }
-
+ 
      /// Find the cached entry with the longest usable common prefix with `newTokens`.
      /// Restores matched KV state, trims any excess — mirrors llama-server behaviour.
      /// Returns the number of matched tokens, or nil on a complete miss.
@@ -1578,7 +1522,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              misses += 1
              return nil
          }
-@@ -2299,48 +2808,74 @@ actor PromptCache {
+@@ -2299,48 +2760,74 @@ actor PromptCache {
          // and there is no trim(excess) operator for it. Treat any cache containing
          // a recurrent layer as a miss before we touch anything.
          let hasRecurrentLayer = cache.contains { layer in
@@ -1650,7 +1594,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -        return matchLen
 +        return (matchLen, cached.visionDelta)
      }
-
+ 
      /// Length of the common prefix between `entry` and `newTokens`, or nil when restoring
      /// that entry into `cache` and trimming the excess would corrupt a layer.
 -    private func usableMatch(_ entry: CachedState, newTokens: [Int], cache: [KVCache]) -> Int? {
@@ -1667,10 +1611,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // Pre-flight safety check: compute the minimum sequence length across
          // all cached layers. Sliding-window layers (RotatingKVCache) store far
          // fewer tokens than the full prompt (e.g. 1440 vs 5537). If the trim
-@@ -2367,31 +2902,64 @@ actor PromptCache {
+@@ -2367,31 +2854,64 @@ actor PromptCache {
          return matchLen
      }
-
+ 
 -    /// Hybrid-model restore. Recurrent state cannot be trimmed, only resumed, so a cached
 +    func restoreDFlash(tokens: [Int], limit: Int, into cache: [KVCache],
 +                       scope: PromptCacheScope, prefill: PrefillState) -> MLXArray? {
@@ -1737,7 +1681,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          }
          if let checkpoint {
              // Recurrent layers jump back to the checkpoint; attention layers drop the
-@@ -2400,28 +2968,38 @@ actor PromptCache {
+@@ -2400,28 +2920,38 @@ actor PromptCache {
                  var layer = cache[i]
                  layer.state = state.map(detachedArray)
              }
@@ -1760,7 +1704,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        }
 +        return (length, cached.features.map { $0[0..., ..<length, 0...] })
      }
-
+ 
      /// How many tokens of `entry` a hybrid restore can resume, and the checkpoint to
      /// resume from when that is short of the whole entry. Nil when it cannot.
      private func hybridResumePoint(
@@ -1783,7 +1727,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                canRewindAttention(entry, cache: cache)
          else { return nil }
          return (cp.position, cp)
-@@ -2433,7 +3011,7 @@ actor PromptCache {
+@@ -2433,7 +2963,7 @@ actor PromptCache {
      /// live cache has not been restored yet).
      private func canRewindAttention(_ entry: CachedState, cache: [KVCache]) -> Bool {
          for (i, layer) in cache.enumerated() {
@@ -1792,7 +1736,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              guard layer is RotatingKVCache, entry.metaStates[i].count > 3,
                    let maxSize = Int(entry.metaStates[i][1]), let offset = Int(entry.metaStates[i][3]),
                    offset < maxSize
-@@ -2458,9 +3036,9 @@ actor PromptCache {
+@@ -2458,9 +2988,9 @@ actor PromptCache {
  /// exact snapshot taken at the boundary, and the ring's state + metaState round-trip it.
  func hybridCacheBoundary(promptTokens: [Int], imStartId: Int?, cache: [KVCache]) -> Int? {
      guard let imStartId,
@@ -1804,7 +1748,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                    || type(of: $0) == RotatingKVCache.self
            }),
            let boundary = promptTokens.lastIndex(of: imStartId), boundary > 0
-@@ -2496,7 +3074,7 @@ func hybridCheckpointPositions(
+@@ -2496,7 +3026,7 @@ func hybridCheckpointPositions(
  /// live arrays are overwritten by the next prefill segment, so they must not be shared.
  func recurrentSnapshot(_ cache: [KVCache]) -> [Int: [MLXArray]] {
      var layers: [Int: [MLXArray]] = [:]
@@ -1813,7 +1757,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          layers[i] = layer.state.map(detachedArray)
      }
      eval(layers.values.flatMap { $0 })
-@@ -2572,9 +3150,10 @@ func prefillHybridPrompt(
+@@ -2572,9 +3102,10 @@ func prefillHybridPrompt(
  /// is stateless, and Qwen3.5 on the hybrid path gets its state back from
  /// `textOnlyContinuationState`. Other VLMs need state that the cache does not store.
  func shouldSkipPromptCache(
@@ -1824,12 +1768,12 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -    isMultimodalRequest || kvBitsSet || (isVLM && !vlmTextCacheSafe)
 +    historyPenalty || isMultimodalRequest || kvBitsSet || (isVLM && !vlmTextCacheSafe)
  }
-
+ 
  /// Where a cache containing sliding-window (RotatingKVCache) layers may snapshot: the
-@@ -2589,6 +3168,17 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
-
+@@ -2589,6 +3120,17 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
+ 
  // ── Request Body Extraction ──────────────────────────────────────────────────
-
+ 
 +/// A buffered reply cannot detect a disconnected client by writing output.
 +private func monitorClient(
 +    _ request: Request, operation: (Request) async throws -> Response
@@ -1844,7 +1788,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
  func collectBody(_ request: Request) async throws -> Data {
      var bodyBuffer = try await request.body.collect(upTo: 100 * 1024 * 1024)
      let bodyBytes = bodyBuffer.readBytes(length: bodyBuffer.readableBytes) ?? []
-@@ -2627,27 +3217,39 @@ func stopTokenIDs(
+@@ -2627,27 +3169,39 @@ func stopTokenIDs(
  func dflashGenerationStream<Handler: TokenLoopHandler>(
      _ events: AsyncStream<DFlashEvent>,
      tokenLimit: Int,
@@ -1887,7 +1831,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                      // A stop id ends the generation whatever the handler answers, as on the
                      // standard path (Evaluate.swift breaks out on any stop id). Otherwise the
                      // committed tokens after it, from the same DFlash block, kept flowing (#265).
-@@ -2664,6 +3266,7 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -2664,6 +3218,7 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
                      continuation.yield(handler.infoEvent(GenerateCompletionInfo(
                          promptTokenCount: promptTokenCount,
                          generationTokenCount: generated,
@@ -1895,7 +1839,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                          promptTime: prefillSeconds,
                          generationTime: max(0, Date().timeIntervalSince(started) - prefillSeconds),
                          stopReason: .stop
-@@ -2679,9 +3282,16 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -2679,9 +3234,16 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
                      // or max_tokens (rather than a textual stop sequence) closes the
                      // stream with no `[DONE]` sentinel.
                      let prefillSec = summary.phaseTimingsUs.prefill / 1_000_000.0
@@ -1912,10 +1856,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                          promptTime: prefillSec,
                          generationTime: summary.elapsedUs / 1_000_000.0 - prefillSec,
                          stopReason: summary.generationTokens >= tokenLimit ? .length : .stop
-@@ -2696,6 +3306,46 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
-
+@@ -2696,6 +3258,46 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+ 
  // ── Chat Completions Handler ─────────────────────────────────────────────────
-
+ 
 +extension GenerateParameters {
 +    var usesHistoryPenalty: Bool {
 +        let repetition = repetitionPenalty ?? 1
@@ -1959,7 +1903,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
  func handleChatCompletion(
      request: Request,
      bodyData: Data,
-@@ -2704,49 +3354,72 @@ func handleChatCompletion(
+@@ -2704,49 +3306,72 @@ func handleChatCompletion(
      semaphore: AsyncSemaphore,
      stats: ServerStats,
      promptCache: PromptCache,
@@ -2003,7 +1947,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      let isStream = chatReq.stream ?? false
 -    let jsonMode = chatReq.responseFormat?.type == "json_object"
      let emitPrefillProgress = prefillProgressEnabled(in: request)
-
+ 
      // ── Merge per-request overrides with CLI defaults ──
      let tokenLimit = chatReq.maxTokens ?? chatReq.maxCompletionTokens ?? config.maxTokens
 -    let temperature = chatReq.temperature.map(Float.init) ?? config.temp
@@ -2032,7 +1976,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +    let stopSequences = chatReq.stop?.values ?? []
 +    let modelStops = chatReq.ignoreEOS == true ? [] : implicitStops
      let includeUsage = chatReq.streamOptions?.includeUsage ?? false
-
+ 
 -    // Log extra sampling params if provided (accepted for API compat, not all are used)
 -    if chatReq.frequencyPenalty != nil || chatReq.presencePenalty != nil {
 -        // These are accepted but may not affect generation if MLX doesn't support them
@@ -2051,7 +1995,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      // ── chat_template_kwargs cannot replace what the server hands the template itself ──
      if let name = reservedTemplateKwarg(in: chatReq.chatTemplateKwargs) {
          let errBody = "{\"error\":{\"message\":\"'chat_template_kwargs.\(name)' is set by the server and cannot be overridden.\",\"type\":\"invalid_request_error\",\"param\":\"chat_template_kwargs.\(name)\"}}"
-@@ -2780,7 +3453,12 @@ func handleChatCompletion(
+@@ -2780,7 +3405,12 @@ func handleChatCompletion(
          repetitionPenalty: repeatPenalty,
          prefillStepSize: config.prefillSize
      )
@@ -2065,7 +2009,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      // ── Seed ──
      // The samplers draw from their own RandomState, which only `GenerateParameters.seed`
      // seeds; seeding the global generator alone left the request's `seed` without any
-@@ -2789,33 +3467,10 @@ func handleChatCompletion(
+@@ -2789,33 +3419,10 @@ func handleChatCompletion(
      let seed = samplingSeed(chatReq.seed)
      generateParams.seed = seed
      if let seed { MLXRandom.seed(seed) }
@@ -2074,7 +2018,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -    // of the message. Schema typing and declared-tool authorization still apply.
      generateParams.toolCallPolicy = chatToolCallPolicy
 -    let params = generateParams
-
+ 
      // ── Parse messages with multipart content support (for VLM images) ──
 -    var chatMessages: [Chat.Message] = []
 -    var systemPromptText = ""
@@ -2097,10 +2041,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -        systemPromptText = "JSON_MODE:" + systemPromptText
 -    }
 +    let chatMessages = chatReq.messages.map { $0.toChatMessage() }
-
+ 
      // `tool_choice` decides which of the request's tools the model gets to see.
      let offeredTools: [ChatCompletionRequest.ToolDef]?
-@@ -2824,10 +3479,10 @@ func handleChatCompletion(
+@@ -2824,10 +3431,10 @@ func handleChatCompletion(
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
@@ -2112,12 +2056,12 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +
 +
 +
-
+ 
      // Convert OpenAI tools format → [String: any Sendable] for UserInput
      let toolSpecs: [[String: any Sendable]]? = offeredTools?.map { tool in
-@@ -2842,67 +3497,79 @@ func handleChatCompletion(
+@@ -2842,67 +3449,79 @@ func handleChatCompletion(
      }
-
+ 
      // ── Acquire slot (concurrency limiter) ──
 -    await semaphore.wait()
 +    guard await semaphore.wait() else { throw CancellationError() }
@@ -2126,7 +2070,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
 +
      let genStart = Date()
-
+ 
 -    // Pass enable_thinking to the Jinja chat template via additionalContext.
 -    var enableThinking = resolveThinking(
 -        topLevel: chatReq.enableThinking,
@@ -2181,7 +2125,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        slot.release()
 +        return invalidRequestResponse(error)
 +    }
-
+ 
      // ── Prompt caching: full token sequence for prefix matching ──
      let promptTokenCount = lmInput.text.tokens.size
 +    if request.uri.path == "/v1/chat/completions/count_tokens" || request.uri.path == "/apply-template" {
@@ -2223,7 +2167,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        return try await response.buffered()
 +    }
      let promptTokens = lmInput.text.tokens.asArray(Int.self)
-
+ 
      // ── Reasoning budget: per-request `thinking_budget` wins over `--thinking-budget` ──
      let budgetComponents: GenerationComponents?
      do {
@@ -2236,7 +2180,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      } catch let error as ThinkingBudgetError {
          print("srv  slot_reject: id 0 | thinking budget: \(error.errorDescription ?? "invalid")")
          await slot.finishStats(fallback: stats)
-@@ -2927,12 +3594,21 @@ func handleChatCompletion(
+@@ -2927,12 +3546,21 @@ func handleChatCompletion(
      if enableThinking {
          let tail = await container.tokenizer.decode(tokenIds: Array(promptTokens.suffix(32)), skipSpecialTokens: false)
          thinkingPreOpened = ThinkingStateTracker.opensUnclosedThinkingBlock(tail)
@@ -2257,10 +2201,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      }
 +    generateParams.textProgress = slot.textCounts.observer(reasoning: generateParams.reasoningCounter)
 +    let params = generateParams
-
+ 
      // llama-server style: announce prefill start
      print("srv  slot_launch: id 0 | prompt=\(promptTokenCount)t | thinking=\(enableThinking) | prefilling...")
-@@ -2979,46 +3655,117 @@ func handleChatCompletion(
+@@ -2979,46 +3607,117 @@ func handleChatCompletion(
              extraEOSTokens: dflashConfiguration.extraEOSTokens,
              tokenID: dflashTokenizer.convertTokenToId)
          ).union(dflashHandler.additionalStopTokenIDs)
@@ -2301,10 +2245,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -            handler: dflashHandler)
 +            dflashStream, tokenLimit: tokenLimit, progress: slot.prefill, reasoningCounter: params.reasoningCounter,
 +            textProgress: params.textProgress, stopTokenIDs: dflashStopTokenIDs, handler: dflashHandler)
-
+ 
          return (genStream, nil)
      }
-
+ 
 -    // ── Cache-aware generation (standard path) ──
 -    let (stream, onPrefillDone) = try await container.perform { context -> (AsyncStream<Generation>, (() async -> Void)?) in
 -        // Thinking stays inline: `chatGenerateStream` uses `ChatTokenLoopHandler` so
@@ -2313,7 +2257,21 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -        // `</think>` inline in `.chunk` for client stop sequences, `ThinkingStateTracker`,
 -        // and `extractThinkingBlock`, and forwarding `tools` across all cache/draft/MTP paths.
 -        let cache = try context.model.newCache(parameters: params)
--
++    if let speculativeBatcher, chatReq.allowsBatching(parameters: params),
++       !emitPrefillProgress, budgetComponents == nil, !enableThinking,
++       lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
++       let stream = try await speculativeBatcher.generate(
++            tokens: promptTokens, limit: tokenLimit, parameters: params) {
++        return (stream, nil)
++    }
++    if let batcher, chatReq.allowsBatching(parameters: params),
++       !emitPrefillProgress, budgetComponents == nil, !enableThinking,
++       lmInput.audio == nil,
++       let stream = try await batcher.generate(
++            tokens: promptTokens, input: lmInput, limit: tokenLimit, parameters: params, slot: slot, scope: cacheScope) {
++        return (stream, nil)
++    }
+ 
 -        // ── TurboQuant: enable 3-bit KV compression on every KVCacheSimple layer ──
 -        // This compresses cache history older than 8192 tokens into 3.5-bit Polar+QJL
 -        // form, halving KV RAM for long-context (100k+) requests.
@@ -2330,21 +2288,6 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -                TurboKVNotice.warnedNoLayers = true
 -                print("[SwiftLM] ⚠️  --turbo-kv is enabled but this model's cache has no KVCacheSimple layers (\(cache.count) layers, e.g. RotatingKVCache from --ctx-size), so no KV compression is applied.")
 -            }
-+    if let speculativeBatcher, chatReq.allowsBatching(parameters: params),
-+       !emitPrefillProgress, budgetComponents == nil, !enableThinking,
-+       lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
-+       let stream = try await speculativeBatcher.generate(
-+            tokens: promptTokens, limit: tokenLimit, parameters: params) {
-+        return (stream, nil)
-+    }
-+    if let batcher, chatReq.allowsBatching(parameters: params),
-+       !emitPrefillProgress, budgetComponents == nil, !enableThinking,
-+       lmInput.audio == nil,
-+       let stream = try await batcher.generate(
-+            tokens: promptTokens, input: lmInput, limit: tokenLimit, parameters: params, slot: slot, scope: cacheScope) {
-+        return (stream, nil)
-+    }
-+
 +    return try await cachedGeneration(
 +        container: container, config: config, params: params, lmInput: lmInput, promptTokens: promptTokens,
 +        promptCache: promptCache, cacheScope: cacheScope, slot: slot, coreMLPrefill: coreMLPrefill,
@@ -2411,9 +2354,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            TurboKVNotice.warnedNoLayers = true
 +            print("[SwiftLM] TurboQuant cannot compress this model's cache layers.")
          }
-
+ 
          // ── Prompt cache: bypass for multimodal inputs ──
-@@ -3050,9 +3797,10 @@ func handleChatCompletion(
+@@ -3050,9 +3749,10 @@ func handleChatCompletion(
                  promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
          let vlmTextCacheSafe = qwenHybridVLM
              || (context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
@@ -2424,9 +2367,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -            isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe)
 +            isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty)
          let promptLength = promptTokens.count
-
+ 
          // ── Hybrid (recurrent + attention) prompt cache ──
-@@ -3064,10 +3812,21 @@ func handleChatCompletion(
+@@ -3064,10 +3764,21 @@ func handleChatCompletion(
          // Without this, every agent turn re-prefills the whole conversation. Instead:
          // resume from an exact cached prefix, prefill to the turn boundary, snapshot there
          // synchronously, then generate the few tokens after it.
@@ -2452,7 +2395,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // ── Sliding-window (RotatingKVCache) prompt cache ──
          // Same reasoning as the hybrid path: the late save below runs one decode token after
          // the prompt, when the ring buffer no longer lines up with `promptTokens`. Snapshot
-@@ -3082,40 +3841,80 @@ func handleChatCompletion(
+@@ -3082,40 +3793,80 @@ func handleChatCompletion(
                      context.tokenizer.convertTokenToId("<|turn>"),
                      context.tokenizer.convertTokenToId("<|im_start|>"),
                  ])
@@ -2559,7 +2502,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              if start >= promptLength {
                  // Full match: replay the last token to get next-token logits.
                  start = promptLength - 1
-@@ -3126,7 +3925,7 @@ func handleChatCompletion(
+@@ -3126,7 +3877,7 @@ func handleChatCompletion(
                  _ = try TokenIterator(
                      input: LMInput(text: sliceText(lmInput.text, from: start, to: boundary)),
                      model: context.model, cache: cache, parameters: params)
@@ -2568,7 +2511,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  start = boundary
              }
              if start >= promptLength {
-@@ -3149,120 +3948,55 @@ func handleChatCompletion(
+@@ -3149,119 +3900,54 @@ func handleChatCompletion(
                  draftModel: draftRef.model, numDraftTokens: numDraftTokens,
                  tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
              )
@@ -2582,7 +2525,25 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -                startIndex = promptLength - 1
 -                // Trim the KV cache back by 1 to avoid double-counting the replayed token.
 -                for layer in cache { layer.trim(1) }
-+        } else {
+-            }
+-            startIndex = try await snapshotPrompt(from: startIndex)
+-            let trimmedInput = LMInput(text: sliceText(lmInput.text, from: startIndex))
+-            if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
+-                stream = try chatGenerateStream(
+-                    input: trimmedInput, cache: cache, parameters: params, context: mtpCtx,
+-                    mtp: true, numMTPTokens: config.numMtpTokens,
+-                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
+-                )
+-            } else {
+-                stream = try chatGenerateStream(
+-                    input: trimmedInput, cache: cache, parameters: params, context: context,
+-                    components: genComponents, tools: toolSpecs,
+-                    enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
+-                )
+-            }
+         } else {
+-            // Cache miss: process the full prompt.
+-            if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
 +            var input = lmInput
 +            if var start = restored ?? prefilled {
 +                if start >= promptLength {
@@ -2590,10 +2551,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +                    for layer in cache { layer.trim(1) }
 +                }
 +                input = LMInput(text: sliceText(lmInput.text, from: start))
-             }
--            startIndex = try await snapshotPrompt(from: startIndex)
--            let trimmedInput = LMInput(text: sliceText(lmInput.text, from: startIndex))
--            if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
++            }
 +            if let drafter = config.ggufDrafter {
 +                stream = try await drafter.perform { [input, cache, params] draft in
 +                    try chatGenerateStream(
@@ -2603,7 +2561,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +                }
 +            } else if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
                  stream = try chatGenerateStream(
--                    input: trimmedInput, cache: cache, parameters: params, context: mtpCtx,
+-                    input: lmInput, cache: cache, parameters: params, context: mtpCtx,
 -                    mtp: true, numMTPTokens: config.numMtpTokens,
 -                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
 -                )
@@ -2623,30 +2581,18 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +                }
 +                return (reply.stream, nil)
              } else {
-                 stream = try chatGenerateStream(
--                    input: trimmedInput, cache: cache, parameters: params, context: context,
-+                    input: input, cache: cache, parameters: params, context: context,
-                     components: genComponents, tools: toolSpecs,
--                    enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
--                )
--            }
--        } else {
--            // Cache miss: process the full prompt.
--            if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
--                stream = try chatGenerateStream(
--                    input: lmInput, cache: cache, parameters: params, context: mtpCtx,
--                    mtp: true, numMTPTokens: config.numMtpTokens,
--                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
--                )
--            } else {
 -                let start = try await snapshotPrompt(from: 0)
--                stream = try chatGenerateStream(
+                 stream = try chatGenerateStream(
 -                    input: start == 0 ? lmInput : LMInput(text: sliceText(lmInput.text, from: start)),
 -                    cache: cache, parameters: params, context: context, components: genComponents,
 -                    tools: toolSpecs, enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened
 -                )
--            }
--        }
++                    input: input, cache: cache, parameters: params, context: context,
++                    components: genComponents, tools: toolSpecs,
++                    enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
++                    onAutoregressivePrefill: { promptLayers = $0 })
+             }
+         }
 -        
 -        // Return a closure that will save the cache state synchronously AFTER
 -        // the generator stream has evaluated the prefill (on its very first token).
@@ -2661,13 +2607,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -        let turboHasCompressed = cache.contains { layer in
 -            if let simple = layer as? KVCacheSimple {
 -                return simple.turboQuantEnabled && simple.compressedOffset > 0
-+                    enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
-+                    onAutoregressivePrefill: { promptLayers = $0 })
-             }
+-            }
 -            return false
-         }
-+
-         let onPrefillDone: (() async -> Void)? = {
+-        }
+-        let onPrefillDone: (() async -> Void)? = {
 -            // The hybrid path already saved at its boundary; a save here would capture
 -            // recurrent state one decode token too late.
 -            guard hybridBoundary == nil, rotatingBoundary == nil else { return }
@@ -2687,15 +2630,12 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -            } else {
 -                await promptCache.save(tokens: promptTokens, cache: cache)
 -            }
-+            guard hybridBoundary == nil, rotatingBoundary == nil, !skipPromptCache,
-+                  !hasRotatingLayer, draftModelRef == nil, params.kvBits == nil else { return }
-+            await promptCache.save(tokens: promptTokens, cache: promptLayers, scope: cacheScope)
-         }
-         return (stream, onPrefillDone)
-     }
+-        }
+-        return (stream, onPrefillDone)
+-    }
 -        return (stream, onPrefillDone)
 -    }  // end startGeneration
--
+ 
 -    if isStream {
 -        return handleChatStreaming(
 -            startGeneration: startGeneration, modelId: modelId, stopSequences: stopSequences,
@@ -2722,21 +2662,25 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -                slot: slot, stats: stats, genStart: genStart, prefillStart: prefillStart,
 -                onPrefillDone: onPrefillDone
 -            )
--        }
--    }
++        let onPrefillDone: (() async -> Void)? = {
++            guard hybridBoundary == nil, rotatingBoundary == nil, !skipPromptCache,
++                  !hasRotatingLayer, draftModelRef == nil, params.kvBits == nil else { return }
++            await promptCache.save(tokens: promptTokens, cache: promptLayers, scope: cacheScope)
+         }
++        return (stream, onPrefillDone)
+     }
  }
-
- /// Policy applied to every `/v1/chat/completions` generation path (standard, cache,
-@@ -3752,6 +4486,8 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
-
+ 
+@@ -3752,6 +4438,8 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
+ 
      private var standardHandler: TextToolTokenLoopHandler?
      private var preOpenedDecoder: PreOpenedThinkingToolDecoder?
 +    private var progress: TextTokenProgress?
 +    private var lastProbability: Float?
-
+ 
      init(
          tokenizer: any MLXLMCommon.Tokenizer,
-@@ -3759,8 +4495,10 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
+@@ -3759,8 +4447,10 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
          tools: [[String: any Sendable]]?,
          toolCallPolicy: ToolCallPolicy = chatToolCallPolicy,
          enableThinking: Bool = false,
@@ -2748,7 +2692,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          let format = configuration.toolCallFormat ?? .json
          let isFramedProtocol = (format == .gptOSS || format == .atem || format == .inkling)
          if enableThinking && thinkingPreOpened && !isFramedProtocol {
-@@ -3779,6 +4517,7 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
+@@ -3779,6 +4469,7 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
                  format: format,
                  tools: tools,
                  toolCallPolicy: toolCallPolicy,
@@ -2756,7 +2700,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  reasoning: nil
              )
              self.preOpenedDecoder = nil
-@@ -3796,7 +4535,13 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
+@@ -3796,7 +4487,13 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
          if standardHandler != nil {
              return standardHandler!.onToken(token, logProbabilities: logProbabilities, emit: emit)
          }
@@ -2769,9 +2713,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            Self.publish(event, progress: progress, probability: probability, emit: emit)
 +        }
      }
-
+ 
      mutating func onStopToken(
-@@ -3816,7 +4561,20 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
+@@ -3816,7 +4513,20 @@ struct ChatTokenLoopHandler: TokenLoopHandler {
          if standardHandler != nil {
              return standardHandler!.onGenerationEnd(emit: emit)
          }
@@ -2791,9 +2735,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        progress?.willEmitText()
 +        return emit(.chunk(text, tokenId: token, logprob: probability))
      }
-
+ 
      func infoEvent(_ info: GenerateCompletionInfo) -> Generation {
-@@ -3832,7 +4590,8 @@ func makeChatTokenLoopHandler(
+@@ -3832,7 +4542,8 @@ func makeChatTokenLoopHandler(
      tools: [[String: any Sendable]]?,
      toolCallPolicy: ToolCallPolicy = chatToolCallPolicy,
      enableThinking: Bool = false,
@@ -2803,7 +2747,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
  ) -> ChatTokenLoopHandler {
      ChatTokenLoopHandler(
          tokenizer: tokenizer,
-@@ -3840,7 +4599,8 @@ func makeChatTokenLoopHandler(
+@@ -3840,7 +4551,8 @@ func makeChatTokenLoopHandler(
          tools: tools,
          toolCallPolicy: toolCallPolicy,
          enableThinking: enableThinking,
@@ -2812,8 +2756,8 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        textProgress: textProgress
      )
  }
-
-@@ -3857,10 +4617,12 @@ func chatGenerateStream(
+ 
+@@ -3857,10 +4569,12 @@ func chatGenerateStream(
      draftModel: (any LanguageModel)? = nil,
      numDraftTokens: Int = 2,
      mtp: Bool = false,
@@ -2827,7 +2771,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
  ) throws -> AsyncStream<Generation> {
      let iterator: any TokenIteratorProtocol
      if let draftModel {
-@@ -3892,6 +4654,11 @@ func chatGenerateStream(
+@@ -3892,6 +4606,11 @@ func chatGenerateStream(
                  components: components
              )
          }
@@ -2839,7 +2783,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      } else if mtp, let mtpModel = context.model as? (any MTPLanguageModel) {
          iterator = try MTPTokenIterator(
              input: input,
-@@ -3909,7 +4676,7 @@ func chatGenerateStream(
+@@ -3909,7 +4628,7 @@ func chatGenerateStream(
              components: components
          )
      } else {
@@ -2848,7 +2792,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              input: input,
              model: context.model,
              cache: cache,
-@@ -3917,6 +4684,8 @@ func chatGenerateStream(
+@@ -3917,6 +4636,8 @@ func chatGenerateStream(
              parameters: parameters,
              components: components
          )
@@ -2857,7 +2801,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      }
      let handler = makeChatTokenLoopHandler(
          tokenizer: context.tokenizer,
-@@ -3924,7 +4693,8 @@ func chatGenerateStream(
+@@ -3924,7 +4645,8 @@ func chatGenerateStream(
          tools: tools,
          toolCallPolicy: parameters.toolCallPolicy,
          enableThinking: enableThinking,
@@ -2867,10 +2811,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      )
      let (stream, _) = generateLoopTask(
          promptTokenCount: input.text.tokens.size,
-@@ -4105,26 +4875,6 @@ struct ThinkingStateTracker {
-
+@@ -4105,26 +4827,6 @@ struct ThinkingStateTracker {
+ 
  // ── Chat Streaming ───────────────────────────────────────────────────────────
-
+ 
 -/// Tracks prefill progress: whether it is done, and how many tokens have been processed.
 -/// n_past is updated by activePrefillProgressHook (called from LLMModel.prepare after each chunk)
 -/// and read by the SSE heartbeat task every 2 s.
@@ -2894,7 +2838,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
  /// Emits an SSE comment every `interval` until the stream terminates or the task is
  /// cancelled.
  ///
-@@ -4263,12 +5013,15 @@ func dropLeadingHallucinatedObject(_ text: String) -> String {
+@@ -4263,12 +4965,15 @@ func dropLeadingHallucinatedObject(_ text: String) -> String {
  func handleChatStreaming(
      startGeneration: @escaping () async throws -> (AsyncStream<Generation>, (() async -> Void)?),
      modelId: String,
@@ -2911,13 +2855,13 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      tokenEcho: Bool = true,
      allowedToolCalls: Set<String>? = nil,
      slot: GenerationSlot,
-@@ -4277,41 +5030,12 @@ func handleChatStreaming(
+@@ -4277,41 +4982,12 @@ func handleChatStreaming(
      prefillStart: Date,
      emitPrefillProgress: Bool
  ) -> Response {
 +    let stopSequences = clientStops + modelStops
      let (sseStream, cont) = AsyncStream<String>.makeStream()
-
+ 
 -    let prefillState = PrefillState()
 -    // ── Prefill heartbeat (opt-in via X-SwiftLM-Prefill-Progress: true) ──
 -    // We capture the hook in a local variable so that concurrent requests
@@ -2954,10 +2898,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +    let prefillState = slot.prefill
 +    prefillState.begin(cont, model: modelId, total: promptTokenCount)
 +    var heartbeatTask = emitPrefillProgress ? prefillState.heartbeat(cont) : nil
-
+ 
      // First byte on the wire before any model work: proves connection
      // liveness so a long prefill cannot trip the client's idle timeout
-@@ -4325,6 +5049,7 @@ func handleChatStreaming(
+@@ -4325,6 +5001,7 @@ func handleChatStreaming(
          var hasToolCalls = false
          var toolCallIndex = 0
          var completionTokenCount = 0
@@ -2965,7 +2909,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          var fullText = ""
          var stopped = false
          var firstToken = true
-@@ -4337,11 +5062,9 @@ func handleChatStreaming(
+@@ -4337,11 +5014,9 @@ func handleChatStreaming(
          // min() clamp at the stop path guards the rare case where a combining mark
          // arriving in a later chunk merges with the previous one.
          var emittedTextCount = 0
@@ -2978,7 +2922,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // Unconditional cleanup: guarantees heartbeat is cancelled and the
          // generation slot is returned on ALL exit paths (normal completion,
          // startGeneration failure, client disconnect, or task cancellation).
-@@ -4349,7 +5072,7 @@ func handleChatStreaming(
+@@ -4349,7 +5024,7 @@ func handleChatStreaming(
              keepaliveTask.cancel()
              heartbeatTask?.cancel()
              heartbeatTask = nil
@@ -2986,8 +2930,8 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            prefillState.detach()
              slot.release()
          }
-
-@@ -4358,7 +5081,7 @@ func handleChatStreaming(
+ 
+@@ -4358,7 +5033,7 @@ func handleChatStreaming(
          // connection (heartbeat chunks flow if the client opted in).
          let generation: (stream: AsyncStream<Generation>, onPrefillDone: (() async -> Void)?)
          do {
@@ -2996,7 +2940,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          } catch {
              _ = cont.yield(sseErrorChunk(error))
              _ = cont.yield("data: [DONE]\r\n\r\n")
-@@ -4394,10 +5117,10 @@ func handleChatStreaming(
+@@ -4394,10 +5069,10 @@ func handleChatStreaming(
                                  id: streamId, created: streamCreated))
              // Stopping here means `.info` never arrives, so usage is the chunk
              // count: a slight undercount if the decoder buffered any tokens.
@@ -3010,9 +2954,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              }
              cont.yield("data: [DONE]\r\n\r\n")
              cont.finish()
-@@ -4480,23 +5203,35 @@ func handleChatStreaming(
+@@ -4480,23 +5155,35 @@ func handleChatStreaming(
          }
-
+ 
          generationLoop: for await generation in stream {
 +            if firstToken { prefillState.finish() }
              if stopped { break }
@@ -3051,7 +2995,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                      let prefillDur = Date().timeIntervalSince(prefillStart)
                      let prefillTokPerSec = prefillDur > 0 ? Double(promptTokenCount) / prefillDur : 0
                      let memSnap = MemoryUtils.snapshot()
-@@ -4545,8 +5280,7 @@ func handleChatStreaming(
+@@ -4545,8 +5232,7 @@ func handleChatStreaming(
                  // hands the client the very text it asked to be cut (#126), so the
                  // ambiguous suffix is withheld until the next chunk resolves it.
                  let stopHit = checkStopSequences(
@@ -3061,10 +3005,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  var survivingText: String
                  if let (trimmedFull, _) = stopHit {
                      // The stop completed. Everything the client is owed is the part of
-@@ -4565,8 +5299,33 @@ func handleChatStreaming(
+@@ -4565,8 +5251,33 @@ func handleChatStreaming(
                      ? tracker.process(survivingText)
                      : ("", survivingText)
-
+ 
 -                if stopHit != nil {
 -                    emitStopAndFinish(reasoningText: reasoningText, contentText: contentText)
 +                if let (_, matched) = stopHit {
@@ -3097,7 +3041,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                      break generationLoop
                  } else {
                      // Emit the chunk — reasoning_content and/or content as appropriate
-@@ -4577,7 +5336,7 @@ func handleChatStreaming(
+@@ -4577,7 +5288,7 @@ func handleChatStreaming(
                              modelId: modelId,
                              reasoningContent: hasReasoning ? reasoningText : nil,
                              content: hasContent ? contentText : nil,
@@ -3106,7 +3050,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                              id: streamId, created: streamCreated
                          ))
                      }
-@@ -4593,8 +5352,8 @@ func handleChatStreaming(
+@@ -4593,8 +5304,8 @@ func handleChatStreaming(
                  if firstToken {
                      heartbeatTask?.cancel()
                      heartbeatTask = nil
@@ -3117,7 +3061,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                      firstToken = false
                  }
                  // Flush any text still buffered before the tool call (JSON prefix buffer,
-@@ -4605,6 +5364,7 @@ func handleChatStreaming(
+@@ -4605,6 +5316,7 @@ func handleChatStreaming(
                  fullText = ""
                  emittedTextCount = 0
                  unscannedStopChars = 0
@@ -3125,9 +3069,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  hasToolCalls = true
                  let argsJson = serializeToolCallArgs(tc.function.arguments)
                  cont.yield(sseToolCallChunk(modelId: modelId, index: toolCallIndex, name: tc.function.name, arguments: argsJson, id: streamId, created: streamCreated))
-@@ -4619,28 +5379,20 @@ func handleChatStreaming(
+@@ -4619,28 +5331,20 @@ func handleChatStreaming(
                  print("[SwiftLM] Rejected tool call: reason=\(rejection.reason) tool=\(rejection.toolName ?? "?") detail=\(rejection.detail ?? "n/a")")
-
+ 
              case .info(let info):
 -                // `.info` is the producer's last yield, so the cache is no longer written once
 -                // it arrives. The prompt is saved here, not on the first chunk: that raced the
@@ -3157,7 +3101,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                          reason = hasToolCalls ? "tool_calls" : "stop"
                      @unknown default:
                          reason = "stop"
-@@ -4648,11 +5400,12 @@ func handleChatStreaming(
+@@ -4648,11 +5352,12 @@ func handleChatStreaming(
                      // Flush any buffered JSON prefix, withheld stop-sequence tail, or
                      // partial thinking tag before the finish chunk (#108, #233).
                      flushPendingText()
@@ -3174,7 +3118,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                      }
                      cont.yield("data: [DONE]\r\n\r\n")
                      cont.finish()
-@@ -4660,8 +5413,6 @@ func handleChatStreaming(
+@@ -4660,8 +5365,6 @@ func handleChatStreaming(
                      print("")  // end the real-time token stream line
                      let postMemSnap = MemoryUtils.snapshot()
                      print("srv  slot done: id 0 | gen_tokens=\(completionTokenCount) | OS_RAM=\(String(format: "%.1f", postMemSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", postMemSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", postMemSnap.gpu))GB")
@@ -3183,7 +3127,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                      let logContent: Any = hasToolCalls ? NSNull() : fullText
                      let logResp: [String: Any] = [
                          "choices": [[
-@@ -4674,13 +5425,15 @@ func handleChatStreaming(
+@@ -4674,13 +5377,15 @@ func handleChatStreaming(
                              "completion_tokens": completionTokenCount,
                              "total_tokens": promptTokenCount + completionTokenCount
                          ],
@@ -3200,7 +3144,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  }
              default:
                  // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
-@@ -4688,6 +5441,7 @@ func handleChatStreaming(
+@@ -4688,6 +5393,7 @@ func handleChatStreaming(
                  break
              }
          }
@@ -3208,7 +3152,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // Safety net: the tail is normally released in `case .info`, but a stream that
          // ends without one — a generation error, or cancellation mid-decode — would
          // otherwise discard up to maxStopLength-1 characters of real output, any text
-@@ -4716,11 +5470,14 @@ func handleChatStreaming(
+@@ -4716,11 +5422,14 @@ func handleChatStreaming(
  func handleChatNonStreaming(
      stream: AsyncStream<Generation>,
      modelId: String,
@@ -3224,7 +3168,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      tokenEcho: Bool = true,
      allowedToolCalls: Set<String>? = nil,
      slot: GenerationSlot,
-@@ -4729,22 +5486,32 @@ func handleChatNonStreaming(
+@@ -4729,22 +5438,32 @@ func handleChatNonStreaming(
      prefillStart: Date,
      onPrefillDone: (() async -> Void)? = nil
  ) async throws -> Response {
@@ -3263,7 +3207,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              if !stopSequences.isEmpty,
                 checkStopSequences(fullText, stopSequences: stopSequences, lookback: stopWindow + text.count) != nil
              {
-@@ -4771,6 +5538,7 @@ func handleChatNonStreaming(
+@@ -4771,6 +5490,7 @@ func handleChatNonStreaming(
              // See the matching comment in `handleChatStreaming`: ruled out by `tool_choice`.
              print("[SwiftLM] Dropped tool call: tool=\(tc.function.name) is not allowed by tool_choice")
          case .toolCall(let tc):
@@ -3271,7 +3215,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              let argsJson = serializeToolCallArgs(tc.function.arguments)
              collectedToolCalls.append(ToolCallResponse(
                  id: "call_\(UUID().uuidString.prefix(8))",
-@@ -4782,18 +5550,20 @@ func handleChatNonStreaming(
+@@ -4782,18 +5502,20 @@ func handleChatNonStreaming(
              // See the matching comment in `handleChatStreaming`: log only, no wire shape.
              print("[SwiftLM] Rejected tool call: reason=\(rejection.reason) tool=\(rejection.toolName ?? "?") detail=\(rejection.detail ?? "n/a")")
          case .info(let info):
@@ -3295,7 +3239,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      print("")  // end the real-time token stream line
      let postMemSnap = MemoryUtils.snapshot()
      print("srv  slot done: id 0 | gen_tokens=\(completionTokenCount) | OS_RAM=\(String(format: "%.1f", postMemSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", postMemSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", postMemSnap.gpu))GB")
-@@ -4809,8 +5579,10 @@ func handleChatNonStreaming(
+@@ -4809,8 +5531,10 @@ func handleChatNonStreaming(
      default:
          finishReason = "stop"
      }
@@ -3306,8 +3250,8 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        if clientStops.contains(matched) { stopSequence = matched }
          finishReason = "stop"
      }
-
-@@ -4818,9 +5590,7 @@ func handleChatNonStreaming(
+ 
+@@ -4818,9 +5542,7 @@ func handleChatNonStreaming(
      var reasoningContent: String? = nil
      var responseContent = fullText
      if enableThinking {
@@ -3317,7 +3261,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          // `remaining` is already `fullText` when no tag was found, and it drops the closing
          // tag when the reasoning was empty (`</think>` first, e.g. a zero thinking budget).
          reasoningContent = extracted
-@@ -4848,15 +5618,16 @@ func handleChatNonStreaming(
+@@ -4848,15 +5570,16 @@ func handleChatNonStreaming(
                      reasoningContent: reasoningContent,
                      toolCalls: hasToolCalls ? collectedToolCalls : nil
                  ),
@@ -3341,7 +3285,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      )
      let encoded = try JSONEncoder().encode(resp)
      // llama-server style: log full response JSON on one line
-@@ -4929,11 +5700,18 @@ func handleTextCompletion(
+@@ -4929,11 +5652,18 @@ func handleTextCompletion(
      container: ModelContainer,
      semaphore: AsyncSemaphore,
      stats: ServerStats,
@@ -3360,9 +3304,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -4941,9 +5719,9 @@ func handleTextCompletion(
+@@ -4941,9 +5671,9 @@ func handleTextCompletion(
      let emitPrefillProgress = prefillProgressEnabled(in: request)
-
+ 
      let tokenLimit = compReq.maxTokens ?? config.maxTokens
 -    let temperature = compReq.temperature.map(Float.init) ?? config.temp
 +    let temperature = compReq.samplingTemperature ?? config.temp
@@ -3372,7 +3316,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      let minP = compReq.minP.map(Float.init) ?? config.minP ?? 0.0
      let repeatPenalty = compReq.repetitionPenalty.map(Float.init) ?? config.repeatPenalty
      let stopSequences = compReq.stop?.values ?? []
-@@ -4952,6 +5730,7 @@ func handleTextCompletion(
+@@ -4952,6 +5682,7 @@ func handleTextCompletion(
      var generateParams = GenerateParameters(
          maxTokens: tokenLimit,
          maxKVSize: config.ctxSize,
@@ -3380,7 +3324,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          temperature: temperature,
          topP: topP,
          topK: topK,
-@@ -4959,20 +5738,28 @@ func handleTextCompletion(
+@@ -4959,20 +5690,28 @@ func handleTextCompletion(
          repetitionPenalty: repeatPenalty,
          prefillStepSize: config.prefillSize
      )
@@ -3405,18 +3349,18 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -    let slot = GenerationSlot(semaphore: semaphore, stats: stats)
 +
      let genStart = Date()
-
+ 
      let userInput = UserInput(prompt: compReq.prompt)
 -    let lmInput = try await container.prepare(input: userInput)
 +    let lmInput = try await stats.preparing(slot) {
 +        try await container.prepare(input: userInput)
 +    }
-
+ 
      // ── Get actual prompt token count before generate() to avoid data race ──
      let promptTokenCount = lmInput.text.tokens.size
-@@ -4983,31 +5770,35 @@ func handleTextCompletion(
+@@ -4983,31 +5722,35 @@ func handleTextCompletion(
      }
-
+ 
      let modelId = config.modelId
 -    // Thinking stays inline in the completion text; see `withInlineReasoning`.
 -    let generateText: () async throws -> AsyncStream<Generation> = {
@@ -3435,7 +3379,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            container: container, config: config, params: params, lmInput: lmInput, promptTokens: tokens,
 +            promptCache: promptCache, cacheScope: cacheScope, slot: slot, coreMLPrefill: coreMLPrefill)
      }
-
+ 
      if isStream {
 -        // Deferred: generateText runs prefill; inside the consumer task it
 -        // happens AFTER the response headers are on the wire (same rationale as
@@ -3464,7 +3408,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              )
          }
      }
-@@ -5025,31 +5816,30 @@ func handleTextStreaming(
+@@ -5025,31 +5768,30 @@ func handleTextStreaming(
      stats: ServerStats,
      genStart: Date,
      emitPrefillProgress: Bool
@@ -3518,7 +3462,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      // First byte before any model work — same liveness guarantee as the chat path.
      cont.yield(": connected\r\n\r\n")
      let keepaliveTask = startSSEKeepalive(cont)
-@@ -5071,12 +5861,13 @@ func handleTextStreaming(
+@@ -5071,12 +5813,13 @@ func handleTextStreaming(
              keepaliveTask.cancel()
              heartbeatTask?.cancel()
              heartbeatTask = nil
@@ -3534,7 +3478,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          } catch {
              _ = cont.yield(sseErrorChunk(error))
              _ = cont.yield("data: [DONE]\r\n\r\n")
-@@ -5084,18 +5875,18 @@ func handleTextStreaming(
+@@ -5084,18 +5827,18 @@ func handleTextStreaming(
              cont.finish()
              return
          }
@@ -3558,7 +3502,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  fullText += text
                  // GPU yield: prevent Metal from starving macOS WindowServer
                  if completionTokenCount % 8 == 0 {
-@@ -5115,19 +5906,17 @@ func handleTextStreaming(
+@@ -5115,19 +5858,17 @@ func handleTextStreaming(
                      if !remainder.isEmpty {
                          cont.yield(sseTextChunk(modelId: modelId, text: remainder, finishReason: nil, id: streamId, created: streamCreated))
                      }
@@ -3584,7 +3528,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  } else {
                      let candidate = heldStopTail + text
                      let holdLength = pendingStopPrefixLength(candidate, stopSequences: stopSequences)
-@@ -5142,19 +5931,20 @@ func handleTextStreaming(
+@@ -5142,19 +5883,20 @@ func handleTextStreaming(
                  // Text-completion endpoint: tool calling has no wire representation here.
                  break
              case .info(let info):
@@ -3608,7 +3552,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                          reason = "stop"
                      @unknown default:
                          reason = "stop"
-@@ -5163,19 +5953,15 @@ func handleTextStreaming(
+@@ -5163,19 +5905,15 @@ func handleTextStreaming(
                          cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil, id: streamId, created: streamCreated))
                          heldStopTail = ""
                      }
@@ -3633,7 +3577,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  }
              default:
                  // Events this build does not model (mlx-swift-lm's `.reasoning`, from the 2026-10
-@@ -5183,8 +5969,8 @@ func handleTextStreaming(
+@@ -5183,8 +5921,8 @@ func handleTextStreaming(
                  break
              }
          }
@@ -3644,7 +3588,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          if !stopped && !heldStopTail.isEmpty {
              cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil, id: streamId, created: streamCreated))
              heldStopTail = ""
-@@ -5210,17 +5996,19 @@ func handleTextNonStreaming(
+@@ -5210,17 +5948,19 @@ func handleTextNonStreaming(
      promptTokenCount: Int,
      slot: GenerationSlot,
      stats: ServerStats,
@@ -3666,7 +3610,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              // See handleChatNonStreaming: stop generating at the first stop sequence.
              if !stopSequences.isEmpty,
                 checkStopSequences(fullText, stopSequences: stopSequences, lookback: stopWindow + text.count) != nil
-@@ -5232,6 +6020,8 @@ func handleTextNonStreaming(
+@@ -5232,6 +5972,8 @@ func handleTextNonStreaming(
                  try? await Task.sleep(for: .microseconds(50))
              }
          case .info(let info):
@@ -3675,7 +3619,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
              generationStopReason = info.stopReason
              completionTokenCount = info.generationTokenCount  // real count; see handleChatStreaming
          case .toolCall, .rejectedToolCall:
-@@ -5242,6 +6032,8 @@ func handleTextNonStreaming(
+@@ -5242,6 +5984,8 @@ func handleTextNonStreaming(
              break
          }
      }
@@ -3684,7 +3628,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      let duration = Date().timeIntervalSince(genStart)
      await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
      slot.release()
-@@ -5271,12 +6063,9 @@ func handleTextNonStreaming(
+@@ -5271,12 +6015,9 @@ func handleTextNonStreaming(
          choices: [
              TextChoice(index: 0, text: fullText, finishReason: finishReason)
          ],
@@ -3700,9 +3644,9 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      )
      let encoded = try JSONEncoder().encode(resp)
      return Response(
-@@ -5289,31 +6078,54 @@ func handleTextNonStreaming(
+@@ -5289,31 +6030,54 @@ func handleTextNonStreaming(
  // ── AsyncSemaphore — lightweight concurrency limiter ─────────────────────────
-
+ 
  actor AsyncSemaphore {
 +    private struct Waiter {
 +        let id: UUID
@@ -3713,12 +3657,12 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      private var count: Int
 -    private var waiters: [CheckedContinuation<Void, Never>] = []
 +    private var waiters: [Waiter] = []
-
+ 
      init(limit: Int) {
          self.limit = limit
          self.count = limit
      }
-
+ 
 -    func wait() async {
 +    var queued: Int { waiters.count }
 +
@@ -3751,7 +3695,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
 +        waiters.remove(at: index).continuation.resume(returning: false)
      }
-
+ 
      func signal() {
          if waiters.isEmpty {
              count = min(count + 1, limit)
@@ -3762,7 +3706,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          }
      }
  }
-@@ -5332,10 +6144,32 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -5332,10 +6096,32 @@ final class GenerationSlot: @unchecked Sendable {
      private let lock = NSLock()
      private var released = false
      private var statsFinished = false
@@ -3775,7 +3719,8 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +    }
 +    var cachedPromptTokens: Int { prefill.reuse.cachedTokens }
 +    private var replyFinalizer: (@Sendable () async -> Void)?
-+
+ 
+-    init(semaphore: AsyncSemaphore, stats: ServerStats? = nil) {
 +    func setReplyFinalizer(_ finalize: @escaping @Sendable () async -> Void) {
 +        lock.withLock { replyFinalizer = finalize }
 +    }
@@ -3787,16 +3732,15 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        }
 +        await finalize?()
 +    }
-
--    init(semaphore: AsyncSemaphore, stats: ServerStats? = nil) {
++
 +    init(semaphore: AsyncSemaphore, stats: ServerStats? = nil, prefill: PrefillState = PrefillState()) {
          self.semaphore = semaphore
          self.stats = stats
 +        self.prefill = prefill
      }
-
+ 
      func release() {
-@@ -5788,6 +6622,9 @@ func invalidRequestJSON(_ error: DecodingError) -> String {
+@@ -5788,6 +6574,9 @@ func invalidRequestJSON(_ error: DecodingError) -> String {
      }
      var payload: [String: Any] = ["message": message, "type": "invalid_request_error"]
      if !path.isEmpty { payload["param"] = dotted(path) }
@@ -3806,7 +3750,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      guard let data = try? JSONSerialization.data(withJSONObject: ["error": payload]),
            let json = String(data: data, encoding: .utf8)
      else {
-@@ -5822,11 +6659,7 @@ func sseErrorChunk(_ error: Error) -> String {
+@@ -5822,11 +6611,7 @@ func sseErrorChunk(_ error: Error) -> String {
  /// - reasoningContent: if non-nil, added to delta as "reasoning_content" (llama-server thinking style)
  /// - content: if non-nil, added to delta as "content" (standard response text)
  /// Both may be nil simultaneously (used for the final finish_reason chunk).
@@ -3819,7 +3763,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      id: String = "chatcmpl-\(UUID().uuidString)",
      created: Int = Int(Date().timeIntervalSince1970)
  ) -> String {
-@@ -5847,14 +6680,17 @@ func sseChunk(
+@@ -5847,14 +6632,17 @@ func sseChunk(
      ]
      if let finishReason {
          choiceObj["finish_reason"] = finishReason
@@ -3838,10 +3782,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      let data = try! JSONSerialization.data(withJSONObject: chunk)
      return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
-@@ -5886,38 +6722,30 @@ func ssePrefillChunk(nPast: Int = 0, promptTokens: Int, elapsedSeconds: Int) ->
+@@ -5886,38 +6674,30 @@ func ssePrefillChunk(nPast: Int = 0, promptTokens: Int, elapsedSeconds: Int) ->
      return "event: prefill_progress\r\ndata: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
-
+ 
 -func sseUsageChunk(
 -    modelId: String,
 -    promptTokens: Int,
@@ -3898,12 +3842,12 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -    let data = try! JSONSerialization.data(withJSONObject: chunk)
 -    return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
-
+ 
  func sseToolCallChunk(
-@@ -5953,10 +6781,7 @@ func sseToolCallChunk(
+@@ -5953,10 +6733,7 @@ func sseToolCallChunk(
      return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
-
+ 
 -func sseTextChunk(
 -    modelId: String,
 -    text: String,
@@ -3912,7 +3856,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      id: String = "cmpl-\(UUID().uuidString)",
      created: Int = Int(Date().timeIntervalSince1970)
  ) -> String {
-@@ -5967,13 +6792,14 @@ func sseTextChunk(
+@@ -5967,13 +6744,14 @@ func sseTextChunk(
      if let finishReason {
          choiceObj["finish_reason"] = finishReason
      }
@@ -3928,10 +3872,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      let data = try! JSONSerialization.data(withJSONObject: chunk)
      return "data: \(String(data: data, encoding: .utf8)!)\r\n\r\n"
  }
-@@ -5995,10 +6821,6 @@ struct StreamOptions: Decodable {
+@@ -5995,10 +6773,6 @@ struct StreamOptions: Decodable {
      }
  }
-
+ 
 -struct ResponseFormat: Decodable {
 -    let type: String
 -}
@@ -3939,19 +3883,19 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
  struct ChatCompletionRequest: Decodable {
      /// Message content can be a plain string or an array of content parts (text + image_url)
      struct Message: Decodable {
-@@ -6007,6 +6829,8 @@ struct ChatCompletionRequest: Decodable {
+@@ -6007,6 +6781,8 @@ struct ChatCompletionRequest: Decodable {
          let name: String?
          let tool_calls: [ToolCallResponse]?
          let tool_call_id: String?
 +        let reasoning_content: String?
 +        let reasoning: String?
-
+ 
          /// Extract plain text from content (handles both string and multipart)
          var textContent: String {
-@@ -6021,6 +6845,11 @@ struct ChatCompletionRequest: Decodable {
+@@ -6021,6 +6797,11 @@ struct ChatCompletionRequest: Decodable {
              }
          }
-
+ 
 +        var hasImagePart: Bool {
 +            guard case .parts(let parts) = content else { return false }
 +            return parts.contains { $0.type == "image_url" }
@@ -3960,7 +3904,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          /// Extract images from multipart content (base64 data URIs and HTTP URLs)
          func extractImages() -> [UserInput.Image] {
              guard let content = content, case .parts(let parts) = content else { return [] }
-@@ -6105,6 +6934,10 @@ struct ChatCompletionRequest: Decodable {
+@@ -6105,6 +6886,10 @@ struct ChatCompletionRequest: Decodable {
                              id: call.id)
                      }
                  }
@@ -3971,7 +3915,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
                  return .assistant(text, images: imgs, toolCalls: formattedToolCalls)
              case "tool":
                  return .tool(text, id: tool_call_id, name: name)
-@@ -6165,6 +6998,10 @@ struct ChatCompletionRequest: Decodable {
+@@ -6165,6 +6950,10 @@ struct ChatCompletionRequest: Decodable {
      }
      let model: String?
      let messages: [Message]
@@ -3982,7 +3926,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      let stream: Bool?
      let maxTokens: Int?
      /// OpenAI's current name for `max_tokens` (which it deprecated). Clients that send
-@@ -6180,17 +7017,25 @@ struct ChatCompletionRequest: Decodable {
+@@ -6180,17 +6969,25 @@ struct ChatCompletionRequest: Decodable {
      let presencePenalty: Double?
      let tools: [ToolDef]?
      let toolChoice: ToolChoice?
@@ -4008,8 +3952,8 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      /// Top-level thinking override emitted by Aegis-AI gateway
      let enableThinking: Bool?
      /// Number of bits for native MLX quantized KV cache (nil = no quantization).
-@@ -6200,6 +7045,14 @@ struct ChatCompletionRequest: Decodable {
-
+@@ -6200,6 +6997,14 @@ struct ChatCompletionRequest: Decodable {
+ 
      enum CodingKeys: String, CodingKey {
          case model, messages, stream, temperature, tools, stop, seed
 +        case toolChoice = "tool_choice"
@@ -4023,7 +3967,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
          case maxTokens = "max_tokens"
          case maxCompletionTokens = "max_completion_tokens"
          case topP = "top_p"
-@@ -6209,12 +7062,17 @@ struct ChatCompletionRequest: Decodable {
+@@ -6209,12 +7014,17 @@ struct ChatCompletionRequest: Decodable {
          case frequencyPenalty = "frequency_penalty"
          case presencePenalty = "presence_penalty"
          case streamOptions = "stream_options"
@@ -4040,10 +3984,10 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -        case toolChoice = "tool_choice"
 +
      }
-
+ 
      /// The tools this request offers the model once `tool_choice` is applied: none of
-@@ -6309,8 +7167,16 @@ struct StopSequences: Decodable {
-
+@@ -6309,8 +7119,16 @@ struct StopSequences: Decodable {
+ 
  struct TextCompletionRequest: Decodable {
      let model: String?
 +    let kvBits: Int?
@@ -4059,13 +4003,13 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
      let maxTokens: Int?
      let temperature: Double?
      let topP: Double?
-@@ -6319,16 +7185,24 @@ struct TextCompletionRequest: Decodable {
+@@ -6319,16 +7137,24 @@ struct TextCompletionRequest: Decodable {
      let repetitionPenalty: Double?
      let stop: StopSequences?
      let seed: Int?
 -    let streamOptions: StreamOptions?
 +
-
+ 
      enum CodingKeys: String, CodingKey {
          case model, prompt, stream, temperature, stop, seed
 +        case ignoreEOS = "ignore_eos"
@@ -4085,8 +4029,8 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +
      }
  }
-
-@@ -6339,31 +7213,56 @@ struct ChatCompletionResponse: Encodable {
+ 
+@@ -6339,31 +7165,56 @@ struct ChatCompletionResponse: Encodable {
      let created: Int
      let choices: [Choice]
      let usage: TokenUsage
@@ -4105,7 +4049,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 -    }
 +    let timings: GenerationTimings?
  }
-
+ 
  struct Choice: Encodable {
      let index: Int
      let message: AssistantMessage
@@ -4121,7 +4065,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +        self.stopSequence = stopSequence
 +        self.logprobs = logprobs
 +    }
-
+ 
      enum CodingKeys: String, CodingKey {
 -        case index, message
 +        case index, message, logprobs
@@ -4154,19 +4098,19 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +    }
 +}
 +
-
+ 
  struct AssistantMessage: Encodable {
      let role: String
-@@ -6405,7 +7304,7 @@ struct TextCompletionResponse: Encodable {
+@@ -6405,7 +7256,7 @@ struct TextCompletionResponse: Encodable {
      let created: Int
      let choices: [TextChoice]
      let usage: TokenUsage
 -    let timings: ChatCompletionResponse.Timings?
 +    let timings: GenerationTimings?
  }
-
+ 
  struct TextChoice: Encodable {
-@@ -6454,10 +7353,25 @@ struct TokenUsage: Encodable {
+@@ -6454,10 +7305,25 @@ struct TokenUsage: Encodable {
      let promptTokens: Int
      let completionTokens: Int
      let totalTokens: Int
@@ -4182,7 +4126,7 @@ index 63405c56bc7908ff55a97b67fb872b69df9ff665..a345b4af211117beb3e646a41282500d
 +            case reasoningTokens = "reasoning_tokens"
 +        }
 +    }
-
+ 
      enum CodingKeys: String, CodingKey {
          case promptTokens = "prompt_tokens"
 +        case details = "prompt_tokens_details"

@@ -1,9 +1,9 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 61dab09..b71c1f3 100644
+index 9612428030f87e6630c2658f2f683e62d1484b2c..3b6b820539b61817d67c2f4631e6a6a349d89abb 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1465,16 +1465,19 @@ struct MLXServer: AsyncParsableCommand {
-
+@@ -1348,16 +1348,19 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 -        let deepseekV4Limit: Int?
@@ -29,7 +29,7 @@ index 61dab09..b71c1f3 100644
          }
          let glm4vLimit: Int?
          if architecture.isGlm4V {
-@@ -1588,8 +1591,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1471,8 +1474,8 @@ struct MLXServer: AsyncParsableCommand {
                  // Silent loading for draft model
              }
              let draft = await draftContainer.extractDraftModel()
@@ -40,19 +40,19 @@ index 61dab09..b71c1f3 100644
              }
              draftModelRef = draft
              print("[SwiftLM] Draft model loaded successfully (\(numDraftTokensConfig) tokens/round)")
-@@ -1775,7 +1778,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1658,7 +1661,7 @@ struct MLXServer: AsyncParsableCommand {
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
              target: container, sparse: sparse, modelType: architecture.modelType,
              deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit,
 -            deepseekV4Limit: deepseekV4Limit)
 +            indexedTextLimit: indexedTextLimit)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1969,16 +1972,24 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1852,16 +1855,24 @@ struct MLXServer: AsyncParsableCommand {
          type == "gemma4" || type == "gemma4_unified"
      }
-
+ 
 +    private static func indexedTextFamily(_ type: String?) -> String? {
 +        switch type {
 +        case "deepseek_v4": "DeepSeek V4 Flash"
@@ -77,7 +77,7 @@ index 61dab09..b71c1f3 100644
              }
              guard (ctxSize ?? 1) > 0, prefillSize > 0, parallel > 0 else {
                  throw ValidationError("Use positive context, prefill and parallel slot sizes.")
-@@ -2168,7 +2179,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2051,7 +2062,7 @@ struct MLXServer: AsyncParsableCommand {
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
          target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
@@ -86,7 +86,7 @@ index 61dab09..b71c1f3 100644
      ) async -> ServerConfig {
          let flint = modelType == "flint"
          let generation: GenerationConfigFile?
-@@ -2185,7 +2196,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2068,7 +2079,7 @@ struct MLXServer: AsyncParsableCommand {
              }
          } else {
              generation = nil
@@ -95,7 +95,7 @@ index 61dab09..b71c1f3 100644
          }
          let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
          switch modelType {
-@@ -2218,7 +2229,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2101,7 +2112,7 @@ struct MLXServer: AsyncParsableCommand {
              tokenEcho: !self.noTokenEcho,
              isVision: loadedAsVision,
              deepseekOCR: deepseekOCRLimit != nil,
@@ -104,7 +104,7 @@ index 61dab09..b71c1f3 100644
              glm4v: glm4vLimit != nil,
              flint: flint,
              prefillSize: self.prefillSize,
-@@ -2234,7 +2245,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2117,7 +2128,7 @@ struct MLXServer: AsyncParsableCommand {
              mtpDrafter: mtpDrafter,
              streamExperts: self.streamExperts,
              experts: experts,
@@ -113,7 +113,7 @@ index 61dab09..b71c1f3 100644
              sparse: sparse,
              defaultReasoningEffort: self.defaultReasoningEffort,
              reasoningEffort: self.reasoningEffort
-@@ -2501,7 +2512,7 @@ struct ServerConfig: Sendable {
+@@ -2384,7 +2395,7 @@ struct ServerConfig: Sendable {
      let tokenEcho: Bool
      let isVision: Bool
      var deepseekOCR = false
@@ -122,8 +122,8 @@ index 61dab09..b71c1f3 100644
      var glm4v = false
      var flint = false
      var fullVisionContext: Bool { deepseekOCR || glm4v }
-@@ -3915,10 +3926,10 @@ extension ChatCompletionRequest {
-
+@@ -3781,10 +3792,10 @@ extension ChatCompletionRequest {
+ 
  func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextLength: Int? = nil) throws {
      guard let bits else { return }
 -    if model == DeepseekV4Model.self {
@@ -135,7 +135,7 @@ index 61dab09..b71c1f3 100644
      }
      guard bits == 4 || bits == 8, contextLength == nil else {
          throw DecodingError.dataCorrupted(.init(
-@@ -4002,7 +4013,7 @@ func handleChatCompletion(
+@@ -3868,7 +3879,7 @@ func handleChatCompletion(
          }
          if generate { try chatReq.validateAttentionFormat(config) }
          if config.flint { try chatReq.validateTextOnly(for: "Flint") }
@@ -144,7 +144,7 @@ index 61dab09..b71c1f3 100644
          if config.sparse != nil { try chatReq.validateTextOnly(for: "SpecPrefill") }
          if config.fullVisionContext, chatReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
-@@ -4541,7 +4552,7 @@ func cachedGeneration(
+@@ -4407,7 +4418,7 @@ func cachedGeneration(
          }
          let cacheScope = affine?.scope(baseScope) ?? baseScope
          // The Qwen drafter needs hidden states for the entire prompt.

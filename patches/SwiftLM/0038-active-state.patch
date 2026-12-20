@@ -1,10 +1,11 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 3202ac5a8355253e14fc959b487f4068f3e111e3..5b583a916555719e74964b8152420339a015146d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -680,5 +680,13 @@
+@@ -680,6 +680,14 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Save recurrent state in disk prompt snapshots as exact or int8.")
      var recurrentSnapshot: RecurrentSnapshot = .exact
-
+ 
 +    @Option(name: .long, help: "Active gated delta state precision (fp32 or bf16).", transform: { value in
 +        guard let precision = RecurrentStatePrecision(rawValue: value) else {
 +            throw ValidationError("Use --state-format fp32 or bf16.")
@@ -15,20 +16,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +
      @Flag(name: .long, help: "Enable thinking/reasoning mode (Qwen3.5 etc). Default: disabled")
      var thinking: Bool = false
-@@ -923,6 +931,12 @@
-         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
-             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
-         }
-+        if stateFormat == .bf16 {
-+            guard !audio, specPrefillDraft == nil, coreMLPrefillPath == nil,
-+                  exportPrefill == nil, draftModel == nil || dflash else {
-+                throw ValidationError("Use BF16 recurrent state without audio, Core ML prefill, SpecPrefill or a separate draft model.")
-+            }
-+        }
-         if recurrentSnapshot == .int8 {
-             guard promptCacheDiskMB > 0, !mtp, !turboKV, kvBits == nil, !audio else {
-                 throw ValidationError("INT8 recurrent snapshots require a positive --prompt-cache-disk-mb without MTP, KV compression or audio.")
-@@ -1242,7 +1256,7 @@
+ 
+@@ -1167,7 +1175,7 @@ struct MLXServer: AsyncParsableCommand {
          phase = .mainModelLoad
          if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
              guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
@@ -37,7 +26,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use text-only encoder reranking without generation options.")
              }
              let reranker = try await RerankerModelFactory.shared.loadContainer(
-@@ -1320,7 +1334,7 @@
+@@ -1245,7 +1253,7 @@ struct MLXServer: AsyncParsableCommand {
          let loadedAsVision = isVision
          if let decision = try await ScoringRoutes.Backend.decision(in: container) {
              guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
@@ -46,7 +35,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use decision models without generation options or adapters.")
              }
              tracker.finish()
-@@ -1332,6 +1346,13 @@
+@@ -1257,6 +1265,13 @@ struct MLXServer: AsyncParsableCommand {
                  partitionPlan: partitionPlan, phase: &phase)
              return
          }
@@ -60,7 +49,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if let kvBits {
              let persist = promptCacheDiskMB > 0
              try await container.perform { context in
-@@ -1430,7 +1451,7 @@
+@@ -1355,7 +1370,7 @@ struct MLXServer: AsyncParsableCommand {
              vision: loadedAsVision, streamExperts: streamExperts,
              adapterDigest: loadedAdapter,
              coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) },
@@ -69,7 +58,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if self.dflash {
              let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
              dflashModel = draft
-@@ -1622,15 +1643,10 @@
+@@ -1547,15 +1562,10 @@ struct MLXServer: AsyncParsableCommand {
              guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
@@ -78,18 +67,15 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -                    try RecurrentSnapshot.int8.validate(model: context.model)
 -                }
 -            }
--            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
--                                       budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
--        } else {
+             disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
+                                        budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
+         } else {
 -            guard recurrentSnapshot == .exact else {
-+            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
-+                                       budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
-+        } else {
 +            guard recurrentSnapshot == .exact, promptCacheDiskMB == 0 || stateFormat == .fp32 else {
                  throw ValidationError("This execution mode cannot save recurrent prompt snapshots on disk.")
              }
              disk = nil
-@@ -1875,6 +1891,7 @@
+@@ -1800,6 +1810,7 @@ struct MLXServer: AsyncParsableCommand {
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
              kvBits: self.kvBits,
@@ -97,7 +83,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              mtp: self.mtp,
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
-@@ -2152,6 +2169,7 @@
+@@ -2077,6 +2088,7 @@ struct ServerConfig: Sendable {
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
      var kvBits: Int? = nil
@@ -105,7 +91,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
-@@ -2459,6 +2477,7 @@
+@@ -2384,6 +2396,7 @@ actor PromptCache {
          /// strictly before `tokens.count` (the entry's own state covers that one).
          var checkpoints: [RecurrentCheckpoint] = []
          var lostPositions: [Int] = []
@@ -113,7 +99,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          var digest: String?
          var classes: [ObjectIdentifier] = []
          var blocks: [PromptCacheBlock] = []
-@@ -2731,6 +2750,9 @@
+@@ -2640,6 +2653,9 @@ actor PromptCache {
          var state = CachedState(tokens: tokens, states: states, metaStates: metaStates,
                                  checkpoints: merged, digest: scope?.digest,
                                  classes: cache.map { ObjectIdentifier(type(of: $0)) })
@@ -123,7 +109,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          state.lostPositions = lost.filter { $0 > 0 && $0 < P }.sorted()
          state.visionDelta = visionDelta
          // Materialize a row independently of the other requests in its batch.
-@@ -2789,6 +2811,7 @@
+@@ -2698,6 +2714,7 @@ actor PromptCache {
          let checkpoint = RecurrentCheckpoint(position: boundary, layers: previous)
          var full = CachedState(tokens: base.tokens + ids, states: states, metaStates: base.metaStates,
              checkpoints: base.checkpoints + [checkpoint], lostPositions: base.lostPositions, digest: scope.digest)
@@ -131,7 +117,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if let head = base.features, let features {
              full.features = concatenated([head, features], axis: 1)
          }
-@@ -3582,7 +3605,7 @@
+@@ -3491,7 +3508,7 @@ func handleChatCompletion(
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens, contextLimit: config.ctxSize,
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
@@ -140,7 +126,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3636,6 +3659,7 @@
+@@ -3545,6 +3562,7 @@ func handleChatCompletion(
          repetitionPenalty: repeatPenalty,
          prefillStepSize: config.prefillSize
      )
@@ -148,7 +134,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      generateParams.suppressedTokenIDs = suppressed
      generateParams.useServerSampling = true
      generateParams.normalizeGreedy = chatReq.normalizeGreedy == true
-@@ -5958,6 +5982,7 @@
+@@ -5867,6 +5885,7 @@ func handleTextCompletion(
          repetitionPenalty: repeatPenalty,
          prefillStepSize: config.prefillSize
      )

@@ -18,7 +18,7 @@ index aa8072d..fa5c87b 100644
          acceptsTarget(width: 2560, vocabulary: 248320, layers: 48, contextLength: context)
              && acceptsQwenDraft(.flashNext, tokenizer: tokenizer)
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 6bc7c90..8feb294 100644
+index ae4fecad1c61ef64f72316f8c504afc0617d7c1b..350de0905baee487815a5e287ab7e1238bb38084 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -963,12 +963,7 @@ struct MLXServer: AsyncParsableCommand {

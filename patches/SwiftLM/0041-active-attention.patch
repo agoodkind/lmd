@@ -1,41 +1,19 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 7159882604c3bd04aa9283e253c1ca5e3876b515..d9ce1adfc10381d681000205ef797e22249c422e 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -677,5 +677,9 @@
+@@ -677,6 +677,10 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .customLong("prompt-cache-disk-mb"), help: "Keep up to this many MiB of prompt state per model on disk. Zero disables persistence.")
      var promptCacheDiskMB: Int = 0
-
+ 
 +    @Option(name: .customLong("active-kv-disk-mb"),
 +            help: "Limit temporary attention storage to this many MiB for one active text request.")
 +    var activeKVDiskMB: Int?
 +
      @Option(name: .long, help: "Save recurrent state in disk prompt snapshots as exact or int8.")
      var recurrentSnapshot: RecurrentSnapshot = .exact
-@@ -884,6 +888,23 @@
-
-     func validate() throws {
-         try validateAdapter()
-+        if let activeKVDiskMB {
-+            guard (1...(Int.max / 1_048_576)).contains(activeKVDiskMB) else {
-+                throw ValidationError("--active-kv-disk-mb requires a positive MiB quota.")
-+            }
-+            guard parallel == 1, !preemption, !vision, !audio, !streamExperts, !ssdPrefetch,
-+                  !mtp, !dflash, draftModel == nil, coreMLPrefillPath == nil, exportPrefill == nil,
-+                  specPrefillDraft == nil, !info else {
-+                throw ValidationError("Use active disk KV storage with one ordinary text generation slot.")
-+            }
-+            guard attentionFormat == nil, kvBits == nil, !turboKV, stateFormat == .fp32,
-+                  recurrentSnapshot == .exact, promptCacheDiskMB == 0 else {
-+                throw ValidationError("Use active disk KV storage without other cache formats or saved disk prompts.")
-+            }
-+            if let ctxSize, ctxSize < 1 {
-+                throw ValidationError("Use a positive --ctx-size for active disk KV storage.")
-+            }
-+        }
-         if bf16KV || int8KV {
-             guard bf16KV != int8KV, !nvfp4KV, !turboKV, kvBits == nil else {
-                 throw ValidationError("Select one attention cache format without additional KV compression.")
-@@ -1296,7 +1317,7 @@
+ 
+@@ -1200,7 +1204,7 @@ struct MLXServer: AsyncParsableCommand {
          phase = .mainModelLoad
          if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
              guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
@@ -44,8 +22,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                    recurrentSnapshot == .exact, stateFormat == .fp32 else {
                  throw ValidationError("Use text-only encoder reranking without generation options.")
              }
-@@ -1373,6 +1394,11 @@
-
+@@ -1277,6 +1281,11 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 +        if activeKVDiskMB != nil {
@@ -56,7 +34,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if let attentionFormat {
              let hasDraft = dflash
              try await container.perform { context in
-@@ -1382,7 +1408,7 @@
+@@ -1286,7 +1295,7 @@ struct MLXServer: AsyncParsableCommand {
          }
          if let decision = try await ScoringRoutes.Backend.decision(in: container) {
              guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
@@ -65,8 +43,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                    recurrentSnapshot == .exact, stateFormat == .fp32 else {
                  throw ValidationError("Use decision models without generation options or adapters.")
              }
-@@ -1840,6 +1866,9 @@
-
+@@ -1744,6 +1753,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if streamExperts { return false }
 +        if activeKVDiskMB != nil, architecture.supportsVision, !noVision {
@@ -75,7 +53,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if bf16KV || int8KV, architecture.supportsVision, !noVision, !dflash {
              throw ValidationError("Select the text model with --no-vision for --bf16-kv or --int8-kv.")
          }
-@@ -1945,6 +1974,7 @@
+@@ -1849,6 +1861,7 @@ struct MLXServer: AsyncParsableCommand {
              kvBits: self.kvBits,
              stateFormat: stateFormat,
              attentionFormat: attentionFormat,
@@ -83,15 +61,15 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              mtp: self.mtp,
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
-@@ -2097,6 +2127,7 @@
+@@ -2001,6 +2014,7 @@ struct MLXServer: AsyncParsableCommand {
              lines.append("# TYPE swiftlm_uptime_seconds gauge")
              lines.append("swiftlm_uptime_seconds \(String(format: "%.0f", uptime))")
-
+ 
 +            if let disk = config.activeDisk { lines.append(contentsOf: disk.prometheus) }
              if let experts = config.experts {
                  let reads = experts.metrics()
                  lines.append("# HELP swiftlm_ssd_bytes_read_total Expert weight bytes read from checkpoint files")
-@@ -2224,6 +2255,7 @@
+@@ -2128,6 +2142,7 @@ struct ServerConfig: Sendable {
      var kvBits: Int? = nil
      var stateFormat: RecurrentStatePrecision = .fp32
      var attentionFormat: AttentionCacheFormat? = nil
@@ -99,16 +77,16 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
-@@ -2236,7 +2268,7 @@
+@@ -2140,7 +2155,7 @@ struct ServerConfig: Sendable {
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
      var rotatingCapacity: Int? {
 -        indexedAttention || sparse != nil || attentionFormat != nil ? nil : ctxSize
 +        indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
      }
-
+ 
      var defaultReasoningEffort: ReasoningEffort? = nil
-@@ -3646,6 +3678,20 @@
+@@ -3533,6 +3548,20 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -129,10 +107,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if let maximum = chatReq.maxCompletionTokens, maximum < 1 {
              throw ChatConstraint.invalid(.maxCompletionTokens, "Use a positive max_completion_tokens value.")
          }
-@@ -3979,14 +4025,14 @@
+@@ -3866,14 +3895,14 @@ func handleChatCompletion(
          return (genStream, nil)
      }
-
+ 
 -    if let speculativeBatcher, chatReq.allowsBatching(parameters: params),
 +    if config.activeDisk == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
@@ -146,7 +124,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil,
         let stream = try await batcher.generate(
-@@ -4021,7 +4067,7 @@
+@@ -3908,7 +3937,7 @@ func handleChatCompletion(
              emitPrefillProgress: emitPrefillProgress
          )
      } else {
@@ -155,7 +133,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              let (stream, onPrefillDone) = try await stats.preparing(slot) { try await startGeneration() }
              return try await handleChatNonStreaming(
                  stream: stream, modelId: modelId, stopSequences: stopSequences, modelStops: modelStops,
-@@ -4047,13 +4093,20 @@
+@@ -3934,13 +3963,20 @@ private func cachedGeneration(
      enableThinking: Bool = false, thinkingPreOpened: Bool = false, protected: Int = 0
  ) async throws -> PreparedGeneration {
      try await container.perform { context -> PreparedGeneration in
@@ -177,7 +155,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          var params = params
          let (turbo, baseScope) = try config.prepareTurbo(parameters: &params, scope: requestScope)
          let initialCache = try context.model.newCache(parameters: params)
-@@ -4205,7 +4258,7 @@
+@@ -4092,7 +4128,7 @@ private func cachedGeneration(
                      }
                      from = stop
                  }
@@ -186,7 +164,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  await promptCache.save(
                      tokens: Array(promptTokens[..<boundary]), cache: snapshotLayers, allowRecurrent: true,
                      checkpoints: checkpoints, resumedFrom: start, scope: cacheScope)
-@@ -4242,7 +4295,7 @@
+@@ -4129,7 +4165,7 @@ private func cachedGeneration(
                  _ = try TokenIterator(
                      input: LMInput(text: sliceText(lmInput.text, from: start, to: boundary)),
                      model: context.model, cache: cache, parameters: params)
@@ -195,7 +173,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  await promptCache.save(tokens: Array(promptTokens[..<boundary]), cache: cache, scope: cacheScope)
                  start = boundary
              }
-@@ -5636,8 +5689,8 @@
+@@ -5523,8 +5559,8 @@ func handleChatStreaming(
                                                  content: c.isEmpty ? nil : c, finishReason: nil, id: streamId, created: streamCreated))
                          }
                      }
@@ -206,22 +184,26 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                      cont.yield(sseChunk(
                          modelId: modelId, reasoningContent: nil, content: nil, finishReason: "stop",
                          stopSequence: clientStops.contains(matched) ? matched : nil, timings: timings, id: streamId, created: streamCreated))
-@@ -5699,6 +5752,6 @@
+@@ -5586,8 +5622,8 @@ func handleChatStreaming(
                  print("[SwiftLM] Rejected tool call: reason=\(rejection.reason) tool=\(rejection.toolName ?? "?") detail=\(rejection.detail ?? "n/a")")
-
+ 
              case .info(let info):
 -                let timings = slot.timings(prompt: promptTokenCount, generated: info.generationTokenCount, info: info)
 -                await slot.finishReply()
 +                let timings = await slot.finalTimings(prompt: promptTokenCount, generated: info.generationTokenCount, info: info)
 +                if slot.activeAttention != nil, await slot.rejectFailedRead(cont) { return }
                  if let onPrefillDone { await onPrefillDone() }
-@@ -5760,4 +5813,5 @@
+                 // The chunk count undercounts: tokens the decoder buffers (tool-call
+                 // bodies, partial text) emit no chunk. `info` carries the real count.
+@@ -5647,6 +5683,7 @@ func handleChatStreaming(
              }
          }
          await slot.finishReply()
 +        if slot.activeAttention != nil, await slot.rejectFailedRead(cont) { return }
          // Safety net: the tail is normally released in `case .info`, but a stream that
-@@ -5817,7 +5871,7 @@
+         // ends without one — a generation error, or cancellation mid-decode — would
+         // otherwise discard up to maxStopLength-1 characters of real output, any text
+@@ -5704,7 +5741,7 @@ func handleChatNonStreaming(
      var firstToken = true
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
@@ -230,7 +212,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          switch generation {
          case .chunk(let text, _, let tokenLogprob):
              let counts = slot.textCounts.next()
-@@ -5882,8 +5936,8 @@
+@@ -5769,8 +5806,8 @@ func handleChatNonStreaming(
              break
          }
      }
@@ -241,7 +223,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      print("")  // end the real-time token stream line
      let postMemSnap = MemoryUtils.snapshot()
      print("srv  slot done: id 0 | gen_tokens=\(completionTokenCount) | OS_RAM=\(String(format: "%.1f", postMemSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", postMemSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", postMemSnap.gpu))GB")
-@@ -6033,6 +6087,9 @@
+@@ -5920,6 +5957,9 @@ func handleTextCompletion(
              .applyingKVDefault(config)
          try compReq.validateSampling()
          try compReq.validateAttentionFormat(config)
@@ -251,7 +233,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          preparation = try await config.sparse?.reservePreparation()
          try await compReq.validateNormalizedGreedy(config: config, container: container)
          suppressed = try await compReq.suppression(in: container)
-@@ -6104,7 +6161,7 @@
+@@ -5991,7 +6031,7 @@ func handleTextCompletion(
      let tokens = lmInput.text.tokens.asArray(Int.self)
      let startGeneration: () async throws -> PreparedGeneration = {
          defer { preparation?.release() }
@@ -260,7 +242,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
             let stream = try await batcher.generate(
                  tokens: tokens, input: lmInput, limit: tokenLimit, parameters: params,
                  slot: slot, scope: cacheScope) {
-@@ -6124,7 +6181,7 @@
+@@ -6011,7 +6051,7 @@ func handleTextCompletion(
              includeUsage: includeUsage
          )
      } else {
@@ -269,7 +251,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              let (stream, save) = try await stats.preparing(slot) { try await startGeneration() }
              return try await handleTextNonStreaming(
                  stream: stream, modelId: modelId, stopSequences: stopSequences,
-@@ -6238,8 +6295,8 @@
+@@ -6125,8 +6165,8 @@ private func handleTextStreaming(
                      if !remainder.isEmpty {
                          cont.yield(sseTextChunk(modelId: modelId, text: remainder, finishReason: nil, id: streamId, created: streamCreated))
                      }
@@ -280,7 +262,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                      cont.yield(sseTextChunk(modelId: modelId, text: "", finishReason: "stop", timings: timings, id: streamId, created: streamCreated))
                      if includeUsage {
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount,
-@@ -6261,6 +6318,6 @@
+@@ -6148,8 +6188,8 @@ private func handleTextStreaming(
                  // Text-completion endpoint: tool calling has no wire representation here.
                  break
              case .info(let info):
@@ -289,7 +271,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +                let timings = await slot.finalTimings(prompt: promptTokenCount, generated: info.generationTokenCount, info: info)
 +                if slot.activeAttention != nil, await slot.rejectFailedRead(cont) { return }
                  await save?()
-@@ -6298,6 +6355,7 @@
+                 // The chunk count undercounts: tokens the decoder buffers (tool-call
+                 // bodies, partial text) emit no chunk. `info` carries the real count.
+@@ -6185,6 +6225,7 @@ private func handleTextStreaming(
              }
          }
          await slot.finishReply()
@@ -297,7 +281,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          // Release any pending text when the stream ends without a completion event.
          if !stopped && !heldStopTail.isEmpty {
              cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil, id: streamId, created: streamCreated))
-@@ -6334,7 +6392,7 @@
+@@ -6221,7 +6262,7 @@ func handleTextNonStreaming(
      var completionInfo: GenerateCompletionInfo?
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
@@ -306,7 +290,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          switch generation {
          case .chunk(let text, _, _):
              fullText += text
-@@ -6362,8 +6420,8 @@
+@@ -6249,8 +6290,8 @@ func handleTextNonStreaming(
              break
          }
      }
@@ -317,7 +301,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let duration = Date().timeIntervalSince(genStart)
      await slot.finishStats(fallback: stats, tokens: completionTokenCount, duration: duration)
      slot.release()
-@@ -6434,20 +6492,41 @@
+@@ -6321,20 +6362,41 @@ final class GenerationSlot: @unchecked Sendable {
      }
      var cachedPromptTokens: Int { prefill.reuse.cachedTokens }
      private var replyFinalizer: (@Sendable () async -> Void)?
@@ -326,15 +310,14 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        get { lock.withLock { diskSession } }
 +        set { lock.withLock { diskSession = newValue } }
 +    }
-
+ 
      func setReplyFinalizer(_ finalize: @escaping @Sendable () async -> Void) {
          lock.withLock { replyFinalizer = finalize }
      }
-
+ 
 -    func checkExpertReads() throws {
--        try checkReads?()
 +    func checkGenerationStorage() throws {
-+        try checkReads?()
+         try checkReads?()
 +        guard let store = activeAttention?.store else { return }
 +        do {
 +            try store.check()
@@ -344,15 +327,13 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +            try Task.checkCancellation()
 +        }
      }
-
+ 
      func rejectFailedRead(_ output: AsyncStream<String>.Continuation) async -> Bool {
          do {
 -            try checkExpertReads()
--            return false
--        } catch {
 +            try checkGenerationStorage()
-+            return false
-+        } catch {
+             return false
+         } catch {
 +            if activeAttention != nil {
 +                await finishReply()
 +                if error is CancellationError {
@@ -364,22 +345,23 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              output.yield(sseErrorChunk(error))
              output.yield("data: [DONE]\r\n\r\n")
              await finishStats()
-@@ -6462,6 +6541,7 @@
+@@ -6349,6 +6411,7 @@ final class GenerationSlot: @unchecked Sendable {
              return replyFinalizer
          }
          await finalize?()
 +        activeAttention?.store.close()
      }
-
+ 
      static func acquire(
-@@ -6497,5 +6577,6 @@
+@@ -6384,6 +6447,7 @@ final class GenerationSlot: @unchecked Sendable {
          // from `deinit`.
          let sem = semaphore
          let ticket = permit
 +        if let session = activeAttention { session.disk.finish(session.store) }
          Task { await sem.signal(ticket) }
      }
-@@ -6622,7 +6703,11 @@
+ 
+@@ -6509,7 +6573,11 @@ func cancellingOnClientDisconnect<T: Sendable>(
      defer { channel.pipeline.removeHandler(watch, promise: nil) }
      let work = Task { try await body() }
      cancellation.attach(work)
@@ -390,9 +372,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        work.cancel()
 +    }
  }
-
+ 
  // ── CORS Middleware ───────────────────────────────────────────────────────────
-@@ -6897,7 +6982,7 @@
+@@ -6784,7 +6852,7 @@ private func generationLimit(
          return .reject(rejection)
      }
      guard config.mtp || dflash || config.streamExperts || config.indexedAttention
@@ -401,15 +383,14 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
            let capacity = config.ctxSize else {
          return .allow(requested)
      }
-@@ -6975,9 +7060,9 @@
+@@ -6862,9 +6930,9 @@ func invalidRequestJSON(_ error: DecodingError) -> String {
  /// is JSON-encoded, so quotes, backslashes and newlines in it stay valid JSON.
  func errorJSON(_ error: Error) -> String {
      let payload: [String: Any] = ["error": [
 -        "message": String(describing: error),
--        "type": "server_error",
--        "code": "internal_error",
 +        "message": (error as? ActiveAttentionStoreError)?.localizedDescription ?? String(describing: error),
-+        "type": "server_error",
+         "type": "server_error",
+-        "code": "internal_error",
 +        "code": (error as? ActiveAttentionStoreError)?.responseCode ?? "internal_error",
      ]]
      guard let data = try? JSONSerialization.data(withJSONObject: payload),

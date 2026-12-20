@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 4d06707..ab5c2b2 100644
+index 850d92ee4da3a224d56b4f51137e55307b98d4a9..45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3977,6 +3977,14 @@ func handleChatCompletion(
+@@ -3844,6 +3844,14 @@ func handleChatCompletion(
                  debugDescription: "Load the GGUF with a matching vision projector before sending images."))
          }
          if config.mtp, !config.isVision { try chatReq.validateTextOnly(for: "This MTP model") }

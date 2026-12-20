@@ -1,19 +1,9 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 26b590682f3e5b08eaa25045d324b9c9b99e36d5..164b7be0c201547bb06ded0bc023fa0d4efe643f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1208,8 +1208,8 @@
-         if mtp && audio {
-             throw ValidationError("Audio generation does not support --mtp.")
-         }
--        if mtp && (preemption || streamExperts || thinkingBudget != nil) {
--            throw ValidationError("Use --mtp without --preemption, --stream-experts or --thinking-budget.")
-+        if mtp && (preemption || thinkingBudget != nil) {
-+            throw ValidationError("Use --mtp without --preemption or --thinking-budget.")
-         }
-         if mtp && turboKV {
-             guard ctxSize == nil, !vision, mtpAssistantModel == nil else {
-@@ -2462,6 +2462,9 @@
-
+@@ -2343,6 +2343,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func validateStreamedSafetensors(for architecture: ModelArchitectureInfo) throws {
          guard streamExperts else { return }
 +        if mtp, architecture.modelType != "qwen3_5_moe" {
@@ -22,7 +12,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          switch architecture.modelType {
          case "qwen4_moe", "qwen4_moe_text":
              return
-@@ -2521,8 +2524,14 @@
+@@ -2402,8 +2405,14 @@ struct MLXServer: AsyncParsableCommand {
      func validateExpertOptions() throws {
          guard streamExperts else { return }
          guard parallel == 1, !preemption, !ssdPrefetch,

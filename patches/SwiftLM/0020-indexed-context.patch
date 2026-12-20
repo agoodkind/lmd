@@ -1,18 +1,19 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba..06f96d563fdcb3d2bafb9cf22ea4ae4b4ff216fd 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1442,7 +1442,7 @@
-
+@@ -1395,7 +1395,7 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // ── Capture CLI defaults into a shared config ──
          let config = await serverConfig(
 -            loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts)
 +            loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts, target: container)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1696,8 +1696,13 @@
+@@ -1649,8 +1649,13 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      func serverConfig(
 -        loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil
 +        loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
@@ -25,7 +26,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let maximumBlock = await mtpDrafter?.perform { $0.model.maximumBlockSize }
          let width = maximumBlock.map { min(numMtpTokens, $0 - 1) } ?? numMtpTokens
          return ServerConfig(
-@@ -1723,6 +1728,7 @@
+@@ -1676,6 +1681,7 @@ struct MLXServer: AsyncParsableCommand {
              mtpDrafter: mtpDrafter,
              streamExperts: self.streamExperts,
              experts: experts,
@@ -33,7 +34,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              defaultReasoningEffort: self.defaultReasoningEffort,
              reasoningEffort: self.reasoningEffort
          )
-@@ -1997,6 +2003,12 @@
+@@ -1950,6 +1956,12 @@ struct ServerConfig: Sendable {
      var mtpDrafter: MTPDrafterContainer? = nil
      var streamExperts: Bool = false
      var experts: Qwen4ExpertStreaming? = nil
@@ -46,8 +47,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
  }
-@@ -3428,7 +3440,7 @@
-
+@@ -3365,7 +3377,7 @@ func handleChatCompletion(
+ 
      var generateParams = GenerateParameters(
          maxTokens: requestedTokens,
 -        maxKVSize: config.ctxSize,
@@ -55,8 +56,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          kvBits: chatReq.kvBits,
          temperature: temperature,
          topP: topP,
-@@ -5724,7 +5736,7 @@
-
+@@ -5661,7 +5673,7 @@ func handleTextCompletion(
+ 
      var generateParams = GenerateParameters(
          maxTokens: requestedTokens,
 -        maxKVSize: config.ctxSize,
@@ -64,7 +65,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          kvBits: compReq.kvBits,
          temperature: temperature,
          topP: topP,
-@@ -6564,7 +6576,8 @@
+@@ -6501,7 +6513,8 @@ private func generationLimit(
      {
          return .reject(rejection)
      }

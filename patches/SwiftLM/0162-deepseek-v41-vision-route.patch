@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index a10a66a..a5a717d 100644
+index 363f43d3497a8af90583a6874f4b69bc413807a3..501f07157f86e83926eef022a40a6dd9d8d412df 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -4635,10 +4635,16 @@ func handleChatCompletion(
+@@ -4499,10 +4499,16 @@ func handleChatCompletion(
      let lmInput: LMInput
      do {
          let deepseekPrompt = config.deepseekV41

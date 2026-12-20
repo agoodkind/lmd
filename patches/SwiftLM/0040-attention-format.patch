@@ -1,10 +1,11 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 511d1015f83f0e416980bbd09dd07d83b8e32e35..7159882604c3bd04aa9283e253c1ca5e3876b515 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -739,5 +739,18 @@
+@@ -739,6 +739,19 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .customLong("kv-bits"), help: "Use 4-bit or 8-bit affine KV compression when a text request omits kv_bits.")
      var kvBits: Int?
-
+ 
 +    @Flag(name: .customLong("bf16-kv"), help: "Store attention keys and values in BF16.")
 +    var bf16KV = false
 +
@@ -20,23 +21,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +
      @Flag(name: .customLong("nvfp4-kv"), help: "Store Qwen4 MoE attention keys and values in NVFP4.")
      var nvfp4KV = false
-@@ -871,6 +884,15 @@
-
-     func validate() throws {
-         try validateAdapter()
-+        if bf16KV || int8KV {
-+            guard bf16KV != int8KV, !nvfp4KV, !turboKV, kvBits == nil else {
-+                throw ValidationError("Select one attention cache format without additional KV compression.")
-+            }
-+            guard !vision, !audio, !mtp, !info, exportPrefill == nil, coreMLPrefillPath == nil,
-+                  specPrefillDraft == nil, draftModel == nil || dflash, !preemption || dflash else {
-+                throw ValidationError("Use --bf16-kv or --int8-kv with ordinary text generation or Qwen4 DFlash2.")
-+            }
-+        }
-         if nvfp4KV {
-             guard kvBits == nil, !turboKV, !mtp, !audio, !vision, specPrefillDraft == nil,
-                   coreMLPrefillPath == nil, exportPrefill == nil, draftModel == nil || dflash else {
-@@ -1274,7 +1296,8 @@
+ 
+@@ -1187,7 +1200,8 @@ struct MLXServer: AsyncParsableCommand {
          phase = .mainModelLoad
          if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
              guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
@@ -46,16 +32,15 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use text-only encoder reranking without generation options.")
              }
              let reranker = try await RerankerModelFactory.shared.loadContainer(
-@@ -1350,14 +1373,17 @@
-
+@@ -1263,14 +1277,17 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 -        if nvfp4KV {
--            try await container.perform { context in
--                try configureNVFP4Cache(model: context.model)
 +        if let attentionFormat {
 +            let hasDraft = dflash
-+            try await container.perform { context in
+             try await container.perform { context in
+-                try configureNVFP4Cache(model: context.model)
 +                try configureAttentionCache(
 +                    attentionFormat, model: context.model, dflash: hasDraft)
              }
@@ -68,7 +53,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use decision models without generation options or adapters.")
              }
              tracker.finish()
-@@ -1474,7 +1500,7 @@
+@@ -1387,7 +1404,7 @@ struct MLXServer: AsyncParsableCommand {
              vision: loadedAsVision, streamExperts: streamExperts,
              adapterDigest: loadedAdapter,
              coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) },
@@ -77,8 +62,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if self.dflash {
              let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
              dflashModel = draft
-@@ -1814,6 +1840,9 @@
-
+@@ -1727,6 +1744,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if streamExperts { return false }
 +        if bf16KV || int8KV, architecture.supportsVision, !noVision, !dflash {
@@ -87,7 +72,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if kvBits != nil, architecture.supportsVision, !noVision {
              throw ValidationError("Add --no-vision to select text generation with --kv-bits.")
          }
-@@ -1915,7 +1944,7 @@
+@@ -1828,7 +1848,7 @@ struct MLXServer: AsyncParsableCommand {
              turboKVPrecision: self.turboKVBits ?? .three,
              kvBits: self.kvBits,
              stateFormat: stateFormat,
@@ -96,7 +81,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              mtp: self.mtp,
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
-@@ -2194,7 +2223,7 @@
+@@ -2107,7 +2127,7 @@ struct ServerConfig: Sendable {
      var turboKVPrecision: TurboKVPrecision = .three
      var kvBits: Int? = nil
      var stateFormat: RecurrentStatePrecision = .fp32
@@ -105,27 +90,18 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
-@@ -2206,7 +2235,9 @@
-
+@@ -2119,7 +2139,9 @@ struct ServerConfig: Sendable {
+ 
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
 -    var rotatingCapacity: Int? { indexedAttention || sparse != nil ? nil : ctxSize }
 +    var rotatingCapacity: Int? {
 +        indexedAttention || sparse != nil || attentionFormat != nil ? nil : ctxSize
 +    }
-
+ 
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
-@@ -2714,7 +2745,7 @@
-         }
-         var cache = cache
-         for (index, layer) in cache.enumerated()
--        where layer is TurboQuantKVCache || layer is QuantizedKVCache || layer is Qwen4NVFP4Cache {
-+        where layer is TurboQuantKVCache || layer is QuantizedKVCache || layer is StoredAttentionCache {
-             guard let format = CompressedPromptLayer(layer), layer.offset >= P else { return }
-             // Decode can append tokens before the completion callback. Keep the prompt only.
-             let prefix = layer.copy()
-@@ -2829,8 +2860,8 @@
+@@ -2725,8 +2747,8 @@ actor PromptCache {
              } else {
                  guard layer.offset >= last.position else { return }
                  let prefix = layer.state.map { $0[.ellipsis, ..<last.position, 0...] }
@@ -136,7 +112,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                      guard packed.acceptsPrompt(prefix, metadata: metadata[i], length: last.position) else { return }
                  }
                  states.append(prefix)
-@@ -2855,13 +2886,13 @@
+@@ -2751,13 +2773,13 @@ actor PromptCache {
          prefill: PrefillState, visionDelta: Int? = nil
      ) {
          if let scope, scope.generation != generation { return }
@@ -151,9 +127,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        guard zip(cache, states).allSatisfy({ layer, state in
 +            Self.validReply(layer: layer, state: state, length: available)
          }) else { return }
-
+ 
          rememberReply(scope: scope, prompt: prompt, generated: generated)
-@@ -2879,7 +2910,8 @@
+@@ -2775,7 +2797,8 @@ actor PromptCache {
          }
          guard durable, let disk else { return }
          let prefix = states.map { $0.map { $0[.ellipsis, ..<end, 0...] } }
@@ -163,7 +139,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                                     digest: scope?.digest, visionDelta: visionDelta)
          disk.save(snapshot, cache: cache, replyStart: prompt.count)
      }
-@@ -3062,7 +3094,11 @@
+@@ -2958,7 +2981,11 @@ actor PromptCache {
              for layer in cache { layer.trim(excess) }
          }
          if matchLen > promptMatch, let reply = cached.reply {
@@ -176,7 +152,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              prefill?.replayedReply = true
          }
          restoredCount = matchLen
-@@ -3222,7 +3258,7 @@
+@@ -3118,7 +3145,7 @@ actor PromptCache {
      private func canRewindAttention(_ entry: CachedState, cache: [KVCache]) -> Bool {
          for (i, layer) in cache.enumerated() {
              if layer.recurrentPromptState || type(of: layer) == KVCacheSimple.self
@@ -185,7 +161,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              guard layer is RotatingKVCache, entry.metaStates[i].count > 3,
                    let maxSize = Int(entry.metaStates[i][1]), let offset = Int(entry.metaStates[i][3]),
                    offset < maxSize
-@@ -3250,7 +3286,7 @@
+@@ -3146,7 +3173,7 @@ func hybridCacheBoundary(promptTokens: [Int], imStartId: Int?, cache: [KVCache])
            cache.contains(where: { $0.recurrentPromptState }),
            cache.allSatisfy({
                $0.recurrentPromptState || type(of: $0) == KVCacheSimple.self
@@ -194,7 +170,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
            }),
            let boundary = promptTokens.lastIndex(of: imStartId), boundary > 0
      else { return nil }
-@@ -3609,6 +3645,7 @@
+@@ -3505,6 +3532,7 @@ func handleChatCompletion(
          let decoded = try JSONDecoder().decode(ChatCompletionRequest.self, from: bodyData)
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
@@ -202,20 +178,19 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if let maximum = chatReq.maxCompletionTokens, maximum < 1 {
              throw ChatConstraint.invalid(.maxCompletionTokens, "Use a positive max_completion_tokens value.")
          }
-@@ -3642,9 +3679,9 @@
+@@ -3538,9 +3566,9 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
 -            contextLimit: config.nvfp4KV ? nil : config.ctxSize,
--            speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
--            turboKV: config.turboKV, recurrentState: config.stateFormat)
 +            contextLimit: config.attentionFormat == nil ? config.ctxSize : nil,
-+            speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
+             speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
+-            turboKV: config.turboKV, recurrentState: config.stateFormat)
 +            turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3699,6 +3736,7 @@
+@@ -3595,6 +3623,7 @@ func handleChatCompletion(
          prefillStepSize: config.prefillSize
      )
      generateParams.recurrentState = config.stateFormat
@@ -223,7 +198,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      generateParams.suppressedTokenIDs = suppressed
      generateParams.useServerSampling = true
      generateParams.normalizeGreedy = chatReq.normalizeGreedy == true
-@@ -3806,7 +3844,8 @@
+@@ -3702,7 +3731,8 @@ func handleChatCompletion(
      case .allow(let count): tokenLimit = count
      }
      generateParams.maxTokens = tokenLimit
@@ -233,7 +208,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -4250,7 +4289,7 @@
+@@ -4146,7 +4176,7 @@ private func cachedGeneration(
                      enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
              } else if config.mtp {
                  throw ValidationError("The selected model does not provide a compatible MTP head.")
@@ -242,7 +217,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  let reply = try ReplyGeneration(
                      input: input, cache: cache, parameters: params, context: context,
                      components: genComponents, handler: replyHandler)
-@@ -5993,6 +6032,7 @@
+@@ -5889,6 +5919,7 @@ func handleTextCompletion(
          compReq = try JSONDecoder().decode(TextCompletionRequest.self, from: bodyData)
              .applyingKVDefault(config)
          try compReq.validateSampling()
@@ -250,7 +225,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          preparation = try await config.sparse?.reservePreparation()
          try await compReq.validateNormalizedGreedy(config: config, container: container)
          suppressed = try await compReq.suppression(in: container)
-@@ -6022,6 +6062,7 @@
+@@ -5918,6 +5949,7 @@ func handleTextCompletion(
          prefillStepSize: config.prefillSize
      )
      generateParams.recurrentState = config.stateFormat
@@ -258,7 +233,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      generateParams.suppressedTokenIDs = suppressed
      generateParams.useServerSampling = true
      generateParams.normalizeGreedy = compReq.normalizeGreedy == true
-@@ -6855,7 +6896,8 @@
+@@ -6751,7 +6783,8 @@ private func generationLimit(
      {
          return .reject(rejection)
      }

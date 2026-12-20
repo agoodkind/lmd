@@ -49,10 +49,10 @@ index 9ebe0cc..bbb854b 100644
          if let draft = execution.standardDraft {
              let revision = try modelFingerprint(
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index a10a66a..c459182 100644
+index 501f07157f86e83926eef022a40a6dd9d8d412df..56dbd0b991e7e82a317acaae1ff9ca5e44120c27 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1835,6 +1835,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1716,6 +1716,7 @@ struct MLXServer: AsyncParsableCommand {
              dflashModel = draft
              let width = max(1, min(dflashBlockSizeConfig ?? draft.blockSize, draft.blockSize))
              cacheExecution.dflash = (weights, width)

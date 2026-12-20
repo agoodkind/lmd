@@ -1,5 +1,5 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 53e22ff..018446c 100644
+index 99bd14a43b8e82847cddee47836537c921f334e2..6692e9bfea61fc9408b5485fe57750306470a111 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -84,7 +84,15 @@ struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
@@ -18,7 +18,7 @@ index 53e22ff..018446c 100644
 +        let t = try PreTrainedTokenizer(tokenizerConfig: config, tokenizerData: tokenizerData)
          return TransformersTokenizerBridge(t, modelId: modelId, template: config.chatTemplate.string())
      }
-
+ 
 diff --git a/tests/SwiftLMTests/TokenizerClassRemapTests.swift b/tests/SwiftLMTests/TokenizerClassRemapTests.swift
 index cffdedb..7d47c53 100644
 --- a/tests/SwiftLMTests/TokenizerClassRemapTests.swift

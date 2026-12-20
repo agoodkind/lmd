@@ -248,10 +248,10 @@ index 0000000000000000000000000000000000000000..b2b8593ce822497e509e16d626079629
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 92d003d4932c5e1574824a5ddefa150b5b650cee..333cff3b684ed2a0167a84285278407c7eb28547 100644
+index 02733fc468d0b0308bcbda94f1824830decf4696..a9ec026b2458831e30fd2d77cc3b9c0e521abb92 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1964,8 +1964,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1847,8 +1847,7 @@ struct MLXServer: AsyncParsableCommand {
              coreMLPrefill = nil
          }
          let batcher: ContinuousBatcher?
@@ -261,10 +261,10 @@ index 92d003d4932c5e1574824a5ddefa150b5b650cee..333cff3b684ed2a0167a84285278407c
              batcher = ContinuousBatcher(
                  container: container, promptCache: promptCache, prefillSize: config.prefillSize)
          } else {
-@@ -2337,6 +2336,21 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2220,6 +2219,21 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
-
+ 
 +    func supportsContinuousBatching(
 +        _ container: ModelContainer, batchVision: Bool, audioEnabled: Bool
 +    ) async -> Bool {
@@ -283,9 +283,9 @@ index 92d003d4932c5e1574824a5ddefa150b5b650cee..333cff3b684ed2a0167a84285278407c
      func validateExpertOptions() throws {
          guard streamExperts else { return }
          guard parallel == 1, !preemption, !ssdPrefetch,
-@@ -4079,6 +4093,13 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
+@@ -3945,6 +3959,13 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
  // ── Chat Completions Handler ─────────────────────────────────────────────────
-
+ 
  extension GenerateParameters {
 +    // Batch rows use a sampler without a history processor or an active cache store.
 +    var supportsContinuousBatching: Bool {
@@ -297,7 +297,7 @@ index 92d003d4932c5e1574824a5ddefa150b5b650cee..333cff3b684ed2a0167a84285278407c
      var usesHistoryPenalty: Bool {
          let repetition = repetitionPenalty ?? 1
          return (repetition != 0 && repetition != 1) || (frequencyPenalty ?? 0) != 0
-@@ -4623,7 +4644,8 @@ func handleChatCompletion(
+@@ -4489,7 +4510,8 @@ func handleChatCompletion(
              tokens: promptTokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
          return (stream, nil)
      }
@@ -307,7 +307,7 @@ index 92d003d4932c5e1574824a5ddefa150b5b650cee..333cff3b684ed2a0167a84285278407c
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil,
         let stream = try await batcher.generate(
-@@ -6861,7 +6883,7 @@ func handleTextCompletion(
+@@ -6727,7 +6749,7 @@ func handleTextCompletion(
                      tokens: tokens, limit: tokenLimit, parameters: params, permit: slot.permit) {
                  return (stream, nil)
              }

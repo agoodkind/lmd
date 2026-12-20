@@ -1,22 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 0c8abb4..93197c3 100644
+index d9d458d37af9b149bbbde4f9386f3d599387721f..2a6cc93fb83367c0c31d4f78681af589265b1dc4 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1139,10 +1139,11 @@ struct MLXServer: AsyncParsableCommand {
-                 throw ValidationError("Select one attention cache format without additional KV compression.")
-             }
-             let pairedDraft = promptCacheDiskMB > 0 && parallel == 1
--            guard !vision, !audio, !mtp, !info, exportPrefill == nil, coreMLPrefillPath == nil,
-+            let embedded = mtpAssistantModel == nil && parallel == 1 && stateFormat == .fp32
-+            guard !vision, !audio, !mtp || embedded, !info, exportPrefill == nil, coreMLPrefillPath == nil,
-                   specPrefillDraft == nil, draftModel == nil || dflash || pairedDraft, !preemption || dflash else {
-                 throw ValidationError(
--                    "Use stored attention with ordinary text, Qwen4 DFlash2, or paired Qwen2 disk snapshots.")
-+                    "Use stored attention with text, serial Qwen MTP, Qwen4 DFlash2, or paired Qwen2 disk snapshots.")
-             }
-         }
-         if nvfp4KV {
-@@ -2382,8 +2383,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2255,8 +2255,9 @@ struct MLXServer: AsyncParsableCommand {
          gguf: URL?, downloader: any Downloader
      ) async throws -> MTPDrafterContainer? {
          guard mtp else { return nil }
@@ -28,7 +14,7 @@ index 0c8abb4..93197c3 100644
          }
          if let gguf {
              guard mtpAssistantModel == nil else {
-@@ -2478,9 +2480,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2351,9 +2352,9 @@ struct MLXServer: AsyncParsableCommand {
          case "qwen4_moe", "qwen4_moe_text":
              return
          case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
@@ -40,7 +26,7 @@ index 0c8abb4..93197c3 100644
              }
          default:
              throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
-@@ -2537,8 +2539,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2410,8 +2411,8 @@ struct MLXServer: AsyncParsableCommand {
              throw ValidationError("Use one text slot without preemption, prefetch or a standard draft for streamed experts.")
          }
          if mtp {

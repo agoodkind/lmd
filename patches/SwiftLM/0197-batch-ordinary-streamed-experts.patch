@@ -1,7 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 75883ae2b8ba512a27571f9c83dd409d1350f04d..4bcb343954bea4226fbf54bce1a50ae923b67abe 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2486,10 +2486,14 @@
+@@ -2358,10 +2358,14 @@ struct MLXServer: AsyncParsableCommand {
          switch architecture.modelType {
          case "qwen4_moe", "qwen4_moe_text":
              return
@@ -19,7 +20,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              }
          default:
              throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
-@@ -2529,7 +2533,7 @@
+@@ -2401,7 +2405,7 @@ struct MLXServer: AsyncParsableCommand {
          _ container: ModelContainer, batchVision: Bool, audioEnabled: Bool
      ) async -> Bool {
          guard parallel > 1 || batchVision || preemption,
@@ -28,8 +29,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
          else { return false }
          // The vision path already checked this container before opening its prompt cache.
-@@ -2547,9 +2551,9 @@
-
+@@ -2419,9 +2423,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func validateExpertOptions() throws {
          guard streamExperts else { return }
 -        guard parallel == 1 || (parallel > 1 && (dflash || mtp)), !preemption, !ssdPrefetch,

@@ -233,13 +233,13 @@ index b4a9d2c..ecf9f02 100644
          "Qwen3.5-9B": "z-lab/Qwen3.5-9B-DFlash",
          "Qwen3.5-27B": "z-lab/Qwen3.5-27B-DFlash",
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 025134e..612b2da 100644
+index 290055dbf94b1ebad503bd128b2d82cf42bf2b25..f317a5144abaf52108f76d482db14d8880ed9af1 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -829,7 +829,9 @@ struct MLXServer: AsyncParsableCommand {
          (model as? MLXLLM.Qwen35Model)?.configuration ?? (model as? MLXLLM.Qwen35TextModel)?.configuration
      }
-
+ 
 -    func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> (model: DFlashDraftModel, weights: URL) {
 +    func loadDFlashDraft(
 +        target: (any DFlashTargetModel)?, tokenizer: (any MLXLMCommon.Tokenizer)? = nil
@@ -287,7 +287,7 @@ index 025134e..612b2da 100644
              let draft = DFlashDraftModel(config, fullContextLength: context)
              let tensors = draft.sanitize(weights: weights)
              if qwen35 != nil {
-@@ -1579,7 +1596,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1463,7 +1480,8 @@ struct MLXServer: AsyncParsableCommand {
              coreMLPrefill: coreMLPrefillPath.map { URL(filePath: $0) },
              recurrentSnapshot: recurrentSnapshot, stateFormat: stateFormat, attentionFormat: attentionFormat)
          if self.dflash {

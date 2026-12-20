@@ -1,16 +1,17 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index d9ce1adfc10381d681000205ef797e22249c422e..6bd0a4187c6b52a6e20a0dbd57d2d640130c9833 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -734,7 +734,7 @@
+@@ -734,7 +734,7 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Force re-calibration of optimal memory settings (normally auto-cached)")
      var calibrate: Bool = false
-
+ 
 -    @Flag(name: .long, help: "Enable SSD expert streaming for MoE models (Flash-MoE style memory-mapping)")
 +    @Flag(name: .long, help: "Read selected experts from Qwen4 MoE safetensors or Qwen4 and Qwen3.5 MoE GGUF text checkpoints.")
      var streamExperts: Bool = false
-
+ 
      @Flag(name: .long, help: "Enable 16-worker background SSD thread pool queue (PAPPS). Requires --stream-experts.")
-@@ -1082,30 +1082,10 @@
+@@ -969,31 +969,11 @@ struct MLXServer: AsyncParsableCommand {
          let gguf: GGUFModelInfo?
          if ggufURL.pathExtension.lowercased() == "gguf" && !ggufURL.hasDirectoryPath {
              phase = .architectureProbe
@@ -33,36 +34,33 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -            if vision, gguf?.projectorURL == nil {
 -                throw ValidationError("Place a matching mmproj GGUF beside the selected language checkpoint.")
 -            }
--        } else {
--            gguf = nil
++            let selected = try ggufCheckpoint(at: ggufURL)
++            gguf = selected.info
++            modelConfig = selected.configuration
+         } else {
+             gguf = nil
 -        }
 -        if gguf != nil {
 -            modelConfig = ModelConfiguration(directory: ggufURL)
 -        } else {
-+            let selected = try ggufCheckpoint(at: ggufURL)
-+            gguf = selected.info
-+            modelConfig = selected.configuration
-+        } else {
-+            gguf = nil
              modelConfig = resolveModelConfiguration(for: modelId)
          }
-@@ -1153,11 +1133,10 @@
+         
+@@ -1040,11 +1020,10 @@ struct MLXServer: AsyncParsableCommand {
          // Streaming is activated for `modelDirectory`, and only a load of that exact
          // directory streams. Load from it, or a different lookup could pick another copy.
          // A complete copy also loads from here after the MoE check turns streaming off.
 -        if let dir = modelDirectory, self.streamExperts || modelDirectoryComplete {
--            modelConfig = ModelConfiguration(directory: dir)
--        }
++        if gguf == nil, let dir = modelDirectory, self.streamExperts || modelDirectoryComplete {
+             modelConfig = ModelConfiguration(directory: dir)
++            modelConfig.streamExperts = self.streamExperts
+         }
 -
 -        modelConfig.streamExperts = self.streamExperts
-+        if gguf == nil, let dir = modelDirectory, self.streamExperts || modelDirectoryComplete {
-+            modelConfig = ModelConfiguration(directory: dir)
-+            modelConfig.streamExperts = self.streamExperts
-+        }
          let draftFootprintBytes = resolveDraftFootprintBytes(draftModel: self.draftModel)
-
+ 
          var partitionPlan: PartitionPlan?
-@@ -1270,8 +1249,8 @@
+@@ -1157,8 +1136,8 @@ struct MLXServer: AsyncParsableCommand {
              || (gguf != nil && architecture.modelType == "qwen4exp") {
              throw ValidationError("Qwen4 MoE requires uncompressed indexer history. Omit --kv-bits.")
          }
@@ -73,10 +71,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          }
          let autoDetectedVision = try autoSelectVision(for: architecture)
          if nvfp4KV {
-@@ -1568,16 +1547,7 @@
+@@ -1455,16 +1434,7 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
-
+ 
 -        let experts: Qwen4ExpertStreaming?
 -        if streamExperts {
 -            guard await container.setStreamExperts(true),
@@ -88,13 +86,13 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -            experts = nil
 -        }
 +        let experts = try await checkedExperts(in: container, gguf: gguf)
-
+ 
          // ── Auto-calibration (Wisdom system) ──
          if let plan = partitionPlan, !self.streamExperts {
-@@ -1929,6 +1899,50 @@
+@@ -1816,6 +1786,50 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
-
+ 
 +    func ggufCheckpoint(at url: URL) throws -> (info: GGUFModelInfo, configuration: ModelConfiguration) {
 +        try validateExpertOptions()
 +        guard !audio else { throw ValidationError("GGUF loading does not support audio.") }

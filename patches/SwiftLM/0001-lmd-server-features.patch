@@ -25,7 +25,7 @@ index a146a559982b3ada6486f49043dc1aebd33d0fa3..41350d544419ce4685ebc7de5d4bcc08
                              firstTokenTime = Date()
                          }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 313913b9debf089bf1236588cf586a40b454f1b7..1f42dc1f27407bea14d067db7c00500e1155c904 100644
+index b615594dcd3e36600f24a4809545783b6a2445ff..63405c56bc7908ff55a97b67fb872b69df9ff665 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -974,6 +974,10 @@ struct MLXServer: AsyncParsableCommand {

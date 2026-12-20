@@ -1,28 +1,18 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 1cf574c268de32ed2b74966a7af1d349ab380811..4db5dfa57eae098a91b55f920f811dd1177bb35b 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -677,5 +677,8 @@
+@@ -677,6 +677,9 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .customLong("prompt-cache-disk-mb"), help: "Keep up to this many MiB of prompt state per model on disk. Zero disables persistence.")
      var promptCacheDiskMB: Int = 0
-
+ 
 +    @Option(name: .long, help: "Save recurrent state in disk prompt snapshots as exact or int8.")
 +    var recurrentSnapshot: RecurrentSnapshot = .exact
 +
      @Flag(name: .long, help: "Enable thinking/reasoning mode (Qwen3.5 etc). Default: disabled")
      var thinking: Bool = false
-@@ -923,6 +926,11 @@
-         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
-             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
-         }
-+        if recurrentSnapshot == .int8 {
-+            guard promptCacheDiskMB > 0, !mtp, !turboKV, kvBits == nil, !audio else {
-+                throw ValidationError("INT8 recurrent snapshots require a positive --prompt-cache-disk-mb without MTP, KV compression or audio.")
-+            }
-+        }
-         if let thinkingBudget, thinkingBudget < 0 {
-             throw ValidationError("--thinking-budget must be 0 or more.")
-         }
-@@ -1237,7 +1245,7 @@
+ 
+@@ -1164,7 +1167,7 @@ struct MLXServer: AsyncParsableCommand {
          phase = .mainModelLoad
          if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
              guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
@@ -31,7 +21,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use text-only encoder reranking without generation options.")
              }
              let reranker = try await RerankerModelFactory.shared.loadContainer(
-@@ -1315,7 +1323,7 @@
+@@ -1242,7 +1245,7 @@ struct MLXServer: AsyncParsableCommand {
          let loadedAsVision = isVision
          if let decision = try await ScoringRoutes.Backend.decision(in: container) {
              guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
@@ -40,7 +30,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  throw ValidationError("Use decision models without generation options or adapters.")
              }
              tracker.finish()
-@@ -1423,7 +1431,8 @@
+@@ -1350,7 +1353,8 @@ struct MLXServer: AsyncParsableCommand {
          var cacheExecution = PromptCacheDisk.Execution(
              vision: loadedAsVision, streamExperts: streamExperts,
              adapterDigest: loadedAdapter,
@@ -50,21 +40,18 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if self.dflash {
              let (draft, weights) = try loadDFlashDraft(target: dflashTargetModel)
              dflashModel = draft
-@@ -1615,9 +1624,17 @@
+@@ -1542,9 +1546,17 @@ struct MLXServer: AsyncParsableCommand {
              guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
--            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
--                                       budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
--        } else {
 +            if recurrentSnapshot == .int8 {
 +                try await container.perform { context in
 +                    try RecurrentSnapshot.int8.validate(model: context.model)
 +                }
 +            }
-+            disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
-+                                       budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
-+        } else {
+             disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,
+                                        budget: Int64(promptCacheDiskMB) * 1_048_576, execution: cacheExecution)
+         } else {
 +            guard recurrentSnapshot == .exact else {
 +                throw ValidationError("This execution mode cannot save recurrent prompt snapshots on disk.")
 +            }

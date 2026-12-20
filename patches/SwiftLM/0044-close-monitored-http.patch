@@ -1,26 +1,23 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 6bd0a4187c6b52a6e20a0dbd57d2d640130c9833..80bee1316821aac6560f93ef6c5641feac945ae4 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -3465,11 +3465,15 @@
+@@ -3335,11 +3335,15 @@ func rotatingCacheBoundary(promptTokens: [Int], turnStartIds: [Int?]) -> Int {
  private func monitorClient(
      _ request: Request, operation: (Request) async throws -> Response
  ) async throws -> Response {
 -    try await request.body.consumeWithCancellationOnInboundClose { body in
--        var input = request
--        input.body = body
--        return try await operation(input)
--    }
 +    var response = try await request.body.consumeWithCancellationOnInboundClose { body in
-+        var input = request
-+        input.body = body
-+        return try await operation(input)
-+    }
+         var input = request
+         input.body = body
+         return try await operation(input)
+     }
 +    // Hummingbird closes the connection after monitoring ends. HTTP/1.1 clients
 +    // need this header before they decide whether to reuse the socket.
 +    response.headers[.connection] = "close"
 +    return response
  }
-
+ 
  func collectBody(_ request: Request) async throws -> Data {
 diff --git a/tests/SwiftLMTests/OwnFeatureHTTPTests.swift b/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
 --- a/tests/SwiftLMTests/OwnFeatureHTTPTests.swift

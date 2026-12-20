@@ -57,16 +57,19 @@ index afcab61..c4814f4 100644
              ) { _ in }
          }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 0f9b479..53e22ff 100644
+index 8dfe19f5481b7765a861d904ad1f25b231e7923e..99bd14a43b8e82847cddee47836537c921f334e2 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1548,4 +1548,4 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1423,7 +1423,7 @@ struct MLXServer: AsyncParsableCommand {
+         let tracker = ProgressTracker(modelId: resolvedModelId)
+         defer { tracker.finish() }
+         
 -        let isAudio = self.audio && !textOnlyModel
 +        let isAudio = self.audio && !textOnlyModel && architecture.inklingContextLimit == nil
          phase = .mainModelLoad
          if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
              guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil,
-@@ -1593,6 +1593,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1471,6 +1471,7 @@ struct MLXServer: AsyncParsableCommand {
              } catch where gguf == nil && !self.vision && !self.mtp && !self.dflash
                  && !architecture.isDeepseekOCR && !architecture.isGlm4V && !architecture.isGlm4VMoE
                  && !Self.isDeepSeekV41(architecture.modelType)
@@ -74,7 +77,7 @@ index 0f9b479..53e22ff 100644
                  && isVLMCheckpointMismatch(error) {
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
-@@ -1987,7 +1988,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1865,7 +1866,7 @@ struct MLXServer: AsyncParsableCommand {
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
              target: container, sparse: sparse, modelType: architecture.modelType,
              deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit,
@@ -83,7 +86,7 @@ index 0f9b479..53e22ff 100644
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
          let config = startupConfig
-@@ -2216,6 +2217,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2094,6 +2095,17 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
@@ -101,7 +104,7 @@ index 0f9b479..53e22ff 100644
          if architecture.modelType == "inkling2_loop", dflash {
              guard !vision || architecture.supportsVision, !audio, !mtp, !preemption,
                    !streamExperts, parallel == 1, adapter == nil, coreMLPrefillPath == nil,
-@@ -2495,7 +2507,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2373,7 +2385,8 @@ struct MLXServer: AsyncParsableCommand {
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
          target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
@@ -111,7 +114,7 @@ index 0f9b479..53e22ff 100644
      ) async -> ServerConfig {
          let flint = modelType == "flint"
          let generation: GenerationConfigFile?
-@@ -2515,7 +2528,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2393,7 +2406,7 @@ struct MLXServer: AsyncParsableCommand {
              }
          } else {
              generation = nil
@@ -120,7 +123,7 @@ index 0f9b479..53e22ff 100644
          }
          let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
          switch modelType {
-@@ -2552,6 +2565,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2430,6 +2443,7 @@ struct MLXServer: AsyncParsableCommand {
              indexedTextFamily: Self.indexedTextFamily(modelType),
              deepseekV41: Self.isDeepSeekV41(modelType),
              glm4v: glm4vLimit != nil,
@@ -128,7 +131,7 @@ index 0f9b479..53e22ff 100644
              flint: flint,
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
-@@ -2837,8 +2851,9 @@ struct ServerConfig: Sendable {
+@@ -2715,8 +2729,9 @@ struct ServerConfig: Sendable {
      var indexedTextFamily: String? = nil
      var deepseekV41 = false
      var glm4v = false

@@ -12,18 +12,28 @@ index 6090062..1d37d93 100644
 +        let iterator = try preparedIterator ?? TokenIterator(
              input: input, model: context.model, cache: cache,
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 7852e93..bb150ba 100644
+index 172391747a9eea2055638bfe15d229fc6c349f83..b5719f77c6cd74aa9cb22c9f490e75af401f581a 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2914,2 +2914,3 @@ actor PromptCache {
+@@ -2796,6 +2796,7 @@ actor PromptCache {
+     func save(
+         tokens: [Int], cache: [KVCache], allowRecurrent: Bool = false,
          checkpoints: [RecurrentCheckpoint] = [], resumedFrom: Int = 0,
 +        discardedCheckpoints: Set<Int> = [],
          scope: PromptCacheScope? = nil, visionDelta: Int? = nil, features: MLXArray? = nil
-@@ -2984,2 +2985,3 @@ actor PromptCache {
+     ) {
+         if let scope, scope.generation != generation { return }
+@@ -2849,6 +2850,7 @@ actor PromptCache {
+                 if entry.tokens.count <= shared { lost.insert(entry.tokens.count) }
+                 for cp in entry.checkpoints where cp.position <= shared { lost.insert(cp.position) }
              }
 +            lost.formUnion(discardedCheckpoints)
              lost.formUnion(combined.map(\.position))
-@@ -3120,2 +3122,8 @@ actor PromptCache {
+             lost.subtract(merged.map(\.position))
+         }
+@@ -2985,6 +2987,12 @@ actor PromptCache {
+                   return tokens.dropFirst(shared).starts(with: reply.tokens)
+               })
          else { return [] }
 +        return inheritedCheckpoints(source: source, resumedFrom: resumedFrom, cache: cache)
 +    }
@@ -32,8 +42,12 @@ index 7852e93..bb150ba 100644
 +        source: CachedState, resumedFrom: Int, cache: [KVCache]
 +    ) -> [RecurrentCheckpoint] {
          var inherited = source.checkpoints.filter { $0.position <= resumedFrom }
-@@ -3137,2 +3145,41 @@ actor PromptCache {
-
+         func inherit(position: Int, states: [[MLXArray]]) {
+             var layers: [Int: [MLXArray]] = [:]
+@@ -3002,6 +3010,45 @@ actor PromptCache {
+         return inherited
+     }
+ 
 +    struct HybridPrefix {
 +        let length: Int
 +        fileprivate let inherited: [RecurrentCheckpoint]
@@ -74,18 +88,30 @@ index 7852e93..bb150ba 100644
 +    }
 +
      /// Ascending, deduplicated checkpoints strictly before `end`, thinned to
-@@ -3347,3 +3394,4 @@ actor PromptCache {
+     /// `maxCheckpoints`. The first (the anchor after the system prompt) and the newest are
+     /// kept; otherwise the checkpoint closest to a neighbour goes, so the spread stays even.
+@@ -3212,7 +3259,8 @@ actor PromptCache {
+     }
+ 
      private func restoreHybrid(newTokens: [Int], limit: Int, into cache: [KVCache],
 -                               scope: PromptCacheScope?, prefill: PrefillState?) -> (length: Int, features: MLXArray?)? {
 +                               scope: PromptCacheScope?, prefill: PrefillState?)
 +        -> (length: Int, features: MLXArray?, source: CachedState)? {
          var search = PromptCacheSearch()
-@@ -3405,3 +3453,3 @@ actor PromptCache {
+         var fromDisk = false
+         var restoredCount = 0
+@@ -3270,7 +3318,7 @@ actor PromptCache {
+                 // A rejected tail leaves every layer at the validated prompt boundary.
+                 restoredCount = cached.tokens.count
                  hits += 1
 -                return (restoredCount, cached.features)
 +                return (restoredCount, cached.features, cached)
              }
-@@ -3414,5 +3462,5 @@ actor PromptCache {
+             prefill?.replayedReply = true
+         }
+@@ -3279,9 +3327,9 @@ actor PromptCache {
+         print("[SwiftLM] \u{1F5C2} Prompt cache HIT (hybrid): \(length)/\(newTokens.count) tokens reused"
+             + (checkpoint == nil ? "" : " (checkpoint of \(cached.tokens.count))"))
          if length > cached.tokens.count, let head = cached.features, let tail = cached.reply?.features {
 -            return (length, concatenated([head, tail], axis: 1))
 +            return (length, concatenated([head, tail], axis: 1), cached)
@@ -93,7 +119,11 @@ index 7852e93..bb150ba 100644
 -        return (length, cached.features.map { $0[0..., ..<length, 0...] })
 +        return (length, cached.features.map { $0[0..., ..<length, 0...] }, cached)
      }
-@@ -3553,19 +3601,27 @@ func prefillHybridPrompt(
+ 
+     /// How many tokens of `entry` a hybrid restore can resume, and the checkpoint to
+@@ -3418,29 +3466,39 @@ func prefillHybridPrompt(
+     model: any LanguageModel, cache: [KVCache], parameters: GenerateParameters,
+     state: LMOutput.State?, promptCache: PromptCache
  ) async throws {
 -    let start = await promptCache.restoreExactPrefix(
 -        newTokens: promptTokens, limit: boundary, into: cache) ?? 0
@@ -138,7 +168,7 @@ index 7852e93..bb150ba 100644
 +        if let index = plan.selected.firstIndex(where: { $0.position == stop }) {
 +            plan.selected[index] = RecurrentCheckpoint(position: stop, layers: recurrentSnapshot(cache))
          }
-@@ -3573,5 +3629,7 @@ func prefillHybridPrompt(
+         from = stop
      }
 +    try slot?.checkGenerationStorage()
      await promptCache.save(
@@ -148,8 +178,12 @@ index 7852e93..bb150ba 100644
 +        checkpoints: plan.selected,
 +        discardedCheckpoints: plan.discarded, scope: scope)
  }
-@@ -4291,2 +4349,8 @@ typealias PreparedGeneration = (AsyncStream<Generation>, (() async -> Void)?)
-
+ 
+ /// Whether the prompt cache must be bypassed for a request.
+@@ -4156,6 +4214,12 @@ func handleChatCompletion(
+ 
+ typealias PreparedGeneration = (AsyncStream<Generation>, (() async -> Void)?)
+ 
 +// A single caller consumes the pending request and its private cache after perform returns.
 +private enum GenerationStart: @unchecked Sendable {
 +    case ready(PreparedGeneration)
@@ -157,17 +191,29 @@ index 7852e93..bb150ba 100644
 +}
 +
  func cachedGeneration(
-@@ -4300,3 +4364,3 @@ func cachedGeneration(
+     container: ModelContainer, config: ServerConfig, params: GenerateParameters,
+     lmInput: LMInput, promptTokens: [Int], promptCache: PromptCache, cacheScope requestScope: PromptCacheScope,
+@@ -4165,7 +4229,7 @@ func cachedGeneration(
+     toolSpecs: [[String: any Sendable]]? = nil,
+     enableThinking: Bool = false, thinkingPreOpened: Bool = false, protected: Int = 0
  ) async throws -> PreparedGeneration {
 -    try await container.perform { context -> PreparedGeneration in
 +    let preparation = try await container.perform { context -> GenerationStart in
          try slot.checkGenerationStorage()
-@@ -4313,3 +4377,3 @@ func cachedGeneration(
+         let context = context.withInlineReasoning
+         let replyHandler = makeChatTokenLoopHandler(
+@@ -4178,7 +4242,7 @@ func cachedGeneration(
+             let stream = try slot.activeGeneration(
+                 disk: disk, input: lmInput, parameters: params, context: context,
                  components: genComponents, handler: replyHandler)
 -            return (stream, nil)
 +            return .ready((stream, nil))
          }
-@@ -4405,7 +4469,10 @@ func cachedGeneration(
+         var params = params
+         let (turbo, baseScope) = try config.prepareTurbo(parameters: &params, scope: requestScope)
+@@ -4270,11 +4334,14 @@ func cachedGeneration(
+                 ])
+         var restored: Int?
          var prefilled: Int?
 +        var hybridPrefix: PromptCache.HybridPrefix?
          if let boundary = hybridBoundary {
@@ -180,7 +226,11 @@ index 7852e93..bb150ba 100644
 +            restored = match.length
 +            qwen4?.synchronize(position: match.length)
          } else if !skipPromptCache, rotatingBoundary == nil, draftModelRef == nil {
-@@ -4438,50 +4505,9 @@ func cachedGeneration(
+             if let turbo, promptLength > TurboKVPrecision.compressionStart,
+                cache.allSatisfy({ type(of: $0) == KVCacheSimple.self }) {
+@@ -4303,173 +4370,189 @@ func cachedGeneration(
+         } else {
+             selection = nil
          }
 +        // Only selected recurrent states may survive a permit wait.
 +        let hybridPlan = hybridBoundary.flatMap { boundary in
@@ -237,7 +287,9 @@ index 7852e93..bb150ba 100644
 -        }
 -        // Only the producer waits for a permit. The container remains available to other requests.
          let suspensionSlot = slot.permit != nil && context.model is any LLMModel
-@@ -4491,68 +4517,20 @@ func cachedGeneration(
+             && !isVLM && !config.isVision && !isMultimodalRequest && !config.streamExperts
+             && !config.turboKV && !config.mtp && config.sparse == nil && coreMLPrefill == nil
+             && draftModelRef == nil && !context.model.capabilities.contains(.blockDiffusion)
              ? slot : nil
 -        var promptLayers = cache
 -        var stream: AsyncStream<Generation>
@@ -321,7 +373,7 @@ index 7852e93..bb150ba 100644
                  if start >= promptLength {
 +                    // Full match: replay the last token to get next-token logits.
                      start = promptLength - 1
-@@ -4560,37 +4538,140 @@ func cachedGeneration(
+                     for layer in cache { layer.trim(1) }
                  }
 -                input = LMInput(text: sliceText(lmInput.text, from: start))
 +                if start < boundary {
@@ -491,8 +543,8 @@ index 7852e93..bb150ba 100644
 +                    return try await ready.1(current.withInlineReasoning, input, ready.0)
 +                }
              }
-@@ -4598,9 +4679,11 @@ func cachedGeneration(
-
+         }
+ 
 -        let onPrefillDone: (() async -> Void)? = {
 -            do { try config.experts?.throwIfFailed() } catch { return }
 -            guard hybridBoundary == nil, rotatingBoundary == nil, !skipPromptCache,
@@ -509,15 +561,25 @@ index 7852e93..bb150ba 100644
 +    case .ready(let result): return result
 +    case .pending(let run): return try await run()
      }
-@@ -5234,2 +5317,3 @@ func chatGenerateStream(
+ }
+ 
+@@ -5099,6 +5182,7 @@ func chatGenerateStream(
+     enableThinking: Bool = false,
+     thinkingPreOpened: Bool = false,
      suspensionSlot: GenerationSlot? = nil,
 +    preparedIterator: TokenIterator? = nil,
      onAutoregressivePrefill: (([KVCache]) -> Void)? = nil
-@@ -5292,3 +5376,3 @@ func chatGenerateStream(
+ ) throws -> AsyncStream<Generation> {
+     let iterator: any TokenIteratorProtocol
+@@ -5157,7 +5241,7 @@ func chatGenerateStream(
+             components: components
+         )
      } else {
 -        let autoregressive = try TokenIterator(
 +        let autoregressive = try preparedIterator ?? TokenIterator(
              input: input,
+             model: context.model,
+             cache: cache,
 diff --git a/tests/SwiftLMTests/HybridCacheCheckpointTests.swift b/tests/SwiftLMTests/HybridCacheCheckpointTests.swift
 index 7b29a92..cf44b70 100644
 --- a/tests/SwiftLMTests/HybridCacheCheckpointTests.swift

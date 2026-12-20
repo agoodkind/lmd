@@ -1,18 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 38646c855389065e0fd16dc3a7c2a61caac59338..a1307e68022aac89f7f066f8168c714a45885fb9 100644
+index d2db1d908dc12460c2ca8a1d468646bc5dc69af6..feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -829,6 +829,9 @@ struct MLXServer: AsyncParsableCommand {
-         if mtp && audio {
-             throw ValidationError("Audio generation does not support --mtp.")
-         }
-+        if mtp && (preemption || streamExperts || turboKV || thinkingBudget != nil) {
-+            throw ValidationError("Use --mtp without --preemption, --stream-experts, --turbo-kv or --thinking-budget.")
-+        }
-         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
-             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
-         }
-@@ -1841,6 +1844,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1797,6 +1797,7 @@ struct MLXServer: AsyncParsableCommand {
              numMtpTokens: width,
              mtpAssistantModel: self.mtpAssistantModel,
              mtpDrafter: mtpDrafter,
@@ -20,7 +10,7 @@ index 38646c855389065e0fd16dc3a7c2a61caac59338..a1307e68022aac89f7f066f8168c714a
              defaultReasoningEffort: self.defaultReasoningEffort,
              reasoningEffort: self.reasoningEffort
          )
-@@ -2109,6 +2113,7 @@ struct ServerConfig: Sendable {
+@@ -2065,6 +2066,7 @@ struct ServerConfig: Sendable {
      let numMtpTokens: Int
      let mtpAssistantModel: String?
      var mtpDrafter: MTPDrafterContainer? = nil
@@ -28,7 +18,7 @@ index 38646c855389065e0fd16dc3a7c2a61caac59338..a1307e68022aac89f7f066f8168c714a
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
  }
-@@ -3641,28 +3646,15 @@ func handleChatCompletion(
+@@ -3581,28 +3583,15 @@ func handleChatCompletion(
                              body: .init(byteBuffer: ByteBuffer(string: body)))
          }
      }
@@ -64,7 +54,7 @@ index 38646c855389065e0fd16dc3a7c2a61caac59338..a1307e68022aac89f7f066f8168c714a
      if let guided {
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
-@@ -4766,9 +4758,13 @@ func chatGenerateStream(
+@@ -4706,9 +4695,13 @@ func chatGenerateStream(
              )
          }
      } else if let mtpDrafter {
@@ -79,34 +69,34 @@ index 38646c855389065e0fd16dc3a7c2a61caac59338..a1307e68022aac89f7f066f8168c714a
              components: components)
      } else if mtp, let mtpModel = context.model as? (any MTPLanguageModel) {
          iterator = try MTPTokenIterator(
-@@ -5829,7 +5825,7 @@ func handleTextCompletion(
+@@ -5769,7 +5762,7 @@ func handleTextCompletion(
      let isStream = compReq.stream ?? false
      let emitPrefillProgress = prefillProgressEnabled(in: request)
-
+ 
 -    let tokenLimit = compReq.maxTokens ?? config.maxTokens
 +    let requestedTokens = compReq.maxTokens ?? config.maxTokens
      let temperature = compReq.samplingTemperature ?? config.temp
      let topP = compReq.topP.map(Float.init) ?? config.topP
      let topK = max(0, compReq.topK ?? config.topK ?? 50)
-@@ -5839,7 +5835,7 @@ func handleTextCompletion(
+@@ -5779,7 +5772,7 @@ func handleTextCompletion(
      let includeUsage = compReq.streamOptions?.includeUsage ?? false
-
+ 
      var generateParams = GenerateParameters(
 -        maxTokens: tokenLimit,
 +        maxTokens: requestedTokens,
          maxKVSize: config.ctxSize,
          kvBits: compReq.kvBits,
          temperature: temperature,
-@@ -5862,7 +5858,6 @@ func handleTextCompletion(
+@@ -5802,7 +5795,6 @@ func handleTextCompletion(
      let slot = try await GenerationSlot.acquire(
          semaphore: semaphore, stats: stats, prefill: progress, priority: compReq.priority ?? .normal)
      generateParams.textProgress = slot.textCounts.observer()
 -    let params = generateParams
      await stats.requestStarted()
-
+ 
      let genStart = Date()
-@@ -5874,12 +5869,16 @@ func handleTextCompletion(
-
+@@ -5814,12 +5806,16 @@ func handleTextCompletion(
+ 
      // ── Get actual prompt token count before generate() to avoid data race ──
      let promptTokenCount = lmInput.text.tokens.size
 -    if let rejection = await rejectLongPrompt(
@@ -126,10 +116,10 @@ index 38646c855389065e0fd16dc3a7c2a61caac59338..a1307e68022aac89f7f066f8168c714a
      let modelId = config.modelId
      let cacheScope = await promptCache.scope(for: compReq.cacheSalt)
      let tokens = lmInput.text.tokens.asArray(Int.self)
-@@ -6637,6 +6636,37 @@ func thinkingBudgetErrorBody(_ error: ThinkingBudgetError) -> String {
+@@ -6577,6 +6573,37 @@ func thinkingBudgetErrorBody(_ error: ThinkingBudgetError) -> String {
      return json
  }
-
+ 
 +private enum GenerationLimit {
 +    case allow(Int)
 +    case reject(Response)

@@ -190,10 +190,10 @@ index 0000000..d26adcd
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index b71c1f3..62c91a9 100644
+index 3b6b820539b61817d67c2f4631e6a6a349d89abb..782d93fcea98435e117dd42b3854492b03379ea1 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1454,6 +1454,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1337,6 +1337,10 @@ struct MLXServer: AsyncParsableCommand {
              }
          } else {
              print("[SwiftLM] Loading LLM (large language model)...")
@@ -204,7 +204,7 @@ index b71c1f3..62c91a9 100644
              container = try await LLMModelFactory.shared.loadContainer(
                  from: downloader,
                  using: TransformersTokenizerLoader(modelId: resolvedModelId, flint: architecture.modelType == "flint"),
-@@ -1471,6 +1475,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1354,6 +1358,9 @@ struct MLXServer: AsyncParsableCommand {
                  if let model = context.model as? MiniMaxM3Model {
                      return model.configuration.maxPositionEmbeddings
                  }
@@ -214,7 +214,7 @@ index b71c1f3..62c91a9 100644
                  if let model = context.model as? DeepseekV4Model {
                      return model.maxPositionEmbeddings
                  }
-@@ -1591,7 +1598,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1474,7 +1481,9 @@ struct MLXServer: AsyncParsableCommand {
                  // Silent loading for draft model
              }
              let draft = await draftContainer.extractDraftModel()
@@ -225,10 +225,10 @@ index b71c1f3..62c91a9 100644
                  throw ValidationError("Use the indexed text model without speculative decoding.")
              }
              draftModelRef = draft
-@@ -1972,14 +1981,18 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1855,14 +1864,18 @@ struct MLXServer: AsyncParsableCommand {
          type == "gemma4" || type == "gemma4_unified"
      }
-
+ 
 +    private static func isDeepSeekV41(_ type: String?) -> Bool {
 +        type == "deepseek_v41" || type == "deepseek_v41_text"
 +    }
@@ -245,7 +245,7 @@ index b71c1f3..62c91a9 100644
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if let family = Self.indexedTextFamily(architecture.modelType) {
              guard !vision, !audio, !streamExperts, !mtp, !dflash, draftModel == nil,
-@@ -2230,6 +2243,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2113,6 +2126,7 @@ struct MLXServer: AsyncParsableCommand {
              isVision: loadedAsVision,
              deepseekOCR: deepseekOCRLimit != nil,
              indexedTextFamily: Self.indexedTextFamily(modelType),
@@ -253,7 +253,7 @@ index b71c1f3..62c91a9 100644
              glm4v: glm4vLimit != nil,
              flint: flint,
              prefillSize: self.prefillSize,
-@@ -2513,6 +2527,7 @@ struct ServerConfig: Sendable {
+@@ -2396,6 +2410,7 @@ struct ServerConfig: Sendable {
      let isVision: Bool
      var deepseekOCR = false
      var indexedTextFamily: String? = nil
@@ -261,8 +261,8 @@ index b71c1f3..62c91a9 100644
      var glm4v = false
      var flint = false
      var fullVisionContext: Bool { deepseekOCR || glm4v }
-@@ -3926,7 +3941,7 @@ extension ChatCompletionRequest {
-
+@@ -3792,7 +3807,7 @@ extension ChatCompletionRequest {
+ 
  func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextLength: Int? = nil) throws {
      guard let bits else { return }
 -    if model == DeepseekV4Model.self || model == MiniMaxM3Model.self {
@@ -270,7 +270,7 @@ index b71c1f3..62c91a9 100644
          throw DecodingError.dataCorrupted(.init(
              codingPath: [ChatCompletionRequest.CodingKeys.kvBits],
              debugDescription: "The model manages its own indexed history. Omit kv_bits."))
-@@ -4222,8 +4237,16 @@ func handleChatCompletion(
+@@ -4088,8 +4103,16 @@ func handleChatCompletion(
      }
      let lmInput: LMInput
      do {

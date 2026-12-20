@@ -1,29 +1,23 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 61d4773d8c8c283920847880bb0e071079780cba..9e2e0851cfe5142f59a253b0dc984099ccb36345 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1293,16 +1293,16 @@
-
+@@ -1233,16 +1233,16 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 -        if let readout = try await D3Readout.loadIfPresent(in: container) {
--            guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
--                  !turboKV, !streamExperts else {
--                throw ValidationError("Use Decision 3.0 without generation options or adapters.")
--            }
--            tracker.finish()
--            Memory.clearCache()
--            let config = await serverConfig(loadedAsVision: false, mtpDrafter: nil)
--            try await serve(
--                makeRouter(), config: config, backend: .d3(container, readout),
 +        if let decision = try await ScoringRoutes.Backend.decision(in: container) {
-+            guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
-+                  !turboKV, !streamExperts else {
+             guard !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
+                   !turboKV, !streamExperts else {
+-                throw ValidationError("Use Decision 3.0 without generation options or adapters.")
 +                throw ValidationError("Use decision models without generation options or adapters.")
-+            }
-+            tracker.finish()
-+            Memory.clearCache()
-+            let config = await serverConfig(loadedAsVision: false, mtpDrafter: nil)
-+            try await serve(
+             }
+             tracker.finish()
+             Memory.clearCache()
+             let config = await serverConfig(loadedAsVision: false, mtpDrafter: nil)
+             try await serve(
+-                makeRouter(), config: config, backend: .d3(container, readout),
 +                makeRouter(), config: config, backend: decision,
                  semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(),
                  partitionPlan: partitionPlan, phase: &phase)

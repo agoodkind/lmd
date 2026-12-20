@@ -1,8 +1,9 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index c8435bb60a31f52ed509ad1e85c727e952a5f9c9..c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -4560,8 +4560,10 @@
-
+@@ -4424,8 +4424,10 @@ func handleChatCompletion(
+ 
      // `tool_choice` decides which of the request's tools the model gets to see.
      let offeredTools: [ChatCompletionRequest.ToolDef]?
 +    let unlimitedOCRCrop: Bool
@@ -12,7 +13,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if config.deepseekOCR {
              chatMessages = [try chatReq.ocrMessage(unlimitedBase: config.unlimitedOCR)]
          } else if config.glm4v {
-@@ -4607,7 +4609,10 @@
+@@ -4471,7 +4473,10 @@ func handleChatCompletion(
         await container.configuration.toolCallFormat == .gemma4 {
          enableThinking = true
      }
@@ -24,10 +25,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let userInput: UserInput
      if config.flint {
          userInput = UserInput(
-@@ -8513,6 +8518,20 @@
+@@ -8377,6 +8382,20 @@ struct ChatCompletionRequest: Decodable {
          return turns
      }
-
+ 
 +    func unlimitedOCRCropRequested() throws -> Bool {
 +        let key = "crop_to_patches"
 +        guard processorKwargs?.keys.allSatisfy({ $0 == key }) != false else {
@@ -45,7 +46,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      func ocrMessage(unlimitedBase: Bool = false) throws -> Chat.Message {
          let family = unlimitedBase ? "Unlimited-OCR" : "DeepSeek-OCR"
          guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
-@@ -8529,12 +8548,6 @@
+@@ -8393,12 +8412,6 @@ struct ChatCompletionRequest: Decodable {
              throw ChatConstraint.invalid(.messages, "Send one image_url and optional text for \(family).")
          }
          if unlimitedBase {

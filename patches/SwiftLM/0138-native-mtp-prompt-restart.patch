@@ -231,10 +231,10 @@ index 773a3c8..cd8f135 100644
          if let start = record.replyStart {
              let previous = state.checkpoints.popLast()?.layers ?? [:]
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index ef91315..4a26210 100644
+index 3fb55b63e7a39f304c4329beed8b79b3efca8199..fbdaad55032d535ec2d7f403967d8f7198c9c7f9 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2013,8 +2013,19 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1895,8 +1895,19 @@ struct MLXServer: AsyncParsableCommand {
             await container.perform({ type(of: $0.model) == Qwen2Model.self }) {
              cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
          }
@@ -256,18 +256,18 @@ index ef91315..4a26210 100644
              let loaded = await container.configuration
              guard case .directory(let modelURL) = loaded.id, loaded.tokenizerSource == nil else {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
-@@ -3124,6 +3135,7 @@ actor PromptCache {
+@@ -3006,6 +3017,7 @@ actor PromptCache {
          var visionDelta: Int?
          var reply: ReplyCheckpoint?
          var features: MLXArray?
 +        var nativeMTP: NativeMTPPromptState?
      }
-
+ 
      /// Most checkpoints kept per entry; each holds one small recurrent state per layer.
-@@ -3141,6 +3153,49 @@ actor PromptCache {
+@@ -3023,6 +3035,49 @@ actor PromptCache {
      private var evictions = 0
      private var diskHits = 0
-
+ 
 +    var hasNativeMTP: Bool { disk?.storesNativeMTP == true }
 +
 +    func restoreNativeMTP(
@@ -312,9 +312,9 @@ index ef91315..4a26210 100644
 +    }
 +
      var hasStandardDraft: Bool { disk?.storesStandardDraft == true }
-
+ 
      func restoreStandardDraft(
-@@ -5095,10 +5150,16 @@ func cachedGeneration(
+@@ -4960,10 +5015,16 @@ func cachedGeneration(
              } else {
                  if let drafter = config.mtpDrafter {
                      stream = try await drafter.perform { [input, cache, params] draft in
@@ -333,10 +333,10 @@ index ef91315..4a26210 100644
                      }
                  } else if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
                      stream = try chatGenerateStream(
-@@ -5780,6 +5841,11 @@ func makeChatTokenLoopHandler(
+@@ -5645,6 +5706,11 @@ func makeChatTokenLoopHandler(
      )
  }
-
+ 
 +private func mtpVerificationBlock(parameters: GenerateParameters, draftTokens: Int) -> Int {
 +    let maximum = parameters.maxTokens.map { max(2, $0 - 1) } ?? Int.max
 +    return min(maximum, draftTokens + 1)
@@ -345,7 +345,7 @@ index ef91315..4a26210 100644
  /// Builds a `Generation` stream for chat completions using the same `ChatTokenLoopHandler`
  /// configuration across standard, block-diffusion, speculative-draft, and MTP paths, carrying
  /// `tools` and the caller-resolved inline thinking state across prompt-cache slices.
-@@ -5801,10 +5867,13 @@ func chatGenerateStream(
+@@ -5666,10 +5732,13 @@ func chatGenerateStream(
      suspensionSlot: GenerationSlot? = nil,
      preparedIterator: TokenIterator? = nil,
      preparedSpeculativeIterator: SpeculativeTokenIterator? = nil,
@@ -360,7 +360,7 @@ index ef91315..4a26210 100644
          iterator = preparedSpeculativeIterator
      } else if let draftModel {
          if context.model.capabilities.contains(.blockDiffusion)
-@@ -5838,8 +5907,7 @@ func chatGenerateStream(
+@@ -5703,8 +5772,7 @@ func chatGenerateStream(
      } else if let mtpDrafter {
          // Prefill emits the first reply token. Each verification round needs one bonus position.
          // The iterator also reduces the width to fit the remaining budget before every cache write.

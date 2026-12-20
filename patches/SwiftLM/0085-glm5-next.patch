@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 62c91a9..3edaaac 100644
+index 782d93fcea98435e117dd42b3854492b03379ea1..a612be97f6001e67c99734a94990c9c2eb20cbf7 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1472,6 +1472,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1355,6 +1355,9 @@ struct MLXServer: AsyncParsableCommand {
          let indexedTextLimit: Int?
          if let family = Self.indexedTextFamily(architecture.modelType) {
              indexedTextLimit = try await container.perform { context -> Int in
@@ -12,7 +12,7 @@ index 62c91a9..3edaaac 100644
                  if let model = context.model as? MiniMaxM3Model {
                      return model.configuration.maxPositionEmbeddings
                  }
-@@ -1599,7 +1602,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1482,7 +1485,7 @@ struct MLXServer: AsyncParsableCommand {
              }
              let draft = await draftContainer.extractDraftModel()
              guard !(draft.model is DeepseekV4Model), !(draft.model is DeepseekV41Model),
@@ -21,7 +21,7 @@ index 62c91a9..3edaaac 100644
              else {
                  throw ValidationError("Use the indexed text model without speculative decoding.")
              }
-@@ -1989,6 +1992,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1872,6 +1875,7 @@ struct MLXServer: AsyncParsableCommand {
          switch type {
          case "deepseek_v41", "deepseek_v41_text": "DeepSeek V4.1 Flash"
          case "deepseek_v4": "DeepSeek V4 Flash"
@@ -29,8 +29,8 @@ index 62c91a9..3edaaac 100644
          case "minimax_m3", "minimax_m3_vl": "MiniMax M3"
          default: nil
          }
-@@ -3941,7 +3945,9 @@ extension ChatCompletionRequest {
-
+@@ -3807,7 +3811,9 @@ extension ChatCompletionRequest {
+ 
  func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextLength: Int? = nil) throws {
      guard let bits else { return }
 -    if model == DeepseekV4Model.self || model == DeepseekV41Model.self || model == MiniMaxM3Model.self {

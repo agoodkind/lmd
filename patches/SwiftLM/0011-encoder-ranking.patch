@@ -69,14 +69,20 @@ index fae2a1c9989e896e3de373552dc1e2b14c39e8cf..bd2a21de48664a027cf46722ba20fa5f
 +            options: options)
          let results = response.results.map { result in
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 8f86bce8bd661356fe55ba074f02548ba8bd9bd4..51438a745ebeff9d3622bac2202f4e7bcf1ddc62 100644
+index 942f83e03501b4181aadb585db68e997964c7873..7ef7d1a8f50807a0f7b1d60cc99e7284e3fdc2bf 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -21,2 +21,3 @@ import MLXLLM
+@@ -19,6 +19,7 @@ import Hub
+ import MLX
+ import MLXLLM
  import MLXLMCommon
 +import MLXRerankers
  import MLXNN
-@@ -1279,2 +1280,20 @@ struct MLXServer: AsyncParsableCommand {
+ import MLXVLM
+ import MLXInferenceCore
+@@ -1245,6 +1246,24 @@ struct MLXServer: AsyncParsableCommand {
+         
+         let isAudio = self.audio && !textOnlyModel
          phase = .mainModelLoad
 +        if architecture.modelType == "modernbert" || architecture.modelType == "xlm-roberta" {
 +            guard !isVision, !isAudio, !speculativeDecodingRequested, coreMLPrefillPath == nil else {
@@ -97,7 +103,11 @@ index 8f86bce8bd661356fe55ba074f02548ba8bd9bd4..51438a745ebeff9d3622bac2202f4e7b
 +            return
 +        }
          if isVision && isAudio {
-@@ -1575,26 +1594,3 @@ struct MLXServer: AsyncParsableCommand {
+             print("[SwiftLM] Loading Omni-Language Model (Text + Vision + Audio)...")
+             container = try await OmniModelFactory.shared.loadContainer(
+@@ -1541,30 +1560,7 @@ struct MLXServer: AsyncParsableCommand {
+         print("[SwiftLM] Model loaded. Starting HTTP server on \(host):\(port)")
+ 
          // ── Capture CLI defaults into a shared config ──
 -        let config = ServerConfig(
 -            modelId: modelId,
@@ -124,103 +134,103 @@ index 8f86bce8bd661356fe55ba074f02548ba8bd9bd4..51438a745ebeff9d3622bac2202f4e7b
 -            reasoningEffort: self.reasoningEffort
 -        )
 +        let config = serverConfig(loadedAsVision: loadedAsVision, ggufDrafter: ggufDrafter)
-
-@@ -1686,18 +1682,3 @@ struct MLXServer: AsyncParsableCommand {
-
--        // ── Build Hummingbird router ──
--        // The non-streaming handlers need the connection to notice a client leaving.
--        let router = Router(context: ConnectionRequestContext.self)
--
--        // ── CORS middleware ──
--        if let origin = corsOrigin {
--            router.add(middleware: CORSMiddleware(allowedOrigin: origin))
--        }
--
--        // ── API key authentication middleware ──
--        if let key = apiKeyValue {
--            router.add(middleware: ApiKeyMiddleware(apiKey: key))
--        }
--
--        // Health (enhanced v3 with memory + stats + partition plan)
--        let isSSDStream = self.streamExperts  // capture before escaping closure
+ 
+         let parallelSlots = self.parallel
+         let corsOrigin = self.cors
+@@ -1652,26 +1648,157 @@ struct MLXServer: AsyncParsableCommand {
+             speculativeBatcher = nil
+         }
+ 
 +        let router = makeRouter()
-         registerPromptCacheRoutes(router, cache: promptCache)
-@@ -1706,63 +1687,2 @@ struct MLXServer: AsyncParsableCommand {
-             defaultEffort: config.defaultReasoningEffort, forced: config.reasoningEffort)
--        let reasoningJSON = String(decoding: try JSONEncoder().encode(capabilities), as: UTF8.self)
--        registerAllocatorRoute(router, loadPeakBytes: Memory.peakMemory, reasoning: capabilities)
--        router.get("/health") { [partitionPlan] _, _ -> Response in
--            let activeMemMB = Memory.activeMemory / (1024 * 1024)
--            let peakMemMB = Memory.peakMemory / (1024 * 1024)
--            let cacheMemMB = Memory.cacheMemory / (1024 * 1024)
--            let allocationLimitMB = Memory.memoryLimit / 1_048_576
--            let deviceInfo = GPU.deviceInfo()
--            let totalMemMB = deviceInfo.memorySize / (1024 * 1024)
--            let snapshot = await stats.snapshot()
--            let ordinaryPeak = await batcher?.peakBatchSize ?? 0
--            let speculativePeak = await speculativeBatcher?.peakBatchSize ?? 0
--            let dflashPeak = await dflashBatcher?.peakBatchSize ?? 0
--            let peakBatchSize = max(ordinaryPeak, speculativePeak, dflashPeak)
--            let prefillJSON = try coreMLPrefill?.statusJSON() ?? #"{"enabled":false}"#
--            let defaultEffort = config.defaultReasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
--            let forcedEffort = config.reasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
--            // Build partition info string
--            var partitionJson = ""
--            if let plan = partitionPlan {
--                let isSSD = isSSDStream
--                let pData: [String: Any] = [
--                    "strategy": isSSD ? "ssd_streaming" : plan.strategy.rawValue,
--                    "overcommit_ratio": round(plan.overcommitRatio * 100) / 100,
--                    "model_weight_gb": round(plan.weightMemoryGB * 10) / 10,
--                    "kv_cache_gb": round(plan.kvCacheMemoryGB * 10) / 10,
--                    "total_required_gb": round(plan.totalRequiredGB * 10) / 10,
--                    "gpu_layers": isSSD ? plan.totalLayers : plan.gpuLayers,
--                    "cpu_layers": isSSD ? 0 : (plan.totalLayers - plan.gpuLayers),
--                    "total_layers": plan.totalLayers,
--                    "estimated_tok_s": isSSD
--                        ? round(max(plan.estimatedTokensPerSec, plan.estimatedTokensPerSec * plan.overcommitRatio) * 10) / 10
--                        : round(plan.estimatedTokensPerSec * 10) / 10,
--                    "ssd_stream": isSSD
--                ]
--                if let pJson = try? JSONSerialization.data(withJSONObject: pData),
--                   let pStr = String(data: pJson, encoding: .utf8) {
--                    partitionJson = ",\"partition\":\(pStr)"
--                }
--            }
--            let payload = """
--{"status":"ok","model":"\(modelId)","reasoning":\(reasoningJSON),"default_reasoning_effort":\(defaultEffort),"reasoning_effort":\(forcedEffort),"vision":\(loadedAsVision),"memory":{"active_mb":\(activeMemMB),"peak_mb":\(peakMemMB),"cache_mb":\(cacheMemMB),"limit_mb":\(allocationLimitMB),"total_system_mb":\(totalMemMB),"gpu_architecture":"\(deviceInfo.architecture)"},"coreml_prefill":\(prefillJSON),"stats":{"peak_batch_size":\(peakBatchSize),"requests_total":\(snapshot.requestsTotal),"requests_active":\(snapshot.requestsActive),"tokens_generated":\(snapshot.tokensGenerated),"avg_tokens_per_sec":\(String(format: "%.2f", snapshot.avgTokensPerSec))}\(partitionJson)}
--"""
--            return Response(
--                status: .ok,
--                headers: jsonHeaders(),
--                body: .init(byteBuffer: ByteBuffer(string: payload))
--            )
--        }
--
--        // Models list
--        router.get("/v1/models") { _, _ -> Response in
--            let payload = """
--            {"object":"list","data":[{"id":"\(modelId)","object":"model","created":\(Int(Date().timeIntervalSince1970)),"owned_by":"mlx-community","reasoning":\(reasoningJSON)}]}
--            """
--            return Response(
--                status: .ok,
--                headers: jsonHeaders(),
--                body: .init(byteBuffer: ByteBuffer(string: payload))
--            )
--        }
-
-@@ -1815,9 +1735,2 @@ struct MLXServer: AsyncParsableCommand {
-
--        let scoring = ScoringRoutes(container: container, config: config, semaphore: semaphore)
--        for path in ["/v1/rerank", "/v1/judgments", "/v1/systemone"] {
--            router.post(RouterPath(path)) { request, _ -> Response in
--                try await monitorClient(request) { try await scoring.handle($0) }
--            }
--        }
--
-         for path in ["/tokenize", "/detokenize"] {
-@@ -1859,2 +1772,136 @@ struct MLXServer: AsyncParsableCommand {
-
++        registerPromptCacheRoutes(router, cache: promptCache)
++        let capabilities = ReasoningCapabilities.measure(
++            await container.tokenizer, thinking: config.thinking,
++            defaultEffort: config.defaultReasoningEffort, forced: config.reasoningEffort)
++
++        // Chat completions — handler extracted to avoid type-checker timeout
++        // Cached KV is the largest evictable allocation; give it back before the OS has to
++        // compress or kill. A warning drops every entry but the most recent one (the live
++        // conversation), so with the default --prompt-cache-entries 1 it drops nothing; a
++        // critical event drops all of them, including that last one. Keep the source for
++        // the server's lifetime.
++        let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
++        memoryPressure.setEventHandler {
++            let critical = memoryPressure.data.contains(.critical)
++            Task {
++                let dropped = await promptCache.evict(keepMostRecent: !critical)
++                guard dropped > 0 else { return }
++                // The evicted KV buffers go back to MLX's allocator cache, not to the OS, so
++                // without this the eviction frees almost no memory. Safe while a request is
++                // generating: it only releases buffers the allocator holds unused. It takes
++                // MLX's global eval lock and so may wait for an in-flight eval, which is why
++                // it runs here and not on the GCD handler thread.
++                Memory.clearCache()
++                print("[SwiftLM] Memory pressure (\(critical ? "critical" : "warning")): evicted \(dropped) prompt cache \(dropped == 1 ? "entry" : "entries")")
++            }
++        }
++        memoryPressure.resume()
++        for path in ["/v1/chat/completions", "/v1/chat/completions/count_tokens", "/apply-template"] {
++            router.post(RouterPath(path)) { request, context -> Response in
++                do {
++                    return try await monitorClient(request) { request in
++                        let bodyData = try await collectBody(request)
++                        return try await handleChatCompletion(
++                            request: request, bodyData: bodyData, config: config, container: container, semaphore: semaphore, stats: stats, promptCache: promptCache,
++                            batcher: batcher, speculativeBatcher: speculativeBatcher,
++                            coreMLPrefill: coreMLPrefill,
++                            draftModelRef: draftModelRef, numDraftTokens: numDraftTokensConfig,
++                            dflashModel: dflashModel, dflashBlockSize: dflashBlockSizeConfig,
++                            dflashTargetModel: dflashTargetModel, dflashBatcher: dflashBatcher,
++                            mtpAssistant: loadedMTPAssistant, channel: context.channel
++                        )
++                    }
++                } catch {
++                    return Response(
++                        status: .internalServerError,
++                        headers: jsonHeaders(),
++                        body: .init(byteBuffer: ByteBuffer(string: errorJSON(error)))
++                    )
++                }
++            }
++        }
++
++        for path in ["/tokenize", "/detokenize"] {
++            router.post(RouterPath(path)) { request, _ -> Response in
++                do {
++                    let data = try await collectBody(request)
++                    let tokenizer = await container.tokenizer
++                    let output = try tokenizerOutput(
++                        data: data, tokenizer: tokenizer, decode: path == "/detokenize")
++                    return Response(status: .ok, headers: jsonHeaders(),
++                        body: .init(byteBuffer: ByteBuffer(bytes: output)))
++                } catch let error as DecodingError {
++                    return invalidRequestResponse(error)
++                } catch {
++                    return Response(status: .badRequest, headers: jsonHeaders(),
++                        body: .init(byteBuffer: ByteBuffer(string: errorJSON(error))))
++                }
++            }
++        }
++
++        // Text completions — handler extracted to avoid type-checker timeout
++        router.post("/v1/completions") { request, context -> Response in
++            do {
++                return try await monitorClient(request) { request in
++                    let bodyData = try await collectBody(request)
++                    return try await handleTextCompletion(
++                        request: request, bodyData: bodyData, config: config, container: container, semaphore: semaphore, stats: stats,
++                        promptCache: promptCache, batcher: batcher, coreMLPrefill: coreMLPrefill, channel: context.channel
++                    )
++                }
++            } catch {
++                return Response(
++                    status: .internalServerError,
++                    headers: jsonHeaders(),
++                    body: .init(byteBuffer: ByteBuffer(string: errorJSON(error)))
++                )
++            }
++        }
++
 +        try await serve(
 +            router, config: config, backend: .language(container), semaphore: semaphore, stats: stats,
 +            partitionPlan: partitionPlan, phase: &phase, capabilities: capabilities,
@@ -256,22 +266,30 @@ index 8f86bce8bd661356fe55ba074f02548ba8bd9bd4..51438a745ebeff9d3622bac2202f4e7b
 +    }
 +
 +    private func makeRouter() -> Router<ConnectionRequestContext> {
-+        // ── Build Hummingbird router ──
-+        // The non-streaming handlers need the connection to notice a client leaving.
-+        let router = Router(context: ConnectionRequestContext.self)
-+
-+        // ── CORS middleware ──
+         // ── Build Hummingbird router ──
+         // The non-streaming handlers need the connection to notice a client leaving.
+         let router = Router(context: ConnectionRequestContext.self)
+ 
+         // ── CORS middleware ──
+-        if let origin = corsOrigin {
 +        if let origin = cors {
-+            router.add(middleware: CORSMiddleware(allowedOrigin: origin))
-+        }
-+
-+        // ── API key authentication middleware ──
+             router.add(middleware: CORSMiddleware(allowedOrigin: origin))
+         }
+ 
+         // ── API key authentication middleware ──
+-        if let key = apiKeyValue {
 +        if let key = apiKey {
-+            router.add(middleware: ApiKeyMiddleware(apiKey: key))
-+        }
+             router.add(middleware: ApiKeyMiddleware(apiKey: key))
+         }
 +        return router
 +    }
-+
+ 
+-        // Health (enhanced v3 with memory + stats + partition plan)
+-        let isSSDStream = self.streamExperts  // capture before escaping closure
+-        registerPromptCacheRoutes(router, cache: promptCache)
+-        let capabilities = ReasoningCapabilities.measure(
+-            await container.tokenizer, thinking: config.thinking,
+-            defaultEffort: config.defaultReasoningEffort, forced: config.reasoningEffort)
 +    private func serve(
 +        _ router: Router<ConnectionRequestContext>, config: ServerConfig, backend: ScoringRoutes.Backend,
 +        semaphore: AsyncSemaphore, stats: ServerStats, partitionPlan: PartitionPlan?, phase: inout LoadPhase,
@@ -282,80 +300,113 @@ index 8f86bce8bd661356fe55ba074f02548ba8bd9bd4..51438a745ebeff9d3622bac2202f4e7b
 +        let modelId = config.modelId
 +        let loadedAsVision = config.isVision
 +        let isSSDStream = streamExperts
-+        let reasoningJSON = String(decoding: try JSONEncoder().encode(capabilities), as: UTF8.self)
-+        registerAllocatorRoute(router, loadPeakBytes: Memory.peakMemory, reasoning: capabilities)
-+        router.get("/health") { [partitionPlan] _, _ -> Response in
-+            let activeMemMB = Memory.activeMemory / (1024 * 1024)
-+            let peakMemMB = Memory.peakMemory / (1024 * 1024)
-+            let cacheMemMB = Memory.cacheMemory / (1024 * 1024)
-+            let allocationLimitMB = Memory.memoryLimit / 1_048_576
-+            let deviceInfo = GPU.deviceInfo()
-+            let totalMemMB = deviceInfo.memorySize / (1024 * 1024)
-+            let snapshot = await stats.snapshot()
-+            let ordinaryPeak = await batcher?.peakBatchSize ?? 0
-+            let speculativePeak = await speculativeBatcher?.peakBatchSize ?? 0
-+            let dflashPeak = await dflashBatcher?.peakBatchSize ?? 0
-+            let peakBatchSize = max(ordinaryPeak, speculativePeak, dflashPeak)
-+            let prefillJSON = try coreMLPrefill?.statusJSON() ?? #"{"enabled":false}"#
-+            let defaultEffort = config.defaultReasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
-+            let forcedEffort = config.reasoningEffort.map { "\"\($0.rawValue)\"" } ?? "null"
-+            // Build partition info string
-+            var partitionJson = ""
-+            if let plan = partitionPlan {
-+                let isSSD = isSSDStream
-+                let pData: [String: Any] = [
-+                    "strategy": isSSD ? "ssd_streaming" : plan.strategy.rawValue,
-+                    "overcommit_ratio": round(plan.overcommitRatio * 100) / 100,
-+                    "model_weight_gb": round(plan.weightMemoryGB * 10) / 10,
-+                    "kv_cache_gb": round(plan.kvCacheMemoryGB * 10) / 10,
-+                    "total_required_gb": round(plan.totalRequiredGB * 10) / 10,
-+                    "gpu_layers": isSSD ? plan.totalLayers : plan.gpuLayers,
-+                    "cpu_layers": isSSD ? 0 : (plan.totalLayers - plan.gpuLayers),
-+                    "total_layers": plan.totalLayers,
-+                    "estimated_tok_s": isSSD
-+                        ? round(max(plan.estimatedTokensPerSec, plan.estimatedTokensPerSec * plan.overcommitRatio) * 10) / 10
-+                        : round(plan.estimatedTokensPerSec * 10) / 10,
-+                    "ssd_stream": isSSD
-+                ]
-+                if let pJson = try? JSONSerialization.data(withJSONObject: pData),
-+                   let pStr = String(data: pJson, encoding: .utf8) {
-+                    partitionJson = ",\"partition\":\(pStr)"
-+                }
-+            }
-+            let payload = """
-+{"status":"ok","model":"\(modelId)","reasoning":\(reasoningJSON),"default_reasoning_effort":\(defaultEffort),"reasoning_effort":\(forcedEffort),"vision":\(loadedAsVision),"memory":{"active_mb":\(activeMemMB),"peak_mb":\(peakMemMB),"cache_mb":\(cacheMemMB),"limit_mb":\(allocationLimitMB),"total_system_mb":\(totalMemMB),"gpu_architecture":"\(deviceInfo.architecture)"},"coreml_prefill":\(prefillJSON),"stats":{"peak_batch_size":\(peakBatchSize),"requests_total":\(snapshot.requestsTotal),"requests_active":\(snapshot.requestsActive),"tokens_generated":\(snapshot.tokensGenerated),"avg_tokens_per_sec":\(String(format: "%.2f", snapshot.avgTokensPerSec))}\(partitionJson)}
-+"""
-+            return Response(
-+                status: .ok,
-+                headers: jsonHeaders(),
-+                body: .init(byteBuffer: ByteBuffer(string: payload))
-+            )
-+        }
-+
-+        // Models list
-+        router.get("/v1/models") { _, _ -> Response in
-+            let payload = """
-+            {"object":"list","data":[{"id":"\(modelId)","object":"model","created":\(Int(Date().timeIntervalSince1970)),"owned_by":"mlx-community","reasoning":\(reasoningJSON)}]}
-+            """
-+            return Response(
-+                status: .ok,
-+                headers: jsonHeaders(),
-+                body: .init(byteBuffer: ByteBuffer(string: payload))
-+            )
-+        }
-+
+         let reasoningJSON = String(decoding: try JSONEncoder().encode(capabilities), as: UTF8.self)
+         registerAllocatorRoute(router, loadPeakBytes: Memory.peakMemory, reasoning: capabilities)
+         router.get("/health") { [partitionPlan] _, _ -> Response in
+@@ -1734,97 +1861,17 @@ struct MLXServer: AsyncParsableCommand {
+             )
+         }
+ 
+-        // Chat completions — handler extracted to avoid type-checker timeout
+-        // Cached KV is the largest evictable allocation; give it back before the OS has to
+-        // compress or kill. A warning drops every entry but the most recent one (the live
+-        // conversation), so with the default --prompt-cache-entries 1 it drops nothing; a
+-        // critical event drops all of them, including that last one. Keep the source for
+-        // the server's lifetime.
+-        let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
+-        memoryPressure.setEventHandler {
+-            let critical = memoryPressure.data.contains(.critical)
+-            Task {
+-                let dropped = await promptCache.evict(keepMostRecent: !critical)
+-                guard dropped > 0 else { return }
+-                // The evicted KV buffers go back to MLX's allocator cache, not to the OS, so
+-                // without this the eviction frees almost no memory. Safe while a request is
+-                // generating: it only releases buffers the allocator holds unused. It takes
+-                // MLX's global eval lock and so may wait for an in-flight eval, which is why
+-                // it runs here and not on the GCD handler thread.
+-                Memory.clearCache()
+-                print("[SwiftLM] Memory pressure (\(critical ? "critical" : "warning")): evicted \(dropped) prompt cache \(dropped == 1 ? "entry" : "entries")")
+-            }
+-        }
+-        memoryPressure.resume()
+-        for path in ["/v1/chat/completions", "/v1/chat/completions/count_tokens", "/apply-template"] {
+-            router.post(RouterPath(path)) { request, context -> Response in
+-                do {
+-                    return try await monitorClient(request) { request in
+-                        let bodyData = try await collectBody(request)
+-                        return try await handleChatCompletion(
+-                            request: request, bodyData: bodyData, config: config, container: container, semaphore: semaphore, stats: stats, promptCache: promptCache,
+-                            batcher: batcher, speculativeBatcher: speculativeBatcher,
+-                            coreMLPrefill: coreMLPrefill,
+-                            draftModelRef: draftModelRef, numDraftTokens: numDraftTokensConfig,
+-                            dflashModel: dflashModel, dflashBlockSize: dflashBlockSizeConfig,
+-                            dflashTargetModel: dflashTargetModel, dflashBatcher: dflashBatcher,
+-                            mtpAssistant: loadedMTPAssistant, channel: context.channel
+-                        )
+-                    }
+-                } catch {
+-                    return Response(
+-                        status: .internalServerError,
+-                        headers: jsonHeaders(),
+-                        body: .init(byteBuffer: ByteBuffer(string: errorJSON(error)))
+-                    )
+-                }
+-            }
+-        }
+-
+-        let scoring = ScoringRoutes(container: container, config: config, semaphore: semaphore)
 +        let scoring = ScoringRoutes(backend: backend, config: config, semaphore: semaphore, stats: stats)
-+        for path in ["/v1/rerank", "/v1/judgments", "/v1/systemone"] {
+         for path in ["/v1/rerank", "/v1/judgments", "/v1/systemone"] {
+-            router.post(RouterPath(path)) { request, _ -> Response in
+-                try await monitorClient(request) { try await scoring.handle($0) }
+-            }
+-        }
+-
+-        for path in ["/tokenize", "/detokenize"] {
+-            router.post(RouterPath(path)) { request, _ -> Response in
+-                do {
+-                    let data = try await collectBody(request)
+-                    let tokenizer = await container.tokenizer
+-                    let output = try tokenizerOutput(
+-                        data: data, tokenizer: tokenizer, decode: path == "/detokenize")
+-                    return Response(status: .ok, headers: jsonHeaders(),
+-                        body: .init(byteBuffer: ByteBuffer(bytes: output)))
+-                } catch let error as DecodingError {
+-                    return invalidRequestResponse(error)
+-                } catch {
+-                    return Response(status: .badRequest, headers: jsonHeaders(),
+-                        body: .init(byteBuffer: ByteBuffer(string: errorJSON(error))))
 +            router.post(RouterPath(path)) { request, context -> Response in
 +                try await monitorClient(request) { request in
 +                    try await cancellingOnClientDisconnect(context.channel) {
 +                        try await scoring.handle(request)
 +                    }
-+                }
-+            }
-+        }
-+
+                 }
+             }
+         }
+ 
+-        // Text completions — handler extracted to avoid type-checker timeout
+-        router.post("/v1/completions") { request, context -> Response in
+-            do {
+-                return try await monitorClient(request) { request in
+-                    let bodyData = try await collectBody(request)
+-                    return try await handleTextCompletion(
+-                        request: request, bodyData: bodyData, config: config, container: container, semaphore: semaphore, stats: stats,
+-                        promptCache: promptCache, batcher: batcher, coreMLPrefill: coreMLPrefill, channel: context.channel
+-                    )
+-                }
+-            } catch {
+-                return Response(
+-                    status: .internalServerError,
+-                    headers: jsonHeaders(),
+-                    body: .init(byteBuffer: ByteBuffer(string: errorJSON(error)))
+-                )
+-            }
+-        }
+-
          // Prometheus-compatible metrics endpoint
+         router.get("/metrics") { _, _ -> Response in
+             let activeMemBytes = Memory.activeMemory
 diff --git a/tests/SwiftLMTests/ScoringRoutesTests.swift b/tests/SwiftLMTests/ScoringRoutesTests.swift
 index 2cba348c52e77a60da911a6ee9c3b0d14ec5d4fd..d855abaf783046a5750c91a617076ec5693484cc 100644
 --- a/tests/SwiftLMTests/ScoringRoutesTests.swift

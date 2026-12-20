@@ -68,10 +68,10 @@ index e1b8ff7..9f3220c 100644
              return true
          }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 7e84b8b..3bd79b6 100644
+index 8e8a5cb6beb32b9277c1896f054eeb9c1faa704e..10a9da3f4388d5eb91f7b77b225ba3f3a77f8ff4 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1472,6 +1472,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1355,6 +1355,9 @@ struct MLXServer: AsyncParsableCommand {
          let indexedTextLimit: Int?
          if let family = Self.indexedTextFamily(architecture.modelType) {
              indexedTextLimit = try await container.perform { context -> Int in
@@ -81,7 +81,7 @@ index 7e84b8b..3bd79b6 100644
                  if let model = context.model as? GLM5NextModel {
                      return model.maxPositionEmbeddings
                  }
-@@ -2002,10 +2005,15 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1885,10 +1888,15 @@ struct MLXServer: AsyncParsableCommand {
      }
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
          if let family = Self.indexedTextFamily(architecture.modelType) {
@@ -100,7 +100,7 @@ index 7e84b8b..3bd79b6 100644
              }
              guard !audio, !streamExperts, !mtp, !dflash, draftModel == nil,
                    coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil else {
-@@ -3955,7 +3963,7 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
+@@ -3821,7 +3829,7 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
      guard let bits else { return }
      if model == DeepseekV4Model.self || model == DeepseekV41Model.self
          || model == MiniMaxM3Model.self || model == MiniMaxM3VL.self

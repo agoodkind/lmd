@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 9e3800c..a10a66a 100644
+index 627efafd7be3cf246dcff30cf15266e9486625c0..363f43d3497a8af90583a6874f4b69bc413807a3 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1476,7 +1476,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1357,7 +1357,8 @@ struct MLXServer: AsyncParsableCommand {
              Memory.clearCache()
              let images = !noVision && decision.capabilities.media.contains(.images)
              if vision && !images { throw ValidationError("Select a D1 checkpoint that accepts images.") }

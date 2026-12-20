@@ -1,26 +1,26 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 025134e..60eddf4 100644
+index f317a5144abaf52108f76d482db14d8880ed9af1..850d92ee4da3a224d56b4f51137e55307b98d4a9 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -753,7 +753,7 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Force re-calibration of optimal memory settings (normally auto-cached)")
      var calibrate: Bool = false
-
+ 
 -    @Flag(name: .long, help: "Read selected experts from Qwen4 MoE safetensors or Qwen4 and Qwen3.5 MoE GGUF text checkpoints.")
 +    @Flag(name: .long, help: "Read selected experts from converted MiMo V2 or Qwen4 MoE safetensors, or Qwen4 and Qwen3.5 MoE GGUF text checkpoints.")
      var streamExperts: Bool = false
-
+ 
      @Flag(name: .long, help: "Enable 16-worker background SSD thread pool queue (PAPPS). Requires --stream-experts.")
-@@ -1180,7 +1180,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1081,7 +1081,7 @@ struct MLXServer: AsyncParsableCommand {
                  modelId: modelId)
          }
          if self.streamExperts && modelDirectory == nil {
 -            throw ValidationError("Select a complete Qwen4 MoE safetensors directory.")
 +            throw ValidationError("Select a complete Qwen4 MoE or converted MiMo V2 safetensors directory.")
          }
-
+ 
          // Streaming is activated for `modelDirectory`, and only a load of that exact
-@@ -1302,9 +1302,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1203,9 +1203,7 @@ struct MLXServer: AsyncParsableCommand {
              || (gguf != nil && architecture.modelType == "qwen4exp") {
              throw ValidationError("Qwen4 MoE requires uncompressed indexer history. Omit --kv-bits.")
          }
@@ -31,10 +31,10 @@ index 025134e..60eddf4 100644
          let autoDetectedVision = try autoSelectVision(for: architecture)
          if nvfp4KV {
              guard architecture.modelType == "qwen4_moe" || architecture.modelType == "qwen4_moe_text"
-@@ -2040,12 +2038,28 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1942,12 +1940,28 @@ struct MLXServer: AsyncParsableCommand {
          return (info, configuration)
      }
-
+ 
 +    func validateStreamedSafetensors(for architecture: ModelArchitectureInfo) throws {
 +        guard streamExperts else { return }
 +        switch architecture.modelType {
@@ -60,7 +60,7 @@ index 025134e..60eddf4 100644
                }) else { throw ValidationError("The selected model did not activate expert streaming.") }
          if let gguf, gguf.expertStreaming != storage.reservation {
              throw ValidationError("The GGUF expert memory requirements changed during loading. Reload the model.")
-@@ -2204,10 +2218,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2106,10 +2120,7 @@ struct MLXServer: AsyncParsableCommand {
                      partitionJson = ",\"partition\":\(pStr)"
                  }
              }
@@ -72,10 +72,10 @@ index 025134e..60eddf4 100644
                  partitionJson += ",\"experts\":" + String(decoding: metrics, as: UTF8.self)
              }
              let payload = """
-@@ -2419,6 +2430,13 @@ struct ServerConfig: Sendable {
+@@ -2321,6 +2332,13 @@ struct ServerConfig: Sendable {
      var indexedAttention = false
      var sparse: SpecPrefill? = nil
-
+ 
 +    func expertHealthData() throws -> Data? {
 +        guard let experts else { return nil }
 +        let encoder = JSONEncoder()

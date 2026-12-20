@@ -19,24 +19,10 @@ index cd8f135..df6d14d 100644
          storesNativeMTP = execution.nativeMTP != nil
          fingerprint = try Self.modelFingerprint(path: path, contextSize: contextSize, execution: execution)
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 260fb0b..d47d2ba 100644
+index 142973d0b2a0cbeff785a286c6df8a195ccd4d77..f074b84b9d867f90f0ad9c186c734bc0bfd1def2 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1124,9 +1124,11 @@ struct MLXServer: AsyncParsableCommand {
-             guard bf16KV != int8KV, !nvfp4KV, !turboKV, kvBits == nil else {
-                 throw ValidationError("Select one attention cache format without additional KV compression.")
-             }
-+            let pairedBF16 = bf16KV && promptCacheDiskMB > 0 && parallel == 1
-             guard !vision, !audio, !mtp, !info, exportPrefill == nil, coreMLPrefillPath == nil,
--                  specPrefillDraft == nil, draftModel == nil || dflash, !preemption || dflash else {
--                throw ValidationError("Use --bf16-kv or --int8-kv with ordinary text generation or Qwen4 DFlash2.")
-+                  specPrefillDraft == nil, draftModel == nil || dflash || pairedBF16, !preemption || dflash else {
-+                throw ValidationError(
-+                    "Use stored attention with ordinary text, Qwen4 DFlash2, or paired Qwen2 BF16 disk snapshots.")
-             }
-         }
-         if nvfp4KV {
-@@ -2006,12 +2008,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1889,12 +1889,17 @@ struct MLXServer: AsyncParsableCommand {
          let disk: PromptCacheDisk?
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
          if let standardDraftDirectory, parallelSlots == 1, !preemption, !turboKV, !streamExperts,
@@ -55,7 +41,7 @@ index 260fb0b..d47d2ba 100644
          if promptCacheDiskMB > 0, let mtpDrafter, gguf == nil, mtpAssistantModel == nil,
             let modelType = architecture.modelType, ["qwen3_5", "qwen3_5_text"].contains(modelType),
             parallelSlots == 1, !preemption, !loadedAsVision, !isAudio, !turboKV, !streamExperts,
-@@ -3200,7 +3207,8 @@ actor PromptCache {
+@@ -3083,7 +3088,8 @@ actor PromptCache {
      func restoreStandardDraft(
          tokens: [Int], pair: StandardDraftPromptLayers, scope: PromptCacheScope, prefill: PrefillState
      ) -> Bool {
@@ -65,9 +51,9 @@ index 260fb0b..d47d2ba 100644
                !tokens.isEmpty, pair.isAt(0)
          else { return false }
          var search = PromptCacheSearch()
-@@ -3225,7 +3233,8 @@ actor PromptCache {
+@@ -3108,7 +3114,8 @@ actor PromptCache {
      }
-
+ 
      func saveStandardDraft(tokens: [Int], pair: StandardDraftPromptLayers, scope: PromptCacheScope) {
 -        guard let disk, disk.storesStandardDraft, scope.generation == generation,
 +        guard let disk, disk.storesStandardDraft, disk.attentionFormat == pair.attentionFormat,

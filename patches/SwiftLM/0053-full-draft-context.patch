@@ -31,9 +31,10 @@ diff --git a/Sources/DFlash/DFlashDraftBackend.swift b/Sources/DFlash/DFlashDraf
          }
      }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index e82ff5ed0548da5eed9ff89c8c12563c808afdfc..7e1c1bd375be7fe8ed8b0af5898b2b1533251423 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -876,7 +876,9 @@
+@@ -876,7 +876,9 @@ struct MLXServer: AsyncParsableCommand {
          }
          do {
              let weights = try loadArrays(url: url)

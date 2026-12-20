@@ -1,17 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 803a2f7..e3b8204 100644
+index 8d318e87ead9bb4a76883b6e08919e330b3b8e7f..12e4ec3c6b91a922ee6302dcef3ea71445095b8d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1162,7 +1162,7 @@ struct MLXServer: AsyncParsableCommand {
-             }
-         }
-         if turboKVBits != nil {
--            guard ctxSize == nil, !preemption, !streamExperts, !vision, !audio, !dflash, draftModel == nil else {
-+            guard ctxSize == nil, !preemption, !streamExperts || mtp, !vision, !audio, !dflash, draftModel == nil else {
-                 throw ValidationError("Use --turbo-kv-bits with ordinary text generation and no context cap.")
-             }
-         }
-@@ -2478,9 +2478,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2351,9 +2351,9 @@ struct MLXServer: AsyncParsableCommand {
          case "qwen4_moe", "qwen4_moe_text":
              return
          case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
@@ -23,7 +14,7 @@ index 803a2f7..e3b8204 100644
              }
          default:
              throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
-@@ -2537,9 +2537,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2410,9 +2410,8 @@ struct MLXServer: AsyncParsableCommand {
              throw ValidationError("Use one text slot without preemption, prefetch or a standard draft for streamed experts.")
          }
          if mtp {

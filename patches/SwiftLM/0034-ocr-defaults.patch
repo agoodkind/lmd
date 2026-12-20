@@ -1,36 +1,37 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 9e2e0851cfe5142f59a253b0dc984099ccb36345..800dd15c2c2d5919e8c8b1507ba009bfe8161b15 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -641,14 +641,14 @@
+@@ -641,14 +641,14 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Host to bind")
      var host: String = "127.0.0.1"
-
+ 
 -    @Option(name: .long, help: "Max tokens to generate per request (default)")
 -    var maxTokens: Int = 2048
 +    @Option(name: .long, help: "Default output token limit (2048 unless the OCR model sets a limit)")
 +    var maxTokens: Int?
-
+ 
      @Option(name: .long, help: "Context window size (KV cache). When set, uses sliding window cache")
      var ctxSize: Int?
-
+ 
 -    @Option(name: .long, help: "Default sampling temperature (0 = greedy, overridable per-request)")
 -    var temp: Float = 0.6
 +    @Option(name: .long, help: "Default sampling temperature (0.6, or 0 for glm_ocr and dots_ocr)")
 +    var temp: Float?
-
+ 
      @Option(name: .long, help: "Default top-p nucleus sampling (overridable per-request)")
      var topP: Float = 1.0
-@@ -1544,7 +1544,7 @@
+@@ -1484,7 +1484,7 @@ struct MLXServer: AsyncParsableCommand {
          // ── Capture CLI defaults into a shared config ──
          let config = await serverConfig(
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
 -            target: container, sparse: sparse)
 +            target: container, sparse: sparse, modelType: architecture.modelType)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1799,8 +1799,14 @@
-
+@@ -1739,8 +1739,14 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
 -        target: ModelContainer? = nil, sparse: SpecPrefill? = nil
@@ -45,7 +46,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let indexed = await target?.perform { context in
              context.model is Qwen4MoEModel || context.model is MLXVLM.Qwen4MoE
                  || context.model is Qwen4ExpModel
-@@ -1809,13 +1815,13 @@
+@@ -1749,13 +1755,13 @@ struct MLXServer: AsyncParsableCommand {
          let width = maximumBlock.map { min(numMtpTokens, $0 - 1) } ?? numMtpTokens
          return ServerConfig(
              modelId: model,
@@ -62,16 +63,16 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              thinking: self.thinking,
              thinkingBudget: self.thinkingBudget,
              maxPromptTokens: self.maxPromptTokens,
-@@ -3500,7 +3506,7 @@
+@@ -3424,7 +3430,7 @@ func handleChatCompletion(
      let emitPrefillProgress = prefillProgressEnabled(in: request)
-
+ 
      // ── Merge per-request overrides with CLI defaults ──
 -    let requestedTokens = chatReq.maxTokens ?? chatReq.maxCompletionTokens ?? config.maxTokens
 +    let (requestedTokens, temperature, repeatPenalty) = chatReq.generationSettings(in: config)
      let guided: GuidedChat?
      do {
          guided = try await GuidedChat.prepare(
-@@ -3519,11 +3525,9 @@
+@@ -3443,11 +3449,9 @@ func handleChatCompletion(
          return Response(status: .badRequest, headers: jsonHeaders(),
                          body: .init(byteBuffer: ByteBuffer(string: errorJSON(reason))))
      }
@@ -83,10 +84,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
      let stopSequences = chatReq.stop?.values ?? []
      let modelStops = chatReq.ignoreEOS == true ? [] : implicitStops
-@@ -5859,11 +5863,9 @@
+@@ -5783,12 +5787,10 @@ func handleTextCompletion(
      let isStream = compReq.stream ?? false
      let emitPrefillProgress = prefillProgressEnabled(in: request)
-
+ 
 -    let requestedTokens = compReq.maxTokens ?? config.maxTokens
 -    let temperature = compReq.samplingTemperature ?? config.temp
 +    let (requestedTokens, temperature, repeatPenalty) = compReq.generationSettings(in: config)
@@ -96,6 +97,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -    let repeatPenalty = compReq.repetitionPenalty.map(Float.init) ?? config.repeatPenalty
      let stopSequences = compReq.stop?.values ?? []
      let includeUsage = compReq.streamOptions?.includeUsage ?? false
+ 
 diff --git a/Sources/SwiftLM/SamplingRequest.swift b/Sources/SwiftLM/SamplingRequest.swift
 --- a/Sources/SwiftLM/SamplingRequest.swift
 +++ b/Sources/SwiftLM/SamplingRequest.swift

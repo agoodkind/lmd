@@ -1,56 +1,38 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 4db5dfa57eae098a91b55f920f811dd1177bb35b..3202ac5a8355253e14fc959b487f4068f3e111e3 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -869,9 +869,6 @@
-                   coreMLPrefillPath == nil, exportPrefill == nil, !info else {
-                 throw ValidationError("Use --kv-bits with ordinary unbounded MLX text generation and without TurboQuant.")
-             }
--            guard promptCacheDiskMB == 0 else {
--                throw ValidationError("Disable disk prompt caching when using --kv-bits.")
--            }
-         }
-         if turboKVBits != nil {
-             guard ctxSize == nil, !preemption, !streamExperts, !vision, !audio, !dflash, draftModel == nil else {
-@@ -1335,11 +1332,12 @@
-                 partitionPlan: partitionPlan, phase: &phase)
+@@ -1258,8 +1258,9 @@ struct MLXServer: AsyncParsableCommand {
              return
          }
--        if let kvBits {
--            try await container.perform { context in
--                try validateAffineDefault(kvBits, model: context.model)
--            }
--        }
-+        if let kvBits {
+         if let kvBits {
 +            let persist = promptCacheDiskMB > 0
-+            try await container.perform { context in
+             try await container.perform { context in
+-                try validateAffineDefault(kvBits, model: context.model)
 +                try validateAffineDefault(kvBits, model: context.model, persist: persist)
-+            }
-+        }
+             }
+         }
          let loadedAdapter = try await loadAdapter(into: container)
-         let sparse: SpecPrefill?
-         if let path = specPrefillDraft {
-@@ -3312,9 +3310,9 @@
+@@ -3209,9 +3210,9 @@ func prefillHybridPrompt(
  /// `textOnlyContinuationState`. Other VLMs need state that the cache does not store.
  func shouldSkipPromptCache(
      isMultimodalRequest: Bool, kvBitsSet: Bool, isVLM: Bool, vlmTextCacheSafe: Bool,
 -    historyPenalty: Bool = false
--) -> Bool {
--    historyPenalty || isMultimodalRequest || kvBitsSet || (isVLM && !vlmTextCacheSafe)
 +    historyPenalty: Bool = false, affine: AffinePromptLayout? = nil
-+) -> Bool {
+ ) -> Bool {
+-    historyPenalty || isMultimodalRequest || kvBitsSet || (isVLM && !vlmTextCacheSafe)
 +    historyPenalty || isMultimodalRequest || (kvBitsSet && affine == nil) || (isVLM && !vlmTextCacheSafe)
  }
-
+ 
  /// Where a cache containing sliding-window (RotatingKVCache) layers may snapshot: the
-@@ -3500,9 +3498,18 @@
+@@ -3397,9 +3398,18 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
      }
  }
-
+ 
 -func validateAffineDefault(_ bits: Int, model: any LanguageModel) throws {
--    try validateKVCompression(bits, model: type(of: model))
--    let status = try model.cacheStatus(parameters: GenerateParameters(kvBits: bits))
 +func validateAffineDefault(_ bits: Int, model: any LanguageModel, persist: Bool = false) throws {
-+    try validateKVCompression(bits, model: type(of: model))
+     try validateKVCompression(bits, model: type(of: model))
+-    let status = try model.cacheStatus(parameters: GenerateParameters(kvBits: bits))
 +    let parameters = GenerateParameters(kvBits: bits)
 +    if persist {
 +        let cache = try model.newCache(parameters: parameters)
@@ -64,8 +46,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      if status.compressedLayerCount > 0 { return }
      // Deferred layers expose their head dimensions only after the first prefill.
      if status.pendingLayerCount > 0 {
-@@ -3939,7 +3946,7 @@
-
+@@ -3836,7 +3846,7 @@ private typealias PreparedGeneration = (AsyncStream<Generation>, (() async -> Vo
+ 
  private func cachedGeneration(
      container: ModelContainer, config: ServerConfig, params: GenerateParameters,
 -    lmInput: LMInput, promptTokens: [Int], promptCache: PromptCache, cacheScope: PromptCacheScope,
@@ -73,7 +55,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      slot: GenerationSlot, coreMLPrefill: CoreMLPrefill?, draftModelRef: DraftModelRef? = nil,
      numDraftTokens: Int = 4, mtpAssistant: (any DualModelMTP)? = nil,
      genComponents: GenerationComponents = GenerationComponents(),
-@@ -3955,7 +3962,7 @@
+@@ -3852,7 +3862,7 @@ private func cachedGeneration(
              enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
              textProgress: params.textProgress)
          var params = params
@@ -82,7 +64,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let initialCache = try context.model.newCache(parameters: params)
          var cache = initialCache
          if turbo != nil, let configuration = params.kvCache,
-@@ -3975,9 +3982,5 @@
+@@ -3872,10 +3882,6 @@ private func cachedGeneration(
          // corrupts the draft model's KV state (draft and main model cycle tokens
          // in lock-step). We'd rather pay the prefill than emit garbage.
          //
@@ -92,14 +74,11 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -        //
          // Skip it for VLM/Omni-loaded models too, with two exceptions. Gemma 4's text-only
          // path is stateless. Qwen3.5/3.6 needs the cached prefix's position state, which is
-@@ -3992,10 +3995,20 @@
+         // rebuilt for text-only prompts, and only the hybrid path below passes it on, so the
+@@ -3889,10 +3895,20 @@ private func cachedGeneration(
                  promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
          let vlmTextCacheSafe = qwenHybridVLM
              || (context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
--        // The Qwen drafter needs hidden states for the entire prompt.
--        let skipPromptCache = config.mtpDrafter != nil || shouldSkipPromptCache(
--            isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
--            isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty)
 +        // Only eager affine caches compute the cold prompt and the reused suffix in the same format.
 +        let affine: AffinePromptLayout?
 +        if params.kvBits != nil, !isVLM, !context.model.capabilities.contains(.blockDiffusion),
@@ -109,15 +88,16 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +            affine = nil
 +        }
 +        let cacheScope = affine?.scope(baseScope) ?? baseScope
-+        // The Qwen drafter needs hidden states for the entire prompt.
-+        let skipPromptCache = config.mtpDrafter != nil || shouldSkipPromptCache(
-+            isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
+         // The Qwen drafter needs hidden states for the entire prompt.
+         let skipPromptCache = config.mtpDrafter != nil || shouldSkipPromptCache(
+             isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
+-            isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty)
 +            isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty,
 +            affine: affine)
          let promptLength = promptTokens.count
-
+ 
          // ── Hybrid (recurrent + attention) prompt cache ──
-@@ -4208,7 +4221,7 @@
+@@ -4105,7 +4121,7 @@ private func cachedGeneration(
          let onPrefillDone: (() async -> Void)? = {
              do { try config.experts?.throwIfFailed() } catch { return }
              guard hybridBoundary == nil, rotatingBoundary == nil, !skipPromptCache,

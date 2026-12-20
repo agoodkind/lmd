@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index ef91315..9c938ee 100644
+index e459c3468a88d08a2cfd7e3cd596e1b4a7154e3d..142973d0b2a0cbeff785a286c6df8a195ccd4d77 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2386,12 +2386,12 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2279,13 +2279,13 @@ struct MLXServer: AsyncParsableCommand {
          switch architecture.modelType {
          case "qwen4_moe", "qwen4_moe_text":
              return
@@ -17,3 +17,4 @@ index ef91315..9c938ee 100644
 +            throw ValidationError("Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
          }
      }
+ 

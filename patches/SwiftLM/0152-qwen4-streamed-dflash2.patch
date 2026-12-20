@@ -102,9 +102,10 @@ diff --git a/Sources/DFlash/DFlashBatcher.swift b/Sources/DFlash/DFlashBatcher.s
      private let target: any DFlashBatchTargetModel
      private let draft: DFlashDraftModel
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index c6d67d1d0d68638e7b5d4cb30a957f0d1bd794ba..8ae7644089ba878765ca6f099af417de2b02580e 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2057,7 +2057,7 @@
+@@ -1938,7 +1938,7 @@ struct MLXServer: AsyncParsableCommand {
              batcher = nil
          }
          let dflashBatcher: DFlashBatcher?
@@ -113,8 +114,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
             let dflashModel, dflashModel.modelType == "dflash2" {
              dflashBatcher = DFlashBatcher(
                  targetModel: target, draftModel: dflashModel, blockTokens: dflashBlockSizeConfig,
-@@ -2356,6 +2356,9 @@
-
+@@ -2237,6 +2237,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func ggufCheckpoint(at url: URL) throws -> (info: GGUFModelInfo, configuration: ModelConfiguration) {
          try validateExpertOptions()
 +        guard !streamExperts || !dflash else {
@@ -123,7 +124,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          guard !audio else { throw ValidationError("GGUF loading does not support audio.") }
          try validateVisionDFlash()
          let textDraft = dflash ? !vision : draftModel != nil
-@@ -2398,7 +2401,7 @@
+@@ -2279,7 +2282,7 @@ struct MLXServer: AsyncParsableCommand {
          case "qwen4_moe", "qwen4_moe_text":
              return
          case "qwen3_5_moe", "mimo_v2", "deepseek_v4":
@@ -132,7 +133,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                    stateFormat == .fp32, recurrentSnapshot == .exact else {
                  throw ValidationError("Use native attention caches with streamed experts.")
              }
-@@ -2453,9 +2456,16 @@
+@@ -2334,8 +2337,15 @@ struct MLXServer: AsyncParsableCommand {
      func validateExpertOptions() throws {
          guard streamExperts else { return }
          guard parallel == 1, !preemption, !ssdPrefetch,
@@ -140,18 +141,17 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -            throw ValidationError("Use one text slot without preemption, prefetch or speculation for streamed experts.")
 +              !vision, !audio, !mtp, (dflash || draftModel == nil) else {
 +            throw ValidationError("Use one text slot without preemption, prefetch, MTP or a standard draft for streamed experts.")
-         }
++        }
 +        guard dflash else { return }
 +        guard noVision, draftModel != nil, !turboKV, kvBits == nil, attentionFormat == nil,
 +              stateFormat == .fp32, activeKVDiskMB == nil, recurrentSnapshot == .exact,
 +              promptCacheDiskMB == 0, promptCacheEntries == 1, coreMLPrefillPath == nil,
 +              specPrefillDraft == nil, adapter == nil, gpuLayers == nil else {
 +            throw ValidationError("Use a local Qwen4 DFlash2 draft and native MLX text caches with streamed experts.")
-+        }
+         }
      }
-
-     func serverConfig(
-@@ -4817,7 +4827,8 @@
+ 
+@@ -4681,7 +4691,8 @@ func handleChatCompletion(
                  targetModel: requestTarget, draftModel: dflashDraft, promptTokens: promptTokens,
                  maxNewTokens: tokenLimit, blockTokens: dflashBlockSize,
                  stopTokenIDs: stops, suppressTokenIDs: Array(suppressed),

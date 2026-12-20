@@ -1,27 +1,18 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index be29af1042124367d1a457145285a3023d11d1a2..e82ff5ed0548da5eed9ff89c8c12563c808afdfc 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -686,6 +686,9 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Reject prompts longer than this many tokens with an OpenAI-style 400 (context_length_exceeded) before prefill. Default: no limit")
      var maxPromptTokens: Int?
-
+ 
 +    @Option(name: .long, help: "Limit rendered prompt tokens for chat and text generation only.")
 +    var generationPromptLimit: Int?
 +
      @Option(name: .long, help: "Prompt cache entries kept in memory (LRU; values below 1 are raised to 1). More entries let interleaved sessions each keep their prefix, at the cost of one KV copy per entry. Under memory pressure the cache keeps only its most recent entry (warning) or is emptied (critical)")
      var promptCacheEntries: Int = 1
-
-@@ -928,6 +931,9 @@ struct MLXServer: AsyncParsableCommand {
-
-     func validate() throws {
-         try validateAdapter()
-+        if let generationPromptLimit, generationPromptLimit < 1 {
-+            throw ValidationError("Use a positive --generation-prompt-limit.")
-+        }
-         if let activeKVDiskMB {
-             guard (1...(Int.max / 1_048_576)).contains(activeKVDiskMB) else {
-                 throw ValidationError("--active-kv-disk-mb requires a positive MiB quota.")
-@@ -2094,6 +2100,7 @@ struct MLXServer: AsyncParsableCommand {
+ 
+@@ -1981,6 +1984,7 @@ struct MLXServer: AsyncParsableCommand {
              thinking: flint || self.thinking,
              thinkingBudget: self.thinkingBudget,
              maxPromptTokens: self.maxPromptTokens,
@@ -29,7 +20,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              promptCacheEntries: self.promptCacheEntries,
              tokenEcho: !self.noTokenEcho,
              isVision: loadedAsVision,
-@@ -2376,6 +2383,7 @@ struct ServerConfig: Sendable {
+@@ -2263,6 +2267,7 @@ struct ServerConfig: Sendable {
      let thinkingBudget: Int?
      /// `--max-prompt-tokens`: longer prompts are rejected before prefill. nil = no limit.
      let maxPromptTokens: Int?
@@ -37,7 +28,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      /// `--prompt-cache-entries`: LRU capacity of the prompt cache.
      let promptCacheEntries: Int
      /// Echo each generated chunk to stdout (`--no-token-echo` turns it off).
-@@ -3870,7 +3878,7 @@ func handleChatCompletion(
+@@ -3740,7 +3745,7 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -46,7 +37,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
              turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat,
              samplingDefaults: config.flint ? config : nil)
-@@ -4051,7 +4059,7 @@ func handleChatCompletion(
+@@ -3921,7 +3926,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -55,7 +46,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -7148,8 +7156,9 @@ private func generationLimit(
+@@ -7018,8 +7023,9 @@ private func generationLimit(
      requested: Int, prompt: Int, config: ServerConfig, dflash: Bool = false,
      slot: GenerationSlot, stats: ServerStats
  ) async -> GenerationLimit {

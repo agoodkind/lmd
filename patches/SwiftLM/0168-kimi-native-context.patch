@@ -1,19 +1,31 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index a10a66a..938447d 100644
+index 03d0ab78bc8b133f4a1ffc912504dd12df70ce3a..8dfe19f5481b7765a861d904ad1f25b231e7923e 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1648,2 +1648,5 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1539,6 +1539,9 @@ struct MLXServer: AsyncParsableCommand {
+                 if let model = context.model as? DeepseekV4Model {
+                     return model.maxPositionEmbeddings
                  }
 +                if let model = context.model as? KimiK3TextModel {
 +                    return model.maxPositionEmbeddings
 +                }
                  throw ValidationError("Load converted \(family) text weights.")
-@@ -2193,2 +2196,4 @@ struct MLXServer: AsyncParsableCommand {
+             }
+         } else {
+@@ -2085,6 +2088,8 @@ struct MLXServer: AsyncParsableCommand {
+         case "deepseek_v4": "DeepSeek V4"
+         case "glm5_next", "glm5_next_text": "GLM-5.3 Flash"
          case "minimax_m3", "minimax_m3_vl": "MiniMax M3"
 +        case "kimi_k3": "Kimi K3"
 +        case "kimi_k31": "Kimi K3.1"
          default: nil
-@@ -4327,2 +4332,3 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
+         }
+     }
+@@ -4203,6 +4208,7 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
+     if model == DeepseekV4Model.self || model == DeepseekV41Model.self
+         || model == MiniMaxM3Model.self || model == MiniMaxM3VL.self
          || model == GLM5NextModel.self || model == GLM5NextVision.self
 +        || model == KimiK3TextModel.self
      {
+         throw DecodingError.dataCorrupted(.init(
+             codingPath: [ChatCompletionRequest.CodingKeys.kvBits],

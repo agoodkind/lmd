@@ -19,13 +19,13 @@ index bd2a21de48664a027cf46722ba20fa5fc9e0189f..80db50ad5b24dc0bf3da809f7ecd0b40
          } catch let error as DecodingError {
              if !systemOne { return invalidRequestResponse(error) }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c1871260396d927ebc 100644
+index feb61d2f9fa207fa5d21fe047c7c877ebfedc5a2..d28fa15ead0040299e5546cd31971aad63918073 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -896,12 +896,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -849,12 +849,7 @@ struct MLXServer: AsyncParsableCommand {
              setenv("MLX_MAX_OPS_PER_BUFFER", "50", 1)
          }
-
+ 
 -        // SSD expert streaming keeps one persistent pread buffer set per layer, so
 -        // concurrent requests overwrite each other's experts and corrupt the heap.
 -        if self.streamExperts && self.parallel > 1 {
@@ -33,10 +33,10 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 -            self.parallel = 1
 -        }
 +        try validateExpertOptions()
-
+ 
          if self.promptCacheEntries < 1 {
              print("[SwiftLM] Warning: --prompt-cache-entries must be at least 1, got \(self.promptCacheEntries). Using 1.")
-@@ -992,20 +987,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -945,20 +940,8 @@ struct MLXServer: AsyncParsableCommand {
                  weightFileSizeBytes: Int(gguf.weightBytes),
                  modelId: modelId)
          }
@@ -57,12 +57,12 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 +        if self.streamExperts && modelDirectory == nil {
 +            throw ValidationError("Select a complete Qwen4 MoE safetensors directory.")
          }
-
+ 
          // Streaming is activated for `modelDirectory`, and only a load of that exact
-@@ -1015,118 +998,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -968,118 +951,9 @@ struct MLXServer: AsyncParsableCommand {
              modelConfig = ModelConfiguration(directory: dir)
          }
-
+ 
 -        // Inject streaming flag into config to bypass eval(model) if requested
 -        if self.streamExperts {
 -            modelConfig.lazyLoad = true
@@ -104,7 +104,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 -        // mismatch flagged in Copilot review (weightMemoryGB = bytes / 1e9, not /2^30).
 +        modelConfig.streamExperts = self.streamExperts
          let draftFootprintBytes = resolveDraftFootprintBytes(draftModel: self.draftModel)
-
+ 
 -        if self.streamExperts, let modelDir = modelDirectory {
 -            setenv("EXPERIMENTAL_SSD_STREAM", modelDir.path, 1)
 -            // Activate the modern Swift ExpertStreamingConfig so Load.swift can:
@@ -179,7 +179,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
          var partitionPlan: PartitionPlan?
          var modelIsMoE = false
          if let modelDir = modelDirectory {
-@@ -1154,29 +1028,13 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1107,29 +981,13 @@ struct MLXServer: AsyncParsableCommand {
                  Memory.memoryLimit = memoryBackstopBytes
                  print("[SwiftLM]    memory ceiling capped at \(memoryBackstopBytes / (1024*1024*1024))GB (80% of physical RAM)")
              case .swapAssisted:
@@ -215,16 +215,16 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
              case .tooLarge:
                  Memory.cacheLimit = plan.recommendedCacheLimit
                  print("[SwiftLM] \(plan.strategy.emoji) WARNING: Model is \(String(format: "%.1f", plan.overcommitRatio))× system RAM. Loading will be extremely slow.")
-@@ -1222,6 +1080,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1175,6 +1033,8 @@ struct MLXServer: AsyncParsableCommand {
              Memory.cacheLimit = memLimit * 1_048_576
          }
-
+ 
 +        // The expert cache budgets live tensors. Do not retain evicted buffers in the MLX allocator.
 +        if streamExperts { Memory.cacheLimit = 0 }
          let cacheRoot = URL.applicationSupportDirectory
              .appendingPathComponent("MLX", isDirectory: true)
              .appendingPathComponent("HuggingFace", isDirectory: true)
-@@ -1244,6 +1104,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1197,6 +1057,9 @@ struct MLXServer: AsyncParsableCommand {
          // already auto-detects unconditionally; this mirrors that for the CLI binary
          // while keeping --vision/--audio as explicit overrides.
          let speculativeDecodingRequested = self.draftModel != nil || self.dflash || self.mtp
@@ -234,10 +234,10 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
          let autoDetectedVision = try autoSelectVision(for: architecture)
          // A text-only model type has no VLM or audio implementation to load, so --vision and
          // --audio cannot be honoured for it; load it as a language model and say so.
-@@ -1471,18 +1334,15 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1424,18 +1287,15 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
-
+ 
 -        // ── Apply SSD Expert Streaming ──
 -        if self.streamExperts {
 -            let streamingEnabled = await container.setStreamExperts(true)
@@ -260,19 +260,19 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 +        } else {
 +            experts = nil
          }
-
+ 
          // ── Auto-calibration (Wisdom system) ──
-@@ -1576,7 +1436,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1529,7 +1389,8 @@ struct MLXServer: AsyncParsableCommand {
          print("[SwiftLM] Model loaded. Starting HTTP server on \(host):\(port)")
-
+ 
          // ── Capture CLI defaults into a shared config ──
 -        let config = await serverConfig(loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter)
 +        let config = await serverConfig(
 +            loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1586,7 +1447,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1539,7 +1400,7 @@ struct MLXServer: AsyncParsableCommand {
          if let memLimitMB = self.memLimit {
              let bytes = memLimitMB * 1024 * 1024
              Memory.memoryLimit = bytes
@@ -280,19 +280,19 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 +            Memory.cacheLimit = streamExperts ? 0 : bytes
              print("[SwiftLM] Memory limit set to \(memLimitMB)MB (overrides wisdom)")
          }
-
-@@ -1766,6 +1627,7 @@ struct MLXServer: AsyncParsableCommand {
+ 
+@@ -1719,6 +1580,7 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
 +        if streamExperts { return false }
          if mtp, gemmaAssistantTarget(architecture.modelType) {
              guard mtpAssistantModel != nil, !noVision else {
                  throw ValidationError("Gemma 4 MTP requires --mtp-assistant-model and the vision-language target.")
-@@ -1820,7 +1682,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1773,7 +1635,17 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
-
+ 
 -    func serverConfig(loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?) async -> ServerConfig {
 +    func validateExpertOptions() throws {
 +        guard streamExperts else { return }
@@ -308,7 +308,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
          let maximumBlock = await mtpDrafter?.perform { $0.model.maximumBlockSize }
          let width = maximumBlock.map { min(numMtpTokens, $0 - 1) } ?? numMtpTokens
          return ServerConfig(
-@@ -1845,6 +1717,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1798,6 +1670,7 @@ struct MLXServer: AsyncParsableCommand {
              mtpAssistantModel: self.mtpAssistantModel,
              mtpDrafter: mtpDrafter,
              streamExperts: self.streamExperts,
@@ -316,7 +316,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
              defaultReasoningEffort: self.defaultReasoningEffort,
              reasoningEffort: self.reasoningEffort
          )
-@@ -1876,7 +1749,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1829,7 +1702,7 @@ struct MLXServer: AsyncParsableCommand {
      ) async throws {
          let modelId = config.modelId
          let loadedAsVision = config.isVision
@@ -325,7 +325,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
          let reasoningJSON = String(decoding: try JSONEncoder().encode(capabilities), as: UTF8.self)
          registerAllocatorRoute(router, loadPeakBytes: Memory.peakMemory, reasoning: capabilities)
          router.get("/health") { [partitionPlan] _, _ -> Response in
-@@ -1917,6 +1790,12 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1870,6 +1743,12 @@ struct MLXServer: AsyncParsableCommand {
                      partitionJson = ",\"partition\":\(pStr)"
                  }
              }
@@ -338,10 +338,10 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
              let payload = """
  {"status":"ok","model":"\(modelId)","reasoning":\(reasoningJSON),"default_reasoning_effort":\(defaultEffort),"reasoning_effort":\(forcedEffort),"vision":\(loadedAsVision),"memory":{"active_mb":\(activeMemMB),"peak_mb":\(peakMemMB),"cache_mb":\(cacheMemMB),"limit_mb":\(allocationLimitMB),"total_system_mb":\(totalMemMB),"gpu_architecture":"\(deviceInfo.architecture)"},"coreml_prefill":\(prefillJSON),"stats":{"peak_batch_size":\(peakBatchSize),"requests_total":\(snapshot.requestsTotal),"requests_active":\(snapshot.requestsActive),"tokens_generated":\(snapshot.tokensGenerated),"avg_tokens_per_sec":\(String(format: "%.2f", snapshot.avgTokensPerSec))}\(partitionJson)}
  """
-@@ -1983,21 +1862,19 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1936,21 +1815,19 @@ struct MLXServer: AsyncParsableCommand {
              lines.append("# TYPE swiftlm_uptime_seconds gauge")
              lines.append("swiftlm_uptime_seconds \(String(format: "%.0f", uptime))")
-
+ 
 -            // ── SSD Flash-Stream metrics (only emitted when --stream-experts is active) ──
 -            if isSSDStream {
 -                let ssd = MLXFast.ssdMetricsSnapshot()
@@ -369,9 +369,9 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 +                lines.append("# TYPE swiftlm_expert_resident_bytes gauge")
 +                lines.append("swiftlm_expert_resident_bytes \(reads.residentBytes)")
              }
-
+ 
              lines.append("")
-@@ -2114,6 +1991,7 @@ struct ServerConfig: Sendable {
+@@ -2067,6 +1944,7 @@ struct ServerConfig: Sendable {
      let mtpAssistantModel: String?
      var mtpDrafter: MTPDrafterContainer? = nil
      var streamExperts: Bool = false
@@ -379,7 +379,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
  }
-@@ -3502,6 +3380,10 @@ func handleChatCompletion(
+@@ -3439,6 +3317,10 @@ func handleChatCompletion(
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
@@ -390,17 +390,17 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
      if coreMLPrefill != nil, chatReq.kvBits != nil || guided != nil {
          let reason = ValidationError("Core ML prefill requires unquantized KV and ordinary text generation.")
          return Response(status: .badRequest, headers: jsonHeaders(),
-@@ -3595,7 +3477,8 @@ func handleChatCompletion(
-
+@@ -3532,7 +3414,8 @@ func handleChatCompletion(
+ 
      // ── Acquire slot (concurrency limiter) ──
      let slot = try await GenerationSlot.acquire(
 -        semaphore: semaphore, stats: stats, prefill: progress, priority: chatReq.priority ?? .normal)
 +        semaphore: semaphore, stats: stats, prefill: progress, priority: chatReq.priority ?? .normal,
 +        experts: config.experts)
      await stats.requestStarted()
-
+ 
      let genStart = Date()
-@@ -3847,6 +3730,7 @@ private func cachedGeneration(
+@@ -3784,6 +3667,7 @@ private func cachedGeneration(
      enableThinking: Bool = false, thinkingPreOpened: Bool = false
  ) async throws -> PreparedGeneration {
      try await container.perform { context -> PreparedGeneration in
@@ -408,7 +408,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
          let context = context.withInlineReasoning
          let replyHandler = makeChatTokenLoopHandler(
              tokenizer: context.tokenizer, configuration: context.configuration,
-@@ -3991,6 +3875,7 @@ private func cachedGeneration(
+@@ -3928,6 +3812,7 @@ private func cachedGeneration(
                      }
                      from = stop
                  }
@@ -416,7 +416,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
                  await promptCache.save(
                      tokens: Array(promptTokens[..<boundary]), cache: snapshotLayers, allowRecurrent: true,
                      checkpoints: checkpoints, resumedFrom: start, scope: cacheScope)
-@@ -4003,6 +3888,7 @@ private func cachedGeneration(
+@@ -3940,6 +3825,7 @@ private func cachedGeneration(
                  let prefill = slot.prefill
                  slot.setReplyFinalizer {
                      let tokens = await reply.finish()
@@ -424,7 +424,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
                      await promptCache.saveRecurrentReply(
                          prompt: promptTokens, boundary: boundary, generated: tokens,
                          snapshot: snapshot, scope: cacheScope, prefill: prefill)
-@@ -4026,6 +3912,7 @@ private func cachedGeneration(
+@@ -3963,6 +3849,7 @@ private func cachedGeneration(
                  _ = try TokenIterator(
                      input: LMInput(text: sliceText(lmInput.text, from: start, to: boundary)),
                      model: context.model, cache: cache, parameters: params)
@@ -432,7 +432,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
                  await promptCache.save(tokens: Array(promptTokens[..<boundary]), cache: cache, scope: cacheScope)
                  start = boundary
              }
-@@ -4080,6 +3967,7 @@ private func cachedGeneration(
+@@ -4017,6 +3904,7 @@ private func cachedGeneration(
                  let snapshot = ReplySnapshot(cache: cache)
                  slot.setReplyFinalizer {
                      let tokens = await reply.finish()
@@ -440,23 +440,23 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
                      await snapshot.save(prompt: promptTokens, generated: tokens, to: promptCache,
                                          scope: cacheScope, prefill: prefill)
                  }
-@@ -4094,6 +3982,7 @@ private func cachedGeneration(
+@@ -4031,6 +3919,7 @@ private func cachedGeneration(
          }
-
+ 
          let onPrefillDone: (() async -> Void)? = {
 +            do { try config.experts?.throwIfFailed() } catch { return }
              guard hybridBoundary == nil, rotatingBoundary == nil, !skipPromptCache,
                    !hasRotatingLayer, draftModelRef == nil, params.kvBits == nil else { return }
              await promptCache.save(tokens: promptTokens, cache: promptLayers, scope: cacheScope)
-@@ -5310,6 +5199,7 @@ func handleChatStreaming(
+@@ -5247,6 +5136,7 @@ func handleChatStreaming(
          }
-
+ 
          generationLoop: for await generation in stream {
 +            if await slot.rejectFailedRead(cont) { return }
              if firstToken { prefillState.finish() }
              if stopped { break }
              switch generation {
-@@ -5605,6 +5495,7 @@ func handleChatNonStreaming(
+@@ -5542,6 +5432,7 @@ func handleChatNonStreaming(
      var firstToken = true
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
@@ -464,7 +464,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
          switch generation {
          case .chunk(let text, _, let tokenLogprob):
              let counts = slot.textCounts.next()
-@@ -5856,7 +5747,8 @@ func handleTextCompletion(
+@@ -5793,7 +5684,8 @@ func handleTextCompletion(
      generateParams.seed = seed
      if let seed { MLXRandom.seed(seed) }
      let slot = try await GenerationSlot.acquire(
@@ -473,8 +473,8 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 +        experts: config.experts)
      generateParams.textProgress = slot.textCounts.observer()
      await stats.requestStarted()
-
-@@ -5986,6 +5878,7 @@ private func handleTextStreaming(
+ 
+@@ -5923,6 +5815,7 @@ private func handleTextStreaming(
              return
          }
          generationLoop: for await generation in stream {
@@ -482,7 +482,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
              if firstToken { prefillState.finish() }
              switch generation {
              case .chunk(let text, _, _):
-@@ -6115,6 +6008,7 @@ func handleTextNonStreaming(
+@@ -6052,6 +5945,7 @@ func handleTextNonStreaming(
      var completionInfo: GenerateCompletionInfo?
      let stopWindow = stopScanWindow(stopSequences)
      generationLoop: for await generation in stream {
@@ -490,7 +490,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
          switch generation {
          case .chunk(let text, _, _):
              fullText += text
-@@ -6199,6 +6093,7 @@ typealias AsyncSemaphore = BatchAdmission
+@@ -6136,6 +6030,7 @@ typealias AsyncSemaphore = BatchAdmission
  /// `swiftlm_requests_active` gauge on `/metrics`.
  final class GenerationSlot: @unchecked Sendable {
      private let semaphore: AsyncSemaphore
@@ -498,10 +498,10 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
      let permit: BatchPermit?
      private let stats: ServerStats?
      private let lock = NSLock()
-@@ -6218,6 +6113,23 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -6155,6 +6050,23 @@ final class GenerationSlot: @unchecked Sendable {
          lock.withLock { replyFinalizer = finalize }
      }
-
+ 
 +    func checkExpertReads() throws {
 +        try checkReads?()
 +    }
@@ -522,9 +522,9 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
      func finishReply() async {
          let finalize = lock.withLock {
              defer { replyFinalizer = nil }
-@@ -6227,15 +6139,21 @@ final class GenerationSlot: @unchecked Sendable {
+@@ -6164,15 +6076,21 @@ final class GenerationSlot: @unchecked Sendable {
      }
-
+ 
      static func acquire(
 -        semaphore: AsyncSemaphore, stats: ServerStats, prefill: PrefillState, priority: GenerationPriority
 +        semaphore: AsyncSemaphore, stats: ServerStats, prefill: PrefillState, priority: GenerationPriority,
@@ -538,7 +538,7 @@ index a1307e68022aac89f7f066f8168c714a45885fb9..9bd947ed1a015a9dade814c187126039
 +        return GenerationSlot(
 +            semaphore: semaphore, stats: stats, prefill: prefill, permit: permit, checkReads: check)
      }
-
+ 
      init(semaphore: AsyncSemaphore, stats: ServerStats? = nil,
 -         prefill: PrefillState = PrefillState(), permit: BatchPermit? = nil) {
 +         prefill: PrefillState = PrefillState(), permit: BatchPermit? = nil,

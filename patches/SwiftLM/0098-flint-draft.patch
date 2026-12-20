@@ -165,7 +165,7 @@ index 0000000..a0dbf21
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index b0c869a..1c60175 100644
+index 6b1bafee73c4ff26239ce0e41c67e45b93048c43..36922cf3db96a37366ea1974eb46772aebab3542 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -873,7 +873,9 @@ struct MLXServer: AsyncParsableCommand {
@@ -247,7 +247,7 @@ index b0c869a..1c60175 100644
                  }
              }
              let parameters = ModuleParameters.unflattened(tensors)
-@@ -2088,9 +2103,15 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1971,9 +1986,15 @@ struct MLXServer: AsyncParsableCommand {
              return true
          }
          if architecture.modelType == "flint" {
@@ -265,7 +265,7 @@ index b0c869a..1c60175 100644
              }
              guard !turboKV, attentionFormat == nil, activeKVDiskMB == nil,
                    stateFormat == .fp32, recurrentSnapshot == .exact else {
-@@ -4116,6 +4137,9 @@ func handleChatCompletion(
+@@ -3982,6 +4003,9 @@ func handleChatCompletion(
              }
          }
          if generate { try chatReq.validateAttentionFormat(config) }

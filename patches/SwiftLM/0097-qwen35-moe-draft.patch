@@ -134,13 +134,13 @@ index ecf9f02..a66b5cd 100644
          "Qwen3-8B": "z-lab/Qwen3-8B-DFlash-b16",
      ]
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 6b30566..b0c869a 100644
+index 4919b11fe17d333324b0af9f40db37451335cdfd..6b1bafee73c4ff26239ce0e41c67e45b93048c43 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -838,6 +838,20 @@ struct MLXServer: AsyncParsableCommand {
          return (text.hiddenSize, text.vocabularySize, text.hiddenLayers, text.maxPositionEmbeddings, text.numExperts)
      }
-
+ 
 +    private static func moeDraftFamily(_ model: any DFlashTargetModel) throws -> Qwen35MoEDraft? {
 +        if let vision = model as? Qwen35VisionDFlashTarget {
 +            // Validate the registered root type as well as the nested text geometry.
@@ -160,7 +160,7 @@ index 6b30566..b0c869a 100644
          guard parallel == 1, !preemption, !audio, !streamExperts, !mtp,
 @@ -850,12 +864,16 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      func loadDFlashDraft(
 -        target: (any DFlashTargetModel)?, tokenizer: (any MLXLMCommon.Tokenizer)? = nil
 +        target: (any DFlashTargetModel)?, tokenizer: (any MLXLMCommon.Tokenizer)? = nil,
@@ -217,7 +217,7 @@ index 6b30566..b0c869a 100644
              let tensors = draft.sanitize(weights: weights)
              if qwen35 != nil {
                  let expected = Set(draft.parameters().flattened().map { $0.0 })
-@@ -1688,7 +1709,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1571,7 +1592,7 @@ struct MLXServer: AsyncParsableCommand {
              recurrentSnapshot: recurrentSnapshot, stateFormat: stateFormat, attentionFormat: attentionFormat)
          if self.dflash {
              let (draft, weights) = try await loadDFlashDraft(
@@ -226,7 +226,7 @@ index 6b30566..b0c869a 100644
              dflashModel = draft
              let width = max(1, min(dflashBlockSizeConfig ?? draft.blockSize, draft.blockSize))
              cacheExecution.dflash = (weights, width)
-@@ -2061,8 +2082,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1944,8 +1965,8 @@ struct MLXServer: AsyncParsableCommand {
          if vision && dflash {
              try validateVisionDFlash()
              guard architecture.supportsVision, let type = architecture.modelType,
@@ -237,7 +237,7 @@ index 6b30566..b0c869a 100644
              }
              return true
          }
-@@ -2190,7 +2211,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -2073,7 +2094,10 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
          if vision, dflash, info.architecture != "qwen35" {

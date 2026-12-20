@@ -346,10 +346,11 @@ index 37e2f49..c1bc7b2 100644
      }
  }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index bb150ba..d61c4c0 100644
+index b5719f77c6cd74aa9cb22c9f490e75af401f581a..9f70da2f674a9818ff587159a2d11892fc5724d8 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -4281,5 +4281,11 @@ func handleChatCompletion(
+@@ -4147,7 +4147,13 @@ func handleChatCompletion(
+                 targetModel: targetModel, draftModel: dflashDraft, promptTokens: promptTokens,
                  maxNewTokens: tokenLimit, blockTokens: dflashBlockSize,
                  stopTokenIDs: stops, suppressTokenIDs: Array(suppressed),
 -                parameters: params, reportUsage: report)
@@ -362,6 +363,7 @@ index bb150ba..d61c4c0 100644
 +                }, reportUsage: report)
          }
          let genStream = dflashGenerationStream(
+             dflashStream, tokenLimit: tokenLimit, progress: slot.prefill, reasoningCounter: params.reasoningCounter,
 diff --git a/tests/SwiftLMTests/DFlashRuntimeTests.swift b/tests/SwiftLMTests/DFlashRuntimeTests.swift
 index a4315ee..589490c 100644
 --- a/tests/SwiftLMTests/DFlashRuntimeTests.swift

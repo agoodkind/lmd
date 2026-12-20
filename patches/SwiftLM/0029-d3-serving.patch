@@ -283,10 +283,11 @@ diff --git a/Sources/SwiftLM/ScoringRoutes.swift b/Sources/SwiftLM/ScoringRoutes
              if !systemOne { return invalidRequestResponse(error) }
              return try invalid(ScoringError("body", "Invalid System One request."), systemOne: true)
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index f72f33d314a365600c0152ceb1da10cfaac1e005..61d4773d8c8c283920847880bb0e071079780cba 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1293,6 +1293,20 @@
-
+@@ -1233,6 +1233,20 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 +        if let readout = try await D3Readout.loadIfPresent(in: container) {

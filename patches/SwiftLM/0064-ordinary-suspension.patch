@@ -68,31 +68,31 @@ index de94411..6090062 100644
          stream = run.0
          producer = run.1
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 8161ded..fb5e734 100644
+index e6238c43379dc99f08dcd5cee23af7f1365389ba..1164e9c54c07f3f0da2289b482bccb13cc6a595a 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -680,7 +680,7 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Number of parallel request slots")
      var parallel: Int = 1
-
+ 
 -    @Flag(name: .long, help: "Allow up to two batch rows to suspend between steps for higher-priority requests.")
 +    @Flag(name: .long, help: "Suspend up to two requests between generation steps for higher-priority requests.")
      var preemption = false
-
+ 
      @Option(name: .long, help: "Reject prompts longer than this many tokens with an OpenAI-style 400 (context_length_exceeded) before prefill. Default: no limit")
-@@ -4262,9 +4262,9 @@ func handleChatCompletion(
+@@ -4129,9 +4129,9 @@ func handleChatCompletion(
      }
  }
-
+ 
 -private typealias PreparedGeneration = (AsyncStream<Generation>, (() async -> Void)?)
 +typealias PreparedGeneration = (AsyncStream<Generation>, (() async -> Void)?)
-
+ 
 -private func cachedGeneration(
 +func cachedGeneration(
      container: ModelContainer, config: ServerConfig, params: GenerateParameters,
      lmInput: LMInput, promptTokens: [Int], promptCache: PromptCache, cacheScope requestScope: PromptCacheScope,
      slot: GenerationSlot, coreMLPrefill: CoreMLPrefill?, draftModelRef: DraftModelRef? = nil,
-@@ -4458,6 +4458,12 @@ private func cachedGeneration(
+@@ -4325,6 +4325,12 @@ private func cachedGeneration(
              // Selected conversation rows cannot serve a different selection.
              return (stream, nil)
          }
@@ -105,7 +105,7 @@ index 8161ded..fb5e734 100644
          var promptLayers = cache
          var stream: AsyncStream<Generation>
          if let boundary = hybridBoundary {
-@@ -4465,7 +4471,8 @@ private func cachedGeneration(
+@@ -4332,7 +4338,8 @@ private func cachedGeneration(
              if let snapshot = RecurrentReply(layers: snapshotLayers, promptCount: promptLength) {
                  let reply = try ReplyGeneration(
                      input: input, cache: cache, parameters: params, context: context,
@@ -115,7 +115,7 @@ index 8161ded..fb5e734 100644
                  let prefill = slot.prefill
                  slot.setReplyFinalizer {
                      let tokens = await reply.finish()
-@@ -4479,7 +4486,8 @@ private func cachedGeneration(
+@@ -4346,7 +4353,8 @@ private func cachedGeneration(
              stream = try chatGenerateStream(
                  input: input, cache: cache, state: state, parameters: params, context: context,
                  components: genComponents, tools: toolSpecs,
@@ -125,7 +125,7 @@ index 8161ded..fb5e734 100644
          } else if let boundary = rotatingBoundary {
              var start = await promptCache.restore(
                  newTokens: promptTokens, into: cache, scope: cacheScope, prefill: slot.prefill) ?? 0
-@@ -4506,7 +4514,8 @@ private func cachedGeneration(
+@@ -4373,7 +4381,8 @@ private func cachedGeneration(
              stream = try chatGenerateStream(
                  input: LMInput(text: sliceText(lmInput.text, from: start)),
                  cache: cache, parameters: params, context: context, components: genComponents,
@@ -135,7 +135,7 @@ index 8161ded..fb5e734 100644
          } else if let draftRef = draftModelRef {
              // Speculative decoding path: draft model generates candidates, main model verifies.
              // Bypass prompt cache to avoid draft/main KV drift on partial-match restores.
-@@ -4543,7 +4552,7 @@ private func cachedGeneration(
+@@ -4410,7 +4419,7 @@ private func cachedGeneration(
              } else if !skipPromptCache, !config.turboKV, PromptCache.supportsReply(cache, allowStored: true) {
                  let reply = try ReplyGeneration(
                      input: input, cache: cache, parameters: params, context: context,
@@ -144,7 +144,7 @@ index 8161ded..fb5e734 100644
                  let prefill = slot.prefill
                  let snapshot = ReplySnapshot(cache: cache)
                  slot.setReplyFinalizer {
-@@ -4558,7 +4567,7 @@ private func cachedGeneration(
+@@ -4425,7 +4434,7 @@ private func cachedGeneration(
                      input: input, cache: cache, parameters: params, context: context,
                      components: genComponents, tools: toolSpecs,
                      enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened,
@@ -152,8 +152,8 @@ index 8161ded..fb5e734 100644
 +                    suspensionSlot: suspensionSlot, onAutoregressivePrefill: { promptLayers = $0 })
              }
          }
-
-@@ -5195,6 +5204,7 @@ func chatGenerateStream(
+ 
+@@ -5062,6 +5071,7 @@ func chatGenerateStream(
      tools: [[String: any Sendable]]? = nil,
      enableThinking: Bool = false,
      thinkingPreOpened: Bool = false,
@@ -161,7 +161,7 @@ index 8161ded..fb5e734 100644
      onAutoregressivePrefill: (([KVCache]) -> Void)? = nil
  ) throws -> AsyncStream<Generation> {
      let iterator: any TokenIteratorProtocol
-@@ -5273,13 +5283,22 @@ func chatGenerateStream(
+@@ -5140,13 +5150,22 @@ func chatGenerateStream(
          thinkingPreOpened: thinkingPreOpened,
          textProgress: parameters.textProgress
      )
@@ -184,7 +184,7 @@ index 8161ded..fb5e734 100644
 +    }
      return stream
  }
-
+ 
 diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
 index 380798e..1b64430 100644
 --- a/tests/SwiftLMTests/SpeculativeBatcherTests.swift

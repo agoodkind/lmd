@@ -1,27 +1,19 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 7e1c1bd375be7fe8ed8b0af5898b2b1533251423..4c5b6a0546fba2f13dea938da3d08af491d05972 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -986,7 +986,7 @@
-         if let specPrefillDraft {
-             guard ModelStorage.isLocalDirectoryPath(model), ModelStorage.isLocalDirectoryPath(specPrefillDraft),
-                   draftModel == nil, coreMLPrefillPath == nil, !mtp, !dflash, !turboKV,
--                  !preemption, !streamExperts, !audio, !vision else {
-+                  !preemption, !streamExperts, !audio, !vision, exportPrefill == nil, !info else {
-                 throw ValidationError("SpecPrefill requires separate local text checkpoints and ordinary decoding.")
-             }
-         }
-@@ -1115,6 +1115,10 @@
-
+@@ -999,6 +999,10 @@ struct MLXServer: AsyncParsableCommand {
+ 
          print("[SwiftLM] Loading model: \(model)")
          let modelId = model
 +        let sparseCheckpoints = try specPrefillDraft.map { path in
 +            try SpecPrefill.Checkpoints(
 +                target: URL(filePath: modelId), scorer: URL(filePath: path), limit: ctxSize)
 +        }
-
+ 
          // ── Load model ──
          // Same root the loader's HubApi uses further down.
-@@ -1486,11 +1490,9 @@
+@@ -1370,11 +1374,9 @@ struct MLXServer: AsyncParsableCommand {
          }
          let loadedAdapter = try await loadAdapter(into: container)
          let sparse: SpecPrefill?
@@ -35,7 +27,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          } else {
              sparse = nil
          }
-@@ -1955,7 +1957,8 @@
+@@ -1839,7 +1841,8 @@ struct MLXServer: AsyncParsableCommand {
              return true
          }
          // A Qwen checkpoint can include vision weights even when the caller requests text speculation.
@@ -43,9 +35,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        return !audio && architecture.supportsVision && draftModel == nil && specPrefillDraft == nil
 +            && !dflash && !mtp && !noVision
      }
-
+ 
      func loadMTPDrafter(
-@@ -3829,7 +3832,8 @@
+@@ -3696,7 +3699,8 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -55,7 +47,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if config.fullVisionContext, chatReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
          }
-@@ -4345,8 +4349,8 @@
+@@ -4212,8 +4216,8 @@ private func cachedGeneration(
              promptTokens: promptTokens,
              imStartId: context.tokenizer.convertTokenToId("<|im_start|>"), cache: snapshotLayers) {
              hybridBoundary = turn
@@ -66,7 +58,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              hybridBoundary = promptLength - 1
          } else {
              hybridBoundary = nil
-@@ -4367,7 +4371,12 @@
+@@ -4234,7 +4238,12 @@ private func cachedGeneration(
                  ])
          var restored: Int?
          var prefilled: Int?
@@ -80,7 +72,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              if let turbo, promptLength > TurboKVPrecision.compressionStart,
                 cache.allSatisfy({ type(of: $0) == KVCacheSimple.self }) {
                  if let hit = await promptCache.restoreTurbo(
-@@ -4384,27 +4393,21 @@
+@@ -4251,27 +4260,21 @@ private func cachedGeneration(
                  prefilled = try coreMLPrefill?.apply(tokens: promptTokens, cache: cache)
              }
          }
@@ -122,7 +114,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              if start < boundary {
                  // TokenIterator.init prefills its input into `cache` (same chunking and
                  // SSD-streaming error handling as a cold prefill), then samples one token
-@@ -4433,6 +4436,24 @@
+@@ -4300,6 +4303,24 @@ private func cachedGeneration(
                      tokens: Array(promptTokens[..<boundary]), cache: snapshotLayers, allowRecurrent: true,
                      checkpoints: checkpoints, resumedFrom: start, scope: cacheScope)
              }
@@ -147,10 +139,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              let input = LMInput(text: sliceText(lmInput.text, from: boundary))
              if let snapshot = RecurrentReply(layers: snapshotLayers, promptCount: promptLength) {
                  let reply = try ReplyGeneration(
-@@ -7689,14 +7710,14 @@
-
+@@ -7556,14 +7577,14 @@ struct ChatCompletionRequest: Decodable {
+ 
      }
-
+ 
 -    func validateFlintText() throws {
 +    func validateTextOnly(for mode: String) throws {
          for message in messages {

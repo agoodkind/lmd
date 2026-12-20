@@ -1,7 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 164b7be0c201547bb06ded0bc023fa0d4efe643f..8d318e87ead9bb4a76883b6e08919e330b3b8e7f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2440,7 +2440,8 @@
+@@ -2313,7 +2313,8 @@ struct MLXServer: AsyncParsableCommand {
          }
          let includeVision = !streamExperts && !noVision && !textDraft && (!mtp || vision)
          let info = try GGUFModelInfo.inspect(

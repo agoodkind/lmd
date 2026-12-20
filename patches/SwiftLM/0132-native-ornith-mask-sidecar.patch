@@ -56,10 +56,10 @@ index 02c01ab..200586b 100644
                  throw ModelFactoryError.invalidConfiguration(
                      "Provide the Ornith BF16 mask_embedding vector with 3072 elements.")
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 21cfd1a..360970d 100644
+index d96180dfdfd87f892245f0dbee03b57e9bd0c250..2b3b5cf7bad6139b6835491bd23e4f3b7c4cde1f 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -920,6 +920,13 @@ struct MLXServer: AsyncParsableCommand {
+@@ -921,6 +921,13 @@ struct MLXServer: AsyncParsableCommand {
          } catch {
              throw ValidationError("Cannot read the DFlash configuration for \(reference): \(error)")
          }
@@ -73,7 +73,7 @@ index 21cfd1a..360970d 100644
          if let flint {
              try flint.validateModelConfiguration()
              guard let tokenizer, try config.acceptsFlint(
-@@ -965,7 +972,6 @@ struct MLXServer: AsyncParsableCommand {
+@@ -966,7 +973,6 @@ struct MLXServer: AsyncParsableCommand {
              }
          }
          if config.isQwen35DFlash2 {
@@ -81,7 +81,7 @@ index 21cfd1a..360970d 100644
              guard flint != nil || inkling != nil || flashNext != nil || family != nil
                  || explicitMoE || qwen35?.numExperts == 0 else {
                  throw ValidationError("Noncausal DFlash2 requires a compatible Qwen, Flint or Inkling target.")
-@@ -1017,8 +1023,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1018,8 +1024,10 @@ struct MLXServer: AsyncParsableCommand {
              let weights = try loadArrays(url: url)
              // Full-attention Qwen3.5 drafts attend to every committed token in the request.
              let context = config.isDFlash2 ? nil : qwen35.map { ctxSize ?? $0.maxPositionEmbeddings }
@@ -94,7 +94,7 @@ index 21cfd1a..360970d 100644
              let draft = DFlashDraftModel(config, fullContextLength: context, maskEmbedding: mask)
              let tensors = draft.sanitize(weights: weights)
              if qwen35 != nil || flint != nil || flashNext != nil || inkling != nil {
-@@ -1043,11 +1051,17 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1044,11 +1052,17 @@ struct MLXServer: AsyncParsableCommand {
          _ config: DFlashDraftConfiguration, tokenizer: any MLXLMCommon.Tokenizer, directory: URL
      ) throws {
          let sidecar = directory.appendingPathComponent("mask_embedding.safetensors")
@@ -113,7 +113,7 @@ index 21cfd1a..360970d 100644
 +            throw ValidationError("Set dflash_config.mask_source to sidecar before supplying mask_embedding.safetensors.")
 +        }
      }
-
+ 
      func validateAdapter() throws {
 diff --git a/tests/SwiftLMTests/Qwen35DFlashTests.swift b/tests/SwiftLMTests/Qwen35DFlashTests.swift
 index a68fd0d..e13497e 100644

@@ -1,24 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index ae01f7e4cafbdd497a9eda192b99ad75f2a20008..f9d08df72014740ed6e8fbfe47e2b9f56ddf6896 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1158,13 +1158,14 @@
-                 throw ValidationError("Use --kv-bits 4 or 8.")
-             }
-             guard !turboKV, ctxSize == nil, !preemption, !streamExperts, !audio,
--                  !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
-+                  !dflash, !mtp, !vision || draftModel == nil, specPrefillDraft == nil,
-                   coreMLPrefillPath == nil, exportPrefill == nil, !info else {
-                 throw ValidationError("Use --kv-bits with ordinary unbounded MLX text generation and without TurboQuant.")
-             }
-         }
-         if turboKVBits != nil {
--            guard ctxSize == nil, !preemption, !streamExperts || mtp, !audio, !dflash, draftModel == nil else {
-+            guard ctxSize == nil, !preemption, !streamExperts || mtp, !audio, !dflash,
-+                  !vision || draftModel == nil else {
-                 throw ValidationError("Use --turbo-kv-bits with ordinary text generation and no context cap.")
-             }
-         }
-@@ -2059,14 +2060,22 @@
+@@ -1930,8 +1930,8 @@ struct MLXServer: AsyncParsableCommand {
          }
          let disk: PromptCacheDisk?
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
@@ -29,10 +13,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
             ctxSize == nil || attentionFormat != nil,
             StandardDraftPrompt.supports(attentionFormat: attentionFormat),
             coreMLPrefillPath == nil, specPrefillDraft == nil, loadedAdapter == nil, gpuLayers == nil,
-            recurrentSnapshot == .exact, stateFormat == .fp32,
+@@ -1939,6 +1939,14 @@ struct MLXServer: AsyncParsableCommand {
             await container.perform({ type(of: $0.model) == Qwen2Model.self }) {
              cacheExecution.standardDraft = (standardDraftDirectory, numDraftTokensConfig)
-+        }
+         }
 +        if draftModel != nil, !dflash, turboKV || kvBits != nil {
 +            guard !preemption, ctxSize == nil, !loadedAsVision, !isAudio, !streamExperts,
 +                  gguf == nil, mtpAssistantModel == nil, loadedAdapter == nil, specPrefillDraft == nil,
@@ -40,10 +24,11 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +                  await container.perform({ type(of: $0.model) == Qwen2Model.self }),
 +                  promptCacheDiskMB == 0 || cacheExecution.standardDraft != nil
 +            else { throw ValidationError("Use two uncapped Qwen2 text checkpoints for a compressed target and native draft.") }
-         }
++        }
          if bf16KV || int8KV, draftModel != nil, !dflash, cacheExecution.standardDraft == nil {
              throw ValidationError("Use local Qwen2 text checkpoints for paired disk snapshots.")
-@@ -2117,11 +2126,12 @@
+         }
+@@ -1988,11 +1996,12 @@ struct MLXServer: AsyncParsableCommand {
              dflashBatcher = nil
          }
          let speculativeBatcher: SpeculativeBatcher?
@@ -58,7 +43,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          } else {
              speculativeBatcher = nil
          }
-@@ -3342,7 +3352,10 @@
+@@ -3213,7 +3222,10 @@ actor PromptCache {
              return false
          }
          // The request owns these arrays. The server does not retain a second copy in RAM.
@@ -70,7 +55,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          hits += 1
          diskHits += 1
          prefill.reuse = search.result(restored: tokens.count, fromDisk: true)
-@@ -4987,7 +5000,7 @@
+@@ -4839,7 +4851,7 @@ func handleChatCompletion(
              store: promptCache, scope: cacheScope, prefill: slot.prefill) {
          return (stream, nil)
      }
@@ -79,7 +64,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
         let stream = try await speculativeBatcher.generate(
-@@ -6065,6 +6078,7 @@
+@@ -5917,6 +5929,7 @@ func chatGenerateStream(
                  mainState: state,
                  parameters: parameters,
                  numDraftTokens: numDraftTokens,
@@ -87,7 +72,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  components: components
              )
          }
-@@ -7254,7 +7268,7 @@
+@@ -7106,7 +7119,7 @@ func handleTextCompletion(
                      store: promptCache, scope: cacheScope, prefill: slot.prefill) {
                  return (stream, nil)
              }

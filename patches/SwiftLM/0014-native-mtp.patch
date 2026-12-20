@@ -1,43 +1,24 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61caac59338 100644
+index 08a38911dddf8e3a31e13b1d85e62c2ff24748d5..d2db1d908dc12460c2ca8a1d468646bc5dc69af6 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -740,10 +740,10 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .long, help: "Enable Multi-Token Prediction (MTP) Speculative Decoding.")
      var mtp: Bool = false
-
+ 
 -    @Option(name: .long, help: "Draft tokens per MTP round. Qwen3.5 GGUF uses one. Other models default to three.")
 +    @Option(name: .long, help: "Draft tokens per MTP round. Qwen NextN heads predict one token. Other models default to three.")
      var numMtpTokens: Int = 3
-
+ 
 -    @Option(name: .long, help: "Assistant checkpoint providing MTP heads, for model families that ship them separately instead of in the main checkpoint (Gemma 4). Ignored when the main model carries its own MTP heads (Qwen3.5, DeepSeek V4).")
 +    @Option(name: .long, help: "Load a separate MTP assistant. Qwen defaults to the prediction head in its target checkpoint.")
      var mtpAssistantModel: String?
-
+ 
      func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> DFlashDraftModel {
-@@ -817,6 +817,18 @@ struct MLXServer: AsyncParsableCommand {
-         if dflash && mtp {
-             throw ValidationError("Choose either --dflash or --mtp.")
-         }
-+        if mtp && !(1..<Int.max).contains(numMtpTokens) {
-+            throw ValidationError("Set --num-mtp-tokens to a positive value with room for one bonus token.")
-+        }
-+        if mtp && draftModel != nil {
-+            throw ValidationError("Use --mtp-assistant-model instead of --draft-model with --mtp.")
-+        }
-+        if !mtp && mtpAssistantModel != nil {
-+            throw ValidationError("--mtp-assistant-model requires --mtp.")
-+        }
-+        if mtp && audio {
-+            throw ValidationError("Audio generation does not support --mtp.")
-+        }
-         guard (0...(Int.max / 1_048_576)).contains(promptCacheDiskMB) else {
-             throw ValidationError("--prompt-cache-disk-mb must be a nonnegative MiB limit.")
-         }
-@@ -881,10 +893,6 @@ struct MLXServer: AsyncParsableCommand {
+@@ -849,10 +849,6 @@ struct MLXServer: AsyncParsableCommand {
              setenv("MLX_MAX_OPS_PER_BUFFER", "50", 1)
          }
-
+ 
 -        if self.mtp {
 -            setenv("SWIFTLM_MTP_ENABLE", "1", 1)
 -        }
@@ -45,7 +26,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
          // SSD expert streaming keeps one persistent pread buffer set per layer, so
          // concurrent requests overwrite each other's experts and corrupt the heap.
          if self.streamExperts && self.parallel > 1 {
-@@ -932,9 +940,6 @@ struct MLXServer: AsyncParsableCommand {
+@@ -900,9 +896,6 @@ struct MLXServer: AsyncParsableCommand {
                  guard draftModel == nil, mtpAssistantModel == nil else {
                      throw ValidationError("GGUF --mtp uses its embedded prediction layer. Remove the separate draft or assistant model.")
                  }
@@ -55,7 +36,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              }
              if vision, gguf?.projectorURL == nil {
                  throw ValidationError("Place a matching mmproj GGUF beside the selected language checkpoint.")
-@@ -1235,17 +1240,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1203,17 +1196,8 @@ struct MLXServer: AsyncParsableCommand {
          // subsequent image request failed. InferenceEngine.swift (SwiftBuddy's loader)
          // already auto-detects unconditionally; this mirrors that for the CLI binary
          // while keeping --vision/--audio as explicit overrides.
@@ -74,7 +55,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
          // A text-only model type has no VLM or audio implementation to load, so --vision and
          // --audio cannot be honoured for it; load it as a language model and say so.
          let textOnlyModel = architecture.modelType.map { ModelArchitectureProbe.textOnlyModelTypes.contains($0) } ?? false
-@@ -1253,7 +1249,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1221,7 +1205,7 @@ struct MLXServer: AsyncParsableCommand {
              print("[SwiftLM] Note: \(architecture.modelType ?? "unknown") is implemented as a text-only model; ignoring --vision/--audio and loading as a text-only LLM.")
          }
          var isVision = (self.vision || autoDetectedVision) && !textOnlyModel
@@ -83,7 +64,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              print(
                  "[SwiftLM] Note: \(architecture.modelType ?? "unknown") reports vision support, but speculative/MTP decoding was requested; loading as a text-only LLM."
              )
-@@ -1289,7 +1285,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1257,7 +1241,7 @@ struct MLXServer: AsyncParsableCommand {
              ) { progress in tracker.printProgress(progress) }
              tracker.finish()
              Memory.clearCache()
@@ -92,7 +73,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              try await serve(
                  makeRouter(), config: config, backend: .encoder(reranker),
                  semaphore: AsyncSemaphore(limit: parallel), stats: ServerStats(),
-@@ -1315,7 +1311,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1283,7 +1267,7 @@ struct MLXServer: AsyncParsableCommand {
                  ) { progress in
                      tracker.printProgress(progress)
                  }
@@ -101,10 +82,10 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
                  // image_mean). The text model can still serve, so fall back rather than
-@@ -1400,24 +1396,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1368,24 +1352,14 @@ struct MLXServer: AsyncParsableCommand {
              draftModelRef = nil
          }
-
+ 
 -        let ggufDrafter: MTPDrafterContainer?
 -        if self.mtp, gguf != nil {
 -            phase = .mtpAssistantLoad
@@ -116,7 +97,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
 +        let mtpDrafter = try await loadMTPDrafter(
 +            target: container, modelType: architecture.modelType, loadedAsVision: loadedAsVision,
 +            gguf: gguf == nil ? nil : ggufURL, downloader: downloader)
-
+ 
 -        // ── Load the MTP assistant, for families that ship MTP heads separately ──
 -        // Qwen3.5 and DeepSeek V4 carry their MTP heads inside the main checkpoint and
 -        // conform to MTPLanguageModel directly, so generateMTP already works for them.
@@ -132,7 +113,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              print("[SwiftLM] Loading MTP assistant: \(assistantPath)")
              var assistantConfig = resolveModelConfiguration(for: assistantPath)
              if self.streamExperts { assistantConfig.lazyLoad = true }
-@@ -1431,16 +1417,11 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1399,16 +1373,11 @@ struct MLXServer: AsyncParsableCommand {
              mtpAssistantModelRef = await assistantContainer.perform { assistantContext in
                  assistantContext.model as? (any DualModelMTP)
              }
@@ -154,19 +135,19 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              }
          }
          let loadedMTPAssistant = mtpAssistantModelRef
-@@ -1592,7 +1573,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1560,7 +1529,7 @@ struct MLXServer: AsyncParsableCommand {
          print("[SwiftLM] Model loaded. Starting HTTP server on \(host):\(port)")
-
+ 
          // ── Capture CLI defaults into a shared config ──
 -        let config = serverConfig(loadedAsVision: loadedAsVision, ggufDrafter: ggufDrafter)
 +        let config = await serverConfig(loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1777,8 +1758,69 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1745,8 +1714,69 @@ struct MLXServer: AsyncParsableCommand {
              coreMLPrefill: coreMLPrefill)
      }
-
+ 
 -    private func serverConfig(loadedAsVision: Bool, ggufDrafter: MTPDrafterContainer?) -> ServerConfig {
 -        ServerConfig(
 +    private func gemmaAssistantTarget(_ type: String?) -> Bool {
@@ -235,7 +216,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              modelId: model,
              maxTokens: self.maxTokens,
              ctxSize: self.ctxSize,
-@@ -1796,9 +1838,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1764,9 +1794,9 @@ struct MLXServer: AsyncParsableCommand {
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              mtp: self.mtp,
@@ -247,7 +228,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              defaultReasoningEffort: self.defaultReasoningEffort,
              reasoningEffort: self.reasoningEffort
          )
-@@ -2066,7 +2108,7 @@ struct ServerConfig: Sendable {
+@@ -2034,7 +2064,7 @@ struct ServerConfig: Sendable {
      let mtp: Bool
      let numMtpTokens: Int
      let mtpAssistantModel: String?
@@ -256,7 +237,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
  }
-@@ -3864,8 +3906,8 @@ private func cachedGeneration(
+@@ -3816,8 +3846,8 @@ private func cachedGeneration(
                  promptTokens: promptTokens, imStartId: imStartId, cache: cache) != nil
          let vlmTextCacheSafe = qwenHybridVLM
              || (context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
@@ -267,7 +248,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
              isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
              isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe, historyPenalty: params.usesHistoryPenalty)
          let promptLength = promptTokens.count
-@@ -4024,7 +4066,7 @@ private func cachedGeneration(
+@@ -3976,7 +4006,7 @@ private func cachedGeneration(
                  }
                  input = LMInput(text: sliceText(lmInput.text, from: start))
              }
@@ -276,7 +257,7 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
                  stream = try await drafter.perform { [input, cache, params] draft in
                      try chatGenerateStream(
                          input: input, cache: cache, parameters: params, context: context,
-@@ -4036,7 +4078,9 @@ private func cachedGeneration(
+@@ -3988,7 +4018,9 @@ private func cachedGeneration(
                      input: input, cache: cache, parameters: params, context: mtpCtx,
                      mtp: true, numMTPTokens: config.numMtpTokens, tools: toolSpecs,
                      enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
@@ -287,10 +268,10 @@ index 641399105211deab4df3fa53c659840f1149d2ff..38646c855389065e0fd16dc3a7c2a61c
                  let reply = try ReplyGeneration(
                      input: input, cache: cache, parameters: params, context: context,
                      components: genComponents, handler: replyHandler)
-@@ -6434,17 +6478,7 @@ func pendingStopPrefixLength(_ text: String, stopSequences: [String]) -> Int {
+@@ -6386,17 +6418,7 @@ func pendingStopPrefixLength(_ text: String, stopSequences: [String]) -> Int {
      return longest
  }
-
+ 
 -/// The context `generateMTP` should run against, and whether MTP applies at all.
 -///
 -/// Two shapes exist. Qwen3.5 and DeepSeek V4 carry MTP heads inside the main checkpoint,

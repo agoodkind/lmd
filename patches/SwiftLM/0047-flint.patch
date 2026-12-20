@@ -1,7 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 5bc4a3ed46cce69981f5c6b3753df326b834d5f5..192e8662295b4be34c7657ba978bb47c565ab6a1 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -49,7 +49,19 @@
+@@ -49,7 +49,19 @@ struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
      /// Carried purely so template diagnostics can name the offending checkpoint; the
      /// on-disk directory is a snapshot hash and means nothing to the person reading it.
      let modelId: String
@@ -19,41 +20,38 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        // Swift Jinja drops the backslash on hexadecimal escapes. Flint strips a literal NUL.
 +        return template.replacingOccurrences(of: #""\x00""#, with: "\"\u{0}\"")
 +    }
-
+ 
      func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
          let tokenizerDirectory = Self.tokenizerDirectory(in: directory)
-@@ -59,8 +71,11 @@
+@@ -59,8 +71,11 @@ struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
          guard var config = try await files.tokenizerConfig else {
              throw Tokenizers.TokenizerError.missingConfig
          }
--        if let template = config.chatTemplate.string(), var fields = config.dictionary() {
--            let compatible = QwenChatTemplate.compatible(template)
 +        if flint, config.chatTemplate.string()?.isEmpty != false {
 +            throw ValidationError("Load the Flint checkpoint with its chat template.")
 +        }
-+        if let template = config.chatTemplate.string(), var fields = config.dictionary() {
+         if let template = config.chatTemplate.string(), var fields = config.dictionary() {
+-            let compatible = QwenChatTemplate.compatible(template)
 +            let compatible = compatibleTemplate(template)
              if compatible != template {
                  fields["chat_template"] = .init(compatible)
                  config = Config(fields)
-@@ -647,11 +662,11 @@
+@@ -647,11 +662,11 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Context window size (KV cache). When set, uses sliding window cache")
      var ctxSize: Int?
-
+ 
 -    @Option(name: .long, help: "Default sampling temperature (0.6, or 0 for GLM-OCR, dots.ocr and DeepSeek-OCR)")
--    var temp: Float?
--
++    @Option(name: .long, help: "Default temperature (1 for Flint, 0 for OCR, 0.6 otherwise)")
+     var temp: Float?
+ 
 -    @Option(name: .long, help: "Default top-p nucleus sampling (overridable per-request)")
 -    var topP: Float = 1.0
-+    @Option(name: .long, help: "Default temperature (1 for Flint, 0 for OCR, 0.6 otherwise)")
-+    var temp: Float?
-+
 +    @Option(name: .long, help: "Default top-p nucleus sampling (0.95 for Flint, 1 otherwise)")
 +    var topP: Float?
-
+ 
      @Option(name: .long, help: "Default top-k sampling (overridable per-request)")
      var topK: Int?
-@@ -1365,7 +1380,7 @@
+@@ -1252,7 +1267,7 @@ struct MLXServer: AsyncParsableCommand {
              print("[SwiftLM] Loading LLM (large language model)...")
              container = try await LLMModelFactory.shared.loadContainer(
                  from: downloader,
@@ -62,9 +60,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  configuration: modelConfig
              ) { progress in
                  tracker.printProgress(progress)
-@@ -1859,6 +1874,18 @@
+@@ -1746,6 +1761,18 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
 +        if architecture.modelType == "flint" {
 +            guard !vision, !audio, !streamExperts, !preemption, !mtp, !dflash, draftModel == nil,
@@ -81,13 +79,11 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if architecture.modelType == "glm4v_moe" || (architecture.modelType == "glm4v" && !architecture.isGlm4V) {
              throw ValidationError("Select a dense Glm4vForConditionalGeneration image checkpoint.")
          }
-@@ -1999,9 +2026,21 @@
+@@ -1886,9 +1913,21 @@ struct MLXServer: AsyncParsableCommand {
          target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
          deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil
      ) async -> ServerConfig {
 -        let visionLimit = deepseekOCRLimit ?? glm4vLimit
--        let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
--        switch modelType {
 +        let flint = modelType == "flint"
 +        let generation: GenerationConfigFile?
 +        let modelLimit: Int?
@@ -100,34 +96,32 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +            generation = nil
 +            modelLimit = deepseekOCRLimit ?? glm4vLimit
 +        }
-+        let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
-+        switch modelType {
+         let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
+         switch modelType {
 +        case "flint": defaults = (2048, generation?.temperature ?? 1, generation?.repetitionPenalty)
          case "glm_ocr": defaults = (4096, 0, 1.1)
          case "dots_ocr": defaults = (8192, 0, nil)
          case _ where deepseekOCRLimit != nil: defaults = (8192, 0, nil)
-@@ -2016,13 +2055,13 @@
+@@ -1903,13 +1942,13 @@ struct MLXServer: AsyncParsableCommand {
          return ServerConfig(
              modelId: model,
              maxTokens: self.maxTokens ?? defaults.maxTokens,
 -            ctxSize: visionLimit.map { min($0, self.ctxSize ?? $0) } ?? sparse?.targetLimit ?? self.ctxSize,
--            temp: self.temp ?? defaults.temperature,
++            ctxSize: modelLimit.map { min($0, self.ctxSize ?? $0) } ?? sparse?.targetLimit ?? self.ctxSize,
+             temp: self.temp ?? defaults.temperature,
 -            topP: self.topP,
 -            topK: self.topK,
 -            minP: self.minP,
--            repeatPenalty: self.repeatPenalty ?? defaults.repeatPenalty,
--            thinking: self.thinking,
-+            ctxSize: modelLimit.map { min($0, self.ctxSize ?? $0) } ?? sparse?.targetLimit ?? self.ctxSize,
-+            temp: self.temp ?? defaults.temperature,
 +            topP: self.topP ?? generation?.topP ?? (flint ? 0.95 : 1),
 +            topK: self.topK ?? generation?.topK ?? (flint ? 20 : nil),
 +            minP: self.minP ?? generation?.minP,
-+            repeatPenalty: self.repeatPenalty ?? defaults.repeatPenalty,
+             repeatPenalty: self.repeatPenalty ?? defaults.repeatPenalty,
+-            thinking: self.thinking,
 +            thinking: flint || self.thinking,
              thinkingBudget: self.thinkingBudget,
              maxPromptTokens: self.maxPromptTokens,
              promptCacheEntries: self.promptCacheEntries,
-@@ -2030,6 +2069,7 @@
+@@ -1917,6 +1956,7 @@ struct MLXServer: AsyncParsableCommand {
              isVision: loadedAsVision,
              deepseekOCR: deepseekOCRLimit != nil,
              glm4v: glm4vLimit != nil,
@@ -135,7 +129,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
-@@ -2313,6 +2353,7 @@
+@@ -2200,6 +2240,7 @@ struct ServerConfig: Sendable {
      let isVision: Bool
      var deepseekOCR = false
      var glm4v = false
@@ -143,7 +137,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      var fullVisionContext: Bool { deepseekOCR || glm4v }
      let prefillSize: Int
      let turboKV: Bool
-@@ -2333,6 +2374,6 @@
+@@ -2220,7 +2261,7 @@ struct ServerConfig: Sendable {
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
      var rotatingCapacity: Int? {
@@ -151,7 +145,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        if fullVisionContext || flint { return nil }
          return indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
      }
-@@ -3748,6 +3789,7 @@
+ 
+@@ -3618,6 +3659,7 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -159,7 +154,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if config.fullVisionContext, chatReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for this vision model.")
          }
-@@ -3784,7 +3826,7 @@
+@@ -3654,7 +3696,7 @@ func handleChatCompletion(
                  codingPath: [ChatCompletionRequest.CodingKeys.messages],
                  debugDescription: "Load the GGUF with a matching vision projector before sending images."))
          }
@@ -168,38 +163,35 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3798,9 +3840,10 @@
+@@ -3668,9 +3710,10 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
 -            contextLimit: config.attentionFormat == nil && !config.fullVisionContext ? config.ctxSize : nil,
--            speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
--            turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
 +            contextLimit: config.attentionFormat == nil && !config.fullVisionContext && !config.flint ? config.ctxSize : nil,
-+            speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
+             speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
+-            turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
 +            turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat,
 +            samplingDefaults: config.flint ? config : nil)
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3813,12 +3856,10 @@
+@@ -3683,12 +3726,10 @@ func handleChatCompletion(
          return Response(status: .badRequest, headers: jsonHeaders(),
                          body: .init(byteBuffer: ByteBuffer(string: errorJSON(reason))))
      }
 -    let topP = chatReq.topP.map(Float.init) ?? config.topP
 -    let topK = max(0, chatReq.topK ?? config.topK ?? 50)
 -    let minP = chatReq.minP.map(Float.init) ?? config.minP ?? 0.0
--    let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
--    let stopSequences = chatReq.stop?.values ?? []
--    let modelStops = chatReq.ignoreEOS == true || config.glm4v ? [] : implicitStops
 +    let (topP, topK, minP) = chatReq.samplingFilters(in: config)
-+    let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
-+    let stopSequences = chatReq.stop?.values ?? []
+     let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
+     let stopSequences = chatReq.stop?.values ?? []
+-    let modelStops = chatReq.ignoreEOS == true || config.glm4v ? [] : implicitStops
 +    let modelStops = chatReq.ignoreEOS == true || config.glm4v || config.flint ? [] : implicitStops
      let includeUsage = chatReq.streamOptions?.includeUsage ?? false
-
+ 
      // ── chat_template_kwargs cannot replace what the server hands the template itself ──
-@@ -3921,8 +3962,14 @@
+@@ -3791,8 +3832,14 @@ func handleChatCompletion(
         await container.configuration.toolCallFormat == .gemma4 {
          enableThinking = true
      }
@@ -216,7 +208,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let lmInput: LMInput
      do {
          lmInput = try await stats.preparing(slot) {
-@@ -3974,7 +4021,7 @@
+@@ -3844,7 +3891,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -225,7 +217,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -6183,7 +6230,7 @@
+@@ -6053,7 +6100,7 @@ func handleTextCompletion(
          preparation = try await config.sparse?.reservePreparation()
          try await compReq.validateNormalizedGreedy(config: config, container: container)
          suppressed = try await compReq.suppression(in: container)
@@ -234,9 +226,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -6191,8 +6238,6 @@
+@@ -6061,9 +6108,7 @@ func handleTextCompletion(
      let emitPrefillProgress = prefillProgressEnabled(in: request)
-
+ 
      let (requestedTokens, temperature, repeatPenalty) = compReq.generationSettings(in: config)
 -    let topP = compReq.topP.map(Float.init) ?? config.topP
 -    let topK = max(0, compReq.topK ?? config.topK ?? 50)
@@ -244,7 +236,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +    let (topP, topK, minP) = compReq.samplingFilters(in: config)
      let stopSequences = compReq.stop?.values ?? []
      let includeUsage = compReq.streamOptions?.includeUsage ?? false
-@@ -7079,7 +7124,7 @@
+ 
+@@ -6949,7 +6994,7 @@ private func generationLimit(
          return .reject(rejection)
      }
      guard config.mtp || dflash || config.streamExperts || config.indexedAttention || config.fullVisionContext
@@ -253,10 +246,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
            let capacity = config.ctxSize else {
          return .allow(requested)
      }
-@@ -7603,6 +7648,31 @@
-
+@@ -7473,6 +7518,31 @@ struct ChatCompletionRequest: Decodable {
+ 
      }
-
+ 
 +    func validateFlintText() throws {
 +        for message in messages {
 +            if case .invalid = message.content {

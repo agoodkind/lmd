@@ -69,7 +69,7 @@ index d11034b..1df2e56 100644
  import MLXLMCommon
  
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index f9a0c21..5179ed9 100644
+index f9d08df72014740ed6e8fbfe47e2b9f56ddf6896..a26beecd933c3ece05cce4df02eeec01d8a0a28e 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -17,6 +17,7 @@ import HTTPTypes
@@ -80,7 +80,29 @@ index f9a0c21..5179ed9 100644
  import MLX
  import MLXDecisions
  import MLXGuidedGeneration
-@@ -1270,6 +1271,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1110,9 +1111,21 @@ struct MLXServer: AsyncParsableCommand {
+     }
+ 
+     func validate() throws {
++        if splitCoreMLPrefill, exportPrefill != CoreMLPrefill.SplitModels.width {
++            throw ValidationError("--split-coreml-prefill requires --export-prefill 256.")
++        }
++        try validateAdapter()
++        try validateGenerationOptions()
+         if let thinkingBudget, thinkingBudget < 0 {
+             throw ValidationError("--thinking-budget must be 0 or more.")
+         }
++        if reasoningEffort != nil, defaultReasoningEffort != nil {
++            throw ValidationError("Choose either --reasoning-effort or --default-reasoning-effort.")
++        }
++        if thinkingBudget != nil, (reasoningEffort ?? defaultReasoningEffort)?.enabled == false {
++            throw ValidationError("--thinking-budget requires an effort that enables thinking.")
++        }
++        try validateVisionDFlash()
+         if vision && noVision {
+             throw ValidationError("--vision and --no-vision are mutually exclusive.")
+         }
+@@ -1140,6 +1153,7 @@ struct MLXServer: AsyncParsableCommand {
      }
  
      private mutating func runInner(phase: inout LoadPhase) async throws {
@@ -88,6 +110,33 @@ index f9a0c21..5179ed9 100644
          if let length = exportPrefill {
              let directory = URL(fileURLWithPath: model, isDirectory: true)
              let result = try await CoreMLPrefillExporter.export(
+@@ -3425,6 +3439,9 @@ actor PromptCache {
+         // Nothing can restore an empty prompt, and it would only take a slot.
+         guard !tokens.isEmpty else { return }
+         let P = tokens.count
++        guard let cache = PromptSnapshot.prepare(
++            cache, length: P, features: features, digest: scope?.digest, format: CompressedPromptLayer.self
++        ) else { return }
+         // For attention KVCacheSimple layers, the state tensor is [B, H, T, D] with a
+         // pre-allocated T that can exceed the actual prompt length P. If we store the
+         // full over-sized buffer, restore()'s trim() by (cached.tokens.count - matchLen)
+@@ -9211,3 +9228,16 @@ public final class OmniModelFactory: GenericModelFactory, @unchecked Sendable {
+         return (numAudio, boa, eoa)
+     }
+ }
++
++extension MLXServer: ServerOptions {
++    var hasAttentionFormat: Bool { attentionFormat != nil }
++    var hasTurboPrecision: Bool { turboKVBits != nil }
++    var usesFP32State: Bool { stateFormat == .fp32 }
++    var usesBF16State: Bool { stateFormat == .bf16 }
++    var usesExactSnapshots: Bool { recurrentSnapshot == .exact }
++    var usesInt8Snapshots: Bool { recurrentSnapshot == .int8 }
++    func isLocalDirectory(_ path: String) -> Bool { ModelStorage.isLocalDirectoryPath(path) }
++    func invalidOption(_ message: String) -> any Error { ValidationError(message) }
++}
++
++extension CompressedPromptLayer: PromptLayerFormat {}
 diff --git a/tests/SwiftLMTests/FlintDFlashTests.swift b/tests/SwiftLMTests/FlintDFlashTests.swift
 index 1c6803b..35c3429 100644
 --- a/tests/SwiftLMTests/FlintDFlashTests.swift

@@ -362,38 +362,29 @@ diff --git a/Sources/SwiftLM/CoreMLProgram.swift b/Sources/SwiftLM/CoreMLProgram
          return result
      }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 56dbd0b991e7e82a317acaae1ff9ca5e44120c27..15f32536f41ff01af26ff2773242722f1e5cbbc6 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -790,7 +790,7 @@
+@@ -791,7 +791,7 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Chunk size for prefill evaluation (default: 512, lower to prevent GPU timeout on large models)")
      var prefillSize: Int = 512
-
+ 
 -    @Option(name: .customLong("coreml-prefill"), help: "Use a checkpoint-matched prefill.mlmodelc on cold text chat prompts. Core ML can select CPU or Neural Engine.")
 +    @Option(name: .customLong("coreml-prefill"), help: "Use a checkpoint-matched .mlmodelc or .swiftlmsplit on cold text chat prompts.")
      var coreMLPrefillPath: String?
-
+ 
      @Option(name: .customLong("spec-prefill-draft"), help: "Score long text prompts with a local dense model.")
-@@ -805,6 +805,9 @@
+@@ -806,6 +806,9 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .customLong("export-prefill"), help: "Compile a Core ML prefix model for this many tokens and exit.")
      var exportPrefill: Int?
-
+ 
 +    @Flag(name: .customLong("split-coreml-prefill"), help: "Export a Qwen2 prefill bundle with a separate first-layer projection model.")
 +    var splitCoreMLPrefill = false
 +
      @Option(name: .long, help: "Draft model for speculative decoding (local path or HuggingFace ID). Must share tokenizer with main model.")
      var draftModel: String?
-
-@@ -1045,6 +1048,9 @@
-     }
-
-     func validate() throws {
-+        if splitCoreMLPrefill, exportPrefill != CoreMLPrefill.SplitModels.width {
-+            throw ValidationError("--split-coreml-prefill requires --export-prefill 256.")
-+        }
-         try validateAdapter()
-         if let generationPromptLimit, generationPromptLimit < 1 {
-             throw ValidationError("Use a positive --generation-prompt-limit.")
-@@ -1195,7 +1201,8 @@
+ 
+@@ -1131,7 +1134,8 @@ struct MLXServer: AsyncParsableCommand {
      private mutating func runInner(phase: inout LoadPhase) async throws {
          if let length = exportPrefill {
              let directory = URL(fileURLWithPath: model, isDirectory: true)

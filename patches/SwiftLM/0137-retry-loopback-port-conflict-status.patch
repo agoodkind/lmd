@@ -1,11 +1,11 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index ef91315..8f5acb8 100644
+index eb6cae570c95157aca995273b3bd2db0b81f19e7..3fb55b63e7a39f304c4329beed8b79b3efca8199 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1224,10 +1224,8 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1107,10 +1107,8 @@ struct MLXServer: AsyncParsableCommand {
          }
      }
-
+ 
 -    /// Entry point. Delegates to `runInner`, then — on any thrown error, at any
 -    /// stage — self-reports it as an `exiting` event before rethrowing, so
 -    /// process exit status is unchanged but the daemon gets a positive signal
@@ -15,7 +15,7 @@ index ef91315..8f5acb8 100644
      /// `reason: "requested"` (the SIGTERM/SIGINT path, below in `runInner`)
      /// already had its own emit before this task; this handles every other
      /// exit path — see `docs/AEGIS_INTEGRATION.md` for the full reason list.
-@@ -1242,6 +1240,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1125,6 +1123,7 @@ struct MLXServer: AsyncParsableCommand {
                  "reason": reason,
                  "detail": String(describing: error),
              ])

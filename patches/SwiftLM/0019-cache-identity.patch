@@ -96,13 +96,13 @@ index 3b73357fab3c715d63b2604f6efab0fb08628591..35a02633e927d5146e6621820ccd8134
      }
 
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 1592fb01ff434068ade9024141501c15a81aec4f..df07ed2073fc61b7f51e41cfc10c44ba4c11c083 100644
+index 1b83ffed0dbbfc9b269b1c88581ab8b739e2c7f9..c73c8cf09eca79dd0a05fa6fd71b5da22a3b8fba 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -746,7 +746,7 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Load a separate MTP assistant. Qwen defaults to the prediction head in its target checkpoint.")
      var mtpAssistantModel: String?
-
+ 
 -    func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> DFlashDraftModel {
 +    func loadDFlashDraft(target: (any DFlashTargetModel)?) throws -> (model: DFlashDraftModel, weights: URL) {
          guard let target else {
@@ -117,7 +117,7 @@ index 1592fb01ff434068ade9024141501c15a81aec4f..df07ed2073fc61b7f51e41cfc10c44ba
          } catch {
              throw ValidationError("Cannot load DFlash weights from \(url.path): \(error)")
          }
-@@ -1295,9 +1295,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1248,9 +1248,14 @@ struct MLXServer: AsyncParsableCommand {
          // ── Load DFlash draft model for block-diffusion speculative decoding ──
          let dflashModel: DFlashDraftModel?
          let dflashBlockSizeConfig = self.dflashBlockSize
@@ -133,7 +133,7 @@ index 1592fb01ff434068ade9024141501c15a81aec4f..df07ed2073fc61b7f51e41cfc10c44ba
              DFlashKernelRegistry.provider = DFlashKernels.shared
              DFlashDumper.setup()
              print("[SwiftLM] Draft model loaded successfully (\(draft.blockSize) block size, DFlash mode)")
-@@ -1484,7 +1489,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1437,7 +1442,7 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
              }
              disk = try PromptCacheDisk(model: modelURL, contextSize: ctxSize,

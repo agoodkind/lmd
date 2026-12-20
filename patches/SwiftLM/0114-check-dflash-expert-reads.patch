@@ -97,22 +97,35 @@ diff --git a/Sources/SwiftLM/Qwen4MoE+DFlash.swift b/Sources/SwiftLM/Qwen4MoE+DF
 +
      public func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 0b95c02020353fe5d9ed050554c07944817accc5..873c7d0cbe20b820e368ef6312321123ab914e6b 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -6481,3 +6481,3 @@ func handleChatStreaming(
+@@ -6372,7 +6372,7 @@ func handleChatStreaming(
+             }
+         }
          await slot.finishReply()
 -        if slot.activeAttention != nil, await slot.rejectFailedRead(cont) { return }
 +        if slot.checksGenerationStorage, await slot.rejectFailedRead(cont) { return }
          // Safety net: the tail is normally released in `case .info`, but a stream that
-@@ -6614,3 +6614,3 @@ func handleChatNonStreaming(
+         // ends without one — a generation error, or cancellation mid-decode — would
+         // otherwise discard up to maxStopLength-1 characters of real output, any text
+@@ -6505,7 +6505,7 @@ func handleChatNonStreaming(
+         }
+     }
      let timings = await slot.finalTimings(prompt: promptTokenCount, generated: completionTokenCount, info: completionInfo)
 -    if slot.activeAttention != nil { try slot.checkGenerationStorage() }
 +    if slot.checksGenerationStorage { try slot.checkGenerationStorage() }
      print("")  // end the real-time token stream line
-@@ -7197,2 +7197,3 @@ final class GenerationSlot: @unchecked Sendable {
+     let postMemSnap = MemoryUtils.snapshot()
+     print("srv  slot done: id 0 | gen_tokens=\(completionTokenCount) | OS_RAM=\(String(format: "%.1f", postMemSnap.os))GB | MEM_DEMAND=\(String(format: "%.1f", postMemSnap.demand))GB | GPU_MEM=\(String(format: "%.1f", postMemSnap.gpu))GB")
+@@ -7037,6 +7037,7 @@ func handleTextNonStreaming(
+         fullText = trimmedText
+         finishReason = "stop"
      }
 +    var checksGenerationStorage: Bool { checkReads != nil || activeAttention != nil }
-
+ 
+     let totalTokens = promptTokenCount + completionTokenCount
+ 
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
 --- a/tests/SwiftLMTests/DFlash2Tests.swift
 +++ b/tests/SwiftLMTests/DFlash2Tests.swift

@@ -1,8 +1,9 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 7731cd5e56030ecc02b438b6bba9780b7d2075f7..df188315a78832f3d49bdf5dc603361fed9f04f2 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2546,9 +2546,9 @@
-
+@@ -2418,9 +2418,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func validateExpertOptions() throws {
          guard streamExperts else { return }
 -        guard parallel == 1, !preemption, !ssdPrefetch,

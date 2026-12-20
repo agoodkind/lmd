@@ -1,16 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 0d00ad5cb6cd5744ba4ce47f5f1e4c2c0729f45f..bea89a7c67186a7298cfe078ded1ba38b8c606a8 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1139,7 +1139,7 @@
-                 throw ValidationError("Select one attention cache format without additional KV compression.")
-             }
-             let pairedDraft = promptCacheDiskMB > 0
--            let embedded = mtpAssistantModel == nil && parallel == 1 && stateFormat == .fp32
-+            let embedded = mtpAssistantModel == nil && stateFormat == .fp32
-             guard !vision, !audio, !mtp || embedded, !info, exportPrefill == nil, coreMLPrefillPath == nil,
-                   specPrefillDraft == nil, draftModel == nil || dflash || pairedDraft, !preemption || dflash else {
-                 throw ValidationError(
-@@ -2008,6 +2008,11 @@
+@@ -1880,6 +1880,11 @@ struct MLXServer: AsyncParsableCommand {
              qwen3OmniContextLimit: architecture.qwen3OmniContextLimit)
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
@@ -20,9 +12,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +            startupConfig.nativeBatch = NativeMTPBatcher(target: container, head: mtpDrafter)
 +        }
          let config = startupConfig
-
+ 
          let parallelSlots = self.parallel
-@@ -2916,6 +2921,7 @@
+@@ -2788,6 +2793,7 @@ struct ServerConfig: Sendable {
      let mtpAssistantModel: String?
      var mtpDrafter: MTPDrafterContainer? = nil
      var nativeMTPSnapshots = false
@@ -30,10 +22,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      var streamExperts: Bool = false
      var experts: Qwen4ExpertStreaming? = nil
      var indexedAttention = false
-@@ -4947,6 +4953,12 @@
+@@ -4802,6 +4808,12 @@ func handleChatCompletion(
          return (genStream, nil)
      }
-
+ 
 +    if let native = config.nativeBatch, chatReq.allowsBatching(parameters: params),
 +       !emitPrefillProgress, budgetComponents == nil, !enableThinking,
 +       lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
@@ -43,7 +35,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      if config.activeDisk == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
-@@ -7207,6 +7219,10 @@
+@@ -7062,6 +7074,10 @@ func handleTextCompletion(
      let startGeneration: () async throws -> PreparedGeneration = {
          defer { preparation?.release() }
          if config.activeDisk == nil, !params.usesHistoryPenalty, params.kvBits == nil, !emitPrefillProgress {

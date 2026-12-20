@@ -67,9 +67,10 @@ diff --git a/Sources/SwiftLM/ContinuousBatcher.swift b/Sources/SwiftLM/Continuou
                            scope: scope, prefill: slot.prefill, output: continuation, permit: slot.permit)
              if hybrid {
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index bea89a7c67186a7298cfe078ded1ba38b8c606a8..76281a978a69bb29872fa6fd539ced4fd2d54954 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2527,7 +2527,12 @@
+@@ -2404,7 +2404,12 @@ struct MLXServer: AsyncParsableCommand {
          else { return false }
          // The vision path already checked this container before opening its prompt cache.
          if batchVision { return stateFormat == .fp32 && attentionFormat == nil }
@@ -83,7 +84,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          return await ContinuousBatcher.supports(
              container, recurrentState: stateFormat, attentionFormat: attentionFormat)
      }
-@@ -4384,7 +4389,12 @@
+@@ -4245,7 +4250,12 @@ func dflashGenerationStream<Handler: TokenLoopHandler>(
  extension GenerateParameters {
      // Batch rows use a sampler without a history processor or an active cache store.
      var supportsContinuousBatching: Bool {
@@ -96,18 +97,18 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        return supportsDraftPrefix && (attentionFormat == nil || attentionFormat == .bf16
              || (attentionFormat == .int8 && maxKVSize == nil))
      }
-
-@@ -4407,7 +4417,8 @@
+ 
+@@ -4268,7 +4278,8 @@ extension ChatCompletionRequest {
      }
-
+ 
      func allowsBatching(parameters: GenerateParameters) -> Bool {
 -        !parameters.usesHistoryPenalty && logprobs != true && kvBits == nil && activeTools?.isEmpty != false
 +        !parameters.usesHistoryPenalty && logprobs != true && activeTools?.isEmpty != false
 +            && (kvBits == nil || (parameters.kvBits == kvBits && parameters.supportsContinuousBatching))
      }
  }
-
-@@ -4959,7 +4970,7 @@
+ 
+@@ -4814,7 +4825,7 @@ func handleChatCompletion(
         let stream = try await native.generate(tokens: promptTokens, limit: tokenLimit, parameters: params) {
          return (stream, nil)
      }
@@ -116,7 +117,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
         let stream = try await speculativeBatcher.generate(
-@@ -7218,12 +7229,12 @@
+@@ -7073,12 +7084,12 @@ func handleTextCompletion(
      let tokens = lmInput.text.tokens.asArray(Int.self)
      let startGeneration: () async throws -> PreparedGeneration = {
          defer { preparation?.release() }

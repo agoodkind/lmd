@@ -148,10 +148,10 @@ index 586a39e..c4c2fc9 100644
          configuration: ModelConfiguration,
          downloader: (any Downloader)?
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 0392349..0a67c74 100644
+index fdc24eb8688e07d5aaba4c495ffa001db95706e4..290055dbf94b1ebad503bd128b2d82cf42bf2b25 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1315,11 +1315,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1199,11 +1199,9 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("Select the Qwen4 MoE text model with --no-vision for --nvfp4-kv.")
              }
          }

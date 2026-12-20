@@ -189,13 +189,13 @@ index ca895b8..6de8b21 100644
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 4d06707..0ac60ee 100644
+index 45479a000d1fa1bd4953e8ccdbc91ca0ca136f8c..57cf0e250c2b9b9a6a4d3dc51a2f835e4b27358b 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -825,8 +825,27 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Load a separate MTP assistant. Qwen defaults to the prediction head in its target checkpoint.")
      var mtpAssistantModel: String?
-
+ 
 -    private static func qwen35DraftTarget(_ model: any MLXLMCommon.LanguageModel) -> MLXLLM.Qwen35TextConfiguration? {
 -        (model as? MLXLLM.Qwen35Model)?.configuration ?? (model as? MLXLLM.Qwen35TextModel)?.configuration
 +    private static func qwen35DraftTarget(_ model: any MLXLMCommon.LanguageModel) -> (
@@ -220,7 +220,7 @@ index 4d06707..0ac60ee 100644
 +            throw ValidationError("Use vision DFlash with one native MLX slot, FP32 recurrent state and no prompt snapshots.")
 +        }
      }
-
+ 
      func loadDFlashDraft(
 @@ -851,9 +870,14 @@ struct MLXServer: AsyncParsableCommand {
              throw ValidationError("Cannot read the DFlash configuration for \(reference): \(error)")
@@ -238,16 +238,8 @@ index 4d06707..0ac60ee 100644
              }
              guard stateFormat == .fp32, attentionFormat == nil, !turboKV, kvBits == nil,
                    recurrentSnapshot == .exact, promptCacheDiskMB == 0, promptCacheEntries == 1 else {
-@@ -1069,6 +1093,7 @@ struct MLXServer: AsyncParsableCommand {
-         if thinkingBudget != nil, (reasoningEffort ?? defaultReasoningEffort)?.enabled == false {
-             throw ValidationError("--thinking-budget requires an effort that enables thinking.")
-         }
-+        try validateVisionDFlash()
-         if vision && noVision {
-             throw ValidationError("--vision and --no-vision are mutually exclusive.")
-         }
-@@ -1519,7 +1544,10 @@ struct MLXServer: AsyncParsableCommand {
-
+@@ -1403,7 +1427,10 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // ── Check if target model supports DFlash ──
          let dflashTargetModel: (any DFlashTargetModel)? = await container.perform { context -> (any DFlashTargetModel)? in
 -            context.model as? any DFlashTargetModel
@@ -256,11 +248,11 @@ index 4d06707..0ac60ee 100644
 +            }
 +            return context.model as? any DFlashTargetModel
          }
-
+ 
          // ── Load draft model for speculative decoding ──
-@@ -1926,6 +1954,14 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1810,6 +1837,14 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
 +        if vision && dflash {
 +            try validateVisionDFlash()
@@ -273,7 +265,7 @@ index 4d06707..0ac60ee 100644
          if architecture.modelType == "flint" {
              guard !vision, !audio, !streamExperts, !preemption, !mtp, !dflash, draftModel == nil,
                    coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil else {
-@@ -2028,9 +2064,10 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1912,9 +1947,10 @@ struct MLXServer: AsyncParsableCommand {
      func ggufCheckpoint(at url: URL) throws -> (info: GGUFModelInfo, configuration: ModelConfiguration) {
          try validateExpertOptions()
          guard !audio else { throw ValidationError("GGUF loading does not support audio.") }
@@ -286,7 +278,7 @@ index 4d06707..0ac60ee 100644
          }
          let includeVision = !streamExperts && !noVision && !textDraft && (!mtp || vision)
          let info = try GGUFModelInfo.inspect(
-@@ -2048,6 +2085,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1932,6 +1968,9 @@ struct MLXServer: AsyncParsableCommand {
                  throw ValidationError("GGUF --mtp uses its embedded prediction layer. Remove the separate draft or assistant model.")
              }
          }
@@ -296,7 +288,7 @@ index 4d06707..0ac60ee 100644
          if vision, info.projectorURL == nil {
              throw ValidationError("Place a matching mmproj GGUF beside the selected language checkpoint.")
          }
-@@ -4076,8 +4116,8 @@ func handleChatCompletion(
+@@ -3951,8 +3990,8 @@ func handleChatCompletion(
              chatMessages = [try chatReq.ocrMessage()]
          } else if config.glm4v {
              chatMessages = try chatReq.glm4vMessages()
@@ -307,7 +299,7 @@ index 4d06707..0ac60ee 100644
          } else {
              chatMessages = chatReq.messages.map { $0.toChatMessage() }
          }
-@@ -4128,7 +4168,8 @@ func handleChatCompletion(
+@@ -4003,7 +4042,8 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              try await container.prepare(input: userInput)
          }
@@ -317,7 +309,7 @@ index 4d06707..0ac60ee 100644
          slot.release()
          return invalidRequestResponse(ChatConstraint.invalid(.messages, error.localizedDescription))
      } catch let error as DecodingError {
-@@ -4296,8 +4337,15 @@ func handleChatCompletion(
+@@ -4171,8 +4211,15 @@ func handleChatCompletion(
                  slot.setReplyFinalizer { await reply.cancelAndWait() }
              }
          } else {
@@ -334,10 +326,10 @@ index 4d06707..0ac60ee 100644
                  maxNewTokens: tokenLimit, blockTokens: dflashBlockSize,
                  stopTokenIDs: stops, suppressTokenIDs: Array(suppressed),
                  parameters: params, beforeStep: slot.permit?.beforeNextToken(),
-@@ -7929,14 +7977,14 @@ struct ChatCompletionRequest: Decodable {
+@@ -7804,14 +7851,14 @@ struct ChatCompletionRequest: Decodable {
          return rendered
      }
-
+ 
 -    func mtpVisionMessages() throws -> [Chat.Message] {
 +    func visionDraftMessages(decoder: String) throws -> [Chat.Message] {
          try messages.map { message in

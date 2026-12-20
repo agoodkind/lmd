@@ -29,20 +29,21 @@ diff --git a/Sources/SwiftLM/TurboKVPrecision.swift b/Sources/SwiftLM/TurboKVPre
          let selected = try TurboQuantKVCacheConfiguration(
              keyPrecision: key, valuePrecision: value, compressionStart: Self.compressionStart)
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 5e9678c83d51d9e17e1461dedd713f8459b134e3..f72f33d314a365600c0152ceb1da10cfaac1e005 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,7 @@ import MLXVLM
  import MLXInferenceCore
  import NIOCore
  import Tokenizers
 +import os
-
+ 
  extension LMInput: @retroactive @unchecked Sendable {}
  extension MLXLMCommon.LMInput.Text: @retroactive @unchecked Sendable {}
-@@ -314,9 +315,20 @@
+@@ -314,9 +315,20 @@ func isVLMCheckpointMismatch(_ error: any Error) -> Bool {
      }
  }
-
+ 
 -/// One-shot flags for TurboKV configuration notices.
 -enum TurboKVNotice {
 -    nonisolated(unsafe) static var warnedNoLayers = false
@@ -61,18 +62,18 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        }
 +    }
  }
-
+ 
  /// What a JSON `null` inside an array is handed to the template as: a real `nil`, which
-@@ -716,7 +728,7 @@
+@@ -716,7 +728,7 @@ struct MLXServer: AsyncParsableCommand {
      @Flag(name: .customLong("turbo-kv"), help: "Use three-bit TurboQuant after 8192 tokens unless --turbo-kv-bits selects another precision.")
      var defaultTurboKV = false
-
+ 
 -    @Option(name: .customLong("turbo-kv-bits"), help: "Enable TurboQuant at 2, 2.5, 3, 3.5 or 4 bits. Boundary layers use eight-bit affine quantization.")
 +    @Option(name: .customLong("turbo-kv-bits"), help: "Enable TurboQuant at 2, 2.5, 3, 3.5, 4, 6 or 8 bits. Boundary layers use eight-bit affine quantization.")
      var turboKVBits: TurboKVPrecision?
-
+ 
      var turboKV: Bool { defaultTurboKV || turboKVBits != nil }
-@@ -2837,7 +2849,8 @@
+@@ -2761,7 +2773,8 @@ actor PromptCache {
          guard scope.generation == generation else { return nil }
          var cache: [KVCache] = (0..<layers).map { _ in KVCacheSimple() }
          _ = maybeTurboQuantizeKVCache(
@@ -82,7 +83,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          // Empty boundary layers use groups of 64. Prefill resolves widths such as 96 to groups of 32.
          let boundaries = cache.indices.filter { cache[$0] is QuantizedKVCache }
          if let hit = restoreSnapshot(newTokens: newTokens, into: cache, scope: scope,
-@@ -3855,8 +3868,8 @@
+@@ -3779,8 +3792,8 @@ private func cachedGeneration(
          let (turbo, cacheScope) = try config.prepareTurbo(parameters: &params, scope: cacheScope)
          let initialCache = try context.model.newCache(parameters: params)
          var cache = initialCache
@@ -92,7 +93,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +           TurboKVNotice.shared.shouldWarn(cache: cache, configuration: configuration) {
              print("[SwiftLM] TurboQuant cannot compress this model's cache layers.")
          }
-
+ 
 diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
 --- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
 +++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift

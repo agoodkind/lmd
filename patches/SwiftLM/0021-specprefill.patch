@@ -53,33 +53,20 @@ diff --git a/Sources/SwiftLM/PrefillState.swift b/Sources/SwiftLM/PrefillState.s
          get { lock.withLock { replayed } }
          set { lock.withLock { replayed = newValue } }
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 06f96d563fdcb3d2bafb9cf22ea4ae4b4ff216fd..ad6734211ae8163882969a1708fea2a068bed9e9 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -722,6 +722,9 @@
+@@ -722,6 +722,9 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .customLong("coreml-prefill"), help: "Use a checkpoint-matched prefill.mlmodelc on cold text chat prompts. Core ML can select CPU or Neural Engine.")
      var coreMLPrefillPath: String?
-
+ 
 +    @Option(name: .customLong("spec-prefill-draft"), help: "Score long text prompts with a local dense model.")
 +    var specPrefillDraft: String?
 +
      @Option(name: .customLong("export-prefill"), help: "Compile a Core ML prefix model for this many tokens and exit.")
      var exportPrefill: Int?
-
-@@ -794,6 +797,13 @@
-     }
-
-     func validate() throws {
-+        if let specPrefillDraft {
-+            guard ModelStorage.isLocalDirectoryPath(model), ModelStorage.isLocalDirectoryPath(specPrefillDraft),
-+                  draftModel == nil, coreMLPrefillPath == nil, !mtp, !dflash, !turboKV,
-+                  !preemption, !streamExperts, !audio, !vision else {
-+                throw ValidationError("SpecPrefill requires separate local text checkpoints and ordinary decoding.")
-+            }
-+        }
-         if let memLimit, !(1...(Int.max / 1_048_576)).contains(memLimit) {
-             throw ValidationError("--mem-limit requires a positive MiB value within the supported range.")
-         }
-@@ -1103,7 +1113,7 @@
+ 
+@@ -1056,7 +1059,7 @@ struct MLXServer: AsyncParsableCommand {
          // subsequent image request failed. InferenceEngine.swift (SwiftBuddy's loader)
          // already auto-detects unconditionally; this mirrors that for the CLI binary
          // while keeping --vision/--audio as explicit overrides.
@@ -88,8 +75,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if streamExperts, architecture.modelType != "qwen4_moe", architecture.modelType != "qwen4_moe_text" {
              throw ValidationError("Select Qwen4 MoE safetensors for expert streaming.")
          }
-@@ -1217,6 +1227,15 @@
-
+@@ -1170,6 +1173,15 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 +        let sparse: SpecPrefill?
@@ -104,17 +91,17 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if loadedAsVision || isAudio {
              print("[SwiftLM] Note: on VLM/Omni loads the prompt cache is used for text requests on Gemma 4 and Qwen3.5/3.6 only (Qwen not with --turbo-kv, --mtp or a draft model); other models re-prefill each text prompt in full.")
          }
-@@ -1442,7 +1461,8 @@
-
+@@ -1395,7 +1407,8 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // ── Capture CLI defaults into a shared config ──
          let config = await serverConfig(
 -            loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts, target: container)
 +            loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
 +            target: container, sparse: sparse)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1505,7 +1525,7 @@
+@@ -1458,7 +1471,7 @@ struct MLXServer: AsyncParsableCommand {
          }
          let batcher: ContinuousBatcher?
          if parallelSlots > 1 || batchVision || preemption, coreMLPrefill == nil, !isAudio, !turboKV, !mtp,
@@ -123,8 +110,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              batcher = ContinuousBatcher(
                  container: container, promptCache: promptCache, prefillSize: config.prefillSize)
          } else {
-@@ -1697,7 +1717,7 @@
-
+@@ -1650,7 +1663,7 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
 -        target: ModelContainer? = nil
@@ -132,7 +119,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      ) async -> ServerConfig {
          let indexed = await target?.perform { context in
              context.model is Qwen4MoEModel || context.model is MLXVLM.Qwen4MoE
-@@ -1708,7 +1728,7 @@
+@@ -1661,7 +1674,7 @@ struct MLXServer: AsyncParsableCommand {
          return ServerConfig(
              modelId: model,
              maxTokens: self.maxTokens,
@@ -141,7 +128,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              temp: self.temp,
              topP: self.topP,
              topK: self.topK,
-@@ -1729,6 +1749,7 @@
+@@ -1682,6 +1695,7 @@ struct MLXServer: AsyncParsableCommand {
              streamExperts: self.streamExperts,
              experts: experts,
              indexedAttention: indexed == true,
@@ -149,23 +136,23 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              defaultReasoningEffort: self.defaultReasoningEffort,
              reasoningEffort: self.reasoningEffort
          )
-@@ -2004,10 +2025,11 @@
+@@ -1957,10 +1971,11 @@ struct ServerConfig: Sendable {
      var streamExperts: Bool = false
      var experts: Qwen4ExpertStreaming? = nil
      var indexedAttention = false
 +    var sparse: SpecPrefill? = nil
-
+ 
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
 -    var rotatingCapacity: Int? { indexedAttention ? nil : ctxSize }
 +    var rotatingCapacity: Int? { indexedAttention || sparse != nil ? nil : ctxSize }
-
+ 
      var defaultReasoningEffort: ReasoningEffort? = nil
      var reasoningEffort: ReasoningEffort? = nil
-@@ -3702,12 +3724,20 @@
+@@ -3639,12 +3654,20 @@ func handleChatCompletion(
          return (stream, nil)
      }
-
+ 
 +    let protected: Int
 +    if config.sparse != nil, lmInput.image == nil, lmInput.audio == nil, lmInput.video == nil {
 +        protected = try await SpecPrefill.protectedTokens(
@@ -182,9 +169,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 -        enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened)
 +        enableThinking: enableThinking, thinkingPreOpened: thinkingPreOpened, protected: protected)
      }
-
+ 
      if isStream {
-@@ -3744,7 +3774,7 @@
+@@ -3681,7 +3704,7 @@ private func cachedGeneration(
      numDraftTokens: Int = 4, mtpAssistant: (any DualModelMTP)? = nil,
      genComponents: GenerationComponents = GenerationComponents(),
      toolSpecs: [[String: any Sendable]]? = nil,
@@ -193,7 +180,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
  ) async throws -> PreparedGeneration {
      try await container.perform { context -> PreparedGeneration in
          try slot.checkExpertReads()
-@@ -3861,6 +3891,19 @@
+@@ -3798,6 +3821,19 @@ private func cachedGeneration(
                  prefilled = try coreMLPrefill?.apply(tokens: promptTokens, cache: cache)
              }
          }
@@ -213,7 +200,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          var promptLayers = cache
          var stream: AsyncStream<Generation>
          if let boundary = hybridBoundary {
-@@ -6576,7 +6619,7 @@
+@@ -6513,7 +6549,7 @@ private func generationLimit(
      {
          return .reject(rejection)
      }

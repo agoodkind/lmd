@@ -1,7 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 4dd7d663a018cf5e479747775106691b8441c705..75883ae2b8ba512a27571f9c83dd409d1350f04d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -2010,7 +2010,7 @@
+@@ -1882,7 +1882,7 @@ struct MLXServer: AsyncParsableCommand {
          try await configureNativeMTPDisk(
              target: container, modelType: architecture.modelType, config: &startupConfig, execution: &cacheExecution)
          if parallel > 1, startupConfig.numMtpTokens == 1, let mtpDrafter, mtpAssistantModel == nil,
@@ -10,8 +11,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
             await mtpDrafter.perform({ $0.model is Qwen35MTPDraftModel }) {
              startupConfig.nativeBatch = NativeMTPBatcher(target: container, head: mtpDrafter)
          }
-@@ -2547,9 +2547,9 @@
-
+@@ -2419,9 +2419,9 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func validateExpertOptions() throws {
          guard streamExperts else { return }
 -        guard parallel == 1 || (parallel > 1 && dflash), !preemption, !ssdPrefetch,
@@ -22,7 +23,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          }
          if mtp {
              guard mtpAssistantModel == nil, kvBits == nil, attentionFormat != .nvfp4, stateFormat == .fp32 else {
-@@ -4972,7 +4972,9 @@
+@@ -4825,7 +4825,9 @@ func handleChatCompletion(
      if let native = config.nativeBatch, chatReq.allowsBatching(parameters: params),
         !emitPrefillProgress, budgetComponents == nil, !enableThinking,
         lmInput.audio == nil, lmInput.image == nil, lmInput.video == nil,
@@ -33,7 +34,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          return (stream, nil)
      }
      if config.activeDisk == nil, params.kvBits == nil, let speculativeBatcher, chatReq.allowsBatching(parameters: params),
-@@ -7237,7 +7239,9 @@
+@@ -7090,7 +7092,9 @@ func handleTextCompletion(
          defer { preparation?.release() }
          if config.activeDisk == nil, !params.usesHistoryPenalty, !emitPrefillProgress {
              if let native = config.nativeBatch,
@@ -44,7 +45,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  return (stream, nil)
              }
              if params.kvBits == nil, let speculativeBatcher,
-@@ -7442,7 +7446,7 @@
+@@ -7295,7 +7299,7 @@ private func handleTextStreaming(
              }
          }
          await slot.finishReply()
@@ -53,7 +54,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          // Release any pending text when the stream ends without a completion event.
          if !stopped && !heldStopTail.isEmpty {
              cont.yield(sseTextChunk(modelId: modelId, text: heldStopTail, finishReason: nil, id: streamId, created: streamCreated))
-@@ -7509,7 +7513,7 @@
+@@ -7362,7 +7366,7 @@ func handleTextNonStreaming(
          }
      }
      let timings = await slot.finalTimings(prompt: promptTokenCount, generated: completionTokenCount, info: completionInfo)

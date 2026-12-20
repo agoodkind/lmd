@@ -1,8 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 867fe2b..d066699 100644
+index fbdaad55032d535ec2d7f403967d8f7198c9c7f9..e459c3468a88d08a2cfd7e3cd596e1b4a7154e3d 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1015,7 +1015,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1069,7 +1069,7 @@ struct MLXServer: AsyncParsableCommand {
          guard adapter != nil || adapterDigest != nil else { return }
          guard let adapter, adapter.hasPrefix("/"), let adapterDigest,
                adapterDigest.utf8.count == 64, adapterDigest.allSatisfy({ $0.isHexDigit }) else {
@@ -11,7 +11,7 @@ index 867fe2b..d066699 100644
          }
          guard !audio, !streamExperts, !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
                coreMLPrefillPath == nil, exportPrefill == nil, !info else {
-@@ -1026,7 +1026,7 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1080,7 +1080,7 @@ struct MLXServer: AsyncParsableCommand {
      func loadAdapter(into container: ModelContainer) async throws -> String? {
          try validateAdapter()
          guard let adapter, let adapterDigest else { return nil }

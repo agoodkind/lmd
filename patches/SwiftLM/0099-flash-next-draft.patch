@@ -109,7 +109,7 @@ index 0000000..718da48
 +    }
 +}
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 1c60175..007833c 100644
+index 36922cf3db96a37366ea1974eb46772aebab3542..c68c69fab474be7af3297398bdb6d3367646fe7c 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -870,9 +870,19 @@ struct MLXServer: AsyncParsableCommand {
@@ -175,7 +175,7 @@ index 1c60175..007833c 100644
                  let expected = Set(draft.parameters().flattened().map { $0.0 })
                  guard expected == Set(tensors.keys) else {
                      throw ValidationError("Match the DFlash weight keys to the configured projections and biases.")
-@@ -1642,6 +1661,9 @@ struct MLXServer: AsyncParsableCommand {
+@@ -1525,6 +1544,9 @@ struct MLXServer: AsyncParsableCommand {
              if let vision = context.model as? MLXVLM.Qwen35 {
                  return Qwen35VisionDFlashTarget(vision)
              }
@@ -184,8 +184,8 @@ index 1c60175..007833c 100644
 +            }
              return context.model as? any DFlashTargetModel
          }
-
-@@ -2313,6 +2335,7 @@ struct MLXServer: AsyncParsableCommand {
+ 
+@@ -2196,6 +2218,7 @@ struct MLXServer: AsyncParsableCommand {
              generation = nil
              modelLimit = await target.perform { context in
                  Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings

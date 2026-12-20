@@ -1,7 +1,8 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index befeb426bb73cb99f7cdb62a2a54c89ed9c95388..5bc4a3ed46cce69981f5c6b3753df326b834d5f5 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1333,8 +1333,8 @@
+@@ -1220,8 +1220,8 @@ struct MLXServer: AsyncParsableCommand {
                  ) { progress in
                      tracker.printProgress(progress)
                  }
@@ -12,8 +13,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
                  // image_mean). The text model can still serve, so fall back rather than
-@@ -1374,6 +1374,17 @@
-
+@@ -1261,6 +1261,17 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 +        let glm4vLimit: Int?
@@ -30,29 +31,28 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let deepseekOCRLimit: Int?
          if architecture.isDeepseekOCR {
              deepseekOCRLimit = try await container.perform { context -> Int in
-@@ -1655,7 +1666,7 @@
+@@ -1542,7 +1553,7 @@ struct MLXServer: AsyncParsableCommand {
          let config = await serverConfig(
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
              target: container, sparse: sparse, modelType: architecture.modelType,
 -            deepseekOCRLimit: deepseekOCRLimit)
 +            deepseekOCRLimit: deepseekOCRLimit, glm4vLimit: glm4vLimit)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1848,17 +1859,22 @@
+@@ -1735,17 +1746,22 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
 -        if architecture.isDeepseekOCR {
--            guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
--                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil, !calibrate else {
--                throw ValidationError("DeepSeek-OCR requires vision with ordinary image generation.")
 +        if architecture.modelType == "glm4v_moe" || (architecture.modelType == "glm4v" && !architecture.isGlm4V) {
 +            throw ValidationError("Select a dense Glm4vForConditionalGeneration image checkpoint.")
 +        }
 +        if architecture.isDeepseekOCR || architecture.isGlm4V {
 +            let family = architecture.isGlm4V ? "GLM-4V" : "DeepSeek-OCR"
-+            guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
+             guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
+-                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil, !calibrate else {
+-                throw ValidationError("DeepSeek-OCR requires vision with ordinary image generation.")
 +                  coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil,
 +                  !calibrate || architecture.isGlm4V else {
 +                throw ValidationError("\(family) requires vision with ordinary image generation.")
@@ -60,29 +60,26 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              guard !turboKV, kvBits == nil, attentionFormat == nil, activeKVDiskMB == nil,
                    promptCacheDiskMB == 0, stateFormat == .fp32 else {
 -                throw ValidationError("DeepSeek-OCR requires its native cache without disk snapshots.")
--            }
--            if let ctxSize, ctxSize < 1 {
--                throw ValidationError("Set a positive --ctx-size for DeepSeek-OCR.")
 +                throw ValidationError("\(family) requires its native cache without disk snapshots.")
-+            }
-+            if let ctxSize, ctxSize < 1 {
+             }
+             if let ctxSize, ctxSize < 1 {
+-                throw ValidationError("Set a positive --ctx-size for DeepSeek-OCR.")
 +                throw ValidationError("Set a positive --ctx-size for \(family).")
              }
              return true
          }
-@@ -1981,8 +1997,9 @@
+@@ -1868,8 +1884,9 @@ struct MLXServer: AsyncParsableCommand {
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
          target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil,
 -        deepseekOCRLimit: Int? = nil
--    ) async -> ServerConfig {
 +        deepseekOCRLimit: Int? = nil, glm4vLimit: Int? = nil
-+    ) async -> ServerConfig {
+     ) async -> ServerConfig {
 +        let visionLimit = deepseekOCRLimit ?? glm4vLimit
          let defaults: (maxTokens: Int, temperature: Float, repeatPenalty: Float?)
          switch modelType {
          case "glm_ocr": defaults = (4096, 0, 1.1)
-@@ -1999,7 +2016,7 @@
+@@ -1886,7 +1903,7 @@ struct MLXServer: AsyncParsableCommand {
          return ServerConfig(
              modelId: model,
              maxTokens: self.maxTokens ?? defaults.maxTokens,
@@ -91,7 +88,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              temp: self.temp ?? defaults.temperature,
              topP: self.topP,
              topK: self.topK,
-@@ -2012,6 +2029,7 @@
+@@ -1899,6 +1916,7 @@ struct MLXServer: AsyncParsableCommand {
              tokenEcho: !self.noTokenEcho,
              isVision: loadedAsVision,
              deepseekOCR: deepseekOCRLimit != nil,
@@ -99,7 +96,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
-@@ -2294,6 +2312,8 @@
+@@ -2181,6 +2199,8 @@ struct ServerConfig: Sendable {
      let tokenEcho: Bool
      let isVision: Bool
      var deepseekOCR = false
@@ -108,7 +105,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let prefillSize: Int
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
-@@ -2313,7 +2333,8 @@
+@@ -2200,7 +2220,8 @@ struct ServerConfig: Sendable {
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
      var rotatingCapacity: Int? {
@@ -116,9 +113,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        if fullVisionContext { return nil }
 +        return indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
      }
-
+ 
      var defaultReasoningEffort: ReasoningEffort? = nil
-@@ -3727,8 +3748,8 @@
+@@ -3597,8 +3618,8 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -129,7 +126,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          }
          if generate, config.activeDisk != nil {
              if chatReq.kvBits != nil {
-@@ -3777,7 +3798,7 @@
+@@ -3647,7 +3668,7 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -138,16 +135,16 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
              turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
      } catch let error as DecodingError {
-@@ -3797,7 +3818,7 @@
+@@ -3667,7 +3688,7 @@ func handleChatCompletion(
      let minP = chatReq.minP.map(Float.init) ?? config.minP ?? 0.0
      let implicitStops = ["<end_of_turn>", "<|im_end|>", "<|eot_id|>", "<turn|>", "<|tool_response|>"]
      let stopSequences = chatReq.stop?.values ?? []
 -    let modelStops = chatReq.ignoreEOS == true ? [] : implicitStops
 +    let modelStops = chatReq.ignoreEOS == true || config.glm4v ? [] : implicitStops
      let includeUsage = chatReq.streamOptions?.includeUsage ?? false
-
+ 
      // ── chat_template_kwargs cannot replace what the server hands the template itself ──
-@@ -3861,6 +3882,8 @@
+@@ -3731,6 +3752,8 @@ func handleChatCompletion(
          offeredTools = try chatReq.offeredTools()
          if config.deepseekOCR {
              chatMessages = [try chatReq.ocrMessage()]
@@ -156,7 +153,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          } else {
              chatMessages = chatReq.messages.map { $0.toChatMessage() }
          }
-@@ -3905,7 +3928,7 @@
+@@ -3775,7 +3798,7 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              try await container.prepare(input: userInput)
          }
@@ -165,7 +162,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          slot.release()
          return invalidRequestResponse(ChatConstraint.invalid(.messages, error.localizedDescription))
      } catch let error as DecodingError {
-@@ -3951,7 +3974,7 @@
+@@ -3821,7 +3844,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -174,7 +171,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -6151,6 +6174,9 @@
+@@ -6021,6 +6044,9 @@ func handleTextCompletion(
              .applyingKVDefault(config)
          try compReq.validateSampling()
          try compReq.validateAttentionFormat(config)
@@ -184,9 +181,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if config.activeDisk != nil, compReq.kvBits != nil {
              throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for active disk KV storage.")
          }
-@@ -6204,8 +6230,15 @@
+@@ -6074,8 +6100,15 @@ func handleTextCompletion(
      let genStart = Date()
-
+ 
      let userInput = UserInput(prompt: compReq.prompt)
 -    let lmInput = try await stats.preparing(slot) {
 -        try await container.prepare(input: userInput)
@@ -200,9 +197,9 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +        return invalidRequestResponse(.dataCorrupted(.init(
 +            codingPath: [TextCompletionRequest.CodingKeys.prompt], debugDescription: error.localizedDescription)))
      }
-
+ 
      // ── Get actual prompt token count before generate() to avoid data race ──
-@@ -7045,7 +7078,7 @@
+@@ -6915,7 +6948,7 @@ private func generationLimit(
      {
          return .reject(rejection)
      }
@@ -211,7 +208,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              || config.sparse != nil || config.attentionFormat != nil || config.activeDisk != nil,
            let capacity = config.ctxSize else {
          return .allow(requested)
-@@ -7325,6 +7358,7 @@
+@@ -7195,6 +7228,7 @@ struct ChatCompletionRequest: Decodable {
              guard let content = content else { return "" }
              switch content {
              case .string(let s): return s
@@ -219,15 +216,15 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              case .parts(let parts):
                  return parts.compactMap { part in
                      if part.type == "text" { return part.text }
-@@ -7439,6 +7473,7 @@
+@@ -7309,6 +7343,7 @@ struct ChatCompletionRequest: Decodable {
      enum MessageContent: Decodable {
          case string(String)
          case parts([ContentPart])
 +        case invalid
-
+ 
          init(from decoder: Swift.Decoder) throws {
              let svc = try decoder.singleValueContainer()
-@@ -7447,7 +7482,7 @@
+@@ -7317,7 +7352,7 @@ struct ChatCompletionRequest: Decodable {
              } else if let parts = try? svc.decode([ContentPart].self) {
                  self = .parts(parts)
              } else {
@@ -236,10 +233,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              }
          }
      }
-@@ -7458,6 +7493,11 @@
+@@ -7328,6 +7363,11 @@ struct ChatCompletionRequest: Decodable {
          let imageUrl: ImageUrlContent?
          let inputAudio: InputAudioContent?
-
+ 
 +        var validImageOrText: Bool {
 +            if type == "text" { return text != nil && imageUrl == nil && inputAudio == nil }
 +            return type == "image_url" && imageUrl?.url.isEmpty == false && inputAudio == nil && text == nil
@@ -248,10 +245,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          enum CodingKeys: String, CodingKey {
              case type, text
              case imageUrl = "image_url"
-@@ -7563,6 +7603,29 @@
-
+@@ -7433,6 +7473,29 @@ struct ChatCompletionRequest: Decodable {
+ 
      }
-
+ 
 +    func glm4vMessages() throws -> [Chat.Message] {
 +        var imageCount = 0
 +        for message in messages {
@@ -278,7 +275,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      func ocrMessage() throws -> Chat.Message {
          guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
              throw ChatConstraint.invalid(.tools, "DeepSeek-OCR does not support tools.")
-@@ -7574,11 +7637,7 @@
+@@ -7444,11 +7507,7 @@ struct ChatCompletionRequest: Decodable {
          }
          // Check the original parts before extracting images. Extraction omits invalid data URLs.
          guard parts.count(where: { $0.type == "image_url" }) == 1,

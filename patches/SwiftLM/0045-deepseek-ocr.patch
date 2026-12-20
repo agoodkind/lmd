@@ -1,16 +1,17 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 80bee1316821aac6560f93ef6c5641feac945ae4..befeb426bb73cb99f7cdb62a2a54c89ed9c95388 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -647,7 +647,7 @@
+@@ -647,7 +647,7 @@ struct MLXServer: AsyncParsableCommand {
      @Option(name: .long, help: "Context window size (KV cache). When set, uses sliding window cache")
      var ctxSize: Int?
-
+ 
 -    @Option(name: .long, help: "Default sampling temperature (0.6, or 0 for glm_ocr and dots_ocr)")
 +    @Option(name: .long, help: "Default sampling temperature (0.6, or 0 for GLM-OCR, dots.ocr and DeepSeek-OCR)")
      var temp: Float?
-
+ 
      @Option(name: .long, help: "Default top-p nucleus sampling (overridable per-request)")
-@@ -1333,7 +1333,8 @@
+@@ -1220,7 +1220,8 @@ struct MLXServer: AsyncParsableCommand {
                  ) { progress in
                      tracker.printProgress(progress)
                  }
@@ -20,8 +21,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
                  // Vision was only auto-detected, and the vision side of the checkpoint
                  // doesn't match the VLM code (e.g. a preprocessor_config.json without
                  // image_mean). The text model can still serve, so fall back rather than
-@@ -1373,6 +1374,17 @@
-
+@@ -1260,6 +1261,17 @@ struct MLXServer: AsyncParsableCommand {
+ 
          // Final after the VLM→LLM fallback above; later closures capture this `let`.
          let loadedAsVision = isVision
 +        let deepseekOCRLimit: Int?
@@ -38,7 +39,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if activeKVDiskMB != nil {
              try await container.perform { context in
                  try validateActiveAttentionModel(context.model)
-@@ -1591,7 +1603,7 @@
+@@ -1478,7 +1490,7 @@ struct MLXServer: AsyncParsableCommand {
                  tools: nil,
                  additionalContext: ["add_generation_prompt": true]
              )
@@ -47,19 +48,19 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              print("[SwiftLM] ❌ \(error.description)")
              throw error
          } catch {
-@@ -1642,7 +1654,8 @@
+@@ -1529,7 +1541,8 @@ struct MLXServer: AsyncParsableCommand {
          // ── Capture CLI defaults into a shared config ──
          let config = await serverConfig(
              loadedAsVision: loadedAsVision, mtpDrafter: mtpDrafter, experts: experts,
 -            target: container, sparse: sparse, modelType: architecture.modelType)
 +            target: container, sparse: sparse, modelType: architecture.modelType,
 +            deepseekOCRLimit: deepseekOCRLimit)
-
+ 
          let parallelSlots = self.parallel
          let corsOrigin = self.cors
-@@ -1835,6 +1848,20 @@
+@@ -1722,6 +1735,20 @@ struct MLXServer: AsyncParsableCommand {
      }
-
+ 
      func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
 +        if architecture.isDeepseekOCR {
 +            guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
@@ -78,8 +79,8 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if streamExperts { return false }
          if activeKVDiskMB != nil, architecture.supportsVision, !noVision {
              throw ValidationError("Select the text model with --no-vision for --active-kv-disk-mb.")
-@@ -1953,12 +1980,14 @@
-
+@@ -1840,12 +1867,14 @@ struct MLXServer: AsyncParsableCommand {
+ 
      func serverConfig(
          loadedAsVision: Bool, mtpDrafter: MTPDrafterContainer?, experts: Qwen4ExpertStreaming? = nil,
 -        target: ModelContainer? = nil, sparse: SpecPrefill? = nil, modelType: String? = nil
@@ -94,7 +95,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          default: defaults = (2048, 0.6, nil)
          }
          let indexed = await target?.perform { context in
-@@ -1970,7 +1999,7 @@
+@@ -1857,7 +1886,7 @@ struct MLXServer: AsyncParsableCommand {
          return ServerConfig(
              modelId: model,
              maxTokens: self.maxTokens ?? defaults.maxTokens,
@@ -103,7 +104,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              temp: self.temp ?? defaults.temperature,
              topP: self.topP,
              topK: self.topK,
-@@ -1982,6 +2011,7 @@
+@@ -1869,6 +1898,7 @@ struct MLXServer: AsyncParsableCommand {
              promptCacheEntries: self.promptCacheEntries,
              tokenEcho: !self.noTokenEcho,
              isVision: loadedAsVision,
@@ -111,7 +112,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              prefillSize: self.prefillSize,
              turboKV: self.turboKV,
              turboKVPrecision: self.turboKVBits ?? .three,
-@@ -2263,6 +2293,7 @@
+@@ -2150,6 +2180,7 @@ struct ServerConfig: Sendable {
      /// Echo each generated chunk to stdout (`--no-token-echo` turns it off).
      let tokenEcho: Bool
      let isVision: Bool
@@ -119,16 +120,16 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let prefillSize: Int
      let turboKV: Bool
      var turboKVPrecision: TurboKVPrecision = .three
-@@ -2282,7 +2313,7 @@
+@@ -2169,7 +2200,7 @@ struct ServerConfig: Sendable {
      // Qwen4 indexes every past key. Enforce the context limit before generation
      // without asking MLX to replace either attention cache with a rotating window.
      var rotatingCapacity: Int? {
 -        indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
 +        deepseekOCR || indexedAttention || sparse != nil || attentionFormat != nil || activeDisk != nil ? nil : ctxSize
      }
-
+ 
      var defaultReasoningEffort: ReasoningEffort? = nil
-@@ -3696,6 +3727,9 @@
+@@ -3566,6 +3597,9 @@ func handleChatCompletion(
          chatReq = generate ? decoded.applyingKVDefault(config) : decoded
          try chatReq.validateSampling(generation: generate)
          if generate { try chatReq.validateAttentionFormat(config) }
@@ -138,7 +139,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if generate, config.activeDisk != nil {
              if chatReq.kvBits != nil {
                  throw ChatConstraint.invalid(.kvBits, "Omit kv_bits for active disk KV storage.")
-@@ -3743,7 +3777,7 @@
+@@ -3613,7 +3647,7 @@ func handleChatCompletion(
      do {
          guided = try await GuidedChat.prepare(
              chatReq, reasoning: reasoning, container: container, maximum: requestedTokens,
@@ -147,13 +148,13 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              speculative: draftModelRef != nil || config.mtp || dflashModel != nil,
              turboKV: config.turboKV, recurrentState: config.stateFormat, attentionFormat: config.attentionFormat)
      } catch let error as DecodingError {
-@@ -3819,12 +3853,17 @@
+@@ -3689,12 +3723,17 @@ func handleChatCompletion(
      generateParams.toolCallPolicy = chatToolCallPolicy
-
+ 
      // ── Parse messages with multipart content support (for VLM images) ──
 -    let chatMessages = chatReq.messages.map { $0.toChatMessage() }
 +    let chatMessages: [Chat.Message]
-
+ 
      // `tool_choice` decides which of the request's tools the model gets to see.
      let offeredTools: [ChatCompletionRequest.ToolDef]?
      do {
@@ -166,7 +167,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      } catch let error as DecodingError {
          return invalidRequestResponse(error)
      }
-@@ -3866,6 +3905,9 @@
+@@ -3736,6 +3775,9 @@ func handleChatCompletion(
          lmInput = try await stats.preparing(slot) {
              try await container.prepare(input: userInput)
          }
@@ -176,7 +177,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      } catch let error as DecodingError {
          slot.release()
          return invalidRequestResponse(error)
-@@ -3909,7 +3951,7 @@
+@@ -3779,7 +3821,7 @@ func handleChatCompletion(
      }
      generateParams.maxTokens = tokenLimit
      if var guided {
@@ -185,7 +186,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let response = GuidedChatResponse(
              generation: guided, container: container, input: lmInput, prefill: generateParams.prefill,
              model: config.modelId, slot: slot, stats: stats, started: genStart,
-@@ -6097,6 +6139,10 @@
+@@ -5967,6 +6009,10 @@ func handleTextCompletion(
      coreMLPrefill: CoreMLPrefill? = nil,
      channel: (any Channel)? = nil
  ) async throws -> Response {
@@ -196,7 +197,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      let compReq: TextCompletionRequest
      let suppressed: Set<Int>
      let preparation: GenerationSlot?
-@@ -6999,7 +7045,7 @@
+@@ -6869,7 +6915,7 @@ private func generationLimit(
      {
          return .reject(rejection)
      }
@@ -205,10 +206,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              || config.sparse != nil || config.attentionFormat != nil || config.activeDisk != nil,
            let capacity = config.ctxSize else {
          return .allow(requested)
-@@ -7517,5 +7563,30 @@
-
+@@ -7387,6 +7433,31 @@ struct ChatCompletionRequest: Decodable {
+ 
      }
-
+ 
 +    func ocrMessage() throws -> Chat.Message {
 +        guard tools?.isEmpty != false, toolChoice == nil || toolChoice == .noTools else {
 +            throw ChatConstraint.invalid(.tools, "DeepSeek-OCR does not support tools.")
@@ -236,6 +237,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
 +
      /// The tools this request offers the model once `tool_choice` is applied: none of
      /// them for "none", only the named one for a function choice, all of them otherwise.
+     /// A choice that names a function `tools` does not declare is a client error, thrown
 diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
 --- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
 +++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift

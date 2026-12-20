@@ -79,10 +79,10 @@ index 468bd27..e40890e 100644
                  cycleDraftNs = nodeBudget > 0 ? Int(draftClock() - draftStart) : 0
                  draftNsTotal += cycleDraftNs
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 867fe2b..0984a6c 100644
+index ebfba1704f084412546a94e28e63f10953110502..499282c6036f6e206fdc71ed959db3393394d9cb 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -4601,7 +4601,8 @@ func handleChatCompletion(
+@@ -4490,7 +4490,8 @@ func handleChatCompletion(
                  targetModel: requestTarget, draftModel: dflashDraft, promptTokens: promptTokens,
                  maxNewTokens: tokenLimit, blockTokens: dflashBlockSize,
                  stopTokenIDs: stops, suppressTokenIDs: Array(suppressed),

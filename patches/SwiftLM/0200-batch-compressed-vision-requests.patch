@@ -1,36 +1,10 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 1112a15717ad251869b85114250a98e546e950c5..ae01f7e4cafbdd497a9eda192b99ad75f2a20008 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -1140,7 +1140,8 @@
-             }
-             let pairedDraft = promptCacheDiskMB > 0
-             let embedded = mtpAssistantModel == nil && stateFormat == .fp32
--            guard !vision, !audio, !mtp || embedded, !info, exportPrefill == nil, coreMLPrefillPath == nil,
-+            guard !vision || (!mtp && !dflash && draftModel == nil),
-+                  !audio, !mtp || embedded, !info, exportPrefill == nil, coreMLPrefillPath == nil,
-                   specPrefillDraft == nil, draftModel == nil || dflash || pairedDraft, !preemption || dflash else {
-                 throw ValidationError(
-                     "Use stored attention with text, serial Qwen MTP, Qwen4 DFlash2, or paired Qwen2 disk snapshots.")
-@@ -1156,14 +1157,14 @@
-             guard kvBits == 4 || kvBits == 8 else {
-                 throw ValidationError("Use --kv-bits 4 or 8.")
-             }
--            guard !turboKV, ctxSize == nil, !preemption, !streamExperts, !vision, !audio,
-+            guard !turboKV, ctxSize == nil, !preemption, !streamExperts, !audio,
-                   !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
-                   coreMLPrefillPath == nil, exportPrefill == nil, !info else {
-                 throw ValidationError("Use --kv-bits with ordinary unbounded MLX text generation and without TurboQuant.")
-             }
+@@ -1925,6 +1925,9 @@ struct MLXServer: AsyncParsableCommand {
          }
-         if turboKVBits != nil {
--            guard ctxSize == nil, !preemption, !streamExperts || mtp, !vision, !audio, !dflash, draftModel == nil else {
-+            guard ctxSize == nil, !preemption, !streamExperts || mtp, !audio, !dflash, draftModel == nil else {
-                 throw ValidationError("Use --turbo-kv-bits with ordinary text generation and no context cap.")
-             }
-         }
-@@ -2053,6 +2054,9 @@
-         }
-
+ 
          let batchVision = loadedAsVision ? await ContinuousBatcher.supports(container) : false
 +        if loadedAsVision, !batchVision, !dflash, attentionFormat != nil || kvBits != nil || turboKV {
 +            throw ValidationError("Compressed vision requires a decoder with independent rotary positions.")
@@ -38,7 +12,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          let disk: PromptCacheDisk?
          let cacheableDraft = dflashModel?.modelType == "dflash2" && dflashTargetModel is Qwen4MoEModel
          if let standardDraftDirectory, !preemption, !turboKV, !streamExperts,
-@@ -2369,11 +2373,11 @@
+@@ -2241,11 +2244,11 @@ struct MLXServer: AsyncParsableCommand {
          if activeKVDiskMB != nil, architecture.supportsVision, !noVision {
              throw ValidationError("Select the text model with --no-vision for --active-kv-disk-mb.")
          }
@@ -55,7 +29,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          }
          if mtp, gemmaAssistantTarget(architecture.modelType) {
              guard mtpAssistantModel != nil, !noVision else {
-@@ -2538,7 +2542,7 @@
+@@ -2410,7 +2413,7 @@ struct MLXServer: AsyncParsableCommand {
                coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
          else { return false }
          // The vision path already checked this container before opening its prompt cache.
@@ -64,7 +38,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
          if turboKV, ctxSize != nil || kvBits != nil || preemption { return false }
          if kvBits != nil || turboKV {
              let dense = await container.perform {
-@@ -4466,7 +4470,8 @@
+@@ -4319,7 +4322,8 @@ func validateAffineDefault(_ bits: Int, model: any LanguageModel, persist: Bool
      let parameters = GenerateParameters(kvBits: bits)
      if persist {
          let cache = try model.newCache(parameters: parameters)

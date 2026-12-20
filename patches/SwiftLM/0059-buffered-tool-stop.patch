@@ -1,19 +1,21 @@
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
+index 82c787d556770e548a11841030a7cf845b3b2701..7b16494742279dcc917c57a2f966d19167426cd5 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
-@@ -5885,7 +5885,9 @@ func handleChatStreaming(
+@@ -5752,8 +5752,10 @@ func handleChatStreaming(
                      let timings = await slot.finalTimings(prompt: promptTokenCount, generated: completionTokenCount)
                      if slot.activeAttention != nil, await slot.rejectFailedRead(cont) { return }
                      cont.yield(sseChunk(
 -                        modelId: modelId, reasoningContent: nil, content: nil, finishReason: "stop",
+-                        stopSequence: clientStops.contains(matched) ? matched : nil, timings: timings, id: streamId, created: streamCreated))
 +                        modelId: modelId, reasoningContent: nil, content: nil,
 +                        finishReason: hasToolCalls ? "tool_calls" : "stop",
--                        stopSequence: clientStops.contains(matched) ? matched : nil, timings: timings, id: streamId, created: streamCreated))
 +                        stopSequence: !hasToolCalls && clientStops.contains(matched) ? matched : nil,
 +                        timings: timings, id: streamId, created: streamCreated))
                      if includeUsage {
                          cont.yield(sseUsageChunk(modelId: modelId, promptTokens: promptTokenCount, completionTokens: completionTokenCount, details: slot.prefill.reuse, timings: timings, dflash: timings.dflash,
-@@ -6055,6 +6057,7 @@ func handleChatNonStreaming(
+                                                  reasoningTokens: reasoningTokens, id: streamId, created: streamCreated))
+@@ -5924,6 +5926,7 @@ func handleChatNonStreaming(
      var completionTokenCount = 0
      var reasoningTokens = 0
      var collectedToolCalls: [ToolCallResponse] = []
@@ -21,7 +23,7 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
      var tcIndex = 0
      var generationStopReason: GenerateStopReason = .stop
      var completionInfo: GenerateCompletionInfo?
-@@ -6103,6 +6106,9 @@ func handleChatNonStreaming(
+@@ -5972,6 +5975,9 @@ func handleChatNonStreaming(
              // See the matching comment in `handleChatStreaming`: ruled out by `tool_choice`.
              print("[SwiftLM] Dropped tool call: tool=\(tc.function.name) is not allowed by tool_choice")
          case .toolCall(let tc):
@@ -31,10 +33,10 @@ diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
              guard collectedToolCalls.count < maximumCalls else { continue }
              let argsJson = serializeToolCallArgs(tc.function.arguments)
              collectedToolCalls.append(ToolCallResponse(
-@@ -6151,6 +6157,8 @@ func handleChatNonStreaming(
+@@ -6020,6 +6026,8 @@ func handleChatNonStreaming(
          finishReason = "stop"
      }
-
+ 
 +    fullText = textBeforeTools + fullText
 +
      // ── Thinking: extract <think>…</think> into reasoning_content ──
