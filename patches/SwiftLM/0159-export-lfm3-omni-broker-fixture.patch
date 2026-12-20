@@ -1,8 +1,16 @@
 diff --git a/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
-index 0a04a1c..9293f34 100644
+index 0a04a1cd6d4cb311e82d2aebbc898ed53835b85e..0b62a3a7a699991575fb37cde60e61613c13862d 100644
 --- a/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
 +++ b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
-@@ -177,6 +177,109 @@ final class D1OmniLFM3RouteTests: XCTestCase {
+@@ -1,6 +1,7 @@
+ // Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
+
+ import Foundation
++import LMDServing
+ import HTTPTypes
+ import Hummingbird
+ import MLX
+@@ -177,6 +178,111 @@ final class D1OmniLFM3RouteTests: XCTestCase {
          return data
      }
 
@@ -63,7 +71,9 @@ index 0a04a1c..9293f34 100644
 +            let loader = TransformersTokenizerLoader(modelId: modelID)
 +            let tokenizer = try await loader.load(from: model)
 +            let container = try await DecisionModelFactory.shared.loadContainer(from: model, using: loader)
-+            let scorer = DecisionScorer(modelID: modelID, limit: 256, prefillSize: 32)
++            let scorer = ScoringBackend.d1(container, context: 256)
++            var options = ScoringOptions(modelID: modelID, limit: 256, prefillSize: 32)
++            options.imagesAllowed = true
 +            let wave = wave()
 +            let inline = "data:audio/wav;base64,\(wave.base64EncodedString())"
 +            let body = #"{"model":"\#(modelID)","state":"ticket","questions":{"sound":{"type":"noul","instructions":"Sound?"}},"audio":"\#(inline)""#
@@ -77,7 +87,7 @@ index 0a04a1c..9293f34 100644
 +            XCTAssertEqual(tokens.filter { $0 == 10 }.count, tokens.filter { $0 == 11 }.count)
 +            let count = tokens.count
 +            let expected = probability(inputs: count)
-+            let result = try await scorer.d1Answers(request, container: container, imagesAllowed: true)
++            let result = try await scorer.score(request, operation: .systemOne, options: options)
 +            let reply = try JSONDecoder().decode(Reply.self, from: result)
 +            XCTAssertEqual(try XCTUnwrap(reply.answers["sound"]?.noul), expected, accuracy: 1e-5)
 +            XCTAssertEqual(reply.usage, ["input_tokens": count, "output_tokens": 0])
@@ -112,7 +122,7 @@ index 0a04a1c..9293f34 100644
      func testLocalOmniCheckpointScoresInlineAudioThroughSystemOne() async throws {
          let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
          try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-@@ -203,10 +306,7 @@ final class D1OmniLFM3RouteTests: XCTestCase {
+@@ -203,10 +309,7 @@ final class D1OmniLFM3RouteTests: XCTestCase {
              XCTAssertEqual(plain.usage, ["input_tokens": count - 4, "output_tokens": 0])
              XCTAssertEqual(spoken.usage, ["input_tokens": count, "output_tokens": 0])
              XCTAssertEqual(plain.answers["sound"]?.noul, 0.5)

@@ -1,8 +1,8 @@
 diff --git a/Package.swift b/Package.swift
-index 2b744cc5fd892d4defa55d2f581b02d6b3c5d77d..165a303a3ac34eb4b4f400e1d1a42b8643f4451b 100644
+index 2b744cc5fd892d4defa55d2f581b02d6b3c5d77d..7e211c369dc9f8271c41ea6b63e057b2a0831847 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -25,8 +25,28 @@ let package = Package(
+@@ -25,8 +25,29 @@ let package = Package(
          .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
          // SwiftSoup for HTML parsing
          .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.7.0"),
@@ -23,6 +23,7 @@ index 2b744cc5fd892d4defa55d2f581b02d6b3c5d77d..165a303a3ac34eb4b4f400e1d1a42b86
 +                .product(name: "Hummingbird", package: "hummingbird"),
 +                .product(name: "MLX", package: "mlx-swift"),
 +                .product(name: "MLXNN", package: "mlx-swift"),
++                .product(name: "MLXDecisions", package: "mlx-swift-lm"),
 +                .product(name: "MLXLLM", package: "mlx-swift-lm"),
 +                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
 +                .product(name: "MLXVLM", package: "mlx-swift-lm"),
@@ -31,7 +32,7 @@ index 2b744cc5fd892d4defa55d2f581b02d6b3c5d77d..165a303a3ac34eb4b4f400e1d1a42b86
          // ── CLI HTTP server (macOS only) ──────────────────────────────
          .executableTarget(
              name: "SwiftLM",
-@@ -43,6 +63,9 @@ let package = Package(
+@@ -43,6 +64,9 @@ let package = Package(
                  .product(name: "Transformers", package: "swift-transformers"),
                  .product(name: "Hummingbird", package: "hummingbird"),
                  .product(name: "ArgumentParser", package: "swift-argument-parser"),
@@ -41,7 +42,7 @@ index 2b744cc5fd892d4defa55d2f581b02d6b3c5d77d..165a303a3ac34eb4b4f400e1d1a42b86
              ],
              path: "Sources/SwiftLM"
          ),
-@@ -121,6 +144,7 @@ let package = Package(
+@@ -121,6 +145,7 @@ let package = Package(
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXLLM", package: "mlx-swift-lm"),
                  .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -49,7 +50,7 @@ index 2b744cc5fd892d4defa55d2f581b02d6b3c5d77d..165a303a3ac34eb4b4f400e1d1a42b86
              ],
              path: "Sources/DFlash",
              exclude: ["DFlashKernelsOptimized.swift"]
-@@ -133,9 +157,10 @@ let package = Package(
+@@ -133,9 +158,10 @@ let package = Package(
          .testTarget(
              name: "SwiftLMTests",
              dependencies: [

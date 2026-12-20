@@ -168,6 +168,7 @@ let project = Project(
         .external(name: "Hummingbird"),
         .external(name: "MLX"),
         .external(name: "MLXNN"),
+        .external(name: "MLXDecisions"),
         .external(name: "MLXLLM"),
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
@@ -390,6 +391,7 @@ let project = Project(
       "SwiftLMBackendTests",
       dependencies: [
         .target(name: "AppLogger"),
+        .target(name: "LMDServing"),
         .target(name: "SwiftLMBackend"),
         .target(name: "SwiftLMCore"),
         .external(name: "MLXLLM"),

@@ -82,6 +82,7 @@ let package = Package(
         .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
+        .product(name: "MLXDecisions", package: "mlx-swift-lm"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
@@ -322,6 +323,7 @@ let package = Package(
       name: "SwiftLMBackendTests",
       dependencies: [
         "AppLogger",
+        "LMDServing",
         "SwiftLMBackend",
         "SwiftLMCore",
         .product(name: "MLXLLM", package: "mlx-swift-lm"),

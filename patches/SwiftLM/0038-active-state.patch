@@ -447,58 +447,6 @@ diff --git a/Sources/SwiftLM/GuidedChat.swift b/Sources/SwiftLM/GuidedChat.swift
                      whitespaceBias: vocabulary.whitespaceBias, whitespaceTokenIDs: vocabulary.whitespaceIDs,
                      logitSampler: parameters.sampler(), prefill: prefill, firstEmission: firstEmission
                  ) { delta in
-diff --git a/Sources/SwiftLM/ScoringRoutes.swift b/Sources/SwiftLM/ScoringRoutes.swift
---- a/Sources/SwiftLM/ScoringRoutes.swift
-+++ b/Sources/SwiftLM/ScoringRoutes.swift
-@@ -108,7 +108,8 @@
-                     throw ScoringError("model", "Use a language model for decisions.")
-                 }
-                 let scorer = DecisionScorer(
--                    modelID: config.modelId, limit: limit, prefillSize: config.prefillSize)
-+                    modelID: config.modelId, limit: limit, prefillSize: config.prefillSize,
-+                    stateFormat: config.stateFormat)
-                 body = try await scorer.run(data, systemOne: systemOne, container: container)
-             }
-             try config.experts?.throwIfFailed()
-diff --git a/Sources/SwiftLM/DecisionScorer.swift b/Sources/SwiftLM/DecisionScorer.swift
---- a/Sources/SwiftLM/DecisionScorer.swift
-+++ b/Sources/SwiftLM/DecisionScorer.swift
-@@ -17,6 +17,14 @@
-     let modelID: String
-     let limit: Int?
-     let prefillSize: Int
-+    var stateFormat: RecurrentStatePrecision = .fp32
-+
-+    func scoringCache(_ model: any LanguageModel) throws -> [KVCache] {
-+        guard stateFormat == .bf16 else { return try model.newCache(parameters: nil) }
-+        var parameters = GenerateParameters()
-+        parameters.recurrentState = stateFormat
-+        return try model.newCache(parameters: parameters)
-+    }
-
-     struct Prompt {
-         let tokens: [Int]
-@@ -179,7 +187,7 @@
-
-     func score(_ prompt: Prompt, model: any LanguageModel) throws -> [Double] {
-         try Task.checkCancellation()
--        let cache = try model.newCache(parameters: nil)
-+        let cache = try scoringCache(model)
-         let logits = try promptLogits(tokens: prompt.tokens, model: model, cache: cache)
-         guard logits.ndim == 3, prompt.answers.allSatisfy({ $0 >= 0 && $0 < logits.dim(-1) }) else {
-             throw ScoringError("model", "This model cannot score the requested token IDs.")
-diff --git a/Sources/SwiftLM/ChatDecisions.swift b/Sources/SwiftLM/ChatDecisions.swift
---- a/Sources/SwiftLM/ChatDecisions.swift
-+++ b/Sources/SwiftLM/ChatDecisions.swift
-@@ -122,7 +122,7 @@
-     private func chatProbabilities(
-         tokens: [Int], spellings: ArraySlice<[Int]>, requireAnswer: Bool, model: any LanguageModel
-     ) throws -> [Double] {
--        let logits = try promptLogits(tokens: tokens, model: model, cache: model.newCache(parameters: nil))
-+        let logits = try promptLogits(tokens: tokens, model: model, cache: scoringCache(model))
-         let ids = spellings.flatMap { $0 }
-         let values = try Self.letterLogProbabilities(logits, ids: ids)
-         var offset = 0
 diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
 --- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
 +++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift

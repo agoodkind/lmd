@@ -669,39 +669,6 @@ diff --git a/Sources/SwiftLM/GuidedChat.swift b/Sources/SwiftLM/GuidedChat.swift
                      whitespaceBias: vocabulary.whitespaceBias, whitespaceTokenIDs: vocabulary.whitespaceIDs,
                      logitSampler: parameters.sampler(), prefill: prefill, firstEmission: firstEmission
                  ) { delta in
-diff --git a/Sources/SwiftLM/DecisionScorer.swift b/Sources/SwiftLM/DecisionScorer.swift
---- a/Sources/SwiftLM/DecisionScorer.swift
-+++ b/Sources/SwiftLM/DecisionScorer.swift
-@@ -18,10 +18,12 @@
-     let limit: Int?
-     let prefillSize: Int
-     var stateFormat: RecurrentStatePrecision = .fp32
--
--    func scoringCache(_ model: any LanguageModel) throws -> [KVCache] {
--        guard stateFormat == .bf16 else { return try model.newCache(parameters: nil) }
--        var parameters = GenerateParameters()
--        parameters.recurrentState = stateFormat
-+    var attentionFormat: AttentionCacheFormat? = nil
-+
-+    func scoringCache(_ model: any LanguageModel) throws -> [KVCache] {
-+        guard stateFormat == .bf16 || attentionFormat != nil else { return try model.newCache(parameters: nil) }
-+        var parameters = GenerateParameters()
-+        parameters.recurrentState = stateFormat
-+        parameters.attentionFormat = attentionFormat
-         return try model.newCache(parameters: parameters)
-     }
-diff --git a/Sources/SwiftLM/ScoringRoutes.swift b/Sources/SwiftLM/ScoringRoutes.swift
---- a/Sources/SwiftLM/ScoringRoutes.swift
-+++ b/Sources/SwiftLM/ScoringRoutes.swift
-@@ -109,7 +109,7 @@
-                 }
-                 let scorer = DecisionScorer(
-                     modelID: config.modelId, limit: limit, prefillSize: config.prefillSize,
--                    stateFormat: config.stateFormat)
-+                    stateFormat: config.stateFormat, attentionFormat: config.attentionFormat)
-                 body = try await scorer.run(data, systemOne: systemOne, container: container)
-             }
-             try config.experts?.throwIfFailed()
 diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
 --- a/tests/SwiftLMTests/PromptCacheDiskTests.swift
 +++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
