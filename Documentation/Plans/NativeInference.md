@@ -2,6 +2,31 @@
 
 LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc1](https://github.com/jundot/omlx/releases/tag/v0.8.6rc1) and [Splash 1.8.0](https://github.com/incoai/splash/releases/tag/1.8.0). LMD exposes controls through its CLI, TUI, HTTP API and XPC. The scope excludes dashboards and websites.
 
+## Work tracker
+
+The current work reduces the changes LMD maintains in its dependencies. [Draft pull request #165](https://github.com/agoodkind/lmd/pull/165) combines the original eight pull requests and removes unused code and tests without a runner. The local branch `agoodkind/lmd-swiftlm-trial` adds the model, serving, scoring and prompt storage changes below.
+
+| Phase | Status | Evidence and remaining work |
+| --- | --- | --- |
+| 0. Reconcile branches | Complete | The integration branch combines the native inference work. |
+| 1. Implement and test with small models | Complete locally | All nine [inference suites](InferenceQA.md) passed in Debug and Release at `6ec224a`. The latest Debug run passed all nine at `cf23853a`. The new code still needs a Release run. |
+| 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
+| 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
+| 4. Verify and prepare for review | Pending | Run the complete regression and performance checks on the final code. Publish the results and split the work into independently verifiable pull requests. |
+
+### Dependency changes
+
+| Area | Current state |
+| --- | --- |
+| Model support | LMD implements Flint and registers it when SwiftLM starts. Other models still depend on code inside the model library. |
+| Serving | LMD validates generation settings, prepares compressed prompts, and implements Core ML prefill, draft adapters, prompt lookup, tokenization and stream monitoring. |
+| Scoring | LMD computes rankings and decision scores. SwiftLM handles HTTP requests and concurrency. |
+| Prompt storage | LMD reads, validates, writes and evicts snapshots. SwiftLM chooses when to save or restore live model state. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
+| Audio | Pending. Use the full upstream package. Remove the patches that exclude unused models and keep local file checks in LMD. |
+| Patch review | In progress. Limit dependency patches to fixes and small changes that LMD cannot implement directly. Rebuild the patch series by feature and verify that later patches do not rewrite earlier additions. |
+
+The local branch `agoodkind/lmd-phase2-trained-verification` contains the trained-model checks. Integrate them after reorganizing the patches. The measurements below cover individual revisions and do not establish performance for the current branch.
+
 ## Archive migration
 
 The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean export of `df19e75` verified all 194 patches against the cached archives and reproduced the source and test trees in 11.27 seconds. Make skipped preparation in 0.02 seconds on the next run. The cleanup step could not remove a hidden Finder file in a temporary directory. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.

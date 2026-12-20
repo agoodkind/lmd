@@ -4,6 +4,8 @@ This inventory covers the entire repository and the intended capabilities of the
 
 **WIP** marks every feature that has not merged into [main](https://github.com/agoodkind/lmd/tree/main), including locally implemented features and planned work.
 
+The [native inference work tracker](Documentation/Plans/NativeInference.md#work-tracker) lists the five phases, local test results and remaining work.
+
 ## 1. Server architecture
 
 | Feature | Status |
@@ -778,8 +780,6 @@ I compared the merged repository, local inference implementation, pinned depende
 - [Merged LMD repository](https://github.com/agoodkind/lmd)
 - [Merged broker implementation](Sources/lmd-serve/SwiftLMD.swift)
 - [Merged dependency manifest](patches/manifest.json)
-- Native inference coverage tracker
-- Native inference objective
 
 **WIP indicates merge status.**
 Some WIP capabilities already pass local inference tests, while others still require implementation.
