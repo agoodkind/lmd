@@ -1,3 +1,7 @@
+# The expert loader reads model dimensions before LMD creates the model.
+# The library must also recognize [DeepSeek V4.1](https://github.com/SharpAI/SwiftLM/issues/254)
+# before it can select the parser for that model's tool calls.
+
 diff --git a/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift b/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..17d883d1f3d5819de189dde120de7a5b6de14e8f

@@ -1,3 +1,7 @@
+# LMD extensions use request and draft state that SwiftLM exposes only within
+# its own targets. SwiftPM must compile the extensions in those targets and
+# use the [same MLX version](https://github.com/SharpAI/SwiftLM/issues/204) as the model host.
+
 diff --git a/Package.swift b/Package.swift
 index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710ab81cbdc9 100644
 --- a/Package.swift

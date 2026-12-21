@@ -1,3 +1,7 @@
+# The public registry lets LMD choose a model. It cannot [customize every loading step](https://github.com/ml-explore/mlx-swift-lm/issues/547).
+# The loader must select the weight files and apply each layer's
+# [quantization settings](https://github.com/SharpAI/SwiftLM/issues/153) before it creates the model context.
+
 diff --git a/Libraries/IntegrationTestHelpers/IntegrationTestHelpers.swift b/Libraries/IntegrationTestHelpers/IntegrationTestHelpers.swift
 index b19dea4c79bdd48230d5e876c3bdd6a7062a046a..83d1679499cda0fb55c50fe130a70a96f11ab04b 100644
 --- a/Libraries/IntegrationTestHelpers/IntegrationTestHelpers.swift
@@ -30,144 +34,27 @@ index b19dea4c79bdd48230d5e876c3bdd6a7062a046a..83d1679499cda0fb55c50fe130a70a96
                  case .reasoning, .steering:
                      break
 diff --git a/Libraries/MLXDecisions/DecisionModelFactory.swift b/Libraries/MLXDecisions/DecisionModelFactory.swift
-index f6df40db9d9ed973f122c2f54f8e6268441f653b..f7d8971d4cd9f0f513d43c2e533a87a5511957f1 100644
+index f6df40db9d9ed973f122c2f54f8e6268441f653b..8d26fa71b3fb3de52a4d7e1734b5eeaddf1cd26f 100644
 --- a/Libraries/MLXDecisions/DecisionModelFactory.swift
 +++ b/Libraries/MLXDecisions/DecisionModelFactory.swift
-@@ -15,6 +15,24 @@ public final class DecisionModelFactory: Sendable {
-     /// Create a factory.
-     public init() {}
-
-+    /// Check the identity and inference settings before choosing a model loader.
-+    /// A D1 checkpoint cannot serve as an ordinary chat model.
-+    public static func supportsD1(configuration: Data) throws -> Bool {
-+        struct Probe: Decodable {
-+            let descriptor: DecisionDescriptor
-+
-+            init(from decoder: Decoder) throws {
-+                descriptor = try DecisionDescriptor(from: decoder, allowUnrelated: true)
-+            }
-+        }
-+        let descriptor = try JSONDecoder.json5().decode(Probe.self, from: configuration).descriptor
-+        guard descriptor.isDecision else { return false }
-+        guard let architecture = descriptor.architecture, architecture != .lfm3Omni else {
-+            throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
-+        }
-+        return true
-+    }
-+
-     /// Download and load a decision model by its model identifier.
-     ///
-     /// - Parameters:
-@@ -110,6 +128,36 @@ public final class DecisionModelFactory: Sendable {
-             return try await loadDecisionModel(
-                 resolved: resolved, modelID: modelID, using: tokenizerLoader
-             ) { try D1Omni(configurationData: $0) }
-+        case .lfm3Omni:
-+            guard let settings = descriptor.settings else {
-+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
-+            }
-+            let directory = resolved.modelDirectory
-+            let processor = try Data(contentsOf: directory.appending(component: "processor_config.json"))
-+            let calibration = try D1Calibration.load(directory: directory)
-+            let labels = try D1SetPrompt.specialTokens(in: directory) + ["<|audio|>"]
-+            return try await loadDecisionModel(
-+                resolved: resolved, modelID: modelID, using: tokenizerLoader
-+            ) {
-+                try LFM3OmniDecision(
-+                    configuration: $0, processor: processor, settings: settings,
-+                    calibration: calibration, specialTokens: labels)
-+            }
-+        case .lfm3:
-+            guard let settings = descriptor.settings else {
-+                throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
-+            }
-+            let directory = resolved.modelDirectory
-+            let calibration = try D1Calibration.load(directory: directory)
-+            let labels = try D1SetPrompt.specialTokens(in: directory)
-+            var configuration = resolved
-+            configuration.messageGenerator = nil
-+            let context = try await VLMModelFactory.shared._load(
-+                configuration: configuration, tokenizerLoader: tokenizerLoader)
-+            let model = try LFM3Decision(
-+                context: context, settings: settings, calibration: calibration, specialTokens: labels)
-+            return DecisionModelContainer(model: model, tokenizer: context.tokenizer)
-+                .decisionContainer(modelID: modelID)
-         case nil:
-             throw DecisionError.unsupportedModel(descriptor.unsupportedMessage)
-         }
-@@ -195,12 +243,22 @@ enum DecisionArchitecture: Sendable, Equatable {
-     case d1
-     /// LiquidAI d1-omni: a bidirectional trunk with a decision head.
-     case d1Omni
-+    case lfm3
-+    case lfm3Omni
- }
-
- /// The `config.json` fields that select a decision architecture.
- struct DecisionDescriptor: Decodable, Sendable {
-     var modelType: String
-     var autoModel: String?
-+    let architectures: [String]
-+    let settings: D1SetSettings?
-+
-+    var isDecision: Bool {
-+        settings != nil || autoModel?.hasSuffix("D1Model") == true
-+            || autoModel?.hasSuffix("D1OmniModel") == true || modelType == "d1_omni"
-+            || architectures.contains("D1Model") || architectures.contains("D1OmniModel")
-+    }
-
-     /// The architecture to load, as mlx-vlm's `get_model_and_args` routes it.
-     var architecture: DecisionArchitecture? {
-@@ -209,6 +267,10 @@ struct DecisionDescriptor: Decodable, Sendable {
-             autoModel?.hasSuffix("D1Model") == true ? .d1 : nil
-         case "d1_omni":
-             .d1Omni
-+        case "lfm3_vl":
-+            settings == nil ? nil : .lfm3
-+        case "lfm3_omni":
-+            settings == nil ? nil : .lfm3Omni
-         default:
-             nil
-         }
-@@ -222,6 +284,7 @@ struct DecisionDescriptor: Decodable, Sendable {
-     private enum CodingKeys: String, CodingKey {
-         case modelType = "model_type"
-         case autoMap = "auto_map"
-+        case architectures
+@@ -94,7 +94,7 @@ public final class DecisionModelFactory: Sendable {
+         try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
      }
 
-     private enum AutoMapKeys: String, CodingKey {
-@@ -229,10 +292,27 @@ struct DecisionDescriptor: Decodable, Sendable {
-     }
+-    private func loadContainer(
++    public func loadContainer(
+         resolved: ResolvedModelConfiguration,
+         modelID: String,
+         using tokenizerLoader: any TokenizerLoader
+@@ -134,7 +134,7 @@ public final class DecisionModelFactory: Sendable {
 
-     init(from decoder: Decoder) throws {
-+        try self.init(from: decoder, allowUnrelated: false)
-+    }
-+
-+    init(from decoder: Decoder, allowUnrelated: Bool) throws {
-         let container = try decoder.container(keyedBy: CodingKeys.self)
--        modelType = try container.decode(String.self, forKey: .modelType)
--        // auto_map entries can be lists; only a string AutoModel names a class.
-+        if allowUnrelated {
-+            modelType = try container.decodeIfPresent(String.self, forKey: .modelType) ?? ""
-+        } else {
-+            modelType = try container.decode(String.self, forKey: .modelType)
-+        }
-+        // Read AutoModel only when the value is a string.
-         let autoMap = try? container.nestedContainer(keyedBy: AutoMapKeys.self, forKey: .autoMap)
--        autoModel = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
-+        let modelClass = try? autoMap?.decodeIfPresent(String.self, forKey: .autoModel)
-+        autoModel = modelClass
-+        architectures = try container.decodeIfPresent([String].self, forKey: .architectures) ?? []
-+        if ["lfm3_vl", "lfm3_omni"].contains(modelType),
-+            architectures.contains("D1Model") || modelClass?.hasSuffix("D1Model") == true
-+        {
-+            settings = try D1SetSettings(from: decoder)
-+        } else {
-+            settings = nil
-+        }
-     }
- }
+     /// Load a decision model that has no generative counterpart: build it from `config.json`
+     /// with `create`, load its weights and tokenizer, and wrap it.
+-    func loadDecisionModel(
++    public func loadDecisionModel(
+         resolved: ResolvedModelConfiguration,
+         modelID: String,
+         using tokenizerLoader: any TokenizerLoader,
 diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
 index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797988f036d 100644
 --- a/Libraries/MLXLLM/LLMModelFactory.swift
@@ -330,20 +217,6 @@ index 9c73c4efc3aecd92934b1a3698c6bfc9b060b49f..6d5e251e9a0a4c023b9fd10494188f08
      }
  }
 
-diff --git a/Libraries/MLXLMCommon/KVCacheTypeRegistry.swift b/Libraries/MLXLMCommon/KVCacheTypeRegistry.swift
-index 86ad3f6cf10058e7374f4fd0a42ae24b83bd323a..1fb539ed119cdf266f84eab042a5ccc7331be2dd 100644
---- a/Libraries/MLXLMCommon/KVCacheTypeRegistry.swift
-+++ b/Libraries/MLXLMCommon/KVCacheTypeRegistry.swift
-@@ -33,6 +33,9 @@ final class KVCacheTypeRegistry: @unchecked Sendable {
-         try! register(KVCacheSimple.self, aliases: ["KVCacheSimple"])
-         try! register(RotatingKVCache.self)
-         try! register(QuantizedKVCache.self)
-+        try! register(StoredAttentionCache.self)
-+        try! register(SignedInt8AttentionCache.self)
-+        try! register(Qwen4NVFP4Cache.self)
-         try! register(VarianceNormalizedKVCache.self)
-         try! register(ChunkedKVCache.self)
-         try! register(DirectAttentionKVCache.self)
 diff --git a/Libraries/MLXLMCommon/Load.swift b/Libraries/MLXLMCommon/Load.swift
 index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..944b87c8b508e7b7602660845b82aeb7710d4c99 100644
 --- a/Libraries/MLXLMCommon/Load.swift
@@ -1126,7 +999,7 @@ index 0000000000000000000000000000000000000000..c99f8c06926f29e05e31e9d9fa11cebd
 +    }
 +}
 diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
-index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610eeab1c31 100644
+index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e7e105fcf 100644
 --- a/Libraries/MLXVLM/VLMModelFactory.swift
 +++ b/Libraries/MLXVLM/VLMModelFactory.swift
 @@ -86,12 +86,13 @@ private func create<C: Decodable, P>(
@@ -1144,16 +1017,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
          "qwen3_5": create(Qwen35Configuration.self, Qwen35.init),
          "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
          "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
-@@ -111,17 +112,30 @@ public enum VLMTypeRegistry {
-         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
-         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
-         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
-+        "glm4v": create(Glm4VConfiguration.self, Glm4V.init),
-+        "glm4v_moe": { data in
-+            try Glm4VMoE(JSONDecoder.json5().decode(Glm4VMoEConfiguration.self, from: data))
-+        },
-         "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
-         "inkling2": create(Inkling2Configuration.self, Inkling2.init),
+@@ -116,12 +117,21 @@ public enum VLMTypeRegistry {
          "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
          "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
      ])
@@ -1175,16 +1039,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
          "PaliGemmaProcessor": create(
              PaliGemmaProcessorConfiguration.self, PaliGemmaProcessor.init),
          "Qwen2VLProcessor": create(
-@@ -161,6 +175,8 @@ public enum VLMProcessorTypeRegistry {
-             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
-         "Glm46VProcessor": create(
-             GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
-+        "Glm4vProcessor": create(
-+            GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
-         "MuseGlimmerProcessor": create(
-             MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
-         "Inkling2Processor": create(
-@@ -430,7 +446,18 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -430,7 +440,18 @@ public final class VLMModelFactory: GenericModelFactory {
          configuration: ResolvedModelConfiguration,
          tokenizerLoader: any TokenizerLoader
      ) async throws -> sending ModelContext {
@@ -1203,7 +1058,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
 
          // Load config.json once and decode for both base config and model-specific config
          let configurationURL = modelDirectory.appending(component: "config.json")
-@@ -449,10 +476,27 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -449,10 +470,27 @@ public final class VLMModelFactory: GenericModelFactory {
                  configurationURL.lastPathComponent, configuration.name, error)
          }
 
@@ -1232,7 +1087,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -476,6 +520,101 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -476,6 +514,93 @@ public final class VLMModelFactory: GenericModelFactory {
          // token IDs so the token iterators mask them during sampling.
          mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
 
@@ -1284,16 +1139,6 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
 +        try Self.configureProcessor(
 +            &baseProcessor, type: processorConfiguration.processorType, model: model,
 +            directory: modelDirectory, tokenizerDirectory: configuration.tokenizerDirectory)
-+        if let glm4v = (model as? Glm4V)?.glm4v ?? (model as? Glm4VMoE)?.configuration.media {
-+            guard var processor = baseProcessor as? GlmOcrProcessor else {
-+                throw ModelFactoryError.invalidConfiguration("Select a GLM-4V image processor.")
-+            }
-+            try glm4v.validate(processor: processor.config)
-+            processor.glm4v = glm4v
-+            baseProcessor = processor
-+        } else if processorConfiguration.processorType == "Glm4vProcessor" {
-+            throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")
-+        }
 +        if processorConfiguration.processorType == "DeepseekOCR2Processor", !(model is any RecognitionModel) {
 +            throw ModelFactoryError.invalidConfiguration("DeepseekOCR2Processor requires DeepSeek-OCR-2.")
 +        }
@@ -1316,6 +1161,8 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
 +        if let configurable = model as? any VLMProcessorConfiguring {
 +            processor = try configurable.configuredProcessor(
 +                processor, in: directory, tokenizerDirectory: tokenizerDirectory)
++        } else if type == "Glm4vProcessor" {
++            throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")
 +        } else if type == "MiniMaxM3VLProcessor" {
 +            throw ModelFactoryError.invalidConfiguration(
 +                "MiniMaxM3VLProcessor requires MiniMax M3.")
@@ -1334,7 +1181,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
          var mutableConfiguration = configuration
          mutableConfiguration.eosTokenIds = eosTokenIds
          mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
-@@ -502,56 +641,25 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -502,56 +627,25 @@ public final class VLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -1404,7 +1251,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
 
          // Build a ModelConfiguration for the ModelContext
          let tokenizerSource: TokenizerSource? =
-@@ -573,7 +681,7 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -573,7 +667,7 @@ public final class VLMModelFactory: GenericModelFactory {
 
          return .init(
              configuration: modelConfig, model: model, processor: processor,
@@ -1413,7 +1260,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..2bbd1d3738e0d03a8d7f6a4ec2c52610
      }
 
  }
-@@ -588,8 +696,22 @@ struct ProcessorConfigError: Error {
+@@ -588,8 +682,22 @@ struct ProcessorConfigError: Error {
  func resolveProcessorConfiguration(
      from modelDirectory: URL,
      context: VLMProcessorLoadingContext,

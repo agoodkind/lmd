@@ -1,3 +1,8 @@
+# Gemma matches video frames to prompt tokens by time and image size.
+# Its private encoder must preserve that information during
+# [frame sampling](https://github.com/ml-explore/mlx-swift-lm/issues/429)
+# and ignore the rows it adds for padding.
+
 diff --git a/Libraries/MLXVLM/Models/Gemma4.swift b/Libraries/MLXVLM/Models/Gemma4.swift
 index 1f9d939505cb37239f5499b1bedbee44d5080d86..6a340039d10b2db04f9b0f01645dfe72fa3a7458 100644
 --- a/Libraries/MLXVLM/Models/Gemma4.swift

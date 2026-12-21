@@ -1,3 +1,8 @@
+# After a [prompt cache hit](https://github.com/ml-explore/mlx-swift-lm/issues/950),
+# the draft model must resume at the same token as the target model.
+# The library controls [when Qwen updates its recurrent state](https://github.com/ml-explore/mlx-swift-lm/issues/753)
+# and [how it cancels updates for rejected tokens](https://github.com/ml-explore/mlx-swift-lm/issues/645).
+
 diff --git a/Libraries/MLXLLM/Models/Qwen35MTP.swift b/Libraries/MLXLLM/Models/Qwen35MTP.swift
 index b676689b237057f77fb3be2caa5239be65cde019..8b38856fa43e79f8e140dfa396eb6e17798645da 100644
 --- a/Libraries/MLXLLM/Models/Qwen35MTP.swift
@@ -70,7 +75,7 @@ index 6219ed556beb55795c353c60b3429670c56d833b..f6be4d172e66ac8565e6a55a0daf55d4
          state: consuming MTPDrafterState,
          targetBoundaryHidden: MLXArray,
 diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
-index edb4c70f0f45cfeaad781f320647a888c45e15d9..f04ec0d4054102d443682eb8f5ad9f1ce0690200 100644
+index edb4c70f0f45cfeaad781f320647a888c45e15d9..039eb4f614317cbad00296d0f1d9762e2e533c4a 100644
 --- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
 +++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
 @@ -3,6 +3,29 @@
@@ -171,7 +176,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..f04ec0d4054102d443682eb8f5ad9f1c
 +                mainCache.allSatisfy({ layer in
 +                    guard layer.offset == promptContinuation.targetProcessedTokenCount else { return false }
 +                    if let format = kvCachePlan.attentionFormat {
-+                        return (layer as? StoredAttentionCache)?.format == format
++                        return (layer as? any StoredAttentionLayer)?.format == format
 +                    }
 +                    return type(of: layer) == KVCacheSimple.self
 +                        && (layer as? KVCacheSimple)?.turboQuantEnabled == false

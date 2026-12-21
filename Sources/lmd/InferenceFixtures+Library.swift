@@ -34,11 +34,7 @@ extension InferenceFixtures.ExportPlan {
   func library() throws {
     var exports: [Export] = []
     if suites.contains("media") {
-      exports += [
-        Export("D1_OMNI", "omni", "D1OmniTests/exportBrokerFixture()"),
-        Export(
-          "GLM45V", "glm45", "Glm4VMoECheckpointTests/testUnfusedImageAndTextCheckpointRoundTrip"),
-      ]
+      exports.append(Export("D1_OMNI", "omni", "D1OmniTests/exportBrokerFixture()"))
     }
     if suites.contains("embeddings") {
       exports += [

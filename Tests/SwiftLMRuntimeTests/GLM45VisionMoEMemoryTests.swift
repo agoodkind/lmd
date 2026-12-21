@@ -7,7 +7,7 @@
 //
 
 import Foundation
-import MLXVLM
+import LMDModels
 import Nimble
 import XCTest
 

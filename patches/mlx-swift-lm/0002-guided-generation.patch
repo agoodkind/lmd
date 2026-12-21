@@ -1,3 +1,8 @@
+# LMD needs the generation loop to restrict output to the
+# [requested tool](https://github.com/SharpAI/SwiftLM/issues/269) while it selects tokens.
+# Only that loop can count reasoning tokens and finish a
+# [streaming JSON reply](https://github.com/SharpAI/SwiftLM/issues/233) when decoding stops.
+
 diff --git a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
 index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd610222c6eb4fb 100644
 --- a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift

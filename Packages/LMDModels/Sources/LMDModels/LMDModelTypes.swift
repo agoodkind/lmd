@@ -21,6 +21,7 @@ public enum LMDModelTypes {
   private static func registerVisionModels() async {
     await registerDeepseekOCR()
     await registerDotsOcr()
+    await registerGlm4V()
     await registerQwen4Vision()
     await InklingModelAdmission.registerModelTypes()
     await VLMModelFactory.registerDeepSeekV41Vision()

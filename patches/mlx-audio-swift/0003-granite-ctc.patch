@@ -1,3 +1,7 @@
+# LMD checks the weights and vocabulary for [Granite Speech 5 CTC](https://github.com/Neywa-Labs/mlx-audio-swift/issues/260)
+# before loading the model. The model host uses the frame count for the
+# padded audio to reserve memory before inference.
+
 diff --git a/Package.swift b/Package.swift
 index 64936140d18b752004e1382465e3b509d10f1a60..fa298c28ac77018e001c055d27451c7240bb52a2 100644
 --- a/Package.swift

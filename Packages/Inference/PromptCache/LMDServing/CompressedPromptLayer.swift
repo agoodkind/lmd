@@ -39,11 +39,6 @@ public enum CompressedPromptLayer: PromptLayerFormat {
   private static let widthAxis = 3
 
   private enum Turbo {
-    static let valueIndex = 2
-    static let tokenTensors = 4
-    static let totalTensors = 5
-    static let metadataCount = 6
-    static let widthIndex = 5
     static let formatIndex = 4
   }
 
@@ -92,7 +87,7 @@ public enum CompressedPromptLayer: PromptLayerFormat {
   // TurboQuant stores its calibration vector after the four token tensors.
   var tokenTensorCount: Int {
     switch self {
-    case .turbo: return Turbo.tokenTensors
+    case .turbo: return PromptSnapshot.turboTokenTensors
     case .affine: return Affine.tokenTensors
     case .stored(let layer): return layer.arrayCount
     }
@@ -114,21 +109,8 @@ public enum CompressedPromptLayer: PromptLayerFormat {
     }
     let shape = [1, first.dim(1), length]
     switch self {
-    case let .turbo(layer, precision):
-      guard metadata.count == Turbo.metadataCount, metadata[0] == String(length),
-        metadata[1...Turbo.formatIndex] == layer.metaState[1...Turbo.formatIndex],
-        let width = Int32(metadata[Turbo.widthIndex]), width > 0,
-        state.count == Turbo.tokenTensors || state.count == Turbo.totalTensors
-      else { return false }
-      for (index, bits) in [(0, precision.keyBits), (Turbo.valueIndex, precision.valueBits)] {
-        let packed = shape + [(Int(width) * bits + UInt32.bitWidth - 1) / UInt32.bitWidth]
-        guard state[index].shape == packed, state[index].dtype == .uint32,
-          state[index + 1].shape == shape, state[index + 1].dtype == .float32
-        else { return false }
-      }
-      return state.count == Turbo.tokenTensors
-        || (state[Turbo.tokenTensors].shape == [Int(width)]
-          && state[Turbo.tokenTensors].dtype == .float32)
+    case .turbo(let layer, _):
+      return PromptSnapshot.acceptsTurbo(state, metadata: metadata, layer: layer, length: length)
     case .stored(let layer):
       return layer.acceptsPrompt(state, metadata: metadata, length: length)
     case .affine(let layer):

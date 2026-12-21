@@ -1,3 +1,7 @@
+# LMD supplies local voices and [pronunciation data](https://github.com/Neywa-Labs/mlx-audio-swift/issues/242)
+# to Kokoro and Kitten. The synthesizer must check the weights and
+# [limit the number of frames](https://github.com/Neywa-Labs/mlx-audio-swift/issues/135) before it allocates memory for speech.
+
 diff --git a/Package.swift b/Package.swift
 index 11c7c5a5a9e04f6fdbcf6eea8cfabdbcbcd48a70..64936140d18b752004e1382465e3b509d10f1a60 100644
 --- a/Package.swift

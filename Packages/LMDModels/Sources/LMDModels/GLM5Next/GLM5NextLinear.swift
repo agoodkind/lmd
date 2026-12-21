@@ -87,15 +87,16 @@ final class GLM5NextLinear: Module {
     cache.offset += count
     let rows = silu(conv1d(convolution)).split(parts: Self.projections, axis: -1)
     let valueIndex = 2
-    let (result, state) = keywiseGatedDelta(
-      q: rows[0].reshaped(shape),
-      k: rows[1].reshaped(shape),
-      v: rows[valueIndex].reshaped(shape),
+    let delta = KeywiseGatedDelta(
       forget: forgetB(forgetA(x)).reshaped(shape),
       beta: beta(x),
       aLog: aLog,
       dtBias: dtBias,
-      lowerBound: config.lowerBound,
+      lowerBound: config.lowerBound)
+    let (result, state) = delta(
+      query: rows[0].reshaped(shape),
+      key: rows[1].reshaped(shape),
+      value: rows[valueIndex].reshaped(shape),
       state: cache.matrix)
     cache.matrix = state
     let gate = sigmoid(gateB(gateA(x)).reshaped(shape).asType(.float32))

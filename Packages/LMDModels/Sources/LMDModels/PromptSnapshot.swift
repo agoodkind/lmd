@@ -6,6 +6,7 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import LMDWeights
 import MLX
 import MLXLMCommon
 
@@ -19,6 +20,29 @@ public protocol PromptLayerFormat {
 public enum PromptSnapshot {
   private static let featureRank = 3
   private static let widthAxis = 2
+  public static let turboTokenTensors = TurboQuantSnapshot.packedCount
+
+  public static func acceptsTurbo(
+    _ state: [MLXArray],
+    metadata: [String],
+    layer: TurboQuantKVCache,
+    length: Int
+  ) -> Bool {
+    let widthIndex = 5
+    let formatIndex = 4
+    let tensorRank = 4
+    guard let first = state.first, first.ndim == tensorRank, first.dim(1) > 0,
+      metadata.count == widthIndex + 1, metadata[0] == String(length),
+      metadata[1...formatIndex] == layer.metaState[1...formatIndex],
+      let width = Int(metadata[widthIndex])
+    else { return false }
+    return TurboQuantSnapshot.acceptsPacked(
+      state,
+      shape: [1, first.dim(1), length],
+      width: width,
+      keyBits: layer.keyBits,
+      valueBits: layer.valueBits)
+  }
 
   public static func prepare<Format: PromptLayerFormat>(
     _ layers: [KVCache], length: Int, features: MLXArray?, digest: String?, format: Format.Type

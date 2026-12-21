@@ -1,3 +1,8 @@
+# Only the generation loop can check [cancellation](https://github.com/ml-explore/mlx-swift-lm/issues/382)
+# before it schedules more work. LMD also needs that loop to preserve
+# [image positions after prompt processing](https://github.com/ml-explore/mlx-swift-lm/issues/681)
+# and to [commit only the tokens the model accepts](https://github.com/ml-explore/mlx-swift-lm/issues/645).
+
 diff --git a/Libraries/MLXFoundationModels/MLXLanguageModel.swift b/Libraries/MLXFoundationModels/MLXLanguageModel.swift
 index 4b66e935d5125e9b30d60db422db7ed1573a3254..c89c3e62308560189cc05222f296e59de75208da 100644
 --- a/Libraries/MLXFoundationModels/MLXLanguageModel.swift
@@ -12,7 +17,7 @@ index 4b66e935d5125e9b30d60db422db7ed1573a3254..c89c3e62308560189cc05222f296e59d
                          text: text, entryID: entryID, destination: .response, into: channel)
                  case .info(let info):
 diff --git a/Libraries/MLXLLM/LLMModel.swift b/Libraries/MLXLLM/LLMModel.swift
-index b9ab78bcc8550d3d3651c440b05470cccc1ce575..811b5d8e1a275e3211f40625c6ca4389dc12d3a9 100644
+index b9ab78bcc8550d3d3651c440b05470cccc1ce575..0cad485b89a6d2113fb4676ae7aa05d6fd3aa7cb 100644
 --- a/Libraries/MLXLLM/LLMModel.swift
 +++ b/Libraries/MLXLLM/LLMModel.swift
 @@ -3,6 +3,10 @@
@@ -30,7 +35,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..811b5d8e1a275e3211f40625c6ca4389
      ) throws
          -> PrepareResult
      {
-+        let active = (cache.first as? ActiveAttentionCache)?.store
++        let active = (cache.first as? any ActiveAttentionLayer)?.store
 +        try ActiveAttentionCache.validate(cache, storeID: active.map { ObjectIdentifier($0) }, model: self)
 +        if active != nil {
 +            guard input.image == nil, input.audio == nil, input.video == nil,
@@ -226,7 +231,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..811b5d8e1a275e3211f40625c6ca4389
 +    ) throws -> [KVCache] {
 +        try validateActiveAttentionModel(self)
 +        _ = try parameters.kvCachePlan()
-+        return ActiveAttentionCache.layers(for: self, store: store)
++        return store.makeLayers(for: self)
 +    }
 +}
 diff --git a/Libraries/MLXLLM/Models/GPTOSS.swift b/Libraries/MLXLLM/Models/GPTOSS.swift
@@ -290,7 +295,7 @@ index b64892b0a421af02d9736b4fe2ae963d03925322..b98818af05d432120084b124a5958a49
          var screened = self
          screened.prompt = .chat(
 diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
-index 2ee25ac49d23c9958168e16917fa1112e527b8ff..ee3969ad8b72205ab58b8b80bb36bf962e0f9c5a 100644
+index 2ee25ac49d23c9958168e16917fa1112e527b8ff..c11c5e40a1bd1cecc5e4839ab107f4bda4b9f8f3 100644
 --- a/Libraries/MLXLMCommon/Evaluate.swift
 +++ b/Libraries/MLXLMCommon/Evaluate.swift
 @@ -3,6 +3,7 @@
@@ -691,7 +696,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..ee3969ad8b72205ab58b8b80bb36bf96
  /// Note: this uses `asyncEval()` and there may be an async evaluation running after a call to `next()`.
  public struct TokenIterator: TokenIteratorProtocol {
 +    private var expertModel: (any CheckedExpertModel)? { model as? any CheckedExpertModel }
-+    private var activeStore: (any ActiveAttentionStorage)? { (cache.first as? ActiveAttentionCache)?.store }
++    private var activeStore: (any ActiveAttentionStorage)? { (cache.first as? any ActiveAttentionLayer)?.store }
      let model: any LanguageModel
 
      /// Per-call model state (e.g. M-RoPE rope deltas), seeded from the
@@ -755,7 +760,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..ee3969ad8b72205ab58b8b80bb36bf96
          let kvCachePlan = cacheStorage.plan
 -        let cacheStorage = try kvCachePlan.validated(cacheStorage)
 +        let cacheStorage = try kvCachePlan.validated(cacheStorage, owner: model)
-+        if let live = cacheStorage.cache.first as? ActiveAttentionCache, live.store !== parameters.activeAttention {
++        if let live = cacheStorage.cache.first as? any ActiveAttentionLayer, live.store !== parameters.activeAttention {
 +            throw KVCacheError(message: "Use the active SSD store that created the cache.")
 +        }
 
@@ -879,7 +884,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..ee3969ad8b72205ab58b8b80bb36bf96
      let mainCacheStorage: KVCacheStorage
      let draftCacheStorage: KVCacheStorage
 +    private var activeDraftStore: (any ActiveAttentionStorage)? {
-+        (mainCache.first as? ActiveAttentionCache)?.store
++        (mainCache.first as? any ActiveAttentionLayer)?.store
 +    }
      var mainCache: [KVCache] {
          get { mainCacheStorage.cache }
@@ -967,13 +972,13 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..ee3969ad8b72205ab58b8b80bb36bf96
 +        let draftCacheStorage = try draftCacheStorage.plan.validated(draftCacheStorage, owner: draftModel)
 +        if parameters.activeAttention != nil {
 +            guard (1...4).contains(numDraftTokens), mainCacheStorage.processedTokenCount == 0,
-+                  let main = mainCacheStorage.cache.first as? ActiveAttentionCache,
-+                  let draft = draftCacheStorage.cache.first as? ActiveAttentionCache,
++                  let main = mainCacheStorage.cache.first as? any ActiveAttentionLayer,
++                  let draft = draftCacheStorage.cache.first as? any ActiveAttentionLayer,
 +                  main !== draft else {
 +                throw KVCacheError(message: "Use fresh, independent SSD caches and one to four proposals.")
 +            }
-+            for case let layer as ActiveAttentionCache in mainCacheStorage.cache + draftCacheStorage.cache {
-+                layer.protectedTail = numDraftTokens
++            for case let layer as any ActiveAttentionLayer in mainCacheStorage.cache + draftCacheStorage.cache {
++                layer.protectTail(numDraftTokens)
 +            }
 +        }
          guard mainCacheStorage.processedTokenCount == draftCacheStorage.processedTokenCount else {

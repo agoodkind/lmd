@@ -45,6 +45,7 @@ let package = Package(
     .package(path: "../Products/Patched/SwiftLM/mlx-swift"),
     .package(path: "../Packages/LMDGGUF"),
     .package(path: "../Packages/LMDModels"),
+    .package(path: "../Packages/LMDWeights"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.2"),
     .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.2"),
     .package(url: "https://github.com/agoodkind/macos-smc-fan.git", branch: "main"),

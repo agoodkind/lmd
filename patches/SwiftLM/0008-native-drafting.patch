@@ -1,9 +1,14 @@
+# SwiftLM's tests call internal draft handlers to check
+# [cache reuse](https://github.com/ml-explore/mlx-swift-lm/issues/950), [rejection of draft tokens](https://github.com/ml-explore/mlx-swift-lm/issues/645)
+# and failed weight reads. They compare the result with
+# [ordinary decoding](https://github.com/SharpAI/SwiftLM/issues/184).
+
 diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a85925274278894cbea12dd91d1b2f4685bdede
+index 0000000000000000000000000000000000000000..4f3fae7cdae7e3bbef5dfe11e0d9b94919171863
 --- /dev/null
 +++ b/tests/SwiftLMTests/NativeMTPTests.swift
-@@ -0,0 +1,1420 @@
+@@ -0,0 +1,1425 @@
 +//
 +//  NativeMTPTests.swift
 +//  SwiftLMTests
@@ -33,6 +38,11 @@ index 0000000000000000000000000000000000000000..5a85925274278894cbea12dd91d1b2f4
 +@testable import SwiftLM
 +
 +final class NativeMTPTests: XCTestCase {
++    override func setUpWithError() throws {
++        try super.setUpWithError()
++        try StoredAttentionCache.register()
++    }
++
 +    private static let restartModel = "fixture/native-mtp-target"
 +    private static let restartPrefix = 3
 +    private static let restartQuota = 8

@@ -1,3 +1,7 @@
+# Qwen4 verifies several draft tokens at once. Its public model call does
+# not expose the intermediate layers or let LMD
+# [undo cache updates for rejected tokens](https://github.com/ml-explore/mlx-swift-lm/issues/645) in each request.
+
 diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
 index 2576b78890c9a7df3f6e0e737bfbae39cda9364a..36cd9f4bcc9e231792fcbb42425c991c9b0a3f40 100644
 --- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
@@ -447,7 +451,7 @@ index 2576b78890c9a7df3f6e0e737bfbae39cda9364a..36cd9f4bcc9e231792fcbb42425c991c
 
 diff --git a/Libraries/MLXLLM/Models/Qwen4MoE.swift b/Libraries/MLXLLM/Models/Qwen4MoE.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..6d97cb8437a2fb185b45d94df5d14ab8cc50f31a
+index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d9407435d40195
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4MoE.swift
 @@ -0,0 +1,402 @@
@@ -739,8 +743,8 @@ index 0000000000000000000000000000000000000000..6d97cb8437a2fb185b45d94df5d14ab8
 +            guard let attention = model.layers.compactMap(\.attention).first else {
 +                throw ModelFactoryError.invalidConfiguration("Qwen4 cache selection requires an attention layer.")
 +            }
-+            _ = try StoredAttentionCache.make(
-+                kvHeads: attention.args.numKeyValueHeads, headDim: attention.args.headDim, format: format)
++            _ = try format.makeLayer(
++                kvHeads: attention.args.numKeyValueHeads, headDim: attention.args.headDim)
 +            attentionFormat = format
 +        }
 +    }
@@ -831,8 +835,8 @@ index 0000000000000000000000000000000000000000..6d97cb8437a2fb185b45d94df5d14ab8
 +                return Qwen4RecurrentCache(size: layer.ple == nil ? 2 : 4)
 +            }
 +            if let format, let attention = layer.attention {
-+                let storage = try StoredAttentionCache.make(
-+                    kvHeads: attention.args.numKeyValueHeads, headDim: attention.args.headDim, format: format)
++                let storage = try format.makeLayer(
++                    kvHeads: attention.args.numKeyValueHeads, headDim: attention.args.headDim)
 +                return CacheList(storage, KVCacheSimple())
 +            }
 +            return CacheList(KVCacheSimple(), KVCacheSimple())
@@ -855,10 +859,10 @@ index 0000000000000000000000000000000000000000..6d97cb8437a2fb185b45d94df5d14ab8
 +}
 diff --git a/Libraries/MLXLLM/Models/Qwen4MoEAttention.swift b/Libraries/MLXLLM/Models/Qwen4MoEAttention.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c820e5b0e6cc5106ebf26e02e3bd399ab3a28c5
+index 0000000000000000000000000000000000000000..adab1a0c753e099ec9eb46b628a66d6edc55a7b9
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4MoEAttention.swift
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,99 @@
 +//
 +//  Qwen4MoEAttention.swift
 +//  mlx-swift-lm
@@ -916,15 +920,14 @@ index 0000000000000000000000000000000000000000..3c820e5b0e6cc5106ebf26e02e3bd399
 +            cache?[1].update(keys: keys, values: values) ?? (keys, values)
 +        }
 +        let attended: MLXArray
-+        if length == 1, let scores, let packed = cache?[0] as? StoredAttentionCache {
++        if length == 1, let scores, let packed = cache?[0] as? any StoredAttentionLayer {
 +            let rows = Qwen4Indexer.decodeRows(
 +                scores: scores, total: offset + length, budget: args.indexerBudget,
 +                ratio: args.indexerCompressRatio)
 +            attended = packed.updateAndAttend(
 +                queries: queries, keys: keys, values: v, scale: scale, rows: rows)
 +        } else if length == 1, let scores, let plain = cache?[0] as? KVCacheSimple,
-+            type(of: plain) == KVCacheSimple.self, !plain.turboQuantEnabled,
-+            plain.compressedOffset == 0
++            type(of: plain) == KVCacheSimple.self, !plain.turboQuantEnabled
 +        {
 +            let (allKeys, allValues) = plain.update(keys: keys, values: v)
 +            let rows = Qwen4Indexer.decodeRows(

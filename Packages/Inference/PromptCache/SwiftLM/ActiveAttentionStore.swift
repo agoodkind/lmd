@@ -9,6 +9,7 @@
 import AppLogger
 import Darwin
 import Foundation
+import LMDModels
 import MLX
 import MLXLMCommon
 
@@ -79,13 +80,13 @@ final class ActiveAttentionQuota: @unchecked Sendable {
 
 /// One request owns an append-only file. The lock serializes transfers, shutdown and telemetry.
 /// The index retains one byte offset per completed tile and never retains an MLX array.
-final class ActiveAttentionStore: ActiveAttentionStorage, @unchecked Sendable {
+final class ActiveAttentionStore: ActiveAttentionTileStorage, @unchecked Sendable {
   private static let maxTransferBytes = 4_194_304
   private static let rank = 4
   private static let tokenAxis = 2
   private static let featureAxis = 3
   private static let tensorsPerTile: Int64 = 2
-  private static let tileTokens = ActiveAttentionCache.tileSize
+  private static let tileTokens = TiledAttentionCache.tileSize
 
   private typealias Failure = ActiveAttentionStoreError
 
@@ -110,6 +111,10 @@ final class ActiveAttentionStore: ActiveAttentionStorage, @unchecked Sendable {
   private let quota: ActiveAttentionQuota
   private var charged: Int64 = 0
   private var layerBase = 0
+
+  func makeLayers(for model: any LanguageModel & KVCacheDimensionProvider) -> [KVCache] {
+    TiledAttentionCache.layers(for: model, storage: self)
+  }
 
   func allocateLayers(_ count: Int) -> Int {
     lock.withLock {

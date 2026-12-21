@@ -1,3 +1,6 @@
+# LMD chooses which prompt tokens to process. Only the model can check the size
+# of each recurrent layer before it [reuses a saved prompt prefix](https://github.com/ml-explore/mlx-swift-lm/issues/660).
+
 diff --git a/Libraries/MLXLLM/SpecPrefillCache.swift b/Libraries/MLXLLM/SpecPrefillCache.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..141c6475f60df4c6e6df2a38fb6f398c0b078e1f

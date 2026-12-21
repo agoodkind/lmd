@@ -112,13 +112,15 @@ enum InferenceFixtures {
       if suites.contains("media") {
         exports["LMD_OCR2_FIXTURE_DIR"] = path("ocr2")
         exports["LMD_UNLIMITED_OCR_FIXTURE_DIR"] = path("unlimited-crops")
-        tests += ["DeepseekOCRTests", "DeepseekOCR2VisionTests"]
+        exports["LMD_GLM45V_FIXTURE_DIR"] = path("glm45")
+        tests += ["DeepseekOCRTests", "DeepseekOCR2VisionTests", "Glm4VMoECheckpointTests"]
       }
       guard !tests.isEmpty else { return }
       exports["LMD_TEST_FILTER"] = tests.joined(separator: "|")
       try run(
         "application", ["make", "test", "CONFIG=\(configuration)"], at: root, exports: exports)
       if suites.contains("media") {
+        try check("glm45", requiredRequests: ["image-request.json", "text-request.json"])
         try check("ocr2", requiredRequests: ["global-request.json", "local-request.json"])
         try check(
           "unlimited-crops", requiredRequests: ["base-chat-request.json", "crop-chat-request.json"])

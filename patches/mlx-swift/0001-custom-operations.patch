@@ -1,3 +1,10 @@
+# Only the Metal backend can [reuse buffers as the cache grows](https://github.com/ml-explore/mlx/issues/3886)
+# and select precompiled kernels to avoid [incorrect 16-bit products](https://github.com/ml-explore/mlx/issues/3586).
+# If a stream lacks a command encoder, MLX must create one on the
+# [calling thread](https://github.com/ml-explore/mlx-swift/issues/457).
+# When a compiled function releases its resources, it must acquire locks in the
+# same order as evaluation.
+
 diff --git a/Source/Cmlx/mlx/mlx/backend/metal/allocator.cpp b/Source/Cmlx/mlx/mlx/backend/metal/allocator.cpp
 index 8891cf25cfd705d374a17d13c1c78095510d590f..13f31e40b446c3348b18f2af7f0b9da3cc3cd9be 100644
 --- a/Source/Cmlx/mlx/mlx/backend/metal/allocator.cpp

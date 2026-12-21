@@ -1,3 +1,10 @@
+# Qwen must [limit image size](https://github.com/ml-explore/mlx-swift-lm/issues/396)
+# before encoding. The model must restore [image positions across turns](https://github.com/ml-explore/mlx-swift-lm/issues/420)
+# when it processes [long prompts in chunks](https://github.com/ml-explore/mlx-swift-lm/issues/397)
+# or [several requests together](https://github.com/ml-explore/mlx-swift-lm/issues/771).
+# GLM-5 Next and Kimi K3 need the internal recurrence function to supply
+# a separate [full-precision decay](https://github.com/ml-explore/mlx/issues/4725) for each key coordinate.
+
 diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
 index 16ee64e970ac0725ca74891017faa31d6129f82d..37eabb7fe6052b732abc7ea3ac9ced64a0534391 100644
 --- a/Libraries/MLXLLM/Models/Qwen35.swift
@@ -798,7 +805,7 @@ index c033d777b1049b50de0a78115ff7792106be66f3..dfa9872ea4ff894b544a6cd463df5616
 
      public func makeCache() -> [KVCache] {
 diff --git a/Libraries/MLXLMCommon/GatedDelta.swift b/Libraries/MLXLMCommon/GatedDelta.swift
-index 872c3bf84923c96537280f7cafbe091202f471ab..20c2f29db09268d114b0f254d18cb2b6689fcf52 100644
+index 872c3bf84923c96537280f7cafbe091202f471ab..c288089fabccc48d06e0ed32e0d6731baa65252f 100644
 --- a/Libraries/MLXLMCommon/GatedDelta.swift
 +++ b/Libraries/MLXLMCommon/GatedDelta.swift
 @@ -283,7 +283,7 @@ private enum GatedDeltaRecompute {
@@ -806,7 +813,7 @@ index 872c3bf84923c96537280f7cafbe091202f471ab..20c2f29db09268d114b0f254d18cb2b6
  }
 
 -func gatedDeltaOps(
-+package func gatedDeltaOps(
++public func gatedDeltaOps(
      q: MLXArray,
      k: MLXArray,
      v: MLXArray,

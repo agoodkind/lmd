@@ -23,6 +23,7 @@ let package = Package(
   ],
   dependencies: [
     .package(path: root.appendingPathComponent("Packages/LMDGGUF").path),
+    .package(path: root.appendingPathComponent("Packages/LMDWeights").path),
     .package(path: root.appendingPathComponent("Products/Patched/SwiftLM/mlx-swift-lm").path),
     .package(path: root.appendingPathComponent("Products/Patched/SwiftLM/mlx-swift").path),
   ],
@@ -31,8 +32,10 @@ let package = Package(
       name: "LMDModels",
       dependencies: [
         .product(name: "LMDGGUF", package: "LMDGGUF"),
+        .product(name: "LMDWeights", package: "LMDWeights"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
+        .product(name: "MLXDecisions", package: "mlx-swift-lm"),
         .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),

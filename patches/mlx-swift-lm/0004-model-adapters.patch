@@ -1,3 +1,7 @@
+# The public model call returns final scores. [DFlash2](https://github.com/ml-explore/mlx-swift-lm/issues/606)
+# also needs intermediate layer outputs to verify draft tokens.
+# LMD needs the internal Qwen2 layers to supply [input embeddings](https://github.com/ml-explore/mlx-swift-lm/issues/82).
+
 diff --git a/Libraries/MLXLLM/Models/Llama.swift b/Libraries/MLXLLM/Models/Llama.swift
 index e899c4cf11d80e4255436accdacbc1e4eed39ccd..d0126830c16a80e2401c3362bee094e9f50c1f08 100644
 --- a/Libraries/MLXLLM/Models/Llama.swift

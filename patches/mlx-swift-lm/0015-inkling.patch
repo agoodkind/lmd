@@ -1,3 +1,7 @@
+# LMD needs the input embeddings and output scores inside the Inkling 2
+# decoder to verify draft tokens. The loader must also unpack
+# [quantized expert weights](https://github.com/SharpAI/SwiftLM/issues/254) before it assigns them to the model.
+
 diff --git a/Libraries/MLXLMCommon/Tool/Parsers/InklingStreamAdapter.swift b/Libraries/MLXLMCommon/Tool/Parsers/InklingStreamAdapter.swift
 index e13e98e8306e0c281d8c0f9f43cc45dfff6ee984..f79eae8020ae98d933948ce7afa63b0512cfef02 100644
 --- a/Libraries/MLXLMCommon/Tool/Parsers/InklingStreamAdapter.swift

@@ -1,6 +1,10 @@
+# The [text model for Qwen3 Omni](https://github.com/SharpAI/SwiftLM/issues/254) cannot process audio.
+# LMD needs the internal Qwen layers to match audio features with the
+# positions of images or a video in the prompt.
+
 diff --git a/Libraries/MLXLMCommon/SlaneyFilterbank.swift b/Libraries/MLXLMCommon/SlaneyFilterbank.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..6d6d5c96ed4ffd761b6698abed0404175ea97f5f
+index 0000000000000000000000000000000000000000..62da3bff71f0e9f3e69c36827c6ddbeb8b0d9e0f
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/SlaneyFilterbank.swift
 @@ -0,0 +1,46 @@
@@ -8,8 +12,8 @@ index 0000000000000000000000000000000000000000..6d6d5c96ed4ffd761b6698abed040417
 +
 +import Foundation
 +
-+package enum SlaneyFilterbank {
-+    package static func weights(
++public enum SlaneyFilterbank {
++    public static func weights(
 +        melBins: Int, fftSize: Int, sampleRate: Int, roundTriangleToFloat32: Bool
 +    ) -> [Float] {
 +        let fSp = 200.0 / 3

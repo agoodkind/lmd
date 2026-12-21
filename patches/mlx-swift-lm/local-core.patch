@@ -1,5 +1,9 @@
+# The model library imports LMD's weight and GGUF packages.
+# SwiftPM must [resolve local dependencies](https://github.com/ml-explore/mlx-swift-lm/issues/199)
+# against the same MLX build as the server.
+
 diff --git a/Package.swift b/Package.swift
-index 5c8612fd14b208093d6c9daa2b4710a870e5705f..a5dd3b1da60cd9d10b5a4306cf940477bcf116a5 100644
+index 5c8612fd14b208093d6c9daa2b4710a870e5705f..ba6015ddb188a901b00604682419a5f2d7991f09 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -71,19 +71,37 @@ let package = Package(
@@ -49,7 +53,15 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..a5dd3b1da60cd9d10b5a4306cf940477
                  "MLXLMCommon",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
-@@ -191,6 +210,8 @@ let package = Package(
+@@ -111,6 +130,7 @@ let package = Package(
+         .target(
+             name: "MLXLMCommon",
+             dependencies: [
++                .product(name: "LMDWeights", package: "LMDWeights"),
+                 .product(name: "MLX", package: "mlx-swift"),
+                 .product(name: "MLXNN", package: "mlx-swift"),
+                 .product(name: "MLXOptimizers", package: "mlx-swift"),
+@@ -191,6 +211,8 @@ let package = Package(
          .testTarget(
              name: "MLXLMTests",
              dependencies: [

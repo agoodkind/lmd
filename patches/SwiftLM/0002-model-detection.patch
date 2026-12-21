@@ -1,3 +1,7 @@
+# SwiftLM selects the loader before LMD can process a request. It must check
+# the model and processor settings to distinguish [text-only Qwen models](https://github.com/SharpAI/SwiftLM/issues/156)
+# from [models that can process images](https://github.com/SharpAI/SwiftLM/issues/200) and decision models.
+
 diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
 index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629ded434370 100644
 --- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
@@ -87,13 +91,14 @@ index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629d
  }
 diff --git a/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..346fd4418ff64a58b9da929e05c3530a36c21d59
+index 0000000000000000000000000000000000000000..dc8c04fc6ad0020180fc4777b29b3abd4cbf573d
 --- /dev/null
 +++ b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,283 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
 +
 +import Foundation
++import LMDModels
 +import LMDServing
 +import HTTPTypes
 +import Hummingbird
@@ -307,7 +312,7 @@ index 0000000000000000000000000000000000000000..346fd4418ff64a58b9da929e05c3530a
 +            try writeTokenizer(to: model)
 +            let loader = TransformersTokenizerLoader(modelId: modelID)
 +            let tokenizer = try await loader.load(from: model)
-+            let container = try await DecisionModelFactory.shared.loadContainer(from: model, using: loader)
++            let container = try await D1ModelLoader.loadContainer(from: model, using: loader)
 +            let scorer = ScoringBackend.d1(container, context: 256)
 +            var options = ScoringOptions(modelID: modelID, limit: 256, prefillSize: 32)
 +            options.imagesAllowed = true

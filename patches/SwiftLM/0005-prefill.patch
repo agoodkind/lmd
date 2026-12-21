@@ -1,3 +1,8 @@
+# SwiftLM's test target can call the internal prompt handlers directly.
+# It compares the Core ML cache with the ordinary cache. It also checks
+# that selective prefill [reuses only the complete prefix](https://github.com/ml-explore/mlx-swift-lm/issues/660)
+# and that the server honors cancellation.
+
 diff --git a/tests/SwiftLMTests/CoreMLExportTests.swift b/tests/SwiftLMTests/CoreMLExportTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..5842faac9ac06c835695b1e9bda0b0532f47e5c8

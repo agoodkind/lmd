@@ -1,3 +1,8 @@
+# [DeepSeek OCR](https://github.com/ml-explore/mlx-swift-lm/issues/15) uses internal attention and expert layers.
+# LMD needs access to the GLM image encoder to pair it with a custom text decoder.
+# The processor controls [image order in the prompt](https://github.com/ml-explore/mlx-swift-lm/issues/757)
+# and [how it resizes small images](https://github.com/ml-explore/mlx-swift-lm/issues/758).
+
 diff --git a/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift b/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..2c4f99d63656692b36d27082dbd795ee9218f961
@@ -183,14 +188,14 @@ index 38b709004242a07b29fd47aaaddfaaf66f621a5a..2464387f7b2b67e3c133d8ce392ada69
              guard id != unknownTokenId else { return nil }
              return id
 diff --git a/Libraries/MLXVLM/Models/GlmOcr.swift b/Libraries/MLXVLM/Models/GlmOcr.swift
-index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681b071e25c 100644
+index d9948f022cd3431328dfdafe7974ab376095e3ad..a8d42b6f57bbf628fd8328e688e05434f9cf0dc1 100644
 --- a/Libraries/MLXVLM/Models/GlmOcr.swift
 +++ b/Libraries/MLXVLM/Models/GlmOcr.swift
 @@ -18,6 +18,14 @@ private let precomputedPositionIdsKey = LMOutput.Key<MLXArray>(
  private let ropeDeltasKey = LMOutput.Key<MLXArray>(
      "glmocr.ropeDeltas")
 
-+protocol GlmTextDecoder: Module {
++public protocol GlmTextDecoder: Module {
 +    var embedTokens: Embedding { get }
 +    var adapterLayers: [Module] { get }
 +    func callAsFunction(
@@ -286,7 +291,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 -                dimensions: headDim, eps: config.rmsNormEps)
 -            self._kNorm.wrappedValue = RMSNorm(
 -                dimensions: headDim, eps: config.rmsNormEps)
-+            let ocr = config.learnedPositionSide == nil
++            let ocr = !config.hasImagePositions
 +            self._qkv.wrappedValue = Linear(config.hiddenSize, config.hiddenSize * 3, bias: ocr)
 +            self._proj.wrappedValue = Linear(config.hiddenSize, config.hiddenSize, bias: ocr)
 +            if ocr {
@@ -322,7 +327,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 -                config.intermediateSize, config.hiddenSize, bias: true)
 +        public init(_ config: GlmOcrConfiguration.VisionConfiguration, limit: Float?) {
 +            self.limit = limit
-+            let ocr = config.learnedPositionSide == nil
++            let ocr = !config.hasImagePositions
 +            let inner = ocr ? config.intermediateSize : config.outHiddenSize
 +            self._gate.wrappedValue = Linear(config.hiddenSize, inner, bias: ocr)
 +            self._up.wrappedValue = Linear(config.hiddenSize, inner, bias: ocr)
@@ -343,7 +348,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 -            self.norm1 = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
 -            self.norm2 = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
 +        public init(_ config: GlmOcrConfiguration.VisionConfiguration, limit: Float?, moe: Bool) {
-+            let eps: Float = config.learnedPositionSide == nil || moe ? config.rmsNormEps : 1e-6
++            let eps: Float = !config.hasImagePositions || moe ? config.rmsNormEps : 1e-6
 +            self.norm1 = RMSNorm(dimensions: config.hiddenSize, eps: eps)
 +            self.norm2 = RMSNorm(dimensions: config.hiddenSize, eps: eps)
              self._attention.wrappedValue = Attention(config)
@@ -379,24 +384,25 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 
          @ModuleInfo(key: "patch_embed") var patchEmbed: PatchEmbed
          let rotaryPosEmb: QwenVL.VisionRotaryEmbedding
-@@ -614,10 +637,15 @@ private enum Vision {
+@@ -614,10 +637,16 @@ private enum Vision {
          @ModuleInfo var downsample: Conv2d
          @ModuleInfo var merger: PatchMerger
          @ModuleInfo(key: "post_layernorm") var postLayernorm: RMSNorm
 +        @ModuleInfo(key: "post_conv_layernorm") var postConvNorm: RMSNorm?
-+        @ModuleInfo var embeddings: Glm4VPositionEmbeddings?
++        @ModuleInfo var embeddings: (any GlmImagePositions)?
 
          let spatialMergeSize: Int
 
 -        public init(_ config: GlmOcrConfiguration.VisionConfiguration) {
 +        public init(
 +            _ config: GlmOcrConfiguration.VisionConfiguration,
-+            projectionWidth: Int? = nil, limit: Float? = nil, moe: Bool = false
++            projectionWidth: Int? = nil, limit: Float? = nil, moe: Bool = false,
++            positions: () -> (any GlmImagePositions)? = { nil }
 +        ) {
              self.spatialMergeSize = config.spatialMergeSize
 
              self._patchEmbed.wrappedValue = PatchEmbed(config)
-@@ -627,7 +655,7 @@ private enum Vision {
+@@ -627,7 +656,7 @@ private enum Vision {
                  dimensions: headDim / 2, theta: 10_000)
 
              self._blocks.wrappedValue = (0 ..< config.depth).map { _ in
@@ -405,17 +411,15 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
              }
 
              self._downsample.wrappedValue = Conv2d(
-@@ -637,15 +665,25 @@ private enum Vision {
+@@ -637,15 +666,23 @@ private enum Vision {
                  stride: IntOrPair(config.spatialMergeSize),
                  bias: true)
 
 +            let contextDim: Int
-+            if let side = config.learnedPositionSide {
++            if let positions = positions() {
 +                _postConvNorm.wrappedValue = RMSNorm(
 +                    dimensions: config.hiddenSize, eps: config.rmsNormEps)
-+                _embeddings.wrappedValue = Glm4VPositionEmbeddings(
-+                    side: side, width: config.hiddenSize,
-+                    sampling: moe ? .bicubicBorder : .bilinearZero)
++                _embeddings.wrappedValue = positions
 +                contextDim = config.intermediateSize
 +            } else {
 +                contextDim = projectionWidth ?? config.outHiddenSize * config.inChannels
@@ -434,7 +438,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
              var positionIds = [MLXArray]()
 
              for row in frames {
-@@ -685,12 +723,23 @@ private enum Vision {
+@@ -685,12 +722,23 @@ private enum Vision {
              let maxFrameSize = frames.lazy.map { max($0.h, $0.w) }.max() ?? 0
              let rotaryPosEmbFull = rotaryPosEmb(sequenceLength: maxFrameSize)[indices]
 
@@ -460,7 +464,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 
              // Compute cu_seqlens from frames
              var cuSeqlens = [0]
-@@ -762,12 +811,45 @@ private enum Vision {
+@@ -762,12 +810,29 @@ private enum Vision {
      }
  }
 
@@ -476,23 +480,8 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 +    Vision.VisionModel(config, projectionWidth: projectionWidth, limit: limit)
 +}
 +
-+func makeGlm4VMoEVisionEncoder(
-+    _ configuration: GlmOcrConfiguration.VisionConfiguration, imageSize: Int
-+) throws -> any GlmVisionEncoder {
-+    guard configuration.patchSize == 14, configuration.temporalPatchSize == 2,
-+        configuration.spatialMergeSize == 2, configuration.inChannels == 3,
-+        configuration.depth > 0, configuration.hiddenSize > 0, configuration.numHeads > 0,
-+        configuration.hiddenSize.isMultiple(of: configuration.numHeads),
-+        (configuration.hiddenSize / configuration.numHeads).isMultiple(of: 4),
-+        configuration.intermediateSize > 0, configuration.outHiddenSize > 0,
-+        configuration.rmsNormEps.isFinite, configuration.rmsNormEps > 0,
-+        (28 ... 336).contains(imageSize), imageSize.isMultiple(of: configuration.patchSize)
-+    else {
-+        throw ModelFactoryError.invalidConfiguration("Check GLM-4V MoE vision geometry.")
-+    }
-+    var config = configuration
-+    config.learnedPositionSide = imageSize / config.patchSize
-+    return Vision.VisionModel(config, moe: true)
++public protocol GlmImagePositions: Module {
++    func callAsFunction(_ coordinates: MLXArray, frame: THW) -> MLXArray
 +}
 +
  // MARK: - Processor
@@ -500,14 +489,14 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
  /// GlmOcr VLM `UserInputProcessor`.
  public struct GlmOcrProcessor: UserInputProcessor {
 -    private let config: GlmOcrProcessorConfiguration
-+    let config: GlmOcrProcessorConfiguration
-     private let tokenizer: any Tokenizer
+-    private let tokenizer: any Tokenizer
++    public let config: GlmOcrProcessorConfiguration
++    public let tokenizer: any Tokenizer
 +    var imageOnlyPrompt: String?
-+    var glm4v: Glm4VConfiguration?
 
      public init(_ config: GlmOcrProcessorConfiguration, tokenizer: any Tokenizer) {
          self.config = config
-@@ -838,9 +920,42 @@ public struct GlmOcrProcessor: UserInputProcessor {
+@@ -838,9 +903,39 @@ public struct GlmOcrProcessor: UserInputProcessor {
          return result
      }
 
@@ -544,24 +533,24 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 +    }
 +
 +    public func prepare(input: UserInput) async throws -> LMInput {
-+        if let glm4v {
-+            return try await glm4v.prepare(input, processor: self, tokenizer: tokenizer)
-+        }
 +        let messages = Self.recognitionMessages(
 +            for: input, tokenizer: tokenizer, imageOnlyPrompt: imageOnlyPrompt)
 
          var promptTokens = try tokenizer.applyChatTemplate(
              messages: messages, tools: input.tools, additionalContext: input.additionalContext)
-@@ -876,7 +991,7 @@ public struct GlmOcrProcessor: UserInputProcessor {
+@@ -874,9 +969,9 @@ public struct GlmOcrProcessor: UserInputProcessor {
+ // MARK: - Model
+
  /// GlmOcr VLM
- public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+-public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
++open class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
 
 -    @ModuleInfo(key: "vision_tower") private var visionModel: Vision.VisionModel
 +    @ModuleInfo(key: "vision_tower") private var visionModel: any GlmVisionEncoder
      @ModuleInfo(key: "language_model") private var languageModel: Language.LanguageModel
 
      public let config: GlmOcrConfiguration
-@@ -886,15 +1001,47 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+@@ -886,7 +981,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
      public var kvCacheStart: KVCacheStart { .deferred }
 
      public var loraLayers: [Module] {
@@ -569,23 +558,27 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 +        languageModel.model.adapterLayers
      }
 
-+    var textDecoder: any GlmTextDecoder { languageModel.model }
-+
      public init(_ config: GlmOcrConfiguration) {
-         self.config = config
-         self._visionModel.wrappedValue = Vision.VisionModel(config.visionConfiguration)
+@@ -895,6 +990,43 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
          self._languageModel.wrappedValue = Language.LanguageModel(config.textConfiguration)
      }
 
-+    init(_ config: GlmOcrConfiguration, vision: any GlmVisionEncoder, text: any GlmTextDecoder) {
++    public init(
++        _ config: GlmOcrConfiguration, positions: @autoclosure () -> any GlmImagePositions,
++        text: (any GlmTextDecoder)?
++    ) {
 +        self.config = config
-+        self._visionModel.wrappedValue = vision
-+        self._languageModel.wrappedValue = Language.LanguageModel(config.textConfiguration, model: text)
++        self._visionModel.wrappedValue = Vision.VisionModel(
++            config.visionConfiguration, moe: text != nil, positions: { positions() })
++        self._languageModel.wrappedValue = Language.LanguageModel(
++            config.textConfiguration, model: text ?? Language.GlmOcrTextModel(config.textConfiguration))
 +    }
 +
-+    public func validate(tokenizer: any Tokenizer) throws {}
++    open func validate(tokenizer: any Tokenizer) throws {}
 +
-+    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++    open func validate(input: LMInput, offset: Int) throws {}
++
++    open func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
 +        var checkpoint = checkpoint
 +        checkpoint.weights = try sanitize(weights: checkpoint.weights, metadata: checkpoint.metadata)
 +        return checkpoint
@@ -610,7 +603,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
      /// Compute 3D M-RoPE position IDs for prefill with images.
      /// Returns position_ids (3, batch, seq) and rope_deltas.
      ///
-@@ -903,7 +1050,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+@@ -903,7 +1035,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
      /// cache continues from where the cached prefix left off (cache offset plus
      /// the rope delta the cached images accumulated). The returned delta is in
      /// the same anchored frame.
@@ -619,7 +612,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
          inputIds: MLXArray, imageGridThw: [THW]?, positionOffset: Int = 0
      ) -> (MLXArray, MLXArray) {
          let batchSize = inputIds.dim(0)
-@@ -1045,7 +1192,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+@@ -1045,7 +1177,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
          guard let image = input.image, let frames = image.frames, !frames.isEmpty else {
              return nil
          }
@@ -628,7 +621,15 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
          return (image.pixels.asType(dtype), frames)
      }
 
-@@ -1207,9 +1354,9 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+@@ -1055,6 +1187,7 @@ public class GlmOcr: Module, VLMModel, KVCacheDimensionProvider {
+     ) throws
+         -> PrepareResult
+     {
++        try validate(input: input, offset: cache.first?.offset ?? 0)
+         let inputIds = input.text.tokens
+         // Both the image merge and getRopeIndex index a [batch, seq] layout,
+         // and a warm text turn arrives already batched — normalize once here
+@@ -1207,9 +1340,9 @@ public struct GlmOcrConfiguration: Codable, Sendable {
 
      public struct RopeParameters: Codable, Sendable {
          public let mropeSection: [Int]
@@ -640,7 +641,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
          public var ropeTheta: Float { _ropeTheta ?? 10_000 }
 
          enum CodingKeys: String, CodingKey {
-@@ -1228,10 +1375,11 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+@@ -1228,10 +1361,11 @@ public struct GlmOcrConfiguration: Codable, Sendable {
          public let headDim: Int
          public let vocabularySize: Int
          public let ropeParameters: RopeParameters
@@ -654,15 +655,15 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
          public var tieWordEmbeddings: Bool { _tieWordEmbeddings ?? false }
 
          enum CodingKeys: String, CodingKey {
-@@ -1257,6 +1405,7 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+@@ -1257,6 +1391,7 @@ public struct GlmOcrConfiguration: Codable, Sendable {
          public let outHiddenSize: Int
          public let spatialMergeSize: Int
          public let temporalPatchSize: Int
-+        var learnedPositionSide: Int?
++        fileprivate var hasImagePositions = false
          private let _inChannels: Int?
          public var inChannels: Int { _inChannels ?? 3 }
          private let _rmsNormEps: Float?
-@@ -1278,11 +1427,11 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+@@ -1278,11 +1413,11 @@ public struct GlmOcrConfiguration: Codable, Sendable {
 
      public struct BaseConfiguration: Codable, Sendable {
          public let modelType: String
@@ -679,42 +680,46 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
 
          public var vocabularySize: Int { _vocabularySize ?? 59392 }
          public var imageTokenId: Int { _imageTokenId ?? 59280 }
-@@ -1304,6 +1453,23 @@ public struct GlmOcrConfiguration: Codable, Sendable {
+@@ -1304,6 +1439,27 @@ public struct GlmOcrConfiguration: Codable, Sendable {
      public let visionConfiguration: VisionConfiguration
      public let baseConfiguration: BaseConfiguration
 
-+    init(glm4v: Glm4VConfiguration) {
-+        let text = glm4v.text
++    public init(
++        modelType: String, vision: VisionConfiguration,
++        hiddenSize: Int, layers: Int, intermediateSize: Int, heads: Int, kvHeads: Int,
++        headDim: Int, vocabularySize: Int, sections: [Int], partial: Float, theta: Float,
++        epsilon: Float, imageToken: Int, videoToken: Int, imageStart: Int
++    ) {
 +        let rope = RopeParameters(
-+            mropeSection: glm4v.sections, _partialRotaryFactor: glm4v.partial, _ropeTheta: glm4v.theta)
++            mropeSection: sections, _partialRotaryFactor: partial, _ropeTheta: theta)
 +        textConfiguration = TextConfiguration(
-+            hiddenSize: text.hidden_size, hiddenLayers: text.num_hidden_layers,
-+            intermediateSize: text.intermediate_size, attentionHeads: text.num_attention_heads,
-+            kvHeads: text.num_key_value_heads, headDim: glm4v.headDimension,
-+            vocabularySize: text.vocab_size, ropeParameters: rope, attentionBias: true,
-+            _rmsNormEps: text.rms_norm_eps, _tieWordEmbeddings: false)
-+        visionConfiguration = glm4v.vision
++            hiddenSize: hiddenSize, hiddenLayers: layers, intermediateSize: intermediateSize,
++            attentionHeads: heads, kvHeads: kvHeads, headDim: headDim,
++            vocabularySize: vocabularySize, ropeParameters: rope, attentionBias: true,
++            _rmsNormEps: epsilon, _tieWordEmbeddings: false)
++        var settings = vision
++        settings.hasImagePositions = true
++        visionConfiguration = settings
 +        baseConfiguration = BaseConfiguration(
-+            modelType: glm4v.modelType, _vocabularySize: text.vocab_size, _imageTokenId: glm4v.imageTokenId,
-+            _videoTokenId: glm4v.videoTokenId, _imageStartTokenId: glm4v.imageStartTokenId,
-+            _hiddenSize: text.hidden_size)
++            modelType: modelType, _vocabularySize: vocabularySize, _imageTokenId: imageToken,
++            _videoTokenId: videoToken, _imageStartTokenId: imageStart, _hiddenSize: hiddenSize)
 +    }
 +
      enum CodingKeys: String, CodingKey {
          case textConfiguration = "text_config"
          case visionConfiguration = "vision_config"
-@@ -1341,6 +1507,10 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
+@@ -1341,6 +1497,10 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
      public let patchSize: Int
      public let temporalPatchSize: Int
      public let size: Size
-+    let processorClass: String?
-+    let imageProcessorType: String?
-+    let doRescale: Bool?
-+    let doNormalize: Bool?
++    public let processorClass: String?
++    public let imageProcessorType: String?
++    public let doRescale: Bool?
++    public let doNormalize: Bool?
 
      public var minPixels: Int { size.shortestEdge }
      public var maxPixels: Int { size.longestEdge }
-@@ -1359,6 +1529,10 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
+@@ -1359,6 +1519,10 @@ public struct GlmOcrProcessorConfiguration: Codable, Sendable {
          case patchSize = "patch_size"
          case temporalPatchSize = "temporal_patch_size"
          case size
@@ -725,7 +730,7 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
      }
  }
 
-@@ -1386,11 +1560,21 @@ extension GlmOcr: PreparedInputSplitting {
+@@ -1386,11 +1550,19 @@ extension GlmOcr: PreparedInputSplitting {
      public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
          -> LMInput?
      {
@@ -736,11 +741,9 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..a3392fc0745fd0558780715f52ba0681
              imageTokenId: config.baseConfiguration.imageTokenId,
              videoTokenId: config.baseConfiguration.videoTokenId,
              mergeSize: config.visionConfiguration.spatialMergeSize)
-+        let glm4v = (self as? Glm4V)?.glm4v ?? (self as? Glm4VMoE)?.configuration.media
-+        if let glm4v, let suffix {
-+            // A split cannot separate either GLM-4V delimiter from its patch tokens.
++        if let suffix {
 +            do {
-+                try glm4v.validate(input: suffix, offset: prefixTokenCount)
++                try validate(input: suffix, offset: prefixTokenCount)
 +            } catch {
 +                return nil
 +            }

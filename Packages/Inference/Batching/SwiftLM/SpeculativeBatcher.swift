@@ -9,6 +9,7 @@
 import AppLogger
 import DFlash
 import Foundation
+import LMDModels
 import LMDServing
 import MLX
 import MLXLLM

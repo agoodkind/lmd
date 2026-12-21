@@ -1,3 +1,7 @@
+# LMD reads [GGUF checkpoints](https://github.com/ml-explore/mlx-swift/issues/98).
+# The loader must install those weights in the model's internal input and output
+# layers before the model can predict a token.
+
 diff --git a/LICENSE.ggml b/LICENSE.ggml
 new file mode 100644
 index 0000000000000000000000000000000000000000..e7dca554bcb802f98408383a864404e3aa4eacca

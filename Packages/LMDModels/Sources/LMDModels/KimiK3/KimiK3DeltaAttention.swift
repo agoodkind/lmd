@@ -132,15 +132,16 @@ final class KimiK3DeltaAttention: Module {
     }
     let shape = [batch, count, config.heads, config.dimension]
     let parts = silu(convolution.conv(rows)).split(parts: KimiK3Dimensions.projections, axis: -1)
-    let (result, state) = keywiseGatedDelta(
-      q: parts[0].reshaped(shape),
-      k: parts[1].reshaped(shape),
-      v: parts[KimiK3Dimensions.valueIndex].reshaped(shape),
+    let delta = KeywiseGatedDelta(
       forget: forgetB(forgetA(x)).reshaped(shape),
       beta: beta(x),
       aLog: aLog,
       dtBias: dtBias,
-      lowerBound: config.lowerBound,
+      lowerBound: config.lowerBound)
+    let (result, state) = delta(
+      query: parts[0].reshaped(shape),
+      key: parts[1].reshaped(shape),
+      value: parts[KimiK3Dimensions.valueIndex].reshaped(shape),
       state: cache?[1],
       mask: mask)
     cache?[1] = state

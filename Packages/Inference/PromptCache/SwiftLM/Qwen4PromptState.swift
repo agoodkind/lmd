@@ -8,6 +8,7 @@
 
 import AppLogger
 import ArgumentParser
+import LMDModels
 import LMDServing
 import MLX
 import MLXLLM
@@ -19,6 +20,8 @@ private let log = AppLogger.logger(category: "Qwen4PromptState")
 func configureAttentionCache(
   _ format: AttentionCacheFormat, model: any LanguageModel, dflash: Bool = false
 ) throws {
+  log.info("attention.configuring format=\(format.rawValue, privacy: .public)")
+  try StoredAttentionCache.register()
   if let target = model as? Qwen4MoEModel {
     try target.enableAttentionCache(format)
     return
