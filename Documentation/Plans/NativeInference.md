@@ -4,21 +4,23 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Work tracker
 
-Use `agoodkind/lmd-restructure` for all native inference work. [Pull request #165](https://github.com/agoodkind/lmd/pull/165) tracks this branch. Voice and distributed inference remain outside the current work.
+Use `agoodkind/lmd-restructure` for all native inference work. Voice and distributed inference remain outside the current work.
 
 | Phase | Status | Evidence and remaining work |
 | --- | --- | --- |
-| 0. Reconcile branches | Complete | The branch combines the eight original pull requests, the SwiftLM changes and the trained embedding checks. |
+| 0. Reconcile branches | Complete | [Pull request #165](https://github.com/agoodkind/lmd/pull/165) merged the eight original pull requests, the SwiftLM changes and the trained embedding checks into `main`. |
 | 1. Implement and test with small models | Debug passed | All seven in-scope [inference suites](InferenceQA.md) passed with isolated brokers. They cover lifecycle, architectures, draft decoding, embeddings, expert streaming, media and multi-token prediction. The latest changes still need Release verification. |
 | 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
 | 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
-| 4. Verify and prepare for review | In progress | Both Debug builds passed lint. At `b3e844a9`, LMD reported 1,141 tests, 20 skips and zero failures. After the patch reductions, LMD reported 1,143 tests, 20 skips and zero failures. All 61 selected SwiftLM tests passed. Trained-model and performance checks remain open. |
+| 4. Verify and prepare for review | In progress | The Debug build passed lint and all 22 model library patches replayed. LMD reported 1,148 tests, 20 skips and zero failures. All 33 selected server tests and six architecture probe tests passed. Trained-model and performance checks remain open. |
 
 ### Dependency changes
 
 | Area | Current state |
 | --- | --- |
 | Model support | LMD registers Flint and Kimi K2. LMD also loads ColQwen2.5 and computes token vectors for text and images. Kimi K3 and MiniMax M3 still use model library internals. |
+| Vision | LMD registers the DeepSeek V4.1 and GLM-5 Next vision models and processors. The model library still loads the text models. Both DeepSeek OCR versions share a decoder and expert weight validation. |
+| GGUF | [LMDGGUF](../../Packages/LMDGGUF/) decodes quantized weights on the CPU and estimates the memory for precision conversions. The model library maps files, creates MLX tensors and runs GPU operations. |
 | Adapter loading | LMD checks LoRA configuration, tensor layout and model compatibility before loading weights. The model library exposes its GGUF reader and projection shapes. |
 | Prompt selection and memory | LMD scores prompt tokens with the draft model and estimates temporary memory for GGUF embedding lookups. The model library still manages the target model’s recurrent state. |
 | Serving | LMD validates generation settings, prepares compressed prompts, and implements Core ML prefill, draft adapters, prompt lookup, tokenization and stream monitoring. |
@@ -34,11 +36,13 @@ The comparison counts patch files and added production Swift lines separately. E
 | Dependency | Patch files at `32f74cab` | Current files | Added lines at `32f74cab` | Current added lines |
 | --- | ---: | ---: | ---: | ---: |
 | SwiftLM | 201 | 9 | 11,070 | 2,859 |
-| mlx-swift-lm | 237 | 22 | 32,171 | 30,489 |
+| mlx-swift-lm | 237 | 22 | 32,171 | 27,097 |
 | mlx-swift | 9 | 3 | 52 | 52 |
 | mlx-audio-swift | 13 | 3 | 922 | 922 |
 
-The 37 files include two build patches. The latest change reduced production additions in mlx-swift-lm from 31,724 to 30,489 and kept the patch count at 22. LMD gained 1,531 net production lines. The core and audio libraries produce the same source trees as before.
+The 37 files include two build patches. Since `c5d3a9ef`, production additions in mlx-swift-lm fell from 30,489 to 27,097. The reduction includes 1,135 lines of GGML lookup tables. LMD now uses C arrays with the same 4,608 values. The other 2,257 lines reflect changes to Swift implementations and integration code.
+
+The model changes added 2,835 net Swift lines to LMD, plus 1,192 lines of C and headers for the tables. The QA runner gained nine net Swift lines for build isolation. The model library still uses 22 patches.
 
 SwiftLM still needs edits to connect the server to request state, cache restoration and draft generation. The model library still needs internal access for model loading, attention kernels and cache layouts. The newer upstream ModernBERT encoder does not honor explicit position IDs or support all the activation functions LMD accepts.
 

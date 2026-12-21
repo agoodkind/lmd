@@ -116,7 +116,8 @@ let tests: [Target] = [
   testTarget("SwiftLMMetricsTests", ["SwiftLMMetrics"], external: ["Metrics"]),
   testTarget(
     "SwiftLMRuntimeTests",
-    ["SwiftLMRuntime", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace"]),
+    ["SwiftLMRuntime", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace"],
+    external: ["LMDGGUF", "LMDModels", "MLXLMCommon", "MLXVLM"]),
   testTarget("SwiftLMControlTests", ["SwiftLMControl", "SwiftLMCore", "SwiftLMRuntime"]),
   testTarget("SwiftLMTUITests", ["SwiftLMTUI"]),
   testTarget(
@@ -184,6 +185,7 @@ let project = Project(
       "MLXInferenceCore",
       dependencies: [
         .target(name: "AppLogger"),
+        .external(name: "LMDModels"),
         .external(name: "MLX"),
         .external(name: "MLXNN"),
         .external(name: "MLXLLM"),
@@ -325,6 +327,7 @@ let project = Project(
     frameworkTarget(
       "SwiftLMRuntime",
       dependencies: [
+        .external(name: "LMDGGUF"),
         .target(name: "AppLogger"),
         .target(name: "BrokerConfigKeys"),
         .target(name: "SwiftLMCore"),

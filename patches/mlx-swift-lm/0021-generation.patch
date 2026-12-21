@@ -264,7 +264,7 @@ index 0e1eeda885fface307fd2c208a82bf0055544417..fc52ca81447e93ff1ec2fd221e462064
          guard model.diffusionCanvasLength > 0, model.diffusionVocabularySize > 0,
              model.diffusionMaxDenoisingSteps > 0, model.diffusionStabilityThreshold >= 0,
 diff --git a/Libraries/MLXLMCommon/Chat.swift b/Libraries/MLXLMCommon/Chat.swift
-index b64892b0a421af02d9736b4fe2ae963d03925322..2aaee8ed1545107312565c007c3a9e8c077be0d6 100644
+index b64892b0a421af02d9736b4fe2ae963d03925322..b98818af05d432120084b124a5958a490792fe08 100644
 --- a/Libraries/MLXLMCommon/Chat.swift
 +++ b/Libraries/MLXLMCommon/Chat.swift
 @@ -84,9 +84,10 @@ public enum Chat: Sendable {
@@ -280,6 +280,15 @@ index b64892b0a421af02d9736b4fe2ae963d03925322..2aaee8ed1545107312565c007c3a9e8c
          }
 
          public static func assistant(
+@@ -305,7 +306,7 @@ extension UserInput {
+
+     /// Returns the input unchanged if its prompt is not `.chat`. Call this method before a
+     /// message generator turns the prompt into `.messages`.
+-    package func removingSpecialTokenLabels(using tokenizer: any Tokenizer) -> UserInput {
++    public func removingSpecialTokenLabels(using tokenizer: any Tokenizer) -> UserInput {
+         guard case .chat(let messages) = prompt else { return self }
+         var screened = self
+         screened.prompt = .chat(
 diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
 index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d8ee158aa 100644
 --- a/Libraries/MLXLMCommon/Evaluate.swift
@@ -1693,13 +1702,29 @@ index eca553045a26d543600a96dcc62602bccdbd3cbc..87efb5d3d9e63c124bdb70abfabc651c
 -    }
  }
 diff --git a/Libraries/MLXVLM/VLMModel.swift b/Libraries/MLXVLM/VLMModel.swift
-index 01579438489c1c115b3979a1ad0e8fdfce5a2182..5d2a92bf93e6df1def7e946a97510f99dc0cb281 100644
+index 01579438489c1c115b3979a1ad0e8fdfce5a2182..1d9a764eb00344c93ed68bbf4a3e89d91461a4f2 100644
 --- a/Libraries/MLXVLM/VLMModel.swift
 +++ b/Libraries/MLXVLM/VLMModel.swift
-@@ -6,6 +6,31 @@ import MLXLMCommon
+@@ -1,15 +1,51 @@
+ // Copyright © 2024 Apple Inc.
+
++import Foundation
+ import MLX
+ import MLXLMCommon
+
  public protocol VLMModel: LanguageModel, LoRAModel {
  }
 
++public protocol VLMDirectoryPreparing: VLMModel {
++    func prepareModelDirectory(_ directory: URL) throws
++}
++
++public protocol VLMProcessorConfiguring: VLMModel {
++    func configuredProcessor(
++        _ processor: any UserInputProcessor, in directory: URL
++    ) throws -> any UserInputProcessor
++}
++
 +/// These models retain a constant rotary delta per prompt. Only their KV caches advance at decode.
 +public protocol BatchedVisionDecoder: VLMModel {
 +    /// Each token in this set consumes a visual feature during prefill.
@@ -1728,6 +1753,11 @@ index 01579438489c1c115b3979a1ad0e8fdfce5a2182..5d2a92bf93e6df1def7e946a97510f99
  extension LMInput.Text {
      /// Whether the mask, if any, keeps every token: the all-ones mask a processor pairs with
      /// media. Reduced on the GPU, so only one scalar is read back.
+-    var masksNothing: Bool {
++    public var masksNothing: Bool {
+         guard let mask else { return true }
+         return mask.size == tokens.size && (mask .== 1).all().item(Bool.self)
+     }
 diff --git a/Tests/MLXLMTests/ForkGenerationTests.swift b/Tests/MLXLMTests/ForkGenerationTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..e14b839f61ed3c47894862e453af75f988dc9216

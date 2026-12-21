@@ -1,5 +1,5 @@
 diff --git a/Package.swift b/Package.swift
-index b944d80a9cd9a23553db54d2c22681146ba31dc1..f9e1f6f29f1521b4878121e7f9573c8ca559de39 100644
+index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710ab81cbdc9 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -10,12 +10,23 @@ let package = Package(
@@ -113,15 +113,16 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f9e1f6f29f1521b4878121e7f9573c8c
          // ── macOS GUI App (SwiftBuddy) ──────────────────────────────
          .executableTarget(
              name: "SwiftBuddy",
-@@ -99,6 +112,7 @@ let package = Package(
+@@ -99,6 +112,8 @@ let package = Package(
          .target(
              name: "MLXInferenceCore",
              dependencies: [
++                .product(name: "LMDModels", package: "LMDModels"),
 +                "AppLogger",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXLLM", package: "mlx-swift-lm"),
                  .product(name: "MLXVLM", package: "mlx-swift-lm"),
-@@ -116,9 +130,11 @@ let package = Package(
+@@ -116,9 +131,11 @@ let package = Package(
          .target(
              name: "DFlash",
              dependencies: [
@@ -133,7 +134,7 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f9e1f6f29f1521b4878121e7f9573c8c
              ],
              path: "Sources/DFlash",
              exclude: ["DFlashKernelsOptimized.swift"]
-@@ -131,8 +147,10 @@ let package = Package(
+@@ -131,8 +148,10 @@ let package = Package(
          .testTarget(
              name: "SwiftLMTests",
              dependencies: [

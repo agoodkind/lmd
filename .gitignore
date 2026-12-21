@@ -10,6 +10,7 @@ LMD.xcodeproj/
 LMD.xcworkspace/
 lmd.xcodeproj/
 lmd.xcworkspace/
+Packages/LMDGGUF/LMDGGUF.xcodeproj/
 Packages/LMDModels/LMDModels.xcodeproj/
 Tuist/.build/
 

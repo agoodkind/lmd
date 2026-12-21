@@ -23,16 +23,22 @@ final class BuildStampsTests: XCTestCase {
     let tool = try DevTool()
     let root = try workspace(tool)
     let directories = [
-      "Packages/LMDModels/Sources", "Packages/Inference", "Sources/AppLogger",
+      "Packages/LMDModels/Sources", "Packages/LMDGGUF/Sources", "Packages/Inference",
+      "Sources/AppLogger",
     ]
-    let files = try directories.map { path in
+    var files = try directories.map { path in
       let directory = root.appendingPathComponent(path)
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       let file = directory.appendingPathComponent("Model.swift")
       try Data([1]).write(to: file)
       return file
     }
-    try Data([1]).write(to: root.appendingPathComponent("Packages/LMDModels/Package.swift"))
+    for name in ["LMDModels", "LMDGGUF"] {
+      let manifest = root.appendingPathComponent("Packages/\(name)/Package.swift")
+      try Data([1]).write(to: manifest)
+      files.append(manifest)
+    }
+
     func stamp() throws -> String {
       try tool.swiftLMArtifactStamp(root: root, dependencies: "deps", shader: "metal")
     }

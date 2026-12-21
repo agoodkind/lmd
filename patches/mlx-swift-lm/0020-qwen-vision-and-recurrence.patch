@@ -1874,7 +1874,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b247399
      public var loraLayers: [Module] {
          languageModel.model.layers
 diff --git a/Libraries/MLXVLM/Models/QwenVL.swift b/Libraries/MLXVLM/Models/QwenVL.swift
-index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..973a4271e8cd8bdeb85b4b2981c23fb2075bf9e0 100644
+index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..a2c776a0b1fd1ebf8fbc62e987cee1e5a0d53f56 100644
 --- a/Libraries/MLXVLM/Models/QwenVL.swift
 +++ b/Libraries/MLXVLM/Models/QwenVL.swift
 @@ -244,6 +244,19 @@ public struct QwenVL {
@@ -1922,6 +1922,24 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..973a4271e8cd8bdeb85b4b2981c23fb2
          in promptTokens: [Int], frames: [THW], paddingToken: String, mergeSize: Int,
          tokenizer: any Tokenizer
      ) throws -> [Int] {
+@@ -324,7 +342,7 @@ public struct QwenVL {
+         return result
+     }
+
+-    static func patchify(images: [MLXArray], mergeSize: Int, patchSize: Int, temporalPatchSize: Int)
++    public static func patchify(images: [MLXArray], mergeSize: Int, patchSize: Int, temporalPatchSize: Int)
+         throws -> (
+             MLXArray, THW
+         )
+@@ -387,7 +405,7 @@ public struct QwenVL {
+     /// every assumption above is checked against the input actually handed in.
+     ///
+     /// - Parameter videoTokenId: the video placeholder, or `nil` for a model without video
+-    static func splitPreparedInput(
++    public static func splitPreparedInput(
+         _ input: LMInput,
+         droppingFirst prefixTokenCount: Int,
+         imageTokenId: Int,
 diff --git a/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift b/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift
 index a770f730192e022504f7cb12e13730e091bd17e8..ea7b32d16c740c00fd3c56e257fdf4df127b32b2 100644
 --- a/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift

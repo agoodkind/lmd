@@ -65,6 +65,7 @@ let package = Package(
     .package(path: "Products/Patched/SwiftLM/mlx-swift-lm"),
     .package(path: "Products/Patched/SwiftLM/mlx-swift"),
     .package(path: "Products/Patched/mlx-audio-swift"),
+    .package(path: "Packages/LMDGGUF"),
     .package(path: "Packages/LMDModels"),
     .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.2"),
     .package(
@@ -95,6 +96,7 @@ let package = Package(
       name: "MLXInferenceCore",
       dependencies: [
         "AppLogger",
+        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
@@ -235,6 +237,7 @@ let package = Package(
     .target(
       name: "SwiftLMRuntime",
       dependencies: [
+        .product(name: "LMDGGUF", package: "LMDGGUF"),
         "AppLogger",
         "BrokerConfigKeys",
         "SwiftLMCore",
@@ -407,6 +410,10 @@ let package = Package(
     nimbleTests(
       "SwiftLMRuntimeTests",
       dependencies: [
+        .product(name: "LMDGGUF", package: "LMDGGUF"),
+        .product(name: "LMDModels", package: "LMDModels"),
+        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+        .product(name: "MLXVLM", package: "mlx-swift-lm"),
         "SwiftLMRuntime", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace",
       ]),
     nimbleTests(

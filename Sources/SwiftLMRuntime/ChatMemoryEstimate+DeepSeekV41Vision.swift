@@ -8,7 +8,7 @@
 
 import AppLogger
 import Foundation
-import MLXVLM
+import LMDModels
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "DeepSeekV41VisionMemory")

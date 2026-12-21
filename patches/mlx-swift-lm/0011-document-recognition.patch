@@ -171,10 +171,10 @@ index 0000000000000000000000000000000000000000..782b81eab64301d3eb48e834f5fce134
 +}
 diff --git a/Libraries/MLXVLM/Models/DeepseekOCR.swift b/Libraries/MLXVLM/Models/DeepseekOCR.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec83d50ba35
+index 0000000000000000000000000000000000000000..fd4cf1de92f9a332e76b75959e843d8668f1b432
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/DeepseekOCR.swift
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,471 @@
 +//
 +//  DeepseekOCR.swift
 +//  MLXVLM
@@ -189,15 +189,25 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +import MLXLMCommon
 +import MLXNN
 +
-+private func marker(using tokenizer: any Tokenizer) throws -> Int {
++func deepseekOCRMarker(using tokenizer: any Tokenizer, model: String) throws -> Int {
 +    let name = "<image>"
 +    guard let id = tokenizer.singleTokenID(for: name), id > 1, id <= Int32.max,
 +        tokenizer.convertIdToToken(id) == name,
 +        tokenizer.encode(text: name, addSpecialTokens: false) == [id],
 +        tokenizer.decode(tokenIds: [id], skipSpecialTokens: false) == name
-+    else { throw ModelFactoryError.invalidConfiguration("DeepSeek-OCR requires a single <image> token.") }
++    else { throw ModelFactoryError.invalidConfiguration("\(model) requires a single <image> token.") }
 +    return id
 +}
++func deepseekOCRPrompt(_ input: UserInput, tokenizer: any Tokenizer, model: String) throws -> String {
++    let messages = GlmOcrProcessor.recognitionMessages(
++        for: input, tokenizer: tokenizer, imageOnlyPrompt: "Convert the document to markdown.")
++    guard messages.count == 1, messages[0]["role"] as? String == "user",
++        let parts = messages[0]["content"] as? [MLXLMCommon.Message],
++        parts.count(where: { ["image", "image_url"].contains($0["type"] as? String ?? "") }) == 1
++    else { throw VLMError.processing("Use one user message with a single \(model) page.") }
++    return parts.compactMap { $0["text"] as? String }.joined()
++}
++
 +
 +public struct DeepseekOCRProcessor: UserInputProcessor {
 +    public let config: DeepseekOCRProcessorConfiguration
@@ -313,14 +323,8 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +        guard input.images.count == 1, input.videos.isEmpty, input.audios.isEmpty,
 +            input.tools?.isEmpty != false
 +        else { throw VLMError.processing("Provide one DeepSeek-OCR page without tools, audio or video.") }
-+        let messages = GlmOcrProcessor.recognitionMessages(
-+            for: input, tokenizer: tokenizer, imageOnlyPrompt: "Convert the document to markdown.")
-+        guard messages.count == 1, messages[0]["role"] as? String == "user",
-+            let parts = messages[0]["content"] as? [MLXLMCommon.Message],
-+            parts.count(where: { ["image", "image_url"].contains($0["type"] as? String ?? "") }) == 1
-+        else { throw VLMError.processing("Use one user message with a single DeepSeek-OCR page.") }
-+        let prompt = parts.compactMap { $0["text"] as? String }.joined()
-+        let id = try marker(using: tokenizer)
++        let prompt = try deepseekOCRPrompt(input, tokenizer: tokenizer, model: "DeepSeek-OCR")
++        let id = try deepseekOCRMarker(using: tokenizer, model: "DeepSeek-OCR")
 +        let suffix = tokenizer.encode(text: unlimitedBaseMode ? prompt : "\n" + prompt, addSpecialTokens: false)
 +        guard !prompt.contains("<image>"), !suffix.contains(id), !suffix.isEmpty else {
 +            throw VLMError.processing("Send the image separately and omit <image> from the prompt.")
@@ -347,12 +351,50 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +    }
 +}
 +
-+private final class OCRLanguage: Module {
++final class DeepseekOCRDecoder: Module {
 +    let model: DeepseekOCRBackbone
 +    @ModuleInfo(key: "lm_head") var lm_head: Linear
 +    init(_ config: DeepseekOCRTextConfiguration) {
 +        model = DeepseekOCRBackbone(config)
 +        _lm_head.wrappedValue = Linear(config.width, config.vocabulary, bias: false)
++    }
++
++    func prefill(_ x: MLXArray, cache: [KVCache], parameters: PrefillParameters) throws -> PrepareResult {
++        let count = x.dim(1)
++        let start = cache.isEmpty ? 0 : try parameters.forEachChunk(total: count) { range in
++            _ = model(x[0..., range, 0...], cache: cache)
++            try checkedEval(cache)
++        }
++        try Task.checkCancellation()
++        let hidden = model(x[0..., start..., 0...], cache: cache.isEmpty ? nil : cache)
++        let logits = lm_head(hidden[0..., (-1)..., 0...])
++        parameters.progress?(count, count)
++        return .logits(LMOutput(logits: logits))
++    }
++
++    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++        lm_head(model(model.embedding(inputs), cache: cache))
++    }
++
++    static func stackExperts(
++        in checkpoint: inout ModelCheckpoint, expected: [String: [Int]],
++        config: DeepseekOCRTextConfiguration, model: String
++    ) throws {
++        for layer in 0..<config.layers where config.routed(layer) {
++            let root = "language_model.model.layers.\(layer).mlp."
++            for projection in ["gate_proj", "up_proj", "down_proj"] {
++                let key = root + "switch_mlp.\(projection).weight"
++                guard checkpoint.weights[key] == nil, let shape = expected[key] else { continue }
++                let matrices = try (0..<config.experts).map { index in
++                    let name = root + "experts.\(index).\(projection).weight"
++                    guard let value = checkpoint.weights.removeValue(forKey: name),
++                        value.shape == Array(shape.dropFirst()), value.dtype.isFloatingPoint
++                    else { throw ModelFactoryError.invalidConfiguration("Check \(model) expert \(name).") }
++                    return value
++                }
++                checkpoint.weights[key] = stacked(matrices, axis: 0)
++            }
++        }
 +    }
 +}
 +
@@ -365,7 +407,7 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +
 +public final class DeepseekOCR: Module, VLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
 +    public let config: DeepseekOCRConfiguration
-+    private let language_model: OCRLanguage
++    private let language_model: DeepseekOCRDecoder
 +    private let sam_model: DeepseekOCRSAM
 +    private let vision_model: DeepseekOCRCLIP
 +    private let projector: OCRProjector
@@ -402,7 +444,7 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +    init(_ config: DeepseekOCRConfiguration, unlimitedCrops: UnlimitedOCRBase.CropLayout?) {
 +        self.config = config
 +        self.unlimitedCrops = unlimitedCrops
-+        language_model = OCRLanguage(config.text)
++        language_model = DeepseekOCRDecoder(config.text)
 +        sam_model = DeepseekOCRSAM(config)
 +        vision_model = DeepseekOCRCLIP(config.clip)
 +        projector = OCRProjector(config)
@@ -411,7 +453,7 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +    }
 +
 +    public func validate(tokenizer: any Tokenizer) throws {
-+        guard try marker(using: tokenizer) == config.imageTokenId,
++        guard try deepseekOCRMarker(using: tokenizer, model: "DeepSeek-OCR") == config.imageTokenId,
 +            let bos = tokenizer.bosToken, tokenizer.convertTokenToId(bos) == 0, tokenizer.eosTokenId == 1
 +        else { throw ModelFactoryError.invalidConfiguration("Check the DeepSeek-OCR image, BOS and EOS token IDs.") }
 +    }
@@ -527,25 +569,12 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +            }
 +        }
 +        let x = try inputEmbeddings(input)
-+        let count = x.dim(1)
-+        try RotatingKVCache.bindReferencePrompt(in: cache, tokens: count)
-+        var start = 0
-+        if !cache.isEmpty {
-+            start = try prefill.forEachChunk(total: count) { range in
-+                _ = language_model.model(x[0..., range, 0...], cache: cache)
-+                try checkedEval(cache)
-+            }
-+        }
-+        try Task.checkCancellation()
-+        let hidden = language_model.model(x[0..., start..., 0...], cache: cache.isEmpty ? nil : cache)
-+        let logits = language_model.lm_head(hidden[0..., (-1)..., 0...])
-+        prefill.progress?(count, count)
-+        return .logits(LMOutput(logits: logits))
++        try RotatingKVCache.bindReferencePrompt(in: cache, tokens: x.dim(1))
++        return try language_model.prefill(x, cache: cache, parameters: prefill)
 +    }
 +
 +    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-+        let hidden = language_model.model(language_model.model.embedding(inputs), cache: cache)
-+        return language_model.lm_head(hidden)
++        language_model(inputs, cache: cache)
 +    }
 +
 +    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -564,21 +593,8 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +            return name
 +        }
 +        let expected = Dictionary(uniqueKeysWithValues: parameters().flattened().map { ($0.0, $0.1.shape) })
-+        for layer in 0..<config.text.layers where config.text.routed(layer) {
-+            let root = "language_model.model.layers.\(layer).mlp."
-+            for projection in ["gate_proj", "up_proj", "down_proj"] {
-+                let key = root + "switch_mlp.\(projection).weight"
-+                guard prepared.weights[key] == nil, let shape = expected[key] else { continue }
-+                let parts = try (0..<config.text.experts).map { index in
-+                    let name = root + "experts.\(index).\(projection).weight"
-+                    guard let matrix = prepared.weights.removeValue(forKey: name),
-+                        matrix.shape == Array(shape.dropFirst()), matrix.dtype.isFloatingPoint
-+                    else { throw ModelFactoryError.invalidConfiguration("Check DeepSeek-OCR expert \(name).") }
-+                    return matrix
-+                }
-+                prepared.weights[key] = stacked(parts, axis: 0)
-+            }
-+        }
++        try DeepseekOCRDecoder.stackExperts(
++            in: &prepared, expected: expected, config: config.text, model: "DeepSeek-OCR")
 +        var accepted = Set(expected.keys)
 +        for (name, shape) in expected {
 +            guard var value = prepared.weights[name] else {
@@ -632,10 +648,10 @@ index 0000000000000000000000000000000000000000..b5d16341ffe8f5d4e5edec2f3a82cec8
 +}
 diff --git a/Libraries/MLXVLM/Models/DeepseekOCR2.swift b/Libraries/MLXVLM/Models/DeepseekOCR2.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f929df3b49b
+index 0000000000000000000000000000000000000000..75f793b9dd6ce0ef29f7cc941443e8acb84b11df
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/DeepseekOCR2.swift
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,190 @@
 +//
 +//  DeepseekOCR2.swift
 +//  MLXVLM
@@ -649,16 +665,6 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +import MLXLMCommon
 +import MLXNN
 +
-+private func deepseekOCR2Marker(using tokenizer: any Tokenizer) throws -> Int {
-+    let token = "<image>"
-+    guard let id = tokenizer.singleTokenID(for: token), id > 1, id <= Int32.max,
-+        tokenizer.convertIdToToken(id) == token,
-+        tokenizer.encode(text: token, addSpecialTokens: false) == [id],
-+        tokenizer.decode(tokenIds: [id], skipSpecialTokens: false) == token
-+    else { throw ModelFactoryError.invalidConfiguration("DeepSeek-OCR-2 requires a single <image> token.") }
-+    return id
-+}
-+
 +struct DeepseekOCR2Processor: UserInputProcessor {
 +    let settings: DeepseekOCRProcessorConfiguration
 +    private let tokenizer: any Tokenizer
@@ -671,7 +677,7 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +
 +    mutating func bind(_ configuration: DeepseekOCR2VisionConfiguration) throws {
 +        try configuration.validate(processor: settings)
-+        guard try deepseekOCR2Marker(using: tokenizer) == configuration.imageTokenID
++        guard try deepseekOCRMarker(using: tokenizer, model: "DeepSeek-OCR-2") == configuration.imageTokenID
 +        else {
 +            throw ModelFactoryError.invalidConfiguration("Match the DeepSeek-OCR-2 processor and checkpoint.")
 +        }
@@ -683,13 +689,7 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +        guard let checkpoint, input.images.count == 1, input.videos.isEmpty, input.audios.isEmpty,
 +            input.tools?.isEmpty != false
 +        else { throw VLMError.processing("Provide one DeepSeek-OCR-2 page without tools, audio or video.") }
-+        let messages = GlmOcrProcessor.recognitionMessages(
-+            for: input, tokenizer: tokenizer, imageOnlyPrompt: "Convert the document to markdown.")
-+        guard messages.count == 1, messages[0]["role"] as? String == "user",
-+            let parts = messages[0]["content"] as? [MLXLMCommon.Message],
-+            parts.count(where: { ["image", "image_url"].contains($0["type"] as? String ?? "") }) == 1
-+        else { throw VLMError.processing("Use one user message with a single DeepSeek-OCR-2 page.") }
-+        let prompt = parts.compactMap { $0["text"] as? String }.joined()
++        let prompt = try deepseekOCRPrompt(input, tokenizer: tokenizer, model: "DeepSeek-OCR-2")
 +        let suffix = tokenizer.encode(text: "\n" + prompt, addSpecialTokens: false)
 +        let marker = checkpoint.imageTokenID
 +        guard !prompt.contains("<image>"), !suffix.contains(marker), !suffix.isEmpty,
@@ -709,20 +709,10 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +    }
 +}
 +
-+private final class DeepseekOCR2Language: Module {
-+    let model: DeepseekOCRBackbone
-+    let lm_head: Linear
-+
-+    init(_ config: DeepseekOCRTextConfiguration) {
-+        model = DeepseekOCRBackbone(config)
-+        lm_head = Linear(config.width, config.vocabulary, bias: false)
-+    }
-+}
-+
 +final class DeepseekOCR2: Module, VLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
 +    let configuration: DeepseekOCR2VisionConfiguration
 +    private let page_encoder: DeepseekOCR2PageEncoder
-+    private let language_model: DeepseekOCR2Language
++    private let language_model: DeepseekOCRDecoder
 +
 +    var vocabularySize: Int { configuration.text.vocabulary }
 +    var kvHeads: [Int] { Array(repeating: configuration.text.heads, count: configuration.text.layers) }
@@ -733,7 +723,7 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +    init(_ config: DeepseekOCR2VisionConfiguration) {
 +        configuration = config
 +        page_encoder = DeepseekOCR2PageEncoder(config)
-+        language_model = DeepseekOCR2Language(config.text)
++        language_model = DeepseekOCRDecoder(config.text)
 +    }
 +
 +    static func isDeclaration(_ data: Data) throws -> Bool {
@@ -743,7 +733,7 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +    }
 +
 +    func validate(tokenizer: any Tokenizer) throws {
-+        guard try deepseekOCR2Marker(using: tokenizer) == configuration.imageTokenID,
++        guard try deepseekOCRMarker(using: tokenizer, model: "DeepSeek-OCR-2") == configuration.imageTokenID,
 +            let bos = tokenizer.bosToken, tokenizer.convertTokenToId(bos) == 0, tokenizer.eosTokenId == 1
 +        else { throw ModelFactoryError.invalidConfiguration("Check the DeepSeek-OCR-2 image, BOS and EOS token IDs.") }
 +    }
@@ -777,21 +767,11 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +        guard cache.isEmpty || (cache.count == kvHeads.count && cache.allSatisfy({ $0.offset == 0 })) else {
 +            throw VLMError.processing("Start the DeepSeek-OCR-2 page with an empty cache.")
 +        }
-+        let x = try inputEmbeddings(input)
-+        let count = x.dim(1)
-+        let start = cache.isEmpty ? 0 : try prefill.forEachChunk(total: count) { range in
-+            _ = language_model.model(x[0..., range, 0...], cache: cache)
-+            try checkedEval(cache)
-+        }
-+        try Task.checkCancellation()
-+        let hidden = language_model.model(x[0..., start..., 0...], cache: cache.isEmpty ? nil : cache)
-+        let logits = language_model.lm_head(hidden[0..., (-1)..., 0...])
-+        prefill.progress?(count, count)
-+        return .logits(LMOutput(logits: logits))
++        return try language_model.prefill(inputEmbeddings(input), cache: cache, parameters: prefill)
 +    }
 +
 +    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-+        language_model.lm_head(language_model.model(language_model.model.embedding(inputs), cache: cache))
++        language_model(inputs, cache: cache)
 +    }
 +}
 +
@@ -832,7 +812,8 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +        }
 +        var prepared = try checkpoint.mapNames(Self.checkpointName)
 +        let expected = Dictionary(uniqueKeysWithValues: parameters().flattened().map { ($0.0, $0.1.shape) })
-+        try stackExperts(in: &prepared, expected: expected)
++        try DeepseekOCRDecoder.stackExperts(
++            in: &prepared, expected: expected, config: configuration.text, model: "DeepSeek-OCR-2")
 +        for (name, shape) in expected {
 +            guard var value = prepared.weights[name], [.float16, .bfloat16, .float32].contains(value.dtype)
 +            else {
@@ -855,25 +836,6 @@ index 0000000000000000000000000000000000000000..cafacf45bbfbd50e846f8a584f628f92
 +            throw ModelFactoryError.invalidConfiguration("Unexpected DeepSeek-OCR-2 tensor \(extra).")
 +        }
 +        return prepared
-+    }
-+
-+    private func stackExperts(in checkpoint: inout ModelCheckpoint, expected: [String: [Int]]) throws {
-+        let config = configuration.text
-+        for layer in 0..<config.layers where config.routed(layer) {
-+            let root = "language_model.model.layers.\(layer).mlp."
-+            for projection in ["gate_proj", "up_proj", "down_proj"] {
-+                let key = root + "switch_mlp.\(projection).weight"
-+                guard checkpoint.weights[key] == nil, let shape = expected[key] else { continue }
-+                let matrices = try (0..<config.experts).map { index in
-+                    let name = root + "experts.\(index).\(projection).weight"
-+                    guard let value = checkpoint.weights.removeValue(forKey: name),
-+                        value.shape == Array(shape.dropFirst()), value.dtype.isFloatingPoint
-+                    else { throw ModelFactoryError.invalidConfiguration("Check DeepSeek-OCR-2 expert \(name).") }
-+                    return value
-+                }
-+                checkpoint.weights[key] = stacked(matrices, axis: 0)
-+            }
-+        }
 +    }
 +
 +    func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
@@ -2306,7 +2268,7 @@ index 0000000000000000000000000000000000000000..99a6ec67eb5b61eb51c7c8bdd5078faf
 +    }
 +}
 diff --git a/Libraries/MLXVLM/Models/GlmOcr.swift b/Libraries/MLXVLM/Models/GlmOcr.swift
-index d9948f022cd3431328dfdafe7974ab376095e3ad..07b4d9b215384cfed394f74e4da8201422669e0d 100644
+index d9948f022cd3431328dfdafe7974ab376095e3ad..836e9752dd4220cdd8f9439cc4132e287cb8b9a5 100644
 --- a/Libraries/MLXVLM/Models/GlmOcr.swift
 +++ b/Libraries/MLXVLM/Models/GlmOcr.swift
 @@ -18,6 +18,14 @@ private let precomputedPositionIdsKey = LMOutput.Key<MLXArray>(
@@ -2587,13 +2549,13 @@ index d9948f022cd3431328dfdafe7974ab376095e3ad..07b4d9b215384cfed394f74e4da82014
      }
  }
 
-+protocol GlmVisionEncoder: Module {
++public protocol GlmVisionEncoder: Module {
 +    var patchDType: DType { get }
 +    func callAsFunction(_ hiddenStates: MLXArray, frames: [THW]) -> MLXArray
 +    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray]
 +}
 +
-+func makeGlmVisionEncoder(
++public func makeGlmVisionEncoder(
 +    _ config: GlmOcrConfiguration.VisionConfiguration, projectionWidth: Int, limit: Float
 +) -> any GlmVisionEncoder {
 +    Vision.VisionModel(config, projectionWidth: projectionWidth, limit: limit)

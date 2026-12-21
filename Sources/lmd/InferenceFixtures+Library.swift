@@ -153,7 +153,14 @@ extension InferenceFixtures.ExportPlan {
   private func isolatedPackage(_ package: URL) throws -> URL {
     // Other development commands can generate an Xcode project beside Package.swift.
     let fileManager = FileManager.default
-    let packages = work.appending(path: "Packages")
+    let packages = work.appending(path: "Products/Patched")
+    let gguf = work.appending(path: "Packages/LMDGGUF")
+    if !fileManager.fileExists(atPath: gguf.path) {
+      try fileManager.createDirectory(
+        at: gguf.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try fileManager.createSymbolicLink(
+        at: gguf, withDestinationURL: root.appending(path: "Packages/LMDGGUF"))
+    }
     let source = serverDirectory.appending(path: "mlx-swift")
     let dependency = packages.appending(path: "SwiftLM/mlx-swift")
     try fileManager.createDirectory(
