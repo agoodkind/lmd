@@ -7,6 +7,9 @@
 //
 
 import Foundation
+import LMDModels
+import MLXLLM
+import MLXVLM
 import Nimble
 import SwiftLMCore
 import XCTest
@@ -261,6 +264,32 @@ extension MiniMaxMemoryTests {
     add(experts + "e_score_correction_bias", [4])
     add(experts + "switch_mlp.gate_up_proj.weight", [5, 64, 16])
     add(experts + "switch_mlp.down_proj.weight", [5, 16, 32])
+  }
+
+  func testRegisteredMiniMaxModelsAcceptTheCheckpointLayerShapes() async throws {
+    await LMDModelTypes.register()
+    let prefix = "language_model."
+    var expected = [String: [Int]]()
+    addTextTensors { name, shape in expected[name] = shape }
+
+    let vision = try await VLMTypeRegistry.shared.createModel(
+      configuration: Data(visionMetadata.utf8), modelType: "minimax_m3_vl")
+    var visualText = [String: [Int]]()
+    for (key, value) in vision.parameters().flattened() where key.hasPrefix(prefix) {
+      visualText[key] = value.shape
+    }
+    expect(visualText) == expected
+
+    let flat = #"{"model_type":"minimax_m3","# + String(textConfig.dropFirst())
+    for (key, metadata) in [("minimax_m3", flat), ("minimax_m3_vl", visionMetadata)] {
+      let text = try await LLMTypeRegistry.shared.createModel(
+        configuration: Data(metadata.utf8), modelType: key)
+      var textOnly = [String: [Int]]()
+      for (name, value) in text.parameters().flattened() {
+        textOnly[prefix + name] = value.shape
+      }
+      expect(textOnly) == expected
+    }
   }
 
   func testMiniMaxRequiresCompleteVisionHeadersAndMarkers() throws {

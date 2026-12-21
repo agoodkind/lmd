@@ -27,6 +27,7 @@ final class Qwen2CodeEmbeddingTests: XCTestCase {
 
   func testQwen2CodeEmbeddingPoolsLastRealTokenAndPreservesDirection() async throws {
     try await Device.withDefaultDevice(.cpu) {
+      await Qwen2CodeEmbedding.register()
       let model = try await EmbedderTypeRegistry.shared.createModel(
         configuration: Data(Self.metadata.utf8), modelType: "qwen2")
       let ids = [[1, 4], [1, 7, 9, 6]]
@@ -81,6 +82,7 @@ final class Qwen2CodeEmbeddingTests: XCTestCase {
     let inputs = ["x=1", "return x", "x=1"]
     let tokens = [[1, 3, 4, 5, 2], [1, 6, 7, 8, 9, 6, 10, 11, 3, 2], [1, 3, 4, 5, 2]]
     let contents = Data(metadata.utf8)
+    await Qwen2CodeEmbedding.register()
     let model = try await withRandomState(MLXRandom.RandomState(seed: 42)) {
       try await EmbedderTypeRegistry.shared.createModel(configuration: contents, modelType: "qwen2")
     }

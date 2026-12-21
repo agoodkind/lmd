@@ -47,10 +47,7 @@ extension InferenceFixtures.ExportPlan {
     }
     if suites.contains("embeddings") {
       exports += [
-        Export("GEMMA2", "gemma2", "EmbeddingGemma2Tests/exportBrokerMediaFixture()"),
-        Export("SIGLIP2", "siglip2", "Siglip2ImageEmbeddingTests/exportBrokerFixture()"),
-        Export(
-          "FIXED_SIGLIP", "siglip-fixed", "Siglip2ImageEmbeddingTests/exportFixedBrokerFixture()"),
+        Export("GEMMA2", "gemma2", "EmbeddingGemma2Tests/exportBrokerMediaFixture()")
       ]
     }
     if !suites.isDisjoint(with: ["media", "embeddings"]) {
@@ -129,20 +126,13 @@ extension InferenceFixtures.ExportPlan {
         "-only-testing:MLXLMTests/Qwen4ExpertStreamingTests/testQwen35MixedShardsRecoverAfterCancelledPrefill"
       )
     }
-    if label == "mlx-swift-lm", suites.contains("architectures") {
-      arguments += [
-        "-only-testing:MLXLMTests/KimiK3DeltaTests",
-        "-only-testing:MLXLMTests/KimiK31IndexerTests",
-      ]
-    }
     if label == "kitten" {
       environment["TEST_RUNNER_LMD_KITTEN_TTS_PRONUNCIATION_DIR"] = path("kokoro/kokoro/g2p")
     }
     let isolated = try isolatedPackage(package)
     try run(label, arguments, at: isolated, exports: environment)
     let requestExports: Set<String> = [
-      "omni", "ocr2", "unlimited-crops", "gemma2", "siglip2",
-      "siglip-fixed", "qwen3-vl", "kokoro", "kitten",
+      "omni", "ocr2", "unlimited-crops", "gemma2", "qwen3-vl", "kokoro", "kitten",
     ]
     for export in exports {
       try check(export.folder, requiresRequest: requestExports.contains(export.folder))

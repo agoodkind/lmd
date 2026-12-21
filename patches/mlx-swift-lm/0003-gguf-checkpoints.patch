@@ -27,10 +27,10 @@ index 0000000000000000000000000000000000000000..e7dca554bcb802f98408383a864404e3
 +SOFTWARE.
 diff --git a/Libraries/MLXLLM/GGUFArchive.swift b/Libraries/MLXLLM/GGUFArchive.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..ceac1e626a70e642cbf0b8b9b6c6b9444722088d
+index 0000000000000000000000000000000000000000..4d16d75097fdac80324ce493ecda2b300f96a786
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFArchive.swift
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,97 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import Darwin
@@ -40,108 +40,10 @@ index 0000000000000000000000000000000000000000..ceac1e626a70e642cbf0b8b9b6c6b944
 +typealias GGUFStorage = LMDGGUF.GGUFStorage
 +typealias GGUFError = LMDGGUF.GGUFError
 +
-+private struct GGUFReader {
-+    let bytes: UnsafeRawBufferPointer
-+    var offset = 0
-+
-+    mutating func take(_ count: Int) throws -> Int {
-+        guard count >= 0, count <= bytes.count - offset else {
-+            throw GGUFError("Truncated data at byte \(offset).")
-+        }
-+        defer { offset += count }
-+        return offset
-+    }
-+
-+    mutating func read<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
-+        let start = try take(MemoryLayout<T>.size)
-+        return T(littleEndian: bytes.loadUnaligned(fromByteOffset: start, as: type))
-+    }
-+
-+    mutating func size() throws -> Int {
-+        guard let value = Int(exactly: try read(UInt64.self)) else {
-+            throw GGUFError("The length exceeds the address space.")
-+        }
-+        return value
-+    }
-+
-+    mutating func string() throws -> String {
-+        let length = try size()
-+        let start = try take(length)
-+        guard let value = String(bytes: bytes[start ..< start + length], encoding: .utf8) else {
-+            throw GGUFError("Invalid UTF-8 at byte \(start).")
-+        }
-+        return value
-+    }
-+
-+    mutating func value(for key: String) throws -> GGUFArchive.Value {
-+        let type = try read(UInt32.self)
-+        switch type {
-+        case 0, 7: return .integer(Int(try read(UInt8.self)))
-+        case 1: return .integer(Int(try read(Int8.self)))
-+        case 2: return .integer(Int(try read(UInt16.self)))
-+        case 3: return .integer(Int(try read(Int16.self)))
-+        case 4: return .integer(Int(try read(UInt32.self)))
-+        case 5: return .integer(Int(try read(Int32.self)))
-+        case 6: return .float(Float(bitPattern: try read(UInt32.self)))
-+        case 8: return .text(try string())
-+        case 9:
-+            let element = try read(UInt32.self)
-+            let count = try size()
-+            guard count <= bytes.count - offset else { throw GGUFError("Invalid array size.") }
-+            if element == 8 { return .strings(try (0 ..< count).map { _ in try string() }) }
-+            if element == 1, key == "prism.hadamard.sign_values" {
-+                return .integers(try (0 ..< count).map { _ in Int(try read(Int8.self)) })
-+            }
-+            if element == 6, key == "clip.vision.image_mean" || key == "clip.vision.image_std" {
-+                guard count == 3 else { throw GGUFError("Expected three RGB values for \(key).") }
-+                return .floats(
-+                    try (0 ..< count).map { _ in Float(bitPattern: try read(UInt32.self)) })
-+            }
-+            if element == 7 {
-+                return .integers(try (0 ..< count).map { _ in Int(try read(UInt8.self)) })
-+            }
-+            if element == 10 || element == 11 {
-+                guard count <= (bytes.count - offset) / 8 else {
-+                    throw GGUFError("Truncated 64-bit metadata array.")
-+                }
-+                return .integers(
-+                    try (0 ..< count).map { _ in
-+                        if element == 10 { return try size() }
-+                        return Int(try read(Int64.self))
-+                    })
-+            }
-+            if element == 4 {
-+                return .integers(try (0 ..< count).map { _ in Int(try read(UInt32.self)) })
-+            }
-+            if element == 5 {
-+                return .integers(try (0 ..< count).map { _ in Int(try read(Int32.self)) })
-+            }
-+            let widths = [1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8]
-+            guard element < widths.count, widths[Int(element)] > 0,
-+                count <= (bytes.count - offset) / widths[Int(element)]
-+            else { throw GGUFError("Invalid metadata array of type \(element).") }
-+            _ = try take(count * widths[Int(element)])
-+            return .unused
-+        case 10, 11, 12:
-+            _ = try take(8)
-+            return .unused
-+        default: throw GGUFError("Unknown metadata type \(type).")
-+        }
-+    }
-+}
-+
 +struct GGUFArchive: Sendable {
-+    enum Value: Sendable {
-+        case integer(Int)
-+        case float(Float)
-+        case floats([Float])
-+        case text(String)
-+        case strings([String])
-+        case integers([Int])
-+        case unused
-+    }
++    typealias Value = GGUFHeader.Value
 +
-+    struct Tensor: Sendable {
++    struct Tensor: Sendable, GGUFWeight {
 +        let shape: [Int]
 +        let storage: GGUFStorage
 +        let data: Data
@@ -159,20 +61,9 @@ index 0000000000000000000000000000000000000000..ceac1e626a70e642cbf0b8b9b6c6b944
 +    init(url: URL, streamExperts: Bool = false) throws {
 +        self.streamExperts = streamExperts
 +        try append(url: url, index: 0)
-+        let count = integer("split.count") ?? 1
-+        guard (1 ... 99999).contains(count) else { throw GGUFError("Invalid shard count.") }
-+        if count > 1 {
-+            let name = url.deletingPathExtension().lastPathComponent
-+            let suffix = String(format: "-00001-of-%05d", count)
-+            guard name.hasSuffix(suffix) else {
-+                throw GGUFError("Select the first shard ending in \(suffix).gguf.")
-+            }
-+            for index in 1 ..< count {
-+                let part = String(format: "-%05d-of-%05d", index + 1, count)
-+                let file = "\(name.dropLast(suffix.count))\(part).\(url.pathExtension)"
-+                try append(
-+                    url: url.deletingLastPathComponent().appendingPathComponent(file), index: index)
-+            }
++        let parts = try GGUFHeader.remainingShards(first: url, metadata: metadata)
++        for (offset, part) in parts.enumerated() {
++            try append(url: part, index: offset + 1)
 +        }
 +        if let expected = integer("split.tensors.count"), tensors.count != expected {
 +            throw GGUFError(
@@ -188,8 +79,7 @@ index 0000000000000000000000000000000000000000..ceac1e626a70e642cbf0b8b9b6c6b944
 +    }
 +
 +    func integer(_ key: String) -> Int? {
-+        guard case .integer(let value) = metadata[key] else { return nil }
-+        return value
++        GGUFHeader.integer(key, in: metadata)
 +    }
 +
 +    init(singleFile data: Data, source: URL) throws {
@@ -223,76 +113,17 @@ index 0000000000000000000000000000000000000000..ceac1e626a70e642cbf0b8b9b6c6b944
 +    }
 +
 +    private mutating func parse(_ data: Data, url: URL, index: Int, shard: GGUFExpertShard?) throws {
-+        try data.withUnsafeBytes { bytes in
-+            var reader = GGUFReader(bytes: bytes)
-+            guard try reader.read(UInt32.self) == 0x4655_4747,
-+                try reader.read(UInt32.self) == 3
-+            else { throw GGUFError("Expected a little-endian GGUF v3 file at \(url.path).") }
-+            let tensorCount = try reader.size()
-+            let metadataCount = try reader.size()
-+            var values: [String: Value] = [:]
-+            for _ in 0 ..< metadataCount {
-+                let key = try reader.string()
-+                guard values[key] == nil else { throw GGUFError("Duplicate metadata \(key).") }
-+                values[key] = try reader.value(for: key)
-+            }
-+            if index == 0 { metadata = values }
-+            if index > 0 || (integer("split.count") ?? 1) > 1 {
-+                guard case .integer(let part) = values["split.no"], part == index,
-+                    case .integer(let total) = values["split.count"],
-+                    total == integer("split.count")
-+                else { throw GGUFError("Inconsistent shard metadata in \(url.lastPathComponent).") }
-+            }
-+            var alignment = 32
-+            if case .integer(let value) = values["general.alignment"] { alignment = value }
-+            guard alignment > 0, alignment.nonzeroBitCount == 1 else {
-+                throw GGUFError("Invalid tensor alignment.")
-+            }
-+
-+            var entries: [(String, [Int], GGUFStorage, Int, Int)] = []
-+            for _ in 0 ..< tensorCount {
-+                let name = try reader.string()
-+                let rank = try reader.read(UInt32.self)
-+                if rank == 4 {
-+                    guard case .text("clip") = metadata["general.architecture"],
-+                        name == "v.patch_embd.weight" || name == "v.patch_embd.weight.1"
-+                    else { throw GGUFError("Unexpected rank-four tensor \(name).") }
-+                } else if !(1 ... 3).contains(rank) {
-+                    throw GGUFError("Invalid rank for \(name).")
-+                }
-+                var shape: [Int] = []
-+                for _ in 0 ..< rank {
-+                    let dimension = try reader.size()
-+                    guard dimension > 0, dimension <= Int32.max else {
-+                        throw GGUFError("Invalid dimension for \(name).")
-+                    }
-+                    shape.insert(dimension, at: 0)
-+                }
-+                let type = try reader.read(UInt32.self)
-+                guard let storage = GGUFStorage(rawValue: type) else {
-+                    throw GGUFError("Unsupported tensor type \(type) in \(name).")
-+                }
-+                let offset = try reader.size()
-+                let length = try storage.byteCount(shape)
-+                entries.append((name, shape, storage, offset, length))
-+            }
-+            let padding = (alignment - reader.offset % alignment) % alignment
-+            _ = try reader.take(padding)
-+            var previousEnd = 0
-+            for (name, shape, storage, offset, length) in entries.sorted(by: { $0.3 < $1.3 }) {
-+                guard tensors[name] == nil, offset >= previousEnd, offset % alignment == 0,
-+                    offset <= data.count - reader.offset,
-+                    length <= data.count - reader.offset - offset
-+                else { throw GGUFError("Invalid or duplicate tensor \(name).") }
-+                let start = reader.offset + offset
-+                if let shard, name.hasSuffix("_exps.weight") {
-+                    let span = GGUFExpertSpan(shard: shard, name: name, start: start, count: length)
-+                    tensors[name] = Tensor(shape: shape, storage: storage, data: Data(), expertSpan: span)
-+                } else {
-+                    tensors[name] = Tensor(
-+                        shape: shape, storage: storage, data: data[start ..< start + length])
-+                }
-+                previousEnd = offset + length
++        let header = try GGUFHeader(data: data, source: url, index: index, first: metadata)
++        if index == 0 { metadata = header.metadata }
++        for entry in header.tensors {
++            let name = entry.name
++            guard tensors[name] == nil else { throw GGUFError("Invalid or duplicate tensor \(name).") }
++            if let shard, name.hasSuffix("_exps.weight") {
++                let span = GGUFExpertSpan(
++                    shard: shard, name: name, start: entry.range.lowerBound, count: entry.range.count)
++                tensors[name] = Tensor(shape: entry.shape, storage: entry.storage, data: Data(), expertSpan: span)
++            } else {
++                tensors[name] = Tensor(shape: entry.shape, storage: entry.storage, data: data[entry.range])
 +            }
 +        }
 +    }
@@ -871,10 +702,10 @@ index 0000000000000000000000000000000000000000..c98d909763973e1e27733df119ea6a6b
 +}
 diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..0f0475091ede022dd03249f778a18f1f5c37ebc9
+index 0000000000000000000000000000000000000000..92bae03c3f86813dc8f1d77f6a771e8a8620efa8
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFModelInfo.swift
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,106 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import Foundation
@@ -954,110 +785,17 @@ index 0000000000000000000000000000000000000000..0f0475091ede022dd03249f778a18f1f
 +        return info
 +    }
 +
-+    static func measure(_ tensors: some Sequence<GGUFArchive.Tensor>) throws -> (
-+        bytes: Int64, bits: Int, buffers: [Int64], rows: [GGUFRowWorkspace]
-+    ) {
-+        var total: Int64 = 0
-+        var fullBytes: Int64 = 0
-+        var elements: Int64 = 0
-+        var buffers: [Int64] = []
-+        var rows: [GGUFRowWorkspace] = []
-+        for tensor in tensors {
-+            let count = try tensor.shape.reduce(Int64(1)) { size, dimension in
-+                guard dimension > 0, size <= Int64.max / Int64(dimension) else {
-+                    throw GGUFError("Invalid tensor dimensions.")
-+                }
-+                return size * Int64(dimension)
-+            }
-+            let bytes = try tensor.storage.weightBytes(elements: count)
-+            guard bytes <= Int64.max - fullBytes, count <= Int64.max - elements else {
-+                throw GGUFError("Decoded model size overflow.")
-+            }
-+            elements += count
-+            fullBytes += bytes
-+            if tensor.rowCapacity > 0 {
-+                let reserved = Int64(tensor.rowCapacity * tensor.rowBytes)
-+                total += reserved
-+                buffers.append(reserved)
-+                rows.append(GGUFRowWorkspace(tensor))
-+                continue
-+            }
-+            total += bytes
-+            if tensor.storage.affineBits != nil {
-+                buffers += [bytes - count / 8, count / 16, count / 16]
-+            } else {
-+                buffers.append(bytes)
-+            }
-+        }
-+        guard elements > 0 else { throw GGUFError("Missing model weights.") }
-+        let bits = Int((Double(fullBytes) * 8 / Double(elements)).rounded())
-+        return (total, bits, buffers.sorted(by: >), rows)
++    static func measure(_ tensors: some Sequence<GGUFArchive.Tensor>) throws -> GGUFBufferPlan {
++        try GGUFBufferPlan(tensors)
 +    }
 +}
 +
-+struct GGUFTokenizer: Sendable {
-+    let tokens: [String]
-+    let types: [Int]
-+    let merges: [String]
-+    let eos: Int
-+    let template: String
-+    let llama: Bool
-+    let bos: Int?
-+    let addBOS: Bool
-+    let pre: String
++typealias GGUFTokenizer = LMDGGUF.GGUFVocabulary
 +
++extension GGUFTokenizer {
 +    init(archive: GGUFArchive) throws {
-+        let values = archive.metadata
-+        guard case .text(let architecture) = values["general.architecture"],
-+            case .text("gpt2") = values["tokenizer.ggml.model"],
-+            case .text(let pre) = values["tokenizer.ggml.pre"],
-+            case .strings(let tokens) = values["tokenizer.ggml.tokens"],
-+            case .integers(let types) = values["tokenizer.ggml.token_type"],
-+            case .strings(let merges) = values["tokenizer.ggml.merges"], !merges.isEmpty,
-+            case .text(let template) = values["tokenizer.chat_template"], !template.isEmpty,
-+            let eos = archive.integer("tokenizer.ggml.eos_token_id"), tokens.indices.contains(eos),
-+            archive.tensors["token_embd.weight"]?.shape.first == tokens.count,
-+            tokens.count == types.count
-+        else { throw GGUFError("Expected an embedded byte-pair tokenizer and chat template.") }
-+        let llama = architecture == "llama"
-+        // Llama probes the system-message template at load time. Its byte-pair encoder
-+        // requires a token for every byte even when the checkpoint has a tiny vocabulary.
-+        if llama || ["qwen4exp", "qwen35", "qwen35moe"].contains(architecture) {
-+            let vocab = Set(tokens)
-+            for range in [33 ... 126, 161 ... 172, 174 ... 323] {
-+                for code in range {
-+                    guard let scalar = Unicode.Scalar(code), vocab.contains(String(scalar)) else {
-+                        throw GGUFError("The \(architecture) byte vocabulary is incomplete.")
-+                    }
-+                }
-+            }
-+        }
-+        let supported: [String]
-+        switch architecture {
-+        case "llama": supported = ["llama-bpe", "llama3", "llama-v3"]
-+        case "qwen4exp": supported = ["qwen4", "qwen35"]
-+        case "qwen35", "qwen35moe": supported = ["qwen35"]
-+        default: supported = ["qwen2", "deepseek-r1-qwen"]
-+        }
-+        guard supported.contains(pre) else {
-+            throw GGUFError("Unsupported tokenizer for \(architecture): \(pre).")
-+        }
-+        let bos = archive.integer("tokenizer.ggml.bos_token_id")
-+        if let bos, !tokens.indices.contains(bos) { throw GGUFError("Invalid BOS token.") }
-+        let addBOS = archive.integer("tokenizer.ggml.add_bos_token").map { $0 != 0 } ?? llama
-+        guard !addBOS || bos != nil else { throw GGUFError("Missing BOS token.") }
-+        guard archive.integer("tokenizer.ggml.add_eos_token") != 1 else {
-+            throw GGUFError("Automatic EOS insertion is not supported for chat.")
-+        }
-+        self.pre = pre
-+        self.llama = llama
-+        self.bos = bos
-+        self.addBOS = addBOS
-+        self.tokens = tokens
-+        self.types = types
-+        self.merges = merges
-+        self.eos = eos
-+        self.template = template
++        try self.init(
++            metadata: archive.metadata, embeddingCount: archive.tensors["token_embd.weight"]?.shape.first)
 +    }
 +
 +    // The tokenizer loader accepts a directory. Materialize only tokenizer metadata.
@@ -1066,75 +804,11 @@ index 0000000000000000000000000000000000000000..0f0475091ede022dd03249f778a18f1f
 +            UUID().uuidString)
 +        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
 +        defer { try? FileManager.default.removeItem(at: directory) }
-+        var vocab: [String: Int] = [:]
-+        var added: [[String: Any]] = []
-+        for (index, token) in tokens.enumerated() {
-+            guard vocab.updateValue(index, forKey: token) == nil else {
-+                throw GGUFError("Duplicate vocabulary entry at \(index).")
-+            }
-+            if types[index] == 3 || types[index] == 4 || index == eos || index == bos {
-+                added.append([
-+                    "id": index, "content": token,
-+                    "special": types[index] == 3 || index == eos || index == bos,
-+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false,
-+                ])
-+            }
-+        }
-+        let qwenPattern =
-+            #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
-+        let expression: String
-+        if llama {
-+            expression = qwenPattern.replacingOccurrences(of: #"\p{N}|"#, with: #"\p{N}{1,3}|"#)
-+        } else if pre == "qwen4" || pre == "qwen35" {
-+            expression =
-+                #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
-+        } else {
-+            expression = qwenPattern
-+        }
-+        let split: [String: Any] = [
-+            "type": "Split", "pattern": ["Regex": expression],
-+            "behavior": "Isolated", "invert": false,
-+        ]
-+        let byteLevel: [String: Any] = [
-+            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false,
-+            "use_regex": false,
-+        ]
-+        var tokenizer: [String: Any] = [
-+            "version": "1.0", "added_tokens": added,
-+            "pre_tokenizer": ["type": "Sequence", "pretokenizers": [split, byteLevel]],
-+            "decoder": byteLevel,
-+            "model": ["type": "BPE", "vocab": vocab, "merges": merges, "byte_fallback": false],
-+        ]
-+        if !llama { tokenizer["normalizer"] = ["type": "NFC"] }
-+        if addBOS, let bos {
-+            let single: [[String: Any]] = [
-+                ["SpecialToken": ["id": tokens[bos], "type_id": 0]],
-+                ["Sequence": ["id": "A", "type_id": 0]],
-+            ]
-+            let pair: [[String: Any]] =
-+                single + [
-+                    ["SpecialToken": ["id": tokens[bos], "type_id": 1]],
-+                    ["Sequence": ["id": "B", "type_id": 1]],
-+                ]
-+            tokenizer["post_processor"] = [
-+                "type": "TemplateProcessing", "single": single, "pair": pair,
-+                "special_tokens": [
-+                    tokens[bos]: ["id": tokens[bos], "ids": [bos], "tokens": [tokens[bos]]]
-+                ],
-+            ]
-+        }
-+        var config: [String: Any] = [
-+            "tokenizer_class": llama ? "LlamaTokenizer" : "Qwen2Tokenizer",
-+            "eos_token": tokens[eos],
-+            "chat_template": template, "add_bos_token": addBOS, "add_eos_token": false,
-+        ]
-+        if let bos { config["bos_token"] = tokens[bos] }
-+        try JSONSerialization.data(withJSONObject: tokenizer).write(
-+            to: directory.appendingPathComponent("tokenizer.json"))
-+        try JSONSerialization.data(withJSONObject: config).write(
-+            to: directory.appendingPathComponent("tokenizer_config.json"))
++        let files = try files()
++        try files.tokenizer.write(to: directory.appendingPathComponent("tokenizer.json"))
++        try files.configuration.write(to: directory.appendingPathComponent("tokenizer_config.json"))
 +        let base = try await loader.load(from: directory)
-+        guard pre == "qwen4" else { return base }
++        guard usesQwen4 else { return base }
 +        return try GGUFQwen4Tokenizer(base: base, tokenizer: self, pattern: expression)
 +    }
 +}
@@ -1446,13 +1120,14 @@ index 0000000000000000000000000000000000000000..f5ed6b04d48e2ab0d5c2ec50bc9ab83e
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen35.swift b/Libraries/MLXLLM/GGUFQwen35.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..a34c267347626028f52d837ccd9494fab58cefbb
+index 0000000000000000000000000000000000000000..81aacfe345136a0cfbd517927e277da0fcd928aa
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen35.swift
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,62 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
++import LMDGGUF
 +import MLXLMCommon
 +
 +extension GGUFModelInfo {
@@ -1482,8 +1157,8 @@ index 0000000000000000000000000000000000000000..a34c267347626028f52d837ccd9494fa
 +            arch == "qwen35" || arch == "qwen35moe"
 +        else { throw GGUFError("Expected Qwen3.5 text weights.") }
 +        let tokenizer = try GGUFTokenizer(archive: archive)
-+        let fields = Metadata(archive: archive, arch: arch)
-+        let configuration = try fields.configuration(tokenizer: tokenizer)
++        let fields = try GGUFQwenMetadata(metadata: archive.metadata, tensors: archive.tensors)
++        let configuration = try fields.qwen35Configuration(tokenizer: tokenizer)
 +        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: configuration)
 +        let plan = try GGUFHybridWeights(archive: archive, config: config, rowBudget: rowBudget)
 +        let size = try GGUFModelInfo.measure(plan.buffers)
@@ -1510,151 +1185,17 @@ index 0000000000000000000000000000000000000000..a34c267347626028f52d837ccd9494fa
 +        try weights.load(into: model)
 +        materializeModelForInference(model)
 +    }
-+
-+    private struct Metadata {
-+        let archive: GGUFArchive
-+        let arch: String
-+
-+        func number(_ field: String) throws -> Int {
-+            let key = "\(arch).\(field)"
-+            guard let number = archive.integer(key), number > 0, number <= Int32.max else {
-+                throw GGUFError("Expected a positive integer for \(key).")
-+            }
-+            return number
-+        }
-+
-+        func real(_ field: String) throws -> Float {
-+            let key = "\(arch).\(field)"
-+            guard case .float(let value) = archive.metadata[key], value.isFinite, value > 0 else {
-+                throw GGUFError("Expected a positive number for \(key).")
-+            }
-+            return value
-+        }
-+
-+        func schedule(count: Int, mtp: Int) throws -> [String] {
-+            let key = "\(arch).attention.recurrent_layers"
-+            if let layout = archive.metadata[key] {
-+                guard case .integers(let flags) = layout,
-+                    flags.count == count || (flags.count == count + mtp && flags.last == 0),
-+                    flags.allSatisfy({ $0 == 0 || $0 == 1 })
-+                else {
-+                    throw GGUFError("Invalid \(key) array.")
-+                }
-+                return flags.prefix(count).map { $0 == 1 ? "linear_attention" : "full_attention" }
-+            }
-+            // GGML uses every fourth layer for full attention when the interval is absent.
-+            let interval =
-+                archive.metadata["\(arch).full_attention_interval"] == nil
-+                ? 4 : try number("full_attention_interval")
-+            return (1 ... count).map {
-+                $0.isMultiple(of: interval) ? "full_attention" : "linear_attention"
-+            }
-+        }
-+
-+        func configuration(tokenizer: GGUFTokenizer) throws -> Data {
-+            let moe = arch == "qwen35moe"
-+            let denseKey = "\(arch).leading_dense_block_count"
-+            if archive.metadata[denseKey] != nil && archive.integer(denseKey) != 0 {
-+                throw GGUFError("Unsupported \(denseKey).")
-+            }
-+            let predictionKey = "\(arch).nextn_predict_layers"
-+            let mtp: Int
-+            if archive.metadata[predictionKey] == nil {
-+                mtp = 0
-+            } else {
-+                guard let layers = archive.integer(predictionKey), (0 ... 1).contains(layers) else {
-+                    throw GGUFError("Expected zero or one Qwen3.5 prediction layer.")
-+                }
-+                mtp = layers
-+            }
-+            if let scaling = archive.metadata["\(arch).rope.scaling.type"] {
-+                guard case .text("none") = scaling else {
-+                    throw GGUFError("Unsupported Qwen3.5 RoPE scaling.")
-+                }
-+            }
-+            guard archive.metadata["\(arch).attention.sliding_window"] == nil else {
-+                throw GGUFError("Unsupported Qwen3.5 sliding window attention.")
-+            }
-+            // GGUF counts the prediction block. MLX builds a separate drafter for it.
-+            let count = try number("block_count") - mtp
-+            guard count > 0, count <= archive.tensors.count / 8 else {
-+                throw GGUFError("Incomplete Qwen3.5 layer table.")
-+            }
-+            let types = try schedule(count: count, mtp: mtp)
-+            let heads = try number("attention.head_count")
-+            let kv = try number("attention.head_count_kv")
-+            let dim = try number("attention.key_length")
-+            let rotary = try number("rope.dimension_count")
-+            let keyHeads = try number("ssm.group_count")
-+            let valueHeads = try number("ssm.time_step_rank")
-+            let state = try number("ssm.state_size")
-+            let inner = try number("ssm.inner_size")
-+            guard try number("attention.value_length") == dim, heads.isMultiple(of: kv),
-+                dim * heads <= Int32.max / 2, rotary <= dim, rotary.isMultiple(of: 2),
-+                case .integers(let sections) = archive.metadata["\(arch).rope.dimension_sections"],
-+                sections.count == 4, sections.last == 0,
-+                sections.allSatisfy({ (0 ... rotary).contains($0) }),
-+                sections.reduce(0, +) * 2 == rotary, state * valueHeads == inner,
-+                valueHeads.isMultiple(of: keyHeads), 2 * (state * keyHeads + inner) <= Int32.max
-+            else { throw GGUFError("Inconsistent Qwen3.5 attention dimensions.") }
-+            let theta = try real("rope.freq_base")
-+            let factor = Float(rotary) / Float(dim)
-+            guard Int(Float(dim) * factor) == rotary else {
-+                throw GGUFError("MLX cannot represent the Qwen3.5 rotary dimension.")
-+            }
-+            var fields: [String: Any] = [
-+                "model_type": moe ? "qwen3_5_moe" : "qwen3_5",
-+                "hidden_size": try number("embedding_length"),
-+                "vocab_size": tokenizer.tokens.count, "eos_token_id": tokenizer.eos,
-+                "max_position_embeddings": try number("context_length"),
-+                "num_hidden_layers": count, "layer_types": types,
-+                "tie_word_embeddings": archive.tensors["output.weight"] == nil,
-+                "rms_norm_eps": try real("attention.layer_norm_rms_epsilon"),
-+                "rope_parameters": [
-+                    "type": "default", "partial_rotary_factor": factor,
-+                    "rope_theta": theta, "mrope_section": Array(sections.prefix(3)),
-+                ],
-+                "head_dim": dim, "num_attention_heads": heads, "num_key_value_heads": kv,
-+                "linear_num_value_heads": valueHeads, "linear_num_key_heads": keyHeads,
-+                "linear_key_head_dim": state, "linear_value_head_dim": state,
-+                "linear_conv_kernel_dim": try number("ssm.conv_kernel"),
-+            ]
-+            if mtp > 0 {
-+                fields["mtp_num_hidden_layers"] = mtp
-+                fields["mtp_use_dedicated_embeddings"] =
-+                    archive.tensors["blk.\(count).nextn.embed_tokens.weight"] != nil
-+            }
-+            if moe {
-+                let experts = try number("expert_count")
-+                let active = try number("expert_used_count")
-+                guard active <= experts else { throw GGUFError("Too many active Qwen3.5 experts.") }
-+                let width = try number("expert_feed_forward_length")
-+                fields["num_experts"] = experts
-+                fields["num_experts_per_tok"] = active
-+                fields["moe_intermediate_size"] = width
-+                fields["shared_expert_intermediate_size"] = try number(
-+                    "expert_shared_feed_forward_length")
-+                fields["norm_topk_prob"] = true
-+                fields["intermediate_size"] = width
-+            } else {
-+                guard archive.metadata["\(arch).expert_count"] == nil else {
-+                    throw GGUFError("Dense Qwen3.5 cannot load expert metadata.")
-+                }
-+                fields["intermediate_size"] = try number("feed_forward_length")
-+            }
-+            return try JSONSerialization.data(withJSONObject: fields)
-+        }
-+    }
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4.swift b/Libraries/MLXLLM/GGUFQwen4.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa5014284763317f33c3db237928b211912aae48
+index 0000000000000000000000000000000000000000..50e4d3fbee54bed8292cdab13b206fcc4e1c0ce9
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4.swift
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,44 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
++import LMDGGUF
 +import MLX
 +import MLXLMCommon
 +import MLXNN
@@ -1666,14 +1207,14 @@ index 0000000000000000000000000000000000000000..fa5014284763317f33c3db237928b211
 +    let weights: GGUFHybridWeights
 +
 +    init(archive: GGUFArchive, rowBudget: Int = GGUFRowEmbedding.defaultBudget) throws {
-+        let metadata = Metadata(archive: archive)
++        let metadata = try GGUFQwenMetadata(metadata: archive.metadata, tensors: archive.tensors)
 +        let tokenizer = try GGUFTokenizer(archive: archive)
-+        let configuration = try metadata.configuration(tokenizer: tokenizer)
++        let configuration = try metadata.qwen4Configuration(tokenizer: tokenizer)
 +        let decoder = JSONDecoder()
 +        decoder.keyDecodingStrategy = .convertFromSnakeCase
 +        let config = try decoder.decode(Qwen4MoEConfiguration.self, from: configuration)
 +        try config.validate()
-+        let plan = try GGUFHybridWeights(metadata: metadata, config: config, rowBudget: rowBudget)
++        let plan = try GGUFHybridWeights(archive: archive, metadata: metadata, config: config, rowBudget: rowBudget)
 +        let sizes = try GGUFModelInfo.measure(plan.buffers)
 +        self.weights = plan
 +        self.info = GGUFModelInfo(
@@ -1694,150 +1235,17 @@ index 0000000000000000000000000000000000000000..fa5014284763317f33c3db237928b211
 +        try weights.load(into: network)
 +        materializeModelForInference(model)
 +    }
-+
-+    struct Metadata {
-+        let archive: GGUFArchive
-+
-+        func number(_ key: String) throws -> Int {
-+            guard let value = archive.integer("qwen4exp.\(key)"), value > 0, value <= Int32.max
-+            else {
-+                throw GGUFError("Missing or invalid qwen4exp.\(key).")
-+            }
-+            return value
-+        }
-+
-+        func array(_ key: String) throws -> [Int] {
-+            guard case .integers(let values) = archive.metadata["qwen4exp.\(key)"] else {
-+                throw GGUFError("Expected an integer array for qwen4exp.\(key).")
-+            }
-+            return values
-+        }
-+
-+        func real(_ key: String) throws -> Float {
-+            guard case .float(let value) = archive.metadata["qwen4exp.\(key)"],
-+                value.isFinite, value > 0
-+            else { throw GGUFError("Invalid qwen4exp.\(key).") }
-+            return value
-+        }
-+
-+        func configuration(tokenizer: GGUFTokenizer) throws -> Data {
-+            for key in ["nextn_predict_layers", "leading_dense_block_count"] {
-+                if let value = archive.integer("qwen4exp.\(key)"), value != 0 {
-+                    throw GGUFError("Unsupported qwen4exp.\(key). Use a text trunk without MTP.")
-+                }
-+            }
-+            if let scaling = archive.metadata["qwen4exp.rope.scaling.type"] {
-+                guard case .text("none") = scaling else {
-+                    throw GGUFError("Unsupported Qwen4 RoPE scaling.")
-+                }
-+            }
-+            guard !archive.metadata.keys.contains(where: { $0.contains("hadamard") }) else {
-+                throw GGUFError(
-+                    "Qwen4 Hadamard-folded weights require a different activation layout.")
-+            }
-+            let layers = try number("block_count")
-+            let ratios = try array("attention.compress_ratios")
-+            guard layers == ratios.count, layers <= archive.tensors.count / 10,
-+                let ratio = ratios.first(where: { $0 > 1 }),
-+                ratios.allSatisfy({ $0 == 0 || $0 == ratio })
-+            else { throw GGUFError("Inconsistent Qwen4 sparse attention schedule.") }
-+            if archive.metadata["qwen4exp.attention.recurrent_layers"] != nil {
-+                guard try array("attention.recurrent_layers") == ratios.map({ $0 == 0 ? 1 : 0 })
-+                else {
-+                    throw GGUFError("Inconsistent Qwen4 recurrent layer schedule.")
-+                }
-+            }
-+            let hidden = try number("embedding_length")
-+            let head = try number("attention.key_length")
-+            let rotary = try number("rope.dimension_count")
-+            let sections = try array("rope.dimension_sections")
-+            let linearDim = try number("ssm.state_size")
-+            let values = try number("ssm.time_step_rank")
-+            let hc = try number("hyper_connection.count")
-+            guard try number("attention.value_length") == head,
-+                try number("ssm.inner_size") == values * linearDim,
-+                hc > 1, hc * hidden <= Int32.max,
-+                rotary <= head, sections.count == 4,
-+                sections.allSatisfy({ (0 ... rotary).contains($0) }),
-+                sections.reduce(0, +) * 2 == rotary
-+            else {
-+                throw GGUFError("Inconsistent Qwen4 attention or rotary dimensions.")
-+            }
-+            let ple = try embeddingFields(hidden: hidden, eos: tokenizer.eos, layers: layers)
-+            var config: [String: Any] = [
-+                "model_type": "qwen4_moe_text", "hidden_size": hidden, "num_hidden_layers": layers,
-+                "layer_types": ratios.map { $0 == 0 ? "linear_attention" : "full_attention" },
-+                "vocab_size": tokenizer.tokens.count, "eos_token_id": tokenizer.eos,
-+                "rms_norm_eps": try real("attention.layer_norm_rms_epsilon"),
-+                "tie_word_embeddings": archive.tensors["output.weight"] == nil,
-+                "max_position_embeddings": try number("context_length"),
-+                "rope_parameters": [
-+                    "rope_theta": try real("rope.freq_base"),
-+                    "partial_rotary_factor": Float(rotary) / Float(head),
-+                    "mrope_section": Array(sections.prefix(3)),
-+                ],
-+                "head_dim": head, "num_attention_heads": try number("attention.head_count"),
-+                "num_key_value_heads": try number("attention.head_count_kv"),
-+                "indexer_n_heads": try number("attention.indexer.head_count"),
-+                "indexer_kv_heads": 1,
-+                "indexer_head_dim": try number("attention.indexer.key_length"),
-+                "indexer_budget": try number("attention.indexer.top_k"),
-+                "indexer_compress_ratio": ratio,
-+                "linear_num_key_heads": try number("ssm.group_count"),
-+                "linear_num_value_heads": values,
-+                "linear_key_head_dim": linearDim, "linear_value_head_dim": linearDim,
-+                "linear_conv_kernel_dim": try number("ssm.conv_kernel"),
-+                "output_gate_type": "sigmoid",
-+                "hc_count": hc, "hc_lowrank": try number("hyper_connection.low_rank"),
-+                "num_experts": try number("expert_count"),
-+                "num_experts_per_tok": try number("expert_used_count"),
-+                "moe_intermediate_size": try number("expert_feed_forward_length"),
-+                "shared_expert_intermediate_size": try number("expert_shared_feed_forward_length"),
-+            ]
-+            // Float32 token embeddings start a Float32 residual stream even with half-precision experts.
-+            if archive.tensors["token_embd.weight"]?.storage == .f32 {
-+                config["dtype"] = "float32"
-+            }
-+            config.merge(ple) { _, new in new }
-+            return try JSONSerialization.data(withJSONObject: config)
-+        }
-+
-+        private func embeddingFields(hidden: Int, eos: Int, layers: Int) throws -> [String: Any] {
-+            if archive.metadata["qwen4exp.ple.layers"] == nil {
-+                // The MLX configuration requires dimensions even when no layer uses PLE.
-+                return [
-+                    "ple_layer_ids": [Int](), "ple_embed_dim": hidden, "ple_conv_kernel_size": 1,
-+                    "ngram_size": 2, "ngram_vocab_size_base": 2, "heads_per_ngram": 1,
-+                ]
-+            }
-+            let indices = try array("ple.layers")
-+            let size = try number("ple.ngram_size")
-+            let heads = try number("ple.heads_per_ngram")
-+            let width = try number("embedding_length_per_layer_input")
-+            let sizes = try array("ple.head_vocab_sizes")
-+            guard indices.count == 1, let layer = indices.first, (0 ..< layers).contains(layer),
-+                size > 1, sizes.count == (size - 1) * heads, let first = sizes.first,
-+                sizes.allSatisfy({ $0 > 1 && $0 <= Int32.max }),
-+                width * sizes.count == hidden,
-+                archive.integer("qwen4exp.ple.eos_token_id") == eos
-+            else { throw GGUFError("Expected one compatible Qwen4 n-gram embedding layer.") }
-+            return [
-+                "ple_layer_ids": [layer + 1], "ple_embed_dim": hidden,
-+                "ple_conv_kernel_size": try number("ple.conv_kernel"), "ngram_size": size,
-+                "ngram_vocab_size_base": first, "heads_per_ngram": heads,
-+            ]
-+        }
-+    }
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4Tokenizer.swift b/Libraries/MLXLLM/GGUFQwen4Tokenizer.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca29db8217e14c0362c3ae5481180c2d3c94627a
+index 0000000000000000000000000000000000000000..801e8dc3529f88fdcfb37ccbd8d348267e9d6aa1
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4Tokenizer.swift
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,74 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
++import LMDGGUF
 +import MLXLMCommon
 +
 +/// Qwen4 looks up a complete pre-tokenized piece before attempting byte-pair merges.
@@ -1854,28 +1262,13 @@ index 0000000000000000000000000000000000000000..ca29db8217e14c0362c3ae5481180c2d
 +    init(base: any Tokenizer, tokenizer: GGUFTokenizer, pattern: String) throws {
 +        self.base = base
 +        words = try NSRegularExpression(pattern: pattern)
-+        let markers = tokenizer.tokens.indices.filter {
-+            tokenizer.types[$0] == 3 || tokenizer.types[$0] == 4 || $0 == tokenizer.eos
-+                || $0 == tokenizer.bos
-+        }.map { tokenizer.tokens[$0] }
++        let markers = tokenizer.markers
 +        guard !markers.contains("") else { throw GGUFError("Empty Qwen4 special token.") }
 +        let expression = markers.sorted { $0.count > $1.count }
 +            .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
 +        specials = try NSRegularExpression(pattern: expression)
 +        if tokenizer.addBOS, let bos = tokenizer.bos { prefix = [bos] } else { prefix = [] }
 +    }
-+
-+    private static let alphabet: [Unicode.Scalar] = {
-+        var next: UInt32 = 256
-+        return (0 ... 255).map { index in
-+            switch index {
-+            case 33 ... 126, 161 ... 172, 174 ... 255: return Unicode.Scalar(UInt8(index))
-+            default:
-+                defer { next += 1 }
-+                return Unicode.Scalar(next)!
-+            }
-+        }
-+    }()
 +
 +    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
 +        let normalized = text.precomposedStringWithCanonicalMapping
@@ -1884,8 +1277,7 @@ index 0000000000000000000000000000000000000000..ca29db8217e14c0362c3ae5481180c2d
 +        func appendWords(_ range: NSRange) {
 +            for match in words.matches(in: normalized, range: range) {
 +                let piece = source.substring(with: match.range)
-+                let key = String(
-+                    String.UnicodeScalarView(piece.utf8.map { Self.alphabet[Int($0)] }))
++                let key = BytePairAlphabet.piece(piece.utf8)
 +                if let id = base.convertTokenToId(key), base.convertIdToToken(id) == key {
 +                    result.append(id)
 +                } else {
@@ -1926,13 +1318,14 @@ index 0000000000000000000000000000000000000000..ca29db8217e14c0362c3ae5481180c2d
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..7d12300629ad5235ef87e5d99ea74907affa7ef0
+index 0000000000000000000000000000000000000000..712b7dfea7210a1cf4761ecc5de53f4f94da4a12
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4Weights.swift
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,522 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
++import LMDGGUF
 +import MLX
 +import MLXLMCommon
 +import MLXNN
@@ -1985,11 +1378,11 @@ index 0000000000000000000000000000000000000000..7d12300629ad5235ef87e5d99ea74907
 +    private var sizes: [Int] = []
 +    private(set) var buffers: [Tensor] = []
 +
-+    init(metadata: GGUFQwen4.Metadata, config: Qwen4MoEConfiguration, rowBudget: Int) throws {
++    init(archive: GGUFArchive, metadata: GGUFQwenMetadata, config: Qwen4MoEConfiguration, rowBudget: Int) throws {
 +        self.config = config
 +        self.rowBudget = rowBudget
-+        streamExperts = metadata.archive.streamExperts
-+        source = metadata.archive.tensors
++        streamExperts = archive.streamExperts
++        source = archive.tensors
 +        let hidden = config.hiddenSize
 +        try weight("token_embd", "model.embed_tokens", [config.vocabSize, hidden])
 +        if !config.tieWordEmbeddings {
@@ -2267,7 +1660,7 @@ index 0000000000000000000000000000000000000000..7d12300629ad5235ef87e5d99ea74907
 +    }
 +
 +    private mutating func embedding(
-+        _ wire: String, _ name: String, _ metadata: GGUFQwen4.Metadata,
++        _ wire: String, _ name: String, _ metadata: GGUFQwenMetadata,
 +        config: Qwen4MoEConfiguration
 +    )
 +        throws
@@ -2642,43 +2035,6 @@ index 0000000000000000000000000000000000000000..5a598089cf0b9f38f63a796666f5b486
 +            .inverse(decoded, signs: signs, useKernel: !training)
 +    }
 +}
-diff --git a/Libraries/MLXLLM/GGUFRowWorkspace.swift b/Libraries/MLXLLM/GGUFRowWorkspace.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..4128b82882ca1d8a8e7b4bd8ec87b54b49bfbd99
---- /dev/null
-+++ b/Libraries/MLXLLM/GGUFRowWorkspace.swift
-@@ -0,0 +1,31 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
-+
-+/// Describe the row cache without retaining the checkpoint's mapped tensors.
-+public struct GGUFRowWorkspace: Sendable {
-+    public enum Decoding: Sendable {
-+        case direct
-+        case staged
-+        case affine(bits: Int64, rotated: Bool)
-+    }
-+
-+    public let ngramHead: Bool
-+    public let capacity: Int64
-+    public let width: Int64
-+    public let rowBytes: Int64
-+    public let encodedRowBytes: Int64
-+    public let decoding: Decoding
-+
-+    init(_ tensor: GGUFArchive.Tensor) {
-+        ngramHead = tensor.ngramHead
-+        capacity = Int64(tensor.rowCapacity)
-+        width = Int64(tensor.shape[1])
-+        rowBytes = Int64(tensor.rowBytes)
-+        let block = tensor.storage.block
-+        encodedRowBytes = width / Int64(block.elements) * Int64(block.bytes)
-+        if let bits = tensor.storage.affineBits {
-+            decoding = .affine(bits: Int64(bits), rotated: tensor.storage == .pq2Zero)
-+        } else {
-+            decoding = [.f32, .f16, .bf16].contains(tensor.storage) ? .direct : .staged
-+        }
-+    }
-+}
 diff --git a/Libraries/MLXLLM/GGUFVisionCheckpoint.swift b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..aa001c7545b8dc6d509bc1d8041f064616798238
@@ -2855,13 +2211,14 @@ index 0000000000000000000000000000000000000000..aa001c7545b8dc6d509bc1d8041f0646
 +}
 diff --git a/Libraries/MLXLLM/GGUFVisionProjector.swift b/Libraries/MLXLLM/GGUFVisionProjector.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..492633e92f3441ff65b9ab00d7c4b523c84a6695
+index 0000000000000000000000000000000000000000..e0173e6796a0f28c92e785f64a7ddb26542299a6
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFVisionProjector.swift
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,78 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
++import LMDGGUF
 +import MLX
 +import MLXNN
 +
@@ -2886,87 +2243,17 @@ index 0000000000000000000000000000000000000000..492633e92f3441ff65b9ab00d7c4b523
 +
 +    public init(url: URL, outputWidth: Int) throws {
 +        let archive = try GGUFArchive(url: url)
-+        let vision = try Vision(archive: archive, outputWidth: outputWidth)
-+        let processor = try Processor(archive: archive, patchSize: vision.patchSize)
-+        let encoder = JSONEncoder()
-+        encoder.keyEncodingStrategy = .convertToSnakeCase
-+        configuration = try encoder.encode(vision)
-+        deepstackCount = vision.deepstackVisualIndexes.count
-+        processorConfiguration = try encoder.encode(processor)
-+
-+        var remaining = archive.tensors
-+        var weights = [String: GGUFArchive.Tensor]()
-+        func take(_ name: String, _ shape: [Int], linear: Bool = false) throws -> GGUFArchive.Tensor
-+        {
-+            guard let tensor = remaining.removeValue(forKey: name) else {
-+                throw GGUFError("Missing vision tensor \(name).")
-+            }
-+            guard tensor.shape == shape else {
-+                throw GGUFError("Expected \(name) shape \(shape), found \(tensor.shape).")
-+            }
-+            switch tensor.storage {
-+            case .f32, .f16, .bf16: return tensor
-+            default:
-+                guard linear, shape.count == 2,
-+                    tensor.storage.block.elements > 1 || tensor.storage == .e4m3
-+                else {
-+                    throw GGUFError(
-+                        "Unsupported vision tensor precision \(tensor.storage) for \(name).")
-+                }
-+                return tensor
-+            }
-+        }
-+        func bind(_ name: String, _ path: String, _ shape: [Int]) throws {
-+            weights[path + ".weight"] = try take(name + ".weight", shape, linear: shape.count == 2)
-+            weights[path + ".bias"] = try take(name + ".bias", [shape[0]])
-+        }
-+
-+        let width = vision.hiddenSize
-+        let patch = vision.patchSize
-+        let plane = [width, vision.inChannels, patch, patch]
-+        let first = try take("v.patch_embd.weight", plane)
-+        let second = try take("v.patch_embd.weight.1", plane)
-+        guard first.storage == second.storage else {
-+            throw GGUFError("The two temporal patch weights must use the same precision.")
-+        }
-+        firstPatch = first
-+        secondPatch = second
-+        weights["patch_embed.proj.bias"] = try take("v.patch_embd.bias", [width])
-+        weights["pos_embed.weight"] = try take(
-+            "v.position_embd.weight", [vision.numPositionEmbeddings, width])
-+
-+        for index in 0 ..< vision.depth {
-+            let source = "v.blk.\(index)."
-+            let target = "blocks.\(index)."
-+            try bind(source + "ln1", target + "norm1", [width])
-+            try bind(source + "ln2", target + "norm2", [width])
-+            try bind(source + "attn_qkv", target + "attn.qkv", [3 * width, width])
-+            try bind(source + "attn_out", target + "attn.proj", [width, width])
-+            try bind(
-+                source + "ffn_up", target + "mlp.linear_fc1", [vision.intermediateSize, width])
-+            try bind(
-+                source + "ffn_down", target + "mlp.linear_fc2", [width, vision.intermediateSize])
-+        }
-+
-+        let merged = width * vision.spatialMergeSize * vision.spatialMergeSize
-+        try bind("v.post_ln", "merger.norm", [width])
-+        try bind("mm.0", "merger.linear_fc1", [merged, merged])
-+        try bind("mm.2", "merger.linear_fc2", [outputWidth, merged])
-+        for (index, block) in vision.deepstackVisualIndexes.enumerated() {
-+            let source = "v.deepstack.\(block)."
-+            let target = "deepstack_merger_list.\(index)."
-+            try bind(source + "norm", target + "norm", [merged])
-+            try bind(source + "fc1", target + "linear_fc1", [merged, merged])
-+            try bind(source + "fc2", target + "linear_fc2", [outputWidth, merged])
-+        }
-+        if let unexpected = remaining.keys.sorted().first {
-+            throw GGUFError("Unexpected vision tensor \(unexpected).")
-+        }
-+        parameters = weights
++        let layout = try GGUFVisionLayout(
++            metadata: archive.metadata, tensors: archive.tensors, outputWidth: outputWidth)
++        configuration = layout.configuration
++        deepstackCount = layout.deepstackCount
++        processorConfiguration = layout.processorConfiguration
++        firstPatch = layout.firstPatch
++        secondPatch = layout.secondPatch
++        parameters = layout.parameters
 +        let kernel = GGUFArchive.Tensor(
-+            shape: [width, vision.temporalPatchSize, patch, patch, vision.inChannels],
-+            storage: first.storage, data: Data())
-+        let sizes = try GGUFModelInfo.measure(Array(weights.values) + [kernel])
++            shape: layout.kernelShape, storage: layout.firstPatch.storage, data: Data())
++        let sizes = try GGUFModelInfo.measure(Array(layout.parameters.values) + [kernel])
 +        decodedBufferSizes = sizes.buffers
 +        weightBytes = sizes.bytes
 +    }
@@ -3004,103 +2291,6 @@ index 0000000000000000000000000000000000000000..492633e92f3441ff65b9ab00d7c4b523
 +        }
 +        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
 +        eval(model)
-+    }
-+}
-+
-+extension GGUFVisionProjector {
-+    private struct Vision: Encodable {
-+        let modelType = "qwen3_vl"
-+        let depth: Int
-+        let hiddenSize: Int
-+        let intermediateSize: Int
-+        let outHiddenSize: Int
-+        let numHeads: Int
-+        let patchSize: Int
-+        let spatialMergeSize = 2
-+        let temporalPatchSize = 2
-+        let numPositionEmbeddings: Int
-+        let inChannels = 3
-+        let hiddenAct = "gelu_pytorch_tanh"
-+        let deepstackVisualIndexes: [Int]
-+
-+        init(archive: GGUFArchive, outputWidth: Int) throws {
-+            let metadata = archive.metadata
-+            guard case .text("clip") = metadata["general.architecture"],
-+                case .text("mmproj") = metadata["general.type"],
-+                case .text("qwen3vl_merger") = metadata["clip.projector_type"],
-+                archive.integer("clip.has_vision_encoder") == 1
-+            else { throw GGUFError("Expected a vision-only Qwen3-VL merger projector.") }
-+            for key in ["clip.has_audio_encoder", "clip.has_gen_audio_encoder", "clip.use_silu"]
-+            where metadata[key] != nil && archive.integer(key) != 0 {
-+                throw GGUFError("Unsupported Qwen3-VL projector flag \(key).")
-+            }
-+            guard archive.integer("clip.use_gelu") == 1,
-+                case .float(let epsilon) = metadata["clip.vision.attention.layer_norm_epsilon"],
-+                epsilon == 1e-6,
-+                archive.integer("clip.vision.spatial_merge_size") == spatialMergeSize
-+            else {
-+                throw GGUFError("Expected GELU, layer norm epsilon 1e-6 and 2x2 spatial merging.")
-+            }
-+
-+            func dimension(_ field: String) throws -> Int {
-+                let key = "clip.vision." + field
-+                guard let value = archive.integer(key), value > 0, value <= Int32.max else {
-+                    throw GGUFError("Missing or invalid \(key).")
-+                }
-+                return value
-+            }
-+            depth = try dimension("block_count")
-+            guard case .integers(let layers) = metadata["clip.vision.is_deepstack_layers"],
-+                layers.count == depth, layers.allSatisfy({ $0 == 0 || $0 == 1 })
-+            else { throw GGUFError("Expected one Boolean DeepStack flag per vision block.") }
-+            deepstackVisualIndexes = layers.indices.filter { layers[$0] == 1 }
-+            outHiddenSize = try dimension("projection_dim")
-+            guard outHiddenSize == outputWidth else {
-+                throw GGUFError(
-+                    "Vision output width \(outHiddenSize) does not match text width \(outputWidth)."
-+                )
-+            }
-+            hiddenSize = try dimension("embedding_length")
-+            intermediateSize = try dimension("feed_forward_length")
-+            numHeads = try dimension("attention.head_count")
-+            guard hiddenSize % numHeads == 0, hiddenSize / numHeads % 4 == 0 else {
-+                throw GGUFError("Each vision attention head needs a width divisible by four.")
-+            }
-+            patchSize = try dimension("patch_size")
-+            let imageSize = try dimension("image_size")
-+            let side = imageSize / patchSize
-+            guard imageSize % patchSize == 0, side % spatialMergeSize == 0, side * side <= Int32.max
-+            else {
-+                throw GGUFError("Invalid vision patch grid.")
-+            }
-+            numPositionEmbeddings = side * side
-+        }
-+    }
-+
-+    private struct Processor: Encodable {
-+        let imageMean: [Float]
-+        let imageStd: [Float]
-+        let patchSize: Int
-+        let mergeSize = 2
-+        let temporalPatchSize = 2
-+        let minPixels: Int
-+        let maxPixels: Int
-+        let imageProcessorType = "Qwen2VLImageProcessorFast"
-+
-+        init(archive: GGUFArchive, patchSize: Int) throws {
-+            guard case .floats(let mean) = archive.metadata["clip.vision.image_mean"],
-+                case .floats(let std) = archive.metadata["clip.vision.image_std"],
-+                mean.allSatisfy(\.isFinite), std.allSatisfy({ $0.isFinite && $0 > 0 })
-+            else { throw GGUFError("Expected finite RGB means and positive standard deviations.") }
-+            imageMean = mean
-+            imageStd = std
-+            self.patchSize = patchSize
-+            // Match the native Qwen3.5 budget of 64 to 16,384 merged image tokens.
-+            let stride = patchSize * mergeSize
-+            guard stride <= 32_768 else { throw GGUFError("Unsupported vision patch size.") }
-+            minPixels = 64 * stride * stride
-+            maxPixels = 16_384 * stride * stride
-+        }
 +    }
 +}
 diff --git a/Libraries/MLXVLM/GGUFVision.swift b/Libraries/MLXVLM/GGUFVision.swift

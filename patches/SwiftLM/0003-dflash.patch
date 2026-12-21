@@ -2658,10 +2658,10 @@ index 0000000000000000000000000000000000000000..1ba886569c6934678376fca65e976e2e
 +}
 diff --git a/tests/SwiftLMTests/Qwen35DFlashTests.swift b/tests/SwiftLMTests/Qwen35DFlashTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..08387f697f3b033a0b6c25bcd843df972b9d8355
+index 0000000000000000000000000000000000000000..4f3525b652ae0965fb0bd49cd9a09cff37924284
 --- /dev/null
 +++ b/tests/SwiftLMTests/Qwen35DFlashTests.swift
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,486 @@
 +//
 +//  Qwen35DFlashTests.swift
 +//  SwiftLMTests
@@ -2674,6 +2674,7 @@ index 0000000000000000000000000000000000000000..08387f697f3b033a0b6c25bcd843df97
 +@testable import DFlash
 +import Darwin
 +import Foundation
++import LMDModels
 +import MLX
 +import MLXLLM
 +import MLXLMCommon

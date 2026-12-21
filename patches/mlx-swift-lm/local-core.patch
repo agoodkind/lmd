@@ -1,5 +1,5 @@
 diff --git a/Package.swift b/Package.swift
-index b16ae7a41e6b30c6a9f4f46b33bc5c17aa10786d..cae6432457dc30a9318ba4bdb69da86e34e9d2c7 100644
+index 5c8612fd14b208093d6c9daa2b4710a870e5705f..3494c3f62185df136d62f1c611c642dc6a4764fa 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -71,19 +71,35 @@ let package = Package(
@@ -47,7 +47,7 @@ index b16ae7a41e6b30c6a9f4f46b33bc5c17aa10786d..cae6432457dc30a9318ba4bdb69da86e
                  "MLXLMCommon",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
-@@ -192,6 +209,8 @@ let package = Package(
+@@ -191,6 +208,8 @@ let package = Package(
          .testTarget(
              name: "MLXLMTests",
              dependencies: [

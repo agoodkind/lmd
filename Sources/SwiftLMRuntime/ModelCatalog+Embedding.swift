@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import LMDModels
 import MLXVLM
 import SwiftLMCore
 
@@ -50,9 +51,28 @@ extension ModelCatalog {
       let model = try decoder.decode(EmbeddingMetadata.self, from: data)
       if ["siglip", "siglip2"].contains(model.modelType) {
         let directory = URL(fileURLWithPath: modelDir)
-        return ModelCapabilities(
-          text: Siglip2ImageEmbedding.supportsTextCheckpoint(at: directory),
-          vision: Siglip2ImageEmbedding.supportsCheckpoint(at: directory))
+        let checkpoint: Siglip2Checkpoint
+        do {
+          checkpoint = try Siglip2Checkpoint(
+            configuration: data,
+            processor: Data(contentsOf: directory.appending(component: "preprocessor_config.json")))
+        } catch {
+          log.debug("catalog.invalid_siglip_image path=\(modelDir, privacy: .public)")
+          return ModelCapabilities(text: false, vision: false)
+        }
+        guard let text = checkpoint.text else {
+          return ModelCapabilities(text: false, vision: true)
+        }
+        do {
+          try text.validate(visionWidth: checkpoint.vision.hiddenSize)
+        } catch {
+          log.debug("catalog.invalid_siglip_text path=\(modelDir, privacy: .public)")
+          return ModelCapabilities(text: false, vision: true)
+        }
+        let tokenizer = ["tokenizer.json", "tokenizer_config.json"].allSatisfy { filename in
+          fileManager.isReadableFile(atPath: directory.appending(component: filename).path)
+        }
+        return ModelCapabilities(text: tokenizer, vision: true)
       }
       guard let file = model.processorFile,
         let contents = fileManager.contents(atPath: "\(modelDir)/\(file)")

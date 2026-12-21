@@ -10,7 +10,6 @@
 
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
 import MLXVLM
@@ -88,7 +87,7 @@ struct DeepseekV41VisionCheckpoint: Decodable, Sendable {
 
 // MARK: - DeepseekV41VisionModel
 
-final class DeepseekV41VisionModel: Module, VLMDirectoryPreparing {
+final class DeepseekV41VisionModel: Module, VLMDirectoryPreparing, VLMProcessorMetadataProviding {
   let configuration: DeepseekV41VisionCheckpoint
   @ModuleInfo(key: "language_model") var language: DeepseekV41Model
   let media: DeepseekV41VisionEmbedding
@@ -102,8 +101,15 @@ final class DeepseekV41VisionModel: Module, VLMDirectoryPreparing {
   var loraLayers: [Module] { language.loraLayers }
   var excludedCheckpointNamespaces: [String] { ["mtp", "language_model.mtp"] }
 
+  static func processorConfiguration(in _: URL, context: VLMProcessorLoadingContext)
+    -> VLMProcessorConfiguration
+  {
+    VLMProcessorConfiguration(
+      data: context.configurationData, processorType: "DeepseekV41VisionProcessor")
+  }
+
   func prepareModelDirectory(_ directory: URL) throws {
-    try language.loadEngramMap(from: directory)
+    try language.prepareModelDirectory(directory)
   }
 
   func validate(tokenizer: any Tokenizer) throws {

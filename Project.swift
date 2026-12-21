@@ -93,10 +93,10 @@ func testTarget(
   )
 }
 
-let commandLineToolNames = [
-  "lmd",
-  "lmd-serve",
-  "SwiftLM",
+let commandLineToolNames = ["lmd", "lmd-serve", "SwiftLM"]
+
+let modelTestLibraries = [
+  "LMDModels", "MLXLLM", "MLX", "MLXNN", "MLXLMCommon", "MLXVLM", "MLXHuggingFace", "Tokenizers",
 ]
 
 let tests: [Target] = [
@@ -105,19 +105,19 @@ let tests: [Target] = [
   testTarget(
     "SwiftLMBackendTests",
     ["AppLogger", "LMDServing", "SwiftLMBackend", "SwiftLMCore"],
-    external: ["MLXLLM", "MLX", "MLXNN", "MLXLMCommon", "MLXVLM", "MLXHuggingFace", "Tokenizers"],
+    external: modelTestLibraries,
     resources: [.folderReference(path: "Tests/SwiftLMBackendTests/Fixtures/GemmaVideoTokenizer")]),
   testTarget(
     "SwiftLMEmbedTests",
     ["SwiftLMEmbed", "SwiftLMCore", "SwiftLMTrace"],
-    external: ["LMDModels", "MLXEmbedders", "MLX", "MLXLMCommon"]),
+    external: modelTestLibraries + ["MLXEmbedders"]),
   testTarget("SwiftLMMonitorTests", ["SwiftLMMonitor"]),
   testTarget("LMDBenchToolTests", ["LMDBenchTool"]),
   testTarget("SwiftLMMetricsTests", ["SwiftLMMetrics"], external: ["Metrics"]),
   testTarget(
     "SwiftLMRuntimeTests",
     ["SwiftLMRuntime", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace"],
-    external: ["LMDGGUF", "LMDModels", "MLXLMCommon", "MLXVLM"]),
+    external: ["LMDGGUF", "LMDModels", "MLXLLM", "MLXLMCommon", "MLXVLM"]),
   testTarget("SwiftLMControlTests", ["SwiftLMControl", "SwiftLMCore", "SwiftLMRuntime"]),
   testTarget("SwiftLMTUITests", ["SwiftLMTUI"]),
   testTarget(
@@ -318,6 +318,7 @@ let project = Project(
         .external(name: "MLX"),
         .external(name: "MLXNN"),
         .external(name: "MLXEmbedders"),
+        .external(name: "MLXLLM"),
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
         .external(name: "MLXHuggingFace"),

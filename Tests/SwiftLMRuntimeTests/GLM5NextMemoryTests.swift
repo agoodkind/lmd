@@ -8,6 +8,7 @@
 
 import Foundation
 import LMDModels
+import MLXLLM
 import MLXVLM
 import Nimble
 import SwiftLMCore
@@ -198,6 +199,16 @@ extension GLM5NextMemoryTests {
       {"id":58,"content":"<|begin_of_video|>","special":true},
       {"id":59,"content":"<|end_of_video|>","special":true}]}
     """
+  }
+
+  func testRegisteredTextModelsAllocateBothLayerCaches() async throws {
+    await LMDModelTypes.register()
+    for (family, metadata) in [("glm5_next", wrapper), ("glm5_next_text", text)] {
+      let model = try await LLMTypeRegistry.shared.createModel(
+        configuration: Data(metadata.utf8), modelType: family)
+      let caches = try model.newCache(parameters: nil)
+      expect(caches.count) == 2
+    }
   }
 
   func testRegisteredVisionModelUsesCheckpointLimits() async throws {

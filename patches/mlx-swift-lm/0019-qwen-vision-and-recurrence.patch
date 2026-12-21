@@ -1,16 +1,31 @@
 diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
-index 16ee64e970ac0725ca74891017faa31d6129f82d..4626724c7e35f4f13bf00cafa3d4e75259ae4bab 100644
+index 16ee64e970ac0725ca74891017faa31d6129f82d..37eabb7fe6052b732abc7ea3ac9ced64a0534391 100644
 --- a/Libraries/MLXLLM/Models/Qwen35.swift
 +++ b/Libraries/MLXLLM/Models/Qwen35.swift
-@@ -34,7 +34,7 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
+@@ -19,7 +19,7 @@ private enum RopeParametersCodingKey: String, CodingKey {
+ }
+
+ public struct Qwen35TextConfiguration: Codable, Sendable {
+-    var modelType: String = ""
++    public internal(set) var modelType: String = ""
+     public internal(set) var hiddenSize: Int = 4096
+     public internal(set) var hiddenLayers: Int = 32
+     public internal(set) var intermediateSize: Int = 14336
+@@ -32,10 +32,10 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
+     public internal(set) var linearConvKernelDim: Int = 4
+     var rmsNormEps: Float = 1e-6
      public internal(set) var vocabularySize: Int = 151_936
-     var ropeTheta: Float = 100000.0
-     var partialRotaryFactor: Float = 0.25
+-    var ropeTheta: Float = 100000.0
+-    var partialRotaryFactor: Float = 0.25
 -    var maxPositionEmbeddings: Int = 131072
+-    var tieWordEmbeddings: Bool = false
++    public internal(set) var ropeTheta: Float = 100000.0
++    public internal(set) var partialRotaryFactor: Float = 0.25
 +    public internal(set) var maxPositionEmbeddings: Int = 131072
-     var tieWordEmbeddings: Bool = false
++    public internal(set) var tieWordEmbeddings: Bool = false
      var attentionBias: Bool = false
      public internal(set) var headDim: Int?
+     var ropeScaling: [String: StringOrNumber]?
 @@ -322,7 +322,10 @@ final class Qwen35GatedDeltaNet: Module {
      func projectInputs(_ inputs: MLXArray, batch: Int, sequence: Int) -> (
          qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
@@ -504,12 +519,12 @@ index 16ee64e970ac0725ca74891017faa31d6129f82d..4626724c7e35f4f13bf00cafa3d4e752
  }
 
 +extension Qwen35Model: CheckedExpertModel {
-+    package var streamsExperts: Bool { expertStreaming != nil }
-+    package var expertReadFailed: Bool {
++    public var streamsExperts: Bool { expertStreaming != nil }
++    public var expertReadFailed: Bool {
 +        guard let expertStreaming else { return false }
 +        return Task.isCancelled || expertStreaming.failed
 +    }
-+    package func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
++    public func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
 +
 +    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
 +        try checkExpertReads()
@@ -532,6 +547,21 @@ index 16ee64e970ac0725ca74891017faa31d6129f82d..4626724c7e35f4f13bf00cafa3d4e752
  extension Qwen35Model: SpeculativeCacheRewindModel {
      public var maximumNativeTargetCacheRewind: Int { 1 }
  }
+diff --git a/Libraries/MLXLLM/Models/Qwen35MoE.swift b/Libraries/MLXLLM/Models/Qwen35MoE.swift
+index c261363699538e79ced657e65ee98113956b2926..2cbb60c3916b7cddf0a28b134932dfd6239847a1 100644
+--- a/Libraries/MLXLLM/Models/Qwen35MoE.swift
++++ b/Libraries/MLXLLM/Models/Qwen35MoE.swift
+@@ -13,8 +13,8 @@ import MLXLMCommon
+ import MLXNN
+
+ public struct Qwen35Configuration: Codable, Sendable {
+-    var modelType: String
+-    var textConfig: Qwen35TextConfiguration
++    public internal(set) var modelType: String
++    public internal(set) var textConfig: Qwen35TextConfiguration
+
+     enum CodingKeys: String, CodingKey {
+         case modelType = "model_type"
 diff --git a/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift b/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..a527926d7a37d83d33107f8be1769eb7ba3f6eee
@@ -816,84 +846,6 @@ index 872c3bf84923c96537280f7cafbe091202f471ab..20c2f29db09268d114b0f254d18cb2b6
          return gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
      }
 
-diff --git a/Libraries/MLXLMCommon/QwenChatTemplate.swift b/Libraries/MLXLMCommon/QwenChatTemplate.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..ea5bc250176df90725ddd7e9f9f86c9d4d1b7d56
---- /dev/null
-+++ b/Libraries/MLXLMCommon/QwenChatTemplate.swift
-@@ -0,0 +1,72 @@
-+//
-+//  QwenChatTemplate.swift
-+//  MLXLMCommon
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
-+//  Copyright © 2026, all rights reserved.
-+//
-+
-+import Foundation
-+
-+public enum QwenChatTemplate {
-+    public static func compatible(_ source: String) -> String {
-+        // Older Qwen3 templates discard reasoning before the latest user message.
-+        if !source.contains("preserve_thinking"),
-+            source.contains("message.reasoning_content is defined"),
-+            source.contains("ns.last_query_index")
-+        {
-+            return source.replacingOccurrences(
-+                of: "{%- if loop.index0 > ns.last_query_index %}",
-+                with:
-+                    "{%- if (preserve_thinking | default(false)) or loop.index0 > ns.last_query_index %}"
-+            )
-+        }
-+        return compatibleToolLoop(source)
-+    }
-+
-+    private static func compatibleToolLoop(_ source: String) -> String {
-+        // The Qwen4 tool-order loop uses the Swift Jinja keyword "call" as an identifier.
-+        guard let start = source.range(of: "for call in message.get('tool_calls') or []"),
-+            let end = source.range(of: "endfor", range: start.upperBound ..< source.endIndex)
-+        else { return source }
-+        let scope = start.lowerBound ..< end.lowerBound
-+        let loop = String(source[scope]).replacingOccurrences(
-+            of: #"\bcall(?=\s+(in|is)\b|\.(id\b|get\())"#,
-+            with: "qwen_tool_entry", options: .regularExpression)
-+        return source.replacingCharacters(in: scope, with: loop)
-+    }
-+
-+    /// Give templates that emit their own thinking delimiters the prior reasoning separately.
-+    public static func messages(_ messages: [Message], template: String) -> [Message] {
-+        guard template.contains("reasoning_content"), template.contains("<think>") else {
-+            return messages
-+        }
-+        return messages.map { message in
-+            guard message["role"] as? String == "assistant", message["reasoning_content"] == nil
-+            else { return message }
-+            var result = message
-+            if let text = message["content"] as? String, let split = split(text) {
-+                result["reasoning_content"] = split.reasoning
-+                result["content"] = split.answer
-+            } else if var parts = message["content"] as? [Message],
-+                let first = parts.first, first["type"] as? String == "text",
-+                let text = first["text"] as? String, let split = split(text)
-+            {
-+                result["reasoning_content"] = split.reasoning
-+                parts[0]["text"] = split.answer
-+                result["content"] = parts
-+            }
-+            return result
-+        }
-+    }
-+
-+    private static func split(_ value: String) -> (reasoning: String, answer: String)? {
-+        let opening = "<think>"
-+        guard value.hasPrefix(opening), let end = value.range(of: "</think>") else { return nil }
-+        let inner = value[..<end.lowerBound].dropFirst(opening.count)
-+        return (
-+            String(inner).trimmingCharacters(in: .newlines),
-+            String(value[end.upperBound...]).trimmingCharacters(in: .newlines)
-+        )
-+    }
-+}
 diff --git a/Libraries/MLXVLM/Models/Qwen25VL.swift b/Libraries/MLXVLM/Models/Qwen25VL.swift
 index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..b3c13c4fe472671d5bfdad1f95a5b32af97e815f 100644
 --- a/Libraries/MLXVLM/Models/Qwen25VL.swift
@@ -1874,7 +1826,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b247399
      public var loraLayers: [Module] {
          languageModel.model.layers
 diff --git a/Libraries/MLXVLM/Models/QwenVL.swift b/Libraries/MLXVLM/Models/QwenVL.swift
-index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..a2c776a0b1fd1ebf8fbc62e987cee1e5a0d53f56 100644
+index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..379c158d7674f881f0e6d2ab9e705b867ec2871a 100644
 --- a/Libraries/MLXVLM/Models/QwenVL.swift
 +++ b/Libraries/MLXVLM/Models/QwenVL.swift
 @@ -244,6 +244,19 @@ public struct QwenVL {
@@ -1887,7 +1839,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..a2c776a0b1fd1ebf8fbc62e987cee1e5
 +
 +    // Qwen2's image processor permits positive inputs smaller than the patch factor.
 +    // DOTS uses the original aspect ratio when scaling these images up to the pixel budget.
-+    static func roundedTargetSize(
++    public static func roundedTargetSize(
 +        height: Int, width: Int, factor: Int, minPixels: Int, maxPixels: Int,
 +        clampMinimumSide: Bool = false
 +    ) throws -> (Int, Int) {

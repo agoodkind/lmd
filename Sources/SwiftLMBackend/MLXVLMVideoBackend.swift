@@ -315,7 +315,7 @@ struct VideoGenerationSettings {
     var sampling = GenerateParameters(
       maxTokens: request.maxTokens, temperature: request.temperature)
     request.sampling?.apply(to: &sampling)
-    sampling.useServerSampling = true
+    sampling.serverPenalties = ServerPenalties.self
     if request.ignoreEOS { sampling.suppressedTokenIDs = ids }
     progress = request.returnProgress ? VideoPrefillProgress(emit: emit) : nil
     if let progress {

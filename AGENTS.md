@@ -49,7 +49,7 @@ The broker starts one model host per loaded model. Clients use the control servi
 
 Embedding and video hosts run their models directly. The chat host starts SwiftLM and sends OpenAI requests over loopback HTTP. SwiftLM implements the response stream in its executable. Its library does not expose that server.
 
-LMD registers Flint and Kimi K2 through the public model registry. Before loading a vision model, the chat server and video backend register DeepSeek V4.1 and GLM-5 Next with the vision model and processor registries. LMD also implements scoring and prompt snapshot storage.
+LMD registers Flint, Kimi K2, Kimi K3, Kimi K3.1 and DeepSeek V4 through the public text model registry. It registers text and vision models for MiniMax M3, DeepSeek V4.1 and GLM-5 Next. The server and embedding host register ModernBERT. The embedding host also registers SigLIP and Qwen2 code embeddings. LMD implements scoring, sampling penalties and prompt storage.
 
 Some LMD code needs direct access to the server's request types, live cache state or draft models. Compile those [extensions](Packages/Inference/) in the corresponding SwiftLM targets. Keep upstream edits limited to the integration points and required compatibility fixes. The server still owns HTTP request handling and decides when to restore or save model state.
 
@@ -57,7 +57,7 @@ Some LMD code needs direct access to the server's request types, live cache stat
 
 Run `make prepare-sources` to reconstruct the dependencies from the pinned archives. The preparation tool checks each patch against its checksum and verifies the resulting Git tree. The local dependency patch links the LMD sources into the prepared package. It excludes the upstream benchmark and audio profiling examples that require different model APIs. Edit the original sources in LMD. The next preparation replaces the generated files.
 
-Run `make build` to build and stage the SwiftLM executable and its Metal library. The model library uses [LMDGGUF](Packages/LMDGGUF/) for CPU decoding and temporary buffer estimates. Before reusing a binary, the build checks the dependency versions, the linked sources and the manifests of both local packages. Keep the model host and SwiftLM on the same MLX revisions.
+Run `make build` to build and stage the SwiftLM executable and its Metal library. The model library uses [LMDGGUF](Packages/LMDGGUF/) to read checkpoint headers and tokenizer metadata, decode weights on the CPU and estimate temporary memory. The server and its draft tests import LMDModels for model configuration. The inference engine uses the same package for its multi-token prediction iterator. Before reusing a binary, the build checks the dependency versions, the linked sources and the manifests of both local packages. Keep the model host and SwiftLM on the same MLX revisions.
 
 ## 4. Build and toolchain
 

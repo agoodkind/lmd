@@ -11,7 +11,6 @@ import Foundation
 import LMDModels
 import MLXLLM
 import MLXLMCommon
-import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "DFlashMemoryEstimate")
@@ -34,11 +33,7 @@ extension ChatMemoryEstimate.Model {
   }
 
   func moeDraft(_ data: Data) throws -> Qwen35MoEDraft? {
-    let qwen36Layers: Int64 = 40
-    let ornithLayers: Int64 = 48
-    guard isMoEDFlashTarget,
-      numHiddenLayers == qwen36Layers || numHiddenLayers == ornithLayers
-    else { return nil }
+    guard isMoEDFlashTarget, Qwen35MoEDraft.supportsLayerCount(numHiddenLayers) else { return nil }
     return try Qwen35MoEDraft(target: data)
   }
 
@@ -316,24 +311,27 @@ extension ChatMemoryEstimate {
     }
 
     func matches(_ profile: QwenDFlash2Profile, draft: Model, captures: [Int64]) -> Bool {
-      profile.matches(
+      profile.matchesProjection(
         width: draft.hiddenSize,
         targetLayers: numTargetLayers,
-        vocabulary: draft.vocabSize,
         layers: draft.numHiddenLayers,
-        intermediate: draft.intermediateSize,
-        heads: draft.numAttentionHeads,
-        kvHeads: draft.numKeyValueHeads,
-        headDim: draft.headDim,
-        window: draft.slidingWindow,
-        theta: ropeTheta ?? ropeParameters?.ropeTheta,
-        block: dflashConfig.blockSize,
-        mask: dflashConfig.maskTokenId,
-        captures: captures,
-        group: dflashConfig.convGroupSize,
-        kernel: dflashConfig.convKernelSize,
-        rank: dflashConfig.selectorRank,
-        topK: dflashConfig.selectorTopK)
+        intermediate: draft.intermediateSize)
+        && QwenDFlash2Profile.matchesAttention(
+          vocabulary: draft.vocabSize,
+          heads: draft.numAttentionHeads,
+          kvHeads: draft.numKeyValueHeads,
+          headDim: draft.headDim,
+          window: draft.slidingWindow)
+        && QwenDFlash2Profile.matchesSelector(
+          mask: dflashConfig.maskTokenId,
+          group: dflashConfig.convGroupSize,
+          kernel: dflashConfig.convKernelSize,
+          rank: dflashConfig.selectorRank,
+          topK: dflashConfig.selectorTopK)
+        && profile.matchesCaptures(
+          block: dflashConfig.blockSize,
+          theta: ropeTheta ?? ropeParameters?.ropeTheta,
+          captures: captures)
     }
 
     private func validateSelector(target: Model, captures: [Int64]) throws {

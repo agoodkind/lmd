@@ -12,7 +12,7 @@ index 4b66e935d5125e9b30d60db422db7ed1573a3254..c89c3e62308560189cc05222f296e59d
                          text: text, entryID: entryID, destination: .response, into: channel)
                  case .info(let info):
 diff --git a/Libraries/MLXLLM/LLMModel.swift b/Libraries/MLXLLM/LLMModel.swift
-index b9ab78bcc8550d3d3651c440b05470cccc1ce575..4af162efa7b24ce0c480866a651dc097e46baa89 100644
+index b9ab78bcc8550d3d3651c440b05470cccc1ce575..811b5d8e1a275e3211f40625c6ca4389dc12d3a9 100644
 --- a/Libraries/MLXLLM/LLMModel.swift
 +++ b/Libraries/MLXLLM/LLMModel.swift
 @@ -3,6 +3,10 @@
@@ -41,16 +41,16 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..4af162efa7b24ce0c480866a651dc097
 +        }
 +        try GGUFRowEmbedding.validatePrompt(input.text.tokens, model: self, prefill: prefill)
 +        // Qwen3.5 can start with a recurrent layer.
-+        if let sparse = cache.first(where: { $0 is SpecPrefillCache }) as? SpecPrefillCache {
++        if let sparse = cache.first(where: { $0 is any SparsePromptCache }) as? any SparsePromptCache {
 +            return try sparse.preparePrompt(
 +                input, model: self, cache: cache, state: state, prefill: prefill)
 +        }
 +        return try prepareAll(input.text, cache: cache, state: state, prefill: prefill, active: active)
 +    }
 +
-+    func prepareAll(
++    public func prepareAll(
 +        _ y: LMInput.Text, cache: [KVCache], state: LMOutput.State?,
-+        prefill: PrefillParameters, active: ActiveAttentionStore? = nil
++        prefill: PrefillParameters, active: (any ActiveAttentionStorage)? = nil
 +    ) throws -> PrepareResult {
          let stepSize = prefill.resolvedStepSize()
 -        let y = input.text
@@ -104,7 +104,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..4af162efa7b24ce0c480866a651dc097
 +private extension PrefillParameters.Chunks {
 +    mutating func advanceText(
 +        _ text: LMInput.Text, model: any LanguageModel, cache: [KVCache],
-+        state: inout LMOutput.State?, active: ActiveAttentionStore? = nil
++        state: inout LMOutput.State?, active: (any ActiveAttentionStorage)? = nil
 +    ) throws {
 +        try advance { range in
 +            let output = model(
@@ -170,7 +170,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..4af162efa7b24ce0c480866a651dc097
 +                original.image == nil, original.video == nil, original.audio == nil,
 +                original.multimodalTokenTypes == nil, original.text.mask == nil,
 +                original.text.tokens.ndim == 1, parameters.activeAttention == nil,
-+                cache?.contains(where: { $0 is SpecPrefillCache }) != true
++                cache?.contains(where: { $0 is any SparsePromptCache }) != true
 +            {
 +                options.prefill.deferredTextChunks = OSAllocatedUnfairLock(initialState: nil)
 +            }
@@ -222,7 +222,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..4af162efa7b24ce0c480866a651dc097
 +
 +extension LLMModel where Self: KVCacheDimensionProvider {
 +    func activeAttentionCache(
-+        store: ActiveAttentionStore, parameters: GenerateParameters
++        store: any ActiveAttentionStorage, parameters: GenerateParameters
 +    ) throws -> [KVCache] {
 +        try validateActiveAttentionModel(self)
 +        _ = try parameters.kvCachePlan()
@@ -230,7 +230,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..4af162efa7b24ce0c480866a651dc097
 +    }
 +}
 diff --git a/Libraries/MLXLLM/Models/GPTOSS.swift b/Libraries/MLXLLM/Models/GPTOSS.swift
-index 55da6beae3aeb12ed0a71da30084d11ec3c2c746..2720fd4bb926d4ddc0037acf63e1cb1031aa5887 100644
+index 55da6beae3aeb12ed0a71da30084d11ec3c2c746..cdad0d35f6c486054910c8d16a2ac7e0e3ec7603 100644
 --- a/Libraries/MLXLLM/Models/GPTOSS.swift
 +++ b/Libraries/MLXLLM/Models/GPTOSS.swift
 @@ -78,7 +78,7 @@ private func mlxTopK(_ a: MLXArray, k: Int, axis: Int = -1) -> (values: MLXArray
@@ -238,7 +238,7 @@ index 55da6beae3aeb12ed0a71da30084d11ec3c2c746..2720fd4bb926d4ddc0037acf63e1cb10
  }
 
 -private func swiglu(_ xLinear: MLXArray, _ xGlu: MLXArray, alpha: Float = 1.702, limit: Float = 7.0)
-+func swigluOAI(_ xLinear: MLXArray, _ xGlu: MLXArray, alpha: Float = 1.702, limit: Float = 7.0)
++public func swigluOAI(_ xLinear: MLXArray, _ xGlu: MLXArray, alpha: Float = 1.702, limit: Float = 7.0)
      -> MLXArray
  {
      var xLinear = xLinear
@@ -290,7 +290,7 @@ index b64892b0a421af02d9736b4fe2ae963d03925322..b98818af05d432120084b124a5958a49
          var screened = self
          screened.prompt = .chat(
 diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
-index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d8ee158aa 100644
+index 2ee25ac49d23c9958168e16917fa1112e527b8ff..ee3969ad8b72205ab58b8b80bb36bf962e0f9c5a 100644
 --- a/Libraries/MLXLMCommon/Evaluate.swift
 +++ b/Libraries/MLXLMCommon/Evaluate.swift
 @@ -3,6 +3,7 @@
@@ -301,7 +301,19 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 
  /// A `LogitSampler` is responsible for sampling `logits` produced by
  /// a ``LanguageModel`` to produce a token.
-@@ -230,6 +231,15 @@ public struct GenerateParameters: Sendable {
+@@ -109,6 +110,11 @@ extension LogitProcessor {
+ /// generates without these processors.
+ public protocol SequentialLogitProcessor: LogitProcessor {}
+
++public protocol ServerPenaltyProcessor: LogitProcessor, SendableMetatype {
++    init(repetition: Float, presence: Float, frequency: Float)
++    func prepare(vocabularySize: Int) -> MLXArray
++}
++
+ extension LogitProcessor where Self: AnyObject {
+     public func copy() -> Self {
+         fatalError(
+@@ -230,6 +236,15 @@ public struct GenerateParameters: Sendable {
      /// `kvScheme`.
      public var kvCache: KVCacheConfiguration?
 
@@ -312,12 +324,12 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 +    public var attentionFormat: AttentionCacheFormat? = nil
 +
 +    /// Use one private SSD store for the full lifetime of an ordinary text request.
-+    public var activeAttention: ActiveAttentionStore? = nil
++    public var activeAttention: (any ActiveAttentionStorage)? = nil
 +
      /// Number of bits to use for KV cache quantization. nil implies no cache quantization.
      public var kvBits: Int?
 
-@@ -285,6 +295,17 @@ public struct GenerateParameters: Sendable {
+@@ -285,6 +300,18 @@ public struct GenerateParameters: Sendable {
      /// The logits that ``logProbabilities`` reports. See ``LogProbabilitySource``.
      public var logProbabilitySource: LogProbabilitySource = .processed
 
@@ -326,7 +338,8 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 +    public var suppressedTokenIDs: Set<Int> = []
 +
 +    /// Apply temperature before min-p, top-k and nucleus sampling, with full request history.
-+    public var useServerSampling: Bool = false
++    public var serverPenalties: (any ServerPenaltyProcessor.Type)?
++    public var useServerSampling: Bool { serverPenalties != nil }
 +
 +    /// With zero temperature, rank log probabilities in the model's original precision.
 +    /// Keep false for the default greedy comparison of raw logits.
@@ -335,7 +348,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      /// Optional seed for reproducible sampling. When set, the sampler's RNG
      /// (`TopPSampler` / `CategoricalSampler`) is seeded deterministically, so
      /// the same `(seed, prompt, parameters)` produces the same sampled
-@@ -317,6 +338,12 @@ public struct GenerateParameters: Sendable {
+@@ -317,6 +344,12 @@ public struct GenerateParameters: Sendable {
      /// Request-level controls for block-diffusion generation.
      public var diffusion: BlockDiffusionParameters = .init()
 
@@ -348,7 +361,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      public init(
          maxTokens: Int? = nil,
          maxKVSize: Int? = nil,
-@@ -339,7 +366,9 @@ public struct GenerateParameters: Sendable {
+@@ -339,7 +372,9 @@ public struct GenerateParameters: Sendable {
          frequencyContextSize: Int = 20,
          prefill: PrefillParameters = .init(),
          seed: UInt64? = nil,
@@ -359,7 +372,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      ) {
          self.maxTokens = maxTokens
          self.maxKVSize = maxKVSize
-@@ -363,6 +392,8 @@ public struct GenerateParameters: Sendable {
+@@ -363,6 +398,8 @@ public struct GenerateParameters: Sendable {
          self.prefill = prefill
          self.seed = seed
          self.toolCallPolicy = toolCallPolicy
@@ -368,10 +381,20 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      }
 
      /// Creates generation parameters with request-level block-diffusion controls.
-@@ -451,22 +482,49 @@ public struct GenerateParameters: Sendable {
+@@ -451,22 +488,59 @@ public struct GenerateParameters: Sendable {
              prefill: .init(stepSize: prefillStepSize), seed: seed)
      }
 
++    public func mtpCache(for model: any MTPLanguageModel, cache: [KVCache]?) throws -> [KVCache] {
++        try validateGreedySelection(ordinary: false)
++        let layers = try cache ?? model.newCache(parameters: self)
++        try ActiveAttentionCache.validate(layers, storeID: nil)
++        guard layers.allSatisfy({ $0.isTrimmable || $0 is MambaCache }) else {
++            throw KVCacheError(message: "MTP Speculative decoding requires trimmable KV caches.")
++        }
++        return layers
++    }
++
 +    func validateGreedySelection(ordinary: Bool) throws {
 +        if normalizeGreedy && (!ordinary || temperature != 0) {
 +            throw ModelFactoryError.invalidConfiguration(
@@ -410,17 +433,17 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      }
 
      public func processor() -> LogitProcessor? {
-+        if useServerSampling {
++        if let serverPenalties {
 +            let repetition = repetitionPenalty ?? 1
 +            let presence = presencePenalty ?? 0
 +            let frequency = frequencyPenalty ?? 0
 +            guard repetition != 1 || presence != 0 || frequency != 0 else { return nil }
-+            return ServerPenalties(repetition: repetition, presence: presence, frequency: frequency)
++            return serverPenalties.init(repetition: repetition, presence: presence, frequency: frequency)
 +        }
          let repetitionContext: RepetitionContext?
          if let repetitionPenalty, repetitionPenalty != 0, repetitionContextSize > 0 {
              repetitionContext = RepetitionContext(
-@@ -540,6 +598,17 @@ public enum GenerateError: LocalizedError {
+@@ -540,6 +614,17 @@ public enum GenerateError: LocalizedError {
      }
  }
 
@@ -438,7 +461,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
  /// Sampler that uses `argMax` (most likely) to sample the logits.
  public struct ArgMaxSampler: LogitSampler {
      public init() {}
-@@ -563,12 +632,15 @@ public struct TopPSampler: LogitDistributionSampler {
+@@ -563,12 +648,15 @@ public struct TopPSampler: LogitDistributionSampler {
      let minP: MLXArray?
      let negInf: MLXArray
      let randomState: MLXRandom.RandomState
@@ -455,7 +478,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          if topP > 0 && topP < 1 {
              self.topP = MLXArray(topP)
          } else {
-@@ -592,17 +664,28 @@ public struct TopPSampler: LogitDistributionSampler {
+@@ -592,17 +680,28 @@ public struct TopPSampler: LogitDistributionSampler {
      }
 
      fileprivate func sample(logProbabilities: MLXArray) -> MLXArray {
@@ -487,7 +510,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          var logprobs = logProbabilities
 
          // Apply filters in Python mlx-lm order: top_p → min_p → top_k.
-@@ -624,6 +707,12 @@ public struct TopPSampler: LogitDistributionSampler {
+@@ -624,6 +723,12 @@ public struct TopPSampler: LogitDistributionSampler {
          let sortedIndices = argSort(logprobs, axis: -1)
          let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
          let sortedProbs = exp(sortedLogprobs)
@@ -500,7 +523,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          let cumulativeProbs = cumsum(sortedProbs, axis: -1)
 
          // Mask low-probability tail in sorted order, scatter back to original vocab order.
-@@ -647,7 +736,7 @@ public struct TopPSampler: LogitDistributionSampler {
+@@ -647,7 +752,7 @@ public struct TopPSampler: LogitDistributionSampler {
          guard topK < vocabularySize else { return logprobs }
          // O(V) partition on negated logprobs so top-k land at [0, topK).
          // Indices at [topK, V) are the tokens to mask out.
@@ -509,7 +532,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          return putAlong(logprobs, maskIndices, values: negInf, axis: -1)
      }
  }
-@@ -675,6 +764,94 @@ public struct CategoricalSampler: LogitDistributionSampler {
+@@ -675,6 +780,94 @@ public struct CategoricalSampler: LogitDistributionSampler {
      }
  }
 
@@ -527,7 +550,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 +    }
 +
 +    /// Keep the exact filtered scores that produced each proposal.
-+    fileprivate func sampleForVerification(_ logits: inout MLXArray) -> MLXArray {
++    public func sampleForVerification(_ logits: inout MLXArray) -> MLXArray {
 +        logits = verificationScores(logits)
 +        let sampler = verificationSampler
 +        if let filtered = sampler as? TopPSampler { return filtered.draw(logits) }
@@ -535,13 +558,13 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 +    }
 +
 +    /// A verifier row predicts the next token after the preceding draft tokens.
-+    fileprivate func verify(
++    public func verify(
 +        logits: MLXArray, start: Int, proposals: [MLXArray], draftScores: [MLXArray],
 +        processor: inout LogitProcessor?, pending: inout [Int]
 +    ) -> (accepted: Int, next: MLXArray, processed: MLXArray) {
 +        let count = proposals.count
 +        let rows: MLXArray
-+        (processor as? ServerPenalties)?.prepare(vocabularySize: logits.dim(-1))
++        _ = (processor as? any ServerPenaltyProcessor)?.prepare(vocabularySize: logits.dim(-1))
 +        if var history = processor?.copy() {
 +            var processed = [MLXArray]()
 +            for index in 0 ... count {
@@ -604,19 +627,21 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
  /// GPU-resident ring buffer of recent token IDs.
  ///
  /// Shared by penalty processors to avoid duplicating ring buffer logic.
-@@ -947,6 +1124,8 @@ public protocol TokenIteratorProtocol: Sequence, IteratorProtocol where Element
+@@ -947,6 +1140,9 @@ public protocol TokenIteratorProtocol: Sequence, IteratorProtocol where Element
      var tokenCount: Int { get }
      var promptPrefillTime: TimeInterval { get }
      var state: LMOutput.State? { get }
++    var recordsDraftTokens: Bool { get }
 +    var acceptedDraftTokens: Int { get }
 +    var totalDraftTokens: Int { get }
      var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? { get }
      var lastLogProbabilities: DeferredTokenLogProbabilities? { get }
      var evictedTokenCount: Int { get }
-@@ -964,6 +1143,10 @@ protocol GenerationFinalizingTokenIterator: TokenIteratorProtocol {
+@@ -964,6 +1160,11 @@ protocol GenerationFinalizingTokenIterator: TokenIteratorProtocol {
  }
 
  extension TokenIteratorProtocol {
++    public var recordsDraftTokens: Bool { speculativeDecodingTelemetry != nil }
 +    public var acceptedDraftTokens: Int {
 +        speculativeDecodingTelemetry?.acceptedDraftTokenCount ?? 0
 +    }
@@ -624,7 +649,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      public var state: LMOutput.State? { nil }
      public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? { nil }
      public var lastLogProbabilities: DeferredTokenLogProbabilities? { nil }
-@@ -996,6 +1179,7 @@ private struct LogProbabilityDistribution {
+@@ -996,6 +1197,7 @@ private struct LogProbabilityDistribution {
  /// Handlers that ignore them skip the GPU-to-host copy. MLX arrays are not
  /// `Sendable`, so call ``materialize()`` on the generation worker and send the result.
  public struct DeferredTokenLogProbabilities {
@@ -632,7 +657,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      let token: MLXArray
      let chosenLogProbability: MLXArray
      let topTokenIDs: MLXArray?
-@@ -1099,8 +1283,10 @@ public struct DeferredTokenLogProbabilities {
+@@ -1099,8 +1301,10 @@ public struct DeferredTokenLogProbabilities {
                  topTokenIDs.asArray(Int32.self),
                  topLogProbabilityValues.asArray(Float.self)
              )
@@ -645,7 +670,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              }
          } else {
              materializedTopLogProbabilities = []
-@@ -1115,6 +1301,15 @@ public struct DeferredTokenLogProbabilities {
+@@ -1115,6 +1319,15 @@ public struct DeferredTokenLogProbabilities {
      }
  }
 
@@ -661,16 +686,16 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
  /// The cache and model state a prefill passed through, for a caller that returns to them later.
  package struct PrefillCheckpoint {
      package let cache: KVCacheStorage.Checkpoint
-@@ -1177,6 +1372,8 @@ extension LanguageModel {
+@@ -1177,6 +1390,8 @@ extension LanguageModel {
  ///
  /// Note: this uses `asyncEval()` and there may be an async evaluation running after a call to `next()`.
  public struct TokenIterator: TokenIteratorProtocol {
 +    private var expertModel: (any CheckedExpertModel)? { model as? any CheckedExpertModel }
-+    private var activeStore: ActiveAttentionStore? { (cache.first as? ActiveAttentionCache)?.store }
++    private var activeStore: (any ActiveAttentionStorage)? { (cache.first as? ActiveAttentionCache)?.store }
      let model: any LanguageModel
 
      /// Per-call model state (e.g. M-RoPE rope deltas), seeded from the
-@@ -1188,7 +1385,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1188,7 +1403,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
      var y: LMInput.Text
      let cacheStorage: KVCacheStorage
@@ -679,7 +704,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          get { cacheStorage.cache }
          set { cacheStorage.replace(with: newValue) }
      }
-@@ -1196,6 +1393,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1196,6 +1411,7 @@ public struct TokenIterator: TokenIteratorProtocol {
      let sampler: LogitSampler
      let logProbabilityTopK: Int?
      let logProbabilitySource: LogProbabilitySource
@@ -687,7 +712,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      private var deferredLogProbabilities: DeferredTokenLogProbabilities?
 
      /// Log probabilities for the token returned by the most recent ``next()`` call.
-@@ -1208,8 +1406,11 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1208,8 +1424,11 @@ public struct TokenIterator: TokenIteratorProtocol {
          KVCacheTree.leaves(in: cache).map(\.cache.evictedTokenCount).max() ?? 0
      }
 
@@ -700,7 +725,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      }
 
      var kvCachePlan: KVCachePlan { cacheStorage.plan }
-@@ -1234,11 +1435,8 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1234,11 +1453,8 @@ public struct TokenIterator: TokenIteratorProtocol {
          prompt: MLXArray, model: any LanguageModel, cache: [KVCache]? = nil,
          parameters: GenerateParameters, components: GenerationComponents = .init()
      ) throws {
@@ -713,7 +738,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              parameters: parameters, components: components)
      }
 
-@@ -1263,6 +1461,10 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1263,6 +1479,10 @@ public struct TokenIterator: TokenIteratorProtocol {
          parameters: GenerateParameters, components: GenerationComponents = .init()
      ) throws {
          let plan = try parameters.kvCachePlan()
@@ -724,7 +749,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          try self.init(
              input: input, model: model,
              cacheStorage: KVCacheStorage(
-@@ -1279,19 +1481,25 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1279,19 +1499,25 @@ public struct TokenIterator: TokenIteratorProtocol {
          checkpointsAt checkpointPositions: [Int] = []
      ) throws {
          let kvCachePlan = cacheStorage.plan
@@ -751,7 +776,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 
          self.promptPrefillTime = try measure {
              try prepare(
-@@ -1321,6 +1529,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1321,6 +1547,7 @@ public struct TokenIterator: TokenIteratorProtocol {
          self.model = model
          self.state = state
          self.y = input.text
@@ -759,7 +784,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          self.cacheStorage = KVCacheStorage(
              try cache ?? model.newCache(parameters: nil), plan: .disabled)
 
-@@ -1367,9 +1576,17 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1367,9 +1594,17 @@ public struct TokenIterator: TokenIteratorProtocol {
              (input, prefill) = try prefillToCheckpoints(
                  input, at: checkpointPositions, prefill: prefill)
          }
@@ -779,7 +804,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          case .tokens(let tokens):
              let remainingLength = tokens.cacheSequenceLength
              precondition(
-@@ -1380,6 +1597,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1380,6 +1615,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
              // evaluate the remainder of the prompt -- this primes the pump
              let token = step(previous: y)
@@ -787,7 +812,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              y = .init(tokens: token)
              evaluateTokenAndLogProbabilities(y.tokens)
 
-@@ -1398,6 +1616,8 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1398,6 +1634,8 @@ public struct TokenIterator: TokenIteratorProtocol {
              break
          }
 
@@ -796,7 +821,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          try kvCachePlan.applyAndValidate(to: cacheStorage)
      }
 
-@@ -1443,12 +1663,25 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1443,12 +1681,25 @@ public struct TokenIterator: TokenIteratorProtocol {
      mutating func convertToToken(logits: MLXArray) -> MLXArray {
          // process the logits (one hot array of possible tokens)
          let modelLogits = logits[0..., -1, 0...]
@@ -824,7 +849,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              if let sampler = sampler as? TopPSampler {
                  y = sampler.sample(logProbabilities: distribution.values)
              } else {
-@@ -1459,6 +1692,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1459,6 +1710,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                  ? distribution : LogProbabilityDistribution(logits: modelLogits)
              self.deferredLogProbabilities = reported.recording(
                  token: y, topK: logProbabilityTopK)
@@ -832,7 +857,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          } else {
              self.deferredLogProbabilities = nil
              y = sampler.sample(logits: logits)
-@@ -1508,6 +1742,8 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1508,6 +1760,8 @@ public struct TokenIterator: TokenIteratorProtocol {
 
              // compute the next state and async eval the next token
              let token = step(previous: previousY)
@@ -841,7 +866,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              y = .init(tokens: token)
              // A step's cache update feeds the next token, so evaluating the token
              // settles it. Caches can also hold state outside that graph, so the
-@@ -1534,6 +1770,7 @@ public struct TokenIterator: TokenIteratorProtocol {
+@@ -1534,6 +1788,7 @@ public struct TokenIterator: TokenIteratorProtocol {
      }
 
      public mutating func recordEmittedToken(_ token: Int) {
@@ -849,17 +874,17 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          processor?.didEmit(token: token)
      }
  }
-@@ -1589,6 +1826,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1589,6 +1844,9 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
      public internal(set) var state: LMOutput.State?
      let mainCacheStorage: KVCacheStorage
      let draftCacheStorage: KVCacheStorage
-+    private var activeDraftStore: ActiveAttentionStore? {
++    private var activeDraftStore: (any ActiveAttentionStorage)? {
 +        (mainCache.first as? ActiveAttentionCache)?.store
 +    }
      var mainCache: [KVCache] {
          get { mainCacheStorage.cache }
          set { mainCacheStorage.replace(with: newValue) }
-@@ -1614,6 +1854,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1614,6 +1872,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
      // Buffer of accepted tokens from the current speculation round
      private var pendingTokens = [Int]()
      /// The verifier's log probabilities for `pendingTokens`, when requested.
@@ -867,7 +892,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      private var pendingLogProbabilities = [DeferredTokenLogProbabilities]()
      private var pendingIndex = 0
      /// Pending tokens already represented by each cache. The final token in a
-@@ -1630,6 +1871,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1630,6 +1889,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
      // Internal metrics
      public var promptPrefillTime: TimeInterval = 0.0
      private var telemetry = SpeculativeDecodingTelemetry()
@@ -875,7 +900,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
          telemetry.roundCount > 0 ? telemetry : nil
      }
-@@ -1638,11 +1880,15 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1638,11 +1898,15 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          KVCacheTree.leaves(in: mainCache).map(\.cache.evictedTokenCount).max() ?? 0
      }
 
@@ -892,7 +917,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          processor?.didEmit(token: token)
      }
 
-@@ -1671,6 +1917,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1671,6 +1935,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          mainState: LMOutput.State? = nil,
          parameters: GenerateParameters,
          numDraftTokens: Int,
@@ -900,7 +925,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          components: GenerationComponents = .init()
      ) throws {
          guard !mainModel.capabilities.contains(.blockDiffusion) else {
-@@ -1683,12 +1930,23 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1683,12 +1948,23 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          }
 
          let plan = try parameters.kvCachePlan()
@@ -925,7 +950,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              mainState: mainState,
              parameters: parameters, numDraftTokens: numDraftTokens,
              components: components)
-@@ -1705,12 +1963,24 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1705,12 +1981,24 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          numDraftTokens: Int,
          components: GenerationComponents = .init()
      ) throws {
@@ -954,7 +979,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          guard mainCacheStorage.processedTokenCount == draftCacheStorage.processedTokenCount else {
              throw KVCacheError(
                  message: "Speculative caches must represent the same processed-token position.")
-@@ -1747,11 +2017,14 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1747,11 +2035,14 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          self.sampler = parameters.sampler()
          self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
          self.logProbabilitySource = parameters.logProbabilitySource
@@ -969,7 +994,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 
          self.promptPrefillTime = try measure {
              try prepare(input: input, prefill: parameters.prefill)
-@@ -1818,7 +2091,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1818,7 +2109,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          }
 
          try kvCachePlan.applyAndValidate(to: mainCacheStorage)
@@ -978,7 +1003,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      }
 
      /// Run one round of speculative decoding: draft, verify, accept/reject
-@@ -1845,7 +2118,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1845,7 +2136,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          let round =
              mainCache.isEmpty
              ? nil : mainCacheStorage.beginRound(maximumPositions: roundWidth)
@@ -987,7 +1012,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              !mainCache.allSatisfy({ $0.isTrimmable(after: roundWidth) })
          {
              passthroughReason = "main KV cache can neither stage nor trim a speculative round"
-@@ -1856,6 +2129,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1856,6 +2147,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          // Draft generation: autoregressive loop with draft model
          var draftProcessor = processor?.copy()  // Copy to discard later
          var draftTokens = [MLXArray]()
@@ -995,7 +1020,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          var draftState: LMOutput.State?
          for _ in 0 ..< numDraft {
              let draftResult = draftModel(
-@@ -1864,7 +2138,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1864,7 +2156,8 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
              draftState = draftResult.state
              var draftLogits = draftResult.logits[0..., -1, 0...]
              draftLogits = draftProcessor?.process(logits: draftLogits) ?? draftLogits
@@ -1005,7 +1030,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              draftProcessor?.didSample(token: draftToken)
              asyncEval(draftToken)
              draftTokens.append(draftToken)
-@@ -1886,51 +2161,17 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1886,51 +2179,17 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          let modelLogits = mainLogits[0..., verifyStart..., 0...].squeezed(axis: 0)
          state = mainResult.state
 
@@ -1067,7 +1092,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          mainCommittedPendingTokenCount = accepted
          // When every draft is accepted the draft cache still trails the main
          // cache by one accepted token; `draftY` carries that token into the
-@@ -1943,6 +2184,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1943,6 +2202,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
              accepted: accepted,
              targetVerified: numDraft + 1
          )
@@ -1075,7 +1100,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 
          // Rewind caches for rejected tokens. Committing a staged round keeps what `y` carried
          // plus the accepted prefix and the correction token, drops the rejected tail without the
-@@ -1963,7 +2205,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1963,7 +2223,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
 
          // Apply dynamic cache quantization after rewind
          kvCachePlan.apply(to: mainCacheStorage)
@@ -1084,7 +1109,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 
          // Set y/draftY for the next round
          y = .init(tokens: finalToken)
-@@ -2006,9 +2248,13 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -2006,9 +2266,13 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
      private mutating func recordLogProbabilities(
          of tokens: [MLXArray], model: [MLXArray], processed: [MLXArray]
      ) {
@@ -1099,7 +1124,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      }
 
      /// Returns the next queued token and makes its log probabilities current.
-@@ -2041,6 +2287,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -2041,6 +2305,7 @@ public struct SpeculativeTokenIterator: TokenIteratorProtocol {
          draftCommittedPendingTokenCount = 0
          autoreleasepool { speculateRound() }
 
@@ -1107,7 +1132,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          if pendingTokens.isEmpty {
              return nil
          }
-@@ -2461,7 +2708,7 @@ public func generate(
+@@ -2461,7 +2726,7 @@ public func generate(
  /// * Important: if the stream is terminated early (e.g. break from the loop) computation will continue
  /// using the model, parameters, KVCache, etc. for some time (typically a few ms).  This is typically OK for
  /// one-shot calls, but for "chat session" type calls consider using
@@ -1116,7 +1141,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
  /// so that the end of the generation task can be observed.
  ///
  /// - Parameters:
-@@ -2535,6 +2782,7 @@ public func generate(
+@@ -2535,6 +2800,7 @@ public func generate(
              wiredMemoryTicket: wiredMemoryTicket,
              tools: tools,
              toolCallPolicy: parameters.toolCallPolicy,
@@ -1124,7 +1149,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              reasoningPrimedInside: reasoningPrimedInside)
          return stream
      }
-@@ -2550,6 +2798,7 @@ public func generate(
+@@ -2550,6 +2816,7 @@ public func generate(
          wiredMemoryTicket: wiredMemoryTicket,
          tools: tools,
          toolCallPolicy: parameters.toolCallPolicy,
@@ -1132,7 +1157,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          reasoningPrimedInside: reasoningPrimedInside)
      return stream
  }
-@@ -2658,6 +2907,7 @@ public func generate(
+@@ -2658,6 +2925,7 @@ public func generate(
              format: context.configuration.toolCallFormat ?? .json,
              tools: tools,
              toolCallPolicy: parameters.toolCallPolicy,
@@ -1140,7 +1165,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              reasoning: context.configuration.reasoningConfig.map {
                  (config: $0, primedInside: reasoningPrimedInside)
              }
-@@ -2719,6 +2969,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
+@@ -2719,6 +2987,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
      wiredMemoryTicket: WiredMemoryTicket? = nil,
      tools: [[String: any Sendable]]? = nil,
      toolCallPolicy: ToolCallPolicy = .init(),
@@ -1148,7 +1173,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      reasoningPrimedInside: Bool = false
  ) -> (AsyncStream<Generation>, Task<Void, Never>) {
      generateLoopTask(
-@@ -2733,6 +2984,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
+@@ -2733,6 +3002,7 @@ public func generateTask<TOKEN: TokenIteratorProtocol>(
              format: modelConfiguration.toolCallFormat ?? .json,
              tools: tools,
              toolCallPolicy: toolCallPolicy,
@@ -1156,7 +1181,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              reasoning: modelConfiguration.reasoningConfig.map {
                  (config: $0, primedInside: reasoningPrimedInside)
              }
-@@ -3020,6 +3272,7 @@ public func generate(
+@@ -3020,6 +3290,7 @@ public func generate(
              format: context.configuration.toolCallFormat ?? .json,
              tools: tools,
              toolCallPolicy: parameters.toolCallPolicy,
@@ -1164,7 +1189,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              reasoning: context.configuration.reasoningConfig.map {
                  (config: $0, primedInside: reasoningPrimedInside)
              }
-@@ -3253,6 +3506,8 @@ private struct RecordingGeneratedTokens: GeneratedTokenCollector {
+@@ -3253,6 +3524,8 @@ private struct RecordingGeneratedTokens: GeneratedTokenCollector {
  ///
  /// The task owns the iterator and handler until generation finishes. Await its
  /// value after cancelling or stopping consumption to wait for MLX cleanup.
@@ -1173,7 +1198,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
  public func generateLoopTask<Handler: TokenLoopHandler>(
      promptTokenCount: Int,
      modelConfiguration: ModelConfiguration,
-@@ -3260,6 +3515,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
+@@ -3260,6 +3533,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
      iterator: consuming any TokenIteratorProtocol,
      wiredMemoryTicket: WiredMemoryTicket? = nil,
      includeStopToken: Bool = false,
@@ -1181,7 +1206,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      handler: consuming Handler
  ) -> (AsyncStream<Handler.Output>, Task<Void, Never>) {
      generateLoopTask(
-@@ -3270,6 +3526,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
+@@ -3270,6 +3544,7 @@ public func generateLoopTask<Handler: TokenLoopHandler>(
          wiredMemoryTicket: wiredMemoryTicket,
          includeStopToken: includeStopToken,
          tokenCollector: IgnoringGeneratedTokens(),
@@ -1189,7 +1214,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          handler: handler)
  }
 
-@@ -3284,6 +3541,7 @@ private func generateLoopTask<
+@@ -3284,6 +3559,7 @@ private func generateLoopTask<
      includeStopToken: Bool = false,
      tokenCollector: consuming Collector,
      steering: SteeringControl? = nil,
@@ -1197,7 +1222,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      handler: consuming Handler
  ) -> (AsyncStream<Handler.Output>, Task<Collector.Result, Never>) {
      let (stream, continuation) = AsyncStream<Handler.Output>.makeStream()
-@@ -3297,7 +3555,7 @@ private func generateLoopTask<
+@@ -3297,7 +3573,7 @@ private func generateLoopTask<
      // onto a separate queue for each generation.
      let task = Task {
          let worker = GenerationWorker()
@@ -1206,7 +1231,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
              var iterator = iterator.consume()
              var handler = handler.consume()
              var tokenCollector = tokenCollector
-@@ -3330,6 +3588,11 @@ private func generateLoopTask<
+@@ -3330,6 +3606,11 @@ private func generateLoopTask<
                      stopReason = steering.isInterrupted ? .interrupted : .steered
                      break
                  }
@@ -1218,15 +1243,15 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
                  guard let token = autoreleasepool(invoking: { iterator.next() }) else { break }
                  tokenCollector.record(token)
 
-@@ -3432,6 +3695,7 @@ private func generateLoopTask<
+@@ -3432,6 +3713,7 @@ private func generateLoopTask<
              let generateTime = now - start
 
              let mtpStats = iterator as? MTPStatsCollecting
-+            let recordsDrafts = iterator is MTPTokenIterator || iterator.speculativeDecodingTelemetry != nil
++            let recordsDrafts = iterator.recordsDraftTokens
              let reasoningTokenCount = iterator.reasoningTokenCount.map {
                  Swift.min(Swift.max($0, 0), tokenCount)
              }
-@@ -3444,8 +3708,10 @@ private func generateLoopTask<
+@@ -3444,8 +3726,10 @@ private func generateLoopTask<
                  promptTime: promptTime + iterator.promptPrefillTime,
                  generationTime: generateTime,
                  stopReason: stopReason ?? .cancelled,
@@ -1239,7 +1264,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
                  passthroughReason: mtpStats?.passthroughReason,
                  speculativeDecodingTelemetry: iterator.speculativeDecodingTelemetry
              )
-@@ -3464,10 +3730,10 @@ private func generateLoopTask<
+@@ -3464,10 +3748,10 @@ private func generateLoopTask<
 
          if let ticket = wiredMemoryTicket {
              return await WiredMemoryTicket.withWiredLimit(ticket) {
@@ -1252,7 +1277,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          }
      }
 
-@@ -3535,10 +3801,10 @@ public struct GenerateCompletionInfo: Sendable {
+@@ -3535,10 +3819,10 @@ public struct GenerateCompletionInfo: Sendable {
      /// Context tokens no longer retained by at least one rotating attention cache.
      public let evictedTokenCount: Int
 
@@ -1265,7 +1290,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
      public let answerTokenCount: Int?
 
      /// The time interval (in seconds) taken to process the input prompt.
-@@ -3554,6 +3820,7 @@ public struct GenerateCompletionInfo: Sendable {
+@@ -3554,6 +3838,7 @@ public struct GenerateCompletionInfo: Sendable {
      /// in this stream, or nil for non-MTP iterators. Sourced from the
      /// iterator's ``MTPStatsCollecting`` conformance when present.
      public let proposedDraftTokens: Int?
@@ -1273,7 +1298,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 
      /// Total tokens accepted by the target across all speculation rounds in
      /// this stream, or nil for non-MTP iterators. The acceptance rate is
-@@ -3691,8 +3958,8 @@ public struct GenerateCompletionInfo: Sendable {
+@@ -3691,8 +3976,8 @@ public struct GenerateCompletionInfo: Sendable {
  /// - `.info`: Metadata and performance statistics about the generation process.
  /// - `.steering`: The outcome of accepted steering instructions.
  public enum Generation: Sendable {
@@ -1284,7 +1309,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
 
      /// Thinking text, delivered separately from the answer and with the
      /// protocol's delimiters already removed.
-@@ -3723,7 +3990,7 @@ public enum Generation: Sendable {
+@@ -3723,7 +4008,7 @@ public enum Generation: Sendable {
      /// Generated text or nil
      public var chunk: String? {
          switch self {
@@ -1293,226 +1318,6 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..35c0a146ae8f2628d930b53571ea0f9d
          case .reasoning: nil
          case .info: nil
          case .toolCall: nil
-@@ -3844,3 +4111,219 @@ public enum TokenGeneration: Sendable {
-         (batch ?? []) + [element]
-     }
- }
-+
-+public struct MTPTokenIterator: TokenIteratorProtocol {
-+
-+    var y: LMInput.Text
-+    let model: any MTPLanguageModel
-+
-+    public var state: LMOutput.State?
-+    var cache: [KVCache]
-+    var mtpCaches: [[KVCache]]
-+    let quantizeKVCache: (inout [KVCache]) -> Void
-+
-+    var processor: LogitProcessor?
-+    let sampler: LogitSampler
-+
-+    public var tokenCount = 0
-+    public let maxTokens: Int?
-+    private var reasoningCounter: ReasoningTokenCounter?
-+
-+    public var reasoningTokenCount: Int? { reasoningCounter?.count }
-+
-+    public mutating func recordEmittedToken(_ token: Int) {
-+        reasoningCounter?.record(token)
-+        processor?.didEmit(token: token)
-+    }
-+
-+    let numMTPTokens: Int
-+
-+    var mtpLogits: [MLXArray]?
-+
-+    private var pendingTokens = [Int]()
-+    private var pendingIndex = 0
-+
-+    public var acceptedDraftTokens: Int = 0
-+    public var totalDraftTokens: Int = 0
-+    public var promptPrefillTime: TimeInterval = 0.0
-+
-+    public init(
-+        input: LMInput,
-+        model: any MTPLanguageModel,
-+        cache: [KVCache]? = nil,
-+        parameters: GenerateParameters,
-+        numMTPTokens: Int = 1
-+    ) throws {
-+        try parameters.validateGreedySelection(ordinary: false)
-+        self.y = input.text
-+        self.model = model
-+        let layers = try cache ?? model.newCache(parameters: parameters)
-+        try ActiveAttentionCache.validate(layers, storeID: nil)
-+        self.cache = layers
-+        self.mtpCaches = model.makeMTPCaches(parameters: parameters)
-+
-+        guard self.cache.allSatisfy({ $0.isTrimmable || $0 is MambaCache }) else {
-+            throw KVCacheError(message: "MTP Speculative decoding requires trimmable KV caches.")
-+        }
-+
-+        self.sampler = parameters.sampler()
-+        self.processor = GenerationComponents().logitProcessor(parameters: parameters, model: model)
-+
-+        self.maxTokens = parameters.maxTokens
-+        self.reasoningCounter = parameters.reasoningCounter
-+        self.numMTPTokens = numMTPTokens
-+
-+        self.quantizeKVCache = { cache in
-+            maybeQuantizeKVCache(
-+                cache: &cache,
-+                kvBits: parameters.kvBits,
-+                kvGroupSize: parameters.kvGroupSize,
-+                quantizedKVStart: parameters.quantizedKVStart,
-+                kvScheme: parameters.kvScheme
-+            )
-+        }
-+
-+        self.promptPrefillTime = try measure {
-+            try prepare(input: input, prefill: parameters.prefill)
-+        }
-+    }
-+
-+    mutating func prepare(input: LMInput, prefill: PrefillParameters = .init()) throws {
-+        processor?.prompt(input.text.tokens)
-+
-+        switch try model.prepare(input, cache: cache, state: state, prefill: prefill) {
-+        case .tokens(let tokens):
-+            y = tokens
-+        case .logits(let result):
-+            var logits = result.logits[0..., -1, 0...]
-+            logits = processor?.process(logits: logits) ?? logits
-+            let token = sampler.sample(logits: logits)
-+            processor?.didSample(token: token)
-+            y = .init(tokens: token)
-+            state = result.state
-+        }
-+    }
-+
-+    mutating func speculateRound() {
-+        let remaining = maxTokens.map { $0 - tokenCount } ?? numMTPTokens
-+        let numDraft = Swift.min(remaining, numMTPTokens)
-+        guard numDraft > 0 else {
-+            return
-+        }
-+
-+        var draftTokens = [MLXArray]()
-+        var draftProcessedLogits = [MLXArray]()
-+        if let previousMTP = mtpLogits, !previousMTP.isEmpty {
-+            let countToSample = Swift.min(numDraft, previousMTP.count)
-+            var draftProcessor = processor?.copy()
-+            for i in 0 ..< countToSample {
-+                var draftLogit = previousMTP[i]
-+                draftLogit = draftProcessor?.process(logits: draftLogit) ?? draftLogit
-+                let draftToken = sampler.sampleForVerification(&draftLogit)
-+                draftProcessor?.didSample(token: draftToken)
-+                draftTokens.append(draftToken)
-+                draftProcessedLogits.append(draftLogit)
-+            }
-+        }
-+
-+        if draftTokens.isEmpty {
-+            let mtpResult = model.callMTP(y.tokens[.newAxis], cache: cache, mtpCaches: mtpCaches)
-+            guard !mtpResult.isEmpty else { return }
-+
-+            let mainLogits = mtpResult[0]
-+            var logits = mainLogits[0..., -1, 0...]
-+            logits = processor?.process(logits: logits) ?? logits
-+            let token = sampler.sample(logits: logits)
-+            processor?.didSample(token: token)
-+
-+            pendingTokens.append(token.item(Int.self))
-+            y = .init(tokens: token)
-+
-+            self.mtpLogits =
-+                mtpResult.count > 1 ? mtpResult.dropFirst().map { $0[0..., -1, 0...] } : nil
-+
-+            var evalArrays = [token]
-+            if let mtpLogits = self.mtpLogits { evalArrays.append(contentsOf: mtpLogits) }
-+            eval(evalArrays)
-+
-+            quantizeKVCache(&cache)
-+            for i in mtpCaches.indices {
-+                quantizeKVCache(&mtpCaches[i])
-+            }
-+            return
-+        }
-+
-+        for layer in cache {
-+            if let mamba = layer as? MambaCache { mamba.checkpoint() }
-+        }
-+
-+        let verifyTokens = [y.tokens] + draftTokens
-+        let verifyInput = LMInput.Text(tokens: concatenated(verifyTokens))
-+        let verifyStart = verifyInput.tokens.dim(0) - (draftTokens.count + 1)
-+
-+        let mtpResult = model.callMTP(
-+            verifyInput.tokens[.newAxis], cache: cache, mtpCaches: mtpCaches)
-+        guard !mtpResult.isEmpty else { return }
-+
-+        let mainLogits = mtpResult[0]
-+
-+        eval(mainLogits)
-+
-+        let (accepted, finalTokenOut, _) = sampler.verify(
-+            logits: mainLogits, start: verifyStart, proposals: draftTokens,
-+            draftScores: draftProcessedLogits, processor: &processor, pending: &pendingTokens)
-+        self.acceptedDraftTokens += accepted
-+        self.totalDraftTokens += draftTokens.count
-+
-+        let rejectedCount = draftTokens.count - accepted
-+        trimPromptCache(cache, numTokens: rejectedCount)
-+        for mtpCache in mtpCaches {
-+            trimPromptCache(mtpCache, numTokens: rejectedCount)
-+        }
-+
-+        quantizeKVCache(&cache)
-+        for i in mtpCaches.indices {
-+            quantizeKVCache(&mtpCaches[i])
-+        }
-+
-+        y = .init(tokens: finalTokenOut)
-+
-+        if accepted == draftTokens.count && mtpResult.count > 1 {
-+            self.mtpLogits = mtpResult.dropFirst().map { headLogits in
-+                headLogits[0..., headLogits.dim(1) - 1, 0...]
-+            }
-+        } else {
-+            self.mtpLogits = nil
-+        }
-+
-+        var evalArrays = [finalTokenOut] + draftTokens
-+        if let mtpLogits = self.mtpLogits { evalArrays.append(contentsOf: mtpLogits) }
-+        eval(evalArrays)
-+    }
-+
-+    mutating public func next() -> Int? {
-+        if let maxTokens, tokenCount >= maxTokens {
-+            return nil
-+        }
-+
-+        if pendingIndex < pendingTokens.count {
-+            let token = pendingTokens[pendingIndex]
-+            pendingIndex += 1
-+            tokenCount += 1
-+            return token
-+        }
-+
-+        pendingTokens.removeAll(keepingCapacity: true)
-+        pendingIndex = 0
-+        speculateRound()
-+
-+        if pendingTokens.isEmpty {
-+            return nil
-+        }
-+
-+        let token = pendingTokens[pendingIndex]
-+        pendingIndex += 1
-+        tokenCount += 1
-+        return token
-+    }
-+}
 diff --git a/Libraries/MLXLMCommon/GenerationEstimator.swift b/Libraries/MLXLMCommon/GenerationEstimator.swift
 index 8a71431ec46004e9b22e3da996e0ee52dcf6d145..805b84da0253212256b4ecd6edd15330aaccdb71 100644
 --- a/Libraries/MLXLMCommon/GenerationEstimator.swift
@@ -1528,9 +1333,18 @@ index 8a71431ec46004e9b22e3da996e0ee52dcf6d145..805b84da0253212256b4ecd6edd15330
                  []
              }
 diff --git a/Libraries/MLXLMCommon/LanguageModel.swift b/Libraries/MLXLMCommon/LanguageModel.swift
-index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..74b7081caa7644faec6f21f84136c9d7cc481c80 100644
+index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..4fabd3ac3b1db072c530fa8d195b2e09ef6674c4 100644
 --- a/Libraries/MLXLMCommon/LanguageModel.swift
 +++ b/Libraries/MLXLMCommon/LanguageModel.swift
+@@ -92,7 +92,7 @@ extension BaseLanguageModel {
+ /// and `biases`). Filtering by the module path keeps those parameters from being loaded into
+ /// the absent head. Matching a complete path component also supports weights that have already
+ /// been namespaced by a wrapper model without affecting similarly named modules.
+-package func filterLMHeadWeights(
++public func filterLMHeadWeights(
+     from weights: [String: MLXArray], tiedWordEmbeddings: Bool
+ ) -> [String: MLXArray] {
+     guard tiedWordEmbeddings else { return weights }
 @@ -183,6 +183,18 @@ public struct LMInput {
 
      /// Representation of prepared input image(s).
@@ -1702,10 +1516,10 @@ index eca553045a26d543600a96dcc62602bccdbd3cbc..87efb5d3d9e63c124bdb70abfabc651c
 -    }
  }
 diff --git a/Libraries/MLXVLM/VLMModel.swift b/Libraries/MLXVLM/VLMModel.swift
-index 01579438489c1c115b3979a1ad0e8fdfce5a2182..1d9a764eb00344c93ed68bbf4a3e89d91461a4f2 100644
+index 01579438489c1c115b3979a1ad0e8fdfce5a2182..7288fc926a2bde15a74a8896c22fb2453e7787ac 100644
 --- a/Libraries/MLXVLM/VLMModel.swift
 +++ b/Libraries/MLXVLM/VLMModel.swift
-@@ -1,15 +1,51 @@
+@@ -1,15 +1,57 @@
  // Copyright © 2024 Apple Inc.
 
 +import Foundation
@@ -1717,6 +1531,12 @@ index 01579438489c1c115b3979a1ad0e8fdfce5a2182..1d9a764eb00344c93ed68bbf4a3e89d9
 
 +public protocol VLMDirectoryPreparing: VLMModel {
 +    func prepareModelDirectory(_ directory: URL) throws
++}
++
++public protocol VLMProcessorMetadataProviding: VLMModel {
++    static func processorConfiguration(
++        in directory: URL, context: VLMProcessorLoadingContext
++    ) throws -> VLMProcessorConfiguration
 +}
 +
 +public protocol VLMProcessorConfiguring: VLMModel {

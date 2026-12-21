@@ -13,23 +13,63 @@ import MLXVLM
 
 public enum LMDModelTypes {
   public static func register() async {
+    await ModernBert.registerModelType()
+    await registerLanguageModels()
+    await registerVisionModels()
+  }
+
+  private static func registerVisionModels() async {
     await VLMModelFactory.registerDeepSeekV41Vision()
     await VLMTypeRegistry.shared.registerModelType("glm5_next") { data in
       let config = try JSONDecoder.json5().decode(GLM5NextVisionConfiguration.self, from: data)
       return GLM5NextVision(config)
     }
     let processors = VLMProcessorTypeRegistry.shared
+    await VLMTypeRegistry.shared.registerModelType("minimax_m3_vl") { data in
+      let config = try JSONDecoder.json5().decode(MiniMaxM3VLConfiguration.self, from: data)
+      return MiniMaxM3VL(config)
+    }
+    await processors.registerProcessorType("MiniMaxM3VLProcessor") { data, tokenizer in
+      let config = try JSONDecoder.json5().decode(
+        MiniMaxM3VLProcessorConfiguration.self, from: data)
+      return MiniMaxM3VLProcessor(config, tokenizer: tokenizer)
+    }
     await processors.registerProcessorType("Glm5NextProcessor") { data, tokenizer in
       let config = try JSONDecoder.json5().decode(GLM5NextImageConfiguration.self, from: data)
       return GLM5NextProcessor(config, tokenizer: tokenizer)
     }
+  }
+
+  private static func registerLanguageModels() async {
+    for key in ["kimi_k3", "kimi_k31"] {
+      await LLMTypeRegistry.shared.registerModelType(key) { data in
+        try KimiK3TextModel.create(configuration: data)
+      }
+    }
+    await registerText(["deepseek_v4"], DeepseekV4Model.init)
+    await registerText(["deepseek_v41", "deepseek_v41_text"], DeepseekV41Model.init)
+    await registerText(["glm5_next", "glm5_next_text"], GLM5NextModel.init)
+    for key in ["minimax_m3", "minimax_m3_vl"] {
+      await LLMTypeRegistry.shared.registerModelType(key) { data in
+        try MiniMaxM3Model.create(data)
+      }
+    }
     await LLMTypeRegistry.shared.registerModelType(KimiK2.modelType) { data in
       try KimiK2.create(data)
     }
-    await LLMTypeRegistry.shared.registerModelType("flint") { data in
-      let configuration = try JSONDecoder.json5().decode(FlintConfiguration.self, from: data)
-      try configuration.validateModelConfiguration()
-      return FlintModel(configuration)
+    await registerText(["flint"], FlintModel.init)
+  }
+
+  private static func registerText<Configuration: Decodable & ModelConfigurationValidating>(
+    _ names: [String],
+    _ makeModel: @escaping @Sendable (Configuration) -> any LanguageModel
+  ) async {
+    for name in names {
+      await LLMTypeRegistry.shared.registerModelType(name) { data in
+        let configuration = try JSONDecoder.json5().decode(Configuration.self, from: data)
+        try configuration.validateModelConfiguration()
+        return makeModel(configuration)
+      }
     }
   }
 }

@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import LMDModels
 import MLX
 import MLXEmbedders
 import MLXHuggingFace
@@ -83,6 +84,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       Memory.cacheLimit = MLXEmbeddingBackend.cacheLimitBytes
       colQwen = try await ColQwen25Retriever.load(configuration: resolved)
     } else if settings.supportsMedia {
+      await Siglip2ImageEmbedding.register()
       // One model serves text and media. Each encoder loads on first use.
       let loaded = try await MultimodalEmbeddingFactory.shared._load(
         configuration: resolved, tokenizerLoader: #huggingFaceTokenizerLoader())
@@ -91,6 +93,8 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
       }
       multimedia = counted
     } else {
+      await ModernBert.registerModelType()
+      await Qwen2CodeEmbedding.register()
       let context = try await EmbedderModelFactory.shared._load(
         configuration: resolved,
         tokenizerLoader: #huggingFaceTokenizerLoader()

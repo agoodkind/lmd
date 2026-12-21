@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXVLM/Models/Gemma4.swift b/Libraries/MLXVLM/Models/Gemma4.swift
-index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076e82bb7fc 100644
+index 1f9d939505cb37239f5499b1bedbee44d5080d86..6a340039d10b2db04f9b0f01645dfe72fa3a7458 100644
 --- a/Libraries/MLXVLM/Models/Gemma4.swift
 +++ b/Libraries/MLXVLM/Models/Gemma4.swift
 @@ -424,6 +424,7 @@ public struct Gemma4Configuration: Codable, Sendable {
@@ -160,27 +160,14 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
              )
              let total = inputsEmbeds.dim(1)
              prefill.progress?(total, total)
-@@ -2251,7 +2285,11 @@ extension Gemma4Unified: Gemma4BackboneProviding {
- // MARK: - Processor
-
- public struct Gemma4MessageGenerator: MessageGenerator {
--    public init() {}
-+    private let videoPlaceholder: String
-+
-+    public init(videoPlaceholder: String = Gemma4Processor.videoPlaceholder) {
-+        self.videoPlaceholder = videoPlaceholder
-+    }
-
-     public func generate(message: Chat.Message) -> MLXLMCommon.Message {
-         var dictionary: MLXLMCommon.Message
-@@ -2260,6 +2298,15 @@ public struct Gemma4MessageGenerator: MessageGenerator {
+@@ -2260,6 +2294,15 @@ public struct Gemma4MessageGenerator: MessageGenerator {
                  "role": message.role.rawValue,
                  "content": message.content,
              ]
 +        } else if !message.videos.isEmpty {
 +            var content: [[String: any Sendable]] = []
 +            content += message.images.map { _ in ["type": "image"] as [String: any Sendable] }
-+            let placeholders = String(repeating: videoPlaceholder, count: message.videos.count)
++            let placeholders = String(repeating: "<|video|>", count: message.videos.count)
 +            content.append(["type": "text", "text": placeholders + message.content])
 +            dictionary = [
 +                "role": message.role.rawValue,
@@ -189,25 +176,15 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
          } else {
              dictionary = [
                  "role": message.role.rawValue,
-@@ -2275,6 +2322,7 @@ public struct Gemma4MessageGenerator: MessageGenerator {
- public struct Gemma4Processor: UserInputProcessor {
-     private let config: Gemma4ProcessorConfiguration
-     private let tokenizer: any Tokenizer
-+    public static let videoPlaceholder = "<|video|>"
-
-     public init(_ config: Gemma4ProcessorConfiguration, tokenizer: any Tokenizer) {
-         self.config = config
-@@ -2303,40 +2351,110 @@ public struct Gemma4Processor: UserInputProcessor {
+@@ -2303,6 +2346,83 @@ public struct Gemma4Processor: UserInputProcessor {
          return (pixelValues, THW(1, Int(targetSize.height), Int(targetSize.width)))
      }
 
 +    private func processVideoImage(
-+        _ image: CIImage, processing: UserInput.Processing?, fixedSize: CGSize?
++        _ image: CIImage, processing: UserInput.Processing?
 +    ) -> CIImage {
-+        let targetSize =
-+            fixedSize
-+            ?? config.aspectPreservingTargetSize(
-+                for: image.extent.size, budget: config.videoSoftTokensPerFrame)
++        let targetSize = config.aspectPreservingTargetSize(
++            for: image.extent.size, budget: config.videoSoftTokensPerFrame)
 +        var userProcessing = processing ?? UserInput.Processing()
 +        userProcessing.resize = targetSize
 +        var processed = MediaProcessing.apply(image, processing: userProcessing)
@@ -224,12 +201,11 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
 +    }
 +
 +    private func prepareVideos(
-+        _ videos: [UserInput.Video], processing: UserInput.Processing?, fixedSize: CGSize?
++        _ videos: [UserInput.Video], processing: UserInput.Processing?
 +    ) async throws -> (
-+        pixels: MLXArray, frameCounts: [Int], timestamps: [[Double]], frames: [THW]
++        pixels: MLXArray, timestamps: [[Double]], frames: [THW]
 +    ) {
 +        var allFrames: [MLXArray] = []
-+        var frameCounts: [Int] = []
 +        var timestamps: [[Double]] = []
 +        var geometry: [THW] = []
 +        for video in videos {
@@ -241,7 +217,7 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
 +                    let image = try frame.image.asCIImage()
 +                    let framePixels = autoreleasepool {
 +                        let processed = processVideoImage(
-+                            image, processing: processing, fixedSize: fixedSize)
++                            image, processing: processing)
 +                        let array = MediaProcessing.asMLXArray(processed)
 +                        eval(array)
 +                        return array
@@ -249,7 +225,6 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
 +                    allFrames.append(framePixels)
 +                    geometry.append(THW(1, framePixels.dim(2), framePixels.dim(3)))
 +                }
-+                frameCounts.append(frames.count)
 +                timestamps.append(frames.map { $0.timeStamp.seconds })
 +            } else {
 +                let sequence = try await MediaProcessing.asProcessedSequence(
@@ -259,8 +234,7 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
 +                    maxFrames: config.videoMaxFrames,
 +                    frameProcessing: { frame in
 +                        let image = processVideoImage(
-+                            try frame.image.asCIImage(), processing: processing,
-+                            fixedSize: fixedSize)
++                            try frame.image.asCIImage(), processing: processing)
 +                        return VideoFrame(image: .ciImage(image), timeStamp: frame.timeStamp)
 +                    })
 +                for frame in sequence.frames {
@@ -268,7 +242,6 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
 +                    allFrames.append(frame)
 +                    geometry.append(THW(1, frame.dim(2), frame.dim(3)))
 +                }
-+                frameCounts.append(sequence.frames.count)
 +                timestamps.append(sequence.timestamps.map { $0.seconds })
 +            }
 +        }
@@ -281,69 +254,38 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
 +                pixels,
 +                widths: [0, 0, .init((0, height - frame.h)), .init((0, width - frame.w))])
 +        }
-+        return (concatenated(frames), frameCounts, timestamps, geometry)
++        return (concatenated(frames), timestamps, geometry)
 +    }
 +
      /// Sample and preprocess the frames of each video into a single
      /// `[totalFrames, C, H, W]` pixel tensor (frames from all videos concatenated),
      /// plus the per-video frame count used to expand the `<video>` placeholders.
--    /// Frames are resized to `config.videoFixedSize` so the vision tower's leading
--    /// pooled tokens fit the per-frame video budget.
-     public func processVideos(_ videos: [UserInput.Video], processing: UserInput.Processing?)
-         async throws -> (pixels: MLXArray, frameCounts: [Int])
-     {
--        let targetSize = config.videoFixedSize
--        var allFrames: [MLXArray] = []
--        var frameCounts: [Int] = []
--        for video in videos {
--            let sequence = try await MediaProcessing.asProcessedSequence(
--                video,
--                processing: processing?.video ?? .init(),
--                targetFPS: { _ in 1.0 },
--                maxFrames: config.videoMaxFrames
--            ) { frame in
--                var userProcessing = processing ?? UserInput.Processing()
--                userProcessing.resize = targetSize
--                var image = MediaProcessing.apply(
--                    try frame.image.asCIImage(), processing: userProcessing)
--                image = MediaProcessing.inSRGBToneCurveSpace(image)
--                image = MediaProcessing.resampleBicubic(image, to: targetSize)
--                if config.doNormalize {
--                    image = MediaProcessing.normalize(
--                        image, mean: config.imageMeanTuple, std: config.imageStdTuple)
--                }
--                return VideoFrame(image: .ciImage(image), timeStamp: frame.timeStamp)
--            }
--            allFrames.append(contentsOf: sequence.frames)
--            frameCounts.append(sequence.frames.count)
-+        // This API returns one tensor without per-frame dimensions.
-+        let prepared = try await prepareVideos(
-+            videos, processing: processing, fixedSize: config.videoFixedSize)
-+        return (prepared.pixels, prepared.frameCounts)
-+    }
-+
+@@ -2339,6 +2459,17 @@ public struct Gemma4Processor: UserInputProcessor {
+         return (concatenated(allFrames), frameCounts)
+     }
+
 +    private func timestampTokens(_ seconds: Double) throws -> [Int] {
 +        guard seconds.isFinite, seconds >= 0 else {
 +            throw VLMError.processing("Video frames must use finite, nonnegative timestamps.")
-         }
--        return (concatenated(allFrames), frameCounts)
++        }
 +        let total = Int64((seconds * 1_000_000).rounded())
 +        let timestamp = String(
 +            format: "%02lld:%02lld.%06lld", locale: Locale(identifier: "en_US_POSIX"),
 +            total / 60_000_000, (total / 1_000_000) % 60, total % 1_000_000)
 +        return tokenizer.encode(text: timestamp + " ", addSpecialTokens: false)
-     }
-
++    }
++
      public func prepare(input: UserInput) async throws -> LMInput {
-@@ -2406,32 +2524,45 @@ public struct Gemma4Processor: UserInputProcessor {
+         let messages = Gemma4MessageGenerator().generate(
+             from: input.removingSpecialTokenLabels(using: tokenizer))
+@@ -2406,32 +2537,45 @@ public struct Gemma4Processor: UserInputProcessor {
 
          var processedVideo: LMInput.ProcessedVideo?
          if !input.videos.isEmpty, let videoTokenId = config.videoTokenId {
 -            let (videoPixels, frameCounts) = try await processVideos(
--                input.videos, processing: input.processing)
--            processedVideo = LMInput.ProcessedVideo(pixels: videoPixels)
 +            let prepared = try await prepareVideos(
-+                input.videos, processing: input.processing, fixedSize: nil)
+                 input.videos, processing: input.processing)
+-            processedVideo = LMInput.ProcessedVideo(pixels: videoPixels)
 +            processedVideo = LMInput.ProcessedVideo(
 +                pixels: prepared.pixels, frames: prepared.frames)
 
@@ -390,7 +332,7 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
              promptTokens = expandedTokens
          }
 
-@@ -2498,6 +2629,7 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
+@@ -2498,6 +2642,7 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
          case eoiTokenId = "eoi_token_id"
          case videoTokenId = "video_token_id"
          case videoSoftTokensPerFrame = "video_soft_tokens_per_frame"
@@ -398,7 +340,7 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
          case videoMaxFrames = "video_max_frames"
      }
 
-@@ -2532,7 +2664,11 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
+@@ -2532,7 +2677,11 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
          eoiTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.eoiTokenId) ?? 258_882
          videoTokenId = try c.decodeIfPresent(Int.self, forKey: CodingKeys.videoTokenId) ?? 258_884
          videoSoftTokensPerFrame =
@@ -411,7 +353,7 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..40ffb174433dd04e0b7852ff1c82a076
          videoMaxFrames = try c.decodeIfPresent(Int.self, forKey: CodingKeys.videoMaxFrames) ?? 32
      }
 
-@@ -2549,6 +2685,9 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
+@@ -2549,6 +2698,9 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
          try c.encode(imageTokenId, forKey: CodingKeys.imageTokenId)
          try c.encode(boiTokenId, forKey: CodingKeys.boiTokenId)
          try c.encodeIfPresent(eoiTokenId, forKey: CodingKeys.eoiTokenId)

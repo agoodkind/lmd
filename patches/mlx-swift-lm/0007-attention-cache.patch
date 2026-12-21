@@ -1,9 +1,9 @@
 diff --git a/Libraries/MLXLMCommon/ActiveAttentionCache.swift b/Libraries/MLXLMCommon/ActiveAttentionCache.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed522e07bf306fafc9eae1c13ada7bd0412d2f50
+index 0000000000000000000000000000000000000000..464e8ac6fdcaa8e9b0eea89a46f17969f9a7ce2f
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/ActiveAttentionCache.swift
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,327 @@
 +//
 +//  ActiveAttentionCache.swift
 +//  MLXLMCommon
@@ -14,11 +14,22 @@ index 0000000000000000000000000000000000000000..ed522e07bf306fafc9eae1c13ada7bd0
 +import Foundation
 +import MLX
 +
++public protocol ActiveAttentionStorage: AnyObject, Sendable {
++    var failed: Bool { get }
++    func allocateLayers(_ count: Int) -> Int
++    func tileBytes(kvHeads: Int, headDim: Int, dtype: DType) throws -> Int64
++    func check() throws
++    func checkOpen() throws
++    func recordFailure(_ error: any Error)
++    func write(layer: Int, tile: Int, keys: MLXArray, values: MLXArray) throws
++    func read(layer: Int, tile: Int) throws -> (keys: MLXArray, values: MLXArray)
++}
++
 +/// A single request owns the immutable SSD tiles and a mutable in-memory suffix per layer.
 +public final class ActiveAttentionCache: BaseKVCache, KVCacheAttentionProtocol {
-+    public static let tileSize = ActiveAttentionStore.tileTokens
++    public static let tileSize = 256
 +    public static let queryBlockSize = 64
-+    public let store: ActiveAttentionStore
++    public let store: any ActiveAttentionStorage
 +    package let layer: Int
 +    private let storageLayer: Int
 +    var protectedTail = 0
@@ -42,7 +53,7 @@ index 0000000000000000000000000000000000000000..ed522e07bf306fafc9eae1c13ada7bd0
 +
 +    private let binding: Binding
 +
-+    private init(store: ActiveAttentionStore, layer: Int, binding: Binding) {
++    private init(store: any ActiveAttentionStorage, layer: Int, binding: Binding) {
 +        self.store = store
 +        self.layer = layer
 +        self.storageLayer = binding.base + layer
@@ -51,7 +62,7 @@ index 0000000000000000000000000000000000000000..ed522e07bf306fafc9eae1c13ada7bd0
 +    }
 +
 +    package static func layers(
-+        for model: any LanguageModel & KVCacheDimensionProvider, store: ActiveAttentionStore
++        for model: any LanguageModel & KVCacheDimensionProvider, store: any ActiveAttentionStorage
 +    ) -> [KVCache] {
 +        let binding = Binding(model: model, count: model.kvHeads.count,
 +                              base: store.allocateLayers(model.kvHeads.count))
@@ -157,7 +168,7 @@ index 0000000000000000000000000000000000000000..ed522e07bf306fafc9eae1c13ada7bd0
 +        if let geometry, geometry != layout {
 +            throw KVCacheError(message: "The active attention layer changed its head dimensions or precision.")
 +        }
-+        _ = try ActiveAttentionStore.tileBytes(kvHeads: layout.0, headDim: layout.1, dtype: layout.2)
++        _ = try store.tileBytes(kvHeads: layout.0, headDim: layout.1, dtype: layout.2)
 +        geometry = layout
 +        let length = queries.dim(2)
 +        let total = offset + length
@@ -320,318 +331,8 @@ index 0000000000000000000000000000000000000000..ed522e07bf306fafc9eae1c13ada7bd0
 +        weighted / MLX.where(denominator .> Float.zero, denominator, Float(1))
 +    }
 +}
-diff --git a/Libraries/MLXLMCommon/ActiveAttentionStore.swift b/Libraries/MLXLMCommon/ActiveAttentionStore.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..a5440854544fbff2df431e424709eabde2a6bec3
---- /dev/null
-+++ b/Libraries/MLXLMCommon/ActiveAttentionStore.swift
-@@ -0,0 +1,304 @@
-+//
-+//  ActiveAttentionStore.swift
-+//  mlx-swift-lm
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
-+//
-+
-+import Darwin
-+import Foundation
-+import MLX
-+
-+public enum ActiveAttentionStoreError: LocalizedError, Equatable, Sendable {
-+    case quotaExceeded
-+    case invalidGeometry
-+    case invalidTile
-+    case closed
-+    case io(Int32)
-+
-+    public var errorDescription: String? {
-+        switch self {
-+        case .quotaExceeded: "Active attention storage exceeded the disk quota or available space."
-+        case .invalidGeometry: "Active attention requires matching floating-point key and value tiles."
-+        case .invalidTile: "Read a completed attention tile or append the next tile in its layer."
-+        case .closed: "The request closed its active attention storage."
-+        case .io(let code): "Active attention storage failed. \(String(cString: strerror(code)))"
-+        }
-+    }
-+
-+    fileprivate static func posix(_ code: Int32) -> Self {
-+        code == ENOSPC || code == EDQUOT ? .quotaExceeded : .io(code)
-+    }
-+}
-+
-+public struct ActiveAttentionMetrics: Sendable, Equatable {
-+    /// Byte counts include successful partial transfers. Tile counts include only complete pairs.
-+    public fileprivate(set) var bytesRead: Int64 = 0
-+    public fileprivate(set) var bytesWritten: Int64 = 0
-+    public fileprivate(set) var readCount: Int64 = 0
-+    public fileprivate(set) var writeCount: Int64 = 0
-+    public fileprivate(set) var storedBytes: Int64 = 0
-+    public fileprivate(set) var peakStoredBytes: Int64 = 0
-+    /// The largest temporary host buffer. Callers own the returned MLX arrays separately.
-+    public fileprivate(set) var peakStagingBytes: Int64 = 0
-+    public fileprivate(set) var failed = false
-+
-+    public init() {}
-+}
-+
-+/// Concurrent requests charge a shared disk quota before writing a complete tile.
-+public final class ActiveAttentionQuota: @unchecked Sendable {
-+    public let limit: Int64
-+    private let lock = NSLock()
-+    private var reserved: Int64 = 0
-+
-+    public init(limit: Int64) { self.limit = limit }
-+
-+    fileprivate func charge(_ amount: Int64) throws {
-+        try lock.withLock {
-+            guard amount <= limit - reserved else { throw ActiveAttentionStoreError.quotaExceeded }
-+            reserved += amount
-+        }
-+    }
-+
-+    fileprivate func release(_ amount: Int64) {
-+        lock.withLock { reserved -= amount }
-+    }
-+}
-+
-+/// One request owns an append-only file. The lock serializes transfers, shutdown and telemetry.
-+/// The index retains one byte offset per completed tile and never retains an MLX array.
-+public final class ActiveAttentionStore: @unchecked Sendable {
-+    public static let tileTokens = 256
-+    public let quotaBytes: Int64
-+
-+    private typealias Failure = ActiveAttentionStoreError
-+
-+    struct IO: Sendable {
-+        var read: @Sendable (Int32, UnsafeMutableRawPointer, Int, Int64) -> Int = {
-+            Darwin.pread($0, $1, $2, $3)
-+        }
-+        var write: @Sendable (Int32, UnsafeRawPointer, Int, Int64) -> Int = {
-+            Darwin.pwrite($0, $1, $2, $3)
-+        }
-+    }
-+
-+    private final class Layer {
-+        let shape: [Int]
-+        let dtype: DType
-+        let bytes: Int
-+        var offsets = [Int64]()
-+
-+        init(_ keys: MLXArray, bytes: Int) {
-+            shape = keys.shape
-+            dtype = keys.dtype
-+            self.bytes = bytes
-+        }
-+    }
-+
-+    private let lock = NSLock()
-+    private let io: IO
-+    private var descriptor: Int32
-+    private var layers = [Int: Layer]()
-+    private var failure: (any Error)?
-+    private var counters = ActiveAttentionMetrics()
-+    private var quota: ActiveAttentionQuota?
-+    private var charged: Int64 = 0
-+    private var layerBase = 0
-+
-+    func allocateLayers(_ count: Int) -> Int {
-+        lock.withLock {
-+            defer { layerBase += count }
-+            return layerBase
-+        }
-+    }
-+
-+    public static func tileBytes(kvHeads: Int, headDim: Int, dtype: DType) throws -> Int64 {
-+        guard kvHeads > 0, headDim > 0, [.float16, .bfloat16, .float32].contains(dtype) else {
-+            throw Failure.invalidGeometry
-+        }
-+        let (rows, overflow) = Int64(kvHeads).multipliedReportingOverflow(by: Int64(tileTokens))
-+        let (elements, tooWide) = rows.multipliedReportingOverflow(by: Int64(headDim))
-+        guard !overflow, !tooWide, elements <= Int64(Int32.max) else { throw Failure.invalidGeometry }
-+        return elements * Int64(dtype.size) * 2
-+    }
-+
-+    public convenience init(directory: URL, quota: ActiveAttentionQuota) throws {
-+        try self.init(directory: directory, quotaBytes: quota.limit)
-+        self.quota = quota
-+    }
-+
-+    public convenience init(directory: URL, quotaBytes: Int64) throws {
-+        try self.init(directory: directory, quotaBytes: quotaBytes, io: IO())
-+    }
-+
-+    init(directory: URL, quotaBytes: Int64, io: IO) throws {
-+        try Task.checkCancellation()
-+        guard quotaBytes > 0 else { throw Failure.quotaExceeded }
-+        guard directory.isFileURL, !directory.path.utf8.contains(0) else { throw Failure.io(EINVAL) }
-+        var path = Array(directory.appendingPathComponent("mlx-active-kv-XXXXXX").path.utf8CString)
-+        let fd = mkostemp(&path, O_CLOEXEC)
-+        guard fd >= 0 else { throw Failure.posix(errno) }
-+        do {
-+            while unlink(path) != 0 {
-+                let code = errno
-+                if code != EINTR { throw Failure.posix(code) }
-+            }
-+            guard fchmod(fd, 0o600) == 0, fcntl(fd, F_NOCACHE, 1) == 0 else {
-+                throw Failure.posix(errno)
-+            }
-+        } catch {
-+            _ = Darwin.close(fd)
-+            throw error
-+        }
-+        self.quotaBytes = quotaBytes
-+        self.descriptor = fd
-+        self.io = io
-+    }
-+
-+    deinit { close() }
-+
-+    public var failed: Bool { lock.withLock { failure != nil } }
-+
-+    public func metrics() -> ActiveAttentionMetrics { lock.withLock { counters } }
-+
-+    /// The caller checks this after a nonthrowing attention operation and before publishing output.
-+    public func check() throws {
-+        if let error = lock.withLock({ failure }) { throw error }
-+        try Task.checkCancellation()
-+    }
-+
-+    /// Check the descriptor before a forward, even if this step only needs resident rows.
-+    public func checkOpen() throws {
-+        try access { _ in }
-+    }
-+
-+    private func shutdown(_ error: (any Error)? = nil) {
-+        if failure == nil { failure = error }
-+        if descriptor >= 0 {
-+            if Darwin.close(descriptor) != 0, failure == nil { failure = Failure.posix(errno) }
-+            descriptor = -1
-+            layers.removeAll()
-+            quota?.release(charged)
-+            charged = 0
-+            counters.storedBytes = 0
-+        }
-+        counters.failed = failure != nil
-+    }
-+
-+    public func recordFailure(_ error: any Error) {
-+        lock.withLock { shutdown(error) }
-+    }
-+
-+    public func close() {
-+        lock.withLock { shutdown() }
-+    }
-+
-+    private func access<T>(_ body: (Int32) throws -> T) throws -> T {
-+        try lock.withLock {
-+            if let failure { throw failure }
-+            guard descriptor >= 0 else { throw Failure.closed }
-+            do {
-+                try Task.checkCancellation()
-+                return try body(descriptor)
-+            } catch {
-+                shutdown(error)
-+                throw error
-+            }
-+        }
-+    }
-+
-+    /// Bound each syscall and check cancellation between partial transfers.
-+    private func transfer(
-+        bytes: Int, offset: Int64, writing: Bool,
-+        _ operation: (Int, Int, Int64) -> Int
-+    ) throws {
-+        var done = 0
-+        while done < bytes {
-+            try Task.checkCancellation()
-+            let count = min(bytes - done, 4 * 1024 * 1024)
-+            let result = operation(done, count, offset + Int64(done))
-+            if result < 0 {
-+                let code = errno
-+                if code == EINTR { continue }
-+                throw Failure.posix(code)
-+            }
-+            guard result > 0, result <= count else { throw Failure.io(EIO) }
-+            done += result
-+            if writing {
-+                // The whole tile passed the quota check before either tensor was written.
-+                counters.bytesWritten += Int64(result)
-+                counters.storedBytes += Int64(result)
-+                counters.peakStoredBytes = max(counters.peakStoredBytes, counters.storedBytes)
-+            } else {
-+                let (total, overflow) = counters.bytesRead.addingReportingOverflow(Int64(result))
-+                guard !overflow else { throw Failure.io(EOVERFLOW) }
-+                counters.bytesRead = total
-+            }
-+        }
-+    }
-+
-+    private func store(_ tensor: MLXArray, bytes: Int, fd: Int32) throws {
-+        try Task.checkCancellation()
-+        try checkedEval(tensor)
-+        counters.peakStagingBytes = max(counters.peakStagingBytes, Int64(bytes))
-+        let data = tensor.asData(access: .copy).data
-+        guard data.count == bytes else { throw Failure.invalidGeometry }
-+        try data.withUnsafeBytes { source in
-+            guard let base = source.baseAddress else { throw Failure.invalidGeometry }
-+            try transfer(bytes: bytes, offset: counters.storedBytes, writing: true) { done, count, position in
-+                io.write(fd, base.advanced(by: done), count, position)
-+            }
-+        }
-+    }
-+
-+    public func write(layer: Int, tile: Int, keys: MLXArray, values: MLXArray) throws {
-+        try access { fd in
-+            guard layer >= 0, tile >= 0, tile == (layers[layer]?.offsets.count ?? 0) else {
-+                throw Failure.invalidTile
-+            }
-+            guard keys.ndim == 4, keys.dim(0) == 1, keys.dim(2) == Self.tileTokens,
-+                keys.shape == values.shape, keys.dtype == values.dtype
-+            else { throw Failure.invalidGeometry }
-+            let bytes = try Self.tileBytes(kvHeads: keys.dim(1), headDim: keys.dim(3), dtype: keys.dtype)
-+            let entry = layers[layer] ?? Layer(keys, bytes: Int(bytes / 2))
-+            guard entry.shape == keys.shape, entry.dtype == keys.dtype else { throw Failure.invalidGeometry }
-+            let offset = counters.storedBytes
-+            guard bytes <= quotaBytes - offset else { throw Failure.quotaExceeded }
-+            try quota?.charge(bytes)
-+            charged += bytes
-+            try store(keys, bytes: entry.bytes, fd: fd)
-+            try store(values, bytes: entry.bytes, fd: fd)
-+            try Task.checkCancellation()
-+            entry.offsets.append(offset)
-+            layers[layer] = entry
-+            counters.writeCount += 1
-+        }
-+    }
-+
-+    private func load(_ entry: Layer, offset: Int64, fd: Int32) throws -> MLXArray {
-+        counters.peakStagingBytes = max(counters.peakStagingBytes, Int64(entry.bytes))
-+        var data = Data(count: entry.bytes)
-+        try data.withUnsafeMutableBytes { target in
-+            guard let base = target.baseAddress else { throw Failure.invalidGeometry }
-+            try transfer(bytes: entry.bytes, offset: offset, writing: false) { done, count, position in
-+                io.read(fd, base.advanced(by: done), count, position)
-+            }
-+        }
-+        return MLXArray(data, entry.shape, dtype: entry.dtype)
-+    }
-+
-+    public func read(layer: Int, tile: Int) throws -> (keys: MLXArray, values: MLXArray) {
-+        try access { fd in
-+            guard let entry = layers[layer], entry.offsets.indices.contains(tile) else {
-+                throw Failure.invalidTile
-+            }
-+            let offset = entry.offsets[tile]
-+            let keys = try load(entry, offset: offset, fd: fd)
-+            let values = try load(entry, offset: offset + Int64(entry.bytes), fd: fd)
-+            try Task.checkCancellation()
-+            counters.readCount += 1
-+            return (keys, values)
-+        }
-+    }
-+}
 diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
-index 83623729883baff5e747c90a90861079b80f5a9f..274f4a5fe49075a1e9fa67145b2915b902482877 100644
+index 83623729883baff5e747c90a90861079b80f5a9f..305d5db1ffb7f034f37f76c0f14352fc80b26653 100644
 --- a/Libraries/MLXLMCommon/KVCache.swift
 +++ b/Libraries/MLXLMCommon/KVCache.swift
 @@ -480,50 +480,55 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
@@ -973,7 +674,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..274f4a5fe49075a1e9fa67145b2915b9
      }
 
 -    internal func copyContents(to new: ArraysCache) {
-+    package func copyContents(to new: ArraysCache) {
++    public func copyContents(to new: ArraysCache) {
 +        new.deltaStorage = deltaStorage
          new.cache = cache.map { $0?[.ellipsis] }
          new.offset = self.offset

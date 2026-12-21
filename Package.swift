@@ -227,6 +227,7 @@ let package = Package(
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
@@ -381,6 +382,7 @@ let package = Package(
       dependencies: [
         "AppLogger", "LMDServing", "SwiftLMBackend", "SwiftLMCore",
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
+        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLX", package: "mlx-swift"),
         .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -395,6 +397,8 @@ let package = Package(
         "SwiftLMEmbed", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace",
         .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
+        .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
+        .product(name: "Tokenizers", package: "swift-transformers"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "MLX", package: "mlx-swift"),
@@ -411,6 +415,7 @@ let package = Package(
       "SwiftLMRuntimeTests",
       dependencies: [
         .product(name: "LMDGGUF", package: "LMDGGUF"),
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),

@@ -7,6 +7,8 @@
 //
 
 import Foundation
+import LMDModels
+import MLXLLM
 import Nimble
 import SwiftLMCore
 import SwiftLMRuntime
@@ -79,6 +81,15 @@ final class DeepSeekMemoryTests: XCTestCase {
       modelBytes: weights,
       contextLength: length,
       options: options)
+  }
+
+  func testRegisteredFlashBuildsAGroupedOutputProjectionForEachLayer() async throws {
+    await LMDModelTypes.register()
+    let model = try await LLMTypeRegistry.shared.createModel(
+      configuration: Data(fixture.utf8), modelType: "deepseek_v4")
+    let projections = model.parameters().flattened().filter { $0.0.hasSuffix(".wo_a.weight") }
+    expect(projections.map(\.1.shape)) == Array(repeating: [2, 8, 8], count: 3)
+    expect(try model.newCache(parameters: nil).count) == 3
   }
 
   func testFlashSharesLocalKeysAndValuesAndRetainsBothOverlappingPools() throws {

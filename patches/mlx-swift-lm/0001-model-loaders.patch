@@ -168,27 +168,8 @@ index f6df40db9d9ed973f122c2f54f8e6268441f653b..f7d8971d4cd9f0f513d43c2e533a87a5
 +        }
      }
  }
-diff --git a/Libraries/MLXEmbedders/ModelFactory.swift b/Libraries/MLXEmbedders/ModelFactory.swift
-index 46c5cdd2fa3820a817f8c49802cd72100b2169bb..766fe167cd77d560cb300ecb1a2802760b98bd4a 100644
---- a/Libraries/MLXEmbedders/ModelFactory.swift
-+++ b/Libraries/MLXEmbedders/ModelFactory.swift
-@@ -29,12 +29,14 @@ public enum EmbedderTypeRegistry {
-
-     public static let shared: ModelTypeRegistry<EmbeddingModel> = .init(creators: [
-         "bert": createBertCompatibleModel,
-+        "modernbert": createModernBertModel,
-         "roberta": createBertCompatibleModel,
-         "xlm-roberta": createBertCompatibleModel,
-         "distilbert": create(BertConfiguration.self) { BertModel($0) },
-
-         "nomic_bert": create(NomicBertConfiguration.self) { NomicBertModel($0, pooler: false) },
-         "qwen3": create(Qwen3Configuration.self) { Qwen3Model($0) },
-+        "qwen2": createQwen2CodeEmbedding,
-         "embedding_gemma2": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
-         "embedding_gemma2_text": create(EmbeddingGemma2Configuration.self) { EmbeddingGemma2($0) },
-
 diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
-index d51bbd22b74a895c4207be72e87ba316770afc23..2adf7500215a952d7c1bdb9dca9cc600fa409f26 100644
+index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797988f036d 100644
 --- a/Libraries/MLXLLM/LLMModelFactory.swift
 +++ b/Libraries/MLXLLM/LLMModelFactory.swift
 @@ -73,6 +73,8 @@ public enum LLMTypeRegistry {
@@ -200,34 +181,15 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..2adf7500215a952d7c1bdb9dca9cc600
          "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
          "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
          "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
-@@ -83,16 +85,26 @@ public enum LLMTypeRegistry {
-         "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
-         "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
-         "deepseek_v3": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
-+        "deepseek_v4": create(DeepseekV4Configuration.self, DeepseekV4Model.init),
-+        "deepseek_v41": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
-+        "deepseek_v41_text": create(DeepseekV41Configuration.self, DeepseekV41Model.init),
-+        "kimi_k3": KimiK3TextModel.create,
-+        "kimi_k31": KimiK3TextModel.create,
-         "granite": create(GraniteConfiguration.self, GraniteModel.init),
-         "helium": create(HeliumConfiguration.self, HeliumModel.init),
+@@ -88,6 +90,7 @@ public enum LLMTypeRegistry {
          "granitemoehybrid": create(
              GraniteMoeHybridConfiguration.self, GraniteMoeHybridModel.init),
          "mimo": create(MiMoConfiguration.self, MiMoModel.init),
 +        "mimo_v2": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
          "mimo_v2_flash": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
          "minimax": create(MiniMaxConfiguration.self, MiniMaxModel.init),
-+        "minimax_m3": MiniMaxM3Model.create,
-+        "minimax_m3_vl": MiniMaxM3Model.create,
          "glm4": create(GLM4Configuration.self, GLM4Model.init),
-         "glm4_moe": create(GLM4MoEConfiguration.self, GLM4MoEModel.init),
-         "glm4_moe_lite": create(GLM4MoELiteConfiguration.self, GLM4MoELiteModel.init),
-+        "glm5_next": create(GLM5NextConfiguration.self, GLM5NextModel.init),
-+        "glm5_next_text": create(GLM5NextConfiguration.self, GLM5NextModel.init),
-         "acereason": create(Qwen2Configuration.self, Qwen2Model.init),
-         "falcon_h1": create(FalconH1Configuration.self, FalconH1Model.init),
-         "bitnet": create(BitnetConfiguration.self, BitnetModel.init),
-@@ -758,12 +770,20 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -758,12 +761,20 @@ public final class LLMModelFactory: GenericModelFactory {
          tokenizerLoader: any TokenizerLoader
      ) async throws -> ModelContext {
          let modelDirectory = configuration.modelDirectory
@@ -249,7 +211,7 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..2adf7500215a952d7c1bdb9dca9cc600
          } catch {
              throw ModelFactoryError.configurationFileError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -778,8 +798,24 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -778,8 +789,22 @@ public final class LLMModelFactory: GenericModelFactory {
 
          let model: LanguageModel
          do {
@@ -263,20 +225,18 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..2adf7500215a952d7c1bdb9dca9cc600
 +                if let gguf {
 +                    model = try gguf.streamingModel()
 +                } else {
-+                    model = try ExpertLayout(directory: modelDirectory, data: configData)
-+                        .makeModel()
++                    model = try await ExpertLayout(directory: modelDirectory, data: configData)
++                        .makeModel(registry: typeRegistry, data: configData)
 +                }
 +            } else {
 +                model = try await typeRegistry.createModel(
 +                    configuration: configData, modelType: baseConfig.modelType)
-+                if let flash = model as? DeepseekV41Model {
-+                    try flash.loadEngramMap(from: modelDirectory)
-+                }
++                try (model as? any LLMDirectoryPreparing)?.prepareModelDirectory(modelDirectory)
 +            }
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -829,18 +865,28 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -829,18 +854,28 @@ public final class LLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -315,7 +275,7 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..2adf7500215a952d7c1bdb9dca9cc600
 
          try model.validate(tokenizer: tokenizer)
 
-@@ -857,7 +903,7 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -857,7 +892,7 @@ public final class LLMModelFactory: GenericModelFactory {
              configuration.tokenizerDirectory == modelDirectory
              ? nil
              : .directory(configuration.tokenizerDirectory)
@@ -324,7 +284,7 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..2adf7500215a952d7c1bdb9dca9cc600
              directory: modelDirectory,
              tokenizerSource: tokenizerSource,
              defaultPrompt: configuration.defaultPrompt,
-@@ -869,6 +915,7 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -869,6 +904,7 @@ public final class LLMModelFactory: GenericModelFactory {
              messageGenerator: mutableConfiguration.messageGenerator,
              generationConfig: mutableConfiguration.generationConfig,
              embeddingStorage: configuration.embeddingStorage)
@@ -332,6 +292,14 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..2adf7500215a952d7c1bdb9dca9cc600
 
          let processor = LLMUserInputProcessor(
              tokenizer: tokenizer, configuration: modelConfig,
+@@ -890,3 +926,7 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
+         [Qwen35MTPDraftModel.self, LFM2DSparkDraftModel.self]
+     }
+ }
++
++public protocol LLMDirectoryPreparing {
++    func prepareModelDirectory(_ directory: URL) throws
++}
 diff --git a/Libraries/MLXLMCommon/Downloader.swift b/Libraries/MLXLMCommon/Downloader.swift
 index 9c73c4efc3aecd92934b1a3698c6bfc9b060b49f..6d5e251e9a0a4c023b9fd10494188f08460f27cb 100644
 --- a/Libraries/MLXLMCommon/Downloader.swift
@@ -1560,33 +1528,8 @@ index 0000000000000000000000000000000000000000..c99f8c06926f29e05e31e9d9fa11cebd
 +        return AudioInput(features: concatenated(clips, axis: 1), clipLengths: lengths)
 +    }
 +}
-diff --git a/Libraries/MLXVLM/MultimodalEmbeddingFactory.swift b/Libraries/MLXVLM/MultimodalEmbeddingFactory.swift
-index 71605d82be9ac44157c66c6f6db7d353284ca86b..685cf4fdcb2c78366aefe3fd7275b8aae79a1ad7 100644
---- a/Libraries/MLXVLM/MultimodalEmbeddingFactory.swift
-+++ b/Libraries/MLXVLM/MultimodalEmbeddingFactory.swift
-@@ -13,6 +13,8 @@ public enum MultimodalEmbeddingTypeRegistry {
-
-     public static let shared = ModelTypeRegistry<MultimodalEmbeddingLoader>(creators: [
-         "qwen3_vl": { _ in qwen3VL },
-+        "siglip": { _ in siglip2 },
-+        "siglip2": { _ in siglip2 },
-         "embedding_gemma2": { _ in embeddingGemma2 },
-         "embedding_gemma2_text": { _ in embeddingGemma2 },
-     ])
-@@ -21,6 +23,11 @@ public enum MultimodalEmbeddingTypeRegistry {
-         try await Qwen3VLEmbedding(configuration: $0, tokenizerLoader: $1)
-     }
-
-+    private static let siglip2: MultimodalEmbeddingLoader = { configuration, tokenizerLoader in
-+        try await Siglip2ImageEmbedding(
-+            configuration: configuration, tokenizerLoader: tokenizerLoader)
-+    }
-+
-     private static let embeddingGemma2: MultimodalEmbeddingLoader = {
-         try await EmbeddingGemma2Embedding(configuration: $0, tokenizerLoader: $1)
-     }
 diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
-index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b300f2c5ed 100644
+index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b01289128c 100644
 --- a/Libraries/MLXVLM/VLMModelFactory.swift
 +++ b/Libraries/MLXVLM/VLMModelFactory.swift
 @@ -2,6 +2,7 @@
@@ -1617,12 +1560,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
          "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
          "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
          "idefics3": create(Idefics3Configuration.self, Idefics3.init),
-@@ -107,29 +111,63 @@ public enum VLMTypeRegistry {
-         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
-         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
-         "mistral3": create(Mistral3VLMConfiguration.self, Mistral3VLM.init),
-+        "minimax_m3_vl": create(MiniMaxM3VLConfiguration.self, MiniMaxM3VL.init),
-         "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
+@@ -111,17 +115,46 @@ public enum VLMTypeRegistry {
          "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
          "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
          "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
@@ -1668,11 +1606,8 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
 +        Qwen3OmniChatAdmission.processorClass: Qwen3OmniChatAdmission.makeProcessor,
          "PaliGemmaProcessor": create(
              PaliGemmaProcessorConfiguration.self, PaliGemmaProcessor.init),
-+        "MiniMaxM3VLProcessor": create(
-+            MiniMaxM3VLProcessorConfiguration.self, MiniMaxM3VLProcessor.init),
          "Qwen2VLProcessor": create(
-             Qwen2VLProcessorConfiguration.self, Qwen2VLProcessor.init),
-         "Qwen2_5_VLProcessor": create(
+@@ -130,6 +163,8 @@ public enum VLMProcessorTypeRegistry {
              Qwen25VLProcessorConfiguration.self, Qwen25VLProcessor.init),
          "Qwen3VLProcessor": create(
              Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
@@ -1681,7 +1616,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
          "Qwen3_5VLProcessor": create(
              Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
          "Qwen3_5_VLProcessor": create(
-@@ -161,8 +199,18 @@ public enum VLMProcessorTypeRegistry {
+@@ -161,8 +196,18 @@ public enum VLMProcessorTypeRegistry {
              LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
          "Glm46VProcessor": create(
              GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
@@ -1700,7 +1635,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
          "Inkling2Processor": create(
              Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
          "GraniteDoclingProcessor": create(
-@@ -430,7 +478,34 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -430,7 +475,34 @@ public final class VLMModelFactory: GenericModelFactory {
          configuration: ResolvedModelConfiguration,
          tokenizerLoader: any TokenizerLoader
      ) async throws -> sending ModelContext {
@@ -1735,7 +1670,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
 
          // Load config.json once and decode for both base config and model-specific config
          let configurationURL = modelDirectory.appending(component: "config.json")
-@@ -449,10 +524,39 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -449,10 +521,39 @@ public final class VLMModelFactory: GenericModelFactory {
                  configurationURL.lastPathComponent, configuration.name, error)
          }
 
@@ -1776,7 +1711,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -476,6 +580,125 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -476,6 +577,119 @@ public final class VLMModelFactory: GenericModelFactory {
          // token IDs so the token iterators mask them during sampling.
          mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
 
@@ -1791,10 +1726,11 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
 +            configurationData: modelData)
 +        async let tokenizerTask = tokenizerLoader.load(
 +            from: configuration.tokenizerDirectory)
++        let provider = type(of: model) as? any VLMProcessorMetadataProviding.Type
 +        async let processorConfigTask = resolveProcessorConfiguration(
 +            from: modelDirectory,
 +            context: processorLoadingContext,
-+            registry: processorLoadingRegistry)
++            registry: processorLoadingRegistry, provider: provider)
 +
 +        try Self.prepareDirectory(modelDirectory, for: model)
 +        try await loadWeights(
@@ -1824,16 +1760,6 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
 +        var baseProcessor = try await processorRegistry.createModel(
 +            configuration: processorConfiguration.data,
 +            processorType: processorConfiguration.processorType, tokenizer: tokenizer)
-+        if let miniMax = model as? MiniMaxM3VL {
-+            guard let processor = baseProcessor as? MiniMaxM3VLProcessor else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Use MiniMaxM3VLProcessor for MiniMax M3.")
-+            }
-+            try processor.config.validate(model: miniMax.configuration)
-+        } else if baseProcessor is MiniMaxM3VLProcessor {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "MiniMaxM3VLProcessor requires MiniMax M3.")
-+        }
 +        try Self.configureProcessor(
 +            &baseProcessor, type: processorConfiguration.processorType, model: model, directory: modelDirectory)
 +        if let glm4v = (model as? Glm4V)?.glm4v ?? (model as? Glm4VMoE)?.configuration.media {
@@ -1887,6 +1813,9 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
 +    ) throws {
 +        if let configurable = model as? any VLMProcessorConfiguring {
 +            processor = try configurable.configuredProcessor(processor, in: directory)
++        } else if type == "MiniMaxM3VLProcessor" {
++            throw ModelFactoryError.invalidConfiguration(
++                "MiniMaxM3VLProcessor requires MiniMax M3.")
 +        } else if type == "Glm5NextProcessor" {
 +            throw ModelFactoryError.invalidConfiguration(
 +                "Glm5NextProcessor requires a GLM-5 Next model.")
@@ -1902,7 +1831,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
          var mutableConfiguration = configuration
          mutableConfiguration.eosTokenIds = eosTokenIds
          mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
-@@ -502,56 +725,33 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -502,56 +716,33 @@ public final class VLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -1980,7 +1909,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
 
          // Build a ModelConfiguration for the ModelContext
          let tokenizerSource: TokenizerSource? =
-@@ -573,7 +773,7 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -573,7 +764,7 @@ public final class VLMModelFactory: GenericModelFactory {
 
          return .init(
              configuration: modelConfig, model: model, processor: processor,
@@ -1989,9 +1918,13 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
      }
 
  }
-@@ -590,9 +790,43 @@ func resolveProcessorConfiguration(
+@@ -588,11 +779,40 @@ struct ProcessorConfigError: Error {
+ func resolveProcessorConfiguration(
+     from modelDirectory: URL,
      context: VLMProcessorLoadingContext,
-     registry: VLMProcessorLoadingRegistry
+-    registry: VLMProcessorLoadingRegistry
++    registry: VLMProcessorLoadingRegistry,
++    provider: (any VLMProcessorMetadataProviding.Type)? = nil
  ) async throws -> VLMProcessorConfiguration {
 +    if InklingCheckpointConfiguration.modelTypes.contains(context.modelType) {
 +        let url = modelDirectory.appending(component: "processor_config.json")
@@ -2004,14 +1937,8 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..8e74d793a048e822a2026464f5ead5b3
 +            data: try JSONSerialization.data(withJSONObject: bundle),
 +            processorType: "InklingProcessor")
 +    }
-+    if context.modelType == "minimax_m3_vl" {
-+        let data = try MiniMaxM3VLProcessorConfiguration.resolve(directory: modelDirectory)
-+        try MiniMaxM3VL.validate(configuration: context.configurationData, processor: data)
-+        return VLMProcessorConfiguration(data: data, processorType: "MiniMaxM3VLProcessor")
-+    }
-+    if context.modelType == "deepseek_v41" {
-+        return VLMProcessorConfiguration(
-+            data: context.configurationData, processorType: "DeepseekV41VisionProcessor")
++    if let provider {
++        return try provider.processorConfiguration(in: modelDirectory, context: context)
 +    }
 +    if context.modelType == "qwen3_omni_moe" {
 +        let processor = try Data(contentsOf: modelDirectory.appendingPathComponent("preprocessor_config.json"))
@@ -2073,18 +2000,10 @@ index dcee33214c8724ce896ba7cc45acc59ebd913f53..1ba3fecf66b46c514be56410c80dc808
  public struct ModelTypeProcessorResolver: VLMProcessorLoadingResolver {
      public let processorTypes: [String: String]
 diff --git a/Package.swift b/Package.swift
-index bb30153784547a0c303f47db37894a02ca4906d2..b16ae7a41e6b30c6a9f4f46b33bc5c17aa10786d 100644
+index bb30153784547a0c303f47db37894a02ca4906d2..5c8612fd14b208093d6c9daa2b4710a870e5705f 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -123,6 +123,7 @@ let package = Package(
-         .target(
-             name: "MLXEmbedders",
-             dependencies: [
-+                "MLXLLM",
-                 .product(name: "MLX", package: "mlx-swift"),
-                 .product(name: "MLXNN", package: "mlx-swift"),
-                 .target(name: "MLXLMCommon"),
-@@ -206,7 +207,10 @@ let package = Package(
+@@ -206,7 +206,10 @@ let package = Package(
              exclude: [
                  "README.md"
              ],

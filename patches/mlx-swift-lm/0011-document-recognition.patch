@@ -171,10 +171,10 @@ index 0000000000000000000000000000000000000000..782b81eab64301d3eb48e834f5fce134
 +}
 diff --git a/Libraries/MLXVLM/Models/DeepseekOCR.swift b/Libraries/MLXVLM/Models/DeepseekOCR.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..fd4cf1de92f9a332e76b75959e843d8668f1b432
+index 0000000000000000000000000000000000000000..e98d322ad3e4d97b77cf76de323f54e36564f133
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/DeepseekOCR.swift
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,467 @@
 +//
 +//  DeepseekOCR.swift
 +//  MLXVLM
@@ -641,17 +641,13 @@ index 0000000000000000000000000000000000000000..fd4cf1de92f9a332e76b75959e843d86
 +            biases.dtype == scales.dtype, biases.shape == scales.shape
 +        else { throw ModelFactoryError.invalidConfiguration("Check 4-bit DeepSeek-OCR tensor \(name).") }
 +    }
-+
-+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-+        try prepareCheckpoint(.init(weights: weights)).weights
-+    }
 +}
 diff --git a/Libraries/MLXVLM/Models/DeepseekOCR2.swift b/Libraries/MLXVLM/Models/DeepseekOCR2.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..75f793b9dd6ce0ef29f7cc941443e8acb84b11df
+index 0000000000000000000000000000000000000000..e500fbdee95dfa2664140b6f425eb66b54984349
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/DeepseekOCR2.swift
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,186 @@
 +//
 +//  DeepseekOCR2.swift
 +//  MLXVLM
@@ -836,10 +832,6 @@ index 0000000000000000000000000000000000000000..75f793b9dd6ce0ef29f7cc941443e8ac
 +            throw ModelFactoryError.invalidConfiguration("Unexpected DeepSeek-OCR-2 tensor \(extra).")
 +        }
 +        return prepared
-+    }
-+
-+    func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-+        try prepareCheckpoint(.init(weights: weights)).weights
 +    }
 +}
 diff --git a/Libraries/MLXVLM/Models/DeepseekOCR2Vision.swift b/Libraries/MLXVLM/Models/DeepseekOCR2Vision.swift
@@ -1706,10 +1698,10 @@ index 0000000000000000000000000000000000000000..f75caf32c5881adb96f90d04048d253b
 +}
 diff --git a/Libraries/MLXVLM/Models/DotsOcr.swift b/Libraries/MLXVLM/Models/DotsOcr.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..0d1de2825009125cc8110450161208152e9b4ad7
+index 0000000000000000000000000000000000000000..f66354f9ee790e9343add97dd74b2b888c2fbded
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/DotsOcr.swift
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,238 @@
 +//
 +//  DotsOcr.swift
 +//  MLXVLM
@@ -1946,10 +1938,6 @@ index 0000000000000000000000000000000000000000..0d1de2825009125cc811045016120815
 +            }
 +        }
 +        return prepared
-+    }
-+
-+    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-+        try prepareCheckpoint(.init(weights: weights)).weights
 +    }
 +}
 diff --git a/Libraries/MLXVLM/Models/DotsOcrConfiguration.swift b/Libraries/MLXVLM/Models/DotsOcrConfiguration.swift

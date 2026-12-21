@@ -375,16 +375,17 @@ index 0000000000000000000000000000000000000000..346fd4418ff64a58b9da929e05c3530a
 +}
 diff --git a/tests/SwiftLMTests/FlashNextRoutingTests.swift b/tests/SwiftLMTests/FlashNextRoutingTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..16a88f3e566df5f186d2f2707af8cdb733d382bb
+index 0000000000000000000000000000000000000000..acbbab55220148e1954924f8354d8ffe750a5d43
 --- /dev/null
 +++ b/tests/SwiftLMTests/FlashNextRoutingTests.swift
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,207 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
 +
 +import ArgumentParser
 +@testable import DFlash
 +import Darwin
 +import Foundation
++import LMDModels
 +import LMDServing
 +import MLX
 +import MLXLLM

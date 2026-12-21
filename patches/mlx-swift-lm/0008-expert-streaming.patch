@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLLM/Models/MiMoV2Flash.swift b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
-index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..f4c77e6c0671ab674dd7119c1884e268662b253e 100644
+index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..14f8ffaaf7f5a501e91cdb57b53cb322e996465a 100644
 --- a/Libraries/MLXLLM/Models/MiMoV2Flash.swift
 +++ b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
 @@ -119,7 +119,7 @@ class MiMoV2FlashAttention: Module {
@@ -261,12 +261,12 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..f4c77e6c0671ab674dd7119c1884e268
  }
 
 +extension MiMoV2FlashModel: CheckedExpertModel {
-+    package var streamsExperts: Bool { expertStreaming != nil }
-+    package var expertReadFailed: Bool {
++    public var streamsExperts: Bool { expertStreaming != nil }
++    public var expertReadFailed: Bool {
 +        guard let expertStreaming else { return false }
 +        return Task.isCancelled || expertStreaming.failed
 +    }
-+    package func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
++    public func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
 +
 +    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
 +        try checkExpertReads()
@@ -489,10 +489,10 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..f4c77e6c0671ab674dd7119c1884e268
 
 diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..0313784013f68f7d71696eb02a5f2c836c288001
+index 0000000000000000000000000000000000000000..a0281b1ed8c31120a87897b5531778dc5869547d
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,560 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Darwin
@@ -854,13 +854,16 @@ index 0000000000000000000000000000000000000000..0313784013f68f7d71696eb02a5f2c83
 +        return try rounded(aligned, to: bucket)
 +    }
 +
-+    func makeModel() -> any LanguageModel {
++    func makeModel(registry: ModelTypeRegistry<LanguageModel>, data: Data) async throws -> any LanguageModel {
 +        let streaming = Qwen4ExpertStreaming(layout: self)
 +        switch target {
 +        case .qwen4(let config): return Qwen4MoEModel(config, streaming: streaming)
 +        case .qwen35(let config): return Qwen35MoEModel(config, streaming: streaming)
 +        case .mimo(let config): return MiMoV2FlashModel(config, streaming: streaming)
-+        case .deepseek(let config): return DeepseekV4Model(config, streaming: streaming)
++        case .deepseek:
++            return try await Qwen4ExpertStreaming.$loadingDeepSeek.withValue(streaming) {
++                try await registry.createModel(configuration: data, modelType: "deepseek_v4")
++            }
 +        }
 +    }
 +
@@ -1052,10 +1055,10 @@ index 0000000000000000000000000000000000000000..0313784013f68f7d71696eb02a5f2c83
 +}
 diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..45d55ccc12f6d0d837e9ea2f0de6c3e2dd39c0a1
+index 0000000000000000000000000000000000000000..38dd5393e5d47cbc1dad495a6ac49557d6828bf5
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,380 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Darwin
@@ -1075,12 +1078,12 @@ index 0000000000000000000000000000000000000000..45d55ccc12f6d0d837e9ea2f0de6c3e2
 +}
 +
 +extension Qwen4MoEModel: CheckedExpertModel {
-+    package var streamsExperts: Bool { expertStreaming != nil }
-+    package var expertReadFailed: Bool {
++    public var streamsExperts: Bool { expertStreaming != nil }
++    public var expertReadFailed: Bool {
 +        guard let expertStreaming else { return false }
 +        return Task.isCancelled || expertStreaming.failed
 +    }
-+    package func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
++    public func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
 +
 +    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
 +        try checkExpertReads()
@@ -1094,6 +1097,8 @@ index 0000000000000000000000000000000000000000..45d55ccc12f6d0d837e9ea2f0de6c3e2
 +/// Each projection finishes on the current stream before another expert can replace its buffers.
 +/// Status queries never acquire the cache lock or wait for file reads and GPU work.
 +public final class Qwen4ExpertStreaming: @unchecked Sendable {
++    @TaskLocal public static var loadingDeepSeek: Qwen4ExpertStreaming?
++
 +    private struct Projection {
 +        let weight: MLXArray
 +        let scales: MLXArray?
@@ -1156,8 +1161,8 @@ index 0000000000000000000000000000000000000000..45d55ccc12f6d0d837e9ea2f0de6c3e2
 +    private var failure: Qwen4ExpertError?
 +
 +    public let reservation: Qwen4ExpertReservation
-+    let namespaces: [String]
-+    var failed: Bool { statusLock.withLock { failure != nil } }
++    public let namespaces: [String]
++    public var failed: Bool { statusLock.withLock { failure != nil } }
 +
 +    public static func inspect(directory: URL) throws -> Qwen4ExpertReservation {
 +        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
@@ -1405,7 +1410,7 @@ index 0000000000000000000000000000000000000000..45d55ccc12f6d0d837e9ea2f0de6c3e2
 +        }
 +    }
 +
-+    func reduce(
++    public func reduce(
 +        _ x: MLXArray, indices: MLXArray, weights: MLXArray, layer: Int,
 +        preserveExpertType: Bool = false
 +    ) -> MLXArray {
@@ -1426,98 +1431,51 @@ index 0000000000000000000000000000000000000000..45d55ccc12f6d0d837e9ea2f0de6c3e2
 +        }
 +    }
 +}
++
++public func limitedProduct(_ gate: MLXArray, _ up: MLXArray, limit: Float, precise: Bool)
++    -> MLXArray
++{
++    let left = precise ? gate.asType(.float32) : gate
++    let right = precise ? up.asType(.float32) : up
++    return (silu(minimum(left, limit)) * clip(right, min: -limit, max: limit)).asType(up.dtype)
++}
 diff --git a/Libraries/MLXLMCommon/CheckedExpertModel.swift b/Libraries/MLXLMCommon/CheckedExpertModel.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..5372abad37bde2686e039c063fce060219ca3efc
+index 0000000000000000000000000000000000000000..be4bd58bfd8af3eb053d76ccf482dc427cbb750f
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/CheckedExpertModel.swift
 @@ -0,0 +1,8 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +/// Forward passes cannot throw. Check storage errors before returning generated tokens.
-+package protocol CheckedExpertModel: AnyObject {
++public protocol CheckedExpertModel: AnyObject {
 +    var streamsExperts: Bool { get }
 +    var expertReadFailed: Bool { get }
 +    func checkExpertReads() throws
 +}
 diff --git a/Libraries/MLXLMCommon/ExpertStreamingConfig.swift b/Libraries/MLXLMCommon/ExpertStreamingConfig.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..628769f12d6ba806cdab2d5aa2a10824527d3d56
+index 0000000000000000000000000000000000000000..a3a65a0a3200235b1689f4a831bdb1b28ba59375
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/ExpertStreamingConfig.swift
-@@ -0,0 +1,74 @@
-+// ExpertStreamingConfig.swift — Swift API for expert streaming configuration
-+//
-+// Replaces the EXPERIMENTAL_SSD_STREAM environment variable gate so expert
-+// streaming can be enabled on iOS (via mmap fallback) without needing
-+// environment variables, which iOS apps cannot set.
-+//
-+// Usage (InferenceEngine.load):
-+//   ExpertStreamingConfig.shared.activate(modelDirectory: dir, useDirectIO: false)
-+//
-+// Usage (SwitchLayers, Load, LayerPartitioning):
-+//   if ExpertStreamingConfig.shared.isEnabled { ... }
-+
+@@ -0,0 +1,19 @@
 +import Foundation
++import os
 +
-+// MARK: — Expert Streaming Mode
-+
-+public enum ExpertStreamingMode: Sendable {
-+    /// Expert streaming disabled — all expert weights loaded into RAM at startup.
-+    case disabled
-+
-+    /// iOS path: expert weights mmap'd from APFS. The OS page cache serves
-+    /// pages on first access and evicts them under memory pressure.
-+    /// Bandwidth ~2–3 GB/s sequential; works entirely within iOS sandbox.
-+    case mmapPageCache(modelDirectory: URL)
-+
-+    /// macOS path: expert weights read via pread() directly from NVMe at
-+    /// ~5 GB/s, bypassing the page cache entirely. Expert tensors never
-+    /// appear as "resident" — fresh allocator::malloc per expert, freed immediately.
-+    case directNVMe(modelDirectory: URL)
-+}
-+
-+// MARK: — ExpertStreamingConfig
-+
-+/// Shared configuration for MoE expert streaming.
-+/// Set `.mode` before calling `loadContainer` / `loadWeights`.
-+public final class ExpertStreamingConfig: @unchecked Sendable {
++/// Layer partitioning checks whether SwiftLM enabled expert streaming.
++public final class ExpertStreamingConfig: Sendable {
 +    public static let shared = ExpertStreamingConfig()
++    private let enabled = OSAllocatedUnfairLock(initialState: false)
 +    private init() {}
 +
-+    /// Current streaming mode. Thread-safe via MainActor coordination from InferenceEngine.
-+    public var mode: ExpertStreamingMode = .disabled
++    public var isEnabled: Bool { enabled.withLock { $0 } }
 +
-+    // MARK: — Convenience accessors
-+
-+    public var isEnabled: Bool {
-+        if case .disabled = mode { return false }
-+        return true
++    public func activate(modelDirectory _: URL, useDirectIO _: Bool) {
++        enabled.withLock { $0 = true }
 +    }
 +
-+    // MARK: — Activation helpers
-+
-+    /// Activate expert streaming for a model directory.
-+    /// - Parameters:
-+    ///   - modelDirectory: The local directory containing model safetensors files.
-+    ///   - useDirectIO: If true and on macOS, uses direct NVMe pread() (5 GB/s).
-+    ///                  If false or on iOS, uses mmap page-cache fallback (2–3 GB/s).
-+    public func activate(modelDirectory: URL, useDirectIO: Bool = false) {
-+        #if os(macOS)
-+        if useDirectIO {
-+            mode = .directNVMe(modelDirectory: modelDirectory)
-+        } else {
-+            mode = .mmapPageCache(modelDirectory: modelDirectory)
-+        }
-+        #else
-+        // iOS: always use mmap page-cache — no direct NVMe pread() access
-+        mode = .mmapPageCache(modelDirectory: modelDirectory)
-+        #endif
-+    }
-+
-+    /// Disable expert streaming and free resources.
 +    public func deactivate() {
-+        mode = .disabled
++        enabled.withLock { $0 = false }
 +    }
 +}
 diff --git a/Libraries/MLXLMCommon/FileBackedEmbedding.swift b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
