@@ -221,6 +221,9 @@ let package = Package(
         "SwiftLMHostProtocol",
         "SwiftLMTrace",
         "SwiftLMMetrics",
+        .product(name: "LMDModels", package: "LMDModels"),
+        .product(name: "MLX", package: "mlx-swift"),
+        .product(name: "MLXNN", package: "mlx-swift"),
         .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -387,6 +390,7 @@ let package = Package(
       "SwiftLMEmbedTests",
       dependencies: [
         "SwiftLMEmbed", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace",
+        .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLXEmbedders", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXVLM", package: "mlx-swift-lm"),

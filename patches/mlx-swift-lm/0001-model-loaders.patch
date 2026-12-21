@@ -377,7 +377,7 @@ index 86ad3f6cf10058e7374f4fd0a42ae24b83bd323a..1fb539ed119cdf266f84eab042a5ccc7
          try! register(ChunkedKVCache.self)
          try! register(DirectAttentionKVCache.self)
 diff --git a/Libraries/MLXLMCommon/Load.swift b/Libraries/MLXLMCommon/Load.swift
-index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..1a4b0b887ef93b55aa7216a3cd8ddea79f2e10bd 100644
+index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..944b87c8b508e7b7602660845b82aeb7710d4c99 100644
 --- a/Libraries/MLXLMCommon/Load.swift
 +++ b/Libraries/MLXLMCommon/Load.swift
 @@ -18,17 +18,17 @@ import MLXNN
@@ -403,6 +403,15 @@ index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..1a4b0b887ef93b55aa7216a3cd8ddea7
      struct Malformed: Error {}
 
      let handle = try FileHandle(forReadingFrom: url)
+@@ -328,7 +328,7 @@ public enum WeightFileSelection: Sendable, Equatable {
+ ///   - selection: how to choose the files, see ``WeightFileSelection``
+ ///   - additionalFiles: file names, relative to `modelDirectory`, to load in addition to the
+ ///     selected ones. See ``AdditionalWeightFilesProviding/additionalWeightFiles``.
+-package func safetensorWeightURLs(
++public func safetensorWeightURLs(
+     in modelDirectory: URL,
+     selection: WeightFileSelection = .automatic,
+     additionalFiles: [String] = []
 diff --git a/Libraries/MLXLMCommon/ModelConfiguration.swift b/Libraries/MLXLMCommon/ModelConfiguration.swift
 index 8c5690190b95ac887275dbc4a438ce9ce31c0655..56e00eb8b8a4816a6cc1891f5e0085f2ad14c73f 100644
 --- a/Libraries/MLXLMCommon/ModelConfiguration.swift

@@ -8,7 +8,7 @@
 
 import AppLogger
 import Foundation
-import MLXLMCommon
+import LMDModels
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ChatMemoryCosts")

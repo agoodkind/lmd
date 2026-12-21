@@ -895,7 +895,7 @@ index 0000000000000000000000000000000000000000..ea5bc250176df90725ddd7e9f9f86c9d
 +    }
 +}
 diff --git a/Libraries/MLXVLM/Models/Qwen25VL.swift b/Libraries/MLXVLM/Models/Qwen25VL.swift
-index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..b572b7c93e25521e5ef4ced4dbb0d2c919208ed6 100644
+index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..b3c13c4fe472671d5bfdad1f95a5b32af97e815f 100644
 --- a/Libraries/MLXVLM/Models/Qwen25VL.swift
 +++ b/Libraries/MLXVLM/Models/Qwen25VL.swift
 @@ -262,6 +262,17 @@ private enum Language {
@@ -1007,7 +1007,7 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..b572b7c93e25521e5ef4ced4dbb0d2c9
 
 +    /// ColQwen2.5 projects the decoder's final hidden rows before the language head.
 +    /// The reference MLX retriever uses the decoder's default positions for these rows.
-+    func retrievalHiddenStates(_ tokens: MLXArray, image: LMInput.ProcessedImage?) throws -> MLXArray {
++    public func retrievalHiddenStates(_ tokens: MLXArray, image: LMInput.ProcessedImage?) throws -> MLXArray {
 +        let embeddings = try image.map { image in
 +            guard let frames = image.frames, !frames.isEmpty else {
 +                throw VLMError.imageProcessingFailure("ColQwen2.5 requires an image grid.")
@@ -1874,7 +1874,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b247399
      public var loraLayers: [Module] {
          languageModel.model.layers
 diff --git a/Libraries/MLXVLM/Models/QwenVL.swift b/Libraries/MLXVLM/Models/QwenVL.swift
-index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..c3971a1345fd6d75e04c4b6746c5d456a251daeb 100644
+index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..973a4271e8cd8bdeb85b4b2981c23fb2075bf9e0 100644
 --- a/Libraries/MLXVLM/Models/QwenVL.swift
 +++ b/Libraries/MLXVLM/Models/QwenVL.swift
 @@ -244,6 +244,19 @@ public struct QwenVL {
@@ -1913,6 +1913,15 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..c3971a1345fd6d75e04c4b6746c5d456
          debug("After rounding to factor multiples: \(wBar) × \(hBar)")
 
          // Scale based on total pixel count
+@@ -286,7 +304,7 @@ public struct QwenVL {
+         return (hBar, wBar)
+     }
+
+-    static func replacePaddingTokens(
++    public static func replacePaddingTokens(
+         in promptTokens: [Int], frames: [THW], paddingToken: String, mergeSize: Int,
+         tokenizer: any Tokenizer
+     ) throws -> [Int] {
 diff --git a/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift b/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift
 index a770f730192e022504f7cb12e13730e091bd17e8..ea7b32d16c740c00fd3c56e257fdf4df127b32b2 100644
 --- a/Tests/MLXLMTests/Qwen35DirectExpertReductionTests.swift

@@ -1886,10 +1886,10 @@ index 0000000000000000000000000000000000000000..c2100b463523e7f9d8e8d5bf3443fc69
 +}
 diff --git a/Libraries/MLXLLM/GGUFLoRA.swift b/Libraries/MLXLLM/GGUFLoRA.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a593737408a302c3b6476a8a5156c094408699f
+index 0000000000000000000000000000000000000000..a98d366b1738f4af0db29d87537093075d1dbf84
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFLoRA.swift
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,96 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
 +
 +#if canImport(CryptoKit)
@@ -1897,37 +1897,57 @@ index 0000000000000000000000000000000000000000..6a593737408a302c3b6476a8a5156c09
 +import MLX
 +import MLXLMCommon
 +
-+extension GGUFModelInfo {
-+    /// Inspect a local LoRA directory or a GGUF file before admitting the model.
-+    public static func inspectLocalAdapter(at url: URL) throws -> LocalLoRAAdapter {
-+        let source = url.standardizedFileURL.resolvingSymlinksInPath()
-+        guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-+        else { return try LocalLoRAAdapter.inspect(directory: source) }
-+        let data = try Data(contentsOf: source)
-+        let archive = try GGUFArchive(singleFile: data, source: source)
-+        let pairs = try GGUFLoRA.inspect(archive)
-+        return try LocalLoRAAdapter.inspectedFile(
-+            url: source, data: data, pairs: pairs,
-+            bufferSizes: archive.tensors.values.map { Int64($0.data.count) }
-+        ) { data in
-+            let inspected = try GGUFArchive(singleFile: data, source: source)
-+            return try inspected.tensors.mapValues { tensor in
-+                try Task.checkCancellation()
-+                let type: DType = tensor.storage == .f16 ? .float16 : .float32
-+                return MLXArray(tensor.data, tensor.shape, dtype: type)
-+            }
-+        }
++public struct LoRAProjection: Sendable {
++    public let layer: Int
++    public let name: String
++    public let a: String
++    public let b: String
++    public let input: Int
++    public let output: Int
++    public let rank: Int
++    public let scale: Float
++
++    public init(
++        layer: Int, name: String, a: String, b: String,
++        input: Int, output: Int, rank: Int, scale: Float
++    ) {
++        self.layer = layer
++        self.name = name
++        self.a = a
++        self.b = b
++        self.input = input
++        self.output = output
++        self.rank = rank
++        self.scale = scale
 +    }
 +}
 +
-+private enum GGUFLoRA {
++public struct GGUFLoRA {
++    public let pairs: [LoRAProjection]
++    public let bufferSizes: [Int64]
++
++    public init(data: Data, source: URL) throws {
++        let archive = try GGUFArchive(singleFile: data, source: source)
++        pairs = try Self.inspect(archive)
++        bufferSizes = archive.tensors.values.map { Int64($0.data.count) }
++    }
++
++    public static func weights(_ data: Data, source: URL) throws -> [String: MLXArray] {
++        let archive = try GGUFArchive(singleFile: data, source: source)
++        return try archive.tensors.mapValues { tensor in
++            try Task.checkCancellation()
++            let type: DType = tensor.storage == .f16 ? .float16 : .float32
++            return MLXArray(tensor.data, tensor.shape, dtype: type)
++        }
++    }
++
 +    private static let projections = [
 +        "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
 +        "attn_output": "self_attn.o_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj",
 +        "ffn_down": "mlp.down_proj",
 +    ]
 +
-+    static func inspect(_ archive: GGUFArchive) throws -> [LocalLoRAAdapter.Pair] {
++    private static func inspect(_ archive: GGUFArchive) throws -> [LoRAProjection] {
 +        let metadata = archive.metadata
 +        guard case .text("adapter") = metadata["general.type"],
 +            case .text("lora") = metadata["adapter.type"],
@@ -1940,7 +1960,7 @@ index 0000000000000000000000000000000000000000..6a593737408a302c3b6476a8a5156c09
 +        }) else {
 +            throw GGUFError("Use two-dimensional F32 or F16 GGUF LoRA tensors.")
 +        }
-+        var pairs = [LocalLoRAAdapter.Pair]()
++        var pairs = [LoRAProjection]()
 +        for a in archive.tensors.keys.sorted() where a.hasSuffix(".lora_a") {
 +            let fields = a.split(separator: ".", omittingEmptySubsequences: false)
 +            guard fields.count == 5, fields[0] == "blk", fields[3] == "weight",
@@ -2127,7 +2147,7 @@ index 0000000000000000000000000000000000000000..c98d909763973e1e27733df119ea6a6b
 +}
 diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..063a4438b76210aa4388f072c0ee3749f0669175
+index 0000000000000000000000000000000000000000..50ae778d948a0112a3bfc945e14db90c40815123
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFModelInfo.swift
 @@ -0,0 +1,329 @@
@@ -2157,7 +2177,7 @@ index 0000000000000000000000000000000000000000..063a4438b76210aa4388f072c0ee3749
 +    public let activeExpertCount: Int?
 +    public let configuration: Data
 +    public internal(set) var decodedBufferSizes: [Int64]
-+    var embeddingRows: [GGUFRowWorkspace] = []
++    public internal(set) var embeddingRows: [GGUFRowWorkspace] = []
 +    public private(set) var visionConfiguration: Data?
 +    public private(set) var processorConfiguration: Data?
 +    public private(set) var float32Vision = false
@@ -3268,10 +3288,10 @@ index 0000000000000000000000000000000000000000..ca29db8217e14c0362c3ae5481180c2d
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..5c0da034ac62cf23b7efe3053323601dcb1d2fdb
+index 0000000000000000000000000000000000000000..7d12300629ad5235ef87e5d99ea74907affa7ef0
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4Weights.swift
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,521 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
@@ -3754,12 +3774,15 @@ index 0000000000000000000000000000000000000000..5c0da034ac62cf23b7efe3053323601d
 +
 +extension GGUFModelInfo {
 +    /// Match the decoder names and logical dimensions that the GGUF loader binds to MLX.
-+    public static func validateAdapter(_ adapter: LocalLoRAAdapter, at url: URL) throws {
++    public static func withAdapterShapes(
++        at url: URL, requiresQwen2: Bool,
++        validate: ((Int, String) throws -> [Int]?) throws -> Void
++    ) throws {
 +        let checkpoint = try GGUFCheckpoint(url: url)
-+        guard adapter.sourceURL == adapter.directory || checkpoint.info.architecture == "qwen2" else {
++        guard !requiresQwen2 || checkpoint.info.architecture == "qwen2" else {
 +            throw GGUFError("Use a GGUF LoRA file with a dense Qwen2 GGUF checkpoint.")
 +        }
-+        try adapter.validateProjections { index, name in
++        try validate { index, name in
 +            let path = "model.layers.\(index).\(name)"
 +            if let qwen = checkpoint.hybrid as? GGUFQwen35 {
 +                return qwen.weights.adapterShape(path)
@@ -3983,123 +4006,39 @@ index 0000000000000000000000000000000000000000..5a598089cf0b9f38f63a796666f5b486
 +}
 diff --git a/Libraries/MLXLLM/GGUFRowWorkspace.swift b/Libraries/MLXLLM/GGUFRowWorkspace.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..af1fac1c1df27dcfd9fc8eed0f70ce655efd4aa9
+index 0000000000000000000000000000000000000000..4128b82882ca1d8a8e7b4bd8ec87b54b49bfbd99
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFRowWorkspace.swift
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,31 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
-+import Foundation
-+
-+extension GGUFModelInfo {
-+    /// Extra tensor and staging bytes for one lookup pass. The weight budget already includes
-+    /// each resident row cache. The caller budgets the final embedding activation separately.
-+    public func embeddingWorkspaceBytes(tokens: Int64) throws -> Int64 {
-+        guard tokens >= 0 else { throw GGUFError("Specify a nonnegative embedding token count.") }
-+        guard tokens > 0, !embeddingRows.isEmpty else { return 0 }
-+        var peak: Int64 = 0
-+        var heads: Int64 = 0
-+        for table in embeddingRows {
-+            let working = try table.temporaryBytes(tokens: tokens)
-+            if table.ngramHead {
-+                // Qwen4 concatenates the individual n-gram head results after the final lookup.
-+                heads = try GGUFRowWorkspace.sum(heads, table.activationBytes(tokens: tokens))
-+                peak = max(peak, try GGUFRowWorkspace.sum(heads, working))
-+            } else {
-+                peak = max(peak, working)
-+            }
-+        }
-+        return peak
++/// Describe the row cache without retaining the checkpoint's mapped tensors.
++public struct GGUFRowWorkspace: Sendable {
++    public enum Decoding: Sendable {
++        case direct
++        case staged
++        case affine(bits: Int64, rotated: Bool)
 +    }
-+}
 +
-+/// Keep only dimensions and encoding details during inspection. The model owns the GGUF mapping.
-+struct GGUFRowWorkspace: Sendable {
-+    let ngramHead: Bool
-+    private let capacity: Int64
-+    private let width: Int64
-+    private let row: Int64
-+    private let storage: GGUFStorage
++    public let ngramHead: Bool
++    public let capacity: Int64
++    public let width: Int64
++    public let rowBytes: Int64
++    public let encodedRowBytes: Int64
++    public let decoding: Decoding
 +
 +    init(_ tensor: GGUFArchive.Tensor) {
 +        ngramHead = tensor.ngramHead
 +        capacity = Int64(tensor.rowCapacity)
 +        width = Int64(tensor.shape[1])
-+        row = Int64(tensor.rowBytes)
-+        storage = tensor.storage
-+    }
-+
-+    static func sum(_ sizes: Int64...) throws -> Int64 {
-+        try sizes.reduce(0) { total, size in
-+            guard size >= 0, size <= Int64.max - total else {
-+                throw GGUFError("Embedding workspace size overflow.")
-+            }
-+            return total + size
-+        }
-+    }
-+
-+    private func product(_ count: Int64, _ bytes: Int64) throws -> Int64 {
-+        let (result, overflow) = count.multipliedReportingOverflow(by: bytes)
-+        guard !overflow, result >= 0 else { throw GGUFError("Embedding workspace size overflow.") }
-+        return result
-+    }
-+
-+    private func buffer(_ bytes: Int64) throws -> Int64 {
-+        guard let size = Int(exactly: bytes), size > 0 else {
-+            throw GGUFError("Invalid embedding buffer size.")
-+        }
-+        return try Int64(ExpertLayout.allocationBytes(size, page: Int(getpagesize())))
-+    }
-+
-+    func activationBytes(tokens: Int64) throws -> Int64 {
-+        try buffer(product(tokens, row))
-+    }
-+
-+    func temporaryBytes(tokens: Int64) throws -> Int64 {
-+        let count = min(tokens, capacity)
-+        let block = storage.block
-+        let encoded = try product(width / Int64(block.elements), Int64(block.bytes))
-+        let packed = try product(count, encoded)
-+        let decoded = try activationBytes(tokens: count)
-+        let replacement = try activationBytes(tokens: capacity)
-+
-+        // The ID conversion and normalization each allocate one Int per input. The
-+        // scatter and gather each use a Swift Int list and an MLX Int32 index array.
-+        let ids = try product(tokens, Int64(2 * MemoryLayout<Int>.stride))
-+        let indexes = try product(count, Int64(2 * (MemoryLayout<Int>.stride + MemoryLayout<Int32>.stride)))
-+        let gathers: Int64
-+        if tokens > capacity {
-+            let full = try product(tokens / capacity, replacement)
-+            let last = tokens % capacity
-+            gathers = try Self.sum(full, last == 0 ? 0 : activationBytes(tokens: last))
++        rowBytes = Int64(tensor.rowBytes)
++        let block = tensor.storage.block
++        encodedRowBytes = width / Int64(block.elements) * Int64(block.bytes)
++        if let bits = tensor.storage.affineBits {
++            decoding = .affine(bits: Int64(bits), rotated: tensor.storage == .pq2Zero)
 +        } else {
-+            // A single gather already produces the final activation.
-+            gathers = 0
++            decoding = [.f32, .f16, .bf16].contains(tensor.storage) ? .direct : .staged
 +        }
-+
-+        let intermediate: Int64
-+        if let bits = storage.affineBits {
-+            let groups = try product(count, width / 32)
-+            let words = try product(groups, Int64(bits * 4))
-+            let scales = try product(groups, 2)
-+            // Repacking produces words, scales and biases. Data stages the words once
-+            // more before MLX owns the three arrays that the dequantizer reads.
-+            let affine = try Self.sum(
-+                words, scales, scales, words, buffer(words), buffer(scales), buffer(scales))
-+            let rotation: Int64
-+            if storage == .pq2Zero {
-+                let fp32 = try buffer(product(count, width * 4))
-+                rotation = try Self.sum(fp32, fp32, decoded)
-+            } else {
-+                rotation = 0
-+            }
-+            intermediate = try Self.sum(affine, rotation)
-+        } else if [.f32, .f16, .bf16].contains(storage) {
-+            intermediate = 0
-+        } else {
-+            intermediate = try product(count, row)
-+        }
-+        return try Self.sum(ids, indexes, packed, intermediate, decoded, replacement, gathers)
 +    }
 +}
 diff --git a/Libraries/MLXLLM/GGUFStorage.swift b/Libraries/MLXLLM/GGUFStorage.swift

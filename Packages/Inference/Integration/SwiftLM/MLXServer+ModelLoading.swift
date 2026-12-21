@@ -9,6 +9,7 @@
 import AppLogger
 import ArgumentParser
 import Foundation
+import LMDModels
 import LMDServing
 import MLXInferenceCore
 import MLXLLM
@@ -39,7 +40,7 @@ extension MLXServer {
   func loadAdapter(into container: ModelContainer) async throws -> String? {
     try validateAdapter()
     guard let adapter, let adapterDigest else { return nil }
-    let revision = try GGUFModelInfo.inspectLocalAdapter(at: URL(fileURLWithPath: adapter))
+    let revision = try LocalLoRAAdapter.inspect(at: URL(fileURLWithPath: adapter), log: log)
     guard revision.digest == adapterDigest.lowercased() else {
       throw ValidationError("The LoRA adapter changed. Inspect the adapter and reload the model.")
     }
@@ -47,7 +48,7 @@ extension MLXServer {
       throw ValidationError("Use a local model checkpoint with a LoRA adapter.")
     }
     if target.pathExtension.lowercased() == "gguf", !target.hasDirectoryPath {
-      try GGUFModelInfo.validateAdapter(revision, at: target)
+      try revision.validateGGUF(at: target)
     } else {
       try revision.validateTarget(directory: target)
     }

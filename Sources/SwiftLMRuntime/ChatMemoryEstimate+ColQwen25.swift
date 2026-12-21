@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import LMDModels
 import MLXLMCommon
 import MLXVLM
 import SwiftLMCore
@@ -51,7 +52,9 @@ extension ChatMemoryEstimate {
     cacheLimitBytes: Int,
     pageSize: Int64
   ) throws -> Self {
-    let geometry = try ColQwen25EmbeddingFactory.geometry(at: directory)
+    let geometry = try ColQwen25Geometry(
+      configuration: Data(contentsOf: directory.appending(component: "config.json")),
+      preprocessor: Data(contentsOf: directory.appending(component: "preprocessor_config.json")))
     let checkpointSize = geometry.backbone.textConfiguration.maxPositionEmbeddings
     let context = min(checkpointSize, maximumForwardTokens, contextLimit)
     guard context > 0, cacheLimitBytes >= 0, pageSize > 0 else {

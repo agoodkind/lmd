@@ -8,8 +8,7 @@
 
 import AppLogger
 import Foundation
-import MLXLLM
-import MLXLMCommon
+import LMDModels
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "AdapterLoad")
@@ -37,13 +36,13 @@ extension ModelLoadConfig {
     }
     let span = signposter.beginInterval("adapter.inspect", id: signposter.makeSignpostID())
     defer { signposter.endInterval("adapter.inspect", span) }
-    let revision = try GGUFModelInfo.inspectLocalAdapter(at: URL(fileURLWithPath: path))
+    let revision = try LocalLoRAAdapter.inspect(at: URL(fileURLWithPath: path), log: log)
     if let expected = chat.adapterDigest, expected != revision.digest {
       throw InvalidAdapter("The adapter revision changed. Reload it with the current digest.")
     }
     let target = URL(fileURLWithPath: model.path)
     if target.pathExtension.lowercased() == "gguf" {
-      try GGUFModelInfo.validateAdapter(revision, at: target)
+      try revision.validateGGUF(at: target)
     } else {
       try revision.validateTarget(directory: target)
     }

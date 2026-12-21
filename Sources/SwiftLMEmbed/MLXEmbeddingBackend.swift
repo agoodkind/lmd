@@ -25,6 +25,8 @@ public enum MLXEmbeddingRuntimeError: Error {
   case modelNotLoaded
 }
 
+// MARK: - MLXEmbeddingBackend
+
 /// Loads weights from ``ModelDescriptor/path`` via MLXEmbedders and runs batched pooling.
 public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sendable {
   private let descriptor: ModelDescriptor
@@ -79,8 +81,7 @@ public final class MLXEmbeddingBackend: EmbeddingBackendProtocol, @unchecked Sen
         throw EmbeddingMediaError.admissionMissing
       }
       Memory.cacheLimit = MLXEmbeddingBackend.cacheLimitBytes
-      colQwen = try await ColQwen25EmbeddingFactory.shared._load(
-        configuration: resolved, tokenizerLoader: #huggingFaceTokenizerLoader())
+      colQwen = try await ColQwen25Retriever.load(configuration: resolved)
     } else if settings.supportsMedia {
       // One model serves text and media. Each encoder loads on first use.
       let loaded = try await MultimodalEmbeddingFactory.shared._load(

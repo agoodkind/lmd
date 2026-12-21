@@ -89,6 +89,8 @@ enum InferenceFixtures {
         tests.append("Qwen2CodeEmbeddingTests")
       }
       if suites.contains("embeddings") {
+        exports["LMD_COLQWEN25_FIXTURE_DIR"] = path("colqwen25")
+        tests.append("ColQwen25EmbeddingTests")
         exports["LMD_LFM2_FIXTURE_DIR"] = path("lfm2")
         tests += [
           "LFM2BrokerFixtureTests", "testCancelledPackedForwardThrowsBeforeEvaluatingSubBatches",
@@ -108,6 +110,9 @@ enum InferenceFixtures {
       exports["LMD_TEST_FILTER"] = tests.joined(separator: "|")
       try run(
         "application", ["make", "test", "CONFIG=\(configuration)"], at: root, exports: exports)
+      if suites.contains("embeddings") {
+        try check("colqwen25", requiresRequest: true)
+      }
     }
 
     func server() throws {

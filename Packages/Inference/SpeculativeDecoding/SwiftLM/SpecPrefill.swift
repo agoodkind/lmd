@@ -10,6 +10,7 @@ import AppLogger
 import ArgumentParser
 import DFlash
 import Foundation
+import LMDModels
 import MLX
 import MLXLLM
 import MLXLMCommon
@@ -228,10 +229,9 @@ struct SpecPrefill: Sendable {
     await beforeScoring()
     try Task.checkCancellation()
     let scores = try await draft.perform { [capacity] context in
-      try specPrefillDraftScores(
+      try plan.draftScores(
         model: context.model,
         tokens: tokens,
-        plan: plan,
         contextLength: capacity,
         prefillStepSize: step,
         seed: seed)

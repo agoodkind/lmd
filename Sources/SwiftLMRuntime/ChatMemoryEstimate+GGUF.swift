@@ -80,8 +80,10 @@ extension ChatMemoryEstimate {
       float32Output: info.float32Output,
       outputCasts: castBytes(info.outputCastBufferSizes),
       layerCasts: castBytes(info.layerCastBufferSizes),
-      image: image,
-      embeddingWorkspace: info.embeddingWorkspaceBytes(tokens:))
+      image: image
+    ) { [rows = info.embeddingRows] tokens in
+      try embeddingWorkspace(rows, tokens: tokens)
+    }
     if let options, options.streamExperts {
       if options.speculation == .mtp {
         guard options.supportsEmbeddedTextMTP, !options.turboKV, info.architecture == "qwen35moe",
@@ -289,5 +291,63 @@ extension ChatMemoryEstimate {
       }
     }
     return Int64(padding)
+  }
+}
+
+// MARK: - GGUF row lookups
+
+extension ChatMemoryEstimate {
+  private static func embeddingWorkspace(_ rows: [GGUFRowWorkspace], tokens: Int64) throws -> Int64
+  {
+    guard tokens >= 0 else {
+      throw EstimationError.invalid("Specify a nonnegative embedding token count.")
+    }
+    guard tokens > 0 else { return 0 }
+    var peak: Int64 = 0
+    var heads: Int64 = 0
+    for table in rows {
+      let working = try lookupBytes(table, tokens: tokens)
+      if table.ngramHead {
+        // Qwen4 concatenates the head results after the last lookup.
+        heads = try sum(heads, castBytes([product(tokens, table.rowBytes)]))
+        peak = try max(peak, sum(heads, working))
+      } else {
+        peak = max(peak, working)
+      }
+    }
+    return peak
+  }
+
+  private static func lookupBytes(_ table: GGUFRowWorkspace, tokens: Int64) throws -> Int64 {
+    let count = min(tokens, table.capacity)
+    let packed = try product(count, table.encodedRowBytes)
+    let raw = try product(count, table.rowBytes)
+    let decoded = try castBytes([raw])
+    let replacement = try castBytes([product(table.capacity, table.rowBytes)])
+    // Normalization copies the IDs. Scatter and gather each need Swift and MLX indices.
+    let idBytes = Int64(MemoryLayout<Int>.stride)
+    let indexBytes = Int64(MemoryLayout<Int32>.stride)
+    let ids = try product(tokens, Limits.pair, idBytes)
+    let indexes = try product(count, Limits.pair, idBytes + indexBytes)
+    var total = try sum(ids, indexes, packed, decoded, replacement)
+    if tokens > table.capacity {
+      // The lookup keeps each gather until it concatenates the results.
+      let full = try product(tokens / table.capacity, replacement)
+      let tail = try product(tokens % table.capacity, table.rowBytes)
+      total = try sum(total, full, castBytes([tail]))
+    }
+    switch table.decoding {
+    case .direct: return total
+    case .staged: return try sum(total, raw)
+    case let .affine(bits, rotated):
+      let groups = try product(count, table.width / Limits.smallGroup)
+      let words = try product(groups, Limits.smallGroup / Limits.bitsPerByte, bits)
+      let scales = try product(groups, Limits.halfBytes)
+      // Repacking stages the words twice and allocates separate scales and biases.
+      let repack = try sum(words, scales, scales, words, castBytes([words, scales, scales]))
+      guard rotated else { return try sum(total, repack) }
+      let rotation = try castBytes([product(count, table.width, Limits.floatBytes)])
+      return try sum(total, repack, rotation, rotation, decoded)
+    }
   }
 }

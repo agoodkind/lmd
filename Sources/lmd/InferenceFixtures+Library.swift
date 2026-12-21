@@ -47,7 +47,6 @@ extension InferenceFixtures.ExportPlan {
     }
     if suites.contains("embeddings") {
       exports += [
-        Export("COLQWEN25", "colqwen25", "ColQwen25EmbeddingTests/exportBrokerFixture()"),
         Export("GEMMA2", "gemma2", "EmbeddingGemma2Tests/exportBrokerMediaFixture()"),
         Export("SIGLIP2", "siglip2", "Siglip2ImageEmbeddingTests/exportBrokerFixture()"),
         Export(
@@ -142,7 +141,7 @@ extension InferenceFixtures.ExportPlan {
     let isolated = try isolatedPackage(package)
     try run(label, arguments, at: isolated, exports: environment)
     let requestExports: Set<String> = [
-      "omni", "ocr2", "unlimited-crops", "colqwen25", "gemma2", "siglip2",
+      "omni", "ocr2", "unlimited-crops", "gemma2", "siglip2",
       "siglip-fixed", "qwen3-vl", "kokoro", "kitten",
     ]
     for export in exports {

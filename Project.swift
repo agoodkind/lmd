@@ -110,7 +110,7 @@ let tests: [Target] = [
   testTarget(
     "SwiftLMEmbedTests",
     ["SwiftLMEmbed", "SwiftLMCore", "SwiftLMTrace"],
-    external: ["MLXEmbedders", "MLX"]),
+    external: ["LMDModels", "MLXEmbedders", "MLX", "MLXLMCommon"]),
   testTarget("SwiftLMMonitorTests", ["SwiftLMMonitor"]),
   testTarget("LMDBenchToolTests", ["LMDBenchTool"]),
   testTarget("SwiftLMMetricsTests", ["SwiftLMMetrics"], external: ["Metrics"]),
@@ -312,6 +312,9 @@ let project = Project(
         .target(name: "SwiftLMHostProtocol"),
         .target(name: "SwiftLMTrace"),
         .target(name: "SwiftLMMetrics"),
+        .external(name: "LMDModels"),
+        .external(name: "MLX"),
+        .external(name: "MLXNN"),
         .external(name: "MLXEmbedders"),
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
