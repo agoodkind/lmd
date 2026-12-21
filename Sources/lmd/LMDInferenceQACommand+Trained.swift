@@ -60,7 +60,7 @@ extension LMDInferenceQACommand {
 
   static func runTrainedSuite(
     _ name: String,
-    root: URL,
+    build: InferenceBuild,
     fixtures: URL,
     evidence: URL,
     settings: InferenceRunSettings
@@ -80,16 +80,13 @@ extension LMDInferenceQACommand {
       try await checks.attempt("references") {
         try InferenceTrainedEmbeddings.exportReferences(
           checkpoints,
-          root: root,
+          root: build.root,
           work: work,
           references: references,
           configuration: settings.configuration)
       }
       try await checks.attempt(name) {
-        let broker = try InferenceBroker(
-          root: root,
-          work: work.appending(component: name),
-          configuration: settings.configuration)
+        let broker = try InferenceBroker(build: build, work: work.appending(component: name))
         try await verifyInBroker(
           broker,
           fixtures: fixtures,
