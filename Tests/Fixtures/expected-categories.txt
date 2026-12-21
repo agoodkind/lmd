@@ -37,7 +37,12 @@ ChatHost
 EmbeddingHost
 VideoHost
 
+# SwiftLMCore
+ChildProcessIdentity
+Qwen35PartitionConfiguration
+
 # SwiftLMBackend
+HybridPartition
 SwiftLMServer
 MLXVLMVideoBackend
 
@@ -50,11 +55,12 @@ NVMistralBiDirectionalModel
 BenchConfig
 BenchOrchestrator
 BrokerBenchBackend
+ClusterRebalance
 FanCoordinator
-JSONEnforcement
 LiveFanSMCController
 ModelCatalog
 ModelRouter
+VisionMemoryEstimate
 
 # SwiftLMTrace
 BackendTrace

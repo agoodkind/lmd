@@ -1,7 +1,8 @@
 diff --git a/Package.swift b/Package.swift
+index bb30153784547a0c303f47db37894a02ca4906d2..25e99646bfab6e731abc38f3f7ae580a1b3d12e5 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -71,10 +71,23 @@
+@@ -71,14 +71,28 @@ let package = Package(
          .default(enabledTraits: ["FoundationModelsIntegration"]),
      ],
      dependencies: [
@@ -26,3 +27,25 @@ diff --git a/Package.swift b/Package.swift
          // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
          // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
          // source compile of swift-syntax.
+         .package(url: "https://github.com/swiftlang/swift-syntax.git", "602.0.0" ..< "604.0.0"),
++        .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.2.0"),
+     ],
+     targets: [
+         .target(
+@@ -97,6 +111,7 @@ let package = Package(
+         .target(
+             name: "MLXVLM",
+             dependencies: [
++                "MLXLLM",
+                 "MLXLMCommon",
+                 .product(name: "MLX", package: "mlx-swift"),
+                 .product(name: "MLXNN", package: "mlx-swift"),
+@@ -191,6 +206,8 @@ let package = Package(
+         .testTarget(
+             name: "MLXLMTests",
+             dependencies: [
++                "MLXHuggingFace",
++                .product(name: "Tokenizers", package: "swift-transformers"),
+                 .product(name: "MLX", package: "mlx-swift"),
+                 .product(name: "MLXNN", package: "mlx-swift"),
+                 .product(name: "MLXOptimizers", package: "mlx-swift"),

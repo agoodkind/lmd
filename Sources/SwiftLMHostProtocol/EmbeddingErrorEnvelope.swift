@@ -18,6 +18,16 @@ public enum EmbeddingErrorEnvelope {
   public static let contextLengthCode = "context_length_exceeded"
 
   private static let messagePrefix = contextLengthCode + ": "
+  private static let invalidPrefix = "invalid_embedding_input: "
+
+  public static func invalidInput(_ reason: String) -> String {
+    invalidPrefix + reason
+  }
+
+  public static func invalidReason(_ message: String) -> String? {
+    guard message.hasPrefix(invalidPrefix) else { return nil }
+    return String(message.dropFirst(invalidPrefix.count))
+  }
 
   /// Build the `.failed` message the host sends when one input is too long.
   public static func contextLengthMessage(limit: Int, tokenCount: Int, index: Int) -> String {

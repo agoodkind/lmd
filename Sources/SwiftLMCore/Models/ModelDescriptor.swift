@@ -14,8 +14,37 @@ import Foundation
 public enum ModelKind: String, Sendable, Codable {
   /// Generative chat model served by a SwiftLM subprocess.
   case chat
-  /// Text embedding model served in process via MLXEmbedders.
+  /// The embedding host serves text and supported media.
   case embedding
+
+  public static func qwen2CodeEmbedding(
+    architectures: [String],
+    dimensions: [Int],
+    promptNames: [String],
+    taskNames: [String]
+  ) -> Bool {
+    architectures == ["Qwen2ForCausalLM"]
+      && !dimensions.isEmpty && dimensions.allSatisfy { $0 > 0 }
+      && promptNames.contains("query") && promptNames.contains("passage")
+      && taskNames.contains("nl2code")
+  }
+
+  // Qwen3-VL chat, reranking and embedding checkpoints use the same architecture.
+  // Match the embedding repository name, including Hugging Face cache snapshots.
+  public static func qwen3VLEmbedding(directory: String, architectures: [String]) -> Bool {
+    guard architectures == ["Qwen3VLForConditionalGeneration"] else { return false }
+    let folder = URL(fileURLWithPath: directory)
+    let parent = folder.deletingLastPathComponent()
+    let name: String
+    if parent.lastPathComponent == "snapshots" {
+      let repo = parent.deletingLastPathComponent().lastPathComponent
+      name = repo.components(separatedBy: "--").last ?? repo
+    } else {
+      name = folder.lastPathComponent
+    }
+    return name.localizedCaseInsensitiveContains("embed")
+      && !name.localizedCaseInsensitiveContains("rerank")
+  }
 }
 
 // MARK: - ModelCapabilities
@@ -25,6 +54,7 @@ public struct ModelCapabilities: Hashable, Sendable, Codable {
   public let text: Bool
   public let vision: Bool
   public let video: Bool
+  public let audio: Bool
   /// Frame rate the model's preprocessor expects when the caller supplies
   /// pre-sampled video frames. The video route consults this value to size
   /// the [VideoFrame] array it passes to the backend. `nil` for non-video
@@ -35,18 +65,31 @@ public struct ModelCapabilities: Hashable, Sendable, Codable {
     text: Bool = true,
     vision: Bool = false,
     video: Bool = false,
+    audio: Bool = false,
     videoSamplingFPS: Double? = nil
   ) {
     self.text = text
     self.vision = vision
     self.video = video
+    self.audio = audio
     self.videoSamplingFPS = videoSamplingFPS
+  }
+
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    text = try values.decode(Bool.self, forKey: .text)
+    vision = try values.decode(Bool.self, forKey: .vision)
+    video = try values.decode(Bool.self, forKey: .video)
+    // Older brokers omit the audio capability.
+    audio = try values.decodeIfPresent(Bool.self, forKey: .audio) ?? false
+    videoSamplingFPS = try values.decodeIfPresent(Double.self, forKey: .videoSamplingFPS)
   }
 
   enum CodingKeys: String, CodingKey {
     case text
     case vision
     case video
+    case audio
     case videoSamplingFPS = "video_sampling_fps"
   }
 
@@ -74,7 +117,8 @@ public struct ModelDescriptor: Hashable, Sendable {
   /// Whether this model is routed to chat (SwiftLM) or embeddings (MLX).
   public let kind: ModelKind
   /// Modalities the model advertises through structured metadata.
-  public let capabilities: ModelCapabilities
+  public private(set) var capabilities: ModelCapabilities
+  package var checkpointRevision: String?
 
   public init(
     id: String,
@@ -92,5 +136,12 @@ public struct ModelDescriptor: Hashable, Sendable {
     self.slug = slug
     self.kind = kind
     self.capabilities = capabilities
+  }
+
+  public func loaded(with options: ChatLoadOptions?) -> Self {
+    guard options?.loadsTextOnly == true else { return self }
+    var loaded = self
+    loaded.capabilities = .textOnly
+    return loaded
   }
 }

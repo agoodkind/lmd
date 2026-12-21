@@ -249,7 +249,7 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
   let runLabel = optionalString(doc.root, "run_label") ?? ""
   let skipExisting = optionalBool(doc.root, "skip_existing") ?? true
   let testTimeoutSeconds = optionalDouble(doc.root, "test_timeout_seconds") ?? 900
-  let parallelism = optionalInt(doc.root, "parallelism_per_model") ?? 1
+  let parallelism = try integer(doc.root, "parallelism_per_model") ?? 1
 
   let modelsRaw = doc.arrayTables["models"] ?? []
   let variantsRaw = doc.arrayTables["variants"] ?? []
@@ -270,9 +270,16 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
     BenchVariant(
       name: try requireString(tbl, "name"),
       promptGlob: try requireString(tbl, "prompt_glob"),
-      maxInputBytes: optionalInt(tbl, "max_input_bytes") ?? 300_000,
-      maxTokens: optionalInt(tbl, "max_tokens") ?? 8_192,
-      thinking: optionalBool(tbl, "thinking") ?? false
+      maxInputBytes: optionalInt(tbl, "max_input_bytes") ?? BenchVariant.defaultMaxInputBytes,
+      maxTokens: optionalInt(tbl, "max_tokens") ?? BenchVariant.defaultMaxTokens,
+      thinking: optionalBool(tbl, "thinking") ?? false,
+      endToken: try policy(tbl, "ignore_eos", enabled: .ignore, disabled: .stop),
+      promptCache: try policy(tbl, "cold_prompt_cache", enabled: .cold, disabled: .reuse),
+      temperature: try number(tbl, "temperature"),
+      topP: try number(tbl, "top_p"),
+      topK: try integer(tbl, "top_k"),
+      seed: try integer(tbl, "seed"),
+      greedy: try policy(tbl, "normalize_greedy", enabled: .normalized, disabled: .raw)
     )
   }
 
@@ -280,7 +287,7 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
     "config.loaded format=toml models=\(models.count, privacy: .public) variants=\(variants.count, privacy: .public)"
   )
 
-  return BenchConfig(
+  return try BenchConfig(
     promptsDir: promptsDir,
     resultsDir: resultsDir,
     repoPath: repoPath,
@@ -289,11 +296,40 @@ private func buildConfig(from doc: TOMLDoc) throws -> BenchConfig {
     skipExisting: skipExisting,
     testTimeoutSeconds: testTimeoutSeconds,
     parallelismPerModel: parallelism,
-    runLabel: runLabel
-  )
+    runLabel: runLabel,
+    warmupBatches: integer(doc.root, "warmup_batches") ?? 0,
+    measuredBatches: integer(doc.root, "measured_batches"),
+    sustainedSeconds: number(doc.root, "sustained_seconds")
+  ).validated()
 }
 
 // MARK: - Table access helpers
+
+private func integer(_ table: [String: TOMLValue], _ key: String) throws -> Int? {
+  guard let value = table[key] else { return nil }
+  guard case .int(let result) = value else {
+    throw BenchConfigTOMLError.typeMismatch(key: key, expected: "int", got: value.typeName)
+  }
+  return result
+}
+
+private func number(_ table: [String: TOMLValue], _ key: String) throws -> Double? {
+  guard let value = table[key] else { return nil }
+  guard let result = optionalDouble(table, key) else {
+    throw BenchConfigTOMLError.typeMismatch(key: key, expected: "number", got: value.typeName)
+  }
+  return result
+}
+
+private func policy<Value>(
+  _ table: [String: TOMLValue], _ key: String, enabled: Value, disabled: Value
+) throws -> Value? {
+  guard let value = table[key] else { return nil }
+  guard case .bool(let result) = value else {
+    throw BenchConfigTOMLError.typeMismatch(key: key, expected: "bool", got: value.typeName)
+  }
+  return result ? enabled : disabled
+}
 
 private func requireString(_ tbl: [String: TOMLValue], _ key: String) throws -> String {
   guard let v = tbl[key] else {

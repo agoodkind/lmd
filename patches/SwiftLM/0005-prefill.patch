@@ -1,0 +1,1060 @@
+diff --git a/tests/SwiftLMTests/CoreMLExportTests.swift b/tests/SwiftLMTests/CoreMLExportTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..5842faac9ac06c835695b1e9bda0b0532f47e5c8
+--- /dev/null
++++ b/tests/SwiftLMTests/CoreMLExportTests.swift
+@@ -0,0 +1,395 @@
++//
++//  CoreMLExportTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import CoreML
++import Foundation
++import LMDServing
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++import XCTest
++
++@testable import SwiftLM
++
++final class CoreMLExportTests: XCTestCase {
++    private func fixture(
++        _ architecture: String, quantize: Bool = false, width: Int = 16, heads: Int = 4,
++        extremeScores: Bool = false, destination: URL? = nil
++    ) async throws -> URL {
++        let directory = destination
++            ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++            .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        if destination == nil {
++            addTeardownBlock { try FileManager.default.removeItem(at: directory) }
++        }
++        for name in ["tokenizer.json", "tokenizer_config.json"] {
++            try FileManager.default.copyItem(at: source.appendingPathComponent(name),
++                                             to: directory.appendingPathComponent(name))
++        }
++        let quant = quantize ? #","quantization":{"bits":4,"group_size":32}"# : ""
++        let positions = quantize ? "" : #""max_position_embeddings":512,"rope_theta":10000,"#
++        let qwen35 = architecture == "qwen3_5_text"
++        let attention = qwen35
++            ? #""full_attention_interval":1,"partial_rotary_factor":0.5,"attention_bias":true,"# : ""
++        let config = Data("""
++            {"model_type":"\(architecture)","vocab_size":288,"hidden_size":\(heads * width),"intermediate_size":\(2 * heads * width),
++             "num_hidden_layers":2,"num_attention_heads":\(heads),"num_key_value_heads":2,"head_dim":\(width),
++             \(positions)\(attention)"rms_norm_eps":0.00001,
++             "tie_word_embeddings":false\(quant)}
++            """.utf8)
++        try config.write(to: directory.appendingPathComponent("config.json"))
++        let network = try await withRandomState(MLXRandom.RandomState(seed: 43)) {
++            try await LLMTypeRegistry.shared.createModel(configuration: config, modelType: architecture)
++        }
++        if quantize { MLXNN.quantize(model: network, groupSize: 32, bits: 4) }
++        var weights = Dictionary(uniqueKeysWithValues: network.parameters().flattened())
++        if extremeScores {
++            // Opposite biases rotate into alignment three positions later.
++            let bias = [Float(512)] + Array(repeating: Float(0), count: width - 1)
++            weights["model.layers.0.self_attn.q_proj.bias"] = MLXArray(Array(repeating: bias, count: heads).flatMap { $0 })
++            weights["model.layers.0.self_attn.k_proj.bias"] = -MLXArray(Array(repeating: bias, count: 2).flatMap { $0 })
++        }
++        try MLX.save(
++            arrays: weights, metadata: qwen35 ? ["format": "mlx"] : [:],
++            url: directory.appendingPathComponent("model.safetensors"))
++        return directory
++    }
++
++    @available(macOS 15, *)
++    private func qwen2PrefillFixture(destination: URL? = nil) async throws -> (URL, URL, URL) {
++        let directory = try await fixture("qwen2", destination: destination)
++        let split = try await CoreMLPrefillExporter.export(directory: directory, length: 256, split: true)
++        let full = try await CoreMLPrefillExporter.export(directory: directory, length: 256)
++        return (directory, split, full)
++    }
++
++    func testExportAndDecodeAcrossLayers() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        for (architecture, quantized) in [("qwen2", false), ("qwen3", false), ("llama", false), ("qwen2", true)] {
++            let directory = try await fixture(architecture, quantize: quantized)
++            let url = try await CoreMLPrefillExporter.export(directory: directory, length: 8)
++            let container = try await LLMModelFactory.shared.loadContainer(
++                from: directory, using: TransformersTokenizerLoader())
++            let sidecar = try await CoreMLPrefill.load(url: url, container: container)
++            let ids = [3, 7, 12, 4, 25, 12, 6, 8, 9]
++            try await container.perform { context in
++                let native = try context.model.newCache(parameters: nil)
++                let accelerated = try context.model.newCache(parameters: nil)
++                XCTAssertEqual(try sidecar.apply(tokens: ids, cache: accelerated), 8)
++                _ = context.model(MLXArray(ids.prefix(8).map(Int32.init), [1,8]), cache: native)
++                func compare(_ actual: MLXArray, _ expected: MLXArray) {
++                    XCTAssertEqual(actual.shape, expected.shape)
++                    let error = abs(actual - expected).max().item(Float.self)
++                    let scale = abs(expected).max().item(Float.self)
++                    XCTAssertLessThan(error / max(scale, 0.001), 0.012, architecture)
++                }
++                for (left, right) in zip(accelerated, native) {
++                    XCTAssertEqual(left.offset, right.offset)
++                    for (actual, expected) in zip(left.state, right.state) { compare(actual, expected) }
++                }
++                for id in [9, 1] {
++                    let token = MLXArray([Int32(id)], [1,1])
++                    let reference = context.model(token, cache: native)
++                    let prediction = context.model(token, cache: accelerated)
++                    compare(prediction, reference)
++                    XCTAssertEqual(argMax(prediction, axis: -1).item(Int.self),
++                                   argMax(reference, axis: -1).item(Int.self), architecture)
++                }
++            }
++            XCTAssertEqual(sidecar.status.predictions, 1)
++        }
++    }
++
++    func testQwen2SplitBundleLoadsAndPopulatesGroupedCache() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let width = 256
++        let (directory, splitURL, fullURL) = try await qwen2PrefillFixture()
++        let container = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let split = try await CoreMLPrefill.load(url: splitURL, container: container)
++        let full = try await CoreMLPrefill.load(url: fullURL, container: container)
++        let ids = (0...width).map { ($0 * 37 + 11) % 288 }
++        try await container.perform { context in
++            let splitCache = try context.model.newCache(parameters: nil)
++            let fullCache = try context.model.newCache(parameters: nil)
++            XCTAssertNil(try split.apply(tokens: Array(ids.prefix(width)), cache: splitCache))
++            XCTAssertEqual(try split.apply(tokens: ids, cache: splitCache), width)
++            XCTAssertEqual(try full.apply(tokens: ids, cache: fullCache), width)
++            for (observed, reference) in zip(splitCache, fullCache) {
++                XCTAssertEqual(observed.offset, width)
++                for (actual, expected) in zip(observed.state, reference.state) {
++                    XCTAssertEqual(actual.shape, expected.shape)
++                    let difference = actual.asType(.float32) - expected.asType(.float32)
++                    let referenceEnergy = square(expected.asType(.float32)).sum().item(Float.self)
++                    XCTAssertLessThan(sqrt(square(difference).sum().item(Float.self) / referenceEnergy), 0.012)
++                }
++            }
++            let suffix = MLXArray([Int32(ids[width])], [1, 1])
++            let splitLogits = context.model(suffix, cache: splitCache)
++            let fullLogits = context.model(suffix, cache: fullCache)
++            XCTAssertEqual(argMax(splitLogits, axis: -1).item(Int.self), argMax(fullLogits, axis: -1).item(Int.self))
++        }
++        let url = directory.appendingPathComponent("config.json")
++        let data = try Data(contentsOf: url)
++        try (data + Data([0x0a])).write(to: url)
++        do {
++            _ = try await CoreMLPrefill.load(url: splitURL, container: container)
++            XCTFail("Expected the split bundle to reject a different checkpoint signature.")
++        } catch let failure as CoreMLPrefill.Failure {
++            XCTAssertTrue(failure.description.contains("signature"))
++        }
++    }
++
++    func testExportQwen2CoreMLPrefillBrokerFixture() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_COREML_SPLIT_BROKER_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_COREML_SPLIT_BROKER_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_COREML_SPLIT_BROKER_FIXTURE_DIR to export the broker fixture.") }
++        guard path.hasPrefix("/") else {
++            throw CoreMLPrefill.Failure("Set LMD_COREML_SPLIT_BROKER_FIXTURE_DIR to a new absolute path.")
++        }
++        let output = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        let manager = FileManager.default
++        guard !manager.fileExists(atPath: output.path) else {
++            throw CoreMLPrefill.Failure("Choose a new broker fixture directory.")
++        }
++        let staged = output.deletingLastPathComponent()
++            .appendingPathComponent(".coreml-fixture-\(UUID().uuidString)", isDirectory: true)
++        try manager.createDirectory(at: staged, withIntermediateDirectories: false)
++        defer {
++            if manager.fileExists(atPath: staged.path) { try? manager.removeItem(at: staged) }
++        }
++        let model = "fixture/qwen2-coreml-prefill"
++        let modelDirectory = staged.appendingPathComponent("qwen2-coreml-prefill", isDirectory: true)
++        let (directory, splitURL, fullURL) = try await qwen2PrefillFixture(destination: modelDirectory)
++        let container = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let split = try await CoreMLPrefill.load(url: splitURL, container: container)
++        let full = try await CoreMLPrefill.load(url: fullURL, container: container)
++        let prompt = String(repeating: "z", count: 257)
++        let (tokens, nextToken) = try await container.perform { context in
++            let input = try await context.processor.prepare(input: UserInput(chat: [.user(prompt)]))
++            let ids = input.text.tokens.asArray(Int.self)
++            guard (257..<512).contains(ids.count) else {
++                throw CoreMLPrefill.Failure("The broker fixture prompt must extend beyond the prefix and fit the checkpoint.")
++            }
++            func next(using sidecar: CoreMLPrefill?) throws -> Int {
++                let cache = try context.model.newCache(parameters: nil)
++                let offset = try sidecar?.apply(tokens: ids, cache: cache) ?? 0
++                guard sidecar == nil || offset == 256 else {
++                    throw CoreMLPrefill.Failure("The broker fixture must use all 256 Core ML prefix tokens.")
++                }
++                let suffix = ids.dropFirst(offset).map(Int32.init)
++                let result = context.model(MLXArray(suffix, [1, suffix.count]), cache: cache)
++                return argMax(result[0..., -1, 0...], axis: -1).item(Int.self)
++            }
++            let expected = try next(using: nil)
++            guard try next(using: full) == expected, try next(using: split) == expected else {
++                throw CoreMLPrefill.Failure("The broker fixture does not preserve the native greedy continuation.")
++            }
++            return (ids, expected)
++        }
++        func write(_ fields: [String: Any], _ name: String) throws {
++            let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
++            try data.write(to: staged.appendingPathComponent(name), options: .withoutOverwriting)
++        }
++        for (filename, backend) in [("load-monolithic.json", "coreml"), ("load-split.json", "coreml_split")] {
++            try write(["model": model, "echo_load_config": true,
++                       "chat": ["language_only": true, "parallel": 1, "prefill_backend": backend]], filename)
++        }
++        try write(["model": model, "temperature": 0, "max_tokens": 1, "ignore_eos": true,
++                   "messages": [["role": "user", "content": prompt]]], "chat-request.json")
++        try write(["prompt_token_ids": tokens, "next_token_id": nextToken,
++                   "prompt_tokens": tokens.count, "completion_tokens": 1, "finish_reason": "length",
++                   "native_health_path": "/health",
++                   "coreml_prefill": ["prefix_tokens": 256, "predictions": 1, "skipped_short": 0, "failures": 0]],
++                  "expected.json")
++        try manager.moveItem(at: staged, to: output)
++    }
++
++    func testGroupedAttentionWithEqualHeadAndPromptWidths() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let width = 64
++        let directory = try await fixture("qwen2", quantize: true, width: width, heads: 14)
++        let url = try await CoreMLPrefillExporter.export(directory: directory, length: width)
++        let container = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let sidecar = try await CoreMLPrefill.load(url: url, container: container)
++        let ids = (0...width).map { ($0 * 53) % 288 }
++        try await container.perform { context in
++            let native = try context.model.newCache(parameters: nil)
++            let accelerated = try context.model.newCache(parameters: nil)
++            XCTAssertEqual(try sidecar.apply(tokens: ids, cache: accelerated), width)
++            _ = context.model(MLXArray(ids.prefix(width).map(Int32.init), [1, width]), cache: native)
++            for (left, right) in zip(accelerated, native) {
++                for (actual, expected) in zip(left.state, right.state) {
++                    let reference = expected.asType(.float32)
++                    let error = actual.asType(.float32) - reference
++                    let relative = sqrt((error * error).sum() / (reference * reference).sum())
++                    XCTAssertLessThan(relative.item(Float.self), 0.012)
++                }
++            }
++        }
++    }
++
++    func testLongQwen3PrefixPreservesCacheAndSuffixAcrossQueryTiles() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let length = 257
++        let directory = try await fixture("qwen3")
++        let url = try await CoreMLPrefillExporter.export(directory: directory, length: length)
++        let container = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let sidecar = try await CoreMLPrefill.load(url: url, container: container)
++        let tokens = (0...length).map { ($0 * 53) % 288 }
++        try await container.perform { context in
++            let native = try context.model.newCache(parameters: nil)
++            let accelerated = try context.model.newCache(parameters: nil)
++            XCTAssertEqual(try sidecar.apply(tokens: tokens, cache: accelerated), length)
++            let prefix = MLXArray(tokens.prefix(length).map(Int32.init), [1, length])
++            _ = context.model(prefix, cache: native)
++            func compare(_ actual: MLXArray, _ expected: MLXArray) {
++                XCTAssertEqual(actual.shape, expected.shape)
++                let reference = expected.asType(.float32)
++                let error = actual.asType(.float32) - reference
++                let relative = sqrt((error * error).sum() / (reference * reference).sum())
++                XCTAssertLessThan(relative.item(Float.self), 0.012)
++            }
++            for (left, right) in zip(accelerated, native) {
++                XCTAssertEqual(left.offset, length)
++                for (actual, expected) in zip(left.state, right.state) { compare(actual, expected) }
++            }
++            let firstTile = 0..<128
++            let changedTokens = Array(tokens[firstTile]) + tokens.dropFirst(firstTile.count).map { ($0 + 113) % 288 }
++            let changedCache = try context.model.newCache(parameters: nil)
++            XCTAssertEqual(try sidecar.apply(tokens: changedTokens, cache: changedCache), length)
++            for (original, changed) in zip(accelerated[1].state, changedCache[1].state) {
++                let difference = original - changed
++                XCTAssertEqual(abs(difference[0, 0..., firstTile, 0...]).max().item(Float.self), 0)
++                XCTAssertGreaterThan(abs(difference[0, 0..., firstTile.count..., 0...]).max().item(Float.self), 0)
++            }
++            let suffix = MLXArray([Int32(tokens[length])], [1, 1])
++            let prediction = context.model(suffix, cache: accelerated)
++            let reference = context.model(suffix, cache: native)
++            compare(prediction, reference)
++            XCTAssertEqual(argMax(prediction, axis: -1).item(Int.self),
++                           argMax(reference, axis: -1).item(Int.self))
++        }
++        XCTAssertEqual(sidecar.status.predictions, 2)
++    }
++
++    func testQwen35FullAttentionCacheAndSuffixMatchNative() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let length = 129
++        let directory = try await fixture("qwen3_5_text", width: 8)
++        let url = try await CoreMLPrefillExporter.export(directory: directory, length: length)
++        let container = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let sidecar = try await CoreMLPrefill.load(url: url, container: container)
++        let tokens = (0...length + 1).map { ($0 * 53) % 288 }
++        try await container.perform { context in
++            func compare(_ prediction: MLXArray, _ reference: MLXArray) {
++                XCTAssertEqual(prediction.shape, reference.shape)
++                let expected = reference.asType(.float32)
++                let error = prediction.asType(.float32) - expected
++                let relative = sqrt((error * error).sum() / (expected * expected).sum())
++                XCTAssertLessThan(relative.item(Float.self), 0.012)
++            }
++            let native = try context.model.newCache(parameters: nil)
++            let accelerated = try context.model.newCache(parameters: nil)
++            XCTAssertEqual(try sidecar.apply(tokens: tokens, cache: accelerated), length)
++            let prefix = MLXArray(tokens.prefix(length).map(Int32.init), [1, length])
++            _ = context.model(prefix, cache: native)
++            for (candidate, reference) in zip(accelerated, native) {
++                XCTAssertEqual(candidate.offset, reference.offset)
++                XCTAssertEqual(candidate.offset, length)
++                for (actual, expected) in zip(candidate.state, reference.state) { compare(actual, expected) }
++            }
++            for value in tokens.dropFirst(length) {
++                let suffix = MLXArray([Int32(value)], [1, 1])
++                let prediction = context.model(suffix, cache: accelerated)
++                let reference = context.model(suffix, cache: native)
++                compare(prediction, reference)
++                XCTAssertEqual(argMax(prediction, axis: -1).item(Int.self),
++                               argMax(reference, axis: -1).item(Int.self))
++            }
++        }
++        XCTAssertEqual(sidecar.status.predictions, 1)
++    }
++
++    func testQwen35RejectsRecurrentAndExpertLayers() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let directory = try await fixture("qwen3_5_text", width: 8)
++        let file = directory.appendingPathComponent("config.json")
++        let original = try String(contentsOf: file, encoding: .utf8)
++        let replacements = [#""full_attention_interval":4"#, #""full_attention_interval":1,"num_experts":2"#]
++        for fields in replacements {
++            try Data(original.replacingOccurrences(of: #""full_attention_interval":1"#, with: fields).utf8)
++                .write(to: file)
++            do {
++                _ = try await CoreMLPrefillExporter.export(directory: directory, length: 8)
++                XCTFail("Export accepted incompatible Qwen3.5 decoder layers.")
++            } catch let error as CoreMLPrefill.Failure {
++                XCTAssertTrue(error.localizedDescription.contains("full attention in every layer"))
++            }
++        }
++    }
++
++    func testFutureTokensCannotChangeFirstPositionAtLargeScores() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let directory = try await fixture("qwen2", extremeScores: true)
++        let url = try await CoreMLPrefillExporter.export(directory: directory, length: 4)
++        let container = try await LLMModelFactory.shared.loadContainer(
++            from: directory, using: TransformersTokenizerLoader())
++        let sidecar = try await CoreMLPrefill.load(url: url, container: container)
++        try await container.perform { context in
++            func firstValue(_ last: Int) throws -> MLXArray {
++                let cache = try context.model.newCache(parameters: nil)
++                XCTAssertEqual(try sidecar.apply(tokens: [12, 3, 42, last, 8], cache: cache), 4)
++                return cache[1].state[1][0, 0..., 0, 0...]
++            }
++            let diff = try firstValue(3) - firstValue(92)
++            XCTAssertEqual(abs(diff).max().item(Float.self), 0)
++        }
++    }
++
++    func testRejectsUnrepresentableWeights() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let directory = try await fixture("qwen2")
++        let file = directory.appendingPathComponent("model.safetensors")
++        let weights = ["model.embed_tokens.weight": MLXArray.full([288, 64], values: MLXArray(Float.infinity))]
++        try MLX.save(arrays: weights, url: file)
++        do {
++            _ = try await CoreMLPrefillExporter.export(directory: directory, length: 8)
++            XCTFail("Accepted an infinite embedding weight.")
++        } catch let error as CoreMLPrefill.Failure {
++            XCTAssertTrue(String(describing: error).contains("finite FP16"))
++        }
++    }
++
++    func testInvalidWidthsAndExistingBundlesAreRejected() async throws {
++        guard #available(macOS 15, *) else { throw XCTSkip("Core ML export needs macOS 15.") }
++        let directory = try await fixture("qwen2")
++        for length in [0, -1, 512] {
++            do {
++                _ = try await CoreMLPrefillExporter.export(directory: directory, length: length)
++                XCTFail("Accepted prefix of length \(length).")
++            } catch is CoreMLPrefill.Failure {}
++        }
++        let original = directory.appendingPathComponent("prefill.mlmodelc")
++        try Data("keep".utf8).write(to: original)
++        do {
++            _ = try await CoreMLPrefillExporter.export(directory: directory, length: 8)
++            XCTFail("Replaced an existing file.")
++        } catch is CoreMLPrefill.Failure {}
++        XCTAssertEqual(try Data(contentsOf: original), Data("keep".utf8))
++    }
++}
+diff --git a/tests/SwiftLMTests/CoreMLPrefillTests.swift b/tests/SwiftLMTests/CoreMLPrefillTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..707b9aa46a8dc6468f09b1b15c76160a357a4ab9
+--- /dev/null
++++ b/tests/SwiftLMTests/CoreMLPrefillTests.swift
+@@ -0,0 +1,120 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import CoreML
++import Foundation
++import LMDServing
++import MLX
++import MLXLLM
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++extension TinyPrefillModel {
++    static func checkpoint(sidecarDim: Int = 16) async throws -> URL {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        do {
++            let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++                .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
++            for file in ["tokenizer.json", "tokenizer_config.json"] {
++                try FileManager.default.copyItem(
++                    at: source.appendingPathComponent(file), to: directory.appendingPathComponent(file))
++            }
++            let config = """
++                {"model_type":"qwen2","hidden_size":16,"intermediate_size":16,"num_hidden_layers":1,
++                 "num_attention_heads":1,"num_key_value_heads":1,"vocab_size":288,"rms_norm_eps":1e-5,
++                 "max_position_embeddings":512,"tie_word_embeddings":true,"rope_theta":10000}
++                """
++            try Data(config.utf8).write(to: directory.appendingPathComponent("config.json"))
++            let dim = 16
++            let vocab = 288
++            let length = 4
++            let embedding: [Float] = (0..<vocab * dim).map { index in
++                ((index / dim) >> (index % 8)) & 1 == 1 ? 1 : -1
++            }
++            let matrix = MLXArray((0..<dim * dim).map { i in
++                Float(i / dim == i % dim ? 1 : 0)
++            }, [dim, dim])
++            var weights = [
++                "model.embed_tokens.weight": MLXArray(embedding, [vocab, dim]),
++                "model.norm.weight": MLXArray.ones([dim]),
++                "model.layers.0.input_layernorm.weight": MLXArray.ones([dim]),
++                "model.layers.0.post_attention_layernorm.weight": MLXArray.ones([dim]),
++            ]
++            for projection in ["gate", "up", "down"] {
++                weights["model.layers.0.mlp.\(projection)_proj.weight"] = MLXArray.zeros([dim, dim])
++            }
++            for projection in ["q", "k", "v", "o"] {
++                let name = "model.layers.0.self_attn.\(projection)_proj"
++                weights[name + ".weight"] = projection == "k" ? MLXArray.zeros([dim, dim]) : matrix
++                if projection != "o" {
++                    var bias = [Float](repeating: 0, count: dim)
++                    if projection == "k" { bias[0] = 1 }
++                    weights[name + ".bias"] = MLXArray(bias)
++                }
++            }
++            try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++
++            // The first rotary pair rotates a unit key bias. The value projection
++            // returns the embedding after RMS normalization.
++            var keys = [Float](repeating: 0, count: length * dim)
++            for position in 0..<length {
++                keys[position] = cos(Float(position))
++                keys[(dim / 2) * length + position] = sin(Float(position))
++            }
++            let values = (0..<dim * vocab).map { index in
++                embedding[index % vocab * dim + index / vocab] / sqrt(Float(1.00001))
++            }
++            let model = data(signature: try CoreMLPrefill.signature(directory: directory),
++                             keys: keys, values: values, length: length, dim: sidecarDim)
++            let file = directory.appendingPathComponent("prefill.mlmodel")
++            try model.write(to: file)
++            let url = try await MLModel.compileModel(at: file)
++            try FileManager.default.moveItem(at: url, to: directory.appendingPathComponent("prefill.mlmodelc"))
++            return directory
++        } catch {
++            try FileManager.default.removeItem(at: directory)
++            throw error
++        }
++    }
++}
++
++// Encodes only the public Core ML NeuralNetwork fields used by this two-table model.
++// https://github.com/apple/coremltools/tree/main/mlmodel/format
++enum TinyPrefillModel {
++    static func data(signature: String, keys: [Float], values: [Float], length: Int, dim: Int) -> Data {
++        func varint(_ value: Int) -> Data {
++            var number = value
++            var bytes = Data()
++            while number >= 128 {
++                bytes.append(UInt8(number & 127) | 128)
++                number >>= 7
++            }
++            bytes.append(UInt8(number))
++            return bytes
++        }
++        func integer(_ id: Int, _ value: Int) -> Data { varint(id * 8) + varint(value) }
++        func message(_ id: Int, _ value: Data) -> Data {
++            varint(id * 8 + 2) + varint(value.count) + value
++        }
++        func string(_ id: Int, _ value: String) -> Data { message(id, Data(value.utf8)) }
++        func feature(_ name: String, _ shape: [Int], _ type: Int) -> Data {
++            let array = shape.reduce(Data()) { $0 + integer(1, $1) } + integer(2, type)
++            return string(1, name) + message(3, message(5, array))
++        }
++        var description = message(100, message(100, string(1, "swiftlm.prefill.sha256") + string(2, signature)))
++        var network = integer(5, 1)
++        for (source, target, table) in [("input_ids", "value_0", values), ("position_ids", "key_0", keys)] {
++            description += message(1, feature(source, [1, length], 131104))
++            description += message(10, feature(target, [1, 1, length, dim], 65568))
++            let reshape = string(1, source + "_reshape") + string(2, source) + string(3, target + "_ids")
++            network += message(1, reshape + message(1125, integer(1, 1) + integer(1, 3)))
++            let embedding = string(1, target + "_lookup") + string(2, target + "_ids") + string(3, target)
++            let weights = table.withUnsafeBytes { message(1, Data($0)) }
++            let params = integer(1, table.count / dim) + integer(2, dim) + message(20, weights)
++            network += message(1, embedding + message(1040, params))
++        }
++        return integer(1, 4) + message(2, description) + message(500, network)
++    }
++}
+diff --git a/tests/SwiftLMTests/SpecPrefillServingTests.swift b/tests/SwiftLMTests/SpecPrefillServingTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..973aea52c7cc6f1cce055b3e45d06e727f07dcfc
+--- /dev/null
++++ b/tests/SwiftLMTests/SpecPrefillServingTests.swift
+@@ -0,0 +1,527 @@
++//
++//  SpecPrefillServingTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++//  Copyright © 2026, all rights reserved.
++//
++
++import ArgumentParser
++import Foundation
++import HTTPTypes
++import Hummingbird
++import MLX
++import MLXInferenceCore
++import MLXLLM
++import MLXLMCommon
++import NIOCore
++import XCTest
++import os
++
++@testable import SwiftLM
++
++final class SpecPrefillServingTests: XCTestCase {
++    // Each ASCII byte contributes exactly one prompt token.
++    private struct Prompt: UserInputProcessor, MLXLMCommon.Tokenizer {
++        var bosToken: String? { nil }
++        var eosToken: String? { nil }
++        var unknownToken: String? { nil }
++
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            text.utf8.map { (Int($0) - 65) & 31 }
++        }
++
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            tokenIds.compactMap(convertIdToToken).joined()
++        }
++
++        func convertTokenToId(_ token: String) -> Int? {
++            guard token.utf8.count == 1 else { return nil }
++            return encode(text: token, addSpecialTokens: false).first
++        }
++
++        func convertIdToToken(_ id: Int) -> String? {
++            guard (0 ..< 32).contains(id) else { return nil }
++            return UnicodeScalar(id + 65).map(String.init)
++        }
++
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] {
++            let text = messages.compactMap { $0["content"] as? String }.joined()
++            return encode(text: text, addSpecialTokens: false)
++        }
++
++        func prepare(input: UserInput) async throws -> LMInput {
++            let tokens = try applyChatTemplate(
++                messages: DefaultMessageGenerator().generate(from: input),
++                tools: input.tools, additionalContext: input.additionalContext)
++            return LMInput(tokens: MLXArray(tokens))
++        }
++    }
++
++    private struct Writer: ResponseBodyWriter {
++        let sink: OSAllocatedUnfairLock<Data>
++
++        mutating func write(_ buffer: ByteBuffer) async throws {
++            sink.withLock { $0.append(contentsOf: buffer.readableBytesView) }
++        }
++
++        consuming func finish(_ trailingHeaders: HTTPFields?) async throws {}
++    }
++
++    private struct Reply: Decodable {
++        struct Timing: Decodable {
++            let prompt_n, predicted_n, cache_n: Int
++            let specprefill_skipped_n: Int?
++        }
++        struct Usage: Decodable {
++            struct Details: Decodable { let cached_tokens: Int }
++            let prompt_tokens, completion_tokens, total_tokens: Int
++            let prompt_tokens_details: Details
++            let timings: Timing?
++        }
++        struct Choice: Decodable {
++            struct Message: Decodable { let content: String? }
++            let message: Message?
++            let finish_reason: String?
++        }
++        let choices: [Choice]
++        let usage: Usage?
++        let timings: Timing?
++    }
++
++    private func container(seed: UInt64) throws -> ModelContainer {
++        let data = Data(
++            """
++            {"model_type":"qwen2","hidden_size":32,"num_hidden_layers":1,
++             "num_attention_heads":1,"num_key_value_heads":1,"intermediate_size":64,
++             "vocab_size":32,"rms_norm_eps":0.00001,"max_position_embeddings":16384,
++             "rope_theta":10000,"tie_word_embeddings":false}
++            """.utf8)
++        let config = try JSONDecoder().decode(Qwen2Configuration.self, from: data)
++        let model = withRandomState(MLXRandom.RandomState(seed: seed)) { Qwen2Model(config) }
++        return ModelContainer(
++            context: ModelContext(
++                configuration: .init(id: "tiny"), model: model, processor: Prompt(),
++                tokenizer: Prompt()))
++    }
++
++    private let hybrid = """
++        {"model_type":"qwen3_5_text","vocab_size":32,"hidden_size":64,
++         "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
++         "intermediate_size":128,"head_dim":32,"full_attention_interval":2,
++         "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":4,
++         "linear_key_head_dim":32,"linear_value_head_dim":32,
++         "tie_word_embeddings":false,"max_position_embeddings":16384}
++        """
++
++    private func hybridContainer(seed: UInt64, wrapped: Bool) throws -> ModelContainer {
++        let decoder = JSONDecoder()
++        let random = MLXRandom.RandomState(seed: seed)
++        let model: any LanguageModel
++        if wrapped {
++            let data = Data(#"{"model_type":"qwen3_5","text_config":\#(hybrid)}"#.utf8)
++            let config = try decoder.decode(Qwen35Configuration.self, from: data)
++            model = withRandomState(random) { Qwen35Model(config) }
++        } else {
++            let config = try decoder.decode(Qwen35TextConfiguration.self, from: Data(hybrid.utf8))
++            model = withRandomState(random) { Qwen35TextModel(config) }
++        }
++        return ModelContainer(
++            context: ModelContext(
++                configuration: .init(id: "tiny"), model: model, processor: Prompt(), tokenizer: Prompt()))
++    }
++
++    private var arguments: [String] {
++        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++            .deletingLastPathComponent().appendingPathComponent("fixtures")
++        return [
++            "--model", fixtures.appendingPathComponent("dense").path,
++            "--spec-prefill-draft", fixtures.appendingPathComponent("kv-shared-present").path,
++        ]
++    }
++
++    private func configuration(
++        target: ModelContainer, draft: ModelContainer? = nil,
++        onQueue: @escaping @Sendable () -> Void = {},
++        beforeScoring: @escaping @Sendable () async -> Void = {}
++    ) async throws -> ServerConfig {
++        let command = try MLXServer.parse(arguments)
++        let sparse = try SpecPrefill(
++            draft: draft ?? container(seed: 19), capacity: 16384, targetLimit: 16384,
++            onQueue: onQueue, beforeScoring: beforeScoring)
++        return await command.serverConfig(
++            loadedAsVision: false, mtpDrafter: nil, target: target, sparse: sparse)
++    }
++
++    private func complete(
++        chat: Bool, streaming: Bool, input: String, target: ModelContainer, config: ServerConfig,
++        cache: PromptCache
++    ) async throws -> (timing: Reply.Timing, content: String?) {
++        let path = chat ? "/v1/chat/completions" : "/v1/completions"
++        let body = Data(
++            """
++            {\(input),"max_tokens":2,"temperature":0,"seed":23,
++             "stream":\(streaming),"stream_options":{"include_usage":true}}
++            """.utf8)
++        let request = Request(
++            head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: path),
++            body: .init(buffer: ByteBuffer(bytes: body)))
++        let stats = ServerStats()
++        let slots = AsyncSemaphore(limit: 1)
++        let response: Response
++        if chat {
++            response = try await handleChatCompletion(
++                request: request, bodyData: body, config: config, container: target,
++                semaphore: slots, stats: stats, promptCache: cache)
++        } else {
++            response = try await handleTextCompletion(
++                request: request, bodyData: body, config: config, container: target,
++                semaphore: slots, stats: stats, promptCache: cache)
++        }
++        let sink = OSAllocatedUnfairLock(initialState: Data())
++        try await response.body.write(Writer(sink: sink))
++        let data = sink.withLock { $0 }
++        XCTAssertEqual(response.status, .ok, String(decoding: data, as: UTF8.self))
++        let snapshot = await stats.snapshot()
++        XCTAssertEqual(snapshot.requestsActive, 0)
++        let decoder = JSONDecoder()
++        let events: [Reply]
++        if streaming {
++            let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
++            XCTAssertEqual(lines.last, "data: [DONE]")
++            events = try lines.filter { $0.hasPrefix("data: {") }.map {
++                try decoder.decode(Reply.self, from: Data($0.dropFirst(6).utf8))
++            }
++        } else {
++            events = [try decoder.decode(Reply.self, from: data)]
++        }
++        let finishes = events.filter { $0.choices.first?.finish_reason != nil }
++        XCTAssertEqual(finishes.compactMap { $0.choices.first?.finish_reason }, ["length"])
++        let usages = events.compactMap(\.usage)
++        XCTAssertEqual(usages.count, 1)
++        let usage = try XCTUnwrap(usages.first)
++        let timing = try XCTUnwrap(finishes.first?.timings)
++        XCTAssertEqual(usage.completion_tokens, 2)
++        XCTAssertEqual(usage.total_tokens, usage.prompt_tokens + 2)
++        XCTAssertEqual(timing.prompt_n, usage.prompt_tokens)
++        XCTAssertEqual(timing.predicted_n, usage.completion_tokens)
++        XCTAssertEqual(timing.cache_n, usage.prompt_tokens_details.cached_tokens)
++        if streaming {
++            let streamed = try XCTUnwrap(usage.timings)
++            XCTAssertEqual(streamed.specprefill_skipped_n, timing.specprefill_skipped_n)
++        }
++        return (timing, finishes.first?.choices.first?.message?.content)
++    }
++
++    func testHybridCheckpointMetadataUsesTheLoadedTextConfiguration() throws {
++        func metadata(_ text: String, root: String? = nil) throws -> SpecPrefill.Metadata {
++            let json = root.map {
++                #"{"model_type":"\#($0)","vocab_size":1,"max_position_embeddings":1,"text_config":\#(text)}"#
++            } ?? text
++            return try JSONDecoder().decode(SpecPrefill.Metadata.self, from: Data(json.utf8))
++        }
++        for family in ["qwen3_5", "qwen3_8"] {
++            let text = hybrid.replacingOccurrences(of: "qwen3_5", with: family)
++            XCTAssertEqual(try metadata(text).vocabSize, 32)
++            for wrapper in [family, "\(family)_moe"] {
++                let inner = wrapper + "_text"
++                let nested = text.replacingOccurrences(of: family + "_text", with: inner)
++                let config = try metadata(nested, root: wrapper)
++                XCTAssertEqual(config.vocabSize, 32)
++                XCTAssertEqual(config.maxPositionEmbeddings, 16384)
++            }
++        }
++        XCTAssertThrowsError(try metadata(hybrid, root: "qwen3_8"))
++        XCTAssertThrowsError(try metadata(hybrid, root: "qwen3_5_text"))
++        let missing = hybrid.replacingOccurrences(of: #""max_position_embeddings""#, with: #""unused""#)
++        XCTAssertThrowsError(try metadata(missing, root: "qwen3_5"))
++        let recurrent = hybrid.replacingOccurrences(
++            of: #""full_attention_interval":2"#,
++            with: #""full_attention_interval":1,"layer_types":["linear_attention","linear_attention"]"#)
++        XCTAssertThrowsError(try metadata(recurrent))
++        XCTAssertThrowsError(try metadata(recurrent, root: "qwen3_5"))
++        let malformed = hybrid
++            .replacingOccurrences(of: #""num_attention_heads":2"#, with: #""num_attention_heads":0"#)
++            .replacingOccurrences(of: #""head_dim":32,"#, with: "")
++        XCTAssertThrowsError(try metadata(malformed, root: "qwen3_5"))
++    }
++
++    private func checkpointDirectories() throws -> (target: URL, draft: URL) {
++        let manager = FileManager.default
++        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        let target = root.appendingPathComponent("target")
++        let draft = root.appendingPathComponent("draft")
++        try manager.createDirectory(at: target, withIntermediateDirectories: true)
++        addTeardownBlock { try FileManager.default.removeItem(at: root) }
++        try manager.createDirectory(at: draft, withIntermediateDirectories: false)
++        for directory in [target, draft] {
++            try Data("{}".utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
++        }
++        return (target, draft)
++    }
++
++    func testQwen3WindowsRequireFullAttentionInTheScorerAndEveryTargetLayer() throws {
++        let (target, draft) = try checkpointDirectories()
++        func set(_ directory: URL, _ schedule: String, enabled: Bool = true, layers: Int = 2) throws {
++            let config = """
++                {"model_type":"qwen3","vocab_size":32,"max_position_embeddings":16384,
++                 "hidden_size":64,"intermediate_size":128,"head_dim":32,"rms_norm_eps":0.00001,
++                 "num_attention_heads":2,"num_key_value_heads":1,"num_hidden_layers":\(layers),
++                 "use_sliding_window":\(enabled),"sliding_window":128\(schedule)}
++                """
++            let data = Data(config.utf8)
++            _ = try JSONDecoder().decode(Qwen3Configuration.self, from: data)
++            try data.write(to: directory.appendingPathComponent("config.json"))
++        }
++        func pair() throws -> SpecPrefill.Checkpoints {
++            try SpecPrefill.Checkpoints(target: target, scorer: draft, limit: nil)
++        }
++        let mixed = #","layer_types":["full_attention","sliding_attention"],"max_window_layers":0"#
++        let sliding = #","layer_types":["sliding_attention","sliding_attention"]"#
++        try set(target, sliding, enabled: false)
++        try set(draft, mixed)
++        XCTAssertEqual(try pair().capacity, 16384)
++        try set(target, mixed)
++        XCTAssertThrowsError(try pair())
++        try set(target, "", layers: 29)
++        XCTAssertThrowsError(try pair())
++        try set(target, "", layers: 28)
++        try set(draft, #","max_window_layers":1"#)
++        XCTAssertEqual(try pair().targetLimit, 16384)
++        try set(draft, #","max_window_layers":0"#)
++        XCTAssertThrowsError(try pair())
++        try set(draft, sliding)
++        XCTAssertThrowsError(try pair())
++    }
++
++    func testHybridCheckpointsCheckTheTokenizerVocabularyAndContextBeforeLoadingWeights() throws {
++        let (target, draft) = try checkpointDirectories()
++        let nested = #"{"model_type":"qwen3_5","text_config":\#(hybrid)}"#
++        try Data(nested.utf8).write(to: target.appendingPathComponent("config.json"))
++        let config = draft.appendingPathComponent("config.json")
++        let scorer = hybrid.replacingOccurrences(of: "16384", with: "12288")
++        try Data(scorer.utf8).write(to: config)
++        let draftTokenizer = draft.appendingPathComponent("tokenizer.json")
++        func pair(_ limit: Int? = nil) throws -> SpecPrefill.Checkpoints {
++            try SpecPrefill.Checkpoints(target: target, scorer: draft, limit: limit)
++        }
++        XCTAssertEqual(try pair().targetLimit, 16384)
++        XCTAssertEqual(try pair(10000).targetLimit, 10000)
++        XCTAssertEqual(try pair().capacity, 12288)
++        XCTAssertThrowsError(try pair(16385))
++        XCTAssertThrowsError(try pair(8193))
++        try Data("[]".utf8).write(to: draftTokenizer)
++        XCTAssertThrowsError(try pair())
++        try Data("{}".utf8).write(to: draftTokenizer)
++        let mismatch = scorer.replacingOccurrences(of: #""vocab_size":32"#, with: #""vocab_size":33"#)
++        try Data(mismatch.utf8).write(to: config)
++        XCTAssertThrowsError(try pair())
++    }
++
++    func testSpecPrefillChoosesTextAndRejectsMedia() async throws {
++        let command = try MLXServer.parse(arguments)
++        let info = ModelArchitectureInfo(modelType: "qwen3_5", processorClass: nil, supportsVision: true)
++        XCTAssertFalse(try command.autoSelectVision(for: info))
++        for flag in ["--vision", "--audio", "--mtp", "--stream-experts", "--turbo-kv"] {
++            XCTAssertThrowsError(try MLXServer.parse(arguments + [flag]), flag)
++        }
++        let target = try hybridContainer(seed: 7, wrapped: true)
++        let config = try await configuration(target: target)
++        let body = Data("""
++            {"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///unused"}}]}]}
++            """.utf8)
++        let request = Request(
++            head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: "/v1/chat/completions"),
++            body: .init(buffer: ByteBuffer(bytes: body)))
++        let response = try await handleChatCompletion(
++            request: request, bodyData: body, config: config, container: target,
++            semaphore: AsyncSemaphore(limit: 1), stats: ServerStats(), promptCache: PromptCache())
++        XCTAssertEqual(response.status, .badRequest)
++        let sink = OSAllocatedUnfairLock(initialState: Data())
++        try await response.body.write(Writer(sink: sink))
++        XCTAssertTrue(sink.withLock { String(decoding: $0, as: UTF8.self).contains("SpecPrefill supports text") })
++    }
++
++    func testHybridChatReusesOnlyTheDenseSystemPrefix() async throws {
++        let system = String(repeating: "P", count: 96)
++        func chat(_ user: String) -> String {
++            """
++            "messages":[{"role":"system","content":"\(system)"},{"role":"user","content":"\(user)"}]
++            """
++        }
++        let target = try hybridContainer(seed: 7, wrapped: true)
++        let draft = try hybridContainer(seed: 19, wrapped: false)
++        let config = try await configuration(target: target, draft: draft)
++        let cache = PromptCache()
++        let long = chat(String(repeating: "U", count: 8193))
++        for streaming in [false, true] {
++            let (timing, _) = try await complete(
++                chat: true, streaming: streaming, input: long, target: target, config: config, cache: cache)
++            XCTAssertEqual(timing.prompt_n, 8289)
++            XCTAssertEqual(timing.cache_n, streaming ? 96 : 0)
++            XCTAssertEqual(timing.specprefill_skipped_n, 6560)
++        }
++        let report = try await cache.report()
++        XCTAssertEqual(report.entries, 1)
++        XCTAssertEqual(report.hits, 1)
++        XCTAssertEqual(report.misses, 1)
++        XCTAssertEqual(report.retainedReplyBytes, 0)
++        let warm = try await complete(
++            chat: true, streaming: false, input: chat("ABC"), target: target, config: config, cache: cache)
++        let cold = try await complete(
++            chat: true, streaming: false, input: chat("ABC"), target: target, config: config, cache: PromptCache())
++        XCTAssertEqual(warm.timing.cache_n, 96)
++        XCTAssertNil(warm.timing.specprefill_skipped_n)
++        XCTAssertFalse(try XCTUnwrap(cold.content).isEmpty)
++        XCTAssertEqual(warm.content, cold.content)
++        let after = try await cache.report()
++        XCTAssertEqual(after.hits, 2)
++        XCTAssertEqual(after.misses, 1)
++    }
++
++    func testHybridRawTextRestoresTheDensePrefixOnce() async throws {
++        let target = try hybridContainer(seed: 7, wrapped: false)
++        let config = try await configuration(target: target)
++        let cache = PromptCache()
++        let long = String(repeating: "U", count: 8193)
++        for (suffix, cached, skipped) in [("Z", 0, nil), (long, 3, 6560), ("U", 3, nil)] as [(String, Int, Int?)] {
++            let (timing, _) = try await complete(
++                chat: false, streaming: false, input: #""prompt":"ABC\#(suffix)""#,
++                target: target, config: config, cache: cache)
++            XCTAssertEqual(timing.prompt_n, 3 + suffix.count)
++            XCTAssertEqual(timing.cache_n, cached)
++            XCTAssertEqual(timing.specprefill_skipped_n, skipped)
++        }
++        let report = try await cache.report()
++        XCTAssertEqual(report.hits, 2)
++        XCTAssertEqual(report.misses, 1)
++    }
++
++    func testQueuedCancellationDoesNotWaitForActiveScoring() async throws {
++        enum Event: Sendable { case scoring, queued, returned }
++        let events = AsyncStream<Event>.makeStream()
++        let resume = AsyncStream<Void>.makeStream()
++        defer {
++            resume.continuation.finish()
++            events.continuation.finish()
++        }
++        let target = try container(seed: 7)
++        let config = try await configuration(
++            target: target, onQueue: { events.continuation.yield(.queued) },
++            beforeScoring: {
++                events.continuation.yield(.scoring)
++                for await _ in resume.stream {}
++            })
++        let stats = ServerStats()
++        let slots = AsyncSemaphore(limit: 2)
++        let cache = PromptCache()
++        let prompt = String(repeating: "A", count: 8193)
++        @Sendable func send(chat: Bool, normalized: Bool = false) async throws -> Bool {
++            defer { events.continuation.yield(.returned) }
++            let chatPath = normalized ? "/v1/chat/completions" : "/v1/chat/completions/count_tokens"
++            let path = chat ? chatPath : "/v1/completions"
++            let options = normalized ? #","temperature":0,"normalize_greedy":true"# : ""
++            let input = chat
++                ? #"{"messages":[{"role":"user","content":"A"}]\#(options)}"#
++                : #"{"prompt":"\#(prompt)","max_tokens":1\#(options)}"#
++            let body = Data(input.utf8)
++            let request = Request(
++                head: HTTPRequest(method: .post, scheme: "http", authority: "localhost", path: path),
++                body: .init(buffer: ByteBuffer(bytes: body)))
++            let response: Response
++            if chat {
++                response = try await handleChatCompletion(
++                    request: request, bodyData: body, config: config, container: target,
++                    semaphore: slots, stats: stats, promptCache: cache)
++            } else {
++                response = try await handleTextCompletion(
++                    request: request, bodyData: body, config: config, container: target,
++                    semaphore: slots, stats: stats, promptCache: cache)
++            }
++            return response.status == .ok
++        }
++
++        var signals = events.stream.makeAsyncIterator()
++        let owner = Task { try await send(chat: false) }
++        defer { owner.cancel() }
++        guard case .scoring = await signals.next() else { return XCTFail("The first request did not score.") }
++        for (chat, normalized) in [(false, false), (true, false), (false, true), (true, true)] {
++            let waiter = Task { try await send(chat: chat, normalized: normalized) }
++            guard case .queued = await signals.next() else {
++                waiter.cancel()
++                return XCTFail("A second request bypassed the preparation queue.")
++            }
++            waiter.cancel()
++            do {
++                _ = try await waiter.value
++                XCTFail("The cancelled request started generation.")
++            } catch is CancellationError {}
++            guard case .returned = await signals.next() else { return XCTFail("The waiter entered prefill.") }
++            let active = await stats.snapshot()
++            XCTAssertEqual(active.requestsTotal, 1)
++            XCTAssertEqual(active.requestsActive, 1)
++        }
++        owner.cancel()
++        do {
++            _ = try await owner.value
++            XCTFail("The active request ignored cancellation.")
++        } catch is CancellationError {}
++        let next = try await send(chat: true)
++        XCTAssertTrue(next)
++        let final = await stats.snapshot()
++        XCTAssertEqual(final.requestsTotal, 2)
++        XCTAssertEqual(final.requestsActive, 0)
++    }
++
++    func testChatProtectsTheSystemPrefixAndNeverRestoresASparseSnapshot() async throws {
++        let system = String(repeating: "P", count: 96)
++        let user = String(repeating: "U", count: 8193)
++        let input = """
++            "messages":[{"role":"system","content":"\(system)"},{"role":"user","content":"\(user)"}]
++            """
++        let target = try container(seed: 7)
++        let config = try await configuration(target: target)
++        let cache = PromptCache()
++        for streaming in [false, true] {
++            let (timing, _) = try await complete(
++                chat: true, streaming: streaming, input: input, target: target, config: config,
++                cache: cache)
++            XCTAssertEqual(timing.prompt_n, 8289)
++            XCTAssertEqual(timing.cache_n, 0)
++            // The user suffix has 257 chunks. Retaining 52 skips 205 complete 32-token chunks.
++            XCTAssertEqual(timing.specprefill_skipped_n, 6560)
++            let report = try await cache.report()
++            XCTAssertEqual(report.entries, 0)
++            XCTAssertEqual(report.hits, 0)
++        }
++    }
++
++    func testTextReportsTheWholePromptAndCachesOnlyOrdinaryRequests() async throws {
++        let target = try container(seed: 7)
++        let config = try await configuration(target: target)
++        let cache = PromptCache()
++        let long = String(repeating: "U", count: 8193)
++        for streaming in [false, true] {
++            let (timing, _) = try await complete(
++                chat: false, streaming: streaming, input: #""prompt":"\#(long)""#,
++                target: target, config: config, cache: cache)
++            XCTAssertEqual(timing.prompt_n, 8193)
++            XCTAssertEqual(timing.cache_n, 0)
++            XCTAssertGreaterThan(try XCTUnwrap(timing.specprefill_skipped_n), 0)
++        }
++        let report = try await cache.report()
++        XCTAssertEqual(report.entries, 0)
++        XCTAssertEqual(report.hits, 0)
++        for expected in [0, 3] {
++            let (timing, _) = try await complete(
++                chat: false, streaming: false, input: #""prompt":"ABCD""#,
++                target: target, config: config, cache: cache)
++            XCTAssertEqual(timing.prompt_n, 4)
++            XCTAssertNil(timing.specprefill_skipped_n)
++            XCTAssertEqual(timing.cache_n, expected)
++        }
++    }
++}

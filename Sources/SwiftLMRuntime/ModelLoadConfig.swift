@@ -41,6 +41,10 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
   /// When true, the model is never auto-unloaded, evicted, or preempted.
   public let pinned: Bool
   public let ignoredFields: [String]
+  public internal(set) var chat: ChatLoadOptions?
+  public internal(set) var adapterBytes: Int64?
+  public let draftBytes: Int64?
+  public var memoryEstimate: ChatMemoryEstimate?
 
   public init(
     identifier: String? = nil,
@@ -52,7 +56,11 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     ttlSeconds: Int? = nil,
     priority: Int? = nil,
     pinned: Bool = false,
-    ignoredFields: [String] = []
+    ignoredFields: [String] = [],
+    chat: ChatLoadOptions? = nil,
+    draftBytes: Int64? = nil,
+    adapterBytes: Int64? = nil,
+    memoryEstimate: ChatMemoryEstimate? = nil
   ) {
     self.identifier = Self.normalizedString(identifier)
     self.contextLength = Self.positiveInt(contextLength)
@@ -64,9 +72,33 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     self.priority = priority
     self.pinned = pinned
     self.ignoredFields = ignoredFields.sorted()
+    self.chat = chat
+    self.draftBytes = draftBytes
+    self.adapterBytes = adapterBytes
+    self.memoryEstimate = memoryEstimate
   }
 
   public static let `default` = ModelLoadConfig()
+
+  public var chatContextLength: Int? {
+    if chat?.speculation == .mtp, chat?.turboKV == true { return contextLength }
+    if chat?.usesCompressedDraftTarget == true { return contextLength }
+    guard
+      chat?.preemption == true || chat?.speculation == .mtp || chat?.usesDFlash == true
+        || chat?.streamExperts == true
+        || chat?.prefillBackend == .specPrefill || chat?.kvFormat != nil
+        || chat?.stateFormat != nil || chat?.recurrentSnapshot != nil || chat?.activeKVDiskMB != nil
+    else { return contextLength }
+    return contextLength ?? memoryEstimate?.contextLength
+  }
+
+  public func reservationBytes(for model: ModelDescriptor) -> Int64 {
+    memoryEstimate?.totalBytes ?? weightBytes(for: model)
+  }
+
+  public func weightBytes(for model: ModelDescriptor) -> Int64 {
+    model.sizeBytes + (draftBytes ?? 0) + (adapterBytes ?? 0)
+  }
 
   /// Resolved eviction priority for a model of `kind`, applying the explicit
   /// override when present and the kind default otherwise.
@@ -104,7 +136,11 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
       ttlSeconds: ttlSeconds,
       priority: priority,
       pinned: pinned,
-      ignoredFields: Array(Set(ignored))
+      ignoredFields: Array(Set(ignored)),
+      chat: chat,
+      draftBytes: draftBytes,
+      adapterBytes: adapterBytes,
+      memoryEstimate: memoryEstimate
     )
   }
 
@@ -122,7 +158,10 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
       ttlSeconds: override.ttlSeconds ?? ttlSeconds,
       priority: override.priority ?? priority,
       pinned: pinned || override.pinned,
-      ignoredFields: Array(Set(ignoredFields).union(override.ignoredFields))
+      ignoredFields: Array(Set(ignoredFields).union(override.ignoredFields)),
+      chat: override.chat ?? chat,
+      draftBytes: override.chat == nil ? draftBytes : override.draftBytes,
+      adapterBytes: override.chat == nil ? adapterBytes : override.adapterBytes
     )
   }
 
@@ -152,5 +191,9 @@ public struct ModelLoadConfig: Codable, Sendable, Equatable {
     case priority
     case pinned
     case ignoredFields = "ignored_fields"
+    case chat
+    case draftBytes = "draft_bytes"
+    case adapterBytes = "adapter_bytes"
+    case memoryEstimate = "memory_estimate"
   }
 }

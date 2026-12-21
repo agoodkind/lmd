@@ -129,6 +129,7 @@ final class BrokerConfigTests: XCTestCase {
     expect(config.dataDir) == "/tmp"
     expect(config.sampleInterval) == (expected: 15, delta: 0.0001)
     expect(config.promptCacheEnabled) == true
+    expect(config.usageEnabled) == false
     expect(config.promptCacheMaxTokens) == nil
     expect(config.mlxCacheLimitGB) == 2.0
   }

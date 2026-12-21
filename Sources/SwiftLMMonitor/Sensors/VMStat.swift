@@ -7,13 +7,14 @@
 //
 
 import AppLogger
+import Darwin
 import Foundation
 
 private let log = AppLogger.logger(category: "VMStatSensor")
 
 // MARK: - VM stat reading
 
-/// Values parsed from `/usr/bin/vm_stat` output.
+/// Virtual memory counters in the units that vm_stat reports.
 public struct VMStatSnapshot: Sendable, Equatable {
   public var pageouts: Int64
   public var pageins: Int64
@@ -26,10 +27,46 @@ public struct VMStatSnapshot: Sendable, Equatable {
   public var pagesWired: Int64
 }
 
-/// Read `/usr/bin/vm_stat` and parse the subset of counters we care about.
 public enum VMStat {
+  static func readStatistics(into stats: inout vm_statistics64_data_t) -> kern_return_t {
+    let host = mach_host_self()
+    defer {
+      let result = mach_port_deallocate(mach_task_self_, host)
+      if result != KERN_SUCCESS {
+        log.error("vm_stat.host_release_failed kr=\(result, privacy: .public)")
+      }
+    }
+    var count = mach_msg_type_number_t(
+      MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    return withUnsafeMutablePointer(to: &stats) { pointer in
+      pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { buffer in
+        host_statistics64(host, HOST_VM_INFO64, buffer, &count)
+      }
+    }
+  }
+
   public static func read() -> VMStatSnapshot {
-    parse(runCaptureStdout("/usr/bin/vm_stat", arguments: []))
+    var stats = vm_statistics64_data_t()
+    let result = readStatistics(into: &stats)
+    guard result == KERN_SUCCESS else {
+      log.error("vm_stat.read_failed kr=\(result, privacy: .public) reporting_zero_counters")
+      return snapshot(vm_statistics64_data_t())
+    }
+    return snapshot(stats)
+  }
+
+  static func snapshot(_ stats: vm_statistics64_data_t) -> VMStatSnapshot {
+    // The kernel includes speculative pages in free_count. vm_stat lists them separately.
+    VMStatSnapshot(
+      pageouts: Int64(clamping: stats.pageouts),
+      pageins: Int64(clamping: stats.pageins),
+      compressions: Int64(clamping: stats.compressions),
+      decompressions: Int64(clamping: stats.decompressions),
+      pagesCompressed: Int64(clamping: stats.total_uncompressed_pages_in_compressor),
+      pagesFree: Int64(stats.free_count) - Int64(stats.speculative_count),
+      pagesActive: Int64(stats.active_count),
+      pagesInactive: Int64(stats.inactive_count),
+      pagesWired: Int64(stats.wire_count))
   }
 
   /// Parse raw vm_stat output. Exposed for tests.

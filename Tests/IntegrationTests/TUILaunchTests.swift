@@ -9,13 +9,8 @@
 //  binary via `Process()` attached to a pseudo-terminal, waits for it to paint
 //  its top-bar marker, sends SIGINT, and asserts a clean exit.
 //
-//  The pseudo-terminal matters: the TUI sizes itself by shelling out to
-//  `stty size` (see `SwiftLMTUI.Screen.currentSize`), which needs a real
-//  terminal with a window size. A plain pipe has neither, so the first paint
-//  never lands and the binary appears to hang after alt-screen init. Running
-//  the child against a PTY slave with a fixed window makes the launch
-//  deterministic everywhere, including a headless CI host with no controlling
-//  terminal.
+//  Screen.currentSize reads the terminal dimensions with TIOCGWINSZ.
+//  A pseudo-terminal provides a fixed window size on headless CI hosts.
 //
 //  Does NOT assert layout (that's the SwiftLMTUITests snapshot suite).
 //  Catches:
@@ -39,10 +34,11 @@ import XCTest
 
 final class TUILaunchTests: XCTestCase {
   func testLmdTuiLaunchesAndExitsOnSIGINT() throws {
-    try launchAndExitTest(
-      binaryName: "lmd-tui",
-      expectedMarker: "▌ lmd"
-    )
+    try launchAndExitTest(binaryName: "lmd-tui", expectedMarker: "▌ lmd", signal: SIGINT)
+  }
+
+  func testLmdTuiRestoresTheTerminalOnSIGTERM() throws {
+    try launchAndExitTest(binaryName: "lmd-tui", expectedMarker: "▌ lmd", signal: SIGTERM)
   }
 
   // MARK: - Shared harness
@@ -53,6 +49,7 @@ final class TUILaunchTests: XCTestCase {
   private func launchAndExitTest(
     binaryName: String,
     expectedMarker: String,
+    signal: Int32,
     file: String = #filePath,
     line: UInt = #line
   ) throws {
@@ -78,6 +75,8 @@ final class TUILaunchTests: XCTestCase {
     }
 
     let proc = Process()
+    let finished = DispatchSemaphore(value: 0)
+    proc.terminationHandler = { _ in finished.signal() }
     proc.executableURL = binary
     let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
     proc.standardInput = slaveHandle
@@ -103,28 +102,29 @@ final class TUILaunchTests: XCTestCase {
     // ends the loop cleanly instead of throwing.
     let outputBuffer = Buffer()
     let drainQueue = DispatchQueue(label: "tui-pty-drain")
+    let changed = DispatchSemaphore(value: 0)
     drainQueue.async {
       var chunk = [UInt8](repeating: 0, count: 4_096)
       while true {
         let count = chunk.withUnsafeMutableBytes { read(master, $0.baseAddress, $0.count) }
         if count > 0 {
           outputBuffer.append(Data(chunk[0..<count]))
+          changed.signal()
         } else if count < 0, errno == EINTR || errno == EAGAIN {
           continue
         } else {
+          changed.signal()
           break
         }
       }
     }
 
-    // Poll for the marker. With a real terminal the first paint is prompt; the
-    // budget only covers a cold start, and the loop exits the instant the
-    // marker appears.
+    // Wait for the first frame before sending the signal.
     let markerTimeoutSeconds = 5.0
-    let markerDeadline = Date().addingTimeInterval(markerTimeoutSeconds)
+    let markerDeadline = DispatchTime.now() + markerTimeoutSeconds
     var saw = false
     var brokerUnavailable = false
-    while Date() < markerDeadline {
+    while changed.wait(timeout: markerDeadline) == .success {
       let text = String(data: outputBuffer.snapshot(), encoding: .utf8) ?? ""
       if text.contains(expectedMarker) {
         saw = true
@@ -133,12 +133,11 @@ final class TUILaunchTests: XCTestCase {
       if text.contains("lmd-tui: broker unavailable") {
         brokerUnavailable = true
       }
-      Thread.sleep(forTimeInterval: 0.05)
     }
 
     if !saw {
       proc.terminate()
-      _ = try? proc.waitUntilExit2(timeout: 2.0)
+      _ = finished.wait(timeout: .now() + 2)
       close(master)
       if brokerUnavailable {
         throw XCTSkip("lmd-tui reported the broker unavailable on its launch path")
@@ -154,25 +153,20 @@ final class TUILaunchTests: XCTestCase {
       return
     }
 
-    // Send SIGINT and expect a clean exit.
-    kill(proc.processIdentifier, SIGINT)
-    let exited = (try? proc.waitUntilExit2(timeout: 5.0)) ?? false
-    if !exited {
+    kill(proc.processIdentifier, signal)
+    guard finished.wait(timeout: .now() + 5) == .success else {
       proc.terminate()
-      _ = try? proc.waitUntilExit2(timeout: 1.0)
+      _ = finished.wait(timeout: .now() + 1)
       close(master)
-      fail("\(binaryName) did not exit within 5s of SIGINT", file: file, line: line)
+      fail("\(binaryName) did not exit after signal \(signal).", file: file, line: line)
       return
     }
+    let captured = drainQueue.sync { outputBuffer.snapshot() }
     close(master)
-
-    let code = proc.terminationStatus
-    let reason = proc.terminationReason
-    // Accept: normal exit with 0, or terminated-by-signal (SIGINT).
-    expect(
-      file: file, line: line,
-      (reason == .exit && code == 0)
-        || (reason == .uncaughtSignal && code == SIGINT)) == true
+    expect(file: file, line: line, proc.terminationReason) == .exit
+    expect(file: file, line: line, proc.terminationStatus) == 0
+    expect(file: file, line: line, captured.range(of: Data("\u{1B}[?1049l".utf8)))
+      != nil
   }
 
   // MARK: - Binary resolution
@@ -259,20 +253,5 @@ private final class Buffer: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return data
-  }
-}
-
-// MARK: - Process timed-wait shim
-
-extension Process {
-  /// Block up to `timeout` seconds for the process to exit. Returns
-  /// `true` if it exited, `false` on timeout.
-  func waitUntilExit2(timeout: TimeInterval) -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while isRunning {
-      if Date() >= deadline { return false }
-      Thread.sleep(forTimeInterval: 0.05)
-    }
-    return true
   }
 }

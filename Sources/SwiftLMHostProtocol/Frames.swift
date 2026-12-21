@@ -33,6 +33,8 @@ public enum HostControl: Codable, Sendable, Equatable {
   /// Apply a battery throttle level to the host's in-process backend so it can
   /// shrink its GPU cache, matching the in-process router behavior.
   case applyPowerThrottle(ThrottleLevel)
+  /// Stop the text or video chat request with this ID.
+  case cancel(UUID)
 }
 
 /// Everything the broker sends a host over its bound session: either request
@@ -43,6 +45,13 @@ public enum HostInbound: Codable, Sendable, Equatable {
   case control(HostControl)
 }
 
+// MARK: - PromptCacheAction
+
+public enum PromptCacheAction: String, Codable, Sendable {
+  case clear = "DELETE"
+  case inspect = "GET"
+}
+
 /// One unit of work the broker sends to a model host over its bound session.
 public struct BackendRequest: Codable, Sendable, Equatable {
   public let requestID: UUID
@@ -50,9 +59,10 @@ public struct BackendRequest: Codable, Sendable, Equatable {
   /// The exact OpenAI JSON body the external client sent, forwarded verbatim.
   public let openAIBody: Data
   public let stream: Bool
-  /// The upstream OpenAI endpoint path for chat requests. nil for embedding and
-  /// video requests, whose endpoint is implied by their kind.
+  /// The OpenAI endpoint path for chat and reranking requests.
   public let endpointPath: String?
+  public let cacheAction: PromptCacheAction?
+  public let clusterPrompts: [[Int32]]?
   /// Broker-supplied HTTP headers to preserve when the host proxies a chat
   /// request to the child SwiftLM server. Empty for non-chat requests.
   public let headers: [String: String]
@@ -63,6 +73,8 @@ public struct BackendRequest: Codable, Sendable, Equatable {
     openAIBody: Data,
     stream: Bool,
     endpointPath: String? = nil,
+    cacheAction: PromptCacheAction? = nil,
+    clusterPrompts: [[Int32]]? = nil,
     headers: [String: String] = [:]
   ) {
     self.requestID = requestID
@@ -70,6 +82,8 @@ public struct BackendRequest: Codable, Sendable, Equatable {
     self.openAIBody = openAIBody
     self.stream = stream
     self.endpointPath = endpointPath
+    self.cacheAction = cacheAction
+    self.clusterPrompts = clusterPrompts
     self.headers = headers
   }
 }
@@ -78,30 +92,84 @@ public struct BackendRequest: Codable, Sendable, Equatable {
 /// correlated by `requestID`; lifecycle frames (`hello`, `ready`, `stats`,
 /// `metricsSnapshot`) carry no request id.
 public enum BackendFrame: Codable, Sendable, Equatable {
-  /// First frame after dial-in. Carries the per-spawn token the broker wrote
-  /// to the child's stdin, so the broker binds this session to the child it
-  /// spawned.
-  case hello(spawnToken: String)
-  /// The model is resident and the host is ready to serve requests.
-  case ready
-  /// HTTP response metadata for a chat request before body chunks follow.
-  case responseStarted(requestID: UUID, statusCode: Int, contentType: String)
   /// One streamed output chunk (an OpenAI SSE line for chat and video).
   case chunk(requestID: UUID, data: Data)
-  /// Embedding vectors as a contiguous little-endian Float32 blob. The vector
-  /// count is `payload.count / 4 / dims`.
-  case vectors(requestID: UUID, dims: Int, payload: Data)
-  /// Token accounting for one request.
-  case usage(requestID: UUID, promptTokens: Int, completionTokens: Int)
   /// Terminal success for one request.
   case done(requestID: UUID)
   /// Terminal failure for one request.
   case failed(requestID: UUID, message: String)
-  /// Live memory footprint of this host process.
-  case stats(rssBytes: Int64, gpuActiveBytes: Int64, gpuCacheBytes: Int64)
+  /// The broker identifies each new host session by the token it wrote to the child’s stdin.
+  case hello(spawnToken: String)
+  /// Row-major Float32 matrices with a shared width and one row count per item.
+  case matrices(requestID: UUID, dims: Int, rows: [Int], payload: Data)
   /// A SwiftLMMetrics JSON snapshot pushed on a fixed interval.
   case metricsSnapshot(Data)
+  /// The model is resident and the host is ready to serve requests.
+  case ready
+  /// HTTP response metadata before body chunks follow.
+  case responseStarted(requestID: UUID, statusCode: Int, contentType: String)
+  /// Live memory footprint of this host process.
+  case stats(
+    rssBytes: Int64, gpuActiveBytes: Int64, gpuCacheBytes: Int64,
+    allocator: BackendStats.Allocator? = nil)
+  /// Token accounting for one request.
+  case usage(requestID: UUID, promptTokens: Int, completionTokens: Int)
+  /// Embedding vectors as a contiguous little-endian Float32 blob. The vector
+  /// count is `payload.count / 4 / dims`.
+  case vectors(requestID: UUID, dims: Int, payload: Data)
 }
+
+// MARK: - BackendReasoning
+
+/// The loaded chat template determines which reasoning efforts it accepts.
+public struct BackendReasoning: Codable, Equatable, Sendable {
+  public struct Thinking: RawRepresentable, Codable, Equatable, Sendable {
+    public let rawValue: Bool
+
+    public init(rawValue: Bool) {
+      self.rawValue = rawValue
+    }
+
+    public init(from decoder: Decoder) throws {
+      rawValue = try decoder.singleValueContainer().decode(Bool.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var value = encoder.singleValueContainer()
+      try value.encode(rawValue)
+    }
+  }
+
+  public let efforts: [String]
+  public let defaultEffort: String?
+  public let aliases: [String: String]
+  public let forcedEffort: String?
+  public let thinks: Thinking?
+
+  public init(
+    efforts: [String],
+    defaultEffort: String? = nil,
+    aliases: [String: String] = [:],
+    forcedEffort: String? = nil,
+    thinks: Thinking? = nil
+  ) {
+    self.efforts = efforts
+    self.defaultEffort = defaultEffort
+    self.aliases = aliases
+    self.forcedEffort = forcedEffort
+    self.thinks = thinks
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case aliases
+    case defaultEffort = "default"
+    case efforts
+    case forcedEffort = "forced"
+    case thinks
+  }
+}
+
+// MARK: - BackendStats
 
 /// The most recent memory figures a host reported. Broker-side mirror of the
 /// `stats` frame for the router's eviction logic.
@@ -110,9 +178,68 @@ public struct BackendStats: Codable, Sendable, Equatable {
   public let gpuActiveBytes: Int64
   public let gpuCacheBytes: Int64
 
-  public init(rssBytes: Int64, gpuActiveBytes: Int64, gpuCacheBytes: Int64) {
+  public let allocator: Allocator?
+
+  public var reasoning: BackendReasoning? { allocator?.reasoning }
+
+  public struct Allocator: Codable, Sendable, Equatable {
+    public let peakBytes: Int64
+    public let loadPeakBytes: Int64?
+    public let limitBytes: Int64
+    public let sampledAt: Date
+    public let reasoning: BackendReasoning?
+
+    public init(
+      peakBytes: Int64,
+      loadPeakBytes: Int64?,
+      limitBytes: Int64,
+      sampledAt: Date = Date(),
+      reasoning: BackendReasoning? = nil
+    ) {
+      self.peakBytes = peakBytes
+      self.loadPeakBytes = loadPeakBytes
+      self.limitBytes = limitBytes
+      self.sampledAt = sampledAt
+      self.reasoning = reasoning
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case limitBytes = "limit_bytes"
+      case loadPeakBytes = "load_peak_bytes"
+      case peakBytes = "peak_bytes"
+      case reasoning
+      case sampledAt = "sampled_at"
+    }
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case allocator
+    case gpuActiveBytes = "gpu_active_bytes"
+    case gpuCacheBytes = "gpu_cache_bytes"
+    case rssBytes = "rss_bytes"
+  }
+
+  public init(
+    rssBytes: Int64, gpuActiveBytes: Int64, gpuCacheBytes: Int64, allocator: Allocator? = nil
+  ) {
     self.rssBytes = rssBytes
     self.gpuActiveBytes = gpuActiveBytes
     self.gpuCacheBytes = gpuCacheBytes
+    self.allocator = allocator
+  }
+
+  public var frame: BackendFrame {
+    .stats(
+      rssBytes: rssBytes,
+      gpuActiveBytes: gpuActiveBytes,
+      gpuCacheBytes: gpuCacheBytes,
+      allocator: allocator)
+  }
+
+  /// Metal buffers can contribute to RSS on unified memory. Count the larger reading once.
+  public var footprintBytes: Int64 {
+    let active = max(0, gpuActiveBytes)
+    let cached = min(max(0, gpuCacheBytes), Int64.max - active)
+    return max(rssBytes, active + cached)
   }
 }

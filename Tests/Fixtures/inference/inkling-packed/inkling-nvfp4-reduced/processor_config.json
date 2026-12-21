@@ -1,0 +1,7 @@
+{
+  "processor_class":"InklingProcessor","image_token":"<|unused_200054|>",
+  "audio_token":"<|unused_200053|>","num_dmel_bins":16,
+  "image_processor":{"image_mean":[0.25,0.5,0.75],"image_std":[0.25,0.25,0.5]},
+  "feature_extractor":{"feature_size":3,"sampling_rate":16000,
+    "n_fft":8,"hop_length":4,"window_size":8,"max_frames_per_chunk":1}
+}

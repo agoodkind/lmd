@@ -1,0 +1,225 @@
+diff --git a/tests/SwiftLMTests/HybridCacheCheckpointTests.swift b/tests/SwiftLMTests/HybridCacheCheckpointTests.swift
+index 7b29a9254789477142482dc8b5b797bbde905edc..5fc8a212662c16f4874e287cffed8ee953b852ae 100644
+--- a/tests/SwiftLMTests/HybridCacheCheckpointTests.swift
++++ b/tests/SwiftLMTests/HybridCacheCheckpointTests.swift
+@@ -1,4 +1,5 @@
+ import XCTest
++import LMDServing
+ import MLX
+ import MLXLMCommon
+ @testable import SwiftLM
+diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8086dd07b8176dbbda99e25df869aa1cd5bb7bf
+--- /dev/null
++++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
+@@ -0,0 +1,170 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++
++import ArgumentParser
++import CryptoKit
++import Foundation
++import HTTPTypes
++import Hummingbird
++import NIOCore
++import LMDServing
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXVLM
++import XCTest
++
++@testable import SwiftLM
++
++final class PromptCacheDiskTests: XCTestCase {
++    private func fixture() throws -> URL {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
++        addTeardownBlock { try FileManager.default.removeItem(at: root) }
++        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
++            try Data("{}".utf8).write(to: root.appendingPathComponent(name))
++        }
++        return root
++    }
++
++    private func layer(_ length: Int, value: Float) -> KVCacheSimple {
++        let result = KVCacheSimple()
++        let values = MLXArray.ones([1, 2, length, 4]) * value
++        _ = result.update(keys: values, values: values)
++        return result
++    }
++
++    func testTurboWidthsPreserveContinuationAcrossMemoryAndDiskRestores() async throws {
++        let tokens = Array(0 ..< 32)
++        let source = MLXArray(0 ..< 32 * 96).asType(.float32).reshaped(1, 1, 32, 96)
++        let keys = sin(source).asType(.float16)
++        let values = cos(source).asType(.float16)
++        let next = keys[.ellipsis, 1 ..< 2, 0...]
++        let scale = 1 / sqrt(Float(96))
++        let fullKeys = concatenated([keys, next], axis: 2).asType(.float32)
++        let fullValues = concatenated([values, next], axis: 2).asType(.float32)
++        let scores = matmul(next.asType(.float32), fullKeys.transposed(0, 1, 3, 2)) * scale
++        let reference = matmul(softmax(scores, axis: -1), fullValues)
++        let referenceEnergy = (reference * reference).sum().item(Float.self)
++        XCTAssertGreaterThan(referenceEnergy, 0)
++        for precision in TurboKVPrecision.allCases {
++            let model = try fixture()
++            let disk = try store(model)
++            let original = PromptCache(disk: disk)
++            let base = await original.scope(for: try salt("test"))
++            let scope = precision.scope(base)
++            var layers: [KVCache] = (0 ..< 5).map { _ in KVCacheSimple() }
++            for layer in layers { _ = layer.update(keys: keys, values: values) }
++            _ = maybeTurboQuantizeKVCache(
++                cache: &layers, keyBits: precision.keyBits, valueBits: precision.valueBits,
++                quantizedKVStart: 0, mseEightBitKeys: precision.keyBits == 8)
++            let center = try XCTUnwrap(layers[2] as? TurboQuantKVCache)
++            let continuation = center.compressedAttention(
++                queries: next, keys: next, values: next, scale: scale)
++            try checkedEval(continuation)
++            let difference = continuation.asType(.float32) - reference
++            let relativeSquaredError = (difference * difference).sum().item(Float.self) / referenceEnergy
++            XCTAssertTrue(relativeSquaredError.isFinite)
++            XCTAssertLessThan(relativeSquaredError, 1, "TurboQuant \(precision.identifier)")
++            print("TurboQuant \(precision.identifier) relative squared attention error: \(relativeSquaredError)")
++            await original.save(tokens: tokens, cache: layers, scope: scope)
++            XCTAssertEqual(try disk.usage().entries, 1)
++            let restarted = PromptCache(disk: try store(model))
++            for cache in [original, restarted] {
++                let progress = PrefillState()
++                let other: TurboKVPrecision = precision == .three ? .twoAndHalf : .three
++                let wrongScope = await cache.restoreTurbo(
++                    newTokens: tokens, layers: 5, scope: other.scope(base), prefill: progress,
++                    precision: precision)
++                XCTAssertNil(wrongScope)
++                let wrongLayout = await cache.restoreTurbo(
++                    newTokens: tokens, layers: 5, scope: scope, prefill: progress, precision: other)
++                XCTAssertNil(wrongLayout)
++                let restored = await cache.restoreTurbo(
++                    newTokens: tokens + [99], layers: 5, scope: scope, prefill: progress,
++                    precision: precision)
++                let hit = try XCTUnwrap(restored)
++                XCTAssertEqual(hit.count, tokens.count)
++                XCTAssertEqual(progress.reuse.stateSource, cache === original ? .memory : .disk)
++                let boundary = try XCTUnwrap(hit.cache[0] as? QuantizedKVCache)
++                XCTAssertEqual(boundary.groupSize, 32)
++                XCTAssertEqual(boundary.bits, 8)
++                let turbo = try XCTUnwrap(hit.cache[2] as? TurboQuantKVCache)
++                XCTAssertEqual(TurboKVPrecision(layer: turbo), precision)
++                if precision == .eight {
++                    XCTAssertEqual(turbo.metaState[2], "mse8")
++                    let format = try XCTUnwrap(CompressedPromptLayer(turbo))
++                    var old = turbo.metaState
++                    old[2] = "8"
++                    XCTAssertFalse(format.accepts(turbo.state, metadata: old, length: tokens.count))
++                }
++                XCTAssertEqual(turbo.state[0].dim(-1), 3 * precision.keyBits)
++                XCTAssertEqual(turbo.state[2].dim(-1), 3 * precision.valueBits)
++                let result = turbo.compressedAttention(
++                    queries: next, keys: next, values: next, scale: scale)
++                XCTAssertTrue(arrayEqual(result, continuation).item(Bool.self))
++            }
++        }
++    }
++
++    private func recurrentData() -> MLXArray {
++        let magnitudes: [Float] = [0, 0.001, 1, 100]
++        let samples = (0..<4096).map { index in
++            Float(index % 64 - 31) / 32 * magnitudes[(index / 64) % 4]
++        }
++        return MLXArray(samples, [1, 2, 32, 64])
++    }
++
++    func testINT8DiskRestoreRejectsCorruptionBeforeUpdatingAnyLayer() async throws {
++        let model = try fixture()
++        let execution = PromptCacheDisk.Execution(recurrentSnapshot: .int8)
++        let disk = try PromptCacheDisk(model: model, contextSize: nil, budget: 64 * 1024, execution: execution,
++                                       root: model.appendingPathComponent("cache"))
++        let tokens = [1, 2, 3, 4]
++        let recurrent = MambaCache()
++        recurrent.state = [MLXArray.ones([1, 3, 8]), recurrentData()]
++        let cp = RecurrentCheckpoint(position: 2, layers: [1: recurrent.state])
++        let original = PromptCache(maxEntries: 1, disk: disk)
++        await original.save(tokens: tokens, cache: [layer(4, value: 1), recurrent],
++                            allowRecurrent: true, checkpoints: [cp])
++        let file = try XCTUnwrap(files(disk, blocks: false).first)
++        let (good, metadata) = try MLX.loadArraysAndMetadata(data: Data(contentsOf: file))
++        try FileManager.default.removeItem(at: file)
++        let scale = "2.1.1.scale"
++        let corrupt: [(String, MLXArray?)] = [
++            (scale, MLXArray.ones([1, 2, 32, 1]) * Float.infinity),
++            (scale, nil), (scale, .ones([1, 2, 32, 2])), (scale, .zeros([1, 2, 32, 1])),
++            (scale, .ones([1, 2, 32, 1], dtype: .float16)),
++            ("1.1", .zeros([1, 2, 32, 32], dtype: .int8)),
++            ("1.1", .zeros([1, 2, 32, 64], dtype: .uint8)),
++        ]
++        for (name, replacement) in corrupt {
++            var arrays = good
++            arrays[name] = replacement
++            let data = try MLX.saveToData(arrays: arrays, metadata: metadata)
++            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
++            let url = disk.directory.appendingPathComponent(digest + ".safetensors")
++            try data.write(to: url)
++            let fresh: [KVCache] = [KVCacheSimple(), MambaCache()]
++            let cache = PromptCache(maxEntries: 1, disk: disk)
++            let hit = await cache.restoreExactPrefix(newTokens: tokens, limit: 4, into: fresh)
++            XCTAssertNil(hit)
++            XCTAssertTrue(fresh.allSatisfy { $0.state.isEmpty })
++            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
++        }
++    }
++
++    private func store(_ model: URL, bytes: Int64 = 128 * 1024) throws -> PromptCacheDisk {
++        try PromptCacheDisk(model: model, contextSize: nil, budget: bytes,
++                            root: model.appendingPathComponent("cache"))
++    }
++
++    private func files(_ disk: PromptCacheDisk, blocks: Bool) throws -> [URL] {
++        try FileManager.default.contentsOfDirectory(at: disk.directory, includingPropertiesForKeys: nil)
++            .filter { $0.lastPathComponent.hasSuffix(".block.safetensors") == blocks }
++    }
++
++    private func salt(_ value: String) throws -> PromptCacheSalt {
++        try JSONDecoder().decode(PromptCacheSalt.self, from: JSONEncoder().encode(value))
++    }
++
++}
+diff --git a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
+index eec86c5af6ab3f8f97f42486910cebc1b78f9529..9caadbe16243f29b082d61617e9d8de13f373835 100644
+--- a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
++++ b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
+@@ -16,7 +16,7 @@ final class QwenVLMPromptCacheTests: XCTestCase {
+
+     private let imStart = 7
+
+-    private func tinyConfiguration() throws -> Qwen35Configuration {
++    static func tinyConfiguration() throws -> Qwen35Configuration {
+         let json = """
+             {"model_type": "qwen3_5_vl", "image_token_id": 500, "video_token_id": 501,
+              "vision_start_token_id": 502, "vision_end_token_id": 503, "vocab_size": 512,
+@@ -36,7 +36,7 @@ final class QwenVLMPromptCacheTests: XCTestCase {
+     }
+
+     private func makeTinyModel() throws -> Qwen35 {
+-        let config = try tinyConfiguration()
++        let config = try Self.tinyConfiguration()
+         let model = withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen35(config) }
+         // The default decay forgets the recurrent state within a few tokens, which would
+         // hide a wrong restore. Make the linear layers remember.
+@@ -124,7 +124,15 @@ final class QwenVLMPromptCacheTests: XCTestCase {
+
+     func testOnlyTheVerifiedClassesAreCacheSafe() throws {
+         XCTAssertTrue(isQwenHybridVLM(try makeTinyModel()))
+-        let subclass = SharpAIInternS2PreviewModel(try tinyConfiguration())
++        let manifest = try JSONDecoder().decode(HadamardQuantizedManifest.self, from: Data("""
++            {
++                "schema_version": 2, "base_model_type": "qwen3_5",
++                "tensor_namespace": "mlx-vlm-qwen3_5", "gdn_activation_layout": "grouped",
++                "quantization": {"bits": 2, "group_size": 32, "mode": "affine"},
++                "modules": [{"path": "model.embed_tokens", "block": 32, "embedding": true}]
++            }
++            """.utf8))
++        let subclass = try PrismHadamardQwen35(Self.tinyConfiguration(), manifest: manifest)
+         XCTAssertFalse(isQwenHybridVLM(subclass), "an unverified subclass must keep skipping")
+     }
+

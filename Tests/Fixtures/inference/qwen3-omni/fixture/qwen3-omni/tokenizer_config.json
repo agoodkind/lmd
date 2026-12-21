@@ -1,0 +1,6 @@
+{
+  "tokenizer_class": "PreTrainedTokenizerFast",
+  "eos_token": "<eos>",
+  "unk_token": "<unk>",
+  "chat_template": "{% for message in messages %}{% for part in message.content %}{% if part.type == 'audio' %}<audio-start><audio><audio-end>{% elif part.type == 'image' %}<vision-start><image><vision-end>{% elif part.type == 'video' %}<vision-start><video><vision-end>{% else %}{{ part.text }}{% endif %}{% endfor %}{% endfor %}"
+}

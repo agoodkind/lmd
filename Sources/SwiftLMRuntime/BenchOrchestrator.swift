@@ -5,12 +5,6 @@
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-04-18.
 //  Copyright © 2026, all rights reserved.
 //
-//  Drives a declarative `BenchConfig` to completion. Knows nothing about
-//  specific model ids or subprocess management. It delegates lifecycle
-//  to an injected `BenchBackend`. The real executable wires a
-//  `SwiftLMBackend.SwiftLMServer`-backed backend in; tests wire a fake one
-//  that records calls without spawning a process.
-//
 
 import AppLogger
 import Foundation
@@ -27,8 +21,7 @@ public protocol BenchBackend: AnyObject, Sendable {
   /// with the same (id, ctx) become no-ops.
   func loadIfNeeded(_ model: BenchModelSpec) throws
 
-  /// Send one chat-completion request. Returns the raw response bytes
-  /// (which the orchestrator writes to disk verbatim as the cell result).
+  /// Return the response bytes that the orchestrator writes to disk.
   func runChat(
     model: BenchModelSpec,
     variant: BenchVariant,
@@ -41,22 +34,64 @@ public protocol BenchBackend: AnyObject, Sendable {
   func unload(_ model: BenchModelSpec)
 }
 
+// MARK: - MeasuredBenchBackend
+
+public protocol MeasuredBenchBackend: BenchBackend {
+  func runMeasuredChat(
+    model: BenchModelSpec,
+    variant: BenchVariant,
+    systemPrompt: String,
+    userContent: String,
+    timeout: TimeInterval
+  ) async throws -> BenchChatResult
+}
+
+// MARK: - BenchModelMetrics
+
+public struct BenchModelMetrics: Sendable, CustomStringConvertible {
+  public internal(set) var completed = 0
+  public internal(set) var failed = 0
+  public internal(set) var completionTokens: Int?
+  public internal(set) var elapsedSeconds: TimeInterval?
+
+  /// Count successful completions over wall time from the first dispatch to the last response.
+  public var outputTokensPerSecond: Double? {
+    guard let completionTokens, let elapsedSeconds, elapsedSeconds > 0 else { return nil }
+    return Double(completionTokens) / elapsedSeconds
+  }
+
+  public var description: String {
+    let elapsed = elapsedSeconds.map { String(format: "%.3fs", $0) } ?? "unavailable"
+    let tokens = completionTokens.map(String.init) ?? "unavailable"
+    let rate = outputTokensPerSecond.map { String(format: "%.2f", $0) } ?? "unavailable"
+    return "completed=\(completed) failed=\(failed) elapsed=\(elapsed) "
+      + "completion_tokens=\(tokens) aggregate_output_tokens_per_second=\(rate)"
+  }
+}
+
 // MARK: - Progress events
 
 /// Lifecycle events the orchestrator emits so UIs can render progress.
 public enum BenchEvent: Sendable {
-  case runStarted(totalCells: Int)
-  case modelStarting(model: BenchModelSpec, pending: Int)
-  case cellStarted(cell: BenchCell)
-  case cellFinished(cell: BenchCell, elapsed: TimeInterval, bytes: Int)
   case cellFailed(cell: BenchCell, error: String)
+  case cellFinished(cell: BenchCell, elapsed: TimeInterval, bytes: Int)
+  case cellStarted(cell: BenchCell)
   case modelFinished(model: BenchModelSpec)
+  case modelStarting(model: BenchModelSpec, pending: Int)
   case runFinished(completed: Int, failed: Int)
+  case runStarted(totalCells: Int)
 }
 
 /// Single-method delegate. Kept as a closure so tests and GUIs can just
 /// pass a throwaway lambda instead of conforming to a protocol.
 public typealias BenchEventHandler = @Sendable (BenchEvent) -> Void
+
+// MARK: - BenchMeasurement
+
+public enum BenchMeasurement: Sendable {
+  case cellFinished(cell: BenchCell, metrics: BenchChatMetrics, bytes: Int)
+  case modelFinished(model: BenchModelSpec, metrics: BenchModelMetrics)
+}
 
 // MARK: - Orchestrator
 
@@ -66,23 +101,71 @@ public typealias BenchEventHandler = @Sendable (BenchEvent) -> Void
 /// NOT own process management (`BenchBackend` does) or thermal policy
 /// (`FanCoordinator` does). Those live in their own layers.
 public final class BenchOrchestrator {
+  struct Reply: Sendable {
+    let data: Data
+    let metrics: BenchChatMetrics?
+
+    init(
+      backend: BenchBackend,
+      cell: BenchCell,
+      prompt: String,
+      content: String,
+      timeout: TimeInterval
+    ) async throws {
+      if let measured = backend as? MeasuredBenchBackend {
+        let reply = try await measured.runMeasuredChat(
+          model: cell.model,
+          variant: cell.variant,
+          systemPrompt: prompt,
+          userContent: content,
+          timeout: timeout)
+        data = reply.response
+        metrics = reply.metrics
+      } else {
+        data = try await backend.runChat(
+          model: cell.model,
+          variant: cell.variant,
+          systemPrompt: prompt,
+          userContent: content,
+          timeout: timeout)
+        metrics = nil
+      }
+    }
+  }
+
+  private struct Response: Sendable {
+    let cell: BenchCell
+    let result: Result<Reply, Error>
+    let started: ContinuousClock.Instant
+    let finished: ContinuousClock.Instant
+  }
+
   public let config: BenchConfig
   public let backend: BenchBackend
   public let events: BenchEventHandler
+  public var measurements: (@Sendable (BenchMeasurement) -> Void)?
+  public var trialObserver: (any BenchTrialObserver)?
+  public var trialFinished: (@Sendable (BenchCell, BenchTrialSummary, URL) -> Void)?
   private let fileManager: FileManager
   private let promptsDir: String
+  private let now: @Sendable () -> ContinuousClock.Instant
 
+  @preconcurrency
   public init(
     config: BenchConfig,
     backend: BenchBackend,
     fileManager: FileManager = .default,
-    events: @escaping BenchEventHandler = { _ in }
+    now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+    events: @escaping BenchEventHandler = { _ in
+      // Callers can omit progress reporting.
+    }
   ) {
     self.config = config
     self.backend = backend
     self.fileManager = fileManager
     self.events = events
     self.promptsDir = config.promptsDir
+    self.now = now
   }
 
   // MARK: - Run
@@ -92,9 +175,9 @@ public final class BenchOrchestrator {
   @discardableResult
   public func run() async -> (completed: Int, failed: Int) {
     var matrix = config.expandMatrix(fileManager: fileManager)
-    if config.skipExisting {
-      matrix = matrix.filter {
-        !fileManager.fileExists(atPath: $0.resultPath(under: config.resultsDir))
+    if config.skipExisting, !config.repeatedTrialsEnabled {
+      matrix = matrix.filter { cell in
+        !fileManager.fileExists(atPath: cell.resultPath(under: config.resultsDir))
       }
     }
 
@@ -107,46 +190,12 @@ public final class BenchOrchestrator {
     var failed = 0
 
     for (model, cells) in cellsByModel {
+      if Task.isCancelled { break }
       events(.modelStarting(model: model, pending: cells.count))
-      do {
-        try backend.loadIfNeeded(model)
-      } catch {
-        failed += cells.count
-        for c in cells {
-          events(.cellFailed(cell: c, error: "load failed: \(error)"))
-        }
-        events(.modelFinished(model: model))
-        continue
-      }
-
-      for cell in cells {
-        guard let systemPrompt = readPrompt(cell.promptFilename) else {
-          failed += 1
-          events(.cellFailed(cell: cell, error: "missing prompt file"))
-          continue
-        }
-        let userContent = loadUserContent(cell: cell)
-        let trimmed = truncateUTF8(userContent, maxBytes: cell.variant.maxInputBytes)
-
-        events(.cellStarted(cell: cell))
-        let start = Date()
-        do {
-          let bytes = try await backend.runChat(
-            model: model,
-            variant: cell.variant,
-            systemPrompt: systemPrompt,
-            userContent: trimmed,
-            timeout: config.testTimeoutSeconds
-          )
-          try writeResult(bytes: bytes, cell: cell)
-          let elapsed = Date().timeIntervalSince(start)
-          completed += 1
-          events(.cellFinished(cell: cell, elapsed: elapsed, bytes: bytes.count))
-        } catch {
-          failed += 1
-          events(.cellFailed(cell: cell, error: "\(error)"))
-        }
-      }
+      let metrics = await runModel(model, cells: cells)
+      completed += metrics.completed
+      failed += metrics.failed
+      measurements?(.modelFinished(model: model, metrics: metrics))
       events(.modelFinished(model: model))
     }
     events(.runFinished(completed: completed, failed: failed))
@@ -155,15 +204,141 @@ public final class BenchOrchestrator {
 
   // MARK: - Helpers
 
+  private func runModel(_ model: BenchModelSpec, cells: [BenchCell]) async -> BenchModelMetrics {
+    var metrics = BenchModelMetrics()
+    do {
+      _ = try config.validated()
+      if config.repeatedTrialsEnabled { return await runTrials(cells) }
+      try backend.loadIfNeeded(model)
+    } catch {
+      for cell in cells {
+        events(.cellFailed(cell: cell, error: "load failed: \(error)"))
+      }
+      metrics.failed = cells.count
+      return metrics
+    }
+
+    let timeout = config.testTimeoutSeconds
+    var start: ContinuousClock.Instant?
+    var finish: ContinuousClock.Instant?
+    await withTaskGroup(of: Response.self) { group in
+      var pending = cells.makeIterator()
+      var active = 0
+      while true {
+        while active < config.parallelismPerModel, let cell = pending.next() {
+          guard let prompt = readPrompt(cell.promptFilename) else {
+            metrics.failed += 1
+            events(.cellFailed(cell: cell, error: "missing prompt file"))
+            continue
+          }
+          let content = truncateUTF8(
+            loadUserContent(cell: cell), maxBytes: cell.variant.maxInputBytes)
+          events(.cellStarted(cell: cell))
+          let started = now()
+          if start == nil { start = started }
+          group.addTask { [backend, now] in
+            let result: Result<Reply, Error>
+            do {
+              let reply = try await Reply(
+                backend: backend, cell: cell, prompt: prompt, content: content, timeout: timeout)
+              result = .success(reply)
+            } catch {
+              log.debug("bench.request_failed model=\(model.id, privacy: .public)")
+              result = .failure(error)
+            }
+            return Response(cell: cell, result: result, started: started, finished: now())
+          }
+          active += 1
+        }
+        guard let response = await group.next() else { break }
+        active -= 1
+        finish = max(finish ?? response.finished, response.finished)
+        record(response, metrics: &metrics)
+      }
+    }
+    if let start, let finish {
+      metrics.elapsedSeconds = start.duration(to: finish) / .seconds(1)
+    }
+    return metrics
+  }
+
+  private func runTrials(_ cells: [BenchCell]) async -> BenchModelMetrics {
+    var metrics = BenchModelMetrics()
+    var loaded = false
+    for cell in cells {
+      do {
+        try Task.checkCancellation()
+        let prompt = try String(
+          contentsOf: URL(fileURLWithPath: promptsDir).appendingPathComponent(cell.promptFilename),
+          encoding: .utf8)
+        let trial = BenchTrial(
+          config: config,
+          cell: cell,
+          prompt: prompt,
+          content: loadUserContent(cell: cell),
+          backend: backend,
+          fileManager: fileManager,
+          now: now,
+          observer: trialObserver)
+        guard let directory = try trial.prepareDirectory() else { continue }
+        var setupSeconds: Double?
+        if !loaded {
+          let start = now()
+          try backend.loadIfNeeded(cell.model)
+          loaded = true
+          let duration = start.duration(to: now()) / .seconds(1)
+          if duration > 0 { setupSeconds = duration }
+        }
+        events(.cellStarted(cell: cell))
+        let summary = try await trial.run(in: directory, setupSeconds: setupSeconds)
+        metrics.completed += 1
+        if let tokens = summary.completionTokens {
+          metrics.completionTokens = (metrics.completionTokens ?? 0) + tokens
+        }
+        metrics.elapsedSeconds = (metrics.elapsedSeconds ?? 0) + summary.elapsedSeconds
+        trialFinished?(cell, summary, directory)
+        events(
+          .cellFinished(cell: cell, elapsed: summary.elapsedSeconds, bytes: summary.responseBytes))
+      } catch {
+        metrics.failed += 1
+        log.error("bench.trial_failed error=\(error, privacy: .private)")
+        events(.cellFailed(cell: cell, error: String(describing: error)))
+        if Task.isCancelled { break }
+      }
+    }
+    return metrics
+  }
+
+  private func record(_ response: Response, metrics: inout BenchModelMetrics) {
+    let cell = response.cell
+    do {
+      let result = try response.result.get()
+      try writeResult(bytes: result.data, cell: cell)
+      let elapsed = response.started.duration(to: now()) / .seconds(1)
+      metrics.completed += 1
+      if let measured = result.metrics {
+        metrics.completionTokens = (metrics.completionTokens ?? 0) + measured.completionTokens
+        measurements?(.cellFinished(cell: cell, metrics: measured, bytes: result.data.count))
+      }
+      events(.cellFinished(cell: cell, elapsed: elapsed, bytes: result.data.count))
+    } catch {
+      metrics.failed += 1
+      log.error(
+        "bench.cell_failed model=\(cell.model.id, privacy: .public) error=\(error, privacy: .private)"
+      )
+      events(.cellFailed(cell: cell, error: "\(error)"))
+    }
+  }
+
   /// Preserve the order in which models first appear while grouping cells.
   func groupByModel(_ cells: [BenchCell]) -> [(BenchModelSpec, [BenchCell])] {
-    var seen: [String: Int] = [:]
+    var seen: [BenchModelSpec: Int] = [:]
     var buckets: [(BenchModelSpec, [BenchCell])] = []
     for cell in cells {
-      if let idx = seen[cell.model.id] {
+      if let idx = seen[cell.model] {
         buckets[idx].1.append(cell)
       } else {
-        seen[cell.model.id] = buckets.count
+        seen[cell.model] = buckets.count
         buckets.append((cell.model, [cell]))
       }
     }
@@ -179,7 +354,8 @@ public final class BenchOrchestrator {
     // If a repo path is configured, dump the repo contents; otherwise the
     // prompt file is the entire exchange and there's no user content.
     if let repo = config.repoPath {
-      return readRepoDump(repo: repo, maxBytes: cell.variant.maxInputBytes)
+      let limit = cell.model.maxInputBytesOverride ?? cell.variant.maxInputBytes
+      return truncateUTF8(readRepoDump(repo: repo, maxBytes: limit), maxBytes: limit)
     }
     return ""
   }
@@ -201,7 +377,8 @@ public final class BenchOrchestrator {
       let header = "=== \(rel) ===\n"
       if out.utf8.count + header.utf8.count + content.utf8.count >= maxBytes {
         let remaining = maxBytes - out.utf8.count - header.utf8.count
-        if remaining > 64 {
+        let minimumRemaining = 64
+        if remaining > minimumRemaining {
           out += header + String(content.prefix(remaining))
         }
         break
@@ -211,9 +388,9 @@ public final class BenchOrchestrator {
     return out
   }
 
-  private func truncateUTF8(_ s: String, maxBytes: Int) -> String {
-    if s.utf8.count <= maxBytes { return s }
-    return String(s.prefix(maxBytes))
+  private func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+    if text.utf8.count <= maxBytes { return text }
+    return String(text.prefix(maxBytes))
   }
 
   private func writeResult(bytes: Data, cell: BenchCell) throws {

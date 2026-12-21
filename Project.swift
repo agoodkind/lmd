@@ -39,17 +39,20 @@ let deploymentTargets: DeploymentTargets = .macOS("14.0")
 
 func frameworkTarget(
   _ name: String,
-  dependencies: [TargetDependency] = []
+  dependencies: [TargetDependency] = [],
+  sources: SourceFilesList? = nil,
+  platforms: DeploymentTargets = deploymentTargets,
+  settings: Settings = swiftSixSettings
 ) -> Target {
   .target(
     name: name,
     destinations: .macOS,
     product: .staticFramework,
     bundleId: "io.goodkind.lmd.\(name)",
-    deploymentTargets: deploymentTargets,
-    sources: ["Sources/\(name)/**/*.swift"],
+    deploymentTargets: platforms,
+    sources: sources ?? ["Sources/\(name)/**/*.swift"],
     dependencies: dependencies,
-    settings: swiftSixSettings
+    settings: settings
   )
 }
 
@@ -73,7 +76,8 @@ func commandLineTarget(
 
 func testTarget(
   _ name: String,
-  dependencies: [TargetDependency],
+  _ modules: [String],
+  external: [String] = [],
   resources: ResourceFileElements? = nil
 ) -> Target {
   .target(
@@ -84,7 +88,7 @@ func testTarget(
     deploymentTargets: deploymentTargets,
     sources: ["Tests/\(name)/**/*.swift"],
     resources: resources,
-    dependencies: dependencies,
+    dependencies: modules.map { .target(name: $0) } + external.map { .external(name: $0) },
     settings: swiftSixSettings
   )
 }
@@ -92,22 +96,39 @@ func testTarget(
 let commandLineToolNames = [
   "lmd",
   "lmd-serve",
+  "SwiftLM",
 ]
 
-let testTargetNames = [
-  "AppLoggerTests",
-  "SwiftLMCoreTests",
-  "SwiftLMBackendTests",
-  "SwiftLMEmbedTests",
-  "SwiftLMMonitorTests",
-  "LMDBenchToolTests",
-  "SwiftLMMetricsTests",
-  "SwiftLMRuntimeTests",
-  "SwiftLMControlTests",
-  "SwiftLMTUITests",
-  "LMDServeTests",
-  "IntegrationTests",
+let tests: [Target] = [
+  testTarget("AppLoggerTests", ["AppLogger"]),
+  testTarget("SwiftLMCoreTests", ["SwiftLMCore"]),
+  testTarget(
+    "SwiftLMBackendTests",
+    ["AppLogger", "LMDServing", "SwiftLMBackend", "SwiftLMCore"],
+    external: ["MLXLLM", "MLX", "MLXNN", "MLXLMCommon", "MLXVLM", "MLXHuggingFace", "Tokenizers"],
+    resources: [.folderReference(path: "Tests/SwiftLMBackendTests/Fixtures/GemmaVideoTokenizer")]),
+  testTarget(
+    "SwiftLMEmbedTests",
+    ["SwiftLMEmbed", "SwiftLMCore", "SwiftLMTrace"],
+    external: ["LMDModels", "MLXEmbedders", "MLX", "MLXLMCommon"]),
+  testTarget("SwiftLMMonitorTests", ["SwiftLMMonitor"]),
+  testTarget("LMDBenchToolTests", ["LMDBenchTool"]),
+  testTarget("SwiftLMMetricsTests", ["SwiftLMMetrics"], external: ["Metrics"]),
+  testTarget(
+    "SwiftLMRuntimeTests",
+    ["SwiftLMRuntime", "SwiftLMCore", "SwiftLMHostProtocol", "SwiftLMTrace"]),
+  testTarget("SwiftLMControlTests", ["SwiftLMControl", "SwiftLMCore", "SwiftLMRuntime"]),
+  testTarget("SwiftLMTUITests", ["SwiftLMTUI"]),
+  testTarget(
+    "LMDServeTests",
+    ["lmd-serve", "LMDServeSupport", "SwiftLMCore", "BrokerConfigKeys"],
+    external: ["Hummingbird"],
+    resources: ["Tests/LMDServeTests/Fixtures/mcp_conversation_peer.rb"]),
+  testTarget("LMDTests", ["lmd"]),
+  testTarget("IntegrationTests", ["SwiftLMControl", "SwiftLMCore", "SwiftLMRuntime"]),
 ]
+
+let testTargetNames = tests.map(\.name)
 
 let commandLineToolSchemes = commandLineToolNames.map { name in
   Scheme.scheme(
@@ -139,8 +160,111 @@ let project = Project(
       dependencies: [.external(name: "Logging")]
     ),
     frameworkTarget(
+      "DFlash",
+      dependencies: [
+        .target(name: "AppLogger"),
+        .external(name: "MLX"),
+        .external(name: "MLXNN"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXLMCommon"),
+        .external(name: "LMDModels"),
+      ],
+      sources: [
+        "Packages/Inference/*/DFlash/**/*.swift",
+        .glob(
+          "Products/Patched/SwiftLM/Sources/DFlash/*.swift",
+          excluding: ["Products/Patched/SwiftLM/Sources/DFlash/DFlashKernelsOptimized.swift"]),
+      ],
+      settings: .settings(base: [
+        "SWIFT_VERSION": "5.0",
+        "OTHER_SWIFT_FLAGS": "$(inherited) -package-name lmd",
+      ])
+    ),
+    frameworkTarget(
+      "MLXInferenceCore",
+      dependencies: [
+        .target(name: "AppLogger"),
+        .external(name: "MLX"),
+        .external(name: "MLXNN"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXVLM"),
+        .external(name: "MLXLMCommon"),
+        .external(name: "MLXHuggingFace"),
+        .external(name: "Hub"),
+        .external(name: "Tokenizers"),
+      ],
+      sources: [
+        "Packages/Inference/*/MLXInferenceCore/**/*.swift",
+        .glob(
+          "Products/Patched/SwiftLM/Sources/MLXInferenceCore/**/*.swift",
+          excluding: ["Products/Patched/SwiftLM/Sources/MLXInferenceCore/LMD/**"]),
+      ],
+      settings: .settings(base: [
+        "SWIFT_VERSION": "5.0",
+        "SWIFT_STRICT_CONCURRENCY": "complete",
+        "OTHER_SWIFT_FLAGS": "$(inherited) -package-name lmd",
+      ])
+    ),
+    .target(
+      name: "SwiftLM",
+      destinations: .macOS,
+      product: .commandLineTool,
+      bundleId: "io.goodkind.lmd.SwiftLM",
+      deploymentTargets: .macOS("26.0"),
+      sources: [
+        "Packages/Inference/*/SwiftLM/**/*.swift",
+        "Products/Patched/SwiftLM/Sources/SwiftLM/*.swift",
+      ],
+      dependencies: [
+        .target(name: "AppLogger"),
+        .target(name: "DFlash"),
+        .target(name: "LMDServing"),
+        .target(name: "MLXInferenceCore"),
+        .external(name: "LMDModels"),
+        .external(name: "ArgumentParser"),
+        .external(name: "Hummingbird"),
+        .external(name: "MLX"),
+        .external(name: "MLXNN"),
+        .external(name: "MLXDecisions"),
+        .external(name: "MLXGuidedGeneration"),
+        .external(name: "MLXHuggingFace"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXLMCommon"),
+        .external(name: "MLXRerankers"),
+        .external(name: "MLXVLM"),
+        .external(name: "Hub"),
+        .external(name: "Tokenizers"),
+      ],
+      settings: .settings(base: [
+        "SWIFT_VERSION": "5.0",
+        "OTHER_SWIFT_FLAGS": "$(inherited) -package-name lmd",
+      ])
+    ),
+    frameworkTarget(
+      "LMDServing",
+      dependencies: [
+        .target(name: "AppLogger"),
+        .target(name: "DFlash"),
+        .external(name: "LMDModels"),
+        .external(name: "ArgumentParser"),
+        .external(name: "Hummingbird"),
+        .external(name: "MLX"),
+        .external(name: "MLXNN"),
+        .external(name: "MLXDecisions"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXLMCommon"),
+        .external(name: "MLXVLM"),
+      ],
+      sources: ["Packages/Inference/*/LMDServing/**/*.swift"],
+      platforms: .macOS("26.0"),
+      settings: .settings(base: [
+        "SWIFT_VERSION": "6.0",
+        "OTHER_SWIFT_FLAGS": "$(inherited) -package-name lmd",
+      ])
+    ),
+    frameworkTarget(
       "SwiftLMCore",
-      dependencies: []
+      dependencies: [.target(name: "AppLogger")]
     ),
     frameworkTarget(
       "SwiftLMMetrics",
@@ -170,9 +294,12 @@ let project = Project(
       dependencies: [
         .target(name: "AppLogger"),
         .target(name: "SwiftLMCore"),
+        .external(name: "LMDModels"),
+        .external(name: "MLXLLM"),
         .external(name: "MLXLMCommon"),
         .external(name: "MLXVLM"),
         .external(name: "MLXHuggingFace"),
+        .external(name: "Hub"),
         .external(name: "Tokenizers"),
       ]
     ),
@@ -182,10 +309,15 @@ let project = Project(
         .target(name: "AppLogger"),
         .target(name: "SwiftLMCore"),
         .target(name: "SwiftLMBackend"),
+        .target(name: "SwiftLMHostProtocol"),
         .target(name: "SwiftLMTrace"),
         .target(name: "SwiftLMMetrics"),
+        .external(name: "LMDModels"),
+        .external(name: "MLX"),
+        .external(name: "MLXNN"),
         .external(name: "MLXEmbedders"),
         .external(name: "MLXLMCommon"),
+        .external(name: "MLXVLM"),
         .external(name: "MLXHuggingFace"),
         .external(name: "Tokenizers"),
       ]
@@ -198,6 +330,10 @@ let project = Project(
         .target(name: "SwiftLMCore"),
         .target(name: "SwiftLMTrace"),
         .target(name: "SwiftLMHostProtocol"),
+        .external(name: "LMDModels"),
+        .external(name: "MLXLLM"),
+        .external(name: "MLXLMCommon"),
+        .external(name: "MLXVLM"),
         .external(name: "SMCFanXPCClient"),
       ]
     ),
@@ -218,6 +354,7 @@ let project = Project(
       dependencies: [
         .target(name: "AppLogger"),
         .target(name: "SwiftLMCore"),
+        .target(name: "SwiftLMHostProtocol"),
         .target(name: "SwiftLMRuntime"),
       ]
     ),
@@ -278,6 +415,7 @@ let project = Project(
         .target(name: "SwiftLMHostProtocol"),
         .target(name: "BrokerConfigKeys"),
         .external(name: "Hummingbird"),
+        .external(name: "AsyncAlgorithms"),
         .external(name: "MLXLMCommon"),
       ]
     ),
@@ -289,8 +427,12 @@ let project = Project(
         .target(name: "AppLogger"),
         .target(name: "LMDServeSupport"),
         .target(name: "SwiftLMCore"),
+        .target(name: "SwiftLMBackend"),
         .target(name: "SwiftLMRuntime"),
         .target(name: "SwiftLMControl"),
+        .target(name: "SwiftLMMonitor"),
+        .external(name: "MLX"),
+        .external(name: "MLXLMCommon"),
         .target(name: "LMDTUIHost"),
         .target(name: "LMDBenchTool"),
         .target(name: "LMDQATool"),
@@ -313,95 +455,15 @@ let project = Project(
         .target(name: "LMDServeSupport"),
         .external(name: "Hummingbird"),
         .external(name: "ServiceLifecycle"),
+        .external(name: "HummingbirdWebSocket"),
+        .external(name: "AsyncAlgorithms"),
+        .external(name: "MLXLLM"),
+        .external(name: "MCP"),
         .external(name: "NIOTransportServices"),
         .external(name: "HuggingFace"),
       ],
       settings: lmdServeSettings
     ),
-    testTarget(
-      "AppLoggerTests",
-      dependencies: [.target(name: "AppLogger")]
-    ),
-    testTarget(
-      "SwiftLMCoreTests",
-      dependencies: [.target(name: "SwiftLMCore")]
-    ),
-    testTarget(
-      "SwiftLMBackendTests",
-      dependencies: [
-        .target(name: "AppLogger"),
-        .target(name: "SwiftLMBackend"),
-        .target(name: "SwiftLMCore"),
-        .external(name: "MLX"),
-        .external(name: "MLXLMCommon"),
-        .external(name: "MLXVLM"),
-        .external(name: "MLXHuggingFace"),
-        .external(name: "Tokenizers"),
-      ],
-      resources: [.folderReference(path: "Tests/SwiftLMBackendTests/Fixtures/GemmaVideoTokenizer")]
-    ),
-    testTarget(
-      "SwiftLMEmbedTests",
-      dependencies: [
-        .target(name: "SwiftLMEmbed"),
-        .target(name: "SwiftLMCore"),
-        .external(name: "MLX"),
-      ]
-    ),
-    testTarget(
-      "SwiftLMMonitorTests",
-      dependencies: [.target(name: "SwiftLMMonitor")]
-    ),
-    testTarget(
-      "LMDBenchToolTests",
-      dependencies: [
-        .target(name: "LMDBenchTool")
-      ]
-    ),
-    testTarget(
-      "SwiftLMMetricsTests",
-      dependencies: [
-        .target(name: "SwiftLMMetrics"),
-        .external(name: "Metrics"),
-      ]
-    ),
-    testTarget(
-      "SwiftLMRuntimeTests",
-      dependencies: [
-        .target(name: "SwiftLMRuntime"),
-        .target(name: "SwiftLMCore"),
-        .target(name: "SwiftLMHostProtocol"),
-        .target(name: "SwiftLMTrace"),
-      ]
-    ),
-    testTarget(
-      "SwiftLMControlTests",
-      dependencies: [
-        .target(name: "SwiftLMControl"),
-        .target(name: "SwiftLMCore"),
-        .target(name: "SwiftLMRuntime"),
-      ]
-    ),
-    testTarget(
-      "SwiftLMTUITests",
-      dependencies: [.target(name: "SwiftLMTUI")]
-    ),
-    testTarget(
-      "LMDServeTests",
-      dependencies: [
-        .target(name: "LMDServeSupport"),
-        .target(name: "SwiftLMCore"),
-        .target(name: "BrokerConfigKeys"),
-      ]
-    ),
-    testTarget(
-      "IntegrationTests",
-      dependencies: [
-        .target(name: "SwiftLMControl"),
-        .target(name: "SwiftLMCore"),
-        .target(name: "SwiftLMRuntime"),
-      ]
-    ),
-  ],
+  ] + tests,
   schemes: commandLineToolSchemes + [testScheme]
 )

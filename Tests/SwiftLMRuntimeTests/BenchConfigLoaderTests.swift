@@ -72,6 +72,55 @@ final class BenchConfigLoaderTests: XCTestCase {
     expect(cfg.variants[0].thinking) == true
   }
 
+  func testTrialControlsMatchAcrossJSONAndTOML() throws {
+    let json = """
+      {"prompts_dir":"p", "results_dir":"r", "warmup_batches":1, "measured_batches":5,
+       "sustained_seconds":2.5, "models":[{"id":"fixture/dense"}],
+       "variants":[{"name":"short","prompt_glob":"*.txt","temperature":0,
+       "top_p":0.8,"top_k":12,"seed":-8,"ignore_eos":true}]}
+      """
+    let toml = """
+      prompts_dir = "p"
+      results_dir = "r"
+      warmup_batches = 1
+      measured_batches = 5
+      sustained_seconds = 2.5
+      [[models]]
+      id = "fixture/dense"
+      [[variants]]
+      name = "short"
+      prompt_glob = "*.txt"
+      temperature = 0
+      top_p = 0.8
+      top_k = 12
+      seed = -8
+      ignore_eos = true
+      """
+    let config = try loadBenchConfig(fromJSON: Data(json.utf8))
+    expect(try loadBenchConfig(fromTOMLText: toml)) == config
+    expect(config.repeatedTrialsEnabled) == true
+    expect(config.measuredBatches) == 5
+    expect(config.warmupBatches) == 1
+    expect(config.sustainedSeconds) == 2.5
+    expect(config.variants.first?.temperature) == 0
+    expect(config.variants.first?.topP) == 0.8
+    expect(config.variants.first?.topK) == 12
+    expect(config.variants.first?.seed) == -8
+    expect(config.variants.first?.endToken) == .ignore
+    for (good, invalid) in [
+      ("warmup_batches = 1", "-1"), ("measured_batches = 5", "0"),
+      ("sustained_seconds = 2.5", "-1"), ("temperature = 0", "3"),
+      ("top_p = 0.8", "0"), ("top_k = 12", "-2"), ("seed = -8", "2.5"),
+    ] {
+      let parts = good.components(separatedBy: " = ")
+      let badTOML = toml.replacingOccurrences(of: good, with: "\(parts[0]) = \(invalid)")
+      let badJSON = json.replacingOccurrences(
+        of: "\"\(parts[0])\":\(parts[1])", with: "\"\(parts[0])\":\(invalid)")
+      expect(try loadBenchConfig(fromTOMLText: badTOML)).to(throwError())
+      expect(try loadBenchConfig(fromJSON: Data(badJSON.utf8))).to(throwError())
+    }
+  }
+
   func testRejectsEmptyModels() {
     let json = """
       {"prompts_dir": "/p", "results_dir": "/r", "models": [], "variants": [{"name": "v", "prompt_glob": "*"}]}

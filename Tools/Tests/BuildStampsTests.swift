@@ -19,6 +19,30 @@ final class BuildStampsTests: XCTestCase {
     return root
   }
 
+  func testSwiftLMRebuildsAfterChangesToLinkedSources() throws {
+    let tool = try DevTool()
+    let root = try workspace(tool)
+    let directories = [
+      "Packages/LMDModels/Sources", "Packages/Inference", "Sources/AppLogger",
+    ]
+    let files = try directories.map { path in
+      let directory = root.appendingPathComponent(path)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      let file = directory.appendingPathComponent("Model.swift")
+      try Data([1]).write(to: file)
+      return file
+    }
+    try Data([1]).write(to: root.appendingPathComponent("Packages/LMDModels/Package.swift"))
+    func stamp() throws -> String {
+      try tool.swiftLMArtifactStamp(root: root, dependencies: "deps", shader: "metal")
+    }
+    for file in files {
+      let previous = try stamp()
+      try Data([2]).write(to: file)
+      expect(try stamp()) != previous
+    }
+  }
+
   func testOnlyMLXSwiftAndPreparationChangeMetalDependencyIdentity() throws {
     let tool = try DevTool()
     let root = try workspace(tool)
@@ -59,12 +83,12 @@ final class BuildStampsTests: XCTestCase {
     }
     let first = try inputs()
     let shader = try tool.metalDependencyStamp(root: root, prepared: first)
-    let binary = tool.swiftLMArtifactStamp(dependencies: first, shader: shader)
+    let binary = try tool.swiftLMArtifactStamp(dependencies: first, shader: shader)
     for (server, language) in [("next", "d"), ("c", "next")] {
       let next = try inputs(server: server, language: language)
       let updated = try tool.metalDependencyStamp(root: root, prepared: next)
       expect(updated) == shader
-      expect(tool.swiftLMArtifactStamp(dependencies: next, shader: updated)) != binary
+      expect(try tool.swiftLMArtifactStamp(dependencies: next, shader: updated)) != binary
       expect(try tool.metalDependencyStamp(root: root, prepared: first)).to(throwError())
     }
     expect(try tool.metalDependencyStamp(root: root, prepared: inputs(revision: "e"))) != shader

@@ -5,53 +5,34 @@
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-04-18.
 //  Copyright © 2026, all rights reserved.
 //
-//  JSON-backed loader for `BenchConfig`. Zero dependencies (Foundation
-//  only), so a user can drop `configs-battery.json` in the repo and pipe
-//  it into `lmd bench run configs-battery.json`. A TOML equivalent is a
-//  future add-on; the underlying types are already decoupled.
-//
-
 import Foundation
 
-// The `log` handle under category `BenchConfig` lives in BenchConfig.swift.
-// Swift's `private` scoping prevents cross-file sharing, so when loader
-// events are needed they'll either inline a local handle or refactor.
+private struct BenchConfigLoader: Decodable {
+  let config: BenchConfig
 
-// MARK: - DTOs
+  enum CodingKeys: String, CodingKey {
+    case promptsDir, resultsDir, repoPath, runLabel, skipExisting, testTimeoutSeconds
+    case parallelismPerModel, warmupBatches, measuredBatches, sustainedSeconds, models, variants
+  }
 
-/// Codable mirror of `BenchConfig`. Kept separate so the public
-/// configuration type is free of Codable boilerplate.
-// swift-format-ignore: AlwaysUseLowerCamelCase
-// Field names mirror the snake_case keys in the bench config JSON verbatim.
-private struct BenchConfigDTO: Decodable {
-  let prompts_dir: String  // swiftlint:disable:this identifier_name
-  let results_dir: String  // swiftlint:disable:this identifier_name
-  let repo_path: String?  // swiftlint:disable:this identifier_name
-  let run_label: String?  // swiftlint:disable:this identifier_name
-  let skip_existing: Bool?  // swiftlint:disable:this identifier_name
-  let test_timeout_seconds: Double?  // swiftlint:disable:this identifier_name
-  let parallelism_per_model: Int?  // swiftlint:disable:this identifier_name
-  let models: [BenchModelSpecDTO]
-  let variants: [BenchVariantDTO]
-}
-
-// swift-format-ignore: AlwaysUseLowerCamelCase
-// Field names mirror the snake_case keys in the bench config JSON verbatim.
-private struct BenchModelSpecDTO: Decodable {
-  let id: String
-  let context_size: Int?  // swiftlint:disable:this identifier_name
-  let max_tokens_override: Int?  // swiftlint:disable:this identifier_name
-  let max_input_bytes_override: Int?  // swiftlint:disable:this identifier_name
-}
-
-// swift-format-ignore: AlwaysUseLowerCamelCase
-// Field names mirror the snake_case keys in the bench config JSON verbatim.
-private struct BenchVariantDTO: Decodable {
-  let name: String
-  let prompt_glob: String  // swiftlint:disable:this identifier_name
-  let max_input_bytes: Int?  // swiftlint:disable:this identifier_name
-  let max_tokens: Int?  // swiftlint:disable:this identifier_name
-  let thinking: Bool?
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    config = try BenchConfig(
+      promptsDir: fields.decode(String.self, forKey: .promptsDir),
+      resultsDir: fields.decode(String.self, forKey: .resultsDir),
+      repoPath: fields.decodeIfPresent(String.self, forKey: .repoPath),
+      models: fields.decode([BenchModelSpec].self, forKey: .models),
+      variants: fields.decode([BenchVariant].self, forKey: .variants),
+      skipExisting: fields.decodeIfPresent(Bool.self, forKey: .skipExisting) ?? true,
+      testTimeoutSeconds: fields.decodeIfPresent(Double.self, forKey: .testTimeoutSeconds)
+        ?? BenchConfig.defaultTimeout,
+      parallelismPerModel: fields.decodeIfPresent(Int.self, forKey: .parallelismPerModel) ?? 1,
+      runLabel: fields.decodeIfPresent(String.self, forKey: .runLabel) ?? "",
+      warmupBatches: fields.decodeIfPresent(Int.self, forKey: .warmupBatches) ?? 0,
+      measuredBatches: fields.decodeIfPresent(Int.self, forKey: .measuredBatches),
+      sustainedSeconds: fields.decodeIfPresent(Double.self, forKey: .sustainedSeconds)
+    )
+  }
 }
 
 // MARK: - Public loader
@@ -73,38 +54,15 @@ public func loadBenchConfig(fromJSON path: String) throws -> BenchConfig {
 
 /// Load a `BenchConfig` from raw JSON bytes. Exposed for tests.
 public func loadBenchConfig(fromJSON data: Data) throws -> BenchConfig {
-  let dto: BenchConfigDTO
+  let config: BenchConfig
   do {
-    dto = try JSONDecoder().decode(BenchConfigDTO.self, from: data)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    config = try decoder.decode(BenchConfigLoader.self, from: data).config
   } catch {
     throw BenchConfigLoadError.invalidJSON("\(error)")
   }
-  if dto.models.isEmpty { throw BenchConfigLoadError.emptyModels }
-  if dto.variants.isEmpty { throw BenchConfigLoadError.emptyVariants }
-  return BenchConfig(
-    promptsDir: dto.prompts_dir,
-    resultsDir: dto.results_dir,
-    repoPath: dto.repo_path,
-    models: dto.models.map { m in
-      BenchModelSpec(
-        id: m.id,
-        contextSize: m.context_size,
-        maxTokensOverride: m.max_tokens_override,
-        maxInputBytesOverride: m.max_input_bytes_override
-      )
-    },
-    variants: dto.variants.map { v in
-      BenchVariant(
-        name: v.name,
-        promptGlob: v.prompt_glob,
-        maxInputBytes: v.max_input_bytes ?? 300_000,
-        maxTokens: v.max_tokens ?? 8_192,
-        thinking: v.thinking ?? false
-      )
-    },
-    skipExisting: dto.skip_existing ?? true,
-    testTimeoutSeconds: dto.test_timeout_seconds ?? 900,
-    parallelismPerModel: dto.parallelism_per_model ?? 1,
-    runLabel: dto.run_label ?? ""
-  )
+  if config.models.isEmpty { throw BenchConfigLoadError.emptyModels }
+  if config.variants.isEmpty { throw BenchConfigLoadError.emptyVariants }
+  return try config.validated()
 }

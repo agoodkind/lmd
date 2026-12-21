@@ -1,0 +1,26 @@
+{
+  "tokenizer_class": "PreTrainedTokenizerFast",
+  "eos_token": "<eos>",
+  "chat_template": "{% for message in messages %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<|unused_200054|>{% elif part['type'] == 'audio' %}<|unused_200053|>{% elif part['type'] == 'text' %}{{ part['text'] }}{% endif %}{% endfor %}{% endfor %}",
+  "unk_token": "<unk>",
+  "added_tokens_decoder": {
+    "8": {
+      "id": 8,
+      "content": "<|unused_200054|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    "9": {
+      "id": 9,
+      "content": "<|unused_200053|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    }
+  }
+}

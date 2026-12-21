@@ -21,7 +21,7 @@ Edit the source of truth, not this file.
 | Build, test, lint, install, sign, notarize implementation | `Tools/lmd-dev.swift` |
 | Build, test, lint, install, sign, notarize entry points | `Makefile` (thin aliases over `Tools/lmd-dev.swift`) |
 | Local-machine signing config (gitignored) | `config/signing.env` (template: `config/signing.env.example`) |
-| Vendored SwiftLM chat backend | `SwiftLM/` git submodule (pinned by gitlink), built by `lmd-dev build-swiftlm` |
+| SwiftLM chat backend | [Dependency preparation](Tools/prepare-sources/main.swift) and [SwiftLM build](Tools/lmd-dev/DevTool+SwiftLM.swift) |
 | LaunchAgent plist | `deploy/io.goodkind.lmd.serve.plist.example` |
 | CI build and test pipeline | `.github/workflows/ci.yml` |
 | CI release pipeline (sign, notarize, tag, release) | `.github/workflows/release.yml` |
@@ -43,33 +43,19 @@ If you find yourself enumerating targets, categories, or filenames in prose, lin
 - Do not write application logs to files. Every plist sets `StandardOutPath` to `/dev/null`, and operators read logs with `log stream --subsystem io.goodkind.lmd`. `StandardErrorPath` points at a real file under `~/Library/Logs/` so Swift runtime crash banners survive long enough to diagnose, because the os.Logger pipeline does not capture stderr. Those banners include `Fatal error:`, `Precondition failed:`, and native `SIGSEGV` from MLX or NIO.
 - Keep `library` targets pure. Put long-lived state, sockets, file IO, and process spawning in `Sources/lmd-serve` or its dedicated subsystems, never in a `library` target.
 
-### 3.1 Model-host processes and the chat exception
+### 3.1 Model-host processes and chat
 
-The broker is a pure router. It spawns one `lmd-model-host` process per loaded model and talks to it over a second XPC Mach service, `io.goodkind.lmd.host`, which is separate from the `io.goodkind.lmd.control` client surface. It forwards work, reads each child's real memory, and evicts by `SIGKILL`. The broker runs no model inference itself.
+The broker starts one model host per loaded model. Clients use the control service to ask the broker for work. The broker uses a separate XPC service to call each host and monitors the memory that each child process uses.
 
-One resident model maps to exactly one process. Embedding and video honor that shape by loading their MLX model in-process inside the helper.
+Embedding and video hosts run their models directly. The chat host starts SwiftLM and sends OpenAI requests over loopback HTTP. SwiftLM implements the response stream in its executable. Its library does not expose that server.
 
-Chat is the deliberate exception. Its helper spawns the prebuilt SwiftLM binary and proxies the OpenAI request to it over loopback HTTP inside the helper. Chat uses two processes, the helper plus its SwiftLM child, and it reintroduces a loopback HTTP hop behind the XPC boundary. That runs against the one-process, no-internal-HTTP ideal.
+LMD registers Flint and Kimi K2 through the public model registry. LMD also implements scoring and prompt snapshot storage. Some LMD code needs direct access to the server's request types, live cache state or draft models. Compile those [extensions](Packages/Inference/) in the corresponding SwiftLM targets. Keep upstream edits limited to the integration points and required compatibility fixes. The server still owns HTTP request handling and decides when to restore or save model state.
 
-Chat diverges from the single-process model for three reasons:
+### 3.2 Build SwiftLM
 
-- The OpenAI chat response code lives only in SwiftLM's executable target, `Sources/SwiftLM/Server.swift`, and not in its importable `MLXInferenceCore` library. That code covers streaming SSE envelopes, `chatcmpl` ids, tool-call deltas, usage, and the reasoning split. The library exposes request decoders and token-level generation only. An in-process chat path cannot reuse that response code without forking SwiftLM and lifting `Server.swift` into a library product.
-- SwiftLM churns hard. `Server.swift` changed about 74 times in the repo's first 80 days. A fork that restructures that file pays a recurring, conflict-prone merge cost on a hot file. Running the binary inherits upstream for free and stays byte-identical, because it is SwiftLM's own server.
-- The trade is accepted deliberately. Chat keeps a second process and an internal loopback HTTP hop, and in exchange there is no SwiftLM fork to maintain and response fidelity is exact.
+Run `make prepare-sources` to reconstruct the dependencies from the pinned archives. The preparation tool checks each patch against its checksum and verifies the resulting Git tree. The local dependency patch links the LMD sources into the prepared package. It excludes the upstream benchmark and audio profiling examples that require different model APIs. Edit the original sources in LMD. The next preparation replaces the generated files.
 
-Revisit this only if SwiftLM ships its OpenAI serving as a library product. Chat can then collapse to a single in-process helper like embedding and video.
-
-### 3.2 The vendored SwiftLM backend
-
-lmd builds SwiftLM from the `SwiftLM/` submodule rather than fetching it separately.
-
-`make build` runs the `generate` hook, `lmd-dev build-swiftlm`, which builds the chat binary and its metallib and stages both into `Products/Build/<config>/swiftlm/`. `make install` copies that into `<bin>/swiftlm/` and points `LMD_SWIFTLM_BINARY` there. Releases ship it in the same zip.
-
-Before building, `build-swiftlm` checks out SwiftLM's `mlx-swift` and `mlx-swift-lm` submodules to lmd's resolved commits from `Package.resolved`. The chat binary therefore uses the same MLX as lmd's in-process embedding and video. A stamp at `Products/.swiftlm-built-sha`, keyed on the SwiftLM gitlink and those two MLX commits, skips the rebuild when nothing changed.
-
-lmd does not modify the SwiftLM fork. It mirrors SwiftLM's CI build recipe.
-
-Keep the submodule and its MLX submodules above the advisory fixes the osv audit enforces, because osv-scanner scans submodules. Bumping SwiftLM keeps its dependency pins patched. To bump it, run `cd SwiftLM && git checkout <ref>` then `git add SwiftLM`.
+Run `make build` to build and stage the SwiftLM executable and its Metal library. The build checks the dependency versions and hashes the linked LMD sources before it reuses a binary. Keep the model host and SwiftLM on the same MLX revisions.
 
 ## 4. Build and toolchain
 

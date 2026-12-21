@@ -9,6 +9,7 @@
 
 import AppLogger
 import Foundation
+import SwiftLMCore
 import SwiftLMHostProtocol
 import SwiftLMRuntime
 
@@ -22,6 +23,7 @@ public enum ModelServerChatError: Error, Equatable {
 public enum ModelServerEmbeddingError: Error, Equatable {
   case contextLengthExceeded(message: String)
   case hostFailed(message: String)
+  case invalidInput(message: String)
   case noUsageReturned
   case noVectorsReturned
 }
@@ -39,7 +41,17 @@ private actor ModelServerChatHeaderBox {
   private var result: Result<ModelServerChatResponseHeader, Error>?
   private var waiters: [CheckedContinuation<ModelServerChatResponseHeader, Error>] = []
 
-  func wait() async throws -> ModelServerChatResponseHeader {
+  func wait(cancelling pump: Task<Void, Never>) async throws -> ModelServerChatResponseHeader {
+    try await withTaskCancellationHandler {
+      let header = try await wait()
+      try Task.checkCancellation()
+      return header
+    } onCancel: {
+      pump.cancel()
+    }
+  }
+
+  private func wait() async throws -> ModelServerChatResponseHeader {
     if let result {
       return try result.get()
     }
@@ -89,17 +101,36 @@ public func completeChatWithModelServer(
   return try await bufferedChatResult(frames: server.send(backendRequest))
 }
 
+public func rerankWithEmbeddingServer(
+  server: ModelServer,
+  body: Data,
+  requestID: UUID
+) async throws -> BackendChatResult {
+  let request = BackendRequest(
+    requestID: requestID,
+    kind: .embedding,
+    openAIBody: body,
+    stream: false,
+    endpointPath: OpenAIRerankRequest.path
+  )
+  return try await bufferedChatResult(frames: server.send(request))
+}
+
 // MARK: - EmbeddingServerResult
 
 /// The vectors from one embedding request plus the real prompt token count the
 /// host reported in its `usage` frame. `promptTokens` feeds the OpenAI response
 /// `usage` fields; callers that only need vectors ignore it.
 public struct EmbeddingServerResult: Sendable {
-  public let vectors: [[Float]]
+  public let output: EmbeddingOutput
   public let promptTokens: Int
 
   public init(vectors: [[Float]], promptTokens: Int) {
-    self.vectors = vectors
+    self.init(output: .vectors(vectors), promptTokens: promptTokens)
+  }
+
+  public init(output: EmbeddingOutput, promptTokens: Int) {
+    self.output = output
     self.promptTokens = promptTokens
   }
 }
@@ -110,23 +141,38 @@ public func embedWithModelServer(
   requestID: UUID
 ) async throws -> EmbeddingServerResult {
   let body = try JSONSerialization.data(withJSONObject: ["input": inputs])
+  return try await embedWithModelServer(server: server, body: body, requestID: requestID)
+}
+
+public func embedWithModelServer(
+  server: ModelServer,
+  body: Data,
+  requestID: UUID
+) async throws -> EmbeddingServerResult {
   let request = BackendRequest(
     requestID: requestID,
     kind: .embedding,
     openAIBody: body,
     stream: false
   )
-  var decoded: [[Float]]?
+  var decoded: EmbeddingOutput?
   var promptTokens: Int?
+  try Task.checkCancellation()
   for try await frame in server.send(request) {
+    try Task.checkCancellation()
     switch frame {
     case .vectors(_, let dims, let payload):
-      decoded = try VectorBlob.decode(dims: dims, payload: payload)
+      decoded = try .vectors(VectorBlob.decode(dims: dims, payload: payload))
+    case let .matrices(_, dims, rows, payload):
+      decoded = try .matrices(MatrixBlob.decode(dims: dims, rows: rows, payload: payload))
     case .usage(_, let tokens, _):
       promptTokens = tokens
     case .failed(_, let message):
       if EmbeddingErrorEnvelope.isContextLength(message) {
         throw ModelServerEmbeddingError.contextLengthExceeded(message: message)
+      }
+      if let reason = EmbeddingErrorEnvelope.invalidReason(message) {
+        throw ModelServerEmbeddingError.invalidInput(message: reason)
       }
       throw ModelServerEmbeddingError.hostFailed(message: message)
     case .done:
@@ -135,6 +181,7 @@ public func embedWithModelServer(
       break
     }
   }
+  try Task.checkCancellation()
   guard let decoded else {
     throw ModelServerEmbeddingError.noVectorsReturned
   }
@@ -144,7 +191,7 @@ public func embedWithModelServer(
   guard let promptTokens else {
     throw ModelServerEmbeddingError.noUsageReturned
   }
-  return EmbeddingServerResult(vectors: decoded, promptTokens: promptTokens)
+  return EmbeddingServerResult(output: decoded, promptTokens: promptTokens)
 }
 
 public func completeVideoChatWithModelServer(
@@ -164,7 +211,16 @@ public func completeVideoChatWithModelServer(
   if request.wantsStream {
     return try await streamingVideoResult(frames: server.send(backendRequest))
   }
-  return try await VideoFrameCodec.decode(frames: server.send(backendRequest))
+  // Cancellation can end frame iteration before the header or partway through the body.
+  let result: BackendChatResult
+  do {
+    result = try await VideoFrameCodec.decode(frames: server.send(backendRequest))
+  } catch {
+    try Task.checkCancellation()
+    throw error
+  }
+  try Task.checkCancellation()
+  return result
 }
 
 /// Rebuild a streaming video result that forwards body chunks to the client as
@@ -177,15 +233,12 @@ private func streamingVideoResult(
   frames: AsyncThrowingStream<BackendFrame, Error>
 ) async throws -> BackendChatResult {
   let headerBox = ModelServerChatHeaderBox()
-  let events = AsyncThrowingStream<BackendStreamEvent, Error> { continuation in
-    let task = Task {
-      await pumpVideoFrames(frames, into: continuation, headerBox: headerBox)
-    }
-    continuation.onTermination = { @Sendable _ in
-      task.cancel()
-    }
+  let (events, continuation) = AsyncThrowingStream<BackendStreamEvent, Error>.makeStream()
+  let task = Task {
+    await pumpVideoFrames(frames, into: continuation, headerBox: headerBox)
   }
-  let header = try await headerBox.wait()
+  continuation.onTermination = { @Sendable _ in task.cancel() }
+  let header = try await headerBox.wait(cancelling: task)
   return .streaming(
     statusCode: header.statusCode,
     contentType: header.contentType,
@@ -207,6 +260,7 @@ private func pumpVideoFrames(
   var sawHeader = false
   do {
     for try await frame in frames {
+      try Task.checkCancellation()
       switch frame {
       case .chunk(_, let data):
         if sawHeader {
@@ -243,6 +297,7 @@ private func pumpVideoFrames(
         continue
       }
     }
+    try Task.checkCancellation()
     if !sawHeader {
       let error = VideoFrameCodecError.missingHeader
       await headerBox.fail(error)
@@ -254,9 +309,24 @@ private func pumpVideoFrames(
     if !sawHeader {
       await headerBox.fail(error)
     }
-    log.error("video.stream_pump_failed err=\(error, privacy: .public)")
+    if !Task.isCancelled {
+      log.error("video.stream_pump_failed err=\(error, privacy: .public)")
+    }
     continuation.finish(throwing: error)
   }
+}
+
+public func promptCacheResult(
+  server: ModelServer, action: PromptCacheAction
+) async throws -> BackendChatResult {
+  let request = BackendRequest(
+    requestID: UUID(),
+    kind: .chat,
+    openAIBody: Data(),
+    stream: false,
+    cacheAction: action
+  )
+  return try await bufferedChatResult(frames: server.send(request))
 }
 
 private func bufferedChatResult(
@@ -285,6 +355,7 @@ private func bufferedChatResult(
       continue
     }
   }
+  try Task.checkCancellation()
   throw ModelServerChatError.missingResponseStarted
 }
 
@@ -292,56 +363,54 @@ private func streamingChatResult(
   frames: AsyncThrowingStream<BackendFrame, Error>
 ) async throws -> BackendChatResult {
   let headerBox = ModelServerChatHeaderBox()
-  let events = AsyncThrowingStream<BackendStreamEvent, Error> { continuation in
-    let task = Task {
-      var sawHeader = false
-      do {
-        for try await frame in frames {
-          switch frame {
-          case .responseStarted(_, let statusCode, let contentType):
-            sawHeader = true
-            await headerBox.succeed(
-              ModelServerChatResponseHeader(statusCode: statusCode, contentType: contentType))
-          case .chunk(_, let data):
-            continuation.yield(.rawBytes(data))
-          case .failed(_, let message):
-            let error = ModelServerChatError.hostFailed(message: message)
-            if !sawHeader {
-              await headerBox.fail(error)
-            }
-            continuation.finish(throwing: error)
-            return
-          case .done:
-            if !sawHeader {
-              await headerBox.fail(ModelServerChatError.missingResponseStarted)
-              continuation.finish(throwing: ModelServerChatError.missingResponseStarted)
-              return
-            }
-            continuation.finish()
-            return
-          default:
-            continue
+  let (events, continuation) = AsyncThrowingStream<BackendStreamEvent, Error>.makeStream()
+  let task = Task {
+    var sawHeader = false
+    do {
+      for try await frame in frames {
+        switch frame {
+        case .responseStarted(_, let statusCode, let contentType):
+          sawHeader = true
+          await headerBox.succeed(
+            ModelServerChatResponseHeader(statusCode: statusCode, contentType: contentType))
+        case .chunk(_, let data):
+          continuation.yield(.rawBytes(data))
+        case .failed(_, let message):
+          let error = ModelServerChatError.hostFailed(message: message)
+          if !sawHeader {
+            await headerBox.fail(error)
           }
-        }
-        if !sawHeader {
-          await headerBox.fail(ModelServerChatError.missingResponseStarted)
-          continuation.finish(throwing: ModelServerChatError.missingResponseStarted)
+          continuation.finish(throwing: error)
           return
+        case .done:
+          if !sawHeader {
+            await headerBox.fail(ModelServerChatError.missingResponseStarted)
+            continuation.finish(throwing: ModelServerChatError.missingResponseStarted)
+            return
+          }
+          continuation.finish()
+          return
+        default:
+          continue
         }
-        continuation.finish()
-      } catch {
-        log.error("chat.stream_pump_failed err=\(error, privacy: .public)")
-        if !sawHeader {
-          await headerBox.fail(error)
-        }
-        continuation.finish(throwing: error)
       }
-    }
-    continuation.onTermination = { @Sendable _ in
-      task.cancel()
+      try Task.checkCancellation()
+      if !sawHeader {
+        await headerBox.fail(ModelServerChatError.missingResponseStarted)
+        continuation.finish(throwing: ModelServerChatError.missingResponseStarted)
+        return
+      }
+      continuation.finish()
+    } catch {
+      log.error("chat.stream_pump_failed err=\(error, privacy: .public)")
+      if !sawHeader {
+        await headerBox.fail(error)
+      }
+      continuation.finish(throwing: error)
     }
   }
-  let header = try await headerBox.wait()
+  continuation.onTermination = { @Sendable _ in task.cancel() }
+  let header = try await headerBox.wait(cancelling: task)
   return .streaming(
     statusCode: header.statusCode,
     contentType: header.contentType,

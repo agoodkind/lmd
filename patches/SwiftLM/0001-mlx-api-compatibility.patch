@@ -1,0 +1,80 @@
+diff --git a/Sources/MLXInferenceCore/InferenceEngine.swift b/Sources/MLXInferenceCore/InferenceEngine.swift
+index cf54b8ec0626e2baf2a40440689cc12432e044ad..8c6bd61b6ac2c318abc2be34ed2e0e019df1cf0a 100644
+--- a/Sources/MLXInferenceCore/InferenceEngine.swift
++++ b/Sources/MLXInferenceCore/InferenceEngine.swift
+@@ -1145,7 +1145,7 @@ extension InferenceEngine {
+                         for await generation in handle.stream {
+                             guard !Task.isCancelled, self.generationQueue.isValid(runID) else { break }
+
+-                            if case .chunk(let text, tokenId: _) = generation {
++                            if let text = generation.chunk {
+                                 // Record time-to-first-token on the very first chunk
+                                 if firstTokenDate == nil {
+                                     firstTokenDate = Date()
+diff --git a/Sources/SwiftLM/Calibrator.swift b/Sources/SwiftLM/Calibrator.swift
+index a146a559982b3ada6486f49043dc1aebd33d0fa3..41350d544419ce4685ebc7de5d4bcc08eea6c576 100644
+--- a/Sources/SwiftLM/Calibrator.swift
++++ b/Sources/SwiftLM/Calibrator.swift
+@@ -245,7 +245,7 @@ enum Calibrator {
+                     context: context.withInlineReasoning
+                 ) {
+                     switch result {
+-                    case .chunk(_, tokenId: _):
++                    case .chunk:
+                         if firstTokenTime == nil {
+                             firstTokenTime = Date()
+                         }
+diff --git a/tests/SwiftBuddyTests/AudioFusionTests.swift b/tests/SwiftBuddyTests/AudioFusionTests.swift
+index 71425c39c59eeb004e090d3fc588107a37f6bd78..2983a0e089cf3f409ca25ba57ea6c9a4d752888f 100644
+--- a/tests/SwiftBuddyTests/AudioFusionTests.swift
++++ b/tests/SwiftBuddyTests/AudioFusionTests.swift
+@@ -14,25 +14,25 @@ final class AudioFusionTests: XCTestCase {
+     func testAudio_Gemma4ConfigParsed() throws {
+         let jsonPayload = """
+         {
+-            "model_type": "gemma4",
++            "model_type": "gemma4_unified",
+             "text_config": {},
+             "vision_config": {},
+             "audio_config": {
+-                "model_type": "gemma4_audio",
++                "model_type": "gemma4_unified_audio",
+                 "hidden_size": 1024,
+-                "num_hidden_layers": 12,
+-                "num_attention_heads": 8
++                "audio_samples_per_token": 320,
++                "output_proj_dims": 1536
+             }
+         }
+         """.data(using: .utf8)!
+         
+         let decoder = JSONDecoder()
+-        let config = try decoder.decode(Gemma4Configuration.self, from: jsonPayload)
++        let config = try decoder.decode(Gemma4UnifiedConfiguration.self, from: jsonPayload)
+         
+-        XCTAssertNotNil(config.audioConfig)
+-        XCTAssertEqual(config.audioConfig?.hiddenSize, 1024)
+-        XCTAssertEqual(config.audioConfig?.numHiddenLayers, 12)
+-        XCTAssertEqual(config.audioConfig?.numAttentionHeads, 8)
++        let audio = try XCTUnwrap(config.audioConfiguration)
++        XCTAssertEqual(audio.hiddenSize, 1024)
++        XCTAssertEqual(audio.audioSamplesPerToken, 320)
++        XCTAssertEqual(audio.outputProjectionDimensions, 1536)
+     }
+
+     // Feature 14: Audio tokens interleaved with text tokens at correct positions
+diff --git a/tests/SwiftBuddyTests/VLMTests.swift b/tests/SwiftBuddyTests/VLMTests.swift
+index fd21c6de96bbcd811a9c60ae858b38af7436d5fb..9f0907b26d271f0a241705383eeb4a79b13249e9 100644
+--- a/tests/SwiftBuddyTests/VLMTests.swift
++++ b/tests/SwiftBuddyTests/VLMTests.swift
+@@ -47,7 +47,9 @@ final class VLMTests: XCTestCase {
+             .deletingLastPathComponent()
+             .deletingLastPathComponent()
+
+-        let debugExecutableURL = projectRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/SwiftLM")
++        let debugExecutableURL = Bundle(for: VLMTests.self).bundleURL
++            .deletingLastPathComponent()
++            .appendingPathComponent("SwiftLM")
+         let releaseExecutableURL = projectRoot.appendingPathComponent(".build/release/SwiftLM")
+         // Prefer a binary with mlx.metallib next to it; otherwise the first existing one.
+         let candidates = [debugExecutableURL, releaseExecutableURL].filter {

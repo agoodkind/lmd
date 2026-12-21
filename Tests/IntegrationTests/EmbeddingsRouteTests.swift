@@ -17,6 +17,47 @@ import SwiftLMRuntime
 import XCTest
 
 final class EmbeddingsRouteTests: XCTestCase {
+  func testModelLookupAgainstRunningBroker() async throws {
+    guard let base = ProcessInfo.processInfo.environment["LMD_TEST_BASE_URL"], !base.isEmpty else {
+      throw XCTSkip("Run make test-integration with the launchd test daemon.")
+    }
+    let prefix = "\(base)/v1/models"
+    let (missingStatus, missingBody) = await httpGet(url: "\(prefix)/missing/\(UUID())")
+    struct Failure: Decodable {
+      struct Detail: Decodable {
+        let code: String
+      }
+
+      let error: Detail
+    }
+    struct Entry: Decodable, Equatable {
+      let id: String
+      let object: String
+      let kind: String
+    }
+    struct Catalog: Decodable {
+      let data: [Entry]
+    }
+    let decoder = JSONDecoder()
+    expect(missingStatus) == 404
+    let missing = try decoder.decode(Failure.self, from: missingBody)
+    expect(missing.error.code) == "model_not_found"
+    let (status, body) = await httpGet(url: prefix)
+    expect(status) == 200
+    let catalog = try decoder.decode(Catalog.self, from: body)
+    guard let model = catalog.data.first else {
+      throw XCTSkip("The test daemon needs a model on disk for a successful lookup.")
+    }
+    let encoded = try XCTUnwrap(
+      model.id.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+    for path in [model.id, encoded] {
+      let (detailStatus, data) = await httpGet(url: "\(prefix)/\(path)")
+      expect(detailStatus) == 200
+      let entry = try decoder.decode(Entry.self, from: data)
+      expect(entry) == model
+    }
+  }
+
   func testEmbeddingsBatchAgainstRunningBroker() async throws {
     guard let base = ProcessInfo.processInfo.environment["LMD_TEST_BASE_URL"],
       !base.isEmpty
@@ -25,12 +66,11 @@ final class EmbeddingsRouteTests: XCTestCase {
         "set LMD_TEST_BASE_URL to drive the launchd test daemon; run via `make test-integration`")
     }
 
-    let catalogRoot = "\(NSHomeDirectory())/.lmstudio/models"
     guard FileManager.default.fileExists(atPath: catalogRoot) else {
       throw XCTSkip("no LM Studio models directory at \(catalogRoot)")
     }
 
-    guard let embModel = findEmbeddingModel(under: catalogRoot) else {
+    guard let embModel = try findEmbeddingModel(under: catalogRoot) else {
       throw XCTSkip(
         "no embedding model found under \(catalogRoot); add one (for example Snowflake snowflake-arctic-embed-l)"
       )
@@ -88,13 +128,23 @@ final class EmbeddingsRouteTests: XCTestCase {
 
   // MARK: - Helpers
 
-  private func findEmbeddingModel(under root: String) -> ModelDescriptor? {
+  private var catalogRoot: String {
+    let home = ProcessInfo.processInfo.environment["LMD_TEST_HUB_HOME"] ?? NSHomeDirectory()
+    return "\(home)/.lmstudio/models"
+  }
+
+  private func findEmbeddingModel(under root: String) throws -> ModelDescriptor? {
     let catalog = ModelCatalog(roots: [root])
-    let models = catalog.allModels().filter { $0.kind == .embedding }
+    let models = catalog.allModels().filter { $0.kind == .embedding && $0.capabilities.text }
+    if let selected = ProcessInfo.processInfo.environment["LMD_TEST_EMBED_MODEL"] {
+      return try XCTUnwrap(
+        models.first { $0.id == selected || $0.slug == selected },
+        "The isolated catalog is missing the text embedding model \(selected).")
+    }
     if let nvidiaModel = models.first(where: { $0.slug == "nvidia/NV-EmbedCode-7b-v1" }) {
       return nvidiaModel
     }
-    return models.first
+    return models.first { !$0.capabilities.vision }
   }
 
   private func expectedEmbeddingDimension(for model: ModelDescriptor) -> Int? {

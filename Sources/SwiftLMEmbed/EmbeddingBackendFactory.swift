@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import MLXVLM
 import SwiftLMBackend
 import SwiftLMCore
 
@@ -51,13 +52,15 @@ public enum EmbeddingBackendSelectionError: Equatable, Sendable, UnsupportedEmbe
 public enum EmbeddingBackendFactory {
   public static func makeBackend(
     descriptor: ModelDescriptor,
-    tuning: EmbeddingRuntimeTuning = .fallback
+    tuning: EmbeddingRuntimeTuning = .fallback,
+    admittedContextLength: Int? = nil
   ) throws -> EmbeddingBackendProtocol {
     let family = try EmbeddingBackendSelector.select(descriptor: descriptor)
     switch family {
     case .mlx:
       log.info("embedding.backend_selected model=\(descriptor.id, privacy: .public) backend=mlx")
-      return MLXEmbeddingBackend(descriptor: descriptor)
+      return MLXEmbeddingBackend(
+        descriptor: descriptor, admittedContextLength: admittedContextLength)
     case .nvidiaMistralBidirectional(let metadata):
       log.info(
         "embedding.backend_selected model=\(descriptor.id, privacy: .public) backend=nvidia_mistral_bidirectional"
@@ -105,6 +108,18 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   let modelType: String?
   let architectures: [String]
   let autoModel: String?
+  let lfm2: LFM2Declaration?
+  let supportsMedia: Bool
+  let isQwen2CodeEmbedding: Bool
+
+  struct LFM2Declaration: Decodable, Equatable, Sendable {
+    struct Head: Decodable, Equatable, Sendable {
+      let head: String?
+      let pooling: String?
+    }
+
+    let mlx: Head?
+  }
 
   var isNVIDIAMistralBidirectional: Bool {
     let normalizedType = modelType?.lowercased()
@@ -116,15 +131,31 @@ struct EmbeddingConfigFile: Equatable, Sendable {
   }
 
   var isMLXCompatibleEmbedding: Bool {
+    if modelType == "colqwen2_5" { return true }
+    if modelType == "qwen2" { return isQwen2CodeEmbedding }
+    if modelType == "qwen3_vl" { return supportsMedia }
+    if modelType == "siglip" || modelType == "siglip2" { return supportsMedia }
+    if modelType == "lfm2" || architectures.contains("Lfm2BidirectionalModel") {
+      return modelType == "lfm2" && architectures == ["Lfm2BidirectionalModel"]
+        && lfm2?.mlx?.head == "embedding" && lfm2?.mlx?.pooling == "cls"
+    }
+    if architectures.contains("ModernBertForSequenceClassification")
+      || architectures.contains("XLMRobertaForSequenceClassification")
+    {
+      return false
+    }
     guard let modelType else {
       return architectures.contains(where: Self.mlxCompatibleArchitecture)
     }
     let compatibleTypes: Set<String> = [
       "bert",
       "distilbert",
+      "embedding_gemma2",
+      "embedding_gemma2_text",
       "gemma3",
       "gemma3_text",
       "gemma3n",
+      "modernbert",
       "nomic_bert",
       "qwen3",
       "roberta",
@@ -148,10 +179,27 @@ struct EmbeddingConfigFile: Equatable, Sendable {
       throw EmbeddingBackendSelectionError.invalidConfig(modelID: modelID, path: path)
     }
     let autoMap = object["auto_map"] as? [String: Any]
+    let family = object["model_type"] as? String
+    let labels = object["architectures"] as? [String] ?? []
+    let qwen =
+      family == "qwen3_vl"
+      && ModelKind.qwen3VLEmbedding(directory: modelDir, architectures: labels)
+    let declaration =
+      try family == "lfm2" ? JSONDecoder().decode(LFM2Declaration.self, from: data) : nil
     return EmbeddingConfigFile(
-      modelType: object["model_type"] as? String,
-      architectures: object["architectures"] as? [String] ?? [],
-      autoModel: autoMap?["AutoModel"] as? String
+      modelType: family,
+      architectures: labels,
+      autoModel: autoMap?["AutoModel"] as? String,
+      lfm2: declaration,
+      supportsMedia: family == "embedding_gemma2" || qwen
+        || ((family == "siglip" || family == "siglip2")
+          && Siglip2ImageEmbedding.supportsCheckpoint(at: URL(fileURLWithPath: modelDir))),
+      isQwen2CodeEmbedding: family == "qwen2"
+        && ModelKind.qwen2CodeEmbedding(
+          architectures: labels,
+          dimensions: object["matryoshka_dims"] as? [Int] ?? [],
+          promptNames: object["prompt_names"] as? [String] ?? [],
+          taskNames: object["task_names"] as? [String] ?? [])
     )
   }
 
@@ -160,6 +208,8 @@ struct EmbeddingConfigFile: Equatable, Sendable {
       "Bert",
       "GTE",
       "JinaBert",
+      "ModernBertForMaskedLM",
+      "ModernBertModel",
       "MPNet",
       "NomicBert",
       "RobertaForMaskedLM",

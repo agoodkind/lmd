@@ -203,14 +203,14 @@ final class NVEmbeddingBackendTests: XCTestCase {
       let encoded: [[Int]] = [[1, 3, 4, 5, 6], [1, 5], [1, 7, 8]]
       let meta = metadata(dimension: 8)
 
-      let single = NVEmbeddingBackend.forwardEncoded(
+      let single = try NVEmbeddingBackend.forwardEncoded(
         encoded: encoded,
         model: model,
         metadata: meta,
         slotBudget: 1_000,
         maxRows: 256
       )
-      let packed = NVEmbeddingBackend.forwardEncoded(
+      let packed = try NVEmbeddingBackend.forwardEncoded(
         encoded: encoded,
         model: model,
         metadata: meta,
@@ -363,6 +363,35 @@ final class NVEmbeddingBackendTests: XCTestCase {
   }
 }
 
+// MARK: - NVEmbeddingBackendTests
+
+extension NVEmbeddingBackendTests {
+  func testModernBertEncodersSelectMLX() throws {
+    for architecture in ["ModernBertModel", "ModernBertForMaskedLM"] {
+      let path = try writeModel(
+        config: TestModelConfig(architectures: [architecture], modelType: "modernbert"))
+      addTeardownBlock { try FileManager.default.removeItem(atPath: path) }
+      let backend = try EmbeddingBackendFactory.makeBackend(descriptor: descriptor(path: path))
+      expect(backend is MLXEmbeddingBackend) == true
+    }
+  }
+
+  func testSequenceClassifiersCannotLoadAsEmbeddingModels() throws {
+    for (modelType, architecture) in [
+      ("modernbert", "ModernBertForSequenceClassification"),
+      ("xlm-roberta", "XLMRobertaForSequenceClassification"),
+    ] {
+      let path = try writeModel(
+        config: TestModelConfig(architectures: [architecture], modelType: modelType))
+      addTeardownBlock { try FileManager.default.removeItem(atPath: path) }
+      let model = descriptor(path: path)
+      let expected = EmbeddingBackendSelectionError.unsupportedEmbeddingBackend(
+        modelID: model.id, modelType: modelType, architectures: [architecture])
+      expect(try EmbeddingBackendSelector.select(descriptor: model)).to(throwError(expected))
+    }
+  }
+}
+
 private struct TestModelConfig: Encodable {
   let architectures: [String]
   let autoMap: TestAutoMap?
@@ -428,5 +457,35 @@ private struct TestTokenizerConfig: Encodable {
   enum CodingKeys: String, CodingKey {
     case padToken = "pad_token"
     case paddingSide = "padding_side"
+  }
+}
+
+// MARK: - Cancellation
+
+extension NVEmbeddingBackendTests {
+  func testCancelledPackedForwardThrowsBeforeEvaluatingSubBatches() async throws {
+    let meta = metadata(dimension: 8)
+    let operation = Task {
+      try Device.withDefaultDevice(.cpu) {
+        let configuration = NVMistralBiDirectionalConfiguration(
+          hiddenSize: 8,
+          hiddenLayers: 1,
+          intermediateSize: 16,
+          attentionHeads: 2,
+          keyValueHeads: 1,
+          vocabularySize: 32)
+        let model = NVMistralBiDirectionalModel(configuration)
+        let encoded = [[1, 3], [1, 5]]
+        withUnsafeCurrentTask { $0?.cancel() }
+        _ = try NVEmbeddingBackend.forwardEncoded(
+          encoded: encoded, model: model, metadata: meta, slotBudget: 2, maxRows: 1)
+      }
+    }
+    do {
+      try await operation.value
+      fail("A canceled embedding must fail before running the first sub-batch.")
+    } catch {
+      guard error is CancellationError else { throw error }
+    }
   }
 }

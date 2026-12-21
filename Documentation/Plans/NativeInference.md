@@ -2,6 +2,48 @@
 
 LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc1](https://github.com/jundot/omlx/releases/tag/v0.8.6rc1) and [Splash 1.8.0](https://github.com/incoai/splash/releases/tag/1.8.0). LMD exposes controls through its CLI, TUI, HTTP API and XPC. The scope excludes dashboards and websites.
 
+## Work tracker
+
+Use `agoodkind/lmd-restructure` for all native inference work. [Pull request #165](https://github.com/agoodkind/lmd/pull/165) tracks this branch. Voice and distributed inference remain outside the current work.
+
+| Phase | Status | Evidence and remaining work |
+| --- | --- | --- |
+| 0. Reconcile branches | Complete | The branch combines the eight original pull requests, the SwiftLM changes and the trained embedding checks. |
+| 1. Implement and test with small models | Debug passed | All seven in-scope [inference suites](InferenceQA.md) passed with isolated brokers. They cover lifecycle, architectures, draft decoding, embeddings, expert streaming, media and multi-token prediction. The latest changes still need Release verification. |
+| 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
+| 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
+| 4. Verify and prepare for review | In progress | Both Debug builds passed lint. At `b3e844a9`, LMD reported 1,141 tests, 20 skips and zero failures. After the patch reductions, LMD reported 1,143 tests, 20 skips and zero failures. All 61 selected SwiftLM tests passed. Trained-model and performance checks remain open. |
+
+### Dependency changes
+
+| Area | Current state |
+| --- | --- |
+| Model support | LMD registers Flint and Kimi K2. LMD also loads ColQwen2.5 and computes token vectors for text and images. Kimi K3 and MiniMax M3 still use model library internals. |
+| Adapter loading | LMD checks LoRA configuration, tensor layout and model compatibility before loading weights. The model library exposes its GGUF reader and projection shapes. |
+| Prompt selection and memory | LMD scores prompt tokens with the draft model and estimates temporary memory for GGUF embedding lookups. The model library still manages the target model’s recurrent state. |
+| Serving | LMD validates generation settings, prepares compressed prompts, and implements Core ML prefill, draft adapters, prompt lookup, tokenization and stream monitoring. |
+| Scoring | LMD computes rankings and decision scores. SwiftLM handles HTTP requests and concurrency. |
+| Prompt storage | LMD reads, validates, writes and evicts snapshots. SwiftLM chooses when to save or restore live model state. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
+| Server integration | Upstream SwiftLM cancels ordinary queued requests when a client disconnects. LMD handles priority preemption and monitors response streams. |
+| Source layout | [Inference features](../../Packages/Inference/) group related implementations. Each feature keeps its target directories. [SwiftLM integration](../../Packages/Inference/Integration/SwiftLM/) connects those implementations to the server. |
+
+### Patch counts and maintenance
+
+The comparison counts patch files and added production Swift lines separately. Each line count compares the final source tree with its upstream revision. It excludes tests, examples, benchmarks and package manifests.
+
+| Dependency | Patch files at `32f74cab` | Current files | Added lines at `32f74cab` | Current added lines |
+| --- | ---: | ---: | ---: | ---: |
+| SwiftLM | 201 | 9 | 11,070 | 2,859 |
+| mlx-swift-lm | 237 | 22 | 32,171 | 30,489 |
+| mlx-swift | 9 | 3 | 52 | 52 |
+| mlx-audio-swift | 13 | 3 | 922 | 922 |
+
+The 37 files include two build patches. The latest change reduced production additions in mlx-swift-lm from 31,724 to 30,489 and kept the patch count at 22. LMD gained 1,531 net production lines. The core and audio libraries produce the same source trees as before.
+
+SwiftLM still needs edits to connect the server to request state, cache restoration and draft generation. The model library still needs internal access for model loading, attention kernels and cache layouts. The newer upstream ModernBERT encoder does not honor explicit position IDs or support all the activation functions LMD accepts.
+
+The trained embedding checks require an explicit suite selection and a checkpoint manifest. The measurements below apply only to the revisions that produced them.
+
 ## Archive migration
 
 The integration uses [LMD 81f7358](https://github.com/agoodkind/lmd/commit/81f7358a84a38d0b43d8b9d645a8ada6e503d28f). The [archive manifest](../../patches/manifest.json) selects every dependency and records the checksums for the source archives and patches. A clean export of `df19e75` verified all 194 patches against the cached archives and reproduced the source and test trees in 11.27 seconds. Make skipped preparation in 0.02 seconds on the next run. The cleanup step could not remove a hidden Finder file in a temporary directory. Separate corruption tests rejected a modified SwiftLM archive and a modified DFlash patch.
@@ -46,9 +88,18 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 
 | Capability | Current evidence | Remaining work |
 | --- | --- | --- |
+| Parallel prediction | Qwen3.5 verified proposals for unequal prompts in one batch. A rejected proposal restored the affected row's recurrent checkpoint. Streamed Qwen3.5 MoE restored independent prediction caches after cancellation and stopped a short expert read before output. Qwen2 restored target and draft prefixes across a change from one slot to two with native, BF16 and INT8 attention. | Compare acceptance rates on trained heads. |
+| Active SSD attention | The Qwen2 broker compared two concurrent ordinary requests and two standard drafts with serial output. Each request used a separate store under one quota. A rejected proposal rolled back across a tile boundary. | Measure sustained disk throughput under load. |
+| Compressed batches | Dense Qwen2 and Qwen3 tests compared late admission with serial output. The INT8 and BF16 follow-up restored a 32-token page including four generated tokens. Qwen3.5 dense, MoE and Qwen3-Next paired INT8 attention with FP32 or BF16 recurrent state. Affine tests covered four and eight bits. A TurboQuant row restored 8,193 tokens from disk alongside a short native row. | Measure longer mixed workloads. |
+| Prediction with compressed attention | The native Qwen prediction head kept a separate cache at all seven TurboQuant widths. The isolated broker restored a 64-token prefix for dense and streamed MoE targets. Both matched eight reference tokens. BF16 and INT8 targets also matched cold generation after restart. | Measure task quality after lossy compression. |
+| Streamed drafts | Qwen4 DFlash2 tests compared concurrent rows with serial execution before and after cancellation. A failed expert read stopped both rows before output. The broker restored two tokens with BF16, INT8 and NVFP4 attention. All nine generated tokens matched each cold run. Qwen3.5 MoE GGUF and safetensors kept prediction weights resident while streaming target experts. | Measure physical reads on larger checkpoints. |
+| Qwen3 Omni video | The broker counted eight prompt tokens for two frames and twelve for four frames. Separate WAV audio added three tokens to the two-frame request. The processor requires separate requests for still images and video. | Compare trained audiovisual responses. |
 | Qwen4 | Upstream Qwen4Exp implements text inference. The separate Qwen4 MoE implementation supports draft feature capture, per-request verification and multimodal inputs. | Verify trained model compatibility and long contexts. |
 | Multi-token prediction | Dense and MoE Qwen3.5 GGUF checkpoints with one embedded prediction layer proposed tokens using the upstream iterator. The tests rejected incomplete heads and exercised attention and recurrent rollback. SwiftLM counted accepted drafts through the final emitted token when a client stop or a model stop ended a round early. A synthetic Qwen3.5 broker test matched ordinary output for eight tokens in buffered and streaming chat and text. MTP accepted three proposals per request. With 20 prompt tokens and a 128-token context, each longer request generated 108 tokens and accepted 53 proposals. | Verify sampled distributions with a trained prediction head. |
 | Speculative sampling | Across 4,000 seeded trials, each first-token frequency differed from its target probability by less than 0.03. After acceptance, each second-token frequency differed by less than 0.05. | Compare longer sampled replies with multiple draft families. |
+| Streamed candidate trees | Two Qwen4 requests each matched nine resident tokens. Each draft selected 26 candidates over seven verification cycles. The verifier evaluates one token per active request at a time and limits each pass to 32 rows. | Measure how expert cache misses affect the cost of longer branches. |
+| Compressed external drafts | Qwen2 targets used four-bit and eight-bit affine attention or 3.5-bit TurboQuant. After a rejection, each row trimmed the target and native draft independently. Concurrent broker replies matched serial output after restoring 64 prompt tokens from disk. | Compare acceptance rates with trained checkpoints. |
+| Compressed media | Qwen2.5-VL and Qwen3-VL tests joined image and video requests with different rotary positions. BF16, INT8 and both affine widths matched serial decoding. The Qwen3-VL broker also restored distinct image prefixes with 3.5-bit TurboQuant beyond 8,192 tokens. | Check trained visual accuracy after compression. |
 | SpecPrefill | SpecPrefill runs alone because a prompt's position offsets affect the shared model. A synthetic Qwen2 target skipped 6,848 of 8,748 prompt tokens. Buffered and streaming requests returned identical replies. A separate 8,360-token prompt retained the long system instruction. SwiftLM tests verified that queued chat and text requests canceled while scoring continued. | Measure longer prompts with a smaller compatible scorer. |
 | Qwen4 safetensors expert streaming | The streamed and resident models chose the same tokens during prefill and two decode steps with FP32 and packed 4-bit experts. The allocator test measured 64 KiB per 48 KiB projection. With SwiftLM patch `0020`, the broker returned identical eight-token chat and text replies in both modes. The expert cache peaked at its 49,152-byte reservation after 44 evictions. A streamed 12-token prompt generated 116 tokens at a 128-token context limit. | Measure physical disk reads on larger checkpoints. |
 | GGUF expert streaming | MLX Swift LM matched resident prefill and decode logits within tolerance and selected the same greedy tokens with merged, separate and mixed-precision expert projections. The split-shard test also stayed within the expert cache budget. A separate test rejected an in-place overwrite at the next cache miss. The isolated broker generated 12 tokens for each of four Qwen4 and Qwen3.5 MoE fixtures in both modes. Reply text, completion counts and reported log probabilities matched for every pair. | Measure sustained throughput and physical reads on trained checkpoints. |

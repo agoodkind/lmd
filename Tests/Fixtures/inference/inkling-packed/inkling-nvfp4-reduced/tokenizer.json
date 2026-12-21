@@ -1,0 +1,13 @@
+{
+  "version":"1.0", "truncation":null, "padding":null, "normalizer":null,
+  "pre_tokenizer":null, "post_processor":null, "decoder":{"type":"Fuse"},
+  "added_tokens":[
+    {"id":8,"content":"<|unused_200054|>","single_word":false,"lstrip":false,
+     "rstrip":false,"normalized":false,"special":true},
+    {"id":9,"content":"<|unused_200053|>","single_word":false,"lstrip":false,
+     "rstrip":false,"normalized":false,"special":true}
+  ],
+  "model":{"type":"BPE","unk_token":"<unk>","merges":[],
+    "vocab":{"<eos>":0,"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"<unk>":7,
+      "<|unused_200054|>":8,"<|unused_200053|>":9,"g":10,"h":11}}
+}

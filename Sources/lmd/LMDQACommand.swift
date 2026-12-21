@@ -17,9 +17,18 @@ private let log = AppLogger.logger(category: "DispatcherCLI")
 struct LMDQACommand: ParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "qa",
-    abstract: "Run the TUI QA harness.",
+    abstract: "Run terminal or inference verification.",
+    subcommands: [LMDTerminalQACommand.self, LMDInferenceQACommand.self],
+    defaultSubcommand: LMDTerminalQACommand.self,
     aliases: ["lmd-qa"]
   )
+}
+
+// MARK: - LMDTerminalQACommand
+
+struct LMDTerminalQACommand: ParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "tui", abstract: "Run the TUI QA harness.")
 
   @Argument(help: "Optional QA target. Valid values are `lmd-tui` or `all`.")
   var target: String = "all"

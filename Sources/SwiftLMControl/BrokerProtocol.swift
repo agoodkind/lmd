@@ -16,6 +16,7 @@
 
 import Foundation
 import SwiftLMCore
+import SwiftLMHostProtocol
 import SwiftLMRuntime
 
 /// Mach service name registered by the LaunchAgent and the only way
@@ -37,17 +38,23 @@ public let brokerXPCServiceName =
 /// overloading an existing one with optional fields. The handler-side
 /// switch is the contract.
 public enum BrokerRequest: Codable, Sendable {
-  case health
-  case loaded
-  case preload(request: ModelLoadRequest)
-  case unload(request: ModelUnloadRequest)
-  case pullStart(slug: String)
+  case cancelCluster(UUID)
+  case clusterInfer(id: UUID, model: String, prompts: [[Int32]])
+  case clusterLoad(id: UUID, request: ModelLoadRequest)
   case embed(model: String, inputs: [String])
   case events
+  case health
+  case loaded
   /// Request the merged broker metrics snapshot (counters, gauges,
   /// histograms, per-helper sources, and the recent-traces ring buffer)
   /// as the same JSON the `/swiftlmd/metrics` HTTP route serves.
   case metrics
+  case preload(request: ModelLoadRequest)
+  case promptCache(model: String, clear: Bool)
+  case pullSelected(slug: String, selection: HubSelection)
+  case pullStart(slug: String)
+  case searchHub(query: String, format: HubSelection.Format?, draftsOnly: Bool, limit: Int)
+  case unload(request: ModelUnloadRequest)
 }
 
 // MARK: - Response
@@ -58,17 +65,22 @@ public enum BrokerRequest: Codable, Sendable {
 /// reply stream emits one `pullEvent` per progress notification, then
 /// terminates with `pullCompleted` or `error`.
 public enum BrokerResponse: Codable, Sendable {
-  case ok
-  case loaded(LoadedSnapshot)
-  case preloaded(ModelLoadResponse)
-  case unloaded(ModelUnloadResponse)
-  case event(BrokerEvent)
-  case pullEvent(PullEvent)
-  case pullCompleted(slug: String, destination: String)
+  case clusterError(UUID, BrokerError)
+  case clusterJSON(UUID, Data)
+  case embeddingMatrices([[[Float]]])
   case embeddings([[Float]])
+  case error(BrokerError)
+  case event(BrokerEvent)
+  case hubMatches([HubSelection.Match])
+  case loaded(LoadedSnapshot)
   /// The merged metrics snapshot JSON bytes (same shape as `/swiftlmd/metrics`).
   case metricsJSON(Data)
-  case error(BrokerError)
+  case ok
+  case preloaded(ModelLoadResponse)
+  case promptCacheJSON(Data)
+  case pullCompleted(slug: String, destination: String)
+  case pullEvent(PullEvent)
+  case unloaded(ModelUnloadResponse)
 }
 
 // MARK: - Payload types
@@ -86,6 +98,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
   public let pinned: Bool
   public let estimateOnly: Bool
   public let echoLoadConfig: Bool
+  public let chat: ChatLoadOptions?
 
   public init(
     model: String,
@@ -99,7 +112,8 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     priority: Int? = nil,
     pinned: Bool = false,
     estimateOnly: Bool = false,
-    echoLoadConfig: Bool = false
+    echoLoadConfig: Bool = false,
+    chat: ChatLoadOptions? = nil
   ) {
     self.model = model
     self.identifier = identifier
@@ -113,6 +127,7 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     self.pinned = pinned
     self.estimateOnly = estimateOnly
     self.echoLoadConfig = echoLoadConfig
+    self.chat = chat
   }
 
   enum CodingKeys: String, CodingKey {
@@ -128,6 +143,173 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     case pinned
     case estimateOnly = "estimate_only"
     case echoLoadConfig = "echo_load_config"
+    case chat
+  }
+
+  public init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      model: fields.decode(String.self, forKey: .model),
+      identifier: fields.decodeIfPresent(String.self, forKey: .identifier),
+      contextLength: fields.decodeIfPresent(Int.self, forKey: .contextLength),
+      evalBatchSize: fields.decodeIfPresent(Int.self, forKey: .evalBatchSize),
+      flashAttention: fields.decodeIfPresent(Bool.self, forKey: .flashAttention),
+      offloadKVCacheToGPU: fields.decodeIfPresent(Bool.self, forKey: .offloadKVCacheToGPU),
+      gpu: fields.decodeIfPresent(String.self, forKey: .gpu),
+      ttlSeconds: fields.decodeIfPresent(Int.self, forKey: .ttlSeconds),
+      priority: fields.decodeIfPresent(Int.self, forKey: .priority),
+      pinned: fields.decodeIfPresent(Bool.self, forKey: .pinned) ?? false,
+      estimateOnly: fields.decodeIfPresent(Bool.self, forKey: .estimateOnly) ?? false,
+      echoLoadConfig: fields.decodeIfPresent(Bool.self, forKey: .echoLoadConfig) ?? false,
+      chat: fields.decodeIfPresent(ChatLoadOptions.self, forKey: .chat)
+    )
+  }
+
+  public func resolvedConfig(
+    for target: ModelDescriptor,
+    maxParallel: Int,
+    resolve: (String) -> ModelDescriptor?,
+    draftCandidates: (() -> [ModelDescriptor])? = nil,
+    sameTokenizer: (String, String) -> Bool
+  ) throws -> ModelLoadConfig {
+    var options = try visionOptions(for: target)
+    var draftBytes: Int64?
+    if let resolved = options {
+      try validate(resolved, for: target, maxParallel: maxParallel)
+      if resolved.cluster != nil { try resolved.validateCluster() }
+      guard resolved.defaultReasoningEffort == nil || resolved.reasoningEffort == nil else {
+        throw BrokerError(
+          kind: .invalidRequest,
+          message: "Choose either default_reasoning_effort or reasoning_effort.")
+      }
+      if let draft = try selectDraft(
+        for: target, options: resolved, resolve: resolve, candidates: draftCandidates)
+      {
+        if resolved.prefillBackend == .specPrefill, draft.path.lowercased().hasSuffix(".gguf") {
+          throw BrokerError(kind: .invalidRequest, message: "Select an MLX scoring model.")
+        }
+        if resolved.speculation == .mtp, draft.path.lowercased().hasSuffix(".gguf") {
+          throw BrokerError(kind: .invalidRequest, message: "Select an MLX MTP assistant.")
+        }
+        // DFlash and MTP reuse the target tokenizer.
+        guard
+          resolved.usesDFlash || resolved.speculation == .mtp
+            || sameTokenizer(target.path, draft.path)
+        else {
+          throw BrokerError(
+            kind: .invalidRequest, message: "target and draft need identical tokenizer.json files")
+        }
+        options?.draftModel = draft.path
+        draftBytes = draft.sizeBytes
+      }
+    }
+    return ModelLoadConfig(
+      identifier: identifier,
+      contextLength: contextLength,
+      evalBatchSize: evalBatchSize,
+      flashAttention: flashAttention,
+      offloadKVCacheToGPU: offloadKVCacheToGPU,
+      gpu: gpu,
+      ttlSeconds: ttlSeconds,
+      priority: priority,
+      pinned: pinned,
+      chat: options,
+      draftBytes: draftBytes
+    ).normalized(for: target.kind)
+  }
+
+  private func validateExpertStreaming(_ options: ChatLoadOptions, for target: ModelDescriptor)
+    throws
+  {
+    guard options.streamExperts else { return }
+    guard !target.capabilities.vision || options.languageOnly else {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Use language_only to stream experts from a vision model.")
+    }
+    if options.speculation == .dflash2 {
+      guard options.supportsQwen4ExpertDFlash2 else {
+        throw BrokerError(
+          kind: .invalidRequest, message: "Use Qwen4 text with MLX for streamed DFlash2.")
+      }
+      do {
+        try ChatMemoryEstimate.validateQwen4ExpertDFlash2Target(target)
+      } catch {
+        throw BrokerError(kind: .invalidRequest, message: error.localizedDescription)
+      }
+      return
+    }
+    if options.supportsEmbeddedTextMTP { return }
+    guard options.supportsExpertStreaming else {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message:
+          "Use Qwen3.5 MoE MTP or ordinary MLX text for expert streaming.")
+    }
+  }
+
+  private func validatePrefill(_ options: ChatLoadOptions, for target: ModelDescriptor) throws {
+    if options.preemption,
+      options.usesCoreMLPrefill || options.turboKV || options.speculation == .mtp
+    {
+      throw BrokerError(
+        kind: .invalidRequest,
+        message: "Use preemption without Core ML, TurboQuant or MTP.")
+    }
+    if options.speculation == .mtp, options.draftModel != nil,
+      target.path.lowercased().hasSuffix(".gguf")
+    {
+      throw BrokerError(kind: .invalidRequest, message: "GGUF MTP uses its embedded head.")
+    }
+    if options.prefillBackend == .specPrefill {
+      guard options.supportsSparsePrefill, !target.path.lowercased().hasSuffix(".gguf"),
+        !target.capabilities.vision || options.languageOnly
+      else { throw BrokerError(kind: .invalidRequest, message: "Check the SpecPrefill models.") }
+    }
+    if options.usesCoreMLPrefill {
+      guard options.speculation == nil, options.draftModel == nil, (options.parallel ?? 1) == 1,
+        contextLength == nil, !target.capabilities.vision,
+        !target.path.lowercased().hasSuffix(".gguf")
+      else {
+        throw BrokerError(
+          kind: .invalidRequest,
+          message: "Core ML prefill requires one MLX text slot without a draft or context cap.")
+      }
+    }
+  }
+
+  private func validate(
+    _ options: ChatLoadOptions, for target: ModelDescriptor, maxParallel: Int
+  ) throws {
+    guard target.kind == .chat else {
+      throw BrokerError(kind: .invalidRequest, message: "chat options require a chat model")
+    }
+    if let parallel = options.parallel, !(1...maxParallel).contains(parallel) {
+      throw BrokerError(kind: .invalidRequest, message: "parallel must be 1 through \(maxParallel)")
+    }
+    if let draftModel = options.draftModel,
+      draftModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      throw BrokerError(kind: .invalidRequest, message: "draft_model needs a local model ID")
+    }
+    if let promptCacheEntries = options.promptCacheEntries, promptCacheEntries < 1 {
+      throw BrokerError(kind: .invalidRequest, message: "prompt_cache_entries must be positive")
+    }
+    if let prefillSize = options.prefillSize, prefillSize < 1 {
+      throw BrokerError(kind: .invalidRequest, message: "prefill_size must be positive")
+    }
+    try validateExpertStreaming(options, for: target)
+    try validateCache(options, for: target)
+    try validatePrefill(options, for: target)
+    if options.speculation == .standard, options.draftModel == nil {
+      throw BrokerError(kind: .invalidRequest, message: "standard speculation needs draft_model")
+    }
+    let bytesPerMiB = 1_048_576
+    try validatePromptCacheQuota(options, for: target, maximumMiB: Int.max / bytesPerMiB)
+    if let memoryLimitMB = options.memoryLimitMB,
+      memoryLimitMB < 1 || memoryLimitMB > Int.max / bytesPerMiB
+    {
+      throw BrokerError(kind: .invalidRequest, message: "memory_limit_mb is out of range")
+    }
   }
 }
 
@@ -135,6 +317,15 @@ public struct ModelUnloadRequest: Codable, Sendable, Equatable {
   public let model: String?
   public let identifier: String?
   public let all: Bool
+
+  public init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      model: fields.decodeIfPresent(String.self, forKey: .model),
+      identifier: fields.decodeIfPresent(String.self, forKey: .identifier),
+      all: fields.decodeIfPresent(Bool.self, forKey: .all) ?? false
+    )
+  }
 
   public init(model: String? = nil, identifier: String? = nil, all: Bool = false) {
     self.model = model
@@ -150,7 +341,9 @@ public struct ModelLoadResponse: Codable, Sendable, Equatable {
   public let status: String
   public let canLoad: Bool?
   public let estimatedTotalMemoryGB: Double?
+  public let reservationBytes: Int64?
   public let estimatedGPUMemoryGB: Double?
+  public let memoryEstimate: ChatMemoryEstimate?
   public let loadConfig: ModelLoadConfig?
 
   public init(
@@ -160,7 +353,9 @@ public struct ModelLoadResponse: Codable, Sendable, Equatable {
     status: String,
     canLoad: Bool? = nil,
     estimatedTotalMemoryGB: Double? = nil,
+    reservationBytes: Int64? = nil,
     estimatedGPUMemoryGB: Double? = nil,
+    memoryEstimate: ChatMemoryEstimate? = nil,
     loadConfig: ModelLoadConfig? = nil
   ) {
     self.type = type
@@ -169,7 +364,9 @@ public struct ModelLoadResponse: Codable, Sendable, Equatable {
     self.status = status
     self.canLoad = canLoad
     self.estimatedTotalMemoryGB = estimatedTotalMemoryGB
+    self.reservationBytes = reservationBytes
     self.estimatedGPUMemoryGB = estimatedGPUMemoryGB
+    self.memoryEstimate = memoryEstimate
     self.loadConfig = loadConfig
   }
 
@@ -180,7 +377,9 @@ public struct ModelLoadResponse: Codable, Sendable, Equatable {
     case status
     case canLoad = "can_load"
     case estimatedTotalMemoryGB = "estimated_total_memory_gb"
+    case reservationBytes = "reservation_bytes"
     case estimatedGPUMemoryGB = "estimated_gpu_memory_gb"
+    case memoryEstimate = "memory_estimate"
     case loadConfig = "load_config"
   }
 }
@@ -232,7 +431,9 @@ public struct LoadedSnapshot: Codable, Sendable {
 
   public struct LoadedModel: Codable, Sendable {
     public let modelID: String
+    public let catalogID: String?
     public let sizeGB: Double
+    public let memory: BackendStats?
     public let lastUsed: Date
     public let inFlightRequests: Int
     public let kind: String
@@ -248,6 +449,8 @@ public struct LoadedSnapshot: Codable, Sendable {
       lastUsed: Date,
       inFlightRequests: Int,
       kind: String,
+      catalogID: String? = nil,
+      memory: BackendStats? = nil,
       identifier: String? = nil,
       contextLength: Int? = nil,
       ttlSeconds: Int? = nil,
@@ -255,7 +458,9 @@ public struct LoadedSnapshot: Codable, Sendable {
       capabilities: ModelCapabilities = .textOnly
     ) {
       self.modelID = modelID
+      self.catalogID = catalogID
       self.sizeGB = sizeGB
+      self.memory = memory
       self.lastUsed = lastUsed
       self.inFlightRequests = inFlightRequests
       self.kind = kind
@@ -268,7 +473,9 @@ public struct LoadedSnapshot: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
       case modelID = "model_id"
+      case catalogID = "catalog_id"
       case sizeGB = "size_gb"
+      case memory
       case lastUsed = "last_used"
       case inFlightRequests = "in_flight_requests"
       case kind

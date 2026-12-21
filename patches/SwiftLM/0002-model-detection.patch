@@ -1,0 +1,587 @@
+diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629ded434370 100644
+--- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
++++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
+@@ -6,11 +6,10 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+     public let processorClass: String?
+     public let supportsVision: Bool
+
+-    public init(modelType: String?, processorClass: String?, supportsVision: Bool) {
+-        self.modelType = modelType
+-        self.processorClass = processorClass
+-        self.supportsVision = supportsVision
+-    }
++    public let isDeepseekOCR: Bool
++    public let isGlm4V: Bool
++    public let inklingContextLimit: Int?
++    public let qwen3OmniContextLimit: Int?
+ }
+
+ public enum ModelArchitectureProbe {
+@@ -48,8 +47,7 @@ public enum ModelArchitectureProbe {
+         "glm_ocr",
+     ]
+
+-    /// Model types mlx-swift-lm implements only as language models, although their checkpoints carry a
+-    /// `vision_config`. Sending one to `VLMModelFactory` fails with an unsupported model type.
++    /// Only compatible checkpoints support vision for these model types.
+     public static let textOnlyModelTypes: Set<String> = ["qwen4_exp"]
+
+     private static let knownVisionProcessors: Set<String> = [
+@@ -80,14 +78,26 @@ public enum ModelArchitectureProbe {
+         let config = try readRequiredJSON(
+             at: modelDirectory.appendingPathComponent("config.json"),
+         )
++        let modelType = config["model_type"] as? String
++        let hasVisionConfig = config["vision_config"] is [String: Any]
++        let family = ModelFamilyProbe(
++            configuration: configuration, downloader: downloader, directory: modelDirectory,
++            modelType: modelType, languageOnly: config["language_model_only"] as? Bool == true,
++            hasVisionConfig: hasVisionConfig, hasVisionField: config["vision_config"] != nil)
++        func metadata() throws -> Data { try JSONSerialization.data(withJSONObject: config) }
++        if let info = try await family.inspect(metadata: metadata) { return info }
+         let preprocessor = try readJSON(
+             at: modelDirectory.appendingPathComponent("preprocessor_config.json"),
+         )
+
+-        let modelType = config["model_type"] as? String
+         let processorClass = preprocessor?["processor_class"] as? String
++        let architectures = config["architectures"] as? [String]
++        if let info = try await family.inspectProcessor(
++            processorClass, architectures: architectures, tokenID: { config[$0] as? Int },
++            metadata: metadata,
++            processor: { try preprocessor.map { try JSONSerialization.data(withJSONObject: $0) } }
++        ) { return info }
+         let normalizedModelType = modelType?.lowercased().replacingOccurrences(of: ".", with: "_")
+-        let hasVisionConfig = config["vision_config"] is [String: Any]
+         let hasImageProcessorType =
+             (preprocessor?["image_processor_type"] as? String).map { !$0.isEmpty } ?? false
+
+@@ -102,7 +112,8 @@ public enum ModelArchitectureProbe {
+         return ModelArchitectureInfo(
+             modelType: modelType,
+             processorClass: processorClass,
+-            supportsVision: supportsVision
++            supportsVision: supportsVision,
++            architectures: architectures
+         )
+     }
+
+@@ -120,7 +131,7 @@ public enum ModelArchitectureProbe {
+             return try await downloader.download(
+                 id: id,
+                 revision: revision,
+-                matching: ["config.json", "preprocessor_config.json"],
++                matching: ["config.json", "preprocessor_config.json", "processor_config.json", "hf_quant_config.json"],
+                 useLatest: false
+             ) { _ in }
+         }
+@@ -145,7 +156,7 @@ public enum ModelArchitectureProbe {
+         }
+
+         let data = try Data(contentsOf: url)
+-        let object = try JSONSerialization.jsonObject(with: data)
++        let object = try JSONSerialization.jsonObject(with: data, options: [.json5Allowed])
+         return object as? [String: Any]
+     }
+ }
+diff --git a/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..346fd4418ff64a58b9da929e05c3530a36c21d59
+--- /dev/null
++++ b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
+@@ -0,0 +1,282 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
++
++import Foundation
++import LMDServing
++import HTTPTypes
++import Hummingbird
++import MLX
++import MLXDecisions
++import MLXLMCommon
++import MLXNN
++import NIOCore
++import XCTest
++
++@testable import SwiftLM
++
++final class D1OmniLFM3RouteTests: XCTestCase {
++    private struct Reply: Decodable {
++        struct Answer: Decodable { let noul: Double }
++        let answers: [String: Answer]
++        let usage: [String: Int]
++    }
++
++    private struct Tokens: Tokenizer, TokenizerLoader {
++        let bosToken: String? = nil
++        let eosToken: String? = nil
++        let unknownToken: String? = nil
++        let markers = [
++            "<|im_start|>": 300, "<|im_end|>": 301, "<|vision_start|>": 302,
++            "<|audio|>": 303, "<|vision_end|>": 304, "<think>": 305, "</think>": 306,
++        ]
++
++        func load(from directory: URL) async throws -> any Tokenizer { self }
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++            if text.lowercased() == "yes" { return [10] }
++            if text.lowercased() == "no" { return [11] }
++            var marked = text
++            for (token, id) in markers {
++                marked = marked.replacingOccurrences(of: token, with: String(UnicodeScalar(id)!))
++            }
++            return marked.unicodeScalars.map { markers.values.contains(Int($0.value)) ? Int($0.value) : 2 }
++        }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
++        func convertTokenToId(_ token: String) -> Int? { markers[token] }
++        func convertIdToToken(_ id: Int) -> String? { markers.first { $0.value == id }?.key }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] { throw TokenizerError.missingChatTemplate }
++    }
++
++    private let configuration = """
++        {"model_type":"lfm3_omni","architectures":["D1Model"],"audio_token_id":303,
++         "auto_map":{"AutoModel":"modeling_d1_lfm3_omni.D1Model"},
++         "d1_attention":"set","d1_codes":2,"d1_set_size":2,"tie_word_embeddings":true,
++         "text_config":{"model_type":"lfm3","hidden_size":4,"vocab_size":320,
++           "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":4,
++           "layer_types":["full_attention"],"intermediate_size":8,"use_sandwich_norm":false,
++           "max_position_embeddings":256},
++         "audio_encoder_config":{"model_type":"lfm3_omni_encoder","conv_channels":2,
++           "hidden_size":4,"num_mel_bins":16,"sliding_window":2,
++           "text_config":{"model_type":"lfm2","hidden_size":4,"vocab_size":2,
++             "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
++             "norm_eps":0.00001,"intermediate_size":8,"block_auto_adjust_ff_dim":false,
++             "layer_types":["conv"]}}}
++        """
++
++    private let processor = """
++        {"processor_class":"Lfm3OmniProcessor","audio_token":"<|audio|>","audio_markers":true,
++         "vision_start_token":"<|vision_start|>","vision_end_token":"<|vision_end|>",
++         "feature_extractor":{"feature_extractor_type":"Lfm3OmniFeatureExtractor",
++           "feature_size":16,"sampling_rate":16000,"n_fft":400,"win_length":400,"hop_length":160,
++           "log_floor":-12.0,"normalization_offset":4.0,"normalization_divisor":4.0,"encoder_stride":8,
++           "padding_side":"right","padding_value":0.0,"return_attention_mask":true}}
++        """
++
++    private func writeCheckpoint(to directory: URL) throws {
++        for (filename, value) in [
++            ("config.json", configuration), ("processor_config.json", processor),
++            ("calibration.json", #"{"temperatures":{"noul":2},"default":1}"#),
++        ] {
++            try Data(value.utf8).write(to: directory.appendingPathComponent(filename))
++        }
++        var weights = [String: MLXArray]()
++        let text = "model.language_model."
++        var embeddings = [Float](repeating: 0, count: 320 * 4)
++        embeddings[10 * 4] = 1
++        embeddings[11 * 4] = -1
++        weights[text + "embed_tokens.weight"] = MLXArray(embeddings, [320, 4])
++        weights[text + "embedding_norm.weight"] = MLXArray.ones([4])
++        let attention = text + "layers.0."
++        weights[attention + "operator_norm.weight"] = MLXArray.ones([4])
++        weights[attention + "ffn_norm.weight"] = MLXArray.ones([4])
++        for name in ["q_proj", "k_proj"] {
++            weights[attention + "self_attn." + name + ".weight"] = MLXArray.zeros([4, 4])
++        }
++        for name in ["v_proj", "o_proj"] {
++            weights[attention + "self_attn." + name + ".weight"] = eye(4)
++        }
++        weights[attention + "self_attn.gate_proj.weight"] = MLXArray.zeros([1, 4])
++        for name in ["q_norm", "k_norm"] {
++            weights[attention + "self_attn." + name + ".weight"] = MLXArray.ones([4])
++        }
++
++        let encoder = "model.audio_encoder."
++        let convolution = encoder + "lfm.layers.0."
++        weights[encoder + "lfm.embedding_norm.weight"] = MLXArray.ones([4])
++        for name in ["operator_norm", "ffn_norm"] {
++            weights[convolution + name + ".weight"] = MLXArray.ones([4])
++        }
++        weights[convolution + "conv.conv.weight"] = MLXArray.zeros([4, 1, 3])
++        weights[convolution + "conv.in_proj.weight"] = MLXArray.zeros([12, 4])
++        weights[convolution + "conv.out_proj.weight"] = MLXArray.zeros([4, 4])
++        for layer in [attention, convolution] {
++            weights[layer + "feed_forward.w1.weight"] = MLXArray.zeros([8, 4])
++            weights[layer + "feed_forward.w2.weight"] = MLXArray.zeros([4, 8])
++            weights[layer + "feed_forward.w3.weight"] = MLXArray.zeros([8, 4])
++        }
++        for (name, shape) in [
++            ("conv_in", [2, 1, 3, 3]), ("conv_mid", [2, 1, 3, 3]), ("conv_end", [2, 1, 3, 3]),
++            ("lin_mid", [2, 2, 1, 1]), ("lin_end", [2, 2, 1, 1]), ("lin_out", [4, 4, 1]),
++        ] {
++            weights[encoder + "downsample." + name + ".weight"] = MLXArray.zeros(shape)
++            weights[encoder + "downsample." + name + ".bias"] = MLXArray.zeros([shape[0]])
++        }
++        let projector = "model.audio_projector."
++        for name in ["linear_1", "linear_2"] {
++            weights[projector + name + ".weight"] = MLXArray.zeros([4, 4])
++            weights[projector + name + ".bias"] = MLXArray.zeros([4])
++        }
++        weights[projector + "layer_norm.weight"] = MLXArray.ones([4])
++        weights[projector + "layer_norm.bias"] = MLXArray.zeros([4])
++        weights[projector + "linear_2.bias"] = MLXArray([Float(1), -1, 0, 0])
++        weights["model.depth_decoder.fixture"] = MLXArray.zeros([1])
++        try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++    }
++
++    private func wave() -> Data {
++        let rate: UInt32 = 24_000
++        let frames: UInt32 = 2_400
++        let bytes: UInt32 = frames * 2
++        var data = Data()
++        func put<T: FixedWidthInteger>(_ value: T) {
++            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
++        }
++        data.append(contentsOf: "RIFF".utf8)
++        put(bytes + 36)
++        data.append(contentsOf: "WAVEfmt ".utf8)
++        put(UInt32(16))
++        put(UInt16(1))
++        put(UInt16(1))
++        put(rate)
++        put(rate * 2)
++        put(UInt16(2))
++        put(UInt16(16))
++        data.append(contentsOf: "data".utf8)
++        put(bytes)
++        for index in 0 ..< frames { put(Int16(index % 32) * 512 - 8192) }
++        return data
++    }
++
++    private func writeTokenizer(to directory: URL) throws {
++        struct TokenizerFile: Encodable {
++            struct Added: Encodable {
++                let id: Int
++                let content: String
++                let special = true
++                let singleWord = false
++                let lstrip = false
++                let rstrip = false
++                let normalized = false
++            }
++            struct BPE: Encodable {
++                let type = "BPE"
++                let vocab: [String: Int]
++                let merges = ["y e", "ye s", "n o"]
++                let unkToken = "<unk>"
++            }
++            let model: BPE
++            let addedTokens: [Added]
++        }
++        var vocab = ["<unk>": 2, "yes": 10, "no": 11, "ye": 12]
++        for value in 32 ... 126 {
++            guard let character = UnicodeScalar(value) else { throw CocoaError(.fileWriteUnknown) }
++            vocab[String(character)] = 50 + value
++        }
++        vocab["\n"] = 60
++        let markers = Tokens().markers.sorted { $0.value < $1.value }
++        let file = TokenizerFile(
++            model: .init(vocab: vocab),
++            addedTokens: markers.map { .init(id: $0.value, content: $0.key) })
++        let encoder = JSONEncoder()
++        encoder.keyEncodingStrategy = .convertToSnakeCase
++        encoder.outputFormatting = .sortedKeys
++        try encoder.encode(file).write(to: directory.appendingPathComponent("tokenizer.json"))
++        let config = #"{"tokenizer_class":"Qwen2Tokenizer","unk_token":"<unk>"}"#
++        try Data(config.utf8).write(to: directory.appendingPathComponent("tokenizer_config.json"))
++    }
++
++    func testExportLocalLFM3OmniBrokerFixture() async throws {
++        let variable = "LMD_D1_LFM3_OMNI_FIXTURE_DIR"
++        guard let path = ProcessInfo.processInfo.environment[variable] else {
++            throw XCTSkip("Set \(variable) to export the reduced D1 Omni broker fixture.")
++        }
++        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard path.hasPrefix("/"), !FileManager.default.fileExists(atPath: root.path) else {
++            throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: path])
++        }
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
++        try await Device.withDefaultDevice(.cpu) {
++            let modelID = "lmd-fixtures/d1-lfm3-omni"
++            let model = root.appendingPathComponent("models").appendingPathComponent(modelID)
++            try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
++            try writeCheckpoint(to: model)
++            try writeTokenizer(to: model)
++            let loader = TransformersTokenizerLoader(modelId: modelID)
++            let tokenizer = try await loader.load(from: model)
++            let container = try await DecisionModelFactory.shared.loadContainer(from: model, using: loader)
++            let scorer = ScoringBackend.d1(container, context: 256)
++            var options = ScoringOptions(modelID: modelID, limit: 256, prefillSize: 32)
++            options.imagesAllowed = true
++            let wave = wave()
++            let inline = "data:audio/wav;base64,\(wave.base64EncodedString())"
++            let body = #"{"model":"\#(modelID)","state":"ticket","questions":{"sound":{"type":"noul","instructions":"Sound?"}},"audio":"\#(inline)""#
++            let request = Data((body + "}").utf8)
++            let image = try D3MediaFixture.png(false)
++            let mixed = Data((body + #","images":["\#(image)"]}"#).utf8)
++            let decisions = """
++                {"model":"\(modelID)","questions":[{"name":"sound","type":"predicate","instructions":"Sound?"}],
++                 "input":[{"role":"user","content":[{"type":"input_text","text":"ticket"},
++                   {"type":"input_audio","input_audio":{"data":"\(wave.base64EncodedString())","format":"wav"}}
++                """
++            let decisionsAudio = Data((decisions + "]}]}").utf8)
++            let imagePart = #",{"type":"input_image","image_url":"\#(image)"}"#
++            let decisionsMixed = Data((decisions + imagePart + "]}]}").utf8)
++            for fixture in [decisionsAudio, decisionsMixed] {
++                _ = try JSONDecoder().decode(JSONValue.self, from: fixture)
++            }
++            let span = "<|vision_start|><|audio|><|audio|><|vision_end|>"
++            let prompt = "<|im_start|>user\n" + span + "ticket\n\n\nQUESTION:\n"
++                + "Sound?\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
++            let tokens = tokenizer.encode(text: prompt, addSpecialTokens: false)
++            XCTAssertEqual(tokens.filter { $0 == 10 }.count, tokens.filter { $0 == 11 }.count)
++            let count = tokens.count
++            let expected = probability(inputs: count)
++            let result = try await scorer.score(request, operation: .systemOne, options: options)
++            let reply = try JSONDecoder().decode(Reply.self, from: result)
++            XCTAssertEqual(try XCTUnwrap(reply.answers["sound"]?.noul), expected, accuracy: 1e-5)
++            XCTAssertEqual(reply.usage, ["input_tokens": count, "output_tokens": 0])
++
++            struct Expected: Encodable {
++                let probability: Double
++                let decisionsProbability: Double
++                let inputTokens: Int
++                let outputTokens = 0
++                let mixedStatus = 422
++                let mixedLocation = ["body", "audio"]
++                let mixedMessage = "Send images or audio in a single D1 request."
++                let decisionsMixedStatus = 400
++                let decisionsMixedMessage = "Use either images or audio in a decision request."
++            }
++            let encoder = JSONEncoder()
++            encoder.keyEncodingStrategy = .convertToSnakeCase
++            let rounded = (expected * 10_000).rounded(.toNearestOrEven) / 10_000
++            let reference = try encoder.encode(Expected(
++                probability: expected, decisionsProbability: rounded, inputTokens: count))
++            for (name, data) in [
++                ("systemone.json", request), ("systemone-mixed.json", mixed),
++                ("decisions.json", decisionsAudio), ("decisions-mixed.json", decisionsMixed),
++                ("expected.json", reference), ("input-24khz.wav", wave),
++            ] {
++                try data.write(to: root.appendingPathComponent(name), options: .withoutOverwriting)
++            }
++        }
++    }
++
++    private func probability(inputs count: Int) -> Double {
++        // Two audio values contribute to uniform attention. The gate scales their mean by 0.5.
++        let component = 1 / (Double(count) * sqrt(0.5 + 1e-5))
++        let hidden = component / sqrt(component * component / 2 + 1e-5)
++        return 1 / (1 + exp(-hidden))
++    }
++}
+diff --git a/tests/SwiftLMTests/FlashNextRoutingTests.swift b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..16a88f3e566df5f186d2f2707af8cdb733d382bb
+--- /dev/null
++++ b/tests/SwiftLMTests/FlashNextRoutingTests.swift
+@@ -0,0 +1,206 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
++
++import ArgumentParser
++@testable import DFlash
++import Darwin
++import Foundation
++import LMDServing
++import MLX
++import MLXLLM
++import MLXInferenceCore
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class FlashNextRoutingTests: XCTestCase {
++    private let config = """
++        {
++          "architectures":["Qwen4ExpForConditionalGeneration"], "model_type":"qwen4_exp",
++          "language_model_only":false, "image_token_id":60, "video_token_id":61,
++          "vision_start_token_id":62, "vision_end_token_id":63,
++          "text_config":{
++            "model_type":"qwen4_exp_text", "hidden_size":16, "num_hidden_layers":2,
++            "layer_types":["linear_attention","full_attention"], "vocab_size":64,
++            "eos_token_id":0, "rms_norm_eps":1e-6, "tie_word_embeddings":false,
++            "rope_parameters":{"rope_theta":10000000, "partial_rotary_factor":0.75,
++                "mrope_interleaved":true, "mrope_section":[1,1,1]},
++            "head_dim":8, "num_attention_heads":2, "num_key_value_heads":1,
++            "indexer_n_heads":2, "indexer_kv_heads":1, "indexer_head_dim":8,
++            "indexer_budget":2, "indexer_compress_ratio":2,
++            "linear_num_key_heads":1, "linear_num_value_heads":2,
++            "linear_key_head_dim":8, "linear_value_head_dim":8, "linear_conv_kernel_dim":3,
++            "output_gate_type":"sigmoid", "hc_count":2, "hc_lowrank":4,
++            "num_experts":4, "num_experts_per_tok":2, "moe_intermediate_size":8,
++            "shared_expert_intermediate_size":8, "ple_layer_ids":[1],
++            "ple_embed_dim":8, "ple_conv_kernel_size":2, "ngram_size":3,
++            "ngram_vocab_size_base":11, "heads_per_ngram":1
++          },
++          "vision_config":{
++            "model_type":"qwen4_exp", "depth":1, "hidden_size":16, "hidden_act":"gelu_pytorch_tanh",
++            "intermediate_size":32, "out_hidden_size":16, "num_heads":2, "in_channels":3,
++            "patch_size":2, "spatial_merge_size":2, "temporal_patch_size":2,
++            "num_position_embeddings":16, "deepstack_visual_indexes":[]
++          }
++        }
++        """
++    private let processor = """
++        {"processor_class":"Qwen3VLProcessor","image_processor_type":"Qwen2VLImageProcessorFast",
++         "patch_size":2,"merge_size":2,"temporal_patch_size":2,
++         "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}
++        """
++    func testExportExplicitFlashNextDFlash2BrokerFixture() async throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR"]
++            ?? environment["TEST_RUNNER_LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR"]
++        else { throw XCTSkip("Set LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR to export the reduced pair.") }
++        guard path.hasPrefix("/") else {
++            throw ValidationError("Set LMD_FLASH_NEXT_DFLASH2_FIXTURE_DIR to a new absolute path.")
++        }
++        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
++        guard mkdir(root.path, 0o700) == 0 else {
++            throw NSError(
++                domain: NSPOSIXErrorDomain, code: Int(errno),
++                userInfo: [NSFilePathErrorKey: root.path])
++        }
++        try await Device.withDefaultDevice(.cpu) {
++            try await exportFlashNextPair(to: root)
++        }
++    }
++
++    private func exportFlashNextPair(to root: URL) async throws {
++        let targetURL = root.appending(component: "flash-next-target")
++        let draftURL = root.appending(component: "flash-next-dflash2")
++        for directory in [targetURL, draftURL] {
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        }
++        let decoder = JSONDecoder()
++        var native = try decoder.decode([String: JSONValue].self, from: Data(config.utf8))
++        guard case .object(var text) = native["text_config"] else {
++            throw ValidationError("The reduced Flash-Next fixture needs a text configuration.")
++        }
++        text["hc_count"] = .int(4)
++        text["max_position_embeddings"] = .int(128)
++        text["dtype"] = .string("float32")
++        native["text_config"] = .object(text)
++        native["eos_token_id"] = .int(0)
++        native["language_model_only"] = .bool(true)
++        native["vision_config"] = nil
++        let targetData = try JSONEncoder().encode(native)
++        let targetConfig = try decoder.decode(Qwen4ExpConfiguration.self, from: targetData)
++        try targetData.write(to: targetURL.appending(component: "config.json"), options: .withoutOverwriting)
++        let draftData = Data("""
++            {"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_target_layers":2,
++             "num_hidden_layers":1,"layer_types":["sliding_attention"],"vocab_size":64,
++             "hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,
++             "head_dim":8,"max_position_embeddings":128,"dtype":"float32","rms_norm_eps":1e-6,
++             "is_causal":false,"sliding_window":4,"use_sliding_window":true,
++             "rope_parameters":{"rope_type":"default","rope_theta":10000},
++             "dflash_config":{"block_size":4,"mask_token_id":31,"target_layer_ids":[1,0],
++              "conv_kernel_size":2,"conv_group_size":4,"selector_rank":8,"selector_top_k":4}}
++            """.utf8)
++        let draftConfig = try decoder.decode(DFlashDraftConfiguration.self, from: draftData)
++        let (target, draft) = withRandomState(MLXRandom.RandomState(seed: 93)) {
++            (Qwen4ExpModel(targetConfig), DFlashDraftModel(draftConfig))
++        }
++        try draftData.write(to: draftURL.appending(component: "config.json"), options: .withoutOverwriting)
++        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: target.parameters().flattened()),
++                     url: targetURL.appending(component: "model.safetensors"))
++        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: draft.parameters().flattened()),
++                     url: draftURL.appending(component: "model.safetensors"))
++        try writeFlashNextTokenizer(in: targetURL)
++        let count = try await verifyExplicitFlashNextPair(target: targetURL, draft: draftURL)
++        try writeFlashNextRequests(in: root, count: count)
++    }
++
++    private func verifyExplicitFlashNextPair(target: URL, draft: URL) async throws -> Int {
++        let context = try await LLMModelFactory.shared.load(from: target, using: TransformersTokenizerLoader())
++        let model = try XCTUnwrap(context.model as? Qwen4ExpModel)
++        let adapter = Qwen4ExpDFlashTarget(model)
++        let args = ["--model", target.path, "--no-vision", "--dflash", "--ctx-size", "32"]
++        let automatic = try MLXServer.parse(args)
++        XCTAssertThrowsError(try automatic.loadDFlashDraft(target: adapter, tokenizer: context.tokenizer))
++        let explicit = try MLXServer.parse(args + ["--draft-model", draft.path])
++        let proposal = try explicit.loadDFlashDraft(target: adapter, tokenizer: context.tokenizer).model
++        let input = try await context.processor.prepare(input: UserInput(chat: [.user("abcde")]))
++        let prompt = input.text.tokens.asArray(Int.self)
++        guard prompt == [3, 6, 9, 12, 17] else {
++            throw ValidationError("The Flash-Next fixture did not render the expected five prompt tokens.")
++        }
++        let cache = try model.newCache(parameters: nil)
++        let suppress = [0, 1]
++        let suppressed = MLXArray(0..<64) .< 2
++        var ids = MLXArray(prompt, [1, prompt.count])
++        let expected = (0..<12).map { _ in
++            let scores = model(ids, cache: cache)[0, -1]
++            let id = argMax(MLX.where(suppressed, -Float.infinity, scores), axis: -1).item(Int.self)
++            ids = MLXArray([id], [1, 1])
++            return id
++        }
++        let events = try DFlashRuntime.generateSync(
++            targetModel: adapter, draftModel: proposal, promptTokens: prompt,
++            maxNewTokens: expected.count, suppressTokenIDs: suppress)
++        guard case .summary(let summary)? = events.last, summary.generatedTokenIDs == expected,
++            summary.proposedTokens > 0 else {
++            throw ValidationError("The reduced Flash-Next draft did not match serial greedy generation.")
++        }
++        return expected.count
++    }
++
++    private func writeFlashNextTokenizer(in directory: URL) throws {
++        let marker = Qwen35MoEDraft.explicitMaskToken
++        let controls = ["</s>": 0, "<unk>": 1, "<s>": 2, marker: 31]
++        let text = ["a": 3, "b": 6, "c": 9, "d": 12, "e": 17]
++        var vocab = Dictionary(uniqueKeysWithValues: (0..<64).map { ("<token_\($0)>", JSONValue.int($0)) })
++        for (token, id) in Array(controls) + Array(text) {
++            vocab["<token_\(id)>"] = nil
++            vocab[token] = .int(id)
++        }
++        let added: [JSONValue] = controls.sorted { $0.value < $1.value }.map { token, id in
++            .object([
++                "id": .int(id), "content": .string(token), "single_word": .bool(false),
++                "lstrip": .bool(false), "rstrip": .bool(false), "normalized": .bool(false), "special": .bool(true),
++            ])
++        }
++        try writeFixtureJSON(.object([
++            "version": .string("1.0"), "truncation": .null, "padding": .null,
++            "added_tokens": .array(added), "normalizer": .null, "pre_tokenizer": .null,
++            "post_processor": .null, "decoder": .object(["type": .string("Fuse")]),
++            "model": .object([
++                "type": .string("BPE"), "unk_token": .string("<unk>"), "vocab": .object(vocab),
++                "merges": .array([]), "fuse_unk": .bool(false), "byte_fallback": .bool(false),
++            ]),
++        ]), name: "tokenizer.json", in: directory)
++        try writeFixtureJSON(.object([
++            "tokenizer_class": .string("PreTrainedTokenizerFast"), "bos_token": .string("<s>"),
++            "eos_token": .string("</s>"), "unk_token": .string("<unk>"),
++            "chat_template": .string("{%- for message in messages -%}{{ message.content }}{%- endfor -%}"),
++        ]), name: "tokenizer_config.json", in: directory)
++    }
++
++    private func writeFlashNextRequests(in directory: URL, count: Int) throws {
++        let model = "fixture/flash-next-target"
++        var chat: [String: JSONValue] = [
++            "speculation": .string("dflash2"), "parallel": .int(1), "language_only": .bool(true),
++        ]
++        var load: [String: JSONValue] = [
++            "model": .string(model), "context_length": .int(32), "echo_load_config": .bool(true),
++            "chat": .object(chat),
++        ]
++        try writeFixtureJSON(.object(load), name: "automatic-load-request.json", in: directory)
++        chat["draft_model"] = .string("fixture/flash-next-dflash2")
++        load["chat"] = .object(chat)
++        try writeFixtureJSON(.object(load), name: "explicit-load-request.json", in: directory)
++        try writeFixtureJSON(.object([
++            "model": .string(model), "temperature": .int(0), "max_tokens": .int(count),
++            "ignore_eos": .bool(true),
++            "messages": .array([.object(["role": .string("user"), "content": .string("abcde")])]),
++        ]), name: "chat-request.json", in: directory)
++    }
++
++    private func writeFixtureJSON(_ fields: JSONValue, name: String, in directory: URL) throws {
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        try encoder.encode(fields).write(to: directory.appending(component: name), options: .withoutOverwriting)
++    }
++}

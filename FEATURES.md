@@ -4,6 +4,8 @@ This inventory covers the entire repository and the intended capabilities of the
 
 **WIP** marks every feature that has not merged into [main](https://github.com/agoodkind/lmd/tree/main), including locally implemented features and planned work.
 
+The [native inference work tracker](Documentation/Plans/NativeInference.md#work-tracker) lists the five phases, local test results and remaining work.
+
 ## 1. Server architecture
 
 | Feature | Status |
@@ -108,6 +110,9 @@ This inventory covers the entire repository and the intended capabilities of the
 | DFlash2 speculative decoding | **WIP** |
 | Per-request context limits during DFlash verification | **WIP** |
 | Multi-token prediction (MTP) | **WIP** |
+| Serial and parallel Qwen text MTP with TurboQuant and a native prediction cache | **WIP** |
+| Parallel Qwen3.5 text MTP with native, BF16 or INT8 target attention | **WIP** |
+| Qwen3.5 MoE MTP with streamed target experts, a resident prediction head and per-request disk snapshots | **WIP** |
 | Qwen prediction heads in safetensors checkpoints | **WIP** |
 | Gemma 4 and Gemma 4 Unified prediction assistants | **WIP** |
 | Target and assistant memory reservations for MTP | **WIP** |
@@ -117,12 +122,18 @@ This inventory covers the entire repository and the intended capabilities of the
 | Batched draft generation and target verification | **WIP** |
 | Partial acceptance and cache rollback | **WIP** |
 | Continuous batching | **WIP** |
+| Qwen2, Qwen3, Qwen3.5 and Qwen3-Next batches with BF16 or INT8 attention | **WIP** |
+| Dense Qwen2, Qwen3 and Llama batches with affine or TurboQuant attention | **WIP** |
+| Qwen2.5-VL and Qwen3-VL batches with compressed attention and separate media positions | **WIP** |
+| Qwen2 targets with affine or TurboQuant attention and native external draft caches | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |
 | Multi-token prediction for Qwen3.5 vision models in safetensors and GGUF formats | **WIP** |
 | Configurable prompt processing chunks | **WIP** |
 | Core ML prompt encoder export | **WIP** |
 | Core ML prompt processing with MLX generation | **WIP** |
+| Core ML prefill for dense Qwen3.5 text models with full attention | **WIP** |
+| Opt-in split Core ML prefill for a 256-token prefix with floating-point Qwen2 checkpoints | **WIP** |
 | Neural Engine inference | **WIP** |
 | Additional M5 attention and quantization optimizations | **WIP** |
 
@@ -158,6 +169,8 @@ This inventory covers the entire repository and the intended capabilities of the
 | TurboQuant at 2, 2.5, 3, 3.5, 4, 6 and 8 bits with `--turbo-kv-bits` | **WIP** |
 | FP32 and BF16 active recurrent state | **WIP** |
 | Exact and INT8 recurrent disk snapshots for Qwen3.5 and Qwen4 MoE | **WIP** |
+| Disk prompt-prefix snapshots for serial and parallel Qwen2 pairs with native, BF16 or INT8 attention | **WIP** |
+| Disk prompt-prefix snapshots for serial and parallel Qwen3.5 full-attention text with an embedded MTP head | **WIP** |
 | Compressed snapshot persistence and restoration | **WIP** |
 
 ## 6. Model formats and quantization
@@ -189,14 +202,18 @@ This inventory covers the entire repository and the intended capabilities of the
 | Local MLX text model conversion to affine, MXFP4, MXFP8 or NVFP4 weights | **WIP** |
 | Quantized checkpoint quality comparisons | **WIP** |
 | SSD expert streaming for stacked Qwen4 MoE safetensors | **WIP** |
+| Qwen4 MoE DFlash2 with concurrent expert streaming, compressed attention and disk snapshots | **WIP** |
+| Candidate trees with streamed Qwen4 MoE experts and a DFlash2 selector | **WIP** |
 | Bounded expert cache for Qwen4 and Qwen3.5 MoE GGUF files and split checkpoints | **WIP** |
+| SSD expert streaming for stacked Qwen3.5 MoE safetensors and indexed shards | **WIP** |
 | Expert read counts, cache hits and evictions | **WIP** |
 | On-demand embedding row loading and caching | **WIP** |
 | Bounded GGUF input embedding caches and temporary decoding memory estimates | **WIP** |
 | LoRA inference and adapter-specific cache isolation | **WIP** |
 | Local MLX and PEFT LoRA adapters with content-based revisions | **WIP** |
+| Local F32 and F16 GGUF LoRA files for dense Qwen2 | **WIP** |
 
-The merged MLX dependency already includes low-level SSD expert reads, prefetching and TurboKV primitives. The WIP entries cover their complete integration into LMD inference.
+The merged MLX dependency does not include low-level SSD expert reads, SSD expert prefetching or TurboKV primitives.
 
 ## 7. Model architectures
 
@@ -242,11 +259,15 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen4 MoE, recurrent state and sparse attention | **WIP** |
 | Ornith 122B | **WIP** |
 | Flint text generation with global and sliding attention | **WIP** |
+| First-generation Inkling text, image and audio chat with dense floating-point checkpoints | **WIP** |
+| First-generation Inkling ModelOpt NVFP4 expert checkpoints | **WIP** |
 | Inkling 2 mixed-precision and fused checkpoint loading | **WIP** |
 | Image capability detection for Inkling 2 and Inkling 2 Loop | **WIP** |
 | Vision capability detection for Qwen3.5, Ornith and Prism checkpoints | **WIP** |
 | Ternary Bonsai 2 and 2.5 | **WIP** |
-| DeepSeek V4 and V4.1 | **WIP** |
+| DeepSeek V4 text and DeepSeek V4.1 text and image input | **WIP** |
+| Kimi K2 text input and tokenizer conversion | **WIP** |
+| Kimi K3 and K3.1 text input | **WIP** |
 | GLM-5 Next | **WIP** |
 | MiniMax M3 | **WIP** |
 | Additional Kimi and MiMo V2 variants | **WIP** |
@@ -288,6 +309,8 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Qwen3 Embedding | Merged |
 | EmbeddingGemma and Gemma 3 variants | Merged |
 | LFM2 embeddings | Merged |
+| ColQwen2.5 text and image embeddings | **WIP** |
+| SigLIP image embeddings and SigLIP2 text and image embeddings | **WIP** |
 | NVIDIA Mistral bidirectional embeddings | Merged |
 | NV-EmbedCode | Merged |
 | ModernBERT | **WIP** |
@@ -317,6 +340,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Embedding token usage reporting | Merged |
 | Padding-aware attention and pooling | **WIP** |
 | Document reranking | **WIP** |
+| ColQwen2.5 text and image reranking with MaxSim | **WIP** |
 | Top-N ranking results | **WIP** |
 | Relevance probability scoring | **WIP** |
 | Predicate decisions | **WIP** |
@@ -330,6 +354,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Feature | Status |
 |---|---|
 | Multimodal chat with image inputs | Merged |
+| Qwen3 Omni Thinker text, still images, sampled video and WAV input | **WIP** |
 | Base64 image inputs | Merged |
 | Image URL inputs | Merged |
 | Local video file inference | Merged |
@@ -352,7 +377,7 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | WAV audio generation | **WIP** |
 | Audio transcription | **WIP** |
 | Incremental transcript events for uploaded audio | **WIP** |
-| Realtime transcription | **WIP** |
+| Realtime transcription with Apple Speech and local Whisper | **WIP** |
 | Speaker identification and diarization | **WIP** |
 | Overlapping speech recognition | **WIP** |
 | Native compatible speech model execution | **WIP** |
@@ -555,6 +580,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | `lmd bench run --measure-device` | Sample host activity during benchmark trials | **WIP** |
 | `lmd bench embed` | Benchmark embeddings | Merged |
 | `lmd qa` | Exercise the terminal interface | Merged |
+| `lmd qa inference` | Verify reduced model checkpoints with an isolated broker | **WIP** |
 | `lmd search` | Search Hugging Face | **WIP** |
 | `lmd profile save` | Create or replace a profile | **WIP** |
 | `lmd profile list` | List profiles | **WIP** |
@@ -727,6 +753,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | LaunchAgent installation, restart and removal | Merged |
 | Homebrew formula template | Merged |
 | Complete native inference regression matrix | **WIP** |
+| Compare trained embedding models with full-precision reference vectors | **WIP** |
 | Cross-engine correctness and performance verification | **WIP** |
 
 ## Hardware testing
@@ -755,8 +782,6 @@ I compared the merged repository, local inference implementation, pinned depende
 - [Merged LMD repository](https://github.com/agoodkind/lmd)
 - [Merged broker implementation](Sources/lmd-serve/SwiftLMD.swift)
 - [Merged dependency manifest](patches/manifest.json)
-- Native inference coverage tracker
-- Native inference objective
 
 **WIP indicates merge status.**
 Some WIP capabilities already pass local inference tests, while others still require implementation.

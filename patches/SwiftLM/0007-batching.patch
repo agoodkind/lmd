@@ -1,0 +1,531 @@
+diff --git a/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift b/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb64f3cd831887383e75a36ef22f4ca441d92c53
+--- /dev/null
++++ b/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift
+@@ -0,0 +1,54 @@
++// Copyright © 2026 SwiftLM Contributors.
++
++import DFlash
++import os
++import XCTest
++
++final class BatchAdmissionPromotionTests: XCTestCase {
++    func testProgressRestartsThePromotionIntervalUnderContinuedContention() async throws {
++        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
++        let admission = BatchAdmission(limit: 1, now: { clock.withLock { $0 } })
++        let foreground = admission.permit(priority: .foreground)
++        let background = admission.permit(priority: .background)
++        let signal = BatchSignal()
++        let admitted = await admission.wait(foreground)
++        XCTAssertTrue(admitted)
++        let events = AsyncStream<Void>.makeStream()
++        let waiter = Task {
++            await admission.wait(background) { _ = events.continuation.yield(()) }
++        }
++        defer { waiter.cancel() }
++        var iterator = events.stream.makeAsyncIterator()
++        _ = await iterator.next()
++
++        let permits = [foreground, background]
++        let almostTenSeconds = Duration.milliseconds(9_999)
++        clock.withLock { $0 = $0.advanced(by: almostTenSeconds) }
++        let beforePromotion = await BatchPermit.suspendedIDs(permits, signal: signal)
++        XCTAssertTrue(beforePromotion.isEmpty)
++
++        clock.withLock { $0 = $0.advanced(by: .milliseconds(1)) }
++        let firstPromotion = await BatchPermit.suspendedIDs(permits, signal: signal)
++        guard firstPromotion == [foreground.id] else {
++            XCTFail("The waiting background request did not start at ten seconds.")
++            return
++        }
++        let backgroundAdmitted = await waiter.value
++        XCTAssertTrue(backgroundAdmitted)
++
++        let protectedStep = await BatchPermit.suspendedIDs(permits, signal: signal)
++        XCTAssertEqual(protectedStep, [foreground.id])
++        let afterProgress = await BatchPermit.suspendedIDs(permits, signal: signal)
++        XCTAssertEqual(afterProgress, [background.id])
++
++        clock.withLock { $0 = $0.advanced(by: almostTenSeconds) }
++        let beforeSecondPromotion = await BatchPermit.suspendedIDs(permits, signal: signal)
++        XCTAssertEqual(beforeSecondPromotion, [background.id])
++
++        clock.withLock { $0 = $0.advanced(by: .milliseconds(1)) }
++        let secondPromotion = await BatchPermit.suspendedIDs(permits, signal: signal)
++        XCTAssertEqual(secondPromotion, [foreground.id])
++        await admission.signal(background)
++        await admission.signal(foreground)
++    }
++}
+diff --git a/tests/SwiftLMTests/RecurrentBatchTests.swift b/tests/SwiftLMTests/RecurrentBatchTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..23db14ab08a9c0d30973c7906f9359ba73f651dd
+--- /dev/null
++++ b/tests/SwiftLMTests/RecurrentBatchTests.swift
+@@ -0,0 +1,158 @@
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import XCTest
++
++@testable import SwiftLM
++
++final class RecurrentBatchTests: XCTestCase {
++    private enum Family {
++        case qwen35Dense
++        case qwen35MoE
++        case qwen3Next
++    }
++
++    private struct Tokenizer: MLXLMCommon.Tokenizer {
++        var bosToken: String? { nil }
++        var eosToken: String? { nil }
++        var unknownToken: String? { nil }
++        func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
++        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++            tokenIds.map { "t\($0)" }.joined()
++        }
++        func convertTokenToId(_ token: String) -> Int? { token == "<|im_start|>" ? 31 : nil }
++        func convertIdToToken(_ id: Int) -> String? { "t\(id)" }
++        func applyChatTemplate(
++            messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++            additionalContext: [String: any Sendable]?
++        ) throws -> [Int] { [] }
++    }
++
++    static func checkExpertBatch(
++        _ target: sending any LanguageModel, format: AttentionCacheFormat?, cancel: Bool = false,
++        truncate: URL? = nil
++    ) async throws {
++        if let format { try configureAttentionCache(format, model: target) }
++        let reader = try XCTUnwrap(
++            (target as? Qwen4MoEModel)?.expertStreaming ?? (target as? Qwen35Model)?.expertStreaming)
++        let context = ModelContext(
++            configuration: .init(directory: URL(fileURLWithPath: #filePath).deletingLastPathComponent()),
++            model: target, processor: StandInUserInputProcessor(), tokenizer: Tokenizer())
++        let container = ModelContainer(context: context)
++        let supported = await ContinuousBatcher.supports(container, attentionFormat: format)
++        XCTAssertTrue(supported)
++        let store = PromptCache(maxEntries: 4)
++        let scope = await store.scope(for: nil)
++        let steps = AsyncStream<Int>.makeStream()
++        let resume = AsyncStream<Void>.makeStream()
++        defer { steps.continuation.finish(); resume.continuation.finish() }
++        let batcher = ContinuousBatcher(
++            container: container, promptCache: store, prefillSize: 2, attentionFormat: format
++        ) { count in
++            steps.continuation.yield(count)
++            for await _ in resume.stream { break }
++        }
++        let slots = AsyncSemaphore(limit: 2)
++        await slots.wait()
++        await slots.wait()
++        let a = GenerationSlot(semaphore: slots)
++        let b = GenerationSlot(semaphore: slots)
++        defer { a.release(); b.release() }
++        let first = [1, 2, 3, 4, 5]
++        let second = [6, 7, 8, 9, 10, 11, 12]
++        var settings = GenerateParameters(maxTokens: 6, temperature: 0)
++        settings.attentionFormat = format
++        let parameters = settings
++        func submit(_ tokens: [Int], _ slot: GenerationSlot) async throws -> AsyncStream<Generation> {
++            let stream = try await batcher.generate(
++                tokens: tokens, limit: 6, parameters: parameters, slot: slot, scope: scope)
++            return try XCTUnwrap(stream)
++        }
++        func compare(_ tokens: [Int], _ stream: AsyncStream<Generation>) async throws {
++            var output = ""
++            var count = 0
++            for await event in stream {
++                output += event.chunk ?? ""
++                if let info = event.info { count = info.generationTokenCount }
++            }
++            let reference = try await container.perform { context in
++                var iterator = try TokenIterator(
++                    input: LMInput(tokens: MLXArray(tokens)), model: context.model, parameters: parameters)
++                return context.tokenizer.decode(tokenIds: Array(AnyIterator { iterator.next() }))
++            }
++            XCTAssertEqual(output, reference)
++            XCTAssertEqual(count, 6)
++        }
++        if let truncate {
++            let file = try FileHandle(forWritingTo: truncate)
++            try file.truncate(atOffset: 0)
++            try file.close()
++            resume.continuation.finish()
++            let failed = try await submit(first, a)
++            for await _ in failed { XCTFail("Failed expert reads must stop output.") }
++            XCTAssertThrowsError(try reader.throwIfFailed())
++            let report = try await store.report()
++            XCTAssertEqual(report.entries, 0)
++            return
++        }
++        var sizes = steps.stream.makeAsyncIterator()
++        let early = try await submit(first, a)
++        let initial = await sizes.next()
++        XCTAssertEqual(initial, 1)
++        let late = try await submit(second, b)
++        resume.continuation.yield(())
++        let joined = await sizes.next()
++        XCTAssertEqual(joined, 2)
++        if cancel {
++            let consumer = Task { for await _ in early {} }
++            consumer.cancel()
++            await consumer.value
++        }
++        resume.continuation.finish()
++        if !cancel { try await compare(first, early) }
++        try await compare(second, late)
++        try reader.throwIfFailed()
++        XCTAssertGreaterThan(reader.metrics().bytesRead, 0)
++        XCTAssertLessThanOrEqual(reader.metrics().peakResidentBytes, reader.reservation.cacheLimitBytes)
++    }
++
++    private func model(family: Family) throws -> any LanguageModel {
++        if family == .qwen3Next {
++            let data = Data("""
++                {"model_type":"qwen3_next","vocab_size":128,"hidden_size":16,
++                 "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
++                 "intermediate_size":32,"head_dim":8,"full_attention_interval":2,
++                 "linear_num_key_heads":2,"linear_num_value_heads":2,"linear_conv_kernel_dim":4,
++                 "linear_key_head_dim":8,"linear_value_head_dim":8,"partial_rotary_factor":0.25,
++                 "num_experts":4,"num_experts_per_tok":2,"decoder_sparse_step":1,
++                 "moe_intermediate_size":16,"shared_expert_intermediate_size":16,
++                 "rms_norm_eps":0.000001,"tie_word_embeddings":false,"max_position_embeddings":512}
++                """.utf8)
++            let configuration = try JSONDecoder().decode(Qwen3NextConfiguration.self, from: data)
++            let network = withRandomState(MLXRandom.RandomState(seed: 50)) { Qwen3NextModel(configuration) }
++            network.train(false)
++            return network
++        }
++        let moe = family == .qwen35MoE
++        let type = moe ? "qwen3_5_moe" : "qwen3_5_text"
++        let data = Data("""
++            {"model_type":"\(type)","vocab_size":128,"hidden_size":64,
++             "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
++             "intermediate_size":128,"head_dim":32,"full_attention_interval":2,
++             "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":4,
++             "linear_key_head_dim":32,"linear_value_head_dim":32,
++             "num_experts":\(moe ? 4 : 0),"num_experts_per_tok":2,
++             "moe_intermediate_size":32,"shared_expert_intermediate_size":32,
++             "tie_word_embeddings":false,"max_position_embeddings":512}
++            """.utf8)
++        let decoder = JSONDecoder()
++        let model: any LanguageModel = try withRandomState(MLXRandom.RandomState(seed: 50)) {
++            if moe { return Qwen35MoEModel(try decoder.decode(Qwen35Configuration.self, from: data)) }
++            return Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: data))
++        }
++        model.train(false)
++        return model
++    }
++
++}
+diff --git a/tests/SwiftLMTests/SpeculativeBatcherTests.swift b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d5361d047cb9bf1db28892cd193f4bfd2d881f8
+--- /dev/null
++++ b/tests/SwiftLMTests/SpeculativeBatcherTests.swift
+@@ -0,0 +1,192 @@
++//
++//  SpeculativeBatcherTests.swift
++//  SwiftLMTests
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++//  Copyright © 2026, all rights reserved.
++//
++
++import DFlash
++import Foundation
++import LMDServing
++import MLX
++import MLXLLM
++import MLXLMCommon
++import XCTest
++import os
++
++@testable import SwiftLM
++
++final class SpeculativeBatcherTests: XCTestCase {
++    // Use real attention and independent caches with a small, reproducible vocabulary.
++    private func fixture(
++        _ family: String, seed: UInt64, stops: Set<Int> = [], layers: Int = 2, directory: URL? = nil,
++        headDim: Int = 16, capacity: Int = 128
++    ) async throws -> ModelContainer {
++        let config = Data("""
++            {"model_type":"\(family)","hidden_size":\(2 * headDim),"num_hidden_layers":\(layers),
++             "num_attention_heads":2,"num_key_value_heads":1,"head_dim":\(headDim),
++             "intermediate_size":64,"vocab_size":16,"max_position_embeddings":\(capacity),
++             "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_conv_kernel_dim":4,
++             "linear_key_head_dim":32,"linear_value_head_dim":32,"full_attention_interval":2,
++             "rope_theta":10000,"rms_norm_eps":0.00001,"tie_word_embeddings":false}
++            """.utf8)
++        let model = try await withRandomState(MLXRandom.RandomState(seed: seed)) {
++            try await LLMTypeRegistry.shared.createModel(configuration: config, modelType: family)
++        }
++        let folder = directory ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
++        if let directory {
++            let qwen = try XCTUnwrap(model as? Qwen2Model)
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++            try config.write(to: directory.appendingPathComponent("config.json"))
++            try Data(#"{"fixture":"letters-v1"}"#.utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
++            try MLX.save(arrays: Dictionary(uniqueKeysWithValues: qwen.parameters().flattened()),
++                         url: directory.appendingPathComponent("model.safetensors"))
++        }
++        return ModelContainer(context: ModelContext(
++            configuration: .init(directory: folder, eosTokenIds: stops), model: model,
++            processor: StandInUserInputProcessor(), tokenizer: Letters()))
++    }
++
++    private func ordinary(
++        _ container: ModelContainer, _ prompt: [Int], _ parameters: GenerateParameters
++    ) async throws -> [Int] {
++        try await container.perform { context in
++            var iterator = try TokenIterator(
++                input: LMInput(tokens: MLXArray(prompt)), model: context.model, parameters: parameters)
++            var tokens: [Int] = []
++            while let token = iterator.next() { tokens.append(token) }
++            return tokens
++        }
++    }
++
++    @discardableResult
++    private func assertOutput(
++        _ stream: AsyncStream<Generation>, expected: [Int], prompt: [Int], stopped: Bool = false
++    ) async throws -> GenerateCompletionInfo {
++        var text = ""
++        var summaries: [GenerateCompletionInfo] = []
++        for await event in stream {
++            text += event.chunk ?? ""
++            if let info = event.info { summaries.append(info) }
++        }
++        XCTAssertEqual(text, Letters().decode(tokenIds: expected), "prompt=\(prompt)")
++        XCTAssertEqual(summaries.count, 1)
++        let info = try XCTUnwrap(summaries.first)
++        XCTAssertEqual(info.promptTokenCount, prompt.count)
++        XCTAssertEqual(info.generationTokenCount, expected.count)
++        XCTAssertEqual(info.stopReason, stopped ? .stop : .length)
++        return info
++    }
++
++    func testNativeDraftRollsBackAgainstAffineAndTurboTargets() async throws {
++        for bits in [4, 8, 0] {
++            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++            let directory = root.appendingPathComponent("target")
++            let draftDirectory = root.appendingPathComponent("draft")
++            let turbo: TurboKVPrecision? = bits == 0 ? .threeAndHalf : nil
++            let target = try await fixture(
++                "qwen2", seed: 13, layers: 1, directory: directory, headDim: 64, capacity: 16384)
++            let draft = try await fixture(
++                "qwen2", seed: 31, layers: 1, directory: draftDirectory, headDim: 64, capacity: 16384)
++            addTeardownBlock { try FileManager.default.removeItem(at: root) }
++            let flags = bits == 0 ? ["--turbo-kv-bits", "3.5"] : ["--kv-bits", String(bits)]
++            let command = try MLXServer.parse([
++                "--model", directory.path, "--draft-model", draftDirectory.path,
++                "--prompt-cache-disk-mb", "8", "--parallel", "2",
++            ] + flags)
++            XCTAssertEqual(command.parallel, 2)
++            let prompt = Array(repeating: 3, count: bits == 0 ? TurboKVPrecision.compressionStart + 9 : 72)
++            let other = [2, 3, 7, 1, 5]
++            func store() throws -> PromptCache {
++                try PromptCache(disk: PromptCacheDisk(
++                    model: directory, contextSize: nil, budget: 8 * 1_048_576,
++                    execution: .init(standardDraft: (draftDirectory, 3)), root: root.appendingPathComponent("disk")))
++            }
++            var settings = GenerateParameters(maxTokens: 8, temperature: 0, prefill: .init(stepSize: 128))
++            if bits > 0 { settings.kvBits = bits }
++            let batched = settings
++            settings.kvCache = try turbo?.configuration()
++            let serial = settings
++            let expected = try await ordinary(target, prompt, serial)
++            let short = try await ordinary(target, other, serial)
++            let draftRef = await draft.extractDraftModel()
++            let cold = try store()
++            let requestScope = await cold.scope(for: nil)
++            let coldScope = turbo?.scope(requestScope) ?? requestScope
++            let result = try await target.perform { context in
++                let history = try context.model.newCache(parameters: serial)
++                let prepared = try await StandardDraftPrompt(
++                    input: LMInput(tokens: MLXArray(prompt)), tokens: prompt,
++                    target: context.model, targetCache: history, draft: draftRef.model,
++                    parameters: serial, draftTokens: 3, store: cold, scope: coldScope, prefill: PrefillState()).prepare()
++                var iterator = try XCTUnwrap(prepared)
++                var tokens = [Int]()
++                while let token = iterator.next() { tokens.append(token) }
++                let metrics = try XCTUnwrap(iterator.speculativeDecodingTelemetry)
++                XCTAssertGreaterThan(metrics.draftTokenCount, metrics.acceptedDraftTokenCount)
++                return tokens
++            }
++            XCTAssertEqual(result, expected)
++            let reopened = try store()
++            let scope = await reopened.scope(for: nil)
++            let progress = PrefillState()
++            let pause = AsyncStream<Void>.makeStream()
++            let resume = AsyncStream<Void>.makeStream()
++            defer {
++                pause.continuation.finish()
++                resume.continuation.finish()
++            }
++            let batch = SpeculativeBatcher(
++                container: target, draft: draftRef, numDraftTokens: 3, prefillSize: 128, turbo: turbo
++            ) { step in
++                if !step.proposed.isEmpty {
++                    pause.continuation.yield(())
++                    for await _ in resume.stream { break }
++                }
++            }
++            var observer = pause.stream.makeAsyncIterator()
++            let main = try await batch.generate(
++                tokens: prompt, limit: 8, parameters: batched, store: reopened, scope: scope, prefill: progress)
++            let first = try XCTUnwrap(main)
++            XCTAssertEqual(progress.reuse.cachedTokens, 64)
++            XCTAssertEqual(progress.reuse.stateSource, .disk)
++            _ = await observer.next()
++            let late = try await batch.generate(tokens: other, limit: 8, parameters: batched)
++            resume.continuation.finish()
++            let info = try await assertOutput(first, expected: expected, prompt: prompt)
++            try await assertOutput(XCTUnwrap(late), expected: short, prompt: other)
++            XCTAssertGreaterThan(try XCTUnwrap(info.proposedDraftTokens), try XCTUnwrap(info.acceptedDraftTokens))
++            let width = await batch.peakBatchSize
++            let packed = await batch.compressedTargetRows
++            XCTAssertEqual(width, 2)
++            XCTAssertEqual(packed, bits == 0 ? 1 : 2)
++        }
++    }
++
++}
++
++private struct Letters: MLXLMCommon.Tokenizer {
++    private let alphabet = Array("ABCDEFGHIJKLMNOP").map(String.init)
++    var bosToken: String? { nil }
++    var eosToken: String? { nil }
++    var unknownToken: String? { nil }
++    let turn: Int?
++    init(turn: Int? = nil) { self.turn = turn }
++    func convertTokenToId(_ token: String) -> Int? {
++        token == "<|im_start|>" ? turn : alphabet.firstIndex(of: token)
++    }
++    func convertIdToToken(_ id: Int) -> String? { alphabet.indices.contains(id) ? alphabet[id] : nil }
++    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
++        text.compactMap { convertTokenToId(String($0)) }
++    }
++    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
++        tokenIds.compactMap(convertIdToToken).joined()
++    }
++    func applyChatTemplate(
++        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
++        additionalContext: [String: any Sendable]?
++    ) throws -> [Int] {
++        throw TokenizerError.missingChatTemplate
++    }
++}
+diff --git a/tests/SwiftLMTests/VisionBatchTests.swift b/tests/SwiftLMTests/VisionBatchTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..b673f51ab1da8f90806a5bbfa114efa7d50685e1
+--- /dev/null
++++ b/tests/SwiftLMTests/VisionBatchTests.swift
+@@ -0,0 +1,103 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXVLM
++import XCTest
++
++@testable import SwiftLM
++
++final class VisionBatchTests: XCTestCase {
++    private func configuration(_ type: String, wide: Bool) -> Data {
++        let source = """
++            {
++                "model_type": "\(type)", "image_token_id": 500, "video_token_id": 501,
++                "vision_start_token_id": 502, "vision_end_token_id": 503, "vision_token_id": 504,
++                "vocab_size": 512, "hidden_size": 64, "num_attention_heads": 4, "num_hidden_layers": 2,
++                "intermediate_size": 128, "num_key_value_heads": 2, "max_position_embeddings": 4096,
++                "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "rope_traditional": false,
++                "tie_word_embeddings": false, "sliding_window": 32768, "use_sliding_window": false,
++                "max_window_layers": 2, "rope_scaling": {"type": "mrope", "mrope_section": [2,3,3]},
++                "text_config": {
++                    "model_type": "\(type)", "hidden_size": 64, "num_hidden_layers": 2,
++                    "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 2,
++                    "head_dim": 16, "vocab_size": 512, "max_position_embeddings": 4096,
++                    "rms_norm_eps": 1e-6, "rope_theta": 100000.0,
++                    "rope_scaling": {"type": "default", "mrope_section": [4,2,2]}
++                },
++                "vision_config": {
++                    "model_type": "\(type)", "depth": 2, "hidden_size": 32, "intermediate_size": 64,
++                    "out_hidden_size": 64, "num_heads": 2, "patch_size": 16, "spatial_patch_size": 16,
++                    "spatial_merge_size": 2, "temporal_patch_size": 2, "num_position_embeddings": 64,
++                    "window_size": 64, "fullatt_block_indexes": [1], "tokens_per_second": 2,
++                    "in_chans": 3, "deepstack_visual_indexes": [0,1]
++                }
++            }
++            """
++        guard wide else { return Data(source.utf8) }
++        let expanded = source
++            .replacingOccurrences(of: #""num_attention_heads": 4"#, with: #""num_attention_heads": 1"#)
++            .replacingOccurrences(of: #""num_key_value_heads": 2"#, with: #""num_key_value_heads": 1"#)
++            .replacingOccurrences(of: #""num_hidden_layers": 2"#, with: #""num_hidden_layers": 3"#)
++            .replacingOccurrences(of: #""head_dim": 16"#, with: #""head_dim": 64, "tie_word_embeddings": false"#)
++            .replacingOccurrences(of: #""max_position_embeddings": 4096"#, with: #""max_position_embeddings": 16384"#)
++            .replacingOccurrences(of: "[2,3,3]", with: "[8,12,12]")
++            .replacingOccurrences(of: "[4,2,2]", with: "[16,8,8]")
++        return Data(expanded.utf8)
++    }
++
++    private func model(_ type: String, wide: Bool = false) throws -> any BatchedVisionDecoder {
++        let data = configuration(type, wide: wide)
++        if type == "qwen2_5_vl" {
++            let config = try JSONDecoder().decode(Qwen25VLConfiguration.self, from: data)
++            return withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen25VL(config) }
++        }
++        let config = try JSONDecoder().decode(Qwen3VLConfiguration.self, from: data)
++        return withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen3VL(config) }
++    }
++
++    func testExportCompressedVisionChat() throws {
++        let environment = ProcessInfo.processInfo.environment
++        guard let path = environment["LMD_BATCH_VISION_FIXTURE_DIR"] else {
++            throw XCTSkip("Set LMD_BATCH_VISION_FIXTURE_DIR to export the reduced Qwen3-VL model.")
++        }
++        let source = URL(fileURLWithPath: try XCTUnwrap(environment["LMD_BATCH_VISION_MEDIA_DIR"]))
++        let destination = URL(fileURLWithPath: path)
++        let files = FileManager.default
++        try files.createDirectory(at: destination, withIntermediateDirectories: false)
++        for name in ["tokenizer.json", "tokenizer_config.json", "preprocessor_config.json"] {
++            try files.copyItem(at: source.appendingPathComponent(name), to: destination.appendingPathComponent(name))
++        }
++        let data = configuration("qwen3_vl", wide: true)
++        try data.write(to: destination.appendingPathComponent("config.json"))
++        let target = try model("qwen3_vl", wide: true)
++        var weights = Dictionary(uniqueKeysWithValues: target.parameters().flattened())
++        let key = "language_model.lm_head.weight"
++        let head = try XCTUnwrap(weights[key])
++        let row = head[65..<66]
++        weights[key] = concatenated([
++            MLXArray.zeros([65, head.dim(1)], dtype: head.dtype), row, -row,
++            MLXArray.zeros([head.dim(0) - 67, head.dim(1)], dtype: head.dtype),
++        ])
++        try MLX.save(arrays: weights, metadata: ["format": "mlx"],
++                     url: destination.appendingPathComponent("model.safetensors"))
++    }
++
++    private func inputs() -> [LMInput] {
++        withRandomState(MLXRandom.RandomState(seed: 9)) {
++            let pixels = MLXRandom.normal([16, 3 * 2 * 16 * 16])
++            let image = LMInput.Text(tokens: MLXArray([1, 502, 500, 500, 500, 500, 503, 3], [1, 8]))
++            let ids = [1, 2, 502] + Array(repeating: 501, count: 8) + [503, 3]
++            let video = LMInput.Text(tokens: MLXArray(ids, [1, ids.count]))
++            return [
++                LMInput(text: image, image: .init(pixels: pixels, frames: [THW(1, 4, 4)])),
++                LMInput(text: image, image: .init(pixels: -pixels, frames: [THW(1, 4, 4)])),
++                LMInput(text: video, video: .init(
++                    pixels: MLXRandom.normal([32, 3 * 2 * 16 * 16]), frames: [THW(2, 4, 4)])),
++                LMInput(tokens: MLXArray([1, 2, 3], [1, 3])),
++            ]
++        }
++    }
++
++}

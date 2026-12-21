@@ -6,6 +6,16 @@ import XCTest
 final class EmbeddingTuningTests: XCTestCase {
   private let gib: Int64 = 1_073_741_824
 
+  func testOnlyEmbeddingGemma2RequiresFullPrecisionAtLaunch() {
+    let host = Process()
+    let environment = ["MLX_ENABLE_TF32": "1", "HOME": "/fixture"]
+    host.environment = environment
+    EmbeddingTuningResolver.configurePrecision(for: host, modelType: "qwen3_vl")
+    expect(host.environment) == environment
+    EmbeddingTuningResolver.configurePrecision(for: host, modelType: "embedding_gemma2")
+    expect(host.environment) == ["MLX_ENABLE_TF32": "0", "HOME": "/fixture"]
+  }
+
   func testCacheAutoIsLargestPowerOfTwoGiBUnderOneEighthFree() {
     // 73 GiB free means 73/8 = 9.1 GiB, so 8 GiB (the spec's on-machine example).
     expect(

@@ -1,0 +1,1877 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+index 2576b78890c9a7df3f6e0e737bfbae39cda9364a..88ee91f83d9bc44c283ca85b0d0044e931b99343 100644
+--- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+@@ -29,7 +29,51 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
+     }
+ }
+
++extension Qwen4ExpConfiguration {
++    public static let dflash2Draft = "incoai/Qwen3.8-Flash-Next-DFlash2"
++
++    /// Only the released Flash-Next layout has a trained completed-layer draft.
++    public var dflash2ContextLength: Int? {
++        guard modelType == "qwen4_exp", text.modelType == "qwen4_exp_text",
++            text.hiddenSize == 2560, text.hiddenLayers == 48, text.vocabularySize == 248_320,
++            text.hcCount == 4, text.hcLowrank == 320, text.pleLayerIds == [2],
++            text.pleEmbedDim == 2560, text.pleConvKernelSize == 4,
++            text.ngramSize == 3, text.headsPerNgram == 8, text.ngramVocabSizeBase == 20_000_000,
++            text.seed == 1234, text.eosTokenId == 248_044,
++            text.attentionHeads == 24, text.kvHeads == 2, text.headDim == 256,
++            text.indexerBudget == 2048, text.indexerCompressRatio == 4,
++            text.indexerHeadDim == 128, text.indexerHeads == 4, text.indexerKVHeads == 1,
++            text.linearNumKeyHeads == 16, text.linearNumValueHeads == 48,
++            text.linearKeyHeadDim == 128, text.linearValueHeadDim == 128,
++            text.linearConvKernelDim == 4, text.numExperts == 512, text.numExpertsPerTok == 10,
++            text.moeIntermediateSize == 640, text.sharedExpertIntermediateSize == 640,
++            text.ropeTheta == 10_000_000, text.partialRotaryFactor == 0.25,
++            text.outputGateType == "sigmoid", text.hiddenAct == "silu", !text.tieWordEmbeddings,
++            text.maxPositionEmbeddings == 262_144, text.layerTypes.count == 48,
++            text.layerTypes.enumerated().allSatisfy({ index, kind in
++                kind == ((index + 1).isMultiple(of: 4) ? "full_attention" : "linear_attention")
++            })
++        else { return nil }
++        return text.maxPositionEmbeddings
++    }
++
++    /// Reduced native text checkpoints can pair with an explicit draft using a dedicated mask token.
++    public var explicitNativeDFlash2ContextLength: Int? {
++        guard modelType == "qwen4_exp", text.modelType == "qwen4_exp_text",
++            (2..<248_320).contains(text.vocabularySize), text.hiddenSize > 0,
++            text.hcCount == 4, text.hcLowrank > 0, !text.pleLayerIds.isEmpty,
++            text.layerTypes.contains("linear_attention"), text.layerTypes.contains("full_attention"),
++            text.kvHeads > 0, text.attentionHeads >= text.kvHeads,
++            text.attentionHeads.isMultiple(of: text.kvHeads), text.headDim > 0,
++            let context = text.maxPositionEmbeddings, (1...Int(Int32.max)).contains(context)
++        else { return nil }
++        return context
++    }
++}
++
+ struct Qwen4ExpTextConfiguration: Codable, Sendable {
++    var modelType: String?
++    var maxPositionEmbeddings: Int?
+     var hiddenSize: Int
+     var hiddenLayers: Int
+     var attentionHeads: Int
+@@ -75,6 +119,8 @@ struct Qwen4ExpTextConfiguration: Codable, Sendable {
+     var eosTokenId: Int = 0
+
+     enum CodingKeys: String, CodingKey {
++        case modelType = "model_type"
++        case maxPositionEmbeddings = "max_position_embeddings"
+         case hiddenSize = "hidden_size"
+         case hiddenLayers = "num_hidden_layers"
+         case attentionHeads = "num_attention_heads"
+@@ -116,6 +162,8 @@ struct Qwen4ExpTextConfiguration: Codable, Sendable {
+
+     init(from decoder: Decoder) throws {
+         let c = try decoder.container(keyedBy: CodingKeys.self)
++        modelType = try c.decodeIfPresent(String.self, forKey: .modelType)
++        maxPositionEmbeddings = try c.decodeIfPresent(Int.self, forKey: .maxPositionEmbeddings)
+         hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
+         hiddenLayers = try c.decode(Int.self, forKey: .hiddenLayers)
+         attentionHeads = try c.decode(Int.self, forKey: .attentionHeads)
+@@ -185,6 +233,17 @@ struct Qwen4ExpTextConfiguration: Codable, Sendable {
+ }
+
+ extension Qwen4ExpConfiguration: ModelConfigurationValidating {
++    package static func visionText(_ data: Data) throws -> Self {
++        // Validate the shared Qwen4 geometry before constructing any embedding tables.
++        _ = try Qwen4MoEModel.configuration(data)
++        let config = try JSONDecoder.json5().decode(Self.self, from: data)
++        try config.validateModelConfiguration()
++        guard config.text.hiddenAct == "silu", config.text.outputGateType == "sigmoid" else {
++            throw ModelFactoryError.invalidConfiguration("Flash-Next requires SiLU and sigmoid gates.")
++        }
++        return config
++    }
++
+     public func validateModelConfiguration() throws {
+         let args = text
+         func invalid(_ message: String) -> ModelFactoryError {
+@@ -464,7 +523,7 @@ private final class Qwen4ExpQSAIndexer: Module {
+     }
+
+     /// A boolean mask `[B, 1, S, keys]`, or `nil` when the causal mask is enough.
+-    func callAsFunction(_ x: MLXArray, cache: Qwen4ExpIndexerKeyCache?) -> MLXArray? {
++    func callAsFunction(_ x: MLXArray, cache: KVCache?, rotary: Qwen4Rotary?) -> MLXArray? {
+         let B = x.dim(0)
+         let S = x.dim(1)
+         let r = compressRatio
+@@ -475,8 +534,23 @@ private final class Qwen4ExpQSAIndexer: Module {
+         var rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
+
+         let offset = cache?.offset ?? 0
+-        if let cache {
+-            rawK = cache.append(rawK)
++        let textCache = cache as? Qwen4ExpIndexerKeyCache
++        var phases: MLXArray?
++        if let rotary {
++            // A pooled key uses its first token's coordinates, even across a chunk boundary.
++            let angles = concatenated([rotary.cosine, rotary.sine], axis: -1)
++            if let cache {
++                let updated = cache.update(
++                    keys: rawK.expandedDimensions(axis: 1), values: angles.expandedDimensions(axis: 1))
++                rawK = updated.0.squeezed(axis: 1)
++                phases = updated.1.squeezed(axis: 1)
++            } else {
++                phases = angles
++            }
++        } else if let textCache {
++            rawK = textCache.append(rawK)
++        } else {
++            precondition(cache == nil, "Use the Qwen4Exp text indexer cache for text generation.")
+         }
+         let kvLength = rawK.dim(1)
+
+@@ -487,11 +561,21 @@ private final class Qwen4ExpQSAIndexer: Module {
+
+         // Left padding is not supported, so each row's blocks start at position 0.
+         let blockCount = kvLength / r
+-        let pooled =
+-            cache?.pooledBlocks(ratio: r, pool: pool)
+-            ?? pool(rawK[0..., ..<(blockCount * r), 0...], first: 0)
+-
+-        let queries = rope(qLayerNorm(q).transposed(0, 2, 1, 3), offset: offset)
++        let pooled: MLXArray
++        let queries: MLXArray
++        let normalized = qLayerNorm(q).transposed(0, 2, 1, 3)
++        if let rotary, let phases {
++            let complete = rawK[0..., ..<(blockCount * r), 0...]
++            let blocks = complete.reshaped(B, blockCount, r, headDim)
++            let keys = blocks.asType(.float32).mean(axis: 2).asType(rawK.dtype)
++            let grouped = Qwen4Rotary.blockStarts(phases, ratio: r)
++            pooled = grouped.apply(kLayerNorm(keys).expandedDimensions(axis: 1)).squeezed(axis: 1)
++            queries = rotary.apply(normalized)
++        } else {
++            pooled = textCache?.pooledBlocks(ratio: r, pool: pool)
++                ?? pool(rawK[0..., ..<(blockCount * r), 0...], first: 0)
++            queries = rope(normalized, offset: offset)
++        }
+
+         // Per block: the sum over heads of relu(q.k).
+         var scores = einsum(
+@@ -564,19 +648,13 @@ private final class Qwen4ExpAttention: Module {
+     }
+
+     func callAsFunction(
+-        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?
++        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: CacheList?,
++        rotary: Qwen4Rotary?
+     ) -> MLXArray {
+         let B = x.dim(0)
+         let S = x.dim(1)
+         // `cache` holds the attention keys and values, then the indexer keys.
+         let kvCache = cache?[0]
+-        let indexerCache = cache.map { list -> Qwen4ExpIndexerKeyCache in
+-            guard let keys = list[1] as? Qwen4ExpIndexerKeyCache else {
+-                preconditionFailure(
+-                    "qwen4_exp attention cache must come from newCache(parameters:)")
+-            }
+-            return keys
+-        }
+
+         let qSplit = qProj(x).reshaped(B, S, heads, -1).split(parts: 2, axis: -1)
+         let gate = qSplit[1].reshaped(B, S, -1)
+@@ -585,11 +663,11 @@ private final class Qwen4ExpAttention: Module {
+         let values = vProj(x).reshaped(B, S, kvHeads, -1).transposed(0, 2, 1, 3)
+
+         let offset = kvCache?.ropeOffset
+-        queries = applyRotaryPosition(rope, to: queries, offset: offset)
+-        keys = applyRotaryPosition(rope, to: keys, offset: offset)
++        queries = rotary?.apply(queries) ?? applyRotaryPosition(rope, to: queries, offset: offset)
++        keys = rotary?.apply(keys) ?? applyRotaryPosition(rope, to: keys, offset: offset)
+
+         // The sparse mask is causal and has no padding: it replaces `mask`.
+-        let sparse = indexer(x, cache: indexerCache)
++        let sparse = indexer(x, cache: cache?[1], rotary: rotary)
+
+         let output = attentionWithCacheUpdate(
+             queries: queries, keys: keys, values: values, cache: kvCache, scale: scale,
+@@ -701,7 +779,8 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+             cache.advance(S)
+         }
+
+-        return outProj(norm(out, gate: z).reshaped(B, S, -1))
++        let output = outProj(norm(out, gate: z).reshaped(B, S, -1))
++        return cache?.committingDelta(output) ?? output
+     }
+ }
+
+@@ -1059,7 +1138,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+         mask: MLXFast.ScaledDotProductAttentionMaskMode,
+         convMask: MLXArray?,
+         cache: KVCache?,
+-        ids: MLXArray
++        ids: MLXArray,
++        rotary: Qwen4Rotary?
+     ) -> MLXArray {
+         var h = h
+         if isLinear {
+@@ -1084,7 +1164,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+                 return list
+             }
+             let (x, inject) = attnHyperConnection(h)
+-            h = injectResidual(h, selfAttn!(x, mask: mask, cache: cache), inject!)
++            h = injectResidual(h, selfAttn!(x, mask: mask, cache: cache, rotary: rotary), inject!)
+         }
+
+         let (x, inject) = mlpHyperConnection(h)
+@@ -1113,8 +1193,11 @@ private final class Qwen4ExpModelInner: Module {
+         super.init()
+     }
+
+-    func callAsFunction(_ ids: MLXArray, cache: [KVCache]?) -> MLXArray {
+-        var h = embedTokens(ids)
++    func callAsFunction(
++        _ ids: MLXArray, cache: [KVCache]?, embeddings: MLXArray? = nil, rotary: Qwen4Rotary? = nil,
++        completed: ((Int, MLXArray) -> Void)? = nil
++    ) -> MLXArray {
++        var h = embeddings ?? embedTokens(ids)
+
+         // Each kind of layer shares the mask of its first layer.
+         let attentionCache = (cache?[firstAttention] as? CacheList)?[0]
+@@ -1124,7 +1207,8 @@ private final class Qwen4ExpModelInner: Module {
+
+         h = tiled(h, repetitions: [1, 1, hc])
+         for (i, layer) in layers.enumerated() {
+-            h = layer(h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids)
++            h = layer(h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary)
++            completed?(i, h)
+         }
+         return hyperConnectionMixer(h).mixed
+     }
+@@ -1136,12 +1220,16 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+     public var kvCacheStart: KVCacheStart { .deferred }
+
+     let configuration: Qwen4ExpTextConfiguration
++    public let dflash2ContextLength: Int?
++    public let explicitNativeDFlash2ContextLength: Int?
+     @ModuleInfo(key: "model") private var model: Qwen4ExpModelInner
+     @ModuleInfo(key: "lm_head") private var lmHead: Linear?
+
+     public init(_ args: Qwen4ExpConfiguration) {
+         let text = args.text
+         configuration = text
++        dflash2ContextLength = args.dflash2ContextLength
++        explicitNativeDFlash2ContextLength = args.explicitNativeDFlash2ContextLength
+         vocabularySize = text.vocabularySize
+         kvHeads = Array(repeating: text.kvHeads, count: text.hiddenLayers)
+         _model.wrappedValue = Qwen4ExpModelInner(text)
+@@ -1154,11 +1242,61 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+     }
+
+     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+-        let out = model(inputs, cache: cache)
+-        if let lmHead {
+-            return lmHead(out)
++        projectLogits(hiddenStates(inputs, cache: cache))
++    }
++
++    func hiddenStates(
++        _ ids: MLXArray, cache: [KVCache]?, completed: ((Int, MLXArray) -> Void)? = nil
++    ) -> MLXArray {
++        model(ids, cache: cache, completed: completed)
++    }
++
++    public func embedTokens(_ ids: MLXArray) -> MLXArray { model.embedTokens(ids) }
++
++    public func projectLogits(_ hidden: MLXArray) -> MLXArray {
++        lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
++    }
++
++    public func newDFlashCache() throws -> [KVCache] {
++        try newCache(parameters: nil).map { entry -> KVCache in
++            guard let arrays = entry as? ArraysCache else { return entry }
++            // MambaCache checkpoints every slot, including PLE convolution and token history.
++            let checkpoint = MambaCache()
++            arrays.copyContents(to: checkpoint)
++            return checkpoint
+         }
+-        return model.embedTokens.asLinear(out)
++    }
++
++    public func draftFeatures(
++        _ ids: MLXArray, cache: [KVCache], layers: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        var features = [Int: MLXArray]()
++        let hidden = hiddenStates(ids, cache: cache) { index, streams in
++            guard layers.contains(index) else { return }
++            // The draft reads the raw stream mean after the MLP residual and before the final mixer.
++            features[index] = streams.reshaped(
++                ids.dim(0), ids.dim(1), self.configuration.hcCount, -1
++            ).mean(axis: -2)
++        }
++        for entry in cache {
++            if let list = entry as? CacheList {
++                // Serial replay trims the list as a unit, including partially pooled index blocks.
++                list.offset = list[0].offset
++            } else if let recurrent = entry as? MambaCache {
++                recurrent.offset += ids.dim(1)
++            }
++        }
++        return (hidden, features)
++    }
++
++    package func multimodalLogits(
++        ids: MLXArray, embeddings: MLXArray, cosine: MLXArray, sine: MLXArray,
++        cache: [KVCache]?, lastTokenOnly: Bool
++    ) -> MLXArray {
++        let rotary = Qwen4Rotary(cosine: cosine, sine: sine)
++        let hidden = model(ids, cache: cache, embeddings: embeddings, rotary: rotary)
++        let rows = lastTokenOnly ? hidden[0..., (-1)..., 0...] : hidden
++        return lmHead?(rows) ?? model.embedTokens.asLinear(rows)
+     }
+
+     /// Attention layers keep a `CacheList` of their keys and values, then the indexer keys.
+@@ -1168,23 +1306,31 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+     /// - Throws: `KVCacheConfigurationError.incompatibleCapacity` for a bounded KV cache:
+     ///   the QSA indexer needs every past key.
+     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        try makeCache(parameters: parameters, vision: false)
++    }
++
++    package func makeCache(parameters: GenerateParameters?, vision: Bool) throws -> [KVCache] {
+         if let capacity = try parameters?.effectiveKVCacheCapacity() {
+             throw KVCacheConfigurationError.incompatibleCapacity(
+                 expected: capacity.maxTokens, count: model.layers.count { !$0.isLinear })
+         }
+-        return model.layers.map { layer in
++        let cache: [KVCache] = model.layers.map { layer in
+             if layer.isLinear {
+                 return ArraysCache(size: layer.ple == nil ? 2 : 4)
+             }
++            if vision { return CacheList(KVCacheSimple(), KVCacheSimple()) }
+             return CacheList(
+                 KVCacheSimple(),
+                 Qwen4ExpIndexerKeyCache(compressRatio: configuration.indexerCompressRatio))
+         }
++        return try (parameters?.recurrentState ?? .fp32).configureGatedDelta(cache)
+     }
+
+-    // Not in this text-only port: the MTP head and the vision tower.
++    private static let visualNamespaces = ["model.visual", "model.vision_tower", "vision_tower", "visual"]
++
++    // The language model loads only the text weights.
+     public var excludedCheckpointNamespaces: [String] {
+-        ["mtp", "model.mtp", "model.visual", "visual", "vision_tower"]
++        ["mtp", "model.mtp", "language_model.model.mtp"] + Self.visualNamespaces
+     }
+
+     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+@@ -1192,6 +1338,12 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+     }
+
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        try prepareCheckpoint(checkpoint, retainingVision: false)
++    }
++
++    package func prepareCheckpoint(_ checkpoint: ModelCheckpoint, retainingVision: Bool) throws
++        -> ModelCheckpoint
++    {
+         // HF and mlx-vlm (flat layout, `shards.{i}` n-gram names) store these norms as
+         // `w` for a `1 + w` scale; other checkpoints already hold `1 + w`.
+         let fold = checkpoint.weights.keys.contains { key in
+@@ -1199,7 +1351,12 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+                 || (key.hasPrefix("language_model.") && key.contains(".ngram_embedding.shards."))
+         }
+
+-        var checkpoint = try checkpoint.mapNames(Self.checkpointName)
++        var checkpoint = try checkpoint.mapNames { name in
++            if let prefix = Self.visualNamespaces.first(where: { name.hasPrefix($0 + ".") }) {
++                return retainingVision ? "vision_tower" + name.dropFirst(prefix.count) : nil
++            }
++            return Self.checkpointName(name)
++        }
+         var weights = filterLMHeadWeights(
+             from: checkpoint.weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
+
+@@ -1254,9 +1411,19 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+                 $0.hasPrefix("\(prefix)shards.") && $0.hasSuffix(".weight")
+             }
+             let sizes = try ngramEmbedding(forKey: key).headVocabSizes
++            let heads = sizes.indices.map { "\(prefix)\($0)" }
++            for head in heads {
++                guard weights[head + ".weight"] == nil, weights[head + ".scales"] == nil,
++                    weights[head + ".biases"] == nil,
++                    checkpoint.perLayerQuantization?.perLayerQuantization[head] == nil
++                else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "qwen4_exp: choose either row shards or per-head tables for \(prefix)")
++                }
++            }
+             try Self.moveQuantization(
+                 &checkpoint, from: (0 ..< count).map { "\(prefix)shards.\($0)" },
+-                to: sizes.indices.map { "\(prefix)\($0)" })
++                to: heads)
+             // A quantized table splits its scales and biases by the same rows.
+             for name in ["weight", "scales", "biases"]
+             where weights["\(prefix)shards.0.\(name)"] != nil {
+@@ -1275,7 +1442,10 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+         }
+
+         checkpoint.weights = weights
+-        return checkpoint
++        guard retainingVision else { return checkpoint }
++        return try checkpoint.mapNames { name in
++            name.hasPrefix("vision_tower.") ? name : "language_model." + name
++        }
+     }
+
+     // Norms stored as `w` for a `1 + w` scale; `linear_attn.norm` is not one.
+@@ -1291,11 +1461,8 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+
+     /// The model name of a checkpoint tensor or layer, or `nil` to drop it.
+     private static func checkpointName(_ name: String) -> String? {
+-        if name.hasPrefix("mtp.") || name.hasPrefix("model.mtp.") {
+-            return nil
+-        }
+-        if name.hasPrefix("model.visual.") || name.hasPrefix("visual.")
+-            || name.hasPrefix("vision_tower.")
++        if name.hasPrefix("mtp.") || name.hasPrefix("model.mtp.")
++            || name.hasPrefix("language_model.model.mtp.")
+         {
+             return nil
+         }
+@@ -1307,8 +1474,8 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
+             name.removeFirst("language_model.".count)
+         }
+         // Rename the n-gram shards to `shards.{i}`, as mlx-vlm saves them.
+-        return name.replacing(/\.ngram_embedding\.shard_(\d+)\./) {
+-            ".ngram_embedding.shards.\($0.1)."
++        return name.replacing(/\.ngram_embedding\.shard_(\d+)(?=\.|$)/) {
++            ".ngram_embedding.shards.\($0.1)"
+         }
+     }
+
+diff --git a/Libraries/MLXLLM/Models/Qwen4MoE.swift b/Libraries/MLXLLM/Models/Qwen4MoE.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..336fcb65417313e72370cc050038ae1ac0b19d82
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/Qwen4MoE.swift
+@@ -0,0 +1,534 @@
++//
++//  Qwen4MoE.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++struct Qwen4MoEConfiguration: Decodable, Sendable {
++    struct Rope: Decodable {
++        let ropeTheta: Float
++        let partialRotaryFactor: Float
++    }
++
++    let hiddenSize: Int
++    let numHiddenLayers: Int
++    let layerTypes: [String]
++    let vocabSize: Int
++    let eosTokenId: Int
++    let rmsNormEps: Float
++    let tieWordEmbeddings: Bool
++    let ropeParameters: Rope
++    let headDim: Int
++    let numAttentionHeads: Int
++    let numKeyValueHeads: Int
++    let indexerNHeads: Int
++    let indexerKvHeads: Int
++    let indexerHeadDim: Int
++    let indexerBudget: Int
++    let indexerCompressRatio: Int
++    let linearNumKeyHeads: Int
++    let linearNumValueHeads: Int
++    let linearKeyHeadDim: Int
++    let linearValueHeadDim: Int
++    let linearConvKernelDim: Int
++    let outputGateType: String
++    let hcCount: Int
++    let hcLowrank: Int
++    let numExperts: Int
++    let numExpertsPerTok: Int
++    let moeIntermediateSize: Int
++    let sharedExpertIntermediateSize: Int
++    let pleLayerIds: [Int]
++    let pleEmbedDim: Int
++    let pleConvKernelSize: Int
++    let ngramSize: Int
++    let ngramVocabSizeBase: Int
++    let headsPerNgram: Int
++    let seed: UInt64?
++
++    var width: Int { hcCount * hiddenSize }
++    var rotaryDim: Int { Int(Float(headDim) * ropeParameters.partialRotaryFactor) }
++
++    func validate() throws {
++        func invalid(_ reason: String) -> DecodingError {
++            .dataCorrupted(.init(codingPath: [], debugDescription: "Invalid Qwen4 MoE \(reason)."))
++        }
++        // MLX converts each shape dimension to Int32 before it allocates a tensor.
++        let dimensions = [
++            hiddenSize, numHiddenLayers, vocabSize, headDim, numAttentionHeads, numKeyValueHeads,
++            indexerNHeads, indexerHeadDim, indexerBudget, indexerCompressRatio,
++            linearNumKeyHeads, linearNumValueHeads, linearKeyHeadDim, linearValueHeadDim,
++            linearConvKernelDim, hcCount, hcLowrank, numExperts, numExpertsPerTok,
++            moeIntermediateSize, sharedExpertIntermediateSize, pleEmbedDim, pleConvKernelSize,
++            ngramSize, ngramVocabSizeBase, headsPerNgram,
++        ]
++        guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }) else {
++            throw invalid("tensor dimensions")
++        }
++        let rotation = Float(headDim) * ropeParameters.partialRotaryFactor
++        guard let rotary = Int32(exactly: rotation.rounded(.towardZero)),
++            rotary > 0, rotary.isMultiple(of: 2), rotary <= min(headDim, indexerHeadDim),
++            ropeParameters.ropeTheta.isFinite, ropeParameters.ropeTheta > 0,
++            rmsNormEps.isFinite, rmsNormEps > 0
++        else { throw invalid("rotary or normalization parameters") }
++        guard (0 ..< vocabSize).contains(eosTokenId), layerTypes.count == numHiddenLayers,
++            layerTypes.allSatisfy({
++                ["linear_attention", "full_attention", "indexed_attention"].contains($0)
++            }),
++            Set(pleLayerIds).count == pleLayerIds.count,
++            pleLayerIds.allSatisfy({
++                $0 > 0 && $0 <= numHiddenLayers && layerTypes[$0 - 1] == "linear_attention"
++            }),
++            numAttentionHeads % numKeyValueHeads == 0,
++            linearNumValueHeads % linearNumKeyHeads == 0,
++            outputGateType == "sigmoid" || outputGateType == "silu",
++            indexerKvHeads == 1, indexerBudget % indexerCompressRatio == 0,
++            numExpertsPerTok <= numExperts, ngramSize > 1, ngramVocabSizeBase > 1
++        else { throw invalid("text dimensions or layer schedule") }
++
++        func product(_ first: Int, _ second: Int) throws -> Int {
++            let (size, overflow) = first.multipliedReportingOverflow(by: second)
++            guard !overflow, size <= Int32.max else { throw invalid("projection dimensions") }
++            return size
++        }
++        let ngramHeads = try product(ngramSize - 1, headsPerNgram)
++        guard pleEmbedDim.isMultiple(of: ngramHeads) else { throw invalid("n-gram head count") }
++        _ = try product(hcCount, hiddenSize)
++        if !pleLayerIds.isEmpty {
++            _ = try product(ngramSize, pleConvKernelSize - 1)
++            let tables = try product(pleLayerIds.count, ngramHeads)
++            // Each table needs a distinct prime row count starting at ngramVocabSizeBase.
++            guard tables <= Int(Int32.max) - ngramVocabSizeBase + 1 else {
++                throw invalid("n-gram table sizes")
++            }
++        }
++        _ = try product(indexerNHeads + 1, indexerHeadDim)
++        _ = try product(2 * numAttentionHeads, headDim)
++        let keys = try product(linearNumKeyHeads, linearKeyHeadDim)
++        let values = try product(linearNumValueHeads, linearValueHeadDim)
++        guard 2 * keys + values <= Int32.max, hcCount + hcLowrank <= Int32.max else {
++            throw invalid("combined projection dimensions")
++        }
++    }
++}
++
++final class Qwen4GroupNorm: Module, UnaryLayer {
++    let weight: MLXArray
++    let size: Int
++    let eps: Float
++
++    init(_ config: Qwen4MoEConfiguration) {
++        weight = MLXArray.ones([config.width])
++        size = config.hiddenSize
++        eps = config.rmsNormEps
++    }
++
++    func callAsFunction(_ x: MLXArray) -> MLXArray {
++        let groups = x.reshaped(-1, size)
++        return MLXFast.rmsNorm(groups, weight: .mlxNone, eps: eps).reshaped(x.shape) * weight
++    }
++}
++
++private final class Qwen4Residual: Module {
++    @ModuleInfo(key: "hc_norm") var norm: Qwen4GroupNorm
++    @ModuleInfo(key: "input_mix_weight_down") var down: Linear
++    @ModuleInfo(key: "input_mix_weight_up") var up: Linear
++    let args: Qwen4MoEConfiguration
++
++    init(_ config: Qwen4MoEConfiguration, final: Bool = false) {
++        args = config
++        _norm.wrappedValue = Qwen4GroupNorm(config)
++        let outputs = config.hcLowrank + (final ? 0 : config.hcCount)
++        _down.wrappedValue = Linear(config.width, outputs, bias: false)
++        _up.wrappedValue = Linear(config.hcLowrank, config.width, bias: false)
++    }
++
++    func callAsFunction(_ x: MLXArray, block: ((MLXArray) -> MLXArray)? = nil) -> MLXArray {
++        let grouped = [x.dim(0), x.dim(1), args.hcCount, args.hiddenSize]
++        let normalized = norm(x)
++        // Converted checkpoints append the residual gates to the low-rank projection.
++        let projected = down(normalized) / Float(args.hcCount)
++        let weights = sigmoid(up(silu(projected[.ellipsis, ..<args.hcLowrank])))
++        let mixed = (weights * normalized).reshaped(grouped).mean(axis: -2)
++        guard let block else { return mixed }
++        let injection = 2 * sigmoid(projected[.ellipsis, args.hcLowrank...])
++        return x
++            + (block(mixed)[.ellipsis, .newAxis, 0...] * injection[.ellipsis, .newAxis]).reshaped(
++                x.shape)
++    }
++}
++
++private final class Qwen4Experts: Module, UnaryLayer {
++    @ModuleInfo var gate: Linear
++    @ModuleInfo(key: "switch_mlp") var experts: SwitchGLU?
++    let streaming: Qwen4ExpertStreaming?
++    let layer: Int
++    @ModuleInfo(key: "shared_expert") var shared: Qwen3NextMLP
++    @ModuleInfo(key: "shared_expert_gate") var sharedGate: Linear
++    let count: Int
++
++    init(_ config: Qwen4MoEConfiguration, layer: Int, streaming: Qwen4ExpertStreaming?) {
++        self.streaming = streaming
++        self.layer = layer
++        count = config.numExpertsPerTok
++        _gate.wrappedValue = Linear(config.hiddenSize, config.numExperts, bias: false)
++        if streaming == nil {
++            _experts.wrappedValue = SwitchGLU(
++                inputDims: config.hiddenSize, hiddenDims: config.moeIntermediateSize,
++                numExperts: config.numExperts)
++        }
++        _shared.wrappedValue = Qwen3NextMLP(
++            dimensions: config.hiddenSize, hiddenDimensions: config.sharedExpertIntermediateSize)
++        _sharedGate.wrappedValue = Linear(config.hiddenSize, 1, bias: false)
++    }
++
++    func callAsFunction(_ x: MLXArray) -> MLXArray {
++        let scores = gate(x.asType(.float32))
++        let indices = argPartition(-scores, kth: count - 1, axis: -1)[.ellipsis, ..<count]
++        let weights = softmax(takeAlong(scores, indices, axis: -1), axis: -1, precise: true)
++        let routed: MLXArray
++        if let streaming {
++            routed = streaming.reduce(x, indices: indices, weights: weights, layer: layer)
++        } else {
++            routed = (experts!(x, indices) * weights[.ellipsis, .newAxis]).sum(axis: -2)
++        }
++        return routed.asType(x.dtype) + sigmoid(sharedGate(x)) * shared(x)
++    }
++}
++
++final class Qwen4Layer: Module {
++    @ModuleInfo(key: "attn_hyper_connection") private var attentionMix: Qwen4Residual
++    @ModuleInfo(key: "mlp_hyper_connection") private var expertMix: Qwen4Residual
++    @ModuleInfo(key: "linear_attn") var linear: Qwen4DeltaNet?
++    @ModuleInfo(key: "self_attn") var attention: Qwen4Attention?
++    let ple: Qwen4PLE?
++    private let mlp: Qwen4Experts
++
++    init(_ config: Qwen4MoEConfiguration, layer: Int, streaming: Qwen4ExpertStreaming? = nil) {
++        _attentionMix.wrappedValue = Qwen4Residual(config)
++        _expertMix.wrappedValue = Qwen4Residual(config)
++        mlp = Qwen4Experts(config, layer: layer, streaming: streaming)
++        ple = config.pleLayerIds.firstIndex(of: layer + 1).map { Qwen4PLE(config, index: $0) }
++        if config.layerTypes[layer] == "linear_attention" {
++            _linear.wrappedValue = Qwen4DeltaNet(config)
++        } else {
++            _attention.wrappedValue = Qwen4Attention(config)
++        }
++    }
++
++    func callAsFunction(
++        _ input: MLXArray, ids: MLXArray, cache: KVCache?, capture: Bool, rotary: Qwen4Rotary?
++    ) -> (
++        MLXArray, MLXArray?
++    ) {
++        captureRollback(input, ids: ids, cache: cache)
++        return forward(input, ids: ids, cache: cache, capture: capture, rotary: rotary)
++    }
++
++    private func captureRollback(_ input: MLXArray, ids: MLXArray, cache: KVCache?) {
++        if let verification = cache as? Qwen4RecurrentCache, verification.isArmed {
++            let prefixState = (0 ..< (ple == nil ? 2 : 4)).map { verification[$0] }
++            let prefixLength = verification.offset
++            verification.replay = { [self] count, target in
++                target.offset = prefixLength
++                for (index, array) in prefixState.enumerated() { target[index] = array }
++                _ = forward(
++                    input[0..., ..<count], ids: ids[0..., ..<count], cache: target, capture: false)
++            }
++        }
++    }
++
++    func batch(_ input: MLXArray, ids: MLXArray, caches: [KVCache], capture: Bool)
++        -> (MLXArray, MLXArray?)
++    {
++        if let attention {
++            guard let lists = caches as? [CacheList] else {
++                preconditionFailure("Each indexed Qwen4 layer requires a CacheList per request.")
++            }
++            var feature: MLXArray?
++            let attended = attentionMix(input) { mixed in
++                if capture { feature = mixed }
++                return attention(mixed, cache: nil, rotary: nil, rows: lists)
++            }
++            return (expertMix(attended, block: mlp.callAsFunction), feature)
++        }
++        guard let rows = caches as? [ArraysCache] else {
++            preconditionFailure("Each recurrent Qwen4 layer requires an ArraysCache per request.")
++        }
++        for (index, cache) in rows.enumerated() {
++            let row = index ..< (index + 1)
++            captureRollback(input[row], ids: ids[row], cache: cache)
++        }
++        // Recurrent states and PLE histories have fixed shapes at every prefix length.
++        let slots = ple == nil ? 2 : 4
++        let joined = ArraysCache(size: slots)
++        if rows.allSatisfy({ $0.recurrentState == .bf16 }) { joined.setRecurrentState(.bf16) }
++        for slot in 0 ..< slots {
++            guard let example = rows.lazy.compactMap({ $0[slot] }).first else { continue }
++            let fill = slot == 3 ? attentionMix.args.eosTokenId : 0
++            joined[slot] = concatenated(
++                rows.map { row in
++                    row[slot]
++                        ?? MLXArray.full(
++                            example.shape, values: MLXArray(fill), dtype: example.dtype)
++                })
++        }
++        if rows.contains(where: { $0.currentLengths != nil }) {
++            joined.prepare(
++                lengths: concatenated(rows.map { $0.currentLengths ?? MLXArray([ids.dim(1)]) }))
++        }
++        var result = forward(input, ids: ids, cache: joined, capture: capture)
++        for (index, cache) in rows.enumerated() {
++            for slot in 0 ..< slots {
++                if let state = joined[slot] {
++                    cache[slot] = state[index ..< (index + 1)]
++                }
++            }
++            cache.advance(ids.dim(1))
++            cache.offset += ids.dim(1)
++            if joined.recurrentState != .bf16 { result.0 = cache.committingDelta(result.0) }
++        }
++        return result
++    }
++
++    private func forward(
++        _ input: MLXArray, ids: MLXArray, cache: KVCache?, capture: Bool, rotary: Qwen4Rotary? = nil
++    ) -> (
++        MLXArray, MLXArray?
++    ) {
++        let recurrent = cache as? ArraysCache
++        let mask = recurrent?.makeMask(N: ids.dim(1))
++        var hidden = input
++        if let ple {
++            hidden = hidden + ple(hidden, ids: ids, mask: mask, cache: recurrent)
++        }
++        var captured: MLXArray?
++        let attended = attentionMix(hidden) { [self] x in
++            // DFlash uses this layer's mixed attention input.
++            if capture { captured = x }
++            if let linear {
++                return linear(x, mask: mask, cache: recurrent)
++            }
++            return attention!(x, cache: cache as? CacheList, rotary: rotary)
++        }
++        return (expertMix(attended, block: mlp.callAsFunction), captured)
++    }
++}
++
++final class Qwen4Text: Module {
++    @ModuleInfo(key: "embed_tokens") var embedding: Embedding
++    @ModuleInfo(key: "hyper_connection_mixer") private var mixer: Qwen4Residual
++    let layers: [Qwen4Layer]
++    let count: Int
++
++    init(_ args: Qwen4MoEConfiguration, streaming: Qwen4ExpertStreaming? = nil) {
++        count = args.hcCount
++        _embedding.wrappedValue = Embedding(
++            embeddingCount: args.vocabSize, dimensions: args.hiddenSize)
++        layers = args.layerTypes.indices.map { Qwen4Layer(args, layer: $0, streaming: streaming) }
++        _mixer.wrappedValue = Qwen4Residual(args, final: true)
++    }
++
++    func callAsFunction(
++        _ ids: MLXArray, cache: [KVCache]?, capture: Set<Int>,
++        embeddings: MLXArray? = nil, rotary: Qwen4Rotary? = nil, batchCaches: [[KVCache]]? = nil
++    ) -> (
++        MLXArray, [Int: MLXArray]
++    ) {
++        var captured = [Int: MLXArray]()
++        var hidden = tiled(embeddings ?? embedding(ids), repetitions: [1, 1, count])
++        for (index, layer) in layers.enumerated() {
++            let result: (MLXArray, MLXArray?)
++            if let batchCaches {
++                result = layer.batch(
++                    hidden, ids: ids, caches: batchCaches.map { $0[index] },
++                    capture: capture.contains(index))
++            } else {
++                result = layer(
++                    hidden, ids: ids, cache: cache?[index], capture: capture.contains(index),
++                    rotary: rotary)
++            }
++            hidden = result.0
++            if let feature = result.1 { captured[index] = feature }
++        }
++        return (mixer(hidden), captured)
++    }
++}
++
++// Rebuild both recurrent and n-gram state from the accepted prefix after speculative verification.
++public final class Qwen4RecurrentCache: ArraysCache {
++    private var verificationStart: Int?
++    public var isArmed: Bool { verificationStart != nil }
++    fileprivate var replay: ((Int, Qwen4RecurrentCache) -> Void)?
++
++    public func armRollback(prefixLen: Int) {
++        offset = prefixLen
++        verificationStart = prefixLen
++        replay = nil
++    }
++
++    /// Rebuild an intermediate state without consuming the rollback for this verification pass.
++    public func verificationState(at position: Int) -> [MLXArray]? {
++        guard let verificationStart, let replay, verificationStart >= 0,
++            position > verificationStart, position <= offset
++        else { return nil }
++        let current = state
++        if position == offset { return current.map { $0[.ellipsis] } }
++        let snapshot = Qwen4RecurrentCache(size: current.count)
++        snapshot.setRecurrentState(recurrentState)
++        replay(position - verificationStart, snapshot)
++        return snapshot.state
++    }
++
++    public override func copy() -> any KVCache {
++        let result = Qwen4RecurrentCache(size: 0)
++        copyContents(to: result)
++        result.verificationStart = verificationStart
++        result.replay = replay
++        return result
++    }
++
++    public func rollback(nAccepted: Int) {
++        guard let replay else {
++            preconditionFailure("Qwen4 rollback requires a verification pass.")
++        }
++        let count = nAccepted + 1
++        clearTransients()
++        replay(count, self)
++    }
++
++    public func clearTransients() {
++        verificationStart = nil
++        replay = nil
++    }
++}
++
++public final class Qwen4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
++    let model: Qwen4Text
++    @ModuleInfo(key: "lm_head") var lmHead: Linear?
++    public let vocabularySize: Int
++    public let kvHeads: [Int]
++    public var loraLayers: [Module] { model.layers }
++
++    public let expertStreaming: Qwen4ExpertStreaming?
++
++    private let cacheLock = NSLock()
++    private var madeCache = false
++    private var attentionFormat: AttentionCacheFormat?
++
++    /// Select the target cache before ordinary or speculative generation creates any layers.
++    public func enableAttentionCache(_ format: AttentionCacheFormat) throws {
++        try cacheLock.withLock {
++            guard !madeCache, attentionFormat == nil || attentionFormat == format else {
++                throw ModelFactoryError.invalidConfiguration("Select one attention format before creating a Qwen4 cache.")
++            }
++            guard let attention = model.layers.compactMap(\.attention).first else {
++                throw ModelFactoryError.invalidConfiguration("Qwen4 cache selection requires an attention layer.")
++            }
++            _ = try StoredAttentionCache.make(
++                kvHeads: attention.args.numKeyValueHeads, headDim: attention.args.headDim, format: format)
++            attentionFormat = format
++        }
++    }
++
++    package static func create(_ data: Data) throws -> any LanguageModel {
++        Qwen4MoEModel(try configuration(data))
++    }
++
++    static func configuration(_ data: Data) throws -> Qwen4MoEConfiguration {
++        struct Root: Decodable {
++            let textConfig: Qwen4MoEConfiguration?
++        }
++        let decoder = JSONDecoder.json5()
++        decoder.keyDecodingStrategy = .convertFromSnakeCase
++        let config =
++            try decoder.decode(Root.self, from: data).textConfig
++            ?? decoder.decode(Qwen4MoEConfiguration.self, from: data)
++        try config.validate()
++        return config
++    }
++
++    init(_ config: Qwen4MoEConfiguration, streaming: Qwen4ExpertStreaming? = nil) {
++        expertStreaming = streaming
++        vocabularySize = config.vocabSize
++        kvHeads = Array(repeating: config.numKeyValueHeads, count: config.numHiddenLayers)
++        model = Qwen4Text(config, streaming: streaming)
++        if !config.tieWordEmbeddings {
++            _lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
++        }
++    }
++
++    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
++        forwardWithCapture(inputs, cache: cache, captureLayerIDs: []).0
++    }
++
++    public func embedTokens(_ ids: MLXArray) -> MLXArray { model.embedding(ids) }
++
++    package func multimodalLogits(
++        ids: MLXArray, embeddings: MLXArray, cosine: MLXArray, sine: MLXArray,
++        cache: [KVCache]?, lastTokenOnly: Bool
++    ) -> MLXArray {
++        let angles = Qwen4Rotary(cosine: cosine, sine: sine)
++        let output = model(ids, cache: cache, capture: [], embeddings: embeddings, rotary: angles).0
++        return projectLogits(lastTokenOnly ? output[0..., (-1)..., 0...] : output)
++    }
++
++    public func projectLogits(_ hidden: MLXArray) -> MLXArray {
++        lmHead?(hidden) ?? model.embedding.asLinear(hidden)
++    }
++
++    public func forwardWithCapture(_ inputs: MLXArray, cache: [KVCache]?, captureLayerIDs: Set<Int>)
++        -> (MLXArray, [Int: MLXArray])
++    {
++        let (output, features) = model(inputs, cache: cache, capture: captureLayerIDs)
++        return (projectLogits(output), features)
++    }
++
++    /// Verify equal-width token blocks with one independently owned cache per row.
++    /// Callers arm each recurrent cache and trim each attention cache as in single-row verification.
++    public func forwardBatchWithCapture(
++        _ inputs: MLXArray, caches: [[KVCache]], captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        precondition(
++            inputs.ndim == 2 && !caches.isEmpty && inputs.dim(0) == caches.count
++                && inputs.dim(1) > 0, "Expected [batch, width] Qwen4 verification tokens.")
++        precondition(
++            caches.allSatisfy { $0.count == model.layers.count },
++            "Each Qwen4 request requires a cache for every layer.")
++        if caches.count == 1 {
++            return forwardWithCapture(inputs, cache: caches[0], captureLayerIDs: captureLayerIDs)
++        }
++        let (output, features) = model(
++            inputs, cache: nil, capture: captureLayerIDs, batchCaches: caches)
++        return (projectLogits(output), features)
++    }
++
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        let format = try cacheLock.withLock {
++            if let requested = parameters?.attentionFormat, requested != attentionFormat {
++                throw ModelFactoryError.invalidConfiguration("Select the Qwen4 attention format on the loaded target.")
++            }
++            try attentionFormat?.validate(parameters)
++            madeCache = true
++            return attentionFormat
++        }
++        let cache: [KVCache] = try model.layers.map { layer -> KVCache in
++            if layer.linear != nil {
++                return Qwen4RecurrentCache(size: layer.ple == nil ? 2 : 4)
++            }
++            if let format, let attention = layer.attention {
++                let storage = try StoredAttentionCache.make(
++                    kvHeads: attention.args.numKeyValueHeads, headDim: attention.args.headDim, format: format)
++                return CacheList(storage, KVCacheSimple())
++            }
++            return CacheList(KVCacheSimple(), KVCacheSimple())
++        }
++        return try (parameters?.recurrentState ?? .fp32).configureGatedDelta(cache)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/Qwen4MoEAttention.swift b/Libraries/MLXLLM/Models/Qwen4MoEAttention.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..783bf1d9d0052746958c0c51c3afd36b53f21909
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/Qwen4MoEAttention.swift
+@@ -0,0 +1,316 @@
++//
++//  Qwen4MoEAttention.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++
++// Preserve the history of each sequence when the batch includes right padding.
++func qwen4History(_ input: MLXArray, count: Int, cache: ArraysCache?) -> MLXArray {
++    let start = input.dim(1) - count
++    guard let lengths = cache?.currentLengths else {
++        return MLX.contiguous(input[0..., start...])
++    }
++    let valid = clip(lengths, min: 0, max: start)
++    var positions = valid[0..., .newAxis] + MLXArray(0 ..< count)
++    if input.ndim == 3 { positions = positions[.ellipsis, .newAxis] }
++    return takeAlong(input, positions, axis: 1)
++}
++
++final class Qwen4DeltaNet: Module {
++    let args: Qwen4MoEConfiguration
++    let conv1d: Conv1d
++    let norm: RMSNorm
++    @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
++    @ParameterInfo(key: "A_log") var aLog: MLXArray
++    @ModuleInfo(key: "in_proj_qkv") var qkv: Linear
++    @ModuleInfo(key: "in_proj_z") var gate: Linear
++    @ModuleInfo(key: "in_proj_a") var a: Linear
++    @ModuleInfo(key: "in_proj_b") var b: Linear
++    @ModuleInfo(key: "out_proj") var output: Linear
++
++    init(_ config: Qwen4MoEConfiguration) {
++        args = config
++        let values = config.linearNumValueHeads * config.linearValueHeadDim
++        let channels = 2 * config.linearNumKeyHeads * config.linearKeyHeadDim + values
++        conv1d = Conv1d(
++            inputChannels: channels, outputChannels: channels,
++            kernelSize: config.linearConvKernelDim, groups: channels, bias: false)
++        norm = RMSNorm(dimensions: config.linearValueHeadDim, eps: config.rmsNormEps)
++        _dtBias.wrappedValue = MLXArray.ones([config.linearNumValueHeads])
++        _aLog.wrappedValue = MLXArray.zeros([config.linearNumValueHeads])
++        _qkv.wrappedValue = Linear(config.hiddenSize, channels, bias: false)
++        _gate.wrappedValue = Linear(config.hiddenSize, values, bias: false)
++        _a.wrappedValue = Linear(config.hiddenSize, config.linearNumValueHeads, bias: false)
++        _b.wrappedValue = Linear(config.hiddenSize, config.linearNumValueHeads, bias: false)
++        _output.wrappedValue = Linear(values, config.hiddenSize, bias: false)
++    }
++
++    func callAsFunction(_ x: MLXArray, mask: MLXArray?, cache: ArraysCache?) -> MLXArray {
++        let (batch, length, _) = x.shape3
++        let keep = args.linearConvKernelDim - 1
++        var projected = qkv(x)
++        if let mask {
++            projected = MLX.where(mask[.ellipsis, .newAxis], projected, 0)
++        }
++        let past = cache?[0] ?? MLXArray.zeros([batch, keep, projected.dim(-1)], dtype: x.dtype)
++        let full = concatenated([past, projected], axis: 1)
++        cache?[0] = qwen4History(full, count: keep, cache: cache)
++        let width = args.linearKeyHeadDim
++        let keySize = width * args.linearNumKeyHeads
++        let parts = MLX.split(silu(conv1d(full)), indices: [keySize, 2 * keySize], axis: -1)
++        func normalize(_ part: MLXArray) -> MLXArray {
++            let heads = part.reshaped(batch, length, args.linearNumKeyHeads, width)
++            return MLXFast.rmsNorm(heads, weight: .mlxNone, eps: 1e-6 / Float(width))
++        }
++        let (attended, state) = gatedDeltaUpdate(
++            q: normalize(parts[0]) / Float(width),
++            k: normalize(parts[1]) / sqrt(Float(width)),
++            v: parts[2].reshaped(batch, length, args.linearNumValueHeads, args.linearValueHeadDim),
++            a: a(x), b: b(x), aLog: aLog, dtBias: dtBias, state: cache?[1], mask: mask,
++            useKernel: !training)
++        cache?[1] = state
++        cache?.advance(length)
++        cache?.offset += length
++        let z = gate(x).asType(.float32)
++        let weights = args.outputGateType == "sigmoid" ? sigmoid(z) : silu(z)
++        let result = norm(attended).reshaped(batch, length, -1) * weights
++        let gatedResult = output(result.asType(x.dtype))
++        return cache?.committingDelta(gatedResult) ?? gatedResult
++    }
++}
++
++/// Image and video positions rotate only the leading dimensions of each head.
++struct Qwen4Rotary {
++    let cosine: MLXArray
++    let sine: MLXArray
++
++    // Each complete block takes the coordinates of its first token in the full cache.
++    static func blockStarts(_ phases: MLXArray, ratio: Int) -> Qwen4Rotary {
++        let first = MLXArray(0 ..< (phases.dim(1) / ratio)) * ratio
++        let angles = take(phases, first, axis: 1).split(parts: 2, axis: -1)
++        return Qwen4Rotary(cosine: angles[0], sine: angles[1])
++    }
++
++    func apply(_ input: MLXArray) -> MLXArray {
++        let width = cosine.dim(-1)
++        let rotated = input[.ellipsis, ..<width]
++        let halves = rotated.split(parts: 2, axis: -1)
++        let swapped = concatenated([-halves[1], halves[0]], axis: -1)
++        let prefix =
++            rotated * cosine.expandedDimensions(axis: 1) + swapped
++            * sine.expandedDimensions(axis: 1)
++        if input.dim(-1) == width { return prefix }
++        return concatenated([prefix, input[.ellipsis, width...]], axis: -1)
++    }
++}
++
++final class Qwen4Indexer: Module {
++    let args: Qwen4MoEConfiguration
++    @ModuleInfo(key: "index_qk_proj") var projection: Linear
++    @ModuleInfo(key: "q_layernorm") var queryNorm: RMSNorm
++    @ModuleInfo(key: "k_layernorm") var keyNorm: RMSNorm
++    let rope: RoPE
++    let blockRope: RoPE
++
++    init(_ config: Qwen4MoEConfiguration) {
++        args = config
++        let dim = config.indexerHeadDim
++        _projection.wrappedValue = Linear(
++            config.hiddenSize, (config.indexerNHeads + 1) * dim, bias: false)
++        _queryNorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
++        _keyNorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
++        rope = RoPE(dimensions: config.rotaryDim, base: config.ropeParameters.ropeTheta)
++        blockRope = RoPE(
++            dimensions: config.rotaryDim, base: config.ropeParameters.ropeTheta,
++            scale: Float(config.indexerCompressRatio))
++    }
++
++    func scores(_ projected: MLXArray, cache: KVCache?, rotary: Qwen4Rotary?) -> MLXArray? {
++        let (batch, length, _) = projected.shape3
++        let dim = args.indexerHeadDim
++        let ratio = args.indexerCompressRatio
++        let split = args.indexerNHeads * dim
++        var raw = projected[.ellipsis, split...].expandedDimensions(axis: 1)
++        // A compressed block takes the rotary coordinates of its first token, even across chunks.
++        var phases = rotary.map {
++            concatenated([$0.cosine, $0.sine], axis: -1).expandedDimensions(axis: 1)
++        }
++        if let cache {
++            let updated = cache.update(keys: raw, values: phases ?? raw)
++            raw = updated.0
++            if rotary != nil { phases = updated.1 }
++        }
++        let total = raw.dim(2)
++        let blocks = total / ratio
++        guard blocks > args.indexerBudget / ratio else { return nil }
++        let complete = raw[0..., 0, ..<(blocks * ratio), 0...]
++        let grouped = complete.reshaped(batch, blocks, ratio, dim).asType(.float32)
++        let pooled = grouped.mean(axis: 2).asType(raw.dtype)
++        let q = projected[.ellipsis, ..<split].reshaped(batch, length, args.indexerNHeads, dim)
++        let normalized = queryNorm(q).transposed(0, 2, 1, 3)
++        let queries: MLXArray
++        let keys: MLXArray
++        if let rotary, let phases {
++            let grouped = Qwen4Rotary.blockStarts(phases[0..., 0], ratio: ratio)
++            keys = grouped.apply(keyNorm(pooled).expandedDimensions(axis: 1)).squeezed(axis: 1)
++                .asType(.float32)
++            queries = rotary.apply(normalized)
++        } else {
++            keys = blockRope(keyNorm(pooled)).asType(.float32)
++            queries = rope(normalized, offset: total - length)
++        }
++        let dot = matmul(queries.asType(.float32), keys.transposed(0, 2, 1)[0..., .newAxis])
++        return maximum(dot, 0).sum(axis: 1) / sqrt(Float(dim))
++    }
++
++    private static func topBlocks(_ scores: MLXArray, count: Int) -> MLXArray {
++        argPartition(-scores, kth: count - 1, axis: -1)[.ellipsis, ..<count].asType(.int32)
++    }
++
++    // During single-token decode every complete block is visible to the final query.
++    static func decodeRows(scores: MLXArray, total: Int, budget: Int, ratio: Int) -> MLXArray {
++        let chosen = topBlocks(scores, count: budget / ratio)
++        let ordered = MLX.sorted(chosen, axis: -1)
++        let expanded = ordered[.ellipsis, .newAxis] * ratio + MLXArray(0 ..< ratio)
++        let rows = expanded.reshaped(scores.dim(0), 1, budget)
++        let tail = total % ratio
++        guard tail > 0 else { return rows }
++        let last = broadcast(MLXArray((total - tail) ..< total), to: [scores.dim(0), 1, tail])
++        return concatenated([rows, last], axis: -1)
++    }
++
++    // Each query selects whole blocks plus the visible part of its unfinished block.
++    static func mask(scores: MLXArray, total: Int, budget: Int, ratio: Int) -> MLXArray {
++        let (batch, length, blocks) = scores.shape3
++        let count = budget / ratio
++        let positions = MLXArray((total - length) ..< total)[.newAxis, 0..., .newAxis]
++        let complete = floorDivide(positions + 1, ratio)
++        let allowed = MLXArray(0 ..< blocks) .< complete
++        let ranked = MLX.where(allowed, scores, -Float.infinity)
++        let indices = topBlocks(ranked, count: count)
++        let selected = putAlong(
++            MLXArray.zeros([batch, length, blocks + 1], dtype: .bool), indices,
++            values: MLXArray(true), axis: -1)
++        let tokens = MLXArray(0 ..< total)
++        let groups = floorDivide(tokens, ratio)
++        let picked = take(selected, groups, axis: -1)
++        let visible = logicalOr(picked, groups .== complete)
++        return logicalAnd(visible, tokens .<= positions).expandedDimensions(axis: 1)
++    }
++}
++
++final class Qwen4Attention: Module {
++    let args: Qwen4MoEConfiguration
++    let indexer: Qwen4Indexer
++    let rope: RoPE
++    @ModuleInfo(key: "q_proj") var query: Linear
++    @ModuleInfo(key: "k_proj") var key: Linear
++    @ModuleInfo(key: "v_proj") var value: Linear
++    @ModuleInfo(key: "o_proj") var output: Linear
++    @ModuleInfo(key: "q_norm") var queryNorm: RMSNorm
++    @ModuleInfo(key: "k_norm") var keyNorm: RMSNorm
++
++    init(_ config: Qwen4MoEConfiguration) {
++        args = config
++        let dim = config.headDim
++        let size = config.hiddenSize
++        indexer = Qwen4Indexer(config)
++        rope = RoPE(dimensions: config.rotaryDim, base: config.ropeParameters.ropeTheta)
++        _query.wrappedValue = Linear(size, 2 * config.numAttentionHeads * dim, bias: false)
++        _key.wrappedValue = Linear(size, config.numKeyValueHeads * dim, bias: false)
++        _value.wrappedValue = Linear(size, config.numKeyValueHeads * dim, bias: false)
++        _output.wrappedValue = Linear(config.numAttentionHeads * dim, size, bias: false)
++        _queryNorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
++        _keyNorm.wrappedValue = RMSNorm(dimensions: dim, eps: config.rmsNormEps)
++    }
++
++    func callAsFunction(
++        _ x: MLXArray, cache: CacheList?, rotary: Qwen4Rotary?, rows: [CacheList]? = nil
++    ) -> MLXArray {
++        let (batch, length, _) = x.shape3
++        let qg = query(x).reshaped(batch, length, args.numAttentionHeads, -1).split(
++            parts: 2, axis: -1)
++        let q = queryNorm(qg[0]).transposed(0, 2, 1, 3)
++        let k = keyNorm(key(x).reshaped(batch, length, args.numKeyValueHeads, -1)).transposed(
++            0, 2, 1, 3)
++        let v = value(x).reshaped(batch, length, args.numKeyValueHeads, -1).transposed(0, 2, 1, 3)
++        let projected = indexer.projection(x)
++        let attended: MLXArray
++        if let rows {
++            // Each row rotates its own positions and selects its own completed indexer blocks.
++            attended = concatenated(
++                rows.enumerated().map { index, row in
++                    let slice = index ..< (index + 1)
++                    return attend(
++                        x[slice], q: q[slice], k: k[slice], v: v[slice],
++                        projected: projected[slice],
++                        cache: row, rotary: nil)
++                })
++        } else {
++            attended = attend(
++                x, q: q, k: k, v: v, projected: projected, cache: cache, rotary: rotary)
++        }
++        let merged = attended.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
++        return output(merged * sigmoid(qg[1].reshaped(batch, length, -1)))
++    }
++
++    private func attend(
++        _ x: MLXArray, q: MLXArray, k: MLXArray, v: MLXArray, projected: MLXArray,
++        cache: CacheList?, rotary: Qwen4Rotary?
++    ) -> MLXArray {
++        let length = x.dim(1)
++        let offset = cache?[0].offset ?? 0
++        let queries = rotary?.apply(q) ?? rope(q, offset: offset)
++        let keys = rotary?.apply(k) ?? rope(k, offset: offset)
++        let scale = 1 / sqrt(Float(args.headDim))
++        let scores = indexer.scores(projected, cache: cache?[1], rotary: rotary)
++        let attended: MLXArray
++        if length == 1, let scores, let packed = cache?[0] as? StoredAttentionCache {
++            let rows = Qwen4Indexer.decodeRows(
++                scores: scores, total: offset + length, budget: args.indexerBudget,
++                ratio: args.indexerCompressRatio)
++            attended = packed.updateAndAttend(
++                queries: queries, keys: keys, values: v, scale: scale, rows: rows)
++        } else if length == 1, let scores, let plain = cache?[0] as? KVCacheSimple,
++            type(of: plain) == KVCacheSimple.self, !plain.turboQuantEnabled,
++            plain.compressedOffset == 0
++        {
++            let (allKeys, allValues) = plain.update(keys: keys, values: v)
++            let rows = Qwen4Indexer.decodeRows(
++                scores: scores, total: allKeys.dim(2), budget: args.indexerBudget,
++                ratio: args.indexerCompressRatio)
++            attended = Self.decode(
++                queries: queries, keys: allKeys, values: allValues, rows: rows, scale: scale)
++        } else {
++            let mask: MLXFast.ScaledDotProductAttentionMaskMode
++            if let scores {
++                mask = .array(
++                    Qwen4Indexer.mask(
++                        scores: scores, total: offset + length, budget: args.indexerBudget,
++                        ratio: args.indexerCompressRatio))
++            } else {
++                mask = createAttentionMask(h: x, cache: cache?[0])
++            }
++            attended = attentionWithCacheUpdate(
++                queries: queries, keys: keys, values: v, cache: cache?[0], scale: scale, mask: mask)
++        }
++        // DFlash trims both child caches using the parent offset after verification.
++        cache?.offset = offset + length
++        return attended
++    }
++
++    static func decode(
++        queries: MLXArray, keys: MLXArray, values: MLXArray, rows: MLXArray, scale: Float
++    ) -> MLXArray {
++        let indices = rows[.ellipsis, .newAxis]
++        return attentionWithCacheUpdate(
++            queries: queries, keys: takeAlong(keys, indices, axis: 2),
++            values: takeAlong(values, indices, axis: 2), cache: nil, scale: scale)
++    }
++}
+diff --git a/Libraries/MLXLLM/Models/Qwen4MoECheckpoint.swift b/Libraries/MLXLLM/Models/Qwen4MoECheckpoint.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..2683f40826ab7ae6e9f0380dcac2d991e58678db
+--- /dev/null
++++ b/Libraries/MLXLLM/Models/Qwen4MoECheckpoint.swift
+@@ -0,0 +1,128 @@
++//
++//  Qwen4MoECheckpoint.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++//
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++private enum Qwen4CheckpointError: Error {
++    case inconsistentHash(String)
++    case incompleteShards(String)
++    case missingProjection(String)
++}
++
++extension Qwen4MoEModel {
++    public var excludedCheckpointNamespaces: [String] {
++        ["mtp", "model.mtp", "model.visual", "model.vision_tower", "visual", "vision_tower"]
++            + (expertStreaming?.namespaces ?? [])
++    }
++
++    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
++        // The original checkpoint stores offsets from one. MLX stores the final norm scales.
++        let foldNorms = weights.keys.contains {
++            $0.hasPrefix("model.language_model.")
++                || ($0.hasPrefix("language_model.") && $0.contains(".ngram_embedding.shards."))
++        }
++        let norms = [
++            "hc_norm", "q_norm", "k_norm", "q_layernorm", "k_layernorm",
++            "norm_key", "norm_query", "norm_conv",
++        ]
++        var result = [String: MLXArray]()
++        for (original, tensor) in weights {
++            if excludedCheckpointNamespaces.contains(where: { original.hasPrefix($0 + ".") }) {
++                continue
++            }
++            var key = original
++            if key.hasPrefix("model.language_model.") {
++                key = "model." + key.dropFirst("model.language_model.".count)
++            } else if key.hasPrefix("language_model.") {
++                key.removeFirst("language_model.".count)
++            }
++            if key.hasSuffix("rotary_emb.inv_freq") { continue }
++            if key.hasSuffix(".mlp.experts.gate_up_proj") {
++                let parts = tensor.split(parts: 2, axis: -2)
++                let base = key.dropLast("experts.gate_up_proj".count)
++                result[base + "switch_mlp.gate_proj.weight"] = parts[0]
++                result[base + "switch_mlp.up_proj.weight"] = parts[1]
++                continue
++            }
++            key = key.replacingOccurrences(
++                of: ".mlp.experts.down_proj", with: ".mlp.switch_mlp.down_proj.weight")
++            key = key.replacingOccurrences(
++                of: ".ngram_embedding.shard_", with: ".ngram_embedding.shards.")
++            if key.hasSuffix("conv1d.weight"), tensor.ndim == 3, tensor.dim(1) == 1 {
++                result[key] = tensor.transposed(0, 2, 1)
++            } else if foldNorms && norms.contains(where: { key.hasSuffix(".\($0).weight") }) {
++                result[key] = tensor + 1
++            } else {
++                result[key] = tensor
++            }
++        }
++        for key in result.keys.filter({ $0.contains(".block_inject_weight.") }) {
++            let target = key.replacingOccurrences(
++                of: ".block_inject_weight.", with: ".input_mix_weight_down.")
++            guard let down = result[target], let inject = result.removeValue(forKey: key) else {
++                throw Qwen4CheckpointError.missingProjection(target)
++            }
++            result[target] = concatenated([down, inject], axis: -2)
++        }
++        for (index, layer) in model.layers.enumerated() {
++            guard let table = layer.ple?.embedding else { continue }
++            try table.convert(&result, prefix: "model.layers.\(index).ple.ple_embedding.")
++        }
++        return filterLMHeadWeights(from: result, tiedWordEmbeddings: lmHead == nil)
++    }
++}
++
++extension Qwen4NGram {
++    fileprivate func convert(_ weights: inout [String: MLXArray], prefix: String) throws {
++        var offset: Int64 = 0
++        let offsets = sizes.map { size in
++            defer { offset += Int64(size) }
++            return offset
++        }
++        for (suffix, expected) in [
++            ("layer_multipliers", multipliers),
++            ("ngram_heads_vocab_sizes", sizes.map(Int64.init)),
++            ("ngram_heads_offsets", offsets),
++        ] {
++            if let saved = weights.removeValue(forKey: prefix + suffix),
++                saved.asArray(Int64.self) != expected
++            {
++                throw Qwen4CheckpointError.inconsistentHash(prefix + suffix)
++            }
++        }
++
++        // HF shards divide the padded table evenly. MLX divides it at head boundaries.
++        let table = prefix + "ngram_embedding."
++        let shards = table + "shards."
++        for suffix in ["weight", "scales", "biases"] {
++            guard let rows = weights[shards + "0." + suffix]?.dim(0) else { continue }
++            guard rows > 0 else { throw Qwen4CheckpointError.incompleteShards(shards) }
++            var start = 0
++            for (head, size) in sizes.enumerated() {
++                let end = start + size
++                var pieces = [MLXArray]()
++                while start < end {
++                    let index = start / rows
++                    let key = "\(shards)\(index).\(suffix)"
++                    guard let shard = weights[key], shard.dim(0) == rows else {
++                        throw Qwen4CheckpointError.incompleteShards(key)
++                    }
++                    let from = start % rows
++                    let count = min(rows - from, end - start)
++                    pieces.append(shard[from ..< (from + count)])
++                    start += count
++                }
++                weights["\(table)\(head).\(suffix)"] = concatenated(pieces, axis: 0)
++            }
++        }
++        for key in weights.keys.filter({ $0.hasPrefix(shards) }) {
++            weights.removeValue(forKey: key)
++        }
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoE.swift b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..388db8221e232db9196857af6c24c8f7c2e4a1a8
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+@@ -0,0 +1,357 @@
++//
++//  Qwen4MoE.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++//
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXLMCommon
++import MLXNN
++
++private let ropeDelta = LMOutput.Key<MLXArray>("qwen4_moe.ropeDeltas")
++
++private protocol Qwen4Language: LLMModel {
++    var vocabularySize: Int { get }
++    func embedTokens(_ ids: MLXArray) -> MLXArray
++    func multimodalLogits(
++        ids: MLXArray, embeddings: MLXArray, cosine: MLXArray, sine: MLXArray,
++        cache: [KVCache]?, lastTokenOnly: Bool
++    ) -> MLXArray
++}
++
++extension Qwen4MoEModel: Qwen4Language {}
++extension Qwen4ExpModel: Qwen4Language {}
++
++public final class Qwen4MoE: Module, VLMModel, PreparedInputSplitting {
++    private struct Configuration: Decodable {
++        struct Text: Decodable {
++            struct Rope: Decodable {
++                let interleaved: Bool?
++                let type: String?
++                let ropeTheta: Double
++                let partialRotaryFactor: Double
++                let mropeSection: [Int]
++
++                enum CodingKeys: String, CodingKey {
++                    case interleaved = "mrope_interleaved"
++                    case type = "rope_type"
++                    case ropeTheta = "rope_theta"
++                    case partialRotaryFactor = "partial_rotary_factor"
++                    case mropeSection = "mrope_section"
++                }
++            }
++            let headDim: Int
++            let hiddenSize: Int
++            let modelType: String?
++            let vocabSize: Int
++            let attentionBias: Bool?
++            let normTopK: Bool?
++            let rope: Rope
++
++            enum CodingKeys: String, CodingKey {
++                case modelType = "model_type"
++                case vocabSize = "vocab_size"
++                case attentionBias = "attention_bias"
++                case normTopK = "norm_topk_prob"
++                case headDim = "head_dim"
++                case hiddenSize = "hidden_size"
++                case rope = "rope_parameters"
++            }
++        }
++        let text: Text
++        let vision: Qwen3VLConfiguration.VisionConfiguration
++        let image: Int
++        let video: Int
++        let start: Int
++        let end: Int?
++        let modelType: String
++        let architectures: [String]?
++        let languageOnly: Bool?
++
++        enum CodingKeys: String, CodingKey {
++            case architectures
++            case modelType = "model_type"
++            case languageOnly = "language_model_only"
++            case end = "vision_end_token_id"
++            case text = "text_config"
++            case vision = "vision_config"
++            case image = "image_token_id"
++            case video = "video_token_id"
++            case start = "vision_start_token_id"
++        }
++    }
++
++    private let config: Configuration
++    @ModuleInfo(key: "language_model") private var language: any Qwen4Language
++    @ModuleInfo(key: "vision_tower") var vision: Qwen3VLVision.VisionModel
++    private let rotary: Qwen3VLLanguage.RotaryEmbedding
++
++    static func create(_ data: Data) throws -> any LanguageModel {
++        try makeModel(data)
++    }
++
++    private static func flashNext(_ data: Data, config: Configuration) throws
++        -> Qwen4ExpConfiguration
++    {
++        let vision = config.vision
++        let text = config.text
++        let params = text.rope
++        guard config.architectures == ["Qwen4ExpForConditionalGeneration"],
++            config.modelType == "qwen4_exp", config.languageOnly != true,
++            text.modelType == "qwen4_exp_text", vision.modelType == "qwen4_exp",
++            text.attentionBias != true, text.normTopK != false,
++            let end = config.end, Set([config.image, config.video, config.start, end]).count == 4,
++            [config.image, config.video, config.start, end].allSatisfy({ $0 >= 0 && $0 < text.vocabSize })
++        else { throw VLMError.processing("Select a Flash-Next vision checkpoint with distinct media tokens.") }
++        let language = try Qwen4ExpConfiguration.visionText(data)
++        let side = Double(vision.numPositionEmbeddings).squareRoot()
++        let sections = params.mropeSection
++        let half = Int(Float(text.headDim) * Float(params.partialRotaryFactor)) / 2
++        guard vision.outHiddenSize == text.hiddenSize, vision.hiddenSize > 0,
++            vision.numHeads > 0, vision.hiddenSize.isMultiple(of: vision.numHeads),
++            (vision.hiddenSize / vision.numHeads).isMultiple(of: 4),
++            vision.depth > 0, vision.intermediateSize > 0, vision.inChannels == 3,
++            vision.patchSize > 0, vision.temporalPatchSize == 2, vision.spatialMergeSize == 2,
++            vision.hiddenAct == "gelu_pytorch_tanh", vision.deepstackVisualIndexes.isEmpty,
++            side > 0, side.rounded() == side, params.interleaved != false,
++            params.type == nil || params.type == "default",
++            sections.count == 3, sections.allSatisfy({ $0 > 0 && $0 <= half }),
++            sections.reduce(0, +) == half, sections[1] <= (half + 1) / 3, sections[2] <= half / 3
++        else { throw VLMError.processing("Invalid Flash-Next vision dimensions or rotary sections.") }
++        return language
++    }
++
++    public static func validateFlashNext(configuration: Data, processor: Data) throws {
++        let decoder = JSONDecoder.json5()
++        let config = try decoder.decode(Configuration.self, from: configuration)
++        _ = try flashNext(configuration, config: config)
++        let name = try decoder.decode(BaseProcessorConfiguration.self, from: processor).processorClass
++        let settings = try decoder.decode(Qwen3VLProcessorConfiguration.self, from: processor)
++        guard ["Qwen3VLProcessor", "Qwen4VLProcessor"].contains(name),
++            settings.imageProcessorType == "Qwen2VLImageProcessorFast",
++            settings.patchSize == config.vision.patchSize, settings.mergeSize == config.vision.spatialMergeSize,
++            settings.temporalPatchSize == config.vision.temporalPatchSize,
++            settings.imageMean.count == 3, settings.imageMean.allSatisfy(\.isFinite),
++            settings.imageStd.count == 3, settings.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
++            settings.minPixels > 0, settings.maxPixels >= settings.minPixels
++        else { throw VLMError.processing("The image processor does not match the Flash-Next vision tower.") }
++    }
++
++    public func validate(tokenizer: any Tokenizer) throws {
++        guard language is Qwen4ExpModel, let end = config.end else { return }
++        guard tokenizer.convertTokenToId("<|vision_start|>") == config.start,
++            tokenizer.convertTokenToId("<|vision_end|>") == end,
++            tokenizer.convertTokenToId("<|image_pad|>") == config.image,
++            tokenizer.convertTokenToId("<|video_pad|>") == config.video
++        else { throw VLMError.processing("The Flash-Next tokenizer has incompatible media tokens.") }
++    }
++
++    static func loadGGUF(_ checkpoint: GGUFVisionCheckpoint) throws -> Qwen4MoE {
++        let model = try makeModel(checkpoint.configuration)
++        try checkpoint.loadLanguage(into: model.language)
++        try checkpoint.projector.load(into: model.vision)
++        materializeModelForInference(model)
++        return model
++    }
++
++    private static func makeModel(_ data: Data) throws -> Qwen4MoE {
++        let config = try JSONDecoder.json5().decode(Configuration.self, from: data)
++        let params = config.text.rope
++        if config.modelType == "qwen4_exp" {
++            let language = try Qwen4ExpModel(flashNext(data, config: config))
++            let width = Int(Float(config.text.headDim) * Float(params.partialRotaryFactor))
++            return Qwen4MoE(config, language: language, rotaryDim: width)
++        }
++        let dim = Int(Double(config.text.headDim) * params.partialRotaryFactor)
++        guard config.vision.outHiddenSize == config.text.hiddenSize,
++            config.vision.deepstackVisualIndexes.isEmpty, config.vision.spatialMergeSize > 0,
++            params.mropeSection.count == 3, params.mropeSection.reduce(0, +) == dim / 2,
++            let language = try Qwen4MoEModel.create(data) as? Qwen4MoEModel
++        else {
++            throw VLMError.processing("Qwen4 vision and text dimensions do not match.")
++        }
++        return Qwen4MoE(config, language: language, rotaryDim: dim)
++    }
++
++    private init(_ config: Configuration, language: any Qwen4Language, rotaryDim: Int) {
++        self.config = config
++        _language.wrappedValue = language
++        _vision.wrappedValue = Qwen3VLVision.VisionModel(config.vision)
++        rotary = Qwen3VLLanguage.RotaryEmbedding(
++            headDim: rotaryDim, base: config.text.rope.ropeTheta,
++            ropeScaling: .init(mropeInterleaved: true, mropeSection: config.text.rope.mropeSection))
++    }
++
++    public var vocabularySize: Int { language.vocabularySize }
++    public var loraLayers: [Module] { language.loraLayers }
++
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        if let flash = language as? Qwen4ExpModel {
++            return try flash.makeCache(parameters: parameters, vision: true)
++        }
++        return try language.newCache(parameters: parameters)
++    }
++
++    private func offset(_ cache: [KVCache]?) -> Int {
++        // Flash-Next's recurrent cache tracks padding. Only attention tracks token positions.
++        if language is Qwen4ExpModel {
++            guard let layer = cache?.first(where: { $0 is CacheList }) as? CacheList else { return 0 }
++            return layer[0].offset
++        }
++        return cache?.first?.offset ?? 0
++    }
++
++    public var excludedCheckpointNamespaces: [String] {
++        language is Qwen4ExpModel ? ["mtp", "model.mtp", "language_model.model.mtp"] : []
++    }
++
++    public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
++        guard let flash = language as? Qwen4ExpModel else {
++            var result = checkpoint
++            result.weights = try sanitize(weights: checkpoint.weights)
++            return result
++        }
++        var result = try flash.prepareCheckpoint(checkpoint, retainingVision: true)
++        guard let patch = result.weights["vision_tower.patch_embed.proj.weight"], patch.ndim == 5,
++            patch.dim(1) == config.vision.inChannels || patch.dim(-1) == config.vision.inChannels
++        else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Missing or invalid Flash-Next patch projection.")
++        }
++        result.weights = Qwen3VLVision.VisionModel.sanitize(weights: result.weights, config: config.vision)
++        return result
++    }
++
++    public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
++        if language is Qwen4ExpModel {
++            return try prepareCheckpoint(.init(weights: weights)).weights
++        }
++        let text = try language.sanitize(weights: weights)
++        var result = Dictionary(
++            uniqueKeysWithValues: text.map { ("language_model." + $0.key, $0.value) })
++        let prefixes = ["model.visual.", "model.vision_tower.", "vision_tower.", "visual."]
++        for (key, value) in weights {
++            if let prefix = prefixes.first(where: { key.hasPrefix($0) }) {
++                result["vision_tower." + key.dropFirst(prefix.count)] = value
++            }
++        }
++        return Qwen3VLVision.VisionModel.sanitize(weights: result, config: config.vision)
++    }
++
++    private func merge(
++        _ pixels: MLXArray?, frames: [THW]?, token: Int, ids: [Int],
++        embeddings: inout MLXArray
++    ) throws {
++        let slots = ids.indices.filter { ids[$0] == token }
++        guard let pixels, let frames, !frames.isEmpty else {
++            guard slots.isEmpty else {
++                throw VLMError.processing("Qwen4 media input lacks pixel data or frame dimensions.")
++            }
++            return
++        }
++        let mergeSize = config.vision.spatialMergeSize
++        let patchWidth =
++            config.vision.patchSize * config.vision.patchSize
++            * config.vision.temporalPatchSize * config.vision.inChannels
++        let rows = frames.reduce(0) { $0 + $1.product }
++        guard
++            frames.allSatisfy({
++                $0.t > 0 && $0.h > 0 && $0.w > 0 && $0.h % mergeSize == 0 && $0.w % mergeSize == 0
++            }),
++            pixels.shape == [rows, patchWidth], slots.count == rows / (mergeSize * mergeSize)
++        else {
++            throw VLMError.processing(
++                "Qwen4 media patch dimensions or token count do not match the grid.")
++        }
++        let typed = pixels.asType(vision.patchEmbed.proj.weight.dtype)
++        let features = vision(typed, gridTHW: frames).0.asType(embeddings.dtype)
++        embeddings[0, MLXArray(slots), 0...] = features
++    }
++
++    private func forward(
++        ids: MLXArray, embeddings: MLXArray, positions: MLXArray,
++        cache: [KVCache]?, lastTokenOnly: Bool
++    ) -> MLXArray {
++        let (cosine, sine) = rotary(positionIds: positions, dtype: embeddings.dtype)
++        return language.multimodalLogits(
++            ids: ids, embeddings: embeddings, cosine: cosine,
++            sine: sine, cache: cache, lastTokenOnly: lastTokenOnly)
++    }
++
++    public func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        let tokens = input.text.tokens
++        let ids = tokens.ndim == 1 ? tokens[.newAxis] : tokens
++        guard ids.ndim == 2, ids.dim(0) == 1, ids.dim(1) > 0 else {
++            throw VLMError.processing("Qwen4 vision requires one nonempty token sequence.")
++        }
++        let offset = offset(cache)
++        let start = try QwenVL.continuationAnchor(
++            model: "Qwen4MoE", key: ropeDelta, cacheOffset: offset, batchSize: 1, state: state)
++        let imageGrid = input.image?.frames
++        let videoGrid = input.video?.frames
++        let values = ids.asArray(Int.self)
++        var embeddings = language.embedTokens(ids)
++        try merge(
++            input.image?.pixels, frames: imageGrid, token: config.image, ids: values,
++            embeddings: &embeddings)
++        try merge(
++            input.video?.pixels, frames: videoGrid, token: config.video, ids: values,
++            embeddings: &embeddings)
++        // Each video timestamp starts a new temporal grid in the language model.
++        let slices = videoGrid?.flatMap { Array(repeating: THW(1, $0.h, $0.w), count: $0.t) }
++        let (positions, deltas) = Qwen3VLLanguage.getRopeIndex(
++            inputIds: ids, imageGridTHW: imageGrid, videoGridTHW: slices,
++            spatialMergeSize: config.vision.spatialMergeSize, imageTokenId: config.image,
++            videoTokenId: config.video, visionStartTokenId: config.start,
++            attentionMask: input.text.mask, positionOffset: start)
++        let total = ids.dim(1)
++        let active = cache.isEmpty ? nil : cache
++        func chunk(_ range: Range<Int>) -> MLXArray {
++            forward(
++                ids: ids[0..., range], embeddings: embeddings[0..., range],
++                positions: positions[0..., 0..., range], cache: active, lastTokenOnly: true)
++        }
++        var processed = 0
++        if let active {
++            processed = try prefill.forEachChunk(total: total) { range in
++                _ = chunk(range)
++                asyncEval(active)
++            }
++        }
++        let logits = chunk(processed ..< total)
++        prefill.progress?(total, total)
++        let next = QwenVL.continuationResumeState(
++            ropeDeltas: deltas, cacheOffset: offset, key: ropeDelta)
++        return .logits(LMOutput(logits: logits, state: next))
++    }
++
++    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?)
++        -> LMOutput
++    {
++        let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
++        let offset = offset(cache)
++        precondition(
++            offset == 0 || state?[ropeDelta] != nil, "Qwen4 needs the saved media position delta.")
++        let delta = state?[ropeDelta] ?? MLXArray([0])
++        let positions = MLXArray(offset ..< (offset + ids.dim(1)))[.newAxis] + delta.reshaped(-1, 1)
++        let logits = forward(
++            ids: ids, embeddings: language.embedTokens(ids),
++            positions: positions, cache: cache, lastTokenOnly: false)
++        var next = state ?? LMOutput.State()
++        next[ropeDelta] = delta
++        return LMOutput(logits: logits, state: next)
++    }
++
++    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
++        -> LMInput?
++    {
++        QwenVL.splitPreparedInput(
++            input, droppingFirst: prefixTokenCount, imageTokenId: config.image,
++            videoTokenId: config.video, mergeSize: config.vision.spatialMergeSize)
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Qwen4VLProcessor.swift b/Libraries/MLXVLM/Models/Qwen4VLProcessor.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6700d0b4b4540ddf12c91669ac6cc5f3a48e98a6
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Qwen4VLProcessor.swift
+@@ -0,0 +1,65 @@
++//
++//  Qwen4VLProcessor.swift
++//  mlx-swift-lm
++//
++//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
++//
++
++import Foundation
++import MLXLMCommon
++
++public struct Qwen4VLProcessor: UserInputProcessor {
++    private let processor: Qwen3VLProcessor
++
++    public init(_ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer) {
++        processor = Qwen3VLProcessor(config, tokenizer: tokenizer)
++    }
++
++    public func prepare(input: UserInput) async throws -> LMInput {
++        try await processor.prepare(input: input, timestampVideos: true)
++    }
++
++    static func expandVideos(
++        tokens: [Int], grids: [THW], timestamps: [[Double]],
++        config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer
++    ) throws -> [Int] {
++        guard let start = tokenizer.convertTokenToId("<|vision_start|>"),
++            let end = tokenizer.convertTokenToId("<|vision_end|>"),
++            let pad = tokenizer.convertTokenToId("<|video_pad|>")
++        else {
++            throw VLMError.processing(
++                "Qwen4 requires the vision delimiters and video padding token.")
++        }
++        let ranges = tokens.ranges(of: [start, pad, end])
++        guard ranges.count == grids.count, grids.count == timestamps.count else {
++            throw VLMError.processing(
++                "Qwen4 needs one placeholder and one set of timestamps per video.")
++        }
++        var result = [Int]()
++        var cursor = 0
++        for (index, range) in ranges.enumerated() {
++            result.append(contentsOf: tokens[cursor ..< range.lowerBound])
++            let grid = grids[index]
++            let times = timestamps[index]
++            let stride = config.temporalPatchSize
++            guard stride > 0, !times.isEmpty, (times.count - 1) / stride + 1 == grid.t else {
++                throw VLMError.processing("Qwen4 video timestamps do not match the temporal grid.")
++            }
++            let count = grid.h * grid.w / (config.mergeSize * config.mergeSize)
++            for frame in 0 ..< grid.t {
++                let first = frame * stride
++                let last = min(first + stride, times.count) - 1
++                let midpoint = (times[first] + times[last]) / 2
++                let stamp = String(
++                    format: "<%.1f seconds>", locale: Locale(identifier: "en_US_POSIX"), midpoint)
++                result.append(contentsOf: tokenizer.encode(text: stamp, addSpecialTokens: false))
++                result.append(start)
++                result.append(contentsOf: repeatElement(pad, count: count))
++                result.append(end)
++            }
++            cursor = range.upperBound
++        }
++        result.append(contentsOf: tokens[cursor...])
++        return result
++    }
++}

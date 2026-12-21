@@ -65,13 +65,13 @@ func latestMonitorSnapshot() -> MonitorSnapshot {
 func latestLibraryEntries() -> [LibraryEntry] {
   let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
   let disk = catalog.allModels().filter { $0.sizeBytes > 0 }
-  let loadedByID: [String: (Double, Int)] = {
+  let loadedByID: [String: LoadedSnapshot.LoadedModel] = {
     let result = runBlocking { try await broker.loaded() }
     switch result {
     case .success(let snap):
-      var next: [String: (Double, Int)] = [:]
+      var next: [String: LoadedSnapshot.LoadedModel] = [:]
       for model in snap.models {
-        next[model.modelID] = (model.sizeGB, model.inFlightRequests)
+        next[model.modelID] = model
       }
       return next
     case .failure(let err):
@@ -82,15 +82,53 @@ func latestLibraryEntries() -> [LibraryEntry] {
 
   return disk.map { desc in
     let loaded = loadedByID[desc.id]
-    return LibraryEntry(
+    var entry = LibraryEntry(
       id: desc.id,
       displayName: desc.displayName,
       slug: desc.slug ?? "-",
       sizeGB: Double(desc.sizeBytes) / 1_073_741_824,
       isLoaded: loaded != nil,
-      inFlightRequests: loaded?.1 ?? 0
+      inFlightRequests: loaded?.inFlightRequests ?? 0
     )
+    if let loaded, let config = loaded.loadConfig, desc.kind == .chat {
+      entry.chat = chatDetails(config, loaded: loaded, catalog: disk)
+    }
+    return entry
   }
+}
+
+private func chatDetails(
+  _ config: ModelLoadConfig, loaded: LoadedSnapshot.LoadedModel, catalog: [ModelDescriptor]
+) -> LibraryEntry.ChatDetails? {
+  let options = config.chat
+  guard
+    loaded.memory != nil || config.memoryEstimate != nil || config.contextLength != nil
+      || (options != nil && options != ChatLoadOptions())
+  else {
+    return nil
+  }
+  let estimate = config.memoryEstimate
+  var details = LibraryEntry.ChatDetails(
+    estimatedBytes: estimate?.totalBytes, isLowerBound: estimate?.isLowerBound == true)
+  details.activeBytes = loaded.memory?.gpuActiveBytes
+  details.cacheBytes = loaded.memory?.gpuCacheBytes
+  details.loadPeakBytes = loaded.memory?.allocator?.loadPeakBytes
+  details.peakBytes = loaded.memory?.allocator?.peakBytes
+  details.parallel = options?.parallel ?? estimate?.parallel
+  details.prefillSize = options?.prefillSize
+  details.prefillBackend = options?.prefillDisplayName
+  details.contextLength = config.contextLength
+  details.promptCacheDiskMB = options?.promptCacheDiskMB
+  details.promptCacheEntries = options?.promptCacheEntries
+  details.memoryLimitMB = options?.memoryLimitMB
+  details.kvBits = options?.kvBits?.rawValue ?? estimate?.kvBits
+  details.speculation = options?.speculationDisplayName
+  if let options, let path = options.draftModel {
+    let draft = catalog.first { $0.path == path }
+    details.draftLabel = options.draftModelLabel
+    details.draftModel = draft?.displayName ?? URL(fileURLWithPath: path).lastPathComponent
+  }
+  return details
 }
 
 // MARK: - Boot
@@ -116,6 +154,7 @@ let events = EventsTab()
 let perf = MetricsTab()
 let router = TabRouter(tabs: [monitor, library, bench, events, perf])
 
+private let shutdown = AsyncStream<Void>.makeStream()
 let sigInt = DispatchSource.makeSignalSource(signal: SIGINT)
 let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM)
 
@@ -228,7 +267,7 @@ let inputQueue = DispatchQueue(label: "swiftlmui.input", qos: .userInteractive)
 func handleAction(_ action: TabAction) {
   switch action {
   case .quit:
-    exit(0)
+    shutdown.continuation.finish()
   case .command(let name, let payload):
     switch name {
     case "preload":
@@ -263,19 +302,68 @@ func handleAction(_ action: TabAction) {
   }
 }
 
-public enum LMDTUIHost {
-  public static func run() -> Never {
-    AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
-    log.info("tui.starting pid=\(getpid(), privacy: .public)")
+private func editSearch(_ library: LibraryTab, byte: UInt8) -> Bool {
+  switch byte {
+  case UInt8(ascii: "\u{1B}"):
+    library.cancelSearch()
+  case UInt8(ascii: "\r"), UInt8(ascii: "\n"):
+    library.commitSearch()
+  case UInt8(ascii: "\u{7F}"), UInt8(ascii: "\u{08}"):
+    library.backspaceSearch()
+  case UInt8(ascii: " ")...UInt8(ascii: "~"):
+    library.appendSearchChar(Character(UnicodeScalar(byte)))
+  default:
+    return false
+  }
+  return true
+}
 
+private func routeInput(_ bytes: [UInt8]) -> TabAction {
+  stateLock.lock()
+  defer { stateLock.unlock() }
+  if bytes.count == 1, let byte = bytes.first {
+    let activeLibrary = router.activeTab as? LibraryTab
+    let index: Int
+    if byte == UInt8(ascii: "\t") {
+      index = (router.activeIndex + 1) % router.tabs.count
+    } else if let activeLibrary, activeLibrary.searchActive, editSearch(activeLibrary, byte: byte) {
+      return .none
+    } else if (UInt8(ascii: "1")...UInt8(ascii: "9")).contains(byte) {
+      index = min(Int(byte - UInt8(ascii: "1")), router.tabs.count - 1)
+    } else {
+      let character = Character(UnicodeScalar(byte))
+      if let activeLibrary, "luds/p".contains(character) {
+        return activeLibrary.handleChar(character)
+      }
+      return router.handle(.key(KeyParser.parse(bytes, start: 0, length: bytes.count)))
+    }
+    router.setActive(index: index)
+    previousFrame.removeAll()
+    Screen.clearViewport()
+    return .none
+  }
+  let mouseMinimum = 6
+  if bytes.count >= mouseMinimum, bytes.first == UInt8(ascii: "\u{1B}"),
+    let event = MouseParser.parse(bytes, start: 0, length: bytes.count)
+  {
+    let wheel = event.isWheelUp || event.isWheelDown
+    return router.handle(wheel ? .mouseWheel(event) : .mouseClick(event))
+  }
+  return router.handle(.key(KeyParser.parse(bytes, start: 0, length: bytes.count)))
+}
+
+// MARK: - LMDTUIHost
+
+public enum LMDTUIHost {
+  private static func setupTerminal() {
     Screen.installRestoreOnExit()
     Screen.enter(enableMouse: true)
 
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     signal(SIGPIPE, SIG_IGN)
-    sigInt.setEventHandler { exit(0) }
-    sigTerm.setEventHandler { exit(0) }
+    sigInt.setEventHandler { shutdown.continuation.finish() }
+    sigTerm.setEventHandler { shutdown.continuation.finish() }
     sigInt.resume()
     sigTerm.resume()
 
@@ -285,6 +373,13 @@ public enum LMDTUIHost {
     tcsetattr(0, TCSANOW, &rawTermios)
     atexit(restoreTerminalMode)
     _ = fcntl(0, F_SETFL, tcFlags | O_NONBLOCK)
+  }
+
+  public static func run() async -> Never {
+    AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
+    log.info("tui.starting pid=\(getpid(), privacy: .public)")
+
+    setupTerminal()
 
     monitor.snapshot = latestMonitorSnapshot()
     library.entries = latestLibraryEntries()
@@ -335,98 +430,15 @@ public enum LMDTUIHost {
           continue
         }
 
-        if n == 1, buf[0] == 0x09 {
-          stateLock.lock()
-          let next = (router.activeIndex + 1) % router.tabs.count
-          router.setActive(index: next)
-          previousFrame.removeAll()
-          Screen.clearViewport()
-          stateLock.unlock()
-          renderFrame()
-          continue
-        }
-
-        if n == 1, let activeLibrary = router.activeTab as? LibraryTab, activeLibrary.searchActive {
-          let byte = buf[0]
-          if byte == 0x1B {
-            stateLock.lock()
-            activeLibrary.cancelSearch()
-            stateLock.unlock()
-            renderFrame()
-            continue
-          }
-          if byte == 0x0D || byte == 0x0A {
-            stateLock.lock()
-            activeLibrary.commitSearch()
-            stateLock.unlock()
-            renderFrame()
-            continue
-          }
-          if byte == 0x7F || byte == 0x08 {
-            stateLock.lock()
-            activeLibrary.backspaceSearch()
-            stateLock.unlock()
-            renderFrame()
-            continue
-          }
-          if byte >= 0x20, byte < 0x7F {
-            let character = Character(UnicodeScalar(byte))
-            stateLock.lock()
-            activeLibrary.appendSearchChar(character)
-            stateLock.unlock()
-            renderFrame()
-            continue
-          }
-        }
-
-        if n == 1, buf[0] >= UInt8(ascii: "1"), buf[0] <= UInt8(ascii: "9") {
-          let digit = Int(buf[0] - UInt8(ascii: "0"))
-          stateLock.lock()
-          router.setActive(index: min(digit - 1, router.tabs.count - 1))
-          previousFrame.removeAll()
-          Screen.clearViewport()
-          stateLock.unlock()
-          renderFrame()
-          continue
-        }
-
-        if n == 1, let activeLibrary = router.activeTab as? LibraryTab {
-          let character = Character(UnicodeScalar(buf[0]))
-          if "luds/".contains(character) || character == "p" {
-            stateLock.lock()
-            let action = activeLibrary.handleChar(character)
-            stateLock.unlock()
-            handleAction(action)
-            renderFrame()
-            continue
-          }
-        }
-
-        if n >= 6, buf[0] == 0x1B {
-          if let mouseEvent = MouseParser.parse(Array(buf[0..<n]), start: 0, length: n) {
-            let input: TabInput =
-              (mouseEvent.isWheelUp || mouseEvent.isWheelDown)
-              ? .mouseWheel(mouseEvent)
-              : .mouseClick(mouseEvent)
-            stateLock.lock()
-            let action = router.handle(input)
-            stateLock.unlock()
-            handleAction(action)
-            renderFrame()
-            continue
-          }
-        }
-
-        let event = KeyParser.parse(Array(buf[0..<n]), start: 0, length: n)
-        stateLock.lock()
-        let action = router.handle(.key(event))
-        stateLock.unlock()
-        handleAction(action)
+        handleAction(routeInput(Array(buf.prefix(n))))
         renderFrame()
       }
     }
 
-    RunLoop.main.run()
-    fatalError("RunLoop.main.run() returned unexpectedly")
+    // ArgumentParser can start the async command on a background thread.
+    var iterator = shutdown.stream.makeAsyncIterator()
+    _ = await iterator.next()
+    broker.close()
+    exit(0)
   }
 }

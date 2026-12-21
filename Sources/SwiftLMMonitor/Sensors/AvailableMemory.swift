@@ -17,10 +17,9 @@ private let log = AppLogger.logger(category: "AvailableMemorySensor")
 
 // MARK: - Available memory reading
 
-/// System-wide free memory derived from the kernel's virtual memory counters.
+/// The broker estimates available memory from the kernel's virtual memory counters.
 public struct AvailableMemorySnapshot: Sendable, Equatable {
-  /// Bytes the system can hand to a new allocation without swapping or
-  /// compressing memory that is in active use.
+  /// Estimated bytes available for a new allocation.
   public let availableBytes: Int64
   /// Total physical memory installed.
   public let totalBytes: Int64
@@ -31,15 +30,9 @@ public struct AvailableMemorySnapshot: Sendable, Equatable {
   }
 }
 
-/// Reads system-wide free memory through `host_statistics64`.
+/// Estimates available memory through `host_statistics64`.
 public enum AvailableMemory {
-  /// Sum the page groups that the system can reclaim cheaply for a new
-  /// allocation. Free, inactive, speculative, and purgeable pages are all
-  /// reclaimable without compressing or swapping memory in active use. Active
-  /// and wired pages are excluded, and compressed pages are already consumed.
-  ///
-  /// Exposed as a pure function so the byte math is testable without the
-  /// kernel call.
+  /// Supply disjoint page counts. Count each page in only one group.
   public static func availableBytes(
     freePages: Int64,
     inactivePages: Int64,
@@ -50,40 +43,47 @@ public enum AvailableMemory {
     (freePages + inactivePages + speculativePages + purgeablePages) * pageSizeBytes
   }
 
-  /// Read live free memory. On the rare kernel-call failure, fall back to the
-  /// system free-percentage sensor so the figure degrades to a trusted source
-  /// rather than overstating available memory.
+  #if canImport(Darwin)
+    static func availableBytes(_ stats: vm_statistics64_data_t, pageSizeBytes: Int64) -> Int64 {
+      // The kernel counts speculative pages in free_count. Purgeable pages can also
+      // appear in inactive_count, and the counters do not identify the overlap.
+      availableBytes(
+        freePages: Int64(stats.free_count),
+        inactivePages: Int64(stats.inactive_count),
+        speculativePages: 0,
+        purgeablePages: 0,
+        pageSizeBytes: pageSizeBytes)
+    }
+
+    /// Read kernel counters without estimating availability from the free percentage.
+    public static func readKernel() -> AvailableMemorySnapshot? {
+      var stats = vm_statistics64_data_t()
+      let result = VMStat.readStatistics(into: &stats)
+      guard result == KERN_SUCCESS else {
+        log.error("available_memory.host_statistics64_failed kr=\(result, privacy: .public)")
+        return nil
+      }
+      let pageSize = Int64(sysconf(_SC_PAGESIZE))
+      guard pageSize > 0 else {
+        log.error("available_memory.page_size_failed")
+        return nil
+      }
+      return AvailableMemorySnapshot(
+        availableBytes: availableBytes(stats, pageSizeBytes: pageSize),
+        totalBytes: Int64(ProcessInfo.processInfo.physicalMemory))
+    }
+  #endif
+
+  /// Use the system free percentage when the kernel cannot supply page counts.
   public static func read() -> AvailableMemorySnapshot {
     let total = Int64(ProcessInfo.processInfo.physicalMemory)
 
     #if canImport(Darwin)
-      var stats = vm_statistics64_data_t()
-      var count = mach_msg_type_number_t(
-        MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
-      let host = mach_host_self()
-      let result = withUnsafeMutablePointer(to: &stats) { pointer in
-        pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { reboundPointer in
-          host_statistics64(host, HOST_VM_INFO64, reboundPointer, &count)
-        }
-      }
-
-      guard result == KERN_SUCCESS else {
-        let freePercent = MemoryPressure.freePercent()
-        let approximate = Int64(Double(total) * Double(freePercent) / 100.0)
-        log.error(
-          "available_memory.host_statistics64_failed kr=\(result, privacy: .public) fallback_free_pct=\(freePercent, privacy: .public)"
-        )
-        return AvailableMemorySnapshot(availableBytes: approximate, totalBytes: total)
-      }
-
-      let pageSize = Int64(sysconf(_SC_PAGESIZE))
-      let available = availableBytes(
-        freePages: Int64(stats.free_count),
-        inactivePages: Int64(stats.inactive_count),
-        speculativePages: Int64(stats.speculative_count),
-        purgeablePages: Int64(stats.purgeable_count),
-        pageSizeBytes: pageSize)
-      return AvailableMemorySnapshot(availableBytes: available, totalBytes: total)
+      if let measured = readKernel() { return measured }
+      let freePercent = MemoryPressure.freePercent()
+      let approximate = Int64(Double(total) * Double(freePercent) / 100.0)
+      log.error("available_memory.fallback_used free_pct=\(freePercent, privacy: .public)")
+      return AvailableMemorySnapshot(availableBytes: approximate, totalBytes: total)
     #else
       return AvailableMemorySnapshot(availableBytes: total, totalBytes: total)
     #endif

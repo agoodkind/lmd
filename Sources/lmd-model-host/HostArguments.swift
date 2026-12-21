@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import SwiftLMCore
 import SwiftLMEmbed
 import SwiftLMHostProtocol
 
@@ -20,6 +21,8 @@ struct HostArguments: Equatable {
   let swiftLMLogPath: String?
   /// Optional context length forwarded to the SwiftLM child for chat hosts.
   let contextLength: Int?
+  let promptLimit: Int?
+  let chatOptions: ChatLoadOptions?
   /// Frame rate the model's preprocessor expects when given pre-sampled video
   /// frames. The broker knows this from the model descriptor's capabilities and
   /// passes it so the video host samples at the same rate the in-process backend
@@ -41,64 +44,48 @@ struct HostArguments: Equatable {
   /// tuning flags. Returns nil when any required field is missing or the kind is
   /// unrecognized.
   static func parse(_ argv: [String]) -> HostArguments? {
-    var parsedModel: String?
-    var parsedKindRaw: String?
-    var parsedService: String?
-    var parsedSwiftLMBinaryPath: String?
-    var parsedSwiftLMLogPath: String?
-    var parsedContextLength: Int?
-    var parsedVideoSamplingFPS: Double?
-    var parsedMlxCacheLimitBytes: Int?
-    var parsedEmbedSlotBudget: Int?
-    var parsedEmbedMaxRows: Int?
-    var parsedEmbedPriorityMaxInputs: Int?
-    var parsedEmbedPriorityMaxTokens: Int?
-    var parsedEmbedSliceMaxTokens: Int?
-    var parsedEmbedPriorityLane = EmbeddingRuntimeTuning.fallback.priorityLaneEnabled
-    var parsedEmbedMaxForwards: Int?
-    var index = 0
-    while index + 1 < argv.count {
-      switch argv[index] {
-      case "--model": parsedModel = argv[index + 1]
-      case "--kind": parsedKindRaw = argv[index + 1]
-      case "--host-service": parsedService = argv[index + 1]
-      case "--swiftlm-binary": parsedSwiftLMBinaryPath = argv[index + 1]
-      case "--swiftlm-log-path": parsedSwiftLMLogPath = argv[index + 1]
-      case "--context-length": parsedContextLength = Int(argv[index + 1])
-      case "--video-sampling-fps": parsedVideoSamplingFPS = Double(argv[index + 1])
-      case "--mlx-cache-limit-bytes": parsedMlxCacheLimitBytes = Int(argv[index + 1])
-      case "--embed-slot-budget": parsedEmbedSlotBudget = Int(argv[index + 1])
-      case "--embed-max-rows": parsedEmbedMaxRows = Int(argv[index + 1])
-      case "--embed-priority-max-inputs": parsedEmbedPriorityMaxInputs = Int(argv[index + 1])
-      case "--embed-priority-max-tokens": parsedEmbedPriorityMaxTokens = Int(argv[index + 1])
-      case "--embed-slice-max-tokens": parsedEmbedSliceMaxTokens = Int(argv[index + 1])
-      case "--embed-priority-lane": parsedEmbedPriorityLane = argv[index + 1] == "1"
-      case "--embed-max-forwards": parsedEmbedMaxForwards = Int(argv[index + 1])
-      default: break
-      }
-      index += 2
+    let pairLength = 2
+    guard argv.count.isMultiple(of: pairLength) else { return nil }
+    var options: [String: String] = [:]
+    for index in stride(from: 0, to: argv.count, by: pairLength) {
+      options[argv[index]] = argv[index + 1]
     }
-    guard let parsedModel, let parsedKindRaw, let parsedService,
-      let parsedKind = BackendKind(rawValue: parsedKindRaw)
-    else {
-      return nil
+    guard let model = options["--model"], let kindName = options["--kind"],
+      let parsedKind = BackendKind(rawValue: kindName), let service = options["--host-service"]
+    else { return nil }
+    var chat: ChatLoadOptions?
+    if let raw = options["--chat-options"] {
+      guard parsedKind == .chat else { return nil }
+      do {
+        chat = try JSONDecoder().decode(ChatLoadOptions.self, from: Data(raw.utf8))
+      } catch {
+        return nil
+      }
+    }
+    var parsedLimit: Int?
+    if let raw = options["--max-prompt-tokens"] {
+      guard parsedKind == .chat, let limit = Int(raw), limit > 0 else { return nil }
+      parsedLimit = limit
     }
     return HostArguments(
-      modelPath: parsedModel,
+      modelPath: model,
       kind: parsedKind,
-      hostService: parsedService,
-      swiftLMBinaryPath: parsedSwiftLMBinaryPath,
-      swiftLMLogPath: parsedSwiftLMLogPath,
-      contextLength: parsedContextLength,
-      videoSamplingFPS: parsedVideoSamplingFPS,
-      mlxCacheLimitBytes: parsedMlxCacheLimitBytes,
-      embedSlotBudget: parsedEmbedSlotBudget,
-      embedMaxRows: parsedEmbedMaxRows,
-      embedPriorityMaxInputs: parsedEmbedPriorityMaxInputs,
-      embedPriorityMaxTokens: parsedEmbedPriorityMaxTokens,
-      embedSliceMaxTokens: parsedEmbedSliceMaxTokens,
-      embedPriorityLane: parsedEmbedPriorityLane,
-      embedMaxForwards: parsedEmbedMaxForwards
+      hostService: service,
+      swiftLMBinaryPath: options["--swiftlm-binary"],
+      swiftLMLogPath: options["--swiftlm-log-path"],
+      contextLength: options["--context-length"].flatMap(Int.init),
+      promptLimit: parsedLimit,
+      chatOptions: chat,
+      videoSamplingFPS: options["--video-sampling-fps"].flatMap(Double.init),
+      mlxCacheLimitBytes: options["--mlx-cache-limit-bytes"].flatMap(Int.init),
+      embedSlotBudget: options["--embed-slot-budget"].flatMap(Int.init),
+      embedMaxRows: options["--embed-max-rows"].flatMap(Int.init),
+      embedPriorityMaxInputs: options["--embed-priority-max-inputs"].flatMap(Int.init),
+      embedPriorityMaxTokens: options["--embed-priority-max-tokens"].flatMap(Int.init),
+      embedSliceMaxTokens: options["--embed-slice-max-tokens"].flatMap(Int.init),
+      embedPriorityLane: options["--embed-priority-lane"].map { $0 == "1" }
+        ?? EmbeddingRuntimeTuning.fallback.priorityLaneEnabled,
+      embedMaxForwards: options["--embed-max-forwards"].flatMap(Int.init)
     )
   }
 

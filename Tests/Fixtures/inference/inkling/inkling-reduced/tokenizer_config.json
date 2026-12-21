@@ -1,0 +1,1 @@
+{"unk_token":"<unk>","tokenizer_class":"PreTrainedTokenizerFast","eos_token":"<eos>","chat_template":"{% for message in messages %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<|unused_200054|>{% elif part['type'] == 'audio' %}<|unused_200053|>{% elif part['type'] == 'text' %}{{ part['text'] }}{% endif %}{% endfor %}{% endfor %}"}

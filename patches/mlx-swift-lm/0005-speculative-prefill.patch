@@ -1,0 +1,350 @@
+diff --git a/Libraries/MLXLLM/SpecPrefillCache.swift b/Libraries/MLXLLM/SpecPrefillCache.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..a500029c650aa529d193ffa82cb5b4bf8671a3fc
+--- /dev/null
++++ b/Libraries/MLXLLM/SpecPrefillCache.swift
+@@ -0,0 +1,229 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++/// A single request uses compact attention masks and the prompt's original rotary positions.
++/// BaseKVCache omits a serialization name. A dense prefix cannot represent the missing rows.
++public final class SpecPrefillCache: BaseKVCache {
++    private struct Failure: LocalizedError {
++        let errorDescription: String?
++        init(_ message: String) { errorDescription = message }
++    }
++
++    private final class Plan {
++        let model: ObjectIdentifier
++        let tokenCount: Int
++        let prefix: Int
++        let runs: [Range<Int>]
++        let recurrent: [ObjectIdentifier?]
++
++        init(model: any LanguageModel, tokenCount: Int, prefix: Int, runs: [Range<Int>], layers: [KVCache]) {
++            self.model = ObjectIdentifier(model)
++            self.tokenCount = tokenCount
++            self.prefix = prefix
++            self.runs = runs
++            recurrent = layers.map { ($0 as? MambaCache).map(ObjectIdentifier.init) }
++        }
++    }
++
++    private let plan: Plan
++    private let layer: Int
++    private let storage: KVCacheSimple
++    private var skipped = 0
++
++    private init(_ plan: Plan, layer: Int, storage: KVCacheSimple) {
++        self.plan = plan
++        self.layer = layer
++        self.storage = storage
++        super.init()
++        offset = storage.offset
++    }
++
++    // A recurrent layer stores two fixed-size tensors. Only full attention records
++    // the number of tokens in the dense prefix.
++    private static func restore(
++        _ source: MambaCache, into target: MambaCache, prefix: Int, layer: Qwen35GatedDeltaNet
++    ) throws {
++        let state = source.state
++        guard source.offset == 0, source.innerState().count == state.count,
++            source.recurrentState == target.recurrentState, state.count == (prefix > 0 ? 2 : 0)
++        else { throw Failure("Supply an unpadded Qwen3.5 recurrent prefix.") }
++        guard prefix > 0 else { return }
++        guard state[0].shape == [1, layer.convKernelSize - 1, layer.convDim],
++            state[0].dtype.isFloatingPoint,
++            state[1].shape == [1, layer.numVHeads, layer.headVDim, layer.headKDim],
++            state[1].dtype == target.recurrentState.dtype
++        else { throw Failure("Check the convolution and recurrent tensors for the target layer.") }
++        target.state = state.map { $0[.ellipsis] }
++    }
++
++    /// Use absolute, ascending ranges that exclude the last prompt token.
++    /// When supplying a verified dense prefix, pass only the uncached suffix to TokenIterator.
++    public static func make(
++        for model: any LanguageModel, tokenCount: Int, retaining runs: [Range<Int>],
++        parameters: GenerateParameters, cachedPrefix: [KVCache]? = nil
++    ) throws -> [KVCache] {
++        try Task.checkCancellation()
++        let qwen = (model as? Qwen35Model)?.languageModel ?? (model as? Qwen35TextModel)
++        guard model is Qwen2Model || model is Qwen3Model || model is LlamaModel || qwen != nil,
++            qwen?.model.expertStreaming == nil,
++            let dimensions = model as? any KVCacheDimensionProvider,
++            case .compressed(let width) = dimensions.kvCacheStart
++        else {
++            throw Failure("Choose a resident Qwen2, Qwen3, Qwen3.5, Qwen3.8 or Llama text target.")
++        }
++        guard tokenCount > 0, tokenCount <= Int32.max, (parameters.maxTokens ?? 0) >= 0,
++            (parameters.maxTokens ?? 0) <= Int(Int32.max) - tokenCount
++        else { throw Failure("Check the SpecPrefill prompt and generation lengths.") }
++        guard try parameters.kvCachePlan() == .disabled else {
++            throw Failure("Use SpecPrefill without cache compression or a rotating window.")
++        }
++        let fresh = try model.newCache(parameters: parameters)
++        let existing = cachedPrefix ?? fresh
++        guard fresh.count == existing.count, dimensions.kvHeads.count == fresh.count,
++            let attention = fresh.firstIndex(where: { type(of: $0) == KVCacheSimple.self })
++        else { throw Failure("SpecPrefill requires at least one full-attention layer.") }
++        let prefix = existing[attention].offset
++        guard prefix >= 0, prefix < tokenCount else {
++            throw Failure("Leave at least one prompt token after the cached prefix.")
++        }
++
++        var end = prefix
++        for run in runs {
++            guard !run.isEmpty, run.lowerBound >= end, run.upperBound < tokenCount else {
++                throw Failure("Use ordered, disjoint ranges after the prefix and before the final token.")
++            }
++            end = run.upperBound
++        }
++        let plan = Plan(
++            model: model, tokenCount: tokenCount, prefix: prefix, runs: runs, layers: fresh)
++        return try existing.enumerated().map { index, cache in
++            guard type(of: cache) == type(of: fresh[index]) else {
++                throw Failure("Match each cached layer to the target's attention schedule.")
++            }
++            if let target = fresh[index] as? MambaCache, let source = cache as? MambaCache,
++                let layer = qwen?.model.layers[index].linearAttn
++            {
++                try restore(source, into: target, prefix: prefix, layer: layer)
++                return target
++            }
++            guard type(of: cache) == KVCacheSimple.self, cache.offset == prefix else {
++                throw Failure("Supply aligned full-attention caches.")
++            }
++            let storage = KVCacheSimple()
++            if prefix > 0 {
++                guard let (keys, values) = cache.currentKeyValues(),
++                    keys.shape == [1, dimensions.kvHeads[index], prefix, width],
++                    keys.shape == values.shape, keys.dtype == values.dtype
++                else { throw Failure("Supply a contiguous prefix for one sequence.") }
++                storage.state = [keys, values]
++            }
++            return SpecPrefillCache(plan, layer: index, storage: storage)
++        }
++    }
++
++    public override var ropeOffset: RoPEOffset { .scalar(offset + skipped) }
++
++    public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        let result = storage.update(keys: keys, values: values)
++        offset = storage.offset
++        return result
++    }
++
++    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
++        storage.currentKeyValues()
++    }
++
++    public override func innerState() -> [MLXArray] { storage.innerState() }
++
++    public override func copy() -> any KVCache {
++        let copied = KVCacheSimple()
++        if offset > 0 { copied.state = storage.state.map { $0[.ellipsis] } }
++        let clone = SpecPrefillCache(plan, layer: layer, storage: copied)
++        clone.skipped = skipped
++        return clone
++    }
++
++    func preparePrompt(
++        _ input: LMInput, model: any LLMModel, cache: [KVCache], state: LMOutput.State?,
++        prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        try Task.checkCancellation()
++        let text = input.text
++        let total = plan.tokenCount - plan.prefix
++        guard plan.model == ObjectIdentifier(model), state == nil, text.tokens.ndim == 1,
++            text.tokens.size == total, text.mask == nil, input.multimodalTokenTypes == nil,
++            input.image == nil, input.audio == nil, input.video == nil,
++            cache.count == plan.recurrent.count,
++            cache.enumerated().allSatisfy({ index, entry in
++                if let expected = plan.recurrent[index] {
++                    guard let state = entry as? MambaCache else { return false }
++                    return ObjectIdentifier(state) == expected
++                }
++                guard let attention = entry as? SpecPrefillCache else { return false }
++                return attention.plan === plan && attention.layer == index && attention.offset == plan.prefix
++            })
++        else { throw Failure("Use one fresh SpecPrefill cache with its original text prompt.") }
++        let kickoff = plan.tokenCount - 1
++        let retained = plan.runs.reduce(0) { $0 + $1.count }
++        let fullRetention = retained == total - 1
++
++        let layers = cache.compactMap { $0 as? SpecPrefillCache }
++        let recurrent = cache.compactMap { $0 as? MambaCache }
++        // A canceled hybrid prefill must restore the convolution, matrix and
++        // attention history together before another attempt uses the same prefix.
++        let snapshots = recurrent.map { layer in
++            let saved = MambaCache()
++            layer.copyContents(to: saved)
++            return saved
++        }
++        var complete = false
++        defer {
++            if !complete, fullRetention || !recurrent.isEmpty {
++                for (saved, layer) in zip(snapshots, recurrent) { saved.copyContents(to: layer) }
++                for layer in layers {
++                    layer.storage.trim(layer.offset - plan.prefix)
++                    layer.offset = plan.prefix
++                    layer.skipped = 0
++                }
++            }
++        }
++        if fullRetention {
++            // Use the ordinary chunk boundaries and check for cancellation after the last chunk.
++            var pass = prefill
++            pass.checksCancellation = true
++            let result = try model.prepareAll(text, cache: cache, state: state, prefill: pass)
++            try Task.checkCancellation()
++            complete = true
++            return result
++        }
++        var processed = 0
++        for run in plan.runs {
++            try Task.checkCancellation()
++            let begin = run.lowerBound - plan.prefix
++            for layer in layers { layer.skipped = begin - processed }
++            var pass = prefill.pass(after: begin, of: total)
++            pass.checksCancellation = true
++            if pass.chunking == .unchunked {
++                pass.chunking = .balanced
++                pass.stepSize = run.count
++            }
++            processed += try pass.forEachChunk(total: run.count, reserving: 0) { chunk in
++                let range = (begin + chunk.lowerBound) ..< (begin + chunk.upperBound)
++                _ = model(text[.newAxis, range], cache: cache, state: nil)
++                eval(cache)
++                activePrefillProgressHook?(range.upperBound, total)
++            }
++        }
++        try Task.checkCancellation()
++        guard layers.allSatisfy({ $0.offset == plan.prefix + retained }) else {
++            throw Failure("SpecPrefill did not cache exactly the selected prompt tokens.")
++        }
++        // TokenIterator processes the last token once, then appends generated positions.
++        for layer in layers { layer.skipped = kickoff - layer.offset }
++        complete = true
++        return .tokens(text[(total - 1)...])
++    }
++}
+diff --git a/Libraries/MLXLMCommon/PrefillParameters.swift b/Libraries/MLXLMCommon/PrefillParameters.swift
+index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..9b7c7eae941559df4bbcd21b1900707d661b8259 100644
+--- a/Libraries/MLXLMCommon/PrefillParameters.swift
++++ b/Libraries/MLXLMCommon/PrefillParameters.swift
+@@ -2,6 +2,7 @@
+
+ import Foundation
+ import MLX
++import os
+
+ /// Parameters controlling how a prompt is prefilled into the ``KVCache``.
+ ///
+@@ -55,6 +56,12 @@ public struct PrefillParameters: Sendable {
+     /// that writes all of its input or none of it, and checks cancellation itself.
+     package var checksCancellation = true
+
++    // TokenIterator samples just the final prompt row. Direct callers can need every row.
++    package var promptTailOnly = false
++
++    // Only the default text path supplies a schedule. Custom models finish their own preparation.
++    package var deferredTextChunks: OSAllocatedUnfairLock<Chunks?>?
++
+     /// Strategy dividing the prompt into prefill forwards.
+     public enum Chunking: Sendable {
+         /// The fewest equal chunks that respect the step-size ceiling, so no
+@@ -147,28 +154,49 @@ public struct PrefillParameters: Sendable {
+         reserving: Int = 1,
+         defaultStepSize: Int = PrefillParameters.defaultStepSize,
+         maximumStepSize: Int? = nil,
+-        _ body: (Range<Int>) -> Void
++        _ body: (Range<Int>) throws -> Void
+     ) throws -> Int {
+-        guard
+-            let chunkLength = chunkLength(
+-                forChunking: total - reserving,
+-                defaultStepSize: defaultStepSize, maximumStepSize: maximumStepSize)
+-        else {
+-            return 0
++        var chunks = Chunks(
++            self, total: total, reserving: reserving, defaultStepSize: defaultStepSize,
++            maximumStepSize: maximumStepSize)
++        while chunks.hasNext { try chunks.advance(body) }
++        return chunks.processed
++    }
++
++    package struct Chunks: Sendable {
++        private let total: Int
++        private let reserving: Int
++        private let chunkLength: Int?
++        private let checksCancellation: Bool
++        private let progress: (@Sendable (Int, Int) -> Void)?
++        package private(set) var processed = 0
++
++        package init(
++            _ parameters: PrefillParameters, total: Int, reserving: Int,
++            defaultStepSize: Int = PrefillParameters.defaultStepSize, maximumStepSize: Int? = nil
++        ) {
++            self.total = total
++            self.reserving = reserving
++            self.chunkLength = parameters.chunkLength(
++                forChunking: total - reserving, defaultStepSize: defaultStepSize,
++                maximumStepSize: maximumStepSize)
++            self.checksCancellation = parameters.checksCancellation
++            self.progress = parameters.progress
+         }
+-        let slack = min(reserving, 1)
+-        var processed = 0
+-        while total - processed > reserving {
++
++        package var hasNext: Bool { chunkLength != nil && total - processed > reserving }
++
++        package mutating func advance(_ body: (Range<Int>) throws -> Void) throws {
++            guard hasNext, let chunkLength else { return }
+             if checksCancellation { try Task.checkCancellation() }
+-            autoreleasepool {
+-                let n = min(chunkLength, total - processed - slack)
+-                body(processed ..< processed + n)
++            try autoreleasepool {
++                let n = min(chunkLength, total - processed - min(reserving, 1))
++                try body(processed ..< processed + n)
+                 processed += n
+                 progress?(processed, total)
+                 Memory.clearCache()
+             }
+         }
+-        return processed
+     }
+ }
+
+diff --git a/Tests/MLXLMTests/CancelledPrefillTests.swift b/Tests/MLXLMTests/CancelledPrefillTests.swift
+index 602be08889bbafce6c029bf79f3b2e16178f44b8..dc501df9a8ffa15df26bfd3bdda93bdf94916933 100644
+--- a/Tests/MLXLMTests/CancelledPrefillTests.swift
++++ b/Tests/MLXLMTests/CancelledPrefillTests.swift
+@@ -233,7 +233,7 @@ private func respond(
+     var info: GenerateCompletionInfo?
+     for try await generation in session.streamDetails(to: prompt, images: [], videos: []) {
+         switch generation {
+-        case .chunk(let chunk): text += chunk
++        case .chunk(let chunk, _, _): text += chunk
+         case .info(let completion): info = completion
+         default: break
+         }
+@@ -431,8 +431,11 @@ private func expectWarmMatchesCold(_ model: SSMStateRecordingModel, prompt: [Int
+     eval(model.base(MLXArray(Array(prompt.dropLast(last.tokens.count)))[.newAxis], cache: cache))
+     let cold = cache.compactMap { ($0 as? MambaCache)?[1] }
+
++    try #require(last.ssmStates.count == cold.count)
+     let error = zip(last.ssmStates, cold).map { warm, cold in
+         abs(warm - cold).max().item(Float.self) / abs(cold).max().item(Float.self)
+     }.max()
+-    #expect(try #require(error) < 1e-3)
++    let stateError = try #require(error)
++    let tolerance: Float = MatmulPrecision.tolerance(float32: 1e-3, reduced: 3e-3)
++    #expect(stateError < tolerance)
+ }

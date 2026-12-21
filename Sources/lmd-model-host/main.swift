@@ -11,6 +11,7 @@
 import AppLogger
 import Darwin
 import Foundation
+import LMDServeSupport
 import SwiftLMEmbed
 import SwiftLMHostProtocol
 import SwiftLMMetrics
@@ -25,6 +26,27 @@ import XPC
 
 AppLogger.bootstrap(subsystem: "io.goodkind.lmd")
 private let log = AppLogger.logger(category: "ModelHost")
+
+let mediaMode = CommandLine.arguments.dropFirst()
+
+if mediaMode.elementsEqual([MediaRecognition.hostArgument])
+  || mediaMode.elementsEqual([RealtimeSpeech.hostArgument])
+{
+  Task {
+    do {
+      if mediaMode.first == RealtimeSpeech.hostArgument {
+        try await runRealtimeSpeechHost()
+      } else {
+        try await runRecognitionHost()
+      }
+      exit(EXIT_SUCCESS)
+    } catch {
+      log.error("recognition.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")
+      exit(EXIT_FAILURE)
+    }
+  }
+  dispatchMain()
+}
 
 guard let args = HostArguments.parse(Array(CommandLine.arguments.dropFirst())) else {
   FileHandle.standardError.write(Data("lmd-model-host: bad arguments\n".utf8))
@@ -112,7 +134,8 @@ if args.kind == .embedding {
   }
   embeddingHost = EmbeddingHost(
     modelPath: args.modelPath,
-    tuning: args.embeddingRuntimeTuning()
+    tuning: args.embeddingRuntimeTuning(),
+    admittedContextLength: args.contextLength
   )
 } else {
   embeddingHost = nil
@@ -128,14 +151,27 @@ if args.kind == .video {
   videoHost = nil
 }
 
-let chatHost: ChatHost?
+let chatRequests = ChatRequestRegistry()
+let chatHost: (any ResidentChatHost)?
 do {
-  if args.kind == .chat {
+  if let options = args.chatOptions, let cluster = options.cluster {
+    try options.validateCluster()
+    let coordinator = ClusterCoordinator(
+      model: args.modelPath, options: cluster, contextLength: args.contextLength)
+    chatHost = ClusterHost(
+      coordinator: coordinator, options: cluster, contextLength: args.contextLength
+    ) {
+      log.error("cluster.host_unavailable")
+      exit(EXIT_FAILURE)
+    }
+  } else if args.kind == .chat {
     chatHost = try ChatHost(
       modelPath: args.modelPath,
       binaryPath: args.swiftLMBinaryPath,
       logPath: args.swiftLMLogPath,
-      contextLength: args.contextLength
+      contextLength: args.contextLength,
+      chatOptions: args.chatOptions,
+      promptLimit: args.promptLimit
     ) { pid in childReaper.update(pid) }
   } else {
     chatHost = nil
@@ -165,6 +201,9 @@ do {
     machService: args.hostService,
     incomingMessageHandler: { (inbound: HostInbound) -> (any Encodable)? in
       switch inbound {
+      case .control(.cancel(let id)):
+        chatRequests.cancel(id)
+        return nil
       case .control(.applyPowerThrottle(let level)):
         // Only embedding has a GPU cache to shrink; video is unaffected.
         if let embeddingHost {
@@ -179,32 +218,23 @@ do {
               .failed(requestID: request.requestID, message: "embedding host not initialized"))
             return nil
           }
-          Task {
-            defer { box.sendMetricsSnapshot() }
-            let frames = await embeddingHost.frames(for: request)
-            for frame in frames {
-              box.send(frame)
-            }
-          }
+          chatRequests.start(
+            request, host: embeddingHost, send: box.send, complete: box.sendMetricsSnapshot)
         case .video:
           guard let videoHost else {
             box.send(
               .failed(requestID: request.requestID, message: "video host not initialized"))
             return nil
           }
-          Task {
-            defer { box.sendMetricsSnapshot() }
-            await videoHost.serve(request, send: box.send)
-          }
+          chatRequests.start(
+            request, host: videoHost, send: box.send, complete: box.sendMetricsSnapshot)
         case .chat:
           guard let chatHost else {
             box.send(.failed(requestID: request.requestID, message: "chat host not initialized"))
             return nil
           }
-          Task {
-            defer { box.sendMetricsSnapshot() }
-            await chatHost.serve(request, send: box.send)
-          }
+          chatRequests.start(
+            request, host: chatHost, send: box.send, complete: box.sendMetricsSnapshot)
         }
         return nil
       }
@@ -227,7 +257,7 @@ log.notice(
   "host.dialed model=\(args.modelPath, privacy: .public) kind=\(args.kind.rawValue, privacy: .public)"
 )
 
-Task {
+let loadHost: @Sendable () async -> Void = {
   if let embeddingHost {
     do {
       try await embeddingHost.load()
@@ -247,33 +277,26 @@ Task {
       return
     }
   }
+  if let chatHost {
+    if let stats = await chatHost.stats() { box.send(stats.frame) }
+  } else {
+    box.send(HostMemory.currentStats().frame)
+  }
   box.send(.ready)
   log.notice("host.ready model=\(args.modelPath, privacy: .public)")
 }
 
-// Push memory stats every 2 seconds. Chat reports child SwiftLM RSS and zero
-// GPU bytes because MLX allocator stats cannot be read across the process
-// boundary. Embedding and video report this helper's in-process MLX stats.
+// The broker reads the latest sample without contacting the model during a status request.
 let statsTimer = DispatchSource.makeTimerSource(queue: .global())
 statsTimer.schedule(deadline: .now() + 2, repeating: 2)
 statsTimer.setEventHandler {
   if let chatHost {
     Task {
-      let stats = await chatHost.stats()
-      box.send(
-        .stats(
-          rssBytes: stats.rssBytes,
-          gpuActiveBytes: stats.gpuActiveBytes,
-          gpuCacheBytes: stats.gpuCacheBytes))
+      if let stats = await chatHost.stats() { box.send(stats.frame) }
       box.sendMetricsSnapshot()
     }
   } else {
-    let stats = HostMemory.currentStats()
-    box.send(
-      .stats(
-        rssBytes: stats.rssBytes,
-        gpuActiveBytes: stats.gpuActiveBytes,
-        gpuCacheBytes: stats.gpuCacheBytes))
+    box.send(HostMemory.currentStats().frame)
     box.sendMetricsSnapshot()
   }
 }
@@ -293,6 +316,11 @@ DispatchQueue.global().async {
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 let signalReap: @Sendable () -> Void = {
+  if args.chatOptions?.cluster != nil {
+    log.notice("cluster.host_stopping")
+    exitAfterShutdown(EXIT_SUCCESS)
+    return
+  }
   log.notice("host.signal_reap killing child and exiting")
   childReaper.killNow()
   exit(0)
@@ -304,4 +332,5 @@ sigintSource.setEventHandler(handler: signalReap)
 sigtermSource.resume()
 sigintSource.resume()
 
+Task { await loadHost() }
 dispatchMain()

@@ -109,6 +109,7 @@ private final class SessionHandler: @unchecked Sendable {
   let queue: DispatchQueue
   private var session: XPCSession?
   private var eventTask: Task<Void, Never>?
+  private var batches: [UUID: Task<Void, Never>] = [:]
 
   init(state: BrokerState, queue: DispatchQueue) {
     self.state = state
@@ -123,10 +124,14 @@ private final class SessionHandler: @unchecked Sendable {
   /// and pull), which push frames back via `session.send` from
   /// a detached Task.
   func handle(request: BrokerRequest) -> BrokerResponse? {
-    guard state.settings.beginRequest() else {
-      return .error(BrokerError(kind: .internalError, message: "Broker is restarting"))
+    let admitted = state.settings.beginRequest()
+    if !admitted {
+      // Allow clients to cancel active cluster work during a graceful restart.
+      guard case .cancelCluster = request else {
+        return .error(BrokerError(kind: .internalError, message: "Broker is restarting"))
+      }
     }
-    defer { state.settings.endRequest() }
+    defer { if admitted { state.settings.endRequest() } }
     switch request {
     case .health:
       return .ok
@@ -137,9 +142,24 @@ private final class SessionHandler: @unchecked Sendable {
     case .preload(let request):
       return runBlockingResponse { try await self.preload(request: request) }
 
+    case let .promptCache(model, clear):
+      return runBlockingResponse { await self.state.cacheReply(model: model, clear: clear) }
+
     case .unload(let request):
       return runBlockingResponse { try await self.unload(request: request) }
 
+    case let .clusterInfer(id, model, prompts):
+      return startClusterCall(id) { [state] in
+        await state.clusterReply(id: id, model: model, prompts: prompts)
+      }
+    case let .clusterLoad(id, request):
+      return startClusterCall(id) { [state] in
+        try await state.clusterLoad(id: id, request: request)
+      }
+    case .cancelCluster(let id):
+      let batch = queue.sync { batches[id] }
+      batch?.cancel()
+      return nil
     case .embed(let model, let inputs):
       return runBlockingResponse { try await self.embed(model: model, inputs: inputs) }
 
@@ -147,7 +167,15 @@ private final class SessionHandler: @unchecked Sendable {
       return runBlockingResponse { try await self.metrics() }
 
     case .pullStart(let slug):
-      return runBlockingResponse { await self.pullStart(slug: slug) }
+      return runBlockingResponse { await self.pullStart(slug: slug, selection: HubSelection()) }
+    case let .pullSelected(slug, selection):
+      return runBlockingResponse { await self.pullStart(slug: slug, selection: selection) }
+    case let .searchHub(query, format, draftsOnly, limit):
+      return runBlockingResponse {
+        let matches = try await self.state.downloadCoordinator.search(
+          query: query, format: format, draftsOnly: draftsOnly, limit: limit)
+        return .hubMatches(matches)
+      }
     case .events:
       startEvents()
       return .ok
@@ -159,11 +187,51 @@ private final class SessionHandler: @unchecked Sendable {
       log.notice("xpc.session_canceled reason=\(reason, privacy: .public)")
       eventTask?.cancel()
       eventTask = nil
+      for batch in batches.values { batch.cancel() }
+      batches.removeAll()
       session = nil
     }
   }
 
-  // MARK: - Reply-bearing handlers
+}
+
+// MARK: - SessionHandler
+
+extension SessionHandler {
+
+  private func startClusterCall(
+    _ id: UUID, operation: @escaping @Sendable () async throws -> BrokerResponse
+  ) -> BrokerResponse {
+    queue.sync {
+      guard let session, batches[id] == nil else {
+        return .error(BrokerError(kind: .invalidRequest, message: "Invalid cluster session or ID."))
+      }
+      let batch = Task { [weak self] in
+        let reply: BrokerResponse
+        do {
+          reply = try await operation()
+        } catch {
+          log.error("cluster.call_failed id=\(id.uuidString, privacy: .public)")
+          let failure =
+            (error as? BrokerError)
+            ?? BrokerError(kind: .launchFailed, message: error.localizedDescription)
+          reply = .clusterError(id, failure)
+        }
+        do {
+          try self?.queue.sync {
+            defer { self?.batches[id] = nil }
+            guard self?.session != nil else { return }
+            try session.send(reply)
+          }
+        } catch {
+          log.error("cluster.reply_failed id=\(id.uuidString, privacy: .public)")
+        }
+      }
+      batches[id] = batch
+      state.settings.continueRequest { await batch.value }
+      return .ok
+    }
+  }
 
   private func loaded() async -> BrokerResponse {
     let snap = await state.router.snapshot()
@@ -171,7 +239,11 @@ private final class SessionHandler: @unchecked Sendable {
     let reserveBytes = await state.router.reserveBytes
     return .loaded(
       brokerLoadedSnapshot(
-        state: state, snap: snap, reading: reading, reserveBytes: reserveBytes))
+        state: state,
+        snap: snap,
+        reading: reading,
+        reserveBytes: reserveBytes,
+        includeCluster: true))
   }
 
   private func preload(request: ModelLoadRequest) async -> BrokerResponse {
@@ -187,11 +259,11 @@ private final class SessionHandler: @unchecked Sendable {
     }
   }
 
-  private func pullStart(slug: String) async -> BrokerResponse {
+  private func pullStart(slug: String, selection: HubSelection) async -> BrokerResponse {
     if let reason = await state.router.powerPauseReason() {
       return .error(brokerServicePausedError(reason: reason))
     }
-    startPull(slug: slug)
+    startPull(slug: slug, selection: selection)
     return .ok
   }
 
@@ -279,35 +351,38 @@ private final class SessionHandler: @unchecked Sendable {
     )
 
     do {
-      // The XPC/CLI path returns only vectors; the usage count is unused here.
-      let vectors = try await embedWithModelServer(
+      let output = try await embedWithModelServer(
         server: server,
         inputs: inputs,
         requestID: requestID
-      ).vectors
+      ).output
       await state.router.embeddingRequestDone(modelID: descriptor.id)
+      let vectorCount = output.vectorCount
       BackendTrace.notice(
         phase: TracePhase.Broker.requestDoneAck.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
+        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
       )
       log.notice(
-        "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=xpc model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectors.count, privacy: .public)"
+        "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=xpc model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectorCount, privacy: .public)"
       )
       BackendTrace.notice(
         phase: TracePhase.Broker.requestCompleted.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
+        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
       )
       BackendTrace.notice(
         phase: TracePhase.Broker.requestResponseSent.rawValue,
         context: routedContext,
         snapshot: .current(),
-        extras: ["transport": "xpc", "vectors": "\(vectors.count)"]
+        extras: ["transport": "xpc", "vectors": "\(vectorCount)"]
       )
-      return .embeddings(vectors)
+      switch output {
+      case .vectors(let vectors): return .embeddings(vectors)
+      case .matrices(let matrices): return .embeddingMatrices(matrices)
+      }
     } catch {
       await state.router.embeddingRequestDone(modelID: descriptor.id)
       log.error(
@@ -338,18 +413,18 @@ private final class SessionHandler: @unchecked Sendable {
 
   // MARK: - Streaming pull
 
-  private func startPull(slug: String) {
+  private func startPull(slug: String, selection: HubSelection) {
     let session = queue.sync { self.session }
     guard let session else {
       log.fault("xpc.pull_no_session slug=\(slug, privacy: .public)")
       return
     }
     state.settings.continueRequest { [self] in
-      await sendPullEvents(slug: slug, session: session)
+      await sendPullEvents(slug: slug, selection: selection, session: session)
     }
   }
 
-  private func sendPullEvents(slug: String, session: XPCSession) async {
+  private func sendPullEvents(slug: String, selection: HubSelection, session: XPCSession) async {
     let intervalState = signposter.beginInterval(
       "xpc.pull",
       id: signposter.makeSignpostID(),
@@ -359,7 +434,8 @@ private final class SessionHandler: @unchecked Sendable {
     log.notice("xpc.pull_started slug=\(slug, privacy: .public)")
     var destination: String?
     do {
-      let stream = state.downloadCoordinator.start(slug: slug)
+      let stream = state.downloadCoordinator.start(
+        slug: slug, selection: selection, onCompletion: state.refreshCatalog)
       for try await event in stream {
         switch event {
         case .started(let eventSlug, let eventDestination):
@@ -384,7 +460,7 @@ private final class SessionHandler: @unchecked Sendable {
       guard let destination else {
         let payload = BrokerError(
           kind: .pullFailed,
-          message: "pull stream ended without destination"
+          message: "Missing download destination."
         )
         try session.send(BrokerResponse.error(payload))
         return

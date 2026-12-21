@@ -15,19 +15,8 @@ private let jsonInstructionPrefix =
 
 // MARK: - JSON enforcement middleware
 
-/// Inspect a chat-completion-style request body. If the caller asked for
-/// a JSON response format, inject a strong system instruction so the
-/// model actually emits JSON.
-///
-/// Local MLX servers do not implement the OpenAI `response_format` contract
-/// at the decoder level. The keys `json_object` and `json_schema` are silently ignored
-/// unless the prompt explicitly demands JSON. This middleware closes that
-/// gap. After injection, the Qwen-Coder family hits near-100% parse rate
-/// where it would otherwise emit prose.
-///
-/// - Parameter json: Parsed request body. Mutated in place when we inject.
-/// - Returns: Re-serialized body data when a rewrite happened, `nil` if
-///   no change was needed.
+/// Add a JSON instruction for clients that use prompt-based formatting.
+/// LMD's broker sends the schema to the decoder without modifying the prompt.
 public func injectJSONInstructionIfNeeded(_ json: inout [String: Any]) -> Data? {
   guard let rf = json["response_format"] as? [String: Any],
     let type = rf["type"] as? String,

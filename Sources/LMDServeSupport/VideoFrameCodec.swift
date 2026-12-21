@@ -118,8 +118,10 @@ public enum VideoFrameCodec {
       // Render each event to its exact SSE bytes, the same bytes the in-process
       // path streams to the client, so the broker can replay them verbatim.
       for try await event in events {
+        try Task.checkCancellation()
         send(.chunk(requestID: requestID, data: try encodeBackendStreamEvent(event)))
       }
+      try Task.checkCancellation()
       if appendDoneFrame {
         send(.chunk(requestID: requestID, data: backendDoneFrame()))
       }
@@ -208,7 +210,13 @@ public enum VideoFrameCodec {
   /// unrecognized description falls back to `invalidJSON`, which is still a 400.
   private static func decodeRequestBuildError(_ message: String) -> VideoChatRequestBuildError {
     let candidates: [VideoChatRequestBuildError] = [
+      .invalidAudio,
+      .invalidIgnoreEOS,
+      .unsupportedImage,
       .invalidJSON,
+      .invalidReturnProgress,
+      .invalidStreamOptions,
+      .invalidStop,
       .missingMessages,
       .invalidMessage,
       .unsupportedContent,
@@ -218,6 +226,10 @@ public enum VideoFrameCodec {
     ]
     for candidate in candidates where candidate.description == message {
       return candidate
+    }
+    let prefix = VideoChatRequestBuildError.invalidSampling("").description
+    if message.hasPrefix(prefix) {
+      return .invalidSampling(String(message.dropFirst(prefix.count)))
     }
     if message.hasPrefix("video chat message role is not supported: ") {
       let role = String(message.dropFirst("video chat message role is not supported: ".count))

@@ -1,0 +1,289 @@
+diff --git a/Libraries/MLXLLM/Models/Llama.swift b/Libraries/MLXLLM/Models/Llama.swift
+index e899c4cf11d80e4255436accdacbc1e4eed39ccd..d0126830c16a80e2401c3362bee094e9f50c1f08 100644
+--- a/Libraries/MLXLLM/Models/Llama.swift
++++ b/Libraries/MLXLLM/Models/Llama.swift
+@@ -120,7 +120,7 @@ class LlamaTransformerBlock: Module {
+
+ public class LlamaModelInner: Module {
+
+-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
++    @ModuleInfo(key: "embed_tokens") public var embedTokens: Embedding
+
+     let layers: [LlamaTransformerBlock]
+     let norm: RMSNorm
+@@ -146,6 +146,21 @@ public class LlamaModelInner: Module {
+
+         return norm(h)
+     }
++
++    public func callCapturing(
++        _ inputs: MLXArray, cache: [KVCache?]? = nil, captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        var h = embedTokens(inputs)
++        let mask = createAttentionMask(h: h, cache: cache?.first ?? nil)
++        var captured: [Int: MLXArray] = [:]
++        for (i, layer) in layers.enumerated() {
++            h = layer(h, mask: mask, cache: cache?[i])
++            if captureLayerIDs.contains(i) {
++                captured[i] = h
++            }
++        }
++        return (norm(h), captured)
++    }
+ }
+
+ /// Model for Llama and Mistral model types.
+@@ -158,11 +173,20 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
+         .compressed(headDim: configuration.resolvedHeadDimensions)
+     }
+
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        if let parameters, let store = parameters.activeAttention {
++            return try activeAttentionCache(store: store, parameters: parameters)
++        }
++        return try kvHeads.map { _ in
++            try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
++        }
++    }
++
+     public let model: LlamaModelInner
+
+     let configuration: LlamaConfiguration
+
+-    @ModuleInfo(key: "lm_head") var lmHead: Linear?
++    @ModuleInfo(key: "lm_head") public var lmHead: Linear?
+
+     public init(_ args: LlamaConfiguration) {
+         self.vocabularySize = args.vocabularySize
+diff --git a/Libraries/MLXLLM/Models/Qwen2.swift b/Libraries/MLXLLM/Models/Qwen2.swift
+index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..07a43a1c0c1a30b1bdbc2132747ce76f220604b3 100644
+--- a/Libraries/MLXLLM/Models/Qwen2.swift
++++ b/Libraries/MLXLLM/Models/Qwen2.swift
+@@ -33,9 +33,9 @@ class Qwen2Attention: Module {
+         let headDim = args.hiddenSize / heads
+         self.scale = pow(Float(headDim), -0.5)
+
+-        _wq.wrappedValue = Linear(dim, heads * headDim, bias: true)
+-        _wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: true)
+-        _wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: true)
++        _wq.wrappedValue = Linear(dim, heads * headDim, bias: args.attentionBias)
++        _wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
++        _wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
+         _wo.wrappedValue = Linear(heads * headDim, dim, bias: false)
+
+         let ropeScale: Float
+@@ -105,14 +105,14 @@ class Qwen2MLP: Module, UnaryLayer {
+     }
+ }
+
+-class Qwen2TransformerBlock: Module {
++package class Qwen2TransformerBlock: Module {
+     @ModuleInfo(key: "self_attn") var attention: Qwen2Attention
+     let mlp: Qwen2MLP
+
+     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
+     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+
+-    public init(_ args: Qwen2Configuration) {
++    package init(_ args: Qwen2Configuration) {
+         _attention.wrappedValue = Qwen2Attention(args)
+         self.mlp = Qwen2MLP(dimensions: args.hiddenSize, hiddenDimensions: args.intermediateSize)
+         _inputLayerNorm.wrappedValue = RMSNorm(
+@@ -121,7 +121,7 @@ class Qwen2TransformerBlock: Module {
+             dimensions: args.hiddenSize, eps: args.rmsNormEps)
+     }
+
+-    public func callAsFunction(
++    package func callAsFunction(
+         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
+     ) -> MLXArray {
+         var r = attention(inputLayerNorm(x), mask: mask, cache: cache)
+@@ -152,7 +152,11 @@ public class Qwen2ModelInner: Module {
+     }
+
+     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+-        var h = embedTokens(inputs)
++        hiddenStates(embeddings: embedTokens(inputs), cache: cache)
++    }
++
++    fileprivate func hiddenStates(embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
++        var h = embeddings
+
+         let mask = createAttentionMask(h: h, cache: cache?.first)
+
+@@ -173,6 +177,18 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
+         .compressed(headDim: configuration.hiddenSize / configuration.attentionHeads)
+     }
+
++    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
++        if let parameters, let store = parameters.activeAttention {
++            return try activeAttentionCache(store: store, parameters: parameters)
++        }
++        return try kvHeads.map { heads -> KVCache in
++            if let format = parameters?.attentionFormat {
++                return try format.denseLayer(heads: heads, start: kvCacheStart, parameters: parameters)
++            }
++            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
++        }
++    }
++
+     public let model: Qwen2ModelInner
+     let configuration: Qwen2Configuration
+
+@@ -199,6 +215,15 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
+         return out
+     }
+
++    package func tokenEmbeddings(_ tokens: MLXArray) -> MLXArray {
++        model.embedTokens(tokens)
++    }
++
++    package func prefill(embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
++        let hidden = model.hiddenStates(embeddings: embeddings, cache: cache)
++        return nextTokenVocabularyProjection(hidden, head: lmHead, embedding: model.embedTokens)
++    }
++
+     public func nextTokenLogits(
+         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+     ) -> LMOutput {
+@@ -232,6 +257,27 @@ public struct Qwen2Configuration: Codable, Sendable {
+     var ropeTraditional: Bool = false
+     var ropeScaling: [String: StringOrNumber]? = nil
+     var tieWordEmbeddings = false
++    var attentionBias = true
++
++    package init(
++        hiddenSize: Int, hiddenLayers: Int, intermediateSize: Int, attentionHeads: Int,
++        rmsNormEps: Float, vocabularySize: Int, kvHeads: Int, ropeTheta: Float,
++        ropeTraditional: Bool, ropeScaling: [String: StringOrNumber]?,
++        tieWordEmbeddings: Bool, attentionBias: Bool
++    ) {
++        self.hiddenSize = hiddenSize
++        self.hiddenLayers = hiddenLayers
++        self.intermediateSize = intermediateSize
++        self.attentionHeads = attentionHeads
++        self.rmsNormEps = rmsNormEps
++        self.vocabularySize = vocabularySize
++        self.kvHeads = kvHeads
++        self.ropeTheta = ropeTheta
++        self.ropeTraditional = ropeTraditional
++        self.ropeScaling = ropeScaling
++        self.tieWordEmbeddings = tieWordEmbeddings
++        self.attentionBias = attentionBias
++    }
+
+     enum CodingKeys: String, CodingKey {
+         case hiddenSize = "hidden_size"
+diff --git a/Libraries/MLXLLM/Models/Qwen3.swift b/Libraries/MLXLLM/Models/Qwen3.swift
+index aa5f161162a26550490e763f7590cdd2ff0483aa..118da078ec0622c9cd67fe4d0d66a6be0e1fcfe8 100644
+--- a/Libraries/MLXLLM/Models/Qwen3.swift
++++ b/Libraries/MLXLLM/Models/Qwen3.swift
+@@ -132,7 +132,7 @@ class Qwen3TransformerBlock: Module {
+ }
+
+ public class Qwen3ModelInner: Module {
+-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
++    @ModuleInfo(key: "embed_tokens") public var embedTokens: Embedding
+
+     fileprivate let layers: [Qwen3TransformerBlock]
+     let norm: RMSNorm
+@@ -172,6 +172,28 @@ public class Qwen3ModelInner: Module {
+
+         return norm(h)
+     }
++
++    public func callCapturing(
++        _ inputs: MLXArray, cache: [KVCache?]? = nil, captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        var h = embedTokens(inputs)
++        let fullIndex = layerTypes.firstIndex(of: .fullAttention)
++        let slidingIndex = layerTypes.firstIndex(of: .slidingAttention)
++        let fullMask = createAttentionMask(h: h, cache: fullIndex.flatMap { cache?[$0] ?? nil })
++        let slidingMask =
++            slidingIndex.map {
++                createAttentionMask(h: h, cache: cache?[$0] ?? nil, windowSize: slidingWindow)
++            } ?? fullMask
++        var captured: [Int: MLXArray] = [:]
++        for (i, layer) in layers.enumerated() {
++            let mask = layerTypes[i] == .slidingAttention ? slidingMask : fullMask
++            h = layer(h, mask: mask, cache: cache?[i])
++            if captureLayerIDs.contains(i) {
++                captured[i] = h
++            }
++        }
++        return (norm(h), captured)
++    }
+ }
+
+ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+@@ -184,7 +206,7 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
+     public let model: Qwen3ModelInner
+     let configuration: Qwen3Configuration
+
+-    @ModuleInfo(key: "lm_head") var lmHead: Linear?
++    @ModuleInfo(key: "lm_head") public var lmHead: Linear?
+
+     public init(_ args: Qwen3Configuration) {
+         self.configuration = args
+@@ -221,7 +243,16 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
+     }
+
+     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+-        try configuration.makeCache(parameters: parameters)
++        if let parameters, let store = parameters.activeAttention {
++            return try activeAttentionCache(store: store, parameters: parameters)
++        }
++        guard let format = parameters?.attentionFormat else {
++            return try configuration.makeCache(parameters: parameters)
++        }
++        guard !configuration.layerTypes.contains(.slidingAttention) else {
++            throw ModelFactoryError.invalidConfiguration("Use the native cache for Qwen3 sliding windows.")
++        }
++        return try kvHeads.map { try format.denseLayer(heads: $0, start: kvCacheStart, parameters: parameters) }
+     }
+ }
+
+diff --git a/Libraries/MLXLLM/Models/Qwen3MoE.swift b/Libraries/MLXLLM/Models/Qwen3MoE.swift
+index bd318fb42e02a1b06c3700f65133dc72631f2f0f..176a4d4295a569d319ebc022cf1e2e08ef0c62fe 100644
+--- a/Libraries/MLXLLM/Models/Qwen3MoE.swift
++++ b/Libraries/MLXLLM/Models/Qwen3MoE.swift
+@@ -196,7 +196,7 @@ class Qwen3MoeDecoderLayer: Module {
+ }
+
+ public class Qwen3MoEModelInner: Module {
+-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
++    @ModuleInfo(key: "embed_tokens") public var embedTokens: Embedding
+
+     fileprivate let layers: [Qwen3MoeDecoderLayer]
+     let norm: RMSNorm
+@@ -227,6 +227,21 @@ public class Qwen3MoEModelInner: Module {
+
+         return norm(h)
+     }
++
++    public func callCapturing(
++        _ inputs: MLXArray, cache: [KVCache?]? = nil, captureLayerIDs: Set<Int>
++    ) -> (MLXArray, [Int: MLXArray]) {
++        var h = embedTokens(inputs)
++        let mask = createAttentionMask(h: h, cache: cache?.first ?? nil)
++        var captured: [Int: MLXArray] = [:]
++        for (i, layer) in layers.enumerated() {
++            h = layer(h, mask: mask, cache: cache?[i])
++            if captureLayerIDs.contains(i) {
++                captured[i] = h
++            }
++        }
++        return (norm(h), captured)
++    }
+ }
+
+ public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding
+@@ -240,7 +255,7 @@ public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnl
+     public let model: Qwen3MoEModelInner
+     let configuration: Qwen3MoEConfiguration
+
+-    @ModuleInfo(key: "lm_head") var lmHead: Linear?
++    @ModuleInfo(key: "lm_head") public var lmHead: Linear?
+
+     public init(_ args: Qwen3MoEConfiguration) {
+         self.configuration = args

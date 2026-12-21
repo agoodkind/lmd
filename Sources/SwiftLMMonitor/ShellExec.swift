@@ -15,24 +15,28 @@ private let log = AppLogger.logger(category: "ShellExec")
 
 /// Run a command and capture its stdout as a UTF-8 string.
 ///
-/// Internal helper used by sensor wrappers to shell out to `vm_stat`,
-/// `sysctl`, and so on. Drops stderr. Returns an empty string
-/// on any failure so callers can treat it like a best-effort read.
+/// This public helper returns an empty string on failure. For system
+/// readings, use the native sensor APIs in SwiftLMMonitor.
 public func runCaptureStdout(_ path: String, arguments: [String]) -> String {
-  let p = Process()
-  p.launchPath = path
-  p.arguments = arguments
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: path)
+  process.arguments = arguments
   let pipe = Pipe()
-  p.standardOutput = pipe
-  p.standardError = FileHandle(forWritingAtPath: "/dev/null")
+  process.standardOutput = pipe
+  process.standardError = FileHandle.nullDevice
   let finished = DispatchSemaphore(value: 0)
-  p.terminationHandler = { _ in finished.signal() }
+  process.terminationHandler = { _ in finished.signal() }
   do {
-    try p.run()
+    try process.run()
   } catch {
+    log.error("sensor.launch_failed path=\(path, privacy: .public)")
     return ""
   }
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
   finished.wait()
+  guard process.terminationStatus == 0 else {
+    log.error("sensor.command_failed status=\(process.terminationStatus, privacy: .public)")
+    return ""
+  }
   return String(data: data, encoding: .utf8) ?? ""
 }

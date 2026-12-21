@@ -12,6 +12,7 @@ import Darwin
 import Dispatch
 import Foundation
 import SwiftLMBackend
+import SwiftLMCore
 import SwiftLMHostProtocol
 import SwiftLMMetrics
 import SwiftLMTrace
@@ -21,7 +22,6 @@ private let log = AppLogger.logger(category: "ChatHost")
 enum ChatHostError: Error, CustomStringConvertible {
   case missingSwiftLMBinaryPath
   case noEphemeralPort
-  case swiftLMReadyTimeout(model: String, seconds: TimeInterval)
   case unsupportedEndpoint(String?)
   case serverNotLoaded
 
@@ -31,8 +31,6 @@ enum ChatHostError: Error, CustomStringConvertible {
       return "missing --swiftlm-binary for chat host"
     case .noEphemeralPort:
       return "no ephemeral localhost port available for SwiftLM child"
-    case .swiftLMReadyTimeout(let model, let seconds):
-      return "SwiftLM child for \(model) did not become ready within \(seconds)s"
     case .unsupportedEndpoint(let endpoint):
       return "unsupported chat endpoint \(endpoint ?? "<missing>")"
     case .serverNotLoaded:
@@ -46,6 +44,9 @@ actor ChatHost {
   private let binaryPath: String
   private let logPath: String?
   private let contextLength: Int?
+  private let promptLimit: Int?
+  private let chatOptions: ChatLoadOptions?
+  private let session: URLSession
   private var server: SwiftLMServer?
   private var port: Int?
   /// Published whenever the SwiftLM child PID changes (nonzero on spawn, 0 on
@@ -57,6 +58,9 @@ actor ChatHost {
     binaryPath: String?,
     logPath: String?,
     contextLength: Int?,
+    chatOptions: ChatLoadOptions?,
+    promptLimit: Int? = nil,
+    upstream: (port: Int, session: URLSession)? = nil,
     onChildPIDChange: @escaping @Sendable (pid_t) -> Void = { _ in }
   ) throws {
     guard let binaryPath, !binaryPath.isEmpty else {
@@ -66,20 +70,51 @@ actor ChatHost {
     self.binaryPath = binaryPath
     self.logPath = logPath
     self.contextLength = contextLength
+    self.promptLimit = promptLimit
+    self.chatOptions = chatOptions
+    if let upstream {
+      self.session = upstream.session
+    } else {
+      let configuration = URLSessionConfiguration.ephemeral
+      // Keep model traffic independent of readiness and memory probes.
+      if let connections = chatOptions?.connectionLimit,
+        connections > configuration.httpMaximumConnectionsPerHost
+      {
+        configuration.httpMaximumConnectionsPerHost = connections
+      }
+      self.session = URLSession(configuration: configuration)
+    }
+    self.port = upstream?.port
     self.onChildPIDChange = onChildPIDChange
   }
 
   func load() throws {
-    let childPort = try reserveEphemeralLocalhostPort()
+    let child = try SwiftLMServer.startOnFreshPort(
+      model: modelPath,
+      reservePort: reserveEphemeralLocalhostPort,
+      launch: startAttempt)
+    server = child
+    port = child.config.port
+    log.notice(
+      "chat.loaded model=\(self.modelPath, privacy: .public) child_port=\(child.config.port, privacy: .public)"
+    )
+  }
+
+  private func startAttempt(
+    port childPort: Int,
+    deadline: ContinuousClock.Instant
+  ) throws -> SwiftLMServer {
     let config = SwiftLMServerConfig(
       binaryPath: binaryPath,
       port: childPort,
-      logFilePath: logPath
+      logFilePath: logPath,
+      promptLimit: promptLimit
     )
     let childServer = SwiftLMServer(
       model: modelPath,
       contextSize: contextLength,
-      config: config
+      config: config,
+      chatOptions: chatOptions
     ) { message in
       log.notice("chat.child \(message, privacy: .public)")
     }
@@ -87,19 +122,14 @@ actor ChatHost {
     // Publish the PID as soon as the child exists so a signal arriving mid-load
     // still reaps it.
     onChildPIDChange(childServer.process?.processIdentifier ?? 0)
-    guard childServer.waitReady() else {
+    do {
+      try childServer.requireReady(until: deadline)
+    } catch {
       childServer.terminateNow()
       onChildPIDChange(0)
-      throw ChatHostError.swiftLMReadyTimeout(
-        model: modelPath,
-        seconds: config.readyTimeout
-      )
+      throw error
     }
-    server = childServer
-    port = childPort
-    log.notice(
-      "chat.loaded model=\(self.modelPath, privacy: .public) child_port=\(childPort, privacy: .public)"
-    )
+    return childServer
   }
 
   func shutdown() {
@@ -109,17 +139,27 @@ actor ChatHost {
     onChildPIDChange(0)
   }
 
-  func stats() -> BackendStats {
-    guard let processID = server?.process?.processIdentifier else {
-      return BackendStats(rssBytes: 0, gpuActiveBytes: 0, gpuCacheBytes: 0)
+  func stats() async -> BackendStats? {
+    guard let port, let process = server?.process, process.isRunning else { return nil }
+    do {
+      let stats = try await ChatMemory.sample(port: port, processID: process.processIdentifier)
+      guard process === server?.process, process.isRunning else { return nil }
+      return stats
+    } catch {
+      log.error("chat.memory_unavailable error=\(error.localizedDescription, privacy: .public)")
+      return nil
     }
-    return HostMemory.childProcessStats(processID: processID)
   }
 
   func serve(
     _ request: BackendRequest,
     send: @escaping @Sendable (BackendFrame) -> Void
   ) async {
+    guard request.clusterPrompts == nil else {
+      send(
+        .failed(requestID: request.requestID, message: "Load a cluster to submit token batches."))
+      return
+    }
     await SwiftLMMetrics.withRequestSpan(
       "chat.request",
       modelID: modelPath,
@@ -127,9 +167,14 @@ actor ChatHost {
       requestID: request.requestID
     ) {
       do {
+        try Task.checkCancellation()
         try await proxy(request, send: send)
       } catch {
-        send(.failed(requestID: request.requestID, message: "\(error)"))
+        let message = Task.isCancelled ? "Chat request canceled." : "\(error)"
+        log.debug(
+          "chat.request_ended request=\(request.requestID, privacy: .public) canceled=\(Task.isCancelled, privacy: .public)"
+        )
+        send(.failed(requestID: request.requestID, message: message))
       }
     }
   }
@@ -147,6 +192,7 @@ actor ChatHost {
     do {
       try await proxyMeasured(request, send: send, timing: timing)
       timing.finish(outcome: "completed")
+      if let memory = await stats() { send(memory.frame) }
     } catch {
       timing.finish(outcome: "failed", error: error)
       throw error
@@ -161,14 +207,21 @@ actor ChatHost {
     guard let port else {
       throw ChatHostError.serverNotLoaded
     }
-    let endpointPath = try validatedEndpointPath(request.endpointPath)
+    let endpointPath: String
+    if request.cacheAction != nil {
+      endpointPath = "/swiftlmd/prompt-cache"
+    } else {
+      endpointPath = try validatedEndpointPath(request.endpointPath)
+    }
     guard let url = URL(string: "http://localhost:\(port)\(endpointPath)") else {
       throw ChatHostError.unsupportedEndpoint(request.endpointPath)
     }
     var upstreamRequest = URLRequest(url: url, timeoutInterval: 600)
-    upstreamRequest.httpMethod = "POST"
-    upstreamRequest.httpBody = request.openAIBody
-    upstreamRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    upstreamRequest.httpMethod = request.cacheAction?.rawValue ?? "POST"
+    if request.cacheAction == nil {
+      upstreamRequest.httpBody = request.openAIBody
+      upstreamRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
     for (field, value) in request.headers {
       upstreamRequest.setValue(value, forHTTPHeaderField: field)
     }
@@ -196,7 +249,24 @@ actor ChatHost {
     send: @Sendable (BackendFrame) -> Void,
     timing: ChatRequestTiming
   ) async throws {
-    let (bytes, response) = try await URLSession.shared.bytes(for: upstreamRequest)
+    let (bytes, response) = try await session.bytes(for: upstreamRequest)
+    let transfer = bytes.task
+    try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      try await forward(
+        bytes, response: response, id: request.requestID, send: send, timing: timing)
+    } onCancel: {
+      transfer.cancel()
+    }
+  }
+
+  private func forward(
+    _ bytes: URLSession.AsyncBytes,
+    response: URLResponse,
+    id: UUID,
+    send: @Sendable (BackendFrame) -> Void,
+    timing: ChatRequestTiming
+  ) async throws {
     let httpResponse = response as? HTTPURLResponse
     let statusCode = httpResponse?.statusCode ?? 502
     let contentType =
@@ -204,13 +274,14 @@ actor ChatHost {
     timing.markResponseStarted(statusCode: statusCode, contentType: contentType)
     send(
       .responseStarted(
-        requestID: request.requestID,
+        requestID: id,
         statusCode: statusCode,
         contentType: contentType
       ))
 
     var iterator = bytes.makeAsyncIterator()
     let chunkSize = 4_096
+    var boundary = ChatStreamBoundary()
     while true {
       try Task.checkCancellation()
       var rawBytes: [UInt8] = []
@@ -221,14 +292,18 @@ actor ChatHost {
           break
         }
         rawBytes.append(byte)
+        if boundary.consumed(byte) {
+          break
+        }
       }
+      try Task.checkCancellation()
       if rawBytes.isEmpty {
-        send(.done(requestID: request.requestID))
+        send(.done(requestID: id))
         return
       }
       let chunk = Data(rawBytes)
       timing.observeStreamingChunk(chunk)
-      send(.chunk(requestID: request.requestID, data: chunk))
+      send(.chunk(requestID: id, data: chunk))
     }
   }
 
@@ -238,7 +313,8 @@ actor ChatHost {
     send: @Sendable (BackendFrame) -> Void,
     timing: ChatRequestTiming
   ) async throws {
-    let (data, response) = try await URLSession.shared.data(for: upstreamRequest)
+    let (data, response) = try await session.data(for: upstreamRequest)
+    try Task.checkCancellation()
     let httpResponse = response as? HTTPURLResponse
     let statusCode = httpResponse?.statusCode ?? 502
     let contentType = httpResponse?.value(forHTTPHeaderField: "Content-Type") ?? "application/json"
@@ -256,11 +332,28 @@ actor ChatHost {
 
   private func validatedEndpointPath(_ endpointPath: String?) throws -> String {
     switch endpointPath {
-    case "/v1/chat/completions", "/v1/completions":
+    case "/v1/chat/completions", "/v1/completions", "/v1/chat/completions/count_tokens",
+      "/tokenize", "/detokenize", "/apply-template", "/v1/rerank", "/v1/judgments",
+      "/v1/systemone":
       return endpointPath ?? ""
     default:
       throw ChatHostError.unsupportedEndpoint(endpointPath)
     }
+  }
+}
+
+// MARK: - ChatStreamBoundary
+
+/// Flush each server-sent event as soon as its blank line arrives.
+struct ChatStreamBoundary {
+  private var lastWasNewline = false
+
+  mutating func consumed(_ byte: UInt8) -> Bool {
+    if byte == UInt8(ascii: "\r") { return false }
+    let newline = byte == UInt8(ascii: "\n")
+    let complete = lastWasNewline && newline
+    lastWasNewline = newline
+    return complete
   }
 }
 

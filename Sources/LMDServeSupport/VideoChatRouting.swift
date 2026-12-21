@@ -44,7 +44,10 @@ public struct OpenAIVideoInput: Equatable, Sendable {
 public struct OpenAIVideoInspection: Equatable, Sendable {
   public let videos: [OpenAIVideoInput]
 
-  public init(videos: [OpenAIVideoInput]) {
+  public let containsAudio: Bool
+
+  public init(videos: [OpenAIVideoInput], containsAudio: Bool = false) {
+    self.containsAudio = containsAudio
     self.videos = videos
   }
 
@@ -166,6 +169,9 @@ public actor InProcessVLMVideoChatBackend: VideoChatBackend {
   public func complete(_ request: VideoChatRouteRequest) async throws -> BackendChatResult {
     let traceContext = videoTraceContext(request)
     let completionRequest = try makeMLXVLMVideoCompletionRequest(from: request.bodyData)
+    guard !completionRequest.returnProgress || request.wantsStream else {
+      throw VideoChatRequestBuildError.invalidReturnProgress
+    }
     guard let modelFPS = request.model.capabilities.videoSamplingFPS else {
       throw VideoChatBackendError.modelMissingVideoSamplingFPS(modelID: request.model.id)
     }
@@ -220,12 +226,9 @@ public actor InProcessVLMVideoChatBackend: VideoChatBackend {
       extras: ["stream": "\(request.wantsStream)"]
     )
     if request.wantsStream {
-      return try await streamCompletion(
-        modelID: request.model.id,
-        backend: backend,
-        request: preparedRequest,
-        traceContext: traceContext
-      )
+      let generation = try await backend.stream(preparedRequest)
+      return Self.streamCompletion(
+        request: request, generationEvents: generation, includeUsage: preparedRequest.includeUsage)
     }
     let completion = try await backend.complete(preparedRequest)
     if let usage = completion.usage {
@@ -267,70 +270,39 @@ public actor InProcessVLMVideoChatBackend: VideoChatBackend {
     return backend
   }
 
-  private func streamCompletion(
-    modelID: String,
-    backend: MLXVLMVideoBackend,
-    request: MLXVLMVideoCompletionRequest,
-    traceContext: TraceContext
-  ) async throws -> BackendChatResult {
-    let id = "chatcmpl-\(UUID().uuidString)"
-    let created = Int(Date().timeIntervalSince1970)
-    let generationEvents = try await backend.stream(request)
+  static func streamCompletion(
+    request: VideoChatRouteRequest,
+    generationEvents: AsyncThrowingStream<MLXVLMVideoGenerationEvent, Error>,
+    includeUsage: Bool = true
+  ) -> BackendChatResult {
+    let traceContext = videoTraceContext(request)
+    let modelID = request.model.id
+    let envelope = VideoStreamEnvelope(model: modelID)
+    let id = envelope.id
+    let created = envelope.created
     let stream = AsyncThrowingStream<BackendStreamEvent, Error> { continuation in
       let task = Task {
         var completionInfo: MLXVLMVideoCompletionInfo?
         continuation.yield(.role(id: id, created: created, model: modelID, role: "assistant"))
         do {
           for try await event in generationEvents {
+            try Task.checkCancellation()
             switch event {
             case .chunk(let text):
               continuation.yield(.content(id: id, created: created, model: modelID, content: text))
             case .info(let info):
               completionInfo = info
+            case let .progress(total, processed, timeMs):
+              continuation.yield(
+                try envelope.progress(total: total, processed: processed, timeMs: timeMs))
             }
           }
-          var extras = ["stream": "true"]
-          if let completionInfo {
-            extras["completion_tokens"] = "\(completionInfo.generationTokenCount)"
-            extras["prompt_tokens"] = "\(completionInfo.promptTokenCount)"
-          }
-          BackendTrace.debug(
-            phase: TracePhase.Video.requestPostGenerate.rawValue,
-            context: traceContext,
-            snapshot: .current(),
-            extras: extras
-          )
-          let usage = completionInfo.map { info in
-            BackendUsage(
-              promptTokens: info.promptTokenCount,
-              completionTokens: info.generationTokenCount,
-              totalTokens: info.promptTokenCount + info.generationTokenCount
-            )
-          }
-          if let usage {
-            SwiftLMMetrics.addCounter(
-              "lmd_tokens_total",
-              usage.totalTokens,
-              labels: [
-                ("model_id", modelID),
-                ("model_kind", "video"),
-              ]
-            )
-          }
-          continuation.yield(
-            .finish(
-              id: id,
-              created: created,
-              model: modelID,
-              finishReason: completionInfo?.finishReason ?? "stop",
-              usage: usage
-            ))
-          BackendTrace.debug(
-            phase: TracePhase.Video.requestPreReturn.rawValue,
-            context: traceContext,
-            snapshot: .current(),
-            extras: extras
-          )
+          try Task.checkCancellation()
+          try envelope.finish(
+            completionInfo,
+            includeUsage: includeUsage,
+            traceContext: traceContext,
+            continuation: continuation)
           continuation.finish()
         } catch {
           continuation.finish(throwing: error)
@@ -350,6 +322,93 @@ public actor InProcessVLMVideoChatBackend: VideoChatBackend {
   }
 }
 
+// MARK: - VideoStreamEnvelope
+
+private struct VideoStreamEnvelope {
+  let model: String
+  let id = "chatcmpl-\(UUID().uuidString)"
+  let created = Int(Date().timeIntervalSince1970)
+
+  func progress(total: Int, processed: Int, timeMs: Double) throws -> BackendStreamEvent {
+    try chunk([
+      "choices": .array([.object(["index": .int(0), "delta": .object([:])])]),
+      "prompt_progress": .object([
+        "total": .int(total), "cache": .int(0), "processed": .int(processed),
+        "time_ms": .double(timeMs),
+      ]),
+    ])
+  }
+
+  private func chunk(_ payload: [String: JSONValue]) throws -> BackendStreamEvent {
+    var fields = payload
+    fields["id"] = .string(id)
+    fields["created"] = .int(created)
+    fields["model"] = .string(model)
+    fields["object"] = .string("chat.completion.chunk")
+    var bytes = Data("data: ".utf8)
+    bytes.append(try JSONEncoder().encode(fields))
+    bytes.append(contentsOf: "\n\n".utf8)
+    return .rawBytes(bytes)
+  }
+
+  func finish(
+    _ completionInfo: MLXVLMVideoCompletionInfo?,
+    includeUsage: Bool,
+    traceContext: TraceContext,
+    continuation: AsyncThrowingStream<BackendStreamEvent, Error>.Continuation
+  ) throws {
+    var extras = ["stream": "true"]
+    if let completionInfo {
+      extras["completion_tokens"] = "\(completionInfo.generationTokenCount)"
+      extras["prompt_tokens"] = "\(completionInfo.promptTokenCount)"
+    }
+    BackendTrace.debug(
+      phase: TracePhase.Video.requestPostGenerate.rawValue,
+      context: traceContext,
+      snapshot: .current(),
+      extras: extras
+    )
+    let usage = completionInfo.map { info in
+      BackendUsage(
+        promptTokens: info.promptTokenCount,
+        completionTokens: info.generationTokenCount,
+        totalTokens: info.promptTokenCount + info.generationTokenCount
+      )
+    }
+    if let usage {
+      SwiftLMMetrics.addCounter(
+        "lmd_tokens_total",
+        usage.totalTokens,
+        labels: [
+          ("model_id", model),
+          ("model_kind", "video"),
+        ]
+      )
+    }
+    var choice: [String: JSONValue] = [
+      "index": .int(0), "delta": .object([:]),
+      "finish_reason": .string(completionInfo?.finishReason ?? "stop"),
+    ]
+    choice["stop_sequence"] = completionInfo?.stopSequence.map(JSONValue.string)
+    var fields: [String: JSONValue] = ["choices": .array([.object(choice)])]
+    fields["timings"] = completionInfo.map { .object($0.timings) }
+    if includeUsage, let usage {
+      fields["usage"] = .object([
+        "prompt_tokens": .int(usage.promptTokens),
+        "completion_tokens": .int(usage.completionTokens),
+        "total_tokens": .int(usage.totalTokens),
+      ])
+    }
+    continuation.yield(try chunk(fields))
+    BackendTrace.debug(
+      phase: TracePhase.Video.requestPreReturn.rawValue,
+      context: traceContext,
+      snapshot: .current(),
+      extras: extras
+    )
+  }
+}
+
 private func videoTraceContext(_ request: VideoChatRouteRequest) -> TraceContext {
   TraceContext(
     modelID: request.model.id,
@@ -359,17 +418,30 @@ private func videoTraceContext(_ request: VideoChatRouteRequest) -> TraceContext
 }
 
 public enum VideoChatRequestBuildError: Error, Equatable, CustomStringConvertible {
+  case invalidAudio
+  case invalidIgnoreEOS
   case invalidJSON
-  case missingMessages
-  case invalidMessage
-  case unsupportedRole(String)
-  case unsupportedContent
-  case noVideoContent
   case invalidMaxTokens
+  case invalidMessage
+  case invalidReturnProgress
+  case invalidSampling(String)
+  case invalidStop
+  case invalidStreamOptions
   case invalidTemperature
+  case missingMessages
+  case noVideoContent
+  case unsupportedContent
+  case unsupportedImage
+  case unsupportedRole(String)
 
   public var description: String {
     switch self {
+    case .invalidAudio:
+      return "Provide Base64 WAV audio in a user message."
+    case .unsupportedImage:
+      return "Send still images and videos in separate requests."
+    case .invalidIgnoreEOS:
+      return "Set ignore_eos to true or false."
     case .invalidJSON:
       return "video chat request body must be valid JSON"
     case .missingMessages:
@@ -384,8 +456,16 @@ public enum VideoChatRequestBuildError: Error, Equatable, CustomStringConvertibl
       return "video chat request must include at least one video_url content part"
     case .invalidMaxTokens:
       return "video chat request max_tokens must be an integer greater than 0"
+    case .invalidReturnProgress:
+      return "Use a boolean return_progress and set stream to true when requesting progress."
+    case .invalidSampling(let message):
+      return "Invalid video sampling options. \(message)"
+    case .invalidStop:
+      return "Use up to four nonempty stop strings of at most 16384 characters each."
+    case .invalidStreamOptions:
+      return "Use a stream_options object and set include_usage to true or false."
     case .invalidTemperature:
-      return "video chat request temperature must be a number greater than or equal to 0"
+      return "Use a video chat temperature between 0 and 2."
     }
   }
 }
@@ -411,25 +491,105 @@ public func makeMLXVLMVideoCompletionRequest(from bodyData: Data) throws
     let role = try videoMessageRole(roleName)
     let content = try videoMessageContent(message["content"])
     videos.append(contentsOf: content.videos)
-    videoMessages.append(
-      MLXVLMVideoMessage(
-        role: role,
-        content: content.text,
-        videoURLs: content.videos.map(\.fileURL)
-      ))
+    videoMessages.append(try content.message(role: role))
   }
 
   guard !videos.isEmpty else {
     throw VideoChatRequestBuildError.noVideoContent
   }
 
+  func flag(_ key: String, error: VideoChatRequestBuildError) throws -> Bool {
+    guard let raw = json[key] else { return false }
+    guard isJSONBoolean(raw), let enabled = raw as? Bool else {
+      throw error
+    }
+    return enabled
+  }
+  let ignoreEOS = try flag("ignore_eos", error: .invalidIgnoreEOS)
+  let returnProgress = try flag("return_progress", error: .invalidReturnProgress)
+  if try returnProgress && !flag("stream", error: .invalidReturnProgress) {
+    throw VideoChatRequestBuildError.invalidReturnProgress
+  }
+  let stops: [String]
+  switch json["stop"] {
+  case nil, is NSNull: stops = []
+  case let value as String: stops = [value]
+  case let values as [String]: stops = values
+  default: throw VideoChatRequestBuildError.invalidStop
+  }
+  guard MLXVLMVideoCompletionRequest.validStops(stops) else {
+    throw VideoChatRequestBuildError.invalidStop
+  }
+
+  let options = try VideoSampling.decode(bodyData)
   return MLXVLMVideoCompletionRequest(
     messages: videoMessages,
     fps: videos.compactMap(\.fps).first,
     maxFrames: videos.compactMap(\.maxFrames).first,
     maxTokens: try parseMaxTokens(json["max_tokens"]) ?? 512,
-    temperature: try parseTemperature(json["temperature"]) ?? 0.6
+    ignoreEOS: ignoreEOS,
+    returnProgress: returnProgress,
+    includeUsage: options.includeUsage,
+    stopSequences: stops,
+    sampling: options.sampling
   )
+}
+
+// MARK: - VideoSampling
+
+private struct VideoSampling: Decodable {
+  private enum Key: String, CodingKey {
+    case includeUsage
+    case streamOptions
+  }
+
+  let includeUsage: Bool
+  let checked: AdapterSampling.Fields
+
+  init(from decoder: Decoder) throws {
+    do {
+      let root = try decoder.container(keyedBy: Key.self)
+      if root.contains(.streamOptions), try !root.decodeNil(forKey: .streamOptions) {
+        let options = try root.nestedContainer(keyedBy: Key.self, forKey: .streamOptions)
+        includeUsage = try options.decodeIfPresent(Bool.self, forKey: .includeUsage) ?? true
+      } else {
+        includeUsage = true
+      }
+    } catch {
+      throw VideoChatRequestBuildError.invalidStreamOptions
+    }
+    var fields = try AdapterSampling.messageFields(from: decoder)
+    var values: AdapterSampling.Fields = [:]
+    if let temperature = fields.removeValue(forKey: "temperature") {
+      do {
+        try AdapterSampling.apply(["temperature": temperature], to: &values)
+      } catch {
+        throw VideoChatRequestBuildError.invalidTemperature
+      }
+    }
+    try AdapterSampling.apply(fields, to: &values)
+    checked = values
+  }
+
+  static func decode(_ data: Data) throws
+    -> (sampling: MLXVLMVideoCompletionRequest.Sampling, includeUsage: Bool)
+  {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    do {
+      let options = try decoder.decode(Self.self, from: data)
+      // Decode only validated options. Video URLs and prompts stay in the original request.
+      let sampling = try decoder.decode(
+        MLXVLMVideoCompletionRequest.Sampling.self, from: JSONEncoder().encode(options.checked))
+      return (sampling, options.includeUsage)
+    } catch let error as VideoChatRequestBuildError {
+      throw error
+    } catch let error as AnthropicMessages.Invalid {
+      throw VideoChatRequestBuildError.invalidSampling(error.localizedDescription)
+    } catch {
+      throw VideoChatRequestBuildError.invalidSampling("Use representable numeric values.")
+    }
+  }
 }
 
 public func inspectOpenAIVideoInputs(in json: [String: Any]) throws -> OpenAIVideoInspection {
@@ -438,11 +598,13 @@ public func inspectOpenAIVideoInputs(in json: [String: Any]) throws -> OpenAIVid
   }
 
   var videos: [OpenAIVideoInput] = []
+  var containsAudio = false
   for message in messages {
     guard let contentParts = message["content"] as? [[String: Any]] else {
       continue
     }
     for contentPart in contentParts {
+      if contentPart["type"] as? String == "input_audio" { containsAudio = true }
       guard (contentPart["type"] as? String) == "video_url" else {
         continue
       }
@@ -451,12 +613,30 @@ public func inspectOpenAIVideoInputs(in json: [String: Any]) throws -> OpenAIVid
     }
   }
 
-  return OpenAIVideoInspection(videos: videos)
+  return OpenAIVideoInspection(videos: videos, containsAudio: containsAudio)
 }
 
 private struct ParsedVideoMessageContent {
   let text: String
   let videos: [OpenAIVideoInput]
+  var wavData: [Data] = []
+
+  func message(role: MLXVLMVideoMessage.Role) throws -> MLXVLMVideoMessage {
+    guard role == .user || wavData.isEmpty else {
+      throw VideoChatRequestBuildError.invalidAudio
+    }
+    return MLXVLMVideoMessage(
+      role: role, content: text, videoURLs: videos.map(\.fileURL), wavData: wavData)
+  }
+}
+
+private func videoWAV(_ audio: [String: String]?) throws -> Data {
+  let riffHeaderBytes = 8
+  guard let audio, audio["format"] == "wav", let encoded = audio["data"],
+    let data = Data(base64Encoded: String(encoded.trimmingPrefix("data:audio/wav;base64,"))),
+    data.starts(with: "RIFF".utf8), data.dropFirst(riffHeaderBytes).starts(with: "WAVE".utf8)
+  else { throw VideoChatRequestBuildError.invalidAudio }
+  return data
 }
 
 private func videoMessageRole(_ roleName: String) throws -> MLXVLMVideoMessage.Role {
@@ -481,6 +661,7 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
   }
 
   var textParts: [String] = []
+  var wavData: [Data] = []
   var videos: [OpenAIVideoInput] = []
   for contentPart in contentParts {
     switch contentPart["type"] as? String {
@@ -488,6 +669,10 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
       if let text = contentPart["text"] as? String {
         textParts.append(text)
       }
+    case "image_url", "input_image":
+      throw VideoChatRequestBuildError.unsupportedImage
+    case "input_audio":
+      wavData.append(try videoWAV(contentPart["input_audio"] as? [String: String]))
     case "video_url":
       videos.append(try parseOpenAIVideoContentPart(contentPart))
     default:
@@ -497,7 +682,8 @@ private func videoMessageContent(_ rawContent: Any?) throws -> ParsedVideoMessag
 
   return ParsedVideoMessageContent(
     text: textParts.joined(separator: "\n"),
-    videos: videos
+    videos: videos,
+    wavData: wavData
   )
 }
 
@@ -557,17 +743,7 @@ private func intValue(_ rawValue: Any?) -> Int? {
   guard let value = doubleValue(rawValue) else {
     return nil
   }
-  guard value.rounded(.towardZero) == value else {
-    return nil
-  }
-  return Int(value)
-}
-
-private func floatValue(_ rawValue: Any?) -> Float? {
-  guard let value = doubleValue(rawValue) else {
-    return nil
-  }
-  return Float(value)
+  return Int(exactly: value)
 }
 
 private func doubleValue(_ rawValue: Any?) -> Double? {
@@ -602,16 +778,6 @@ private func parseMaxTokens(_ rawValue: Any?) throws -> Int? {
   }
   guard let value = intValue(rawValue), value > 0 else {
     throw VideoChatRequestBuildError.invalidMaxTokens
-  }
-  return value
-}
-
-private func parseTemperature(_ rawValue: Any?) throws -> Float? {
-  guard let rawValue else {
-    return nil
-  }
-  guard let value = floatValue(rawValue), value >= 0, value.isFinite else {
-    throw VideoChatRequestBuildError.invalidTemperature
   }
   return value
 }

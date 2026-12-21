@@ -18,6 +18,7 @@ import Foundation
 import HTTPTypes
 import Hummingbird
 import LMDServeSupport
+import MLXLLM
 import ServiceLifecycle
 import SwiftLMControl
 import SwiftLMCore
@@ -27,6 +28,7 @@ import SwiftLMMetrics
 import SwiftLMMonitor
 import SwiftLMRuntime
 import SwiftLMTrace
+import Synchronization
 
 // The OTLP export arm is SwiftPM-only; the Tuist project omits it (and swift-otel's
 // C-module tree) so generation stays clean. The guard compiles it out there.
@@ -103,12 +105,15 @@ func resolveSiblingBinaryPath(_ name: String) -> String {
 func resolveEmbeddingHostTuning(
   config: BrokerConfig,
   freeMemoryBytes: Int64,
-  modelID: String
+  modelID: String,
+  reservedCacheBytes: Int? = nil
 ) -> EmbeddingHostTuning {
-  let cacheBytes = EmbeddingTuningResolver.resolveCacheLimitBytes(
-    explicitGB: config.mlxCacheLimitGB,
-    freeMemoryBytes: freeMemoryBytes
-  )
+  let cacheBytes =
+    reservedCacheBytes
+    ?? EmbeddingTuningResolver.resolveCacheLimitBytes(
+      explicitGB: config.mlxCacheLimitGB,
+      freeMemoryBytes: freeMemoryBytes
+    )
   let perSlot = EmbeddingTuningResolver.transientBytesPerSlot(
     hiddenSize: EmbeddingTuningResolver.defaultHiddenSize,
     intermediateSize: EmbeddingTuningResolver.defaultIntermediateSize,
@@ -127,7 +132,7 @@ func resolveEmbeddingHostTuning(
     priorityMaxTokens: config.embedPriorityMaxTokens,
     sliceMaxTokens: config.embedSliceMaxTokens,
     priorityLaneEnabled: config.embedPriorityLaneEnabled,
-    maxConcurrentForwards: config.embeddingMaxConcurrency
+    maxConcurrentForwards: reservedCacheBytes == nil ? config.embeddingMaxConcurrency : 1
   )
   let sliceLimit = tuning.sliceMaxTokens
   log.notice(
@@ -185,41 +190,53 @@ final class LoadedAliasStore: @unchecked Sendable {
   }
 }
 
-/// Tracks the live `XPCModelServer` per model id so a host dial-in binds to the
-/// server the router spawned, and so eviction can drop the entry. Keyed on the
-/// same model id the router and the spawn-token registry use.
+/// Status and unload requests look up each model's current server and descriptor by ID.
 final class HostServerStore: @unchecked Sendable {
   private let lock = NSLock()
-  private var byModelID: [String: XPCModelServer] = [:]
+  private var byModelID: [String: (model: ModelDescriptor, server: XPCModelServer)] = [:]
 
-  func register(modelID: String, server: XPCModelServer) {
-    lock.lock()
-    byModelID[modelID] = server
-    lock.unlock()
+  func register(model: ModelDescriptor, server: XPCModelServer) throws {
+    try lock.withLock {
+      try Task.checkCancellation()
+      byModelID[model.id] = (model, server)
+    }
   }
 
-  func remove(modelID: String) {
+  func remove(modelID: String, matching server: XPCModelServer? = nil) {
     lock.lock()
+    defer { lock.unlock() }
+    if let server, byModelID[modelID]?.server !== server { return }
     byModelID.removeValue(forKey: modelID)
-    lock.unlock()
   }
 
   func server(forModelID modelID: String) -> XPCModelServer? {
     lock.lock()
     defer { lock.unlock() }
-    return byModelID[modelID]
+    return byModelID[modelID]?.server
+  }
+
+  func effectiveModel(_ model: ModelDescriptor) -> ModelDescriptor {
+    lock.withLock { byModelID[model.id]?.model ?? model }
+  }
+
+  // A host can remain in memory after the CLI deletes its model directory.
+  func descriptor(for key: String) -> ModelDescriptor? {
+    lock.lock()
+    defer { lock.unlock() }
+    return byModelID[key]?.model
+      ?? byModelID.values.first { ModelCatalog.matches($0.model, id: key) }?.model
   }
 
   func metricsSnapshots() -> [MetricsSnapshot] {
     lock.lock()
-    let servers = Array(byModelID.values)
+    let servers = byModelID.values.map(\.server)
     lock.unlock()
     return servers.compactMap { $0.metricsSnapshot() }
   }
 
   func beginShutdown() -> [Task<Void, Never>] {
     lock.lock()
-    let servers = Array(byModelID.values)
+    let servers = byModelID.values.map(\.server)
     lock.unlock()
     return servers.compactMap { $0.beginShutdown() }
   }
@@ -227,56 +244,47 @@ final class HostServerStore: @unchecked Sendable {
 
 /// Everything the HTTP handlers need. The router is a `ModelRouter` actor.
 final class BrokerState: @unchecked Sendable {
-  let catalog: ModelCatalog
+  let catalog: Mutex<ModelCatalog.Index>
   let router: ModelRouter
   let settings: BrokerSettings
   var config: BrokerConfig { settings.current }
-  let modelsByID: [String: ModelDescriptor]
   let downloadCoordinator: HubDownloadCoordinator
+  let responses = OpenAIResponses { try ReasoningKeyStore.resolve() }
+  let usage: UsageStore
+  let activity = RequestActivity()
+  let engine = EngineControl()
+  let mcp: MCPGateway?
+  let profiles = ModelProfileStore()
   let aliasStore: LoadedAliasStore
-  let pendingSpawns: PendingSpawns
+  let pendingSpawns: PendingSpawns<XPCModelServer>
   let hostServers: HostServerStore
 
   init(
-    catalog: ModelCatalog,
+    catalog: sending ModelCatalog.Index,
     router: ModelRouter,
     config: BrokerConfig,
-    models: [ModelDescriptor],
     aliasStore: LoadedAliasStore,
-    pendingSpawns: PendingSpawns,
+    pendingSpawns: PendingSpawns<XPCModelServer>,
     hostServers: HostServerStore
-  ) {
-    self.catalog = catalog
+  ) throws {
+    self.mcp = try MCPGateway.load(directory: config.dataDir)
+    self.catalog = Mutex(catalog)
     self.router = router
     self.settings = BrokerSettings(config)
     self.downloadCoordinator = HubDownloadCoordinator()
+    self.usage = UsageStore(dataDir: config.dataDir, enabled: config.usageEnabled)
     self.aliasStore = aliasStore
     self.pendingSpawns = pendingSpawns
     self.hostServers = hostServers
-    var map: [String: ModelDescriptor] = [:]
-    for m in models {
-      map[m.id] = m
-      if let slug = m.slug { map[slug] = m }
-      map[m.displayName] = m
-      map[m.path] = m
-    }
-    self.modelsByID = map
+  }
+
+  func refreshCatalog() {
+    _ = catalog.withLock { $0.refresh() }
   }
 
   func resolve(id: String) -> ModelDescriptor? {
-    if let descriptor = modelsByID[id] {
-      return descriptor
-    }
-    return aliasStore.resolve(id)
-  }
-}
-
-extension BrokerState: HostServerRegistry {
-  // A dial-in binds to the XPCModelServer the embedding spawner registered for
-  // this model id. Returns nil for a model with no live host, so the listener
-  // drops an unmatched session.
-  func server(forModelID modelID: String) -> XPCModelServer? {
-    hostServers.server(forModelID: modelID)
+    let aliasID = aliasStore.resolve(id)?.id
+    return catalog.withLock { $0.resolve(id: id, aliasID: aliasID) }
   }
 }
 
@@ -295,6 +303,7 @@ struct OpenAIModelsResponse: Codable {
     let owned_by: String  // swiftlint:disable:this identifier_name
     let kind: String
     let capabilities: ModelCapabilities
+    let reasoning: BackendReasoning?
   }
 }
 
@@ -309,6 +318,7 @@ func brokerMetricsSnapshot(state: BrokerState) async -> MergedMetricsSnapshot {
   SwiftLMMetrics.setGauge("lmd_broker_allocated_bytes", Double(routerSnapshot.allocatedBytes))
   SwiftLMMetrics.setGauge("lmd_broker_available_bytes", Double(reading.availableBytes))
   SwiftLMMetrics.setGauge("lmd_broker_memory_under_pressure", reading.underPressure ? 1 : 0)
+  state.engine.publishMetrics(activity: state.activity.snapshot(), models: routerSnapshot)
   let snapshots = [SwiftLMMetrics.sink.snapshot()] + state.hostServers.metricsSnapshots()
   return MetricsJSON.merge(snapshots)
 }
@@ -327,9 +337,28 @@ func openAIModelId(_ m: ModelDescriptor) -> String {
   m.slug ?? m.id
 }
 
+private func modelEntry(
+  _ model: ModelDescriptor, state: BrokerState, profile: ModelProfile? = nil
+) -> OpenAIModelsResponse.ModelEntry {
+  let reasoning = state.hostServers.server(forModelID: model.id)?.reportedMemory?.reasoning
+  return OpenAIModelsResponse.ModelEntry(
+    id: profile?.id ?? openAIModelId(model),
+    object: "model",
+    created: Int(Date().timeIntervalSince1970),
+    owned_by: model.slug?.split(separator: "/").first.map(String.init) ?? "local",
+    kind: model.kind.rawValue,
+    capabilities: state.hostServers.effectiveModel(model).capabilities,
+    reasoning: reasoning.map { profile?.reasoning(for: $0) ?? $0 }
+  )
+}
+
 private let bytesPerGigabyte = 1_073_741_824.0
 
 private let httpStatusBadRequest = 400
+private let httpNotFound = 404
+private let httpBadGateway = 502
+private let maximumChatRequestBytes = 104_857_600
+private let httpUnavailable = 503
 private let httpStatusConflict = 409
 private let httpStatusTooManyRequests = 429
 
@@ -348,20 +377,24 @@ func brokerLoadedSnapshot(
   state: BrokerState,
   snap: ModelRouter.Snapshot,
   reading: MemoryReading,
-  reserveBytes: Int64
+  reserveBytes: Int64,
+  includeCluster: Bool = false
 ) -> LoadedSnapshot {
   let entries = snap.loaded.map { candidate -> LoadedSnapshot.LoadedModel in
-    let descriptor = state.modelsByID[candidate.modelID]
+    let descriptor = state.hostServers.descriptor(for: candidate.modelID)
+    let privateLaunch = !includeCluster && candidate.loadConfig.chat?.cluster != nil
     return LoadedSnapshot.LoadedModel(
       modelID: candidate.modelID,
       sizeGB: Double(candidate.sizeBytes) / bytesPerGigabyte,
       lastUsed: candidate.lastUsed,
       inFlightRequests: candidate.inFlightRequests,
       kind: descriptor?.kind.rawValue ?? (candidate.isEmbedding ? "embedding" : "chat"),
+      catalogID: descriptor.map(openAIModelId),
+      memory: candidate.memory,
       identifier: candidate.loadConfig.identifier,
       contextLength: candidate.loadConfig.contextLength,
       ttlSeconds: candidate.loadConfig.ttlSeconds,
-      loadConfig: candidate.loadConfig,
+      loadConfig: privateLaunch ? nil : candidate.loadConfig,
       capabilities: descriptor?.capabilities ?? .textOnly
     )
   }
@@ -373,49 +406,152 @@ func brokerLoadedSnapshot(
   )
 }
 
-func modelLoadConfig(for request: ModelLoadRequest, descriptor: ModelDescriptor) -> ModelLoadConfig
-{
-  ModelLoadConfig(
-    identifier: request.identifier,
-    contextLength: request.contextLength,
-    evalBatchSize: request.evalBatchSize,
-    flashAttention: request.flashAttention,
-    offloadKVCacheToGPU: request.offloadKVCacheToGPU,
-    gpu: request.gpu,
-    ttlSeconds: request.ttlSeconds,
-    priority: request.priority,
-    pinned: request.pinned
-  ).normalized(for: descriptor.kind)
-}
-
-func estimatedModelMemoryGB(descriptor: ModelDescriptor, loadConfig _: ModelLoadConfig) -> Double {
-  Double(descriptor.sizeBytes) / bytesPerGigabyte
+private func sameTokenizer(_ target: String, _ draft: String) -> Bool {
+  let targetPath = URL(fileURLWithPath: target).appendingPathComponent("tokenizer.json").path
+  let draftPath = URL(fileURLWithPath: draft).appendingPathComponent("tokenizer.json").path
+  let manager = FileManager.default
+  return manager.isReadableFile(atPath: targetPath) && manager.isReadableFile(atPath: draftPath)
+    && manager.contentsEqual(atPath: targetPath, andPath: draftPath)
 }
 
 func canLoadModel(
   state: BrokerState,
-  descriptor: ModelDescriptor
+  descriptor: ModelDescriptor,
+  config: ModelLoadConfig
 ) async -> Bool {
   let snap = await state.router.snapshot()
-  if snap.loaded.contains(where: { $0.modelID == descriptor.id }) {
+  if snap.loaded.contains(where: { $0.modelID == descriptor.id && $0.loadConfig == config }) {
     return true
   }
   return await state.router.canLoad(
-    needing: descriptor.sizeBytes,
-    requestorPriority: LoadPriority.kindDefault(for: descriptor.kind)
+    needing: state.router.reservationBytes(for: descriptor, config: config),
+    requestorPriority: config.effectivePriority(for: descriptor.kind)
   )
+}
+
+private func validatePrefillBundle(_ descriptor: ModelDescriptor, config: ModelLoadConfig) throws {
+  if let bundle = config.chat?.coreMLBundle(for: descriptor.path) {
+    var directory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: bundle.path, isDirectory: &directory),
+      directory.boolValue
+    else {
+      throw BrokerError(
+        kind: .notConfigured, message: "Provide the compiled prefill model at \(bundle.path).")
+    }
+  }
+}
+
+private func chatMemoryEstimate(
+  for descriptor: ModelDescriptor, config: ModelLoadConfig
+) throws -> ChatMemoryEstimate? {
+  guard descriptor.kind == .chat else { return nil }
+  try validatePrefillBundle(descriptor, config: config)
+  let interval = signposter.beginInterval("chat.estimate", id: signposter.makeSignpostID())
+  defer { signposter.endInterval("chat.estimate", interval) }
+  func metadata(_ path: String) throws -> Data {
+    let url = URL(fileURLWithPath: path).appendingPathComponent("config.json")
+    return try Data(contentsOf: url)
+  }
+  do {
+    if let cluster = config.chat?.cluster {
+      return try ChatMemoryEstimate.estimateCluster(
+        model: descriptor, options: cluster, contextLength: config.contextLength)
+    }
+    if descriptor.path.lowercased().hasSuffix(".gguf") {
+      return try ChatMemoryEstimate.estimate(
+        ggufAt: URL(fileURLWithPath: descriptor.path),
+        contextLength: config.contextLength,
+        options: config.chat,
+        draftBytes: config.draftBytes ?? 0,
+        draftMetadata: config.chat?.draftModel.map(metadata)
+      )
+    }
+    if let options = config.chat, options.streamExperts {
+      if options.speculation == .dflash2 {
+        return try ChatMemoryEstimate.estimateQwen4ExpertDFlash2(
+          model: descriptor, metadata: metadata(descriptor.path), config: config)
+      }
+      return try ChatMemoryEstimate.estimateStreaming(
+        model: descriptor,
+        metadata: metadata(descriptor.path),
+        contextLength: config.contextLength,
+        options: options)
+    }
+    return try decisionMemory(descriptor, config: config)
+      ?? ChatMemoryEstimate.estimateMLX(
+        model: descriptor,
+        config: config,
+        metadata: metadata(descriptor.path),
+        draftMetadata: config.chat?.draftModel.map(metadata))
+  } catch ChatMemoryEstimate.EstimationError.unsupported(let reason) {
+    if config.chat?.requiresMemoryEstimate == true {
+      throw BrokerError(kind: .invalidRequest, message: reason)
+    }
+    log.info(
+      "chat.estimate_weights_only model=\(descriptor.id, privacy: .public) reason=\(reason, privacy: .public)"
+    )
+    return nil
+  } catch let error as Qwen4ExpertError {
+    throw BrokerError(kind: .invalidRequest, message: error.localizedDescription)
+  } catch let error as ChatMemoryEstimate.EstimationError {
+    throw BrokerError(kind: .invalidRequest, message: error.description)
+  } catch {
+    throw BrokerError(kind: .invalidRequest, message: "Cannot read model metadata. \(error)")
+  }
+}
+
+private func preloadModel(
+  _ state: BrokerState, descriptor: ModelDescriptor, config: ModelLoadConfig?
+) async throws {
+  do {
+    if descriptor.kind == .embedding {
+      _ = try await state.router.routeEmbeddingAndBegin(descriptor, loadConfig: config)
+      await state.router.embeddingRequestDone(modelID: descriptor.id)
+    } else {
+      _ = try await state.router.routeAndBegin(descriptor, loadConfig: config)
+      await state.router.requestDone(modelID: descriptor.id)
+    }
+  } catch let error as ModelRouter.RouteError {
+    if case .powerPaused(let reason) = error {
+      throw brokerServicePausedError(reason: reason)
+    }
+    throw error
+  }
 }
 
 func performModelLoad(
   state: BrokerState,
-  request: ModelLoadRequest
+  request: ModelLoadRequest,
+  allowCluster: Bool = false
 ) async throws -> ModelLoadResponse {
+  guard allowCluster || request.chat?.cluster == nil else {
+    throw BrokerError(kind: .invalidRequest, message: "Load cluster workers over XPC.")
+  }
   guard let descriptor = state.resolve(id: request.model) else {
     throw BrokerError(kind: .modelNotFound, message: "unknown model \(request.model)")
   }
-  let loadConfig = modelLoadConfig(for: request, descriptor: descriptor)
-  let estimateGB = estimatedModelMemoryGB(descriptor: descriptor, loadConfig: loadConfig)
-  let canLoad = await canLoadModel(state: state, descriptor: descriptor)
+  var loadConfig = try request.resolvedConfig(
+    for: descriptor,
+    maxParallel: state.config.chatMaxConcurrency,
+    resolve: state.resolve(id:),
+    draftCandidates: { state.catalog.withLock { $0.refresh() } },
+    sameTokenizer: sameTokenizer
+  )
+  if descriptor.kind == .embedding {
+    loadConfig.memoryEstimate = try await state.router.embeddingMemoryEstimate(
+      for: descriptor, config: loadConfig)
+  } else {
+    loadConfig.memoryEstimate = try chatMemoryEstimate(for: descriptor, config: loadConfig)
+  }
+  do {
+    try loadConfig.resolveAdapter(for: descriptor)
+  } catch {
+    throw BrokerError(
+      kind: .invalidRequest, message: "Cannot load adapter. \(error.localizedDescription)")
+  }
+  let reservation = await state.router.reservationBytes(for: descriptor, config: loadConfig)
+  let estimateGB = Double(reservation) / bytesPerGigabyte
+  let canLoad = await canLoadModel(state: state, descriptor: descriptor, config: loadConfig)
   let instanceID = loadConfig.identifier ?? openAIModelId(descriptor)
 
   if request.estimateOnly {
@@ -426,26 +562,17 @@ func performModelLoad(
       status: "estimated",
       canLoad: canLoad,
       estimatedTotalMemoryGB: estimateGB,
+      reservationBytes: reservation,
       estimatedGPUMemoryGB: estimateGB,
+      memoryEstimate: loadConfig.memoryEstimate,
       loadConfig: request.echoLoadConfig ? loadConfig : nil
     )
   }
 
   let startedAt = Date()
-  do {
-    if descriptor.kind == .embedding {
-      _ = try await state.router.routeEmbeddingAndBegin(descriptor, loadConfig: loadConfig)
-      await state.router.embeddingRequestDone(modelID: descriptor.id)
-    } else {
-      _ = try await state.router.routeAndBegin(descriptor, loadConfig: loadConfig)
-      await state.router.requestDone(modelID: descriptor.id)
-    }
-  } catch let error as ModelRouter.RouteError {
-    if case .powerPaused(let reason) = error {
-      throw brokerServicePausedError(reason: reason)
-    }
-    throw error
-  }
+  // A benchmark preload can reuse a resident model with its existing draft and cache settings.
+  let requested = request == ModelLoadRequest(model: request.model) ? nil : loadConfig
+  try await preloadModel(state, descriptor: descriptor, config: requested)
   state.aliasStore.set(loadConfig.identifier, descriptor: descriptor)
   return ModelLoadResponse(
     type: descriptor.kind == .embedding ? "embedding" : "llm",
@@ -461,19 +588,17 @@ func performModelUnload(
   request: ModelUnloadRequest
 ) async throws -> ModelUnloadResponse {
   if request.all {
-    let loaded = await state.router.loadedModelInfos()
-    let modelIDs = Array(Set(loaded.map(\.modelID))).sorted()
-    for modelID in modelIDs {
-      await state.router.unload(modelID: modelID)
-      state.aliasStore.clear(modelID: modelID)
-    }
+    let modelIDs = await state.router.shutdownAll()
     return ModelUnloadResponse(status: "unloaded", modelIDs: modelIDs)
   }
 
   guard let key = request.model ?? request.identifier, !key.isEmpty else {
     throw BrokerError(kind: .invalidRequest, message: "missing `model`, `identifier`, or `all`")
   }
-  guard let descriptor = state.resolve(id: key) else {
+  guard
+    let descriptor = state.hostServers.descriptor(for: key) ?? state.aliasStore.resolve(key)
+      ?? state.resolve(id: key)
+  else {
     throw BrokerError(kind: .modelNotFound, message: "unknown model \(key)")
   }
   await state.router.unload(modelID: descriptor.id)
@@ -482,6 +607,27 @@ func performModelUnload(
 }
 
 // MARK: - Boot
+
+private func automaticChatMemoryEstimate(_ model: ModelDescriptor) throws -> ChatMemoryEstimate? {
+  if model.capabilities.vision, !model.path.lowercased().hasSuffix(".gguf") {
+    return try chatMemoryEstimate(for: model, config: .default)
+  }
+  return try decisionMemory(model, config: .default) ?? ChatMemoryEstimate.defaultMLX(model)
+}
+
+private func embeddingMemoryEstimator(
+  maximumTokens: Int, cacheLimitBytes: Int
+) -> @Sendable (ModelDescriptor, ModelLoadConfig) throws -> ChatMemoryEstimate? {
+  { model, load in
+    try ChatMemoryEstimate.estimateColQwen25(
+      model: model,
+      contextLimit: load.contextLength ?? maximumTokens,
+      maximumForwardTokens: maximumTokens,
+      cacheLimitBytes: cacheLimitBytes)
+  }
+}
+
+// MARK: - SwiftLMD
 
 @main
 struct SwiftLMD {
@@ -521,8 +667,8 @@ struct SwiftLMD {
     }
 
     // Build catalog
-    let catalog = ModelCatalog(roots: ModelCatalog.defaultRoots)
-    let models = catalog.allModels()
+    let catalog = ModelCatalog.Index(catalog: ModelCatalog(roots: ModelCatalog.defaultRoots))
+    let models = catalog.models
     slog("catalog: \(models.count) models discovered")
     for m in models.prefix(10) {
       let gb = Double(m.sizeBytes) / 1_073_741_824
@@ -547,11 +693,13 @@ struct SwiftLMD {
     }
     // Hand the resolved value to the lower-level module that owns the MLX
     // embedding cache cap, so that module no longer reads the environment.
-    setConfiguredEmbeddingCacheLimitBytes(
-      EmbeddingTuningResolver.resolveCacheLimitBytes(
-        explicitGB: config.mlxCacheLimitGB,
-        freeMemoryBytes: memoryProbe().availableBytes
-      ))
+    let reservedEmbeddingCacheBytes = EmbeddingTuningResolver.resolveCacheLimitBytes(
+      explicitGB: config.mlxCacheLimitGB,
+      freeMemoryBytes: memoryProbe().availableBytes
+    )
+    setConfiguredEmbeddingCacheLimitBytes(reservedEmbeddingCacheBytes)
+    let maximumEmbeddingTokens =
+      config.embedBatchTokenBudget ?? EmbeddingRuntimeTuning.fallbackSlotBudget
 
     let binary = config.swiftlmBinary
     guard FileManager.default.isExecutableFile(atPath: binary) else {
@@ -564,17 +712,15 @@ struct SwiftLMD {
     let hostBinaryPath = resolveSiblingBinaryPath("lmd-model-host")
     slog("host binary: \(hostBinaryPath)")
 
-    // Reap model subprocesses orphaned by a previous broker that crashed or was
-    // killed without draining its helpers. They reparent to launchd (ppid==1)
-    // and hold GB. A live broker's own helpers have this broker as parent, so
-    // ppid==1 never matches them.
-    if !config.disableXPC { reapOrphanedModelProcesses() }
+    if !config.disableXPC {
+      reapOrphanedModelProcesses(executables: [binary, hostBinaryPath])
+    }
 
     // Shared spawn collaborators. Created here so the embedding spawner closure
     // can capture them before `BrokerState` exists, then injected into the
     // state so the host listener and HTTP handlers see the same instances.
     let aliasStore = LoadedAliasStore()
-    let pendingSpawns = PendingSpawns()
+    let pendingSpawns = PendingSpawns<XPCModelServer>()
     let hostServers = HostServerStore()
 
     // Router. `ModelRouter` writes its own structured logs directly.
@@ -584,34 +730,45 @@ struct SwiftLMD {
     let router = ModelRouter(
       reserveBytes: reserveBytes,
       memoryProbe: memoryProbe,
+      automaticChatEstimate: automaticChatMemoryEstimate,
+      embeddingEstimate: embeddingMemoryEstimator(
+        maximumTokens: maximumEmbeddingTokens, cacheLimitBytes: reservedEmbeddingCacheBytes),
       spawner: { model, kind, loadConfig in
         let embeddingTuning: EmbeddingHostTuning? =
           kind == .embedding
           ? resolveEmbeddingHostTuning(
             config: config,
             freeMemoryBytes: memoryProbe().availableBytes,
-            modelID: model.id
+            modelID: model.id,
+            reservedCacheBytes: loadConfig.memoryEstimate == nil ? nil : reservedEmbeddingCacheBytes
           )
           : nil
+        let chatOptions = kind == .chat ? loadConfig.chat : nil
         let server = XPCModelServer(
           descriptor: model,
+          weightBytes: loadConfig.weightBytes(for: model),
           kind: hostBackendKind(kind),
           hostBinaryPath: hostBinaryPath,
           hostService: brokerHostServiceName,
           pending: pendingSpawns,
           swiftLMBinaryPath: kind == .chat ? binary : nil,
           swiftLMLogPath: kind == .chat ? defaultLogPath : nil,
-          contextLength: kind == .chat ? loadConfig.contextLength : nil,
+          contextLength: kind == .chat
+            ? loadConfig.chatContextLength
+            : kind == .embedding ? loadConfig.memoryEstimate?.contextLength : nil,
+          promptLimit: kind == .chat ? config.effectivePromptCacheMaxTokens : nil,
+          chatOptions: chatOptions,
           videoSamplingFPS: kind == .video ? model.capabilities.videoSamplingFPS : nil,
           embeddingTuning: embeddingTuning,
           shutdownSeconds: config.hostShutdownSeconds
         )
-        hostServers.register(modelID: model.id, server: server)
+        try hostServers.register(model: model.loaded(with: chatOptions), server: server)
         do {
-          try await server.spawn()
+          try server.spawn()
           try await server.waitReady()
         } catch {
-          hostServers.remove(modelID: model.id)
+          server.shutdown()
+          hostServers.remove(modelID: model.id, matching: server)
           throw error
         }
         return server
@@ -625,6 +782,8 @@ struct SwiftLMD {
       maxAdmissionWaiters: config.admissionMaxWaiters,
       eventSink: { event in
         switch event {
+        case .modelReleased(let modelID, _):
+          hostServers.remove(modelID: modelID)
         case .modelUnloaded(let modelID, _),
           .modelEvicted(let modelID, _),
           .modelPreempted(let modelID, _),
@@ -638,11 +797,10 @@ struct SwiftLMD {
       }
     )
 
-    let state = BrokerState(
+    let state = try BrokerState(
       catalog: catalog,
       router: router,
       config: config,
-      models: models,
       aliasStore: aliasStore,
       pendingSpawns: pendingSpawns,
       hostServers: hostServers
@@ -710,7 +868,7 @@ struct SwiftLMD {
     let xpcListener: XPCListener?
     if config.disableXPC {
       xpcListener = nil
-      log.info("xpc.disabled reason=environment")
+      log.info("xpc.disabled reason=configuration")
     } else {
       do {
         xpcListener = try startXPCControl(state: state)
@@ -731,10 +889,10 @@ struct SwiftLMD {
     let hostListener: XPCListener?
     if config.disableXPC {
       hostListener = nil
-      log.info("host.disabled reason=environment")
+      log.info("host.disabled reason=configuration")
     } else {
       do {
-        hostListener = try startHostListener(pending: state.pendingSpawns, registry: state)
+        hostListener = try startHostListener(pending: state.pendingSpawns)
       } catch let skipped as XPCListenerSkippedError {
         hostListener = nil
         log.notice("host.listener_skipped reason=\(skipped.reason, privacy: .public)")
@@ -753,33 +911,13 @@ struct SwiftLMD {
         let embedIdleCutoff = TimeInterval(current.embeddingIdleMinutes) * secondsPerMinute
         let snap = await router.snapshot()
         let now = Date()
-        for c in snap.loaded
-        where c.isIdle && !c.isEmbedding && !c.loadConfig.isPinned
-          && now.timeIntervalSince(c.lastUsed)
-            >= idleCutoff(
-              for: c,
-              defaultChat: chatIdleCutoff,
-              defaultEmbedding: embedIdleCutoff
-            )
-        {
-          slog(
-            "idle-unload: \(c.modelID) (chat, last used \(Int(now.timeIntervalSince(c.lastUsed)))s ago)"
-          )
-          await router.unload(modelID: c.modelID)
-        }
-        for c in snap.loaded
-        where c.isIdle && c.isEmbedding && !c.loadConfig.isPinned
-          && now.timeIntervalSince(c.lastUsed)
-            >= idleCutoff(
-              for: c,
-              defaultChat: chatIdleCutoff,
-              defaultEmbedding: embedIdleCutoff
-            )
-        {
-          slog(
-            "idle-unload: \(c.modelID) (embedding, last used \(Int(now.timeIntervalSince(c.lastUsed)))s ago)"
-          )
-          await router.unload(modelID: c.modelID)
+        for candidate in snap.loaded where candidate.isIdle && !candidate.loadConfig.isPinned {
+          let cutoff = idleCutoff(
+            for: candidate, defaultChat: chatIdleCutoff, defaultEmbedding: embedIdleCutoff)
+          guard now.timeIntervalSince(candidate.lastUsed) >= cutoff else { continue }
+          if await router.releaseIfIdle(modelID: candidate.modelID, lastUsed: candidate.lastUsed) {
+            log.info("model.idle_release id=\(candidate.modelID, privacy: .public)")
+          }
         }
 
         // Keep the reserve even when nothing has gone idle, so a slow rise in
@@ -790,11 +928,10 @@ struct SwiftLMD {
 
     // The sampler writes one JSONL record per interval in the data directory.
     let dataDir = config.dataDir
-    let sampleInterval = config.sampleInterval
     let sampler = SensorSampler(
       config: .init(
         baseDir: dataDir,
-        intervalSeconds: sampleInterval,
+        intervalSeconds: config.sampleInterval,
         macmonPort: config.macmonPort,
         macmonBinary: config.macmonBinary
       ))
@@ -806,11 +943,15 @@ struct SwiftLMD {
     let httpRouter = Router<BasicRequestContext>()
     httpRouter.add(middleware: BrokerRestartMiddleware(settings: state.settings))
     registerRoutes(on: httpRouter, state: state)
+    registerEngineRoutes(on: httpRouter, state: state, pressure: pressureMonitor)
+    let stopObservers = state.engine.observeShutdown()
+    defer { for observer in stopObservers { observer.cancel() } }
 
     slog("HTTP server starting on \(config.host):\(config.port)")
 
     let app = Application(
       router: httpRouter,
+      server: transcriptionServer(state: state),
       configuration: .init(
         address: .hostname(config.bindHost, port: config.port),
         serverName: "swiftlmd/\(SwiftLMCore.version)"
@@ -829,7 +970,13 @@ struct SwiftLMD {
       watcher.cancel()
       idleSweep.cancel()
     }
-    try await services.run()
+    do {
+      try await services.run()
+    } catch {
+      await state.mcp?.shutdown()
+      throw error
+    }
+    await state.mcp?.shutdown()
     if let restartData = state.settings.restartData {
       await state.settings.waitForRequests()
       let hostShutdowns = hostServers.beginShutdown()
@@ -863,8 +1010,12 @@ private struct BrokerRestartMiddleware: RouterMiddleware {
 
 // MARK: - Orphan reaper
 
-func reapOrphanedModelProcesses() {
+func reapOrphanedModelProcesses(executables: [String]) {
+  let paths = Set(executables.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
   OrphanedModelProcesses.visitAll { pid, path in
+    guard paths.contains(path), let child = ChildProcessIdentity(pid, parent: 1),
+      child.orphanedModelName(executables: paths) != nil
+    else { return }
     guard kill(pid, SIGKILL) == 0 else {
       let code = errno
       if code != ESRCH {
@@ -880,6 +1031,7 @@ func reapOrphanedModelProcesses() {
 // MARK: - Routes
 
 func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) {
+  log.debug("broker.registering_routes")
   router.get("/health") { _, _ -> Response in
     let body = ByteBuffer(string: #"{"status":"ok","service":"swiftlmd"}"#)
     return Response(
@@ -890,22 +1042,43 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
   }
 
   router.get("/v1/models") { _, _ -> Response in
-    let entries = state.modelsByID.values
-      .reduce(into: [String: ModelDescriptor]()) { acc, m in acc[m.id] = m }
-      .values
-      .sorted { $0.displayName.lowercased() < $1.displayName.lowercased() }
-      .map { m -> OpenAIModelsResponse.ModelEntry in
-        OpenAIModelsResponse.ModelEntry(
-          id: openAIModelId(m),
-          object: "model",
-          created: Int(Date().timeIntervalSince1970),
-          owned_by: m.slug?.split(separator: "/").first.map(String.init) ?? "local",
-          kind: m.kind.rawValue,
-          capabilities: m.capabilities
-        )
-      }
+    let models = state.catalog.withLock { $0.refresh() }
+    var entries = models.map { modelEntry($0, state: state) }
+    for profile in try state.profiles.profiles() {
+      guard state.aliasStore.resolve(profile.id) == nil,
+        !models.contains(where: { ModelCatalog.matches($0, id: profile.id) }),
+        let base = models.first(where: { ModelCatalog.matches($0, id: profile.modelID) }),
+        base.kind == .chat
+      else { continue }
+      entries.append(modelEntry(base, state: state, profile: profile))
+    }
     let response = OpenAIModelsResponse(object: "list", data: entries)
     let data = try JSONEncoder().encode(response)
+    return Response(
+      status: .ok,
+      headers: [.contentType: "application/json"],
+      body: .init(byteBuffer: ByteBuffer(data: data))
+    )
+  }
+
+  router.get("/v1/models/**") { request, _ -> Response in
+    let encodedID = String(request.uri.path.dropFirst("/v1/models/".count))
+    guard let id = encodedID.removingPercentEncoding, !id.isEmpty else {
+      return errorResponse(
+        status: .badRequest, message: "Invalid model ID.", type: "invalid_request_error")
+    }
+    let profile = try state.profiles.resolve(id, lookup: state.resolve(id:))
+    guard let descriptor = state.resolve(id: profile?.modelID ?? id),
+      profile == nil || descriptor.kind == .chat
+    else {
+      return errorResponse(
+        status: .notFound,
+        message: "Unknown model \(id).",
+        type: "invalid_request_error",
+        code: "model_not_found"
+      )
+    }
+    let data = try JSONEncoder().encode(modelEntry(descriptor, state: state, profile: profile))
     return Response(
       status: .ok,
       headers: [.contentType: "application/json"],
@@ -1029,16 +1202,66 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
     }
   }
 
-  router.post("/v1/embeddings") { req, _ async throws -> Response in
-    try await handleEmbeddings(req: req, state: state)
+  registerTranscriptionRoutes(on: router, state: state)
+  registerUsageRoutes(on: router, store: state.usage)
+  registerPromptCacheRoutes(on: router, state: state)
+  state.mcp?.register(on: router)
+
+  router.postWithDisconnectMonitor("/v1/embeddings") { req, _ in
+    try await req.body.consumeWithCancellationOnInboundClose { source in
+      let buffer = try await source.collect(upTo: OpenAIEmbeddingRequest.maximumBodyBytes)
+      return try await handleEmbeddings(bodyData: Data(buffer: buffer), state: state)
+    }
   }
 
-  // /v1/chat/completions and /v1/completions: parse, JIT-route, proxy.
-  router.post("/v1/chat/completions") { req, _ async throws -> Response in
-    try await handleChat(endpoint: .chatCompletions, req: req, state: state)
+  router.postWithDisconnectMonitor("/v1/decisions") { req, _ in
+    let arrival = RequestArrival()
+    return try await req.body.consumeWithCancellationOnInboundClose { source in
+      let buffer = try await source.collect(upTo: maximumChatRequestBytes)
+      let request: OpenAIDecisions
+      do {
+        request = try OpenAIDecisions(Data(buffer: buffer))
+      } catch {
+        return renderBackendChatResult(OpenAIDecisions.invalid(error))
+      }
+      let result = try await routeChat(
+        endpoint: .systemOne, req: req, state: state, data: request.systemBody, arrival: arrival)
+      return renderBackendChatResult(request.response(result))
+    }
   }
-  router.post("/v1/completions") { req, _ async throws -> Response in
-    try await handleChat(endpoint: .completions, req: req, state: state)
+  router.postWithDisconnectMonitor("/v1/responses") { req, _ in
+    let arrival = RequestArrival()
+    return try await ChatResponseStream.response(for: req.body) { source in
+      let buffer = try await source.collect(upTo: maximumChatRequestBytes)
+      return try await state.responses.serve(Data(buffer: buffer)) { body in
+        try await routeChat(
+          endpoint: .chatCompletions, req: req, state: state, data: body, arrival: arrival)
+      }
+    }
+  }
+  router.get("/v1/responses/:id") { _, context async throws -> Response in
+    let id = try context.parameters.require("id")
+    return renderBackendChatResult(await state.responses.retrieve(id))
+  }
+  router.delete("/v1/responses/:id") { _, context async throws -> Response in
+    let id = try context.parameters.require("id")
+    return renderBackendChatResult(await state.responses.delete(id))
+  }
+  router.postWithDisconnectMonitor("/v1/messages") { req, _ in
+    try await handleChat(endpoint: .chatCompletions, req: req, state: state, messagesAPI: true)
+  }
+  router.postWithDisconnectMonitor("/v1/messages/count_tokens") { req, _ in
+    try await handleChat(endpoint: .countTokens, req: req, state: state, messagesAPI: true)
+  }
+  for endpoint in OpenAIChatEndpoint.allCases {
+    router.postWithDisconnectMonitor(RouterPath(endpoint.path)) { req, _ in
+      try await handleChat(endpoint: endpoint, req: req, state: state)
+    }
+  }
+  for endpoint in [OpenAIChatEndpoint.tokenize, .detokenize] {
+    router.postWithDisconnectMonitor(RouterPath("/v1" + endpoint.path)) { req, _ in
+      try await handleChat(endpoint: endpoint, req: req, state: state)
+    }
   }
 
   // GET /swiftlmd/events  Server-Sent-Events stream of broker lifecycle.
@@ -1128,41 +1351,21 @@ func registerRoutes(on router: Router<BasicRequestContext>, state: BrokerState) 
 
 // MARK: - Embeddings
 
-func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response {
-  let bodyBuffer = try await req.body.collect(upTo: 32 * 1_024 * 1_024)
-  let bodyData = Data(buffer: bodyBuffer)
-  guard let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
-    let modelField = json["model"] as? String
-  else {
-    return errorResponse(
-      status: .badRequest, message: "missing `model` field", type: "invalid_request_error")
-  }
-  if (json["stream"] as? Bool) == true {
+func handleEmbeddings(bodyData: Data, state: BrokerState) async throws -> Response {
+  try Task.checkCancellation()
+  let embedding: OpenAIEmbeddingRequest
+  do {
+    embedding = try JSONDecoder().decode(OpenAIEmbeddingRequest.self, from: bodyData)
+  } catch {
+    let reason = (error as? OpenAIEmbeddingRequest.Failure)?.description
     return errorResponse(
       status: .badRequest,
-      message: "stream is not supported for embeddings",
-      type: "invalid_request_error"
-    )
+      message: reason ?? "Check the embedding inputs, dimensions and encoding format.",
+      type: "invalid_request_error")
   }
-  if let fmt = json["encoding_format"] as? String, fmt != "float" {
+  guard let modelField = embedding.model, !modelField.isEmpty else {
     return errorResponse(
-      status: .badRequest,
-      message: "only encoding_format float is supported",
-      type: "invalid_request_error"
-    )
-  }
-
-  let inputs: [String]
-  if let s = json["input"] as? String {
-    inputs = [s]
-  } else if let arr = json["input"] as? [String] {
-    inputs = arr
-  } else {
-    return errorResponse(
-      status: .badRequest,
-      message: "`input` must be a string or array of strings",
-      type: "invalid_request_error"
-    )
+      status: .badRequest, message: "Specify an embedding model.", type: "invalid_request_error")
   }
 
   guard let descriptor = state.resolve(id: modelField) else {
@@ -1182,170 +1385,209 @@ func handleEmbeddings(req: Request, state: BrokerState) async throws -> Response
   }
 
   let requestID = UUID()
-  let requestIDString = requestID.uuidString
-  let receivedContext = TraceContext(
-    modelID: descriptor.id,
-    modelKind: .embedding,
-    requestID: requestID
-  )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestReceived.rawValue,
-    context: receivedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "input_count": "\(inputs.count)"]
-  )
+  guard state.activity.begin(id: requestID, model: modelField, priority: "normal", maxTokens: nil)
+  else {
+    return errorResponse(
+      status: .serviceUnavailable, message: "The broker is releasing weights.", type: "engine_busy")
+  }
+  var outcome = RequestActivity.Outcome.failed
+  defer { state.activity.end(id: requestID, outcome: Task.isCancelled ? .cancelled : outcome) }
   log.notice(
-    "embedding.request_started request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public)"
+    "embedding.request_started request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public)"
   )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestStarted.rawValue,
-    context: receivedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "input_count": "\(inputs.count)"]
-  )
+  let call = EmbeddingCall(
+    bodyData: bodyData, embedding: embedding, descriptor: descriptor, requestID: requestID)
+  let response = try await call.run(in: state)
+  if response.status == .ok { outcome = .completed }
+  return response
+}
 
+private func embeddingRouteFailure(_ err: ModelRouter.RouteError) -> Response {
+  let payload = embeddingRouteErrorPayload(err)
+  let status: HTTPResponse.Status
+  switch payload.statusCode {
+  case httpStatusBadRequest:
+    status = .badRequest
+  case httpStatusConflict:
+    status = .conflict
+  case httpStatusTooManyRequests:
+    status = .tooManyRequests
+  default:
+    status = .serviceUnavailable
+  }
+  return errorResponse(status: status, message: payload.message, type: payload.type)
+}
+
+private func routeColQwenRerank(
+  _ request: PreparedChatRequest, state: BrokerState, requestID: UUID
+) async throws -> BackendChatResult {
+  guard request.bodyData.count <= OpenAIEmbeddingRequest.maximumBodyBytes else {
+    return backendErrorResult(
+      statusCode: httpStatusBadRequest,
+      message: "The reranking request exceeds the request body limit.",
+      type: "invalid_request_error")
+  }
   let server: ModelServer
   do {
-    server = try await state.router.routeEmbeddingAndBegin(descriptor)
-  } catch let err as ModelRouter.RouteError {
-    log.error(
-      "embedding.request_failed request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) stage=route err=\(String(describing: err), privacy: .public)"
-    )
-    BackendTrace.notice(
-      phase: TracePhase.Broker.requestFailed.rawValue,
-      context: receivedContext,
-      snapshot: .current(),
-      extras: [
-        "transport": "http",
-        "stage": "route",
-        "error": String(describing: err),
-      ]
-    )
-    let payload = embeddingRouteErrorPayload(err)
-    let status: HTTPResponse.Status
-    switch payload.statusCode {
-    case httpStatusBadRequest:
-      status = .badRequest
-    case httpStatusConflict:
-      status = .conflict
-    case httpStatusTooManyRequests:
-      status = .tooManyRequests
-    default:
-      status = .serviceUnavailable
-    }
-    return errorResponse(status: status, message: payload.message, type: payload.type)
+    server = try await state.router.routeEmbeddingAndBegin(request.model)
+  } catch let error as ModelRouter.RouteError {
+    let failure = embeddingRouteErrorPayload(error)
+    return backendErrorResult(
+      statusCode: failure.statusCode,
+      message: failure.message,
+      type: failure.type)
   }
-
-  let routerInfo = await state.router.embeddingLoadInfo(modelID: descriptor.id)
-  let routedContext = TraceContext(
-    modelID: descriptor.id,
-    modelKind: .embedding,
-    loadID: routerInfo?.loadID,
-    backendObjectID: routerInfo?.backendObjectID,
-    requestID: requestID
-  )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestRouted.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http"]
-  )
-  let requestDoneToken = BackendLifetimeToken {
-    await state.router.embeddingRequestDone(modelID: descriptor.id)
+  state.activity.update(id: requestID, phase: "ranking")
+  let lifetime = BackendLifetimeToken {
+    await state.router.embeddingRequestDone(modelID: request.model.id)
   }
-
-  let embedResult: EmbeddingServerResult
   do {
-    embedResult = try await embedWithModelServer(
-      server: server,
-      inputs: inputs,
+    let response = try await rerankWithEmbeddingServer(
+      server: server, body: request.bodyData, requestID: requestID)
+    await lifetime.finish()
+    try Task.checkCancellation()
+    return response
+  } catch {
+    await lifetime.finish()
+    try Task.checkCancellation()
+    log.error(
+      "rerank.failed model=\(request.model.id, privacy: .public) error=\(String(describing: error), privacy: .private)"
+    )
+    return backendErrorResult(
+      statusCode: httpUnavailable, message: "ColQwen2.5 reranking failed.", type: "server_error")
+  }
+}
+
+// MARK: - EmbeddingCall
+
+private struct EmbeddingCall: Sendable {
+  let bodyData: Data
+  let embedding: OpenAIEmbeddingRequest
+  let descriptor: ModelDescriptor
+  let requestID: UUID
+
+  func run(in state: BrokerState) async throws -> Response {
+    let receivedContext = TraceContext(
+      modelID: descriptor.id,
+      modelKind: .embedding,
       requestID: requestID
     )
-  } catch {
-    await requestDoneToken.finish()
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestReceived.rawValue,
+      context: receivedContext,
+      snapshot: .current(),
+      extras: ["transport": "http", "input_count": "\(embedding.items.count)"]
+    )
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestStarted.rawValue,
+      context: receivedContext,
+      snapshot: .current(),
+      extras: ["transport": "http", "input_count": "\(embedding.items.count)"]
+    )
+
+    let server: ModelServer
+    do {
+      try Task.checkCancellation()
+      server = try await state.router.routeEmbeddingAndBegin(descriptor)
+    } catch let err as ModelRouter.RouteError {
+      reportFailure(err, stage: "route", context: receivedContext)
+      return embeddingRouteFailure(err)
+    }
+    return try await execute(server: server, state: state)
+  }
+
+  private func reportFailure(_ error: Error, stage: String, context: TraceContext) {
     log.error(
-      "embedding.request_failed request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) stage=embed err=\(String(describing: error), privacy: .public)"
+      "embedding.request_failed request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public) stage=\(stage, privacy: .public) err=\(String(describing: error), privacy: .public)"
     )
     BackendTrace.notice(
       phase: TracePhase.Broker.requestFailed.rawValue,
+      context: context,
+      snapshot: .current(),
+      extras: ["transport": "http", "stage": stage, "error": String(describing: error)]
+    )
+  }
+
+  private func execute(server: ModelServer, state: BrokerState) async throws -> Response {
+    state.activity.update(id: requestID, phase: "embedding")
+    let routerInfo = await state.router.embeddingLoadInfo(modelID: descriptor.id)
+    let routedContext = TraceContext(
+      modelID: descriptor.id,
+      modelKind: .embedding,
+      loadID: routerInfo?.loadID,
+      backendObjectID: routerInfo?.backendObjectID,
+      requestID: requestID
+    )
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestRouted.rawValue,
       context: routedContext,
       snapshot: .current(),
-      extras: [
-        "transport": "http",
-        "stage": "embed",
-        "error": String(describing: error),
-      ]
+      extras: ["transport": "http"]
     )
-    return embeddingFailureResponse(error)
-  }
-  let vectors = embedResult.vectors
-  // Battery throttle: pace before releasing the slot so consecutive embeds leave
-  // a GPU-idle gap. The sleep runs in this handler task, not the router actor, so
-  // chat and other routing are never blocked while a request is paced.
-  let embeddingPacingNanos = await state.router.embeddingPacing()
-  if embeddingPacingNanos > 0 {
-    try? await Task.sleep(nanoseconds: embeddingPacingNanos)
-  }
-  await requestDoneToken.finish()
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestDoneAck.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "vectors": "\(vectors.count)"]
-  )
-  log.notice(
-    "embedding.request_completed request_id=\(requestIDString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(inputs.count, privacy: .public) vectors=\(vectors.count, privacy: .public)"
-  )
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestCompleted.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "vectors": "\(vectors.count)"]
-  )
-
-  struct EmbRow: Codable {
-    let object: String
-    let embedding: [Float]
-    let index: Int
-  }
-  struct EmbOut: Codable {
-    let object: String
-    let data: [EmbRow]
-    let model: String
-    // swift-format-ignore: AlwaysUseLowerCamelCase
-    // Field names mirror the OpenAI embedding usage wire format verbatim.
-    struct Usage: Codable {
-      let prompt_tokens: Int
-      let total_tokens: Int
+    let requestDoneToken = BackendLifetimeToken {
+      await state.router.embeddingRequestDone(modelID: descriptor.id)
     }
-    let usage: Usage
-  }
-  let rows = vectors.enumerated().map { i, vec in
-    EmbRow(object: "embedding", embedding: vec, index: i)
-  }
-  // Embeddings have no completion tokens, so total equals the real prompt count
-  // the host tokenized and reported in its usage frame.
-  let out = EmbOut(
-    object: "list",
-    data: rows,
-    model: openAIModelId(descriptor),
-    usage: .init(
-      prompt_tokens: embedResult.promptTokens,
-      total_tokens: embedResult.promptTokens
+
+    let embedResult: EmbeddingServerResult
+    do {
+      embedResult = try await embedWithModelServer(
+        server: server,
+        body: bodyData,
+        requestID: requestID
+      )
+    } catch {
+      await requestDoneToken.finish()
+      try Task.checkCancellation()
+      reportFailure(error, stage: "embed", context: routedContext)
+      return embeddingFailureResponse(error)
+    }
+    // Apply battery pacing before releasing the embedding slot.
+    let embeddingPacingNanos = await state.router.embeddingPacing()
+    if embeddingPacingNanos > 0 {
+      try? await Task.sleep(nanoseconds: embeddingPacingNanos)
+    }
+    let response = finish(embedResult, context: routedContext)
+    await requestDoneToken.finish()
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestDoneAck.rawValue,
+      context: routedContext,
+      snapshot: .current(),
+      extras: ["transport": "http", "vectors": "\(embedResult.output.vectorCount)"]
     )
-  )
-  let data = try JSONEncoder().encode(out)
-  BackendTrace.notice(
-    phase: TracePhase.Broker.requestResponseSent.rawValue,
-    context: routedContext,
-    snapshot: .current(),
-    extras: ["transport": "http", "bytes": "\(data.count)"]
-  )
-  return Response(
-    status: .ok,
-    headers: [.contentType: "application/json"],
-    body: .init(byteBuffer: ByteBuffer(data: data))
-  )
+    try Task.checkCancellation()
+    return response
+  }
+
+  private func finish(_ embedResult: EmbeddingServerResult, context: TraceContext) -> Response {
+    let count = embedResult.output.vectorCount
+    log.notice(
+      "embedding.request_completed request_id=\(requestID.uuidString, privacy: .public) transport=http model=\(descriptor.id, privacy: .public) count=\(embedding.items.count, privacy: .public) vectors=\(count, privacy: .public)"
+    )
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestCompleted.rawValue,
+      context: context,
+      snapshot: .current(),
+      extras: ["transport": "http", "vectors": "\(count)"]
+    )
+
+    let data: Data
+    do {
+      data = try embedResult.responseData(modelID: openAIModelId(descriptor), request: embedding)
+    } catch {
+      return embeddingFailureResponse(error)
+    }
+    BackendTrace.notice(
+      phase: TracePhase.Broker.requestResponseSent.rawValue,
+      context: context,
+      snapshot: .current(),
+      extras: ["transport": "http", "bytes": "\(data.count)"]
+    )
+    return Response(
+      status: .ok,
+      headers: [.contentType: "application/json"],
+      body: .init(byteBuffer: ByteBuffer(data: data))
+    )
+  }
 }
 
 // MARK: - Chat ingress
@@ -1381,55 +1623,6 @@ private func safeErrorFields(_ error: Error) -> SafeErrorFields {
     type: String(reflecting: Swift.type(of: error)),
     message: String(describing: error)
   )
-}
-
-private func estimatedPromptCharacters(in value: Any) -> Int {
-  switch value {
-  case let string as String:
-    return string.count
-  case let array as [Any]:
-    return array.reduce(0) { partial, item in
-      partial + estimatedPromptCharacters(in: item)
-    }
-  case let dictionary as [String: Any]:
-    if let type = dictionary["type"] as? String,
-      type == "image_url" || type == "input_audio"
-    {
-      return 0
-    }
-    return dictionary.reduce(0) { partial, item in
-      partial + estimatedPromptCharacters(in: item.value)
-    }
-  default:
-    return 0
-  }
-}
-
-private func estimatedPromptTokens(for request: PreparedChatRequest) -> Int {
-  let characters: Int
-  switch request.endpoint {
-  case .chatCompletions:
-    characters = estimatedPromptCharacters(in: request.json["messages"] ?? [])
-  case .completions:
-    characters = estimatedPromptCharacters(in: request.json["prompt"] ?? "")
-  }
-  return max(1, (characters / 4) + 32)
-}
-
-private func chatRequestBudgetError(
-  prepared: PreparedChatRequest,
-  loadConfig: ModelLoadConfig,
-  promptCacheMaxTokens: Int?
-) -> String? {
-  let estimatedTokens = estimatedPromptTokens(for: prepared)
-  if let contextLength = loadConfig.contextLength, estimatedTokens > contextLength {
-    return "estimated prompt tokens \(estimatedTokens) exceed context_length \(contextLength)"
-  }
-  if let promptCacheLimit = promptCacheMaxTokens, estimatedTokens > promptCacheLimit {
-    return
-      "estimated prompt tokens \(estimatedTokens) exceed prompt cache limit \(promptCacheLimit)"
-  }
-  return nil
 }
 
 private func elapsedMilliseconds(since start: Date) -> Int {
@@ -1602,34 +1795,80 @@ private func logChatRequestFailed(
 func handleChat(
   endpoint: OpenAIChatEndpoint,
   req: Request,
-  state: BrokerState
+  state: BrokerState,
+  messagesAPI: Bool = false
 ) async throws -> Response {
-  let requestID = UUID()
-  let clientRequestID = lmReviewRequestID(from: req)
+  let arrival = RequestArrival()
+  let countOnly = endpoint == .countTokens
+  var response = try await ChatResponseStream.response(for: req.body) { source in
+    let buffer = try await source.collect(upTo: maximumChatRequestBytes)
+    var data = Data(buffer: buffer)
+    var prepared: AnthropicMessages.Prepared?
+    if messagesAPI {
+      do {
+        let request = try AnthropicMessages.prepare(data, countOnly: countOnly) {
+          try ReasoningKeyStore.resolve()
+        }
+        prepared = request
+        data = request.chatBody
+      } catch {
+        return AnthropicMessages.error(
+          statusCode: httpStatusBadRequest, message: error.localizedDescription)
+      }
+    }
+    let result: BackendChatResult
+    do {
+      result = try await routeChat(
+        endpoint: endpoint, req: req, state: state, data: data, arrival: arrival)
+    } catch {
+      guard messagesAPI else { throw error }
+      return AnthropicMessages.error(
+        statusCode: httpBadGateway, message: "The model host failed to answer.")
+    }
+    if let prepared { return prepared.response(result) }
+    return result
+  }
+  if endpoint == .systemOne, let field = HTTPField.Name("x-typesafe-request-id") {
+    response.headers[field] = arrival.id.uuidString
+  }
+  return response
+}
+
+private func applyProfile(_ ingress: ParsedChatIngress, state: BrokerState) throws
+  -> ParsedChatIngress
+{
+  guard let profile = try state.profiles.resolve(ingress.modelID, lookup: state.resolve(id:)) else {
+    return ingress
+  }
+  return try ingress.applying(profile)
+}
+
+// MARK: - RequestArrival
+
+private struct RequestArrival {
+  let id = UUID()
   let startedAt = Date()
-  let bodyBuffer = try await req.body.collect(upTo: 100 * 1_024 * 1_024)
-  var bodyData = Data(buffer: bodyBuffer)
+  let instant = ContinuousClock.now
+}
+
+private func routeChat(
+  endpoint: OpenAIChatEndpoint,
+  req: Request,
+  state: BrokerState,
+  data: Data,
+  arrival: RequestArrival
+) async throws -> BackendChatResult {
+  let requestID = arrival.id
+  let clientRequestID = lmReviewRequestID(from: req)
+  let startedAt = arrival.startedAt
+  let receivedAt = arrival.instant
+  let bodyData = data
 
   let ingress: ParsedChatIngress
   do {
     ingress = try parseChatIngress(endpoint: endpoint, bodyData: bodyData)
-  } catch let error as ChatIngressError {
-    logChatParseFailure(
-      requestID: requestID,
-      clientRequestID: clientRequestID,
-      startedAt: startedAt,
-      endpoint: endpoint,
-      requestBodyBytes: bodyData.count,
-      errorType: "invalid_request_error",
-      errorMessage: error.description
-    )
-    return renderBackendChatResult(
-      backendErrorResult(
-        statusCode: 400,
-        message: error.description,
-        type: "invalid_request_error"
-      ))
   } catch {
+    let message = (error as? ChatIngressError)?.description ?? "Invalid chat request."
     logChatParseFailure(
       requestID: requestID,
       clientRequestID: clientRequestID,
@@ -1637,72 +1876,106 @@ func handleChat(
       endpoint: endpoint,
       requestBodyBytes: bodyData.count,
       errorType: "invalid_request_error",
-      errorMessage: "missing `model` field"
+      errorMessage: message
     )
-    return renderBackendChatResult(
-      backendErrorResult(
-        statusCode: 400,
-        message: "missing `model` field",
-        type: "invalid_request_error"
-      ))
+    return backendErrorResult(
+      statusCode: httpStatusBadRequest,
+      message: message,
+      type: "invalid_request_error"
+    )
   }
 
-  // JSON enforcement middleware. Local SwiftLM does not implement
-  // grammar-constrained decoding, so `response_format` is otherwise
-  // silently ignored. We inject a system message instructing the model to
-  // emit JSON; combined with the already-reliable Qwen coder family this
-  // lifts parse rate from roughly 50% to nearly 100% in practice.
-  var json = ingress.json
-  if let rewritten = injectJSONInstructionIfNeeded(&json) {
-    bodyData = rewritten
+  if state.engine.shuttingDown {
+    return backendErrorResult(
+      statusCode: httpUnavailable, message: "The broker is shutting down.", type: "server_shutdown")
+  }
+  do {
+    let policy = try RequestPolicy(ingress, receivedAt: receivedAt)
+    return try await policy.serve(id: requestID, model: ingress.modelID, activity: state.activity) {
+      try await routeParsedChat(
+        ingress,
+        req: req,
+        state: state,
+        requestID: requestID,
+        startedAt: startedAt)
+    }
+  } catch let invalid as RequestPolicy.Invalid {
+    return RequestPolicy.rejection(invalid)
+  }
+}
+
+private func routeParsedChat(
+  _ original: ParsedChatIngress,
+  req: Request,
+  state: BrokerState,
+  requestID: UUID,
+  startedAt: Date
+) async throws -> BackendChatResult {
+  let ingress: ParsedChatIngress
+  do {
+    ingress = try await InlinePDF.expand(original) { input in
+      state.activity.update(id: requestID, phase: "rendering")
+      return try await PDFHost.shared.render(input)
+    }
+  } catch let error as MediaRecognition.Failure {
+    return pdfError(error)
+  }
+  let endpoint = ingress.endpoint
+  try Task.checkCancellation()
+  let isOCR = ingress.modelID == VisionOCR.model
+  let structured = ["response_format", "structured_outputs", "guided_grammar"]
+    .contains { ingress.json[$0] != nil }
+  if isOCR || ingress.mediaInspection.containsVideo, structured {
+    return backendErrorResult(
+      statusCode: httpStatusBadRequest,
+      message: "The video and OCR hosts do not support structured output.",
+      type: "invalid_request_error"
+    )
+  }
+  if endpoint == .chatCompletions, isOCR {
+    state.activity.update(id: requestID, phase: "ocr")
+    return try await recognizeText(in: ingress)
   }
 
-  guard let descriptor = state.resolve(id: ingress.modelID) else {
-    let missingContext = ChatProxyLogContext(
-      requestID: requestID,
-      clientRequestID: clientRequestID,
-      startedAt: startedAt,
-      endpointPath: endpoint.path,
-      wantsStream: ingress.wantsStream,
-      requestBodyBytes: bodyData.count,
-      modelID: ingress.modelID,
-      modelPath: "unknown"
-    )
-    logChatRequestReceived(missingContext)
-    logChatRequestFailed(
-      missingContext,
-      upstreamPort: nil,
-      upstreamPath: endpoint.path,
-      statusCode: 404,
-      stage: "resolve",
-      errorType: "model_not_found",
-      errorMessage: "model not found"
-    )
-    return renderBackendChatResult(
-      backendErrorResult(
-        statusCode: 404,
-        message: "model not found: \(ingress.modelID). try GET /v1/models",
-        type: "model_not_found",
-        code: "model_not_found"
-      ))
-  }
-
+  state.activity.update(id: requestID, phase: "waiting_resources")
+  let profiled = try applyProfile(ingress, state: state)
+  let effective = try await state.mcp?.applying(to: profiled, request: req) ?? profiled
+  let model = state.resolve(id: effective.modelID)
   let logContext = ChatProxyLogContext(
     requestID: requestID,
-    clientRequestID: clientRequestID,
+    clientRequestID: lmReviewRequestID(from: req),
     startedAt: startedAt,
     endpointPath: endpoint.path,
     wantsStream: ingress.wantsStream,
-    requestBodyBytes: bodyData.count,
-    modelID: descriptor.id,
-    modelPath: descriptor.path
-  )
-  let receivedTraceContext = TraceContext(
-    modelID: descriptor.id,
-    modelKind: .chat,
-    requestID: requestID
+    requestBodyBytes: original.bodyData.count,
+    modelID: model?.id ?? ingress.modelID,
+    modelPath: model?.path ?? "unknown"
   )
   logChatRequestReceived(logContext)
+  guard let descriptor = model else {
+    return unknownChatModel(logContext)
+  }
+  let prepared = prepareChatRequest(
+    ingress: effective,
+    bodyData: effective.bodyData,
+    json: effective.json,
+    model: state.hostServers.effectiveModel(descriptor))
+  if endpoint == .rerank, try ChatMemoryEstimate.isColQwen25(prepared.model) {
+    return try await routeColQwenRerank(prepared, state: state, requestID: requestID)
+  }
+  let result = try await dispatchPreparedChat(prepared, state: state, logContext: logContext)
+  let observed = await state.usage.observe(result, modelID: ingress.modelID)
+  return canonicalizeBackendChatResult(observed, requestedModelID: ingress.modelID)
+}
+
+private func dispatchPreparedChat(
+  _ prepared: PreparedChatRequest, state: BrokerState, logContext: ChatProxyLogContext
+) async throws -> BackendChatResult {
+  let receivedTraceContext = TraceContext(
+    modelID: prepared.model.id,
+    modelKind: .chat,
+    requestID: logContext.requestID
+  )
   BackendTrace.notice(
     phase: TracePhase.Broker.requestReceived.rawValue,
     context: receivedTraceContext,
@@ -1710,58 +1983,18 @@ func handleChat(
     extras: chatTraceExtras(for: logContext)
   )
 
-  let prepared = prepareChatRequest(
-    ingress: ingress,
-    bodyData: bodyData,
-    json: json,
-    model: descriptor
-  )
   let result: BackendChatResult
   switch dispatchChatRequest(prepared) {
   case .swiftLMProxy:
     result = try await xpcChatResult(request: prepared, state: state, logContext: logContext)
   case .videoBackend(let videoRequest):
-    do {
-      result = try await xpcVideoChatResult(
-        request: videoRequest,
-        state: state,
-        logContext: logContext
-      )
-    } catch let backendError as VideoChatBackendError {
-      switch backendError {
-      case .modelMissingVideoSamplingFPS:
-        result = backendErrorResult(
-          statusCode: 503,
-          message: backendError.description,
-          type: "model_missing_video_sampling_fps",
-          code: "model_missing_video_sampling_fps"
-        )
-      case .notConfigured:
-        result = backendErrorResult(
-          statusCode: 503,
-          message: backendError.description,
-          type: "video_backend_failed"
-        )
-      }
-    } catch let error as VideoChatRequestBuildError {
-      result = backendErrorResult(
-        statusCode: 400,
-        message: error.description,
-        type: "invalid_request_error"
-      )
-    } catch {
-      result = backendErrorResult(
-        statusCode: 503,
-        message: "video chat backend failed: \(error)",
-        type: "video_backend_failed"
-      )
-    }
+    result = await dispatchVideo(videoRequest, state: state, logContext: logContext)
   case .failure(let failure):
     logChatRequestFailed(
       logContext,
       upstreamPort: nil,
-      upstreamPath: endpoint.path,
-      statusCode: 400,
+      upstreamPath: prepared.endpoint.path,
+      statusCode: httpStatusBadRequest,
       stage: "dispatch",
       errorType: "invalid_request_error",
       errorMessage: failure.description
@@ -1779,13 +2012,70 @@ func handleChat(
         ])
     )
     result = backendErrorResult(
-      statusCode: 400,
+      statusCode: httpStatusBadRequest,
       message: failure.description,
       type: "invalid_request_error"
     )
   }
-  let canonical = canonicalizeBackendChatResult(result, requestedModelID: ingress.modelID)
-  return renderBackendChatResult(canonical)
+  return result
+}
+
+private func unknownChatModel(_ context: ChatProxyLogContext) -> BackendChatResult {
+  logChatRequestFailed(
+    context,
+    upstreamPort: nil,
+    upstreamPath: context.endpointPath,
+    statusCode: httpNotFound,
+    stage: "resolve",
+    errorType: "model_not_found",
+    errorMessage: "model not found"
+  )
+  return backendErrorResult(
+    statusCode: httpNotFound,
+    message: "model not found: \(context.modelID). try GET /v1/models",
+    type: "model_not_found",
+    code: "model_not_found"
+  )
+}
+
+private func dispatchVideo(
+  _ videoRequest: VideoChatRouteRequest, state: BrokerState, logContext: ChatProxyLogContext
+) async -> BackendChatResult {
+  do {
+    return try await xpcVideoChatResult(
+      request: videoRequest,
+      state: state,
+      logContext: logContext
+    )
+  } catch let backendError as VideoChatBackendError {
+    switch backendError {
+    case .modelMissingVideoSamplingFPS:
+      return backendErrorResult(
+        statusCode: httpUnavailable,
+        message: backendError.description,
+        type: "model_missing_video_sampling_fps",
+        code: "model_missing_video_sampling_fps"
+      )
+    case .notConfigured:
+      return backendErrorResult(
+        statusCode: httpUnavailable,
+        message: backendError.description,
+        type: "video_backend_failed"
+      )
+    }
+  } catch let error as VideoChatRequestBuildError {
+    return backendErrorResult(
+      statusCode: httpStatusBadRequest,
+      message: error.description,
+      type: "invalid_request_error"
+    )
+  } catch {
+    return backendErrorResult(
+      statusCode: httpUnavailable,
+      message: "video chat backend failed: \(error)",
+      type: "video_backend_failed"
+    )
+  }
 }
 
 private func xpcVideoChatResult(
@@ -2029,45 +2319,6 @@ private func xpcChatResult(
         ])
     )
   }
-  let loadedInfo = await state.router.loadedModelInfos().first {
-    $0.modelID == prepared.model.id && $0.kind == .chat
-  }
-  let effectiveLoadConfig = loadedInfo?.loadConfig ?? .default
-  if let budgetError = chatRequestBudgetError(
-    prepared: prepared,
-    loadConfig: effectiveLoadConfig,
-    promptCacheMaxTokens: state.config.effectivePromptCacheMaxTokens
-  ) {
-    await requestDoneToken.finish()
-    logChatRequestFailed(
-      logContext,
-      upstreamPort: nil,
-      upstreamPath: prepared.endpoint.path,
-      statusCode: 413,
-      stage: "budget",
-      errorType: "context_length_exceeded",
-      errorMessage: budgetError
-    )
-    BackendTrace.notice(
-      phase: TracePhase.Broker.requestFailed.rawValue,
-      context: routedContext,
-      snapshot: .current(),
-      extras: chatTraceExtras(
-        for: logContext,
-        additional: [
-          "upstream_port": "none",
-          "upstream_path": prepared.endpoint.path,
-          "stage": "budget",
-          "status_code": "413",
-          "error_type": "context_length_exceeded",
-        ])
-    )
-    return backendErrorResult(
-      statusCode: 413,
-      message: budgetError,
-      type: "context_length_exceeded"
-    )
-  }
   logChatRequestRouted(logContext, upstreamPort: nil, upstreamPath: prepared.endpoint.path)
   BackendTrace.notice(
     phase: TracePhase.Broker.requestRouted.rawValue,
@@ -2082,6 +2333,8 @@ private func xpcChatResult(
   )
 
   do {
+    let cache = (server as? XPCModelServer)?.cachePolicy(for: prepared)
+    state.activity.update(id: logContext.requestID, phase: "prefill", cache: cache)
     let result = try await completeChatWithModelServer(
       server: server,
       request: prepared,
@@ -2277,6 +2530,7 @@ private func observedChatStream(
           try Task.checkCancellation()
           continuation.yield(event)
         }
+        try Task.checkCancellation()
         await lifetimeToken.finish()
         await onCompleted()
         continuation.finish()
@@ -2320,6 +2574,9 @@ func errorResponse(
 /// client error, so it matches OpenAI with a 400 and the `context_length_exceeded`
 /// code; every other failure stays a 503.
 func embeddingFailureResponse(_ error: Error) -> Response {
+  if case ModelServerEmbeddingError.invalidInput(let message) = error {
+    return errorResponse(status: .badRequest, message: message, type: "invalid_request_error")
+  }
   if case ModelServerEmbeddingError.contextLengthExceeded(let message) = error {
     return errorResponse(
       status: .badRequest,

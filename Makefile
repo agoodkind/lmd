@@ -46,6 +46,7 @@ SWIFT_DEPLOY_CMD = $(LMD_DEV) install $(CONFIG)
 # SwiftLint and SwiftFormat skip the vendored swift-makefile checkout under
 # Tools/.build.
 SWIFT_SOURCE_ROOTS := \
+	Packages \
 	Sources \
 	Tests \
 	Tools/LMDToolSupport \
@@ -134,6 +135,20 @@ debug:
 	@$(LMD_DEV) debug
 
 # Testing and maintenance
+
+.PHONY: verify-build-reuse verify-package verify-archives verify-registry
+verify-build-reuse verify-package verify-archives verify-registry: swift-mk-bin
+verify-build-reuse:
+	@$(if $(strip $(SWIFT_MK_API_REF_PINNED)),,env -u SWIFT_MK_API_REF )$(LMD_DEV) verify-build-reuse $(CONFIG)
+
+verify-package:
+	@$(LMD_DEV) verify-package
+
+verify-archives: prepare-sources
+	@$(LMD_DEV) verify-archives
+
+verify-registry: prepare-sources
+	@$(LMD_DEV) verify-registry
 
 test verify-test: test-tools
 

@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import SwiftLMHostProtocol
 
 // MARK: - Live memory reading
 
@@ -44,7 +45,7 @@ public enum HeadroomPolicy {
     needing: Int64,
     reserveBytes: Int64
   ) -> Int64 {
-    max(0, reserveBytes + needing - availableBytes)
+    Int64(clamping: max(0, Int128(reserveBytes) + Int128(needing) - Int128(availableBytes)))
   }
 }
 
@@ -54,6 +55,7 @@ public enum HeadroomPolicy {
 public struct EvictionCandidate: Sendable, Equatable {
   public let modelID: String
   public let sizeBytes: Int64
+  public let memory: BackendStats?
   public let lastUsed: Date
   /// True while a request is being actively served by this model.
   public let inFlightRequests: Int
@@ -72,6 +74,7 @@ public struct EvictionCandidate: Sendable, Equatable {
     sizeBytes: Int64,
     lastUsed: Date,
     inFlightRequests: Int,
+    memory: BackendStats? = nil,
     isEmbedding: Bool = false,
     priority: Int? = nil,
     pinned: Bool = false,
@@ -79,6 +82,7 @@ public struct EvictionCandidate: Sendable, Equatable {
   ) {
     self.modelID = modelID
     self.sizeBytes = sizeBytes
+    self.memory = memory
     self.lastUsed = lastUsed
     self.inFlightRequests = inFlightRequests
     self.isEmbedding = isEmbedding

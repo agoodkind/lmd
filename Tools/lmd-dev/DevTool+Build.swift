@@ -173,11 +173,12 @@ extension DevTool {
       throw ToolError.failure("LMD_TEST_FILTER must contain a test name or pattern.")
     }
     let configuration = "Debug"
+    let binaries = environment.values["LMD_BINARY_DIR"] ?? releaseBuildDirectory().path
     try buildMetallib(configuration: configuration)
     try runSwiftPackageTests(
       configuration: configuration,
       filter: testFilter,
-      extraEnvironment: ["LMD_BINARY_DIR": releaseBuildDirectory().path])
+      extraEnvironment: ["LMD_BINARY_DIR": binaries])
   }
 
   func testIntegration() throws {
@@ -195,7 +196,8 @@ extension DevTool {
     ]
     try runSwiftPackageTests(
       configuration: configuration,
-      filter: "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests)",
+      filter:
+        "IntegrationTests.(EmbeddingsRouteTests|XPCBrokerTests|HostSpawnTests|PDFChatTests|EngineRoutesTests)",
       extraEnvironment: environment)
   }
 
@@ -309,7 +311,9 @@ extension DevTool {
         try writeLine("  removed \(path.path)")
       }
     }
-    for resourceName in ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle", "nax"] {
+    for resourceName in [
+      "mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle", "nax", "pdf.sb",
+    ] {
       let path = binDirectory.appendingPathComponent(resourceName)
       if fileManager.fileExists(atPath: path.path) {
         try fileManager.removeItem(at: path)
@@ -335,6 +339,9 @@ extension DevTool {
   func stageRuntimeResources(for configuration: String) throws {
     Output.debug("stageRuntimeResources configuration=\(configuration)")
     let destination = buildDirectory(configuration: configuration)
+    try copyReplacingItem(
+      at: repoRoot.appendingPathComponent("deploy/pdf.sb"),
+      to: destination.appendingPathComponent("pdf.sb"))
     let resourceNames = ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"]
     var copied = Set<String>()
     for searchRoot in runtimeResourceSearchRoots(configuration: configuration) {
@@ -396,6 +403,9 @@ extension DevTool {
 
   func copyRuntimeResources(from sourceDirectory: URL, to destinationDirectory: URL) throws {
     Output.debug("copyRuntimeResources source=\(sourceDirectory.path)")
+    try copyReplacingItem(
+      at: sourceDirectory.appendingPathComponent("pdf.sb"),
+      to: destinationDirectory.appendingPathComponent("pdf.sb"))
     for resourceName in ["mlx.metallib", "default.metallib", "mlx-swift_Cmlx.bundle"] {
       let source = sourceDirectory.appendingPathComponent(resourceName)
       if fileManager.fileExists(atPath: source.path) {

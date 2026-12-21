@@ -1,0 +1,4 @@
+{"fixture":"Qwen35-Video-Smoke","model_id":"lmd-fixtures/Qwen35-Video-Smoke","generated_text":"AAAA","finish_reason":"length",
+ "completion_tokens":4,"prompt_ascii_tokens":66,
+ "video_delimiters":2,"merged_video_tokens":1,
+ "prompt_tokens":70,"sampled_frame_count":2}
