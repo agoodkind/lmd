@@ -451,10 +451,10 @@ index 2576b78890c9a7df3f6e0e737bfbae39cda9364a..36cd9f4bcc9e231792fcbb42425c991c
 
 diff --git a/Libraries/MLXLLM/Models/Qwen4MoE.swift b/Libraries/MLXLLM/Models/Qwen4MoE.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d9407435d40195
+index 0000000000000000000000000000000000000000..fcc3146c4d575edcd10fd32fa07461632a2f781c
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4MoE.swift
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,343 @@
 +//
 +//  Qwen4MoE.swift
 +//  mlx-swift-lm
@@ -509,6 +509,16 @@ index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d94074
 +    }
 +}
 +
++public protocol Qwen4BatchCache: KVCache {
++    var attentionRows: [CacheList] { get }
++
++    func withRecurrentState(
++        hasPLE: Bool, eosTokenID: Int,
++        captureRow: (Int, ArraysCache) -> Void,
++        forward: (ArraysCache) -> (MLXArray, MLXArray?)
++    ) -> (MLXArray, MLXArray?)
++}
++
 +final class Qwen4Layer: Module {
 +    @ModuleInfo(key: "attn_hyper_connection") private var attentionMix: Qwen4Residual
 +    @ModuleInfo(key: "mlp_hyper_connection") private var expertMix: Qwen4Residual
@@ -534,6 +544,15 @@ index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d94074
 +    ) -> (
 +        MLXArray, MLXArray?
 +    ) {
++        if linear != nil, let batch = cache as? any Qwen4BatchCache {
++            return batch.withRecurrentState(
++                hasPLE: ple != nil, eosTokenID: attentionMix.args.eosTokenId,
++                captureRow: { index, rowCache in
++                    let row = index ..< (index + 1)
++                    captureRollback(input[row], ids: ids[row], cache: rowCache)
++                },
++                forward: { forward(input, ids: ids, cache: $0, capture: capture) })
++        }
 +        captureRollback(input, ids: ids, cache: cache)
 +        return forward(input, ids: ids, cache: cache, capture: capture, rotary: rotary)
 +    }
@@ -549,59 +568,6 @@ index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d94074
 +                    input[0..., ..<count], ids: ids[0..., ..<count], cache: target, capture: false)
 +            }
 +        }
-+    }
-+
-+    func batch(_ input: MLXArray, ids: MLXArray, caches: [KVCache], capture: Bool)
-+        -> (MLXArray, MLXArray?)
-+    {
-+        if let attention {
-+            guard let lists = caches as? [CacheList] else {
-+                preconditionFailure("Each indexed Qwen4 layer requires a CacheList per request.")
-+            }
-+            var feature: MLXArray?
-+            let attended = attentionMix(input) { mixed in
-+                if capture { feature = mixed }
-+                return attention(mixed, cache: nil, rotary: nil, rows: lists)
-+            }
-+            return (expertMix(attended, block: mlp.callAsFunction), feature)
-+        }
-+        guard let rows = caches as? [ArraysCache] else {
-+            preconditionFailure("Each recurrent Qwen4 layer requires an ArraysCache per request.")
-+        }
-+        for (index, cache) in rows.enumerated() {
-+            let row = index ..< (index + 1)
-+            captureRollback(input[row], ids: ids[row], cache: cache)
-+        }
-+        // Recurrent states and PLE histories have fixed shapes at every prefix length.
-+        let slots = ple == nil ? 2 : 4
-+        let joined = ArraysCache(size: slots)
-+        if rows.allSatisfy({ $0.recurrentState == .bf16 }) { joined.setRecurrentState(.bf16) }
-+        for slot in 0 ..< slots {
-+            guard let example = rows.lazy.compactMap({ $0[slot] }).first else { continue }
-+            let fill = slot == 3 ? attentionMix.args.eosTokenId : 0
-+            joined[slot] = concatenated(
-+                rows.map { row in
-+                    row[slot]
-+                        ?? MLXArray.full(
-+                            example.shape, values: MLXArray(fill), dtype: example.dtype)
-+                })
-+        }
-+        if rows.contains(where: { $0.currentLengths != nil }) {
-+            joined.prepare(
-+                lengths: concatenated(rows.map { $0.currentLengths ?? MLXArray([ids.dim(1)]) }))
-+        }
-+        var result = forward(input, ids: ids, cache: joined, capture: capture)
-+        for (index, cache) in rows.enumerated() {
-+            for slot in 0 ..< slots {
-+                if let state = joined[slot] {
-+                    cache[slot] = state[index ..< (index + 1)]
-+                }
-+            }
-+            cache.advance(ids.dim(1))
-+            cache.offset += ids.dim(1)
-+            if joined.recurrentState != .bf16 { result.0 = cache.committingDelta(result.0) }
-+        }
-+        return result
 +    }
 +
 +    private func forward(
@@ -627,7 +593,8 @@ index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d94074
 +            if let linear {
 +                return linear(x, mask: mask, cache: recurrent)
 +            }
-+            return attention!(x, cache: cache as? CacheList, rotary: rotary)
++            return attention!(x, cache: cache as? CacheList, rotary: rotary,
++                rows: (cache as? any Qwen4BatchCache)?.attentionRows)
 +        }
 +        return (expertMix(attended, block: mlp.callAsFunction), captured)
 +    }
@@ -649,23 +616,16 @@ index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d94074
 +
 +    func callAsFunction(
 +        _ ids: MLXArray, cache: [KVCache]?, capture: Set<Int>,
-+        embeddings: MLXArray? = nil, rotary: Qwen4Rotary? = nil, batchCaches: [[KVCache]]? = nil
++        embeddings: MLXArray? = nil, rotary: Qwen4Rotary? = nil
 +    ) -> (
 +        MLXArray, [Int: MLXArray]
 +    ) {
 +        var captured = [Int: MLXArray]()
 +        var hidden = tiled(embeddings ?? embedding(ids), repetitions: [1, 1, count])
 +        for (index, layer) in layers.enumerated() {
-+            let result: (MLXArray, MLXArray?)
-+            if let batchCaches {
-+                result = layer.batch(
-+                    hidden, ids: ids, caches: batchCaches.map { $0[index] },
-+                    capture: capture.contains(index))
-+            } else {
-+                result = layer(
-+                    hidden, ids: ids, cache: cache?[index], capture: capture.contains(index),
-+                    rotary: rotary)
-+            }
++            let result = layer(
++                hidden, ids: ids, cache: cache?[index], capture: capture.contains(index),
++                rotary: rotary)
 +            hidden = result.0
 +            if let feature = result.1 { captured[index] = feature }
 +        }
@@ -799,25 +759,6 @@ index 0000000000000000000000000000000000000000..991595efddb851cf82e9720957d94074
 +        -> (MLXArray, [Int: MLXArray])
 +    {
 +        let (output, features) = model(inputs, cache: cache, capture: captureLayerIDs)
-+        return (projectLogits(output), features)
-+    }
-+
-+    /// Verify equal-width token blocks with one independently owned cache per row.
-+    /// Callers arm each recurrent cache and trim each attention cache as in single-row verification.
-+    public func forwardBatchWithCapture(
-+        _ inputs: MLXArray, caches: [[KVCache]], captureLayerIDs: Set<Int>
-+    ) -> (MLXArray, [Int: MLXArray]) {
-+        precondition(
-+            inputs.ndim == 2 && !caches.isEmpty && inputs.dim(0) == caches.count
-+                && inputs.dim(1) > 0, "Expected [batch, width] Qwen4 verification tokens.")
-+        precondition(
-+            caches.allSatisfy { $0.count == model.layers.count },
-+            "Each Qwen4 request requires a cache for every layer.")
-+        if caches.count == 1 {
-+            return forwardWithCapture(inputs, cache: caches[0], captureLayerIDs: captureLayerIDs)
-+        }
-+        let (output, features) = model(
-+            inputs, cache: nil, capture: captureLayerIDs, batchCaches: caches)
 +        return (projectLogits(output), features)
 +    }
 +

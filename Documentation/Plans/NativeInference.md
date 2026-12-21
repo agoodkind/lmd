@@ -12,7 +12,7 @@ Use `agoodkind/lmd-restructure` for all native inference work. Voice and distrib
 | 1. Implement and test with small models | Release passed | All seven in-scope [inference suites](InferenceQA.md) passed with isolated brokers. They cover lifecycle, architectures, draft decoding, embeddings, expert streaming, media and multi-token prediction. The Release broker matched the D1 reference scores. GLM-4.5V counted two prompt tokens for text and eight with an image. |
 | 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
 | 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
-| 4. Verify and prepare for review | In progress | The Debug and Release builds passed all five lint checks. LMD reported 1,174 tests, 22 skips and zero failures. All nine build tool tests passed. The SwiftLM test for a named tool expected HTTP 200 and received HTTP 400 on both this revision and `bbb49fb9`. Its tokenizer lacks the end token that LMD requires to enforce the tool choice. |
+| 4. Verify and prepare for review | In progress | The Debug and Release builds passed all five lint checks. LMD reported 1,175 tests, 22 skips and zero failures. All nine build tool tests passed. The selected library tests reported 146 passes, five skips and zero failures. The SwiftLM test for a named tool expected HTTP 200 and received HTTP 400 on both this revision and `98f92a7d`. Its tokenizer lacks the end token that LMD requires to enforce the tool choice. |
 
 ### Dependency changes
 
@@ -40,22 +40,34 @@ The comparison counts patch files and added production Swift lines separately. E
 | Dependency | Patch files at `32f74cab` | Current files | Added lines at `32f74cab` | Current added lines |
 | --- | ---: | ---: | ---: | ---: |
 | SwiftLM | 201 | 9 | 11,070 | 2,857 |
-| mlx-swift-lm | 237 | 20 | 32,171 | 8,091 |
+| mlx-swift-lm | 237 | 20 | 32,171 | 6,360 |
 | mlx-swift | 9 | 3 | 52 | 52 |
 | mlx-audio-swift | 13 | 3 | 922 | 922 |
 
-Each of the 35 patches explains why LMD still needs the dependency change and links to related upstream issues. Two patches configure package builds. Compared with `main` at `3a8b899e`, the mlx-swift-lm patches add 22,398 fewer production lines. That reduction includes 1,135 lines of GGML lookup tables. LMD uses C arrays with the same 4,608 values.
+Each of the 35 patches explains why LMD needs the change and links to related upstream issues. Two patches configure package builds.
 
-Compared with `bbb49fb9`, LMD gained 3,775 net production Swift lines across its packages and application targets. The table counts only the additions that remain in the model library patches.
+Compared with [the merge of #166](https://github.com/agoodkind/lmd/pull/166), LMD gained 2,164 net production Swift lines across its packages and application targets. The model library patches add 1,731 fewer production lines. The other dependencies have the same production line counts as before.
 
-| Feature | Added lines at `bbb49fb9` | Current added lines | Remaining dependency work |
+| Feature | Added lines at `98f92a7d` | Current added lines | What the library still controls |
 | --- | ---: | ---: | --- |
-| Decisions | 1,236 | 215 | The library exposes the decoder, image features and probability calculations. |
-| Attention caching | 1,129 | 553 | The library selects cache layers and tracks the state of each token during verification. |
-| GLM | 1,006 | 61 | The library exposes its expert layers and the video frame count. It applies the vision model's normalization setting when selecting one expert. |
-| Kimi K3 | 31 | 0 | LMD computes the decay for each key coordinate. GLM-5 Next uses the same calculation. The recurrence patch exposes the library function that accepts those values. |
-| Other model library patches | 7,366 | 7,262 | The loaders still select and install model weights. |
-| Total | 10,768 | 8,091 | The model library patches add 2,677 fewer production lines. |
+| Model loading | 872 | 250 | The loader selects weight files and installs tensors. |
+| Qwen vision and recurrence | 861 | 755 | The decoder computes intermediate outputs and updates recurrent state. |
+| Qwen4 | 710 | 651 | The model selects experts and records the state needed to undo rejected tokens. |
+| Qwen3 Omni | 706 | 19 | The model library exposes the decoder and stores audio with the prompt. |
+| Expert streaming | 677 | 600 | The model selects experts inside each layer. |
+| Generation | 655 | 539 | The token loop controls sampling and cache updates. |
+| Guided generation | 289 | 222 | The library checks each token against the grammar. |
+| Decisions | 215 | 218 | The library exposes its audio filter with a choice of rounding rules. |
+| Other features | 3,106 | 3,106 | These patches did not change the production line count. |
+| Total | 8,091 | 6,360 | The series still contains 20 patch files. |
+
+LMD registers Qwen3 Omni at server startup and when the standalone engine inspects a local checkpoint. Inkling and Qwen3 Omni share the library's Qwen2 message formatter. The registry comparison counts only models that the library registers itself.
+
+LMD now schedules prompt chunks and guided generation. It also computes positions for batched vision requests and combines Qwen4 cache rows during draft verification.
+
+The shared audio filter reproduced all 190,528 original values bit for bit. The comparison covered both rounding rules with 80 and 128 frequency bands at transform sizes of 400 and 512.
+
+### Checks for the merge of #166
 
 The CPU and GPU checks compared small models with the implementations at `bbb49fb9`. Each check reproduced the earlier result.
 
@@ -66,7 +78,7 @@ The CPU and GPU checks compared small models with the implementations at `bbb49f
 | GLM weights and scores with the same random seed | 133 | 133 |
 | GLM weights and scores after loading the same checkpoints | 133 | 133 |
 
-All 197 selected model library tests reported the same outcomes on both revisions. Each run passed 192 tests, skipped two and failed three. Two D1 Omni tests compared scores with and without a shared prompt prefix. One LFM3 test required an exact match between the saved state and a separate calculation. With a fixed order for generating test weights, both revisions reported identical values for all 20 failed comparisons.
+All 197 selected model library tests reported the same outcomes at `bbb49fb9` and `98f92a7d`. Each run passed 192 tests, skipped two and failed three. Two D1 Omni tests compared scores with and without a shared prompt prefix. One LFM3 test required an exact match between the saved state and a separate calculation. With a fixed order for generating test weights, both revisions reported identical values for all 20 failed comparisons.
 
 In a separate GPU check, full 32-bit precision resolved both D1 Omni failures. The largest LFM3 difference fell from 0.00091 to 0.00000018. LMD still uses the default precision.
 

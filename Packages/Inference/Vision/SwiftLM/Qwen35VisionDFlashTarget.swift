@@ -102,3 +102,74 @@ final class Qwen35VisionDFlashTarget: Module, DFlashPreparedTarget {
     Dictionary(uniqueKeysWithValues: features.map { ($0.key + 1, $0.value) })
   }
 }
+
+// MARK: - VisionLayerCapture
+
+private final class VisionLayerCapture: Qwen35LayerCapture {
+  let layers: Set<Int>
+  private var rows = [Int: [MLXArray]]()
+
+  init(_ layers: Set<Int>) { self.layers = layers }
+
+  func append(_ hidden: MLXArray, after index: Int) {
+    if layers.contains(index) { rows[index, default: []].append(hidden) }
+  }
+
+  var features: [Int: MLXArray] {
+    rows.mapValues { $0.count == 1 ? $0[0] : concatenated($0, axis: 1) }
+  }
+}
+
+// MARK: - Qwen35
+
+extension MLXVLM.Qwen35 {
+  /// Capture zero-based decoder outputs during normal image preparation.
+  func prepareCapturing(
+    _ input: LMInput, cache: [KVCache], layers: Set<Int>, prefill: PrefillParameters
+  ) throws -> (LMOutput, [Int: MLXArray]) {
+    let maximumRank = 2
+    guard !layers.isEmpty, layers.allSatisfy(loraLayers.indices.contains),
+      cache.count == loraLayers.count,
+      anchorCacheOffset(cache) == 0, input.text.tokens.size > 0,
+      (1...maximumRank).contains(input.text.tokens.ndim),
+      input.text.tokens.size == input.text.tokens.dim(-1)
+    else {
+      throw ModelFactoryError.invalidConfiguration(
+        "Select valid Qwen35 decoder layers and a single cold prompt.")
+    }
+    let capture = VisionLayerCapture(layers)
+    var request = LMOutput.State()
+    request[Self.layerCaptureKey] = capture
+    var options = prefill
+    options.promptTailOnly = true
+    guard
+      case .logits(let output) = try prepare(
+        input, cache: cache, state: request, prefill: options),
+      var state = output.state
+    else {
+      throw ModelFactoryError.invalidConfiguration("Missing Qwen35 image position state.")
+    }
+    try finishVisionCapture(&state)
+    return (LMOutput(logits: output.logits, state: state), capture.features)
+  }
+
+  /// Use the ordinary one-token decode shape for every proposal and every replayed token.
+  func decodeCapturing(
+    _ tokens: MLXArray, cache: [KVCache], state: LMOutput.State, layers: Set<Int>
+  ) -> (MLXArray, [Int: MLXArray]) {
+    let capture = VisionLayerCapture(layers)
+    var request = state
+    request[Self.layerCaptureKey] = capture
+    var logits = [MLXArray]()
+    for index in 0..<tokens.dim(1) {
+      let row = tokens[0..., index..<(index + 1)]
+      let output = self(LMInput.Text(tokens: row), cache: cache, state: request)
+      if usesGGUFWeights, index + 1 < tokens.dim(1) {
+        // Finish each row before the next GGUF projection allocates its weights.
+        eval(output.logits, cache)
+      }
+      logits.append(output.logits)
+    }
+    return (logits.count == 1 ? logits[0] : concatenated(logits, axis: 1), capture.features)
+  }
+}

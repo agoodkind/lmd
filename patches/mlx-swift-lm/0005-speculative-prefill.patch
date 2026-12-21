@@ -57,7 +57,7 @@ index 0000000000000000000000000000000000000000..141c6475f60df4c6e6df2a38fb6f398c
 +    }
 +}
 diff --git a/Libraries/MLXLMCommon/PrefillParameters.swift b/Libraries/MLXLMCommon/PrefillParameters.swift
-index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..0b3d694873910c3b554335237d81e5c0da4433f5 100644
+index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..fab961ad384269fcd460941b9553335ce749c2ca 100644
 --- a/Libraries/MLXLMCommon/PrefillParameters.swift
 +++ b/Libraries/MLXLMCommon/PrefillParameters.swift
 @@ -2,6 +2,7 @@
@@ -76,10 +76,10 @@ index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..0b3d694873910c3b554335237d81e5c0
 +    public var checksCancellation = true
 +
 +    // TokenIterator samples just the final prompt row. Direct callers can need every row.
-+    package var promptTailOnly = false
++    public var promptTailOnly = false
 +
 +    // Only the default text path supplies a schedule. Custom models finish their own preparation.
-+    package var deferredTextChunks: OSAllocatedUnfairLock<Chunks?>?
++    public var deferredTextChunks: OSAllocatedUnfairLock<Chunks?>?
 
      /// Strategy dividing the prompt into prefill forwards.
      public enum Chunking: Sendable {
@@ -103,13 +103,13 @@ index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..0b3d694873910c3b554335237d81e5c0
 +        return chunks.processed
 +    }
 +
-+    package struct Chunks: Sendable {
++    public struct Chunks: Sendable {
 +        private let total: Int
 +        private let reserving: Int
 +        private let chunkLength: Int?
 +        private let checksCancellation: Bool
 +        private let progress: (@Sendable (Int, Int) -> Void)?
-+        package private(set) var processed = 0
++        public private(set) var processed = 0
 +
 +        package init(
 +            _ parameters: PrefillParameters, total: Int, reserving: Int,
@@ -127,7 +127,7 @@ index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..0b3d694873910c3b554335237d81e5c0
 -        var processed = 0
 -        while total - processed > reserving {
 +
-+        package var hasNext: Bool { chunkLength != nil && total - processed > reserving }
++        public var hasNext: Bool { chunkLength != nil && total - processed > reserving }
 +
 +        package mutating func advance(_ body: (Range<Int>) throws -> Void) throws {
 +            guard hasNext, let chunkLength else { return }

@@ -167,3 +167,57 @@ struct DecisionImages {
     return expanded
   }
 }
+
+// MARK: - Qwen3VLProcessor
+
+extension Qwen3VLProcessor {
+  /// Count the tokens before rendering the image or video frames.
+  struct DecisionMediaPlan {
+    let processor: Qwen3VLProcessor
+    let images: [CIImage]
+    let size: CGSize
+    let tokenCount: Int
+
+    func materialize() throws -> (MLXArray, THW) {
+      try processor.imagePatches(images, targetSize: size)
+    }
+  }
+
+  func decisionMediaPlan(
+    images: [CIImage], processing: UserInput.Processing?
+  ) throws -> DecisionMediaPlan {
+    let channels = 3
+    let (factor, overflow) = config.patchSize.multipliedReportingOverflow(by: config.mergeSize)
+    guard !overflow, config.patchSize > 0, config.mergeSize > 0,
+      !images.isEmpty, images.count <= config.temporalPatchSize,
+      config.imageMean.count == channels, config.imageStd.count == channels,
+      let first = images.first,
+      let height = Int(exactly: first.extent.height),
+      let width = Int(exactly: first.extent.width),
+      height > 0, width > 0, height <= Int(Int32.max), width <= Int(Int32.max)
+    else {
+      throw VLMError.imageProcessingFailure("Check the decision image and patch dimensions.")
+    }
+    let frames: [CIImage]
+    let target: CGSize
+    if images.count == 1, let minimum = processing?.minPixels, let maximum = processing?.maxPixels {
+      guard minimum > 0, maximum >= minimum, factor <= maximum / factor else {
+        throw VLMError.imageProcessingFailure("Check the decision image pixel limits.")
+      }
+      let (targetHeight, targetWidth) = try QwenVL.roundedTargetSize(
+        height: height, width: width, factor: factor, minPixels: minimum, maxPixels: maximum)
+      frames = images
+      target = CGSize(width: targetWidth, height: targetHeight)
+    } else {
+      frames = images.map { MediaProcessing.apply($0, processing: processing) }
+      target = try imageTargetSize(frames, processing: processing)
+    }
+    let rows = Int(target.height) / factor
+    let columns = Int(target.width) / factor
+    let (count, tooLarge) = rows.multipliedReportingOverflow(by: columns)
+    guard !tooLarge, count > 0 else {
+      throw VLMError.imageProcessingFailure("Check the decision image grid.")
+    }
+    return DecisionMediaPlan(processor: self, images: frames, size: target, tokenCount: count)
+  }
+}

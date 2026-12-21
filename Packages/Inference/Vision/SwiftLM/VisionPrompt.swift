@@ -176,3 +176,42 @@ struct VisionPrompt {
     }
   }
 }
+
+// MARK: - BatchedVisionDecoder
+
+/// Each prompt keeps its own position adjustment while the cache advances.
+protocol BatchedVisionDecoder: VLMModel {
+  /// Each token in this set consumes a visual feature during prefill.
+  var visionTokenIDs: Set<Int> { get }
+  /// Text continuations reuse the rotary delta from the preceding visual prompt.
+  var visionDeltaKey: LMOutput.Key<MLXArray> { get }
+
+  /// Decode one token per row after independently preparing each multimodal prompt.
+  func decodeBatch(
+    _ tokens: MLXArray, cache: [KVCache], positions: MLXArray
+  ) -> MLXArray
+}
+
+// MARK: - BatchedVisionDecoder
+
+extension BatchedVisionDecoder {
+  func decodeBatch(_ tokens: MLXArray, cache: [KVCache], offsets: [Int], states: [LMOutput.State?])
+    -> MLXArray
+  {
+    let axes = 3
+    let deltas = states.map { state in
+      (state?[visionDeltaKey] ?? MLXArray(0)).asType(.int32).reshaped(1)
+    }
+    let positions = MLXArray(offsets.map(Int32.init)) + concatenated(deltas)
+    let indices = broadcast(positions.reshaped(1, offsets.count, 1), to: [axes, offsets.count, 1])
+    return decodeBatch(tokens, cache: cache, positions: indices)
+  }
+}
+
+// MARK: - Qwen25VL
+
+extension Qwen25VL: BatchedVisionDecoder {}
+
+// MARK: - Qwen3VL
+
+extension Qwen3VL: BatchedVisionDecoder {}

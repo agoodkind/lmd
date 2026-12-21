@@ -4,7 +4,7 @@
 # [streaming JSON reply](https://github.com/SharpAI/SwiftLM/issues/233) when decoding stops.
 
 diff --git a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
-index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd610222c6eb4fb 100644
+index 98485afe3761c1ec6ec65c78f3528729f9d904a2..2f271024388b4796942b95924b4d5d5ab5ecc82e 100644
 --- a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
 +++ b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
 @@ -55,6 +55,8 @@ public enum GuidedGenerationLoop {
@@ -33,7 +33,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
          kvBits: Int? = nil,
          kvGroupSize: Int = 64,
          quantizedKVStart: Int = 0,
-@@ -110,15 +115,135 @@ public enum GuidedGenerationLoop {
+@@ -110,15 +115,68 @@ public enum GuidedGenerationLoop {
          logitProcessor: (any LogitProcessor)? = nil,
          logitSampler: (any LogitSampler)? = nil,
          prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
@@ -56,84 +56,17 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
 +        return try session.finish(emit)
 +    }
 +
-+    /// Release exclusive model access between grammar decisions. Each decision
-+    /// includes the sampled token and any tokens that the grammar forces.
-+    @discardableResult
-+    public static func run(
-+        input: LMInput,
-+        container: ModelContainer,
-+        constraint: GrammarConstraint,
-+        maxTokens: Int,
-+        vocabSize: Int,
-+        kvCache: KVCacheConfiguration? = nil,
-+        recurrentState: RecurrentStatePrecision = .fp32,
-+        attentionFormat: AttentionCacheFormat? = nil,
-+        kvBits: Int? = nil,
-+        kvGroupSize: Int = 64,
-+        quantizedKVStart: Int = 0,
-+        completionReserve: Int = 64,
-+        hardReserve: Int = 0,
-+        closingBias: MLXArray? = nil,
-+        whitespaceBias: MLXArray? = nil,
-+        whitespaceTokenIDs: Set<Int> = [],
-+        diagnosticLog: Bool = false,
-+        logitProcessor: (any LogitProcessor)? = nil,
-+        logitSampler: (any LogitSampler)? = nil,
-+        prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
-+        firstEmission: (@Sendable (Int) -> Void)? = nil,
-+        beforeNextToken: @escaping @Sendable () async -> Void,
-+        emit: (String) -> Bool
-+    ) async throws -> Int {
-+        let inputs = (input, closingBias, whitespaceBias, logitProcessor, logitSampler)
-+        let (prepared, modelID) = try await container.perform(nonSendable: inputs) { context, values in
-+            try Task.checkCancellation()
-+            let (input, closingBias, whitespaceBias, logitProcessor, logitSampler) = values
-+            let session = try prepare(
-+                input: input, context: context, constraint: constraint, maxTokens: maxTokens,
-+                vocabSize: vocabSize, kvCache: kvCache, recurrentState: recurrentState,
-+                attentionFormat: attentionFormat, kvBits: kvBits, kvGroupSize: kvGroupSize,
-+                quantizedKVStart: quantizedKVStart, completionReserve: completionReserve,
-+                hardReserve: hardReserve, closingBias: closingBias, whitespaceBias: whitespaceBias,
-+                whitespaceTokenIDs: whitespaceTokenIDs, diagnosticLog: diagnosticLog,
-+                logitProcessor: logitProcessor, logitSampler: logitSampler, prefill: prefill,
-+                firstEmission: firstEmission, settleCache: true)
-+            return (SendableBox(session), ObjectIdentifier(context.model))
-+        }
-+        let checkModel: @Sendable (ModelContext) throws -> Void = { context in
-+            guard ObjectIdentifier(context.model) == modelID else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "The model changed during guided generation. Restart the request.")
-+            }
-+        }
-+        let session = prepared.consume()
-+        defer { session.finalize() }
-+        while try session.canAdvance() {
-+            await beforeNextToken()
-+            try Task.checkCancellation()
-+            try await container.perform { try checkModel($0) }
-+            try Task.checkCancellation()
-+            guard let tokens = try session.sample(emit) else { break }
-+            try await container.perform(nonSendable: session.forward) { context, forward in
-+                try Task.checkCancellation()
-+                // Another caller can replace the model during sampling or emission.
-+                try checkModel(context)
-+                try forward(context.model, tokens)
-+            }
-+        }
-+        return try session.finish(emit)
-+    }
-+
 +    // These closures share one request's mutable state. The caller supplies
 +    // the model only during a forward pass and never stores it in the session.
-+    private struct Session {
-+        let canAdvance: () throws -> Bool
-+        let sample: ((String) -> Bool) throws -> [Int32]?
-+        let forward: (any LanguageModel, [Int32]) throws -> Void
-+        let finish: ((String) -> Bool) throws -> Int
-+        let finalize: () -> Void
++    public struct Session {
++        public let canAdvance: () throws -> Bool
++        public let sample: ((String) -> Bool) throws -> [Int32]?
++        public let forward: (any LanguageModel, [Int32]) throws -> Void
++        public let finish: ((String) -> Bool) throws -> Int
++        public let finalize: () -> Void
 +    }
 +
-+    private static func prepare(
++    public static func prepare(
 +        input: LMInput,
 +        context: ModelContext,
 +        constraint: GrammarConstraint,
@@ -142,16 +75,16 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
 +        kvCache: KVCacheConfiguration?,
 +        recurrentState: RecurrentStatePrecision,
 +        attentionFormat: AttentionCacheFormat?,
-+        kvBits: Int?,
-+        kvGroupSize: Int,
-+        quantizedKVStart: Int,
-+        completionReserve: Int,
-+        hardReserve: Int,
-+        closingBias: MLXArray?,
++        kvBits: Int? = nil,
++        kvGroupSize: Int = 64,
++        quantizedKVStart: Int = 0,
++        completionReserve: Int = 64,
++        hardReserve: Int = 0,
++        closingBias: MLXArray? = nil,
 +        whitespaceBias: MLXArray?,
 +        whitespaceTokenIDs: Set<Int>,
-+        diagnosticLog: Bool,
-+        logitProcessor: (any LogitProcessor)?,
++        diagnosticLog: Bool = false,
++        logitProcessor: (any LogitProcessor)? = nil,
 +        logitSampler: (any LogitSampler)?,
 +        prefill: PrefillParameters,
 +        firstEmission: (@Sendable (Int) -> Void)?,
@@ -170,7 +103,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
          let kvCachePlan = try generationParameters.kvCachePlan()
          let cacheStorage = try kvCachePlan.validated(
              KVCacheStorage(
-@@ -126,7 +251,10 @@ public enum GuidedGenerationLoop {
+@@ -126,7 +184,10 @@ public enum GuidedGenerationLoop {
          var modelState: LMOutput.State?
          var processor = logitProcessor
          processor?.prompt(input.text.tokens)
@@ -182,7 +115,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
 
          // Build EOS token set
          let stopTokenIDs = Self.buildStopTokenIDs(
-@@ -134,6 +262,13 @@ public enum GuidedGenerationLoop {
+@@ -134,6 +195,13 @@ public enum GuidedGenerationLoop {
              configuration: context.configuration
          )
 
@@ -196,7 +129,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
          // Prefill prompt and get first set of logits
          var logits: MLXArray
          let inputLength = input.text.cacheSequenceLength
-@@ -150,12 +285,12 @@ public enum GuidedGenerationLoop {
+@@ -150,12 +218,12 @@ public enum GuidedGenerationLoop {
                  tokens[text: .newAxis], cache: cacheStorage.cache, state: nil)
              cacheStorage.commitProcessedTokens(remainingLength)
              modelState = result.state
@@ -211,7 +144,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
          }
 
          try kvCachePlan.applyAndValidate(to: cacheStorage)
-@@ -195,6 +330,12 @@ public enum GuidedGenerationLoop {
+@@ -195,6 +263,12 @@ public enum GuidedGenerationLoop {
          let startInstant = clock.now
          var accumulatedText = ""
 
@@ -224,7 +157,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
          // Logit dimension is constant across the generation; capture once so the
          // grammar-mask array can be built outside applyMaskAndSample.
          let logitDim = logits.shape[logits.ndim - 1]
-@@ -204,9 +345,8 @@ public enum GuidedGenerationLoop {
+@@ -204,9 +278,8 @@ public enum GuidedGenerationLoop {
          var mask = try constraint.computeMask()
          var maskArray = buildMaskArray(for: mask, vocabSize: vocabSize, logitDim: logitDim)
 
@@ -236,7 +169,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
              try Task.checkCancellation()
 
              // Diagnostic: capture mask state before sampling
-@@ -234,9 +374,13 @@ public enum GuidedGenerationLoop {
+@@ -234,9 +307,13 @@ public enum GuidedGenerationLoop {
                          "[GuidedGen] Stop reason: mask.isTerminated at token \(tokenCount)")
                  }
                  grammarStopped = true
@@ -251,7 +184,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
              // Zone policy for budget management:
              //
              //   Normal zone (tokenCount < maxTokens - completionReserve):
-@@ -323,14 +467,14 @@ public enum GuidedGenerationLoop {
+@@ -323,14 +400,14 @@ public enum GuidedGenerationLoop {
              // `applyMaskAndSample` set it to -inf, so the sampler could not
              // have selected it.
              if mask.needsApply {
@@ -268,7 +201,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
                  }
              }
 
-@@ -341,12 +485,9 @@ public enum GuidedGenerationLoop {
+@@ -341,12 +418,9 @@ public enum GuidedGenerationLoop {
              // Yield the sampled token
              detokenizer.append(token: tokenId)
              processor?.didEmit(token: tokenId)
@@ -284,7 +217,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
              }
              tokenCount += 1
 
-@@ -369,7 +510,7 @@ public enum GuidedGenerationLoop {
+@@ -369,7 +443,7 @@ public enum GuidedGenerationLoop {
                      )
                  }
                  grammarStopped = true
@@ -293,7 +226,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
              }
 
              // Handle fast-forward tokens. CommitResult.tokens carries
-@@ -377,39 +518,23 @@ public enum GuidedGenerationLoop {
+@@ -377,39 +451,23 @@ public enum GuidedGenerationLoop {
              // back by xgrammar), so use the array directly.
              let ffTokens: [Int32] = commitResult.tokens
 
@@ -348,7 +281,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
                  // Feed the sampled token before its FF tokens, so later logits
                  // condition on the same tokens as the output.
                  // Batching (T_q > 1 with populated cache) triggers an MLX
-@@ -418,7 +543,6 @@ public enum GuidedGenerationLoop {
+@@ -418,7 +476,6 @@ public enum GuidedGenerationLoop {
                  // a broadcast failure on models with global attention layers
                  // (e.g., Gemma 3). Single-token passes (T_q=1) use the
                  // optimized Metal kernel and skip the mask entirely.
@@ -356,7 +289,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
                  for (i, fedToken) in fedTokens.enumerated() {
                      let tokenInput = LMInput.Text(tokens: MLXArray([fedToken]))
                      let result = model(
-@@ -430,7 +554,7 @@ public enum GuidedGenerationLoop {
+@@ -430,7 +487,7 @@ public enum GuidedGenerationLoop {
                      modelState = result.state
                      // Only need logits from the last FF token
                      if i == fedTokens.count - 1 {
@@ -365,7 +298,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
                      }
                  }
 
-@@ -450,7 +574,7 @@ public enum GuidedGenerationLoop {
+@@ -450,7 +507,7 @@ public enum GuidedGenerationLoop {
                  eval(logits)
              } else {
                  // Normal single-token forward pass (lazy)
@@ -374,7 +307,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
                  let result = model(
                      nextInput[text: .newAxis],
                      cache: cacheStorage.cache.isEmpty ? nil : cacheStorage.cache,
-@@ -458,7 +582,7 @@ public enum GuidedGenerationLoop {
+@@ -458,7 +515,7 @@ public enum GuidedGenerationLoop {
                  )
                  cacheStorage.commitProcessedTokens(nextInput.cacheSequenceLength)
                  modelState = result.state
@@ -383,7 +316,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
 
                  // Quantize the KV cache after the forward pass, matching the
                  // unconstrained TokenIterator. No-op unless `kvBits` is set.
-@@ -475,36 +599,44 @@ public enum GuidedGenerationLoop {
+@@ -475,36 +532,44 @@ public enum GuidedGenerationLoop {
                  // Wait for GPU to finish (may already be done)
                  eval(logits)
              }
@@ -454,7 +387,7 @@ index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd61022
      }
 
      // MARK: - Internal (visible for testing)
-@@ -542,7 +674,7 @@ public enum GuidedGenerationLoop {
+@@ -542,7 +607,7 @@ public enum GuidedGenerationLoop {
          return stopTokenIDs
      }
 

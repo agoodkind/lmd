@@ -201,14 +201,16 @@ extension MLXServer {
     -> Qwen4ExpertStreaming?
   {
     guard streamExperts else { return nil }
-    guard await container.setStreamExperts(true),
-      let storage = await container.perform({ context in
-        (context.model as? Qwen4MoEModel)?.expertStreaming
-          ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
-          ?? (context.model as? MLXLLM.MiMoV2FlashModel)?.expertStreaming
-          ?? (context.model as? DeepseekV4Model)?.expertStreaming
-      })
-    else { throw ValidationError("The selected model did not activate expert streaming.") }
+    let active = await container.perform { context -> Qwen4ExpertStreaming? in
+      guard (context.model as? any CheckedExpertModel)?.streamsExperts == true else { return nil }
+      return (context.model as? Qwen4MoEModel)?.expertStreaming
+        ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
+        ?? (context.model as? MLXLLM.MiMoV2FlashModel)?.expertStreaming
+        ?? (context.model as? DeepseekV4Model)?.expertStreaming
+    }
+    guard let storage = active else {
+      throw ValidationError("The selected model did not activate expert streaming.")
+    }
     if let gguf, gguf.expertStreaming != storage.reservation {
       throw ValidationError(
         "The GGUF expert memory requirements changed during loading. Reload the model.")

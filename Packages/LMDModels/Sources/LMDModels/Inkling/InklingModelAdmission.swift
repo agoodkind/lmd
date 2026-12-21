@@ -289,8 +289,11 @@ public enum InklingModelAdmission {
     let loaders = VLMProcessorLoadingRegistry.shared
     let processors = VLMProcessorTypeRegistry.shared
     for name in modelTypes {
-      loaders.registerModelConfiguration(name) { data, model, tokenizer in
-        try InklingCheckpointConfiguration.resolved(data, in: model, tokenizerDirectory: tokenizer)
+      loaders.registerModelConfiguration(name) { data, config in
+        try InklingCheckpointConfiguration.resolved(
+          data,
+          in: config.modelDirectory,
+          tokenizerDirectory: config.tokenizerDirectory)
       }
       await VLMTypeRegistry.shared.registerModelType(
         name,
@@ -394,19 +397,6 @@ public enum InklingModelAdmission {
   }
 }
 
-// MARK: - InklingReviewMessages
-
-private struct InklingReviewMessages: MessageGenerator {
-  func generate(message: Chat.Message) -> Message {
-    var output = Qwen2VLMessageGenerator().generate(message: message)
-    let clips = message.audios.map { _ in ["type": "audio"] }
-    if let content = output["content"] as? [[String: String]] {
-      output["content"] = clips + content
-    }
-    return output
-  }
-}
-
 // MARK: - InklingReviewProcessor
 
 struct InklingReviewProcessor: UserInputProcessor {
@@ -462,7 +452,7 @@ struct InklingReviewProcessor: UserInputProcessor {
         messages: messages, tools: input.tools, additionalContext: input.additionalContext)
     case .chat:
       tokens = try tokenizer.applyChatTemplate(
-        messages: InklingReviewMessages().generate(from: input),
+        messages: QwenAudioMessages().generate(from: input),
         tools: input.tools,
         additionalContext: input.additionalContext)
     }

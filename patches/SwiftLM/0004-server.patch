@@ -5500,14 +5500,15 @@ index 0000000000000000000000000000000000000000..817049ac6477fde83a1ea9ede03f4de9
 +}
 diff --git a/tests/SwiftLMTests/OwnFeatureHTTPTests.swift b/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..9833c21ff32fbb599ae86175d421f28eb1de8763
+index 0000000000000000000000000000000000000000..bec087d15e2c4dc314a3071150394f8ff50293b9
 --- /dev/null
 +++ b/tests/SwiftLMTests/OwnFeatureHTTPTests.swift
-@@ -0,0 +1,1465 @@
+@@ -0,0 +1,1466 @@
 +import Darwin
 +import Foundation
 +import LMDServing
 +import MLX
++import MLXInferenceCore
 +import MLXLLM
 +import MLXLMCommon
 +import Tokenizers

@@ -230,7 +230,6 @@ public final class SpecPrefillCache: BaseKVCache, SparsePromptCache {
         let range = (begin + chunk.lowerBound)..<(begin + chunk.upperBound)
         _ = model(text[.newAxis, range], cache: cache, state: nil)
         eval(cache)
-        activePrefillProgressHook?(range.upperBound, total)
       }
     }
   }
