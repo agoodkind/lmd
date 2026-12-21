@@ -1,12 +1,13 @@
 diff --git a/Package.swift b/Package.swift
-index 5c8612fd14b208093d6c9daa2b4710a870e5705f..3494c3f62185df136d62f1c611c642dc6a4764fa 100644
+index 5c8612fd14b208093d6c9daa2b4710a870e5705f..a5dd3b1da60cd9d10b5a4306cf940477bcf116a5 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -71,19 +71,35 @@ let package = Package(
+@@ -71,19 +71,37 @@ let package = Package(
          .default(enabledTraits: ["FoundationModelsIntegration"]),
      ],
      dependencies: [
 +        .package(path: "../../../../Packages/LMDGGUF"),
++        .package(path: "../../../../Packages/LMDWeights"),
 +        // ── Dependency Update Flow ────────────────────────────────────────────────
 +        // ml-explore/mlx-swift archive  →  patches/mlx-swift/*  →  ../mlx-swift
 +        //
@@ -36,10 +37,11 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..3494c3f62185df136d62f1c611c642dc
              name: "MLXLLM",
              dependencies: [
 +                .product(name: "LMDGGUF", package: "LMDGGUF"),
++                .product(name: "LMDWeights", package: "LMDWeights"),
                  "MLXLMCommon",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
-@@ -97,6 +113,7 @@ let package = Package(
+@@ -97,6 +115,7 @@ let package = Package(
          .target(
              name: "MLXVLM",
              dependencies: [
@@ -47,7 +49,7 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..3494c3f62185df136d62f1c611c642dc
                  "MLXLMCommon",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
-@@ -191,6 +208,8 @@ let package = Package(
+@@ -191,6 +210,8 @@ let package = Package(
          .testTarget(
              name: "MLXLMTests",
              dependencies: [

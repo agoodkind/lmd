@@ -23,8 +23,8 @@ final class BuildStampsTests: XCTestCase {
     let tool = try DevTool()
     let root = try workspace(tool)
     let directories = [
-      "Packages/LMDModels/Sources", "Packages/LMDGGUF/Sources", "Packages/Inference",
-      "Sources/AppLogger",
+      "Packages/LMDModels/Sources", "Packages/LMDGGUF/Sources", "Packages/LMDWeights/Sources",
+      "Packages/Inference", "Sources/AppLogger",
     ]
     var files = try directories.map { path in
       let directory = root.appendingPathComponent(path)
@@ -33,7 +33,7 @@ final class BuildStampsTests: XCTestCase {
       try Data([1]).write(to: file)
       return file
     }
-    for name in ["LMDModels", "LMDGGUF"] {
+    for name in ["LMDModels", "LMDGGUF", "LMDWeights"] {
       let manifest = root.appendingPathComponent("Packages/\(name)/Package.swift")
       try Data([1]).write(to: manifest)
       files.append(manifest)

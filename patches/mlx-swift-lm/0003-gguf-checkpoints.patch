@@ -37,106 +37,6 @@ index 0000000000000000000000000000000000000000..0a645264cb9ed0138f1e56e7589fc48f
 +typealias GGUFError = LMDGGUF.GGUFError
 +typealias GGUFArchive = LMDGGUF.GGUFArchive
 +typealias GGUFHadamard = LMDGGUF.GGUFHadamard
-diff --git a/Libraries/MLXLLM/GGUFExpertLayout.swift b/Libraries/MLXLLM/GGUFExpertLayout.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..18c08968f2566d1464a24437964c2bb3580646c1
---- /dev/null
-+++ b/Libraries/MLXLLM/GGUFExpertLayout.swift
-@@ -0,0 +1,94 @@
-+//
-+//  GGUFExpertLayout.swift
-+//  MLXLLM
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
-+//
-+
-+import Darwin
-+import Foundation
-+import LMDGGUF
-+
-+typealias GGUFExpertProjection = LMDGGUF.GGUFExpertProjection
-+typealias GGUFExpertLayer = LMDGGUF.GGUFExpertLayer
-+
-+extension GGUFExpertProjection {
-+    func costs(page: Int) throws -> (resident: Int, staging: Int, casts: Int) {
-+        let matrix = GGUFArchive.Tensor(shape: shape, storage: storage, data: Data())
-+        let measured = try GGUFModelInfo.measure([matrix])
-+        let resident = try measured.buffers.reduce(0) { total, size in
-+            try ExpertLayout.add(total, ExpertLayout.residentBufferBytes(Int(size), page: page))
-+        }
-+        let elements = try ExpertLayout.multiply(shape[0], shape[1])
-+        let casts: Int
-+        let decoder: Int
-+        if storage.affineBits != nil {
-+            // Repacking stages a group of 32 codes, two half scales and a second copy of the words.
-+            let words = Int(measured.bytes) - elements / 8
-+            decoder = try ExpertLayout.add(Int(measured.bytes), words)
-+            let scales = try ExpertLayout.allocationBytes(elements / 32 * 4, page: page)
-+            casts = try ExpertLayout.multiply(scales, 2)
-+        } else {
-+            decoder = [.f32, .f16, .bf16].contains(storage) ? 0 : Int(measured.bytes)
-+            casts = try Int(measured.bytes) / elements == 4
-+                ? 0 : ExpertLayout.allocationBytes(ExpertLayout.multiply(elements, 4), page: page)
-+        }
-+        var temporary = decoder
-+        if [.q4K, .q5K, .q6K].contains(storage) {
-+            // GGUFMetal processes up to 16,384 blocks at once. Reserve its input and
-+            // unpacking scratch for low/high codes, shifts, scales and intermediate halves.
-+            let blocks = min(bytes / storage.block.bytes, 16_384)
-+            let input = try ExpertLayout.allocationBytes(blocks * storage.block.bytes, page: page)
-+            let bytePlanes = 6
-+            let halfPlanes = 3
-+            let planes = (bytePlanes + halfPlanes * MemoryLayout<Float16>.size) * storage.block.elements
-+            let scratch = try ExpertLayout.allocationBytes(blocks * planes, page: page)
-+            temporary = max(temporary, try ExpertLayout.add(input, scratch))
-+        }
-+        return (resident, try ExpertLayout.add(bytes, temporary), casts)
-+    }
-+}
-+
-+struct GGUFExpertLayout: Sendable {
-+    let layers: [GGUFExpertLayer]
-+    let hidden: Int
-+    let experts: Int
-+    let topK: Int
-+    let reservation: Qwen4ExpertReservation
-+
-+    init(layers: [GGUFExpertLayer], info: GGUFModelInfo) throws {
-+        guard let count = info.expertCount, let active = info.activeExpertCount,
-+            active > 0, active <= count, layers.count == info.layers, !layers.isEmpty
-+        else { throw GGUFError("Expected a routed expert stack for every decoder layer.") }
-+        let page = Int(getpagesize())
-+        var streamed = 0
-+        var limit = 0
-+        var peak = 0
-+        for layer in layers {
-+            var entry = 0
-+            var staging = 0
-+            var casts = 0
-+            for projection in [layer.gate, layer.up, layer.down] {
-+                guard projection.experts == count else { throw GGUFError("Inconsistent expert counts.") }
-+                let sizes = try projection.costs(page: page)
-+                entry = try ExpertLayout.add(entry, sizes.resident)
-+                streamed = try ExpertLayout.add(streamed, ExpertLayout.multiply(projection.bytes, count))
-+                staging = max(staging, sizes.staging)
-+                if sizes.casts > 0 { casts = try ExpertLayout.add(casts, sizes.casts) }
-+            }
-+            limit = try ExpertLayout.add(limit, ExpertLayout.multiply(entry, active))
-+            peak = max(peak, staging, casts)
-+        }
-+        let routes = try ExpertLayout.multiply(ExpertLayout.chunkTokens, active)
-+        let width = try ExpertLayout.add(info.hiddenSize, info.intermediateSize)
-+        let activation = try ExpertLayout.multiply(
-+            ExpertLayout.multiply(routes, width), 3 * MemoryLayout<Float>.size)
-+        self.layers = layers
-+        self.hidden = info.hiddenSize
-+        self.experts = count
-+        self.topK = active
-+        self.reservation = Qwen4ExpertReservation(
-+            streamedBytes: Int64(streamed), cacheLimitBytes: Int64(limit),
-+            workspaceBytes: Int64(try ExpertLayout.add(peak, activation)))
-+    }
-+}
 diff --git a/Libraries/MLXLLM/GGUFHadamard.swift b/Libraries/MLXLLM/GGUFHadamard.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..1a22a96f885884ac1b433c7aba97f10274520ea5
@@ -174,207 +74,22 @@ index 0000000000000000000000000000000000000000..1a22a96f885884ac1b433c7aba97f102
 +        }
 +    }
 +}
-diff --git a/Libraries/MLXLLM/GGUFMetal.swift b/Libraries/MLXLLM/GGUFMetal.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..c98d909763973e1e27733df119ea6a6b06ad3571
---- /dev/null
-+++ b/Libraries/MLXLLM/GGUFMetal.swift
-@@ -0,0 +1,153 @@
-+//
-+//  GGUFMetal.swift
-+//  MLXLLM
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
-+//  Copyright © 2026, all rights reserved.
-+//
-+
-+import Foundation
-+import MLX
-+
-+extension GGUFArchive.Tensor {
-+    // A batch of 16,384 blocks produces at most 8 MiB of decoded weights.
-+    func materializeKBlocks(
-+        path: String, into weights: inout [String: MLXArray], batchSize: Int = 16_384
-+    ) throws -> Int? {
-+        guard batchSize > 0, try storage.byteCount(shape) == data.count,
-+            [.q4K, .q5K, .q6K].contains(storage)
-+        else { throw GGUFError("Invalid K block tensor for \(path).") }
-+        let stride = storage.block.bytes
-+        let count = data.count / stride
-+        let bits = storage.affineBits
-+        var output: [MLXArray] = []
-+        var buffers: [BlockBuffer] = []
-+        for first in Swift.stride(from: 0, to: count, by: batchSize) {
-+            try Task.checkCancellation()
-+            let length = min(count - first, batchSize)
-+            let start = data.startIndex + first * stride
-+            let input = MLXArray(
-+                data[start ..< start + length * stride], [length, stride], dtype: .uint8)
-+            let chunk = storage == .q6K ? [Self.sixBit(input)] : affine(input)
-+            eval(chunk)
-+            if length == count {
-+                output = chunk
-+            } else {
-+                if first == 0 {
-+                    buffers = try chunk.map { try BlockBuffer(rows: count, like: $0) }
-+                }
-+                for (buffer, array) in zip(buffers, chunk) {
-+                    try buffer.append(array)
-+                }
-+            }
-+        }
-+        if !buffers.isEmpty { output = try buffers.map { try $0.result() } }
-+
-+        guard let bits else {
-+            weights["\(path).weight"] = output[0].reshaped(shape)
-+            return nil
-+        }
-+        var groups = shape
-+        groups[shape.count - 1] /= 32
-+        var words = groups
-+        words[shape.count - 1] *= bits
-+        weights["\(path).weight"] = output[0].reshaped(words)
-+        weights["\(path).scales"] = output[1].reshaped(groups)
-+        weights["\(path).biases"] = output[2].reshaped(groups)
-+        return bits
-+    }
-+
-+    private final class BlockBuffer {
-+        // Write each decoded batch once. A Metal slice update can copy the entire matrix.
-+        private let pointer: UnsafeMutableRawPointer
-+        private let rows: Int
-+        private let columns: Int
-+        private let alignedRows: Int
-+        private let dtype: DType
-+        private var remaining: UnsafeMutableRawBufferPointer
-+
-+        init(rows: Int, like array: MLXArray) throws {
-+            let rowBytes = array.nbytes / array.dim(0)
-+            let page = Int(getpagesize())
-+            guard rowBytes > 0, page.isMultiple(of: rowBytes) else {
-+                throw GGUFError("A GGUF block must fit evenly into one page.")
-+            }
-+            let rowsPerPage = page / rowBytes
-+            let padded = (rows + rowsPerPage - 1) / rowsPerPage * rowsPerPage
-+            var memory: UnsafeMutableRawPointer?
-+            guard padded <= Int32.max,
-+                posix_memalign(&memory, page, padded * rowBytes) == 0, let memory
-+            else { throw GGUFError("Cannot allocate a page-aligned GGUF weight buffer.") }
-+            self.rows = rows
-+            columns = array.dim(1)
-+            alignedRows = padded
-+            dtype = array.dtype
-+            pointer = memory
-+            remaining = UnsafeMutableRawBufferPointer(start: memory, count: rows * rowBytes)
-+            memory.advanced(by: remaining.count).initializeMemory(
-+                as: UInt8.self, repeating: 0, count: (padded - rows) * rowBytes)
-+        }
-+
-+        deinit { free(pointer) }
-+
-+        func append(_ array: MLXArray) throws {
-+            guard array.nbytes <= remaining.count, array.dtype == dtype, array.dim(1) == columns
-+            else { throw GGUFError("Invalid GGUF output block.") }
-+            let length = withExtendedLifetime(array) {
-+                array.asData(access: .noCopyIfContiguous).data.copyBytes(to: remaining)
-+            }
-+            remaining = UnsafeMutableRawBufferPointer(rebasing: remaining.dropFirst(length))
-+        }
-+
-+        func result() throws -> MLXArray {
-+            guard remaining.isEmpty else { throw GGUFError("Incomplete GGUF output blocks.") }
-+            // MLX retains the allocation until the last view releases its Metal buffer.
-+            let full = MLXArray(rawPointer: pointer, [alignedRows, columns], dtype: dtype) {
-+                [self] in withExtendedLifetime(self) {}
-+            }
-+            return full[0 ..< rows]
-+        }
-+    }
-+
-+    private func affine(_ input: MLXArray) -> [MLXArray] {
-+        let blocks = input.dim(0)
-+        let factors = contiguous(input[0..., 0 ..< 4]).view(dtype: .float16)
-+        let a = input[0..., 4 ..< 8]
-+        let b = input[0..., 8 ..< 12]
-+        let c = input[0..., 12 ..< 16]
-+        let multipliers = concatenated([a & 63, (c & 15) | ((a >> 6) << 4)], axis: 1)
-+        let minima = concatenated([b & 63, (c >> 4) | ((b >> 6) << 4)], axis: 1)
-+        let scales = factors[0..., 0 ..< 1] * multipliers.asType(.float16)
-+        let biases = -factors[0..., 1 ..< 2] * minima.asType(.float16)
-+        let codes: MLXArray
-+        if storage == .q4K {
-+            // Adjacent GGML bytes contain one pair of low and one pair of high nibbles.
-+            let pairs = input[0..., 16...].reshaped(blocks, 4, 16, 2)
-+            let even = pairs[.ellipsis, 0]
-+            let odd = pairs[.ellipsis, 1]
-+            let low = (even & 15) | (odd << 4)
-+            let high = (even >> 4) | (odd & 240)
-+            codes = stacked([low, high], axis: 2).reshaped(blocks, 128)
-+        } else {
-+            let pairs = input[0..., 48...].reshaped(blocks, 4, 32)
-+            let low = stacked([pairs & 15, pairs >> 4], axis: 2).reshaped(blocks, 8, 32)
-+            let shifts = MLXArray((0 ..< 8).map(UInt8.init), [1, 8, 1])
-+            let high = (input[0..., 16 ..< 48].reshaped(blocks, 1, 32) >> shifts) & 1
-+            codes = (low | (high << 4)).reshaped(blocks, 256)
-+        }
-+        return [contiguous(codes).view(dtype: .uint32), scales, biases]
-+    }
-+
-+    private static func sixBit(_ input: MLXArray) -> MLXArray {
-+        let blocks = input.dim(0)
-+        let scale = contiguous(input[0..., 208 ..< 210]).view(dtype: .float16)
-+        let groups = input[0..., 192 ..< 208].view(dtype: .int8).asType(.float16)
-+        let factors = (groups * scale).reshaped(blocks, 16, 1)
-+        let pairs = input[0..., 0 ..< 128].reshaped(blocks, 2, 64)
-+        let low = stacked([pairs & 15, pairs >> 4], axis: 2).reshaped(blocks, 2, 4, 32)
-+        let shifts = MLXArray([UInt8(0), 2, 4, 6], [1, 1, 4, 1])
-+        let high = (input[0..., 128 ..< 192].reshaped(blocks, 2, 1, 32) >> shifts) & 3
-+        let codes = (low | (high << 4)).reshaped(blocks, 16, 16).asType(.float16) - 32
-+        return (codes * factors).reshaped(blocks, 256)
-+    }
-+}
 diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..835d41b27f905555217d11fda1f699f8ab4d6808
+index 0000000000000000000000000000000000000000..cb298628e86d6c7214a0fe976cc49efc30eb0076
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFModelInfo.swift
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,67 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import Foundation
 +import LMDGGUF
-+import MLX
++import LMDWeights
 +import MLXLMCommon
 +
-+/// Inspect the checkpoint layout and rotary frequencies without allocating MLX weights.
-+public struct GGUFModelInfo: Sendable {
-+    public let architecture: String
-+    public internal(set) var weightBytes: Int64
-+    public internal(set) var projectorURL: URL?
-+    public internal(set) var textShardURLs: [URL] = []
-+    public let contextLength: Int
-+    public let hiddenSize: Int
-+    public let layers: Int
-+    public internal(set) var mtpLayers = 0
-+    public let attentionHeads: Int
-+    public let kvHeads: Int
-+    public let headSize: Int
-+    public let intermediateSize: Int
-+    public let vocabularySize: Int
-+    public let bitsPerWeight: Int
-+    public let expertCount: Int?
-+    public let activeExpertCount: Int?
-+    public let configuration: Data
-+    public internal(set) var decodedBufferSizes: [Int64]
-+    public internal(set) var embeddingRows: [GGUFRowWorkspace] = []
-+    public private(set) var visionConfiguration: Data?
-+    public private(set) var processorConfiguration: Data?
-+    public private(set) var float32Vision = false
-+    public private(set) var casts = GGUFCastWorkspace()
++public typealias GGUFModelInfo = LMDWeights.GGUFModelInfo
 +
-+    /// The resident buffer totals exclude routed stacks when the caller streams experts.
-+    public internal(set) var expertStreaming: Qwen4ExpertReservation?
-+
++extension GGUFModelInfo {
 +    public static func inspect(
 +        url: URL, includeVision: Bool = true, streamExperts: Bool = false, includePrediction: Bool = false
 +    ) throws -> Self {
@@ -392,34 +107,21 @@ index 0000000000000000000000000000000000000000..835d41b27f905555217d11fda1f699f8
 +            let plan = try GGUFHybridWeights(
 +                archive: text.archive, config: config, rowBudget: GGUFRowEmbedding.defaultBudget,
 +                includePrediction: true)
-+            let size = try measure(plan.buffers)
-+            info.weightBytes = size.bytes
-+            info.decodedBufferSizes = size.buffers
-+            info.embeddingRows = size.rows
++            try info.includePrediction(plan.buffers)
 +        }
++        let vision: GGUFVisionProjector?
 +        if includeVision,
 +            let projector = try GGUFVisionPair.projectorURL(
 +                for: url, architecture: text.info.architecture)
 +        {
 +            let checkpoint = try GGUFVisionCheckpoint(text: text, projectorURL: projector)
 +            info = checkpoint.info
-+            info.visionConfiguration = checkpoint.projector.configuration
-+            info.processorConfiguration = checkpoint.projector.processorConfiguration
-+            info.float32Vision = checkpoint.projector.float32Vision
++            vision = checkpoint.projector
++        } else {
++            vision = nil
 +        }
-+        info.textShardURLs = text.archive.shardURLs
-+        let tensors = text.archive.tensors
-+        info.casts = try GGUFCastWorkspace(
-+            architecture: info.architecture, layers: info.layers,
-+            float32Embedding: tensors["token_embd.weight"]?.rowDtype == .float32
-+        ) { key in
-+            tensors[key].map { ($0.shape, $0.storage) }
-+        }
++        try info.finishInspection(archive: text.archive, projector: vision)
 +        return info
-+    }
-+
-+    static func measure(_ tensors: some Sequence<GGUFArchive.Tensor>) throws -> GGUFBufferPlan {
-+        try GGUFBufferPlan(tensors)
 +    }
 +}
 +
@@ -447,14 +149,15 @@ index 0000000000000000000000000000000000000000..835d41b27f905555217d11fda1f699f8
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen.swift b/Libraries/MLXLLM/GGUFQwen.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..b947a3ad2892719a7d9bb26ab1005c2ad6296e83
+index 0000000000000000000000000000000000000000..966e7b8bb8a7faf05655a5d7b9b0cdd023012dd3
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen.swift
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,88 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import Foundation
 +import LMDGGUF
++import LMDWeights
 +import MLX
 +import MLXLMCommon
 +import MLXNN
@@ -495,8 +198,7 @@ index 0000000000000000000000000000000000000000..b947a3ad2892719a7d9bb26ab1005c2a
 +            self.archive = file
 +            var info = checkpoint.info
 +            if streamExperts {
-+                let layout = try GGUFExpertLayout(layers: checkpoint.weights.routedLayers, info: info)
-+                info.expertStreaming = layout.reservation
++                let layout = try info.streamingLayout(layers: checkpoint.weights.routedLayers)
 +                expertStreaming = Qwen4ExpertStreaming(gguf: layout)
 +            }
 +            self.info = info
@@ -505,13 +207,7 @@ index 0000000000000000000000000000000000000000..b947a3ad2892719a7d9bb26ab1005c2a
 +            return
 +        }
 +        let layout = try GGUFDenseLayout(file, rowBudget: rowBudget)
-+        let size = try GGUFModelInfo.measure(layout.weights.values)
-+        self.info = GGUFModelInfo(
-+            architecture: layout.architecture, weightBytes: size.bytes, contextLength: layout.context,
-+            hiddenSize: layout.hidden, layers: layout.count, attentionHeads: layout.heads,
-+            kvHeads: layout.kvHeads, headSize: layout.head, intermediateSize: layout.intermediate,
-+            vocabularySize: layout.vocab, bitsPerWeight: size.bits, expertCount: nil, activeExpertCount: nil,
-+            configuration: layout.configuration, decodedBufferSizes: size.buffers, embeddingRows: size.rows)
++        self.info = try GGUFModelInfo(dense: layout)
 +        self.archive = file
 +        self.configuration = layout.configuration
 +        self.tensors = layout.weights
@@ -541,67 +237,16 @@ index 0000000000000000000000000000000000000000..b947a3ad2892719a7d9bb26ab1005c2a
 +    }
 +
 +    func loadDense(into model: Module) throws {
-+        var weights: [String: MLXArray] = [:]
-+        var bits: [String: Int] = [:]
-+        var rows = GGUFEmbeddingLoader()
-+        for (path, tensor) in tensors {
-+            if tensor.rowCapacity > 0 {
-+                rows.add(tensor, path: path, weights: &weights)
-+            } else {
-+                bits[path] = try tensor.materialize(path: path, into: &weights)
-+            }
-+        }
-+        try rows.install(in: model)
-+        quantize(model: model) { path, _ in
-+            guard let width = bits[path] else { return nil }
-+            return (32, width, .affine)
-+        }
-+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
-+    }
-+}
-+
-+extension GGUFArchive.Tensor {
-+    func materialize(
-+        path: String, into weights: inout [String: MLXArray], useMetal: Bool = true,
-+        checkCancellation: () throws -> Void = { try Task.checkCancellation() }
-+    ) throws -> Int? {
-+        try checkCancellation()
-+        if useMetal, Device.defaultDevice().deviceType == .gpu,
-+            [.q4K, .q5K, .q6K].contains(storage)
-+        {
-+            return try materializeKBlocks(path: path, into: &weights)
-+        }
-+        let key = path.hasSuffix(".bias") ? path : "\(path).weight"
-+        switch storage {
-+        case .f32: weights[key] = MLXArray(data, shape, dtype: .float32)
-+        case .f16: weights[key] = MLXArray(data, shape, dtype: .float16)
-+        case .bf16: weights[key] = MLXArray(data, shape, dtype: .bfloat16)
-+        default:
-+            switch try storage.decode(data, checkCancellation: checkCancellation) {
-+            case .float(let values):
-+                weights[key] = MLXArray(values, shape)
-+            case .half(let values):
-+                weights[key] = MLXArray(values, shape)
-+            case .affine(let packed):
-+                var groups = shape
-+                groups[shape.count - 1] /= 32
-+                var packedShape = groups
-+                packedShape[shape.count - 1] *= packed.bits
-+                weights[key] = MLXArray(Data(packed.bytes), packedShape, dtype: .uint32)
-+                weights["\(path).scales"] = MLXArray(packed.scales, groups)
-+                weights["\(path).biases"] = MLXArray(packed.biases, groups)
-+                return packed.bits
-+            }
-+        }
-+        return nil
++        try GGUFModelWeights(tensors: tensors, embedding: GGUFRowEmbedding.init)
++            .install(in: model)
 +    }
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen35.swift b/Libraries/MLXLLM/GGUFQwen35.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..81aacfe345136a0cfbd517927e277da0fcd928aa
+index 0000000000000000000000000000000000000000..b8fa3a27409eb2c0579a35fd226fc0fa31df9989
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen35.swift
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,51 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
@@ -639,20 +284,9 @@ index 0000000000000000000000000000000000000000..81aacfe345136a0cfbd517927e277da0
 +        let configuration = try fields.qwen35Configuration(tokenizer: tokenizer)
 +        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: configuration)
 +        let plan = try GGUFHybridWeights(archive: archive, config: config, rowBudget: rowBudget)
-+        let size = try GGUFModelInfo.measure(plan.buffers)
-+        let moe = arch == "qwen35moe"
-+        guard let head = config.headDim else { throw GGUFError("Missing Qwen3.5 head dimension.") }
-+        info = GGUFModelInfo(
-+            architecture: arch, weightBytes: size.bytes,
-+            contextLength: config.maxPositionEmbeddings,
-+            hiddenSize: config.hiddenSize, layers: config.hiddenLayers,
-+            mtpLayers: config.mtpNumHiddenLayers,
-+            attentionHeads: config.attentionHeads, kvHeads: config.kvHeads, headSize: head,
-+            intermediateSize: moe ? config.moeIntermediateSize : config.intermediateSize,
-+            vocabularySize: config.vocabularySize, bitsPerWeight: size.bits,
-+            expertCount: moe ? config.numExperts : nil,
-+            activeExpertCount: moe ? config.numExpertsPerTok : nil,
-+            configuration: configuration, decodedBufferSizes: size.buffers, embeddingRows: size.rows)
++        info = try GGUFModelInfo(
++            qwen35: config, architecture: arch, contextLength: config.maxPositionEmbeddings,
++            expertsPerToken: config.numExpertsPerTok, configuration: configuration, buffers: plan.buffers)
 +        weights = plan
 +    }
 +
@@ -666,10 +300,10 @@ index 0000000000000000000000000000000000000000..81aacfe345136a0cfbd517927e277da0
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4.swift b/Libraries/MLXLLM/GGUFQwen4.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..50e4d3fbee54bed8292cdab13b206fcc4e1c0ce9
+index 0000000000000000000000000000000000000000..3b1724bd29e1899cff7e8d484bf89bb86c3e8cff
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4.swift
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,36 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
@@ -693,17 +327,9 @@ index 0000000000000000000000000000000000000000..50e4d3fbee54bed8292cdab13b206fcc
 +        let config = try decoder.decode(Qwen4MoEConfiguration.self, from: configuration)
 +        try config.validate()
 +        let plan = try GGUFHybridWeights(archive: archive, metadata: metadata, config: config, rowBudget: rowBudget)
-+        let sizes = try GGUFModelInfo.measure(plan.buffers)
 +        self.weights = plan
-+        self.info = GGUFModelInfo(
-+            architecture: "qwen4exp", weightBytes: sizes.bytes,
-+            contextLength: try metadata.number("context_length"), hiddenSize: config.hiddenSize,
-+            layers: config.numHiddenLayers, attentionHeads: config.numAttentionHeads,
-+            kvHeads: config.numKeyValueHeads, headSize: config.headDim,
-+            intermediateSize: config.moeIntermediateSize, vocabularySize: config.vocabSize,
-+            bitsPerWeight: sizes.bits, expertCount: config.numExperts,
-+            activeExpertCount: config.numExpertsPerTok, configuration: configuration,
-+            decodedBufferSizes: sizes.buffers, embeddingRows: sizes.rows)
++        self.info = try GGUFModelInfo(
++            qwen4: config, metadata: metadata, configuration: configuration, buffers: plan.buffers)
 +    }
 +
 +    func load(into model: LanguageModel) throws {
@@ -770,19 +396,19 @@ index 0000000000000000000000000000000000000000..d543c6f69f6eab58eb4825b9aa86260f
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..26ad1e53f261b8ebb6968c3a22d17cefa00e82b0
+index 0000000000000000000000000000000000000000..722c30d93e180b41736ae281936049c933738bc8
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4Weights.swift
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,76 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
 +import LMDGGUF
++import LMDWeights
 +import MLX
 +import MLXLMCommon
 +import MLXNN
 +
-+extension Qwen4MoEConfiguration: GGUFQwen4Dimensions {}
 +extension Qwen35TextConfiguration: GGUFQwen35Dimensions {}
 +
 +struct GGUFHybridWeights: Sendable {
@@ -814,83 +440,10 @@ index 0000000000000000000000000000000000000000..26ad1e53f261b8ebb6968c3a22d17cef
 +                table.sizes == layout.sizes, table.multipliers == layout.multipliers.map(Int64.init)
 +            else { throw GGUFError("Qwen4 PLE hash constants do not match the native model.") }
 +        }
-+        var weights: [String: MLXArray] = [:]
-+        var bits: [String: Int] = [:]
-+        var rows = GGUFEmbeddingLoader()
-+        let vectors = layout.rotation?.signs.mapValues { MLXArray($0) } ?? [:]
-+        for binding in layout.bindings where binding.destination.hasPrefix("mtp.") == mtp {
-+            guard binding.destination.hasPrefix(prefix) else {
-+                throw GGUFError("Invalid language weight prefix for \(binding.destination).")
-+            }
-+            let path = String(binding.destination.dropFirst(prefix.count))
-+            if let tensor = binding.sources.first, tensor.rowCapacity > 0 {
-+                rows.add(tensor, path: path, weights: &weights, signs: vectors[tensor.shape[1]])
-+                continue
-+            }
-+            var parts: [String: [MLXArray]] = [:]
-+            var width: Int?
-+            for tensor in binding.sources {
-+                var arrays: [String: MLXArray] = [:]
-+                width = try tensor.materialize(path: "part", into: &arrays)
-+                for (key, array) in arrays {
-+                    parts[String(key.dropFirst(5)), default: []].append(array)
-+                }
-+            }
-+            if case .splitExperts = binding.operation {
-+                for (key, arrays) in parts {
-+                    let pair = arrays[0].split(parts: 2, axis: 1)
-+                    weights["\(path).gate_proj.\(key)"] = pair[0]
-+                    weights["\(path).up_proj.\(key)"] = pair[1]
-+                }
-+                bits["\(path).gate_proj"] = width
-+                bits["\(path).up_proj"] = width
-+                continue
-+            }
-+            bits[path] = width
-+            for (suffix, arrays) in parts {
-+                var array = arrays.count == 1 ? arrays[0] : concatenated(arrays, axis: 0)
-+                if width == nil { array = array.reshaped(binding.shape) }
-+                var key = "\(path).\(suffix)"
-+                switch binding.operation {
-+                case .direct, .splitExperts: break
-+                case .valueRows(let prefix, let dim):
-+                    array = try grouped(array, axis: 0, prefix: prefix, dim: dim)
-+                case .valueColumns:
-+                    array = try grouped(
-+                        array, axis: 1, prefix: 0, dim: array.dim(1) / config.linearNumValueHeads)
-+                    // Metal uses different FP32 precision for column-major projection weights.
-+                    array = MLX.contiguous(array)
-+                case .deltaTime, .decay:
-+                    key = path
-+                    array = try grouped(array, axis: 0, prefix: 0, dim: 1)
-+                    if case .decay = binding.operation {
-+                        guard array.asArray(Float.self).allSatisfy({ $0.isFinite && $0 < 0 }) else {
-+                            throw GGUFError("Expected negative Qwen state-space decay values.")
-+                        }
-+                        array = MLX.log(-array)
-+                    }
-+                }
-+                eval(array)
-+                weights[key] = array
-+            }
-+        }
-+        try rows.install(in: model)
-+        if let rotation = layout.rotation {
-+            try rotation.substitute(in: model, bits: bits, weights: &weights, vectors: vectors)
-+        } else {
-+            quantize(model: model) { path, _ in
-+                guard let width = bits[path] else { return nil }
-+                return (32, width, .affine)
-+            }
-+        }
-+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
-+    }
-+
-+    private func grouped(_ array: MLXArray, axis: Int, prefix: Int, dim: Int) throws -> MLXArray {
-+        guard let order = try layout.order(count: array.dim(axis), prefix: prefix, dim: dim) else {
-+            return array
-+        }
-+        return take(array, MLXArray(order), axis: axis)
++        try GGUFModelWeights(
++            layout: layout, valueHeads: config.linearNumValueHeads,
++            removingPrefix: prefix, prediction: mtp, embedding: GGUFRowEmbedding.init
++        ).install(in: model, rotation: layout.rotation)
 +    }
 +}
 +
@@ -925,64 +478,47 @@ index 0000000000000000000000000000000000000000..26ad1e53f261b8ebb6968c3a22d17cef
 +#endif
 diff --git a/Libraries/MLXLLM/GGUFRowEmbedding.swift b/Libraries/MLXLLM/GGUFRowEmbedding.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..cea5413b2c3676f7c4e619546ac5224c4712fdb8
+index 0000000000000000000000000000000000000000..82314f7f5607f3609b6d9839159f6a80d05356a6
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFRowEmbedding.swift
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,67 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
-+import Foundation
++import LMDWeights
 +import MLX
 +import MLXLMCommon
 +import MLXNN
 +
-+extension GGUFArchive.Tensor {
-+    var rowDtype: DType {
-+        switch rowPrecision {
-+        case .bfloat16: .bfloat16
-+        case .float16: .float16
-+        case .float32: .float32
++extension GGUFModelWeights {
++    func install(in model: Module, rotation: GGUFHadamard? = nil) throws {
++        if !replacements.isEmpty {
++            try replaceModules(replacements, in: model)
++            model.invalidateCompiledTraces()
 +        }
++        var parameters = weights
++        if let rotation {
++            try rotation.substitute(in: model, bits: bits, weights: &parameters, vectors: vectors)
++        } else {
++            quantize(model: model) { path, _ in
++                guard let width = bits[path] else { return nil }
++                return (32, width, .affine)
++            }
++        }
++        try model.update(parameters: ModuleParameters.unflattened(parameters), verify: .all)
 +    }
 +}
 +
-+struct GGUFEmbeddingLoader {
-+    private var replacements: [(String, Module)] = []
-+
-+    mutating func add(
-+        _ tensor: GGUFArchive.Tensor, path: String, weights: inout [String: MLXArray],
-+        signs: MLXArray? = nil
-+    ) {
-+        let table = GGUFRowEmbedding(tensor, signs: signs)
-+        weights["\(path).weight"] = table.weight
-+        if let signs { weights["\(path).signs"] = signs }
-+        replacements.append((path, table))
-+    }
-+
-+    func install(in model: Module) throws {
-+        guard !replacements.isEmpty else { return }
-+        try replaceModules(replacements, in: model)
-+        model.invalidateCompiledTraces()
-+    }
-+}
-+
-+/// The mapped source retains the original GGUF blocks. Only the cache occupies MLX weight storage.
 +final class GGUFRowEmbedding: Embedding {
 +    static let defaultBudget = 4 * 1024 * 1024
-+    private let tensor: GGUFArchive.Tensor
++    private let cache: GGUFRowCache
 +    let signs: MLXArray?
-+    private let lock = NSLock()
-+    private var owner: [Int]
-+    private var slots: [Int: Int] = [:]
-+    private var nextSlot = 0
 +
-+    override var shape: (Int, Int) { (tensor.shape[0], tensor.shape[1]) }
++    override var shape: (Int, Int) { cache.shape }
 +
-+    init(_ tensor: GGUFArchive.Tensor, signs: MLXArray? = nil) {
-+        self.tensor = tensor
++    init(_ tensor: GGUFArchive.Tensor, signs: MLXArray?) {
++        cache = GGUFRowCache(tensor)
 +        self.signs = signs
-+        owner = Array(repeating: -1, count: tensor.rowCapacity)
-+        super.init(weight: MLXArray.zeros([tensor.rowCapacity, tensor.shape[1]], dtype: tensor.rowDtype))
++        super.init(weight: cache.makeBuffer())
 +        freeze()
 +    }
 +
@@ -994,118 +530,31 @@ index 0000000000000000000000000000000000000000..cea5413b2c3676f7c4e619546ac5224c
 +            ?? (model as? any InputOnlyEmbeddingsProviding)?.inputOnlyEmbeddings.first
 +        guard let table = embedding as? GGUFRowEmbedding else { return }
 +        if prefill.checksCancellation { try Task.checkCancellation() }
-+        _ = try table.indices(tokens)
-+    }
-+
-+    private func indices(_ x: MLXArray) throws -> [Int] {
-+        guard x.dtype.isInteger else { throw GGUFError("Embedding IDs must be integers.") }
-+        let count = tensor.shape[0]
-+        let lower = x.dtype.isSignedInteger ? -count : 0
-+        return try x.asArray(Int.self).map { id in
-+            // MLX counts signed negative indices from the end of a table.
-+            guard id >= lower, id < count else {
-+                throw GGUFError("An embedding ID falls outside the table of \(count) rows.")
-+            }
-+            return id < 0 ? id + count : id
-+        }
++        _ = try table.cache.indices(tokens)
 +    }
 +
 +    override func callAsFunction(_ x: MLXArray) -> MLXArray {
 +        do {
-+            return try checkedRows(x)
++            return try cache.rows(x, in: weight) { decoded in
++                guard let signs else { return decoded }
++                return SignedBlockHadamard(blockSize: GGUFHadamard.block)
++                    .inverse(decoded, signs: signs, useKernel: !training)
++            }
 +        } catch {
 +            preconditionFailure("Cannot read GGUF embedding rows. \(error)")
-+        }
-+    }
-+
-+    func checkedRows(_ x: MLXArray) throws -> MLXArray {
-+        let ids = try indices(x)
-+        let output = x.shape + [shape.1]
-+        guard !ids.isEmpty else { return MLXArray.zeros(output, dtype: tensor.rowDtype) }
-+        return try lock.withLock {
-+            var pieces: [MLXArray] = []
-+            for start in stride(from: 0, to: ids.count, by: tensor.rowCapacity) {
-+                let end = min(start + tensor.rowCapacity, ids.count)
-+                pieces.append(try lookup(ids[start ..< end]))
-+            }
-+            let rows = pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 0)
-+            return rows.reshaped(output)
 +        }
 +    }
 +
 +    override func asLinear(_ x: MLXArray) -> MLXArray {
 +        preconditionFailure("A tied output projection requires the entire embedding table.")
 +    }
-+
-+    private func lookup(_ ids: ArraySlice<Int>) throws -> MLXArray {
-+        // Reserve hits before eviction. Each chunk fits in the cache.
-+        var pinned = Set(ids.compactMap { slots[$0] })
-+        var writes = [Int]()
-+        var pending = [Int: Int]()
-+        var cursor = nextSlot
-+        var bytes = Data()
-+        let stride = tensor.data.count / tensor.shape[0]
-+        for id in ids where slots[id] == nil && pending[id] == nil {
-+            if writes.isEmpty { bytes.reserveCapacity(ids.count * stride) }
-+            while pinned.contains(cursor) { cursor = (cursor + 1) % owner.count }
-+            pending[id] = cursor
-+            pinned.insert(cursor)
-+            writes.append(cursor)
-+            cursor = (cursor + 1) % owner.count
-+            let offset = tensor.data.startIndex + id * stride
-+            bytes.append(tensor.data[offset ..< offset + stride])
-+        }
-+        let selected = MLXArray(ids.map { pending[$0] ?? slots[$0]! })
-+        if writes.isEmpty {
-+            let result = weight[selected]
-+            try checkedEval(result)
-+            return result
-+        }
-+
-+        // Cancellation belongs at the caller's prompt and token boundaries. Commit the
-+        // storage and its index together only after MLX evaluates the new rows.
-+        let updated = weight[0..., 0...]
-+        updated[MLXArray(writes)] = try decode(bytes, rows: writes.count)
-+        let result = updated[selected]
-+        try checkedEval(updated, result)
-+        weight._updateInternal(updated)
-+        for (id, slot) in pending {
-+            slots[owner[slot]] = nil
-+            owner[slot] = id
-+            slots[id] = slot
-+        }
-+        nextSlot = cursor
-+        return result
-+    }
-+
-+    private func decode(_ data: Data, rows: Int) throws -> MLXArray {
-+        let batch = GGUFArchive.Tensor(
-+            shape: [rows, tensor.shape[1]], storage: tensor.storage, data: data)
-+        var weights = [String: MLXArray]()
-+        // The caller checks cancellation between tokens. This nonthrowing lookup must finish the row update.
-+        let bits = try batch.materialize(
-+            path: "row", into: &weights, useMetal: false, checkCancellation: {})
-+        guard let values = weights["row.weight"] else {
-+            throw GGUFError("The row decoder did not produce embedding values.")
-+        }
-+        guard let bits else { return values }
-+        guard let scales = weights["row.scales"], let biases = weights["row.biases"] else {
-+            throw GGUFError("The row decoder omitted affine scales or biases.")
-+        }
-+        let decoded = dequantized(
-+            values, scales: scales, biases: biases,
-+            groupSize: 32, bits: bits, mode: .affine)
-+        guard let signs else { return decoded }
-+        return SignedBlockHadamard(blockSize: GGUFHadamard.block)
-+            .inverse(decoded, signs: signs, useKernel: !training)
-+    }
 +}
 diff --git a/Libraries/MLXLLM/GGUFVisionCheckpoint.swift b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..41fa1532760864eb88879a293490de4c869a0852
+index 0000000000000000000000000000000000000000..e645ac2130dd54d41eae09cd4812aff917288e4d
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,99 @@
 +//
 +//  GGUFVisionCheckpoint.swift
 +//  MLXLLM
@@ -1116,8 +565,11 @@ index 0000000000000000000000000000000000000000..41fa1532760864eb88879a293490de4c
 +
 +import Foundation
 +import LMDGGUF
++import LMDWeights
 +import MLXLMCommon
 +import MLXNN
++
++public typealias GGUFVisionProjector = LMDWeights.GGUFVisionProjector
 +
 +/// A Qwen language checkpoint and the vision encoder selected for its first shard.
 +public struct GGUFVisionCheckpoint: Sendable {
@@ -1172,31 +624,25 @@ index 0000000000000000000000000000000000000000..41fa1532760864eb88879a293490de4c
 +            "eos_token_id": eos, "vocab_size": .int(vocabulary.tokens.count),
 +        ]
 +        var info = text.info
-+        guard projector.weightBytes <= Int64.max - info.weightBytes else {
-+            throw GGUFError("Combined vision and language weight size exceeds Int64.")
-+        }
-+        info.projectorURL = projectorURL
-+        info.weightBytes += projector.weightBytes
-+        info.decodedBufferSizes = (info.decodedBufferSizes + projector.decodedBufferSizes).sorted(
-+            by: >)
++        try info.includeProjector(projector, url: projectorURL)
 +        self.info = info
 +        self.configuration = try JSONEncoder().encode(fields)
 +        self.text = text
 +        self.projector = projector
 +    }
 +
-+    package func tokenizer(using loader: any TokenizerLoader) async throws -> any Tokenizer {
++    public func tokenizer(using loader: any TokenizerLoader) async throws -> any Tokenizer {
 +        try await GGUFTokenizer(archive: text.archive).load(using: loader)
 +    }
 +
-+    package func loadPredictionHead(into model: Module) throws {
++    public func loadPredictionHead(into model: Module) throws {
 +        guard let qwen = text.hybrid as? GGUFQwen35 else {
 +            throw GGUFError("Vision MTP requires a Qwen3.5 GGUF.")
 +        }
 +        try qwen.weights.load(into: model, mtp: true)
 +    }
 +
-+    package func loadLanguage(into model: Module) throws {
++    public func loadLanguage(into model: Module) throws {
 +        if architecture == "qwen3vl" {
 +            try text.loadDense(into: model)
 +        } else if let qwen = text.hybrid as? GGUFQwen35 {
@@ -1208,241 +654,28 @@ index 0000000000000000000000000000000000000000..41fa1532760864eb88879a293490de4c
 +        }
 +    }
 +}
-diff --git a/Libraries/MLXLLM/GGUFVisionProjector.swift b/Libraries/MLXLLM/GGUFVisionProjector.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..e0173e6796a0f28c92e785f64a7ddb26542299a6
---- /dev/null
-+++ b/Libraries/MLXLLM/GGUFVisionProjector.swift
-@@ -0,0 +1,78 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
-+
-+import Foundation
-+import LMDGGUF
-+import MLX
-+import MLXNN
-+
-+/// Inspect Qwen3-VL merger metadata and tensor headers before loading the weights.
-+public struct GGUFVisionProjector: Sendable {
-+    public let configuration: Data
-+    let deepstackCount: Int
-+    public let processorConfiguration: Data
-+    public let decodedBufferSizes: [Int64]
-+    public let weightBytes: Int64
-+
-+    private let parameters: [String: GGUFArchive.Tensor]
-+    private let firstPatch: GGUFArchive.Tensor
-+    private let secondPatch: GGUFArchive.Tensor
-+
-+    var float32Vision: Bool {
-+        // The encoder starts with the patch kernel's precision. MLX promotes mixed
-+        // FP16 and BF16 operands to FP32, including affine scales and biases.
-+        let precision = firstPatch.rowDtype
-+        return precision == .float32 || parameters.values.contains { $0.rowDtype != precision }
-+    }
-+
-+    public init(url: URL, outputWidth: Int) throws {
-+        let archive = try GGUFArchive(url: url)
-+        let layout = try GGUFVisionLayout(
-+            metadata: archive.metadata, tensors: archive.tensors, outputWidth: outputWidth)
-+        configuration = layout.configuration
-+        deepstackCount = layout.deepstackCount
-+        processorConfiguration = layout.processorConfiguration
-+        firstPatch = layout.firstPatch
-+        secondPatch = layout.secondPatch
-+        parameters = layout.parameters
-+        let kernel = GGUFArchive.Tensor(
-+            shape: layout.kernelShape, storage: layout.firstPatch.storage, data: Data())
-+        let sizes = try GGUFModelInfo.measure(Array(layout.parameters.values) + [kernel])
-+        decodedBufferSizes = sizes.buffers
-+        weightBytes = sizes.bytes
-+    }
-+
-+    /// Populate a standalone Qwen3VLVision.VisionModel.
-+    package func load(into model: Module) throws {
-+        func array(_ tensor: GGUFArchive.Tensor) throws -> MLXArray {
-+            let dtype: DType
-+            switch tensor.storage {
-+            case .f32: dtype = .float32
-+            case .f16: dtype = .float16
-+            case .bf16: dtype = .bfloat16
-+            default: throw GGUFError("Unsupported vision tensor precision \(tensor.storage).")
-+            }
-+            return MLXArray(tensor.data, tensor.shape, dtype: dtype)
-+        }
-+
-+        var weights = [String: MLXArray]()
-+        var bits = [String: Int]()
-+        for (key, tensor) in parameters {
-+            let path = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
-+            if let width = try tensor.materialize(path: path, into: &weights) {
-+                bits[path] = width
-+            }
-+        }
-+        // llama.cpp splits the temporal axis. MLX Conv3d expects channels last.
-+        let planes = try stacked([array(firstPatch), array(secondPatch)], axis: 1)
-+        weights["patch_embed.proj.weight"] = contiguous(planes.movedAxis(source: 2, destination: 4))
-+        if !bits.isEmpty {
-+            // Preserve the learned .bias separately from the affine groups' .biases.
-+            quantize(model: model) { path, layer in
-+                guard layer is Linear, let width = bits[path] else { return nil }
-+                return (32, width, .affine)
-+            }
-+        }
-+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
-+        eval(model)
-+    }
-+}
-diff --git a/Libraries/MLXVLM/GGUFVision.swift b/Libraries/MLXVLM/GGUFVision.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..2f179290e95a290255e46578af15646f5e6181c7
---- /dev/null
-+++ b/Libraries/MLXVLM/GGUFVision.swift
-@@ -0,0 +1,145 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
-+
-+import Foundation
-+import MLXLLM
-+import MLXLMCommon
-+
-+extension GGUFModelInfo {
-+    /// Load the embedded Qwen3.5 prediction layer with the vision target's rotary offsets.
-+    public static func loadVisionMTPDrafter(from url: URL) throws -> MTPDrafterContainer {
-+        let checkpoint = try GGUFVisionCheckpoint(url: url)
-+        guard checkpoint.info.mtpLayers == 1 else {
-+            throw VLMError.processing("Choose a Qwen3.5 GGUF with an embedded prediction layer.")
-+        }
-+        let config = try JSONDecoder().decode(
-+            Qwen35Configuration.self, from: checkpoint.configuration)
-+        let drafter = Qwen35VLMNextNDraftModel(config, preconvertedNorms: true)
-+        try checkpoint.loadPredictionHead(into: drafter)
-+        materializeModelForInference(drafter)
-+        return MTPDrafterContainer(
-+            context: .init(configuration: .init(directory: url), model: drafter))
-+    }
-+}
-+
-+enum GGUFVision {
-+    private struct Metadata: Decodable {
-+        struct Text: Decodable {
-+            let vocabulary: Int
-+            let width: Int
-+
-+            enum CodingKeys: String, CodingKey {
-+                case vocabulary = "vocab_size"
-+                case width = "hidden_size"
-+            }
-+        }
-+
-+        let text: Text
-+        let vision: Qwen3VLConfiguration.VisionConfiguration
-+        let image: Int
-+        let video: Int
-+        let start: Int
-+        let end: Int?
-+
-+        enum CodingKeys: String, CodingKey {
-+            case text = "text_config"
-+            case vision = "vision_config"
-+            case image = "image_token_id"
-+            case video = "video_token_id"
-+            case start = "vision_start_token_id"
-+            case end = "vision_end_token_id"
-+        }
-+    }
-+
-+    static func load(_ checkpoint: GGUFVisionCheckpoint, tokenizer: any Tokenizer) throws
-+        -> (model: any LanguageModel, processor: any UserInputProcessor)
-+    {
-+        let decoder = JSONDecoder()
-+        let metadata = try decoder.decode(Metadata.self, from: checkpoint.configuration)
-+        let processor = try decoder.decode(
-+            Qwen3VLProcessorConfiguration.self, from: checkpoint.projector.processorConfiguration)
-+        try validate(metadata, processor: processor)
-+        try validateTokens(metadata, tokenizer: tokenizer)
-+
-+        switch checkpoint.architecture {
-+        case "qwen3vl":
-+            let config = try decoder.decode(
-+                Qwen3VLConfiguration.self, from: checkpoint.configuration)
-+            let model = Qwen3VL(config)
-+            try model.loadGGUFWeights(
-+                language: checkpoint.loadLanguage(into:), vision: checkpoint.projector.load(into:))
-+            materializeModelForInference(model)
-+            return (model, Qwen3VLProcessor(processor, tokenizer: tokenizer))
-+        case "qwen4exp":
-+            let model = try Qwen4MoE.loadGGUF(checkpoint)
-+            return (model, Qwen4VLProcessor(processor, tokenizer: tokenizer))
-+        case "qwen35", "qwen35moe":
-+            let config = try decoder.decode(
-+                Qwen35Configuration.self, from: checkpoint.configuration)
-+            let model = checkpoint.architecture == "qwen35moe" ? Qwen35MoE(config) : Qwen35(config)
-+            model.languageModel.isGGUF = true
-+            try checkpoint.loadLanguage(into: model.languageModel)
-+            try checkpoint.projector.load(into: model.vision())
-+            materializeModelForInference(model)
-+            return (model, Qwen3VLProcessor(processor, tokenizer: tokenizer))
-+        default:
-+            throw VLMError.processing(
-+                "Unsupported GGUF vision architecture: \(checkpoint.architecture).")
-+        }
-+    }
-+
-+    private static func validate(
-+        _ metadata: Metadata, processor: Qwen3VLProcessorConfiguration
-+    ) throws {
-+        let vision = metadata.vision
-+        guard vision.numPositionEmbeddings > 0 else {
-+            throw VLMError.processing("The GGUF vision model needs a position grid.")
-+        }
-+        let side = Double(vision.numPositionEmbeddings).squareRoot()
-+        guard side.rounded() == side, vision.depth > 0, vision.hiddenSize > 0,
-+            vision.intermediateSize > 0, vision.numHeads > 0,
-+            vision.hiddenSize.isMultiple(of: vision.numHeads),
-+            (vision.hiddenSize / vision.numHeads).isMultiple(of: 4),
-+            vision.outHiddenSize == metadata.text.width, vision.inChannels == 3
-+        else {
-+            throw VLMError.processing("Invalid GGUF vision dimensions or text projection width.")
-+        }
-+        guard processor.patchSize > 0, processor.mergeSize > 0, processor.temporalPatchSize > 0,
-+            processor.patchSize == vision.patchSize,
-+            processor.mergeSize == vision.spatialMergeSize,
-+            processor.temporalPatchSize == vision.temporalPatchSize,
-+            processor.imageMean.count == 3, processor.imageMean.allSatisfy(\.isFinite),
-+            processor.imageStd.count == 3, processor.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
-+            processor.minPixels > 0, processor.maxPixels >= processor.minPixels
-+        else {
-+            throw VLMError.processing("The GGUF image processor does not match the vision model.")
-+        }
-+    }
-+
-+    private static func validateTokens(_ metadata: Metadata, tokenizer: any Tokenizer) throws {
-+        guard let end = tokenizer.convertTokenToId("<|vision_end|>"),
-+            metadata.end == nil || metadata.end == end,
-+            tokenizer.convertTokenToId("<|vision_start|>") == metadata.start,
-+            tokenizer.convertTokenToId("<|image_pad|>") == metadata.image,
-+            tokenizer.convertTokenToId("<|video_pad|>") == metadata.video
-+        else {
-+            throw VLMError.processing("The tokenizer and GGUF vision token IDs do not match.")
-+        }
-+        let ids = Set([metadata.start, metadata.image, metadata.video, end])
-+        guard metadata.text.vocabulary > 0, ids.count == 4,
-+            ids.allSatisfy((0 ..< metadata.text.vocabulary).contains)
-+        else {
-+            throw VLMError.processing("GGUF vision tokens require four distinct vocabulary IDs.")
-+        }
-+        // QwenVL expands each image placeholder by encoding its complete delimiter sequence.
-+        guard
-+            tokenizer.encode(text: "<|vision_start|><|image_pad|><|vision_end|>")
-+                == [metadata.start, metadata.image, end],
-+            tokenizer.encode(
-+                text: "<|vision_start|><|video_pad|><|vision_end|>", addSpecialTokens: false)
-+                == [metadata.start, metadata.video, end]
-+        else {
-+            throw VLMError.processing(
-+                "The tokenizer must encode each GGUF vision marker as one token.")
-+        }
-+    }
-+}
+diff --git a/Libraries/MLXLMCommon/InferenceState.swift b/Libraries/MLXLMCommon/InferenceState.swift
+index cf6de6122668410547c606852b6d52adaea95ce8..272884731badecc0144a5cb9a9146f7c64309854 100644
+--- a/Libraries/MLXLMCommon/InferenceState.swift
++++ b/Libraries/MLXLMCommon/InferenceState.swift
+@@ -9,7 +9,7 @@ package struct InferenceStatePreparationFailure {
+     package let error: any Error
+ }
+
+-package struct InferenceStatePreparationReport {
++public struct InferenceStatePreparationReport {
+     package let failures: [InferenceStatePreparationFailure]
+
+     package var succeeded: Bool { failures.isEmpty }
+@@ -52,7 +52,7 @@ package func prepareInferenceState(
+ /// It also clears the MLX buffer cache. Tensors the load read and dropped, or that
+ /// preparation replaced, would otherwise stay there until generation clears it.
+ @discardableResult
+-package func materializeModelForInference(
++public func materializeModelForInference(
+     _ model: BaseLanguageModel
+ ) -> InferenceStatePreparationReport {
+     let report = prepareInferenceState(in: model)
 diff --git a/Tests/MLXLMTests/GGUFQwen35MTPTests.swift b/Tests/MLXLMTests/GGUFQwen35MTPTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..c807ee61258cceaad79acbfa1314eabf91a740ec

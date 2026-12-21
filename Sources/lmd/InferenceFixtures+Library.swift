@@ -131,12 +131,14 @@ extension InferenceFixtures.ExportPlan {
     // Other development commands can generate an Xcode project beside Package.swift.
     let fileManager = FileManager.default
     let packages = work.appending(path: "Products/Patched")
-    let gguf = work.appending(path: "Packages/LMDGGUF")
-    if !fileManager.fileExists(atPath: gguf.path) {
-      try fileManager.createDirectory(
-        at: gguf.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try fileManager.createSymbolicLink(
-        at: gguf, withDestinationURL: root.appending(path: "Packages/LMDGGUF"))
+    let local = work.appending(path: "Packages")
+    try fileManager.createDirectory(at: local, withIntermediateDirectories: true)
+    for name in ["LMDGGUF", "LMDWeights"] {
+      let link = local.appending(component: name)
+      if !fileManager.fileExists(atPath: link.path) {
+        try fileManager.createSymbolicLink(
+          at: link, withDestinationURL: root.appending(path: "Packages/\(name)"))
+      }
     }
     let source = serverDirectory.appending(path: "mlx-swift")
     let dependency = packages.appending(path: "SwiftLM/mlx-swift")

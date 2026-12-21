@@ -85,13 +85,3 @@ enum OCRShape {
   static let projectionFirst = [widthAxis, 0, channelAxis, 1, fourthAxis]
   static let normalization = (CGFloat(midpoint), CGFloat(midpoint), CGFloat(midpoint))
 }
-
-// MARK: - OCRFlag
-
-struct OCRFlag: Decodable {
-  let value: Bool
-
-  init(from decoder: Decoder) throws {
-    value = try decoder.singleValueContainer().decode(Bool.self)
-  }
-}

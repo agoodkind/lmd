@@ -269,8 +269,8 @@ public struct DeepseekOCRProcessorConfiguration: Decodable, Sendable {
       let processorClass: String?
       let padToken: String?
       let sftFormat: String?
-      let addSpecialToken: OCRFlag?
-      let maskPrompt: OCRFlag?
+      let addSpecialToken: CheckpointFlag?
+      let maskPrompt: CheckpointFlag?
     }
     let fields = try Fields(from: decoder)
     if unlimited {

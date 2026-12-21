@@ -77,7 +77,7 @@ extension MLXServer {
           "GGUF MTP uses its embedded prediction layer. Remove --mtp-assistant-model.")
       }
       if loadedAsVision {
-        return try GGUFModelInfo.loadVisionMTPDrafter(from: gguf)
+        return try GGUFVision.loadMTPDrafter(from: gguf)
       }
       return try GGUFModelInfo.loadMTPDrafter(from: gguf)
     }

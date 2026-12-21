@@ -149,7 +149,7 @@ public enum UnlimitedOCRBase {
     let imageMean: [Double]
     let imageStd: [Double]
     let backgroundColor: [Int]
-    let cropToPatches: OCRFlag?
+    let cropToPatches: CheckpointFlag?
     let minPatches: Int?
     let maxPatches: Int?
     let tileSize: Int?

@@ -107,10 +107,11 @@ extension DevTool {
 
     let models = try packageDigest("LMDModels")
     let gguf = try packageDigest("LMDGGUF")
+    let weights = try packageDigest("LMDWeights")
     let inference = try shaderTreeDigest(in: root.appendingPathComponent("Packages/Inference"))
     let logger = try shaderTreeDigest(in: root.appendingPathComponent("Sources/AppLogger"))
     return "\(dependencies)\n\(shader)\nmodels=\(models)\ngguf=\(gguf)"
-      + "\ninference=\(inference)\nlogger=\(logger)"
+      + "\nweights=\(weights)\ninference=\(inference)\nlogger=\(logger)"
   }
 
   func swiftLMMetalStamp(dependencies: String) throws -> String? {
