@@ -1,3 +1,8 @@
+# LMD needs the generation loop to restrict output to the
+# [requested tool](https://github.com/SharpAI/SwiftLM/issues/269) while it selects tokens.
+# Only that loop can count reasoning tokens and finish a
+# [streaming JSON reply](https://github.com/SharpAI/SwiftLM/issues/233) when decoding stops.
+
 diff --git a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift b/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
 index 98485afe3761c1ec6ec65c78f3528729f9d904a2..bf44d2ca1234171f185903368cd610222c6eb4fb 100644
 --- a/Libraries/MLXGuidedGeneration/GuidedGenerationLoop.swift
@@ -471,97 +476,6 @@ index 73972ee60b1c4bd84ca67e3482cc348a05d60820..7ac3bee44ceacad0612a99dbf94daba5
          // SentencePiece byte-fallback: <0x00> through <0xFF>
          if token.count == 6,
              token.hasPrefix("<0x"),
-diff --git a/Libraries/MLXLMCommon/ServerPenalties.swift b/Libraries/MLXLMCommon/ServerPenalties.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..62601531d7c2c7eb82c92a68f0116886c34bcb5e
---- /dev/null
-+++ b/Libraries/MLXLMCommon/ServerPenalties.swift
-@@ -0,0 +1,85 @@
-+//
-+//  ServerPenalties.swift
-+//  MLXLMCommon
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
-+//  Copyright © 2026, all rights reserved.
-+//
-+
-+import MLX
-+
-+/// Repetition uses the entire prompt and output. Additive penalties count only generated tokens.
-+final class ServerPenalties: LogitProcessor {
-+    private let repetition: Float
-+    private let presence: Float
-+    private let frequency: Float
-+    private var promptIDs: MLXArray?
-+    private var seenInPrompt: MLXArray?
-+    private var counts: MLXArray?
-+    private var pending: [MLXArray] = []
-+
-+    init(repetition: Float, presence: Float, frequency: Float) {
-+        self.repetition = repetition
-+        self.presence = presence
-+        self.frequency = frequency
-+    }
-+
-+    func prompt(_ prompt: MLXArray) {
-+        promptIDs = repetition == 1 ? nil : prompt.flattened()
-+        seenInPrompt = nil
-+        counts = nil
-+        pending = []
-+    }
-+
-+    @discardableResult
-+    func prepare(vocabularySize size: Int) -> MLXArray {
-+        if let ids = promptIDs {
-+            // Media placeholders may fall outside the output vocabulary.
-+            let valid = MLX.where((ids .>= 0) .&& (ids .< size), ids, MLXArray(Int32(size)))
-+            let hits = MLXArray.zeros([size + 1], type: Int32.self)
-+                .at[valid.asType(.int32)].add(1)
-+            seenInPrompt = (hits[..<size] .> 0)
-+            promptIDs = nil
-+        }
-+        var histogram = counts ?? MLXArray.zeros([size], type: Float.self)
-+        if !pending.isEmpty {
-+            let ids = concatenated(pending).asType(.int32)
-+            histogram = histogram.at[ids].add(MLXArray.ones([ids.size], type: Float.self))
-+            pending = []
-+        }
-+        counts = histogram
-+        return histogram
-+    }
-+
-+    func process(logits: MLXArray) -> MLXArray {
-+        let histogram = prepare(vocabularySize: logits.dim(-1))
-+        let generated = histogram .> 0
-+        var result = logits
-+        if repetition != 1 {
-+            let seen = seenInPrompt.map { $0 .|| generated } ?? generated
-+            let adjusted = MLX.where(logits .< 0, logits * repetition, logits / repetition)
-+            result = MLX.where(seen, adjusted, logits)
-+        }
-+        if presence != 0 { result = result - generated.asType(.float32) * presence }
-+        if frequency != 0 { result = result - histogram * frequency }
-+        return result
-+    }
-+
-+    func didSample(token: MLXArray) {
-+        // Verification can commit a proposal before the original processor sees logits.
-+        if let counts {
-+            self.counts = counts.at[token.flattened().asType(.int32)].add(1)
-+        } else {
-+            pending.append(token.flattened())
-+        }
-+    }
-+
-+    func copy() -> Self {
-+        let other = Self(repetition: repetition, presence: presence, frequency: frequency)
-+        other.promptIDs = promptIDs
-+        other.seenInPrompt = seenInPrompt
-+        other.counts = counts
-+        other.pending = pending
-+        return other
-+    }
-+}
 diff --git a/Libraries/MLXLMCommon/SuppressTokens.swift b/Libraries/MLXLMCommon/SuppressTokens.swift
 index 24e855b8e14cc0974439ea4d85ddf915392828ea..1a9f856cf6471c80a00393be068286e643fce4c6 100644
 --- a/Libraries/MLXLMCommon/SuppressTokens.swift

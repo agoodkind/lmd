@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import LMDGGUF
 import MLXLLM
 import MLXLMCommon
 import OSLog
@@ -139,28 +140,12 @@ enum KimiK2 {
     return ranks
   }
 
-  // GPT-2 assigns code points above Latin-1 to nonprinting bytes.
-  private static let alphabet: [UInt16] = {
-    let ascii = 33...126
-    let latinBeforeHyphen = 161...172
-    let latinAfterHyphen = 174...255
-    var next = UInt16(UInt8.max) + 1
-    return (Int(UInt8.min)...Int(UInt8.max)).map { byte in
-      switch byte {
-      case ascii, latinBeforeHyphen, latinAfterHyphen: return UInt16(byte)
-      default:
-        defer { next += 1 }
-        return next
-      }
-    }
-  }()
-
   private static func vocabulary(_ ranks: [Data: Int], added: [String: JSONValue]) throws
     -> [String: JSONValue]
   {
     let ordered = ranks.sorted { $0.value < $1.value }
     let pieces = ordered.map { entry in
-      String(decoding: entry.key.map { alphabet[Int($0)] }, as: UTF16.self)
+      BytePairAlphabet.piece(entry.key)
     }
     var vocab = [String: Int]()
     var merges = [[String]]()

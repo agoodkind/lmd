@@ -10,8 +10,8 @@ import AppLogger
 import CoreImage
 import Foundation
 import ImageIO
+import LMDModels
 import MLXLMCommon
-import MLXVLM
 
 private let log = AppLogger.logger(category: "ChatCompletionRequestInput")
 

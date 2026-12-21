@@ -1,3 +1,7 @@
+# The public model call returns final scores. [DFlash2](https://github.com/ml-explore/mlx-swift-lm/issues/606)
+# also needs intermediate layer outputs to verify draft tokens.
+# LMD needs the internal Qwen2 layers to supply [input embeddings](https://github.com/ml-explore/mlx-swift-lm/issues/82).
+
 diff --git a/Libraries/MLXLLM/Models/Llama.swift b/Libraries/MLXLLM/Models/Llama.swift
 index e899c4cf11d80e4255436accdacbc1e4eed39ccd..d0126830c16a80e2401c3362bee094e9f50c1f08 100644
 --- a/Libraries/MLXLLM/Models/Llama.swift
@@ -56,7 +60,7 @@ index e899c4cf11d80e4255436accdacbc1e4eed39ccd..d0126830c16a80e2401c3362bee094e9
      public init(_ args: LlamaConfiguration) {
          self.vocabularySize = args.vocabularySize
 diff --git a/Libraries/MLXLLM/Models/Qwen2.swift b/Libraries/MLXLLM/Models/Qwen2.swift
-index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..07a43a1c0c1a30b1bdbc2132747ce76f220604b3 100644
+index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..f102f88d9b277dabc094a54d3bc28fff10d517d7 100644
 --- a/Libraries/MLXLLM/Models/Qwen2.swift
 +++ b/Libraries/MLXLLM/Models/Qwen2.swift
 @@ -33,9 +33,9 @@ class Qwen2Attention: Module {
@@ -72,32 +76,15 @@ index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..07a43a1c0c1a30b1bdbc2132747ce76f
          _wo.wrappedValue = Linear(heads * headDim, dim, bias: false)
 
          let ropeScale: Float
-@@ -105,14 +105,14 @@ class Qwen2MLP: Module, UnaryLayer {
+@@ -105,7 +105,7 @@ class Qwen2MLP: Module, UnaryLayer {
      }
  }
 
 -class Qwen2TransformerBlock: Module {
-+package class Qwen2TransformerBlock: Module {
++public class Qwen2TransformerBlock: Module {
      @ModuleInfo(key: "self_attn") var attention: Qwen2Attention
      let mlp: Qwen2MLP
 
-     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
-     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
-
--    public init(_ args: Qwen2Configuration) {
-+    package init(_ args: Qwen2Configuration) {
-         _attention.wrappedValue = Qwen2Attention(args)
-         self.mlp = Qwen2MLP(dimensions: args.hiddenSize, hiddenDimensions: args.intermediateSize)
-         _inputLayerNorm.wrappedValue = RMSNorm(
-@@ -121,7 +121,7 @@ class Qwen2TransformerBlock: Module {
-             dimensions: args.hiddenSize, eps: args.rmsNormEps)
-     }
-
--    public func callAsFunction(
-+    package func callAsFunction(
-         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
-     ) -> MLXArray {
-         var r = attention(inputLayerNorm(x), mask: mask, cache: cache)
 @@ -152,7 +152,11 @@ public class Qwen2ModelInner: Module {
      }
 
@@ -134,11 +121,11 @@ index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..07a43a1c0c1a30b1bdbc2132747ce76f
          return out
      }
 
-+    package func tokenEmbeddings(_ tokens: MLXArray) -> MLXArray {
++    public func tokenEmbeddings(_ tokens: MLXArray) -> MLXArray {
 +        model.embedTokens(tokens)
 +    }
 +
-+    package func prefill(embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
++    public func prefill(embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
 +        let hidden = model.hiddenStates(embeddings: embeddings, cache: cache)
 +        return nextTokenVocabularyProjection(hidden, head: lmHead, embedding: model.embedTokens)
 +    }
@@ -152,7 +139,7 @@ index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..07a43a1c0c1a30b1bdbc2132747ce76f
      var tieWordEmbeddings = false
 +    var attentionBias = true
 +
-+    package init(
++    public init(
 +        hiddenSize: Int, hiddenLayers: Int, intermediateSize: Int, attentionHeads: Int,
 +        rmsNormEps: Float, vocabularySize: Int, kvHeads: Int, ropeTheta: Float,
 +        ropeTraditional: Bool, ropeScaling: [String: StringOrNumber]?,

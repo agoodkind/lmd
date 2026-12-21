@@ -1,3 +1,38 @@
+# LMD registers [ModernBERT](https://github.com/ml-explore/mlx-swift-lm/issues/686) and other encoders.
+# The registry does not expose the layers LMD needs to
+# [combine text and images](https://github.com/ml-explore/mlx-swift-lm/issues/682)
+# or to [score search results](https://github.com/ml-explore/mlx-swift-lm/issues/673).
+
+diff --git a/Libraries/MLXEmbedders/AttentionMask.swift b/Libraries/MLXEmbedders/AttentionMask.swift
+index 00b4a63301a953da4d729b1f949fad2b640a29b0..8d5f604cc4b6063a37f7a24f46b1c8e867f42dee 100644
+--- a/Libraries/MLXEmbedders/AttentionMask.swift
++++ b/Libraries/MLXEmbedders/AttentionMask.swift
+@@ -14,7 +14,7 @@ import MLX
+ ///
+ /// - Precondition: `length > 0`, `halfWindow >= 0` when given, and `paddingMask`
+ ///   has shape `[batch, length]`.
+-func createBidirectionalAttentionMask(
++public func createBidirectionalAttentionMask(
+     length: Int,
+     halfWindow: Int?,
+     paddingMask: MLXArray?
+diff --git a/Libraries/MLXEmbedders/EmbeddingModel.swift b/Libraries/MLXEmbedders/EmbeddingModel.swift
+index 2fb9c588d463ba5f0252e3c9d1a855a3adfa0763..81f7627e826b3f16e54d75c981d0c591c3952a27 100644
+--- a/Libraries/MLXEmbedders/EmbeddingModel.swift
++++ b/Libraries/MLXEmbedders/EmbeddingModel.swift
+@@ -10,6 +10,12 @@ public struct EmbeddingModelOutput {
+     public let pooledOutput: MLXArray?
+ }
+
++extension EmbeddingModelOutput {
++    public init(hiddenStates: MLXArray) {
++        self.init(hiddenStates: hiddenStates, pooledOutput: nil)
++    }
++}
++
+ public protocol EmbeddingModel: BaseLanguageModel {
+     var vocabularySize: Int { get }
+     var poolingStrategy: Pooling.Strategy? { get }
 diff --git a/Libraries/MLXEmbedders/Extensions/MLXArray+Helper.swift b/Libraries/MLXEmbedders/Extensions/MLXArray+Helper.swift
 deleted file mode 100644
 index 9f75fa95f6dc0b0af7cef88d136728d02b60e09e..0000000000000000000000000000000000000000
@@ -32,407 +67,108 @@ index 9f75fa95f6dc0b0af7cef88d136728d02b60e09e..00000000000000000000000000000000
 -        return self / MLX.maximum(norm, MLXArray(eps))
 -    }
 -}
-diff --git a/Libraries/MLXEmbedders/Models/ModernBert.swift b/Libraries/MLXEmbedders/Models/ModernBert.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..1a47ed831a6095f280291d07f6272b0adb3a13c5
---- /dev/null
-+++ b/Libraries/MLXEmbedders/Models/ModernBert.swift
-@@ -0,0 +1,334 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
-+
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+func createModernBertModel(configuration data: Data) throws -> any EmbeddingModel {
-+    let config = try JSONDecoder.json5().decode(ModernBertConfiguration.self, from: data)
-+    if config.bert.isSequenceClassification {
-+        return ModernBertReranker(config)
-+    }
-+    return ModernBertModel(config)
-+}
-+
-+private struct ModernBertConfiguration: Decodable {
-+    enum Attention: String, Decodable {
-+        case global = "full_attention"
-+        case local = "sliding_attention"
-+    }
-+
-+    enum Activation: String, Decodable {
-+        case gelu, silu, relu
-+
-+        func apply(_ input: MLXArray) -> MLXArray {
-+            switch self {
-+            case .gelu: MLXNN.gelu(input)
-+            case .silu: MLXNN.silu(input)
-+            case .relu: MLXNN.relu(input)
-+            }
-+        }
-+    }
-+
-+    private struct RotaryParameters: Decodable {
-+        let type: String?
-+        let theta: Float?
-+
-+        enum CodingKeys: String, CodingKey {
-+            case type = "rope_type"
-+            case theta = "rope_theta"
-+        }
-+    }
-+
-+    let bert: BertConfiguration
-+    let layers: [Attention]
-+    let halfWindow: Int
-+    let globalTheta: Float
-+    let localTheta: Float
-+    let epsilon: Float
-+    let normBias: Bool
-+    let attentionBias: Bool
-+    let mlpBias: Bool
-+    let classifierBias: Bool
-+    let activation: Activation
-+    let classifierActivation: Activation
-+    let pooling: Pooling.Strategy
-+
-+    enum CodingKeys: String, CodingKey {
-+        case localAttention = "local_attention"
-+        case globalInterval = "global_attn_every_n_layers"
-+        case layers = "layer_types"
-+        case globalTheta = "global_rope_theta"
-+        case localTheta = "local_rope_theta"
-+        case rope = "rope_parameters"
-+        case epsilon = "norm_eps"
-+        case normBias = "norm_bias"
-+        case attentionBias = "attention_bias"
-+        case mlpBias = "mlp_bias"
-+        case classifierBias = "classifier_bias"
-+        case activation = "hidden_activation"
-+        case classifierActivation = "classifier_activation"
-+        case pooling = "classifier_pooling"
-+    }
-+
-+    init(from decoder: Decoder) throws {
-+        let common = try BertConfiguration(from: decoder)
-+        let shape = try decoder.container(keyedBy: BertConfiguration.BertCodingKeys.self)
-+        let metadata = try decoder.container(keyedBy: BertConfiguration.CodingKeys.self)
-+        guard shape.contains(.embedDim), shape.contains(.numHeads), shape.contains(.interDim),
-+            shape.contains(.numLayers), metadata.contains(.vocabularySize),
-+            common.embedDim > 0, common.numHeads > 0, common.embedDim % common.numHeads == 0,
-+            (common.embedDim / common.numHeads).isMultiple(of: 2), common.interDim > 0,
-+            common.numLayers > 0, common.vocabularySize > 0, common.maxPositionEmbeddings > 0,
-+            common.numLabels > 0, (0 ..< common.vocabularySize).contains(common.padTokenID)
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "ModernBERT requires valid encoder dimensions, even attention head width and a valid padding ID."
-+            )
-+        }
-+        bert = common
-+        let c = try decoder.container(keyedBy: CodingKeys.self)
-+        let window = try c.decodeIfPresent(Int.self, forKey: .localAttention) ?? 128
-+        let interval = try c.decodeIfPresent(Int.self, forKey: .globalInterval) ?? 3
-+        guard window > 0, interval > 0 else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "ModernBERT requires positive local_attention and global_attn_every_n_layers.")
-+        }
-+        halfWindow = window / 2
-+        layers =
-+            try c.decodeIfPresent([Attention].self, forKey: .layers)
-+            ?? (0 ..< common.numLayers).map { $0.isMultiple(of: interval) ? .global : .local }
-+        guard layers.count == common.numLayers else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "ModernBERT requires one attention type per layer.")
-+        }
-+        let rope = try c.decodeIfPresent([String: RotaryParameters?].self, forKey: .rope)
-+        func theta(_ kind: Attention, key: CodingKeys, standard: Float) throws -> Float {
-+            let parameters = rope?[kind.rawValue] ?? nil
-+            let value =
-+                try parameters?.theta ?? c.decodeIfPresent(Float.self, forKey: key) ?? standard
-+            guard (parameters?.type ?? "default") == "default", value.isFinite, value > 0
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "ModernBERT requires default RoPE with a finite positive base.")
-+            }
-+            return value
-+        }
-+        globalTheta = try theta(.global, key: .globalTheta, standard: 160_000)
-+        localTheta = try theta(.local, key: .localTheta, standard: 10_000)
-+        epsilon = try c.decodeIfPresent(Float.self, forKey: .epsilon) ?? 1e-5
-+        guard epsilon.isFinite, epsilon > 0 else {
-+            throw ModelFactoryError.invalidConfiguration("ModernBERT requires positive norm_eps.")
-+        }
-+        normBias = try c.decodeIfPresent(Bool.self, forKey: .normBias) ?? false
-+        attentionBias = try c.decodeIfPresent(Bool.self, forKey: .attentionBias) ?? false
-+        mlpBias = try c.decodeIfPresent(Bool.self, forKey: .mlpBias) ?? false
-+        classifierBias = try c.decodeIfPresent(Bool.self, forKey: .classifierBias) ?? false
-+        activation = try c.decodeIfPresent(Activation.self, forKey: .activation) ?? .gelu
-+        classifierActivation =
-+            try c.decodeIfPresent(Activation.self, forKey: .classifierActivation) ?? .gelu
-+        switch try c.decodeIfPresent(String.self, forKey: .pooling) ?? "cls" {
-+        case "cls": pooling = .cls
-+        case "mean": pooling = .mean
-+        default:
-+            throw ModelFactoryError.invalidConfiguration(
-+                "ModernBERT classifier_pooling must use cls or mean.")
-+        }
-+    }
-+
-+    func norm() -> LayerNorm {
-+        LayerNorm(dimensions: bert.embedDim, eps: epsilon, bias: normBias)
-+    }
-+}
-+
-+private final class ModernBertAttention: Module {
-+    @ModuleInfo(key: "Wqkv") var qkv: Linear
-+    @ModuleInfo(key: "Wo") var output: Linear
-+    let heads: Int
-+    let width: Int
-+    let rotary: RoPE
-+
-+    init(_ config: ModernBertConfiguration, local: Bool) {
-+        let size = config.bert.embedDim
-+        heads = config.bert.numHeads
-+        width = size / config.bert.numHeads
-+        _qkv.wrappedValue = Linear(size, 3 * size, bias: config.attentionBias)
-+        _output.wrappedValue = Linear(size, size, bias: config.attentionBias)
-+        rotary = RoPE(dimensions: width, base: local ? config.localTheta : config.globalTheta)
-+    }
-+
-+    func callAsFunction(
-+        _ x: MLXArray, positions: MLXArray?, mask: MLXFast.ScaledDotProductAttentionMaskMode
-+    ) -> MLXArray {
-+        let batch = x.dim(0)
-+        let length = x.dim(1)
-+        let projections = qkv(x).split(parts: 3, axis: -1)
-+        func rotate(_ projection: MLXArray) -> MLXArray {
-+            let vector = projection.reshaped(batch, length, heads, width)
-+            if let positions {
-+                // MLX accepts one offset per batch row. Use a row for each explicit position.
-+                let individual = vector.reshaped(batch * length, heads, 1, width)
-+                let rotated = rotary(individual, offset: positions)
-+                return rotated.reshaped(vector.shape).transposed(0, 2, 1, 3)
-+            }
-+            return rotary(vector.transposed(0, 2, 1, 3))
-+        }
-+        let values = projections[2].reshaped(batch, length, heads, width).transposed(0, 2, 1, 3)
-+        let attended = MLXFast.scaledDotProductAttention(
-+            queries: rotate(projections[0]), keys: rotate(projections[1]), values: values,
-+            scale: 1 / sqrt(Float(width)), mask: mask)
-+        return output(attended.transposed(0, 2, 1, 3).reshaped(x.shape))
-+    }
-+}
-+
-+private final class ModernBertMLP: Module {
-+    @ModuleInfo(key: "Wi") var input: Linear
-+    @ModuleInfo(key: "Wo") var output: Linear
-+    let activation: ModernBertConfiguration.Activation
-+
-+    init(_ config: ModernBertConfiguration) {
-+        _input.wrappedValue = Linear(
-+            config.bert.embedDim, config.bert.interDim * 2, bias: config.mlpBias)
-+        _output.wrappedValue = Linear(
-+            config.bert.interDim, config.bert.embedDim, bias: config.mlpBias)
-+        activation = config.activation
-+    }
-+
-+    func callAsFunction(_ x: MLXArray) -> MLXArray {
-+        let (value, gate) = input(x).split(axis: -1)
-+        return output(activation.apply(value) * gate)
-+    }
-+}
-+
-+private final class ModernBertBlock: Module {
-+    let local: Bool
-+    @ModuleInfo(key: "attn_norm") var attentionNorm: LayerNorm?
-+    let attn: ModernBertAttention
-+    @ModuleInfo(key: "mlp_norm") var mlpNorm: LayerNorm
-+    let mlp: ModernBertMLP
-+
-+    init(_ config: ModernBertConfiguration, index: Int) {
-+        local = config.layers[index] == .local
-+        _attentionNorm.wrappedValue = index == 0 ? nil : config.norm()
-+        attn = ModernBertAttention(config, local: local)
-+        _mlpNorm.wrappedValue = config.norm()
-+        mlp = ModernBertMLP(config)
-+    }
-+
-+    func callAsFunction(
-+        _ x: MLXArray, positions: MLXArray?, mask: MLXFast.ScaledDotProductAttentionMaskMode
-+    ) -> MLXArray {
-+        let attended = x + attn(attentionNorm?(x) ?? x, positions: positions, mask: mask)
-+        return attended + mlp(mlpNorm(attended))
-+    }
-+}
-+
-+private final class ModernBertEmbeddings: Module {
-+    @ModuleInfo(key: "tok_embeddings") var tokens: Embedding
-+    let norm: LayerNorm
-+
-+    init(_ config: ModernBertConfiguration) {
-+        _tokens.wrappedValue = Embedding(
-+            embeddingCount: config.bert.vocabularySize, dimensions: config.bert.embedDim)
-+        norm = config.norm()
-+    }
-+}
-+
-+private class ModernBertModel: Module, EmbeddingModel {
-+    let embeddings: ModernBertEmbeddings
-+    let layers: [ModernBertBlock]
-+    @ModuleInfo(key: "final_norm") var finalNorm: LayerNorm
-+    let config: ModernBertConfiguration
-+    var vocabularySize: Int { config.bert.vocabularySize }
-+    var maxPositionEmbeddings: Int? { config.bert.maxPositionEmbeddings }
-+    var poolingStrategy: Pooling.Strategy? { config.pooling }
-+
-+    init(_ config: ModernBertConfiguration) {
-+        self.config = config
-+        embeddings = ModernBertEmbeddings(config)
-+        layers = config.layers.indices.map { ModernBertBlock(config, index: $0) }
-+        _finalNorm.wrappedValue = config.norm()
-+    }
-+
-+    func callAsFunction(
-+        _ inputs: MLXArray, positionIds: MLXArray?, tokenTypeIds: MLXArray?,
-+        attentionMask: MLXArray?
-+    ) -> EmbeddingModelOutput {
-+        let length = min(inputs.dim(-1), config.bert.maxPositionEmbeddings)
-+        func trimmed(_ input: MLXArray) -> MLXArray {
-+            input.reshaped(-1, input.dim(-1))[0..., 0 ..< length]
-+        }
-+        let ids = trimmed(inputs)
-+        let padding = attentionMask.map(trimmed)
-+        let positions = positionIds.map {
-+            broadcast(trimmed($0), to: ids.shape).asType(.int32).reshaped(-1)
-+        }
-+        let global = createBidirectionalAttentionMask(
-+            length: length, halfWindow: nil, paddingMask: padding)
-+        let local = createBidirectionalAttentionMask(
-+            length: length, halfWindow: config.halfWindow, paddingMask: padding)
-+        var hidden = embeddings.norm(embeddings.tokens(ids))
-+        for layer in layers {
-+            hidden = layer(hidden, positions: positions, mask: layer.local ? local : global)
-+        }
-+        return EmbeddingModelOutput(hiddenStates: finalNorm(hidden), pooledOutput: nil)
-+    }
-+
-+    func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-+        weights.reduce(into: [:]) { result, pair in
-+            let name = pair.key.hasPrefix("model.") ? String(pair.key.dropFirst(6)) : pair.key
-+            if !config.bert.isSequenceClassification,
-+                name.hasPrefix("head.") || name.hasPrefix("decoder.")
-+            {
-+                return
-+            }
-+            result[name] = pair.value
-+        }
-+    }
-+}
-+
-+private final class ModernBertPredictionHead: Module {
-+    @ModuleInfo var dense: Linear
-+    let norm: LayerNorm
-+    let activation: ModernBertConfiguration.Activation
-+
-+    init(_ config: ModernBertConfiguration) {
-+        _dense.wrappedValue = Linear(
-+            config.bert.embedDim, config.bert.embedDim, bias: config.classifierBias)
-+        norm = config.norm()
-+        activation = config.classifierActivation
-+    }
-+
-+    func callAsFunction(_ pooled: MLXArray) -> MLXArray {
-+        norm(activation.apply(dense(pooled)))
-+    }
-+}
-+
-+private final class ModernBertReranker: ModernBertModel, RerankerModel {
-+    let head: ModernBertPredictionHead
-+    @ModuleInfo var classifier: Linear
-+    let rerankerConfiguration: EncoderRerankerModelConfiguration
-+
-+    override init(_ config: ModernBertConfiguration) {
-+        head = ModernBertPredictionHead(config)
-+        _classifier.wrappedValue = Linear(config.bert.embedDim, config.bert.numLabels, bias: true)
-+        rerankerConfiguration = config.bert.encoderRerankerConfiguration
-+        super.init(config)
-+    }
-+
-+    func score(
-+        _ inputs: MLXArray, positionIds: MLXArray?, tokenTypeIds: MLXArray?,
-+        attentionMask: MLXArray?
-+    ) -> MLXArray {
-+        let sequence = self(
-+            inputs, positionIds: positionIds, tokenTypeIds: tokenTypeIds,
-+            attentionMask: attentionMask)
-+        let mask = attentionMask.map {
-+            $0.reshaped(-1, $0.dim(-1))[
-+                0..., 0 ..< min($0.dim(-1), config.bert.maxPositionEmbeddings)]
-+        }
-+        let pooled = Pooling(strategy: config.pooling)(sequence, mask: mask)
-+        return classifier(head(pooled))
-+    }
-+}
-diff --git a/Libraries/MLXEmbedders/Models/Qwen2CodeEmbedding.swift b/Libraries/MLXEmbedders/Models/Qwen2CodeEmbedding.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..9a9d983f98904d2af01c817a0cfea90a9cd68991
---- /dev/null
-+++ b/Libraries/MLXEmbedders/Models/Qwen2CodeEmbedding.swift
-@@ -0,0 +1,55 @@
-+import Foundation
-+import MLX
-+import MLXLLM
-+import MLXLMCommon
-+import MLXNN
-+
-+func createQwen2CodeEmbedding(configuration data: Data) throws -> any EmbeddingModel {
-+    let decoder = JSONDecoder.json5()
-+    let metadata = try decoder.decode(Qwen2CodeEmbeddingMetadata.self, from: data)
-+    return Qwen2CodeEmbedding(
-+        try decoder.decode(Qwen2Configuration.self, from: data),
-+        vocabularySize: metadata.vocabularySize, limit: metadata.limit)
-+}
-+
-+private struct Qwen2CodeEmbeddingMetadata: Decodable {
-+    let vocabularySize: Int
-+    let limit: Int
-+
-+    enum CodingKeys: String, CodingKey {
-+        case vocabularySize = "vocab_size"
-+        case limit = "max_position_embeddings"
-+    }
-+}
-+
-+/// Reuses causal Qwen2 without the vocabulary projection.
-+public final class Qwen2CodeEmbedding: Module, EmbeddingModel {
-+    let model: Qwen2ModelInner
-+    public let vocabularySize: Int
-+    public let maxPositionEmbeddings: Int?
-+    public let poolingStrategy: Pooling.Strategy? = .last
-+
-+    public init(_ config: Qwen2Configuration, vocabularySize: Int, limit: Int) {
-+        self.model = Qwen2ModelInner(config)
-+        self.vocabularySize = vocabularySize
-+        self.maxPositionEmbeddings = limit
-+    }
-+
-+    public func callAsFunction(
-+        _ inputs: MLXArray, positionIds: MLXArray?, tokenTypeIds: MLXArray?,
-+        attentionMask: MLXArray?
-+    ) -> EmbeddingModelOutput {
-+        // The embedding host pads on the right. Causal attention already excludes
-+        // those positions from every real token.
-+        EmbeddingModelOutput(hiddenStates: model(inputs), pooledOutput: nil)
-+    }
-+
-+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-+        var result: [String: MLXArray] = [:]
-+        for (key, value) in filterLMHeadWeights(from: weights, tiedWordEmbeddings: true) {
-+            if key.contains("self_attn.rotary_emb.inv_freq") { continue }
-+            result[key.hasPrefix("model.") ? key : "model." + key] = value
-+        }
-+        return result
-+    }
-+}
+diff --git a/Libraries/MLXEmbedders/Models/Bert.swift b/Libraries/MLXEmbedders/Models/Bert.swift
+index 8363b2624cef629014d1704f9c92a060fd9df9d0..0db618438e9fafdb13dd765803f11b43c1ac6772 100644
+--- a/Libraries/MLXEmbedders/Models/Bert.swift
++++ b/Libraries/MLXEmbedders/Models/Bert.swift
+@@ -379,7 +379,7 @@ public class BertRerankerModel: Module, RerankerModel {
+         _maxPositionEmbeddings > 0 ? _maxPositionEmbeddings : nil
+     }
+     private let _maxPositionEmbeddings: Int
+-    package let rerankerConfiguration: EncoderRerankerModelConfiguration
++    public let rerankerConfiguration: EncoderRerankerModelConfiguration
+
+     public init(_ config: BertConfiguration) {
+         precondition(config.vocabularySize > 0)
+@@ -453,7 +453,7 @@ public class BertSequenceClassificationRerankerModel: Module, RerankerModel {
+         _maxPositionEmbeddings > 0 ? _maxPositionEmbeddings : nil
+     }
+     private let _maxPositionEmbeddings: Int
+-    package let rerankerConfiguration: EncoderRerankerModelConfiguration
++    public let rerankerConfiguration: EncoderRerankerModelConfiguration
+
+     public init(_ config: BertConfiguration) {
+         precondition(config.vocabularySize > 0)
+@@ -648,25 +648,25 @@ public struct BertConfiguration: Decodable, Sendable {
+     var maxTrainedPositions: Int = 2048
+
+     /// The size of the hidden embeddings (e.g., 768 for Base models).
+-    var embedDim: Int = 768
++    public internal(set) var embedDim: Int = 768
+
+     /// Number of attention heads in the Multi-Head Attention layer.
+-    var numHeads: Int = 12
++    public internal(set) var numHeads: Int = 12
+
+     /// Dimensionality of the intermediate (feed-forward) layer.
+-    var interDim: Int = 3072
++    public internal(set) var interDim: Int = 3072
+
+     /// Total number of Transformer blocks in the encoder.
+-    var numLayers: Int = 12
++    public internal(set) var numLayers: Int = 12
+
+     /// The number of segment types (usually 2 for BERT, 0 for DistilBERT).
+     var typeVocabularySize: Int = 2
+
+     /// Number of tokens in the vocabulary.
+-    var vocabularySize: Int = 30528
++    public internal(set) var vocabularySize: Int = 30528
+
+     /// The maximum sequence length supported by position embeddings.
+-    var maxPositionEmbeddings: Int = 0
++    public internal(set) var maxPositionEmbeddings: Int = 0
+
+     /// The identifier for the model (e.g., "bert" or "distilbert").
+     var modelType: String
+@@ -675,19 +675,19 @@ public struct BertConfiguration: Decodable, Sendable {
+     var architectures: [String] = []
+
+     /// Number of labels for sequence-classification heads.
+-    var numLabels: Int = 1
++    public internal(set) var numLabels: Int = 1
+
+     /// Class labels declared by Hugging Face configuration metadata.
+     var idToLabel: [Int: String] = [:]
+
+     /// Token ID used for padding.
+-    var padTokenID: Int = 0
++    public internal(set) var padTokenID: Int = 0
+
+     var usesPaddingAwarePositionIDs: Bool {
+         modelType == "roberta" || modelType == "xlm-roberta"
+     }
+
+-    var encoderRerankerConfiguration: EncoderRerankerModelConfiguration {
++    public var encoderRerankerConfiguration: EncoderRerankerModelConfiguration {
+         let inputKind: EncoderRerankerModelConfiguration.InputKind =
+             usesPaddingAwarePositionIDs ? .xlmRoberta : .bert
+         let maximumInputTokens: Int? =
+@@ -732,13 +732,13 @@ public struct BertConfiguration: Decodable, Sendable {
+         }?.key
+     }
+
+-    var isSequenceClassification: Bool {
++    public var isSequenceClassification: Bool {
+         architectures.contains { $0.contains("ForSequenceClassification") }
+     }
+
+     // MARK: - Decoding Keys
+
+-    enum CodingKeys: String, CodingKey {
++    public enum CodingKeys: String, CodingKey {
+         case layerNormEps = "layer_norm_eps"
+         case maxTrainedPositions = "max_trained_positions"
+         case vocabularySize = "vocab_size"
+@@ -752,7 +752,7 @@ public struct BertConfiguration: Decodable, Sendable {
+     }
+
+     /// Standard BERT naming conventions in JSON.
+-    enum BertCodingKeys: String, CodingKey {
++    public enum BertCodingKeys: String, CodingKey {
+         case embedDim = "hidden_size"
+         case numHeads = "num_attention_heads"
+         case interDim = "intermediate_size"
 diff --git a/Libraries/MLXEmbedders/Pooling.swift b/Libraries/MLXEmbedders/Pooling.swift
 index 27fad9ac357917d69d1f1ffacdae86e8f2f85f90..dcef6e5480da209693f254aa7372b2b58b4cca54 100644
 --- a/Libraries/MLXEmbedders/Pooling.swift
@@ -451,9 +187,31 @@ index 27fad9ac357917d69d1f1ffacdae86e8f2f85f90..dcef6e5480da209693f254aa7372b2b5
          case .first:
              pooled = inputs.hiddenStates![0..., 0, 0...]
          case .last:
+diff --git a/Libraries/MLXEmbedders/Reranker.swift b/Libraries/MLXEmbedders/Reranker.swift
+index 30413129acd5dba794e0828814a135d40b0b2f5b..3c8997cb2712c9562bf461e2716072396c35e687 100644
+--- a/Libraries/MLXEmbedders/Reranker.swift
++++ b/Libraries/MLXEmbedders/Reranker.swift
+@@ -29,7 +29,7 @@ package enum EncoderRerankerScorePolicy: Sendable, Equatable {
+     }
+ }
+
+-package struct EncoderRerankerModelConfiguration: Sendable {
++public struct EncoderRerankerModelConfiguration: Sendable {
+     package enum InputKind: Sendable {
+         case bert
+         case xlmRoberta
+@@ -43,7 +43,7 @@ package struct EncoderRerankerModelConfiguration: Sendable {
+ }
+
+ /// Encoder models with a sequence-classification head that produces reranker logits.
+-package protocol RerankerModel: EmbeddingModel {
++public protocol RerankerModel: EmbeddingModel {
+     var rerankerConfiguration: EncoderRerankerModelConfiguration { get }
+
+     func score(
 diff --git a/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift b/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..6fee2dab39e311aff8f17d82c2bdebf91a8adada
+index 0000000000000000000000000000000000000000..e86bb8e88e220a8989f225a33919ab9220c81cce
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift
 @@ -0,0 +1,44 @@
@@ -464,17 +222,17 @@ index 0000000000000000000000000000000000000000..6fee2dab39e311aff8f17d82c2bdebf9
 +import MLXNN
 +
 +/// LFM2 layers for a checkpoint that supplies embeddings in place of token IDs.
-+package final class LFM2EmbeddedEncoder: Module {
++public final class LFM2EmbeddedEncoder: Module {
 +    let layers: [LFM2DecoderLayer]
 +    @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
 +
-+    package init(_ config: LFM2Configuration, width: Int) throws {
++    public init(_ config: LFM2Configuration, width: Int) throws {
 +        _ = try Self.geometry(config, width: width)
 +        layers = (0 ..< config.hiddenLayers).map { LFM2DecoderLayer(config, layerIdx: $0) }
 +        _embeddingNorm.wrappedValue = RMSNorm(dimensions: width, eps: config.normEps)
 +    }
 +
-+    package static func geometry(_ config: LFM2Configuration, width: Int) throws
++    public static func geometry(_ config: LFM2Configuration, width: Int) throws
 +        -> (layers: Int, heads: Int, intermediate: Int)
 +    {
 +        try config.validateModelConfiguration()
@@ -490,7 +248,7 @@ index 0000000000000000000000000000000000000000..6fee2dab39e311aff8f17d82c2bdebf9
 +        return (config.hiddenLayers, config.attentionHeads, intermediate)
 +    }
 +
-+    package func callAsFunction(_ embeddings: MLXArray, attention: any KVCache) throws -> MLXArray {
++    public func callAsFunction(_ embeddings: MLXArray, attention: any KVCache) throws -> MLXArray {
 +        var hidden = embeddings
 +        for layer in layers {
 +            try Task.checkCancellation()
@@ -499,145 +257,6 @@ index 0000000000000000000000000000000000000000..6fee2dab39e311aff8f17d82c2bdebf9
 +                cache: layer.isAttentionLayer ? attention : nil)
 +        }
 +        return embeddingNorm(hidden)
-+    }
-+}
-diff --git a/Libraries/MLXLLM/Models/Qwen4MoEEmbedding.swift b/Libraries/MLXLLM/Models/Qwen4MoEEmbedding.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..a1bdb8400d3df308c35870c9185a1bd9544ab8c7
---- /dev/null
-+++ b/Libraries/MLXLLM/Models/Qwen4MoEEmbedding.swift
-@@ -0,0 +1,133 @@
-+//
-+//  Qwen4MoEEmbedding.swift
-+//  mlx-swift-lm
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
-+//
-+
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+final class Qwen4NGram: Module {
-+    let sizes: [Int]
-+    let multipliers: [Int64]
-+    let heads: Int
-+    let eos: Int
-+    @ModuleInfo(key: "ngram_embedding") var tables: [Embedding]
-+
-+    init(_ config: Qwen4MoEConfiguration, index: Int) {
-+        eos = config.eosTokenId
-+        heads = config.headsPerNgram
-+        let count = heads * (config.ngramSize - 1)
-+        let dim = config.pleEmbedDim / count
-+        var candidate = config.ngramVocabSizeBase
-+        var primes = [Int]()
-+        while primes.count < (index + 1) * count {
-+            if Self.isPrime(candidate) { primes.append(candidate) }
-+            candidate += 1
-+        }
-+        sizes = Array(primes.suffix(count))
-+        let seed = (config.seed ?? 1234) &+ UInt64(10007 * index)
-+        let bound = UInt64(Int64.max) / UInt64(config.vocabSize) / 2
-+        multipliers = (0 ..< config.ngramSize).map { position in
-+            let random = Self.splitMix(seed, position: position)
-+            return Int64(2 * (random % bound) + 1)
-+        }
-+        _tables.wrappedValue = sizes.map { Embedding(embeddingCount: $0, dimensions: dim) }
-+    }
-+
-+    private static func isPrime(_ value: Int) -> Bool {
-+        var divisor = 2
-+        while divisor <= value / divisor {
-+            if value.isMultiple(of: divisor) { return false }
-+            divisor += 1
-+        }
-+        return true
-+    }
-+
-+    private static func splitMix(_ seed: UInt64, position: Int) -> UInt64 {
-+        let gamma: UInt64 = 0x9E37_79B9_7F4A_7C15
-+        var n = seed &+ (gamma &* UInt64(position + 2))
-+        n = (n ^ (n >> 30)) &* 0xBF58_476D_1CE4_E5B9
-+        n = (n ^ (n >> 27)) &* 0x94D0_49BB_1331_11EB
-+        return n ^ (n >> 31)
-+    }
-+
-+    func rows(_ ids: MLXArray, cache: ArraysCache?) -> [MLXArray] {
-+        let depth = multipliers.count - 1
-+        let previous =
-+            cache?[3]
-+            ?? MLXArray.full([ids.dim(0), depth], values: MLXArray(eos), dtype: ids.dtype)
-+        let history = concatenated([previous, ids], axis: 1)
-+        cache?[3] = qwen4History(history, count: depth, cache: cache)
-+        let factors = MLXArray(multipliers)
-+        var mixed = ids.asType(.int64) * factors[0]
-+        var indices = [MLXArray]()
-+        var prior: MLXArray?
-+        for shift in 1 ... depth {
-+            let start = depth - shift
-+            var token = history[0..., start ..< (start + ids.dim(1))]
-+            // Do not hash older tokens across the previous end-of-sequence marker.
-+            if let prior { token = MLX.where(prior .== eos, eos, token) }
-+            prior = token
-+            mixed = bitwiseXOr(mixed, token.asType(.int64) * factors[shift])
-+            let begin = (shift - 1) * heads
-+            let moduli = MLXArray(sizes[begin ..< (begin + heads)].map(Int64.init))
-+            let rows = remainder(mixed[.ellipsis, .newAxis], moduli).asType(.int32)
-+            for head in 0 ..< heads {
-+                indices.append(rows[.ellipsis, head])
-+            }
-+        }
-+        return indices
-+    }
-+
-+    func callAsFunction(_ ids: MLXArray, cache: ArraysCache?) -> MLXArray {
-+        let indices = rows(ids, cache: cache)
-+        return concatenated(tables.indices.map { tables[$0](indices[$0]) }, axis: -1)
-+    }
-+}
-+
-+final class Qwen4PLE: Module {
-+    let args: Qwen4MoEConfiguration
-+    let conv1d: Conv1d
-+    @ModuleInfo(key: "ple_embedding") var embedding: Qwen4NGram
-+    @ModuleInfo(key: "key_proj") var key: Linear
-+    @ModuleInfo(key: "value_proj") var value: Linear
-+    @ModuleInfo(key: "norm_key") var keyNorm: Qwen4GroupNorm
-+    @ModuleInfo(key: "norm_query") var queryNorm: Qwen4GroupNorm
-+    @ModuleInfo(key: "norm_conv") var convNorm: Qwen4GroupNorm
-+
-+    init(_ config: Qwen4MoEConfiguration, index: Int) {
-+        args = config
-+        _embedding.wrappedValue = Qwen4NGram(config, index: index)
-+        _key.wrappedValue = Linear(config.pleEmbedDim, config.width, bias: false)
-+        _value.wrappedValue = Linear(config.pleEmbedDim, config.hiddenSize, bias: false)
-+        _keyNorm.wrappedValue = Qwen4GroupNorm(config)
-+        _queryNorm.wrappedValue = Qwen4GroupNorm(config)
-+        _convNorm.wrappedValue = Qwen4GroupNorm(config)
-+        conv1d = Conv1d(
-+            inputChannels: config.width, outputChannels: config.width,
-+            kernelSize: config.pleConvKernelSize, dilation: config.ngramSize,
-+            groups: config.width, bias: false)
-+    }
-+
-+    func callAsFunction(_ x: MLXArray, ids: MLXArray, mask: MLXArray?, cache: ArraysCache?)
-+        -> MLXArray
-+    {
-+        let tokens = mask.map { MLX.where($0, ids, args.eosTokenId) } ?? ids
-+        let vectors = embedding(tokens, cache: cache)
-+        let products = keyNorm(key(vectors)) * queryNorm(x)
-+        let groups = products.reshaped(x.dim(0), x.dim(1), args.hcCount, args.hiddenSize)
-+        let score = groups.sum(axis: -1, keepDims: true) / sqrt(Float(args.hiddenSize))
-+        let gate = sigmoid(sign(score) * sqrt(maximum(abs(score), Float(1e-6))))
-+        var result = (gate * value(vectors).expandedDimensions(axis: -2)).reshaped(x.shape)
-+        if let mask { result = MLX.where(mask[.ellipsis, .newAxis], result, 0) }
-+        let keep = args.ngramSize * (args.pleConvKernelSize - 1)
-+        let past = cache?[2] ?? MLXArray.zeros([x.dim(0), keep, args.width], dtype: x.dtype)
-+        let full = concatenated([past, convNorm(result)], axis: 1)
-+        cache?[2] = qwen4History(full, count: keep, cache: cache)
-+        return result + silu(conv1d(full))
 +    }
 +}
 diff --git a/Libraries/MLXLMCommon/JinaRerankerScoring.swift b/Libraries/MLXLMCommon/JinaRerankerScoring.swift
@@ -774,10 +393,50 @@ index 9a3c5533d673d5e0477cfe569051e758a6152283..b0a46b7b70177737b059661f353c7e8a
      package func causalRerankerScores(
          query: String,
          documents: [String],
+diff --git a/Libraries/MLXVLM/AntialiasedResize.swift b/Libraries/MLXVLM/AntialiasedResize.swift
+index 49faed67f540b562d404c9aef37efb60f22a6683..ada3851dec3c2cc62517145aef34a21255e56406 100644
+--- a/Libraries/MLXVLM/AntialiasedResize.swift
++++ b/Libraries/MLXVLM/AntialiasedResize.swift
+@@ -17,7 +17,7 @@ import MLX
+
+ /// The `PIL.Image.Resampling` ids that torchvision's antialiased resize supports, as image
+ /// processor configs store them in `resample`.
+-package enum ResampleFilter: Int, Sendable, CaseIterable {
++public enum ResampleFilter: Int, Sendable, CaseIterable {
+     case bilinear = 2
+     case bicubic = 3
+
+@@ -124,7 +124,7 @@ package struct ResamplePass: Equatable, Sendable {
+ extension RGB8Image {
+     /// torchvision `resize(uint8 image, antialias=True)` of `oriented(orientation)`: the width
+     /// pass, then the height pass, each rounded to uint8. Large images run on the GPU, same bytes.
+-    func resized(
++    public func resized(
+         width newWidth: Int, height newHeight: Int, filter: ResampleFilter, orientation: Int = 1
+     ) -> RGB8Image {
+         precondition(newWidth >= 1 && newHeight >= 1, "height and width must be > 0")
 diff --git a/Libraries/MLXVLM/EmbeddingGemma2.swift b/Libraries/MLXVLM/EmbeddingGemma2.swift
-index 9467d145bf79dcbf18ce974b3e14df09e53f808a..08fa3b5d58c26185be57a2c2ef07ee13acbf7792 100644
+index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3f7c8c9f5 100644
 --- a/Libraries/MLXVLM/EmbeddingGemma2.swift
 +++ b/Libraries/MLXVLM/EmbeddingGemma2.swift
+@@ -26,7 +26,7 @@ nonisolated(unsafe) private let embeddingImageContext = CIContext(options: [
+ /// soft-token budget of ``Gemma4ProcessorConfiguration``, with an antialiased bicubic
+ /// resize. The Core Image resample moves a resized image's embedding to cosine 0.995
+ /// from the reference; this one keeps it above 0.9999.
+-package struct EmbeddingGemma2ImageProcessor: Sendable {
++public struct EmbeddingGemma2ImageProcessor: Sendable {
+
+     package let configuration: Gemma4ProcessorConfiguration
+
+@@ -150,7 +150,7 @@ package struct EmbeddingGemma2ImageProcessor: Sendable {
+
+     /// `[output, input]` interpolation weights of the antialiased bicubic filter
+     /// (a = -0.5) of Pillow and torchvision.
+-    static func bicubicWeights(input: Int, output: Int) -> MLXArray {
++    public static func bicubicWeights(input: Int, output: Int) -> MLXArray {
+         let scale = Double(input) / Double(output)
+         let filterScale = max(scale, 1)
+         let support = 2 * filterScale
 @@ -403,6 +403,11 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
              processing.sampleRate = Double(sampleRate)
              // A new value, not the caller's, crosses into the concurrent decoder.
@@ -904,16 +563,130 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..08fa3b5d58c26185be57a2c2ef07ee13
          return (tokens, softTokens.isEmpty ? nil : concatenated(softTokens, axis: 0))
      }
 
+diff --git a/Libraries/MLXVLM/ImagePixels.swift b/Libraries/MLXVLM/ImagePixels.swift
+index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..b256b6b032e74d78dafad7d4e0b564444d05f39d 100644
+--- a/Libraries/MLXVLM/ImagePixels.swift
++++ b/Libraries/MLXVLM/ImagePixels.swift
+@@ -15,11 +15,11 @@ import MLXLMCommon
+ /// Decoding gives the stored samples, as transformers' `load_image` does, except that RGB in a
+ /// colour space other than sRGB is converted to sRGB (see `SRGBConversion`). Per-pixel loops use
+ /// raw pointers and `while`, which are faster in Debug builds.
+-package struct RGB8Image: Equatable, Sendable {
+-    package var width: Int
+-    package var height: Int
++public struct RGB8Image: Equatable, Sendable {
++    public package(set) var width: Int
++    public package(set) var height: Int
+     /// `width * height * 3` bytes.
+-    var bytes: [UInt8]
++    public package(set) var bytes: [UInt8]
+
+     init(width: Int, height: Int, bytes: [UInt8]) {
+         precondition(width >= 0 && height >= 0, "negative image size \(width)x\(height)")
+@@ -36,7 +36,7 @@ package struct RGB8Image: Equatable, Sendable {
+
+ extension RGB8Image {
+     /// `OrientedImage(image)`, turned upright.
+-    init(_ image: UserInput.Image) throws {
++    public init(_ image: UserInput.Image) throws {
+         self = try OrientedImage(image).upright
+     }
+
+@@ -428,7 +428,7 @@ extension RGB8Image {
+ /// Decoded pixels as stored, and the EXIF orientation (1...8) that turns them upright as
+ /// `ImageOps.exif_transpose` does. `resized` reads the stored pixels through the orientation,
+ /// so a large photo is not rotated at full size first.
+-package struct OrientedImage: Sendable {
++public struct OrientedImage: Sendable {
+     package var stored: RGB8Image
+     package var orientation: Int
+
+@@ -439,8 +439,8 @@ package struct OrientedImage: Sendable {
+     }
+
+     /// The upright size.
+-    package var width: Int { orientation >= 5 ? stored.height : stored.width }
+-    package var height: Int { orientation >= 5 ? stored.width : stored.height }
++    public var width: Int { orientation >= 5 ? stored.height : stored.width }
++    public var height: Int { orientation >= 5 ? stored.width : stored.height }
+
+     package var upright: RGB8Image { stored.oriented(orientation) }
+
+@@ -451,7 +451,7 @@ package struct OrientedImage: Sendable {
+
+     /// `.url` reads the file and keeps its EXIF orientation, as `load_image` applies it.
+     /// `.ciImage` is read in its colour space, and `.array` is used as given.
+-    package init(_ image: UserInput.Image) throws {
++    public init(_ image: UserInput.Image) throws {
+         switch image.source {
+         case .url(let url):
+             self = try OrientedImage(contentsOf: url)
 diff --git a/Libraries/MLXVLM/Models/Siglip2NaFlex.swift b/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
-index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..72dbbac3831349d5f7fe610fcd1b98d1b727dc04 100644
+index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..ab499672c3835e9cce6812ec8c5b92c76145ea6b 100644
 --- a/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
 +++ b/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
-@@ -45,11 +45,13 @@ package enum Siglip2NaFlex {
+@@ -8,21 +8,35 @@ import MLXLMCommon
+ import MLXNN
+
+ /// SigLIP2 NaFlex vision tower (no pooling head), as LFM2-VL uses it.
+-package enum Siglip2NaFlex {
++public enum Siglip2NaFlex {
+
+     /// Tower hyperparameters. LFM2-VL builds them from its `vision_config`.
+-    package struct Configuration: Sendable, Equatable {
+-        var hiddenSize: Int
+-        var intermediateSize: Int
+-        var numHiddenLayers: Int
+-        var numAttentionHeads: Int
+-        var numChannels: Int
+-        var numPatches: Int
+-        var patchSize: Int
+-        var layerNormEps: Float
++    public struct Configuration: Sendable, Equatable {
++        public internal(set) var hiddenSize: Int
++        public internal(set) var intermediateSize: Int
++        public internal(set) var numHiddenLayers: Int
++        public internal(set) var numAttentionHeads: Int
++        public internal(set) var numChannels: Int
++        public internal(set) var numPatches: Int
++        public internal(set) var patchSize: Int
++        public internal(set) var layerNormEps: Float
++
++        public init(
++            hiddenSize: Int, intermediateSize: Int, numHiddenLayers: Int, numAttentionHeads: Int,
++            numChannels: Int, numPatches: Int, patchSize: Int, layerNormEps: Float
++        ) {
++            self.hiddenSize = hiddenSize
++            self.intermediateSize = intermediateSize
++            self.numHiddenLayers = numHiddenLayers
++            self.numAttentionHeads = numAttentionHeads
++            self.numChannels = numChannels
++            self.numPatches = numPatches
++            self.patchSize = patchSize
++            self.layerNormEps = layerNormEps
++        }
+     }
+
+-    final class Attention: Module {
++    public final class Attention: Module {
+         let numHeads: Int
+         let scale: Float
+
+@@ -31,7 +45,7 @@ package enum Siglip2NaFlex {
+         @ModuleInfo(key: "v_proj") var vProj: Linear
+         @ModuleInfo(key: "out_proj") var outProj: Linear
+
+-        init(dims: Int, numHeads: Int, bias: Bool = true) {
++        public init(dims: Int, numHeads: Int, bias: Bool = true) {
+             precondition(
+                 dims % numHeads == 0,
+                 "The input feature dimensions should be divisible by the number of heads")
+@@ -45,11 +59,13 @@ package enum Siglip2NaFlex {
              self._outProj.wrappedValue = Linear(dims, dims, bias: bias)
          }
 
 -        func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
-+        func callAsFunction(_ x: MLXArray, context: MLXArray? = nil, mask: MLXArray? = nil) -> MLXArray {
++        public func callAsFunction(_ x: MLXArray, context: MLXArray? = nil, mask: MLXArray? = nil) -> MLXArray {
              let (B, L) = (x.dim(0), x.dim(1))
 +            let source = context ?? x
 +            let keysLength = source.dim(1)
@@ -925,11 +698,95 @@ index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..72dbbac3831349d5f7fe610fcd1b98d1
 
              let output = MLXFast.scaledDotProductAttention(
                  queries: queries, keys: keys, values: values,
+@@ -63,16 +79,16 @@ package enum Siglip2NaFlex {
+         }
+     }
+
+-    final class MLP: Module, UnaryLayer {
++    public final class MLP: Module, UnaryLayer {
+         @ModuleInfo(key: "fc1") var fc1: Linear
+         @ModuleInfo(key: "fc2") var fc2: Linear
+
+-        init(_ config: Configuration) {
++        public init(_ config: Configuration) {
+             self._fc1.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: true)
+             self._fc2.wrappedValue = Linear(config.intermediateSize, config.hiddenSize, bias: true)
+         }
+
+-        func callAsFunction(_ x: MLXArray) -> MLXArray {
++        public func callAsFunction(_ x: MLXArray) -> MLXArray {
+             fc2(geluTanh(fc1(x)))
+         }
+     }
+@@ -105,14 +121,14 @@ package enum Siglip2NaFlex {
+         }
+     }
+
+-    final class Encoder: Module {
++    public final class Encoder: Module {
+         let layers: [EncoderLayer]
+
+-        init(_ config: Configuration) {
++        public init(_ config: Configuration) {
+             self.layers = (0 ..< config.numHiddenLayers).map { _ in EncoderLayer(config) }
+         }
+
+-        func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
++        public func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
+             layers.reduce(x) { h, layer in layer(h, mask: mask) }
+         }
+     }
+@@ -171,12 +187,12 @@ package enum Siglip2NaFlex {
+         }
+     }
+
+-    package final class VisionModel: Module {
++    public final class VisionModel: Module {
+         @ModuleInfo var embeddings: VisionEmbeddings
+         @ModuleInfo var encoder: Encoder
+         @ModuleInfo(key: "post_layernorm") var postLayernorm: LayerNorm
+
+-        package init(_ config: Configuration) {
++        public init(_ config: Configuration) {
+             self.embeddings = VisionEmbeddings(config)
+             self.encoder = Encoder(config)
+             self._postLayernorm.wrappedValue = LayerNorm(
+@@ -185,7 +201,7 @@ package enum Siglip2NaFlex {
+
+         /// pixels `[B, P, C*p*p]`, mask `[B, P]` (1 = real patch) or nil, one `(h, w)` per row.
+         /// Returns the post-layernorm last hidden state `[B, P, D]`.
+-        func callAsFunction(_ pixels: MLXArray, spatialShapes: [(Int, Int)], mask: MLXArray?)
++        public func callAsFunction(_ pixels: MLXArray, spatialShapes: [(Int, Int)], mask: MLXArray?)
+             -> MLXArray
+         {
+             let x = embeddings(pixels, spatialShapes: spatialShapes)
+@@ -251,17 +267,17 @@ package enum Siglip2NaFlex {
+ // MARK: - Patches
+
+ /// The SigLIP2 NaFlex vision-tower input for a set of views.
+-package struct Siglip2Patches {
++public struct Siglip2Patches {
+     /// `[views, patches, 3 * patch * patch]` float32 in (py, px, c) order, zero padded.
+-    package var pixels: MLXArray
++    public var pixels: MLXArray
+     /// `(rows, columns)` of patches per view.
+-    package var spatialShapes: [(Int, Int)]
++    public var spatialShapes: [(Int, Int)]
+ }
+
+ /// Patches for SigLIP2 NaFlex, padded to `maxPatches` per crop. Each crop is cut to whole
+ /// patches, as `convert_image_to_patches` does. `table[channel * 256 + byte]` normalises each
+ /// byte, as `LFM2VLImageSettings.normalizationTable()` makes it.
+-package func siglip2Patches(
++public func siglip2Patches(
+     _ crops: [RGB8Image], patchSize: Int, maxPatches: Int, table: [Float]
+ ) -> Siglip2Patches {
+     precondition(table.count == 3 * 256, "the table needs 768 entries")
 diff --git a/Libraries/MLXVLM/MultimodalEmbedding.swift b/Libraries/MLXVLM/MultimodalEmbedding.swift
-index 7bec4ae3b6574f4a6cd26a4fab9db26d79ffbbff..865cd3cac76e7d927c9a17348d4e94b7edbd6834 100644
+index 7bec4ae3b6574f4a6cd26a4fab9db26d79ffbbff..8c4cf40ec1eb1b26c0d0fb721c923a3f029f2662 100644
 --- a/Libraries/MLXVLM/MultimodalEmbedding.swift
 +++ b/Libraries/MLXVLM/MultimodalEmbedding.swift
-@@ -72,3 +72,26 @@ extension MultimodalEmbedding {
+@@ -72,3 +72,32 @@ extension MultimodalEmbedding {
      @discardableResult
      public func evict(_ components: Set<ModelComponent>) async -> Set<ModelComponent> { [] }
  }
@@ -950,6 +807,12 @@ index 7bec4ae3b6574f4a6cd26a4fab9db26d79ffbbff..865cd3cac76e7d927c9a17348d4e94b7
 +    public let index: Int
 +    public let count: Int
 +    public let limit: Int
++
++    public init(index: Int, count: Int, limit: Int) {
++        self.index = index
++        self.count = count
++        self.limit = limit
++    }
 +}
 +
 +/// Serve the model's default input format without silently shortening text.
@@ -957,7 +820,7 @@ index 7bec4ae3b6574f4a6cd26a4fab9db26d79ffbbff..865cd3cac76e7d927c9a17348d4e94b7
 +    func embedWithUsage(_ inputs: sending [EmbeddingInput]) async throws -> EmbeddingBatch
 +}
 diff --git a/Libraries/MLXVLM/PillowBicubicResize.swift b/Libraries/MLXVLM/PillowBicubicResize.swift
-index 91003d480533b662f734578ed03100c0d921bbd8..755dfe59fb621eaeb7f69b2e995ea54260def409 100644
+index 91003d480533b662f734578ed03100c0d921bbd8..79dfe8977cb0b761f919bcd8df91b938f40ce3fd 100644
 --- a/Libraries/MLXVLM/PillowBicubicResize.swift
 +++ b/Libraries/MLXVLM/PillowBicubicResize.swift
 @@ -13,10 +13,16 @@ extension ResampleTaps {
@@ -998,7 +861,7 @@ index 91003d480533b662f734578ed03100c0d921bbd8..755dfe59fb621eaeb7f69b2e995ea542
  }
 
  /// Pillow `bicubic_filter`: the Keys cubic with a = -0.5, in Pillow's arithmetic.
-@@ -56,6 +66,16 @@ private func pillowBicubic(_ x: Double) -> Double {
+@@ -56,11 +66,21 @@ private func pillowBicubic(_ x: Double) -> Double {
      return 0
  }
 
@@ -1015,6 +878,12 @@ index 91003d480533b662f734578ed03100c0d921bbd8..755dfe59fb621eaeb7f69b2e995ea542
  extension RGB8Image {
      /// PIL `Image.resize((width, height), Image.Resampling.BICUBIC)` on the RGB image
      /// `oriented(orientation)`, without `box` or `reducing_gap`. Large images run on the GPU
+     /// with the same bytes, as `resized` does.
+-    package func resizedPILBicubic(
++    public func resizedPILBicubic(
+         width newWidth: Int, height newHeight: Int, orientation: Int = 1
+     ) -> RGB8Image {
+         precondition(newWidth >= 1 && newHeight >= 1, "height and width must be > 0")
 @@ -73,6 +93,22 @@ extension RGB8Image {
      /// skipped when its size already matches. Pillow sums in a C `int`, as the GPU kernel does.
      func pillowBicubicPasses(
@@ -1025,7 +894,7 @@ index 91003d480533b662f734578ed03100c0d921bbd8..755dfe59fb621eaeb7f69b2e995ea542
 +        }
 +    }
 +
-+    func resizedPILLanczos(width newWidth: Int, height newHeight: Int) -> RGB8Image {
++    public func resizedPILLanczos(width newWidth: Int, height newHeight: Int) -> RGB8Image {
 +        resampled(
 +            pillowPasses(width: newWidth, height: newHeight, orientation: 1) {
 +                ResampleTaps(pillowLanczosInSize: $0, outSize: $1)
@@ -1129,548 +998,6 @@ index 2ceb798421617a1607209cd262014e603eb34e81..8f0bf151b7a8569bdca32d6c9ef5a304
          }
      }
  }
-diff --git a/Libraries/MLXVLM/Siglip2ImageEmbedding.swift b/Libraries/MLXVLM/Siglip2ImageEmbedding.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..fe5f6de17a5934335c3362cb4255ec238f1a8486
---- /dev/null
-+++ b/Libraries/MLXVLM/Siglip2ImageEmbedding.swift
-@@ -0,0 +1,385 @@
-+// Copyright © 2026 MLX Swift LM Contributors.
-+
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+/// Image embeddings from a fixed SigLIP or SigLIP2 NaFlex checkpoint.
-+public actor Siglip2ImageEmbedding: CountedMultimodalEmbedding {
-+    public enum Error: Swift.Error, LocalizedError {
-+        case unsupportedCheckpoint, unsupportedInput, invalidEmbedding
-+
-+        public var errorDescription: String? {
-+            switch self {
-+            case .unsupportedCheckpoint: "Provide a floating-point fixed SigLIP or SigLIP2 NaFlex checkpoint."
-+            case .unsupportedInput: "Provide one image or one supported text input per SigLIP2 item."
-+            case .invalidEmbedding: "SigLIP2 returned an invalid embedding."
-+            }
-+        }
-+    }
-+
-+    public let supportedModalities: Set<EmbeddingModality>
-+    private let model: Siglip2ImageModel
-+    private let processor: ImageProcessor
-+    private let text: Siglip2TextEmbedding?
-+
-+    public static func supportsCheckpoint(at directory: URL) -> Bool {
-+        (try? settings(in: directory)) != nil
-+    }
-+
-+    public static func supportsTextCheckpoint(at directory: URL) -> Bool {
-+        guard let (vision, _, text) = try? settings(in: directory), let text else { return false }
-+        guard (try? text.validate(visionWidth: vision.hiddenSize)) != nil else { return false }
-+        return ["tokenizer.json", "tokenizer_config.json"].allSatisfy {
-+            FileManager.default.isReadableFile(atPath: directory.appendingPathComponent($0).path)
-+        }
-+    }
-+
-+    package init(configuration: ResolvedModelConfiguration, tokenizerLoader: any TokenizerLoader)
-+        async throws
-+    {
-+        guard !configuration.excludedComponents.contains(.vision) else {
-+            throw OnDemandComponentError.unavailable(.vision)
-+        }
-+        let (settings, processor, textSettings) = try Self.settings(in: configuration.modelDirectory)
-+        let model = Siglip2ImageModel(settings, fixedConvolution: processor.isFixed)
-+        try await loadWeights(
-+            modelDirectory: configuration.modelDirectory, model: model,
-+            weightFileSelection: configuration.weightFileSelection)
-+        try Task.checkCancellation()
-+        if let textSettings {
-+            try textSettings.validate(visionWidth: settings.hiddenSize)
-+            text = try await Siglip2TextEmbedding(
-+                configuration: configuration, settings: textSettings, tokenizerLoader: tokenizerLoader)
-+            supportedModalities = [.text, .image]
-+        } else {
-+            text = nil
-+            supportedModalities = [.image]
-+        }
-+        self.model = model
-+        self.processor = processor
-+    }
-+
-+    public func embed(_ inputs: sending [EmbeddingInput], task: EmbeddingTask) async throws
-+        -> [[Float]]
-+    {
-+        try await embedWithUsage(inputs).vectors
-+    }
-+
-+    public func embedWithUsage(_ inputs: sending [EmbeddingInput]) async throws -> EmbeddingBatch {
-+        var vectors: [[Float]] = []
-+        var counts: [Int] = []
-+        for (index, input) in inputs.enumerated() {
-+            try Task.checkCancellation()
-+            guard input.parts.count == 1 else {
-+                throw Error.unsupportedInput
-+            }
-+            let encoded: MLXArray
-+            let count: Int
-+            switch input.parts[0] {
-+            case .image(let image):
-+                let patches = try processor.prepare(image)
-+                let (height, width) = patches.spatialShapes[0]
-+                let hidden = model.vision(
-+                    patches.pixels, spatialShapes: patches.spatialShapes, mask: nil)
-+                encoded = model.head(hidden)
-+                count = height * width
-+            case .text(let value):
-+                guard let text else { throw Error.unsupportedInput }
-+                (encoded, count) = try text.encode(value, index: index)
-+            case .audio, .video:
-+                throw Error.unsupportedInput
-+            }
-+            let pooled = encoded.asType(.float32)
-+            let vector = pooled / maximum(MLXLinalg.norm(pooled), MLXArray(Float(1e-12)))
-+            try MLX.checkedEval(vector)
-+            try Task.checkCancellation()
-+            let values = vector.asArray(Float.self)
-+            guard values.allSatisfy(\.isFinite), values.contains(where: { $0 != 0 }) else {
-+                throw Error.invalidEmbedding
-+            }
-+            vectors.append(values)
-+            counts.append(count)
-+        }
-+        return EmbeddingBatch(vectors: vectors, tokenCounts: counts)
-+    }
-+
-+    private struct Metadata: Decodable {
-+        let modelType: String
-+        let architectures: [String]?
-+        let visionConfig: Vision
-+        let textConfig: Siglip2TextModel.Configuration?
-+        let quantization: BaseConfiguration.Quantization?
-+
-+        struct Vision: Decodable {
-+            let modelType: String
-+            let hiddenSize: Int?
-+            let intermediateSize: Int?
-+            let numHiddenLayers: Int?
-+            let numAttentionHeads: Int?
-+            let numChannels: Int?
-+            let numPatches: Int?
-+            let patchSize: Int?
-+            let layerNormEps: Float?
-+            let hiddenAct: String?
-+            let visionUseHead: Bool?
-+
-+            func validated(fixedPatches: Int? = nil) throws -> Siglip2NaFlex.Configuration {
-+                let config = Siglip2NaFlex.Configuration(
-+                    hiddenSize: hiddenSize ?? 768, intermediateSize: intermediateSize ?? 3_072,
-+                    numHiddenLayers: numHiddenLayers ?? 12,
-+                    numAttentionHeads: numAttentionHeads ?? 12, numChannels: numChannels ?? 3,
-+                    numPatches: fixedPatches ?? numPatches ?? 256, patchSize: patchSize ?? 16,
-+                    layerNormEps: layerNormEps ?? 1e-6)
-+                let edge = Int(Double(max(0, config.numPatches)).squareRoot())
-+                let visionType = fixedPatches == nil ? "siglip2_vision_model" : "siglip_vision_model"
-+                guard modelType == visionType, visionUseHead != false,
-+                    hiddenAct == nil || hiddenAct == "gelu_pytorch_tanh",
-+                    (1...16_384).contains(config.hiddenSize),
-+                    (1...65_536).contains(config.intermediateSize),
-+                    (1...128).contains(config.numHiddenLayers),
-+                    config.numAttentionHeads > 0,
-+                    config.hiddenSize.isMultiple(of: config.numAttentionHeads),
-+                    config.numChannels == 3, (1...64).contains(config.patchSize),
-+                    (1...4_096).contains(config.numPatches), edge * edge == config.numPatches,
-+                    config.layerNormEps.isFinite, config.layerNormEps > 0
-+                else { throw Error.unsupportedCheckpoint }
-+                return config
-+            }
-+        }
-+    }
-+
-+    private struct FixedMetadata: Decodable {
-+        let visionConfig: Vision
-+
-+        struct Vision: Decodable {
-+            let imageSize: Int?
-+            let numPatches: Int?
-+        }
-+    }
-+
-+    private enum ImageProcessor {
-+        case naFlex(Processor)
-+        case fixed(FixedProcessor, Int)
-+
-+        var isFixed: Bool {
-+            if case .fixed = self { return true }
-+            return false
-+        }
-+
-+        func prepare(_ image: UserInput.Image) throws -> Siglip2Patches {
-+            switch self {
-+            case .naFlex(let processor): try processor.prepare(image)
-+            case .fixed(let processor, let patch): try processor.prepare(image, patchSize: patch)
-+            }
-+        }
-+    }
-+
-+    private struct FixedProcessor: Decodable {
-+        struct Size: Decodable {
-+            let height: Int
-+            let width: Int
-+            let shortestEdge: Int?
-+            let longestEdge: Int?
-+        }
-+
-+        let imageProcessorType: String
-+        let processorClass: String?
-+        let size: Size
-+        let patchSize: Int?
-+        let maxNumPatches: Int?
-+        let imageMean: [Float]
-+        let imageStd: [Float]
-+        let rescaleFactor: Float
-+        let resample: Int
-+        let doResize: Bool
-+        let doNormalize: Bool
-+        let doRescale: Bool
-+        let doConvertRgb: Bool?
-+        let doCenterCrop: Bool?
-+        let doPad: Bool?
-+
-+        func validate(side: Int, patchSize: Int) throws {
-+            guard ["SiglipImageProcessor", "SiglipImageProcessorFast"].contains(imageProcessorType),
-+                processorClass == nil || processorClass == "SiglipProcessor",
-+                size.height == side, size.width == side, size.shortestEdge == nil, size.longestEdge == nil,
-+                self.patchSize == nil || self.patchSize == patchSize, maxNumPatches == nil,
-+                doConvertRgb != false, doCenterCrop != true, doPad != true,
-+                imageMean.count == 3, imageStd.count == 3, imageMean.allSatisfy(\.isFinite),
-+                imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
-+                rescaleFactor.isFinite, rescaleFactor > 0,
-+                ResampleFilter(rawValue: resample) != nil, doResize, doNormalize, doRescale
-+            else { throw Error.unsupportedCheckpoint }
-+        }
-+
-+        func prepare(_ image: UserInput.Image, patchSize: Int) throws -> Siglip2Patches {
-+            guard let filter = ResampleFilter(rawValue: resample) else {
-+                throw Error.unsupportedCheckpoint
-+            }
-+            let source = try RGB8Image(image)
-+            let resized = source.resized(width: size.width, height: size.height, filter: filter)
-+            let patches = (size.width / patchSize) * (size.height / patchSize)
-+            return siglip2Patches(
-+                [resized], patchSize: patchSize, maxPatches: patches,
-+                table: normalizationTable(mean: imageMean, std: imageStd, rescale: rescaleFactor))
-+        }
-+    }
-+
-+    private static func normalizationTable(mean: [Float], std: [Float], rescale: Float) -> [Float] {
-+        (0..<3).flatMap { channel in
-+            (0..<256).map { value in (Float(value) * rescale - mean[channel]) / std[channel] }
-+        }
-+    }
-+
-+    private struct Processor: Decodable {
-+        let imageProcessorType: String
-+        let patchSize: Int
-+        let maxNumPatches: Int
-+        let imageMean: [Float]
-+        let imageStd: [Float]
-+        let rescaleFactor: Float
-+        let resample: Int
-+        let doResize: Bool
-+        let doNormalize: Bool
-+        let doRescale: Bool
-+
-+        func validate(patchSize: Int) throws {
-+            guard ["Siglip2ImageProcessor", "Siglip2ImageProcessorFast"].contains(imageProcessorType),
-+                self.patchSize == patchSize, (1...4_096).contains(maxNumPatches),
-+                imageMean.count == 3, imageStd.count == 3,
-+                imageMean.allSatisfy(\.isFinite),
-+                imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
-+                rescaleFactor.isFinite, rescaleFactor > 0,
-+                resample == ResampleFilter.bilinear.rawValue, doResize, doNormalize, doRescale
-+            else { throw Error.unsupportedCheckpoint }
-+        }
-+
-+        func prepare(_ image: UserInput.Image) throws -> Siglip2Patches {
-+            let source = try RGB8Image(image)
-+            guard source.width > 0, source.height > 0 else { throw Error.unsupportedInput }
-+            func patches(_ pixels: Int, scale: Double) -> Int {
-+                max(1, Int(ceil(Double(pixels) * scale / Double(patchSize))))
-+            }
-+            // Find the largest scale that fits the patch budget.
-+            var low = 0.000001
-+            var high = 100.0
-+            while high - low >= 0.00001 {
-+                let middle = (low + high) / 2
-+                if patches(source.width, scale: middle) <= maxNumPatches
-+                    / patches(source.height, scale: middle)
-+                {
-+                    low = middle
-+                } else {
-+                    high = middle
-+                }
-+            }
-+            let width = patches(source.width, scale: low)
-+            let height = patches(source.height, scale: low)
-+            guard width <= maxNumPatches / height else { throw Error.unsupportedInput }
-+            let resized = source.resized(
-+                width: width * patchSize, height: height * patchSize, filter: .bilinear)
-+            let table = normalizationTable(mean: imageMean, std: imageStd, rescale: rescaleFactor)
-+            return siglip2Patches(
-+                [resized], patchSize: patchSize, maxPatches: width * height, table: table)
-+        }
-+    }
-+
-+    private static func settings(in directory: URL) throws
-+        -> (Siglip2NaFlex.Configuration, ImageProcessor, Siglip2TextModel.Configuration?)
-+    {
-+        let decoder = JSONDecoder()
-+        decoder.keyDecodingStrategy = .convertFromSnakeCase
-+        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
-+        let metadata = try decoder.decode(Metadata.self, from: data)
-+        let processorData = try Data(
-+            contentsOf: directory.appendingPathComponent("preprocessor_config.json"))
-+        if metadata.modelType == "siglip" {
-+            let fixed = try decoder.decode(FixedMetadata.self, from: data).visionConfig
-+            let base = try JSONDecoder().decode(BaseConfiguration.self, from: data)
-+            let side = fixed.imageSize ?? 224
-+            let patch = metadata.visionConfig.patchSize ?? 16
-+            guard metadata.architectures == nil || metadata.architectures == ["SiglipModel"],
-+                base.perLayerQuantization == nil, fixed.numPatches == nil, (1...4_096).contains(side),
-+                (1...64).contains(patch), side.isMultiple(of: patch)
-+            else { throw Error.unsupportedCheckpoint }
-+            let grid = side / patch
-+            let config = try metadata.visionConfig.validated(fixedPatches: grid * grid)
-+            let processor = try decoder.decode(FixedProcessor.self, from: processorData)
-+            try processor.validate(side: side, patchSize: patch)
-+            return (config, .fixed(processor, patch), nil)
-+        }
-+        guard metadata.modelType == "siglip2", metadata.architectures == ["Siglip2Model"],
-+            metadata.quantization == nil
-+        else { throw Error.unsupportedCheckpoint }
-+        let config = try metadata.visionConfig.validated()
-+        let processor = try decoder.decode(Processor.self, from: processorData)
-+        try processor.validate(patchSize: config.patchSize)
-+        return (config, .naFlex(processor), metadata.textConfig)
-+    }
-+}
-+
-+final class Siglip2ImageModel: Module, BaseLanguageModel {
-+    @ModuleInfo(key: "vision_model") var vision: Siglip2NaFlex.VisionModel
-+    let head: PoolingHead
-+    private let width: Int
-+    private let fixedPatchSize: Int?
-+    var excludedCheckpointNamespaces: [String] { ["text_model", "logit_scale", "logit_bias"] }
-+
-+    init(_ config: Siglip2NaFlex.Configuration, fixedConvolution: Bool = false) {
-+        _vision.wrappedValue = Siglip2NaFlex.VisionModel(config)
-+        head = PoolingHead(config)
-+        width = config.hiddenSize
-+        fixedPatchSize = fixedConvolution ? config.patchSize : nil
-+    }
-+
-+    func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-+        let prefix = "vision_model.head."
-+        var result = weights.filter { !$0.key.hasPrefix(prefix) }
-+        if let patch = fixedPatchSize {
-+            let name = "vision_model.embeddings.patch_embedding.weight"
-+            guard let convolution = result[name], convolution.shape == [width, 3, patch, patch],
-+                weights.values.allSatisfy({ [.float16, .bfloat16, .float32].contains($0.dtype) })
-+            else { throw Siglip2ImageEmbedding.Error.unsupportedCheckpoint }
-+            // The shared tower flattens each patch in row, column, channel order.
-+            result[name] = convolution.transposed(0, 2, 3, 1).reshaped(width, patch * patch * 3)
-+        }
-+        for (key, value) in weights where key.hasPrefix(prefix) {
-+            let name = String(key.dropFirst(prefix.count))
-+            if name == "attention.in_proj_weight" || name == "attention.in_proj_bias" {
-+                let weight = name.hasSuffix("weight")
-+                guard value.shape == (weight ? [3 * width, width] : [3 * width]) else {
-+                    throw Siglip2ImageEmbedding.Error.unsupportedCheckpoint
-+                }
-+                let suffix = weight ? "weight" : "bias"
-+                for (index, projection) in ["q_proj", "k_proj", "v_proj"].enumerated() {
-+                    result["head.attention.\(projection).\(suffix)"] =
-+                        value[(index * width)..<((index + 1) * width)]
-+                }
-+            } else {
-+                result["head." + name] = value
-+            }
-+        }
-+        return result
-+    }
-+
-+    final class PoolingHead: Module {
-+        @ParameterInfo var probe: MLXArray
-+        let attention: Siglip2NaFlex.Attention
-+        let layernorm: LayerNorm
-+        let mlp: Siglip2NaFlex.MLP
-+
-+        init(_ config: Siglip2NaFlex.Configuration) {
-+            _probe.wrappedValue = MLXArray.zeros([1, 1, config.hiddenSize])
-+            attention = Siglip2NaFlex.Attention(
-+                dims: config.hiddenSize, numHeads: config.numAttentionHeads)
-+            layernorm = LayerNorm(dimensions: config.hiddenSize, eps: config.layerNormEps)
-+            mlp = Siglip2NaFlex.MLP(config)
-+        }
-+
-+        func callAsFunction(_ hidden: MLXArray) -> MLXArray {
-+            let output = attention(probe, context: hidden)
-+            return (output + mlp(layernorm(output)))[0, 0]
-+        }
-+    }
-+}
-diff --git a/Libraries/MLXVLM/Siglip2TextEmbedding.swift b/Libraries/MLXVLM/Siglip2TextEmbedding.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..a453924ffa6b66c42aeebab75045c41716b022db
---- /dev/null
-+++ b/Libraries/MLXVLM/Siglip2TextEmbedding.swift
-@@ -0,0 +1,145 @@
-+// Copyright © 2026 MLX Swift LM Contributors.
-+
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+struct Siglip2TextEmbedding {
-+    let model: Siglip2TextModel
-+    let tokenizer: any Tokenizer
-+    let pad: Int
-+    let eos: Int
-+
-+    struct TokenizerSettings: Decodable {
-+        let padToken: String
-+    }
-+
-+    init(
-+        configuration: ResolvedModelConfiguration, settings: Siglip2TextModel.Configuration,
-+        tokenizerLoader: any TokenizerLoader
-+    ) async throws {
-+        let directory = configuration.tokenizerDirectory
-+        let decoder = JSONDecoder()
-+        decoder.keyDecodingStrategy = .convertFromSnakeCase
-+        let tokens = try decoder.decode(TokenizerSettings.self, from: Data(
-+            contentsOf: directory.appendingPathComponent("tokenizer_config.json")))
-+        let tokenizer = try await tokenizerLoader.load(from: directory)
-+        guard let pad = tokenizer.convertTokenToId(tokens.padToken),
-+            let eos = tokenizer.eosTokenId, pad != eos,
-+            (0..<settings.vocabSize).contains(pad), (0..<settings.vocabSize).contains(eos)
-+        else { throw Siglip2ImageEmbedding.Error.unsupportedCheckpoint }
-+        let model = Siglip2TextModel(settings)
-+        try await loadWeights(
-+            modelDirectory: configuration.modelDirectory, model: model,
-+            weightFileSelection: configuration.weightFileSelection)
-+        try Task.checkCancellation()
-+        self.model = model
-+        self.tokenizer = tokenizer
-+        self.pad = pad
-+        self.eos = eos
-+    }
-+
-+    func encode(_ text: String, index: Int) throws -> (MLXArray, Int) {
-+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-+            throw Siglip2ImageEmbedding.Error.unsupportedInput
-+        }
-+        let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
-+        let count = tokens.count + 1
-+        let length = model.settings.length
-+        guard count <= length else {
-+            throw EmbeddingContextExceeded(index: index, count: count, limit: length)
-+        }
-+        guard tokens.allSatisfy({ (0..<model.settings.vocabSize).contains($0) }) else {
-+            throw Siglip2ImageEmbedding.Error.unsupportedInput
-+        }
-+        let ids = tokens + [eos] + Array(repeating: pad, count: length - count)
-+        return (model(MLXArray(ids.map(Int32.init), [1, length])), count)
-+    }
-+}
-+
-+final class Siglip2TextModel: Module, BaseLanguageModel {
-+    struct Configuration: Decodable {
-+        let modelType: String
-+        let vocabSize: Int
-+        let hiddenSize: Int?
-+        let intermediateSize: Int?
-+        let numHiddenLayers: Int?
-+        let numAttentionHeads: Int?
-+        let maxPositionEmbeddings: Int?
-+        let hiddenAct: String?
-+        let layerNormEps: Float?
-+        let projectionSize: Int?
-+
-+        var length: Int { maxPositionEmbeddings ?? 64 }
-+        var outputSize: Int { projectionSize ?? (hiddenSize ?? 768) }
-+
-+        var layers: Siglip2NaFlex.Configuration {
-+            .init(
-+                hiddenSize: hiddenSize ?? 768, intermediateSize: intermediateSize ?? 3_072,
-+                numHiddenLayers: numHiddenLayers ?? 12, numAttentionHeads: numAttentionHeads ?? 12,
-+                numChannels: 0, numPatches: 0, patchSize: 0, layerNormEps: layerNormEps ?? 1e-6)
-+        }
-+
-+        func validate(visionWidth: Int) throws {
-+            let config = layers
-+            guard modelType == "siglip2_text_model", outputSize == visionWidth,
-+                hiddenAct == nil || hiddenAct == "gelu_pytorch_tanh",
-+                (1...Int(Int32.max)).contains(vocabSize), (1...64).contains(length),
-+                (1...16_384).contains(config.hiddenSize),
-+                (1...65_536).contains(config.intermediateSize),
-+                (1...128).contains(config.numHiddenLayers),
-+                config.numAttentionHeads > 0,
-+                config.hiddenSize.isMultiple(of: config.numAttentionHeads),
-+                config.layerNormEps.isFinite, config.layerNormEps > 0
-+            else { throw Siglip2ImageEmbedding.Error.unsupportedCheckpoint }
-+        }
-+    }
-+
-+    let settings: Configuration
-+    let embeddings: TextEmbeddings
-+    let encoder: Siglip2NaFlex.Encoder
-+    @ModuleInfo(key: "final_layer_norm") var norm: LayerNorm
-+    let head: Linear
-+    var excludedCheckpointNamespaces: [String] { ["vision_model", "logit_scale", "logit_bias"] }
-+
-+    init(_ settings: Configuration) {
-+        self.settings = settings
-+        let config = settings.layers
-+        embeddings = TextEmbeddings(settings)
-+        encoder = Siglip2NaFlex.Encoder(config)
-+        _norm.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: config.layerNormEps)
-+        head = Linear(config.hiddenSize, settings.outputSize)
-+    }
-+
-+    func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-+        let prefix = "text_model."
-+        var result: [String: MLXArray] = [:]
-+        for (key, value) in weights {
-+            guard key.hasPrefix(prefix) else { throw Siglip2ImageEmbedding.Error.unsupportedCheckpoint }
-+            result[String(key.dropFirst(prefix.count))] = value
-+        }
-+        return result
-+    }
-+
-+    func callAsFunction(_ ids: MLXArray) -> MLXArray {
-+        // The released processor uses a fixed padded row and passes no text attention mask.
-+        let hidden = norm(encoder(embeddings(ids)))
-+        return head(hidden[0, -1])
-+    }
-+
-+    final class TextEmbeddings: Module {
-+        @ModuleInfo(key: "token_embedding") var token: Embedding
-+        @ModuleInfo(key: "position_embedding") var position: Embedding
-+
-+        init(_ settings: Configuration) {
-+            let width = settings.layers.hiddenSize
-+            _token.wrappedValue = Embedding(embeddingCount: settings.vocabSize, dimensions: width)
-+            _position.wrappedValue = Embedding(embeddingCount: settings.length, dimensions: width)
-+        }
-+
-+        func callAsFunction(_ ids: MLXArray) -> MLXArray {
-+            token(ids) + position.weight
-+        }
-+    }
-+}
 diff --git a/Tests/MLXLMTests/EmbeddingGemma2Tests.swift b/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
 index 768c30ff5a6aeef06ee1efbf71b238922fdcc2ea..338e74ca3d8fb5067c7d2203abdff1ddcbb7eaa7 100644
 --- a/Tests/MLXLMTests/EmbeddingGemma2Tests.swift
@@ -1839,325 +1166,3 @@ index 768c30ff5a6aeef06ee1efbf71b238922fdcc2ea..338e74ca3d8fb5067c7d2203abdff1dd
      private static var imagePixels: MLXArray {
          MLXArray((0 ..< 3 * 16 * 16).map { Float($0 % 251) / 250 }, [1, 3, 16, 16])
      }
-diff --git a/Tests/MLXLMTests/Siglip2ImageEmbeddingTests.swift b/Tests/MLXLMTests/Siglip2ImageEmbeddingTests.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..d158a0d007322c02f5b3b1c90022c03447423898
---- /dev/null
-+++ b/Tests/MLXLMTests/Siglip2ImageEmbeddingTests.swift
-@@ -0,0 +1,316 @@
-+// Copyright © 2026 MLX Swift LM Contributors.
-+
-+import CoreImage
-+import Darwin
-+import Foundation
-+import MLX
-+import MLXHuggingFace
-+import MLXLMCommon
-+import Testing
-+import Tokenizers
-+
-+@testable import MLXVLM
-+
-+struct Siglip2ImageEmbeddingTests {
-+    private let textConfiguration = """
-+        {"model_type":"siglip2_text_model","vocab_size":8,"hidden_size":8,
-+         "intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,
-+         "max_position_embeddings":4}
-+        """
-+
-+    private struct UnusedTokenizer: TokenizerLoader {
-+        func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
-+            throw Siglip2ImageEmbedding.Error.unsupportedInput
-+        }
-+    }
-+
-+    private func checkpoint(textConfig: String? = nil, destination: URL? = nil) throws -> URL {
-+        let directory =
-+            destination
-+            ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-+        let textField = textConfig.map { ", \"text_config\": \($0)" } ?? ""
-+        let config = """
-+            {"model_type":"siglip2","architectures":["Siglip2Model"],
-+             "vision_config":{"model_type":"siglip2_vision_model","hidden_size":8,
-+             "intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,
-+             "patch_size":2,"num_patches":4}\(textField)}
-+            """
-+        let processor = """
-+            {"image_processor_type":"Siglip2ImageProcessorFast","patch_size":2,"max_num_patches":4,
-+             "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"resample":2,
-+             "rescale_factor":0.00392156862745098,"do_resize":true,"do_rescale":true,"do_normalize":true}
-+            """
-+        try Data(config.utf8).write(to: directory.appendingPathComponent("config.json"))
-+        try Data(processor.utf8).write(to: directory.appendingPathComponent("preprocessor_config.json"))
-+        if textConfig != nil {
-+            try Data(#"{"pad_token":"<pad>"}"#.utf8)
-+                .write(to: directory.appendingPathComponent("tokenizer_config.json"))
-+        }
-+        return directory
-+    }
-+
-+    private func visionWeights(_ fixture: Siglip2ImageModel) throws -> [String: MLXArray] {
-+        var weights = Dictionary(uniqueKeysWithValues: fixture.parameters().flattened())
-+        for key in weights.keys.filter({ $0.hasPrefix("head.") }) {
-+            weights["vision_model." + key] = weights.removeValue(forKey: key)
-+        }
-+        let prefix = "vision_model.head.attention."
-+        for suffix in ["weight", "bias"] {
-+            let qkv = try ["q_proj", "k_proj", "v_proj"].map { projection in
-+                let weight = weights.removeValue(forKey: prefix + projection + "." + suffix)
-+                return try #require(weight)
-+            }
-+            weights[prefix + "in_proj_" + suffix] = concatenated(qkv)
-+        }
-+        return weights
-+    }
-+
-+    private func visionModel() -> Siglip2ImageModel {
-+        withRandomState(MLXRandom.RandomState(seed: 87)) {
-+            Siglip2ImageModel(.init(
-+                hiddenSize: 8, intermediateSize: 16, numHiddenLayers: 1,
-+                numAttentionHeads: 2, numChannels: 3, numPatches: 4, patchSize: 2,
-+                layerNormEps: 1e-6))
-+        }
-+    }
-+
-+    private func writeCombinedWeights(to directory: URL) throws -> Siglip2TextModel {
-+        let decoder = JSONDecoder()
-+        decoder.keyDecodingStrategy = .convertFromSnakeCase
-+        let settings = try decoder.decode(
-+            Siglip2TextModel.Configuration.self, from: Data(textConfiguration.utf8))
-+        let text = withRandomState(MLXRandom.RandomState(seed: 88)) {
-+            Siglip2TextModel(settings)
-+        }
-+        var weights = try visionWeights(visionModel())
-+        for (key, tensor) in text.parameters().flattened() {
-+            weights["text_model." + key] = tensor
-+        }
-+        try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
-+        return text
-+    }
-+
-+    @Test("Export a tiny local SigLIP2 checkpoint and broker requests")
-+    func exportBrokerFixture() async throws {
-+        let environment = ProcessInfo.processInfo.environment
-+        guard
-+            let path = environment["LMD_SIGLIP2_FIXTURE_DIR"]
-+                ?? environment["TEST_RUNNER_LMD_SIGLIP2_FIXTURE_DIR"]
-+        else { return }
-+        try #require(path.hasPrefix("/"), "Set LMD_SIGLIP2_FIXTURE_DIR to a new absolute path.")
-+        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-+        guard mkdir(root.path, 0o700) == 0 else {
-+            throw NSError(
-+                domain: NSPOSIXErrorDomain, code: Int(errno),
-+                userInfo: [NSFilePathErrorKey: root.path])
-+        }
-+        let destination = root.appendingPathComponent("siglip2-naflex-fixture", isDirectory: true)
-+        let directory = try checkpoint(textConfig: textConfiguration, destination: destination)
-+        try writeBrokerTokenizer(to: directory)
-+
-+        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 4, height: 4))
-+        let renderer = CIContext(options: [.useSoftwareRenderer: true])
-+        let png = try #require(
-+            renderer.pngRepresentation(
-+                of: image, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
-+        let imageFile = root.appendingPathComponent("image.png")
-+        try png.write(to: imageFile)
-+        try await Device.withDefaultDevice(.cpu) {
-+            _ = try writeCombinedWeights(to: directory)
-+            try #require(Siglip2ImageEmbedding.supportsCheckpoint(at: directory))
-+            try #require(Siglip2ImageEmbedding.supportsTextCheckpoint(at: directory))
-+            let model = try await MultimodalEmbeddingFactory.load(
-+                modelDirectory: directory, tokenizerLoader: #huggingFaceTokenizerLoader())
-+            let modalities = await model.supportedModalities
-+            try #require(modalities == [.image, .text])
-+            let counted = try #require(model as? any CountedMultimodalEmbedding)
-+            let batch = try await counted.embedWithUsage([
-+                EmbeddingInput(text: "A"), EmbeddingInput([.image(.url(imageFile))]),
-+            ])
-+            try #require(batch.tokenCounts == [2, 4])
-+            try #require(batch.vectors.count == 2)
-+            try #require(
-+                batch.vectors.allSatisfy { row in
-+                    row.count == 8 && row.allSatisfy(\.isFinite)
-+                        && abs(row.reduce(Float(0)) { $0 + $1 * $1 } - 1) < 1e-5
-+                })
-+        }
-+
-+        let imageItem = ["image": "data:image/png;base64,\(png.base64EncodedString())"]
-+        let requests: [(String, [String: Any])] = [
-+            ("image-embedding-request.json", ["items": [imageItem]]),
-+            ("text-embedding-request.json", ["input": "A"]),
-+            (
-+                "batch-embedding-request.json",
-+                [
-+                    "items": [["text": "A"], imageItem], "encoding_format": "base64",
-+                ]
-+            ),
-+        ]
-+        for (name, fields) in requests {
-+            var body = fields
-+            body["model"] = directory.path
-+            let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
-+            try data.write(to: root.appendingPathComponent(name))
-+        }
-+    }
-+
-+    private func writeBrokerTokenizer(to directory: URL) throws {
-+        let tokenizer = """
-+            {"version":"1.0","truncation":null,"padding":null,"added_tokens":[
-+              {"id":0,"content":"<pad>","single_word":false,"lstrip":false,
-+               "rstrip":false,"normalized":false,"special":true},
-+              {"id":1,"content":"<eos>","single_word":false,"lstrip":false,
-+               "rstrip":false,"normalized":false,"special":true}],
-+             "normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},
-+             "model":{"type":"BPE","unk_token":"<unk>",
-+             "vocab":{"<pad>":0,"<eos>":1,"<unk>":2,"B":3,"C":4,"D":5,"E":6,"A":7},
-+             "merges":[],"fuse_unk":false,"byte_fallback":false}}
-+            """
-+        try Data(tokenizer.utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
-+        let settings = """
-+            {"tokenizer_class":"PreTrainedTokenizerFast","pad_token":"<pad>","eos_token":"<eos>",
-+             "unk_token":"<unk>","model_max_length":4}
-+            """
-+        try Data(settings.utf8).write(to: directory.appendingPathComponent("tokenizer_config.json"))
-+    }
-+
-+    private let fixedConfiguration = """
-+        {"model_type":"siglip","vision_config":{"model_type":"siglip_vision_model","hidden_size":8,
-+         "intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,
-+         "patch_size":2,"image_size":4},"text_config":{"model_type":"siglip_text_model","vocab_size":8}}
-+        """
-+
-+    private let fixedProcessor = """
-+        {"image_processor_type":"SiglipImageProcessor","processor_class":"SiglipProcessor",
-+         "size":{"height":4,"width":4},"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
-+         "resample":2,"rescale_factor":0.00392156862745098,"do_convert_rgb":null,
-+         "do_resize":true,"do_rescale":true,"do_normalize":true}
-+        """
-+
-+    private func writeFixedCheckpoint(to directory: URL, weights source: [String: MLXArray]) throws {
-+        try Data(fixedConfiguration.utf8).write(
-+            to: directory.appendingPathComponent("config.json"), options: .withoutOverwriting)
-+        try Data(fixedProcessor.utf8).write(
-+            to: directory.appendingPathComponent("preprocessor_config.json"), options: .withoutOverwriting)
-+        var weights = source
-+        let patch = "vision_model.embeddings.patch_embedding.weight"
-+        let linear = try #require(weights[patch])
-+        weights[patch] = linear.reshaped(8, 2, 2, 3).transposed(0, 3, 1, 2)
-+        try MLX.save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
-+    }
-+
-+    private func fixedSerialReference(_ rgb: [UInt8], fixture: Siglip2ImageModel) -> MLXArray {
-+        let normalized = rgb.map { (Float($0) / 255 - 0.5) / 0.5 }
-+        let samples = Array(repeating: normalized, count: 4 * 2 * 2).flatMap { $0 }
-+        let patches = MLXArray(samples, [1, 4, 12])
-+        let reference = fixture.head(fixture.vision(patches, spatialShapes: [(2, 2)], mask: nil))
-+        return reference / MLXLinalg.norm(reference)
-+    }
-+
-+    @Test("Export a fixed-resolution SigLIP checkpoint and broker requests")
-+    func exportFixedBrokerFixture() async throws {
-+        let environment = ProcessInfo.processInfo.environment
-+        guard let path = environment["LMD_FIXED_SIGLIP_FIXTURE_DIR"]
-+            ?? environment["TEST_RUNNER_LMD_FIXED_SIGLIP_FIXTURE_DIR"]
-+        else { return }
-+        try #require(path.hasPrefix("/"), "Set LMD_FIXED_SIGLIP_FIXTURE_DIR to a new absolute path.")
-+        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-+        guard mkdir(root.path, 0o700) == 0 else {
-+            throw NSError(
-+                domain: NSPOSIXErrorDomain, code: Int(errno),
-+                userInfo: [NSFilePathErrorKey: root.path])
-+        }
-+        try await Device.withDefaultDevice(.cpu) {
-+            try await exportFixedFixture(to: root)
-+        }
-+    }
-+
-+    private func exportFixedFixture(to root: URL) async throws {
-+        let id = "fixture/siglip-fixed"
-+        let directory = root.appendingPathComponent("models").appendingPathComponent(id)
-+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-+        let fixture = visionModel()
-+        try writeFixedCheckpoint(to: directory, weights: visionWeights(fixture))
-+        let model = try await MultimodalEmbeddingFactory.load(
-+            modelDirectory: directory, tokenizerLoader: UnusedTokenizer())
-+        try #require(await model.supportedModalities == [.image])
-+        let counted = try #require(model as? any CountedMultimodalEmbedding)
-+        let colors: [[UInt8]] = [[255, 64, 0], [0, 128, 255]]
-+        let landscape = try writeFixedPNG(rgb: colors[0], width: 8, height: 4,
-+                                          to: root.appendingPathComponent("landscape.png"))
-+        let portrait = try writeFixedPNG(rgb: colors[1], width: 4, height: 8,
-+                                         to: root.appendingPathComponent("portrait.png"))
-+        let requests = [landscape, portrait]
-+        let inputs = requests.map { EmbeddingInput([.image(.url($0.url))]) }
-+        // Build fresh inputs for the second request because embedding consumes the array.
-+        let single = try await counted.embedWithUsage([EmbeddingInput([.image(.url(landscape.url))])])
-+        let batch = try await counted.embedWithUsage(inputs)
-+        try #require(single.tokenCounts == [4] && batch.tokenCounts == [4, 4])
-+        try #require(single.vectors.map(\.count) == [8] && batch.vectors.map(\.count) == [8, 8])
-+        let references = colors.map { fixedSerialReference($0, fixture: fixture) }
-+        try #require(allClose(MLXArray(single.vectors[0]), references[0]).item(Bool.self))
-+        for (actual, reference) in zip(batch.vectors, references) {
-+            try #require(allClose(MLXArray(actual), reference).item(Bool.self))
-+        }
-+        try #require(!allClose(references[0], references[1]).item(Bool.self))
-+        await #expect(throws: Siglip2ImageEmbedding.Error.unsupportedInput) {
-+            try await counted.embedWithUsage([EmbeddingInput(text: "unsupported")])
-+        }
-+        let rows = references.map { $0.asArray(Float.self) }
-+        let imageItems = requests.map { image -> JSONValue in
-+            .object(["image": .string("data:image/png;base64," + image.png.base64EncodedString())])
-+        }
-+        try writeFixedRequests(model: id, items: imageItems, vectors: rows, to: root)
-+    }
-+
-+    private func writeFixedPNG(rgb: [UInt8], width: Int, height: Int, to url: URL) throws
-+        -> (png: Data, url: URL)
-+    {
-+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
-+        let rgba = Data(Array(repeating: rgb + [255], count: width * height).flatMap { $0 })
-+        let image = CIImage(
-+            bitmapData: rgba, bytesPerRow: width * 4, size: CGSize(width: width, height: height),
-+            format: .RGBA8, colorSpace: space)
-+        let renderer = CIContext(options: [.useSoftwareRenderer: true])
-+        let png = try #require(renderer.pngRepresentation(of: image, format: .RGBA8, colorSpace: space))
-+        try png.write(to: url, options: .withoutOverwriting)
-+        return (png, url)
-+    }
-+
-+    private struct FixedBrokerReference: Encodable {
-+        let singleVectors: [[Float]]
-+        let batchVectors: [[Float]]
-+        let singlePromptTokens = 4
-+        let batchPromptTokens = 8
-+        let dimensions = 8
-+        let textStatus = 400
-+        let textErrorType = "invalid_request_error"
-+    }
-+
-+    private func writeFixedRequests(model: String, items: [JSONValue], vectors: [[Float]], to root: URL)
-+        throws
-+    {
-+        let encoder = JSONEncoder()
-+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-+        let bodies: [(String, JSONValue)] = [
-+            ("image-embedding-request.json", .object([
-+                "model": .string(model), "items": .array(Array(items.prefix(1))),
-+            ])),
-+            ("batch-embedding-request.json", .object([
-+                "model": .string(model), "items": .array(items),
-+            ])),
-+            ("text-rejected-request.json", .object([
-+                "model": .string(model), "input": .string("unsupported"),
-+            ])),
-+        ]
-+        for (name, body) in bodies {
-+            try encoder.encode(body).write(to: root.appendingPathComponent(name), options: .withoutOverwriting)
-+        }
-+        let expected = FixedBrokerReference(singleVectors: Array(vectors.prefix(1)), batchVectors: vectors)
-+        try encoder.encode(expected).write(
-+            to: root.appendingPathComponent("embedding-expected.json"), options: .withoutOverwriting)
-+    }
-+
-+}

@@ -98,14 +98,20 @@ extension DevTool {
   }
 
   func swiftLMArtifactStamp(root: URL, dependencies: String, shader: String) throws -> String {
-    let package = root.appendingPathComponent("Packages/LMDModels")
-    let sources = try shaderTreeDigest(in: package.appendingPathComponent("Sources"))
+    func packageDigest(_ name: String) throws -> String {
+      let package = root.appendingPathComponent("Packages/\(name)")
+      let sources = try shaderTreeDigest(in: package.appendingPathComponent("Sources"))
+      let manifest = try Data(contentsOf: package.appendingPathComponent("Package.swift"))
+      return "\(sources):\(sha256Hex(of: manifest))"
+    }
+
+    let models = try packageDigest("LMDModels")
+    let gguf = try packageDigest("LMDGGUF")
+    let weights = try packageDigest("LMDWeights")
     let inference = try shaderTreeDigest(in: root.appendingPathComponent("Packages/Inference"))
     let logger = try shaderTreeDigest(in: root.appendingPathComponent("Sources/AppLogger"))
-    let manifestData = try Data(contentsOf: package.appendingPathComponent("Package.swift"))
-    let manifest = sha256Hex(of: manifestData)
-    return "\(dependencies)\n\(shader)\nmodels=\(sources)\nmodels-manifest=\(manifest)"
-      + "\ninference=\(inference)\nlogger=\(logger)"
+    return "\(dependencies)\n\(shader)\nmodels=\(models)\ngguf=\(gguf)"
+      + "\nweights=\(weights)\ninference=\(inference)\nlogger=\(logger)"
   }
 
   func swiftLMMetalStamp(dependencies: String) throws -> String? {

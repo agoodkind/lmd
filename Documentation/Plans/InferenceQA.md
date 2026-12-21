@@ -20,7 +20,9 @@ Build the selected configuration with `make build CONFIG=Debug` or `make build C
 - `--reserve-gib <GiB>`: memory that must remain available after each trained checkpoint load, default 20.
 - `trained-embeddings`: compares three downloaded BF16 embedding checkpoints with FP32 CPU references.
 
-The harness generates fixtures in the scratch folder and records their checksums. Each suite uses its own isolated broker. Lifecycle probes also use separate brokers, so a failed reload or a loaded model cannot affect another probe. The command prints the evidence directory. Suite reports record independent failures and preserve responses from failed assertions. The cluster suite uses the Mac's SSH loopback setup.
+The harness copies the selected build into a private run directory under `--scratch`. It records the hashes of those copies and generates the fixtures in the same workspace. Choose a volume where macOS allows launchd to read the launch files, start the broker and write its error log.
+
+Each suite uses its own isolated broker. Lifecycle probes start separate brokers for each check. The command prints the evidence directory. Suite reports record independent failures and preserve responses from failed assertions. The cluster suite uses the Mac's SSH loopback setup.
 
 Run `make verify-build-reuse CONFIG=Debug` and `make verify-build-reuse CONFIG=Release` after the matching builds. Run `make verify-package` after the Release build from a clean checkout. `make verify-archives` exercises archive recovery and rejection in a separate scratch directory. `make verify-registry` compares the prepared model factories with the pinned reference inventory.
 

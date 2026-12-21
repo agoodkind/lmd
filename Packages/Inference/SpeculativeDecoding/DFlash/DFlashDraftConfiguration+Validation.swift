@@ -7,7 +7,7 @@
 //
 
 import AppLogger
-import MLXLLM
+import LMDModels
 import MLXLMCommon
 
 private let log = AppLogger.logger(category: "DFlashDraftConfigurationValidation")
@@ -63,24 +63,27 @@ extension DFlashDraftConfiguration {
 
   private func acceptsQwenDraft(_ profile: QwenDFlash2Profile, tokenizer: any Tokenizer) -> Bool {
     guard isQwen35DFlash2, let features = dflashConfig,
-      profile.matches(
+      profile.matchesProjection(
         width: hiddenSize,
         targetLayers: numTargetLayers,
-        vocabulary: vocabularySize,
         layers: numHiddenLayers,
-        intermediate: intermediateSize,
+        intermediate: intermediateSize),
+      QwenDFlash2Profile.matchesAttention(
+        vocabulary: vocabularySize,
         heads: numAttentionHeads,
         kvHeads: numKeyValueHeads,
         headDim: headDim,
-        window: slidingWindow,
-        theta: ropeTheta,
-        block: blockSize,
+        window: slidingWindow),
+      QwenDFlash2Profile.matchesSelector(
         mask: features.maskTokenId,
-        captures: features.targetLayerIds,
         group: features.convGroupSize,
         kernel: features.convKernelSize,
         rank: features.selectorRank,
-        topK: features.selectorTopK)
+        topK: features.selectorTopK),
+      profile.matchesCaptures(
+        block: blockSize,
+        theta: ropeTheta,
+        captures: features.targetLayerIds)
     else { return false }
     // GGUF converters can spell the otherwise unused embedding row as a padding token.
     if let token = tokenizer.convertIdToToken(Shape.padding) {

@@ -1,9 +1,14 @@
+# SwiftLM's tests call internal draft handlers to check
+# [cache reuse](https://github.com/ml-explore/mlx-swift-lm/issues/950), [rejection of draft tokens](https://github.com/ml-explore/mlx-swift-lm/issues/645)
+# and failed weight reads. They compare the result with
+# [ordinary decoding](https://github.com/SharpAI/SwiftLM/issues/184).
+
 diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..b53b7ee38b42ca4d20d7158c3a3c885fd8daa303
+index 0000000000000000000000000000000000000000..4f3fae7cdae7e3bbef5dfe11e0d9b94919171863
 --- /dev/null
 +++ b/tests/SwiftLMTests/NativeMTPTests.swift
-@@ -0,0 +1,1417 @@
+@@ -0,0 +1,1425 @@
 +//
 +//  NativeMTPTests.swift
 +//  SwiftLMTests
@@ -18,6 +23,7 @@ index 0000000000000000000000000000000000000000..b53b7ee38b42ca4d20d7158c3a3c885f
 +import Foundation
 +import HTTPTypes
 +import Hummingbird
++import LMDModels
 +import LMDServing
 +import MLX
 +import MLXLLM
@@ -32,6 +38,11 @@ index 0000000000000000000000000000000000000000..b53b7ee38b42ca4d20d7158c3a3c885f
 +@testable import SwiftLM
 +
 +final class NativeMTPTests: XCTestCase {
++    override func setUpWithError() throws {
++        try super.setUpWithError()
++        try StoredAttentionCache.register()
++    }
++
 +    private static let restartModel = "fixture/native-mtp-target"
 +    private static let restartPrefix = 3
 +    private static let restartQuota = 8
@@ -525,6 +536,7 @@ index 0000000000000000000000000000000000000000..b53b7ee38b42ca4d20d7158c3a3c885f
 +    }
 +
 +    func testGGUFVisionMTPUsesTheEmbeddedVisionDrafterOnlyWithExplicitVision() async throws {
++        await LMDModelTypes.register()
 +        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 32, height: 32))
 +        let png = try XCTUnwrap(CIContext().pngRepresentation(
 +            of: image, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()))
@@ -897,6 +909,7 @@ index 0000000000000000000000000000000000000000..b53b7ee38b42ca4d20d7158c3a3c885f
 +    }
 +
 +    func testGGUFVisionDFlashLoadsExplicitDraftAndReportsImageProposals() async throws {
++        await LMDModelTypes.register()
 +        let directory = try folder()
 +        let file = directory.appendingPathComponent("model.gguf")
 +        try GGUFFixture.checkpoint(architecture: "qwen35", mtp: true).write(to: file)

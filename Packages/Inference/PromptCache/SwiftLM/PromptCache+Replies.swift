@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import LMDModels
 import LMDServing
 import MLX
 import MLXLMCommon

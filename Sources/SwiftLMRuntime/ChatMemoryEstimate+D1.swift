@@ -8,7 +8,7 @@
 
 import AppLogger
 import Foundation
-import MLXDecisions
+import LMDModels
 import MLXLMCommon
 import MLXVLM
 import SwiftLMCore
@@ -32,7 +32,7 @@ extension ChatMemoryEstimate {
       try family.modelType == "lfm3_omni"
       ? ModelCatalog.inspectD1OmniAudio(configuration: metadata, directory: directory) : nil
     if omniAudio == nil {
-      guard try DecisionModelFactory.supportsD1(configuration: metadata) else { return nil }
+      guard try D1ModelLoader.supportsD1(configuration: metadata) else { return nil }
     }
     try validateD1(directory, options: options)
     let omni =

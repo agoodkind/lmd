@@ -1,3 +1,9 @@
+# SwiftLM's internal cache tests check that the server
+# [restores saved state](https://github.com/SharpAI/SwiftLM/issues/280) and rejects corrupt data.
+# They also exclude unverified Qwen subclasses from
+# [text-only cache reuse](https://github.com/SharpAI/SwiftLM/issues/251) because a model can
+# [lose image positions during restoration](https://github.com/ml-explore/mlx-swift-lm/issues/443).
+
 diff --git a/tests/SwiftLMTests/HybridCacheCheckpointTests.swift b/tests/SwiftLMTests/HybridCacheCheckpointTests.swift
 index 7b29a9254789477142482dc8b5b797bbde905edc..5fc8a212662c16f4874e287cffed8ee953b852ae 100644
 --- a/tests/SwiftLMTests/HybridCacheCheckpointTests.swift

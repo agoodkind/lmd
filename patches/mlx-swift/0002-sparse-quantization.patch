@@ -1,3 +1,7 @@
+# When LMD [quantizes only some layers](https://github.com/ml-explore/mlx-swift/issues/146),
+# the first layer may stay unchanged. MLX must find the first replacement
+# before it can tell whether to update a layer or the entire array.
+
 diff --git a/Source/MLXNN/Module.swift b/Source/MLXNN/Module.swift
 index f1f7ea0af6b6140ff1fb9ac22c7422692102af02..71f5f80015ed793eab461a862be0242fe3835189 100644
 --- a/Source/MLXNN/Module.swift

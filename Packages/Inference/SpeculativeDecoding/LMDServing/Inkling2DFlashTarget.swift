@@ -9,6 +9,7 @@
 import ArgumentParser
 import DFlash
 import Foundation
+import LMDModels
 import MLX
 import MLXLMCommon
 import MLXNN

@@ -7,9 +7,9 @@
 //
 
 import Foundation
+import LMDModels
 import MLX
 import MLXNN
-import MLXVLM
 import XCTest
 
 final class MiniMaxM3VLFixtureTests: XCTestCase {

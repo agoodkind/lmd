@@ -7,6 +7,10 @@
 //
 
 import Foundation
+import LMDModels
+import MLXLLM
+import MLXLMCommon
+import MLXVLM
 import Nimble
 import SwiftLMCore
 import SwiftLMRuntime
@@ -129,16 +133,47 @@ final class DeepSeekV41MemoryTests: XCTestCase {
     expect(wide.cacheBytes) == (try estimate(fixture, length: nil)).cacheBytes
   }
 
-  func testVisionEstimateRequiresCompleteWeightsAndMatchingImageToken() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+  private var visionMetadata: Data {
     let vision = """
       "image_token_id":63,
       "vision_config":{"hidden_size":8,"num_attention_heads":2,"num_hidden_layers":1,
        "intermediate_size":6,"patch_size":2,"downsample_ratio":2,"max_image_tokens":12}
       """
-    let metadata = Data((fixture.dropLast() + "," + vision + "}").utf8)
+    return Data((fixture.dropLast() + "," + vision + "}").utf8)
+  }
+
+  func testRegisteredTextModelsUseCheckpointLimits() async throws {
+    await LMDModelTypes.register()
+    for family in ["deepseek_v41", "deepseek_v41_text"] {
+      let metadata = fixture.replacingOccurrences(of: "deepseek_v41", with: family)
+      let model = try await LLMTypeRegistry.shared.createModel(
+        configuration: Data(metadata.utf8), modelType: family)
+      let language = try XCTUnwrap(model as? DeepseekV41Model)
+      expect(language.maxPositionEmbeddings) == 512
+      expect(language.vocabularySize) == 64
+    }
+  }
+
+  func testRegisteredVisionModelUsesCheckpointForProcessorSettings() async throws {
+    await LMDModelTypes.register()
+    let metadata = visionMetadata
+    let family = "deepseek_v41"
+    let model = try await VLMTypeRegistry.shared.createModel(
+      configuration: metadata, modelType: family)
+    let provider = try XCTUnwrap(type(of: model) as? any VLMProcessorMetadataProviding.Type)
+    let context = VLMProcessorLoadingContext(
+      modelId: "tiny", modelType: family, configurationData: metadata)
+    let processor = try provider.processorConfiguration(
+      in: FileManager.default.temporaryDirectory, context: context)
+    expect(processor.processorType) == "DeepseekV41VisionProcessor"
+    expect(processor.data) == metadata
+  }
+
+  func testVisionEstimateRequiresCompleteWeightsAndMatchingImageToken() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    let metadata = visionMetadata
     try metadata.write(to: root.appendingPathComponent("config.json"))
     try JSONEncoder().encode(Array(0..<64)).write(
       to: root.appendingPathComponent("engram_token_map.json"))

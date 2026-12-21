@@ -1,8 +1,21 @@
+# LMD includes the [token score from the iterator](https://github.com/ml-explore/mlx-swift-lm/issues/648)
+# alongside the text and token ID. SwiftLM's engine and calibrator must accept
+# all three fields when they measure the time to the first reply.
+# The engine also uses LMD's iterator to predict several tokens at once.
+
 diff --git a/Sources/MLXInferenceCore/InferenceEngine.swift b/Sources/MLXInferenceCore/InferenceEngine.swift
-index cf54b8ec0626e2baf2a40440689cc12432e044ad..8c6bd61b6ac2c318abc2be34ed2e0e019df1cf0a 100644
+index cf54b8ec0626e2baf2a40440689cc12432e044ad..722a6051d4c6d28409e0927672689253d3df84f0 100644
 --- a/Sources/MLXInferenceCore/InferenceEngine.swift
 +++ b/Sources/MLXInferenceCore/InferenceEngine.swift
-@@ -1145,7 +1145,7 @@ extension InferenceEngine {
+@@ -2,6 +2,7 @@
+ // Handles: model load/unload, token streaming, memory/thermal pressure response.
+
+ import Foundation
++import LMDModels
+ import MLX
+ import MLXLLM
+ import MLXLMCommon
+@@ -1145,7 +1146,7 @@ extension InferenceEngine {
                          for await generation in handle.stream {
                              guard !Task.isCancelled, self.generationQueue.isValid(runID) else { break }
 

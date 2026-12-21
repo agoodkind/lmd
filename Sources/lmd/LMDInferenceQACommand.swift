@@ -113,17 +113,17 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   private static func verify(
     repository: URL, evidence: URL, selection: [String], settings: InferenceRunSettings
   ) async throws {
-    let build = settings.configuration
     let work = InferenceProcess.scratch.appendingPathComponent("lmd-inference-\(UUID())")
     try FileManager.default.createDirectory(
       at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     do {
       try Data((work.path + "\n").utf8).write(
         to: evidence.appending(component: "workspace.txt"), options: .atomic)
-      let products = repository.appending(path: "Products/Build/\(build)")
-      try InferenceEvidence.capture(root: repository, products: products, evidence: evidence)
+      let build = try InferenceBuild(
+        root: repository, work: work, configuration: settings.configuration)
+      try InferenceEvidence.capture(root: repository, products: build.products, evidence: evidence)
       let (fixtures, exporters) = try await InferenceFixtures.generate(
-        root: repository, work: work, configuration: build, suites: Set(selection))
+        root: repository, work: work, configuration: settings.configuration, suites: Set(selection))
       var checks = exporters
       try await checks.attempt("fixture-evidence") {
         try InferenceEvidence.captureFixtures(fixtures, evidence: evidence)
@@ -131,7 +131,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       try await checks.attempt("suites") {
         try await verifySuites(
           selection,
-          root: repository,
+          build: build,
           fixtures: fixtures,
           evidence: evidence,
           settings: settings)
@@ -173,7 +173,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
 
   private static func verifySuites(
     _ selection: [String],
-    root: URL,
+    build: InferenceBuild,
     fixtures: URL,
     evidence: URL,
     settings: InferenceRunSettings
@@ -190,17 +190,12 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
           if Self.trainedSuites.contains(name) {
             try await runTrainedSuite(
               name,
-              root: root,
+              build: build,
               fixtures: fixtures,
               evidence: directory,
               settings: settings)
           } else {
-            try await runSuite(
-              name,
-              root: root,
-              fixtures: fixtures,
-              evidence: directory,
-              configuration: settings.configuration)
+            try await runSuite(name, build: build, fixtures: fixtures, evidence: directory)
           }
         }
       } catch {
@@ -259,7 +254,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   }
 
   private static func runSuite(
-    _ name: String, root: URL, fixtures: URL, evidence: URL, configuration: String
+    _ name: String, build: InferenceBuild, fixtures: URL, evidence: URL
   ) async throws {
     let probes = ["long-video", "coreml", "smoke", "dense", "integration", "terminal", "reload"]
     let cases = name == "lifecycle" ? probes : [name]
@@ -269,7 +264,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       for probe in cases {
         try await checks.attempt(probe) {
           let work = fixtures.deletingLastPathComponent().appending(component: probe)
-          let broker = try InferenceBroker(root: root, work: work, configuration: configuration)
+          let broker = try InferenceBroker(build: build, work: work)
           try await verifyInBroker(
             broker, fixtures: fixtures, evidence: evidence.appending(component: probe), suite: name
           ) { context in

@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import LMDModels
 import MLXVLM
 import SwiftLMCore
 

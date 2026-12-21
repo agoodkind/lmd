@@ -1,3 +1,8 @@
+# SwiftLM loads the [DFlash2 draft model](https://github.com/ml-explore/mlx-swift-lm/issues/606)
+# and checks its proposed tokens. Only that loop can
+# [undo rejected updates](https://github.com/SharpAI/SwiftLM/issues/261)
+# and [stop partway through a block](https://github.com/SharpAI/SwiftLM/issues/265).
+
 diff --git a/Sources/DFlash/DFlashDraftBackend.swift b/Sources/DFlash/DFlashDraftBackend.swift
 index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..73d6bc51f87de163f0ee8d47992564f1d570a67e 100644
 --- a/Sources/DFlash/DFlashDraftBackend.swift
@@ -1337,7 +1342,7 @@ index e9508baef287c5117fe89ed578be8a079ccf429f..ca895b8e167cc419f74b5b00d07a10ac
      public var dflashIsHybridGDN: Bool { languageModel.dflashIsHybridGDN }
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..cdadde3dd4f317183a1835b5d92dcc354efdf0f2
+index 0000000000000000000000000000000000000000..5b93aef7b3c057ee56a86fcd73d5208661087bcd
 --- /dev/null
 +++ b/tests/SwiftLMTests/DFlash2Tests.swift
 @@ -0,0 +1,468 @@
@@ -1597,7 +1602,7 @@ index 0000000000000000000000000000000000000000..cdadde3dd4f317183a1835b5d92dcc35
 +                    guard let recurrent = row.first as? Qwen4RecurrentCache, recurrent.isArmed,
 +                          recurrent[1]?.dtype == .bfloat16,
 +                          let attention = row.last as? CacheList,
-+                          let packed = attention[0] as? StoredAttentionCache, packed.format == .int8,
++                          let packed = attention[0] as? any StoredAttentionLayer, packed.format == .int8,
 +                          packed.state.first?.dtype == .int8, packed.offset == recurrent.offset
 +                    else { return nil }
 +                    return packed.offset
@@ -2658,10 +2663,10 @@ index 0000000000000000000000000000000000000000..1ba886569c6934678376fca65e976e2e
 +}
 diff --git a/tests/SwiftLMTests/Qwen35DFlashTests.swift b/tests/SwiftLMTests/Qwen35DFlashTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..08387f697f3b033a0b6c25bcd843df972b9d8355
+index 0000000000000000000000000000000000000000..4f3525b652ae0965fb0bd49cd9a09cff37924284
 --- /dev/null
 +++ b/tests/SwiftLMTests/Qwen35DFlashTests.swift
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,486 @@
 +//
 +//  Qwen35DFlashTests.swift
 +//  SwiftLMTests
@@ -2674,6 +2679,7 @@ index 0000000000000000000000000000000000000000..08387f697f3b033a0b6c25bcd843df97
 +@testable import DFlash
 +import Darwin
 +import Foundation
++import LMDModels
 +import MLX
 +import MLXLLM
 +import MLXLMCommon

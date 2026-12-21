@@ -8,7 +8,7 @@
 
 import AppLogger
 import Foundation
-import MLXLLM
+import LMDModels
 
 private let log = AppLogger.logger(category: "MiniMaxMemoryEstimate")
 

@@ -1,3 +1,7 @@
+# LMD needs the MLX fix for [invalid expert scores on M5](https://github.com/ml-explore/mlx-swift/issues/539).
+# The Swift package must compile the matching C bindings and Metal kernels
+# with that version of MLX.
+
 diff --git a/Package.swift b/Package.swift
 index 502bd1a67ee3b3a16a73fa5cb6c207cc3ba9be55..91ab6f115b7b0dd09519e3beecb5a047c3e95ba5 100644
 --- a/Package.swift

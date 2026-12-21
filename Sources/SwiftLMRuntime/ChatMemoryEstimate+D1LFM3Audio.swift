@@ -7,7 +7,7 @@
 //
 
 import AppLogger
-import MLXDecisions
+import LMDModels
 
 private let log = AppLogger.logger(category: "D1LFM3AudioMemory")
 

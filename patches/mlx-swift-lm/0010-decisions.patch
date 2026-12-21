@@ -1,79 +1,10 @@
-diff --git a/Libraries/MLXDecisions/D1OmniAudioAdmission.swift b/Libraries/MLXDecisions/D1OmniAudioAdmission.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..ffb37d04c911eeb6a471ecaffb1b653e9093bca8
---- /dev/null
-+++ b/Libraries/MLXDecisions/D1OmniAudioAdmission.swift
-@@ -0,0 +1,68 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
-+
-+import Foundation
-+import MLXLLM
-+import MLXLMCommon
-+
-+/// Checked geometry for the local LFM3-Omni System One audio-input loader.
-+public struct D1OmniAudioAdmission: Sendable {
-+    public let text: LFM3Configuration
-+    public let contextLength: Int
-+    public let questionGroupSize: Int
-+    public let audioTokenID: Int
-+    public let melBins: Int
-+    public let convolutionChannels: Int
-+    public let encoderWidth: Int
-+    public let encoderLayers: Int
-+    public let encoderHeads: Int
-+    public let encoderIntermediate: Int
-+    public let encoderWindow: Int
-+    public let maximumAudioFrames: Int
-+    public let maximumAudioPositions: Int
-+
-+    public static func inspect(directory: URL) throws -> Self? {
-+        let configuration = try Data(
-+            contentsOf: directory.appendingPathComponent("config.json"), options: .mappedIfSafe)
-+        return try inspect(configuration: configuration, directory: directory)
-+    }
-+
-+    public static func inspect(configuration: Data, directory: URL) throws -> Self? {
-+        struct Metadata: Decodable {
-+            let text_config: LFM3Configuration
-+        }
-+        let decoder = JSONDecoder.json5()
-+        let descriptor = try decoder.decode(DecisionDescriptor.self, from: configuration)
-+        guard descriptor.architecture == .lfm3Omni, let settings = descriptor.settings else {
-+            return nil
-+        }
-+        let metadata = try decoder.decode(Metadata.self, from: configuration)
-+        let base = try decoder.decode(BaseConfiguration.self, from: configuration)
-+        guard base.perLayerQuantization == nil,
-+            let limit = metadata.text_config.maxPositionEmbeddings
-+        else {
-+            throw DecisionError.unsupportedModel(
-+                "Use a floating-point LFM3-Omni checkpoint with a context limit.")
-+        }
-+        let checkpoint = try decoder.decode(
-+            LFM3OmniAudioInputConfiguration.self, from: configuration)
-+        _ = try LFM3OmniAudioInput.flattenedWidth(configuration: checkpoint)
-+        let encoder = checkpoint.audioEncoder
-+        let geometry = try LFM2EmbeddedEncoder.geometry(
-+            encoder.textConfig, width: encoder.hiddenSize)
-+        let processor = try Data(
-+            contentsOf: directory.appendingPathComponent("processor_config.json"),
-+            options: .mappedIfSafe)
-+        try LFM3OmniAudioProcessor.validate(checkpoint: checkpoint, processor: processor)
-+        // The existing System One request parser allows a single clip of up to 30 seconds.
-+        let frames = LFM3OmniAudioProcessor.frameCount(
-+            samples: LFM3OmniAudioProcessor.sampleRate * 30)
-+        return Self(
-+            text: metadata.text_config, contextLength: limit, questionGroupSize: settings.groupSize,
-+            audioTokenID: checkpoint.audioTokenID, melBins: encoder.numMelBins,
-+            convolutionChannels: encoder.convChannels, encoderWidth: encoder.hiddenSize,
-+            encoderLayers: geometry.layers, encoderHeads: geometry.heads,
-+            encoderIntermediate: geometry.intermediate, encoderWindow: encoder.slidingWindow,
-+            maximumAudioFrames: frames,
-+            maximumAudioPositions: LFM3OmniAudioInput.audioPositions(forFrames: frames))
-+    }
-+}
+# LMD scores several [D1 questions together with LFM3](https://github.com/ml-explore/mlx-swift-lm/issues/942).
+# The library must expose its text decoder and image features for that input.
+# LMD also needs the [D1 decision container](https://github.com/ml-explore/mlx-swift-lm/issues/694)
+# to reuse the library's tokenizer and probability calculations.
+
 diff --git a/Libraries/MLXDecisions/Decision.swift b/Libraries/MLXDecisions/Decision.swift
-index 620ffd6b129064d66082ab551d4d36abdce98bbf..cfe27c4ab3c1b78b5500893eb7efbf373e17009d 100644
+index 620ffd6b129064d66082ab551d4d36abdce98bbf..29e786f2dc9d84f8ede6b1c80c3e6836665f688d 100644
 --- a/Libraries/MLXDecisions/Decision.swift
 +++ b/Libraries/MLXDecisions/Decision.swift
 @@ -133,7 +133,7 @@ public indirect enum DecisionJSON: Sendable, Hashable {
@@ -100,7 +31,30 @@ index 620ffd6b129064d66082ab551d4d36abdce98bbf..cfe27c4ab3c1b78b5500893eb7efbf37
      }
  }
 
-@@ -393,6 +397,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
+@@ -320,7 +324,12 @@ public struct DecisionResponse: Sendable {
+ }
+
+ /// Raw model output for a decision request.
+-struct DecisionProbabilities: Sendable, Equatable {
++public struct DecisionProbabilities: Sendable, Equatable {
++    public init(probabilities: [[Double]], inputTokens: Int) {
++        self.probabilities = probabilities
++        self.inputTokens = inputTokens
++    }
++
+     /// Per question, in request order, the probability of each option in option order.
+     /// Bool questions give `[P(false), P(true)]`.
+     var probabilities: [[Double]]
+@@ -340,7 +349,7 @@ public struct DecisionCapabilities: Sendable, Hashable {
+     /// The most levels a score question may have, if the model limits them.
+     public let maximumScoreLevels: Int?
+
+-    init(
++    public init(
+         questionKinds: Set<DecisionQuestionKind>,
+         media: Set<DecisionMediaKind>,
+         maximumScoreLevels: Int? = nil
+@@ -393,6 +402,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
      case invalidAudio(String)
      /// An execution option is out of range.
      case invalidExecutionOption(name: String, value: Int)
@@ -109,7 +63,7 @@ index 620ffd6b129064d66082ab551d4d36abdce98bbf..cfe27c4ab3c1b78b5500893eb7efbf37
      /// The model returned malformed probabilities.
      case invalidProbabilities(String)
 
-@@ -439,6 +445,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
+@@ -439,6 +450,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
              "Failed to load audio: \(message)"
          case .invalidExecutionOption(let name, let value):
              "\(name) must be positive, got \(value)"
@@ -119,10 +73,23 @@ index 620ffd6b129064d66082ab551d4d36abdce98bbf..cfe27c4ab3c1b78b5500893eb7efbf37
              message
          }
 diff --git a/Libraries/MLXDecisions/DecisionContainer.swift b/Libraries/MLXDecisions/DecisionContainer.swift
-index 9374751607b79666eaa9f1680fca61aaa377c984..377616232a089da6bdd5dcefef171a12874ae645 100644
+index 9374751607b79666eaa9f1680fca61aaa377c984..8ef122101deadb7f2539c15b5bd5cd89d1473fe7 100644
 --- a/Libraries/MLXDecisions/DecisionContainer.swift
 +++ b/Libraries/MLXDecisions/DecisionContainer.swift
-@@ -113,6 +113,9 @@ func validateDecisionRequest(
+@@ -23,6 +23,12 @@ public final class DecisionContainer: ModelMemoryReporting {
+     private let predictOperation: PredictOperation
+     private let model: DecisionModelContainer?
+
++    public static func wrapping(
++        modelID: String, model: sending any DecisionModel, tokenizer: any Tokenizer
++    ) -> DecisionContainer {
++        DecisionModelContainer(model: model, tokenizer: tokenizer).decisionContainer(modelID: modelID)
++    }
++
+     /// Pass the container that owns the model as `model` to support ``memory()`` and
+     /// ``evict(_:)``.
+     init(
+@@ -113,6 +119,9 @@ func validateDecisionRequest(
          throw DecisionError.invalidExecutionOption(
              name: "tokenBudget", value: options.tokenBudget)
      }
@@ -132,10 +99,41 @@ index 9374751607b79666eaa9f1680fca61aaa377c984..377616232a089da6bdd5dcefef171a12
      if !request.images.isEmpty, !capabilities.media.contains(.images) {
          throw DecisionError.unsupportedMedia(.images)
      }
+@@ -221,7 +230,7 @@ func decisionAnswers(
+ // MARK: - Model plumbing
+
+ /// Models that answer decision questions.
+-protocol DecisionModel: BaseLanguageModel {
++public protocol DecisionModel: BaseLanguageModel {
+     /// The questions and media the model accepts.
+     var decisionCapabilities: DecisionCapabilities { get }
+
 diff --git a/Libraries/MLXDecisions/Models/D1.swift b/Libraries/MLXDecisions/Models/D1.swift
-index 45b81c0601dd2465a792e88122d62d2ce95555ec..9afa3a300eac03a7d5d4efc92499fb56e6b9967d 100644
+index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd3164138991e777 100644
 --- a/Libraries/MLXDecisions/Models/D1.swift
 +++ b/Libraries/MLXDecisions/Models/D1.swift
+@@ -11,17 +11,17 @@ import MLXVLM
+
+ /// The d1 System One prompt and answer-slot readout (`d1/prompt.py`): no system turn,
+ /// JSON states, option descriptions, no calibration.
+-enum D1Prompt {
++public enum D1Prompt {
+     static let imStart = "<|im_start|>"
+     static let imEnd = "<|im_end|>"
+     static let yesForms = ["yes", "Yes", "YES"]
+     static let noForms = ["no", "No", "NO"]
+     /// The most pixels an image keeps before the LFM2-VL processor sees it.
+-    static let visionMaxPixels = 1024 * 1024
++    public static let visionMaxPixels = 1024 * 1024
+
+     /// An option's code and its single token.
+-    struct Alias: Equatable, Sendable {
+-        var code: String
++    public struct Alias: Equatable, Sendable {
++        public var code: String
+         var id: Int
+     }
+
 @@ -33,21 +33,31 @@ enum D1Prompt {
              + (0 ..< 200).map { "#\($0)" } + upper.flatMap { a in upper.map { a + $0 } }
      }()
@@ -188,7 +186,7 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..9afa3a300eac03a7d5d4efc92499fb56
      /// The aliases of a choice question's options; none for other questions.
 -    static func aliases(for question: DecisionQuestion, tokenizer: any Tokenizer) throws -> [Alias]
 -    {
-+    static func aliases(
++    public static func aliases(
 +        for question: DecisionQuestion, tokenizer: any Tokenizer, scheme: Int = 1
 +    ) throws -> [Alias] {
          guard case .choice(let options) = question.criteria else { return [] }
@@ -197,6 +195,57 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..9afa3a300eac03a7d5d4efc92499fb56
      }
 
      /// The distinct ids of the texts that encode to a single token, in order.
+@@ -86,7 +97,7 @@ enum D1Prompt {
+
+     /// The token ids scored for each option: `[no, yes]` for bool, a digit per score level,
+     /// the code and the code after a space for choice.
+-    static func readoutIDs(
++    public static func readoutIDs(
+         _ question: DecisionQuestion, aliases: [Alias], tokenizer: any Tokenizer
+     ) throws -> [[Int]] {
+         switch question.criteria {
+@@ -115,7 +126,7 @@ enum D1Prompt {
+     }
+
+     /// Option probabilities: each option's best log-probability, softmaxed over the options.
+-    static func readout(_ groups: [[Int]], logProbabilities: [Int: Double]) -> [Double] {
++    public static func readout(_ groups: [[Int]], logProbabilities: [Int: Double]) -> [Double] {
+         let scores = groups.map { group in group.map { logProbabilities[$0]! }.max()! }
+         let top = scores.max()!
+         let exps = scores.map { Foundation.exp($0 - top) }
+@@ -123,12 +134,12 @@ enum D1Prompt {
+         return exps.map { $0 / total }
+     }
+
+-    static func stateBlock(_ state: DecisionState) -> String {
++    public static func stateBlock(_ state: DecisionState) -> String {
+         state.serialized(indent: 2) + "\n\n"
+     }
+
+     /// `codes` are the option codes of a choice question; other questions ignore them.
+-    static func questionBlock(_ question: DecisionQuestion, codes: [String]) -> String {
++    public static func questionBlock(_ question: DecisionQuestion, codes: [String]) -> String {
+         let instructions = question.instructions
+         switch question.criteria {
+         case .choice(let options):
+@@ -172,7 +183,7 @@ enum D1Prompt {
+     }
+
+     /// The size `capPixels` gives an image: at most `maxPixels`, aspect kept, sides truncated.
+-    static func cappedSize(width: Int, height: Int, maxPixels: Int = visionMaxPixels) -> (
++    public static func cappedSize(width: Int, height: Int, maxPixels: Int = visionMaxPixels) -> (
+         width: Int, height: Int
+     ) {
+         guard width * height > maxPixels else { return (width, height) }
+@@ -182,7 +193,7 @@ enum D1Prompt {
+
+     /// The upright image scaled down to at most `maxPixels` with Pillow's bicubic resize, as the
+     /// d1 reference's `cap_pixels` does before the LFM2-VL processor.
+-    static func capPixels(_ image: OrientedImage, maxPixels: Int = visionMaxPixels) -> RGB8Image {
++    public static func capPixels(_ image: OrientedImage, maxPixels: Int = visionMaxPixels) -> RGB8Image {
+         let size = cappedSize(width: image.width, height: image.height, maxPixels: maxPixels)
+         return image.stored.resizedPILBicubic(
+             width: size.width, height: size.height, orientation: image.orientation)
 @@ -256,9 +267,9 @@ struct D1Inputs {
  /// LiquidAI d1-3B: LFM2-VL weights read as a decision model at the answer slot.
  ///
@@ -295,6 +344,15 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..9afa3a300eac03a7d5d4efc92499fb56
              inputs.trunk = try processing.expand(inputs.trunk, tokenRuns: processed.tokenRuns)
              // Python keeps the patch rows up to the longest view.
              var vision = processed.patches
+@@ -497,7 +527,7 @@ extension D1: ModelComponentsProviding {
+
+ /// Run image decoding or layout code for a decision model, reporting its failures as
+ /// `DecisionError.invalidImage`.
+-func decisionImageErrors<T>(_ body: () throws -> T) throws -> T {
++public func decisionImageErrors<T>(_ body: () throws -> T) throws -> T {
+     do {
+         return try body()
+     } catch VLMError.imageProcessingFailure(let message) {
 diff --git a/Libraries/MLXDecisions/Models/D1Omni.swift b/Libraries/MLXDecisions/Models/D1Omni.swift
 index a41cfa991412b0fdf2a20cfd9e68bdd04f24ceb9..90590221d6853993cf90db4b3de14d7d5cab15e7 100644
 --- a/Libraries/MLXDecisions/Models/D1Omni.swift
@@ -472,1001 +530,78 @@ index 9d88dc357f0c359bd0ef50b26b69dea33cb09f2d..21fd3e546bb332979d50adf2bd0dc4dc
 +        return concatenated(prefixes)
      }
  }
-diff --git a/Libraries/MLXDecisions/Models/D1SetPrompt.swift b/Libraries/MLXDecisions/Models/D1SetPrompt.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..f5b116d7a1a9dc79871d9d88b9ceb33853496ab1
---- /dev/null
-+++ b/Libraries/MLXDecisions/Models/D1SetPrompt.swift
-@@ -0,0 +1,173 @@
-+import Foundation
-+import MLXLMCommon
-+
-+/// Configuration for the single-answer System One questions in LiquidAI D1 on LFM3-VL.
-+struct D1SetSettings: Decodable, Sendable {
-+    let groupSize: Int
-+    let scheme: Int
-+    let imagePixels: Int
-+
-+    private enum Keys: String, CodingKey {
-+        case mode = "d1_attention"
-+        case size = "d1_set_size"
-+        case codes = "d1_codes"
-+        case prompt = "d1_prompt"
-+        case pixels = "d1_vision_max_pixels"
-+        case edges = "d1_box_edges"
-+        case numbers = "d1_numbers"
-+        case tied = "tie_word_embeddings"
-+        case text = "text_config"
-+    }
-+
-+    init(from decoder: Decoder) throws {
-+        let values = try decoder.container(keyedBy: Keys.self)
-+        groupSize = try values.decodeIfPresent(Int.self, forKey: .size) ?? 4
-+        scheme = try values.decodeIfPresent(Int.self, forKey: .codes) ?? 1
-+        imagePixels = try values.decodeIfPresent(Int.self, forKey: .pixels) ?? 1_048_576
-+        let mode = try values.decodeIfPresent(String.self, forKey: .mode)
-+        let prompt = try values.decodeIfPresent(Int.self, forKey: .prompt) ?? 1
-+        let edges = try values.decodeIfPresent(String.self, forKey: .edges) ?? "median"
-+        _ = try values.decodeIfPresent(Bool.self, forKey: .numbers)
-+        guard mode == "set", (2...128).contains(groupSize), (1...2).contains(scheme),
-+            (1...2).contains(prompt), ["median", "interp"].contains(edges), imagePixels > 0
-+        else {
-+            throw DecisionError.unsupportedModel("Check the D1 set attention, group, code and image settings.")
-+        }
-+        let text = try values.decode(LFM3Configuration.self, forKey: .text)
-+        let tied = try values.decodeIfPresent(Bool.self, forKey: .tied) ?? true
-+        guard tied, text.tieWordEmbeddings, text.modelType == "lfm3",
-+            text.layerTypes.contains(.fullAttention)
-+        else {
-+            throw DecisionError.unsupportedModel("D1 requires tied LFM3 embeddings and full attention.")
-+        }
-+    }
-+}
-+
-+struct D1Calibration: Decodable, Sendable {
-+    let temperatures: [String: Double]
-+    let fallback: Double
-+
-+    private enum Keys: String, CodingKey {
-+        case temperatures
-+        case fallback = "default"
-+    }
-+
-+    init() {
-+        temperatures = [:]
-+        fallback = 1
-+    }
-+
-+    init(from decoder: Decoder) throws {
-+        let fields = try decoder.container(keyedBy: Keys.self)
-+        temperatures = try fields.decode([String: Double].self, forKey: .temperatures)
-+        fallback = try fields.decodeIfPresent(Double.self, forKey: .fallback) ?? 1
-+        guard fallback.isFinite, fallback > 0, temperatures.values.allSatisfy({ $0.isFinite && $0 > 0 })
-+        else { throw DecisionError.unsupportedModel("D1 temperatures must be finite and positive.") }
-+    }
-+
-+    static func load(directory: URL) throws -> Self {
-+        let file = directory.appendingPathComponent("calibration.json")
-+        guard FileManager.default.fileExists(atPath: file.path) else { return Self() }
-+        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
-+    }
-+
-+    func temperature(for question: DecisionQuestion) -> Double {
-+        let bucket: String
-+        switch question.criteria {
-+        case .bool: bucket = "noul"
-+        case .score(let levels): bucket = "score:\(levels.count)"
-+        case .choice(let choices):
-+            switch choices.count {
-+            case ...3: bucket = "choice:small"
-+            case ...8: bucket = "choice:mid"
-+            case ...26: bucket = "choice:large"
-+            default: bucket = "choice:inventory"
-+            }
-+        }
-+        return temperatures[bucket] ?? fallback
-+    }
-+}
-+
-+/// A group shares one state. Each question ends at its own assistant answer position.
-+struct D1SetPrompt {
-+    struct Slot {
-+        let position: Int
-+        let forms: [[Int]]
-+        let temperature: Double
-+    }
-+    let tokens: [Int]
-+    let groups: [Int32]
-+    let slots: [Slot]
-+
-+    static func specialTokens(in directory: URL) throws -> [String] {
-+        struct Metadata: Decodable {
-+            struct Token: Decodable {
-+                let content: String
-+                let special: Bool
-+            }
-+            let added_tokens: [Token]?
-+            let added_tokens_decoder: [String: Token]?
-+        }
-+        var labels: Set<String> = [
-+            "<|im_start|>", "<|im_end|>", "<|vision_start|>", "<|vision_end|>",
-+            "<|image|>", "<|video|>", "<think>", "</think>", "<|startoftext|>",
-+        ]
-+        for filename in ["tokenizer_config.json", "tokenizer.json"] {
-+            let url = directory.appendingPathComponent(filename)
-+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
-+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-+            let metadata = try JSONDecoder().decode(Metadata.self, from: data)
-+            let tokens = (metadata.added_tokens ?? []) + Array((metadata.added_tokens_decoder ?? [:]).values)
-+            for token in tokens where token.special && token.content.count > 1 {
-+                labels.insert(token.content)
-+            }
-+        }
-+        return labels.filter { !$0.contains("\u{200b}") }.sorted { $0.count > $1.count }
-+    }
-+
-+    init(
-+        state: DecisionState?, media: String, questions: ArraySlice<DecisionRequest.NamedQuestion>,
-+        tokenizer: any Tokenizer, settings: D1SetSettings, calibration: D1Calibration,
-+        specialTokens: [String], limit: Int
-+    ) throws {
-+        func plain(_ string: String) -> String {
-+            var value = string
-+            for label in specialTokens where value.contains(label) {
-+                let escaped = String(label.prefix(1)) + "\u{200b}" + label.dropFirst()
-+                value = value.replacingOccurrences(of: label, with: escaped)
-+            }
-+            return value
-+        }
-+        func encode(_ value: String) -> [Int] { tokenizer.encode(text: value, addSpecialTokens: false) }
-+        let header = state == nil ? "" : "QUESTION:\n"
-+        let body = state.map { plain(D1Prompt.stateBlock($0)) + "\n" + header } ?? ""
-+        let prefix = (tokenizer.bosToken ?? "") + "<|im_start|>user\n" + media + body
-+        var ids = [Int]()
-+        var membership = [Int32]()
-+        var positions = [Slot]()
-+        for (index, named) in questions.enumerated() {
-+            try Task.checkCancellation()
-+            let question = named.question
-+            let aliases = try D1Prompt.aliases(for: question, tokenizer: tokenizer, scheme: settings.scheme)
-+            let forms = try D1Prompt.readoutIDs(question, aliases: aliases, tokenizer: tokenizer)
-+            let block = D1Prompt.questionBlock(question, codes: aliases.map(\.code))
-+            let suffix = plain(block) + "<|im_end|>\n<|im_start|>assistant\n<think></think>"
-+            let part = encode((index == 0 ? prefix : header) + suffix)
-+            let own = index == 0 ? encode(suffix).count : part.count
-+            guard own > 0, own <= part.count else {
-+                throw DecisionError.missingToken("Cannot locate the D1 question in the tokenized prompt.")
-+            }
-+            guard part.count <= limit - ids.count else {
-+                throw DecisionError.inputTooLong(count: ids.count + part.count, limit: limit)
-+            }
-+            ids.append(contentsOf: part)
-+            membership.append(contentsOf: repeatElement(-1, count: part.count - own))
-+            membership.append(contentsOf: repeatElement(Int32(index + 1), count: own))
-+            positions.append(Slot(
-+                position: ids.count - 1, forms: forms, temperature: calibration.temperature(for: question)))
-+        }
-+        tokens = ids
-+        groups = membership
-+        slots = positions
-+    }
-+}
-diff --git a/Libraries/MLXDecisions/Models/LFM3Decision.swift b/Libraries/MLXDecisions/Models/LFM3Decision.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..1802161c1ef1bf94c6978f81f5e4fecc166a839d
---- /dev/null
-+++ b/Libraries/MLXDecisions/Models/LFM3Decision.swift
-@@ -0,0 +1,209 @@
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+import MLXVLM
-+
-+/// The attention cache hook lets D1 tile queries without splitting the bidirectional state.
-+final class D1SetAttention: BaseKVCache, KVCacheAttentionProtocol {
-+    let groups: MLXArray
-+    let window: Int?
-+    let step: Int
-+
-+    init(groups: MLXArray, window: Int?, budget: Int) {
-+        self.groups = groups
-+        self.window = window
-+        // Bound the number of Boolean mask cells at long context lengths.
-+        self.step = min(budget, 256, max(1, 8_388_608 / groups.size))
-+        super.init()
-+    }
-+
-+    func visibility(rows: Range<Int>, columns: Range<Int>) -> MLXArray {
-+        if let window {
-+            let q = MLXArray(rows).expandedDimensions(axis: 1)
-+            let k = MLXArray(columns).expandedDimensions(axis: 0)
-+            return logicalAnd(q .>= k, (q - k) .< window)
-+        }
-+        let q = groups[rows].expandedDimensions(axis: 1)
-+        let k = groups[columns].expandedDimensions(axis: 0)
-+        return logicalOr(logicalOr(q .< 0, k .< 0), q .== k)
-+    }
-+
-+    func updateAndAttend(
-+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
-+        mask _: MLXFast.ScaledDotProductAttentionMaskMode
-+    ) -> MLXArray {
-+        let length = queries.dim(2)
-+        var chunks: [MLXArray] = []
-+        for start in stride(from: 0, to: length, by: step) {
-+            // The cache callback cannot throw. The caller checks cancellation before readout.
-+            if Task.isCancelled { return MLXArray.zeros(queries.shape, dtype: queries.dtype) }
-+            let rows = start ..< min(start + step, length)
-+            let columns = window.map { max(0, start - $0 + 1) ..< rows.upperBound } ?? (0 ..< length)
-+            let output = MLXFast.scaledDotProductAttention(
-+                queries: queries[.ellipsis, rows, 0...],
-+                keys: keys[.ellipsis, columns, 0...],
-+                values: values[.ellipsis, columns, 0...],
-+                scale: scale, mask: .array(visibility(rows: rows, columns: columns)))
-+            if step < length { eval(output) }
-+            chunks.append(output)
-+        }
-+        return chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 2)
-+    }
-+}
-+
-+final class LFM3Decision: Module, DecisionModel {
-+    let backbone: LFM3DecisionBackbone
-+    let settings: D1SetSettings
-+    let calibration: D1Calibration
-+    let specialTokens: [String]
-+
-+    init(
-+        context: ModelContext, settings: D1SetSettings, calibration: D1Calibration,
-+        specialTokens: [String]
-+    ) throws {
-+        backbone = try LFM3DecisionBackbone(context: context)
-+        self.settings = settings
-+        self.calibration = calibration
-+        self.specialTokens = specialTokens
-+        super.init()
-+    }
-+
-+    var decisionCapabilities: DecisionCapabilities {
-+        DecisionCapabilities(
-+            questionKinds: [.choice, .score, .bool], media: [.images], maximumScoreLevels: 10)
-+    }
-+
-+    /// Check the cumulative grid before resizing the source or constructing MLX arrays.
-+    func prepareImage(
-+        width: Int, height: Int, previous: Int, limit: Int, pixels: () throws -> RGB8Image
-+    ) throws -> (pixels: MLXArray, grid: THW, count: Int) {
-+        let size = D1Prompt.cappedSize(width: width, height: height, maxPixels: settings.imagePixels)
-+        let plan = try backbone.imagePlan(width: size.width, height: size.height)
-+        let (count, overflow) = previous.addingReportingOverflow(plan.count)
-+        guard !overflow, count <= limit else {
-+            throw DecisionError.inputTooLong(count: overflow ? Int.max : count, limit: limit)
-+        }
-+        return try backbone.prepareImage(pixels(), plan: plan)
-+    }
-+
-+    func decisionProbabilities(
-+        _ request: consuming DecisionRequest, tokenizer: any Tokenizer,
-+        options: DecisionExecutionOptions
-+    ) async throws -> DecisionProbabilities {
-+        let limit = min(
-+            options.maximumInputTokens ?? Int.max, backbone.text.maxPositionEmbeddings ?? Int.max)
-+        var markup = ""
-+        var pictures = [(pixels: MLXArray, grid: THW, count: Int)]()
-+        var placeholders = 0
-+        for image in request.images {
-+            try Task.checkCancellation()
-+            let patch = try decisionImageErrors {
-+                let source = try OrientedImage(image)
-+                return try prepareImage(
-+                    width: source.width, height: source.height, previous: placeholders, limit: limit
-+                ) {
-+                    D1Prompt.capPixels(source, maxPixels: settings.imagePixels)
-+                }
-+            }
-+            placeholders += patch.count
-+            pictures.append(patch)
-+            markup += "<|vision_start|>" + String(repeating: "<|image|>", count: patch.count)
-+                + "<|vision_end|>"
-+        }
-+
-+        var rows = [D1SetPrompt]()
-+        let vocabulary = 0 ..< backbone.text.vocabularySize
-+        for start in stride(from: 0, to: request.questions.count, by: settings.groupSize) {
-+            let end = min(start + settings.groupSize, request.questions.count)
-+            let row = try D1SetPrompt(
-+                state: request.state, media: markup, questions: request.questions[start ..< end],
-+                tokenizer: tokenizer, settings: settings, calibration: calibration,
-+                specialTokens: specialTokens, limit: limit)
-+            guard row.tokens.allSatisfy(vocabulary.contains),
-+                row.slots.allSatisfy({ $0.forms.joined().allSatisfy(vocabulary.contains) })
-+            else { throw DecisionError.missingToken("D1 token ID outside the model vocabulary.") }
-+            let positions = row.tokens.indices.filter { row.tokens[$0] == backbone.imageID }
-+            guard positions.count == placeholders, positions.allSatisfy({ row.groups[$0] < 0 }),
-+                !row.tokens.contains(backbone.videoID)
-+            else { throw DecisionError.invalidImage("Check D1 image placeholders and tokenizer IDs.") }
-+            rows.append(row)
-+        }
-+
-+        // Validate every group before evaluating the tower. Images are common to all groups.
-+        let features = try pictures.map { patch in
-+            try Task.checkCancellation()
-+            let vectors = try backbone.features(patch.pixels, grid: patch.grid)
-+            guard vectors.shape == [patch.count, backbone.text.hiddenSize] else {
-+                throw DecisionError.invalidImage("The D1 vision tower returned an unexpected shape.")
-+            }
-+            eval(vectors)
-+            return vectors
-+        }
-+        let visual = features.isEmpty ? nil : concatenated(features, axis: 0)
-+        var probabilities = [[Double]]()
-+        for row in rows {
-+            try Task.checkCancellation()
-+            let hidden = try encode(row, features: visual, budget: options.tokenBudget)
-+            probabilities += try Self.read(hidden, slots: row.slots, decoder: backbone.decoder)
-+        }
-+        return DecisionProbabilities(
-+            probabilities: probabilities, inputTokens: rows.reduce(0) { $0 + $1.tokens.count })
-+    }
-+
-+    func encode(_ row: D1SetPrompt, features: MLXArray?, budget: Int) throws -> MLXArray {
-+        let decoder = backbone.decoder
-+        let input = decoder.embed(MLXArray(row.tokens).expandedDimensions(axis: 0))
-+        if let features {
-+            let indices = row.tokens.indices.filter { row.tokens[$0] == backbone.imageID }
-+            input[0, MLXArray(indices), 0...] = features.asType(input.dtype)
-+        }
-+        return try Self.encode(
-+            row, embeddings: input, decoder: decoder, configuration: backbone.text, budget: budget)
-+    }
-+
-+    static func encode(
-+        _ row: D1SetPrompt, embeddings: MLXArray, decoder: LFM3ModelInner,
-+        configuration: LFM3Configuration, budget: Int
-+    ) throws -> MLXArray {
-+        let membership = MLXArray(row.groups)
-+        let full = D1SetAttention(groups: membership, window: nil, budget: budget)
-+        let sliding = D1SetAttention(
-+            groups: membership, window: configuration.slidingWindow, budget: budget)
-+        let cache: [KVCache] = configuration.layerTypes.map { type in
-+            switch type {
-+            case .fullAttention: full
-+            case .slidingAttention: sliding
-+            case .conv: MambaCache()
-+            }
-+        }
-+        let hidden = decoder(
-+            embeddings: embeddings, cache: cache,
-+            masks: .init(fullAttention: .some(.none), slidingAttention: .some(.none)))
-+        try Task.checkCancellation()
-+        return hidden[0]
-+    }
-+
-+    static func read(
-+        _ hidden: MLXArray, slots: [D1SetPrompt.Slot], decoder: LFM3ModelInner
-+    ) throws -> [[Double]] {
-+        // Project only the answer tokens. An option may have several single-token spellings.
-+        let tables = slots.map { slot -> ([Int], MLXArray) in
-+            let ids = Array(Set(slot.forms.joined())).sorted()
-+            let weights = decoder.embed(MLXArray(ids))
-+            let logits = matmul(hidden[slot.position], weights.transposed()).asType(.float32)
-+            return (ids, logits)
-+        }
-+        eval(tables.map(\.1))
-+        try Task.checkCancellation()
-+        return try zip(slots, tables).map { slot, table in
-+            let values = table.1.asArray(Float.self)
-+            guard values.count == table.0.count, values.allSatisfy(\.isFinite) else {
-+                throw DecisionError.invalidProbabilities("D1 produced invalid answer scores.")
-+            }
-+            let scaled = values.map { Double($0) / slot.temperature }
-+            return D1Prompt.readout(
-+                slot.forms, logProbabilities: Dictionary(uniqueKeysWithValues: zip(table.0, scaled)))
-+        }
-+    }
-+}
-diff --git a/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..c72fc9bd97f1e2516045462513d764b6e39863e8
---- /dev/null
-+++ b/Libraries/MLXDecisions/Models/LFM3OmniAudioInput.swift
-@@ -0,0 +1,257 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
-+
-+import Foundation
-+import MLX
-+import MLXLLM
-+import MLXLMCommon
-+import MLXNN
-+
-+// Audio input for LiquidAI/d1-Omni-2B at a0b7ef8eb06a45718a171cf08ac774a5d34432b8.
-+struct LFM3OmniAudioInputConfiguration: Decodable {
-+    struct Encoder: Decodable {
-+        let modelType: String
-+        let convChannels: Int
-+        let hiddenSize: Int
-+        let numMelBins: Int
-+        let slidingWindow: Int
-+        let textConfig: LFM2Configuration
-+
-+        enum CodingKeys: String, CodingKey {
-+            case modelType = "model_type"
-+            case convChannels = "conv_channels"
-+            case hiddenSize = "hidden_size"
-+            case numMelBins = "num_mel_bins"
-+            case slidingWindow = "sliding_window"
-+            case textConfig = "text_config"
-+        }
-+    }
-+
-+    struct Text: Decodable {
-+        let modelType: String
-+        let hiddenSize: Int
-+        let vocabularySize: Int
-+
-+        enum CodingKeys: String, CodingKey {
-+            case modelType = "model_type"
-+            case hiddenSize = "hidden_size"
-+            case vocabularySize = "vocab_size"
-+        }
-+    }
-+
-+    let modelType: String
-+    let audioEncoder: Encoder
-+    let audioTokenID: Int
-+    let text: Text
-+
-+    enum CodingKeys: String, CodingKey {
-+        case modelType = "model_type"
-+        case audioEncoder = "audio_encoder_config"
-+        case audioTokenID = "audio_token_id"
-+        case text = "text_config"
-+    }
-+}
-+
-+private final class LFM3OmniAudioDownsampler: Module {
-+    @ModuleInfo(key: "conv_in") var convIn: Conv2d
-+    @ModuleInfo(key: "conv_mid") var convMid: Conv2d
-+    @ModuleInfo(key: "lin_mid") var linearMid: Conv2d
-+    @ModuleInfo(key: "conv_end") var convEnd: Conv2d
-+    @ModuleInfo(key: "lin_end") var linearEnd: Conv2d
-+    @ModuleInfo(key: "lin_out") var linearOut: Conv1d
-+
-+    init(channels: Int, flattenedWidth: Int, width: Int) {
-+        _convIn.wrappedValue = Conv2d(
-+            inputChannels: 1, outputChannels: channels, kernelSize: 3, stride: 2, padding: 1)
-+        _convMid.wrappedValue = Conv2d(
-+            inputChannels: channels, outputChannels: channels, kernelSize: 3,
-+            stride: 2, padding: 1, groups: channels)
-+        _linearMid.wrappedValue = Conv2d(
-+            inputChannels: channels, outputChannels: channels, kernelSize: 1)
-+        _convEnd.wrappedValue = Conv2d(
-+            inputChannels: channels, outputChannels: channels, kernelSize: 3,
-+            stride: 2, padding: 1, groups: channels)
-+        _linearEnd.wrappedValue = Conv2d(
-+            inputChannels: channels, outputChannels: channels, kernelSize: 1)
-+        _linearOut.wrappedValue = Conv1d(
-+            inputChannels: flattenedWidth, outputChannels: width, kernelSize: 1)
-+    }
-+
-+    func callAsFunction(_ features: MLXArray) -> MLXArray {
-+        let input = features.asType(convIn.weight.dtype).reshaped(
-+            1, features.dim(0), features.dim(1), 1)
-+        let first = silu(convIn(input))
-+        let second = silu(linearMid(convMid(first)))
-+        let third = silu(linearEnd(convEnd(second)))
-+        // Torch flattens channels before mel bins in its channels-first tensor.
-+        let flattened = third.transposed(0, 2, 3, 1).reshaped(1, third.dim(2), -1)
-+        return linearOut(flattened)
-+    }
-+}
-+
-+private final class LFM3OmniAudioEncoder: Module {
-+    @ModuleInfo var downsample: LFM3OmniAudioDownsampler
-+    @ModuleInfo var lfm: LFM2EmbeddedEncoder
-+    private let slidingWindow: Int
-+
-+    init(_ config: LFM3OmniAudioInputConfiguration.Encoder, flattenedWidth: Int) throws {
-+        _downsample.wrappedValue = LFM3OmniAudioDownsampler(
-+            channels: config.convChannels, flattenedWidth: flattenedWidth, width: config.hiddenSize)
-+        _lfm.wrappedValue = try LFM2EmbeddedEncoder(config.textConfig, width: config.hiddenSize)
-+        slidingWindow = config.slidingWindow
-+    }
-+
-+    func callAsFunction(_ features: MLXArray, budget: Int) throws -> MLXArray {
-+        let input = downsample(features)
-+        let mask = D1SetAttention(
-+            groups: MLXArray.zeros([input.dim(1)], dtype: .int32),
-+            window: slidingWindow, budget: budget)
-+        return try lfm(input, attention: mask)
-+    }
-+}
-+
-+private final class LFM3OmniAudioProjector: Module {
-+    @ModuleInfo(key: "layer_norm") var norm: LayerNorm
-+    @ModuleInfo(key: "linear_1") var first: Linear
-+    @ModuleInfo(key: "linear_2") var second: Linear
-+
-+    init(inputWidth: Int, outputWidth: Int) {
-+        _norm.wrappedValue = LayerNorm(dimensions: inputWidth, eps: 1e-5)
-+        _first.wrappedValue = Linear(inputWidth, outputWidth)
-+        _second.wrappedValue = Linear(outputWidth, outputWidth)
-+    }
-+
-+    func callAsFunction(_ encoded: MLXArray) -> MLXArray {
-+        second(gelu(first(norm(encoded))))
-+    }
-+}
-+
-+/// Encode one unpadded log-mel clip and replace its reserved positions before set attention.
-+final class LFM3OmniAudioInput: Module {
-+    static let featureStride = 8
-+    private let config: LFM3OmniAudioInputConfiguration
-+    @ModuleInfo(key: "audio_encoder") private var encoder: LFM3OmniAudioEncoder
-+    @ModuleInfo(key: "audio_projector") private var projector: LFM3OmniAudioProjector
-+
-+    init(configuration: Data) throws {
-+        let config = try JSONDecoder().decode(
-+            LFM3OmniAudioInputConfiguration.self, from: configuration)
-+        let flattenedWidth = try Self.flattenedWidth(configuration: config)
-+        self.config = config
-+        _encoder.wrappedValue = try LFM3OmniAudioEncoder(
-+            config.audioEncoder, flattenedWidth: flattenedWidth)
-+        _projector.wrappedValue = LFM3OmniAudioProjector(
-+            inputWidth: config.audioEncoder.hiddenSize, outputWidth: config.text.hiddenSize)
-+    }
-+
-+    static func flattenedWidth(configuration config: LFM3OmniAudioInputConfiguration) throws -> Int
-+    {
-+        let encoder = config.audioEncoder
-+        let stride = Self.featureStride
-+        let (flattenedWidth, overflow) = (encoder.numMelBins / stride)
-+            .multipliedReportingOverflow(by: encoder.convChannels)
-+        guard config.modelType == "lfm3_omni", config.text.modelType == "lfm3",
-+            config.text.hiddenSize > 0, config.text.vocabularySize > 0,
-+            (0 ..< config.text.vocabularySize).contains(config.audioTokenID),
-+            encoder.modelType == "lfm3_omni_encoder", encoder.numMelBins > 0,
-+            encoder.numMelBins.isMultiple(of: stride), encoder.convChannels > 0,
-+            encoder.hiddenSize > 0, encoder.slidingWindow > 0, !overflow
-+        else { throw DecisionError.unsupportedModel("Check the LFM3-Omni audio configuration.") }
-+        return flattenedWidth
-+    }
-+
-+    static func audioPositions(forFrames frames: Int) -> Int {
-+        1 + (frames - 1) / featureStride
-+    }
-+
-+    func processor(configuration: Data) throws -> LFM3OmniAudioProcessor {
-+        try LFM3OmniAudioProcessor(checkpoint: config, processor: configuration)
-+    }
-+
-+    func inserting(
-+        _ clip: LFM3OmniPreparedAudio, into embeddings: MLXArray, tokens: [Int], groups: [Int],
-+        budget: Int
-+    ) throws -> MLXArray {
-+        guard let first = tokens.firstIndex(of: config.audioTokenID), first > 0,
-+            groups.count == tokens.count, clip.tokenIDs.count <= tokens.count - first + 1
-+        else {
-+            throw DecisionError.invalidAudio("Include the expanded audio span in the shared state.")
-+        }
-+        let start = first - 1
-+        let span = start ..< start + clip.tokenIDs.count
-+        guard tokens[span].elementsEqual(clip.tokenIDs), groups[span].allSatisfy({ $0 < 0 }) else {
-+            throw DecisionError.invalidAudio("Match the complete audio span to the shared state.")
-+        }
-+        return try inserting(
-+            clip.features, into: embeddings, tokens: tokens, groups: groups, budget: budget)
-+    }
-+
-+    /// The published checkpoint uses Torch layouts for all convolution weights.
-+    func loadCheckpointTensors(_ weights: [String: MLXArray]) throws {
-+        try update(
-+            parameters: ModuleParameters.unflattened(checkpointTensors(weights)), verify: .all)
-+    }
-+
-+    func checkpointTensors(_ weights: [String: MLXArray]) throws -> [String: MLXArray] {
-+        let prefixes = ["model.audio_encoder.", "model.audio_projector."]
-+        let convolution = Set(
-+            ["conv_in", "conv_mid", "lin_mid", "conv_end", "lin_end"]
-+                .map { "audio_encoder.downsample.\($0).weight" })
-+        var converted = [String: MLXArray]()
-+        for (key, value) in weights where prefixes.contains(where: key.hasPrefix) {
-+            let name = String(key.dropFirst("model.".count))
-+            let weight: MLXArray
-+            if convolution.contains(name), value.ndim == 4 {
-+                weight = value.transposed(0, 2, 3, 1)
-+            } else if name == "audio_encoder.downsample.lin_out.weight"
-+                || name.hasSuffix(".conv.conv.weight"), value.ndim == 3
-+            {
-+                weight = value.transposed(0, 2, 1)
-+            } else {
-+                weight = value
-+            }
-+            converted[name] = weight
-+        }
-+        let expected = parameters().flattened()
-+        guard Set(converted.keys) == Set(expected.map(\.0)),
-+            expected.allSatisfy({ name, target in
-+                guard let tensor = converted[name] else { return false }
-+                return tensor.shape == target.shape
-+                    && [.float32, .float16, .bfloat16].contains(tensor.dtype)
-+            })
-+        else {
-+            throw DecisionError.unsupportedModel(
-+                "Match the LFM3-Omni audio tensor keys and dimensions.")
-+        }
-+        return converted
-+    }
-+
-+    func inserting(
-+        _ features: MLXArray, into embeddings: MLXArray, tokens: [Int], groups: [Int], budget: Int
-+    ) throws -> MLXArray {
-+        try Task.checkCancellation()
-+        guard features.ndim == 2, features.dim(0) == config.audioEncoder.numMelBins,
-+            features.dim(1) > 0, features.dtype.isFloatingPoint
-+        else { throw DecisionError.invalidAudio("Provide nonempty LFM3-Omni log-mel features.") }
-+        let count = Self.audioPositions(forFrames: features.dim(1))
-+        let positions = tokens.indices.filter { tokens[$0] == config.audioTokenID }
-+        guard budget > 0, embeddings.shape == [1, tokens.count, config.text.hiddenSize],
-+            groups.count == tokens.count, positions.count == count,
-+            positions.allSatisfy({ groups[$0] < 0 })
-+        else {
-+            throw DecisionError.invalidAudio(
-+                "Match LFM3-Omni audio features to reserved state tokens.")
-+        }
-+        guard all(isFinite(features)).item(Bool.self) else {
-+            throw DecisionError.invalidAudio("Provide finite LFM3-Omni log-mel features.")
-+        }
-+        let projected = try projector(encoder(features, budget: budget))[0]
-+        guard projected.shape == [count, config.text.hiddenSize] else {
-+            throw DecisionError.invalidAudio(
-+                "The LFM3-Omni audio projector returned an unexpected shape.")
-+        }
-+        let replaced = embeddings.reshaped(embeddings.shape)
-+        replaced[0, MLXArray(positions), 0...] = projected.asType(embeddings.dtype)
-+        try Task.checkCancellation()
-+        return replaced
-+    }
-+}
-diff --git a/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift b/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..1c8ffa19bdf861069fb351689d090ebe58d1cea4
---- /dev/null
-+++ b/Libraries/MLXDecisions/Models/LFM3OmniAudioProcessor.swift
-@@ -0,0 +1,164 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
-+
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+
-+struct LFM3OmniPreparedAudio {
-+    let features: MLXArray
-+    let markup: String
-+    let tokenIDs: [Int]
-+}
-+
-+/// The offline single-clip feature extractor in LiquidAI/d1-Omni-2B's processor configuration.
-+struct LFM3OmniAudioProcessor {
-+    static let sampleRate = 16_000
-+    private static let fftSize = 400
-+    private static let hop = 160
-+    private static let logFloor: Float = -12
-+    private static let offset: Float = 4
-+    private static let divisor: Float = 4
-+
-+    private struct Configuration: Decodable {
-+        struct Features: Decodable {
-+            let featureExtractorType: String
-+            let featureSize: Int
-+            let samplingRate: Int
-+            let nFft: Int
-+            let winLength: Int
-+            let hopLength: Int
-+            let logFloor: Float
-+            let normalizationOffset: Float
-+            let normalizationDivisor: Float
-+            let encoderStride: Int
-+            let paddingSide: String
-+            let paddingValue: Float
-+            let returnAttentionMask: Bool
-+        }
-+        let processorClass: String
-+        let featureExtractor: Features
-+        let audioToken: String
-+        let audioMarkers: Bool
-+        let visionStartToken: String
-+        let visionEndToken: String
-+    }
-+
-+    private let config: Configuration
-+    private let audioTokenID: Int
-+    private let vocabulary: Range<Int>
-+    private let window: [Float]
-+    private let filters: [Float]
-+
-+    init(checkpoint: LFM3OmniAudioInputConfiguration, processor: Data) throws {
-+        let config = try Self.settings(checkpoint: checkpoint, processor: processor)
-+        self.config = config
-+        audioTokenID = checkpoint.audioTokenID
-+        vocabulary = 0 ..< checkpoint.text.vocabularySize
-+        window = (0 ..< Self.fftSize).map { index in
-+            Float(0.5 - 0.5 * cos(2 * .pi * Double(index) / Double(Self.fftSize)))
-+        }
-+        filters = D1OmniMelFrontend.slaneyFilterbank(
-+            melBins: config.featureExtractor.featureSize, fftSize: Self.fftSize,
-+            roundTriangleToFloat32: false)
-+    }
-+
-+    static func validate(checkpoint: LFM3OmniAudioInputConfiguration, processor: Data) throws {
-+        _ = try settings(checkpoint: checkpoint, processor: processor)
-+    }
-+
-+    private static func settings(checkpoint: LFM3OmniAudioInputConfiguration, processor: Data)
-+        throws -> Configuration
-+    {
-+        let decoder = JSONDecoder()
-+        decoder.keyDecodingStrategy = .convertFromSnakeCase
-+        let config = try decoder.decode(Configuration.self, from: processor)
-+        let feature = config.featureExtractor
-+        guard config.processorClass == "Lfm3OmniProcessor", config.audioToken == "<|audio|>",
-+            config.audioMarkers, config.visionStartToken == "<|vision_start|>",
-+            config.visionEndToken == "<|vision_end|>",
-+            feature.featureExtractorType == "Lfm3OmniFeatureExtractor",
-+            feature.featureSize == checkpoint.audioEncoder.numMelBins,
-+            feature.samplingRate == Self.sampleRate, feature.nFft == Self.fftSize,
-+            feature.winLength == Self.fftSize, feature.hopLength == Self.hop,
-+            feature.logFloor == Self.logFloor, feature.normalizationOffset == Self.offset,
-+            feature.normalizationDivisor == Self.divisor,
-+            feature.encoderStride == LFM3OmniAudioInput.featureStride,
-+            feature.paddingSide == "right", feature.paddingValue == 0, feature.returnAttentionMask
-+        else {
-+            throw DecisionError.unsupportedModel(
-+                "Match the LFM3-Omni audio processor to its checkpoint.")
-+        }
-+        return config
-+    }
-+
-+    static func frameCount(samples: Int) -> Int {
-+        let tail = max(0, samples - fftSize)
-+        return 1 + tail / hop + (tail.isMultiple(of: hop) ? 0 : 1)
-+    }
-+
-+    func prepare(
-+        _ waveform: MLXArray, sampleRate: Int, tokenizer: any Tokenizer, maximumPositions: Int
-+    ) throws -> LFM3OmniPreparedAudio {
-+        try Task.checkCancellation()
-+        guard waveform.ndim == 1, waveform.dtype.isFloatingPoint, sampleRate == Self.sampleRate
-+        else {
-+            throw DecisionError.invalidAudio("Provide a mono floating-point waveform at 16 kHz.")
-+        }
-+        let frames = Self.frameCount(samples: waveform.dim(0))
-+        let positions = LFM3OmniAudioInput.audioPositions(forFrames: frames)
-+        let spanLength = positions + 2
-+        guard spanLength <= maximumPositions else {
-+            throw DecisionError.mediaTooLong(positions: spanLength, maximum: maximumPositions)
-+        }
-+        let markup =
-+            config.visionStartToken + String(repeating: config.audioToken, count: positions)
-+            + config.visionEndToken
-+        let tokens = try span(markup: markup, audioPositions: positions, tokenizer: tokenizer)
-+        let features = try makeFeatures(waveform, frames: frames)
-+        return LFM3OmniPreparedAudio(features: features, markup: markup, tokenIDs: tokens)
-+    }
-+
-+    func validate(tokenizer: any Tokenizer) throws {
-+        let markup = config.visionStartToken + config.audioToken + config.visionEndToken
-+        _ = try span(markup: markup, audioPositions: 1, tokenizer: tokenizer)
-+    }
-+
-+    private func span(markup: String, audioPositions: Int, tokenizer: any Tokenizer) throws -> [Int]
-+    {
-+        guard let start = tokenizer.convertTokenToId(config.visionStartToken),
-+            let end = tokenizer.convertTokenToId(config.visionEndToken),
-+            tokenizer.convertTokenToId(config.audioToken) == audioTokenID,
-+            Set([start, end, audioTokenID]).count == 3,
-+            [start, end, audioTokenID].allSatisfy({
-+                vocabulary.contains($0) && $0 != tokenizer.unknownTokenId
-+            })
-+        else { throw DecisionError.missingToken("Check the LFM3-Omni audio span token IDs.") }
-+        let expected = [start] + Array(repeating: audioTokenID, count: audioPositions) + [end]
-+        guard tokenizer.encode(text: markup, addSpecialTokens: false) == expected else {
-+            throw DecisionError.missingToken(
-+                "The LFM3-Omni tokenizer must preserve the expanded audio span.")
-+        }
-+        return expected
-+    }
-+
-+    private func makeFeatures(_ waveform: MLXArray, frames: Int) throws -> MLXArray {
-+        let paddedLength = (frames - 1) * Self.hop + Self.fftSize
-+        let signal: MLXArray
-+        if waveform.size == 0 {
-+            signal = MLXArray.zeros([paddedLength])
-+        } else {
-+            let samples = waveform.asType(.float32)
-+            guard all(isFinite(samples)).item(Bool.self) else {
-+                throw DecisionError.invalidAudio("Provide finite LFM3-Omni waveform samples.")
-+            }
-+            signal = padded(samples, widths: [IntOrPair((0, paddedLength - samples.size))])
-+        }
-+        let windows = asStrided(signal, [frames, Self.fftSize], strides: [Self.hop, 1])
-+        let power = abs(MLXFFT.rfft(windows * MLXArray(window), axis: -1)).square()
-+        let bank = MLXArray(filters, [config.featureExtractor.featureSize, Self.fftSize / 2 + 1])
-+        let mel = matmul(bank, power.transposed())
-+        let normalized = (maximum(log10(mel), Self.logFloor) + Self.offset) / Self.divisor
-+        try Task.checkCancellation()
-+        return normalized
-+    }
-+}
-diff --git a/Libraries/MLXDecisions/Models/LFM3OmniDecision.swift b/Libraries/MLXDecisions/Models/LFM3OmniDecision.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..b5bab03dae35a5601a4b5a159717f513393291a6
---- /dev/null
-+++ b/Libraries/MLXDecisions/Models/LFM3OmniDecision.swift
-@@ -0,0 +1,162 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
-+
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+final class LFM3OmniDecision: Module, DecisionModel {
-+    private struct Configuration: Decodable {
-+        let text: LFM3Configuration
-+        let audioTokenID: Int
-+
-+        enum CodingKeys: String, CodingKey {
-+            case text = "text_config"
-+            case audioTokenID = "audio_token_id"
-+        }
-+    }
-+
-+    private let config: Configuration
-+    private let settings: D1SetSettings
-+    private let calibration: D1Calibration
-+    private let specialTokens: [String]
-+    private let processor: LFM3OmniAudioProcessor
-+    @ModuleInfo(key: "language_model") private var decoder: LFM3ModelInner
-+    @ModuleInfo private var audio: LFM3OmniAudioInput
-+
-+    init(
-+        configuration: Data, processor: Data, settings: D1SetSettings,
-+        calibration: D1Calibration, specialTokens: [String]
-+    ) throws {
-+        let config = try JSONDecoder().decode(Configuration.self, from: configuration)
-+        let audio = try LFM3OmniAudioInput(configuration: configuration)
-+        self.config = config
-+        self.settings = settings
-+        self.calibration = calibration
-+        self.specialTokens = specialTokens
-+        self.processor = try audio.processor(configuration: processor)
-+        _decoder.wrappedValue = LFM3ModelInner(config.text)
-+        _audio.wrappedValue = audio
-+    }
-+
-+    var excludedCheckpointNamespaces: [String] {
-+        [
-+            "lm_head", "model.vision_tower", "model.multi_modal_projector",
-+            "model.codebook_embedding", "model.depth_decoder",
-+        ]
-+    }
-+
-+    var decisionCapabilities: DecisionCapabilities {
-+        DecisionCapabilities(
-+            questionKinds: [.choice, .score, .bool], media: [.audio], maximumScoreLevels: 10)
-+    }
-+
-+    func validate(tokenizer: any Tokenizer) throws {
-+        try LFM3ModelInner.validate(tokenizer: tokenizer)
-+        try processor.validate(tokenizer: tokenizer)
-+    }
-+
-+    func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-+        guard checkpoint.perLayerQuantization == nil else {
-+            throw DecisionError.unsupportedModel(
-+                "Use the original floating-point LFM3-Omni checkpoint.")
-+        }
-+        let audioTensors = try audio.checkpointTensors(checkpoint.weights)
-+        var weights = [String: MLXArray]()
-+        for (key, tensor) in checkpoint.weights {
-+            if key.hasPrefix("model.audio_encoder.") || key.hasPrefix("model.audio_projector.") {
-+                continue
-+            }
-+            guard key.hasPrefix("model.language_model."),
-+                [.float32, .float16, .bfloat16].contains(tensor.dtype)
-+            else { throw DecisionError.unsupportedModel("Unexpected LFM3-Omni tensor \(key).") }
-+            weights[String(key.dropFirst("model.".count))] =
-+                key.hasSuffix(".conv.conv.weight") && tensor.ndim == 3
-+                ? tensor.transposed(0, 2, 1) : tensor
-+        }
-+        for (key, tensor) in audioTensors { weights["audio." + key] = tensor }
-+        let expected = parameters().flattened()
-+        guard Set(weights.keys) == Set(expected.map(\.0)),
-+            expected.allSatisfy({ key, tensor in
-+                weights[key]?.shape == tensor.shape
-+            })
-+        else {
-+            throw DecisionError.unsupportedModel(
-+                "Match the LFM3-Omni text and audio tensor shapes.")
-+        }
-+        var checkpoint = checkpoint
-+        checkpoint.weights = weights
-+        return checkpoint
-+    }
-+
-+    func decisionProbabilities(
-+        _ request: consuming DecisionRequest, tokenizer: any Tokenizer,
-+        options: DecisionExecutionOptions
-+    ) async throws -> DecisionProbabilities {
-+        let limit = min(
-+            options.maximumInputTokens ?? Int.max, config.text.maxPositionEmbeddings ?? Int.max)
-+        let clip: LFM3OmniPreparedAudio?
-+        if let source = request.audio {
-+            clip = try await prepareAudio(source, tokenizer: tokenizer, limit: limit)
-+        } else {
-+            clip = nil
-+        }
-+        var probabilities = [[Double]]()
-+        var tokens = 0
-+        for start in stride(from: 0, to: request.questions.count, by: settings.groupSize) {
-+            try Task.checkCancellation()
-+            let end = min(start + settings.groupSize, request.questions.count)
-+            let row = try D1SetPrompt(
-+                state: request.state, media: clip?.markup ?? "",
-+                questions: request.questions[start ..< end],
-+                tokenizer: tokenizer, settings: settings, calibration: calibration,
-+                specialTokens: specialTokens, limit: limit)
-+            let vocabulary = 0 ..< config.text.vocabularySize
-+            guard row.tokens.allSatisfy(vocabulary.contains),
-+                row.slots.allSatisfy({ $0.forms.joined().allSatisfy(vocabulary.contains) })
-+            else { throw DecisionError.missingToken("D1 token ID outside the model vocabulary.") }
-+
-+            var embeddings = decoder.embed(MLXArray(row.tokens).expandedDimensions(axis: 0))
-+            if let clip {
-+                embeddings = try audio.inserting(
-+                    clip, into: embeddings, tokens: row.tokens, groups: row.groups.map(Int.init),
-+                    budget: options.tokenBudget)
-+            } else if row.tokens.contains(config.audioTokenID) {
-+                throw DecisionError.invalidAudio(
-+                    "Provide audio for the reserved LFM3-Omni state tokens.")
-+            }
-+            let hidden = try LFM3Decision.encode(
-+                row, embeddings: embeddings, decoder: decoder, configuration: config.text,
-+                budget: options.tokenBudget)
-+            probabilities += try LFM3Decision.read(hidden, slots: row.slots, decoder: decoder)
-+            tokens += row.tokens.count
-+        }
-+        return DecisionProbabilities(probabilities: probabilities, inputTokens: tokens)
-+    }
-+
-+    private func prepareAudio(
-+        _ source: UserInput.Audio, tokenizer: any Tokenizer, limit: Int
-+    ) async throws -> LFM3OmniPreparedAudio {
-+        let waveform: MLXArray
-+        do {
-+            var processing = UserInput.AudioProcessing()
-+            processing.sampleRate = Double(LFM3OmniAudioProcessor.sampleRate)
-+            waveform = try await source.asMLXArray(processing: processing)
-+        } catch is CancellationError {
-+            throw CancellationError()
-+        } catch {
-+            throw DecisionError.invalidAudio("Decode one readable LFM3-Omni audio clip.")
-+        }
-+        guard waveform.size > 0 else {
-+            throw DecisionError.invalidAudio("Provide a nonempty audio clip.")
-+        }
-+        let samples = waveform.dtype == .int16 ? waveform.asType(.float32) / Float(32768) : waveform
-+        do {
-+            return try processor.prepare(
-+                samples, sampleRate: LFM3OmniAudioProcessor.sampleRate, tokenizer: tokenizer,
-+                maximumPositions: limit)
-+        } catch DecisionError.mediaTooLong(let count, let maximum) {
-+            throw DecisionError.inputTooLong(count: count, limit: maximum)
-+        }
-+    }
-+}
+diff --git a/Libraries/MLXLMCommon/Models/LFM3.swift b/Libraries/MLXLMCommon/Models/LFM3.swift
+index 396b85859b44bcc61493486793f1faac06b51793..8b389912abf081bf4bc16fb132994f983c656b9a 100644
+--- a/Libraries/MLXLMCommon/Models/LFM3.swift
++++ b/Libraries/MLXLMCommon/Models/LFM3.swift
+@@ -57,7 +57,7 @@ public struct LFM3Configuration: Codable, Sendable {
+         }
+     }
+
+-    package let modelType: String
++    public let modelType: String
+     public let vocabularySize: Int
+     public let hiddenSize: Int
+     public let hiddenLayers: Int
+@@ -65,7 +65,7 @@ public struct LFM3Configuration: Codable, Sendable {
+     public let kvHeads: Int
+     public let headDim: Int
+     public let intermediateSize: Int
+-    package let maxPositionEmbeddings: Int?
++    public let maxPositionEmbeddings: Int?
+     package let normEps: Float
+     package let convBias: Bool
+     package let convLCache: Int
+@@ -407,11 +407,11 @@ package class LFM3DecoderLayer: Module {
+ /// For no mask, write `MLXFast.ScaledDotProductAttentionMaskMode.none`: a bare `.none` is `nil`.
+ /// An `.array` mask must match the keys the cache returns. A sliding cache drops keys outside
+ /// the window, so build that mask with `makeAttentionMask(n:cache:windowSize:returnArray:)`.
+-package struct LFM3AttentionMasks {
++public struct LFM3AttentionMasks {
+     package var fullAttention: MLXFast.ScaledDotProductAttentionMaskMode?
+     package var slidingAttention: MLXFast.ScaledDotProductAttentionMaskMode?
+
+-    package init(
++    public init(
+         fullAttention: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+         slidingAttention: MLXFast.ScaledDotProductAttentionMaskMode? = nil
+     ) {
+@@ -436,7 +436,7 @@ public class LFM3ModelInner: Module {
+
+     package var hiddenSize: Int { args.hiddenSize }
+
+-    package init(_ args: LFM3Configuration) {
++    public init(_ args: LFM3Configuration) {
+         self.args = args
+         self.firstFullAttentionIdx = args.layerTypes.firstIndex(of: .fullAttention)
+         self.firstSlidingAttentionIdx = args.layerTypes.firstIndex(of: .slidingAttention)
+@@ -452,7 +452,7 @@ public class LFM3ModelInner: Module {
+     }
+
+     /// Token embeddings `[B, L, hidden]` for token ids `[B, L]`.
+-    package func embed(_ inputs: MLXArray) -> MLXArray {
++    public func embed(_ inputs: MLXArray) -> MLXArray {
+         embedTokens(inputs)
+     }
+
+@@ -464,7 +464,7 @@ public class LFM3ModelInner: Module {
+     }
+
+     /// Final normed hidden states `[B, L, hidden]` for input embeddings `[B, L, hidden]`.
+-    package func callAsFunction(
++    public func callAsFunction(
+         embeddings: MLXArray, cache: [KVCache]? = nil, masks: LFM3AttentionMasks = .init()
+     ) -> MLXArray {
+         precondition(
+@@ -521,7 +521,7 @@ public class LFM3ModelInner: Module {
+ }
+
+ extension LFM3ModelInner {
+-    package static func validate(tokenizer: any Tokenizer) throws {
++    public static func validate(tokenizer: any Tokenizer) throws {
+         guard tokenizer.convertTokenToId("<|startoftext|>") == 124894,
+             tokenizer.convertTokenToId(".reduce") == 96744
+         else { return }
 diff --git a/Libraries/MLXVLM/Models/LFM2VLImageProcessing.swift b/Libraries/MLXVLM/Models/LFM2VLImageProcessing.swift
 index 4afe7c2032085b08c85d3ffb8a77224bc3eccc25..cb820ddf29da96a72228c75e00d60e97c65bb0b7 100644
 --- a/Libraries/MLXVLM/Models/LFM2VLImageProcessing.swift
@@ -1486,26 +621,26 @@ index 4afe7c2032085b08c85d3ffb8a77224bc3eccc25..cb820ddf29da96a72228c75e00d60e97
      func process<Source>(
 diff --git a/Libraries/MLXVLM/Models/LFM3DecisionBackbone.swift b/Libraries/MLXVLM/Models/LFM3DecisionBackbone.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..47eac0af5a0a7f48898f573a1e918da242bf9d8b
+index 0000000000000000000000000000000000000000..d9b7afdbe9747ddcedb87f298f53d9bf86c08ade
 --- /dev/null
 +++ b/Libraries/MLXVLM/Models/LFM3DecisionBackbone.swift
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,54 @@
 +import Foundation
 +import MLX
 +import MLXLMCommon
 +import MLXNN
 +
 +/// D1 reads the same weights as LFM3-VL. Its prompt and answer positions differ from chat.
-+package final class LFM3DecisionBackbone: Module {
++public final class LFM3DecisionBackbone: Module {
 +    private let base: LFM3VL
 +    private let image: LFM3VLProcessorConfiguration.Image
 +
-+    package var text: LFM3Configuration { base.config.text }
-+    package var decoder: LFM3ModelInner { base.languageModel.model }
-+    package var imageID: Int { base.config.imageToken }
-+    package var videoID: Int { base.config.videoToken }
++    public var text: LFM3Configuration { base.config.text }
++    public var decoder: LFM3ModelInner { base.languageModel.model }
++    public var imageID: Int { base.config.imageToken }
++    public var videoID: Int { base.config.videoToken }
 +
-+    package init(context: ModelContext) throws {
++    public init(context: ModelContext) throws {
 +        guard let model = context.model as? LFM3VL,
 +            let processor = context.processor as? LFM3VLProcessor
 +        else {
@@ -1528,40 +663,19 @@ index 0000000000000000000000000000000000000000..47eac0af5a0a7f48898f573a1e918da2
 +        super.init()
 +    }
 +
-+    package struct ImagePlan {
-+        fileprivate let height: Int
-+        fileprivate let width: Int
-+        package let count: Int
++    public var scale: (patch: Int, temporal: Int, merge: Int) {
++        (image.patchSize, image.temporalPatchSize, image.mergeSize)
 +    }
 +
-+    package func imagePlan(width: Int, height: Int) throws -> ImagePlan {
-+        let factor = image.patchSize * image.mergeSize
-+        let (h, w) = try LFM3VLProcessor.targetSize(
-+            height: height, width: width, factor: factor,
++    public var normalization: (mean: [CGFloat], std: [CGFloat]) { (image.mean, image.std) }
++
++    public func targetSize(width: Int, height: Int) throws -> (Int, Int) {
++        try LFM3VLProcessor.targetSize(
++            height: height, width: width, factor: image.patchSize * image.mergeSize,
 +            minPixels: image.size.shortest, maxPixels: image.size.longest)
-+        let (count, overflow) = (h / factor).multipliedReportingOverflow(by: w / factor)
-+        guard !overflow else { throw VLMError.processing("The D1 image grid is too large.") }
-+        return ImagePlan(height: h, width: w, count: count)
 +    }
 +
-+    package func prepareImage(_ source: RGB8Image, plan: ImagePlan) throws -> (
-+        pixels: MLXArray, grid: THW, count: Int
-+    ) {
-+        let (h, w) = (plan.height, plan.width)
-+        let rgb = source.resizedPILBicubic(width: w, height: h)
-+        let values = MLXArray(rgb.bytes, [1, h, w, 3]).asType(.float32) / Float(255)
-+        let normalized = (values - MLXArray(image.mean.map { Float($0) }))
-+            / MLXArray(image.std.map { Float($0) })
-+        let (pixels, grid) = try QwenVL.patchify(
-+            images: [normalized.transposed(0, 3, 1, 2)], mergeSize: image.mergeSize,
-+            patchSize: image.patchSize, temporalPatchSize: image.temporalPatchSize)
-+        guard grid.product / image.mergeSize / image.mergeSize == plan.count else {
-+            throw VLMError.processing("The D1 image grid does not match the planned token count.")
-+        }
-+        return (pixels, grid, plan.count)
-+    }
-+
-+    package func features(_ pixels: MLXArray, grid: THW) throws -> MLXArray {
++    public func features(_ pixels: MLXArray, grid: THW) throws -> MLXArray {
 +        try base.visualFeatures(pixels, frames: [grid])
 +    }
 +}

@@ -9,6 +9,7 @@
 import AppLogger
 import ArgumentParser
 import Foundation
+import LMDModels
 import LMDServing
 import MLX
 import MLXLLM

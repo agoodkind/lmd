@@ -7,7 +7,7 @@
 //
 
 import AppLogger
-import MLXLMCommon
+import LMDModels
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ActiveAttentionMemory")
@@ -50,7 +50,7 @@ extension ChatMemoryEstimate {
       promptCaching: false)
     let costs = try activeCosts(model, tokens: tokens, step: length, bytes: bytes, base: base)
     // Unverified proposals can still change after a tile fills.
-    let extra = min(proposals, max(0, tokens - Int64(ActiveAttentionCache.tileSize)))
+    let extra = min(proposals, max(0, tokens - Int64(TiledAttentionCache.tileSize)))
     let row = try model.keyValuePair(bytes: bytes, bits: bits)
     return try Costs(
       cache: sum(costs.cache, product(extra, model.numHiddenLayers, row)),
@@ -69,7 +69,7 @@ extension ChatMemoryEstimate {
     guard tokens > 0 else {
       throw EstimationError.invalid("Set a context length for active disk storage.")
     }
-    let rows = min(tokens, Int64(ActiveAttentionCache.tileSize))
+    let rows = min(tokens, Int64(TiledAttentionCache.tileSize))
     let elements = try product(rows, model.heads, model.dimension)
     let pair = try product(elements, Limits.pair, bytes)
     let resident = try product(model.numHiddenLayers, pair)
@@ -79,7 +79,7 @@ extension ChatMemoryEstimate {
     let tile = try sum(
       pair, product(elements, bytes), product(elements, Limits.pair, Limits.floatBytes))
     func reduction(_ length: Int64) throws -> Int64 {
-      let block = min(length, Int64(ActiveAttentionCache.queryBlockSize))
+      let block = min(length, Int64(TiledAttentionCache.queryBlockSize))
       let queries = try product(model.numAttentionHeads, length)
       // Budget the query, weighted sum, normalized blocks and concatenated output.
       let vectors: Int64 = 4

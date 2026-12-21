@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import LMDModels
 import LMDServing
 import MLX
 import MLXLMCommon
@@ -14,6 +15,41 @@ import Nimble
 import XCTest
 
 final class PromptCacheDiskTests: XCTestCase {
+  func testStoredAttentionRestoresExistingCacheFilesAndContinuesDecoding() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    try Device.withDefaultDevice(.cpu) {
+      try StoredAttentionCache.register()
+      let formats: [(AttentionCacheFormat, String)] = [
+        (.bf16, "BF16AttentionCache.v1"),
+        (.int8, "SignedInt8AttentionCache.v1"),
+        (.nvfp4, "Qwen4NVFP4Cache.v1"),
+      ]
+      let keys = MLXArray(0..<128).asType(.float32).reshaped(1, 1, 2, 64)
+      for (format, name) in formats {
+        let original = try StoredAttentionCache.make(kvHeads: 1, headDim: 64, format: format)
+        _ = original.update(keys: keys, values: -keys)
+        let file = directory.appendingPathComponent("\(name).safetensors")
+        let arrays = Dictionary(
+          uniqueKeysWithValues: original.state.enumerated().map { ("0.\($0.offset)", $0.element) })
+        // Write the old metadata directly. The usual save call registers the cache type.
+        try save(
+          arrays: arrays,
+          metadata: ["0.0.0": "2", "0.0.1": "1", "0.0.2": "64", "2.0": name],
+          url: file)
+        let snapshot = try loadPromptCacheSnapshot(url: file)
+        let restored = try XCTUnwrap(snapshot.cache.first as? StoredAttentionCache)
+        expect(restored.format) == format
+        let expected = original.update(keys: -keys, values: keys)
+        let actual = restored.update(keys: -keys, values: keys)
+        expect(restored.offset) == 4
+        expect(actual.0.asArray(Float.self)) == expected.0.asArray(Float.self)
+        expect(actual.1.asArray(Float.self)) == expected.1.asArray(Float.self)
+      }
+    }
+  }
+
   func testReopenedStoreRestoresOnlyTheMatchingScopeAndHonorsThePrefixLimit() throws {
     let model = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: model, withIntermediateDirectories: false)

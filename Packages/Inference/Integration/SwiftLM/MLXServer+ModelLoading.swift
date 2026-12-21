@@ -77,7 +77,7 @@ extension MLXServer {
           "GGUF MTP uses its embedded prediction layer. Remove --mtp-assistant-model.")
       }
       if loadedAsVision {
-        return try GGUFModelInfo.loadVisionMTPDrafter(from: gguf)
+        return try GGUFVision.loadMTPDrafter(from: gguf)
       }
       return try GGUFModelInfo.loadMTPDrafter(from: gguf)
     }
@@ -206,7 +206,7 @@ extension MLXServer {
         (context.model as? Qwen4MoEModel)?.expertStreaming
           ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
           ?? (context.model as? MLXLLM.MiMoV2FlashModel)?.expertStreaming
-          ?? (context.model as? MLXLLM.DeepseekV4Model)?.expertStreaming
+          ?? (context.model as? DeepseekV4Model)?.expertStreaming
       })
     else { throw ValidationError("The selected model did not activate expert streaming.") }
     if let gguf, gguf.expertStreaming != storage.reservation {

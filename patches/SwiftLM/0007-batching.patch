@@ -1,3 +1,7 @@
+# The public server API does not expose the [batch scheduler](https://github.com/ml-explore/mlx-swift-lm/issues/771).
+# SwiftLM's tests compare individual and batched replies and verify queue order,
+# cache rollback and expert reads.
+
 diff --git a/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift b/tests/SwiftLMTests/BatchAdmissionPromotionTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..cb64f3cd831887383e75a36ef22f4ca441d92c53

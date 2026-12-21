@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import LMDGGUF
 import MLXLLM
 import SwiftLMCore
 
@@ -56,6 +57,32 @@ extension ChatMemoryEstimate {
       allocatorPadding(sizes, pageSize: Int64(getpagesize())))
   }
 
+  private static func workspace(
+    for info: GGUFModelInfo,
+    contextLength: Int?,
+    options: ChatLoadOptions?
+  ) throws -> GGUFWorkspace {
+    let multipleImages = options?.usesVisionMTP == true || options?.usesVisionDFlash == true
+    let casts: GGUFCastWorkspace = info.casts
+    let image = try imageWorkspace(
+      vision: info.visionConfiguration,
+      processor: info.processorConfiguration,
+      contextLength: contextLength ?? (multipleImages ? info.contextLength : nil),
+      multipleImages: multipleImages,
+      encoderBytes: info.float32Vision ? Limits.floatBytes : Limits.halfBytes,
+      embeddingBytes: casts.float32Attention ? Limits.floatBytes : Limits.halfBytes)
+    log.debug("memory.gguf_inspected bytes=\(info.weightBytes, privacy: .public)")
+    return try GGUFWorkspace(
+      float32Attention: casts.float32Attention,
+      float32Output: casts.float32Output,
+      outputCasts: castBytes(casts.outputCastBufferSizes),
+      layerCasts: castBytes(casts.layerCastBufferSizes),
+      image: image
+    ) { [rows = info.embeddingRows] tokens in
+      try embeddingWorkspace(rows, tokens: tokens)
+    }
+  }
+
   public static func estimate(
     ggufAt url: URL,
     contextLength: Int?,
@@ -64,26 +91,9 @@ extension ChatMemoryEstimate {
     draftMetadata: Data? = nil
   ) throws -> ChatMemoryEstimate {
     let info = try inspectGGUF(url, options: options)
-    let multipleImages = options?.usesVisionMTP == true || options?.usesVisionDFlash == true
     let pageSize = Int64(getpagesize())
     let padding = try allocatorPadding(info.decodedBufferSizes, pageSize: pageSize)
-    let image = try imageWorkspace(
-      vision: info.visionConfiguration,
-      processor: info.processorConfiguration,
-      contextLength: contextLength ?? (multipleImages ? info.contextLength : nil),
-      multipleImages: multipleImages,
-      encoderBytes: info.float32Vision ? Limits.floatBytes : Limits.halfBytes,
-      embeddingBytes: info.float32Attention ? Limits.floatBytes : Limits.halfBytes)
-    log.debug("memory.gguf_inspected bytes=\(info.weightBytes, privacy: .public)")
-    let workspace = try GGUFWorkspace(
-      float32Attention: info.float32Attention,
-      float32Output: info.float32Output,
-      outputCasts: castBytes(info.outputCastBufferSizes),
-      layerCasts: castBytes(info.layerCastBufferSizes),
-      image: image
-    ) { [rows = info.embeddingRows] tokens in
-      try embeddingWorkspace(rows, tokens: tokens)
-    }
+    let workspace = try workspace(for: info, contextLength: contextLength, options: options)
     if let options, options.streamExperts {
       if options.speculation == .mtp {
         guard options.supportsEmbeddedTextMTP, !options.turboKV, info.architecture == "qwen35moe",

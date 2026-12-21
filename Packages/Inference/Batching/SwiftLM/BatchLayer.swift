@@ -7,6 +7,7 @@
 //
 
 import AppLogger
+import LMDModels
 import MLX
 import MLXLMCommon
 
@@ -51,8 +52,7 @@ final class BatchLayer: BaseKVCache, KVCacheAttentionProtocol {
     if let stored = rows.first as? StoredAttentionCache, stored.format == .int8 {
       let layers = rows.compactMap { $0 as? StoredAttentionCache }
       precondition(layers.count == rows.count, "All INT8 rows must use stored attention.")
-      return StoredAttentionCache.updateSignedBatch(
-        layers, lengths: lengths, keys: keys, values: values)
+      return updateSignedBatch(layers, keys: keys, values: values)
     }
     var batchKeys: [MLXArray] = []
     var batchValues: [MLXArray] = []
@@ -69,6 +69,31 @@ final class BatchLayer: BaseKVCache, KVCacheAttentionProtocol {
       batchValues.append(extra == 0 ? value : padded(value, widths: widths))
     }
     return (concatenated(batchKeys), concatenated(batchValues))
+  }
+
+  /// Append only the valid tokens, then decode the combined planes once.
+  private func updateSignedBatch(
+    _ layers: [StoredAttentionCache],
+    keys: MLXArray,
+    values: MLXArray
+  ) -> (MLXArray, MLXArray) {
+    let format = AttentionCacheFormat.int8
+    precondition(layers.count == lengths.count && layers.allSatisfy { $0.format == format })
+    let histories = layers.indices.map { index -> [MLXArray] in
+      let row = index..<(index + 1)
+      let valid = 0..<lengths[index]
+      let cache = layers[index]
+      cache.appendPacked(
+        format.encode(keys: keys[row, 0..., valid, 0...], values: values[row, 0..., valid, 0...]))
+      let extra = keyCount - cache.offset
+      guard extra > 0 else { return cache.state }
+      let widths: [IntOrPair] = [0, 0, [0, extra], 0]
+      return cache.state.map { padded($0, widths: widths) }
+    }
+    let planes = (0..<format.arrayCount).map { plane in
+      concatenated(histories.map { $0[plane] })
+    }
+    return format.decode(planes, dtype: keys.dtype)
   }
 
   private func updateRow(_ cache: KVCache, keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray)

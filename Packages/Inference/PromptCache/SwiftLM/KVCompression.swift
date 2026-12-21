@@ -39,7 +39,7 @@ func validateKVCompression(_ bits: Int?, model: any LanguageModel.Type, contextL
         codingPath: [ChatCompletionRequest.CodingKeys.kvBits],
         debugDescription: "Use kv_bits 4 or 8 without a rotating context window."))
   }
-  if model == Qwen4MoEModel.self || model == MLXVLM.Qwen4MoE.self {
+  if model == Qwen4MoEModel.self || model == Qwen4MoE.self {
     throw DecodingError.dataCorrupted(
       .init(
         codingPath: [ChatCompletionRequest.CodingKeys.kvBits],

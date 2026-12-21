@@ -10,7 +10,6 @@ import AppLogger
 import Foundation
 import LMDModels
 import MLXLMCommon
-import MLXVLM
 import SwiftLMCore
 
 private let log = AppLogger.logger(category: "ChatMemoryEstimate")

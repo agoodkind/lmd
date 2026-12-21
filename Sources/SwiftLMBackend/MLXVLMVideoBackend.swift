@@ -9,6 +9,7 @@
 import AppLogger
 import Foundation
 import Hub
+import LMDModels
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
@@ -43,8 +44,10 @@ public actor MLXVLMVideoBackend {
   /// later forward and generation step.
   public func load() async throws {
     try Task.checkCancellation()
+    videoLog.debug("vlm_video.loading model=\(self.model.id, privacy: .public)")
     let pending = loadTask { url in
-      try await VLMModelFactory.shared.loadContainer(
+      await LMDModelTypes.register()
+      return try await VLMModelFactory.shared.loadContainer(
         from: url, using: VideoTokenizerLoader())
     }
     try await pending?.value
@@ -312,7 +315,7 @@ struct VideoGenerationSettings {
     var sampling = GenerateParameters(
       maxTokens: request.maxTokens, temperature: request.temperature)
     request.sampling?.apply(to: &sampling)
-    sampling.useServerSampling = true
+    sampling.serverPenalties = ServerPenalties.self
     if request.ignoreEOS { sampling.suppressedTokenIDs = ids }
     progress = request.returnProgress ? VideoPrefillProgress(emit: emit) : nil
     if let progress {

@@ -7,7 +7,7 @@
 //
 
 import AppLogger
-import MLXVLM
+import LMDModels
 
 private let log = AppLogger.logger(category: "ModelArchitectureInfoVision")
 

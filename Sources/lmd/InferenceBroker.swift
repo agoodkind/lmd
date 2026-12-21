@@ -12,6 +12,23 @@ import Foundation
 
 private let log = AppLogger.logger(category: "InferenceBroker")
 
+struct InferenceBuild: Sendable {
+  let root: URL
+  let products: URL
+
+  init(root: URL, work: URL, configuration: String) throws {
+    self.root = root
+    let source = root.appending(path: "Products/Build/\(configuration)")
+    // launchd must be able to open both the broker and its helpers on the test volume.
+    products = work.appending(component: configuration, directoryHint: .isDirectory)
+    try FileManager.default.copyItem(at: source, to: products)
+    let path = products.path
+    log.debug("inference.products_staged path=\(path, privacy: .public)")
+  }
+}
+
+// MARK: - InferenceBroker
+
 struct InferenceBroker: Sendable {
   let root: URL
   let work: URL
@@ -26,10 +43,10 @@ struct InferenceBroker: Sendable {
   var hostService: String { "io.goodkind.lmd.host.test.\(identity)" }
   private let identity: String
 
-  init(root: URL, work: URL, configuration: String) throws {
-    self.root = root
+  init(build: InferenceBuild, work: URL) throws {
+    root = build.root
     self.work = work
-    products = root.appendingPathComponent("Products/Build/\(configuration)", isDirectory: true)
+    products = build.products
     identity = UUID().uuidString.lowercased()
     label = "io.goodkind.lmd.serve.test.\(identity)"
     port = try Self.allocatePort()

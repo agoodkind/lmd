@@ -10,6 +10,7 @@
 import AppLogger
 import Foundation
 import ImageIO
+import LMDModels
 import MLXDecisions
 import MLXLMCommon
 
@@ -62,7 +63,7 @@ public struct D1Checkpoint {
       try family == "lfm3_omni"
       ? D1OmniAudioAdmission.inspect(configuration: data, directory: directory) : nil
     if omni == nil {
-      guard try DecisionModelFactory.supportsD1(configuration: data) else { return nil }
+      guard try D1ModelLoader.supportsD1(configuration: data) else { return nil }
     }
     for name in [
       "joint_head_config.json", "joint_head.safetensors", "decision_config.json",

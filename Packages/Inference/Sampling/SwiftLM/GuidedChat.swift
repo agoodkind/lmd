@@ -9,6 +9,7 @@
 import AppLogger
 import Foundation
 import Hummingbird
+import LMDModels
 import MLX
 import MLXGuidedGeneration
 import MLXLMCommon
@@ -202,7 +203,7 @@ struct GuidedChat: Sendable {
       seed: samplingSeed(request.seed))
     settings.recurrentState = config.stateFormat
     settings.attentionFormat = config.attentionFormat
-    settings.useServerSampling = true
+    settings.serverPenalties = ServerPenalties.self
     let grammar = try selectedOutput.compile(loadedVocabulary.tokenizer)
     let capacity = try config.rotatingCapacity.map { limit in
       KVCacheConfiguration(capacity: try .init(maxTokens: limit))

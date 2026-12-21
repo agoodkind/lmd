@@ -8,7 +8,7 @@
 
 import AppLogger
 import Foundation
-import MLXDecisions
+import LMDModels
 import MLXLMCommon
 import MLXVLM
 import SwiftLMCore

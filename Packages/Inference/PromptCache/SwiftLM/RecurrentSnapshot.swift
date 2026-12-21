@@ -8,11 +8,11 @@
 
 import AppLogger
 import ArgumentParser
+import LMDModels
 import LMDServing
 import MLX
 import MLXLLM
 import MLXLMCommon
-import MLXVLM
 
 private let log = AppLogger.logger(category: "RecurrentSnapshot")
 
@@ -29,7 +29,7 @@ extension RecurrentSnapshot {
     else {
       throw ValidationError("The model does not support the selected recurrent state precision.")
     }
-    if model is Qwen4MoEModel || model is MLXVLM.Qwen4MoE, Qwen4PromptState(cache) != nil { return }
+    if model is Qwen4MoEModel || model is Qwen4MoE, Qwen4PromptState(cache) != nil { return }
 
     // Jamba also creates MambaCache entries, but its second slot has three dimensions.
     let gatedDelta = RecurrentBatchLayer.supports(model) || isQwenHybridVLM(model)

@@ -7,6 +7,7 @@
 //
 
 import CryptoKit
+import LMDModels
 import MLX
 import MLXLMCommon
 

@@ -10,7 +10,9 @@ LMD.xcodeproj/
 LMD.xcworkspace/
 lmd.xcodeproj/
 lmd.xcworkspace/
+Packages/LMDGGUF/LMDGGUF.xcodeproj/
 Packages/LMDModels/LMDModels.xcodeproj/
+Packages/LMDWeights/LMDWeights.xcodeproj/
 Tuist/.build/
 
 .DS_Store

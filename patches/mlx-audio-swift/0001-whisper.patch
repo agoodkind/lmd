@@ -1,3 +1,7 @@
+# LMD loads [Whisper](https://github.com/Neywa-Labs/mlx-audio-swift/issues/79) from local files.
+# The decoder must check the tokenizer and [return segments as it reads them](https://github.com/Neywa-Labs/mlx-audio-swift/issues/347).
+# Only the decoder can stop at the context limit or when LMD cancels the request.
+
 diff --git a/Package.swift b/Package.swift
 index d40fb47c4c30cd0d40c6842028207d303f02a789..11c7c5a5a9e04f6fdbcf6eea8cfabdbcbcd48a70 100644
 --- a/Package.swift
