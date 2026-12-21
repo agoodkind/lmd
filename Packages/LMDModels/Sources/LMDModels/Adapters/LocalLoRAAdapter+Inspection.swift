@@ -9,7 +9,6 @@
 import CryptoKit
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import OSLog
 

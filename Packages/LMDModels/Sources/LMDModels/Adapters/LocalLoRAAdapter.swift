@@ -101,7 +101,7 @@ public struct LocalLoRAAdapter: Sendable {
           as? Linear,
         type(of: linear) == Linear.self || type(of: linear) == QuantizedLinear.self,
         linear.shape == (pair.output, pair.input),
-        let left = weights[pair.a], let right = weights[pair.b]
+        let left = weights[pair.leftKey], let right = weights[pair.rightKey]
       else { throw Failure("Incompatible LoRA projection at layer \(pair.layer) \(pair.name).") }
       let adapter = LoRALinear.from(linear: linear, rank: pair.rank, scale: pair.scale)
       adapter.train(false)

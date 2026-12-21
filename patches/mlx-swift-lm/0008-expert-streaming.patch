@@ -489,14 +489,15 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..14f8ffaaf7f5a501e91cdb57b53cb322
 
 diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..a0281b1ed8c31120a87897b5531778dc5869547d
+index 0000000000000000000000000000000000000000..e94f36147132a3009a5bd391e22f729524cf5a31
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,549 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Darwin
 +import Foundation
++import LMDGGUF
 +import MLX
 +import MLXLMCommon
 +
@@ -507,19 +508,7 @@ index 0000000000000000000000000000000000000000..a0281b1ed8c31120a87897b5531778dc
 +    public let workspaceBytes: Int64
 +}
 +
-+public enum Qwen4ExpertError: LocalizedError, Sendable {
-+    case invalid(String)
-+    case truncated(String)
-+    case read(String)
-+
-+    public var errorDescription: String? {
-+        switch self {
-+        case .invalid(let reason): "Invalid expert checkpoint. \(reason)"
-+        case .truncated(let name): "Incomplete expert read for \(name)."
-+        case .read(let reason): "Expert read failed. \(reason)"
-+        }
-+    }
-+}
++public typealias Qwen4ExpertError = LMDGGUF.ExpertCheckpointError
 +
 +/// Tensor sizes and activation precision from validated converted MiMo V2 headers.
 +public struct MiMoV2Storage: Sendable {

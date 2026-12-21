@@ -50,9 +50,11 @@ public final class MiniMaxM3VL: Module, VLMProcessorConfiguring, VLMProcessorMet
     return VLMProcessorConfiguration(data: data, processorType: "MiniMaxM3VLProcessor")
   }
 
-  public func configuredProcessor(_ processor: any UserInputProcessor, in _: URL) throws
-    -> any UserInputProcessor
-  {
+  public func configuredProcessor(
+    _ processor: any UserInputProcessor,
+    in _: URL,
+    tokenizerDirectory _: URL
+  ) throws -> any UserInputProcessor {
     guard let media = processor as? MiniMaxM3VLProcessor else {
       throw ModelFactoryError.invalidConfiguration("Use MiniMaxM3VLProcessor for MiniMax M3.")
     }

@@ -562,409 +562,6 @@ index 625ce1b79ef8860e6054ff99bcf882e1427ad253..db7c256b3e2898f25d514f0fc4de495b
              && architectures.contains(where: { $0.contains("ForSequenceClassification") })
 
          if let family {
-diff --git a/Libraries/MLXVLM/Models/InklingReviewFactory.swift b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..627956b6aca11006f3a6cae3afcf9651b66a8c0b
---- /dev/null
-+++ b/Libraries/MLXVLM/Models/InklingReviewFactory.swift
-@@ -0,0 +1,397 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
-+
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+
-+struct InklingCheckpointConfiguration: Decodable {
-+    static let modelTypes: Set<String> = ["inkling", "inkling_mm_model"]
-+    let text: InklingTextConfiguration
-+    let vision: InklingVisionConfiguration
-+    let audio: InklingAudioConfiguration
-+    let imageToken: Int
-+    let audioToken: Int
-+    let modelOpt: Bool
-+
-+    private struct ModelOptMetadata: Decodable {
-+        let method: String?
-+        let algorithm: String?
-+
-+        enum CodingKeys: String, CodingKey {
-+            case method = "quant_method"
-+            case algorithm = "quant_algo"
-+        }
-+    }
-+
-+    private struct ExportText: Decodable {
-+        let numHiddenLayers: Int
-+        let localLayerIds: [Int]
-+        let denseMlpIdx: Int
-+        let modelMaxLength: Int
-+    }
-+
-+    private struct ExportMetadata: Decodable {
-+        struct Quantization: Decodable {
-+            let quantAlgo: String
-+            let groupSize: Int
-+            let kvCacheQuantAlgo: String?
-+        }
-+        let quantization: Quantization
-+    }
-+
-+    private struct MediaTokenDeclarations: Decodable {
-+        struct Token: Decodable {
-+            let id: Int?
-+            let content: String
-+            let special: Bool?
-+        }
-+
-+        let addedTokensDecoder: [String: Token]?
-+
-+        func id(for marker: String) throws -> Int {
-+            let matching = (addedTokensDecoder ?? [:]).filter { $0.value.content == marker }
-+            guard matching.count == 1, let entry = matching.first,
-+                let id = Int(entry.key), id >= 0, entry.value.special == true,
-+                entry.value.id == nil || entry.value.id == id
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Declare one special Inkling tokenizer ID for \(marker).")
-+            }
-+            return id
-+        }
-+    }
-+
-+    static func resolved(
-+        _ data: Data, in directory: URL, tokenizerDirectory: URL? = nil, processor: Data? = nil
-+    ) throws -> Data {
-+        guard
-+            var config = try JSONSerialization.jsonObject(with: data, options: .json5Allowed)
-+                as? [String: Any]
-+        else { throw ModelFactoryError.invalidConfiguration("Check the Inkling configuration.") }
-+        let missingMarkers = config["image_token_id"] == nil || config["audio_token_id"] == nil
-+        if missingMarkers {
-+            try resolveMediaTokens(
-+                &config, modelDirectory: directory,
-+                tokenizerDirectory: tokenizerDirectory ?? directory,
-+                processor: processor)
-+        }
-+        let file = directory.appending(component: "hf_quant_config.json")
-+        guard FileManager.default.fileExists(atPath: file.path) else {
-+            return missingMarkers ? try JSONSerialization.data(withJSONObject: config) : data
-+        }
-+        let decoder = JSONDecoder.json5()
-+        decoder.keyDecodingStrategy = .convertFromSnakeCase
-+        let metadata = try decoder.decode(ExportMetadata.self, from: Data(contentsOf: file))
-+        guard metadata.quantization.quantAlgo == "NVFP4", metadata.quantization.groupSize == 16,
-+            metadata.quantization.kvCacheQuantAlgo == nil
-+                || metadata.quantization.kvCacheQuantAlgo == "none",
-+            var text = config["text_config"] as? [String: Any],
-+            var vision = config["vision_config"] as? [String: Any],
-+            let channels = vision["n_channels"] as? Int
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the first-generation Inkling NVFP4 checkpoint sidecar and dimensions.")
-+        }
-+
-+        let geometry = try decoder.decode(
-+            ExportText.self, from: JSONSerialization.data(withJSONObject: text))
-+        let layers = geometry.numHiddenLayers
-+        let local = Set(geometry.localLayerIds)
-+        guard (1 ... 1_024).contains(layers), (0 ... layers).contains(geometry.denseMlpIdx),
-+            local.count == geometry.localLayerIds.count, local.allSatisfy((0 ..< layers).contains),
-+            geometry.modelMaxLength > 0, channels == 3
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the first-generation Inkling layer schedule and context.")
-+        }
-+        let attention = (0 ..< layers).map {
-+            local.contains($0) ? "hybrid_sliding" : "full_attention"
-+        }
-+        let feedForward = (0 ..< layers).map { $0 < geometry.denseMlpIdx ? "dense" : "moe" }
-+        if let existing = text["layer_types"], (existing as? [String]) != attention {
-+            throw ModelFactoryError.invalidConfiguration("Inkling attention schedules disagree.")
-+        }
-+        if let existing = text["mlp_layer_types"], (existing as? [String]) != feedForward {
-+            throw ModelFactoryError.invalidConfiguration("Inkling feed-forward schedules disagree.")
-+        }
-+        if let existing = text["max_position_embeddings"],
-+            (existing as? Int) != geometry.modelMaxLength
-+        {
-+            throw ModelFactoryError.invalidConfiguration("Inkling context limits disagree.")
-+        }
-+        if let existing = vision["num_channels"], (existing as? Int) != channels {
-+            throw ModelFactoryError.invalidConfiguration("Inkling vision channel counts disagree.")
-+        }
-+        text["layer_types"] = attention
-+        text["mlp_layer_types"] = feedForward
-+        text["max_position_embeddings"] = geometry.modelMaxLength
-+        vision["num_channels"] = channels
-+        config["text_config"] = text
-+        config["vision_config"] = vision
-+        if let declared = config["quantization_config"], !(declared is NSNull) {
-+            let values = try JSONDecoder.json5().decode(
-+                ModelOptMetadata.self, from: JSONSerialization.data(withJSONObject: declared))
-+            guard values.method?.lowercased() == "modelopt",
-+                values.algorithm?.uppercased() == "NVFP4"
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Inkling quantization declarations disagree.")
-+            }
-+        }
-+        config["quantization_config"] = ["quant_method": "modelopt", "quant_algo": "NVFP4"]
-+        return try JSONSerialization.data(withJSONObject: config)
-+    }
-+
-+    private static func resolveMediaTokens(
-+        _ config: inout [String: Any], modelDirectory: URL, tokenizerDirectory: URL,
-+        processor data: Data?
-+    ) throws {
-+        let processorFile = modelDirectory.appending(component: "processor_config.json")
-+        let processor = try JSONDecoder.json5().decode(
-+            InklingProcessorMetadata.self, from: data ?? Data(contentsOf: processorFile))
-+        let tokenizerFile = tokenizerDirectory.appending(component: "tokenizer_config.json")
-+        let decoder = JSONDecoder.json5()
-+        decoder.keyDecodingStrategy = .convertFromSnakeCase
-+        let entries = try decoder.decode(
-+            MediaTokenDeclarations.self, from: Data(contentsOf: tokenizerFile))
-+        for (key, marker) in [
-+            ("image_token_id", processor.imageMarker), ("audio_token_id", processor.audioMarker),
-+        ] {
-+            let id = try entries.id(for: marker)
-+            if let explicit = config[key], (explicit as? Int) != id {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Inkling model and tokenizer IDs disagree for \(marker).")
-+            }
-+            config[key] = id
-+        }
-+    }
-+
-+    enum CodingKeys: String, CodingKey {
-+        case modelType = "model_type"
-+        case architectures
-+        case text = "text_config"
-+        case vision = "vision_config"
-+        case audio = "audio_config"
-+        case imageToken = "image_token_id"
-+        case audioToken = "audio_token_id"
-+        case quantization
-+        case quantizationConfig = "quantization_config"
-+    }
-+
-+    init(from decoder: Decoder) throws {
-+        let values = try decoder.container(keyedBy: CodingKeys.self)
-+        if values.contains(.quantization), try !values.decodeNil(forKey: .quantization) {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Use floating-point or raw ModelOpt NVFP4 Inkling weights.")
-+        }
-+        if let metadata = try values.decodeIfPresent(
-+            ModelOptMetadata.self, forKey: .quantizationConfig)
-+        {
-+            guard metadata.method?.lowercased() == "modelopt",
-+                metadata.algorithm?.uppercased() == "NVFP4"
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Use floating-point or raw ModelOpt NVFP4 Inkling weights.")
-+            }
-+            modelOpt = true
-+        } else {
-+            modelOpt = false
-+        }
-+        let family = try values.decode(String.self, forKey: .modelType)
-+        let architectures = try values.decode([String].self, forKey: .architectures)
-+        guard Self.modelTypes.contains(family), architectures == ["InklingForConditionalGeneration"]
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Select a first-generation Inkling checkpoint.")
-+        }
-+        text = try values.decode(InklingTextConfiguration.self, forKey: .text)
-+        vision = try values.decode(InklingVisionConfiguration.self, forKey: .vision)
-+        audio = try values.decode(InklingAudioConfiguration.self, forKey: .audio)
-+        imageToken = try values.decode(Int.self, forKey: .imageToken)
-+        audioToken = try values.decode(Int.self, forKey: .audioToken)
-+        guard imageToken != audioToken,
-+            [imageToken, audioToken].allSatisfy((0 ..< text.vocabulary).contains)
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the distinct Inkling image and audio token IDs.")
-+        }
-+    }
-+}
-+
-+struct InklingProcessorMetadata: Decodable {
-+    let processorClass: String
-+    let images: InklingImagePreprocessing
-+    let waveform: InklingWaveformConfiguration
-+    let imageMarker: String
-+    let audioMarker: String
-+    let minimum: Double?
-+    let maximum: Double?
-+    let buckets: Int?
-+
-+    enum CodingKeys: String, CodingKey {
-+        case processorClass = "processor_class"
-+        case images = "image_processor"
-+        case waveform = "feature_extractor"
-+        case imageMarker = "image_token"
-+        case audioMarker = "audio_token"
-+        case minimum = "dmel_min_value"
-+        case maximum = "dmel_max_value"
-+        case buckets = "num_dmel_bins"
-+    }
-+}
-+
-+struct InklingFactoryInput: Decodable {
-+    let model: InklingCheckpointConfiguration
-+    let processor: InklingProcessorMetadata
-+}
-+
-+public enum InklingModelAdmission {
-+    public static let modelTypes = InklingCheckpointConfiguration.modelTypes
-+
-+    public struct MediaProfile: Sendable {
-+        public let markers: [String: Int]
-+        public let maximumContext: Int
-+        public let configuration: Data
-+        public let packedExperts: PackedExperts?
-+    }
-+
-+    public struct PackedExperts: Sendable {
-+        public let firstPackedLayer: Int
-+        public let layerCount: Int
-+        public let expertsPerLayer: Int
-+        public let expertsPerToken: Int
-+        public let hiddenSize: Int
-+        public let intermediateSize: Int
-+    }
-+
-+    static func configuration(_ data: Data) throws -> InklingCheckpointConfiguration {
-+        let model = try JSONDecoder.json5().decode(InklingCheckpointConfiguration.self, from: data)
-+        try model.text.validate()
-+        if model.modelOpt {
-+            _ = try packedExperts(model.text)
-+        } else if model.text.firstSparseLayer != nil {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Select a floating-point dense first-generation Inkling checkpoint.")
-+        }
-+        _ = try InklingVisionLayout.stages(model.vision, textWidth: model.text.hiddenSize)
-+        return model
-+    }
-+
-+    private static func packedExperts(_ text: InklingTextConfiguration) throws -> PackedExperts {
-+        guard let first = text.firstSparseLayer, first > 0, first < text.layers - 1,
-+            text.mlpLayerTypes[first...].allSatisfy({ $0 != "dense" }),
-+            let geometry = try text.sparseGeometry(),
-+            geometry.hidden.isMultiple(of: 16), geometry.intermediate.isMultiple(of: 16)
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Use dense layers, one floating expert layer, and packed ModelOpt NVFP4 expert layers."
-+            )
-+        }
-+        return PackedExperts(
-+            firstPackedLayer: first + 1, layerCount: text.layers - first - 1,
-+            expertsPerLayer: geometry.routed, expertsPerToken: geometry.topK,
-+            hiddenSize: geometry.hidden,
-+            intermediateSize: geometry.intermediate)
-+    }
-+
-+    public static func mediaProfile(
-+        configuration data: Data, processor: Data, directory: URL? = nil,
-+        tokenizerDirectory: URL? = nil
-+    ) throws -> MediaProfile {
-+        let source =
-+            try directory.map {
-+                try InklingCheckpointConfiguration.resolved(
-+                    data, in: $0, tokenizerDirectory: tokenizerDirectory, processor: processor)
-+            } ?? data
-+        let model = try configuration(source)
-+        let settings = try JSONDecoder.json5().decode(
-+            InklingProcessorMetadata.self, from: processor)
-+        guard settings.processorClass == "InklingProcessor",
-+            settings.buckets == nil || settings.buckets == model.audio.bucketCount,
-+            settings.waveform.melBins == model.audio.melBins,
-+            !settings.imageMarker.isEmpty, !settings.audioMarker.isEmpty,
-+            settings.imageMarker != settings.audioMarker
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the Inkling processor and its media token markers.")
-+        }
-+        return MediaProfile(
-+            markers: [
-+                settings.imageMarker: model.imageToken, settings.audioMarker: model.audioToken,
-+            ],
-+            maximumContext: model.text.maxPositions,
-+            configuration: source,
-+            packedExperts: model.modelOpt ? try packedExperts(model.text) : nil)
-+    }
-+}
-+
-+private struct InklingReviewMessages: MessageGenerator {
-+    func generate(message: Chat.Message) -> Message {
-+        var parts: [[String: String]] = message.audios.map { _ in ["type": "audio"] }
-+        parts += contentParts(for: message, layout: .imagesThenText)
-+        var output: Message = ["role": message.role.rawValue, "content": parts]
-+        addReasoning(to: &output, for: message)
-+        addToolMetadata(to: &output, for: message)
-+        return output
-+    }
-+}
-+
-+struct InklingReviewProcessor: UserInputProcessor {
-+    let tokenizer: any Tokenizer
-+    let images: InklingImagePromptProcessor
-+    let audio: InklingAudioPromptProcessor
-+
-+    init(_ input: InklingFactoryInput, tokenizer: any Tokenizer) throws {
-+        let model = input.model
-+        let settings = input.processor
-+        guard settings.processorClass == "InklingProcessor",
-+            settings.buckets == nil || settings.buckets == model.audio.bucketCount,
-+            model.imageToken != tokenizer.eosTokenId, model.audioToken != tokenizer.eosTokenId,
-+            tokenizer.convertTokenToId(settings.imageMarker) == model.imageToken,
-+            tokenizer.convertTokenToId(settings.audioMarker) == model.audioToken,
-+            tokenizer.encode(text: settings.imageMarker, addSpecialTokens: false) == [
-+                model.imageToken
-+            ],
-+            tokenizer.encode(text: settings.audioMarker, addSpecialTokens: false) == [
-+                model.audioToken
-+            ]
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the Inkling processor and its media token markers.")
-+        }
-+        self.tokenizer = tokenizer
-+        images = try InklingImagePromptProcessor(
-+            settings.images, vision: model.vision, imageToken: model.imageToken,
-+            maximumPositions: model.text.maxPositions)
-+        audio = InklingAudioPromptProcessor(
-+            waveform: try InklingWaveformProcessor(
-+                settings.waveform, tower: model.audio,
-+                minimum: settings.minimum ?? -7, maximum: settings.maximum ?? 2),
-+            audioToken: model.audioToken, maximumPositions: model.text.maxPositions)
-+    }
-+
-+    func prepare(input: UserInput) async throws -> LMInput {
-+        guard input.videos.isEmpty else {
-+            throw VLMError.processing(
-+                "Use still images and audio clips with this Inkling processor.")
-+        }
-+        let tokens: [Int]
-+        switch input.prompt {
-+        case .text(let prompt):
-+            tokens = tokenizer.encode(text: prompt, addSpecialTokens: false)
-+        case .messages(let messages):
-+            tokens = try tokenizer.applyChatTemplate(
-+                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
-+        case .chat:
-+            tokens = try tokenizer.applyChatTemplate(
-+                messages: InklingReviewMessages().generate(from: input), tools: input.tools,
-+                additionalContext: input.additionalContext)
-+        }
-+        let image = try images.prepare(tokens: tokens, images: input.images)
-+        let sound = try await audio.prepare(
-+            tokens: image.tokens.asArray(Int.self), audio: input.audios)
-+        return LMInput(
-+            text: .init(tokens: sound.tokens), image: image.patches.map { .init(pixels: $0) },
-+            audio: sound.buckets.map { .init(features: $0) })
-+    }
-+}
 diff --git a/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..c99f8c06926f29e05e31e9d9fa11cebd687f8c01
@@ -1529,7 +1126,7 @@ index 0000000000000000000000000000000000000000..c99f8c06926f29e05e31e9d9fa11cebd
 +    }
 +}
 diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
-index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b01289128c 100644
+index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..741fb1bdc495fcc0d316b993de237ac1be6c4f73 100644
 --- a/Libraries/MLXVLM/VLMModelFactory.swift
 +++ b/Libraries/MLXVLM/VLMModelFactory.swift
 @@ -2,6 +2,7 @@
@@ -1560,7 +1157,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
          "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
          "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
          "idefics3": create(Idefics3Configuration.self, Idefics3.init),
-@@ -111,17 +115,46 @@ public enum VLMTypeRegistry {
+@@ -111,17 +115,30 @@ public enum VLMTypeRegistry {
          "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
          "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
          "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
@@ -1568,20 +1165,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +        "glm4v_moe": { data in
 +            try Glm4VMoE(JSONDecoder.json5().decode(Glm4VMoEConfiguration.self, from: data))
 +        },
-+        "dots_ocr": create(DotsOcrConfiguration.self, DotsOcr.init),
-+        "deepseekocr": create(DeepseekOCRConfiguration.self, DeepseekOCR.init),
-+        "deepseekocr_2": create(DeepseekOCR2VisionConfiguration.self, DeepseekOCR2.init),
-+        "deepseek_vl_v2": { data in
-+            if try DeepseekOCR2.isDeclaration(data) {
-+                return try DeepseekOCR2(JSONDecoder.json5().decode(DeepseekOCR2VisionConfiguration.self, from: data))
-+            }
-+            return try DeepseekOCR(JSONDecoder.json5().decode(DeepseekOCRConfiguration.self, from: data))
-+        },
          "muse_glimmer": create(MuseGlimmerConfiguration.self, MuseGlimmer.init),
-+        "inkling": { try InklingMultimodalModel(InklingModelAdmission.configuration($0)) },
-+        "inkling_mm_model": {
-+            try InklingMultimodalModel(InklingModelAdmission.configuration($0))
-+        },
          "inkling2": create(Inkling2Configuration.self, Inkling2.init),
          "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
          "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
@@ -1590,10 +1174,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +    private static func makeRegistry(
 +        _ creators: sending [String: (Data) throws -> LanguageModel]
 +    ) -> ModelTypeRegistry<LanguageModel> {
-+        var predicates: [String: (Data) -> Bool] = Dictionary(
-+            uniqueKeysWithValues: InklingModelAdmission.modelTypes.map {
-+                ($0, { (try? InklingModelAdmission.configuration($0)) != nil })
-+            })
++        var predicates = [String: (Data) -> Bool]()
 +        predicates[Qwen3OmniChatAdmission.modelType] = Qwen3OmniChatAdmission.matches
 +        return .init(creators: creators, predicates: predicates)
 +    }
@@ -1607,7 +1188,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
          "PaliGemmaProcessor": create(
              PaliGemmaProcessorConfiguration.self, PaliGemmaProcessor.init),
          "Qwen2VLProcessor": create(
-@@ -130,6 +163,8 @@ public enum VLMProcessorTypeRegistry {
+@@ -130,6 +147,8 @@ public enum VLMProcessorTypeRegistry {
              Qwen25VLProcessorConfiguration.self, Qwen25VLProcessor.init),
          "Qwen3VLProcessor": create(
              Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
@@ -1616,26 +1197,16 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
          "Qwen3_5VLProcessor": create(
              Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
          "Qwen3_5_VLProcessor": create(
-@@ -161,8 +196,18 @@ public enum VLMProcessorTypeRegistry {
+@@ -161,6 +180,8 @@ public enum VLMProcessorTypeRegistry {
              LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
          "Glm46VProcessor": create(
              GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
 +        "Glm4vProcessor": create(
 +            GlmOcrProcessorConfiguration.self, GlmOcrProcessor.init),
-+        "DotsVLProcessor": create(DotsOcrProcessorConfiguration.self, DotsOcrProcessor.init),
-+        "DeepseekOCRProcessor": create(DeepseekOCRProcessorConfiguration.self, DeepseekOCRProcessor.init),
-+        "DeepseekOCR2Processor": create(DeepseekOCRProcessorConfiguration.self, DeepseekOCR2Processor.init),
          "MuseGlimmerProcessor": create(
              MuseGlimmerProcessorConfiguration.self, MuseGlimmerProcessor.init),
-+        "InklingProcessor": { data, tokenizer in
-+            try InklingReviewProcessor(
-+                JSONDecoder.json5().decode(InklingFactoryInput.self, from: data),
-+                tokenizer: tokenizer)
-+        },
          "Inkling2Processor": create(
-             Inkling2ProcessorConfiguration.self, Inkling2Processor.init),
-         "GraniteDoclingProcessor": create(
-@@ -430,7 +475,34 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -430,7 +451,34 @@ public final class VLMModelFactory: GenericModelFactory {
          configuration: ResolvedModelConfiguration,
          tokenizerLoader: any TokenizerLoader
      ) async throws -> sending ModelContext {
@@ -1670,20 +1241,12 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 
          // Load config.json once and decode for both base config and model-specific config
          let configurationURL = modelDirectory.appending(component: "config.json")
-@@ -449,10 +521,39 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -449,10 +497,27 @@ public final class VLMModelFactory: GenericModelFactory {
                  configurationURL.lastPathComponent, configuration.name, error)
          }
 
-+        if baseConfig.modelType == "unlimited_ocr" {
-+            guard configuration.excludedComponents.isEmpty,
-+                configuration.weightFileSelection == .automatic,
-+                configuration.tokenizerDirectory.standardizedFileURL == modelDirectory.standardizedFileURL
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Load the complete Unlimited-OCR checkpoint with its local tokenizer.")
-+            }
-+            return try await UnlimitedOCRBase.load(
-+                from: modelDirectory, tokenizerLoader: tokenizerLoader)
++        if let custom = processorLoadingRegistry.contextLoader(for: baseConfig.modelType) {
++            return try await custom(configuration, tokenizerLoader)
 +        }
 +        if self === Self.shared, baseConfig.modelType == Qwen3OmniChatAdmission.modelType {
 +            guard configuration.excludedComponents.isEmpty,
@@ -1696,13 +1259,9 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +            _ = try Qwen3OmniChatAdmission.inspect(modelDirectory, configuration: configData)
 +        }
 +
-+        let modelData =
-+            if InklingCheckpointConfiguration.modelTypes.contains(baseConfig.modelType) {
-+                try InklingCheckpointConfiguration.resolved(
-+                    configData, in: modelDirectory, tokenizerDirectory: configuration.tokenizerDirectory)
-+            } else {
-+                configData
-+            }
++        let modelData = try processorLoadingRegistry.resolveModelConfiguration(
++            for: baseConfig.modelType, configuration: configData, directory: modelDirectory,
++            tokenizerDirectory: configuration.tokenizerDirectory)
          let model: LanguageModel
          do {
              model = try await typeRegistry.createModel(
@@ -1711,7 +1270,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -476,6 +577,119 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -476,6 +541,101 @@ public final class VLMModelFactory: GenericModelFactory {
          // token IDs so the token iterators mask them during sampling.
          mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
 
@@ -1741,7 +1300,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +            embeddingStorage: configuration.embeddingStorage)
 +
 +        let tokenizer = try await tokenizerTask
-+        if !(model is DotsOcr) { try model.validate(tokenizer: tokenizer) }
++        try model.validate(tokenizer: tokenizer)
 +        let processorConfiguration: VLMProcessorConfiguration
 +        do {
 +            processorConfiguration = try await processorConfigTask
@@ -1761,7 +1320,8 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +            configuration: processorConfiguration.data,
 +            processorType: processorConfiguration.processorType, tokenizer: tokenizer)
 +        try Self.configureProcessor(
-+            &baseProcessor, type: processorConfiguration.processorType, model: model, directory: modelDirectory)
++            &baseProcessor, type: processorConfiguration.processorType, model: model,
++            directory: modelDirectory, tokenizerDirectory: configuration.tokenizerDirectory)
 +        if let glm4v = (model as? Glm4V)?.glm4v ?? (model as? Glm4VMoE)?.configuration.media {
 +            guard var processor = baseProcessor as? GlmOcrProcessor else {
 +                throw ModelFactoryError.invalidConfiguration("Select a GLM-4V image processor.")
@@ -1772,29 +1332,8 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +        } else if processorConfiguration.processorType == "Glm4vProcessor" {
 +            throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")
 +        }
-+        if let ocr = model as? DeepseekOCR {
-+            guard let processor = baseProcessor as? DeepseekOCRProcessor else {
-+                throw ModelFactoryError.invalidConfiguration("DeepSeek-OCR requires DeepseekOCRProcessor.")
-+            }
-+            try ocr.config.validate(processor: processor.config)
-+        }
-+        if let ocr = model as? DeepseekOCR2 {
-+            guard var processor = baseProcessor as? DeepseekOCR2Processor else {
-+                throw ModelFactoryError.invalidConfiguration("DeepSeek-OCR-2 requires its page processor.")
-+            }
-+            try processor.bind(ocr.configuration)
-+            baseProcessor = processor
-+        } else if baseProcessor is DeepseekOCR2Processor {
++        if processorConfiguration.processorType == "DeepseekOCR2Processor", !(model is any RecognitionModel) {
 +            throw ModelFactoryError.invalidConfiguration("DeepseekOCR2Processor requires DeepSeek-OCR-2.")
-+        }
-+        if let dots = model as? DotsOcr {
-+            guard var processor = baseProcessor as? DotsOcrProcessor else {
-+                throw ModelFactoryError.invalidConfiguration("DOTS-OCR requires DotsVLProcessor.")
-+            }
-+            try dots.config.validate(processor: processor.config)
-+            try processor.resolveImageToken(in: configuration.tokenizerDirectory)
-+            try dots.validate(tokenizer: tokenizer, imageToken: processor.imageToken)
-+            baseProcessor = processor
 +        }
 +        return makeContext(
 +            configuration: configuration, baseConfig: baseConfig, eosTokenIds: eosTokenIds,
@@ -1809,10 +1348,12 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +    }
 +
 +    private static func configureProcessor(
-+        _ processor: inout any UserInputProcessor, type: String, model: any LanguageModel, directory: URL
++        _ processor: inout any UserInputProcessor, type: String, model: any LanguageModel,
++        directory: URL, tokenizerDirectory: URL
 +    ) throws {
 +        if let configurable = model as? any VLMProcessorConfiguring {
-+            processor = try configurable.configuredProcessor(processor, in: directory)
++            processor = try configurable.configuredProcessor(
++                processor, in: directory, tokenizerDirectory: tokenizerDirectory)
 +        } else if type == "MiniMaxM3VLProcessor" {
 +            throw ModelFactoryError.invalidConfiguration(
 +                "MiniMaxM3VLProcessor requires MiniMax M3.")
@@ -1831,7 +1372,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
          var mutableConfiguration = configuration
          mutableConfiguration.eosTokenIds = eosTokenIds
          mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
-@@ -502,56 +716,33 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -502,56 +662,25 @@ public final class VLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -1886,17 +1427,9 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
          } else {
              processor = baseProcessor
          }
-+        if let ocr = model as? DeepseekOCR {
++        if let ocr = model as? any RecognitionModel {
 +            mutableConfiguration.eosTokenIds.formUnion(
 +                GlmOcr.recognitionStopIDs(using: tokenizer, vocabularySize: ocr.vocabularySize))
-+        }
-+        if let ocr = model as? DeepseekOCR2 {
-+            mutableConfiguration.eosTokenIds.formUnion(
-+                GlmOcr.recognitionStopIDs(using: tokenizer, vocabularySize: ocr.vocabularySize))
-+        }
-+        if baseConfig.modelType == "dots_ocr", let dots = model as? DotsOcr {
-+            mutableConfiguration.eosTokenIds.formUnion(
-+                GlmOcr.recognitionStopIDs(using: tokenizer, vocabularySize: dots.vocabularySize))
 +        }
 +        if baseConfig.modelType == "glm_ocr", let ocr = model as? GlmOcr {
 +            mutableConfiguration.eosTokenIds.formUnion(
@@ -1909,7 +1442,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 
          // Build a ModelConfiguration for the ModelContext
          let tokenizerSource: TokenizerSource? =
-@@ -573,7 +764,7 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -573,7 +702,7 @@ public final class VLMModelFactory: GenericModelFactory {
 
          return .init(
              configuration: modelConfig, model: model, processor: processor,
@@ -1918,7 +1451,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
      }
 
  }
-@@ -588,11 +779,40 @@ struct ProcessorConfigError: Error {
+@@ -588,11 +717,29 @@ struct ProcessorConfigError: Error {
  func resolveProcessorConfiguration(
      from modelDirectory: URL,
      context: VLMProcessorLoadingContext,
@@ -1926,17 +1459,6 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
 +    registry: VLMProcessorLoadingRegistry,
 +    provider: (any VLMProcessorMetadataProviding.Type)? = nil
  ) async throws -> VLMProcessorConfiguration {
-+    if InklingCheckpointConfiguration.modelTypes.contains(context.modelType) {
-+        let url = modelDirectory.appending(component: "processor_config.json")
-+        let processor = try Data(contentsOf: url)
-+        let bundle = [
-+            "model": try JSONSerialization.jsonObject(with: context.configurationData),
-+            "processor": try JSONSerialization.jsonObject(with: processor),
-+        ]
-+        return VLMProcessorConfiguration(
-+            data: try JSONSerialization.data(withJSONObject: bundle),
-+            processorType: "InklingProcessor")
-+    }
 +    if let provider {
 +        return try provider.processorConfiguration(in: modelDirectory, context: context)
 +    }
@@ -1961,44 +1483,51 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..d366c5e3c600ba4828dbfa0a9e30e6b0
          try registry.processorType(
              for: context, declaredProcessorType: configuration.processorType)
 diff --git a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
-index dcee33214c8724ce896ba7cc45acc59ebd913f53..1ba3fecf66b46c514be56410c80dc808db615422 100644
+index dcee33214c8724ce896ba7cc45acc59ebd913f53..537c7700d22915f77e27710afffe7b18a8f34e31 100644
 --- a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
 +++ b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
-@@ -72,10 +72,16 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
+@@ -72,14 +72,41 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
          Qwen35ProcessorLoadingResolver(),
          Inkling2ProcessorLoadingResolver(),
          ModelTypeProcessorResolver(processorTypes: [
 +            "qwen4_moe": "Qwen4VLProcessor",
 +            "qwen4_exp": "Qwen4VLProcessor",
-+            "dots_ocr": "DotsVLProcessor",
-+            "deepseekocr": "DeepseekOCRProcessor",
-+            "deepseek_vl_v2": "DeepseekOCRProcessor",
              "mistral3": "Mistral3Processor",
              "gemma4_unified": "Gemma4UnifiedProcessor",
              "diffusion_gemma": "DiffusionGemma4Processor",
          ]),
-+        DeepseekOCR2ProcessorLoadingResolver(),
      ])
 
++    public typealias ModelConfigurationResolver = @Sendable (Data, URL, URL) throws -> Data
++    private var modelResolvers: [String: ModelConfigurationResolver] = [:]
      private let lock = NSLock()
-@@ -122,6 +128,17 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
-     }
- }
-
-+struct DeepseekOCR2ProcessorLoadingResolver: VLMProcessorLoadingResolver {
-+    func processorType(
-+        for context: VLMProcessorLoadingContext, declaredProcessorType: String?
-+    ) throws -> String? {
-+        guard ["deepseekocr_2", "deepseek_vl_v2"].contains(context.modelType),
-+            try DeepseekOCR2.isDeclaration(context.configurationData)
-+        else { return nil }
-+        return "DeepseekOCR2Processor"
-+    }
-+}
 +
- /// A reusable processor-type rule keyed by `model_type` from `config.json`.
- public struct ModelTypeProcessorResolver: VLMProcessorLoadingResolver {
-     public let processorTypes: [String: String]
++    public func registerModelConfiguration(
++        _ type: String, resolver: @escaping ModelConfigurationResolver
++    ) {
++        lock.withLock { modelResolvers[type] = resolver }
++    }
++
++    func resolveModelConfiguration(
++        for type: String, configuration: Data, directory: URL, tokenizerDirectory: URL
++    ) throws -> Data {
++        guard let resolve = lock.withLock({ modelResolvers[type] }) else { return configuration }
++        return try resolve(configuration, directory, tokenizerDirectory)
++    }
+     private var resolvers: [any VLMProcessorLoadingResolver]
++    public typealias ContextLoader = @Sendable (ResolvedModelConfiguration, any TokenizerLoader) async throws -> sending ModelContext
++    private var contextLoaders: [String: ContextLoader] = [:]
++
++    public func registerContextLoader(for modelType: String, loader: @escaping ContextLoader) {
++        lock.withLock { contextLoaders[modelType] = loader }
++    }
++
++    func contextLoader(for modelType: String) -> ContextLoader? {
++        lock.withLock { contextLoaders[modelType] }
++    }
+
+     public init(resolvers: [any VLMProcessorLoadingResolver] = []) {
+         self.resolvers = resolvers
 diff --git a/Package.swift b/Package.swift
 index bb30153784547a0c303f47db37894a02ca4906d2..5c8612fd14b208093d6c9daa2b4710a870e5705f 100644
 --- a/Package.swift

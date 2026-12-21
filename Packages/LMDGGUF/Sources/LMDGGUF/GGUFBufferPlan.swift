@@ -6,24 +6,13 @@
 //  Copyright © 2026, all rights reserved.
 //
 
-/// The decoder needs only the tensor layout to compute resident memory.
-public protocol GGUFWeight {
-  var shape: [Int] { get }
-  var storage: GGUFStorage { get }
-  var ngramHead: Bool { get }
-  var rowCapacity: Int { get }
-  var rowBytes: Int { get }
-}
-
-// MARK: - GGUFBufferPlan
-
 public struct GGUFBufferPlan: Sendable {
   public let bytes: Int64
   public let bits: Int
   public let buffers: [Int64]
   public let rows: [GGUFRowWorkspace]
 
-  public init(_ tensors: some Sequence<some GGUFWeight>) throws {
+  public init(_ tensors: some Sequence<GGUFArchive.Tensor>) throws {
     var total: Int64 = 0
     var fullBytes: Int64 = 0
     var elements: Int64 = 0
@@ -87,7 +76,7 @@ public struct GGUFRowWorkspace: Sendable {
   public let encodedRowBytes: Int64
   public let decoding: Decoding
 
-  init(_ tensor: some GGUFWeight) throws {
+  init(_ tensor: GGUFArchive.Tensor) throws {
     let rank = 2
     guard tensor.shape.count == rank, tensor.rowBytes > 0 else {
       throw GGUFError("Invalid embedding dimensions.")

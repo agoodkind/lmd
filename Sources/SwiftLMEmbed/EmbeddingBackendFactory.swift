@@ -8,7 +8,6 @@
 
 import AppLogger
 import Foundation
-import MLXVLM
 import SwiftLMBackend
 import SwiftLMCore
 

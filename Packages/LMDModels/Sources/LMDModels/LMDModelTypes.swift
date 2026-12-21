@@ -19,6 +19,9 @@ public enum LMDModelTypes {
   }
 
   private static func registerVisionModels() async {
+    await registerDeepseekOCR()
+    await registerDotsOcr()
+    await InklingModelAdmission.registerModelTypes()
     await VLMModelFactory.registerDeepSeekV41Vision()
     await VLMTypeRegistry.shared.registerModelType("glm5_next") { data in
       let config = try JSONDecoder.json5().decode(GLM5NextVisionConfiguration.self, from: data)

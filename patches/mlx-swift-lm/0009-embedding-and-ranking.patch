@@ -550,9 +550,27 @@ index 49faed67f540b562d404c9aef37efb60f22a6683..ada3851dec3c2cc62517145aef34a212
      ) -> RGB8Image {
          precondition(newWidth >= 1 && newHeight >= 1, "height and width must be > 0")
 diff --git a/Libraries/MLXVLM/EmbeddingGemma2.swift b/Libraries/MLXVLM/EmbeddingGemma2.swift
-index 9467d145bf79dcbf18ce974b3e14df09e53f808a..08fa3b5d58c26185be57a2c2ef07ee13acbf7792 100644
+index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3f7c8c9f5 100644
 --- a/Libraries/MLXVLM/EmbeddingGemma2.swift
 +++ b/Libraries/MLXVLM/EmbeddingGemma2.swift
+@@ -26,7 +26,7 @@ nonisolated(unsafe) private let embeddingImageContext = CIContext(options: [
+ /// soft-token budget of ``Gemma4ProcessorConfiguration``, with an antialiased bicubic
+ /// resize. The Core Image resample moves a resized image's embedding to cosine 0.995
+ /// from the reference; this one keeps it above 0.9999.
+-package struct EmbeddingGemma2ImageProcessor: Sendable {
++public struct EmbeddingGemma2ImageProcessor: Sendable {
+
+     package let configuration: Gemma4ProcessorConfiguration
+
+@@ -150,7 +150,7 @@ package struct EmbeddingGemma2ImageProcessor: Sendable {
+
+     /// `[output, input]` interpolation weights of the antialiased bicubic filter
+     /// (a = -0.5) of Pillow and torchvision.
+-    static func bicubicWeights(input: Int, output: Int) -> MLXArray {
++    public static func bicubicWeights(input: Int, output: Int) -> MLXArray {
+         let scale = Double(input) / Double(output)
+         let filterScale = max(scale, 1)
+         let support = 2 * filterScale
 @@ -403,6 +403,11 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
              processing.sampleRate = Double(sampleRate)
              // A new value, not the caller's, crosses into the concurrent decoder.
@@ -680,10 +698,10 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..08fa3b5d58c26185be57a2c2ef07ee13
      }
 
 diff --git a/Libraries/MLXVLM/ImagePixels.swift b/Libraries/MLXVLM/ImagePixels.swift
-index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..78117fbdeff07238504fe4db7a1288b42c4ff53f 100644
+index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..3e58f9e6349f1abf7b27af482e60eb7b7b119795 100644
 --- a/Libraries/MLXVLM/ImagePixels.swift
 +++ b/Libraries/MLXVLM/ImagePixels.swift
-@@ -15,9 +15,9 @@ import MLXLMCommon
+@@ -15,11 +15,11 @@ import MLXLMCommon
  /// Decoding gives the stored samples, as transformers' `load_image` does, except that RGB in a
  /// colour space other than sRGB is converted to sRGB (see `SRGBConversion`). Per-pixel loops use
  /// raw pointers and `while`, which are faster in Debug builds.
@@ -694,8 +712,11 @@ index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..78117fbdeff07238504fe4db7a1288b4
 +    public package(set) var width: Int
 +    public package(set) var height: Int
      /// `width * height * 3` bytes.
-     var bytes: [UInt8]
+-    var bytes: [UInt8]
++    public package(set) var bytes: [UInt8]
 
+     init(width: Int, height: Int, bytes: [UInt8]) {
+         precondition(width >= 0 && height >= 0, "negative image size \(width)x\(height)")
 @@ -36,7 +36,7 @@ package struct RGB8Image: Equatable, Sendable {
 
  extension RGB8Image {
@@ -904,7 +925,7 @@ index 7bec4ae3b6574f4a6cd26a4fab9db26d79ffbbff..8c4cf40ec1eb1b26c0d0fb721c923a3f
 +    func embedWithUsage(_ inputs: sending [EmbeddingInput]) async throws -> EmbeddingBatch
 +}
 diff --git a/Libraries/MLXVLM/PillowBicubicResize.swift b/Libraries/MLXVLM/PillowBicubicResize.swift
-index 91003d480533b662f734578ed03100c0d921bbd8..755dfe59fb621eaeb7f69b2e995ea54260def409 100644
+index 91003d480533b662f734578ed03100c0d921bbd8..588812b4398d5b6b8dd4532b32717b3aeec26fd5 100644
 --- a/Libraries/MLXVLM/PillowBicubicResize.swift
 +++ b/Libraries/MLXVLM/PillowBicubicResize.swift
 @@ -13,10 +13,16 @@ extension ResampleTaps {
@@ -972,7 +993,7 @@ index 91003d480533b662f734578ed03100c0d921bbd8..755dfe59fb621eaeb7f69b2e995ea542
 +        }
 +    }
 +
-+    func resizedPILLanczos(width newWidth: Int, height newHeight: Int) -> RGB8Image {
++    public func resizedPILLanczos(width newWidth: Int, height newHeight: Int) -> RGB8Image {
 +        resampled(
 +            pillowPasses(width: newWidth, height: newHeight, orientation: 1) {
 +                ResampleTaps(pillowLanczosInSize: $0, outSize: $1)

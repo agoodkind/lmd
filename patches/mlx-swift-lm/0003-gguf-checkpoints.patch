@@ -27,113 +27,22 @@ index 0000000000000000000000000000000000000000..e7dca554bcb802f98408383a864404e3
 +SOFTWARE.
 diff --git a/Libraries/MLXLLM/GGUFArchive.swift b/Libraries/MLXLLM/GGUFArchive.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..4d16d75097fdac80324ce493ecda2b300f96a786
+index 0000000000000000000000000000000000000000..0a645264cb9ed0138f1e56e7589fc48fece4053d
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFArchive.swift
-@@ -0,0 +1,97 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
-+
-+import Darwin
-+import Foundation
+@@ -0,0 +1,6 @@
 +import LMDGGUF
 +
 +typealias GGUFStorage = LMDGGUF.GGUFStorage
 +typealias GGUFError = LMDGGUF.GGUFError
-+
-+struct GGUFArchive: Sendable {
-+    typealias Value = GGUFHeader.Value
-+
-+    struct Tensor: Sendable, GGUFWeight {
-+        let shape: [Int]
-+        let storage: GGUFStorage
-+        let data: Data
-+        var rowCapacity: Int = 0
-+        var ngramHead = false
-+        var expertSpan: GGUFExpertSpan?
-+    }
-+
-+    var metadata: [String: Value] = [:]
-+    var tensors: [String: Tensor] = [:]
-+    private(set) var shardURLs: [URL] = []
-+
-+    let streamExperts: Bool
-+
-+    init(url: URL, streamExperts: Bool = false) throws {
-+        self.streamExperts = streamExperts
-+        try append(url: url, index: 0)
-+        let parts = try GGUFHeader.remainingShards(first: url, metadata: metadata)
-+        for (offset, part) in parts.enumerated() {
-+            try append(url: part, index: offset + 1)
-+        }
-+        if let expected = integer("split.tensors.count"), tensors.count != expected {
-+            throw GGUFError(
-+                "Expected \(expected) tensors across all shards, found \(tensors.count).")
-+        }
-+        if metadata.keys.contains(where: { $0.contains("hadamard") })
-+            || tensors.values.contains(where: { $0.storage == .pq2Zero })
-+        {
-+            guard case .text("qwen35") = metadata["general.architecture"] else {
-+                throw GGUFError("Prism rotation requires dense Qwen3.5 weights.")
-+            }
-+        }
-+    }
-+
-+    func integer(_ key: String) -> Int? {
-+        GGUFHeader.integer(key, in: metadata)
-+    }
-+
-+    init(singleFile data: Data, source: URL) throws {
-+        streamExperts = false
-+        try parse(data, url: source, index: 0, shard: nil)
-+        guard metadata["split.count"] == nil else {
-+            throw GGUFError("Use a single GGUF LoRA file.")
-+        }
-+    }
-+
-+    private mutating func append(url: URL, index: Int) throws {
-+        try Task.checkCancellation()
-+        let shard: GGUFExpertShard?
-+        let data: Data
-+        if streamExperts {
-+            // Parse the shard and read its experts through the same open file.
-+            let file = try GGUFExpertShard(url: url)
-+            let size = file.size
-+            guard let address = mmap(nil, size, PROT_READ, MAP_PRIVATE, file.handle.fileDescriptor, 0),
-+                address != MAP_FAILED
-+            else { throw GGUFError("Cannot map GGUF shard \(url.lastPathComponent).") }
-+            shard = file
-+            data = Data(bytesNoCopy: address, count: size, deallocator: .unmap)
-+        } else {
-+            shard = nil
-+            data = try Data(contentsOf: url, options: .alwaysMapped)
-+        }
-+        try parse(data, url: url, index: index, shard: shard)
-+        try shard?.validate()
-+        shardURLs.append(url)
-+    }
-+
-+    private mutating func parse(_ data: Data, url: URL, index: Int, shard: GGUFExpertShard?) throws {
-+        let header = try GGUFHeader(data: data, source: url, index: index, first: metadata)
-+        if index == 0 { metadata = header.metadata }
-+        for entry in header.tensors {
-+            let name = entry.name
-+            guard tensors[name] == nil else { throw GGUFError("Invalid or duplicate tensor \(name).") }
-+            if let shard, name.hasSuffix("_exps.weight") {
-+                let span = GGUFExpertSpan(
-+                    shard: shard, name: name, start: entry.range.lowerBound, count: entry.range.count)
-+                tensors[name] = Tensor(shape: entry.shape, storage: entry.storage, data: Data(), expertSpan: span)
-+            } else {
-+                tensors[name] = Tensor(shape: entry.shape, storage: entry.storage, data: data[entry.range])
-+            }
-+        }
-+    }
-+}
++typealias GGUFArchive = LMDGGUF.GGUFArchive
++typealias GGUFHadamard = LMDGGUF.GGUFHadamard
 diff --git a/Libraries/MLXLLM/GGUFExpertLayout.swift b/Libraries/MLXLLM/GGUFExpertLayout.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..1784c5a4dcddd8528bac4ca182eb8ff93b13e288
+index 0000000000000000000000000000000000000000..18c08968f2566d1464a24437964c2bb3580646c1
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFExpertLayout.swift
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,94 @@
 +//
 +//  GGUFExpertLayout.swift
 +//  MLXLLM
@@ -143,97 +52,12 @@ index 0000000000000000000000000000000000000000..1784c5a4dcddd8528bac4ca182eb8ff9
 +
 +import Darwin
 +import Foundation
-+import os
++import LMDGGUF
 +
-+/// Validate the same open file before and after decoding a group of expert projections.
-+final class GGUFExpertShard: Sendable {
-+    let handle: FileHandle
-+    let size: Int
-+    private let revision: OSAllocatedUnfairLock<stat>
++typealias GGUFExpertProjection = LMDGGUF.GGUFExpertProjection
++typealias GGUFExpertLayer = LMDGGUF.GGUFExpertLayer
 +
-+    init(url: URL) throws {
-+        let file = try FileHandle(forReadingFrom: url)
-+        let initial = try Self.status(file)
-+        guard let length = Int(exactly: initial.st_size), length > 0 else {
-+            throw GGUFError("Invalid GGUF expert shard size.")
-+        }
-+        handle = file
-+        size = length
-+        revision = OSAllocatedUnfairLock(initialState: initial)
-+    }
-+
-+    private static func status(_ handle: FileHandle) throws -> stat {
-+        var status = stat()
-+        guard fstat(handle.fileDescriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
-+            throw Qwen4ExpertError.read("Cannot inspect the open GGUF expert shard.")
-+        }
-+        return status
-+    }
-+
-+    func validate() throws {
-+        let current = try Self.status(handle)
-+        try revision.withLock { previous in
-+            guard previous.st_dev == current.st_dev, previous.st_ino == current.st_ino,
-+                previous.st_size == current.st_size,
-+                previous.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
-+                previous.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec,
-+                current.st_nlink < previous.st_nlink
-+                    || (previous.st_ctimespec.tv_sec == current.st_ctimespec.tv_sec
-+                        && previous.st_ctimespec.tv_nsec == current.st_ctimespec.tv_nsec)
-+            else { throw Qwen4ExpertError.read("The GGUF expert shard changed. Reload the model.") }
-+            // Atomic replacement removes a link to the open file. Record its new change time
-+            // to detect subsequent writes even when a writer restores the modification time.
-+            previous = current
-+        }
-+    }
-+}
-+
-+/// The archive bounds each span against its shard before constructing the expert layout.
-+struct GGUFExpertSpan: Sendable {
-+    let shard: GGUFExpertShard
-+    let name: String
-+    let start: Int
-+    let count: Int
-+}
-+
-+struct GGUFExpertProjection: Sendable {
-+    let span: GGUFExpertSpan
-+    let shape: [Int]
-+    let storage: GGUFStorage
-+    let bytes: Int
-+    let experts: Int
-+    private let stride: Int
-+    private let first: Int
-+
-+    init(_ tensor: GGUFArchive.Tensor, shape: [Int], fused: Bool = false, up: Bool = false) throws {
-+        guard let span = tensor.expertSpan, let count = tensor.shape.first, count > 0,
-+            shape.count == 2, !up || fused, span.start >= 0, span.count > 0,
-+            span.start <= Int.max - span.count
-+        else { throw GGUFError("Invalid GGUF expert source.") }
-+        let parts = fused ? 2 : 1
-+        let rows = try ExpertLayout.multiply(shape[0], parts)
-+        let bytes = try tensor.storage.byteCount(shape)
-+        let stride = try ExpertLayout.multiply(bytes, parts)
-+        guard tensor.shape == [count, rows, shape[1]],
-+            try ExpertLayout.multiply(stride, count) == span.count
-+        else { throw GGUFError("Invalid expert stack \(span.name).") }
-+        self.span = span
-+        self.shape = shape
-+        self.storage = tensor.storage
-+        self.bytes = bytes
-+        self.experts = count
-+        self.stride = stride
-+        self.first = span.start + (up ? bytes : 0)
-+    }
-+
-+    func offset(_ expert: Int) throws -> Int64 {
-+        guard (0..<experts).contains(expert) else {
-+            throw GGUFError("Invalid expert index for \(span.name).")
-+        }
-+        // The complete stack fits in the file, including both halves of a fused projection.
-+        return Int64(first + expert * stride)
-+    }
-+
++extension GGUFExpertProjection {
 +    func costs(page: Int) throws -> (resident: Int, staging: Int, casts: Int) {
 +        let matrix = GGUFArchive.Tensor(shape: shape, storage: storage, data: Data())
 +        let measured = try GGUFModelInfo.measure([matrix])
@@ -267,30 +91,6 @@ index 0000000000000000000000000000000000000000..1784c5a4dcddd8528bac4ca182eb8ff9
 +            temporary = max(temporary, try ExpertLayout.add(input, scratch))
 +        }
 +        return (resident, try ExpertLayout.add(bytes, temporary), casts)
-+    }
-+}
-+
-+struct GGUFExpertLayer: Sendable {
-+    let gate: GGUFExpertProjection
-+    let up: GGUFExpertProjection
-+    let down: GGUFExpertProjection
-+
-+    func validateSources() throws {
-+        let gateFile = gate.span.shard
-+        let upFile = up.span.shard
-+        let downFile = down.span.shard
-+        try gateFile.validate()
-+        if upFile !== gateFile { try upFile.validate() }
-+        if downFile !== gateFile && downFile !== upFile { try downFile.validate() }
-+    }
-+
-+    init(
-+        gate: GGUFArchive.Tensor, up: GGUFArchive.Tensor, down: GGUFArchive.Tensor,
-+        fused: Bool, hidden: Int, width: Int
-+    ) throws {
-+        self.gate = try GGUFExpertProjection(gate, shape: [width, hidden], fused: fused)
-+        self.up = try GGUFExpertProjection(up, shape: [width, hidden], fused: fused, up: fused)
-+        self.down = try GGUFExpertProjection(down, shape: [hidden, width])
 +    }
 +}
 +
@@ -339,82 +139,17 @@ index 0000000000000000000000000000000000000000..1784c5a4dcddd8528bac4ca182eb8ff9
 +}
 diff --git a/Libraries/MLXLLM/GGUFHadamard.swift b/Libraries/MLXLLM/GGUFHadamard.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..a0cd3397261e1464ae54bfb39053097e7bde85fd
+index 0000000000000000000000000000000000000000..1a22a96f885884ac1b433c7aba97f10274520ea5
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFHadamard.swift
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,31 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import MLX
 +import MLXLMCommon
 +import MLXNN
 +
-+// PrismML-Eng/llama.cpp, load_hparams_hadamard. Sign vectors are shared by input width.
-+struct GGUFHadamard: Sendable {
-+    static let block = 1024
-+    let signs: [Int: [Float]]
-+
-+    init?(archive: GGUFArchive) throws {
-+        let fields = archive.metadata.filter { $0.key.contains("hadamard") }
-+        if fields.isEmpty {
-+            guard !archive.tensors.values.contains(where: { $0.storage == .pq2Zero }) else {
-+                throw GGUFError("Missing Prism rotation metadata for PQ2_0.")
-+            }
-+            return nil
-+        }
-+        guard case .text("qwen35") = archive.metadata["general.architecture"],
-+            fields.count == 10, archive.integer("prism.hadamard.version") == 1,
-+            archive.integer("prism.hadamard.block_size") == Self.block,
-+            case .text("normalized-sylvester-walsh-hadamard") = fields["prism.hadamard.transform"],
-+            case .text("input-last-dimension") = fields["prism.hadamard.axis"],
-+            case .text("explicit") = fields["prism.hadamard.sign_mode"],
-+            archive.integer("prism.hadamard.gdn_v_grouped") == 1,
-+            case .integers(let widths) = fields["prism.hadamard.sign_widths"],
-+            case .integers(let values) = fields["prism.hadamard.sign_values"],
-+            case .strings(let names) = fields["prism.hadamard.weight_names"],
-+            case .strings(["token_embd.weight"]) = fields["prism.hadamard.inverse_weight_names"],
-+            archive.tensors["token_embd.weight"]?.storage == .pq2Zero,
-+            archive.tensors["output.weight"] != nil
-+        else { throw GGUFError("Unsupported Prism Hadamard layout for Qwen3.5.") }
-+
-+        var signs: [Int: [Float]] = [:]
-+        var start = 0
-+        for width in widths {
-+            guard width > 0, width.isMultiple(of: Self.block), width <= values.count - start,
-+                signs[width] == nil
-+            else { throw GGUFError("Invalid Prism sign width \(width).") }
-+            signs[width] = values[start ..< start + width].map(Float.init)
-+            start += width
-+        }
-+        guard start == values.count, values.allSatisfy({ $0 == 1 || $0 == -1 }) else {
-+            throw GGUFError("Expected one Prism sign of +1 or -1 per input.")
-+        }
-+
-+        var projections = Set(names)
-+        guard projections.count == names.count, projections.insert("token_embd.weight").inserted
-+        else { throw GGUFError("Duplicate Prism weight.") }
-+        for (name, tensor) in archive.tensors where tensor.shape.count == 2 {
-+            if name.hasSuffix(".ssm_conv1d.weight") {
-+                guard [.f32, .bf16, .f16].contains(tensor.storage) else {
-+                    throw GGUFError("Expected floating point weights for \(name).")
-+                }
-+                continue
-+            }
-+            if [".ssm_alpha.weight", ".ssm_beta.weight", ".ssm_beta_alpha.weight"]
-+                .contains(where: { name.hasSuffix($0) }), [.bf16, .f32].contains(tensor.storage)
-+            {
-+                continue
-+            }
-+            guard projections.remove(name) != nil, signs[tensor.shape[1]] != nil,
-+                tensor.storage.affineBits != nil
-+            else { throw GGUFError("Missing or incompatible Prism rotation for \(name).") }
-+        }
-+        if let extra = projections.sorted().first {
-+            throw GGUFError("Unexpected Prism rotation for \(extra).")
-+        }
-+        self.signs = signs
-+    }
-+
++extension GGUFHadamard {
 +    func substitute(
 +        in model: Module, bits: [String: Int], weights: inout [String: MLXArray],
 +        vectors: [Int: MLXArray]? = nil
@@ -439,108 +174,6 @@ index 0000000000000000000000000000000000000000..a0cd3397261e1464ae54bfb39053097e
 +        }
 +    }
 +}
-diff --git a/Libraries/MLXLLM/GGUFLoRA.swift b/Libraries/MLXLLM/GGUFLoRA.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..a98d366b1738f4af0db29d87537093075d1dbf84
---- /dev/null
-+++ b/Libraries/MLXLLM/GGUFLoRA.swift
-@@ -0,0 +1,96 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
-+
-+#if canImport(CryptoKit)
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+
-+public struct LoRAProjection: Sendable {
-+    public let layer: Int
-+    public let name: String
-+    public let a: String
-+    public let b: String
-+    public let input: Int
-+    public let output: Int
-+    public let rank: Int
-+    public let scale: Float
-+
-+    public init(
-+        layer: Int, name: String, a: String, b: String,
-+        input: Int, output: Int, rank: Int, scale: Float
-+    ) {
-+        self.layer = layer
-+        self.name = name
-+        self.a = a
-+        self.b = b
-+        self.input = input
-+        self.output = output
-+        self.rank = rank
-+        self.scale = scale
-+    }
-+}
-+
-+public struct GGUFLoRA {
-+    public let pairs: [LoRAProjection]
-+    public let bufferSizes: [Int64]
-+
-+    public init(data: Data, source: URL) throws {
-+        let archive = try GGUFArchive(singleFile: data, source: source)
-+        pairs = try Self.inspect(archive)
-+        bufferSizes = archive.tensors.values.map { Int64($0.data.count) }
-+    }
-+
-+    public static func weights(_ data: Data, source: URL) throws -> [String: MLXArray] {
-+        let archive = try GGUFArchive(singleFile: data, source: source)
-+        return try archive.tensors.mapValues { tensor in
-+            try Task.checkCancellation()
-+            let type: DType = tensor.storage == .f16 ? .float16 : .float32
-+            return MLXArray(tensor.data, tensor.shape, dtype: type)
-+        }
-+    }
-+
-+    private static let projections = [
-+        "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
-+        "attn_output": "self_attn.o_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj",
-+        "ffn_down": "mlp.down_proj",
-+    ]
-+
-+    private static func inspect(_ archive: GGUFArchive) throws -> [LoRAProjection] {
-+        let metadata = archive.metadata
-+        guard case .text("adapter") = metadata["general.type"],
-+            case .text("lora") = metadata["adapter.type"],
-+            case .text("qwen2") = metadata["general.architecture"],
-+            !metadata.keys.contains(where: { $0.hasPrefix("adapter.alora.") }),
-+            case .float(let alpha) = metadata["adapter.lora.alpha"], alpha.isFinite
-+        else { throw GGUFError("Use a plain Qwen2 LoRA adapter with finite alpha.") }
-+        guard !archive.tensors.isEmpty, archive.tensors.values.allSatisfy({
-+            $0.shape.count == 2 && [.f32, .f16].contains($0.storage)
-+        }) else {
-+            throw GGUFError("Use two-dimensional F32 or F16 GGUF LoRA tensors.")
-+        }
-+        var pairs = [LoRAProjection]()
-+        for a in archive.tensors.keys.sorted() where a.hasSuffix(".lora_a") {
-+            let fields = a.split(separator: ".", omittingEmptySubsequences: false)
-+            guard fields.count == 5, fields[0] == "blk", fields[3] == "weight",
-+                let layer = Int(fields[1]), layer >= 0, fields[1] == String(layer),
-+                let name = projections[String(fields[2])],
-+                let left = archive.tensors[a]
-+            else { throw GGUFError("Unsupported LoRA tensor \(a).") }
-+            let b = String(a.dropLast()) + "b"
-+            let rank = left.shape[0]
-+            guard let right = archive.tensors[b], right.shape[1] == rank else {
-+                throw GGUFError("Check the GGUF LoRA A/B rank for \(a).")
-+            }
-+            // llama.cpp treats a zero alpha as unit scale.
-+            let scale = alpha == 0 ? 1 : alpha / Float(rank)
-+            pairs.append(.init(
-+                layer: layer, name: name, a: a, b: b,
-+                input: left.shape[1], output: right.shape[0], rank: rank, scale: scale))
-+        }
-+        guard pairs.count * 2 == archive.tensors.count else {
-+            throw GGUFError("Supply only complete decoder LoRA A/B pairs.")
-+        }
-+        return pairs
-+    }
-+}
-+#endif
 diff --git a/Libraries/MLXLLM/GGUFMetal.swift b/Libraries/MLXLLM/GGUFMetal.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..c98d909763973e1e27733df119ea6a6b06ad3571
@@ -702,7 +335,7 @@ index 0000000000000000000000000000000000000000..c98d909763973e1e27733df119ea6a6b
 +}
 diff --git a/Libraries/MLXLLM/GGUFModelInfo.swift b/Libraries/MLXLLM/GGUFModelInfo.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..92bae03c3f86813dc8f1d77f6a771e8a8620efa8
+index 0000000000000000000000000000000000000000..835d41b27f905555217d11fda1f699f8ab4d6808
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFModelInfo.swift
 @@ -0,0 +1,106 @@
@@ -765,7 +398,7 @@ index 0000000000000000000000000000000000000000..92bae03c3f86813dc8f1d77f6a771e8a
 +            info.embeddingRows = size.rows
 +        }
 +        if includeVision,
-+            let projector = try GGUFVisionCheckpoint.projectorURL(
++            let projector = try GGUFVisionPair.projectorURL(
 +                for: url, architecture: text.info.architecture)
 +        {
 +            let checkpoint = try GGUFVisionCheckpoint(text: text, projectorURL: projector)
@@ -814,13 +447,14 @@ index 0000000000000000000000000000000000000000..92bae03c3f86813dc8f1d77f6a771e8a
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen.swift b/Libraries/MLXLLM/GGUFQwen.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..f5ed6b04d48e2ab0d5c2ec50bc9ab83efb45856b
+index 0000000000000000000000000000000000000000..b947a3ad2892719a7d9bb26ab1005c2ad6296e83
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen.swift
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,145 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import Foundation
++import LMDGGUF
 +import MLX
 +import MLXLMCommon
 +import MLXNN
@@ -870,173 +504,17 @@ index 0000000000000000000000000000000000000000..f5ed6b04d48e2ab0d5c2ec50bc9ab83e
 +            self.tensors = [:]
 +            return
 +        }
-+        guard case .text(let architecture) = file.metadata["general.architecture"],
-+            ["qwen2", "qwen3", "qwen3vl", "llama"].contains(architecture),
-+            file.metadata["\(architecture).expert_count"] == nil,
-+            file.metadata["\(architecture).attention.sliding_window"] == nil
-+        else {
-+            throw GGUFError("Unsupported GGUF text architecture or attention layout.")
-+        }
-+        _ = try GGUFTokenizer(archive: file)
-+        func dimension(_ key: String) throws -> Int {
-+            guard let value = file.integer("\(architecture).\(key)"), value > 0, value <= Int32.max
-+            else {
-+                throw GGUFError("Missing or invalid \(architecture).\(key).")
-+            }
-+            return value
-+        }
-+        func parameter(_ key: String) throws -> Float {
-+            guard case .float(let value) = file.metadata["\(architecture).\(key)"], value.isFinite,
-+                value > 0
-+            else {
-+                throw GGUFError("Missing or invalid \(architecture).\(key).")
-+            }
-+            return value
-+        }
-+
-+        let hidden = try dimension("embedding_length")
-+        let intermediate = try dimension("feed_forward_length")
-+        let heads = try dimension("attention.head_count")
-+        let kvHeads = try dimension("attention.head_count_kv")
-+        let count = try dimension("block_count")
-+        let context = try dimension("context_length")
-+        let theta = try parameter("rope.freq_base")
-+        guard let query = file.tensors["blk.0.attn_q.weight"], query.shape.count == 2,
-+            query.shape[0] % heads == 0, heads % kvHeads == 0, count <= file.tensors.count / 9,
-+            let embeddings = file.tensors["token_embd.weight"], embeddings.shape.count == 2
-+        else { throw GGUFError("Inconsistent \(architecture) dimensions.") }
-+        let head = query.shape[0] / heads
-+        guard head % 2 == 0, architecture != "qwen2" || query.shape[0] == hidden else {
-+            throw GGUFError("Unsupported attention head dimensions.")
-+        }
-+        for key in ["attention.key_length", "attention.value_length", "rope.dimension_count"]
-+        where file.metadata["\(architecture).\(key)"] != nil {
-+            guard try dimension(key) == head else { throw GGUFError("Inconsistent \(key).") }
-+        }
-+        let vocab = embeddings.shape[0]
-+        let tied = file.tensors["output.weight"] == nil
-+        var config: [String: Any] = [
-+            "model_type": architecture == "qwen3vl" ? "qwen3" : architecture,
-+            "hidden_size": hidden, "num_hidden_layers": count,
-+            "intermediate_size": intermediate, "num_attention_heads": heads,
-+            "num_key_value_heads": kvHeads, "head_dim": head, "vocab_size": vocab,
-+            "rms_norm_eps": try parameter("attention.layer_norm_rms_epsilon"),
-+            "rope_theta": theta, "tie_word_embeddings": tied,
-+            "max_position_embeddings": context,
-+            // Llama GGUF stores adjacent rotary pairs in the Q and K projection rows.
-+            "rope_traditional": architecture == "llama",
-+        ]
-+        let frequencies = file.tensors["rope_freqs.weight"]
-+        if let frequencies {
-+            guard architecture == "llama" else { throw GGUFError("Unexpected rotary tensor.") }
-+            config["rope_scaling"] = try Self.llamaScaling(frequencies, head: head, theta: theta)
-+        }
-+        if let scaling = file.metadata["\(architecture).rope.scaling.type"] {
-+            switch scaling {
-+            case .text("none"): break
-+            case .text("llama3") where frequencies != nil: break
-+            case .text("linear") where frequencies == nil && architecture != "qwen3vl":
-+                config["rope_scaling"] = [
-+                    "type": "linear", "factor": try parameter("rope.scaling.factor"),
-+                ]
-+            default: throw GGUFError("Unsupported RoPE scaling for \(architecture).")
-+            }
-+        }
-+        if let eos = file.integer("tokenizer.ggml.eos_token_id") {
-+            guard (0 ..< vocab).contains(eos) else { throw GGUFError("Invalid EOS token.") }
-+            var stop = [eos]
-+            for name in ["eot", "eom"] {
-+                if let id = file.integer("tokenizer.ggml.\(name)_token_id") {
-+                    guard (0 ..< vocab).contains(id) else {
-+                        throw GGUFError("Invalid \(name) token.")
-+                    }
-+                    if !stop.contains(id) { stop.append(id) }
-+                }
-+            }
-+            config["eos_token_id"] = stop
-+        }
-+
-+        var weights: [String: GGUFArchive.Tensor] = [:]
-+        func include(_ key: String, _ path: String, _ shape: [Int]) throws {
-+            guard let tensor = file.tensors["\(key).weight"], tensor.shape == shape else {
-+                throw GGUFError("Expected \(key).weight with shape \(shape).")
-+            }
-+            weights[path] = tensor
-+        }
-+        try include("token_embd", "model.embed_tokens", [vocab, hidden])
-+        try include("output_norm", "model.norm", [hidden])
-+        if !tied {
-+            try include("output", "lm_head", [vocab, hidden])
-+            weights["model.embed_tokens"] = try embeddings.inputRows(budget: rowBudget)
-+        }
-+        for i in 0 ..< count {
-+            let src = "blk.\(i)"
-+            let dst = "model.layers.\(i)"
-+            try include("\(src).attn_norm", "\(dst).input_layernorm", [hidden])
-+            try include("\(src).ffn_norm", "\(dst).post_attention_layernorm", [hidden])
-+            if architecture == "qwen3" || architecture == "qwen3vl" {
-+                try include("\(src).attn_q_norm", "\(dst).self_attn.q_norm", [head])
-+                try include("\(src).attn_k_norm", "\(dst).self_attn.k_norm", [head])
-+            }
-+            if architecture == "qwen2" {
-+                for projection in ["q", "k", "v"] {
-+                    let key = "\(src).attn_\(projection).bias"
-+                    let size = head * (projection == "q" ? heads : kvHeads)
-+                    guard let bias = file.tensors[key], bias.shape == [size] else {
-+                        throw GGUFError("Expected \(key) with \(size) values.")
-+                    }
-+                    weights["\(dst).self_attn.\(projection)_proj.bias"] = bias
-+                }
-+            }
-+            try include("\(src).attn_q", "\(dst).self_attn.q_proj", [head * heads, hidden])
-+            try include("\(src).attn_k", "\(dst).self_attn.k_proj", [head * kvHeads, hidden])
-+            try include("\(src).attn_v", "\(dst).self_attn.v_proj", [head * kvHeads, hidden])
-+            try include("\(src).attn_output", "\(dst).self_attn.o_proj", [hidden, head * heads])
-+            try include("\(src).ffn_gate", "\(dst).mlp.gate_proj", [intermediate, hidden])
-+            try include("\(src).ffn_up", "\(dst).mlp.up_proj", [intermediate, hidden])
-+            try include("\(src).ffn_down", "\(dst).mlp.down_proj", [hidden, intermediate])
-+        }
-+        guard weights.count + (frequencies == nil ? 0 : 1) == file.tensors.count else {
-+            throw GGUFError("The checkpoint includes unsupported \(architecture) tensors.")
-+        }
-+        let size = try GGUFModelInfo.measure(weights.values)
-+        let encoded = try JSONSerialization.data(withJSONObject: config)
++        let layout = try GGUFDenseLayout(file, rowBudget: rowBudget)
++        let size = try GGUFModelInfo.measure(layout.weights.values)
 +        self.info = GGUFModelInfo(
-+            architecture: architecture, weightBytes: size.bytes, contextLength: context,
-+            hiddenSize: hidden, layers: count, attentionHeads: heads, kvHeads: kvHeads,
-+            headSize: head, intermediateSize: intermediate, vocabularySize: vocab,
-+            bitsPerWeight: size.bits, expertCount: nil, activeExpertCount: nil,
-+            configuration: encoded, decodedBufferSizes: size.buffers, embeddingRows: size.rows)
++            architecture: layout.architecture, weightBytes: size.bytes, contextLength: layout.context,
++            hiddenSize: layout.hidden, layers: layout.count, attentionHeads: layout.heads,
++            kvHeads: layout.kvHeads, headSize: layout.head, intermediateSize: layout.intermediate,
++            vocabularySize: layout.vocab, bitsPerWeight: size.bits, expertCount: nil, activeExpertCount: nil,
++            configuration: layout.configuration, decodedBufferSizes: size.buffers, embeddingRows: size.rows)
 +        self.archive = file
-+        self.configuration = encoded
-+        self.tensors = weights
-+    }
-+
-+    // Only convert a frequency vector when MLX can reproduce every frequency.
-+    private static func llamaScaling(
-+        _ tensor: GGUFArchive.Tensor, head: Int, theta: Float
-+    ) throws -> [String: Any] {
-+        guard tensor.storage == .f32, tensor.shape == [head / 2] else {
-+            throw GGUFError("Invalid Llama 3 rotary frequencies.")
-+        }
-+        let values = tensor.data.withUnsafeBytes { input in
-+            (0 ..< head / 2).map { input.loadUnaligned(fromByteOffset: $0 * 4, as: Float.self) }
-+        }
-+        guard let factor = values.last, factor.isFinite, factor > 1 else {
-+            throw GGUFError("Invalid Llama 3 frequency factor.")
-+        }
-+        for (i, actual) in values.enumerated() {
-+            let wavelength = 2 * Float.pi * pow(theta, Float(i * 2) / Float(head))
-+            let smooth = min(1, max(0, (8192 / wavelength - 1) / 3))
-+            let expected = 1 / ((1 - smooth) / factor + smooth)
-+            guard abs(actual - expected) <= 0.0001 * expected else {
-+                throw GGUFError("Unsupported Llama 3 frequency vector.")
-+            }
-+        }
-+        return [
-+            "rope_type": "llama3", "factor": factor, "original_max_position_embeddings": 8192,
-+            "low_freq_factor": 1, "high_freq_factor": 4,
-+        ]
++        self.configuration = layout.configuration
++        self.tensors = layout.weights
 +    }
 +
 +    func streamingModel() throws -> any LanguageModel {
@@ -1238,22 +716,19 @@ index 0000000000000000000000000000000000000000..50e4d3fbee54bed8292cdab13b206fcc
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4Tokenizer.swift b/Libraries/MLXLLM/GGUFQwen4Tokenizer.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..801e8dc3529f88fdcfb37ccbd8d348267e9d6aa1
+index 0000000000000000000000000000000000000000..d543c6f69f6eab58eb4825b9aa86260fe4f384b9
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4Tokenizer.swift
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,48 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
 +import LMDGGUF
 +import MLXLMCommon
 +
-+/// Qwen4 looks up a complete pre-tokenized piece before attempting byte-pair merges.
 +struct GGUFQwen4Tokenizer: Tokenizer {
 +    private let base: any Tokenizer
-+    private let words: NSRegularExpression
-+    private let specials: NSRegularExpression
-+    private let prefix: [Int]
++    private let pieces: GGUFQwen4Pieces
 +
 +    var bosToken: String? { base.bosToken }
 +    var eosToken: String? { base.eosToken }
@@ -1261,41 +736,18 @@ index 0000000000000000000000000000000000000000..801e8dc3529f88fdcfb37ccbd8d34826
 +
 +    init(base: any Tokenizer, tokenizer: GGUFTokenizer, pattern: String) throws {
 +        self.base = base
-+        words = try NSRegularExpression(pattern: pattern)
-+        let markers = tokenizer.markers
-+        guard !markers.contains("") else { throw GGUFError("Empty Qwen4 special token.") }
-+        let expression = markers.sorted { $0.count > $1.count }
-+            .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
-+        specials = try NSRegularExpression(pattern: expression)
-+        if tokenizer.addBOS, let bos = tokenizer.bos { prefix = [bos] } else { prefix = [] }
++        pieces = try GGUFQwen4Pieces(tokenizer: tokenizer, pattern: pattern)
 +    }
 +
 +    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-+        let normalized = text.precomposedStringWithCanonicalMapping
-+        let source = normalized as NSString
-+        var result = addSpecialTokens ? prefix : []
-+        func appendWords(_ range: NSRange) {
-+            for match in words.matches(in: normalized, range: range) {
-+                let piece = source.substring(with: match.range)
-+                let key = BytePairAlphabet.piece(piece.utf8)
-+                if let id = base.convertTokenToId(key), base.convertIdToToken(id) == key {
-+                    result.append(id)
-+                } else {
-+                    result.append(contentsOf: base.encode(text: piece, addSpecialTokens: false))
-+                }
++        pieces.encode(text: text, addSpecialTokens: addSpecialTokens) { key in
++            guard let id = base.convertTokenToId(key), base.convertIdToToken(id) == key else {
++                return nil
 +            }
++            return id
++        } encodePiece: { piece in
++            base.encode(text: piece, addSpecialTokens: false)
 +        }
-+        var offset = 0
-+        for match in specials.matches(
-+            in: normalized, range: NSRange(location: 0, length: source.length))
-+        {
-+            appendWords(NSRange(location: offset, length: match.range.location - offset))
-+            let special = source.substring(with: match.range)
-+            result.append(contentsOf: base.encode(text: special, addSpecialTokens: false))
-+            offset = NSMaxRange(match.range)
-+        }
-+        appendWords(NSRange(location: offset, length: source.length - offset))
-+        return result
 +    }
 +
 +    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
@@ -1318,10 +770,10 @@ index 0000000000000000000000000000000000000000..801e8dc3529f88fdcfb37ccbd8d34826
 +}
 diff --git a/Libraries/MLXLLM/GGUFQwen4Weights.swift b/Libraries/MLXLLM/GGUFQwen4Weights.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..712b7dfea7210a1cf4761ecc5de53f4f94da4a12
+index 0000000000000000000000000000000000000000..26ad1e53f261b8ebb6968c3a22d17cefa00e82b0
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFQwen4Weights.swift
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,149 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-12.
 +
 +import Foundation
@@ -1330,383 +782,43 @@ index 0000000000000000000000000000000000000000..712b7dfea7210a1cf4761ecc5de53f4f
 +import MLXLMCommon
 +import MLXNN
 +
-+private protocol GGUFHybridDimensions: Sendable {
-+    var hiddenSize: Int { get }
-+    var tieWordEmbeddings: Bool { get }
-+    var linearNumValueHeads: Int { get }
-+    var linearNumKeyHeads: Int { get }
-+    var linearKeyHeadDim: Int { get }
-+    var linearValueHeadDim: Int { get }
-+    var linearConvKernelDim: Int { get }
-+    var numExperts: Int { get }
-+    var moeIntermediateSize: Int { get }
-+    var sharedExpertIntermediateSize: Int { get }
-+}
++extension Qwen4MoEConfiguration: GGUFQwen4Dimensions {}
++extension Qwen35TextConfiguration: GGUFQwen35Dimensions {}
 +
-+extension Qwen4MoEConfiguration: GGUFHybridDimensions {}
-+extension Qwen35TextConfiguration: GGUFHybridDimensions {}
-+
-+/// Validate tensor names and dimensions without materializing model weights during inspection.
 +struct GGUFHybridWeights: Sendable {
-+    typealias Tensor = GGUFArchive.Tensor
-+
-+    private struct Binding: Sendable {
-+        let sources: [Tensor]
-+        let destination: String
-+        let shape: [Int]
-+        let operation: Operation
-+    }
-+
-+    private enum Operation: Sendable {
-+        case direct
-+        case valueRows(prefix: Int, width: Int)
-+        case valueColumns
-+        case decay
-+        case deltaTime
-+        case splitExperts
-+    }
-+
++    fileprivate let layout: GGUFHybridLayout
 +    private let config: any GGUFHybridDimensions
-+    private let rowBudget: Int
-+    private var rotation: GGUFHadamard?
-+    private var source: [String: Tensor]
-+    private var bindings: [Binding] = []
-+    private let streamExperts: Bool
-+    private var includePrediction = false
-+    private(set) var routedLayers: [GGUFExpertLayer] = []
-+    private var multipliers: [Int] = []
-+    private var sizes: [Int] = []
-+    private(set) var buffers: [Tensor] = []
++
++    var buffers: [GGUFArchive.Tensor] { layout.buffers }
++    var routedLayers: [GGUFExpertLayer] { layout.routedLayers }
 +
 +    init(archive: GGUFArchive, metadata: GGUFQwenMetadata, config: Qwen4MoEConfiguration, rowBudget: Int) throws {
 +        self.config = config
-+        self.rowBudget = rowBudget
-+        streamExperts = archive.streamExperts
-+        source = archive.tensors
-+        let hidden = config.hiddenSize
-+        try weight("token_embd", "model.embed_tokens", [config.vocabSize, hidden])
-+        if !config.tieWordEmbeddings {
-+            try weight("output", "lm_head", [config.vocabSize, hidden])
-+        }
-+        try mixer("output_hc", "model.hyper_connection_mixer", config: config, final: true)
-+        for index in config.layerTypes.indices {
-+            let wire = "blk.\(index)"
-+            let layer = "model.layers.\(index)"
-+            try mixer("\(wire).hc_attn", "\(layer).attn_hyper_connection", config: config)
-+            try mixer("\(wire).hc_ffn", "\(layer).mlp_hyper_connection", config: config)
-+            if config.layerTypes[index] == "linear_attention" {
-+                try linear(wire, "\(layer).linear_attn")
-+            } else {
-+                try attention(
-+                    wire, "\(layer).self_attn", heads: config.numAttentionHeads,
-+                    kvHeads: config.numKeyValueHeads, dim: config.headDim, indexer: config)
-+            }
-+            try experts(wire, "\(layer).mlp")
-+            if config.pleLayerIds.contains(index + 1) {
-+                try embedding(wire, "\(layer).ple", metadata, config: config)
-+            }
-+        }
-+        if let extra = source.keys.sorted().first {
-+            throw GGUFError("Unexpected Qwen4 tensor \(extra).")
-+        }
++        layout = try GGUFHybridLayout(archive: archive, metadata: metadata, config: config, rowBudget: rowBudget)
 +    }
 +
 +    init(
 +        archive: GGUFArchive, config: Qwen35TextConfiguration, rowBudget: Int,
 +        includePrediction: Bool = false
 +    ) throws {
-+        self.includePrediction = includePrediction
 +        self.config = config
-+        self.rowBudget = rowBudget
-+        streamExperts = archive.streamExperts
-+        rotation = try GGUFHadamard(archive: archive)
-+        source = archive.tensors
-+        guard let dim = config.headDim else { throw GGUFError("Missing Qwen3.5 head dimension.") }
-+        let hidden = config.hiddenSize
-+        let root = "language_model.model"
-+        try weight("token_embd", "\(root).embed_tokens", [config.vocabularySize, hidden])
-+        if !config.tieWordEmbeddings {
-+            try weight("output", "language_model.lm_head", [config.vocabularySize, hidden])
-+        }
-+        try weight("output_norm", "\(root).norm", [hidden])
-+        var types = config.resolvedLayerTypes
-+        if config.mtpNumHiddenLayers == 1 {
-+            types.append("full_attention")
-+            let next = "blk.\(config.hiddenLayers).nextn"
-+            try weight("\(next).eh_proj", "mtp.fc", [hidden, 2 * hidden])
-+            try weight("\(next).enorm", "mtp.pre_fc_norm_embedding", [hidden])
-+            try weight("\(next).hnorm", "mtp.pre_fc_norm_hidden", [hidden])
-+            try weight("\(next).shared_head_norm", "mtp.norm", [hidden])
-+            if config.mtpUseDedicatedEmbeddings {
-+                guard rotation == nil else {
-+                    throw GGUFError("Prism requires shared Qwen3.5 prediction embeddings.")
-+                }
-+                try weight(
-+                    "\(next).embed_tokens", "mtp.embed_tokens", [config.vocabularySize, hidden])
-+            }
-+        }
-+        for (index, type) in types.enumerated() {
-+            let wire = "blk.\(index)"
-+            let layer = index == config.hiddenLayers ? "mtp.layers.0" : "\(root).layers.\(index)"
-+            try weight("\(wire).attn_norm", "\(layer).input_layernorm", [hidden])
-+            try weight("\(wire).post_attention_norm", "\(layer).post_attention_layernorm", [hidden])
-+            if type == "linear_attention" {
-+                try linear(wire, "\(layer).linear_attn")
-+            } else {
-+                try attention(
-+                    wire, "\(layer).self_attn", heads: config.attentionHeads,
-+                    kvHeads: config.kvHeads, dim: dim, indexer: nil)
-+            }
-+            if config.numExperts > 0 {
-+                try experts(wire, "\(layer).mlp")
-+            } else {
-+                let width = config.intermediateSize
-+                for key in ["gate", "up", "down"] {
-+                    let shape = key == "down" ? [hidden, width] : [width, hidden]
-+                    try weight("\(wire).ffn_\(key)", "\(layer).mlp.\(key)_proj", shape)
-+                }
-+            }
-+        }
-+        if let extra = source.keys.sorted().first {
-+            throw GGUFError("Unexpected Qwen3.5 tensor \(extra).")
-+        }
-+        if rotation != nil {
-+            // Each model shares one sign vector per quantized input width.
-+            for draft in [false, true] {
-+                let widths = Set(
-+                    bindings.compactMap { binding -> Int? in
-+                        guard binding.destination.hasPrefix("mtp.") == draft,
-+                            binding.sources.first?.storage.affineBits != nil
-+                        else { return nil }
-+                        return binding.shape.last
-+                    })
-+                for width in widths {
-+                    buffers.append(Tensor(shape: [width], storage: .f32, data: Data()))
-+                }
-+            }
-+        }
-+    }
-+
-+    private mutating func consume(_ name: String, shape: [Int]) throws -> Tensor {
-+        guard let value = source.removeValue(forKey: name) else {
-+            throw GGUFError("Missing Qwen tensor \(name).")
-+        }
-+        if value.shape == shape { return value }
-+        if let config = config as? Qwen4MoEConfiguration,
-+            shape.count == 1, value.shape == [config.hcCount, config.hiddenSize],
-+            shape == [config.width], value.storage.affineBits == nil
-+        {
-+            return Tensor(shape: shape, storage: value.storage, data: value.data)
-+        }
-+        throw GGUFError("Expected \(name) with shape \(shape), got \(value.shape).")
-+    }
-+
-+    private mutating func bind(
-+        _ sources: [Tensor], _ name: String, _ shape: [Int],
-+        _ operation: Operation = .direct
-+    ) throws {
-+        guard let first = sources.first, sources.allSatisfy({ $0.storage == first.storage }) else {
-+            throw GGUFError("Incompatible storage for \(name).")
-+        }
-+        if streamExperts, !includePrediction, name.hasPrefix("mtp.") { return }
-+        let inputOnly = name.contains(".ngram_embedding.") || name == "mtp.embed_tokens"
-+            || (name.hasSuffix(".embed_tokens") && !config.tieWordEmbeddings)
-+        let tensor = try inputOnly ? first.inputRows(budget: rowBudget) : first
-+        bindings.append(
-+            Binding(
-+                sources: inputOnly ? [tensor] : sources, destination: name,
-+                shape: shape, operation: operation))
-+        let buffer = Tensor(
-+            shape: shape, storage: tensor.storage, data: Data(), rowCapacity: tensor.rowCapacity,
-+            ngramHead: name.contains(".ngram_embedding."))
-+        buffers.append(buffer)
-+        if case .splitExperts = operation { buffers.append(buffer) }
-+    }
-+
-+    private mutating func weight(
-+        _ wire: String, _ name: String, _ shape: [Int],
-+        _ operation: Operation = .direct
-+    ) throws {
-+        let tensor = try consume("\(wire).weight", shape: shape)
-+        try bind([tensor], name, shape, operation)
-+    }
-+
-+    private mutating func mixer(
-+        _ wire: String, _ name: String, config: Qwen4MoEConfiguration, final: Bool = false
-+    ) throws {
-+        let width = config.width
-+        let rank = config.hcLowrank
-+        try weight("\(wire)_norm", "\(name).hc_norm", [width])
-+        try weight("\(wire)_up", "\(name).input_mix_weight_up", [width, rank])
-+        let down = "\(name).input_mix_weight_down"
-+        if final {
-+            try weight("\(wire)_down", down, [rank, width])
-+        } else if source["\(wire)_down_inject.weight"] != nil {
-+            try weight("\(wire)_down_inject", down, [rank + config.hcCount, width])
-+        } else {
-+            let left = try consume("\(wire)_down.weight", shape: [rank, width])
-+            let right = try consume("\(wire)_inject.weight", shape: [config.hcCount, width])
-+            try bind([left, right], down, [rank + config.hcCount, width])
-+        }
-+    }
-+
-+    private mutating func attention(
-+        _ wire: String, _ name: String, heads count: Int,
-+        kvHeads: Int, dim: Int, indexer: Qwen4MoEConfiguration?
-+    ) throws {
-+        let heads = count * dim
-+        let kv = kvHeads * dim
-+        let hidden = config.hiddenSize
-+        try weight("\(wire).attn_q", "\(name).q_proj", [2 * heads, hidden])
-+        try weight("\(wire).attn_k", "\(name).k_proj", [kv, hidden])
-+        try weight("\(wire).attn_v", "\(name).v_proj", [kv, hidden])
-+        try weight("\(wire).attn_output", "\(name).o_proj", [hidden, heads])
-+        for key in ["q", "k"] {
-+            try weight("\(wire).attn_\(key)_norm", "\(name).\(key)_norm", [dim])
-+        }
-+        guard let config = indexer else { return }
-+        for key in ["q", "k"] {
-+            try weight(
-+                "\(wire).indexer.\(key)_norm", "\(name).indexer.\(key)_layernorm",
-+                [config.indexerHeadDim])
-+        }
-+        let q = config.indexerNHeads * config.indexerHeadDim
-+        let k = config.indexerHeadDim
-+        let query = try consume("\(wire).indexer.q_proj.weight", shape: [q, hidden])
-+        let key = try consume("\(wire).indexer.k_proj.weight", shape: [k, hidden])
-+        try bind([query, key], "\(name).indexer.index_qk_proj", [q + k, hidden])
-+    }
-+
-+    private mutating func pair(
-+        _ wire: String, _ merged: String, _ a: String, _ b: String,
-+        _ rows: Int, _ extra: Int
-+    ) throws -> (Tensor, Tensor) {
-+        let width = config.hiddenSize
-+        if source["\(wire).\(merged).weight"] != nil {
-+            let input = try consume("\(wire).\(merged).weight", shape: [rows + extra, width])
-+            return (
-+                try input.rows(start: 0, count: rows), try input.rows(start: rows, count: extra)
-+            )
-+        }
-+        return (
-+            try consume("\(wire).\(a).weight", shape: [rows, width]),
-+            try consume("\(wire).\(b).weight", shape: [extra, width])
-+        )
-+    }
-+
-+    private mutating func linear(_ wire: String, _ name: String) throws {
-+        let hidden = config.hiddenSize
-+        let rows = config.linearNumValueHeads
-+        let width = config.linearValueHeadDim
-+        let qk = 2 * config.linearNumKeyHeads * config.linearKeyHeadDim
-+        let values = rows * width
-+        let channels = qk + values
-+        let (qkv, gate) = try pair(wire, "attn_qkv_gate", "attn_qkv", "attn_gate", channels, values)
-+        let (beta, alpha) = try pair(wire, "ssm_beta_alpha", "ssm_beta", "ssm_alpha", rows, rows)
-+        let reorder = Operation.valueRows(prefix: qk, width: width)
-+        try bind([qkv], "\(name).in_proj_qkv", qkv.shape, reorder)
-+        try bind([gate], "\(name).in_proj_z", gate.shape, .valueRows(prefix: 0, width: width))
-+        try bind([alpha], "\(name).in_proj_a", alpha.shape, .valueRows(prefix: 0, width: 1))
-+        try bind([beta], "\(name).in_proj_b", beta.shape, .valueRows(prefix: 0, width: 1))
-+        let conv = try consume(
-+            "\(wire).ssm_conv1d.weight", shape: [channels, config.linearConvKernelDim])
-+        try bind([conv], "\(name).conv1d", conv.shape + [1], reorder)
-+        let decay = try consume("\(wire).ssm_a", shape: [rows])
-+        guard decay.storage == .f32 else { throw GGUFError("Expected Float32 \(wire).ssm_a.") }
-+        try bind([decay], "\(name).A_log", [rows], .decay)
-+        let time = try consume("\(wire).ssm_dt.bias", shape: [rows])
-+        try bind([time], "\(name).dt_bias", [rows], .deltaTime)
-+        try weight("\(wire).ssm_norm", "\(name).norm", [width])
-+        // Prism groups the input columns of ssm_out only. The other GDN tensors use GGML order.
-+        try weight(
-+            "\(wire).ssm_out", "\(name).out_proj", [hidden, values],
-+            rotation == nil ? .valueColumns : .direct)
-+    }
-+
-+    private mutating func experts(_ wire: String, _ name: String) throws {
-+        let hidden = config.hiddenSize
-+        let count = config.numExperts
-+        let width = config.moeIntermediateSize
-+        let shared = config.sharedExpertIntermediateSize
-+        try weight("\(wire).ffn_gate_inp", "\(name).gate", [count, hidden])
-+        let sharedGate = try consume("\(wire).ffn_gate_inp_shexp.weight", shape: [hidden])
-+        try bind([sharedGate], "\(name).shared_expert_gate", [1, hidden])
-+        let shape = [count, width, hidden]
-+        let fused = source["\(wire).ffn_gate_up_exps.weight"] != nil
-+        let gate = try consume(
-+            fused ? "\(wire).ffn_gate_up_exps.weight" : "\(wire).ffn_gate_exps.weight",
-+            shape: fused ? [count, 2 * width, hidden] : shape)
-+        let up = try fused ? gate : consume("\(wire).ffn_up_exps.weight", shape: shape)
-+        let down = try consume("\(wire).ffn_down_exps.weight", shape: [count, hidden, width])
-+        if streamExperts && !(includePrediction && name.hasPrefix("mtp.")) {
-+            // A Qwen3.5 file can contain a prediction head even when the target runs without it.
-+            if !name.hasPrefix("mtp.") {
-+                routedLayers.append(
-+                    try GGUFExpertLayer(gate: gate, up: up, down: down, fused: fused, hidden: hidden, width: width))
-+            }
-+        } else {
-+            if fused {
-+                try bind([gate], "\(name).switch_mlp", shape, .splitExperts)
-+            } else {
-+                try bind([gate], "\(name).switch_mlp.gate_proj", shape)
-+                try bind([up], "\(name).switch_mlp.up_proj", shape)
-+            }
-+            try bind([down], "\(name).switch_mlp.down_proj", down.shape)
-+        }
-+        for key in ["gate", "up", "down"] {
-+            let shape = key == "down" ? [hidden, shared] : [shared, hidden]
-+            try weight("\(wire).ffn_\(key)_shexp", "\(name).shared_expert.\(key)_proj", shape)
-+        }
-+    }
-+
-+    private mutating func embedding(
-+        _ wire: String, _ name: String, _ metadata: GGUFQwenMetadata,
-+        config: Qwen4MoEConfiguration
-+    )
-+        throws
-+    {
-+        let width = config.width
-+        let hidden = config.hiddenSize
-+        try weight("\(wire).ple_key", "\(name).key_proj", [width, hidden])
-+        try weight("\(wire).ple_value", "\(name).value_proj", [hidden, hidden])
-+        for kind in ["key", "query", "conv"] {
-+            try weight("\(wire).ple_norm_\(kind)", "\(name).norm_\(kind)", [width])
-+        }
-+        let kernel = config.pleConvKernelSize
-+        let key = "\(wire).ple_conv1d.weight"
-+        let shape = source[key]?.shape.count == 3 ? [width, 1, kernel] : [width, kernel]
-+        let conv = try consume(key, shape: shape)
-+        try bind([conv], "\(name).conv1d", [width, kernel, 1])
-+        sizes = try metadata.array("ple.head_vocab_sizes")
-+        let offsets = try metadata.array("ple.head_offsets")
-+        multipliers = try metadata.array("ple.layer_multipliers")
-+        guard let table = source.removeValue(forKey: "per_layer_token_embd.weight"),
-+            table.shape.count == 2, table.shape[1] == hidden / sizes.count,
-+            offsets.count == sizes.count, multipliers.count == config.ngramSize
-+        else { throw GGUFError("Invalid Qwen4 PLE table or hash metadata.") }
-+        var offset = 0
-+        for (i, size) in sizes.enumerated() {
-+            guard offsets[i] == offset else {
-+                throw GGUFError("Non-contiguous Qwen4 n-gram head offsets.")
-+            }
-+            let head = try table.rows(start: offset, count: size)
-+            try bind([head], "\(name).ple_embedding.ngram_embedding.\(i)", head.shape)
-+            offset += size
-+        }
++        layout = try GGUFHybridLayout(
++            archive: archive, config: config, rowBudget: rowBudget, includePrediction: includePrediction,
++            dedicated: config.mtpUseDedicatedEmbeddings)
 +    }
 +
 +    func load(into model: Module, removingPrefix prefix: String = "", mtp: Bool = false) throws {
 +        if let layer = (config as? Qwen4MoEConfiguration)?.pleLayerIds.first {
 +            guard let model = model as? Qwen4MoEModel,
 +                let table = model.model.layers[layer - 1].ple?.embedding,
-+                table.sizes == sizes, table.multipliers == multipliers.map(Int64.init)
++                table.sizes == layout.sizes, table.multipliers == layout.multipliers.map(Int64.init)
 +            else { throw GGUFError("Qwen4 PLE hash constants do not match the native model.") }
 +        }
 +        var weights: [String: MLXArray] = [:]
 +        var bits: [String: Int] = [:]
 +        var rows = GGUFEmbeddingLoader()
-+        let vectors = rotation?.signs.mapValues { MLXArray($0) } ?? [:]
-+        for binding in bindings where binding.destination.hasPrefix("mtp.") == mtp {
++        let vectors = layout.rotation?.signs.mapValues { MLXArray($0) } ?? [:]
++        for binding in layout.bindings where binding.destination.hasPrefix("mtp.") == mtp {
 +            guard binding.destination.hasPrefix(prefix) else {
 +                throw GGUFError("Invalid language weight prefix for \(binding.destination).")
 +            }
@@ -1763,7 +875,7 @@ index 0000000000000000000000000000000000000000..712b7dfea7210a1cf4761ecc5de53f4f
 +            }
 +        }
 +        try rows.install(in: model)
-+        if let rotation {
++        if let rotation = layout.rotation {
 +            try rotation.substitute(in: model, bits: bits, weights: &weights, vectors: vectors)
 +        } else {
 +            quantize(model: model) { path, _ in
@@ -1774,35 +886,15 @@ index 0000000000000000000000000000000000000000..712b7dfea7210a1cf4761ecc5de53f4f
 +        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
 +    }
 +
-+    // GGML tiles value heads across key groups. Native MLX groups all values of one key together.
 +    private func grouped(_ array: MLXArray, axis: Int, prefix: Int, dim: Int) throws -> MLXArray {
-+        let keys = config.linearNumKeyHeads
-+        let ratio = config.linearNumValueHeads / keys
-+        guard keys > 1, ratio > 1 else { return array }
-+        guard dim > 0, array.dim(axis) == prefix + config.linearNumValueHeads * dim else {
-+            throw GGUFError("Qwen value heads cross packed group boundaries.")
++        guard let order = try layout.order(count: array.dim(axis), prefix: prefix, dim: dim) else {
++            return array
 +        }
-+        var order = Array(0 ..< prefix)
-+        for key in 0 ..< keys {
-+            for group in 0 ..< ratio {
-+                let start = prefix + (group * keys + key) * dim
-+                order.append(contentsOf: start ..< start + dim)
-+            }
-+        }
-+        return take(array, MLXArray(order.map(Int32.init)), axis: axis)
++        return take(array, MLXArray(order), axis: axis)
 +    }
 +}
 +
 +#if canImport(CryptoKit)
-+extension GGUFHybridWeights {
-+    fileprivate func adapterShape(_ path: String) -> [Int]? {
-+        guard rotation == nil, let binding = bindings.first(where: {
-+            $0.destination == path || $0.destination == "language_model." + path
-+        }) else { return nil }
-+        return binding.shape
-+    }
-+}
-+
 +extension GGUFModelInfo {
 +    /// Match the decoder names and logical dimensions that the GGUF loader binds to MLX.
 +    public static func withAdapterShapes(
@@ -1816,10 +908,10 @@ index 0000000000000000000000000000000000000000..712b7dfea7210a1cf4761ecc5de53f4f
 +        try validate { index, name in
 +            let path = "model.layers.\(index).\(name)"
 +            if let qwen = checkpoint.hybrid as? GGUFQwen35 {
-+                return qwen.weights.adapterShape(path)
++                return qwen.weights.layout.adapterShape(path)
 +            }
 +            if let qwen = checkpoint.hybrid as? GGUFQwen4 {
-+                return qwen.weights.adapterShape(path)
++                return qwen.weights.layout.adapterShape(path)
 +            }
 +            if checkpoint.info.architecture == "llama",
 +                name == "self_attn.q_proj" || name == "self_attn.k_proj"
@@ -1831,25 +923,12 @@ index 0000000000000000000000000000000000000000..712b7dfea7210a1cf4761ecc5de53f4f
 +    }
 +}
 +#endif
-+
-+extension GGUFArchive.Tensor {
-+    fileprivate func rows(start: Int, count: Int) throws -> Self {
-+        guard shape.count == 2, start >= 0, count > 0, start <= shape[0] - count else {
-+            throw GGUFError("Invalid Qwen tensor row range.")
-+        }
-+        let stride = data.count / shape[0]
-+        let begin = data.startIndex + start * stride
-+        return Self(
-+            shape: [count, shape[1]], storage: storage, data: data[begin ..< begin + count * stride]
-+        )
-+    }
-+}
 diff --git a/Libraries/MLXLLM/GGUFRowEmbedding.swift b/Libraries/MLXLLM/GGUFRowEmbedding.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a598089cf0b9f38f63a796666f5b486cc3168a6
+index 0000000000000000000000000000000000000000..cea5413b2c3676f7c4e619546ac5224c4712fdb8
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFRowEmbedding.swift
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,171 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Foundation
@@ -1859,25 +938,11 @@ index 0000000000000000000000000000000000000000..5a598089cf0b9f38f63a796666f5b486
 +
 +extension GGUFArchive.Tensor {
 +    var rowDtype: DType {
-+        switch storage {
-+        case .bf16: .bfloat16
-+        case .f32, .i8, .i16, .i32, .i64, .f64, .q8K, .mxfp4: .float32
-+        default: .float16
++        switch rowPrecision {
++        case .bfloat16: .bfloat16
++        case .float16: .float16
++        case .float32: .float32
 +        }
-+    }
-+
-+    var rowBytes: Int { shape[1] * rowDtype.size }
-+
-+    func inputRows(budget: Int) throws -> Self {
-+        guard budget > 0, shape.count == 2, try storage.byteCount(shape) == data.count
-+        else { throw GGUFError("Check the embedding dimensions, data length and cache budget.") }
-+        let full = try storage.weightBytes(elements: Int64(shape[0]) * Int64(shape[1]))
-+        // Small tables stay on the device without synchronizing token IDs on each lookup.
-+        guard full / 4 >= budget else { return self }
-+        guard rowBytes <= budget else { throw GGUFError("One embedding row exceeds the cache budget.") }
-+        var result = self
-+        result.rowCapacity = min(4096, budget / rowBytes)
-+        return result
 +    }
 +}
 +
@@ -2037,10 +1102,10 @@ index 0000000000000000000000000000000000000000..5a598089cf0b9f38f63a796666f5b486
 +}
 diff --git a/Libraries/MLXLLM/GGUFVisionCheckpoint.swift b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa001c7545b8dc6d509bc1d8041f064616798238
+index 0000000000000000000000000000000000000000..41fa1532760864eb88879a293490de4c869a0852
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,102 @@
 +//
 +//  GGUFVisionCheckpoint.swift
 +//  MLXLLM
@@ -2050,6 +1115,7 @@ index 0000000000000000000000000000000000000000..aa001c7545b8dc6d509bc1d8041f0646
 +//
 +
 +import Foundation
++import LMDGGUF
 +import MLXLMCommon
 +import MLXNN
 +
@@ -2064,112 +1130,45 @@ index 0000000000000000000000000000000000000000..aa001c7545b8dc6d509bc1d8041f0646
 +
 +    public init(url: URL) throws {
 +        let text = try GGUFCheckpoint(url: url)
-+        guard let projector = try Self.projectorURL(for: url, architecture: text.info.architecture)
++        guard let projector = try GGUFVisionPair.projectorURL(for: url, architecture: text.info.architecture)
 +        else {
 +            throw GGUFError("Select a Qwen3-VL, Qwen3.5 or Qwen4 GGUF with a matching mmproj file.")
 +        }
 +        try self.init(text: text, projectorURL: projector)
 +    }
 +
-+    /// Prism places the model name before the mmproj component. Its projector can serve
-+    /// quantizations of that model, but cannot serve a different model in the same folder.
-+    public static func isProjector(_ path: String, for model: String? = nil) -> Bool {
-+        let name = (path as NSString).lastPathComponent.lowercased()
-+        guard name.hasSuffix(".gguf"),
-+            let marker = name.range(of: #"(^|-)mmproj[._-]"#, options: .regularExpression)
-+        else { return false }
-+        guard let model else { return true }
-+        let target = (model as NSString).lastPathComponent.lowercased()
-+        if name.hasPrefix("mmproj-lmd-") { return name == "mmproj-lmd-" + target }
-+        if marker.lowerBound == name.startIndex { return true }
-+        let prefix = String(name[..<marker.lowerBound])
-+        return target == prefix + ".gguf" || target.hasPrefix(prefix + "-")
-+    }
-+
-+    static func projectorURL(for url: URL, architecture: String) throws -> URL? {
-+        guard ["qwen3vl", "qwen4exp", "qwen35", "qwen35moe"].contains(architecture) else { return nil }
-+        let directory = url.deletingLastPathComponent()
-+        let manager = FileManager.default
-+        let selected = directory.appendingPathComponent("mmproj-lmd-" + url.lastPathComponent)
-+        if manager.fileExists(atPath: selected.path) { return selected }
-+        let specific = directory.appendingPathComponent("mmproj-" + url.lastPathComponent)
-+        if manager.fileExists(atPath: specific.path) { return specific }
-+        let files = try manager.contentsOfDirectory(
-+            at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
-+        let candidates = files.filter { file in
-+            let name = file.lastPathComponent.lowercased()
-+            guard isProjector(name, for: url.lastPathComponent),
-+                !name.hasPrefix("mmproj-lmd-")
-+            else { return false }
-+            // A projector explicitly paired with another text file is private to that variant.
-+            if name.hasPrefix("mmproj-") {
-+                let target = String(file.lastPathComponent.dropFirst("mmproj-".count))
-+                if manager.fileExists(atPath: directory.appendingPathComponent(target).path) {
-+                    return false
-+                }
-+            }
-+            return true
-+        }
-+        guard candidates.count <= 1 else {
-+            throw GGUFError(
-+                "Multiple projectors found. Name the matching file \(specific.lastPathComponent).")
-+        }
-+        return candidates.first
-+    }
-+
 +    init(text: GGUFCheckpoint, projectorURL: URL) throws {
 +        let projector = try GGUFVisionProjector(
 +            url: projectorURL, outputWidth: text.info.hiddenSize)
 +        let vocabulary = try GGUFTokenizer(archive: text.archive)
-+        func token(_ name: String) throws -> Int {
-+            guard let index = vocabulary.tokens.firstIndex(of: name),
-+                [3, 4].contains(vocabulary.types[index]), index != vocabulary.eos
-+            else { throw GGUFError("The GGUF tokenizer needs a special token for \(name).") }
-+            return index
-+        }
++        let pair = try GGUFVisionPair(
++            archive: text.archive, vocabulary: vocabulary,
++            layers: text.info.layers, headSize: text.info.headSize,
++            deepstackCount: projector.deepstackCount)
 +        let decoder = JSONDecoder()
 +        guard case .object(var language) = try decoder.decode(JSONValue.self, from: text.configuration)
 +        else { throw GGUFError("Expected a GGUF language configuration.") }
-+        let family: String
 +        let eos: JSONValue
-+        if text.info.architecture == "qwen3vl" {
-+            guard text.archive.integer("qwen3vl.n_deepstack_layers") == projector.deepstackCount,
-+                projector.deepstackCount <= text.info.layers
-+            else { throw GGUFError("Qwen3-VL text and projector DeepStack counts do not match.") }
-+            let half = text.info.headSize / 2
-+            guard case .integers(let sections) = text.archive.metadata["qwen3vl.rope.dimension_sections"],
-+                sections.count == 4, sections.last == 0,
-+                sections.prefix(3).allSatisfy({ (1 ... half).contains($0) }),
-+                sections.reduce(0, +) == half,
-+                sections[1] <= (half + 1) / 3, sections[2] <= half / 3,
-+                let stops = language["eos_token_id"]
-+            else { throw GGUFError("Invalid Qwen3-VL rotary sections or missing EOS tokens.") }
++        if let sections = pair.sections {
++            guard let stops = language["eos_token_id"] else {
++                throw GGUFError("Invalid Qwen3-VL rotary sections or missing EOS tokens.")
++            }
 +            language["model_type"] = .string("qwen3_vl_text")
 +            language["rope_scaling"] = .object([
 +                "mrope_interleaved": .bool(true),
-+                "mrope_section": .array(sections.prefix(3).map(JSONValue.int)),
++                "mrope_section": .array(sections.map(JSONValue.int)),
 +            ])
 +            eos = stops
 +        } else {
-+            guard projector.deepstackCount == 0 else {
-+                throw GGUFError("DeepStack requires a Qwen3-VL text checkpoint.")
-+            }
 +            eos = .int(vocabulary.eos)
-+        }
-+        switch text.info.architecture {
-+        case "qwen3vl": family = "qwen3_vl"
-+        case "qwen4exp": family = "qwen4_moe"
-+        case "qwen35": family = "qwen3_5"
-+        case "qwen35moe": family = "qwen3_5_moe"
-+        default: throw GGUFError("Unsupported GGUF vision architecture.")
 +        }
 +        let vision = try decoder.decode(JSONValue.self, from: projector.configuration)
 +        let fields: [String: JSONValue] = [
-+            "model_type": .string(family), "text_config": .object(language), "vision_config": vision,
-+            "image_token_id": .int(try token("<|image_pad|>")),
-+            "video_token_id": .int(try token("<|video_pad|>")),
-+            "vision_start_token_id": .int(try token("<|vision_start|>")),
-+            "vision_end_token_id": .int(try token("<|vision_end|>")),
++            "model_type": .string(pair.family), "text_config": .object(language), "vision_config": vision,
++            "image_token_id": .int(pair.imageToken),
++            "video_token_id": .int(pair.videoToken),
++            "vision_start_token_id": .int(pair.visionStart),
++            "vision_end_token_id": .int(pair.visionEnd),
 +            "eos_token_id": eos, "vocab_size": .int(vocabulary.tokens.count),
 +        ]
 +        var info = text.info

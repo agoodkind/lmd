@@ -8,7 +8,9 @@
 
 import Foundation
 
-public struct GGUFVisionLayout<Tensor: GGUFWeight & Sendable>: Sendable {
+public struct GGUFVisionLayout: Sendable {
+  public typealias Tensor = GGUFArchive.Tensor
+
   public let configuration: Data
   public let deepstackCount: Int
   public let processorConfiguration: Data

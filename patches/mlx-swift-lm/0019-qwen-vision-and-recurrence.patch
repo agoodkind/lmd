@@ -1020,7 +1020,7 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..b3c13c4fe472671d5bfdad1f95a5b32a
          let weights = filterLMHeadWeights(
              from: weights,
 diff --git a/Libraries/MLXVLM/Models/Qwen2VL.swift b/Libraries/MLXVLM/Models/Qwen2VL.swift
-index 5a16d21fc8e6d23e9a6406f40f78cfbbcbf85624..e24e19ef84135246533fc67bdad0154e95e52fba 100644
+index 5a16d21fc8e6d23e9a6406f40f78cfbbcbf85624..8b0a28538d067ca44cf941d4c86f42b7b11710f8 100644
 --- a/Libraries/MLXVLM/Models/Qwen2VL.swift
 +++ b/Libraries/MLXVLM/Models/Qwen2VL.swift
 @@ -534,7 +534,7 @@ func qwen2VLSegmentedVisionAttention(
@@ -1028,25 +1028,40 @@ index 5a16d21fc8e6d23e9a6406f40f78cfbbcbf85624..e24e19ef84135246533fc67bdad0154e
  }
 
 -private enum Vision {
-+enum Qwen2Vision {
++public enum Qwen2Vision {
 
      static fileprivate func applyMultimodalRotaryPositionEmbedding(
          _ tensor: MLXArray, freqs: MLXArray
-@@ -554,7 +554,7 @@ private enum Vision {
+@@ -554,12 +554,12 @@ private enum Vision {
          return output.asType(tensor.dtype)
      }
 
 -    fileprivate class PatchMerger: Module, UnaryLayer {
-+    class PatchMerger: Module, UnaryLayer {
++    public class PatchMerger: Module, UnaryLayer {
          let hiddenSize: Int
          @ModuleInfo(key: "ln_q") var layerNormQ: LayerNorm
          @ModuleInfo var mlp: (Linear, GELU, Linear)
+
+-        init(dimensions: Int, contextDimensions: Int, spatialMergeSize: Int) {
++        public init(dimensions: Int, contextDimensions: Int, spatialMergeSize: Int) {
+             self.hiddenSize = contextDimensions * (spatialMergeSize * spatialMergeSize)
+             self._layerNormQ.wrappedValue = LayerNorm(dimensions: contextDimensions, eps: 1e-6)
+             self.mlp = (
+@@ -569,7 +569,7 @@ private enum Vision {
+             )
+         }
+
+-        func callAsFunction(_ x: MLXArray) -> MLXArray {
++        public func callAsFunction(_ x: MLXArray) -> MLXArray {
+             var x = layerNormQ(x).reshaped(-1, hiddenSize)
+             x = mlp.0(x)
+             x = mlp.1(x)
 @@ -578,7 +578,7 @@ private enum Vision {
          }
      }
 
 -    fileprivate class Attention: Module {
-+    class Attention: Module {
++    public class Attention: Module {
 
          let numHeads: Int
          let scale: Float
@@ -1072,7 +1087,7 @@ index 5a16d21fc8e6d23e9a6406f40f78cfbbcbf85624..e24e19ef84135246533fc67bdad0154e
      }
 
 -    fileprivate class VisionModel: Module {
-+    class VisionModel: Module {
++    public class VisionModel: Module {
 
          @ModuleInfo(key: "patch_embed") var patchEmbed: QwenVL.PatchEmbed
          @ModuleInfo(key: "rotary_pos_emb") var rotaryPositionEmbedding: QwenVL.VisionRotaryEmbedding
@@ -1089,7 +1104,7 @@ index 5a16d21fc8e6d23e9a6406f40f78cfbbcbf85624..e24e19ef84135246533fc67bdad0154e
 +                frames, spatialMergeSize: spatialMergeSize, rotaryPositionEmbedding: rotaryPositionEmbedding)
 +        }
 +
-+        static func gridFrequencies(
++        public static func gridFrequencies(
 +            _ frames: [THW], spatialMergeSize: Int,
 +            rotaryPositionEmbedding: QwenVL.VisionRotaryEmbedding
 +        ) -> MLXArray {
@@ -1601,7 +1616,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..e44be198e93dad2f7eb9d3b16b84e04a
      public var maximumNativeTargetCacheRewind: Int { 1 }
  }
 diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
-index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b2473990f51bc7a 100644
+index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..a47da0b7aefb034c99a5887981abf246bc265fc1 100644
 --- a/Libraries/MLXVLM/Models/Qwen3VL.swift
 +++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
 @@ -50,8 +50,28 @@ public struct Qwen3VLProcessor: UserInputProcessor {
@@ -1692,7 +1707,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b247399
 +        return DecisionMediaPlan(processor: self, images: frames, size: target, tokenCount: count)
 +    }
 +
-+    func imagePatches(_ processed: [CIImage], targetSize: CGSize) throws -> (MLXArray, THW) {
++    public func imagePatches(_ processed: [CIImage], targetSize: CGSize) throws -> (MLXArray, THW) {
 
          // The sRGB tone-curve step must precede resample/normalize: CoreImage
          // filters run in a *linear-light* working space and `asMLXArray`
@@ -1764,7 +1779,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b247399
      public var minPixels: Int {
          _minPixels ?? _size?.minPixels ?? _size?.shortestEdge ?? 4 * 28 * 28
      }  // default 3,136
-+    var declaredMaxPixels: Int? { _maxPixels ?? _size?.maxPixels ?? _size?.longestEdge }
++    public var declaredMaxPixels: Int? { _maxPixels ?? _size?.maxPixels ?? _size?.longestEdge }
      public var maxPixels: Int {
 -        _maxPixels ?? _size?.maxPixels ?? _size?.longestEdge ?? 16384 * 28 * 28
 +        declaredMaxPixels ?? 16384 * 28 * 28
@@ -1826,9 +1841,27 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..31fffb203db5b8229706f3d57b247399
      public var loraLayers: [Module] {
          languageModel.model.layers
 diff --git a/Libraries/MLXVLM/Models/QwenVL.swift b/Libraries/MLXVLM/Models/QwenVL.swift
-index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..379c158d7674f881f0e6d2ab9e705b867ec2871a 100644
+index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..616a44e68718e0c949f1feb29da8752a23b1ee4e 100644
 --- a/Libraries/MLXVLM/Models/QwenVL.swift
 +++ b/Libraries/MLXVLM/Models/QwenVL.swift
+@@ -120,7 +120,7 @@ public struct QwenVL {
+         return concatenated([-x2, x1], axis: -1)
+     }
+
+-    static func mergeInputIdsWithImageFeatures(
++    public static func mergeInputIdsWithImageFeatures(
+         inputIds: MLXArray, inputEmbeds: MLXArray, imageFeatures: MLXArray,
+         imageTokenId: Int, videoTokenId: Int
+     ) -> MLXArray {
+@@ -152,7 +152,7 @@ public struct QwenVL {
+         let theta: Float
+         let inverseFreq: MLXArray
+
+-        init(dimensions: Int, theta: Float) {
++        public init(dimensions: Int, theta: Float) {
+             self.dimensions = dimensions
+             self.theta = theta
+             let p = MLXArray(stride(from: 0, to: dimensions, by: 2)).asType(.float32) / dimensions
 @@ -244,6 +244,19 @@ public struct QwenVL {
              throw VLMError.imageProcessingFailure(
                  "Width: \(width) must be larger than factor: \(factor)")

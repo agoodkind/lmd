@@ -1516,10 +1516,10 @@ index eca553045a26d543600a96dcc62602bccdbd3cbc..87efb5d3d9e63c124bdb70abfabc651c
 -    }
  }
 diff --git a/Libraries/MLXVLM/VLMModel.swift b/Libraries/MLXVLM/VLMModel.swift
-index 01579438489c1c115b3979a1ad0e8fdfce5a2182..7288fc926a2bde15a74a8896c22fb2453e7787ac 100644
+index 01579438489c1c115b3979a1ad0e8fdfce5a2182..13833e389369c4cbdc601080559fa8c9c973ea80 100644
 --- a/Libraries/MLXVLM/VLMModel.swift
 +++ b/Libraries/MLXVLM/VLMModel.swift
-@@ -1,15 +1,57 @@
+@@ -1,15 +1,61 @@
  // Copyright © 2024 Apple Inc.
 
 +import Foundation
@@ -1529,6 +1529,10 @@ index 01579438489c1c115b3979a1ad0e8fdfce5a2182..7288fc926a2bde15a74a8896c22fb245
  public protocol VLMModel: LanguageModel, LoRAModel {
  }
 
++public protocol RecognitionModel: VLMModel, SendableMetatype {
++    var vocabularySize: Int { get }
++}
++
 +public protocol VLMDirectoryPreparing: VLMModel {
 +    func prepareModelDirectory(_ directory: URL) throws
 +}
@@ -1541,7 +1545,7 @@ index 01579438489c1c115b3979a1ad0e8fdfce5a2182..7288fc926a2bde15a74a8896c22fb245
 +
 +public protocol VLMProcessorConfiguring: VLMModel {
 +    func configuredProcessor(
-+        _ processor: any UserInputProcessor, in directory: URL
++        _ processor: any UserInputProcessor, in directory: URL, tokenizerDirectory: URL
 +    ) throws -> any UserInputProcessor
 +}
 +

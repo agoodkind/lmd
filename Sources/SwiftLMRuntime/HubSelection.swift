@@ -8,7 +8,7 @@
 
 import AppLogger
 import Foundation
-import MLXLLM
+import LMDGGUF
 
 private let log = AppLogger.logger(category: "HubSelection")
 
@@ -48,7 +48,7 @@ public struct HubSelection: Codable, Sendable {
   public func validate() throws {
     guard let projector else { return }
     guard format != .mlx else { throw Invalid("Use --projector only with a GGUF model.") }
-    guard Self.safePairPath(projector), GGUFVisionCheckpoint.isProjector(projector),
+    guard Self.safePairPath(projector), GGUFVisionPair.isProjector(projector),
       Self.split(projector) == nil
     else { throw Invalid("Choose a single GGUF projector with an mmproj filename component.") }
     if let file {
@@ -70,7 +70,7 @@ public struct HubSelection: Codable, Sendable {
     else {
       throw Invalid("Choose a projector in the same repository directory as the GGUF model.")
     }
-    guard GGUFVisionCheckpoint.isProjector(projector, for: file) else {
+    guard GGUFVisionPair.isProjector(projector, for: file) else {
       throw Invalid("Choose a projector with the same model prefix as the GGUF file.")
     }
   }
@@ -216,7 +216,7 @@ public struct HubSelection: Codable, Sendable {
 
   private static func isGGUFModel(_ path: String) -> Bool {
     let name = (path as NSString).lastPathComponent.lowercased()
-    return name.hasSuffix(".gguf") && !GGUFVisionCheckpoint.isProjector(name)
+    return name.hasSuffix(".gguf") && !GGUFVisionPair.isProjector(name)
   }
 
   private static func ggufFiles(_ paths: [String]) -> [String] {

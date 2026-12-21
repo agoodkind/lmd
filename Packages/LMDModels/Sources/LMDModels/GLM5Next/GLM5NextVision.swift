@@ -37,7 +37,9 @@ public final class GLM5NextVision: Module, VLMProcessorConfiguring, PreparedInpu
   }
 
   public func configuredProcessor(
-    _ processor: any UserInputProcessor, in directory: URL
+    _ processor: any UserInputProcessor,
+    in directory: URL,
+    tokenizerDirectory _: URL
   ) throws -> any UserInputProcessor {
     guard var input = processor as? GLM5NextProcessor else {
       throw ModelFactoryError.invalidConfiguration(

@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import MLXLLM
 import MLXLMCommon
 
 extension LocalLoRAAdapter {
@@ -161,8 +160,8 @@ extension LocalLoRAAdapter {
     return Pair(
       layer: layer,
       name: name,
-      a: leftKey,
-      b: rightKey,
+      leftKey: leftKey,
+      rightKey: rightKey,
       input: left.shape[axis],
       output: right.shape[1 - axis],
       rank: rank,

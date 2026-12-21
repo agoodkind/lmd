@@ -36,11 +36,6 @@ extension InferenceFixtures.ExportPlan {
     if suites.contains("media") {
       exports += [
         Export("D1_OMNI", "omni", "D1OmniTests/exportBrokerFixture()"),
-        Export("OCR2", "ocr2", "DeepseekOCR2VisionTests/testExportBrokerFixture"),
-        Export(
-          "UNLIMITED_OCR",
-          "unlimited-crops",
-          "DeepseekOCRTests/testExportUnlimitedOCRBaseBrokerFixture"),
         Export(
           "GLM45V", "glm45", "Glm4VMoECheckpointTests/testUnfusedImageAndTextCheckpointRoundTrip"),
       ]
@@ -67,7 +62,7 @@ extension InferenceFixtures.ExportPlan {
           "qwen35-experts",
           "Qwen4ExpertStreamingTests/testExportQwen35ExpertStreamingBrokerFixture"))
     }
-    guard !exports.isEmpty || suites.contains("architectures") else { return }
+    guard !exports.isEmpty else { return }
     try xcode(
       "mlx-swift-lm",
       scheme: "mlx-swift-lm-Package",
@@ -113,14 +108,6 @@ extension InferenceFixtures.ExportPlan {
       arguments.append("-only-testing:\(prefix)\(export.test)")
       environment["TEST_RUNNER_LMD_\(export.key)_FIXTURE_DIR"] = path(export.folder)
     }
-    if label == "mlx-swift-lm", suites.contains("media") {
-      let selectors = [
-        "DeepseekOCRTests/testOCRDecoderRetainsImagePromptAndSlidesGeneratedTokens",
-        "DeepseekOCRTests/testFactoryRejectsUnlimitedOCRWindowInDeepSeekOCRMetadata",
-        "DeepseekOCR2VisionTests/testFactoryRejectsUnlimitedOCRWindowInDeepSeekOCR2Metadata",
-      ]
-      arguments += selectors.map { "-only-testing:MLXLMTests/\($0)" }
-    }
     if label == "mlx-swift-lm", suites.contains("experts") {
       arguments.append(
         "-only-testing:MLXLMTests/Qwen4ExpertStreamingTests/testQwen35MixedShardsRecoverAfterCancelledPrefill"
@@ -132,7 +119,7 @@ extension InferenceFixtures.ExportPlan {
     let isolated = try isolatedPackage(package)
     try run(label, arguments, at: isolated, exports: environment)
     let requestExports: Set<String> = [
-      "omni", "ocr2", "unlimited-crops", "gemma2", "qwen3-vl", "kokoro", "kitten",
+      "omni", "gemma2", "qwen3-vl", "kokoro", "kitten",
     ]
     for export in exports {
       try check(export.folder, requiresRequest: requestExports.contains(export.folder))

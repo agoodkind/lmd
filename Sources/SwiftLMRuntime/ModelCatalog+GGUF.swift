@@ -8,6 +8,7 @@
 
 import AppLogger
 import Foundation
+import LMDGGUF
 import MLXLLM
 import SwiftLMCore
 
@@ -94,7 +95,7 @@ extension ModelCatalog {
 
   func ggufVariant(at file: URL) -> GGUFVariant? {
     let name = file.deletingPathExtension().lastPathComponent
-    guard !GGUFVisionCheckpoint.isProjector(file.lastPathComponent), Self.isWeightFile(file) else {
+    guard !GGUFVisionPair.isProjector(file.lastPathComponent), Self.isWeightFile(file) else {
       return nil
     }
     guard let split = name.wholeMatch(of: #/(.+)-([0-9]{5})-of-([0-9]{5})/#) else {

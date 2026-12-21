@@ -109,10 +109,20 @@ enum InferenceFixtures {
         exports["LMD_QWEN35_VIDEO_SMOKE_FIXTURE_DIR"] = path("video")
         tests += ["Qwen35VideoSmokeTests", "testMeasuredPeakControlsMatchingReloadAdmission"]
       }
+      if suites.contains("media") {
+        exports["LMD_OCR2_FIXTURE_DIR"] = path("ocr2")
+        exports["LMD_UNLIMITED_OCR_FIXTURE_DIR"] = path("unlimited-crops")
+        tests += ["DeepseekOCRTests", "DeepseekOCR2VisionTests"]
+      }
       guard !tests.isEmpty else { return }
       exports["LMD_TEST_FILTER"] = tests.joined(separator: "|")
       try run(
         "application", ["make", "test", "CONFIG=\(configuration)"], at: root, exports: exports)
+      if suites.contains("media") {
+        try check("ocr2", requiredRequests: ["global-request.json", "local-request.json"])
+        try check(
+          "unlimited-crops", requiredRequests: ["base-chat-request.json", "crop-chat-request.json"])
+      }
       if suites.contains("embeddings") {
         try check("colqwen25", requiresRequest: true)
         try check("siglip2", requiresRequest: true)

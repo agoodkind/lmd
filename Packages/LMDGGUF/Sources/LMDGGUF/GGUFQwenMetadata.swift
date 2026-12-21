@@ -14,7 +14,7 @@ public struct GGUFQwenMetadata: Sendable {
   let tensorNames: Set<String>
   let float32Embedding: Bool
 
-  public init(metadata: [String: GGUFHeader.Value], tensors: [String: some GGUFWeight]) throws {
+  public init(metadata: [String: GGUFHeader.Value], tensors: [String: GGUFArchive.Tensor]) throws {
     guard case .text(let arch) = metadata["general.architecture"] else {
       throw GGUFError("Missing GGUF architecture.")
     }
