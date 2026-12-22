@@ -7006,3 +7006,74 @@ index c96b7d4af8268bf8f239858728fbd906818f39f1..6e3862b198e89352bd2dd3390d8d850c
      // MARK: - Error event stays valid JSON for any message text
 
      private struct MessyError: Error, CustomStringConvertible {
+diff --git a/tests/SwiftLMTests/ToolGenerationSchemaTests.swift b/tests/SwiftLMTests/ToolGenerationSchemaTests.swift
+index b3c29a5e5f129cbfb9c327bf3a252d3d5052153f..a5ad72ee3fa9ee88521480f8826c52c58263d4b7 100644
+--- a/tests/SwiftLMTests/ToolGenerationSchemaTests.swift
++++ b/tests/SwiftLMTests/ToolGenerationSchemaTests.swift
+@@ -78,20 +78,21 @@ final class ToolGenerationSchemaTests: XCTestCase {
+             return out
+         }
+         func convertTokenToId(_ token: String) -> Int? {
++            if token == eosToken { return ToolGenerationSchemaTests.eosTokenID }
+             if token == "<|im_start|>" { return ToolGenerationSchemaTests.imStartTokenID }
+             if let harmonyID = ToolGenerationSchemaTests.harmonyControlTokens[token] { return harmonyID }
+             guard token.utf8.count == 1 else { return nil }
+             return token.utf8.first.map(Int.init)
+         }
+         func convertIdToToken(_ id: Int) -> String? {
++            if id == ToolGenerationSchemaTests.eosTokenID { return eosToken }
+             if id == ToolGenerationSchemaTests.imStartTokenID { return "<|im_start|>" }
+             if let special = ToolGenerationSchemaTests.harmonyTokenStrings[id] { return special }
+             guard (0 ... 255).contains(id) else { return nil }
+             return String(decoding: [UInt8(id)], as: UTF8.self)
+         }
+         var bosToken: String? { nil }
+-        var eosToken: String? { nil }
+-        var eosTokenId: Int? { ToolGenerationSchemaTests.eosTokenID }
++        var eosToken: String? { "<|endoftext|>" }
+         var unknownToken: String? { nil }
+         func applyChatTemplate(
+             messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+@@ -549,8 +550,8 @@ final class ToolGenerationSchemaTests: XCTestCase {
+             {
+               "type": "function",
+               "function": {
+-                "name": "get_weather",
+-                "parameters": {"type": "object", "properties": {"days": {"type": "integer"}}}
++                "name": "get_date",
++                "parameters": {"type": "object", "properties": {"utc_offset": {"type": "integer"}}}
+               }
+             },
+             {
+@@ -565,7 +566,7 @@ final class ToolGenerationSchemaTests: XCTestCase {
+         }
+         """
+         let allowedModel = ScriptedLanguageModel(
+-            output: "<tool_call><function=get_time><parameter=utc_offset>9</parameter></function></tool_call>")
++            output: #"{"name":"get_time","arguments":{"utc_offset":9}}"#)
+         let allowedData = try await runChat(
+             bodyJSON: body, container: makeContainer(model: allowedModel, format: .qwen35))
+         let allowedParsed = try parseNonStreamingToolCalls(allowedData)
+@@ -573,13 +574,15 @@ final class ToolGenerationSchemaTests: XCTestCase {
+         XCTAssertEqual(allowedParsed.calls.first?.name, "get_time")
+         assertJSONInt(allowedParsed.calls.first?.args["utc_offset"], equals: 9)
+
+-        let disallowedModel = ScriptedLanguageModel(
+-            output: "<tool_call><function=get_weather><parameter=days>2</parameter></function></tool_call>")
+-        let disallowedData = try await runChat(
+-            bodyJSON: body, container: makeContainer(model: disallowedModel, format: .qwen35))
+-        let disallowedParsed = try parseNonStreamingToolCalls(disallowedData)
+-        XCTAssertTrue(disallowedParsed.calls.isEmpty)
+-        XCTAssertEqual(disallowedParsed.finishReason, "stop")
++        let competingModel = ScriptedLanguageModel(
++            output: #"{"name":"get_date","arguments":{"utc_offset":2}}"#)
++        let competingData = try await runChat(
++            bodyJSON: body, container: makeContainer(model: competingModel, format: .qwen35))
++        let competingParsed = try parseNonStreamingToolCalls(competingData)
++        XCTAssertEqual(competingParsed.calls.count, 1)
++        XCTAssertEqual(competingParsed.calls.first?.name, "get_time")
++        assertJSONInt(competingParsed.calls.first?.args["utc_offset"], equals: 2)
++        XCTAssertEqual(competingParsed.finishReason, "tool_calls")
+     }
+
+     func testToolChoiceNoneSuppressesToolCallsAndNullSchemaDefaultsKeepTyping() async throws {

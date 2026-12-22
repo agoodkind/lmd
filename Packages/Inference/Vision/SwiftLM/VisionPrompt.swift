@@ -210,8 +210,14 @@ extension BatchedVisionDecoder {
 
 // MARK: - Qwen25VL
 
-extension Qwen25VL: BatchedVisionDecoder {}
+extension Qwen25VL: BatchedVisionDecoder {
+  var visionTokenIDs: Set<Int> {
+    [config.baseConfiguration.imageTokenId, config.baseConfiguration.videoTokenId]
+  }
+}
 
 // MARK: - Qwen3VL
 
-extension Qwen3VL: BatchedVisionDecoder {}
+extension Qwen3VL: BatchedVisionDecoder {
+  var visionTokenIDs: Set<Int> { [config.imageTokenIndex, config.videoTokenIndex] }
+}

@@ -5,7 +5,7 @@
 # before the server emits tokens.
 
 diff --git a/Libraries/MLXLLM/Models/MiMoV2Flash.swift b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
-index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..2a6d0d7b17c71804b8901c04d67d0e8e2c3dfd8d 100644
+index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..b51882c172683ecac795806964ecee2c02600ae3 100644
 --- a/Libraries/MLXLLM/Models/MiMoV2Flash.swift
 +++ b/Libraries/MLXLLM/Models/MiMoV2Flash.swift
 @@ -7,6 +7,7 @@
@@ -198,7 +198,7 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..2a6d0d7b17c71804b8901c04d67d0e8e
          func dequant(weight: MLXArray, scaleInv: MLXArray) -> MLXArray {
              let dtype = weight.dtype
              let bs = 128
-@@ -444,28 +480,55 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
+@@ -444,21 +480,11 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
 
          var sanitizedWeights = newWeights.isEmpty ? weights : newWeights
 
@@ -217,84 +217,24 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..2a6d0d7b17c71804b8901c04d67d0e8e
 -                    }
 -                }
 -            }
--        }
-+        try mergeSplitExperts(&sanitizedWeights)
++        do {
++            try MiMoTensor.mergeSplitExperts(
++                &sanitizedWeights, layers: configuration.hiddenLayers, experts: configuration.nRoutedExperts)
++        } catch let error as MiMoTensor.Invalid {
++            throw ModelFactoryError.invalidConfiguration(error.reason)
+         }
 
          return sanitizedWeights.filter { key, _ in
-             !key.hasPrefix("model.mtp")
-         }
-     }
-
-+    private func mergeSplitExperts(_ weights: inout [String: MLXArray]) throws {
-+        for index in 0 ..< configuration.hiddenLayers {
-+            let prefix = "model.layers.\(index).mlp."
-+            let source = prefix + "experts."
-+            let keys = weights.keys.filter { $0.hasPrefix(source) }
-+            guard !keys.isEmpty else { continue }
-+            guard let expertCount = configuration.nRoutedExperts, expertCount > 0 else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Missing MiMo V2 Flash expert count for layer \(index).")
-+            }
-+
-+            for projection in ["gate_proj", "down_proj", "up_proj"] {
-+                for field in ["weight", "scales", "biases"] {
-+                    let suffix = ".\(projection).\(field)"
-+                    let split = keys.filter { $0.hasSuffix(suffix) }
-+                    guard !split.isEmpty else { continue }
-+                    let destination = prefix + "switch_mlp" + suffix
-+                    guard weights[destination] == nil, split.count <= expertCount else {
-+                        throw ModelFactoryError.invalidConfiguration(
-+                            "Conflicting MiMo V2 Flash expert tensors for \(destination).")
-+                    }
-+                    let names = (0 ..< expertCount).map { "\(source)\($0)\(suffix)" }
-+                    let tensors = try names.map { name in
-+                        guard let tensor = weights[name] else {
-+                            throw ModelFactoryError.invalidConfiguration(
-+                                "Missing MiMo V2 Flash expert tensor \(name).")
-+                        }
-+                        return tensor
-+                    }
-+                    guard let first = tensors.first, first.ndim == 2,
-+                        tensors.allSatisfy({ $0.shape == first.shape && $0.dtype == first.dtype })
-+                    else {
-+                        throw ModelFactoryError.invalidConfiguration(
-+                            "Incompatible MiMo V2 Flash expert shapes or types for \(destination).")
-+                    }
-+                    for name in names { weights.removeValue(forKey: name) }
-+                    weights[destination] = MLX.stacked(tensors)
-+                }
-+            }
-+        }
-+    }
-+
-     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-         try model.layers.map { layer in
-             try makeHybridAttentionKVCache(
-@@ -476,6 +539,23 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
+@@ -476,6 +502,8 @@ public class MiMoV2FlashModel: Module, LLMModel, KVCacheDimensionProvider {
      }
  }
 
-+extension MiMoV2FlashModel: CheckedExpertModel {
-+    public var streamsExperts: Bool { expertStreaming != nil }
-+    public var expertReadFailed: Bool {
-+        guard let expertStreaming else { return false }
-+        return Task.isCancelled || expertStreaming.failed
-+    }
-+    public func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
-+
-+    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
-+        try checkExpertReads()
-+        let output = callAsFunction(tokens, cache: cache)
-+        try checkExpertReads()
-+        try checkedEval(output)
-+        return output
-+    }
-+}
++extension MiMoV2FlashModel: CheckedExpertModel {}
 +
  // MARK: - Configuration
 
  public struct MiMoV2FlashConfiguration: Codable, Sendable {
-@@ -512,6 +592,30 @@ public struct MiMoV2FlashConfiguration: Codable, Sendable {
+@@ -512,6 +540,15 @@ public struct MiMoV2FlashConfiguration: Codable, Sendable {
      var swaHeadDim: Int
      var swaVHeadDim: Int
      var partialRotaryFactor: Float
@@ -303,29 +243,14 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..2a6d0d7b17c71804b8901c04d67d0e8e
 +    var attentionBias: Bool?
 +    var tieWordEmbeddings: Bool?
 +    var hiddenAct: String?
-+    var ropeParameters: RotaryParameters?
-+    var ropeScaling: RotaryParameters?
-+
-+    struct RotaryParameters: Codable, Sendable {
-+        var type: String?
-+        var ropeType: String?
-+        var ropeTheta: Float?
-+        var partialRotaryFactor: Float?
-+        var factor: Float?
-+
-+        enum CodingKeys: String, CodingKey {
-+            case type, factor
-+            case ropeType = "rope_type"
-+            case ropeTheta = "rope_theta"
-+            case partialRotaryFactor = "partial_rotary_factor"
-+        }
-+    }
++    var ropeParameters: MiMoRotaryParameters?
++    var ropeScaling: MiMoRotaryParameters?
 +
 +    var isConvertedV2: Bool { modelType == "mimo_v2" }
 
      enum CodingKeys: String, CodingKey {
          case modelType = "model_type"
-@@ -547,6 +651,103 @@ public struct MiMoV2FlashConfiguration: Codable, Sendable {
+@@ -547,6 +584,90 @@ public struct MiMoV2FlashConfiguration: Codable, Sendable {
          case swaHeadDim = "swa_head_dim"
          case swaVHeadDim = "swa_v_head_dim"
          case partialRotaryFactor = "partial_rotary_factor"
@@ -353,32 +278,13 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..2a6d0d7b17c71804b8901c04d67d0e8e
 +            throw ModelFactoryError.invalidConfiguration(
 +                "Check the MiMo V2 text architecture, layer counts and attention patterns.")
 +        }
-+        guard let attentionValueScale, attentionValueScale.isFinite, attentionValueScale > 0,
-+            partialRotaryFactor > 0, partialRotaryFactor <= 1,
-+            ropeTheta > 0, swaRopeTheta > 0
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the MiMo V2 attention and rotary scales.")
-+        }
-+        for rope in [ropeParameters, ropeScaling].compactMap({ $0 }) {
-+            guard rope.type ?? "default" == "default", rope.ropeType ?? "default" == "default",
-+                rope.factor ?? 1 == 1, rope.ropeTheta ?? ropeTheta == ropeTheta,
-+                rope.partialRotaryFactor ?? partialRotaryFactor == partialRotaryFactor
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Use matching default rotary parameters for MiMo V2.")
-+            }
-+        }
-+        for (heads, keys, width, values) in [
-+            (attentionHeads, kvHeads, headDim, vHeadDim),
-+            (swaAttentionHeads, swaKvHeads, swaHeadDim, swaVHeadDim),
-+        ] {
-+            guard heads > 0, keys > 0, heads.isMultiple(of: keys), values > 0,
-+                let rotary = Int(exactly: (Float(width) * partialRotaryFactor).rounded(.down)),
-+                rotary > 0, rotary.isMultiple(of: 2)
-+            else {
-+                throw ModelFactoryError.invalidConfiguration("Check the MiMo V2 head dimensions.")
-+            }
++        do {
++            try MiMoTensor.validateAttention(
++                attentionValueScale: attentionValueScale, partialRotaryFactor: partialRotaryFactor,
++                theta: (ropeTheta, swaRopeTheta),
++                parameters: [ropeParameters, ropeScaling], heads: [full, local])
++        } catch let error as MiMoTensor.Invalid {
++            throw ModelFactoryError.invalidConfiguration(error.reason)
 +        }
 +        if moeLayerFreq.contains(1) {
 +            guard let experts = nRoutedExperts, numExpertsPerTok > 0, experts >= numExpertsPerTok,
@@ -394,16 +300,22 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..2a6d0d7b17c71804b8901c04d67d0e8e
 +}
 +
 +extension MiMoV2FlashConfiguration {
++    private var full: MiMoTensor.Attention {
++        MiMoTensor.Attention(
++            queries: attentionHeads, keys: kvHeads, width: headDim, values: vHeadDim,
++            hasSink: addFullAttentionSinkBias)
++    }
++
++    private var local: MiMoTensor.Attention {
++        MiMoTensor.Attention(
++            queries: swaAttentionHeads, keys: swaKvHeads, width: swaHeadDim, values: swaVHeadDim,
++            hasSink: addSwaAttentionSinkBias)
++    }
++
 +    func validateTensors(
 +        _ tensors: [String: MiMoTensor], settings: BaseConfiguration.PerLayerQuantization?,
 +        streamed: Bool
 +    ) throws {
-+        let full = MiMoTensor.Attention(
-+            queries: attentionHeads, keys: kvHeads, width: headDim, values: vHeadDim,
-+            hasSink: addFullAttentionSinkBias)
-+        let local = MiMoTensor.Attention(
-+            queries: swaAttentionHeads, keys: swaKvHeads, width: swaHeadDim, values: swaVHeadDim,
-+            hasSink: addSwaAttentionSinkBias)
 +        let layers = (0 ..< hiddenLayers).map { index in
 +            MiMoTensor.Layer(
 +                attention: hybridLayerPattern[index] == 1 ? local : full,
@@ -431,10 +343,10 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..2a6d0d7b17c71804b8901c04d67d0e8e
 
 diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c76152dd8d4dbcffc0751ab98c13ae8daec6940
+index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c3904bb50
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,214 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Foundation
@@ -483,12 +395,10 @@ index 0000000000000000000000000000000000000000..9c76152dd8d4dbcffc0751ab98c13ae8
 +            MiMoTensor(shape: $0.shape, dtype: try $0.storageType())
 +        }
 +        try config.validateTensors(tensors, settings: settings, streamed: false)
-+        let types = Set(headers.values.map(\.dtype))
-+        requiresFloat32 = types.contains("F32") || (types.contains("F16") && types.contains("BF16"))
-+        residentSizes = headers.compactMap { name, header in
-+            if streamed && name.contains(".mlp.switch_mlp.") { return nil }
-+            return header.dataOffsets[1] - header.dataOffsets[0]
-+        }
++        let storage = ExpertStorage(
++            headers: headers, streamed: { streamed && $0.contains(".mlp.switch_mlp.") })
++        requiresFloat32 = storage.requiresFloat32
++        residentSizes = storage.residentSizes
 +    }
 +}
 +
@@ -504,7 +414,7 @@ index 0000000000000000000000000000000000000000..9c76152dd8d4dbcffc0751ab98c13ae8
 +    var reservation: Qwen4ExpertReservation { plan.reservation }
 +    private let target: Target
 +    let miMoStorage: MiMoV2Storage?
-+    let qwen35Storage: (residentSizes: [Int64], requiresFloat32: Bool)?
++    let qwen35Storage: ExpertStorage?
 +    let deepseek: DeepseekV4Configuration?
 +    let deepseekResidentSizes: [Int64]
 +    let deepseekRequiresFloat32: Bool
@@ -604,29 +514,16 @@ index 0000000000000000000000000000000000000000..9c76152dd8d4dbcffc0751ab98c13ae8
 +            tensors = tensors.filter { name, _ in
 +                !Qwen35CheckpointPolicy.excludedTargetNamespaces.contains { name.hasPrefix($0 + ".") }
 +            }
-+            let resident = headers.filter { tensors[$0.key] == nil }
-+            let types = Set(headers.values.map(\.dtype))
-+            qwen35Storage = (
-+                resident.values.map { $0.dataOffsets[1] - $0.dataOffsets[0] },
-+                types.contains("F32") || (types.contains("F16") && types.contains("BF16")))
++            qwen35Storage = ExpertStorage(headers: headers, streamed: { tensors[$0] != nil })
 +        } else {
 +            layerPrefix = "model.layers"
 +            qwen35Storage = nil
 +        }
 +        if case .deepseek(let config) = target {
 +            deepseek = config
-+            guard !headers.keys.contains(where: {
-+                $0.contains(".hc_attn.") || $0.contains(".hc_ffn.")
-+            }) else {
-+                throw Qwen4ExpertError.invalid("Use converted DeepSeek V4 hyper-connection tensor names.")
-+            }
-+            let resident = headers.filter { !$0.key.contains(".ffn.switch_mlp.") }
-+            deepseekResidentSizes = resident.values.map { $0.dataOffsets[1] - $0.dataOffsets[0] }
-+            let types = Set(resident.filter { name, _ in
-+                !name.contains(".attn_hc.") && !name.contains(".ffn_hc.") && !name.contains(".hc_head.")
-+            }.values.map(\.dtype))
-+            deepseekRequiresFloat32 = types.contains("F32")
-+                || (types.contains("F16") && types.contains("BF16"))
++            let storage = try ExpertStorage.deepSeekV4(headers: headers)
++            deepseekResidentSizes = storage.residentSizes
++            deepseekRequiresFloat32 = storage.requiresFloat32
 +        } else {
 +            deepseek = nil
 +            deepseekResidentSizes = []
@@ -666,10 +563,10 @@ index 0000000000000000000000000000000000000000..9c76152dd8d4dbcffc0751ab98c13ae8
 +}
 diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..4415ceafa1b74f7d7ace2ddea4c2b8efb35ec7f1
+index 0000000000000000000000000000000000000000..c70527f64dfce0d60fe06fb7408d9e4b499547a3
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,63 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Foundation
@@ -678,25 +575,9 @@ index 0000000000000000000000000000000000000000..4415ceafa1b74f7d7ace2ddea4c2b8ef
 +import MLXLMCommon
 +import MLXNN
 +
-+public typealias Qwen4ExpertMetrics = LMDWeights.ExpertMetrics
 +public typealias Qwen4ExpertStreaming = LMDWeights.ExpertStream
 +
-+extension Qwen4MoEModel: CheckedExpertModel {
-+    public var streamsExperts: Bool { expertStreaming != nil }
-+    public var expertReadFailed: Bool {
-+        guard let expertStreaming else { return false }
-+        return Task.isCancelled || expertStreaming.failed
-+    }
-+    public func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
-+
-+    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
-+        try checkExpertReads()
-+        let output = callAsFunction(tokens, cache: cache)
-+        try checkExpertReads()
-+        try checkedEval(output)
-+        return output
-+    }
-+}
++extension Qwen4MoEModel: CheckedExpertModel {}
 +
 +extension ExpertStream {
 +    @TaskLocal public static var loadingDeepSeek: ExpertStream?
@@ -751,18 +632,15 @@ index 0000000000000000000000000000000000000000..4415ceafa1b74f7d7ace2ddea4c2b8ef
 +}
 diff --git a/Libraries/MLXLMCommon/CheckedExpertModel.swift b/Libraries/MLXLMCommon/CheckedExpertModel.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..be4bd58bfd8af3eb053d76ccf482dc427cbb750f
+index 0000000000000000000000000000000000000000..e874d0da074806c84372439f928dce46f1695caa
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/CheckedExpertModel.swift
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,5 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
-+/// Forward passes cannot throw. Check storage errors before returning generated tokens.
-+public protocol CheckedExpertModel: AnyObject {
-+    var streamsExperts: Bool { get }
-+    var expertReadFailed: Bool { get }
-+    func checkExpertReads() throws
-+}
++import LMDWeights
++
++public typealias CheckedExpertModel = LMDWeights.CheckedExpertModel
 diff --git a/Libraries/MLXLMCommon/FileBackedEmbedding.swift b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
 index d1e4b8b2302175797e68d7c53bc8634e4d21c2cd..df71e967b000ada493d27ec2e7d151e2f9b51076 100644
 --- a/Libraries/MLXLMCommon/FileBackedEmbedding.swift
@@ -847,7 +725,7 @@ index 33fcfd008b6aed636ec5a2a8e5d8878854ba7215..d6bbdbb5692cddb7e692ee2a1657e34a
      _ hidden: MLXArray, head: Linear?, embedding: Embedding
 diff --git a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..5fce29432f888b85945a0c3eaa696f4dc100f5f7
+index 0000000000000000000000000000000000000000..5024a40963df4cc9a4349785b84e5046743114bd
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
 @@ -0,0 +1,268 @@
@@ -989,7 +867,7 @@ index 0000000000000000000000000000000000000000..5fce29432f888b85945a0c3eaa696f4d
 +            let reader = try XCTUnwrap(model.expertStreaming)
 +            XCTAssertGreaterThan(reader.metrics().bytesRead, 0)
 +            XCTAssertEqual(try Self.generateQwen35(model), expected)
-+            try model.checkExpertReads()
++            try reader.throwIfFailed()
 +            XCTAssertGreaterThan(reader.metrics().evictions, 0)
 +            XCTAssertLessThanOrEqual(reader.metrics().peakResidentBytes, reader.reservation.cacheLimitBytes)
 +        }

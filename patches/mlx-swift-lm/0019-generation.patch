@@ -205,7 +205,7 @@ index b64892b0a421af02d9736b4fe2ae963d03925322..b98818af05d432120084b124a5958a49
          var screened = self
          screened.prompt = .chat(
 diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
-index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4e4412b082648bda05b6ca7ecea0dc79b5e988c9 100644
+index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4495b13d45e1ca4c704706df58fddcfc13c7fcad 100644
 --- a/Libraries/MLXLMCommon/Evaluate.swift
 +++ b/Libraries/MLXLMCommon/Evaluate.swift
 @@ -3,6 +3,7 @@
@@ -732,7 +732,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4e4412b082648bda05b6ca7ecea0dc79
          }
 
 +        try activeStore?.check()
-+        try expertModel?.checkExpertReads()
++        try expertModel?.expertStreaming?.throwIfFailed()
          try kvCachePlan.applyAndValidate(to: cacheStorage)
      }
 
@@ -777,7 +777,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4e4412b082648bda05b6ca7ecea0dc79
              // compute the next state and async eval the next token
              let token = step(previous: previousY)
 +            // The server checks the failure again before publishing the completion.
-+            if expertModel?.expertReadFailed == true || activeStore?.failed == true { return nil }
++            if expertModel?.expertStreaming?.shouldStop == true || activeStore?.failed == true { return nil }
              y = .init(tokens: token)
              // A step's cache update feeds the next token, so evaluating the token
              // settles it. Caches can also hold state outside that graph, so the
@@ -1248,7 +1248,7 @@ index 8a71431ec46004e9b22e3da996e0ee52dcf6d145..805b84da0253212256b4ecd6edd15330
                  []
              }
 diff --git a/Libraries/MLXLMCommon/LanguageModel.swift b/Libraries/MLXLMCommon/LanguageModel.swift
-index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..4fabd3ac3b1db072c530fa8d195b2e09ef6674c4 100644
+index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..071df7bec0ec69ec50541b8e107bdba068255134 100644
 --- a/Libraries/MLXLMCommon/LanguageModel.swift
 +++ b/Libraries/MLXLMCommon/LanguageModel.swift
 @@ -92,7 +92,7 @@ extension BaseLanguageModel {
@@ -1297,7 +1297,7 @@ index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..4fabd3ac3b1db072c530fa8d195b2e09
          }
      }
 
-@@ -681,3 +696,28 @@ package protocol HiddenStateLanguageModel: LanguageModel {
+@@ -681,3 +696,20 @@ package protocol HiddenStateLanguageModel: LanguageModel {
      /// same logits as ``LanguageModel/callAsFunction(_:cache:)``.
      func projectLogits(_ hiddenStates: MLXArray) -> MLXArray
  }
@@ -1314,14 +1314,6 @@ index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..4fabd3ac3b1db072c530fa8d195b2e09
 +}
 +
 +extension MTPLanguageModel {
-+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray] {
-+        callMTP(inputs, cache: cache)
-+    }
-+
-+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?) -> [MLXArray] {
-+        callMTP(inputs, cache: cache, mtpCaches: nil)
-+    }
-+
 +    public func makeMTPCaches(parameters: GenerateParameters?) -> [[KVCache]] {
 +        []
 +    }

@@ -201,12 +201,8 @@ extension MLXServer {
     -> Qwen4ExpertStreaming?
   {
     guard streamExperts else { return nil }
-    let active = await container.perform { context -> Qwen4ExpertStreaming? in
-      guard (context.model as? any CheckedExpertModel)?.streamsExperts == true else { return nil }
-      return (context.model as? Qwen4MoEModel)?.expertStreaming
-        ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
-        ?? (context.model as? MLXLLM.MiMoV2FlashModel)?.expertStreaming
-        ?? (context.model as? DeepseekV4Model)?.expertStreaming
+    let active = await container.perform { context in
+      (context.model as? any CheckedExpertModel)?.expertStreaming
     }
     guard let storage = active else {
       throw ValidationError("The selected model did not activate expert streaming.")

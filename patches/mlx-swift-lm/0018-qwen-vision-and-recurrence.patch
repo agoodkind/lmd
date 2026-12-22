@@ -6,7 +6,7 @@
 # a separate [full-precision decay](https://github.com/ml-explore/mlx/issues/4725) for each key coordinate.
 
 diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
-index 16ee64e970ac0725ca74891017faa31d6129f82d..37eabb7fe6052b732abc7ea3ac9ced64a0534391 100644
+index 16ee64e970ac0725ca74891017faa31d6129f82d..8ab815b354d1e4e2303c67cb76d22a81ab83e233 100644
 --- a/Libraries/MLXLLM/Models/Qwen35.swift
 +++ b/Libraries/MLXLLM/Models/Qwen35.swift
 @@ -19,7 +19,7 @@ private enum RopeParametersCodingKey: String, CodingKey {
@@ -521,31 +521,16 @@ index 16ee64e970ac0725ca74891017faa31d6129f82d..37eabb7fe6052b732abc7ea3ac9ced64
      }
 
      public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-@@ -1557,6 +1669,23 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
+@@ -1557,6 +1669,8 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
      }
  }
 
-+extension Qwen35Model: CheckedExpertModel {
-+    public var streamsExperts: Bool { expertStreaming != nil }
-+    public var expertReadFailed: Bool {
-+        guard let expertStreaming else { return false }
-+        return Task.isCancelled || expertStreaming.failed
-+    }
-+    public func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
-+
-+    public func checkedForward(_ tokens: MLXArray, cache: [KVCache]?) throws -> MLXArray {
-+        try checkExpertReads()
-+        let output = callAsFunction(tokens, cache: cache)
-+        try checkExpertReads()
-+        try checkedEval(output)
-+        return output
-+    }
-+}
++extension Qwen35Model: CheckedExpertModel {}
 +
  extension Qwen35Model: LoRAModel {
      public var loraLayers: [Module] {
          languageModel.model.layers
-@@ -1569,6 +1698,8 @@ extension Qwen35Model: ModelComponentsProviding {
+@@ -1569,6 +1683,8 @@ extension Qwen35Model: ModelComponentsProviding {
      }
  }
 
@@ -854,7 +839,7 @@ index 872c3bf84923c96537280f7cafbe091202f471ab..c288089fabccc48d06e0ed32e0d6731b
      }
 
 diff --git a/Libraries/MLXVLM/Models/Qwen25VL.swift b/Libraries/MLXVLM/Models/Qwen25VL.swift
-index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..ec6d39ee543a9650c7f8129b08a795120186a0be 100644
+index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..b2963aa950a9f350e32ab1a7fdd8646b8a0d6584 100644
 --- a/Libraries/MLXVLM/Models/Qwen25VL.swift
 +++ b/Libraries/MLXVLM/Models/Qwen25VL.swift
 @@ -262,6 +262,17 @@ private enum Language {
@@ -917,7 +902,7 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..ec6d39ee543a9650c7f8129b08a79512
          let resizedSize = CGSize(width: resizedWidth, height: resizedHeight)
 
          let processedImages =
-@@ -934,7 +957,18 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -934,7 +957,13 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
 
      public var vocabularySize: Int { config.baseConfiguration.vocabularySize }
      public var kvHeads: [Int] { languageModel.kvHeads }
@@ -927,17 +912,12 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..ec6d39ee543a9650c7f8129b08a79512
 +    }
 +
 +    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-+        try kvHeads.map { heads -> KVCache in
-+            if let format = parameters?.attentionFormat {
-+                return try format.denseLayer(heads: heads, start: kvCacheStart, parameters: parameters)
-+            }
-+            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
-+        }
++        try QwenVL.newCache(self, parameters: parameters)
 +    }
 
      public var loraLayers: [Module] {
          languageModel.model.layers
-@@ -970,8 +1004,12 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -970,8 +999,12 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
      private func mergedVisionEmbeds(inputIds: MLXArray, pixelValues: MLXArray, frames: [THW])
          -> MLXArray
      {
@@ -951,7 +931,7 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..ec6d39ee543a9650c7f8129b08a79512
          if hiddenStates.ndim == 2 {
              hiddenStates = hiddenStates[.newAxis, 0..., 0...]
          }
-@@ -985,6 +1023,23 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -985,6 +1018,23 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
          cache.first?.offset ?? 0
      }
 
@@ -975,7 +955,7 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..ec6d39ee543a9650c7f8129b08a79512
      public func prepare(
          _ input: LMInput, cache: [any KVCache], state: LMOutput.State?,
          prefill: PrefillParameters
-@@ -1012,8 +1067,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -1012,8 +1062,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
              embeds = mergedVisionEmbeds(inputIds: inputIds2D, pixelValues: pixels, frames: frames)
              let (positionIds, ropeDeltas) = Qwen25VL.getRopeIndex(
                  inputIds: inputIds2D,
@@ -986,7 +966,7 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..ec6d39ee543a9650c7f8129b08a79512
                  spatialMergeSize: config.visionConfiguration.spatialMergeSize,
                  imageTokenId: config.baseConfiguration.imageTokenId,
                  videoTokenId: config.baseConfiguration.videoTokenId,
-@@ -1052,8 +1107,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -1052,8 +1102,8 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
 
          let (positionIds, ropeDeltas) = Qwen25VL.getRopeIndex(
              inputIds: inputIds,
@@ -997,14 +977,10 @@ index 1ddc7f46603eae14cd3140319a1998f2a2f2120e..ec6d39ee543a9650c7f8129b08a79512
              spatialMergeSize: config.visionConfiguration.spatialMergeSize,
              imageTokenId: config.baseConfiguration.imageTokenId,
              videoTokenId: config.baseConfiguration.videoTokenId,
-@@ -1259,6 +1314,18 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -1259,6 +1309,14 @@ public class Qwen25VL: Module, VLMModel, KVCacheDimensionProvider {
          languageModel(input.tokens, cache: cache, state: state)
      }
 
-+    public var visionTokenIDs: Set<Int> {
-+        [config.baseConfiguration.imageTokenId, config.baseConfiguration.videoTokenId]
-+    }
-+
 +    public var visionDeltaKey: LMOutput.Key<MLXArray> { ropeDeltasKey }
 +
 +    public func decodeBatch(
@@ -1127,21 +1103,10 @@ index 5a16d21fc8e6d23e9a6406f40f78cfbbcbf85624..8b0a28538d067ca44cf941d4c86f42b7
      }
 
 diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
-index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9be0f0f687 100644
+index 92bff2bfe2127243b0be35c252cea3c2438cf40c..6d984f8eb66e9beff89e91e7effe9687548215a4 100644
 --- a/Libraries/MLXVLM/Models/Qwen35.swift
 +++ b/Libraries/MLXVLM/Models/Qwen35.swift
-@@ -21,6 +21,10 @@ private let precomputedPositionIdsKey = LMOutput.Key<MLXArray>(
- private let ropeDeltasKey = LMOutput.Key<MLXArray>(
-     "qwen35.ropeDeltas")
-
-+public protocol Qwen35LayerCapture: AnyObject {
-+    func append(_ hidden: MLXArray, after index: Int)
-+}
-+
- private func supportsExactCompiledDecode(_ dtype: DType) -> Bool {
-     dtype == .float16 || dtype == .bfloat16
- }
-@@ -204,6 +208,13 @@ public struct Qwen35Configuration: Codable, Sendable {
+@@ -204,6 +204,13 @@ public struct Qwen35Configuration: Codable, Sendable {
      public let textConfiguration: TextConfiguration
      public let visionConfiguration: VisionConfiguration
      public let modelType: String
@@ -1155,7 +1120,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
      private let _ignoreIndex: Int?
      public var ignoreIndex: Int { _ignoreIndex ?? -100 }
      private let _imageTokenId: Int?
-@@ -227,6 +238,7 @@ public struct Qwen35Configuration: Codable, Sendable {
+@@ -227,6 +234,7 @@ public struct Qwen35Configuration: Codable, Sendable {
          case textConfiguration = "text_config"
          case visionConfiguration = "vision_config"
          case modelType = "model_type"
@@ -1163,7 +1128,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          case _ignoreIndex = "ignore_index"
          case _imageTokenId = "image_token_id"
          case _videoTokenId = "video_token_id"
-@@ -726,7 +738,10 @@ public enum Qwen35Language {
+@@ -726,7 +734,10 @@ public enum Qwen35Language {
          func projectInputs(_ inputs: MLXArray, batch: Int, sequence: Int) -> (
              qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
          ) {
@@ -1175,7 +1140,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
                  return (
                      inProjQKV(inputs),
                      inProjZ(inputs).reshaped(batch, sequence, numVHeads, headVDim),
-@@ -773,7 +788,7 @@ public enum Qwen35Language {
+@@ -773,7 +784,7 @@ public enum Qwen35Language {
                  }
                  cache.advance(inputs.dim(1))
              }
@@ -1184,7 +1149,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          }
 
          func zeroStates(batch: Int, dtype: DType) -> (conv: MLXArray, rec: MLXArray) {
-@@ -1107,7 +1122,7 @@ public enum Qwen35Language {
+@@ -1107,7 +1118,7 @@ public enum Qwen35Language {
              cache[0] = outputs[1]
              cache[1] = outputs[2]
              cache.advance(1)
@@ -1193,7 +1158,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          }
 
          func linearLayerBody(
-@@ -1171,6 +1186,7 @@ public enum Qwen35Language {
+@@ -1171,6 +1182,7 @@ public enum Qwen35Language {
 
          private let decodeSegments: [CompiledDecodeSegment]
          private let compiledSegments: CompiledDecodeSegmentCache<Model>
@@ -1201,7 +1166,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
 
          public init(_ args: Qwen35Configuration.TextConfiguration) {
              precondition(args.vocabularySize > 0)
-@@ -1188,18 +1204,23 @@ public enum Qwen35Language {
+@@ -1188,18 +1200,23 @@ public enum Qwen35Language {
              let segments = CompiledDecodeSegment.schedule(
                  linearLayers: layers.map(\.isLinear))
              self.decodeSegments = segments
@@ -1233,12 +1198,12 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              super.init()
          }
 
-@@ -1228,12 +1249,14 @@ public enum Qwen35Language {
+@@ -1228,12 +1245,14 @@ public enum Qwen35Language {
              positionIds: MLXArray? = nil,
              applyFinalNorm: Bool = true,
              checkpointAfter: Int? = nil,
 +            commitPromptHistory: Bool = false,
-+            capture: (any Qwen35LayerCapture)? = nil,
++            capture: ((MLXArray, Int) -> Void)? = nil,
              useCompiledDecode: Bool = true
          ) -> MLXArray {
              if useCompiledDecode, type(of: self) == Model.self, !training,
@@ -1249,11 +1214,11 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              {
                  return step
              }
-@@ -1305,6 +1328,12 @@ public enum Qwen35Language {
+@@ -1305,6 +1324,12 @@ public enum Qwen35Language {
                          positionIds: positionIds,
                          checkpointAfter: checkpointAfter)
                  }
-+                capture?.append(hiddenStates, after: index)
++                capture?(hiddenStates, index)
 +                // Evaluate each short convolution history before the next layer so its
 +                // pending slice can release the full prompt input.
 +                if commitPromptHistory, let history = (cacheArray?[index] as? MambaCache)?[0] {
@@ -1262,7 +1227,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              }
 
              return applyFinalNorm ? norm(hiddenStates) : hiddenStates
-@@ -1325,17 +1354,22 @@ public enum Qwen35Language {
+@@ -1325,17 +1350,22 @@ public enum Qwen35Language {
              indices.flatMap { index in
                  let layer = layers[index]
                  layer.linearAttn?.registerFusedProjectionTrace(compiledSegments)
@@ -1286,7 +1251,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              }
 
              var states: [MLXArray] = []
-@@ -1344,6 +1378,7 @@ public enum Qwen35Language {
+@@ -1344,6 +1374,7 @@ public enum Qwen35Language {
                  let result = layers[layerIndex].linearLayerBody(
                      x: hiddenStates, convState: args[slot], recState: args[slot + 1])
                  hiddenStates = result.output
@@ -1294,7 +1259,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
                  states.append(result.convState)
                  states.append(result.recurrentState)
              }
-@@ -1351,17 +1386,18 @@ public enum Qwen35Language {
+@@ -1351,17 +1382,18 @@ public enum Qwen35Language {
              if let pre = segment.attentionPreLayer {
                  let (queries, gate, keys, values) = layers[pre].attentionPreBody(
                      x: hiddenStates)
@@ -1312,11 +1277,11 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          private func decodeStep(
 -            _ inputs: MLXArray, _ cache: [KVCache?], positionIds: MLXArray?
 +            _ inputs: MLXArray, _ cache: [KVCache?], positionIds: MLXArray?,
-+            capture: (any Qwen35LayerCapture)?
++            capture: ((MLXArray, Int) -> Void)?
          ) -> MLXArray? {
              let embedded = embedTokens(inputs)
              guard supportsExactCompiledDecode(embedded.dtype) else { return nil }
-@@ -1404,7 +1440,16 @@ public enum Qwen35Language {
+@@ -1404,7 +1436,16 @@ public enum Qwen35Language {
                      args.append(mambaCache[1]!)
                  }
 
@@ -1328,13 +1293,13 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
 +                        (segment.attentionPostLayer.map { [$0] } ?? [])
 +                        + segment.linearLayers
 +                    for (index, hidden) in zip(indices, outputs.suffix(indices.count)) {
-+                        capture.append(hidden, after: index)
++                        capture(hidden, index)
 +                    }
 +                }
                  carry = outputs[0]
 
                  for (stateIndex, layerIndex) in segment.linearLayers.enumerated() {
-@@ -1412,6 +1457,7 @@ public enum Qwen35Language {
+@@ -1412,6 +1453,7 @@ public enum Qwen35Language {
                      mambaCache[0] = outputs[1 + 2 * stateIndex]
                      mambaCache[1] = outputs[2 + 2 * stateIndex]
                      mambaCache.advance(1)
@@ -1342,7 +1307,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
                  }
 
                  pendingAttention = []
-@@ -1439,6 +1485,7 @@ public enum Qwen35Language {
+@@ -1439,6 +1481,7 @@ public enum Qwen35Language {
          let textConfig: Qwen35Configuration.TextConfiguration
          let modelType: String
          let kvHeads: [Int]
@@ -1350,7 +1315,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
 
          init(_ config: Qwen35Configuration) {
              self.config = config
-@@ -1450,7 +1497,7 @@ public enum Qwen35Language {
+@@ -1450,7 +1493,7 @@ public enum Qwen35Language {
                  count: config.textConfiguration.hiddenLayers
              )
 
@@ -1359,7 +1324,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
                  _lmHead.wrappedValue = Linear(
                      config.textConfiguration.hiddenSize,
                      config.textConfiguration.vocabularySize,
-@@ -1469,7 +1516,8 @@ public enum Qwen35Language {
+@@ -1469,7 +1512,8 @@ public enum Qwen35Language {
              pixelValues: MLXArray? = nil,
              imageGridTHW: [THW]? = nil,
              videoGridTHW: [THW]? = nil,
@@ -1369,7 +1334,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          ) -> LMOutput {
              var state = state ?? .init()
 
-@@ -1534,21 +1582,41 @@ public enum Qwen35Language {
+@@ -1534,21 +1578,41 @@ public enum Qwen35Language {
              }
 
              let emitDrafterState = state[mtpEmitFlagKey] ?? false
@@ -1424,7 +1389,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              if let lmHead {
                  out = lmHead(out)
              } else {
-@@ -1572,12 +1640,13 @@ public enum Qwen35Language {
+@@ -1572,12 +1636,13 @@ public enum Qwen35Language {
          }
 
          func makeCache(parameters: GenerateParameters?) throws -> [KVCache] {
@@ -1439,15 +1404,15 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          }
 
          func prepare() throws {
-@@ -1633,6 +1702,7 @@ private final class Qwen35Vision: Module {
+@@ -1633,6 +1698,7 @@ private final class Qwen35Vision: Module {
  }
 
  public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
-+    public static let layerCaptureKey = LMOutput.Key<any Qwen35LayerCapture>("qwen35.layerCapture")
++    public static let layerCaptureKey = LMOutput.Key<(MLXArray, Int) -> Void>("qwen35.layerCapture")
      public var inputOnlyEmbeddings: [Embedding] {
          languageModel.lmHead == nil ? [] : [languageModel.model.embedTokens]
      }
-@@ -1666,7 +1736,32 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+@@ -1666,7 +1732,32 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
          try languageModel.prepare()
      }
 
@@ -1481,7 +1446,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          if let visionModel { return visionModel }
          return try onDemandVision.load().model
      }
-@@ -1828,7 +1923,8 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+@@ -1828,7 +1919,8 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
                  pixelValues: pixelValues,
                  imageGridTHW: imageFrames,
                  videoGridTHW: videoFrames,
@@ -1491,7 +1456,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              )
          }
 
-@@ -1838,7 +1934,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+@@ -1838,7 +1930,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
      }
 
      /// Cached token count from a full-attention layer, or a linear layer when no full attention exists.
@@ -1500,7 +1465,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          guard let index = languageModel.model.faIdx ?? languageModel.model.ssmIdx,
              cache.indices.contains(index)
          else {
-@@ -1925,7 +2021,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+@@ -1925,7 +2017,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
                  // anchor and restarts positions at zero.
                  pixelValues: nil,
                  imageGridTHW: nil,
@@ -1511,7 +1476,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              )
              if emitDrafterState, let hidden = output.state?[mtpLastHiddenStatesKey] {
                  emittedHiddenStates.append(hidden)
-@@ -1991,12 +2089,26 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+@@ -1991,12 +2085,26 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
          Qwen35CheckpointPolicy.excludedTargetNamespaces
      }
 
@@ -1543,7 +1508,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
          return checkpoint
      }
 
-@@ -2004,6 +2116,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+@@ -2004,6 +2112,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
          MLXArray]
      {
          if metadata["format"]?.lowercased() == "mlx" {
@@ -1553,7 +1518,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
              // Converted checkpoints can keep the MTP head; the drafter loads it, not this model.
              return Qwen35CheckpointPolicy.targetWeights(weights)
          }
-@@ -2027,10 +2142,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+@@ -2027,10 +2138,7 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
          // layout is the reliable signal on its own.
          let shouldShiftNormWeights = hasUnsanitizedConv1d
 
@@ -1565,7 +1530,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
 
          var sanitized: [String: MLXArray] = [:]
          sanitized.reserveCapacity(weights.count)
-@@ -2071,6 +2183,14 @@ extension Qwen35: ModelComponentsProviding {
+@@ -2071,6 +2179,14 @@ extension Qwen35: ModelComponentsProviding {
      public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
  }
 
@@ -1581,7 +1546,7 @@ index 92bff2bfe2127243b0be35c252cea3c2438cf40c..086fe72e4158bab4e58e7e2d292efc9b
      public var maximumNativeTargetCacheRewind: Int { 1 }
  }
 diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
-index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721ca4f879e 100644
+index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e6cd99adf18d1dbd6ae74bac2cc0eb9226b7171c 100644
 --- a/Libraries/MLXVLM/Models/Qwen3VL.swift
 +++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
 @@ -19,7 +19,7 @@ private let ropeDeltasKey = LMOutput.Key<MLXArray>("qwen35vl.ropeDeltas")
@@ -1593,37 +1558,21 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
      private let tokenizer: any Tokenizer
 
      public init(_ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer) {
-@@ -50,8 +50,28 @@ public struct Qwen3VLProcessor: UserInputProcessor {
-     public func preprocess(images: [CIImage], processing: UserInput.Processing?) throws -> (
+@@ -51,7 +51,13 @@ public struct Qwen3VLProcessor: UserInputProcessor {
          MLXArray, THW
      ) {
--        let processed = images.map { MediaProcessing.apply($0, processing: processing) }
-+        try preprocess(images: images, processing: processing, maximumSpatialTokens: nil)
-+    }
-
-+    public func preprocess(
-+        images: [CIImage], processing: UserInput.Processing?, maximumSpatialTokens: Int?
-+    ) throws -> (MLXArray, THW) {
-+        let processed = images.map { MediaProcessing.apply($0, processing: processing) }
+         let processed = images.map { MediaProcessing.apply($0, processing: processing) }
 +        let size = try imageTargetSize(processed, processing: processing)
-+        if let maximumSpatialTokens {
-+            let factor = config.patchSize * config.mergeSize
-+            let rows = Int(size.height) / factor
-+            let columns = Int(size.width) / factor
-+            guard rows > 0, columns > 0, rows <= maximumSpatialTokens / columns else {
-+                throw VLMError.processing("Reduce the video duration or frame dimensions.")
-+            }
-+        }
 +        return try imagePatches(processed, targetSize: size)
 +    }
-+
+
 +    public func imageTargetSize(_ processed: [CIImage], processing: UserInput.Processing?) throws
 +        -> CGSize
 +    {
          guard let first = processed.first else {
              throw VLMError.imageProcessingFailure("No image provided")
          }
-@@ -76,7 +96,10 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -76,7 +82,10 @@ public struct Qwen3VLProcessor: UserInputProcessor {
              minPixels: processing?.minPixels ?? config.minPixels,
              maxPixels: maxPixels)
 
@@ -1635,7 +1584,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
 
          // The sRGB tone-curve step must precede resample/normalize: CoreImage
          // filters run in a *linear-light* working space and `asMLXArray`
-@@ -109,6 +132,13 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -109,6 +118,13 @@ public struct Qwen3VLProcessor: UserInputProcessor {
      }
 
      public func prepare(input: UserInput) async throws -> LMInput {
@@ -1649,7 +1598,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
          let messages = Qwen3VLMessageGenerator().generate(
              from: input.removingSpecialTokenLabels(using: tokenizer))
          var promptTokens = try tokenizer.applyChatTemplate(
-@@ -143,14 +173,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -143,14 +159,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
          var processedVideo: LMInput.ProcessedVideo?
          if !input.videos.isEmpty {
              var accumulatedFrames: [[MLXArray]] = []
@@ -1666,7 +1615,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
                      let processed = MediaProcessing.apply(
                          try frame.image.asCIImage(), processing: input.processing)
                      if resizedSize == .zero {
-@@ -175,7 +202,21 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -175,7 +188,21 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                      let finalImage = preprocess(image: processed, resizedSize: resizedSize)
                      return VideoFrame(image: .ciImage(finalImage), timeStamp: frame.timeStamp)
                  }
@@ -1689,7 +1638,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
              }
 
              let videoFrames = try accumulatedFrames.map {
-@@ -189,7 +230,9 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+@@ -189,7 +216,9 @@ public struct Qwen3VLProcessor: UserInputProcessor {
              let concatenated = concatenated(videoFrames.map { $0.0 })
              processedVideo = .init(pixels: concatenated, frames: videoFrames.map { $0.1 })
 
@@ -1700,7 +1649,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
                  promptTokens = try QwenVL.replacePaddingTokens(
                      in: promptTokens,
                      frames: frames,
-@@ -260,8 +303,9 @@ public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
+@@ -260,8 +289,9 @@ public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
      public var minPixels: Int {
          _minPixels ?? _size?.minPixels ?? _size?.shortestEdge ?? 4 * 28 * 28
      }  // default 3,136
@@ -1711,7 +1660,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
      }  // default 12,845,056
 
      public var size: Size { .init(maxPixels: maxPixels, minPixels: minPixels) }
-@@ -496,7 +540,7 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
+@@ -496,7 +526,7 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
 
  // MARK: - Vision
 
@@ -1720,7 +1669,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
 
      private static func geluApproximation(for hiddenAct: String) -> GELU.Approximation {
          switch hiddenAct {
-@@ -771,7 +815,8 @@ enum Qwen3VLVision {
+@@ -771,7 +801,8 @@ enum Qwen3VLVision {
          }
      }
 
@@ -1730,7 +1679,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
 
          let config: Qwen3VLConfiguration.VisionConfiguration
          let spatialMergeSize: Int
-@@ -785,7 +830,7 @@ enum Qwen3VLVision {
+@@ -785,7 +816,7 @@ enum Qwen3VLVision {
          @ModuleInfo(key: "deepstack_merger_list") var deepstackMergers: [PatchMerger]
          let deepstackVisualIndexes: [Int]
 
@@ -1739,7 +1688,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
              self.config = config
              self.spatialMergeSize = config.spatialMergeSize
              self.numGridPerSide = Int(sqrt(Double(config.numPositionEmbeddings)))
-@@ -1021,7 +1066,7 @@ enum Qwen3VLVision {
+@@ -1021,7 +1052,7 @@ enum Qwen3VLVision {
                  value: MLXArray(0, dtype: cumSum.dtype))
          }
 
@@ -1748,7 +1697,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
              var hiddenStates = patchEmbed(pixelValues)
 
              let posEmbeds = positionalEmbeddings(gridTHW)
-@@ -1044,7 +1089,7 @@ enum Qwen3VLVision {
+@@ -1044,7 +1075,7 @@ enum Qwen3VLVision {
              return (hiddenStates, deepstackOutputs)
          }
 
@@ -1757,7 +1706,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
              weights: [String: MLXArray], config: Qwen3VLConfiguration.VisionConfiguration
          ) -> [String: MLXArray] {
              var sanitized: [String: MLXArray] = [:]
-@@ -1072,16 +1117,16 @@ enum Qwen3VLVision {
+@@ -1072,16 +1103,16 @@ enum Qwen3VLVision {
 
  // MARK: - Language
 
@@ -1777,7 +1726,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
              var freq = MLXArray(stride(from: 0, to: headDim, by: 2)).asType(.float32)
              freq = freq / Float(headDim)
              let baseArray = MLXArray(Float(base))
-@@ -1102,7 +1147,7 @@ enum Qwen3VLLanguage {
+@@ -1102,7 +1133,7 @@ enum Qwen3VLLanguage {
              takeAlong(freqs, mropeIndices, axis: 0).squeezed(axis: 0)
          }
 
@@ -1786,7 +1735,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
              var positionIds = positionIds
              if positionIds.ndim == 2 {
                  positionIds = positionIds[.newAxis, 0..., 0...]
-@@ -1487,7 +1532,7 @@ extension Qwen3VLLanguage {
+@@ -1487,7 +1518,7 @@ extension Qwen3VLLanguage {
      ///   computed *from* the anchor instead of resetting to zero. The returned
      ///   delta is shifted with the positions, so it remains
      ///   `maxPositionId + 1 − tokenCount` in the offset frame.
@@ -1795,7 +1744,7 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
          inputIds: MLXArray,
          imageGridTHW: [THW]?,
          videoGridTHW: [THW]?,
-@@ -1713,9 +1758,42 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
+@@ -1713,9 +1744,35 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
          _languageModel.wrappedValue = Qwen3VLLanguage.LanguageModel(config)
      }
 
@@ -1815,15 +1764,8 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
 +    }
 +
 +    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-+        try kvHeads.map { heads -> KVCache in
-+            if let format = parameters?.attentionFormat {
-+                return try format.denseLayer(heads: heads, start: kvCacheStart, parameters: parameters)
-+            }
-+            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
-+        }
++        try QwenVL.newCache(self, parameters: parameters)
 +    }
-+
-+    public var visionTokenIDs: Set<Int> { [config.imageTokenIndex, config.videoTokenIndex] }
 +
 +    public var visionDeltaKey: LMOutput.Key<MLXArray> { ropeDeltasKey }
 +
@@ -1840,10 +1782,27 @@ index 438e06c7b1cd7b0e7bf147de0b265d8b8c709609..e5157fbaa9a39d51b0312f6f019d2721
      public var loraLayers: [Module] {
          languageModel.model.layers
 diff --git a/Libraries/MLXVLM/Models/QwenVL.swift b/Libraries/MLXVLM/Models/QwenVL.swift
-index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be6159d0ada05 100644
+index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..001416bc157784093f18065ead8d064bfa9527e3 100644
 --- a/Libraries/MLXVLM/Models/QwenVL.swift
 +++ b/Libraries/MLXVLM/Models/QwenVL.swift
-@@ -22,7 +22,7 @@ public struct QwenVL {
+@@ -13,6 +13,16 @@ private func debug(_ message: @autoclosure () -> String) {
+ }
+
+ public struct QwenVL {
++    static func newCache(_ model: any KVCacheDimensionProvider, parameters: GenerateParameters?) throws -> [KVCache] {
++        let start = model.kvCacheStart
++        return try model.kvHeads.map { heads -> KVCache in
++            if let format = parameters?.attentionFormat {
++                return try format.denseLayer(heads: heads, start: start, parameters: parameters)
++            }
++            return try makeAttentionKVCache(parameters: parameters, start: start)
++        }
++    }
++
+     /// The position new tokens are placed from when resuming on a warm cache: the cache offset
+     /// plus the rope delta the cached images accumulated, carried in `state` under `key`.
+     ///
+@@ -22,7 +32,7 @@ public struct QwenVL {
      ///
      /// Pair with ``continuationResumeState(ropeDeltas:cacheOffset:key:)`` — one adds the offset
      /// on the way in, the other subtracts it on the way out.
@@ -1852,7 +1811,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
          model: String, key: LMOutput.Key<MLXArray>, cacheOffset: Int, batchSize: Int,
          state: LMOutput.State?
      ) throws -> Int {
-@@ -44,7 +44,7 @@ public struct QwenVL {
+@@ -44,7 +54,7 @@ public struct QwenVL {
      /// `getRopeIndex` returns a delta in the offset frame; the next turn adds its own cache
      /// offset back, which by then includes this remainder. Storing `ropeDeltas - cacheOffset`
      /// keeps the value offset-relative, so it survives extending or trimming the cache.
@@ -1861,7 +1820,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
          ropeDeltas: MLXArray, cacheOffset: Int, key: LMOutput.Key<MLXArray>
      ) -> LMOutput.State {
          var resumeState = LMOutput.State()
-@@ -120,7 +120,7 @@ public struct QwenVL {
+@@ -120,7 +130,7 @@ public struct QwenVL {
          return concatenated([-x2, x1], axis: -1)
      }
 
@@ -1870,7 +1829,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
          inputIds: MLXArray, inputEmbeds: MLXArray, imageFeatures: MLXArray,
          imageTokenId: Int, videoTokenId: Int
      ) -> MLXArray {
-@@ -152,7 +152,7 @@ public struct QwenVL {
+@@ -152,7 +162,7 @@ public struct QwenVL {
          let theta: Float
          let inverseFreq: MLXArray
 
@@ -1879,7 +1838,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
              self.dimensions = dimensions
              self.theta = theta
              let p = MLXArray(stride(from: 0, to: dimensions, by: 2)).asType(.float32) / dimensions
-@@ -244,6 +244,19 @@ public struct QwenVL {
+@@ -244,6 +254,19 @@ public struct QwenVL {
              throw VLMError.imageProcessingFailure(
                  "Width: \(width) must be larger than factor: \(factor)")
          }
@@ -1899,7 +1858,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
          if Double(max(height, width)) / Double(min(height, width)) > 200 {
              throw VLMError.imageProcessingFailure(
                  "Absolute aspect ratio must be smaller than 200: \(width) × \(height)")
-@@ -254,8 +267,13 @@ public struct QwenVL {
+@@ -254,8 +277,13 @@ public struct QwenVL {
          func roundToFactor(_ x: Int) -> Int {
              Int((Double(x) / Double(factor)).rounded(.toNearestOrEven)) * factor
          }
@@ -1915,7 +1874,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
          debug("After rounding to factor multiples: \(wBar) × \(hBar)")
 
          // Scale based on total pixel count
-@@ -286,7 +304,7 @@ public struct QwenVL {
+@@ -286,7 +314,7 @@ public struct QwenVL {
          return (hBar, wBar)
      }
 
@@ -1924,7 +1883,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
          in promptTokens: [Int], frames: [THW], paddingToken: String, mergeSize: Int,
          tokenizer: any Tokenizer
      ) throws -> [Int] {
-@@ -324,7 +342,7 @@ public struct QwenVL {
+@@ -324,7 +352,7 @@ public struct QwenVL {
          return result
      }
 
@@ -1933,7 +1892,7 @@ index a9a406bc4830b7a9b50829a02e2a3c44a5f7eb11..84998eca8d4e761e9e85a062254be615
          throws -> (
              MLXArray, THW
          )
-@@ -387,7 +405,7 @@ public struct QwenVL {
+@@ -387,7 +415,7 @@ public struct QwenVL {
      /// every assumption above is checked against the input actually handed in.
      ///
      /// - Parameter videoTokenId: the video placeholder, or `nil` for a model without video

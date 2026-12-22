@@ -105,7 +105,7 @@ final class Qwen35VisionDFlashTarget: Module, DFlashPreparedTarget {
 
 // MARK: - VisionLayerCapture
 
-private final class VisionLayerCapture: Qwen35LayerCapture {
+private final class VisionLayerCapture {
   let layers: Set<Int>
   private var rows = [Int: [MLXArray]]()
 
@@ -139,7 +139,7 @@ extension MLXVLM.Qwen35 {
     }
     let capture = VisionLayerCapture(layers)
     var request = LMOutput.State()
-    request[Self.layerCaptureKey] = capture
+    request[Self.layerCaptureKey] = capture.append
     var options = prefill
     options.promptTailOnly = true
     guard
@@ -159,7 +159,7 @@ extension MLXVLM.Qwen35 {
   ) -> (MLXArray, [Int: MLXArray]) {
     let capture = VisionLayerCapture(layers)
     var request = state
-    request[Self.layerCaptureKey] = capture
+    request[Self.layerCaptureKey] = capture.append
     var logits = [MLXArray]()
     for index in 0..<tokens.dim(1) {
       let row = tokens[0..., index..<(index + 1)]

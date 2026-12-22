@@ -99,7 +99,7 @@ public final class SpecPrefillCache: BaseKVCache, SparsePromptCache {
       if let target = fresh[index] as? MambaCache, let source = cache as? MambaCache,
         let qwen
       {
-        try qwen.restoreSparsePrefix(source, into: target, prefix: prefix, index: index)
+        try restoreSparsePrefix(source, into: target, prefix: prefix, config: qwen.configuration)
         return target
       }
       guard type(of: cache) == KVCacheSimple.self, cache.offset == prefix else {
@@ -115,6 +115,29 @@ public final class SpecPrefillCache: BaseKVCache, SparsePromptCache {
       }
       return SpecPrefillCache(request, layer: index, storage: resident)
     }
+  }
+
+  private static func restoreSparsePrefix(
+    _ source: MambaCache, into target: MambaCache, prefix: Int, config: Qwen35TextConfiguration
+  ) throws {
+    let state = source.state
+    let recurrentSlots = 2
+    guard source.offset == 0, source.innerState().count == state.count,
+      source.recurrentState == target.recurrentState,
+      state.count == (prefix > 0 ? recurrentSlots : 0)
+    else { throw Failure("Supply an unpadded Qwen3.5 recurrent prefix.") }
+    guard prefix > 0 else { return }
+    let keyWidth = config.linearNumKeyHeads * config.linearKeyHeadDim
+    let valueWidth = config.linearNumValueHeads * config.linearValueHeadDim
+    let convolutionWidth = keyWidth + keyWidth + valueWidth
+    let matrix = [
+      1, config.linearNumValueHeads, config.linearValueHeadDim, config.linearKeyHeadDim,
+    ]
+    guard state[0].shape == [1, config.linearConvKernelDim - 1, convolutionWidth],
+      state[0].dtype.isFloatingPoint, state[1].shape == matrix,
+      state[1].dtype == target.recurrentState.dtype
+    else { throw Failure("Check the convolution and recurrent tensors for the target layer.") }
+    target.state = state.map { $0[.ellipsis] }
   }
 
   override public var ropeOffset: RoPEOffset { .scalar(offset + skipped) }

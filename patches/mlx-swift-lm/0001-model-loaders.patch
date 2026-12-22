@@ -334,7 +334,7 @@ index 1d03b12bfb438d07d7c74e9c3e733129b127d9ad..b04d5ddaee6bd156e7ed606e4c4eebca
      }
 
 diff --git a/Libraries/MLXRerankers/RerankerModelFactory.swift b/Libraries/MLXRerankers/RerankerModelFactory.swift
-index 625ce1b79ef8860e6054ff99bcf882e1427ad253..db7c256b3e2898f25d514f0fc4de495ba9f186ae 100644
+index 625ce1b79ef8860e6054ff99bcf882e1427ad253..c914e8188fb331221f129a56d44067f0aa2acc33 100644
 --- a/Libraries/MLXRerankers/RerankerModelFactory.swift
 +++ b/Libraries/MLXRerankers/RerankerModelFactory.swift
 @@ -84,7 +84,7 @@ public final class RerankerModelFactory: Sendable {
@@ -346,24 +346,6 @@ index 625ce1b79ef8860e6054ff99bcf882e1427ad253..db7c256b3e2898f25d514f0fc4de495b
              family: family,
              allowUnverifiedModel: allowUnverifiedModel,
              using: tokenizerLoader)
-@@ -108,7 +108,7 @@ public final class RerankerModelFactory: Sendable {
-         let resolved = ResolvedModelConfiguration(directory: directory)
-         return try await loadContainer(
-             resolved: resolved,
--            modelID: resolved.name,
-+            modelID: checkpointName(.init(directory: directory)),
-             family: family,
-             allowUnverifiedModel: allowUnverifiedModel,
-             using: tokenizerLoader)
-@@ -135,7 +135,7 @@ public final class RerankerModelFactory: Sendable {
-         let descriptor = try loadDescriptor(from: directory)
-         do {
-             return try descriptor.architecture(
--                modelID: ResolvedModelConfiguration(directory: directory).name,
-+                modelID: checkpointName(.init(directory: directory)),
-                 family: family,
-                 allowUnverifiedModel: allowUnverifiedModel) != nil
-         } catch RerankerError.unsupportedModel {
 @@ -143,6 +143,19 @@ public final class RerankerModelFactory: Sendable {
          }
      }

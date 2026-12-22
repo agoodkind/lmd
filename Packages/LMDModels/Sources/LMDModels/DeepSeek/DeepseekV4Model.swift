@@ -321,13 +321,4 @@ public final class DeepseekV4Model: Module, LLMModel {
 
 // MARK: - DeepseekV4Model
 
-extension DeepseekV4Model: CheckedExpertModel {
-  public var streamsExperts: Bool { expertStreaming != nil }
-
-  public var expertReadFailed: Bool {
-    guard let expertStreaming else { return false }
-    return Task.isCancelled || expertStreaming.failed
-  }
-
-  public func checkExpertReads() throws { try expertStreaming?.throwIfFailed() }
-}
+extension DeepseekV4Model: CheckedExpertModel {}

@@ -3,7 +3,7 @@
 # against the same MLX build as the server.
 
 diff --git a/Package.swift b/Package.swift
-index 5c8612fd14b208093d6c9daa2b4710a870e5705f..ba6015ddb188a901b00604682419a5f2d7991f09 100644
+index 5c8612fd14b208093d6c9daa2b4710a870e5705f..db38a7d9de290f830a458962cf7866b68c6c2ed3 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -71,19 +71,37 @@ let package = Package(
@@ -49,7 +49,7 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..ba6015ddb188a901b00604682419a5f2
          .target(
              name: "MLXVLM",
              dependencies: [
-+                "MLXLLM",
++                .product(name: "LMDWeights", package: "LMDWeights"),
                  "MLXLMCommon",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),

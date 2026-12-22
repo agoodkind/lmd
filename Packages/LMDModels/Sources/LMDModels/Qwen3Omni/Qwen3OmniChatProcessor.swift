@@ -267,13 +267,24 @@ struct Qwen3OmniChatProcessor: UserInputProcessor {
       else { throw VLMError.processing("Check the Qwen3 Omni video frame dimensions.") }
       return image
     }
-    let (pixels, grid) = try imageProcessor.preprocess(
-      images: images,
-      processing: processing,
-      maximumSpatialTokens: remaining / temporal
-    )
+    let (pixels, grid) = try videoPatches(
+      images, processing: processing, limit: remaining / temporal)
     let count = grid.t * (grid.h / imageMerge) * (grid.w / imageMerge)
     return Video(pixels: pixels, grid: grid, span: startIndex..<(startIndex + count), step: step)
+  }
+
+  private func videoPatches(_ images: [CIImage], processing: UserInput.Processing, limit: Int)
+    throws -> (MLXArray, THW)
+  {
+    let processed = images.map { MediaProcessing.apply($0, processing: processing) }
+    let size = try imageProcessor.imageTargetSize(processed, processing: processing)
+    let factor = imageProcessor.config.patchSize * imageProcessor.config.mergeSize
+    let rows = Int(size.height) / factor
+    let columns = Int(size.width) / factor
+    guard rows > 0, columns > 0, rows <= limit / columns else {
+      throw VLMError.processing("Reduce the video duration or frame dimensions.")
+    }
+    return try imageProcessor.imagePatches(processed, targetSize: size)
   }
 
   private static func paddedAudio(_ features: [MLXArray], lengths: [Int]) -> LMInput.ProcessedAudio?
