@@ -7,9 +7,11 @@
 //
 
 import AppLogger
+import Foundation
 import HTTPTypes
 import Hummingbird
 import LMDServing
+import NIOCore
 
 private let log = AppLogger.logger(category: "ClientMonitor")
 
@@ -23,6 +25,29 @@ func monitorClient(
       var response = try await operation(input)
       response.headers[.connection] = "close"
       await deliver(response)
+    }
+  }
+}
+
+func registerCompletionRoutes(
+  _ router: Router<ConnectionRequestContext>,
+  paths: [String],
+  bodyLimit: Int? = nil,
+  handle: @escaping @Sendable (Request, Data, any Channel) async throws -> Response
+) {
+  for path in paths {
+    router.post(RouterPath(path)) { request, context -> Response in
+      do {
+        return try await monitorClient(request) { input in
+          let body = try await collectBody(input, limit: bodyLimit)
+          return try await handle(input, body, context.channel)
+        }
+      } catch {
+        return Response(
+          status: .internalServerError,
+          headers: jsonHeaders(),
+          body: .init(byteBuffer: ByteBuffer(string: errorJSON(error))))
+      }
     }
   }
 }

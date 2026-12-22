@@ -49,12 +49,12 @@
       "archive_sha256": "4e2e047ad1966634514961febaa7c1b6ef154e4cbfa484a8bf60b0721f486126",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "d85d12c7afce9280908ffd831bac2fa2d739365e",
+        "expected_tree": "8e0322e335d2a73b4993993eff65fac7501b5e14",
         "path": "mlx-swift-lm/local-core.patch",
-        "sha256": "3e63a7c126d55906d9c1cc336ce7a928f0a84bbabb443b56d52ed847af5725e6"
+        "sha256": "806e731c42ab29ad8b3b266f9ccad4ac0743839eadb63e9667b34d91c1719f14"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "a4d6ddbca577dae1894adbafb9fe3fd5dedf0c26",
+      "expected_tree": "5e5d8d064fff010bdf380a4c2af5ae59fc6db678",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-model-loaders.patch",
@@ -67,89 +67,84 @@
           "expected_tree": "92c763a5dd0ea639fdd46a6f023b62a2c4867004"
         },
         {
-          "path": "mlx-swift-lm/0003-gguf-checkpoints.patch",
-          "sha256": "6e10a75d491bc1f219af690fe4955a67bd39943b05a585e1e21ef0f63ed66376",
-          "expected_tree": "85aad6bdbd5dc953eaf33b27ccd270c260efd530"
-        },
-        {
-          "path": "mlx-swift-lm/0004-model-adapters.patch",
+          "path": "mlx-swift-lm/0003-model-adapters.patch",
           "sha256": "9424b7026323af5c1e66f1147c2f58b59ca485a70df87da30e548a2eaaea97e3",
-          "expected_tree": "fc9ea545355afb1cefbd20473dcf5e18a043c588"
+          "expected_tree": "391b8122b845cab728203f01999189b20cf7b0ed"
         },
         {
-          "path": "mlx-swift-lm/0005-speculative-prefill.patch",
-          "sha256": "2816414b5292c58342405501ff4155c2b8df0f252b4b518078bb34a92503ba81",
-          "expected_tree": "44ab7bd68b0287154b52bbd584e0545c587e476c"
+          "path": "mlx-swift-lm/0004-speculative-prefill.patch",
+          "sha256": "2cce0e7f964b9a2f5ae7d10df1dbb66a9a01cdcfb42b0d1d34eb042dafdf0420",
+          "expected_tree": "1a1aeb4ad7ab7c23bf14d16deb1e33372ac4746e"
         },
         {
-          "path": "mlx-swift-lm/0006-draft-verification.patch",
+          "path": "mlx-swift-lm/0005-draft-verification.patch",
           "sha256": "5f711066fa1456c66309000abe874bc67e218aaa187243a37b5f6db69bb8ffd3",
-          "expected_tree": "8d67cec916a3860c989dbbd54640df6f1c66a24d"
+          "expected_tree": "366fb0bd7451930a5a68051b34f844f01dd0ce33"
         },
         {
-          "path": "mlx-swift-lm/0007-attention-cache.patch",
-          "sha256": "2b091d546aa6633b7968ceb6f98078e00c25c3f7613605642a5cd4bf2a938941",
-          "expected_tree": "0776a229a3edf5867686d40c7d31f39f275cba51"
+          "path": "mlx-swift-lm/0006-attention-cache.patch",
+          "sha256": "f09f8ea519afd0d5b48fce917e7a0399e47d8ffc055aa9515edf916199301cbb",
+          "expected_tree": "ee3435a5da32e8675b2704cb72e15e95f381942c"
         },
         {
-          "path": "mlx-swift-lm/0008-expert-streaming.patch",
-          "sha256": "0e5e21fea462a9a7863acbbf3faba40d1675a902ab8aab4cc52b34bd012d726b",
-          "expected_tree": "832ec6b30bbd46429ddda9715c49b04975bf9c81"
+          "path": "mlx-swift-lm/0007-expert-streaming.patch",
+          "sha256": "6f9ec128ee5b4c8f4db7ca5dfee11fea7832b81a7de27523818e1407cef151de",
+          "expected_tree": "04a7201efaf77954a60d2d4a13f804de609634ae"
         },
         {
-          "path": "mlx-swift-lm/0009-embedding-and-ranking.patch",
+          "path": "mlx-swift-lm/0008-embedding-and-ranking.patch",
           "sha256": "509a13d18fa65ee47f4e0bfaff2181df36267c574f1db8fa3b9ba2c0b007a9ae",
-          "expected_tree": "94ead3cb5483acf4ab38304b11cdb7f50bcadf64"
+          "expected_tree": "98c5942193a45da0c644bc980747807e05a759b5"
         },
         {
-          "path": "mlx-swift-lm/0010-decisions.patch",
-          "sha256": "a4e4069421f89431eca0fd7f1a7708a97915d077cca01ad96b7370de41533fce",
-          "expected_tree": "b543a34316be9ea75271e6ded7acb4fc13bdab51"
+          "path": "mlx-swift-lm/0009-decisions.patch",
+          "sha256": "765806c4ad0f6dbeead89507507e929c131b493833f5ecdbd208a130f804bbc5",
+          "expected_tree": "54fbf5ee245614ef9e87ebf8baf9339d3adc237c"
         },
         {
-          "path": "mlx-swift-lm/0011-document-recognition.patch",
-          "sha256": "dae6808e0b5af9121d5c141726eacfafdbf5fd2813b7930041396f2f2eba860c",
-          "expected_tree": "3a93fa23b8d8fe706c862929a88e18fa61e39c04"
+          "path": "mlx-swift-lm/0010-document-recognition.patch",
+          "sha256": "b37a577ebd200bb3d78723184d34fa4b085d6f6825be9b5c4583ee3236da9e19",
+          "expected_tree": "80f3bb06723eb12d551df216d7fb4f9629b04bd1"
         },
         {
-          "path": "mlx-swift-lm/0012-gemma-video.patch",
-          "sha256": "a7bb26c2c3e6ac3973a11e3e011b61d6d808c885b10a212bae43317129072b8c",
-          "expected_tree": "df96142225b2123861d58b80997c9410a0eb93f2"
+          "path": "mlx-swift-lm/0011-gemma-video.patch",
+          "sha256": "ffbf914c94ab334c06a97717a4e66724eda22e920845402ef9818fb882642587",
+          "expected_tree": "b33357bd8d84b515074647aaf4ed7e45915cc836"
         },
         {
-          "path": "mlx-swift-lm/0013-deepseek.patch",
-          "sha256": "9e963c801af2cfc61817f809ac60b9cbe3e48dfdea3c81a69cb3b69adf387bbc",
-          "expected_tree": "ad1d6b7a7854f3f390bab44d33dd4887f38b95e1"
+          "path": "mlx-swift-lm/0012-deepseek.patch",
+          "sha256": "58d031d52daf15f436747d2403c1e75d43ea6687eac2bbe1fb6ba6184e560460",
+          "expected_tree": "cc10e6d701c978ce38d15a814d5409bea87105be"
         },
         {
-          "path": "mlx-swift-lm/0014-glm.patch",
+          "path": "mlx-swift-lm/0013-glm.patch",
           "sha256": "3d0de500712b6bf4c2c354577422932c2eede576334e9d1ad1fa75da137d2261",
-          "expected_tree": "30a2f18fac33288baf78458ece9c9a98704546b0"
+          "expected_tree": "34aa92d1cf326ba595b0d0804d856daa9710a66d"
         },
         {
-          "path": "mlx-swift-lm/0015-inkling.patch",
+          "path": "mlx-swift-lm/0014-inkling.patch",
           "sha256": "cc80c52d72fa77f5b885d2fa223e470f9d4f21d6ee71f33b27f24064ca0e6551",
-          "expected_tree": "1377ab1b1ff30d9c8f74d067f76013d058f63bb6"
+          "expected_tree": "f8b8bc9dab3500349b4d6dff217574d325ddf414"
         },
         {
-          "path": "mlx-swift-lm/0016-qwen-omni.patch",
+          "path": "mlx-swift-lm/0015-qwen-omni.patch",
           "sha256": "4ed33290d87ff76ed3d7f8b499dac68214efd8f3d78e26ed81f322844074ac03",
-          "expected_tree": "893eab59572247083cbfc9a32ac222c09152feee"
+          "expected_tree": "600db0e35cb7610430d9388ea39b15aa710d241a"
         },
         {
-          "path": "mlx-swift-lm/0017-qwen4.patch",
-          "sha256": "d5ddfd72663cf7cb5e99d73eb7c749ed57e4742daeaea221c6fa67ebd1dd2c97",
-          "expected_tree": "825f7ac20ad8d634571b80e89e43fcee166bd8a8"
+          "path": "mlx-swift-lm/0016-qwen4.patch",
+          "sha256": "5b6eef9b7741d9e37671a1ff5c1848f9fcda8eb681c70d13bb6fbadd47f9ec3f",
+          "expected_tree": "1afae2644fc92a9195ac60a75dbd9395170604f7"
         },
         {
-          "path": "mlx-swift-lm/0018-qwen-vision-and-recurrence.patch",
-          "sha256": "c9f66bf4423ca3b44c88f305d3ee98c53347cb3fef8887a0489be639f9135cc6",
-          "expected_tree": "92c0df99d1822712361835f030e6064cbd0f44e0"
+          "path": "mlx-swift-lm/0017-qwen-vision-and-recurrence.patch",
+          "sha256": "cf7208a2e50dc9c075eaad2428b9ed6dd40a41d1f66b54550016c877cc5ab920",
+          "expected_tree": "67976a47be3a05b3b7ba5e5afe23c217a7db0103"
         },
         {
-          "path": "mlx-swift-lm/0019-generation.patch",
-          "sha256": "f9f4c6745fb74516ceab4d4a88bfdb226cec80067e19ed4ac853e22478d9609b",
-          "expected_tree": "a4d6ddbca577dae1894adbafb9fe3fd5dedf0c26"
+          "path": "mlx-swift-lm/0018-generation.patch",
+          "sha256": "021462bb7684e636f0a45a5081075dac1ad85a63c6163151790002c2f5b1705d",
+          "expected_tree": "5e5d8d064fff010bdf380a4c2af5ae59fc6db678"
         }
       ],
       "profiles": []
@@ -165,11 +160,11 @@
       },
       "build_patch": {
         "path": "SwiftLM/local-dependencies.patch",
-        "sha256": "ad80238b2d3538fabab66c5e801001989331c0796417a42d9db2ccf2d8ca0bd5",
-        "expected_tree": "d140f61302361cfd2561b0845bc791583a732e58"
+        "sha256": "ae3f76d75bbc244f4368b0c34b897a44a7a0e954b23e26b86ec1f7e35dad9455",
+        "expected_tree": "fe6f6484e96015b9e2f5cef9801fd5b6e44b9b11"
       },
       "fork_commit": "a9c9902c71eb970b54a3e78df430a8a05931de78",
-      "expected_tree": "2ed298cc48615836e8e2761eb6928feda86dcc41",
+      "expected_tree": "fb0a07e1bd34e175b8b9640e1f0f5fadde7fcb16",
       "patches": [
         {
           "path": "SwiftLM/0001-mlx-api-compatibility.patch",
@@ -178,38 +173,38 @@
         },
         {
           "path": "SwiftLM/0002-model-detection.patch",
-          "sha256": "05b264681b10ee829288d35e4d7b894bffdeab0c05bbacbf26d0e9d2d237f707",
-          "expected_tree": "d73eb7938ba3b49b383561d046d87358fd6d26cf"
+          "sha256": "bef8eb14afddfd5e7d9c2debbca5e7aa6f2a67cc60ac3272eae1dc942523b6f7",
+          "expected_tree": "730544c57fb18c0294df56859f427e659523fc36"
         },
         {
           "path": "SwiftLM/0003-dflash.patch",
-          "sha256": "8f7c8a40111d542f1a22bcee347d95ca36c9c6671913cb91d971c12c80813c5e",
-          "expected_tree": "f23b085eda42bd6dde3e30a9d717c98d02779e51"
+          "sha256": "f59ba4be34507813f6cef33446840451a342c99290781df84200191fa8573a08",
+          "expected_tree": "86e4fbb8a7c6d2ffcc23188b9bcdddd36806f618"
         },
         {
           "path": "SwiftLM/0004-server.patch",
-          "sha256": "44c03d24bb50ba549431184022ff5c945f3a5603b84a22f0436339cb01b5581b",
-          "expected_tree": "6553879bfeeadc28a51f8c2b4dd593dc2928c51d"
+          "sha256": "7a9ed645ca3fd532b2daa3949b36d9760277352954610517018ca743b653423a",
+          "expected_tree": "89c31de1b632f6c26f4711b68ac64cf4e4fd881f"
         },
         {
           "path": "SwiftLM/0005-prefill.patch",
           "sha256": "7dbeb972fbf94496ddcb84af2b3471ec94238e208c5a91d1d343f8db39065ec8",
-          "expected_tree": "c44dbafcf7d1382b9fdb56439d8fce4218c29c55"
+          "expected_tree": "4341d62d4c651210db90a07f3f2452e1b4474dc9"
         },
         {
           "path": "SwiftLM/0006-prompt-cache.patch",
           "sha256": "026c642fd019b0fbacb79558d647e8d92ec6d6bd36adff396e56923faf5f9bf8",
-          "expected_tree": "f4cc58592b9298febd0f5f27cbb7d7d49e826d64"
+          "expected_tree": "210c381c6c703ce54f7ddf592a56eeadcea180a9"
         },
         {
           "path": "SwiftLM/0007-batching.patch",
           "sha256": "2ede58f3a839cd9365d6739314f6941040847e54fecb4dc5f2a90830e3388788",
-          "expected_tree": "47e81626763cb607455db21f902ca7e969370a27"
+          "expected_tree": "dcc320fc38ad62a7b992eb08ae0109a58de64b33"
         },
         {
           "path": "SwiftLM/0008-native-drafting.patch",
           "sha256": "bedc072f00674ebf3e1a9dae1b2e63fc7280341013aefa1f72dd4abaf83f886b",
-          "expected_tree": "2ed298cc48615836e8e2761eb6928feda86dcc41"
+          "expected_tree": "fb0a07e1bd34e175b8b9640e1f0f5fadde7fcb16"
         }
       ],
       "profiles": []
@@ -260,10 +255,11 @@
       ]
     },
     {
-      "feature": "Gemma video geometry",
-      "repository": "agoodkind/mlx-swift-lm",
+      "feature": "DFlash stop tokens",
+      "repository": "agoodkind/SwiftLM",
       "selectors": [
-        "MLXLMTests/MLXTestingSuite/Gemma4VideoGeometryTests"
+        "SwiftLMTests.DFlashRuntimeTests",
+        "SwiftLMTests.DFlashStreamBridgeTests"
       ]
     },
     {

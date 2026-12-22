@@ -7,7 +7,6 @@
 //
 
 import CoreImage
-import CoreMedia
 import Foundation
 import MLX
 import MLXLMCommon
@@ -212,14 +211,11 @@ public struct MiniMaxM3VLProcessor: UserInputProcessor {
     guard targetHeight > 0, targetWidth > 0, targetHeight <= budget / targetWidth / frames else {
       throw VLMError.processing("MiniMax M3 media exceeds the configured pixel budget.")
     }
-    let resized = MediaProcessing.resampleBicubic(
-      MediaProcessing.inSRGBToneCurveSpace(input),
-      to: CGSize(width: targetWidth, height: targetHeight))
-    let blue = 2
-    return MediaProcessing.normalize(
-      resized,
-      mean: (media.mean[0], media.mean[1], media.mean[blue]),
-      std: (media.std[0], media.std[1], media.std[blue]))
+    return VisionFrames.normalized(
+      input,
+      size: CGSize(width: targetWidth, height: targetHeight),
+      mean: media.mean,
+      std: media.std)
   }
 
   func patches(_ frames: [MLXArray]) throws -> (MLXArray, THW) {
@@ -238,29 +234,14 @@ public struct MiniMaxM3VLProcessor: UserInputProcessor {
   ) async throws -> ([MLXArray], [Double]) {
     let media = config.video
     let defaultLimit = 768
-    let maximum = media.maxFrames ?? defaultLimit
-    func frame(_ source: VideoFrame, _ count: Int) throws -> VideoFrame {
-      let image = try normalized(
-        source.image.asCIImage(), media: media, processing: processing, frames: count)
-      return VideoFrame(image: .ciImage(image), timeStamp: source.timeStamp)
-    }
-    if case .frames(let frames) = video.source {
-      guard !frames.isEmpty, frames.count <= maximum else {
-        throw VLMError.processing("Check the MiniMax M3 video frame count.")
-      }
-      let pixels = try frames.map { source in
-        MediaProcessing.asMLXArray(try frame(source, frames.count).image.asCIImage())
-      }
-      return (pixels, frames.map(\.timeStamp.seconds))
-    }
-    let targetFPS: (CMTime) -> Double = { _ in media.fps ?? 1 }
-    let sequence = try await MediaProcessing.asProcessedSequence(
+    return try await VisionFrames.sample(
       video,
       processing: processing.video,
-      targetFPS: targetFPS,
-      maxFrames: maximum
-    ) { try frame($0, $1) }
-    return (sequence.frames, sequence.timestamps.map(\.seconds))
+      defaultFPS: media.fps ?? 1,
+      count: (media.maxFrames ?? defaultLimit, "Check the MiniMax M3 video frame count.")
+    ) { image, count in
+      try normalized(image, media: media, processing: processing, frames: count)
+    }
   }
 
   public func prepare(input: UserInput) async throws -> LMInput {

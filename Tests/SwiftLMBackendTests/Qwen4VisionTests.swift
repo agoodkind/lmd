@@ -6,6 +6,8 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import CoreImage
+import CoreMedia
 import Foundation
 import LMDModels
 import MLX
@@ -35,6 +37,65 @@ final class Qwen4VisionTests: XCTestCase {
        "ple_embed_dim":8,"ple_conv_kernel_size":2,"ngram_size":3,
        "ngram_vocab_size_base":11,"heads_per_ngram":1}}
     """
+
+  func testVideoKeepsSampleTimesAndUsesQwenImagePixels() async throws {
+    try await Device.withDefaultDevice(.cpu) {
+      await LMDModelTypes.register()
+      let settings = """
+        {"image_processor_type":"Qwen2VLImageProcessorFast",
+         "image_mean":[0.5,0.4,0.3],"image_std":[0.1,0.2,0.3],
+         "patch_size":2,"merge_size":2,"temporal_patch_size":2,"min_pixels":16,"max_pixels":16}
+        """
+      let data = Data(settings.utf8)
+      let tokenizer = VideoTokens()
+      let processor = try await VLMProcessorTypeRegistry.shared.createModel(
+        configuration: data, processorType: "Qwen4VLProcessor", tokenizer: tokenizer)
+      let frames = [1, 2, 7].map { second in
+        let color = CIColor(red: CGFloat(second) / 8, green: 0.4, blue: 0.7)
+        let image = CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 8, height: 8))
+        return UserInput.VideoFrame(
+          image: .ciImage(image), timeStamp: CMTime(value: Int64(second), timescale: 1))
+      }
+      let input = UserInput(chat: [.user("watch", videos: [.frames(frames)])])
+      let result = try await processor.prepare(input: input)
+      let video = try XCTUnwrap(result.video)
+      let config = try JSONDecoder().decode(Qwen3VLProcessorConfiguration.self, from: data)
+      let reference = Qwen3VLProcessor(config, tokenizer: tokenizer)
+      let (pixels, _) = try reference.preprocess(
+        images: frames.map { try $0.image.asCIImage() }, processing: input.processing)
+      expect(video.pixels.shape) == pixels.shape
+      expect(arrayEqual(video.pixels, pixels).item(Bool.self)) == true
+      expect(result.text.tokens.asArray(Int.self)) == [3, 0, 1, 2, 4, 0, 1, 2]
+    }
+  }
+
+  private struct VideoTokens: MLXLMCommon.Tokenizer {
+    let bosToken: String? = nil
+    let eosToken: String? = nil
+    let unknownToken: String? = nil
+    let vocabulary = [
+      "<|vision_start|>", "<|video_pad|>", "<|vision_end|>", "<1.5 seconds>", "<7.0 seconds>",
+    ]
+
+    func convertTokenToId(_ token: String) -> Int? { vocabulary.firstIndex(of: token) }
+    func convertIdToToken(_ id: Int) -> String? { vocabulary[id] }
+    func encode(text: String, addSpecialTokens _: Bool) -> [Int] {
+      [text].compactMap(convertTokenToId)
+    }
+    func decode(tokenIds: [Int], skipSpecialTokens _: Bool) -> String {
+      tokenIds.compactMap(convertIdToToken).joined()
+    }
+    func applyChatTemplate(
+      messages: [MLXLMCommon.Message],
+      tools _: [MLXLMCommon.ToolSpec]?,
+      additionalContext _: MLXLMCommon.Message?
+    ) throws -> [Int] {
+      guard let parts = messages.first?["content"] as? [[String: String]],
+        parts.first?["type"] == "video"
+      else { throw MLXLMCommon.TokenizerError.missingChatTemplate }
+      return [0, 1, 2]
+    }
+  }
 
   func testRegisteredModelUsesImageFeaturesAndRejectsMissingPatches() async throws {
     try await Device.withDefaultDevice(.cpu) {

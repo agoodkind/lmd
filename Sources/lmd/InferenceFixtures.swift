@@ -99,6 +99,10 @@ enum InferenceFixtures {
           "LFM2BrokerFixtureTests", "testCancelledPackedForwardThrowsBeforeEvaluatingSubBatches",
         ]
       }
+      if suites.contains("mtp") {
+        exports["LMD_GGUF_MTP_FIXTURE_DIR"] = path("gguf-mtp")
+        tests.append("GGUFQwen35MTPTests")
+      }
       if suites.contains("speech") {
         exports["LMD_WHISPER_FIXTURE_DIR"] = path("whisper")
         tests.append("WhisperFixtureTests")
@@ -124,6 +128,9 @@ enum InferenceFixtures {
         try check("ocr2", requiredRequests: ["global-request.json", "local-request.json"])
         try check(
           "unlimited-crops", requiredRequests: ["base-chat-request.json", "crop-chat-request.json"])
+      }
+      if suites.contains("mtp") {
+        try check("gguf-mtp", requiredRequests: ["reference.json"])
       }
       if suites.contains("embeddings") {
         try check("colqwen25", requiresRequest: true)

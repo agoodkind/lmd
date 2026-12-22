@@ -70,7 +70,6 @@ public final class SpecPrefillCache: BaseKVCache, SparsePromptCache {
     try Task.checkCancellation()
     let qwen = (model as? Qwen35Model)?.languageModel ?? (model as? Qwen35TextModel)
     guard model is Qwen2Model || model is Qwen3Model || model is LlamaModel || qwen != nil,
-      qwen?.streamsExperts != true,
       let dimensions = model as? any KVCacheDimensionProvider,
       case .compressed(let width) = dimensions.kvCacheStart
     else {
@@ -79,7 +78,7 @@ public final class SpecPrefillCache: BaseKVCache, SparsePromptCache {
     guard tokenCount > 0, tokenCount <= Int32.max, (parameters.maxTokens ?? 0) >= 0,
       (parameters.maxTokens ?? 0) <= Int(Int32.max) - tokenCount
     else { throw Failure("Check the SpecPrefill prompt and generation lengths.") }
-    try parameters.validateSparsePromptCache()
+    try validateSparsePromptCache(parameters, qwen: qwen)
     let fresh = try model.newCache(parameters: parameters)
     let existing = cachedPrefix ?? fresh
     guard fresh.count == existing.count, dimensions.kvHeads.count == fresh.count,

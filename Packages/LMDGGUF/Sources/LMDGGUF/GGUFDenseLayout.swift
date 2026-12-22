@@ -29,8 +29,7 @@ public struct GGUFDenseLayout: Sendable {
     else {
       throw GGUFError("Unsupported GGUF text architecture or attention layout.")
     }
-    _ = try GGUFVocabulary(
-      metadata: file.metadata, embeddingCount: file.tensors["token_embd.weight"]?.shape.first)
+    _ = try GGUFVocabulary(archive: file)
     let matrixRank = 2
     let minimumTensors = 9
     let rotaryPair = 2

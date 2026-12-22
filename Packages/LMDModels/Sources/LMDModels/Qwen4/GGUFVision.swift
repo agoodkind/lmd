@@ -22,7 +22,6 @@ public enum GGUFVision {
       MLXVLM.Qwen35Configuration.self, from: checkpoint.configuration)
     let drafter = Qwen35VLMNextNDraftModel(config, preconvertedNorms: true)
     try checkpoint.loadPredictionHead(into: drafter)
-    materializeModelForInference(drafter)
     return MTPDrafterContainer(
       context: .init(configuration: .init(directory: url), model: drafter))
   }
@@ -50,7 +49,7 @@ public enum GGUFVision {
       tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
     }
     let (model, processor) = try GGUFVision.load(checkpoint, tokenizer: tokenizer)
-    materializeModelForInference(model)
+    checkpoint.materialize(model)
     try model.validate(tokenizer: tokenizer)
     return VLMModelFactory.shared.makeContext(
       configuration: configuration,

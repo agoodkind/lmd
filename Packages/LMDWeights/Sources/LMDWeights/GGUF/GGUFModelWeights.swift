@@ -13,6 +13,8 @@ import MLXNN
 public struct GGUFModelWeights {
   public typealias EmbeddingFactory = (GGUFArchive.Tensor, MLXArray?) -> Embedding
 
+  public static let groupSize = GGUFBlocks.groupSize
+
   public private(set) var weights: [String: MLXArray] = [:]
   public private(set) var bits: [String: Int] = [:]
   public private(set) var replacements: [(String, Module)] = []
@@ -34,7 +36,6 @@ public struct GGUFModelWeights {
 
   public init(
     layout: GGUFHybridLayout,
-    valueHeads: Int,
     removingPrefix prefix: String,
     prediction: Bool,
     embedding: EmbeddingFactory
@@ -48,7 +49,7 @@ public struct GGUFModelWeights {
       if let tensor = binding.sources.first, tensor.rowCapacity > 0 {
         add(tensor, path: path, embedding: embedding)
       } else {
-        try load(binding, path: path, layout: layout, valueHeads: valueHeads)
+        try load(binding, path: path, layout: layout)
       }
     }
   }
@@ -68,8 +69,7 @@ public struct GGUFModelWeights {
   private mutating func load(
     _ binding: GGUFHybridLayout.Binding,
     path: String,
-    layout: GGUFHybridLayout,
-    valueHeads: Int
+    layout: GGUFHybridLayout
   ) throws {
     let partPrefix = "part."
     var parts: [String: [MLXArray]] = [:]
@@ -106,7 +106,7 @@ public struct GGUFModelWeights {
           layout: layout,
           axis: 1,
           prefix: 0,
-          dim: array.dim(1) / valueHeads)
+          dim: array.dim(1) / layout.valueHeads)
         // Metal uses different FP32 precision for column-major projection weights.
         array = MLX.contiguous(array)
       case .deltaTime, .decay:

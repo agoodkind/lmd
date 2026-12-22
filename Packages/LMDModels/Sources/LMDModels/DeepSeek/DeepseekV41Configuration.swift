@@ -191,7 +191,7 @@ public struct DeepseekV41Configuration: Decodable, Sendable, ModelConfigurationV
 
   public func validateModelConfiguration() throws {
     let settings = text
-    try settings.validateDimensions()
+    try settings.validateDimensions(invalid: ModelFactoryError.invalidConfiguration)
     let layerLimit = 40
     let hiddenLimit = 5_120
     let expertLimit = 384

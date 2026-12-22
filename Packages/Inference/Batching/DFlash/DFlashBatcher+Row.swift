@@ -51,6 +51,7 @@ extension DFlashBatcher {
     var draftNs: UInt64 = 0
     private(set) var position = 0
     private var summary: DFlashSummary?
+    private var terminalToken: Int?
     private var targetReadFailed = false
     var finished: Bool { summary != nil || targetReadFailed }
     private(set) var anchor = MLXArray.zeros([0], dtype: .uint32)
@@ -187,9 +188,7 @@ extension DFlashBatcher {
         .prefill(
           promptTokenCount: position, prefillUs: Double(prefillNs) / Self.nanosPerMicrosecond))
       publishUsage()
-      let first = anchor.item(Int.self)
-      if !stops.contains(first) { emit(first) }
-      if stops.contains(first) || remaining == 0 { finish(width) }
+      emitAnchor(anchor.item(Int.self), width: width)
     }
 
     func treeWidth(maximum: Int) -> Int {
@@ -235,13 +234,7 @@ extension DFlashBatcher {
       accepted += path.tokens.count
       publishUsage()
       for token in path.tokens { emit(token) }
-      if remaining == 0 || stops.contains(next) {
-        finish(width)
-      } else {
-        anchor = MLXArray([UInt32(next)])
-        emit(next)
-        if remaining == 0 { finish(width) }
-      }
+      emitAnchor(next, width: width)
       return false
     }
 
@@ -282,13 +275,7 @@ extension DFlashBatcher {
       publishUsage()
       for id in visible { emit(id) }
       guard !cancelled else { return }
-      guard remaining > 0, visible.count == proposals.count, let next, !stops.contains(next) else {
-        finish(width)
-        return
-      }
-      anchor = MLXArray([UInt32(next)])
-      emit(next)
-      if remaining == 0 { finish(width) }
+      emitAnchor(proposals.dropFirst(visible.count).first ?? next, width: width)
     }
 
   }
@@ -297,8 +284,27 @@ extension DFlashBatcher {
 // MARK: - DFlashBatcher.Row
 
 extension DFlashBatcher.Row {
+  private func emitAnchor(_ token: Int?, width: Int) {
+    guard remaining > 0, let token else {
+      finish(width)
+      return
+    }
+    guard !stops.contains(token) else {
+      terminalToken = token
+      finish(width)
+      return
+    }
+    if !generated.isEmpty { anchor = MLXArray([UInt32(token)]) }
+    emit(token)
+    if remaining == 0 { finish(width) }
+  }
+
   private func emit(_ token: Int) {
     generated.append(token)
+    publish(token)
+  }
+
+  private func publish(_ token: Int) {
     output.yield(
       .token(
         tokenID: token,
@@ -362,7 +368,11 @@ extension DFlashBatcher.Row {
       return
     }
     await reply?.recorder.finish(cache: targetCache, generated: generated)
-    if !cancelled, let summary { output.yield(.summary(summary)) }
+    if !cancelled, let summary {
+      // The handler can close the stream on a stop token. Finish the cache first.
+      if let terminalToken { publish(terminalToken) }
+      output.yield(.summary(summary))
+    }
     output.finish()
   }
 }

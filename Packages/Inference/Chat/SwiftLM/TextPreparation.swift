@@ -67,7 +67,7 @@ extension TokenIterator {
 // MARK: - TextPreparation
 
 private enum TextPreparation {
-  case processing(LMInput, TokenIterator, PrefillParameters.Chunks, LMOutput.State?)
+  case processing(LMInput, TokenIterator, PrefillChunks, LMOutput.State?)
   case ready(TokenIterator)
   case start(LMInput, [KVCache]?, LMOutput.State?)
 
@@ -76,7 +76,7 @@ private enum TextPreparation {
   ) throws -> Self {
     let input: LMInput
     var iterator: TokenIterator
-    var chunks: PrefillParameters.Chunks
+    var chunks: PrefillChunks
     var state: LMOutput.State?
     switch self {
     case let .start(original, cache, initial):

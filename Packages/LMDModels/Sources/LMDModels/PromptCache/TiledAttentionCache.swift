@@ -88,7 +88,7 @@ public final class TiledAttentionCache: BaseKVCache, ActiveAttentionLayer {
       position == nil || offset == position,
       cache.enumerated().allSatisfy({ index, entry in
         guard let live = entry as? TiledAttentionCache else { return false }
-        return live.binding === binding && live.storage === storage
+        return live.binding === binding && live.storage.id == storage.id
           && live.layer == index && live.offset == offset
           && live.offset == live.spilled * Self.tileSize + live.residentTokens
       })

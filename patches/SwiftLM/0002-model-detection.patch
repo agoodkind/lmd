@@ -91,10 +91,10 @@ index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629d
  }
 diff --git a/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..dc8c04fc6ad0020180fc4777b29b3abd4cbf573d
+index 0000000000000000000000000000000000000000..cb6bf77b6f6f2a270b0e35612cc8097541419781
 --- /dev/null
 +++ b/tests/SwiftLMTests/D1OmniLFM3RouteTests.swift
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,284 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
 +
 +import Foundation
@@ -312,7 +312,8 @@ index 0000000000000000000000000000000000000000..dc8c04fc6ad0020180fc4777b29b3abd
 +            try writeTokenizer(to: model)
 +            let loader = TransformersTokenizerLoader(modelId: modelID)
 +            let tokenizer = try await loader.load(from: model)
-+            let container = try await D1ModelLoader.loadContainer(from: model, using: loader)
++            let container = try await D1ModelLoader.loadContainer(
++                resolved: .init(directory: model), using: loader)
 +            let scorer = ScoringBackend.d1(container, context: 256)
 +            var options = ScoringOptions(modelID: modelID, limit: 256, prefillSize: 32)
 +            options.imagesAllowed = true

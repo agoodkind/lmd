@@ -668,7 +668,9 @@ extension VideoChatRoutingTests {
       fail("Preparing sampling options must not emit progress.")
     }
     let parameters = settings.parameters
-    expect(parameters.useServerSampling) == true
+    let penalties = try XCTUnwrap(parameters.serverPenalties)
+    let processor = try XCTUnwrap(parameters.processor())
+    expect(ObjectIdentifier(type(of: processor))) == ObjectIdentifier(penalties)
     expect(parameters.seed) == UInt64.max - 1
     expect(parameters.temperature) == 0.01
     expect(parameters.topP) == 0.875

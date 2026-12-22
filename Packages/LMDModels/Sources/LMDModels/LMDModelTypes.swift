@@ -31,13 +31,16 @@ public enum LMDModelTypes {
       return GLM5NextVision(config)
     }
     let processors = VLMProcessorTypeRegistry.shared
+    await processors.registerProcessorType("Gemma4Processor", creator: Gemma4VideoProcessor.init)
     await VLMTypeRegistry.shared.registerModelType("minimax_m3_vl") { data in
       let config = try JSONDecoder.json5().decode(MiniMaxM3VLConfiguration.self, from: data)
       return MiniMaxM3VL(config)
     }
     await processors.registerProcessorType("MiniMaxM3VLProcessor") { data, tokenizer in
       let config = try JSONDecoder.json5().decode(
-        MiniMaxM3VLProcessorConfiguration.self, from: data)
+        MiniMaxM3VLProcessorConfiguration.self,
+        from: data
+      )
       return MiniMaxM3VLProcessor(config, tokenizer: tokenizer)
     }
     await processors.registerProcessorType("Glm5NextProcessor") { data, tokenizer in

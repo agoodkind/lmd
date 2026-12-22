@@ -10,6 +10,20 @@ import Darwin
 import LMDGGUF
 import MLX
 
+protocol ExpertTensorMetadata {
+  var shape: [Int] { get }
+  var dtype: DType { get }
+  var isFloating: Bool { get }
+}
+
+// MARK: - ExpertTensor
+
+extension ExpertTensor: ExpertTensorMetadata {
+  var isFloating: Bool { dtype.isFloatingPoint }
+}
+
+// MARK: - ExpertQuantization
+
 public struct ExpertQuantization {
   let groupSize: Int
   let bits: Int
@@ -19,6 +33,32 @@ public struct ExpertQuantization {
     self.groupSize = groupSize
     self.bits = bits
     self.mode = mode
+  }
+
+  var isAffineOrMXFP4: Bool { mode == .affine || mode == .mxfp4 }
+
+  func supports(input: Int) -> Bool {
+    let minimumBits = 2
+    return groupSize > 0 && input.isMultiple(of: groupSize)
+      && (minimumBits...UInt8.bitWidth).contains(bits)
+  }
+
+  func accepts<Tensor: ExpertTensorMetadata>(scales: Tensor, biases: Tensor?) -> Bool {
+    let largestGroup = 128
+    let unsupportedBits = 7
+    let compactBits = 4
+    switch mode {
+    case .affine:
+      return [UInt32.bitWidth, UInt64.bitWidth, largestGroup].contains(groupSize)
+        && bits != unsupportedBits && scales.isFloating && biases?.dtype == scales.dtype
+        && biases?.shape == scales.shape
+    case .mxfp4, .mxfp8, .nvfp4:
+      return biases == nil && scales.dtype == .uint8
+        && bits == (mode == .mxfp8 ? UInt8.bitWidth : compactBits)
+        && groupSize == (mode == .nvfp4 ? UInt16.bitWidth : UInt32.bitWidth)
+    @unknown default:
+      return false
+    }
   }
 }
 
@@ -43,18 +83,15 @@ struct ExpertProjection {
     weight = matrix
     self.scales = tensors.removeValue(forKey: path + ".scales")
     self.biases = tensors.removeValue(forKey: path + ".biases")
-    if weight.dtype.isFloatingPoint {
+    if weight.isFloating {
       guard weight.shape == [output, input], scales == nil, biases == nil else {
         throw ExpertCheckpointError.invalid("Check floating-point projection \(path).")
       }
       quantization = nil
       return
     }
-    let minimumBits = 2
-    let maximumBits = 8
-    guard let config = settings(path),
-      weight.dtype == .uint32, let scales, config.groupSize > 0,
-      input.isMultiple(of: config.groupSize), (minimumBits...maximumBits).contains(config.bits)
+    guard let config = settings(path), weight.dtype == .uint32, let scales,
+      config.supports(input: input)
     else { throw ExpertCheckpointError.invalid("Check quantization settings for \(path).") }
     let packed = try ExpertAllocation.multiply(input, config.bits)
     guard packed.isMultiple(of: UInt32.bitWidth),
@@ -63,26 +100,7 @@ struct ExpertProjection {
     else {
       throw ExpertCheckpointError.invalid("Check packed weight and scale dimensions for \(path).")
     }
-    let largestGroup = 128
-    let affineGroups = [UInt32.bitWidth, UInt64.bitWidth, largestGroup]
-    let unsupportedBits = 7
-    let compactBits = 4
-    let valid: Bool
-    switch config.mode {
-    case .affine:
-      valid =
-        affineGroups.contains(config.groupSize) && config.bits != unsupportedBits
-        && scales.dtype.isFloatingPoint && biases?.dtype == scales.dtype
-        && biases?.shape == scales.shape
-    case .mxfp4, .mxfp8, .nvfp4:
-      valid =
-        biases == nil && scales.dtype == .uint8
-        && config.bits == (config.mode == .mxfp8 ? maximumBits : compactBits)
-        && config.groupSize == (config.mode == .nvfp4 ? UInt16.bitWidth : UInt32.bitWidth)
-    @unknown default:
-      valid = false
-    }
-    guard valid else {
+    guard config.accepts(scales: scales, biases: biases) else {
       throw ExpertCheckpointError.invalid("Unsupported quantization for \(path).")
     }
     quantization = config
@@ -141,9 +159,7 @@ public struct ExpertPlan {
       let down = try projection("down_proj", intermediate, hidden)
       var allocation = 0
       for matrix in [gate, up, down] {
-        if restrictPacking, let spec = matrix.quantization,
-          spec.mode != .mxfp4, spec.mode != .affine
-        {
+        if restrictPacking, let spec = matrix.quantization, !spec.isAffineOrMXFP4 {
           throw ExpertCheckpointError.invalid("Use MXFP4 or affine packing for \(key).")
         }
         let arrays = [matrix.weight, matrix.scales, matrix.biases]

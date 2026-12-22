@@ -90,12 +90,13 @@ preflight clean: $(PATCH_STAMP)
 # patches/manifest.json to SWIFT_MK_FRESH_CONFIG_KEY forces Make to rebuild
 # when the patch catalog changes or source preparation updates
 # Products/Patched/inputs, while unchanged builds skip compilation.
-SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP)
-SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json)
+# The build stages the GGML license from LMD with the server.
+SWIFT_MK_FRESH_INPUTS += $(PATCH_STAMP) Packages/LMDGGUF/LICENSE.ggml
+SWIFT_MK_FRESH_CONFIG_KEY += $(shell git hash-object patches/manifest.json Packages/LMDGGUF/LICENSE.ggml)
 SWIFT_MK_FRESH_CONFIG_KEY += RELEASE_TAG=$(RELEASE_TAG)
 
 ifeq ($(origin SWIFT_BUILD_CMD),file)
-SWIFT_MK_FRESH_PRODUCTS += $(addprefix Products/Build/$(CONFIG)/,lmd lmd-serve lmd-model-host swiftlm/SwiftLM)
+SWIFT_MK_FRESH_PRODUCTS += $(addprefix Products/Build/$(CONFIG)/,lmd lmd-serve lmd-model-host swiftlm/SwiftLM swiftlm/LICENSE.ggml)
 endif
 
 # Disable the SwiftPM compile cache for targets that run Periphery because

@@ -168,13 +168,14 @@ public struct MTPTokenIterator: TokenIteratorProtocol {
 
     eval(mainLogits)
 
-    let (accepted, finalTokenOut, _) = sampler.verify(
+    let verified = sampler.verify(
       logits: mainLogits,
       start: verifyStart,
-      proposals: draftTokens,
-      draftScores: draftProcessedLogits,
+      draft: (draftTokens, draftProcessedLogits),
       processor: &processor,
       pending: &pendingTokens)
+    let accepted = verified.accepted
+    let finalTokenOut = verified.next
     self.acceptedDraftTokens += accepted
     self.totalDraftTokens += draftTokens.count
 

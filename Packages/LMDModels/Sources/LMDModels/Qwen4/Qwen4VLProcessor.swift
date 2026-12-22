@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import MLX
 import MLXLMCommon
 import MLXVLM
 
@@ -25,9 +26,46 @@ struct Qwen4VLProcessor: UserInputProcessor {
 
   func prepare(input: UserInput) async throws -> LMInput {
     let processor = Qwen3VLProcessor(settings, tokenizer: tokenizer)
-    return try await processor.prepare(input: input) { tokens, grids, timestamps in
-      try expandVideos(tokens: tokens, grids: grids, timestamps: timestamps)
+    // The chat messages retain their video markers. Qwen3 prepares the text and images.
+    var prompt = input
+    prompt.videos = []
+    let prepared = try await processor.prepare(input: prompt)
+    guard !input.videos.isEmpty else { return prepared }
+
+    var pixels = [MLXArray]()
+    var grids = [THW]()
+    var timestamps = [[Double]]()
+    let framesPerSecond = 2.0
+    for video in input.videos {
+      var size = CGSize.zero
+      let frames = try await VisionFrames.sample(
+        video,
+        processing: input.processing.video,
+        defaultFPS: framesPerSecond,
+        count: (.max, "Qwen4 requires at least one video frame.")
+      ) { frame, _ in
+        let image = MediaProcessing.apply(frame, processing: input.processing)
+        if size == .zero {
+          size = try processor.imageTargetSize([image], processing: input.processing)
+        }
+        return VisionFrames.normalized(
+          image, size: size, mean: settings.imageMean, std: settings.imageStd)
+      }
+      let (values, grid) = try QwenVL.patchify(
+        images: frames.pixels,
+        mergeSize: settings.mergeSize,
+        patchSize: settings.patchSize,
+        temporalPatchSize: settings.temporalPatchSize)
+      pixels.append(values)
+      grids.append(grid)
+      timestamps.append(frames.timestamps)
     }
+    let tokens = try expandVideos(
+      tokens: prepared.text.tokens.asArray(Int.self), grids: grids, timestamps: timestamps)
+    return LMInput(
+      text: .init(tokens: MLXArray(tokens).expandedDimensions(axis: 0)),
+      image: prepared.image,
+      video: .init(pixels: concatenated(pixels), frames: grids))
   }
 
   private func expandVideos(tokens: [Int], grids: [THW], timestamps: [[Double]]) throws -> [Int] {

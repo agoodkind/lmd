@@ -29,32 +29,9 @@ public enum D1ModelLoader {
   }
 
   public static func loadContainer(
-    from directory: URL, using tokenizerLoader: any TokenizerLoader
+    resolved: ResolvedModelConfiguration, using tokenizerLoader: any TokenizerLoader
   ) async throws -> DecisionContainer {
-    let resolved = ResolvedModelConfiguration(directory: directory)
-    return try await load(resolved: resolved, modelID: resolved.name, using: tokenizerLoader)
-  }
-
-  @preconcurrency
-  public static func loadContainer(
-    from downloader: any Downloader,
-    using tokenizerLoader: any TokenizerLoader,
-    configuration: ModelConfiguration,
-    progressHandler: @Sendable @escaping (Progress) -> Void
-  ) async throws -> DecisionContainer {
-    let resolved = try await resolve(
-      configuration: configuration,
-      from: downloader,
-      useLatest: false,
-      progressHandler: progressHandler)
-    return try await load(resolved: resolved, modelID: configuration.name, using: tokenizerLoader)
-  }
-
-  private static func load(
-    resolved: ResolvedModelConfiguration,
-    modelID: String,
-    using tokenizerLoader: any TokenizerLoader
-  ) async throws -> DecisionContainer {
+    let modelID = resolved.name
     let descriptor = try loadDescriptor(resolved)
     switch descriptor.architecture {
     case .d1, .d1Omni:

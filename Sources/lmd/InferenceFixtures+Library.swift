@@ -47,10 +47,6 @@ extension InferenceFixtures.ExportPlan {
           "QWEN3_VL_EMBED", "qwen3-vl", "Qwen3VLContinuationTests/testExportEmbeddingBrokerFixture")
       )
     }
-    if suites.contains("mtp") {
-      exports.append(
-        Export("GGUF_MTP", "gguf-mtp", "GGUFQwen35MTPTests/testExportStreamedMTPTargetForBroker"))
-    }
     if suites.contains("experts") {
       exports.append(
         Export(
@@ -129,7 +125,7 @@ extension InferenceFixtures.ExportPlan {
     let packages = work.appending(path: "Products/Patched")
     let local = work.appending(path: "Packages")
     try fileManager.createDirectory(at: local, withIntermediateDirectories: true)
-    for name in ["LMDGGUF", "LMDWeights"] {
+    for name in ["LMDGGUF", "LMDWeights", "LMDModels"] {
       let link = local.appending(component: name)
       if !fileManager.fileExists(atPath: link.path) {
         try fileManager.createSymbolicLink(
