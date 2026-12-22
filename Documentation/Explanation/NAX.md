@@ -12,7 +12,7 @@ Quantized models are unaffected in practice: their matrix-multiply accumulates i
 
 The build compiles the packaged NAX kernels ahead of time. It sets the host deployment target (`-mmacosx-version-min`), keeps the default Metal language standard, and uses `-fno-fast-math`. Forcing `-std=metal4.0` or omitting the deployment target reproduces the wrong 16-bit result. `buildNaxAotLibraries` owns the compiler flags.
 
-At runtime the accelerator loads a prebuilt kernel from a `nax/` directory beside the running binary, resolved from the binary's own location or from `LMD_AOT_LIB` when that is set. It loads a prebuilt kernel only for accelerator GEMM names, and any miss falls through to runtime compilation, so non-accelerator kernels and the float32 accelerator kernels are never perturbed. The loader prints `[nax-aot] kernel directory: <path>` once and `[nax-aot] <kernel> loaded from <file>` for each kernel it loads.
+MLX looks for precompiled 16-bit accelerator kernels in the `nax` directory beside the executable. When MLX cannot find a matching kernel, it compiles one at runtime. The startup log reports the directory and each kernel that MLX loads.
 
 ## Where the kernels live
 
@@ -25,7 +25,7 @@ Both directories are additive: if the kernel source or the Metal compiler is abs
 
 ## The accelerator stays enabled
 
-The fix keeps the accelerator on. lmd never disables it, and correctness comes from the prebuilt kernels, not from routing 16-bit matrix-multiply off the accelerator. A per-process escape hatch (`MLX_RUNTIME_NO_NAX=1`) can force the non-accelerator path, but no lmd host sets it, and disabling the accelerator to work around the miscompile is out of scope. This constraint is deliberate: the forks exist to use the accelerator, and unquantized 16-bit embeddings run at float32 parity with it on.
+LMD keeps the accelerator enabled. The precompiled kernels prevent the compiler error during 16-bit matrix multiplication.
 
 ## Verifying and diagnosing
 

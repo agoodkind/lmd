@@ -6,6 +6,7 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import LMDWeights
 import MLX
 import MLXLLM
 import MLXLMCommon
@@ -149,7 +150,7 @@ final class DeepseekV4Shared: Module, UnaryLayer {
   }
 
   func callAsFunction(_ x: MLXArray) -> MLXArray {
-    down(limitedProduct(gate(x), up(x), limit: limit, precise: precise))
+    down(ExpertStream.limitedProduct(gate(x), up(x), limit: limit, precise: precise))
   }
 }
 
@@ -173,7 +174,8 @@ final class DeepseekV4MoE: Module {
         numExperts: config.experts,
         activation: silu
       ) { left, right in
-        limitedProduct(left, right, limit: config.limit, precise: config.gateTemperature != nil)
+        ExpertStream.limitedProduct(
+          left, right, limit: config.limit, precise: config.gateTemperature != nil)
       }
     }
     _shared.wrappedValue = DeepseekV4Shared(config)

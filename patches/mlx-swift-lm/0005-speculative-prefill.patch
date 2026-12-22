@@ -1,5 +1,7 @@
 # LMD chooses the prompt tokens. The library controls chunk scheduling
 # and checks its internal cache plan before LMD [reuses a saved prompt prefix](https://github.com/ml-explore/mlx-swift-lm/issues/660).
+# The cancellation tests account for [reduced GPU precision](https://github.com/ml-explore/mlx-swift-lm/issues/357)
+# when they compare a restored prompt with a fresh prompt.
 
 diff --git a/Libraries/MLXLLM/SpecPrefillCache.swift b/Libraries/MLXLLM/SpecPrefillCache.swift
 new file mode 100644

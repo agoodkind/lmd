@@ -1,179 +1,75 @@
-# [DeepSeek OCR](https://github.com/ml-explore/mlx-swift-lm/issues/15) uses internal attention and expert layers.
+# LMD builds its [DeepSeek OCR](https://github.com/ml-explore/mlx-swift-lm/issues/15) decoder with internal attention and expert layers.
 # LMD needs access to the GLM image encoder to pair it with a custom text decoder.
 # The processor controls [image order in the prompt](https://github.com/ml-explore/mlx-swift-lm/issues/757)
 # and [how it resizes small images](https://github.com/ml-explore/mlx-swift-lm/issues/758).
 
-diff --git a/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift b/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..2c4f99d63656692b36d27082dbd795ee9218f961
---- /dev/null
-+++ b/Libraries/MLXLLM/Models/DeepseekOCRLanguage.swift
-@@ -0,0 +1,165 @@
-+//
-+//  DeepseekOCRLanguage.swift
-+//  MLXLLM
-+//
-+//  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-14.
-+//
+diff --git a/Libraries/MLXLLM/Models/DeepseekV2.swift b/Libraries/MLXLLM/Models/DeepseekV2.swift
+index 6dfe321009cdf54c76031c4e4b4ff163de9db56f..596c7ff0e4e300608b87ce775d551d10925b446a 100644
+--- a/Libraries/MLXLLM/Models/DeepseekV2.swift
++++ b/Libraries/MLXLLM/Models/DeepseekV2.swift
+@@ -6,34 +6,39 @@ import MLXLMCommon
+ import MLXNN
+
+ public struct DeepseekV2Configuration: Codable, Sendable {
+-    var vocabSize: Int = 102400
+-    var hiddenSize: Int = 4096
+-    var intermediateSize: Int = 11008
+-    var moeIntermediateSize: Int = 1407
+-    var numHiddenLayers: Int = 30
+-    var numAttentionHeads: Int = 32
+-    var numKeyValueHeads: Int = 32
+-    var nSharedExperts: Int?
+-    var nRoutedExperts: Int?
+-    var routedScalingFactor: Float = 1.0
++    public internal(set) var vocabSize: Int = 102400
++    public internal(set) var hiddenSize: Int = 4096
++    public internal(set) var intermediateSize: Int = 11008
++    public internal(set) var moeIntermediateSize: Int = 1407
++    public internal(set) var numHiddenLayers: Int = 30
++    public internal(set) var numAttentionHeads: Int = 32
++    public internal(set) var numKeyValueHeads: Int = 32
++    public internal(set) var nSharedExperts: Int?
++    public internal(set) var nRoutedExperts: Int?
++    public internal(set) var routedScalingFactor: Float = 1.0
+     var kvLoraRank: Int = 512
+     // Optional: DeepSeek-V2-Lite sets `q_lora_rank: null` (direct q_proj, no
+     // low-rank q compression); full DeepSeek-V2 sets it to 1536. nil ⇒ q_proj.
+-    var qLoraRank: Int?
+-    var qkRopeHeadDim: Int = 64
+-    var vHeadDim: Int = 128
+-    var qkNopeHeadDim: Int = 128
+-    var topkMethod: String = "greedy"
++    public internal(set) var qLoraRank: Int?
++    public internal(set) var qkRopeHeadDim: Int = 64
++    public internal(set) var vHeadDim: Int = 128
++    public internal(set) var qkNopeHeadDim: Int = 128
++    public internal(set) var topkMethod: String = "greedy"
+     var nGroup: Int?
+     var topkGroup: Int?
+-    var numExpertsPerTok: Int?
+-    var moeLayerFreq: Int = 1
+-    var firstKDenseReplace: Int = 0
+-    var maxPositionEmbeddings: Int = 2048
+-    var rmsNormEps: Float = 1e-6
+-    var ropeTheta: Float = 10000.0
+-    var ropeScaling: [String: StringOrNumber]?
+-    var attentionBias: Bool = false
++    public internal(set) var numExpertsPerTok: Int?
++    public internal(set) var moeLayerFreq: Int = 1
++    public internal(set) var firstKDenseReplace: Int = 0
++    public internal(set) var maxPositionEmbeddings: Int = 2048
++    public internal(set) var rmsNormEps: Float = 1e-6
++    public internal(set) var ropeTheta: Float = 10000.0
++    public internal(set) var ropeScaling: [String: StringOrNumber]?
++    public internal(set) var attentionBias: Bool = false
 +
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+/// DeepSeek-OCR v1 combines ordinary Llama attention with the DeepSeek-V2 feed-forward layers.
-+public struct DeepseekOCRTextConfiguration: Decodable, Sendable {
-+    fileprivate let text: DeepseekV2Configuration
-+    fileprivate let attention: LlamaConfiguration
-+    public var width: Int { text.hiddenSize }
-+    public var vocabulary: Int { text.vocabSize }
-+    public var context: Int { text.maxPositionEmbeddings }
-+    public var layers: Int { text.numHiddenLayers }
-+    public var heads: Int { text.numKeyValueHeads }
-+    public var headDim: Int { text.hiddenSize / text.numAttentionHeads }
-+    public var experts: Int { text.nRoutedExperts ?? 0 }
-+    public var intermediate: Int { text.intermediateSize }
-+    public var expertIntermediate: Int { text.moeIntermediateSize }
-+    public var activeExperts: Int { text.numExpertsPerTok ?? 0 }
-+    public var sharedExperts: Int { text.nSharedExperts ?? 0 }
-+
-+    private enum Key: String, CodingKey {
-+        case mla = "use_mla"
-+        case bos = "bos_token_id"
-+        case eos = "eos_token_id"
-+        case scoring = "scoring_func"
-+        case normalized = "norm_topk_prob"
-+        case rank = "kv_lora_rank", traditional = "rope_traditional"
-+        case slidingWindow = "sliding_window"
-+        case slidingWindowSize = "sliding_window_size"
++    public func makeMLP(routed: Bool) -> any UnaryLayer {
++        if routed { return DeepseekV2MoE(config: self) }
++        return DeepseekV2MLP(config: self)
 +    }
-+
-+    public static func validateFullAttention(_ decoder: Decoder) throws {
-+        let fields = try decoder.container(keyedBy: Key.self)
-+        guard try fields.decodeIfPresent(Int.self, forKey: .slidingWindow) == nil,
-+            try fields.decodeIfPresent(Int.self, forKey: .slidingWindowSize) == nil
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Use a full-attention DeepSeek-OCR checkpoint.")
-+        }
-+    }
-+
-+    public init(from decoder: Decoder) throws {
-+        try self.init(from: decoder, referenceWindow: nil)
-+    }
-+
-+    public static func referenceWindow(in decoder: Decoder) throws -> Int? {
-+        let fields = try decoder.container(keyedBy: Key.self)
-+        let window = try fields.decodeIfPresent(Int.self, forKey: .slidingWindow)
-+        let size = try fields.decodeIfPresent(Int.self, forKey: .slidingWindowSize)
-+        guard window == nil || size == nil || window == size else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Match the Unlimited-OCR sliding window fields.")
-+        }
-+        return window ?? size
-+    }
-+
-+    public init(from decoder: Decoder, referenceWindow: Int?) throws {
-+        if let referenceWindow {
-+            guard (1 ... 128).contains(referenceWindow),
-+                try Self.referenceWindow(in: decoder) == referenceWindow
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Match the Unlimited-OCR decoder window to its checkpoint.")
-+            }
-+        } else {
-+            try Self.validateFullAttention(decoder)
-+        }
-+        let c = try decoder.container(keyedBy: Key.self)
-+        let t = try DeepseekV2Configuration(from: decoder)
-+        let maximumContext = referenceWindow == nil ? 8_192 : 32_768
-+        let expectedValueWidth =
-+            referenceWindow == nil ? 0 : t.hiddenSize / max(1, t.numAttentionHeads)
-+        guard try c.decode(Bool.self, forKey: .mla) == false,
-+            try c.decodeIfPresent(Int.self, forKey: .rank) == nil,
-+            try c.decode(Int.self, forKey: .bos) == 0, try c.decode(Int.self, forKey: .eos) == 1,
-+            (try c.decodeIfPresent(String.self, forKey: .scoring) ?? "softmax") == "softmax",
-+            try c.decodeIfPresent(Bool.self, forKey: .normalized) != true,
-+            t.qLoraRank == nil, t.qkNopeHeadDim == 0, t.qkRopeHeadDim == 0,
-+            t.vHeadDim == expectedValueWidth,
-+            t.topkMethod == "greedy", t.moeLayerFreq > 0, t.ropeScaling == nil,
-+            !t.attentionBias, try c.decodeIfPresent(Bool.self, forKey: .traditional) != true, t.rmsNormEps > 0, t.ropeTheta > 0,
-+            t.routedScalingFactor.isFinite, t.routedScalingFactor > 0,
-+            (1...12).contains(t.numHiddenLayers), (0..<t.numHiddenLayers).contains(t.firstKDenseReplace),
-+            (1...1280).contains(t.hiddenSize), (1...6848).contains(t.intermediateSize),
-+            (1...896).contains(t.moeIntermediateSize), (3...129280).contains(t.vocabSize),
-+            (1...maximumContext).contains(t.maxPositionEmbeddings),
-+            t.numAttentionHeads > 0, t.numKeyValueHeads == t.numAttentionHeads,
-+            t.hiddenSize.isMultiple(of: t.numAttentionHeads), (t.hiddenSize / t.numAttentionHeads).isMultiple(of: 2),
-+            let experts = t.nRoutedExperts, (1...64).contains(experts),
-+            let shared = t.nSharedExperts, (1...2).contains(shared),
-+            let active = t.numExpertsPerTok, (1 ... experts).contains(active)
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                referenceWindow == nil
-+                    ? "Expected a non-MLA DeepSeek-OCR v1 decoder."
-+                    : "Check the non-MLA Unlimited-OCR decoder metadata.")
-+        }
-+        text = t
-+        attention = LlamaConfiguration(
-+            hiddenSize: t.hiddenSize, hiddenLayers: t.numHiddenLayers, intermediateSize: t.intermediateSize,
-+            attentionHeads: t.numAttentionHeads, rmsNormEps: t.rmsNormEps,
-+            vocabularySize: t.vocabSize, kvHeads: t.numKeyValueHeads,
-+            maxPositionEmbeddings: t.maxPositionEmbeddings, ropeTheta: t.ropeTheta,
-+            ropeTraditional: false, tieWordEmbeddings: false)
-+    }
-+
-+    public func routed(_ layer: Int) -> Bool {
-+        layer >= text.firstKDenseReplace && layer.isMultiple(of: text.moeLayerFreq)
-+    }
-+}
-+
-+private final class DeepseekOCRLayer: Module {
-+    @ModuleInfo(key: "self_attn") var attention: LlamaAttention
-+    @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
-+    @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
-+    let mlp: any UnaryLayer
-+
-+    init(_ config: DeepseekOCRTextConfiguration, index: Int) {
-+        _attention.wrappedValue = LlamaAttention(config.attention)
-+        _inputNorm.wrappedValue = RMSNorm(dimensions: config.width, eps: config.text.rmsNormEps)
-+        _postNorm.wrappedValue = RMSNorm(dimensions: config.width, eps: config.text.rmsNormEps)
-+        if config.routed(index) {
-+            mlp = DeepseekV2MoE(config: config.text)
-+        } else {
-+            mlp = DeepseekV2MLP(config: config.text)
-+        }
-+    }
-+
-+    func callAsFunction(
-+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
-+    ) -> MLXArray {
-+        let h = x + attention(inputNorm(x), mask: mask, cache: cache)
-+        return h + mlp(postNorm(h))
-+    }
-+}
-+
-+public final class DeepseekOCRBackbone: Module {
-+    @ModuleInfo(key: "embed_tokens") public private(set) var embedding: Embedding
-+    private let layers: [DeepseekOCRLayer]
-+    private let norm: RMSNorm
-+    public var loraLayers: [Module] { layers }
-+
-+    public init(_ config: DeepseekOCRTextConfiguration) {
-+        _embedding.wrappedValue = Embedding(embeddingCount: config.vocabulary, dimensions: config.width)
-+        layers = (0..<config.layers).map { DeepseekOCRLayer(config, index: $0) }
-+        norm = RMSNorm(dimensions: config.width, eps: config.text.rmsNormEps)
-+    }
-+
-+    public func callAsFunction(_ embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
-+        let mask = createAttentionMask(h: embeddings, cache: cache?.first)
-+        var h = embeddings
-+        for (index, layer) in layers.enumerated() {
-+            h = layer(h, mask: mask, cache: cache?[index])
-+        }
-+        return norm(h)
-+    }
-+}
+
+     enum CodingKeys: String, CodingKey {
+         case vocabSize = "vocab_size"
 diff --git a/Libraries/MLXLMCommon/Tokenizer.swift b/Libraries/MLXLMCommon/Tokenizer.swift
 index 38b709004242a07b29fd47aaaddfaaf66f621a5a..2464387f7b2b67e3c133d8ce392ada69e6ac888b 100644
 --- a/Libraries/MLXLMCommon/Tokenizer.swift

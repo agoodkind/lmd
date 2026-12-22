@@ -29,7 +29,19 @@ public struct ExpertStorage: Sendable {
     requiresFloat32 = types.contains("F32") || (types.contains("F16") && types.contains("BF16"))
   }
 
-  public static func deepSeekV4(headers: [String: ExpertTensor.Header]) throws -> Self {
+  public static func miMo(
+    headers: [String: ExpertTensor.Header],
+    streamed: Bool,
+    validate: ([String: MiMoTensor]) throws -> Void
+  ) throws -> Self {
+    let tensors = try headers.mapValues { header in
+      MiMoTensor(shape: header.shape, dtype: try header.storageType())
+    }
+    try validate(tensors)
+    return Self(headers: headers) { streamed && $0.contains(".mlp.switch_mlp.") }
+  }
+
+  static func deepSeekV4(headers: [String: ExpertTensor.Header]) throws -> Self {
     guard
       !headers.keys.contains(where: { name in
         name.contains(".hc_attn.") || name.contains(".hc_ffn.")

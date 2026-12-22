@@ -51,7 +51,7 @@ Embedding and video hosts run their models directly. The chat host starts SwiftL
 
 LMD registers Flint, Kimi K2, Kimi K3, Kimi K3.1 and DeepSeek V4 through the public text model registry. It registers text and vision models for MiniMax M3, DeepSeek V4.1 and GLM-5 Next. LMD registers vision models and processors for Qwen4 and GLM-4V, including GLM-4.5V. LMD also registers Inkling, OCR and Qwen3 Omni. Inkling and Qwen3 Omni share the library's Qwen2 message formatter.
 
-The Unlimited OCR loader checks the local tokenizer. Register the GGUF vision loader before opening a multimodal GGUF checkpoint.
+LMD builds the DeepSeek OCR decoder with the model library's attention and expert layers. The Unlimited OCR loader checks the local tokenizer. Register the GGUF vision loader before opening a multimodal GGUF checkpoint.
 
 The server and embedding host register ModernBERT. The embedding host also registers SigLIP and Qwen2 code embeddings.
 
@@ -69,7 +69,7 @@ Run `make build` to build and stage the SwiftLM executable and its Metal library
 
 The server uses [LMDModels](Packages/LMDModels/) for vision and decision scoring. The inference engine uses its multi-token prediction iterator. The draft tests use its model configurations and inspect the library's cache with a test-only import.
 
-Compile the expert streaming settings in MLXInferenceCore. Both the inference engine and the server read those settings. The SwiftLM target compiles LMD's prompt scheduling and vision batching code. LMDServing combines Qwen4 cache rows for draft verification.
+Compile the expert streaming settings in MLXInferenceCore. Both the inference engine and the server read those settings. The SwiftLM target compiles LMD's server configuration, tokenizer routes and prompt cache setup. It also compiles prompt scheduling and vision batching. LMDServing combines Qwen4 cache rows for draft verification.
 
 When the server selects an attention format, LMD registers its cache types with the model library. The library uses this registry to create new layers and reopen saved prompts.
 

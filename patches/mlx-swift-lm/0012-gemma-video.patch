@@ -368,6 +368,22 @@ index 1f9d939505cb37239f5499b1bedbee44d5080d86..3fdc960fddc092226f486751d1454a23
      }
 
      public var imageMeanTuple: (CGFloat, CGFloat, CGFloat) {
+diff --git a/Package.swift b/Package.swift
+index bb30153784547a0c303f47db37894a02ca4906d2..5c8612fd14b208093d6c9daa2b4710a870e5705f 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -206,7 +206,10 @@ let package = Package(
+             exclude: [
+                 "README.md"
+             ],
+-            resources: [.process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov")]
++            resources: [
++                .process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov"),
++                .copy("Resources/GemmaVideoTokenizer"),
++            ]
+         ),
+         .macro(
+             name: "MLXHuggingFaceMacros",
 diff --git a/Tests/MLXLMTests/Gemma4VideoGeometryTests.swift b/Tests/MLXLMTests/Gemma4VideoGeometryTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..655e94e11f77f891a8a7997b33fbbf70cb58f169

@@ -32,7 +32,19 @@ struct ScoringRoutes {
   let semaphore: AsyncSemaphore
   let stats: ServerStats
 
-  func handle(_ request: Request) async throws -> Response {
+  func register(on router: Router<ConnectionRequestContext>) {
+    for path in ["/v1/rerank", "/v1/judgments", "/v1/systemone"] {
+      router.post(RouterPath(path)) { request, context -> Response in
+        try await monitorClient(request) { request in
+          try await cancellingOnClientDisconnect(context.channel) {
+            try await handle(request)
+          }
+        }
+      }
+    }
+  }
+
+  private func handle(_ request: Request) async throws -> Response {
     let path = request.uri.path
     let systemOne = path == "/v1/systemone"
     var headers = jsonHeaders()
@@ -48,7 +60,10 @@ struct ScoringRoutes {
       try config.experts?.throwIfFailed()
       let limit = [config.ctxSize, config.maxPromptTokens].compactMap(\.self).min()
       var options = ScoringOptions(
-        modelID: config.modelId, limit: limit, prefillSize: config.prefillSize)
+        modelID: config.modelId,
+        limit: limit,
+        prefillSize: config.prefillSize
+      )
       options.imagesAllowed = config.isVision
       options.stateFormat = config.stateFormat
       options.attentionFormat = config.attentionFormat
@@ -57,7 +72,10 @@ struct ScoringRoutes {
       let body = try await backend.score(data, operation: operation, options: options)
       try config.experts?.throwIfFailed()
       return Response(
-        status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(bytes: body)))
+        status: .ok,
+        headers: headers,
+        body: .init(byteBuffer: ByteBuffer(bytes: body))
+      )
     } catch let error as ScoringContextLimit {
       return try contextLimit(error.message, headers: headers)
     } catch let error as DecodingError {
@@ -71,14 +89,18 @@ struct ScoringRoutes {
       return Response(
         status: .internalServerError,
         headers: headers,
-        body: .init(byteBuffer: ByteBuffer(string: errorJSON(error))))
+        body: .init(byteBuffer: ByteBuffer(string: errorJSON(error)))
+      )
     }
   }
 
   private func contextLimit(_ message: String, headers: HTTPFields) throws -> Response {
     let data = try JSONEncoder().encode(["detail": message])
     return Response(
-      status: .contentTooLarge, headers: headers, body: .init(byteBuffer: ByteBuffer(bytes: data)))
+      status: .contentTooLarge,
+      headers: headers,
+      body: .init(byteBuffer: ByteBuffer(bytes: data))
+    )
   }
 
   private func invalid(_ error: ScoringError, systemOne: Bool) throws -> Response {
@@ -104,6 +126,7 @@ struct ScoringRoutes {
     return Response(
       status: systemOne ? .unprocessableContent : .badRequest,
       headers: jsonHeaders(),
-      body: .init(byteBuffer: ByteBuffer(bytes: bytes)))
+      body: .init(byteBuffer: ByteBuffer(bytes: bytes))
+    )
   }
 }

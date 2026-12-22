@@ -343,10 +343,10 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..b51882c172683ecac795806964ecee2c
 
 diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c3904bb50
+index 0000000000000000000000000000000000000000..167269cdd249f52f4b0d8052a48e9afb50b15c54
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4ExpertLayout.swift
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,165 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Foundation
@@ -359,16 +359,15 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +public typealias Qwen4ExpertError = LMDGGUF.ExpertCheckpointError
 +
 +/// Tensor sizes and activation precision from validated converted MiMo V2 headers.
-+public struct MiMoV2Storage: Sendable {
-+    public let residentSizes: [Int64]
-+    public let requiresFloat32: Bool
++public typealias MiMoV2Storage = LMDWeights.ExpertStorage
 +
++extension MiMoV2Storage {
 +    public static func inspect(
 +        directory: URL, configuration: Data, streamExperts: Bool
 +    ) throws -> (storage: Self, experts: Qwen4ExpertReservation?) {
 +        if streamExperts {
 +            let layout = try ExpertLayout(directory: directory, data: configuration)
-+            guard let storage = layout.miMoStorage else {
++            guard case .mimo = layout.target, let storage = layout.storage else {
 +                throw ModelFactoryError.invalidConfiguration("Select converted MiMo V2 weights.")
 +            }
 +            return (storage, layout.reservation)
@@ -384,26 +383,15 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +        _ = try ExpertTensor.collect(
 +            directory: directory, files: safetensorWeightURLs(in: directory), experts: config.nRoutedExperts ?? 0, strictIndex: false
 +        ) { headers[$0] = $1 }
-+        return try (Self(headers, config: config, settings: base.perLayerQuantization), nil)
-+    }
-+
-+    fileprivate init(
-+        _ headers: [String: ExpertTensor.Header], config: MiMoV2FlashConfiguration,
-+        settings: BaseConfiguration.PerLayerQuantization?, streamed: Bool = false
-+    ) throws {
-+        let tensors = try headers.mapValues {
-+            MiMoTensor(shape: $0.shape, dtype: try $0.storageType())
++        let storage = try ExpertStorage.miMo(headers: headers, streamed: false) {
++            try config.validateTensors($0, settings: base.perLayerQuantization, streamed: false)
 +        }
-+        try config.validateTensors(tensors, settings: settings, streamed: false)
-+        let storage = ExpertStorage(
-+            headers: headers, streamed: { streamed && $0.contains(".mlp.switch_mlp.") })
-+        requiresFloat32 = storage.requiresFloat32
-+        residentSizes = storage.residentSizes
++        return (storage, nil)
 +    }
 +}
 +
 +struct ExpertLayout {
-+    private enum Target {
++    enum Target {
 +        case qwen4(Qwen4MoEConfiguration)
 +        case qwen35(Qwen35Configuration)
 +        case mimo(MiMoV2FlashConfiguration)
@@ -412,12 +400,8 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +
 +    let plan: ExpertPlan
 +    var reservation: Qwen4ExpertReservation { plan.reservation }
-+    private let target: Target
-+    let miMoStorage: MiMoV2Storage?
-+    let qwen35Storage: ExpertStorage?
-+    let deepseek: DeepseekV4Configuration?
-+    let deepseekResidentSizes: [Int64]
-+    let deepseekRequiresFloat32: Bool
++    let target: Target
++    let storage: ExpertStorage?
 +
 +    func makeModel(registry: ModelTypeRegistry<LanguageModel>, data: Data) async throws -> any LanguageModel {
 +        let streaming = Qwen4ExpertStreaming(layout: self)
@@ -439,11 +423,11 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +        let experts: Int
 +        let topK: Int
 +        let intermediate: Int
-+        let block: String
++        let model: ExpertCheckpoint.Model
 +        switch base.modelType {
 +        case "qwen4_moe", "qwen4_moe_text":
-+            block = "mlp"
-+            let config = try Qwen4MoEModel.configuration(data)
++            model = .qwen4
++            let config = try Qwen4MoEConfiguration.decode(data, using: .json5())
 +            target = .qwen4(config)
 +            hidden = config.hiddenSize
 +            experts = config.numExperts
@@ -454,7 +438,7 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +            let config = try JSONDecoder.json5().decode(Qwen35Configuration.self, from: data)
 +            let text = config.textConfig
 +            try Self.validateQwen35(text)
-+            block = "mlp"
++            model = .qwen35(excluding: Qwen35CheckpointPolicy.excludedTargetNamespaces)
 +            target = .qwen35(config)
 +            hidden = text.hiddenSize
 +            experts = text.numExperts
@@ -462,13 +446,15 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +            intermediate = text.moeIntermediateSize
 +            indices = Array(0 ..< text.hiddenLayers)
 +        case "mimo_v2":
-+            block = "mlp"
 +            let config = try JSONDecoder.json5().decode(MiMoV2FlashConfiguration.self, from: data)
 +            try config.validateModelConfiguration()
 +            indices = config.moeLayerFreq.indices.filter { config.moeLayerFreq[$0] == 1 }
 +            guard !indices.isEmpty, let count = config.nRoutedExperts else {
 +                throw ModelFactoryError.invalidConfiguration(
 +                    "MiMo V2 needs at least one expert layer.")
++            }
++            model = .miMo { tensors in
++                try config.validateTensors(tensors, settings: base.perLayerQuantization, streamed: false)
 +            }
 +            target = .mimo(config)
 +            hidden = config.hiddenSize
@@ -481,7 +467,7 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +            guard !config.hasLegacyProMetadata else {
 +                throw Qwen4ExpertError.invalid("Use converted DeepSeek V4 weights with explicit expert quantization.")
 +            }
-+            block = "ffn"
++            model = .deepSeek
 +            target = .deepseek(config)
 +            hidden = config.hiddenSize
 +            experts = config.experts
@@ -492,52 +478,17 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +            throw Qwen4ExpertError.invalid(
 +                "Use Qwen4 MoE, Qwen3.5 MoE, converted MiMo V2 or converted DeepSeek V4 safetensors.")
 +        }
-+        var headers = [String: ExpertTensor.Header]()
-+        var tensors = try ExpertTensor.collect(
-+            directory: directory, files: safetensorWeightURLs(in: directory), experts: experts, namespace: ".\(block).switch_mlp."
-+        ) {
-+            name, header in
-+            if ["qwen3_5_moe", "mimo_v2", "deepseek_v4"].contains(base.modelType) {
-+                headers[name] = header
-+            }
-+        }
-+        if case .mimo(let config) = target {
-+            miMoStorage = try MiMoV2Storage(
-+                headers, config: config, settings: base.perLayerQuantization, streamed: true)
-+        } else {
-+            miMoStorage = nil
-+        }
-+        let layerPrefix: String
-+        if case .qwen35 = target {
-+            layerPrefix = "language_model.model.layers"
-+            // The prediction head loads its own experts and never indexes the target cache.
-+            tensors = tensors.filter { name, _ in
-+                !Qwen35CheckpointPolicy.excludedTargetNamespaces.contains { name.hasPrefix($0 + ".") }
-+            }
-+            qwen35Storage = ExpertStorage(headers: headers, streamed: { tensors[$0] != nil })
-+        } else {
-+            layerPrefix = "model.layers"
-+            qwen35Storage = nil
-+        }
-+        if case .deepseek(let config) = target {
-+            deepseek = config
-+            let storage = try ExpertStorage.deepSeekV4(headers: headers)
-+            deepseekResidentSizes = storage.residentSizes
-+            deepseekRequiresFloat32 = storage.requiresFloat32
-+        } else {
-+            deepseek = nil
-+            deepseekResidentSizes = []
-+            deepseekRequiresFloat32 = false
-+        }
-+        plan = try ExpertPlan(
-+            layerPrefix: layerPrefix, block: block, indices: indices,
-+            hidden: hidden, intermediate: intermediate, experts: experts, topK: topK,
-+            tensors: tensors, restrictPacking: miMoStorage != nil || deepseek != nil
++        let checkpoint = try ExpertCheckpoint(
++            directory: directory, files: safetensorWeightURLs(in: directory),
++            model: model, indices: indices, hidden: hidden, intermediate: intermediate,
++            experts: experts, topK: topK
 +        ) { path in
 +            base.perLayerQuantization?.quantization(layer: path).map {
 +                ExpertQuantization(groupSize: $0.groupSize, bits: $0.bits, mode: $0.mode)
 +            }
 +        }
++        plan = checkpoint.plan
++        storage = checkpoint.storage
 +    }
 +
 +    private static func validateQwen35(_ text: Qwen35TextConfiguration) throws {
@@ -563,10 +514,10 @@ index 0000000000000000000000000000000000000000..121197c25c332b9390271c56cd3d365c
 +}
 diff --git a/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..c70527f64dfce0d60fe06fb7408d9e4b499547a3
+index 0000000000000000000000000000000000000000..aa2e0798709b58f9a7533465a861928b39055f89
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/Qwen4ExpertStreaming.swift
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,53 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Foundation
@@ -580,8 +531,6 @@ index 0000000000000000000000000000000000000000..c70527f64dfce0d60fe06fb7408d9e4b
 +extension Qwen4MoEModel: CheckedExpertModel {}
 +
 +extension ExpertStream {
-+    @TaskLocal public static var loadingDeepSeek: ExpertStream?
-+
 +    public static func inspect(directory: URL) throws -> Qwen4ExpertReservation {
 +        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
 +        return try ExpertLayout(directory: directory, data: data).reservation
@@ -591,27 +540,27 @@ index 0000000000000000000000000000000000000000..c70527f64dfce0d60fe06fb7408d9e4b
 +        -> (reservation: Qwen4ExpertReservation, residentSizes: [Int64], float32: Bool)
 +    {
 +        let layout = try ExpertLayout(directory: directory, data: metadata)
-+        guard layout.deepseek != nil else {
++        guard case .deepseek = layout.target, let storage = layout.storage else {
 +            throw Qwen4ExpertError.invalid("Select a converted DeepSeek V4 safetensors checkpoint.")
 +        }
-+        return (layout.reservation, layout.deepseekResidentSizes, layout.deepseekRequiresFloat32)
++        return (layout.reservation, storage.residentSizes, storage.requiresFloat32)
 +    }
 +
 +    public static func inspectQwen35MoE(directory: URL, metadata: Data) throws
 +        -> (reservation: Qwen4ExpertReservation, residentSizes: [Int64], float32: Bool)
 +    {
 +        let layout = try ExpertLayout(directory: directory, data: metadata)
-+        guard let storage = layout.qwen35Storage else {
++        guard case .qwen35 = layout.target, let storage = layout.storage else {
 +            throw Qwen4ExpertError.invalid("Select a converted Qwen3.5 MoE safetensors checkpoint.")
 +        }
 +        return (layout.reservation, storage.residentSizes, storage.requiresFloat32)
 +    }
 +
 +    convenience init(layout: ExpertLayout) {
-+        if let config = layout.deepseek {
++        if case .deepseek(let config) = layout.target {
 +            let precise = config.gateTemperature != nil
 +            self.init(plan: layout.plan, weighting: precise ? .float32 : .expertPrecision, activate: { gate, up in
-+                limitedProduct(gate, up, limit: config.limit, precise: precise)
++                ExpertStream.limitedProduct(gate, up, limit: config.limit, precise: precise)
 +            }, weightedSum: weightedExpertSum)
 +        } else {
 +            self.init(plan: layout.plan, weighting: .standard, activate: compiledSiluProduct, weightedSum: weightedExpertSum)
@@ -621,14 +570,6 @@ index 0000000000000000000000000000000000000000..c70527f64dfce0d60fe06fb7408d9e4b
 +    convenience init(gguf: GGUFExpertLayout) {
 +        self.init(layout: gguf, activate: compiledSiluProduct, weightedSum: weightedExpertSum)
 +    }
-+}
-+
-+public func limitedProduct(_ gate: MLXArray, _ up: MLXArray, limit: Float, precise: Bool)
-+    -> MLXArray
-+{
-+    let left = precise ? gate.asType(.float32) : gate
-+    let right = precise ? up.asType(.float32) : up
-+    return (silu(minimum(left, limit)) * clip(right, min: -limit, max: limit)).asType(up.dtype)
 +}
 diff --git a/Libraries/MLXLMCommon/CheckedExpertModel.swift b/Libraries/MLXLMCommon/CheckedExpertModel.swift
 new file mode 100644

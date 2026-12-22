@@ -16,10 +16,10 @@ index 7b29a9254789477142482dc8b5b797bbde905edc..5fc8a212662c16f4874e287cffed8ee9
  @testable import SwiftLM
 diff --git a/tests/SwiftLMTests/PromptCacheDiskTests.swift b/tests/SwiftLMTests/PromptCacheDiskTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..d8086dd07b8176dbbda99e25df869aa1cd5bb7bf
+index 0000000000000000000000000000000000000000..d95c82cdd8e89e2480ffe0d42c2bcbc909b3e7f0
 --- /dev/null
 +++ b/tests/SwiftLMTests/PromptCacheDiskTests.swift
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,176 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-11.
 +
 +import ArgumentParser
@@ -36,6 +36,12 @@ index 0000000000000000000000000000000000000000..d8086dd07b8176dbbda99e25df869aa1
 +import XCTest
 +
 +@testable import SwiftLM
++
++extension PromptCache {
++    func restoreExactPrefix(newTokens: [Int], limit: Int, into cache: [KVCache]) -> Int? {
++        restoreHybrid(newTokens: newTokens, limit: limit, into: cache, scope: nil, prefill: nil)?.length
++    }
++}
 +
 +final class PromptCacheDiskTests: XCTestCase {
 +    private func fixture() throws -> URL {
@@ -191,7 +197,7 @@ index 0000000000000000000000000000000000000000..d8086dd07b8176dbbda99e25df869aa1
 +
 +}
 diff --git a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
-index eec86c5af6ab3f8f97f42486910cebc1b78f9529..9caadbe16243f29b082d61617e9d8de13f373835 100644
+index eec86c5af6ab3f8f97f42486910cebc1b78f9529..058fbcd928167313deaabfdc0507023f8bc7ae35 100644
 --- a/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
 +++ b/tests/SwiftLMTests/QwenVLMPromptCacheTests.swift
 @@ -16,7 +16,7 @@ final class QwenVLMPromptCacheTests: XCTestCase {
@@ -212,7 +218,29 @@ index eec86c5af6ab3f8f97f42486910cebc1b78f9529..9caadbe16243f29b082d61617e9d8de1
          let model = withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen35(config) }
          // The default decay forgets the recurrent state within a few tokens, which would
          // hide a wrong restore. Make the linear layers remember.
-@@ -124,7 +124,15 @@ final class QwenVLMPromptCacheTests: XCTestCase {
+@@ -108,10 +108,17 @@ final class QwenVLMPromptCacheTests: XCTestCase {
+         let cache = try model.newCache(parameters: nil)
+         let boundary = try XCTUnwrap(
+             hybridCacheBoundary(promptTokens: prompt, imStartId: imStart, cache: cache))
+-        try await prefillHybridPrompt(
+-            text: text(prompt), promptTokens: prompt, boundary: boundary, imStartId: imStart,
+-            model: model, cache: cache, parameters: GenerateParameters(), state: state,
+-            promptCache: promptCache)
++        let prefix = await promptCache.restoreForPrefill(
++            newTokens: prompt, limit: boundary, into: cache)
++        let plan = prefix.checkpointPlan(tokens: prompt, imStartId: imStart, boundary: boundary)
++        if plan.start < boundary {
++            try await plan.prefillHybridSegments(
++                text: text(prompt), promptTokens: prompt, cache: cache, promptCache: promptCache
++            ) { segment in
++                _ = try TokenIterator(
++                    input: segment, model: model, cache: cache, state: state, parameters: GenerateParameters())
++            }
++        }
+         return try lastLogits(
+             model, sliceText(text(prompt), from: boundary), cache: cache, state: state)
+     }
+@@ -124,7 +131,15 @@ final class QwenVLMPromptCacheTests: XCTestCase {
 
      func testOnlyTheVerifiedClassesAreCacheSafe() throws {
          XCTAssertTrue(isQwenHybridVLM(try makeTinyModel()))

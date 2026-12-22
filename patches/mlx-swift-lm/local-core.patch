@@ -3,28 +3,15 @@
 # against the same MLX build as the server.
 
 diff --git a/Package.swift b/Package.swift
-index 5c8612fd14b208093d6c9daa2b4710a870e5705f..db38a7d9de290f830a458962cf7866b68c6c2ed3 100644
+index 5c8612fd14b208093d6c9daa2b4710a870e5705f..19410ac6f0de68a5b33b1a352dba062db00dd51c 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -71,19 +71,37 @@ let package = Package(
+@@ -71,19 +71,24 @@ let package = Package(
          .default(enabledTraits: ["FoundationModelsIntegration"]),
      ],
      dependencies: [
 +        .package(path: "../../../../Packages/LMDGGUF"),
 +        .package(path: "../../../../Packages/LMDWeights"),
-+        // ── Dependency Update Flow ────────────────────────────────────────────────
-+        // ml-explore/mlx-swift archive  →  patches/mlx-swift/*  →  ../mlx-swift
-+        //
-+        // LMD's patches add custom Metal operations that ml-explore/mlx-swift does
-+        // not provide:
-+        //   MLXFast.turboDecodeK/V, turboQuantEncode  (TurboKV compression)
-+        //   MLXFast.preadInto, prefault               (SSD streaming)
-+        // Keep the local patched ../mlx-swift package instead of ml-explore/mlx-swift.
-+        //
-+        // LMD's patch catalog (patches/manifest.json) pins the upstream archive and
-+        // patches. LMD, mlx-swift-lm, and SwiftLM must compile the same local copy
-+        // for Swift code and Metal kernels.
-+        // ─────────────────────────────────────────────────────────────────────────
          .package(
 -            url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.1"),
 +            path: "../mlx-swift",
@@ -45,7 +32,7 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..db38a7d9de290f830a458962cf7866b6
                  "MLXLMCommon",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
-@@ -97,6 +115,7 @@ let package = Package(
+@@ -97,6 +102,7 @@ let package = Package(
          .target(
              name: "MLXVLM",
              dependencies: [
@@ -53,7 +40,7 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..db38a7d9de290f830a458962cf7866b6
                  "MLXLMCommon",
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
-@@ -111,6 +130,7 @@ let package = Package(
+@@ -111,6 +117,7 @@ let package = Package(
          .target(
              name: "MLXLMCommon",
              dependencies: [
@@ -61,7 +48,7 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..db38a7d9de290f830a458962cf7866b6
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
                  .product(name: "MLXOptimizers", package: "mlx-swift"),
-@@ -191,6 +211,8 @@ let package = Package(
+@@ -191,6 +198,8 @@ let package = Package(
          .testTarget(
              name: "MLXLMTests",
              dependencies: [

@@ -209,80 +209,91 @@ index 30413129acd5dba794e0828814a135d40b0b2f5b..3c8997cb2712c9562bf461e271607239
      var rerankerConfiguration: EncoderRerankerModelConfiguration { get }
 
      func score(
-diff --git a/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift b/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..e86bb8e88e220a8989f225a33919ab9220c81cce
---- /dev/null
-+++ b/Libraries/MLXLLM/Models/LFM2EmbeddedEncoder.swift
-@@ -0,0 +1,44 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-18.
-+
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+/// LFM2 layers for a checkpoint that supplies embeddings in place of token IDs.
-+public final class LFM2EmbeddedEncoder: Module {
-+    let layers: [LFM2DecoderLayer]
-+    @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
-+
-+    public init(_ config: LFM2Configuration, width: Int) throws {
-+        _ = try Self.geometry(config, width: width)
-+        layers = (0 ..< config.hiddenLayers).map { LFM2DecoderLayer(config, layerIdx: $0) }
-+        _embeddingNorm.wrappedValue = RMSNorm(dimensions: width, eps: config.normEps)
-+    }
-+
-+    public static func geometry(_ config: LFM2Configuration, width: Int) throws
-+        -> (layers: Int, heads: Int, intermediate: Int)
-+    {
-+        try config.validateModelConfiguration()
-+        let reservedIntermediate =
-+            Double(config.blockFFDim)
-+            * max(1, Double(config.blockFFNDimMultiplier)) + Double(config.blockMultipleOf)
-+        guard config.hiddenSize == width, config.headDimensions.isMultiple(of: 2),
-+            let intermediate = Int(exactly: reservedIntermediate.rounded(.up)), intermediate > 0
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check LFM2 encoder width and rotary head size.")
-+        }
-+        return (config.hiddenLayers, config.attentionHeads, intermediate)
-+    }
-+
-+    public func callAsFunction(_ embeddings: MLXArray, attention: any KVCache) throws -> MLXArray {
-+        var hidden = embeddings
-+        for layer in layers {
-+            try Task.checkCancellation()
-+            hidden = layer(
-+                hidden, attentionMask: .none, ssmMask: nil,
-+                cache: layer.isAttentionLayer ? attention : nil)
-+        }
-+        return embeddingNorm(hidden)
-+    }
-+}
-diff --git a/Libraries/MLXLMCommon/JinaRerankerScoring.swift b/Libraries/MLXLMCommon/JinaRerankerScoring.swift
-index e2dd7131f331239916f1287a15582189840db2a7..9c1d578dc2feb2525738273c7aa2aaf95772f83b 100644
---- a/Libraries/MLXLMCommon/JinaRerankerScoring.swift
-+++ b/Libraries/MLXLMCommon/JinaRerankerScoring.swift
-@@ -56,6 +56,19 @@ package protocol JinaRerankerEmbeddingModel: BaseLanguageModel {
+diff --git a/Libraries/MLXLLM/Models/LFM2.swift b/Libraries/MLXLLM/Models/LFM2.swift
+index a1e385fde42bd77654ea3c7ab767385faff2d785..2bc47cfe74d3528e16700a88fb8804d782151b4b 100644
+--- a/Libraries/MLXLLM/Models/LFM2.swift
++++ b/Libraries/MLXLLM/Models/LFM2.swift
+@@ -15,12 +15,12 @@ import MLXNN
+ public struct LFM2Configuration: Codable, Sendable {
+     let modelType: String
+     let vocabularySize: Int
+-    let hiddenSize: Int
+-    let hiddenLayers: Int
+-    let attentionHeads: Int
++    public let hiddenSize: Int
++    public let hiddenLayers: Int
++    public let attentionHeads: Int
+     let kvHeads: Int
+     let maxPositionEmbeddings: Int?
+-    let normEps: Float
++    public let normEps: Float
+     let convBias: Bool
+     let convLCache: Int
+     private let _blockDim: Int?
+@@ -30,9 +30,9 @@ public struct LFM2Configuration: Codable, Sendable {
+     /// `intermediate_size` is used by the Transformers LFM2.5 checkpoints while
+     /// older MLX exports use `block_ff_dim`. Prefer the architecture-specific
+     /// field when both are present, but support both checkpoint dialects.
+-    var blockFFDim: Int { _blockFFDim ?? intermediateSize ?? hiddenSize }
+-    let blockMultipleOf: Int
+-    let blockFFNDimMultiplier: Float
++    public var blockFFDim: Int { _blockFFDim ?? intermediateSize ?? hiddenSize }
++    public let blockMultipleOf: Int
++    public let blockFFNDimMultiplier: Float
+     let blockAutoAdjustFFDim: Bool
+     private let _fullAttnIdxs: [Int]?
+     private let layerTypes: [String]?
+@@ -51,7 +51,7 @@ public struct LFM2Configuration: Codable, Sendable {
+         return Array(0 ..< hiddenLayers)
+     }
+     let ropeTheta: Float
+-    var headDimensions: Int { hiddenSize / attentionHeads }
++    public var headDimensions: Int { hiddenSize / attentionHeads }
+
+     enum CodingKeys: String, CodingKey {
+         case modelType = "model_type"
+@@ -333,8 +333,8 @@ class LFM2MLP: Module, UnaryLayer {
+     }
  }
 
- extension ModelContainer {
-+    public func listwiseRerankerScores(
-+        query: String, documents: [String], instruction: String?, maxInputTokens: Int,
-+        maximumDocuments: Int, options: RerankExecutionOptions
-+    ) async throws -> [Double] {
-+        guard documents.count <= maximumDocuments else {
-+            throw RerankerError.tooManyDocuments(
-+                actual: documents.count, maximum: maximumDocuments)
-+        }
-+        return try await listwiseRerankerScores(
-+            query: query, documents: documents, instruction: instruction,
-+            maxInputTokens: maxInputTokens, family: .v3, options: options)
-+    }
-+
-     /// Score a Jina listwise reranker in document order.
+-class LFM2DecoderLayer: Module {
+-    let isAttentionLayer: Bool
++public class LFM2DecoderLayer: Module {
++    public let isAttentionLayer: Bool
+
+     @ModuleInfo(key: "self_attn") var attention: LFM2Attention?
+     @ModuleInfo(key: "conv") var conv: LFM2ShortConv?
+diff --git a/Libraries/MLXLMCommon/JinaRerankerScoring.swift b/Libraries/MLXLMCommon/JinaRerankerScoring.swift
+index e2dd7131f331239916f1287a15582189840db2a7..7fd4fc3b8a5edde914a3dfb1271ea21c2e7738b3 100644
+--- a/Libraries/MLXLMCommon/JinaRerankerScoring.swift
++++ b/Libraries/MLXLMCommon/JinaRerankerScoring.swift
+@@ -3,7 +3,7 @@
+ import MLX
+
+ /// The prompt and block protocol of a Jina listwise reranker.
+-package struct JinaRerankerFamily: Sendable, Equatable {
++public struct JinaRerankerFamily: Sendable, Equatable {
+     /// Reference blocking: documents are split into blocks that share one fused query.
+     package struct Blocking: Sendable, Equatable {
+         package var documentsPerBlock = 125
+@@ -26,7 +26,7 @@ package struct JinaRerankerFamily: Sendable, Equatable {
+     package let blocking: Blocking?
+
+     /// `jinaai/jina-reranker-v3`: one prompt of at most 64 documents.
+-    package static let v3 = Self(
++    public static let v3 = Self(
+         name: "Jina reranker v3", marksQueryInHeader: false, rankingInstruction: nil,
+         reservedTokens: [], maximumDocuments: 64, blocking: nil)
+
+@@ -60,7 +60,7 @@ extension ModelContainer {
      ///
      /// Blocked families follow the reference block geometry for `maxInputTokens`, so scores do
+     /// not depend on execution options; `maxBatchTokens` bounds each prefill step instead.
+-    package func listwiseRerankerScores(
++    public func listwiseRerankerScores(
+         query: String,
+         documents: [String],
+         instruction: String?,
 diff --git a/Libraries/MLXLMCommon/Models/EmbeddingGemma2.swift b/Libraries/MLXLMCommon/Models/EmbeddingGemma2.swift
 index 77fc9d1b47fddbe3be32c753c933531333d59a5f..3feb4133451720cdc1d7665f06fde28606558eb1 100644
 --- a/Libraries/MLXLMCommon/Models/EmbeddingGemma2.swift

@@ -171,6 +171,11 @@ jobs:
           Products/Build/Release/lmd --help
           Products/Build/Release/swiftlm/SwiftLM --help
 
+      - name: Test SwiftLM with the prepared dependencies
+        run: |
+          validation-tools/Tools/.build/debug/lmd-maintenance record --log "$RUNNER_TEMP/lmd-proof/swiftlm-tests.log" \
+            make -C Products/Patched/SwiftLM test
+
       - name: Run real Gemma video regressions without pretrained models
         env:
           LMD_TEST_FILTER: GemmaVideoFrameTests

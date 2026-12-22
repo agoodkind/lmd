@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import MLXLLM
 import MLXLMCommon
 
 // MARK: - DeepseekOCRConfiguration

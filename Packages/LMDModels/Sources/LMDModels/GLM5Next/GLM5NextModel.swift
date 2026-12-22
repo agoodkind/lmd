@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import LMDWeights
 import MLX
 import MLXLLM
 import MLXLMCommon
@@ -29,7 +30,7 @@ final class GLM5NextMLP: Module, UnaryLayer {
   }
 
   func callAsFunction(_ x: MLXArray) -> MLXArray {
-    down(limitedProduct(gate(x), up(x), limit: limit, precise: false))
+    down(ExpertStream.limitedProduct(gate(x), up(x), limit: limit, precise: false))
   }
 }
 
@@ -56,7 +57,7 @@ final class GLM5NextMoE: Module, UnaryLayer {
       numExperts: settings.experts,
       activation: silu
     ) { gate, up in
-      limitedProduct(gate, up, limit: settings.limit, precise: false)
+      ExpertStream.limitedProduct(gate, up, limit: settings.limit, precise: false)
     }
     _shared.wrappedValue = GLM5NextMLP(settings, width: settings.moeIntermediate)
     super.init()

@@ -3,9 +3,36 @@
 # LMD needs the internal Qwen2 layers to supply [input embeddings](https://github.com/ml-explore/mlx-swift-lm/issues/82).
 
 diff --git a/Libraries/MLXLLM/Models/Llama.swift b/Libraries/MLXLLM/Models/Llama.swift
-index e899c4cf11d80e4255436accdacbc1e4eed39ccd..b0ed94b841b649faee11d7040874d58bd793c786 100644
+index e899c4cf11d80e4255436accdacbc1e4eed39ccd..73643db2637e28bd7ead96340bdcd18670321f60 100644
 --- a/Libraries/MLXLLM/Models/Llama.swift
 +++ b/Libraries/MLXLLM/Models/Llama.swift
+@@ -7,7 +7,7 @@ import MLXNN
+
+ // port of https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/llama.py
+
+-class LlamaAttention: Module {
++public class LlamaAttention: Module {
+
+     let args: LlamaConfiguration
+     let scale: Float
+@@ -19,7 +19,7 @@ class LlamaAttention: Module {
+
+     let rope: RoPELayer
+
+-    init(_ args: LlamaConfiguration) {
++    public init(_ args: LlamaConfiguration) {
+         self.args = args
+
+         let dim = args.hiddenSize
+@@ -41,7 +41,7 @@ class LlamaAttention: Module {
+             maxPositionEmbeddings: args.maxPositionEmbeddings)
+     }
+
+-    func callAsFunction(
++    public func callAsFunction(
+         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
+     ) -> MLXArray {
+         let (B, L) = (x.dim(0), x.dim(1))
 @@ -120,7 +120,7 @@ class LlamaTransformerBlock: Module {
 
  public class LlamaModelInner: Module {
