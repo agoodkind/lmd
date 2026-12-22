@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import LMDWeights
 import MLXLLM
 import MLXLMCommon
 

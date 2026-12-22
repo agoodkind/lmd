@@ -34,6 +34,26 @@ extension Qwen4MoEModel: DFlashBatchTargetModel {
 
   public var dflashIsHybridGDN: Bool { true }
   public var dflashUseTapeRollback: Bool { false }
+
+  public func forwardBatchWithCapture(
+    _ inputs: MLXArray, caches: [[KVCache]], captureLayerIDs: Set<Int>
+  ) -> (MLXArray, [Int: MLXArray]) {
+    let batchDimensions = 2
+    precondition(
+      inputs.ndim == batchDimensions && !caches.isEmpty
+        && inputs.dim(0) == caches.count && inputs.dim(1) > 0,
+      "Expected [batch, width] Qwen4 verification tokens.")
+    precondition(
+      caches.allSatisfy { $0.count == kvHeads.count },
+      "Each Qwen4 request requires a cache for every layer.")
+    if caches.count == 1 {
+      return forwardWithCapture(inputs, cache: caches[0], captureLayerIDs: captureLayerIDs)
+    }
+    let layers = kvHeads.indices.map { index in
+      Qwen4VerificationCache(rows: caches.map { $0[index] }, width: inputs.dim(1))
+    }
+    return forwardWithCapture(inputs, cache: layers, captureLayerIDs: captureLayerIDs)
+  }
 }
 
 // MARK: - Qwen4RecurrentCache

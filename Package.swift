@@ -380,7 +380,7 @@ let package = Package(
     nimbleTests(
       "SwiftLMBackendTests",
       dependencies: [
-        "AppLogger", "LMDServing", "SwiftLMBackend", "SwiftLMCore",
+        "AppLogger", "LMDServing", "MLXInferenceCore", "SwiftLMBackend", "SwiftLMCore",
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLX", package: "mlx-swift"),

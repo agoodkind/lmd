@@ -4,14 +4,14 @@
 # and ignore the rows it adds for padding.
 
 diff --git a/Libraries/MLXVLM/Models/Gemma4.swift b/Libraries/MLXVLM/Models/Gemma4.swift
-index 1f9d939505cb37239f5499b1bedbee44d5080d86..6a340039d10b2db04f9b0f01645dfe72fa3a7458 100644
+index 1f9d939505cb37239f5499b1bedbee44d5080d86..3fdc960fddc092226f486751d1454a231bb876da 100644
 --- a/Libraries/MLXVLM/Models/Gemma4.swift
 +++ b/Libraries/MLXVLM/Models/Gemma4.swift
 @@ -424,6 +424,7 @@ public struct Gemma4Configuration: Codable, Sendable {
      public let eoiTokenId: Int?
      public let visionSoftTokensPerImage: Int
      public let visionSoftTokensPerVideoFrame: Int
-+    public let videoFrameChunkSize: Int
++    fileprivate let videoFrameChunkSize: Int
      public let tieWordEmbeddings: Bool
 
      private let _vocabularySize: Int?

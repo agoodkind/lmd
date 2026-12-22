@@ -24,7 +24,13 @@ public final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
   public var dflashIsHybridGDN: Bool { false }
 
   public func newCache(parameters _: GenerateParameters?) throws -> [KVCache] {
-    try target.newDFlashCache()
+    try target.newCache(parameters: nil).map { entry -> KVCache in
+      guard let arrays = entry as? ArraysCache else { return entry }
+      // Verification can reject a token after the model has updated several history slots.
+      let checkpoint = MambaCache()
+      arrays.copyContents(to: checkpoint)
+      return checkpoint
+    }
   }
 
   public func prepare(
@@ -54,9 +60,23 @@ public final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
   public func dflashHiddenStates(
     inputIDs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
   ) -> (MLXArray, [Int: MLXArray]) {
-    // DFlash reserves key zero for the embedding. Training indices start at decoder layer zero.
-    let (hidden, completed) = target.draftFeatures(
-      inputIDs, cache: cache, layers: Set(captureLayerIDs.map { $0 - 1 }))
-    return (hidden, Dictionary(uniqueKeysWithValues: completed.map { ($0.key + 1, $0.value) }))
+    var features = [Int: MLXArray]()
+    let streamAxis = -2
+    let hidden = target.hiddenStates(inputIDs, cache: cache) { index, streams in
+      // DFlash reserves index zero for token embeddings.
+      let key = index + 1
+      guard captureLayerIDs.contains(key) else { return }
+      let rows = streams.reshaped(
+        inputIDs.dim(0), inputIDs.dim(1), self.target.residualStreamCount, -1)
+      features[key] = rows.mean(axis: streamAxis)
+    }
+    for entry in cache {
+      if let list = entry as? CacheList {
+        list.offset = list[0].offset
+      } else if let recurrent = entry as? MambaCache {
+        recurrent.offset += inputIDs.dim(1)
+      }
+    }
+    return (hidden, features)
   }
 }

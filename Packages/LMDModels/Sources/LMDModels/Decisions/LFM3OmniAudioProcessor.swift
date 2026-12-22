@@ -72,10 +72,9 @@ struct LFM3OmniAudioProcessor {
     window = (0..<Self.fftSize).map { index in
       Float(half - half * cos(turn * Double(index) / Double(Self.fftSize)))
     }
-    filters = SlaneyFilterbank.weights(
+    filters = D1OmniMelFrontend.slaneyFilterbank(
       melBins: parsed.featureExtractor.featureSize,
       fftSize: Self.fftSize,
-      sampleRate: Self.sampleRate,
       roundTriangleToFloat32: false)
   }
 

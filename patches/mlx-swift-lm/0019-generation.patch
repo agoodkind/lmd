@@ -17,21 +17,18 @@ index 4b66e935d5125e9b30d60db422db7ed1573a3254..c89c3e62308560189cc05222f296e59d
                          text: text, entryID: entryID, destination: .response, into: channel)
                  case .info(let info):
 diff --git a/Libraries/MLXLLM/LLMModel.swift b/Libraries/MLXLLM/LLMModel.swift
-index b9ab78bcc8550d3d3651c440b05470cccc1ce575..0cad485b89a6d2113fb4676ae7aa05d6fd3aa7cb 100644
+index b9ab78bcc8550d3d3651c440b05470cccc1ce575..83ecd2fe94a464cbe219464d108401fb9ba14813 100644
 --- a/Libraries/MLXLLM/LLMModel.swift
 +++ b/Libraries/MLXLLM/LLMModel.swift
-@@ -3,6 +3,10 @@
+@@ -3,7 +3,6 @@
  import Foundation
  import MLX
  import MLXLMCommon
-+import os
-+
-+/// Reports completed prompt positions to the SwiftLM server.
-+public nonisolated(unsafe) var activePrefillProgressHook: ((Int, Int) -> Void)? = nil
-
+-
  /// Marker protocol for LLMModels
  public protocol LLMModel: LanguageModel, LoRAModel {
-@@ -27,8 +31,29 @@ extension LLMModel {
+
+@@ -27,8 +26,29 @@ extension LLMModel {
      ) throws
          -> PrepareResult
      {
@@ -62,7 +59,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..0cad485b89a6d2113fb4676ae7aa05d6
          let total = y.tokens.size
 
          // A prompt that fits in one chunk is handed to the iterator whole,
-@@ -37,31 +62,153 @@ extension LLMModel {
+@@ -37,31 +57,66 @@ extension LLMModel {
          // at any prompt length.
          guard total > stepSize else { return .tokens(y) }
 
@@ -106,7 +103,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..0cad485b89a6d2113fb4676ae7aa05d6
      }
  }
 +
-+private extension PrefillParameters.Chunks {
++public extension PrefillParameters.Chunks {
 +    mutating func advanceText(
 +        _ text: LMInput.Text, model: any LanguageModel, cache: [KVCache],
 +        state: inout LMOutput.State?, active: (any ActiveAttentionStorage)? = nil
@@ -118,94 +115,7 @@ index b9ab78bcc8550d3d3651c440b05470cccc1ce575..0cad485b89a6d2113fb4676ae7aa05d6
 +            state = output.state
 +            // Finish all cache writes before another request can use the model.
 +            eval(cache)
-+            activePrefillProgressHook?(range.upperBound, text.tokens.size)
 +        }
-+    }
-+}
-+
-+extension TokenIterator {
-+    /// Await permission outside the model container before each text prefill step.
-+    /// Models with custom preparation run it under the first permit.
-+    public init(
-+        input: LMInput, container: ModelContainer, modelID: ObjectIdentifier,
-+        cache: [KVCache]? = nil, state: LMOutput.State? = nil,
-+        parameters: GenerateParameters, components: GenerationComponents = .init(),
-+        beforeNextChunk: @Sendable () async -> Void
-+    ) async throws {
-+        var pending = TextPreparation.start(input, cache, state)
-+        while true {
-+            try Task.checkCancellation()
-+            await beforeNextChunk()
-+            try Task.checkCancellation()
-+            let result = try await container.perform(nonSendable: pending) { context, request in
-+                try Task.checkCancellation()
-+                guard ObjectIdentifier(context.model) == modelID else {
-+                    throw ModelFactoryError.invalidConfiguration(
-+                        "The model changed during prompt preparation. Restart the request.")
-+                }
-+                return try SendableBox(request.advance(
-+                    model: context.model, parameters: parameters, components: components))
-+            }
-+            pending = result.consume()
-+            try Task.checkCancellation()
-+            if case .ready(let iterator) = pending {
-+                self = iterator
-+                return
-+            }
-+        }
-+    }
-+}
-+
-+private enum TextPreparation {
-+    case start(LMInput, [KVCache]?, LMOutput.State?)
-+    case processing(LMInput, TokenIterator, PrefillParameters.Chunks, LMOutput.State?)
-+    case ready(TokenIterator)
-+
-+    func advance(
-+        model: any LanguageModel, parameters: GenerateParameters, components: GenerationComponents
-+    ) throws -> Self {
-+        let input: LMInput
-+        var iterator: TokenIterator
-+        var chunks: PrefillParameters.Chunks
-+        var state: LMOutput.State?
-+        switch self {
-+        case .start(let original, let cache, let initial):
-+            var options = parameters
-+            if model is any LLMModel, !model.capabilities.contains(.blockDiffusion),
-+                original.image == nil, original.video == nil, original.audio == nil,
-+                original.multimodalTokenTypes == nil, original.text.mask == nil,
-+                original.text.tokens.ndim == 1, parameters.activeAttention == nil,
-+                cache?.contains(where: { $0 is any SparsePromptCache }) != true
-+            {
-+                options.prefill.deferredTextChunks = OSAllocatedUnfairLock(initialState: nil)
-+            }
-+            iterator = try TokenIterator(
-+                input: original, model: model, cache: cache, state: initial,
-+                parameters: options, components: components)
-+            guard let schedule = options.prefill.deferredTextChunks?.withLock({ $0 }) else {
-+                return .ready(iterator)
-+            }
-+            chunks = schedule
-+            input = original
-+            state = initial
-+        case .processing(let original, let current, let schedule, let previous):
-+            input = original
-+            iterator = current
-+            chunks = schedule
-+            state = previous
-+        case .ready:
-+            return self
-+        }
-+        let start = Date.timeIntervalSinceReferenceDate
-+        if chunks.hasNext {
-+            try chunks.advanceText(input.text, model: model, cache: iterator.cache, state: &state)
-+            iterator.promptPrefillTime += Date.timeIntervalSinceReferenceDate - start
-+            return .processing(input, iterator, chunks, state)
-+        }
-+        try iterator.finishPreparation(
-+            input: input, result: .tokens(input.text[chunks.processed...]), prefill: parameters.prefill)
-+        iterator.promptPrefillTime += Date.timeIntervalSinceReferenceDate - start
-+        return .ready(iterator)
 +    }
 +}
 +
@@ -295,7 +205,7 @@ index b64892b0a421af02d9736b4fe2ae963d03925322..b98818af05d432120084b124a5958a49
          var screened = self
          screened.prompt = .chat(
 diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
-index 2ee25ac49d23c9958168e16917fa1112e527b8ff..c11c5e40a1bd1cecc5e4839ab107f4bda4b9f8f3 100644
+index 2ee25ac49d23c9958168e16917fa1112e527b8ff..4495b13d45e1ca4c704706df58fddcfc13c7fcad 100644
 --- a/Libraries/MLXLMCommon/Evaluate.swift
 +++ b/Libraries/MLXLMCommon/Evaluate.swift
 @@ -3,6 +3,7 @@
@@ -801,7 +711,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..c11c5e40a1bd1cecc5e4839ab107f4bd
 +    }
 
 -        switch try model.prepare(input, cache: cache, state: state, prefill: prefill) {
-+    package mutating func finishPreparation(
++    public mutating func finishPreparation(
 +        input: LMInput, result: PrepareResult, prefill: PrefillParameters
 +    ) throws {
 +        let inputLength = input.text.cacheSequenceLength
@@ -822,7 +732,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..c11c5e40a1bd1cecc5e4839ab107f4bd
          }
 
 +        try activeStore?.check()
-+        try expertModel?.checkExpertReads()
++        try expertModel?.expertStreaming?.throwIfFailed()
          try kvCachePlan.applyAndValidate(to: cacheStorage)
      }
 
@@ -867,7 +777,7 @@ index 2ee25ac49d23c9958168e16917fa1112e527b8ff..c11c5e40a1bd1cecc5e4839ab107f4bd
              // compute the next state and async eval the next token
              let token = step(previous: previousY)
 +            // The server checks the failure again before publishing the completion.
-+            if expertModel?.expertReadFailed == true || activeStore?.failed == true { return nil }
++            if expertModel?.expertStreaming?.shouldStop == true || activeStore?.failed == true { return nil }
              y = .init(tokens: token)
              // A step's cache update feeds the next token, so evaluating the token
              // settles it. Caches can also hold state outside that graph, so the
@@ -1338,7 +1248,7 @@ index 8a71431ec46004e9b22e3da996e0ee52dcf6d145..805b84da0253212256b4ecd6edd15330
                  []
              }
 diff --git a/Libraries/MLXLMCommon/LanguageModel.swift b/Libraries/MLXLMCommon/LanguageModel.swift
-index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..4fabd3ac3b1db072c530fa8d195b2e09ef6674c4 100644
+index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..071df7bec0ec69ec50541b8e107bdba068255134 100644
 --- a/Libraries/MLXLMCommon/LanguageModel.swift
 +++ b/Libraries/MLXLMCommon/LanguageModel.swift
 @@ -92,7 +92,7 @@ extension BaseLanguageModel {
@@ -1387,7 +1297,7 @@ index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..4fabd3ac3b1db072c530fa8d195b2e09
          }
      }
 
-@@ -681,3 +696,28 @@ package protocol HiddenStateLanguageModel: LanguageModel {
+@@ -681,3 +696,20 @@ package protocol HiddenStateLanguageModel: LanguageModel {
      /// same logits as ``LanguageModel/callAsFunction(_:cache:)``.
      func projectLogits(_ hiddenStates: MLXArray) -> MLXArray
  }
@@ -1404,14 +1314,6 @@ index ce2189294b39dbd8cc5c847d770f1d5b6e3e8a0b..4fabd3ac3b1db072c530fa8d195b2e09
 +}
 +
 +extension MTPLanguageModel {
-+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray] {
-+        callMTP(inputs, cache: cache)
-+    }
-+
-+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?) -> [MLXArray] {
-+        callMTP(inputs, cache: cache, mtpCaches: nil)
-+    }
-+
 +    public func makeMTPCaches(parameters: GenerateParameters?) -> [[KVCache]] {
 +        []
 +    }
@@ -1521,10 +1423,10 @@ index eca553045a26d543600a96dcc62602bccdbd3cbc..87efb5d3d9e63c124bdb70abfabc651c
 -    }
  }
 diff --git a/Libraries/MLXVLM/VLMModel.swift b/Libraries/MLXVLM/VLMModel.swift
-index 01579438489c1c115b3979a1ad0e8fdfce5a2182..13833e389369c4cbdc601080559fa8c9c973ea80 100644
+index 01579438489c1c115b3979a1ad0e8fdfce5a2182..aaac375369771a1014b76d7a8e6def4ddcaaee13 100644
 --- a/Libraries/MLXVLM/VLMModel.swift
 +++ b/Libraries/MLXVLM/VLMModel.swift
-@@ -1,15 +1,61 @@
+@@ -1,15 +1,36 @@
  // Copyright © 2024 Apple Inc.
 
 +import Foundation
@@ -1552,31 +1454,6 @@ index 01579438489c1c115b3979a1ad0e8fdfce5a2182..13833e389369c4cbdc601080559fa8c9
 +    func configuredProcessor(
 +        _ processor: any UserInputProcessor, in directory: URL, tokenizerDirectory: URL
 +    ) throws -> any UserInputProcessor
-+}
-+
-+/// These models retain a constant rotary delta per prompt. Only their KV caches advance at decode.
-+public protocol BatchedVisionDecoder: VLMModel {
-+    /// Each token in this set consumes a visual feature during prefill.
-+    var visionTokenIDs: Set<Int> { get }
-+    /// Text continuations reuse the rotary delta from the preceding visual prompt.
-+    var visionDeltaKey: LMOutput.Key<MLXArray> { get }
-+
-+    /// Decode one token per row after independently preparing each multimodal prompt.
-+    func decodeBatch(
-+        _ tokens: MLXArray, cache: [KVCache], offsets: [Int], states: [LMOutput.State?]
-+    ) -> MLXArray
-+}
-+
-+extension BatchedVisionDecoder {
-+    func decodePositions(
-+        offsets: [Int], states: [LMOutput.State?]
-+    ) -> MLXArray {
-+        let deltas = states.map { state in
-+            (state?[visionDeltaKey] ?? MLXArray(0)).asType(.int32).reshaped(1)
-+        }
-+        let positions = MLXArray(offsets.map(Int32.init)) + concatenated(deltas)
-+        return broadcast(positions.reshaped(1, offsets.count, 1), to: [3, offsets.count, 1])
-+    }
 +}
 +
  extension LMInput.Text {

@@ -8,10 +8,10 @@
 
 import AppLogger
 import ArgumentParser
+import LMDModels
 import LMDServing
 import MLXInferenceCore
 import MLXLMCommon
-import MLXVLM
 
 private let log = AppLogger.logger(category: "MLXServerVision")
 

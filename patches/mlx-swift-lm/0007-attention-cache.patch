@@ -71,7 +71,7 @@ index 12374dd3a39920a6c55f5dfaf5e8614efbe16772..f0a2e85956e838f75525f569660e2ee1
      quantizedKeys: (MLXArray, MLXArray, MLXArray?),
      quantizedValues: (MLXArray, MLXArray, MLXArray?),
 diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
-index 83623729883baff5e747c90a90861079b80f5a9f..b339ddecac63d713aaf775604843396a4879fe07 100644
+index 83623729883baff5e747c90a90861079b80f5a9f..74301d82a88906e5e2c03d241b011d1ed2c74375 100644
 --- a/Libraries/MLXLMCommon/KVCache.swift
 +++ b/Libraries/MLXLMCommon/KVCache.swift
 @@ -5,7 +5,7 @@ import MLX
@@ -383,7 +383,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..b339ddecac63d713aaf775604843396a
 +
 +    /// Evaluating the forward must also realize the cast. Otherwise the lazy BF16 array
 +    /// keeps the full FP32 source alive until the next request step.
-+    package func committingDelta(_ output: MLXArray) -> MLXArray {
++    public func committingDelta(_ output: MLXArray) -> MLXArray {
 +        guard recurrentState == .bf16, cache.indices.contains(1), let matrix = cache[1] else {
 +            return output
 +        }

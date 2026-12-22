@@ -11,6 +11,12 @@ import Foundation
 import LMDGGUF
 import MLX
 
+public protocol CheckedExpertModel {
+  var expertStreaming: ExpertStream? { get }
+}
+
+// MARK: - ExpertMetrics
+
 public struct ExpertMetrics: Codable, Sendable {
   public internal(set) var bytesRead: Int64 = 0
   public internal(set) var readCount: Int64 = 0
@@ -108,6 +114,7 @@ public final class ExpertStream: @unchecked Sendable {
 
   public let reservation: ExpertReservation
   public let namespaces: [String]
+  public var shouldStop: Bool { Task.isCancelled || failed }
   public var failed: Bool { statusLock.withLock { failure != nil } }
 
   public init(

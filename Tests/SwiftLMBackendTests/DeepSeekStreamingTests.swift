@@ -73,10 +73,10 @@ final class DeepSeekStreamingTests: XCTestCase {
       let tokens = MLXArray([1, 2], [1, 2])
       let actual = streamed(tokens, cache: nil)
       try checkedEval(actual)
-      try streamed.checkExpertReads()
+      try storage.throwIfFailed()
       expect(storage.metrics().readCount) > 0
       let resident = try await load(directory, stream: false)
-      expect(resident.streamsExperts) == false
+      expect(resident.expertStreaming == nil) == true
       let reference = resident(tokens, cache: nil)
       expect(allClose(actual, reference, rtol: 1e-5, atol: 1e-5).item(Bool.self)) == true
     }

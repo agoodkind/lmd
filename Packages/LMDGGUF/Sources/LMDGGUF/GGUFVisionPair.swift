@@ -56,6 +56,35 @@ public struct GGUFVisionPair: Sendable {
     visionEnd = try token("<|vision_end|>")
   }
 
+  public func configuration(text: Data, vision: Data, vocabulary: GGUFVocabulary) throws -> Data {
+    guard
+      let language = try JSONSerialization.jsonObject(with: text, options: .mutableContainers)
+        as? NSMutableDictionary
+    else { throw GGUFError("Expected a GGUF language configuration.") }
+    let fields: NSMutableDictionary = [
+      "model_type": family,
+      "text_config": language,
+      "vision_config": try JSONSerialization.jsonObject(with: vision),
+      "image_token_id": imageToken,
+      "video_token_id": videoToken,
+      "vision_start_token_id": visionStart,
+      "vision_end_token_id": visionEnd,
+      "vocab_size": vocabulary.tokens.count,
+    ]
+    if let sections {
+      guard let stops = language["eos_token_id"] as? [Int] else {
+        throw GGUFError("Invalid Qwen3-VL rotary sections or missing EOS tokens.")
+      }
+      language["model_type"] = "qwen3_vl_text"
+      language["rope_scaling"] =
+        ["mrope_interleaved": true, "mrope_section": sections] as [String: any Sendable]
+      fields["eos_token_id"] = stops
+    } else {
+      fields["eos_token_id"] = vocabulary.eos
+    }
+    return try JSONSerialization.data(withJSONObject: fields)
+  }
+
   private static func rotarySections(_ archive: GGUFArchive, headSize: Int) throws -> [Int] {
     let pair = 2
     let widthAxis = 2

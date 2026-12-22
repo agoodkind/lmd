@@ -234,24 +234,34 @@ struct GuidedChat: Sendable {
   ) async throws -> Result {
     log.debug("guided.generation_started")
     if let beforeNextToken {
-      // The async loop releases the container before it waits for the next token.
+      let (prepared, modelID) = try await prepareSession(
+        input: input,
+        container: container,
+        prefill: prefill,
+        firstEmission: firstEmission)
+      let session = prepared.value
+      defer { session.finalize() }
+      let checkModel: @Sendable (ModelContext) throws -> Void = { context in
+        try Task.checkCancellation()
+        guard ObjectIdentifier(context.model) == modelID else {
+          throw ModelFactoryError.invalidConfiguration(
+            "The model changed during guided generation. Restart the request.")
+        }
+      }
       return try await collect(emit: emit) { publish in
-        try await GuidedGenerationLoop.run(
-          input: input,
-          container: container,
-          constraint: constraint,
-          maxTokens: maximum,
-          vocabSize: vocabulary.tokenizer.vocabSize,
-          kvCache: cache,
-          recurrentState: parameters.recurrentState,
-          attentionFormat: parameters.attentionFormat,
-          whitespaceBias: vocabulary.whitespaceBias,
-          whitespaceTokenIDs: vocabulary.whitespaceIDs,
-          logitSampler: parameters.sampler(),
-          prefill: prefill,
-          firstEmission: firstEmission,
-          beforeNextToken: beforeNextToken,
-          emit: publish)
+        while try session.canAdvance() {
+          await beforeNextToken()
+          try Task.checkCancellation()
+          try await container.perform { try checkModel($0) }
+          try Task.checkCancellation()
+          guard let tokens = try session.sample(publish) else { break }
+          try await container.perform(nonSendable: session.forward) { context, forward in
+            // Another request can replace the model during sampling or emission.
+            try checkModel(context)
+            try forward(context.model, tokens)
+          }
+        }
+        return try session.finish(publish)
       }
     }
     return try await container.perform { context in
@@ -272,6 +282,33 @@ struct GuidedChat: Sendable {
           firstEmission: firstEmission,
           emit: publish)
       }
+    }
+  }
+
+  private func prepareSession(
+    input: LMInput,
+    container: ModelContainer,
+    prefill: PrefillParameters,
+    firstEmission: (@Sendable (Int) -> Void)?
+  ) async throws -> (GenerationStep<GuidedGenerationLoop.Session>, ObjectIdentifier) {
+    try await container.perform(nonSendable: input) { context, prompt in
+      try Task.checkCancellation()
+      let session = try GuidedGenerationLoop.prepare(
+        input: prompt,
+        context: context,
+        constraint: constraint,
+        maxTokens: maximum,
+        vocabSize: vocabulary.tokenizer.vocabSize,
+        kvCache: cache,
+        recurrentState: parameters.recurrentState,
+        attentionFormat: parameters.attentionFormat,
+        whitespaceBias: vocabulary.whitespaceBias,
+        whitespaceTokenIDs: vocabulary.whitespaceIDs,
+        logitSampler: parameters.sampler(),
+        prefill: prefill,
+        firstEmission: firstEmission,
+        settleCache: true)
+      return (GenerationStep(session), ObjectIdentifier(context.model))
     }
   }
 

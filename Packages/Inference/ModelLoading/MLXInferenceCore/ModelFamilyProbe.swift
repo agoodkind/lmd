@@ -63,6 +63,8 @@ struct ModelFamilyProbe {
       }
       let profile = try Qwen3OmniChatAdmission.inspect(
         directory, configuration: metadata())
+      // The standalone inference engine can load a model before the server starts.
+      await Qwen3OmniChatAdmission.registerModelTypes()
       return ModelArchitectureInfo(
         modelType: Qwen3OmniChatAdmission.modelType,
         processorClass: Qwen3OmniChatAdmission.processorClass,

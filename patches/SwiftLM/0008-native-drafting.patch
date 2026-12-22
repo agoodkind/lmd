@@ -5,10 +5,10 @@
 
 diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f3fae7cdae7e3bbef5dfe11e0d9b94919171863
+index 0000000000000000000000000000000000000000..08bbdbeb3e62f638d5d9327452c3da2ac09eb36e
 --- /dev/null
 +++ b/tests/SwiftLMTests/NativeMTPTests.swift
-@@ -0,0 +1,1425 @@
+@@ -0,0 +1,1426 @@
 +//
 +//  NativeMTPTests.swift
 +//  SwiftLMTests
@@ -27,7 +27,7 @@ index 0000000000000000000000000000000000000000..4f3fae7cdae7e3bbef5dfe11e0d9b949
 +import LMDServing
 +import MLX
 +import MLXLLM
-+@_spi(Testing) import MLXLMCommon
++@testable import MLXLMCommon
 +import MLXNN
 +import MLXVLM
 +import MLXInferenceCore
@@ -336,7 +336,8 @@ index 0000000000000000000000000000000000000000..4f3fae7cdae7e3bbef5dfe11e0d9b949
 +            parameters.kvCache = try width.configuration(compressionStart: 16)
 +            var iterator = try MTPSpeculativeTokenIterator(
 +                input: input, mainModel: target, drafter: head, parameters: parameters, blockSize: 2)
-+            XCTAssertEqual(iterator.turboQuantLayerCount, 1)
++            let layers = iterator.mainCache.compactMap { $0 as? TurboQuantKVCache }
++            XCTAssertEqual(layers.filter { $0.isCompressed }.count, 1)
 +            var result = [Int]()
 +            while let token = iterator.next() { result.append(token) }
 +            XCTAssertEqual(result.count, 8)

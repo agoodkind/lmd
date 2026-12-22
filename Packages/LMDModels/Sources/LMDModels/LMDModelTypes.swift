@@ -23,6 +23,7 @@ public enum LMDModelTypes {
     await registerDotsOcr()
     await registerGlm4V()
     await registerQwen4Vision()
+    await Qwen3OmniChatAdmission.registerModelTypes()
     await InklingModelAdmission.registerModelTypes()
     await VLMModelFactory.registerDeepSeekV41Vision()
     await VLMTypeRegistry.shared.registerModelType("glm5_next") { data in

@@ -104,7 +104,7 @@ let tests: [Target] = [
   testTarget("SwiftLMCoreTests", ["SwiftLMCore"]),
   testTarget(
     "SwiftLMBackendTests",
-    ["AppLogger", "LMDServing", "SwiftLMBackend", "SwiftLMCore"],
+    ["AppLogger", "LMDServing", "MLXInferenceCore", "SwiftLMBackend", "SwiftLMCore"],
     external: modelTestLibraries,
     resources: [.folderReference(path: "Tests/SwiftLMBackendTests/Fixtures/GemmaVideoTokenizer")]),
   testTarget(

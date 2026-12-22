@@ -420,7 +420,7 @@ index a41cfa991412b0fdf2a20cfd9e68bdd04f24ceb9..90590221d6853993cf90db4b3de14d7d
                  prefix: prefix, ids: ids, markers: markers, question: named.question,
                  calibrate: media == nil)
 diff --git a/Libraries/MLXDecisions/Models/D1OmniAudio.swift b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
-index aa187f441ed853fc7ec29523fafb4f1636af937c..691590e4ed3b8607f855f2cf111fae7c7cb9e862 100644
+index aa187f441ed853fc7ec29523fafb4f1636af937c..737cf404edb5a6e0da36582554cd9f0692299ee9 100644
 --- a/Libraries/MLXDecisions/Models/D1OmniAudio.swift
 +++ b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
 @@ -100,21 +100,19 @@ func d1OmniWaveform(_ audio: UserInput.Audio) async throws -> MLXArray {
@@ -449,56 +449,40 @@ index aa187f441ed853fc7ec29523fafb4f1636af937c..691590e4ed3b8607f855f2cf111fae7c
          }
          return try d1OmniWaveform(samples)
      }
-@@ -162,42 +160,13 @@ struct D1OmniMelFrontend {
-     /// librosa `filters.mel(sr, n_fft, n_mels, norm="slaney")`, row-major `[melBins, fftSize / 2 + 1]`.
+@@ -124,7 +122,7 @@ func d1OmniWaveform(_ audio: UserInput.Audio) async throws -> MLXArray {
+
+ /// NeMo `FilterbankFeatures` in eval mode: preemphasis, centred STFT, power, Slaney mel, log and
+ /// per-bin normalisation over the valid frames. Always float32.
+-struct D1OmniMelFrontend {
++public struct D1OmniMelFrontend {
+     static let sampleRate = 16_000
+     static let minimumSamples = 8_000
+     static let maximumSamples = 480_000
+@@ -163,6 +161,12 @@ struct D1OmniMelFrontend {
      ///
      /// Computed in Double with librosa's float32 roundings, which reproduces it bit for bit.
--    static func slaneyFilterbank(melBins: Int) -> [Float] {
--        let fSp = 200.0 / 3
--        let minLogHz = 1000.0
--        let minLogMel = minLogHz / fSp
--        let logStep = Foundation.log(6.4) / 27.0
--        func hzToMel(_ f: Double) -> Double {
--            f >= minLogHz ? minLogMel + Foundation.log(f / minLogHz) / logStep : f / fSp
--        }
--        func melToHz(_ m: Double) -> Double {
--            m >= minLogMel ? minLogHz * Foundation.exp(logStep * (m - minLogMel)) : fSp * m
--        }
--
--        // np.linspace: i * step + start, with the last point set to stop.
--        let low = hzToMel(0)
--        let high = hzToMel(Double(sampleRate) / 2)
--        let points = melBins + 2
--        let step = (high - low) / Double(points - 1)
--        var mels = (0 ..< points).map { Double($0) * step + low }
--        mels[points - 1] = high
--        let hz = mels.map(melToHz)
--
--        // np.fft.rfftfreq
--        let binWidth = 1.0 / (Double(fftSize) * (1.0 / Double(sampleRate)))
--        let bins = fftSize / 2 + 1
--        var weights = [Float](repeating: 0, count: melBins * bins)
--        for i in 0 ..< melBins {
--            let norm = 2.0 / (hz[i + 2] - hz[i])
--            for k in 0 ..< bins {
--                let f = Double(k) * binWidth
--                let lower = -(hz[i] - f) / (hz[i + 1] - hz[i])
--                let upper = (hz[i + 2] - f) / (hz[i + 2] - hz[i + 1])
+     static func slaneyFilterbank(melBins: Int) -> [Float] {
++        slaneyFilterbank(melBins: melBins, fftSize: fftSize, roundTriangleToFloat32: true)
++    }
++
++    public static func slaneyFilterbank(
++        melBins: Int, fftSize: Int, roundTriangleToFloat32: Bool
++    ) -> [Float] {
+         let fSp = 200.0 / 3
+         let minLogHz = 1000.0
+         let minLogMel = minLogHz / fSp
+@@ -193,8 +197,9 @@ struct D1OmniMelFrontend {
+                 let f = Double(k) * binWidth
+                 let lower = -(hz[i] - f) / (hz[i + 1] - hz[i])
+                 let upper = (hz[i + 2] - f) / (hz[i + 2] - hz[i + 1])
 -                let triangle = Float(Swift.max(0, Swift.min(lower, upper)))
 -                weights[i * bins + k] = Float(Double(triangle) * norm)
--            }
--        }
--        return weights
-+    static func slaneyFilterbank(
-+        melBins: Int, fftSize: Int = D1OmniMelFrontend.fftSize,
-+        roundTriangleToFloat32: Bool = true
-+    ) -> [Float] {
-+        SlaneyFilterbank.weights(
-+            melBins: melBins, fftSize: fftSize, sampleRate: sampleRate,
-+            roundTriangleToFloat32: roundTriangleToFloat32)
-     }
-
-     /// A waveform `[N]` -> features `[1, N / 160 + 1, melBins]` and the number of valid frames.
++                let triangle = Swift.max(0, Swift.min(lower, upper))
++                let rounded = roundTriangleToFloat32 ? Double(Float(triangle)) : triangle
++                weights[i * bins + k] = Float(rounded * norm)
+             }
+         }
+         return weights
 diff --git a/Libraries/MLXDecisions/Models/D1OmniVision.swift b/Libraries/MLXDecisions/Models/D1OmniVision.swift
 index 9d88dc357f0c359bd0ef50b26b69dea33cb09f2d..21fd3e546bb332979d50adf2bd0dc4dc24b40456 100644
 --- a/Libraries/MLXDecisions/Models/D1OmniVision.swift

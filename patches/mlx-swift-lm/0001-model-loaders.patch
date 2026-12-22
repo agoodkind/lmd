@@ -218,7 +218,7 @@ index 9c73c4efc3aecd92934b1a3698c6bfc9b060b49f..6d5e251e9a0a4c023b9fd10494188f08
  }
 
 diff --git a/Libraries/MLXLMCommon/Load.swift b/Libraries/MLXLMCommon/Load.swift
-index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..944b87c8b508e7b7602660845b82aeb7710d4c99 100644
+index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..c1e3dd8dcbe841245f39c632ae4d36b2b592b2b9 100644
 --- a/Libraries/MLXLMCommon/Load.swift
 +++ b/Libraries/MLXLMCommon/Load.swift
 @@ -18,17 +18,17 @@ import MLXNN
@@ -229,10 +229,10 @@ index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..944b87c8b508e7b7602660845b82aeb7
 -    let name: String
 -    let byteCount: Int64
 -    let byteOffset: Int64
-+package struct SafetensorSpan: Sendable {
-+    package let name: String
-+    package let byteCount: Int64
-+    package let byteOffset: Int64
++public struct SafetensorSpan: Sendable {
++    public let name: String
++    public let byteCount: Int64
++    public let byteOffset: Int64
  }
 
  /// The tensors of the safetensors file at `url`, ordered by their position in the file.
@@ -240,7 +240,7 @@ index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..944b87c8b508e7b7602660845b82aeb7
  /// Reads the 8-byte header length and the JSON header only. Throws when the file is not a
  /// well-formed safetensors file; callers fall back to loading the file whole.
 -func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
-+package func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
++public func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
      struct Malformed: Error {}
 
      let handle = try FileHandle(forReadingFrom: url)
@@ -286,48 +286,6 @@ index 8c5690190b95ac887275dbc4a438ce9ce31c0655..56e00eb8b8a4816a6cc1891f5e0085f2
              && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
      }
 
-diff --git a/Libraries/MLXLMCommon/ModelContainer.swift b/Libraries/MLXLMCommon/ModelContainer.swift
-index 73ee3f5a8a542b96be5474af3ce4ad59702d3b1e..7aa952aaae85d4e2a2f9469cfbc4afac9fcdba5c 100644
---- a/Libraries/MLXLMCommon/ModelContainer.swift
-+++ b/Libraries/MLXLMCommon/ModelContainer.swift
-@@ -292,4 +292,37 @@ public final class ModelContainer: ModelMemoryReporting {
-         let tokenizer = await self.tokenizer
-         return try tokenizer.applyChatTemplate(messages: messages)
-     }
-+
-+    @discardableResult
-+    public func setGPULayers(_ gpuLayers: Int?) async -> Int? {
-+        await context.read { ctx in
-+            if let partitionable = Self.findPartitionable(in: ctx.model) {
-+                partitionable.setGPULayers(gpuLayers)
-+                return partitionable.gpuLayerCount
-+            }
-+            return nil
-+        }
-+    }
-+
-+    @discardableResult
-+    public func setStreamExperts(_ stream: Bool) async -> Bool {
-+        await context.read { ctx in
-+            if let model = ctx.model as? any CheckedExpertModel {
-+                return model.streamsExperts == stream
-+            }
-+            return false
-+        }
-+    }
-+
-+    private static func findPartitionable(in module: Module) -> (any LayerPartitionable)? {
-+        module.modules().lazy.compactMap { $0 as? (any LayerPartitionable) }.first
-+    }
-+
-+    public func extractDraftModel() async -> DraftModelRef {
-+        await context.read { DraftModelRef(model: $0.model) }
-+    }
-+}
-+
-+public struct DraftModelRef: @unchecked Sendable {
-+    public let model: any LanguageModel
- }
 diff --git a/Libraries/MLXLMCommon/ModelFactory.swift b/Libraries/MLXLMCommon/ModelFactory.swift
 index 356f5eef0fb71e701f6a13cfa8622e83ff99fc08..e4433f828525aaed0e51a15dc141ab2ab08c2a6c 100644
 --- a/Libraries/MLXLMCommon/ModelFactory.swift
@@ -376,7 +334,7 @@ index 1d03b12bfb438d07d7c74e9c3e733129b127d9ad..b04d5ddaee6bd156e7ed606e4c4eebca
      }
 
 diff --git a/Libraries/MLXRerankers/RerankerModelFactory.swift b/Libraries/MLXRerankers/RerankerModelFactory.swift
-index 625ce1b79ef8860e6054ff99bcf882e1427ad253..db7c256b3e2898f25d514f0fc4de495ba9f186ae 100644
+index 625ce1b79ef8860e6054ff99bcf882e1427ad253..c914e8188fb331221f129a56d44067f0aa2acc33 100644
 --- a/Libraries/MLXRerankers/RerankerModelFactory.swift
 +++ b/Libraries/MLXRerankers/RerankerModelFactory.swift
 @@ -84,7 +84,7 @@ public final class RerankerModelFactory: Sendable {
@@ -388,24 +346,6 @@ index 625ce1b79ef8860e6054ff99bcf882e1427ad253..db7c256b3e2898f25d514f0fc4de495b
              family: family,
              allowUnverifiedModel: allowUnverifiedModel,
              using: tokenizerLoader)
-@@ -108,7 +108,7 @@ public final class RerankerModelFactory: Sendable {
-         let resolved = ResolvedModelConfiguration(directory: directory)
-         return try await loadContainer(
-             resolved: resolved,
--            modelID: resolved.name,
-+            modelID: checkpointName(.init(directory: directory)),
-             family: family,
-             allowUnverifiedModel: allowUnverifiedModel,
-             using: tokenizerLoader)
-@@ -135,7 +135,7 @@ public final class RerankerModelFactory: Sendable {
-         let descriptor = try loadDescriptor(from: directory)
-         do {
-             return try descriptor.architecture(
--                modelID: ResolvedModelConfiguration(directory: directory).name,
-+                modelID: checkpointName(.init(directory: directory)),
-                 family: family,
-                 allowUnverifiedModel: allowUnverifiedModel) != nil
-         } catch RerankerError.unsupportedModel {
 @@ -143,6 +143,19 @@ public final class RerankerModelFactory: Sendable {
          }
      }
@@ -435,611 +375,11 @@ index 625ce1b79ef8860e6054ff99bcf882e1427ad253..db7c256b3e2898f25d514f0fc4de495b
              && architectures.contains(where: { $0.contains("ForSequenceClassification") })
 
          if let family {
-diff --git a/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..c99f8c06926f29e05e31e9d9fa11cebd687f8c01
---- /dev/null
-+++ b/Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift
-@@ -0,0 +1,557 @@
-+// SPDX-License-Identifier: MIT
-+
-+import CoreImage
-+import Foundation
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+private let qwen3OmniVideoDelta = LMOutput.Key<MLXArray>("qwen3Omni.videoDelta")
-+
-+struct Qwen3OmniChatConfiguration: Decodable {
-+    let model: Qwen3OmniThinkerConfiguration
-+    let processor: AudioSettings
-+
-+    struct AudioSettings: Decodable {
-+        let processorClass: String
-+        let featureSize: Int
-+        let samplingRate: Int
-+        let chunkLength: Int
-+        let fftSize: Int
-+        let hopLength: Int
-+        let imageProcessor: Qwen3VLProcessorConfiguration?
-+
-+        enum CodingKeys: String, CodingKey {
-+            case processorClass = "processor_class"
-+            case featureSize = "feature_size"
-+            case samplingRate = "sampling_rate"
-+            case chunkLength = "chunk_length"
-+            case fftSize = "n_fft"
-+            case hopLength = "hop_length"
-+            case imageProcessor = "image_processor"
-+        }
-+    }
-+
-+    func validate(stillImages: Bool) throws {
-+        guard processor.processorClass == Qwen3OmniChatAdmission.processorClass,
-+            processor.featureSize == model.audio.numMelBins,
-+            processor.samplingRate == Qwen3OmniWaveformProcessor.sampleRate,
-+            processor.fftSize == 400, processor.hopLength == 160,
-+            (1 ... 30).contains(processor.chunkLength)
-+        else {
-+            throw ModelFactoryError.invalidConfiguration("Use the Qwen3 Omni Whisper audio processor.")
-+        }
-+        guard stillImages else { return }
-+        try model.validateVision()
-+        let vision = model.language.visionConfiguration
-+        guard let image = processor.imageProcessor,
-+            ["Qwen3VLImageProcessor", "Qwen2VLImageProcessor"].contains(image.imageProcessorType),
-+            image.temporalPatchSize == vision.temporalPatchSize, image.patchSize == vision.patchSize,
-+            image.mergeSize == vision.spatialMergeSize, image.minPixels > 0, image.maxPixels >= image.minPixels,
-+            image.imageMean.count == 3, image.imageMean.allSatisfy(\.isFinite),
-+            image.imageStd.count == 3, image.imageStd.allSatisfy({ $0 > 0 && $0.isFinite })
-+        else {
-+            throw ModelFactoryError.invalidConfiguration("Use the Qwen3 Omni still-image processor.")
-+        }
-+    }
-+}
-+
-+/// Local checkpoint information used before SwiftLM selects its native Thinker chat route.
-+public struct Qwen3OmniChatAdmission: Sendable {
-+    public static let modelType = "qwen3_omni_moe"
-+    public static let processorClass = "Qwen3OmniMoeProcessor"
-+    public let maximumContext: Int
-+    public let supportsVideo: Bool
-+
-+    private static func hasVideo(_ model: Qwen3OmniThinkerConfiguration) -> Bool {
-+        guard let rate = model.videoPositionsPerSecond else { return false }
-+        return rate.isFinite && rate > 0
-+    }
-+
-+    static func matches(_ configuration: Data) -> Bool {
-+        do {
-+            let model = try JSONDecoder.json5().decode(Qwen3OmniThinkerConfiguration.self, from: configuration)
-+            try model.validateVision()
-+            return true
-+        } catch {
-+            return false
-+        }
-+    }
-+
-+    static func makeModel(_ configuration: Data) throws -> any LanguageModel {
-+        let model = try JSONDecoder.json5().decode(Qwen3OmniThinkerConfiguration.self, from: configuration)
-+        return try Qwen3OmniThinker(model, stillImages: true, frameVideo: hasVideo(model))
-+    }
-+
-+    static func makeProcessor(_ data: Data, _ tokenizer: any Tokenizer) throws -> any UserInputProcessor {
-+        let configuration = try JSONDecoder.json5().decode(Qwen3OmniChatConfiguration.self, from: data)
-+        return try Qwen3OmniChatProcessor(
-+            configuration, tokenizer: tokenizer, stillImages: true, frameVideo: hasVideo(configuration.model))
-+    }
-+
-+    public static func inspect(_ directory: URL, configuration: Data) throws -> Self {
-+        let model = try JSONDecoder.json5().decode(Qwen3OmniThinkerConfiguration.self, from: configuration)
-+        let processor = try JSONDecoder.json5().decode(
-+            Qwen3OmniChatConfiguration.AudioSettings.self,
-+            from: Data(contentsOf: directory.appendingPathComponent("preprocessor_config.json")))
-+        try Qwen3OmniChatConfiguration(model: model, processor: processor).validate(stillImages: true)
-+        let language = model.language
-+        var markers = [model.audioTokenID, language.imageTokenId, language.visionStartTokenId,
-+                       language.visionEndTokenId]
-+        if hasVideo(model) { markers.append(language.videoTokenId) }
-+        try validateMarkers(markers, directory: directory)
-+        try validateLocalWeights(directory, tied: language.textConfiguration.tieWordEmbeddings)
-+        return Self(maximumContext: language.textConfiguration.maxPositionEmbeddings, supportsVideo: hasVideo(model))
-+    }
-+
-+    private static func validateMarkers(_ expected: [Int], directory: URL) throws {
-+        struct TokenizerMetadata: Decodable {
-+            struct Token: Decodable {
-+                let id: Int
-+                let content: String
-+                let special: Bool
-+            }
-+            let addedTokens: [Token]
-+        }
-+        let decoder = JSONDecoder()
-+        decoder.keyDecodingStrategy = .convertFromSnakeCase
-+        let file = directory.appendingPathComponent("tokenizer.json")
-+        let metadata = try decoder.decode(TokenizerMetadata.self, from: Data(contentsOf: file))
-+        let markers = metadata.addedTokens.filter { expected.contains($0.id) }
-+        guard markers.count == expected.count, Set(markers.map(\.id)) == Set(expected),
-+            Set(markers.map(\.content)).count == expected.count,
-+            markers.allSatisfy({ $0.special && !$0.content.isEmpty })
-+        else {
-+            throw ModelFactoryError.invalidConfiguration("Check the local Qwen3 Omni tokenizer media markers.")
-+        }
-+    }
-+
-+    private static func validateLocalWeights(_ directory: URL, tied: Bool) throws {
-+        var required: Set<String> = [
-+            "language_model.model.embed_tokens.weight",
-+            "audio_tower.conv2d1.weight", "audio_tower.proj2.weight",
-+            "vision_tower.patch_embed.proj.weight", "vision_tower.pos_embed.weight",
-+        ]
-+        if !tied { required.insert("language_model.lm_head.weight") }
-+        var found = Set<String>()
-+        for file in try safetensorWeightURLs(in: directory) {
-+            try Task.checkCancellation()
-+            let resource = try file.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey])
-+            guard let fileSize = resource.fileSize else {
-+                throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: file.path])
-+            }
-+            for span in try safetensorSpansInFileOrder(url: file) {
-+                var name = span.name
-+                if name.hasPrefix("thinker.") { name = String(name.dropFirst("thinker.".count)) }
-+                if name.hasPrefix("visual.") { name = "vision_tower." + name.dropFirst("visual.".count) }
-+                if name.hasPrefix("model.") || name.hasPrefix("lm_head.") { name = "language_model." + name }
-+                guard required.contains(name) else { continue }
-+                guard span.byteCount > 0, span.byteOffset <= Int64(fileSize),
-+                    span.byteCount <= Int64(fileSize) - span.byteOffset, found.insert(name).inserted
-+                else {
-+                    throw ModelFactoryError.invalidConfiguration("Check Qwen3 Omni tensor storage for \(name).")
-+                }
-+            }
-+        }
-+        guard found == required else {
-+            throw ModelFactoryError.invalidConfiguration("Provide local Qwen3 Omni text, waveform and vision weights.")
-+        }
-+    }
-+}
-+
-+private struct Qwen3OmniChatMessages: MessageGenerator {
-+    func generate(message: Chat.Message) -> Message {
-+        var parts: [[String: String]] = message.audios.map { _ in ["type": "audio"] }
-+        parts += contentParts(for: message, layout: .imagesThenVideosThenText)
-+        var formatted: Message = ["role": message.role.rawValue, "content": parts]
-+        addReasoning(to: &formatted, for: message)
-+        addToolMetadata(to: &formatted, for: message)
-+        return formatted
-+    }
-+}
-+
-+struct Qwen3OmniChatProcessor: UserInputProcessor {
-+    let tokenizer: any Tokenizer
-+    let audioTokenID: Int
-+    let imageTokenID: Int
-+    let contextLimit: Int
-+    private let waveform: Qwen3OmniWaveformProcessor
-+    private let imageProcessor: Qwen3VLProcessor?
-+    private let imageMerge: Int
-+    private let model: Qwen3OmniThinkerConfiguration
-+    private let frameVideo: Bool
-+
-+    init(
-+        _ configuration: Qwen3OmniChatConfiguration, tokenizer: any Tokenizer,
-+        stillImages: Bool, frameVideo: Bool = false
-+    ) throws {
-+        let settings = configuration.processor
-+        let model = configuration.model
-+        try configuration.validate(stillImages: stillImages)
-+        guard
-+            let marker = tokenizer.convertIdToToken(model.audioTokenID),
-+            tokenizer.convertTokenToId(marker) == model.audioTokenID,
-+            tokenizer.encode(text: marker, addSpecialTokens: false) == [model.audioTokenID],
-+            model.audioTokenID != tokenizer.eosTokenId
-+        else { throw ModelFactoryError.invalidConfiguration("Use the Qwen3 Omni Whisper audio processor and tokenizer.") }
-+        self.tokenizer = tokenizer
-+        self.model = model
-+        self.frameVideo = frameVideo
-+        audioTokenID = model.audioTokenID
-+        imageTokenID = model.language.imageTokenId
-+        contextLimit = model.language.textConfiguration.maxPositionEmbeddings
-+        waveform = try Qwen3OmniWaveformProcessor(
-+            melBins: settings.featureSize, maximumSamples: settings.chunkLength * settings.samplingRate)
-+        let vision = model.language.visionConfiguration
-+        imageMerge = vision.spatialMergeSize
-+        if stillImages {
-+            var markers = [imageTokenID, model.language.visionStartTokenId, model.language.visionEndTokenId]
-+            if frameVideo {
-+                guard let rate = model.videoPositionsPerSecond, rate.isFinite, rate > 0 else {
-+                    throw ModelFactoryError.invalidConfiguration("Provide the Qwen3 Omni video position rate.")
-+                }
-+                markers.append(model.language.videoTokenId)
-+            }
-+            guard let image = settings.imageProcessor, markers.allSatisfy({ id in
-+                        guard let marker = tokenizer.convertIdToToken(id) else { return false }
-+                        return tokenizer.convertTokenToId(marker) == id
-+                            && tokenizer.encode(text: marker, addSpecialTokens: false) == [id]
-+                            && id != tokenizer.eosTokenId
-+                    })
-+            else { throw ModelFactoryError.invalidConfiguration("Use the Qwen3 Omni still-image processor and tokenizer.") }
-+            imageProcessor = Qwen3VLProcessor(image, tokenizer: tokenizer)
-+        } else {
-+            imageProcessor = nil
-+        }
-+    }
-+
-+    func prepare(input: UserInput) async throws -> LMInput {
-+        let videoToken = model.language.videoTokenId
-+        guard input.videos.isEmpty || (frameVideo && input.videos.count == 1 && input.images.isEmpty),
-+            input.images.isEmpty || imageProcessor != nil
-+        else {
-+            throw VLMError.processing("Use the Qwen3 Omni Thinker processor for this media.")
-+        }
-+        let tokens: [Int]
-+        switch input.prompt {
-+        case .text(let text):
-+            tokens = tokenizer.encode(text: text, addSpecialTokens: false)
-+        case .messages(let messages):
-+            tokens = try tokenizer.applyChatTemplate(
-+                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
-+        case .chat:
-+            tokens = try tokenizer.applyChatTemplate(
-+                messages: Qwen3OmniChatMessages().generate(from: input),
-+                tools: input.tools, additionalContext: input.additionalContext)
-+        }
-+        guard (1 ... contextLimit).contains(tokens.count),
-+            tokens.count(where: { $0 == audioTokenID }) == input.audios.count,
-+            tokens.count(where: { $0 == imageTokenID }) == input.images.count,
-+            tokens.count(where: { $0 == videoToken }) == input.videos.count
-+        else { throw VLMError.processing("Match each Qwen3 Omni media marker to an input within context.") }
-+        guard !input.audios.isEmpty || !input.images.isEmpty || !input.videos.isEmpty else {
-+            return LMInput(tokens: MLXArray(tokens).expandedDimensions(axis: 0))
-+        }
-+        var features = [MLXArray]()
-+        var lengths = [Int]()
-+        var expanded = [Int]()
-+        var clip = 0
-+        var imagePieces = [MLXArray]()
-+        var imageGrids = [THW]()
-+        var video: (pixels: MLXArray, grid: THW, span: Range<Int>, step: Float)?
-+        for token in tokens {
-+            if token == audioTokenID {
-+                try Task.checkCancellation()
-+                let mel: MLXArray
-+                do {
-+                    mel = try await waveform(input.audios[clip])
-+                } catch is CancellationError {
-+                    throw CancellationError()
-+                } catch {
-+                    throw VLMError.processing("Provide readable waveform audio for Qwen3 Omni.")
-+                }
-+                let frames = mel.dim(1)
-+                let placeholders = Qwen3OmniAudioEncoder.placeholderCount(forFrames: frames)
-+                guard placeholders <= contextLimit - expanded.count else {
-+                    throw VLMError.processing("Shorten the Qwen3 Omni audio prompt.")
-+                }
-+                features.append(mel)
-+                lengths.append(frames)
-+                expanded.append(contentsOf: repeatElement(audioTokenID, count: placeholders))
-+                clip += 1
-+            } else if token == videoToken, let imageProcessor {
-+                let prepared = try preprocessVideo(
-+                    input.videos[0], processor: imageProcessor, processing: input.processing,
-+                    remaining: contextLimit - expanded.count)
-+                let span = expanded.count ..< (expanded.count + prepared.count)
-+                video = (prepared.pixels, prepared.grid, span, prepared.step)
-+                expanded.append(contentsOf: repeatElement(videoToken, count: prepared.count))
-+            } else if token == imageTokenID, let imageProcessor {
-+                try Task.checkCancellation()
-+                let image: CIImage
-+                do {
-+                    image = try input.images[imageGrids.count].asCIImage()
-+                } catch {
-+                    throw VLMError.processing("Provide a readable still image for Qwen3 Omni.")
-+                }
-+                let (patches, grid) = try imageProcessor.preprocess(
-+                    images: [image], processing: input.processing)
-+                let count = grid.product / (imageMerge * imageMerge)
-+                guard grid.t == 1, count > 0, count <= contextLimit - expanded.count else {
-+                    throw VLMError.processing("Shorten the Qwen3 Omni still-image prompt.")
-+                }
-+                imagePieces.append(patches)
-+                imageGrids.append(grid)
-+                expanded.append(contentsOf: repeatElement(imageTokenID, count: count))
-+            } else {
-+                guard expanded.count < contextLimit else {
-+                    throw VLMError.processing("Shorten the Qwen3 Omni audio prompt.")
-+                }
-+                expanded.append(token)
-+            }
-+        }
-+        let text = LMInput.Text(tokens: MLXArray(expanded).expandedDimensions(axis: 0))
-+        let image: LMInput.ProcessedImage? = imagePieces.isEmpty
-+            ? nil : .init(pixels: concatenated(imagePieces), frames: imageGrids)
-+        let processedVideo: LMInput.ProcessedVideo?
-+        if let video {
-+            guard video.span.lowerBound > 0, video.span.upperBound < expanded.count,
-+                expanded[video.span.lowerBound - 1] == model.language.visionStartTokenId,
-+                expanded[video.span.upperBound] == model.language.visionEndTokenId
-+            else { throw VLMError.processing("Put the Qwen3 Omni video inside one vision delimiter pair.") }
-+            let axes = Qwen3OmniVideoPositions.axes(
-+                tokens: expanded.count, span: video.span, grids: video.grid.t,
-+                rows: video.grid.h / imageMerge, columns: video.grid.w / imageMerge,
-+                temporalStep: video.step)
-+            let positions = MLXArray(axes.flatMap { $0 }, [3, 1, expanded.count])
-+            processedVideo = .init(pixels: video.pixels, positionIds: positions, frames: [video.grid])
-+        } else {
-+            processedVideo = nil
-+        }
-+        return LMInput(
-+            text: text, image: image, video: processedVideo, audio: Self.paddedAudio(features, lengths: lengths))
-+    }
-+
-+    private func preprocessVideo(
-+        _ video: UserInput.Video, processor: Qwen3VLProcessor,
-+        processing: UserInput.Processing, remaining: Int
-+    ) throws -> (pixels: MLXArray, grid: THW, count: Int, step: Float) {
-+        guard case .frames(let frames) = video.source, frames.count >= 2,
-+            let rate = model.videoPositionsPerSecond
-+        else { throw VLMError.processing("Provide Qwen3 Omni video as sampled constant-rate frames.") }
-+        let start = frames[0].timeStamp.seconds
-+        let frameSeconds = (frames[frames.count - 1].timeStamp.seconds - start) / Double(frames.count - 1)
-+        let patchTime = model.language.visionConfiguration.temporalPatchSize
-+        let step = Float(frameSeconds * Double(patchTime)) * rate
-+        guard frameSeconds.isFinite, frameSeconds > 0, step.isFinite, step > 0,
-+            zip(frames, frames.dropFirst()).allSatisfy({ $1.timeStamp.seconds > $0.timeStamp.seconds })
-+        else { throw VLMError.processing("Use strictly increasing Qwen3 Omni video timestamps.") }
-+
-+        let temporal = (frames.count - 1) / patchTime + 1
-+        guard temporal <= remaining, (step * Float(temporal)).isFinite else {
-+            throw VLMError.processing("Shorten the Qwen3 Omni video.")
-+        }
-+        // The decoder preserves source timestamps. Select the nearest frame at each uniform sample time.
-+        var source = 0
-+        let images = try frames.indices.map { index in
-+            try Task.checkCancellation()
-+            let time = start + Double(index) * frameSeconds
-+            while source + 1 < frames.count,
-+                abs(frames[source + 1].timeStamp.seconds - time) < abs(frames[source].timeStamp.seconds - time) {
-+                source += 1
-+            }
-+            let image = try frames[source].image.asCIImage()
-+            let supported = 1 ... Int(Int32.max)
-+            guard let width = Int(exactly: image.extent.width), supported.contains(width),
-+                let height = Int(exactly: image.extent.height), supported.contains(height)
-+            else { throw VLMError.processing("Check the Qwen3 Omni video frame dimensions.") }
-+            return image
-+        }
-+        let (pixels, grid) = try processor.preprocess(
-+            images: images, processing: processing, maximumSpatialTokens: remaining / temporal)
-+        let count = grid.t * (grid.h / imageMerge) * (grid.w / imageMerge)
-+        return (pixels, grid, count, step)
-+    }
-+
-+    private static func paddedAudio(_ features: [MLXArray], lengths: [Int]) -> LMInput.ProcessedAudio? {
-+        guard let width = lengths.max() else { return nil }
-+        let batch = stacked(zip(features, lengths).map { mel, count in
-+            padded(mel, widths: [0, [0, width - count]])
-+        })
-+        let mask = MLXArray.arange(width).expandedDimensions(axis: 0)
-+            .< MLXArray(lengths).expandedDimensions(axis: 1)
-+        return .init(features: batch, mask: mask.asType(.int32))
-+    }
-+}
-+
-+extension Qwen3OmniThinker {
-+    var kvHeads: [Int] { language.kvHeads }
-+    var kvCacheStart: KVCacheStart { .deferred }
-+    var loraLayers: [Module] { language.model.layers }
-+
-+    func prepare(
-+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
-+    ) throws -> PrepareResult {
-+        let ids = input.text.tokens
-+        guard input.text.masksNothing,
-+            ids.ndim == 2, ids.dim(0) == 1, ids.dim(1) > 0
-+        else { throw VLMError.processing("Use one unpadded Qwen3 Omni text or audio prompt.") }
-+        let clip = try input.audio.map(Self.unpad)
-+        if let video = input.video {
-+            let marker = configuration.language.videoTokenId
-+            guard frameVideo, input.image == nil, let positions = video.positionIds,
-+                positions.dtype == .float32, positions.shape == [3, 1, ids.dim(1)]
-+            else { throw VLMError.processing("Use the Qwen3 Omni frame-video processor.") }
-+            let embedded = try audioEmbeddings(ids, melAudio: [clip], allowedVisionMarker: marker)
-+            return try prepareVision(
-+                pixels: video.pixels, grids: video.frames, marker: marker, positions: positions,
-+                ids: ids, embedded: embedded, cache: cache, prefill: prefill)
-+        }
-+        if let image = input.image {
-+            let marker = configuration.language.imageTokenId
-+            let embedded = try audioEmbeddings(ids, melAudio: [clip], allowedVisionMarker: marker)
-+            return try prepareVision(
-+                pixels: image.pixels, grids: image.frames, marker: marker, positions: nil,
-+                ids: ids, embedded: embedded, cache: cache, prefill: prefill)
-+        }
-+        let embedded = try audioEmbeddings(ids, melAudio: [clip])
-+        let total = ids.dim(1)
-+        var current = state
-+        func chunk(_ range: Range<Int>) -> LMOutput {
-+            let output = forward(
-+                ids[0..., range], embedded: embedded[0..., range, 0...],
-+                cache: cache, state: current, nextTokenOnly: true)
-+            current = output.state
-+            return output
-+        }
-+        let processed = try prefill.forEachChunk(total: total) { range in
-+            let output = chunk(range)
-+            eval(output.logits, cache)
-+        }
-+        let last = chunk(processed ..< total)
-+        prefill.progress?(total, total)
-+        return .logits(LMOutput(logits: last.logits[0..., (-1)..., 0...], state: last.state))
-+    }
-+
-+    func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
-+        let tokens = input.tokens
-+        let ids = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
-+        return forward(ids, embedded: nil, cache: cache, state: state, nextTokenOnly: false)
-+    }
-+
-+    private func prepareVision(
-+        pixels: MLXArray, grids: [THW]?, marker: Int, positions: MLXArray?, ids: MLXArray, embedded: MLXArray,
-+        cache: [KVCache], prefill: PrefillParameters
-+    ) throws -> PrepareResult {
-+        let config = configuration.language
-+        guard let vision, let grids, !grids.isEmpty,
-+            (cache.first?.offset ?? 0) == 0
-+        else { throw VLMError.processing("Use complete Qwen3 Omni image grids and a fresh prompt cache.") }
-+        let patch = config.visionConfiguration.patchSize
-+        let pixelWidth = 3 * config.visionConfiguration.temporalPatchSize * patch * patch
-+        guard pixels.ndim == 2, pixels.dtype.isFloatingPoint, pixels.dim(-1) == pixelWidth else {
-+            throw VLMError.processing("Check the Qwen3 Omni still-image patch tensor.")
-+        }
-+        let tokens = ids.asArray(Int.self)
-+        let slots = try visionSlots(tokens, marker: marker, grids: grids, patchCount: pixels.dim(0))
-+        try Task.checkCancellation()
-+        let (features, deepstack) = vision(
-+            pixels.asType(vision.patchEmbed.proj.weight.dtype), gridTHW: grids)
-+        let shape = [slots.count, embedded.dim(-1)]
-+        guard features.shape == shape, deepstack.allSatisfy({ $0.shape == shape }) else {
-+            throw VLMError.processing("Match the Qwen3 Omni image features to the prepared markers.")
-+        }
-+        let merged = embedded.reshaped(embedded.shape)
-+        merged[0, MLXArray(slots), 0...] = features.asType(embedded.dtype)
-+        var state = LMOutput.State()
-+        if let positions {
-+            state[qwen3OmniVideoDelta] = positions.max() + Float(1 - tokens.count)
-+        }
-+        let output = language(
-+            ids, cache: cache, state: state, inputEmbeddings: merged, mask: nil,
-+            positionIds: positions, visualMask: ids .== marker,
-+            deepstackEmbeds: deepstack.map { $0.asType(embedded.dtype) },
-+            pixelValues: pixels, imageGridTHW: positions == nil ? grids : nil,
-+            videoGridTHW: positions == nil ? nil : grids, nextTokenOnly: true)
-+        prefill.progress?(tokens.count, tokens.count)
-+        return .logits(LMOutput(logits: output.logits[0..., (-1)..., 0...], state: output.state))
-+    }
-+
-+    private func visionSlots(_ tokens: [Int], marker: Int, grids: [THW], patchCount: Int) throws -> [Int] {
-+        let config = configuration.language
-+        let merge = config.visionConfiguration.spatialMergeSize
-+        var remaining = patchCount
-+        var output = [Int]()
-+        var cursor = 0
-+        let video = marker == config.videoTokenId
-+        for grid in grids {
-+            guard grid.t > 0, video || grid.t == 1, grid.h > 0, grid.w > 0,
-+                grid.h.isMultiple(of: merge), grid.w.isMultiple(of: merge),
-+                grid.t <= remaining / grid.w / grid.h,
-+                let index = tokens[cursor...].firstIndex(of: marker),
-+                index > 0, tokens[index - 1] == config.visionStartTokenId
-+            else { throw VLMError.processing("Check each Qwen3 Omni still-image grid and delimiter.") }
-+            remaining -= grid.product
-+            let count = grid.t * (grid.h / merge) * (grid.w / merge)
-+            guard count < tokens.count - index else {
-+                throw VLMError.processing("Check the Qwen3 Omni image marker count.")
-+            }
-+            let end = index + count
-+            guard tokens[end] == config.visionEndTokenId,
-+                tokens[index ..< end].allSatisfy({ $0 == marker }) else {
-+                throw VLMError.processing("Check the Qwen3 Omni image marker span.")
-+            }
-+            output.append(contentsOf: index ..< end)
-+            cursor = end + 1
-+        }
-+        guard remaining == 0, !tokens[cursor...].contains(marker) else {
-+            throw VLMError.processing("Provide exactly one Qwen3 Omni grid per image-marker span.")
-+        }
-+        return output
-+    }
-+
-+    func nextTokenLogits(
-+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
-+    ) -> LMOutput {
-+        let tokens = input.tokens
-+        let ids = tokens.ndim == 1 ? tokens.expandedDimensions(axis: 0) : tokens
-+        return forward(ids, embedded: nil, cache: cache, state: state, nextTokenOnly: true)
-+    }
-+
-+    private func forward(
-+        _ ids: MLXArray, embedded: MLXArray?, cache: [KVCache]?, state: LMOutput.State?,
-+        nextTokenOnly: Bool
-+    ) -> LMOutput {
-+        let positions: MLXArray?
-+        if let videoDelta = state?[qwen3OmniVideoDelta], let offset = cache?.first?.offset {
-+            let base = MLXArray(offset ..< offset + ids.dim(1)).asType(.float32) + videoDelta
-+            positions = broadcast(base.reshaped(1, 1, -1), to: [3, ids.dim(0), ids.dim(1)])
-+        } else {
-+            positions = nil
-+        }
-+        return language(
-+            ids, cache: cache, state: state, inputEmbeddings: embedded,
-+            mask: nil, positionIds: positions, visualMask: nil, deepstackEmbeds: nil,
-+            pixelValues: nil, imageGridTHW: nil, videoGridTHW: nil, nextTokenOnly: nextTokenOnly)
-+    }
-+
-+    private static func unpad(_ input: LMInput.ProcessedAudio) throws -> AudioInput {
-+        let features = input.features
-+        guard features.ndim == 3, features.dim(0) > 0, features.dim(2) > 0,
-+            features.dtype.isFloatingPoint, let mask = input.mask,
-+            mask.dtype.isInteger, mask.shape == [features.dim(0), features.dim(2)]
-+        else { throw VLMError.processing("Provide Qwen3 Omni mel features and their frame mask.") }
-+        var clips = [MLXArray]()
-+        var lengths = [Int]()
-+        for index in 0 ..< features.dim(0) {
-+            let row = mask[index].asArray(Int.self)
-+            let count = row.prefix(while: { $0 == 1 }).count
-+            guard count > 0, row.dropFirst(count).allSatisfy({ $0 == 0 }) else {
-+                throw VLMError.processing("The Qwen3 Omni frame mask must mark a nonempty prefix.")
-+            }
-+            clips.append(features[index, 0..., 0 ..< count])
-+            lengths.append(count)
-+        }
-+        return AudioInput(features: concatenated(clips, axis: 1), clipLengths: lengths)
-+    }
-+}
 diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
-index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e7e105fcf 100644
+index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb73821ad9 100644
 --- a/Libraries/MLXVLM/VLMModelFactory.swift
 +++ b/Libraries/MLXVLM/VLMModelFactory.swift
-@@ -86,12 +86,13 @@ private func create<C: Decodable, P>(
- public enum VLMTypeRegistry {
-
-     /// Shared instance with default model types.
--    public static let shared: ModelTypeRegistry<LanguageModel> = .init(creators: [
-+    public static let shared: ModelTypeRegistry<LanguageModel> = makeRegistry([
-         "paligemma": create(PaliGemmaConfiguration.self, PaliGemma.init),
-         "qwen2_vl": create(Qwen2VLConfiguration.self, Qwen2VL.init),
-         "qwen2_5_vl": create(Qwen25VLConfiguration.self, Qwen25VL.init),
-         "qwen3_vl": create(Qwen3VLConfiguration.self, Qwen3VL.init),
-         "qwen3_vl_moe": create(Qwen3VLMoEConfiguration.self, Qwen3VLMoE.init),
-+        Qwen3OmniChatAdmission.modelType: Qwen3OmniChatAdmission.makeModel,
-         "qwen3_5": create(Qwen35Configuration.self, Qwen35.init),
-         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
-         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
-@@ -116,12 +117,21 @@ public enum VLMTypeRegistry {
-         "inkling2_loop": create(Inkling2Configuration.self, Inkling2.init),
-         "granite_docling": create(GraniteDoclingConfiguration.self, GraniteDocling.init),
-     ])
-+
-+    private static func makeRegistry(
-+        _ creators: sending [String: (Data) throws -> LanguageModel]
-+    ) -> ModelTypeRegistry<LanguageModel> {
-+        var predicates = [String: (Data) -> Bool]()
-+        predicates[Qwen3OmniChatAdmission.modelType] = Qwen3OmniChatAdmission.matches
-+        return .init(creators: creators, predicates: predicates)
-+    }
- }
-
- public enum VLMProcessorTypeRegistry {
-
-     /// Shared instance with default processor types.
-     public static let shared: ProcessorTypeRegistry = .init(creators: [
-+        Qwen3OmniChatAdmission.processorClass: Qwen3OmniChatAdmission.makeProcessor,
-         "PaliGemmaProcessor": create(
-             PaliGemmaProcessorConfiguration.self, PaliGemmaProcessor.init),
-         "Qwen2VLProcessor": create(
-@@ -430,7 +440,18 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -430,7 +430,18 @@ public final class VLMModelFactory: GenericModelFactory {
          configuration: ResolvedModelConfiguration,
          tokenizerLoader: any TokenizerLoader
      ) async throws -> sending ModelContext {
@@ -1058,27 +398,16 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e
 
          // Load config.json once and decode for both base config and model-specific config
          let configurationURL = modelDirectory.appending(component: "config.json")
-@@ -449,10 +470,27 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -449,10 +460,16 @@ public final class VLMModelFactory: GenericModelFactory {
                  configurationURL.lastPathComponent, configuration.name, error)
          }
 
 +        if let custom = processorLoadingRegistry.contextLoader(for: baseConfig.modelType) {
 +            return try await custom(configuration, tokenizerLoader)
 +        }
-+        if self === Self.shared, baseConfig.modelType == Qwen3OmniChatAdmission.modelType {
-+            guard configuration.excludedComponents.isEmpty,
-+                configuration.weightFileSelection == .automatic,
-+                configuration.tokenizerDirectory.standardizedFileURL == modelDirectory.standardizedFileURL
-+            else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "Load the complete Qwen3 Omni Thinker checkpoint with its local tokenizer.")
-+            }
-+            _ = try Qwen3OmniChatAdmission.inspect(modelDirectory, configuration: configData)
-+        }
 +
 +        let modelData = try processorLoadingRegistry.resolveModelConfiguration(
-+            for: baseConfig.modelType, configuration: configData, directory: modelDirectory,
-+            tokenizerDirectory: configuration.tokenizerDirectory)
++            for: baseConfig.modelType, configuration: configData, resolved: configuration)
          let model: LanguageModel
          do {
              model = try await typeRegistry.createModel(
@@ -1087,7 +416,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -476,6 +514,93 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -476,6 +493,93 @@ public final class VLMModelFactory: GenericModelFactory {
          // token IDs so the token iterators mask them during sampling.
          mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
 
@@ -1181,7 +510,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e
          var mutableConfiguration = configuration
          mutableConfiguration.eosTokenIds = eosTokenIds
          mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
-@@ -502,56 +627,25 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -502,56 +606,25 @@ public final class VLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -1251,7 +580,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e
 
          // Build a ModelConfiguration for the ModelContext
          let tokenizerSource: TokenizerSource? =
-@@ -573,7 +667,7 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -573,7 +646,7 @@ public final class VLMModelFactory: GenericModelFactory {
 
          return .init(
              configuration: modelConfig, model: model, processor: processor,
@@ -1260,7 +589,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e
      }
 
  }
-@@ -588,8 +682,22 @@ struct ProcessorConfigError: Error {
+@@ -588,8 +661,12 @@ struct ProcessorConfigError: Error {
  func resolveProcessorConfiguration(
      from modelDirectory: URL,
      context: VLMProcessorLoadingContext,
@@ -1271,28 +600,18 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..5d07c8b1f48a1b7b9b122cff1f26947e
 +    if let provider {
 +        return try provider.processorConfiguration(in: modelDirectory, context: context)
 +    }
-+    if context.modelType == "qwen3_omni_moe" {
-+        let processor = try Data(contentsOf: modelDirectory.appendingPathComponent("preprocessor_config.json"))
-+        let bundle = [
-+            "model": try JSONSerialization.jsonObject(with: context.configurationData),
-+            "processor": try JSONSerialization.jsonObject(with: processor),
-+        ]
-+        return VLMProcessorConfiguration(
-+            data: try JSONSerialization.data(withJSONObject: bundle),
-+            processorType: "Qwen3OmniMoeProcessor")
-+    }
      let configuration = try await loadProcessorConfig(from: modelDirectory) {
          try registry.fallbackProcessorConfiguration(for: context)
      }
 diff --git a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
-index dcee33214c8724ce896ba7cc45acc59ebd913f53..9d71e840d76f794d50aa433fe32c8b517bdf3b22 100644
+index dcee33214c8724ce896ba7cc45acc59ebd913f53..9ace003d6890367590bb3af843c9799a73587205 100644
 --- a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
 +++ b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
 @@ -78,8 +78,33 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
          ]),
      ])
 
-+    public typealias ModelConfigurationResolver = @Sendable (Data, URL, URL) throws -> Data
++    public typealias ModelConfigurationResolver = @Sendable (Data, ResolvedModelConfiguration) throws -> Data
 +    private var modelResolvers: [String: ModelConfigurationResolver] = [:]
      private let lock = NSLock()
 +
@@ -1303,10 +622,10 @@ index dcee33214c8724ce896ba7cc45acc59ebd913f53..9d71e840d76f794d50aa433fe32c8b51
 +    }
 +
 +    func resolveModelConfiguration(
-+        for type: String, configuration: Data, directory: URL, tokenizerDirectory: URL
++        for type: String, configuration: Data, resolved: ResolvedModelConfiguration
 +    ) throws -> Data {
 +        guard let resolve = lock.withLock({ modelResolvers[type] }) else { return configuration }
-+        return try resolve(configuration, directory, tokenizerDirectory)
++        return try resolve(configuration, resolved)
 +    }
      private var resolvers: [any VLMProcessorLoadingResolver]
 +    public typealias ContextLoader = @Sendable (ResolvedModelConfiguration, any TokenizerLoader) async throws -> sending ModelContext

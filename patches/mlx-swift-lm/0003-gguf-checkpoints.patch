@@ -555,10 +555,10 @@ index 0000000000000000000000000000000000000000..82314f7f5607f3609b6d9839159f6a80
 +}
 diff --git a/Libraries/MLXLLM/GGUFVisionCheckpoint.swift b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..e645ac2130dd54d41eae09cd4812aff917288e4d
+index 0000000000000000000000000000000000000000..21adb83d100389d5fbb9d600cbf871736f03b826
 --- /dev/null
 +++ b/Libraries/MLXLLM/GGUFVisionCheckpoint.swift
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,74 @@
 +//
 +//  GGUFVisionCheckpoint.swift
 +//  MLXLLM
@@ -601,36 +601,11 @@ index 0000000000000000000000000000000000000000..e645ac2130dd54d41eae09cd4812aff9
 +            archive: text.archive, vocabulary: vocabulary,
 +            layers: text.info.layers, headSize: text.info.headSize,
 +            deepstackCount: projector.deepstackCount)
-+        let decoder = JSONDecoder()
-+        guard case .object(var language) = try decoder.decode(JSONValue.self, from: text.configuration)
-+        else { throw GGUFError("Expected a GGUF language configuration.") }
-+        let eos: JSONValue
-+        if let sections = pair.sections {
-+            guard let stops = language["eos_token_id"] else {
-+                throw GGUFError("Invalid Qwen3-VL rotary sections or missing EOS tokens.")
-+            }
-+            language["model_type"] = .string("qwen3_vl_text")
-+            language["rope_scaling"] = .object([
-+                "mrope_interleaved": .bool(true),
-+                "mrope_section": .array(sections.map(JSONValue.int)),
-+            ])
-+            eos = stops
-+        } else {
-+            eos = .int(vocabulary.eos)
-+        }
-+        let vision = try decoder.decode(JSONValue.self, from: projector.configuration)
-+        let fields: [String: JSONValue] = [
-+            "model_type": .string(pair.family), "text_config": .object(language), "vision_config": vision,
-+            "image_token_id": .int(pair.imageToken),
-+            "video_token_id": .int(pair.videoToken),
-+            "vision_start_token_id": .int(pair.visionStart),
-+            "vision_end_token_id": .int(pair.visionEnd),
-+            "eos_token_id": eos, "vocab_size": .int(vocabulary.tokens.count),
-+        ]
++        self.configuration = try pair.configuration(
++            text: text.configuration, vision: projector.configuration, vocabulary: vocabulary)
 +        var info = text.info
 +        try info.includeProjector(projector, url: projectorURL)
 +        self.info = info
-+        self.configuration = try JSONEncoder().encode(fields)
 +        self.text = text
 +        self.projector = projector
 +    }

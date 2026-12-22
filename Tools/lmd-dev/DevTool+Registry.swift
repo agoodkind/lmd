@@ -25,7 +25,6 @@ struct RegistryComparison: Codable {
   }
 
   private static let kinds: Set<String> = ["text", "vision", "embedding"]
-  private static let omniSource = "Libraries/MLXVLM/Models/Qwen3OmniChatFactory.swift"
 
   let referenceVersions: [String: String]
   let registrationScope: String
@@ -57,24 +56,12 @@ struct RegistryComparison: Codable {
       let data = try read(source)
       hashes[kind] = digest(data)
       let entries = try Self.entries(data, source: source)
-      var keys = Set(entries.matches(of: #/(?m)^\s*"([^"]+)":/#).map { String($0.1) })
-      if entries.contains("Qwen3OmniChatAdmission.modelType:") {
-        let admission = try read(Self.omniSource)
-        guard let text = String(data: admission, encoding: .utf8),
-          let match = text.firstMatch(of: #/public static let modelType = "([^"]+)"/#)
-        else {
-          throw ToolError.failure("Cannot read the Qwen3 Omni model type in \(Self.omniSource).")
-        }
-        keys.insert(String(match.1))
-        hashes["qwen3_omni_admission"] = digest(admission)
-      }
+      let keys = Set(entries.matches(of: #/(?m)^\s*"([^"]+)":/#).map { String($0.1) })
       guard !keys.isEmpty else { throw ToolError.failure("Missing factory keys in \(source).") }
       current[kind] = keys.sorted()
     }
-    guard let text = current["text"], let vision = current["vision"],
-      hashes["qwen3_omni_admission"] != nil
-    else {
-      throw ToolError.failure("Missing Qwen3 Omni registration in the prepared vision factory.")
+    guard let text = current["text"], let vision = current["vision"] else {
+      throw ToolError.failure("Provide both text and vision model registries.")
     }
     addedFactoryKeys = try Self.difference(current, previous)
     removedFactoryKeys = try Self.difference(previous, current)

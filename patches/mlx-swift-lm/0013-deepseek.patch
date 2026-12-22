@@ -4,267 +4,34 @@
 
 diff --git a/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift b/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..17d883d1f3d5819de189dde120de7a5b6de14e8f
+index 0000000000000000000000000000000000000000..d8340a24c468745db6d5ec5ce23ad584134b811d
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/DeepseekV4Configuration.swift
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,26 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
 +
-+import Foundation
-+import MLX
++import LMDWeights
 +import MLXLMCommon
-+import MLXNN
 +
-+public struct DeepseekV4Configuration: Codable, Sendable, ModelConfigurationValidating {
-+    public struct Scaling: Codable, Sendable {
-+        public let type: String
-+        public let betaFast: Float
-+        public let betaSlow: Float
-+        public let factor: Float
-+        public let original: Int
++public typealias DeepseekV4Configuration = DeepseekV4Settings<JSONValue>
++public typealias DeepseekV4Layout = LMDWeights.DeepseekV4Layout
++public typealias HyperConnectionLayout = LMDWeights.HyperConnectionLayout
 +
-+        public init(type: String, betaFast: Float, betaSlow: Float, factor: Float, original: Int) {
-+            self.type = type
-+            self.betaFast = betaFast
-+            self.betaSlow = betaSlow
-+            self.factor = factor
-+            self.original = original
-+        }
-+
-+        enum CodingKeys: String, CodingKey {
-+            case type, factor
-+            case betaFast = "beta_fast"
-+            case betaSlow = "beta_slow"
-+            case original = "original_max_position_embeddings"
-+        }
-+    }
-+
-+    public struct Quantization: Codable, Sendable {
-+        public let method: String?
-+        enum CodingKeys: String, CodingKey {
-+            case method = "quant_method"
-+        }
-+    }
-+
-+    let modelType: String
-+    let architectures: [String]
-+    public let hiddenSize: Int
-+    public let layers: Int
-+    public let vocabulary: Int
-+    public let heads: Int
-+    public let kvHeads: Int
-+    public let headDim: Int
-+    public let rotaryDim: Int
-+    public let queryRank: Int
-+    public let outputRank: Int
-+    public let groups: Int
-+    public let window: Int
-+    public let ratios: [Int]
-+    public let ropeTheta: Float
-+    public let compressedTheta: Float
-+    let scaling: Scaling
-+    public let indexHeads: Int
-+    public let indexDim: Int
-+    public let indexTopK: Int
-+    public let maxPositionEmbeddings: Int
-+    public let streams: Int
-+    public let iterations: Int
-+    public let hcEpsilon: Float
-+    public let epsilon: Float
-+    let hiddenAct: String
-+    public let limit: Float
-+    public let intermediate: Int
-+    public let experts: Int
-+    public let shared: Int
-+    public let topK: Int
-+    public let hashLayers: Int
-+    let scoring: String
-+    let method: String
-+    let normalize: Bool
-+    public let routeScale: Float
-+    let attentionBias: Bool
-+    let tied: Bool
-+    let nextLayers: Int?
-+    let visionLayers: Int?
-+    let visionConfig: JSONValue?
-+    let draftBlock: Int?
-+    private let quantization: [String: JSONValue]?
-+    private let quantizationConfig: [String: JSONValue]?
-+
-+    enum CodingKeys: String, CodingKey {
-+        case modelType = "model_type"
-+        case architectures
-+        case hiddenSize = "hidden_size"
-+        case layers = "num_hidden_layers"
-+        case vocabulary = "vocab_size"
-+        case heads = "num_attention_heads"
-+        case kvHeads = "num_key_value_heads"
-+        case headDim = "head_dim"
-+        case rotaryDim = "qk_rope_head_dim"
-+        case queryRank = "q_lora_rank"
-+        case outputRank = "o_lora_rank"
-+        case groups = "o_groups"
-+        case window = "sliding_window"
-+        case ratios = "compress_ratios"
-+        case ropeTheta = "rope_theta"
-+        case compressedTheta = "compress_rope_theta"
-+        case scaling = "rope_scaling"
-+        case indexHeads = "index_n_heads"
-+        case indexDim = "index_head_dim"
-+        case indexTopK = "index_topk"
-+        case maxPositionEmbeddings = "max_position_embeddings"
-+        case streams = "hc_mult"
-+        case iterations = "hc_sinkhorn_iters"
-+        case hcEpsilon = "hc_eps"
-+        case epsilon = "rms_norm_eps"
-+        case hiddenAct = "hidden_act"
-+        case limit = "swiglu_limit"
-+        case intermediate = "moe_intermediate_size"
-+        case experts = "n_routed_experts"
-+        case shared = "n_shared_experts"
-+        case topK = "num_experts_per_tok"
-+        case hashLayers = "num_hash_layers"
-+        case scoring = "scoring_func"
-+        case method = "topk_method"
-+        case normalize = "norm_topk_prob"
-+        case routeScale = "routed_scaling_factor"
-+        case attentionBias = "attention_bias"
-+        case tied = "tie_word_embeddings"
-+        case nextLayers = "num_nextn_predict_layers"
-+        case visionLayers = "vision_n_layers"
-+        case visionConfig = "vision_config"
-+        case draftBlock = "dspark_block_size"
-+        case quantization
-+        case quantizationConfig = "quantization_config"
-+    }
-+
++extension DeepseekV4Settings: ModelConfigurationValidating where Metadata == JSONValue {
 +    public func validateModelConfiguration() throws {
-+        let quantMethod = quantizationConfig?["quant_method"]
-+        guard modelType == "deepseek_v4", architectures == ["DeepseekV4ForCausalLM"],
-+            visionLayers == nil, visionConfig == nil, draftBlock == nil,
-+            quantMethod == nil || quantMethod == .null,
-+            !attentionBias, !tied, hiddenAct == "silu",
-+            (1 ... 61).contains(layers), (1 ... 7168).contains(hiddenSize),
-+            (1 ... 384).contains(experts), (1 ... experts).contains(topK), shared == 1,
-+            (0 ... layers).contains(hashLayers), scoring == "sqrtsoftplus",
-+            method == "noaux_tc", normalize
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Select converted DeepSeek V4 text weights with stacked experts.")
-+        }
-+        // Converted checkpoints may append one unused prediction layer.
-+        guard (0 ... 1).contains(nextLayers ?? 0),
-+            ratios.count == layers || ratios.count == layers + (nextLayers ?? 0),
-+            validSchedule,
-+            ratios.count == layers || ratios.last == 0,
-+            (1 ... 4).contains(streams), (1 ... 20).contains(iterations)
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the DeepSeek V4 compression and stream schedule.")
-+        }
-+        try validateDimensions()
++        try validate(null: .null, invalid: ModelFactoryError.invalidConfiguration)
 +    }
 +
-+    private var proGeometry: Bool {
-+        layers == 61 && hiddenSize == 7168 && experts == 384 && intermediate == 3072
-+            && heads == 128 && headDim == 512 && groups == 16 && outputRank == 1024
-+            && queryRank == 1536 && indexHeads == 64 && indexDim == 128 && indexTopK == 1024
-+            && topK == 6 && hashLayers == 3 && streams == 4 && ratios.first == 128
-+    }
-+
-+    // The original mlx-community/DeepSeek-V4-Pro declares only the affine default.
 +    public var hasLegacyProMetadata: Bool {
-+        let affine: [String: JSONValue] = [
++        hasLegacyProMetadata(affine: [
 +            "group_size": .int(64), "bits": .int(8), "mode": .string("affine"),
-+        ]
-+        return proGeometry && validSchedule && vocabulary == 129280 && rotaryDim == 64
-+            && window == 128 && maxPositionEmbeddings == 1_048_576 && iterations == 20
-+            && nextLayers == 1 && ratios.count == layers + 1 && ratios.last == 0
-+            && routeScale == 2.5 && quantization == affine && quantizationConfig == affine
-+    }
-+
-+    private var validSchedule: Bool {
-+        if (layers > 43 || hiddenSize > 4096 || experts > 256) && !proGeometry { return false }
-+        if ratios.first == 0 {
-+            return ratios.allSatisfy { [0, 4, 128].contains($0) }
-+        }
-+        // Pro compresses both initial layers and indexes every other layer after them.
-+        guard layers >= 3 else { return false }
-+        return ratios.prefix(layers).enumerated().allSatisfy { index, ratio in
-+            ratio == (index >= 2 && index.isMultiple(of: 2) ? 4 : 128)
-+        }
++        ])
 +    }
 +}
 +
-+public protocol HyperConnectionLayout: Sendable {
-+    var hiddenSize: Int { get }
-+    var streams: Int { get }
-+    var iterations: Int { get }
-+    var hcEpsilon: Float { get }
-+    var epsilon: Float { get }
-+}
-+
-+public protocol DeepseekV4Layout: HyperConnectionLayout {
-+    var vocabulary: Int { get }
-+    var heads: Int { get }
-+    var kvHeads: Int { get }
-+    var headDim: Int { get }
-+    var rotaryDim: Int { get }
-+    var queryRank: Int { get }
-+    var outputRank: Int { get }
-+    var groups: Int { get }
-+    var window: Int { get }
-+    var ratios: [Int] { get }
-+    var ropeTheta: Float { get }
-+    var compressedTheta: Float { get }
-+    var indexHeads: Int { get }
-+    var indexDim: Int { get }
-+    var indexTopK: Int { get }
-+    var maxPositionEmbeddings: Int { get }
-+    var limit: Float { get }
-+    var intermediate: Int { get }
-+    var experts: Int { get }
-+    var topK: Int { get }
-+    var hashLayers: Int { get }
-+    var routeScale: Float { get }
-+    var yarn: DeepseekV4Configuration.Scaling { get }
-+    var gateTemperature: Float? { get }
-+}
-+
-+extension DeepseekV4Configuration: DeepseekV4Layout {
-+    public var yarn: Scaling { scaling }
-+    public var gateTemperature: Float? { nil }
-+}
-+
-+extension DeepseekV4Layout {
++extension LMDWeights.DeepseekV4Layout {
 +    public func validateDimensions() throws {
-+        let scaling = yarn
-+        let dimensions = [
-+            heads, headDim, rotaryDim, queryRank, outputRank, groups, vocabulary, intermediate,
-+            indexDim, indexHeads, indexTopK, window, maxPositionEmbeddings, scaling.original,
-+        ]
-+        guard dimensions.allSatisfy({ $0 > 0 && $0 <= Int32.max }), kvHeads == 1,
-+            heads.isMultiple(of: groups), headDim.isMultiple(of: 2), indexDim.isMultiple(of: 2),
-+            rotaryDim.isMultiple(of: 2), rotaryDim <= min(headDim, indexDim),
-+            heads <= Int(Int32.max) / headDim, groups <= Int(Int32.max) / outputRank,
-+            indexHeads <= Int(Int32.max) / indexDim,
-+            max(headDim, indexDim) <= Int(Int32.max) / 2,
-+            window <= maxPositionEmbeddings
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the DeepSeek V4 projection dimensions.")
-+        }
-+        let scales = [
-+            hcEpsilon, epsilon, limit, routeScale, ropeTheta, compressedTheta, scaling.factor,
-+            scaling.betaFast, scaling.betaSlow,
-+        ]
-+        guard scales.allSatisfy({ $0.isFinite && $0 > 0 }), scaling.type == "yarn",
-+            scaling.factor >= 1, scaling.betaFast >= scaling.betaSlow,
-+            compressedTheta > 1, ropeTheta > 1
-+        else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Check the DeepSeek V4 scales and YaRN settings.")
-+        }
++        try validateDimensions(invalid: ModelFactoryError.invalidConfiguration)
 +    }
 +}
 diff --git a/Libraries/MLXLMCommon/Tool/Parsers/DeepSeekV41ToolCallParser.swift b/Libraries/MLXLMCommon/Tool/Parsers/DeepSeekV41ToolCallParser.swift

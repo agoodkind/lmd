@@ -49,13 +49,15 @@ The broker starts one model host per loaded model. Clients use the control servi
 
 Embedding and video hosts run their models directly. The chat host starts SwiftLM and sends OpenAI requests over loopback HTTP. SwiftLM implements the response stream in its executable. Its library does not expose that server.
 
-LMD registers Flint, Kimi K2, Kimi K3, Kimi K3.1 and DeepSeek V4 through the public text model registry. It registers text and vision models for MiniMax M3, DeepSeek V4.1 and GLM-5 Next. LMD registers vision models and processors for Qwen4 and GLM-4V, including GLM-4.5V. LMD registers Inkling and OCR models with their processors.
+LMD registers Flint, Kimi K2, Kimi K3, Kimi K3.1 and DeepSeek V4 through the public text model registry. It registers text and vision models for MiniMax M3, DeepSeek V4.1 and GLM-5 Next. LMD registers vision models and processors for Qwen4 and GLM-4V, including GLM-4.5V. LMD also registers Inkling, OCR and Qwen3 Omni. Inkling and Qwen3 Omni share the library's Qwen2 message formatter.
 
 The Unlimited OCR loader checks the local tokenizer. Register the GGUF vision loader before opening a multimodal GGUF checkpoint.
 
 The server and embedding host register ModernBERT. The embedding host also registers SigLIP and Qwen2 code embeddings.
 
-LMD implements scoring, sampling penalties and prompt storage. It checks the checkpoint architecture before loading a decision model. It uses the library's loader for D1 and D1 Omni. LMD implements grouped scoring for the LFM3 variants.
+LMD implements scoring, sampling penalties and prompt storage. It validates recurrent cache dimensions before restoring a prompt. The model library checks whether the cache format supports that operation.
+
+LMD checks the checkpoint architecture before loading a decision model. It uses the library's loader for D1 and D1 Omni. LMD implements grouped scoring for the LFM3 variants.
 
 Some LMD code needs direct access to the server's request types, live cache state or draft models. Compile those [extensions](Packages/Inference/) in the corresponding SwiftLM targets. Keep upstream edits limited to the integration points and required compatibility fixes. The server still owns HTTP request handling and decides when to restore or save model state.
 
@@ -65,7 +67,9 @@ Run `make prepare-sources` to reconstruct the dependencies from the pinned archi
 
 Run `make build` to build and stage the SwiftLM executable and its Metal library. The model library uses [LMDGGUF](Packages/LMDGGUF/) to map checkpoint files, validate tensor layouts, decode weights on the CPU and estimate temporary memory. [LMDWeights](Packages/LMDWeights/) implements Qwen4 layers, expert reads and GGUF tensor conversion with MLX.
 
-The server uses [LMDModels](Packages/LMDModels/) for vision and decision scoring. The inference engine uses its multi-token prediction iterator. The draft tests use its model configurations.
+The server uses [LMDModels](Packages/LMDModels/) for vision and decision scoring. The inference engine uses its multi-token prediction iterator. The draft tests use its model configurations and inspect the library's cache with a test-only import.
+
+Compile the expert streaming settings in MLXInferenceCore. Both the inference engine and the server read those settings. The SwiftLM target compiles LMD's prompt scheduling and vision batching code. LMDServing combines Qwen4 cache rows for draft verification.
 
 When the server selects an attention format, LMD registers its cache types with the model library. The library uses this registry to create new layers and reopen saved prompts.
 
