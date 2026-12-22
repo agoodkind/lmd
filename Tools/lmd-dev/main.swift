@@ -12,7 +12,6 @@ import LMDToolSupport
 
 // MARK: - Product constants
 
-let productBinaries = ["lmd", "lmd-serve", "lmd-model-host"]
 let compatibilityCommandLinks = [
   "lmd-tui": "lmd",
   "lmd-bench": "lmd",

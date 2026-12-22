@@ -139,7 +139,8 @@ extension DevTool {
   }
 
   private func fingerprint(_ root: URL) throws -> [URL: Fingerprint] {
-    var paths = (productBinaries + ["default.metallib", "swiftlm/SwiftLM"]).map { name in
+    let resources = ["default.metallib", "swiftlm/SwiftLM", "swiftlm/LICENSE.ggml"]
+    var paths = (productBinaries + resources).map { name in
       root.appending(path: name)
     }
     for directory in ["nax", "swiftlm/nax"] {
@@ -149,17 +150,26 @@ extension DevTool {
   }
 
   func verifyBuildReuse(_ configuration: String) throws {
-    let root = buildDirectory(configuration: configuration)
+    let count = try verifyBuildReuse(in: buildDirectory(configuration: configuration)) {
+      let result = try runCapturedStdout("make", ["build", "CONFIG=\(configuration)"])
+      try write(result.output)
+      return result.output
+    }
+    try writeLine("Verified \(count) unchanged \(configuration) files.")
+  }
+
+  func verifyBuildReuse(in root: URL, build: () throws -> String) throws -> Int {
     let before = try fingerprint(root)
-    let result = try runCapturedStdout("make", ["build", "CONFIG=\(configuration)"])
-    try write(result.output)
-    guard result.output.contains("build up to date, skipping") else {
-      throw ToolError.failure("Make rebuilt the \(configuration) products.")
+    let output = try build()
+    // Make can skip the entire recipe. Only swift-mk prints a reuse message.
+    guard output.isEmpty || output.contains("build up to date, skipping") else {
+      throw ToolError.failure("Make rebuilt the \(root.lastPathComponent) products.")
     }
     guard try fingerprint(root) == before else {
-      throw ToolError.failure("A \(configuration) product changed its hash or modification time.")
+      throw ToolError.failure(
+        "A \(root.lastPathComponent) product changed its hash or modification time.")
     }
-    try writeLine("Verified \(before.count) unchanged \(configuration) files.")
+    return before.count
   }
 
   private func contents(_ directory: URL) throws -> [String: String] {
