@@ -1,0 +1,409 @@
+# LMD preserves timestamps and frame sizes during
+# [frame sampling](https://github.com/ml-explore/mlx-swift-lm/issues/429).
+# Gemma's private encoder must exclude padding from each frame
+# and project only the last token when it processes video.
+
+diff --git a/Libraries/MLXVLM/Models/Gemma4.swift b/Libraries/MLXVLM/Models/Gemma4.swift
+index 1f9d939505cb37239f5499b1bedbee44d5080d86..9ae389698c8c2bc59bb6cdaddc6c2384a2c864eb 100644
+--- a/Libraries/MLXVLM/Models/Gemma4.swift
++++ b/Libraries/MLXVLM/Models/Gemma4.swift
+@@ -424,6 +424,7 @@ public struct Gemma4Configuration: Codable, Sendable {
+     public let eoiTokenId: Int?
+     public let visionSoftTokensPerImage: Int
+     public let visionSoftTokensPerVideoFrame: Int
++    fileprivate let videoFrameChunkSize: Int
+     public let tieWordEmbeddings: Bool
+
+     private let _vocabularySize: Int?
+@@ -446,6 +447,7 @@ public struct Gemma4Configuration: Codable, Sendable {
+         case eoiTokenId = "eoi_token_id"
+         case visionSoftTokensPerImage = "vision_soft_tokens_per_image"
+         case visionSoftTokensPerVideoFrame = "vision_soft_tokens_per_video_frame"
++        case videoFrameChunkSize = "video_frame_chunk_size"
+         case tieWordEmbeddings = "tie_word_embeddings"
+         case _vocabularySize = "vocab_size"
+         case _hiddenSize = "hidden_size"
+@@ -471,6 +473,10 @@ public struct Gemma4Configuration: Codable, Sendable {
+             ?? visionConfiguration.defaultOutputLength
+         visionSoftTokensPerVideoFrame =
+             try c.decodeIfPresent(Int.self, forKey: CodingKeys.visionSoftTokensPerVideoFrame) ?? 70
++        videoFrameChunkSize = try c.decodeIfPresent(Int.self, forKey: .videoFrameChunkSize) ?? 4
++        guard videoFrameChunkSize > 0, visionSoftTokensPerVideoFrame > 0 else {
++            throw VLMError.processing("Use positive video frame and token limits.")
++        }
+         tieWordEmbeddings =
+             try c.decodeIfPresent(Bool.self, forKey: CodingKeys.tieWordEmbeddings)
+             ?? textConfiguration.tieWordEmbeddings
+@@ -1258,7 +1264,8 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider, InputOnly
+         perLayerInputs: MLXArray? = nil,
+         tokenTypeIds: MLXArray? = nil,
+         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+-        emitDrafterState: Bool = false
++        emitDrafterState: Bool = false,
++        lastPositionOnly: Bool = false
+     ) -> LMOutput {
+         let (hidden, sharedKV, sharedKVSources) = model(
+             inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cache?.map { $0 as KVCache? },
+@@ -1266,12 +1273,22 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider, InputOnly
+             tokenTypeIds: tokenTypeIds,
+             emitDrafterState: emitDrafterState
+         )
+-        let logits: MLXArray
+-        if let lmHead {
+-            logits = lmHead(hidden)
++        // Metal uses a different reduction for one vector than for a matrix.
++        // Retain two rows for Float32 video prompts to match the image projection.
++        let projection: MLXArray
++        if lastPositionOnly {
++            let rows = hidden.dtype == .float32 && hidden.dim(1) > 1 ? 2 : 1
++            projection = hidden[0..., (-rows)..., 0...]
+         } else {
+-            logits = model.embedTokens.asLinear(hidden)
++            projection = hidden
+         }
++        let projected: MLXArray
++        if let lmHead {
++            projected = lmHead(projection)
++        } else {
++            projected = model.embedTokens.asLinear(projection)
++        }
++        let logits = lastPositionOnly ? projected[0..., (-1)..., 0...] : projected
+         let softcappedLogits: MLXArray
+         if let finalLogitSoftcapping, finalLogitSoftcapping > 0 {
+             let scale = MLXArray(finalLogitSoftcapping)
+@@ -1529,42 +1546,58 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
+             )
+         }
+
+-        // Gemma 4 has no separate video encoder — each video frame runs through the
+-        // same vision tower as images (producing `visionSoftTokensPerImage` pooled
+-        // tokens per frame) and is then truncated to the smaller per-frame video
+-        // budget before scattering onto the `<video>` soft-token positions. Video
+-        // frames come from the processor at a uniform size, so they don't need the
+-        // per-image aspect-preserving slicing above.
+         if let video, let videoTokenId = config.videoTokenId {
+             inputsEmbeds = try scatterVideoFeatures(
+-                into: inputsEmbeds, inputIds: inputIds, videoPixelValues: video.pixels,
+-                tokenId: videoTokenId, softTokensPerFrame: config.visionSoftTokensPerVideoFrame)
++                into: inputsEmbeds, inputIds: inputIds, video: video, tokenId: videoTokenId)
+         }
+
+         return (inputsEmbeds, perLayerInputs)
+     }
+
+-    /// Encode video frames (`[numFrames, C, H, W]`) through the shared vision tower,
+-    /// keep the first `softTokensPerFrame` pooled tokens of each frame, and scatter the
+-    /// resulting `numFrames * softTokensPerFrame` soft tokens onto the `tokenId`
+-    /// positions. Gemma 4 gives video frames a smaller token budget than full images;
+-    /// the processor resizes frames so those leading tokens carry the frame's content.
+     private func scatterVideoFeatures(
+-        into inputsEmbeds: MLXArray,
+-        inputIds: MLXArray,
+-        videoPixelValues: MLXArray,
+-        tokenId: Int,
+-        softTokensPerFrame: Int
++        into inputsEmbeds: MLXArray, inputIds: MLXArray, video: LMInput.ProcessedVideo, tokenId: Int
+     ) throws -> MLXArray {
+-        var features = visionTower(videoPixelValues)
+-        features = embedVision(features)
+-        let cap = min(softTokensPerFrame, features.dim(1))
+-        features = features[0..., 0 ..< cap, 0...]
+-        features = features.asType(inputsEmbeds.dtype)
+-
+-        let producedTokens = features.dim(0) * features.dim(1)
++        let pixels = video.pixels
++        guard pixels.ndim == 4, pixels.dim(0) > 0 else {
++            throw VLMError.processing("Supply at least one video frame.")
++        }
++        let frames =
++            video.frames
++            ?? Array(
++                repeating: THW(1, pixels.dim(2), pixels.dim(3)), count: pixels.dim(0))
++        guard frames.count == pixels.dim(0) else {
++            throw VLMError.processing("Supply one set of dimensions per frame.")
++        }
++        let cell =
++            config.visionConfiguration.patchSize * config.visionConfiguration.poolingKernelSize
+         let tokenMask = inputIds .== tokenId
+         let expectedTokens = tokenMask.asType(.int32).sum().item(Int.self)
++        var chunks: [MLXArray] = []
++        var start = 0
++        while start < frames.count {
++            let frame = frames[start]
++            guard frame.t == 1, frame.h > 0, frame.w > 0, cell > 0,
++                frame.h <= pixels.dim(2), frame.w <= pixels.dim(3),
++                frame.h.isMultiple(of: cell), frame.w.isMultiple(of: cell)
++            else { throw VLMError.processing("Invalid video frame dimensions.") }
++            // Only consecutive frames with the same dimensions can share a vision pass.
++            var end = start + 1
++            while end < frames.count, end - start < config.videoFrameChunkSize,
++                frames[end].t == 1, frames[end].h == frame.h, frames[end].w == frame.w
++            {
++                end += 1
++            }
++            let cropped = pixels[start ..< end, 0..., ..<frame.h, ..<frame.w]
++            let encoded = embedVision(visionTower(cropped))
++            let cap = min(config.visionSoftTokensPerVideoFrame, encoded.dim(1))
++            let chunk = encoded[0..., ..<cap, 0...].reshaped(1, -1, encoded.dim(-1))
++                .asType(inputsEmbeds.dtype)
++            eval(chunk)
++            chunks.append(chunk)
++            start = end
++        }
++        let features = concatenated(chunks, axis: 1)
++        let producedTokens = features.dim(1)
+         if expectedTokens != producedTokens {
+             throw Gemma4Error.multimodalTokenCountMismatch(
+                 kind: "video", featureTokens: producedTokens, promptTokens: expectedTokens)
+@@ -1591,7 +1624,8 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
+                 cache: convertedCache,
+                 inputsEmbeds: inputsEmbeds,
+                 perLayerInputs: perLayerInputs,
+-                tokenTypeIds: tokenTypeIds
++                tokenTypeIds: tokenTypeIds,
++                lastPositionOnly: input.video?.frames != nil
+             )
+             let total = inputsEmbeds.dim(1)
+             prefill.progress?(total, total)
+diff --git a/Tests/MLXLMTests/Gemma4VideoTests.swift b/Tests/MLXLMTests/Gemma4VideoTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..daa80b619c6dd3ac26e331755116f9cd77cbdcc3
+--- /dev/null
++++ b/Tests/MLXLMTests/Gemma4VideoTests.swift
+@@ -0,0 +1,236 @@
++// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
++
++import Foundation
++import MLX
++import MLXLMCommon
++import MLXNN
++import Testing
++
++@testable import MLXVLM
++
++extension MLXTestingSuite {
++    @Suite
++    struct Gemma4VideoTests {
++        @Test("Gemma consumes video pixels across vision chunks", arguments: [true, false])
++        func videoPixelsChangeLogitsAcrossChunks(tieWordEmbeddings: Bool) throws {
++            try withMemoryLimit {
++                let model = Gemma4(try makeConfiguration(tieWordEmbeddings: tieWordEmbeddings))
++                eval(model)
++                let frameCount = 40
++                let pixels =
++                    MLXArray(0 ..< frameCount * 48)
++                    .reshaped([frameCount, 3, 4, 4]).asType(.float32) / 240
++                var tokens: [Int32] = [1]
++                tokens.append(contentsOf: Array(repeating: 61, count: frameCount * 4))
++                tokens.append(2)
++
++                let original = try logits(model, tokens: tokens, video: pixels)
++                let changedPixels = concatenated([
++                    pixels[..<(frameCount - 1)],
++                    MLXArray.zeros([1, 3, 4, 4]),
++                ])
++                let changed = try logits(model, tokens: tokens, video: changedPixels)
++
++                #expect(original.shape == [1, 1, 64])
++                #expect(original.nbytes == 64 * MemoryLayout<Float>.size)
++                #expect(isFinite(original).all().item(Bool.self))
++                #expect(isFinite(changed).all().item(Bool.self))
++                #expect(!allClose(original, changed, rtol: 1e-6, atol: 1e-6).item(Bool.self))
++            }
++        }
++
++        @Test("Gemma encodes one video frame like one image", arguments: [true, false])
++        func videoFrameMatchesImage(tieWordEmbeddings: Bool) throws {
++            try withMemoryLimit {
++                let model = Gemma4(try makeConfiguration(tieWordEmbeddings: tieWordEmbeddings))
++                eval(model)
++                let pixels = MLXArray(0 ..< 48).reshaped([1, 3, 4, 4]).asType(.float32) / 48
++                let videoLogits = try logits(
++                    model, tokens: [1, 61, 61, 61, 61, 2], video: pixels)
++                let fullVideo = LMInput(
++                    text: .init(tokens: MLXArray([Int32(1), 61, 61, 61, 61, 2], [1, 6])),
++                    video: .init(pixels: pixels))
++                let fullResult = try model.prepare(
++                    fullVideo, cache: model.newCache(parameters: nil), state: nil,
++                    prefill: .init(chunking: .unchunked))
++                guard case .logits(let fullOutput) = fullResult else {
++                    Issue.record("Gemma did not return video logits.")
++                    return
++                }
++                #expect(fullOutput.logits.shape == [1, 6, 64])
++                let fullLast = fullOutput.logits[0..., (-1)..., 0...]
++                #expect(allClose(videoLogits, fullLast, rtol: 1e-5, atol: 1e-5).item(Bool.self))
++                let imageInput = LMInput(
++                    text: .init(tokens: MLXArray([Int32(1), 60, 60, 60, 60, 2], [1, 6])),
++                    image: .init(pixels: pixels))
++                let imageCache = try model.newCache(parameters: nil)
++                let imageResult = try model.prepare(
++                    imageInput, cache: imageCache, state: nil, prefill: .init(chunking: .unchunked))
++                guard case .logits(let output) = imageResult else {
++                    Issue.record("Gemma did not return image logits.")
++                    return
++                }
++                eval(output.logits)
++
++                #expect(imageCache.allSatisfy { $0.offset == 6 })
++                #expect(output.logits.shape == [1, 6, 64])
++                #expect(videoLogits.shape == [1, 1, 64])
++                let last = output.logits[0..., (-1)..., 0...]
++                #expect(
++                    allClose(videoLogits, last, rtol: 1e-5, atol: 1e-5).item(Bool.self),
++                    "Maximum absolute error: \(abs(videoLogits - last).max().item(Float.self))")
++            }
++        }
++
++        @Test("Gemma text callers retain every position", arguments: [true, false])
++        func textForwardRetainsEveryPosition(tieWordEmbeddings: Bool) throws {
++            try withMemoryLimit {
++                let model = Gemma4(try makeConfiguration(tieWordEmbeddings: tieWordEmbeddings))
++                eval(model)
++                let tokens = MLXArray([Int32(1), 2, 3, 4], [1, 4])
++                let full = model(tokens, cache: nil)
++                let single = model(MLXArray([Int32(1)], [1, 1]), cache: nil)
++                let prepared = try model.prepare(
++                    LMInput(tokens: tokens), cache: [], state: nil,
++                    prefill: .init(chunking: .unchunked))
++                guard case .logits(let output) = prepared else {
++                    Issue.record("Gemma did not return text logits.")
++                    return
++                }
++                eval(full, single, output.logits)
++
++                #expect(full.shape == [1, 4, 64])
++                #expect(single.shape == [1, 1, 64])
++                #expect(output.logits.shape == full.shape)
++                #expect(allClose(full, output.logits).item(Bool.self))
++            }
++        }
++
++        @Test("Gemma multimodal preparation reduces vocabulary allocation")
++        func multimodalPreparationReducesVocabularyAllocation() throws {
++            try withMemoryLimit {
++                let model = Gemma4(try makeConfiguration(vocabularySize: 8192))
++                eval(model)
++                var tokenValues = Array(repeating: Int32(1), count: 123)
++                tokenValues.append(contentsOf: Array(repeating: 61, count: 4))
++                tokenValues.append(2)
++                let tokens = MLXArray(tokenValues, [1, tokenValues.count])
++                let pixels = MLXArray.ones([1, 3, 4, 4])
++                eval(tokens, pixels)
++
++                let full = measuredAllocation { model(tokens, cache: nil) }
++                let prepared = try measuredAllocation {
++                    try logits(model, tokens: tokenValues, video: pixels)
++                }
++
++                #expect(full.shape == [1, 128, 8192])
++                #expect(prepared.shape == [1, 1, 8192])
++                #expect(full.bytes == 128 * prepared.bytes)
++                #expect(prepared.peakIncrease < full.peakIncrease)
++            }
++        }
++
++        @Test("Gemma rejects video pixels without matching prompt tokens")
++        func rejectsVideoTokenCountMismatch() throws {
++            try withMemoryLimit {
++                let model = Gemma4(try makeConfiguration())
++                eval(model)
++                let pixels = MLXArray.ones([1, 3, 4, 4])
++                let input = LMInput(
++                    text: .init(tokens: MLXArray([Int32(1), 61, 2], [1, 3])),
++                    video: .init(pixels: pixels))
++
++                #expect(throws: (any Error).self) {
++                    try model.prepare(
++                        input, cache: [], state: nil, prefill: .init(chunking: .unchunked))
++                }
++            }
++        }
++
++        private func logits(_ model: Gemma4, tokens: [Int32], video: MLXArray) throws -> MLXArray {
++            let geometry = Array(
++                repeating: THW(1, video.dim(2), video.dim(3)), count: video.dim(0))
++            let input = LMInput(
++                text: .init(tokens: MLXArray(tokens, [1, tokens.count])),
++                video: .init(pixels: video, frames: geometry))
++            let cache = try model.newCache(parameters: nil)
++            let result = try model.prepare(
++                input, cache: cache, state: nil, prefill: .init(chunking: .unchunked))
++            guard case .logits(let output) = result else {
++                throw CocoaError(.coderReadCorrupt)
++            }
++            eval(output.logits)
++            #expect(cache.allSatisfy { $0.offset == tokens.count })
++            return output.logits
++        }
++
++        private func measuredAllocation(_ body: () throws -> MLXArray) rethrows -> (
++            shape: [Int], bytes: Int, peakIncrease: Int
++        ) {
++            Memory.clearCache()
++            let baseline = Memory.activeMemory
++            Memory.peakMemory = 0
++            let output = try body()
++            eval(output)
++            return (output.shape, output.nbytes, Memory.peakMemory - baseline)
++        }
++
++        private func withMemoryLimit(_ body: () throws -> Void) rethrows {
++            let previousMemoryLimit = Memory.memoryLimit
++            let previousCacheLimit = Memory.cacheLimit
++            Memory.memoryLimit = 64 * 1024 * 1024
++            Memory.cacheLimit = 0
++            defer {
++                Memory.clearCache()
++                Memory.cacheLimit = previousCacheLimit
++                Memory.memoryLimit = previousMemoryLimit
++            }
++            try body()
++        }
++
++        private func makeConfiguration(
++            tieWordEmbeddings: Bool = true, vocabularySize: Int = 64
++        ) throws -> Gemma4Configuration {
++            let json = """
++                {
++                  "model_type": "gemma4",
++                  "image_token_id": 60,
++                  "video_token_id": 61,
++                  "vision_soft_tokens_per_video_frame": 4,
++                  "video_frame_chunk_size": 2,
++                  "tie_word_embeddings": \(tieWordEmbeddings),
++                  "text_config": {
++                    "hidden_size": 32,
++                    "num_hidden_layers": 1,
++                    "intermediate_size": 64,
++                    "num_attention_heads": 2,
++                    "num_key_value_heads": 1,
++                    "head_dim": 16,
++                    "global_head_dim": 16,
++                    "vocab_size": \(vocabularySize),
++                    "vocab_size_per_layer_input": 64,
++                    "hidden_size_per_layer_input": 8,
++                    "num_kv_shared_layers": 0,
++                    "sliding_window": 64,
++                    "sliding_window_pattern": 2,
++                    "max_position_embeddings": 128,
++                    "use_double_wide_mlp": false,
++                    "tie_word_embeddings": \(tieWordEmbeddings)
++                  },
++                  "vision_config": {
++                    "num_hidden_layers": 1,
++                    "hidden_size": 16,
++                    "intermediate_size": 32,
++                    "num_attention_heads": 2,
++                    "head_dim": 8,
++                    "patch_size": 2,
++                    "default_output_length": 4,
++                    "pooling_kernel_size": 1,
++                    "position_embedding_size": 4
++                  }
++                }
++                """
++            return try JSONDecoder().decode(Gemma4Configuration.self, from: Data(json.utf8))
++        }
++    }
++}

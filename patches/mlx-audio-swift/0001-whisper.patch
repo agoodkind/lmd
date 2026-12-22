@@ -3,10 +3,10 @@
 # Only the decoder can stop at the context limit or when LMD cancels the request.
 
 diff --git a/Package.swift b/Package.swift
-index d40fb47c4c30cd0d40c6842028207d303f02a789..11c7c5a5a9e04f6fdbcf6eea8cfabdbcbcd48a70 100644
+index d40fb47c4c30cd0d40c6842028207d303f02a789..423e057b909abb663708b354d04466bd8549d97c 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -2,344 +2,53 @@
+@@ -2,343 +2,54 @@
 
  import PackageDescription
 
@@ -232,7 +232,7 @@ index d40fb47c4c30cd0d40c6842028207d303f02a789..11c7c5a5a9e04f6fdbcf6eea8cfabdbc
 -                .product(name: "MLX", package: "mlx-swift"),
 -                .product(name: "MLXNN", package: "mlx-swift"),
 -                .product(name: "HuggingFace", package: "swift-huggingface"),
-+                "MLXAudioSTT.swift", "Streaming", "Models/Whisper/README.md",
++                "MLXAudioSTT.swift", "Streaming", "Shared", "Models/Whisper/README.md",
 +                "Models/Canary", "Models/CohereTranscribe", "Models/CohereTranscribe2",
 +                "Models/FireRedASR2", "Models/FunASRNano", "Models/GLMASR", "Models/GraniteSpeech",
 +                "Models/GraniteSpeechNAR", "Models/HiggsAudio3",
@@ -249,8 +249,7 @@ index d40fb47c4c30cd0d40c6842028207d303f02a789..11c7c5a5a9e04f6fdbcf6eea8cfabdbc
 -                "Models/SmartTurn/README.md",
 -                "Models/Sortformer/README.md",
 -            ]
-+            sources: ["Generation.swift", "Shared/Tokenizer.swift", "Models/Whisper", "Models/GraniteSpeech5CTC"]
-         ),
+-        ),
 -
 -        // MARK: - MLXAudioLID
 -        .target(
@@ -352,7 +351,7 @@ index d40fb47c4c30cd0d40c6842028207d303f02a789..11c7c5a5a9e04f6fdbcf6eea8cfabdbc
 -        ),
 -
 -        // MARK: - Tests
-         .testTarget(
+-        .testTarget(
 -            name: "MLXAudioTests",
 -            dependencies: [
 -                "MLXAudioCore",
@@ -369,10 +368,12 @@ index d40fb47c4c30cd0d40c6842028207d303f02a789..11c7c5a5a9e04f6fdbcf6eea8cfabdbc
 -            path: "Tests",
 -            resources: [
 -                .copy("media")
--            ]
--        ),
++            sources: [
++                "Generation.swift",
++                "Models/Whisper",
+             ]
+         ),
      ]
- )
 diff --git a/Sources/MLXAudioSTT/Generation.swift b/Sources/MLXAudioSTT/Generation.swift
 index 7ce84e97556ce783fa76b0ba340f80cd79d13645..5a1778e409de49001fe4d052609038a0131da284 100644
 --- a/Sources/MLXAudioSTT/Generation.swift
@@ -675,10 +676,10 @@ index 0000000000000000000000000000000000000000..43fca26b702d909bb58ac2cdd8e735db
 +    }
 +}
 diff --git a/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift b/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
-index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a452c92652 100644
+index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..564efbe5af196c7101f5b3ed406bc868744e96a7 100644
 --- a/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
 +++ b/Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift
-@@ -1,12 +1,11 @@
+@@ -1,10 +1,8 @@
  import Foundation
 -import HuggingFace
  import MLX
@@ -689,11 +690,8 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 +public final class WhisperModel: Module {
      public let config: WhisperConfig
      public let generationConfig: WhisperGenerationConfig?
-+    public var sampleRate: Int { WhisperAudioConfig.sampleRate }
 
-     @ModuleInfo(key: "model") var model: WhisperSubmodels
-
-@@ -18,83 +17,44 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -18,83 +16,42 @@ public final class WhisperModel: Module, STTGenerationModel {
          self._model.wrappedValue = WhisperSubmodels(config: config)
      }
 
@@ -711,8 +709,7 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 -            repetitionContextSize: 32
 -        )
 -    }
-+    public var defaultGenerationParameters: STTGenerateParameters { STTGenerateParameters() }
-
+-
 +    /// Decode mono audio at 16 kHz on the calling thread. Only text and timing data leave MLX.
      public func generate(
 -        audio: MLXArray,
@@ -728,7 +725,7 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 -        let totalGenerationTokens = transcript.generationTokens
 -
 +        audio: MLXArray, generationParameters: STTGenerateParameters = .init(),
-+        onSegment: ((STTSegment) -> Void)? = nil, onTokenDelta: ((String) -> Void)? = nil
++        onSegment: ((STTSegment) -> Void)? = nil
 +    ) throws -> STTOutput {
 +        try Task.checkCancellation()
 +        try Self.validateAudio(audio)
@@ -746,7 +743,7 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 +        }
 +        let transcript = try transcribe(
 +            audio: audio, tokenizer: tokenizer, generationParameters: options,
-+            onSegment: onSegment, onTokenDelta: onTokenDelta)
++            onSegment: onSegment)
 +        try Task.checkCancellation()
          return STTOutput(
 -            text: combined,
@@ -810,7 +807,7 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
          }
      }
 
-@@ -103,7 +63,7 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -103,7 +60,7 @@ public final class WhisperModel: Module, STTGenerationModel {
      struct Transcript {
          let tokenizer: WhisperTokenizer
          private var tokens: [Int] = []
@@ -819,37 +816,38 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
          var promptTokens = 0
          var generationTokens = 0
          var language: String?
-@@ -118,13 +78,16 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -118,14 +75,16 @@ public final class WhisperModel: Module, STTGenerationModel {
          }
 
          mutating func append(
 -            _ tokens: [Int], start: Double, end: Double, onTokenDelta: ((String) -> Void)? = nil
 +            _ tokens: [Int], start: Double, end: Double,
-+            onSegment: ((STTSegment) -> Void)?, onTokenDelta: ((String) -> Void)? = nil
++            onSegment: ((STTSegment) -> Void)?
          ) {
              let raw = tokenizer.decode(tokens: tokens)
              let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
              guard !text.isEmpty else { return }
              self.tokens.append(contentsOf: tokens)
 -            segments.append(["text": text, "start": start, "end": end])
+-            onTokenDelta?(raw)
 +            let segment = STTSegment(start: start, end: end, text: text, rawText: raw)
 +            segments.append(segment)
 +            onSegment?(segment)
-             onTokenDelta?(raw)
          }
      }
-@@ -138,19 +101,18 @@ public final class WhisperModel: Module, STTGenerationModel {
+
+@@ -138,48 +97,43 @@ public final class WhisperModel: Module, STTGenerationModel {
      /// seek loop: each window resumes at the last closed timestamp, so cut-off speech is redone.
      private func transcribe(
          audio: MLXArray,
 +        tokenizer: WhisperTokenizer,
          generationParameters: STTGenerateParameters,
-+        onSegment: ((STTSegment) -> Void)?,
-         onTokenDelta: ((String) -> Void)? = nil
+-        onTokenDelta: ((String) -> Void)? = nil
 -    ) -> Transcript {
 -        guard let tokenizer else {
 -            fatalError("WhisperTokenizer not loaded — call fromPretrained / fromDirectory before generate.")
 -        }
++        onSegment: ((STTSegment) -> Void)?
 +    ) throws -> Transcript {
          let sampleRate = WhisperAudioConfig.sampleRate
          let hop = WhisperAudioConfig.hopLength
@@ -861,8 +859,10 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 +            let window = try transcribeChunk(
                  audio: audio,
                  tokenizer: tokenizer,
-                 generationParameters: generationParameters,
-@@ -159,23 +121,22 @@ public final class WhisperModel: Module, STTGenerationModel {
+-                generationParameters: generationParameters,
+-                onTokenDelta: onTokenDelta
++                generationParameters: generationParameters
+             )
              transcript.promptTokens = window.promptTokens
              transcript.generationTokens = window.tokens.count
              transcript.language = window.language
@@ -893,18 +893,29 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 +                audio: audio[start ..< min(totalSamples, start + segmentFrames * hop)],
                  tokenizer: tokenizer,
                  generationParameters: generationParameters,
-                 withTimestamps: true,
-@@ -195,12 +156,15 @@ public final class WhisperModel: Module, STTGenerationModel {
-             let streamed = zip(window.tokens, window.tokens.dropFirst())
-                 .filter { $0 < tokenizer.timestampBeginId && $1 >= tokenizer.timestampBeginId }.count
-             for (index, segment) in split.segments.enumerated() {
+-                withTimestamps: true,
+-                onTokenDelta: onTokenDelta
++                withTimestamps: true
+             )
+             transcript.promptTokens += window.promptTokens
+             transcript.generationTokens += window.tokens.count
+@@ -190,17 +144,15 @@ public final class WhisperModel: Module, STTGenerationModel {
+                 timestampBegin: tokenizer.timestampBeginId,
+                 segmentFrames: segmentFrames
+             )
+-            // transcribeChunk already streamed every segment closed by a timestamp; a window
+-            // without timestamp pairs is one segment that has not been streamed yet.
+-            let streamed = zip(window.tokens, window.tokens.dropFirst())
+-                .filter { $0 < tokenizer.timestampBeginId && $1 >= tokenizer.timestampBeginId }.count
+-            for (index, segment) in split.segments.enumerated() {
++            for segment in split.segments {
 +                try Task.checkCancellation()
 +                let startTime = min(duration, offset + max(0, segment.start))
 +                let endTime = min(duration, offset + max(segment.start, segment.end))
                  transcript.append(
 -                    segment.tokens, start: offset + segment.start, end: offset + segment.end,
-+                    segment.tokens, start: startTime, end: endTime, onSegment: onSegment,
-                     onTokenDelta: index >= streamed ? onTokenDelta : nil
+-                    onTokenDelta: index >= streamed ? onTokenDelta : nil
++                    segment.tokens, start: startTime, end: endTime, onSegment: onSegment
                  )
              }
 -            seek += split.seekFrames
@@ -912,11 +923,14 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
          }
          return transcript
      }
-@@ -250,16 +214,25 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -248,18 +200,26 @@ public final class WhisperModel: Module, STTGenerationModel {
+         audio: MLXArray,
+         tokenizer: WhisperTokenizer,
          generationParameters: STTGenerateParameters,
-         withTimestamps: Bool = false,
-         onTokenDelta: ((String) -> Void)? = nil
+-        withTimestamps: Bool = false,
+-        onTokenDelta: ((String) -> Void)? = nil
 -    ) -> (tokens: [Int], promptTokens: Int, language: String?) {
++        withTimestamps: Bool = false
 +    ) throws -> (tokens: [Int], promptTokens: Int, language: String?) {
 +        try Task.checkCancellation()
          let features = WhisperAudio.encoderFeatures(audio: audio, nMels: config.numMelBins)
@@ -940,7 +954,7 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 
          let promptArray = MLXArray(promptIds.map(Int32.init)).expandedDimensions(axis: 0)
          var hidden = model.decoder(
-@@ -269,7 +242,7 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -269,30 +229,19 @@ public final class WhisperModel: Module, STTGenerationModel {
              caches: &caches
          )
          var logits = model.decoder.projectToVocab(hidden[0, -1])
@@ -948,8 +962,11 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
 +        try MLX.checkedEval(logits)
 
          var generated: [Int] = []
-         // Decode-and-diff: re-decode the full token list each step and emit only
-@@ -280,19 +253,12 @@ public final class WhisperModel: Module, STTGenerationModel {
+-        // Decode-and-diff: re-decode the full token list each step and emit only
+-        // the new suffix, so multi-token UTF-8 sequences stream cleanly.
+-        var previousText = ""
+-        var segmentStart = 0
+         let timestampBegin = tokenizer.timestampBeginId
          let beginSuppress = generationConfig?.beginSuppressTokens ?? [tokenizer.endOfTextId]
          let suppress = generationConfig?.suppressTokens ?? []
 
@@ -973,7 +990,7 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
              var stepLogits = logits
              if step == 0, !beginSuppress.isEmpty {
                  stepLogits = suppressLogits(stepLogits, ids: beginSuppress)
-@@ -306,7 +272,8 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -306,7 +255,8 @@ public final class WhisperModel: Module, STTGenerationModel {
                      generated: generated,
                      timestampBegin: timestampBegin,
                      endOfText: tokenizer.endOfTextId,
@@ -983,16 +1000,36 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
                  )
              } else {
                  stepLogits = suppressFromIndex(stepLogits, fromIndex: timestampBegin)
-@@ -336,6 +303,8 @@ public final class WhisperModel: Module, STTGenerationModel {
-                 }
-             }
+@@ -316,26 +266,8 @@ public final class WhisperModel: Module, STTGenerationModel {
+             if nextToken == tokenizer.endOfTextId { break }
+             generated.append(nextToken)
 
+-            if let onTokenDelta, withTimestamps {
+-                // Stream a segment once a timestamp closes it; the window's unfinished last
+-                // segment is decoded again by the next window.
+-                if nextToken >= timestampBegin, generated.count >= 2,
+-                    generated[generated.count - 2] < timestampBegin
+-                {
+-                    let text = tokenizer.decode(tokens: Array(generated[segmentStart...]))
+-                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+-                        onTokenDelta(text)
+-                    }
+-                    segmentStart = generated.count
+-                }
+-            } else if let onTokenDelta {
+-                let textSoFar = tokenizer.decode(tokens: generated)
+-                if let delta = transcriptDelta(from: previousText, to: textSoFar) {
+-                    onTokenDelta(delta)
+-                    previousText = textSoFar
+-                }
+-            }
+-
 +            try Task.checkCancellation()
 +            if step == maxTokens - 1 { break }
              let position = promptIds.count + step
              let tokenArray = MLXArray([Int32(nextToken)]).expandedDimensions(axis: 0)
              hidden = model.decoder(
-@@ -345,7 +314,7 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -345,19 +277,15 @@ public final class WhisperModel: Module, STTGenerationModel {
                  caches: &caches
              )
              logits = model.decoder.projectToVocab(hidden[0, -1])
@@ -1001,16 +1038,21 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
              if generated.count % 256 == 0 {
                  Memory.clearCache()
              }
-@@ -357,7 +326,7 @@ public final class WhisperModel: Module, STTGenerationModel {
-             onTokenDelta(delta)
          }
+
+-        if !withTimestamps, let onTokenDelta,
+-            let delta = transcriptDelta(from: previousText, to: tokenizer.decode(tokens: generated), complete: true)
+-        {
+-            onTokenDelta(delta)
+-        }
++
          // The language token sits at prompt index 1 for multilingual models.
 -        var language: String? = nil
 +        try Task.checkCancellation()
          if tokenizer.isMultilingual, promptIds.count > 1 {
              let langTokenId = promptIds[1]
              for (code, id) in tokenizer.languageToId where id == langTokenId {
-@@ -368,6 +337,23 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -368,6 +296,23 @@ public final class WhisperModel: Module, STTGenerationModel {
          return (generated, promptIds.count, language)
      }
 
@@ -1034,7 +1076,7 @@ index bcde7a1ef0ea043bd1b6139a2741c68f40a249d3..981638bd3e2dc18d04cbe328cc4164a4
      private func sample(_ logits: MLXArray, temperature: Float) -> Int {
          let logits1D = logits.ndim > 1 ? logits.squeezed() : logits
          if temperature <= 0 {
-@@ -613,200 +599,71 @@ public final class WhisperModel: Module, STTGenerationModel {
+@@ -613,200 +558,71 @@ public final class WhisperModel: Module, STTGenerationModel {
          return String(string.dropFirst(prefix.count))
      }
 
@@ -1371,47 +1413,3 @@ index 2d708c017d54cf466ef6933c5aef1ab13c20f969..cd574a0ac57a5293448d50a8a067f345
      }
 
      private static func tokenId(in added: [Int: String], name: String) -> Int? {
-diff --git a/Sources/MLXAudioSTT/Shared/Tokenizer.swift b/Sources/MLXAudioSTT/Shared/Tokenizer.swift
-index f57c5f1ada0f5a57b88e4dd6144b8caa0d5fbd61..fed5a75c9bd676d10330ab1d8b07338402c844fb 100644
---- a/Sources/MLXAudioSTT/Shared/Tokenizer.swift
-+++ b/Sources/MLXAudioSTT/Shared/Tokenizer.swift
-@@ -1,39 +1,3 @@
--import Foundation
--import Hub
--import Tokenizers
--
--func loadSTTTokenizer(from directory: URL, tokenizerClass: String? = nil) async throws -> Tokenizer
--{
--    let configuration = LanguageModelConfigurationFromHub(modelFolder: directory)
--    guard let originalConfig = try await configuration.tokenizerConfig else {
--        throw TokenizerError.missingConfig
--    }
--    var config = originalConfig
--    if let tokenizerClass, var fields = config.dictionary() {
--        fields["tokenizer_class"] = Config(tokenizerClass)
--        config = Config(fields)
--    }
--    let data = try await configuration.tokenizerData
--    guard var dictionary = data.dictionary() else {
--        return try AutoTokenizer.from(tokenizerConfig: config, tokenizerData: data)
--    }
--    // Some published checkpoints keep audio and timestamp tokens only in the
--    // Transformers configuration. Add them in memory without changing the cache.
--    var tokens: [Int: Config] = [:]
--    for token in data["added_tokens"].array(or: []) {
--        if let id = token["id"].integer() { tokens[id] = token }
--    }
--    for (key, token) in config["added_tokens_decoder"].dictionary() ?? [:] {
--        guard let id = Int(key.string), tokens[id] == nil, var fields = token.dictionary() else {
--            continue
--        }
--        fields["id"] = Config(id)
--        tokens[id] = Config(fields)
--    }
--    dictionary["added_tokens"] = Config(tokens.keys.sorted().compactMap { tokens[$0] })
--    return try AutoTokenizer.from(tokenizerConfig: config, tokenizerData: Config(dictionary))
--}
--
- func transcriptDelta(from previous: String, to current: String, complete: Bool = false) -> String? {
-     let sent = previous.unicodeScalars, text = current.unicodeScalars
-     guard !text.elementsEqual(sent) else { return nil }

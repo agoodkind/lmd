@@ -52,7 +52,7 @@ enum Glm4VLimits {
 // MARK: - Glm4VConfiguration
 
 public struct Glm4VConfiguration: Decodable, Sendable {
-  struct Rope: Decodable, Sendable {
+  struct Rope: Codable, Sendable {
     let ropeType: String
     let mropeSection: [Int]
     let ropeTheta: Float?
@@ -172,16 +172,15 @@ public struct Glm4VConfiguration: Decodable, Sendable {
 
   let text: Text
   let imageSize: Int
-  let vision: GlmOcrConfiguration.VisionConfiguration
-  let sections: [Int]
-  let partial: Float
-  let theta: Float
-  let headDimension: Int
-  let modelType: String
-  let videoTokenId: Int
+  let backbone: GlmOcrConfiguration
+  var vision: GlmOcrConfiguration.VisionConfiguration { backbone.visionConfiguration }
+  var sections: [Int] { backbone.textConfiguration.ropeParameters.mropeSection }
+  var theta: Float { backbone.textConfiguration.ropeTheta }
+  var headDimension: Int { backbone.textConfiguration.headDim }
+  var modelType: String { backbone.baseConfiguration.modelType }
   let videoMarkers: Set<Int>
-  public let imageTokenId: Int
-  public let imageStartTokenId: Int
+  public var imageTokenId: Int { backbone.baseConfiguration.imageTokenId }
+  public var imageStartTokenId: Int { backbone.baseConfiguration.imageStartTokenId }
   public let imageEndTokenId: Int
   public var maxPositionEmbeddings: Int { text.maxPositionEmbeddings }
 
@@ -195,10 +194,8 @@ public struct Glm4VConfiguration: Decodable, Sendable {
     let family = moe ? "glm4v_moe" : "glm4v"
     try Self.validate(metadata, moe: moe, family: family)
     let visionType = moe ? "glm4v_moe" : "glm4v_vision"
-    modelType = family
     text = decoded
-    headDimension = try Self.headWidth(decoded, moe: moe)
-    let head = headDimension
+    let head = try Self.headWidth(decoded, moe: moe)
     guard (decoded.ropeParameters == nil) != (decoded.ropeScaling == nil),
       let rope = decoded.ropeParameters ?? decoded.ropeScaling, rope.ropeType == "default",
       let factor = rope.partialRotaryFactor ?? decoded.partialRotaryFactor,
@@ -212,20 +209,18 @@ public struct Glm4VConfiguration: Decodable, Sendable {
       throw ModelFactoryError.invalidConfiguration(
         "Check GLM-4V rotary dimensions and sections.")
     }
-    partial = factor
-    theta = base
-    sections = rope.mropeSection
-
+    let normalized = Rope(
+      ropeType: rope.ropeType,
+      mropeSection: rope.mropeSection,
+      ropeTheta: base,
+      partialRotaryFactor: factor)
     imageSize = metadata.visionConfig.imageSize
-    vision = try Self.visionTower(
+    let tower = try Self.visionTower(
       decoder,
       details: metadata.visionConfig,
       family: visionType,
       width: decoded.hiddenSize)
-    imageTokenId = metadata.imageTokenId
-    imageStartTokenId = metadata.imageStartTokenId
     imageEndTokenId = metadata.imageEndTokenId
-    videoTokenId = metadata.videoTokenId
     let videos =
       [metadata.videoStartTokenId, metadata.videoEndTokenId].compactMap(\.self)
       + [metadata.videoTokenId]
@@ -240,6 +235,9 @@ public struct Glm4VConfiguration: Decodable, Sendable {
     else {
       throw ModelFactoryError.invalidConfiguration("Check GLM-4V image, video and stop IDs.")
     }
+    let settings = Backbone(metadata: metadata, vision: tower, head: head, rope: normalized)
+    backbone = try JSONDecoder().decode(
+      GlmOcrConfiguration.self, from: JSONEncoder().encode(settings))
   }
 
   private static func validate(_ metadata: Metadata, moe: Bool, family: String) throws {
@@ -354,24 +352,37 @@ extension Glm4VConfiguration {
     }
   }
 
-  var backbone: GlmOcrConfiguration {
-    GlmOcrConfiguration(
-      modelType: modelType,
-      vision: vision,
-      hiddenSize: text.hiddenSize,
-      layers: text.numHiddenLayers,
-      intermediateSize: text.intermediateSize,
-      heads: text.numAttentionHeads,
-      kvHeads: text.numKeyValueHeads,
-      headDim: headDimension,
-      vocabularySize: text.vocabSize,
-      sections: sections,
-      partial: partial,
-      theta: theta,
-      epsilon: text.rmsNormEps,
-      imageToken: imageTokenId,
-      videoToken: videoTokenId,
-      imageStart: imageStartTokenId)
+  // GLM-4V splits the rotary settings between the text configuration and the scaling block.
+  // GLM-OCR reads them together and reads the vocabulary size from both levels.
+  private struct Backbone: Encodable {
+    let metadata: Metadata
+    let vision: GlmOcrConfiguration.VisionConfiguration
+    let head: Int
+    let rope: Rope
+
+    func encode(to encoder: any Encoder) throws {
+      let text = metadata.textConfig
+      var fields = encoder.container(keyedBy: Metadata.CodingKeys.self)
+      try fields.encode(metadata.modelType, forKey: .modelType)
+      try fields.encode(metadata.imageTokenId, forKey: .imageTokenId)
+      try fields.encode(metadata.videoTokenId, forKey: .videoTokenId)
+      try fields.encode(metadata.imageStartTokenId, forKey: .imageStartTokenId)
+      try fields.encode(text.vocabSize, forKey: .vocabSize)
+      try fields.encode(text.hiddenSize, forKey: .hiddenSize)
+      try fields.encode(vision, forKey: .visionConfig)
+
+      var language = fields.nestedContainer(keyedBy: Text.CodingKeys.self, forKey: .textConfig)
+      try language.encode(text.hiddenSize, forKey: .hiddenSize)
+      try language.encode(text.numHiddenLayers, forKey: .numHiddenLayers)
+      try language.encode(text.intermediateSize, forKey: .intermediateSize)
+      try language.encode(text.numAttentionHeads, forKey: .numAttentionHeads)
+      try language.encode(text.numKeyValueHeads, forKey: .numKeyValueHeads)
+      try language.encode(head, forKey: .headDim)
+      try language.encode(text.vocabSize, forKey: .vocabSize)
+      try language.encode(rope, forKey: .ropeParameters)
+      try language.encode(text.rmsNormEps, forKey: .rmsNormEps)
+      try language.encode(false, forKey: .tieWordEmbeddings)
+    }
   }
 
   func positions(_ sampling: Glm4VPositionEmbeddings.Sampling) -> Glm4VPositionEmbeddings {

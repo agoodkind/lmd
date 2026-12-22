@@ -86,7 +86,6 @@ struct RankingRequest: Decodable {
   {
     let jinaLimit = 131_072
     let qwenLimit = 8_192
-    let documentLimit = 64
     let jina = await container.perform { context in context.model is JinaRerankerModel }
     if jina {
       let score: RerankerContainer.ScoreOperation = { query, documents, instruction, options in
@@ -95,7 +94,7 @@ struct RankingRequest: Decodable {
           documents: documents,
           instruction: instruction,
           maxInputTokens: min(limit ?? jinaLimit, jinaLimit),
-          maximumDocuments: documentLimit,
+          family: .v3,
           options: options)
       }
       return RerankerContainer(

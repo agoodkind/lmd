@@ -10,6 +10,7 @@ import AVFoundation
 import AppLogger
 import CoreImage
 import Foundation
+import LMDModels
 import MLX
 import MLXHuggingFace
 import MLXLMCommon
@@ -35,6 +36,7 @@ final class GemmaVideoFrameTests: XCTestCase {
   }
 
   override func tearDown() {
+    MLX.Stream.defaultStream.synchronize()
     Memory.clearCache()
     Memory.memoryLimit = previousMemoryLimit
     Memory.cacheLimit = previousCacheLimit
@@ -263,20 +265,22 @@ extension GemmaVideoFrameTests {
       bundle.url(forResource: "GemmaVideoTokenizer", withExtension: nil))
   }
 
-  private func makeProcessor(directory: URL? = nil) async throws -> (
-    Gemma4Processor, any MLXLMCommon.Tokenizer
+  func makeProcessor(directory: URL? = nil, configuration: Data? = nil) async throws -> (
+    any UserInputProcessor, any MLXLMCommon.Tokenizer
   ) {
     let resolvedDirectory = try directory ?? tokenizerFixtureDirectory()
     let upstream = try await AutoTokenizer.from(modelFolder: resolvedDirectory)
     let tokenizer = #adaptHuggingFaceTokenizer(upstream)
-    let configData = try Data(
-      contentsOf: resolvedDirectory.appendingPathComponent("preprocessor_config.json"))
-    let configuration = try JSONDecoder().decode(
-      Gemma4ProcessorConfiguration.self, from: configData)
-    return (Gemma4Processor(configuration, tokenizer: tokenizer), tokenizer)
+    let configData =
+      try configuration
+      ?? Data(contentsOf: resolvedDirectory.appendingPathComponent("preprocessor_config.json"))
+    await LMDModelTypes.register()
+    let processor = try await VLMProcessorTypeRegistry.shared.createModel(
+      configuration: configData, processorType: "Gemma4Processor", tokenizer: tokenizer)
+    return (processor, tokenizer)
   }
 
-  private func makeModernTokenizerFixture() throws -> URL {
+  func makeModernTokenizerFixture() throws -> URL {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.copyItem(at: tokenizerFixtureDirectory(), to: directory)
     addTeardownBlock {
@@ -318,7 +322,7 @@ extension GemmaVideoFrameTests {
     return frames
   }
 
-  private func assertVideoPixels(_ input: LMInput, frameCount: Int) throws {
+  func assertVideoPixels(_ input: LMInput, frameCount: Int) throws {
     let video = try XCTUnwrap(input.video)
     let frameSizes = try XCTUnwrap(video.frames)
     expect(video.pixels.shape) == [frameCount, 3, 4, 4]

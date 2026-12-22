@@ -9,7 +9,7 @@
 import MLX
 
 /// Converted MiMo V2 uses the same tensor names in safetensors headers and MLX modules.
-public struct MiMoTensor {
+public struct MiMoTensor: ExpertTensorMetadata {
   let shape: [Int]
   let dtype: DType
 
@@ -64,29 +64,6 @@ public struct MiMoTensor {
     public let reason: String
   }
 
-  private static func validatePacking(
-    _ spec: ExpertQuantization,
-    scales: MiMoTensor,
-    biases: MiMoTensor?
-  ) -> Bool {
-    let fourBits = 4
-    let minimumBits = 2
-    let unsupportedBits = 7
-    let maximumBits = 8
-    let largeGroup = 128
-    switch spec.mode {
-    case .mxfp4:
-      return spec.bits == fourBits && spec.groupSize == UInt32.bitWidth
-        && scales.dtype == .uint8 && biases == nil
-    case .affine:
-      return (minimumBits...maximumBits).contains(spec.bits) && spec.bits != unsupportedBits
-        && [UInt32.bitWidth, UInt64.bitWidth, largeGroup].contains(spec.groupSize)
-        && biases?.shape == scales.shape && biases?.dtype == scales.dtype && scales.isFloating
-    default:
-      return false
-    }
-  }
-
   public static func validate(
     _ tensors: [String: MiMoTensor],
     dimensions: Dimensions,
@@ -118,8 +95,8 @@ public struct MiMoTensor {
       }
       let prefix = Array(expected.dropLast())
       guard let spec = packing.settings, let input = expected.last, weight.dtype == .uint32,
-        validatePacking(spec, scales: scales, biases: tensors[path + ".biases"]),
-        input.isMultiple(of: spec.groupSize),
+        spec.isAffineOrMXFP4, spec.supports(input: input),
+        spec.accepts(scales: scales, biases: tensors[path + ".biases"]),
         weight.shape == prefix + [
           try ExpertAllocation.multiply(input / UInt32.bitWidth, spec.bits)
         ],

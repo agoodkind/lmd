@@ -1,9 +1,11 @@
 # The model library imports LMD's weight and GGUF packages.
 # SwiftPM must [resolve local dependencies](https://github.com/ml-explore/mlx-swift-lm/issues/199)
 # against the same MLX build as the server.
+# LMD needs the model's internal layers to install
+# [GGUF weights](https://github.com/ml-explore/mlx-swift/issues/98) and bind the prediction head.
 
 diff --git a/Package.swift b/Package.swift
-index 5c8612fd14b208093d6c9daa2b4710a870e5705f..db38a7d9de290f830a458962cf7866b68c6c2ed3 100644
+index bb30153784547a0c303f47db37894a02ca4906d2..a79d17f429337d74c3fc8e112cbdfdb50d63a178 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -71,19 +71,37 @@ let package = Package(
@@ -70,3 +72,83 @@ index 5c8612fd14b208093d6c9daa2b4710a870e5705f..db38a7d9de290f830a458962cf7866b6
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXNN", package: "mlx-swift"),
                  .product(name: "MLXOptimizers", package: "mlx-swift"),
+diff --git a/Libraries/MLXLLM/LMD/GGUF b/Libraries/MLXLLM/LMD/GGUF
+new file mode 120000
+index 0000000000000000000000000000000000000000..edf0dfc864649aa9ed540107daf910283d1a0908
+--- /dev/null
++++ b/Libraries/MLXLLM/LMD/GGUF
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/GGUF/MLXLLM
+\ No newline at end of file
+diff --git a/Libraries/MLXLLM/LMD/ModelLoading b/Libraries/MLXLLM/LMD/ModelLoading
+new file mode 120000
+index 0000000000000000000000000000000000000000..e7469ef6158222b50aab70140fa441dee745fb4d
+--- /dev/null
++++ b/Libraries/MLXLLM/LMD/ModelLoading
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/ModelLoading/MLXLLM
+\ No newline at end of file
+diff --git a/Libraries/MLXLLM/LMD/PromptCache b/Libraries/MLXLLM/LMD/PromptCache
+new file mode 120000
+index 0000000000000000000000000000000000000000..d9ed95543a06fa151e3b6d6301a16008f3963c74
+--- /dev/null
++++ b/Libraries/MLXLLM/LMD/PromptCache
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/PromptCache/MLXLLM
+\ No newline at end of file
+diff --git a/Libraries/MLXLLM/LMD/SpeculativeDecoding b/Libraries/MLXLLM/LMD/SpeculativeDecoding
+new file mode 120000
+index 0000000000000000000000000000000000000000..3ca16c967b4451468ce52b56b328feec1109f5bd
+--- /dev/null
++++ b/Libraries/MLXLLM/LMD/SpeculativeDecoding
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/SpeculativeDecoding/MLXLLM
+\ No newline at end of file
+diff --git a/Libraries/MLXLMCommon/LMD/Chat b/Libraries/MLXLMCommon/LMD/Chat
+new file mode 120000
+index 0000000000000000000000000000000000000000..4e9f3a87f18ff0436699f0b927bdf8652d6badc2
+--- /dev/null
++++ b/Libraries/MLXLMCommon/LMD/Chat
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/Chat/MLXLMCommon
+\ No newline at end of file
+diff --git a/Libraries/MLXLMCommon/LMD/ModelLoading b/Libraries/MLXLMCommon/LMD/ModelLoading
+new file mode 120000
+index 0000000000000000000000000000000000000000..20c2aa0cbb7d0a03b5092e9630af36a5bd49c4cf
+--- /dev/null
++++ b/Libraries/MLXLMCommon/LMD/ModelLoading
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/ModelLoading/MLXLMCommon
+\ No newline at end of file
+diff --git a/Libraries/MLXLMCommon/LMD/PromptCache b/Libraries/MLXLMCommon/LMD/PromptCache
+new file mode 120000
+index 0000000000000000000000000000000000000000..c0a2dbbf1a98914ec3a2bc49e27f220e7192ad24
+--- /dev/null
++++ b/Libraries/MLXLMCommon/LMD/PromptCache
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/PromptCache/MLXLMCommon
+\ No newline at end of file
+diff --git a/Libraries/MLXLMCommon/LMD/Sampling b/Libraries/MLXLMCommon/LMD/Sampling
+new file mode 120000
+index 0000000000000000000000000000000000000000..1fa0868ccb858177b86ae0d5b4152381fc1e0e4a
+--- /dev/null
++++ b/Libraries/MLXLMCommon/LMD/Sampling
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/Sampling/MLXLMCommon
+\ No newline at end of file
+diff --git a/Libraries/MLXVLM/LMD/Scoring b/Libraries/MLXVLM/LMD/Scoring
+new file mode 120000
+index 0000000000000000000000000000000000000000..b677f4a2a1d03050c0abf271d8a27faaeae2119d
+--- /dev/null
++++ b/Libraries/MLXVLM/LMD/Scoring
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/Scoring/MLXVLM
+\ No newline at end of file
+diff --git a/Libraries/MLXVLM/LMD/Vision b/Libraries/MLXVLM/LMD/Vision
+new file mode 120000
+index 0000000000000000000000000000000000000000..8a15be48e2f7b9d93f8ffd0662e04164b3257cfd
+--- /dev/null
++++ b/Libraries/MLXVLM/LMD/Vision
+@@ -0,0 +1 @@
++../../../../../../../Packages/LMDModels/Sources/Vision/MLXVLM
+\ No newline at end of file

@@ -10,6 +10,7 @@ import Darwin
 import Foundation
 import LMDGGUF
 import MLX
+import MLXNN
 
 public protocol CheckedExpertModel {
   var expertStreaming: ExpertStream? { get }
@@ -32,6 +33,16 @@ public struct ExpertMetrics: Codable, Sendable {
 /// Per-layer buffers use the cache lock. The status lock protects counters and read errors.
 public final class ExpertStream: @unchecked Sendable {
   public typealias Operation = @Sendable (MLXArray, MLXArray) -> MLXArray
+
+  @TaskLocal public static var loadingDeepSeek: ExpertStream?
+
+  public static func limitedProduct(
+    _ gate: MLXArray, _ up: MLXArray, limit: Float, precise: Bool
+  ) -> MLXArray {
+    let left = precise ? gate.asType(.float32) : gate
+    let right = precise ? up.asType(.float32) : up
+    return (silu(minimum(left, limit)) * clip(right, min: -limit, max: limit)).asType(up.dtype)
+  }
 
   public enum Weighting {
     case standard

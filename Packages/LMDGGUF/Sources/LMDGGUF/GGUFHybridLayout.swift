@@ -29,6 +29,8 @@ public struct GGUFHybridLayout: Sendable {
   }
 
   private let config: any GGUFHybridDimensions
+  public var valueHeads: Int { config.linearNumValueHeads }
+  public var firstEmbeddingLayer: Int? { (config as? any GGUFQwen4Dimensions)?.pleLayerIds.first }
   private let rowBudget: Int
   public private(set) var rotation: GGUFHadamard?
   private var source: [String: Tensor]

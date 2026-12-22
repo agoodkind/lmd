@@ -310,3 +310,11 @@ index 0000000000000000000000000000000000000000..779b5c6b775abae1afec36055fb8cd72
 @@ -0,0 +1 @@
 +../../../../../../Packages/Inference/Vision/SwiftLM
 \ No newline at end of file
+diff --git a/Sources/SwiftLM/LMD/Scoring b/Sources/SwiftLM/LMD/Scoring
+new file mode 120000
+index 0000000000000000000000000000000000000000..4220901bea54627774d826cf4aee6f06443826c9
+--- /dev/null
++++ b/Sources/SwiftLM/LMD/Scoring
+@@ -0,0 +1 @@
++../../../../../../Packages/Inference/Scoring/SwiftLM
+\ No newline at end of file

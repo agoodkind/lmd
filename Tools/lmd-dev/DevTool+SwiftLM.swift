@@ -438,8 +438,7 @@ extension DevTool {
       try copyReplacingItem(at: source, to: staging.appendingPathComponent(name))
       try writeLine("  staged swiftlm/\(name)")
     }
-    let license = patchedSwiftLM.appendingPathComponent("mlx-swift-lm")
-      .appendingPathComponent("LICENSE.ggml")
+    let license = repoRoot.appendingPathComponent("Packages/LMDGGUF/LICENSE.ggml")
     try copyReplacingItem(at: license, to: staging.appendingPathComponent("LICENSE.ggml"))
     try writeLine("  staged swiftlm/LICENSE.ggml")
     // Stage the AOT NAX metallibs beside the binary so the chat child's

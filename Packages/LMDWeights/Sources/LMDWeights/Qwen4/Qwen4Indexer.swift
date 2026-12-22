@@ -12,8 +12,10 @@ import MLXNN
 
 /// Image and video positions rotate only the leading dimensions of each head.
 public struct Qwen4Rotary {
-  public let cosine: MLXArray
-  public let sine: MLXArray
+  private let cosine: MLXArray
+  private let sine: MLXArray
+
+  var phases: MLXArray { concatenated([cosine, sine], axis: -1) }
 
   public init(cosine: MLXArray, sine: MLXArray) {
     self.cosine = cosine
@@ -23,7 +25,7 @@ public struct Qwen4Rotary {
   private static let components = 2
 
   // Each complete block takes the coordinates of its first token in the full cache.
-  public static func blockStarts(_ phases: MLXArray, ratio: Int) -> Qwen4Rotary {
+  static func blockStarts(_ phases: MLXArray, ratio: Int) -> Qwen4Rotary {
     let first = MLXArray(0..<(phases.dim(1) / ratio)) * ratio
     let angles = take(phases, first, axis: 1).split(parts: Self.components, axis: -1)
     return Qwen4Rotary(cosine: angles[0], sine: angles[1])
@@ -68,7 +70,38 @@ public final class Qwen4Indexer: Module {
       scale: Float(config.indexerCompressRatio))
   }
 
-  public func scores(
+  // The cache stores the original key and position for every token. A block can span chunks.
+  public struct History {
+    private let keys: MLXArray
+    private let phases: MLXArray?
+    public var count: Int { keys.dim(1) }
+
+    public init(
+      keys: MLXArray,
+      rotary: Qwen4Rotary?,
+      update: (MLXArray, MLXArray) -> (MLXArray, MLXArray)
+    ) {
+      let raw = keys.expandedDimensions(axis: 1)
+      let positions = rotary?.phases.expandedDimensions(axis: 1)
+      let (stored, values) = update(raw, positions ?? raw)
+      self.keys = stored.squeezed(axis: 1)
+      phases = positions == nil ? nil : values.squeezed(axis: 1)
+    }
+
+    public func pooledKeys(ratio: Int, normalize: (MLXArray) -> MLXArray) -> MLXArray {
+      let blocks = count / ratio
+      let complete = keys[0..., ..<(blocks * ratio), 0...]
+      let blockAxis = 2
+      let segments = complete.reshaped(keys.dim(0), blocks, ratio, keys.dim(-1))
+      let pooled = segments.asType(.float32).mean(axis: blockAxis).asType(keys.dtype)
+      let normalized = normalize(pooled)
+      guard let phases else { return normalized }
+      let grouped = Qwen4Rotary.blockStarts(phases, ratio: ratio)
+      return grouped.apply(normalized.expandedDimensions(axis: 1)).squeezed(axis: 1)
+    }
+  }
+
+  func scores(
     _ projected: MLXArray,
     rotary: Qwen4Rotary?,
     update: (MLXArray, MLXArray) -> (MLXArray, MLXArray)
@@ -77,32 +110,20 @@ public final class Qwen4Indexer: Module {
     let dim = args.indexerHeadDim
     let ratio = args.indexerCompressRatio
     let split = args.indexerNHeads * dim
-    let raw = projected[.ellipsis, split...].expandedDimensions(axis: 1)
-    // A compressed block takes the rotary coordinates of its first token, even across chunks.
-    let angles = rotary.map { coordinates in
-      concatenated([coordinates.cosine, coordinates.sine], axis: -1).expandedDimensions(axis: 1)
-    }
-    let (keysWithHistory, phases) = update(raw, angles ?? raw)
+    let history = History(keys: projected[.ellipsis, split...], rotary: rotary, update: update)
     let sequenceAxis = 2
-    let total = keysWithHistory.dim(sequenceAxis)
-    let blocks = total / ratio
-    guard blocks > args.indexerBudget / ratio else { return nil }
-    let complete = keysWithHistory[0..., 0, ..<(blocks * ratio), 0...]
-    let segments = complete.reshaped(batch, blocks, ratio, dim).asType(.float32)
-    let pooled = segments.mean(axis: sequenceAxis).asType(keysWithHistory.dtype)
+    guard history.count / ratio > args.indexerBudget / ratio else { return nil }
+    let pooled = history.pooledKeys(ratio: ratio, normalize: keyNorm.callAsFunction)
     let queryHeads = projected[.ellipsis, ..<split].reshaped(batch, length, args.indexerNHeads, dim)
     let normalized = queryNorm(queryHeads).swappedAxes(1, sequenceAxis)
     let queries: MLXArray
     let keys: MLXArray
     if let rotary {
-      let grouped = Qwen4Rotary.blockStarts(phases[0..., 0], ratio: ratio)
-      keys = grouped.apply(keyNorm(pooled).expandedDimensions(axis: 1))
-        .squeezed(axis: 1)
-        .asType(.float32)
+      keys = pooled.asType(.float32)
       queries = rotary.apply(normalized)
     } else {
-      keys = blockRope(keyNorm(pooled)).asType(.float32)
-      queries = rope(normalized, offset: total - length)
+      keys = blockRope(pooled).asType(.float32)
+      queries = rope(normalized, offset: history.count - length)
     }
     let dot = matmul(queries.asType(.float32), keys.swappedAxes(1, sequenceAxis)[0..., .newAxis])
     return maximum(dot, 0).sum(axis: 1) / sqrt(Float(dim))

@@ -41,11 +41,6 @@ extension GenerateParameters {
 // MARK: - ChatCompletionRequest
 
 extension ChatCompletionRequest {
-  func applyHistoryPenalties(to parameters: inout GenerateParameters) {
-    parameters.frequencyPenalty = frequencyPenalty.map(Float.init)
-    parameters.presencePenalty = presencePenalty.map(Float.init)
-  }
-
   func allowsBatching(parameters: GenerateParameters) -> Bool {
     !parameters.usesHistoryPenalty && logprobs != true && activeTools?.isEmpty != false
       && (kvBits == nil || (parameters.kvBits == kvBits && parameters.supportsContinuousBatching))

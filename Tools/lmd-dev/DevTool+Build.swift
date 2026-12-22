@@ -9,6 +9,8 @@
 import Foundation
 import LMDToolSupport
 
+let productBinaries = ["lmd", "lmd-serve", "lmd-model-host"]
+
 // MARK: - Build
 
 extension DevTool {

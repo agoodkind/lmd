@@ -62,8 +62,8 @@ struct DFlashSampling {
     for position in 0..<min(remaining, proposals.count) {
       let token = draw(logits[0..., position, 0...])
       let id = token.item(Int.self)
-      if stops.contains(id) { return (accepted, nil) }
-      guard position + 1 < proposals.count, proposals[position + 1] == id else {
+      guard !stops.contains(id), position + 1 < proposals.count, proposals[position + 1] == id
+      else {
         return (accepted, token)
       }
       accepted += 1

@@ -3,21 +3,25 @@
 # padded audio to reserve memory before inference.
 
 diff --git a/Package.swift b/Package.swift
-index 64936140d18b752004e1382465e3b509d10f1a60..fa298c28ac77018e001c055d27451c7240bb52a2 100644
+index 72a28c3ff6495713b476507ba761c3d1d7194ac3..3e40fa5259e91aecef0075eae50588f1c596c50f 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -39,6 +39,7 @@ let package = Package(
              ],
              exclude: [
-                 "MLXAudioSTT.swift", "Streaming", "Models/Whisper/README.md",
+                 "MLXAudioSTT.swift", "Streaming", "Shared", "Models/Whisper/README.md",
 +                "Models/GraniteSpeech5CTC/README.md",
                  "Models/Canary", "Models/CohereTranscribe", "Models/CohereTranscribe2",
                  "Models/FireRedASR2", "Models/FunASRNano", "Models/GLMASR", "Models/GraniteSpeech",
                  "Models/GraniteSpeechNAR", "Models/HiggsAudio3",
-@@ -52,6 +53,10 @@ let package = Package(
-             sources: ["Generation.swift", "Shared/Tokenizer.swift", "Models/Whisper", "Models/GraniteSpeech5CTC"]
+@@ -52,8 +53,14 @@ let package = Package(
+             sources: [
+                 "Generation.swift",
+                 "Models/Whisper",
++                "Models/GraniteSpeech5CTC",
+             ]
          ),
-         .testTarget(
++        .testTarget(
 +            name: "GraniteCTCLocalTests",
 +            dependencies: ["MLXAudioSTT", .product(name: "MLX", package: "mlx-swift")],
 +            path: "Tests/GraniteCTCLocalTests"

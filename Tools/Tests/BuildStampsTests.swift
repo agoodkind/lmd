@@ -19,6 +19,33 @@ final class BuildStampsTests: XCTestCase {
     return root
   }
 
+  func testSilentBuildAcceptsUnchangedProductsAndRejectsAReplacedLicense() throws {
+    let tool = try DevTool()
+    let root = try workspace(tool)
+    for path in ["nax", "swiftlm/nax"] {
+      let directory = root.appending(path: path)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      for source in naxKernelSources {
+        let name = URL(fileURLWithPath: source).lastPathComponent + ".metallib"
+        try Data([1]).write(to: directory.appending(component: name))
+      }
+    }
+    let license = "swiftlm/LICENSE.ggml"
+    let products = productBinaries + ["default.metallib", "swiftlm/SwiftLM", license]
+    for name in products {
+      try Data([1]).write(to: root.appending(path: name))
+    }
+
+    let count = try tool.verifyBuildReuse(in: root) { "" }
+    expect(count) == products.count + 2 * naxKernelSources.count
+    expect(
+      try tool.verifyBuildReuse(in: root) {
+        try Data([2]).write(to: root.appending(path: license))
+        return ""
+      }
+    ).to(throwError())
+  }
+
   func testSwiftLMRebuildsAfterChangesToLinkedSources() throws {
     let tool = try DevTool()
     let root = try workspace(tool)

@@ -107,3 +107,73 @@ extension DFlashRuntime {
     return target.dflashForwardWithCapture(inputIDs: ids, cache: cache, captureLayerIDs: []).0
   }
 }
+
+// MARK: - DFlashRuntime.PromptStep
+
+extension DFlashRuntime {
+  struct PromptStep {
+    let tokens: MLXArray
+    let stepSize: Int
+    private var prepared: DFlashPreparedPrompt?
+    private var offset = 0
+    private var features: MLXArray?
+
+    init(tokens: MLXArray, prepared: DFlashPreparedPrompt?, prefill: PrefillParameters) {
+      let defaultStep = 2_048
+      self.tokens = tokens
+      self.prepared = prepared
+      stepSize = min(tokens.dim(1), prefill.resolvedStepSize(defaultStepSize: defaultStep))
+    }
+
+    // Resume after one chunk. Only the final chunk supplies logits for the first token.
+    mutating func advance(
+      target: any DFlashTargetModel,
+      cache: [KVCache],
+      captures: Set<Int>,
+      layers: [Int],
+      yield: (DFlashEvent) -> Void
+    ) throws -> (logits: MLXArray?, hidden: MLXArray)? {
+      let count = tokens.dim(1)
+      let end: Int
+      let logits: MLXArray?
+      let captured: [Int: MLXArray]
+      if let prepared {
+        self.prepared = nil
+        end = count
+        logits = prepared.logits
+        captured = prepared.features
+      } else {
+        end = min(offset + stepSize, count)
+        (logits, captured) = try promptChunk(
+          target: target,
+          ids: tokens[0..., offset..<end],
+          cache: cache,
+          captures: captures,
+          final: end == count)
+      }
+      if let logits { asyncEval(logits) }
+      for array in captured.values { asyncEval(array) }
+      let chunk = extractContextFeatureFromDict(capturedDict: captured, targetLayerIDs: layers)
+      let hidden: MLXArray
+      if offset == 0, end == count {
+        hidden = chunk
+      } else {
+        hidden =
+          features ?? MLXArray.zeros([chunk.dim(0), count, chunk.dim(-1)], dtype: chunk.dtype)
+        hidden[0..., offset..<end, 0...] = chunk
+      }
+      eval(hidden)
+      try Task.checkCancellation()
+      try target.dflashCheckTargetStorage()
+      offset = end
+      features = end < count ? hidden : nil
+      if DFlashDumper.isEnabled, let logits {
+        DFlashDumper.save("swift_target_hidden", hidden)
+        DFlashDumper.save("swift_prefill_logits", logits)
+      }
+      yield(.prefillProgress(tokensProcessed: end, tokensTotal: count))
+      guard end == count else { return nil }
+      return (logits, hidden)
+    }
+  }
+}

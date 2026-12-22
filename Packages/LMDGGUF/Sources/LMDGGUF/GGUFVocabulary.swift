@@ -20,6 +20,11 @@ public struct GGUFVocabulary: Sendable {
   public let usesQwen4: Bool
   public let expression: String
 
+  public init(archive: GGUFArchive) throws {
+    try self.init(
+      metadata: archive.metadata, embeddingCount: archive.tensors["token_embd.weight"]?.shape.first)
+  }
+
   public init(metadata values: [String: GGUFHeader.Value], embeddingCount: Int?) throws {
     func integer(_ key: String) -> Int? { GGUFHeader.integer(key, in: values) }
     guard case .text(let architecture) = values["general.architecture"],

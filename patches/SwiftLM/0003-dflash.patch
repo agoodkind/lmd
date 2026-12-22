@@ -464,7 +464,7 @@ index f9bd2583886903aadb3439bcf2b2c0d3af8a5966..3863a3988c335991604039fd3e193461
                  || stripped.hasPrefix(lowered + "-")
                  || stripped.hasPrefix(lowered + "_")
 diff --git a/Sources/DFlash/DFlashRuntime.swift b/Sources/DFlash/DFlashRuntime.swift
-index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cded69d21d 100644
+index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..5727e7d12384122af3bc06f7a592c23d0083549a 100644
 --- a/Sources/DFlash/DFlashRuntime.swift
 +++ b/Sources/DFlash/DFlashRuntime.swift
 @@ -46,11 +46,13 @@ public protocol DFlashTargetModel: LanguageModel {
@@ -576,12 +576,11 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
                          targetModel: targetModel,
                          draftModel: draftModel,
                          promptTokens: promptTokens,
-@@ -311,11 +351,22 @@ public enum DFlashRuntime {
+@@ -311,11 +351,21 @@ public enum DFlashRuntime {
                          suppressTokenIDs: suppressTokenIDs,
                          draftSinkSize: draftSinkSize,
                          draftWindowSize: draftWindowSize,
 +                        parameters: parameters,
-+                        includeStopToken: false,
 +                        reportUsage: reportUsage,
 +                        prefetch: draftPrefetch && beforeStep == nil,
 +                        candidateTrees: candidateTrees,
@@ -599,7 +598,7 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
                  } catch {
                      // `generate()` returns a plain `AsyncStream<DFlashEvent>`, not
                      // an `AsyncThrowingStream`, so a failure here (e.g. cache
-@@ -330,6 +381,7 @@ public enum DFlashRuntime {
+@@ -330,6 +380,7 @@ public enum DFlashRuntime {
                  continuation.finish()
              }
              continuation.onTermination = { _ in task.cancel() }
@@ -607,16 +606,8 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
          }
      }
 
-@@ -344,10 +396,14 @@ public enum DFlashRuntime {
-         stopTokenIDs: [Int] = [],
-         suppressTokenIDs: [Int]? = nil,
-         draftSinkSize: Int = 64,
--        draftWindowSize: Int = 1024
-+        draftWindowSize: Int = 1024,
-+        parameters: GenerateParameters? = nil,
-+        includeStopToken: Bool = true,
-+        candidateTrees: Bool = false,
-+        reportUsage: ((DFlashUsage) -> Void)? = nil
+@@ -347,7 +398,7 @@ public enum DFlashRuntime {
+         draftWindowSize: Int = 1024
      ) throws -> [DFlashEvent] {
          var events: [DFlashEvent] = []
 -        try generateStreaming(
@@ -624,14 +615,12 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
              targetModel: targetModel,
              draftModel: draftModel,
              promptTokens: promptTokens,
-@@ -357,15 +413,19 @@ public enum DFlashRuntime {
+@@ -357,15 +408,17 @@ public enum DFlashRuntime {
              suppressTokenIDs: suppressTokenIDs,
              draftSinkSize: draftSinkSize,
              draftWindowSize: draftWindowSize,
-+            parameters: parameters,
-+            includeStopToken: includeStopToken,
-+            reportUsage: reportUsage,
-+            candidateTrees: candidateTrees,
++            parameters: nil,
++            reportUsage: nil,
              yield: { events.append($0) }
          )
 +        while try step() {}
@@ -648,18 +637,16 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
          targetModel: any DFlashTargetModel,
          draftModel: DFlashDraftModel,
          promptTokens: [Int],
-@@ -375,10 +435,16 @@ public enum DFlashRuntime {
+@@ -375,10 +428,14 @@ public enum DFlashRuntime {
          suppressTokenIDs: [Int]?,
          draftSinkSize: Int,
          draftWindowSize: Int,
 -        yield: (DFlashEvent) -> Void
 -    ) throws {
 +        parameters: GenerateParameters?,
-+        includeStopToken: Bool,
 +        reportUsage: ((DFlashUsage) -> Void)?,
 +        prefetch: Bool = true,
 +        candidateTrees: Bool = false,
-+        draftClock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
 +        yield: @escaping (DFlashEvent) -> Void
 +    ) throws -> () throws -> Bool {
          let promptLen = promptTokens.count
@@ -668,7 +655,7 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 
          let promptArray = MLXArray(promptTokens.map { Int32($0) }).reshaped(1, -1).asType(.uint32)
 
-@@ -389,7 +455,13 @@ public enum DFlashRuntime {
+@@ -389,7 +446,13 @@ public enum DFlashRuntime {
 
          let draftBackend = DFlashDraftBackend()
 
@@ -676,14 +663,14 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 +        let draftBlockSize = draftModel.blockSize
 +        let requestedBlockTokens = blockTokens ?? draftBlockSize
 +        let effectiveBlockTokens = max(1, min(requestedBlockTokens, draftBlockSize))
-+        var prepared = try (targetModel as? any DFlashPreparedTarget)?.takePreparedPrompt()
++        let prepared = try (targetModel as? any DFlashPreparedTarget)?.takePreparedPrompt()
 +        let targetCache = try prepared?.cache ?? makeTargetCache(
 +            targetModel: targetModel, recurrentState: parameters?.recurrentState ?? .fp32,
 +            blockSize: effectiveBlockTokens)
 
          let draftCache = draftBackend.makeCache(
              draftModel: draftModel,
-@@ -401,25 +473,35 @@ public enum DFlashRuntime {
+@@ -401,123 +464,84 @@ public enum DFlashRuntime {
          let captureLayerIDs = Set(targetLayerIDList.map { $0 + 1 })
          let maskTokenID = draftModel.maskTokenID
 
@@ -693,15 +680,10 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
          // ── Prefill ────────────────────────────────────────────────
 -        let prefillStepSize = 2048
 +        let prefill = parameters?.prefill ?? PrefillParameters()
-+        let prefillStepSize = min(promptLen, prefill.resolvedStepSize(defaultStepSize: 2048))
++        var prompt = PromptStep(tokens: promptArray, prepared: prepared, prefill: prefill)
          var targetHidden: MLXArray?
 -        var prefillLogits: MLXArray!
-+        var chunkStart = 0
-+        var prefillNanos = 0
-+        var generatedTokenIDs: [Int] = []
-+        var state: (anchor: MLXArray, sampling: DFlashSampling)?
-+        let stopTokenSet = Set(stopTokenIDs)
-
+-
 -        for chunkStart in stride(from: 0, to: promptLen, by: prefillStepSize) {
 -            let chunkEnd = min(chunkStart + prefillStepSize, promptLen)
 -            let chunkIDs = promptArray[0..., chunkStart ..< chunkEnd]
@@ -714,104 +696,35 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 -
 -            // Batched asyncEval: enqueue everything without blocking
 -            asyncEval(chunkLogits)
-+        func advancePrompt() throws -> Bool {
-+            let chunkEnd: Int
-+            let chunkLogits: MLXArray?
-+            let chunkHidden: [Int: MLXArray]
-+            if let prompt = prepared {
-+                prepared = nil
-+                chunkEnd = promptLen
-+                chunkLogits = prompt.logits
-+                chunkHidden = prompt.features
-+            } else {
-+                chunkEnd = min(chunkStart + prefillStepSize, promptLen)
-+                let chunkIDs = promptArray[0..., chunkStart ..< chunkEnd]
-+                (chunkLogits, chunkHidden) = try promptChunk(
-+                    target: targetModel, ids: chunkIDs, cache: targetCache, captures: captureLayerIDs,
-+                    final: chunkEnd == promptLen)
-+            }
-+            if let chunkLogits { asyncEval(chunkLogits) }
-             for (_, v) in chunkHidden { asyncEval(v) }
-
-             let feat = extractContextFeatureFromDict(
-@@ -427,18 +509,22 @@ public enum DFlashRuntime {
-                 targetLayerIDs: targetLayerIDList
-             )
-
+-            for (_, v) in chunkHidden { asyncEval(v) }
+-
+-            let feat = extractContextFeatureFromDict(
+-                capturedDict: chunkHidden,
+-                targetLayerIDs: targetLayerIDList
+-            )
+-
 -            if targetHidden == nil {
 -                targetHidden = MLXArray.zeros(
 -                    [feat.dim(0), promptLen, feat.dim(-1)],
 -                    dtype: feat.dtype
 -                )
-+            if chunkStart == 0, chunkEnd == promptLen {
-+                targetHidden = feat
-+            } else {
-+                if targetHidden == nil {
-+                    targetHidden = MLXArray.zeros(
-+                        [feat.dim(0), promptLen, feat.dim(-1)], dtype: feat.dtype)
-+                }
-+                targetHidden![0..., chunkStart ..< chunkEnd, 0...] = feat
-             }
+-            }
 -            targetHidden![0..., chunkStart ..< chunkEnd, 0...] = feat
-             eval(targetHidden!)
-+            try Task.checkCancellation()
-+            try targetModel.dflashCheckTargetStorage()
-
+-            eval(targetHidden!)
+-
 -            prefillLogits = chunkLogits
-+            chunkStart = chunkEnd
-
+-
 -            if DFlashDumper.isEnabled {
-+            if DFlashDumper.isEnabled, let chunkLogits {
-                 DFlashDumper.save("swift_target_hidden", targetHidden!)
-                 DFlashDumper.save("swift_prefill_logits", chunkLogits)
-             }
-@@ -447,50 +533,57 @@ public enum DFlashRuntime {
-                 tokensProcessed: chunkEnd,
-                 tokensTotal: promptLen
-             ))
-+            if chunkEnd < promptLen { return true }
-+            guard let prefillLogits = chunkLogits else {
-+                preconditionFailure("The target must return logits for the final prompt chunk.")
-+            }
-+            MLX.Memory.clearCache()
-+
-+            prefillNanos = Int(DispatchTime.now().uptimeNanoseconds) - Int(startNanos)
-+
-+            let suppressTokenMask = buildSuppressTokenMask(
-+                vocabSize: Int(prefillLogits.dim(-1)),
-+                suppressTokenIDs: suppressTokenIDs
-+            )
-+
-+            var sampling = DFlashSampling(
-+                parameters: parameters, prompt: promptArray, mask: suppressTokenMask)
-+            let stagedFirst = sampling.draw(prefillLogits[0..., -1, 0...]).reshaped(-1)
-+
-+            let firstTokenID = Int(stagedFirst.item(Int.self))
-+            try Task.checkCancellation()
-+            try targetModel.dflashCheckTargetStorage()
-+            yield(.prefill(
-+                promptTokenCount: promptLen,
-+                prefillUs: Double(prefillNanos) / 1000.0
-+            ))
-+
-+            let firstIsStop = stopTokenSet.contains(firstTokenID)
-+            reportUsage?(DFlashUsage(
-+                proposedTokens: 0, acceptedTokens: 0, verifyCycles: 0, draftMs: 0, replayMs: 0, verifyMs: 0,
-+                elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000))
-+            if !firstIsStop || includeStopToken {
-+                generatedTokenIDs.append(firstTokenID)
-+                yield(.token(
-+                    tokenID: firstTokenID,
-+                    generatedTokens: 1,
-+                    acceptanceRatio: 0.0,
-+                    cyclesCompleted: 0
-+                ))
-+            }
-+            guard !firstIsStop, generatedTokenIDs.count < maxNewTokens else { return false }
-+            state = (stagedFirst, sampling)
-+            return true
-         }
-
+-                DFlashDumper.save("swift_target_hidden", targetHidden!)
+-                DFlashDumper.save("swift_prefill_logits", chunkLogits)
+-            }
+-
+-            yield(.prefillProgress(
+-                tokensProcessed: chunkEnd,
+-                tokensTotal: promptLen
+-            ))
+-        }
+-
 -        MLX.Memory.clearCache()
 -
 -        let prefillNanos = Int(DispatchTime.now().uptimeNanoseconds) - Int(startNanos)
@@ -840,44 +753,88 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 -            cyclesCompleted: 0
 -        ))
 -
-         // ── Generation Loop ───────────────────────────────────────
+-        // ── Generation Loop ───────────────────────────────────────
 -        let draftBlockSize = draftModel.blockSize
 -        let requestedBlockTokens = blockTokens ?? draftBlockSize
 -        let effectiveBlockTokens = max(1, min(requestedBlockTokens, draftBlockSize))
-         let verifyLenCap = effectiveBlockTokens
-
--        var generatedTokenIDs: [Int] = []
-         var acceptedFromDraft = 0
-+        var proposedTokens = 0
-         var cyclesCompleted = 0
-         var start = promptLen
+-        let verifyLenCap = effectiveBlockTokens
+-
++        var progress = DFlashSerialProgress(start: startNanos, report: reportUsage)
+         var generatedTokenIDs: [Int] = []
+-        var acceptedFromDraft = 0
+-        var cyclesCompleted = 0
+-        var start = promptLen
 -        var firstTokenYielded = false
 -
 -        generatedTokenIDs.append(firstTokenID)
 -        firstTokenYielded = true
-+        var firstTokenYielded = true
++        var state: (anchor: MLXArray, sampling: DFlashSampling)?
++        let stopTokenSet = Set(stopTokenIDs)
 
          let maskTokenTail = MLXArray.full(
              [max(0, effectiveBlockTokens - 1)],
-@@ -500,120 +593,134 @@ public enum DFlashRuntime {
-         var verifyNsTotal: Int = 0
-         var draftNsTotal: Int = 0
-         var replayNsTotal: Int = 0
-+        let usesCandidateTree = candidateTrees && draftModel.selector != nil
-+        var verificationDepth: DFlashVerificationDepth?
+             values: MLXArray(Int32(maskTokenID), dtype: .uint32)
+         )
+
+-        var verifyNsTotal: Int = 0
+-        var draftNsTotal: Int = 0
+-        var replayNsTotal: Int = 0
++        var draft = DFlashSerialDraft(
++            backend: draftBackend, model: draftModel, cache: draftCache, maximum: effectiveBlockTokens,
++            maskTail: maskTokenTail, usesTree: candidateTrees && draftModel.selector != nil)
 
 -        // Precompute stop token set for O(1) lookup
 -        let stopTokenSet = Set(stopTokenIDs)
 -        let firstIsStop = stopTokenSet.contains(firstTokenID)
-+        // Measure host submission time. The draft backend schedules GPU work asynchronously.
-+        func submitDraft(anchor: MLXArray, hidden: MLXArray, length: Int, mask: MLXArray?) -> MLXArray {
-+            let start = draftClock()
-+            defer { draftNsTotal += Int(draftClock() - start) }
-+            return draftBackend.draftGreedy(
-+                targetModel: targetModel, draftModel: draftModel, draftCache: draftCache,
-+                stagedFirst: anchor, targetHidden: hidden, blockLen: length,
-+                maskTokenTail: maskTokenTail, suppressTokenMask: mask)
++        func advancePrompt() throws -> Bool {
++            guard let chunk = try prompt.advance(
++                target: targetModel, cache: targetCache, captures: captureLayerIDs,
++                layers: targetLayerIDList, yield: yield)
++            else { return true }
++            targetHidden = chunk.hidden
++            guard let prefillLogits = chunk.logits else {
++                preconditionFailure("The target must return logits for the final prompt chunk.")
++            }
++            MLX.Memory.clearCache()
++
++            progress.prefillNs = Int(DispatchTime.now().uptimeNanoseconds) - Int(startNanos)
++
++            let suppressTokenMask = buildSuppressTokenMask(
++                vocabSize: Int(prefillLogits.dim(-1)),
++                suppressTokenIDs: suppressTokenIDs
++            )
++
++            var sampling = DFlashSampling(
++                parameters: parameters, prompt: promptArray, mask: suppressTokenMask)
++            let stagedFirst = sampling.draw(prefillLogits[0..., -1, 0...]).reshaped(-1)
++
++            let firstTokenID = Int(stagedFirst.item(Int.self))
++            try Task.checkCancellation()
++            try targetModel.dflashCheckTargetStorage()
++            yield(.prefill(
++                promptTokenCount: promptLen,
++                prefillUs: Double(progress.prefillNs) / 1000.0
++            ))
++
++            let firstIsStop = stopTokenSet.contains(firstTokenID)
++            progress.publish(draft)
++            generatedTokenIDs.append(firstTokenID)
++            yield(.token(
++                tokenID: firstTokenID,
++                generatedTokens: 1,
++                acceptanceRatio: 0.0,
++                cyclesCompleted: 0
++            ))
++            guard !firstIsStop, generatedTokenIDs.count < maxNewTokens else { return false }
++            state = (stagedFirst, sampling)
++            return true
 +        }
++
++        // ── Generation Loop ───────────────────────────────────────
++        let verifyLenCap = effectiveBlockTokens
++
++        var start = promptLen
++        var firstTokenYielded = true
 
          // Prefetch state: the draft for the NEXT cycle can be overlapped
          // with the current cycle's rollback.
@@ -889,60 +846,19 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 -            // wrapper task is cancelled, and this loop must stop computing, not just
 -            // stop yielding (#224).
 -            if Task.isCancelled { break }
-+        func advanceBlock(stagedFirst: MLXArray, sampling: inout DFlashSampling) throws -> MLXArray? {
-             let remaining = maxNewTokens - generatedTokenIDs.count
+-            let remaining = maxNewTokens - generatedTokenIDs.count
 -            let blockLen = max(1, min(effectiveBlockTokens, remaining))
-+            if usesCandidateTree, verificationDepth == nil {
-+                verificationDepth = DFlashVerificationDepth(
-+                    maximum: min(effectiveBlockTokens, DFlashCandidateTree.maximumNodes + 1),
-+                    sampled: sampling.sampler != nil)
-+            }
-+            let proposedWidth = verificationDepth?.blockLength(remaining: remaining)
-+                ?? min(effectiveBlockTokens, remaining)
-+            let blockLen = max(1, proposedWidth)
-+            let (verifyTokenIDs, acceptanceLen, stagedFirstNext, committedHidden, cycleDraftNs, cycleVerifyNs):
-+                (MLXArray, Int, MLXArray?, MLXArray, Int, Int)
-+            if usesCandidateTree {
-+                let draftStart = draftClock()
-+                let primaryDepth = blockLen - 1
-+                // Reserve the full primary path before spending slots on alternatives.
-+                let nodeBudget = min(DFlashCandidateTree.maximumNodes, primaryDepth * 2)
-+                let tree = draftBackend.draftTree(
-+                    targetModel: targetModel, draftModel: draftModel, draftCache: draftCache,
-+                    input: .init(stagedFirst: stagedFirst, targetHidden: targetHidden!, blockLen: blockLen,
-+                                 maskTokenTail: maskTokenTail, suppressTokenMask: sampling.mask),
-+                    nodeBudget: nodeBudget)
-+                cycleDraftNs = nodeBudget > 0 ? Int(draftClock() - draftStart) : 0
-+                draftNsTotal += cycleDraftNs
-+                try Task.checkCancellation()
-+                let verifyStart = Int(DispatchTime.now().uptimeNanoseconds)
-+                let verification = try tree.verifyTarget(
-+                    .init(target: targetModel, cache: targetCache, captureLayerIDs: captureLayerIDs,
-+                          layerIDs: targetLayerIDList, start: start),
-+                    anchor: stagedFirst, stops: stopTokenSet, sampling: &sampling)
-+                verifyTokenIDs = verification.tokens
-+                acceptanceLen = verification.accepted
-+                stagedFirstNext = verification.next
-+                committedHidden = verification.hidden
-+                cycleVerifyNs = Int(DispatchTime.now().uptimeNanoseconds) - verifyStart
-+                verifyNsTotal += cycleVerifyNs
-+                proposedTokens += tree.nodes.count
-+            } else {
-+                cycleDraftNs = 0
-+                cycleVerifyNs = 0
-
--            // ── Draft Phase ──────────────────────────────────────
--            // Use prefetched draft if available and blockLen matches
--            var drafted: MLXArray?
--            let currentStagedFirst = stagedFirst
--            if blockLen > 1 {
--                if let pf = prefetchedDraft, prefetchedBlockLen == blockLen {
--                    drafted = pf
--                    prefetchedDraft = nil
--                    prefetchedBlockLen = nil
--                } else {
--                    prefetchedDraft = nil
--                    prefetchedBlockLen = nil
+-
++        func verifyPath(
++            stagedFirst: MLXArray, blockLen: Int, remaining: Int, sampling: inout DFlashSampling
++        ) throws -> DFlashSerialDraft.Block {
+             // ── Draft Phase ──────────────────────────────────────
+             // Use prefetched draft if available and blockLen matches
+             var drafted: MLXArray?
+@@ -530,24 +554,15 @@ public enum DFlashRuntime {
+                 } else {
+                     prefetchedDraft = nil
+                     prefetchedBlockLen = nil
 -                    let draftStart = Int(DispatchTime.now().uptimeNanoseconds)
 -                    drafted = draftBackend.draftGreedy(
 -                        targetModel: targetModel,
@@ -953,99 +869,28 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 -                        blockLen: blockLen,
 -                        maskTokenTail: maskTokenTail,
 -                        suppressTokenMask: suppressTokenMask
-+                // ── Draft Phase ──────────────────────────────────────
-+                // Use prefetched draft if available and blockLen matches
-+                var drafted: MLXArray?
-+                let currentStagedFirst = stagedFirst
-+                if blockLen > 1 {
-+                    if let pf = prefetchedDraft, prefetchedBlockLen == blockLen {
-+                        drafted = pf
-+                        prefetchedDraft = nil
-+                        prefetchedBlockLen = nil
-+                    } else {
-+                        prefetchedDraft = nil
-+                        prefetchedBlockLen = nil
-+                        drafted = submitDraft(
-+                            anchor: stagedFirst, hidden: targetHidden!, length: blockLen, mask: sampling.mask)
-+                    }
-+                    if DFlashDumper.isEnabled {
-+                        DFlashDumper.save("swift_cycle_draft", drafted ?? MLXArray())
-+                    }
-+                }
-+
-+                try Task.checkCancellation()
-+                // ── Verify Phase ────────────────────────────────────
-+                let verifyTokenCount = min(blockLen, verifyLenCap)
-+                if blockLen <= 1 {
-+                    verifyTokenIDs = currentStagedFirst[..<1]
-+                } else if let drafted = drafted, verifyTokenCount > 1 {
-+                    verifyTokenIDs = concatenated(
-+                        [currentStagedFirst[..<1], drafted[..<(verifyTokenCount - 1)]],
-+                        axis: 0
-                     )
+-                    )
 -                    draftNsTotal += Int(DispatchTime.now().uptimeNanoseconds) - draftStart
-+                } else {
-+                    verifyTokenIDs = currentStagedFirst[..<1]
++                    drafted = draft.submit(target: targetModel,
++                        anchor: stagedFirst, hidden: targetHidden!, length: blockLen, mask: sampling.mask)
                  }
--                if DFlashDumper.isEnabled {
--                    DFlashDumper.save("swift_cycle_draft", drafted ?? MLXArray())
--                }
--            }
-+                let verifyIDs = verifyTokenIDs[.newAxis]
-
--            // ── Verify Phase ────────────────────────────────────
--            let verifyTokenCount = min(blockLen, verifyLenCap)
--            let verifyTokenIDs: MLXArray
--            if blockLen <= 1 {
--                verifyTokenIDs = currentStagedFirst[..<1]
--            } else if let drafted = drafted, verifyTokenCount > 1 {
--                verifyTokenIDs = concatenated(
--                    [currentStagedFirst[..<1], drafted[..<(verifyTokenCount - 1)]],
--                    axis: 0
-+                armTargetRollback(targetCache: targetCache, prefixLen: start)
-+
-+                let verifyStart = Int(DispatchTime.now().uptimeNanoseconds)
-+                let (verifyLogits, verifyHiddenStates) = targetModel.dflashForwardWithCapture(
-+                    inputIDs: verifyIDs,
-+                    cache: targetCache,
-+                    captureLayerIDs: captureLayerIDs
-                 )
--            } else {
--                verifyTokenIDs = currentStagedFirst[..<1]
-+                try Task.checkCancellation()
-+                // Batched asyncEval: enqueue logits + all hidden states without blocking
-+                asyncEval(verifyLogits)
-+                for v in verifyHiddenStates.values { asyncEval(v) }
-+                proposedTokens += verifyTokenIDs.size - 1
-+                (acceptanceLen, stagedFirstNext) = sampling.verify(
-+                    logits: verifyLogits, ids: verifyTokenIDs,
-+                    remaining: remaining - (firstTokenYielded ? 0 : 1), stops: stopTokenSet)
-+                try Task.checkCancellation()
-+                try targetModel.dflashCheckTargetStorage()
-+                verifyNsTotal += Int(DispatchTime.now().uptimeNanoseconds) - verifyStart
-+                print("[DFlash] Cycle \(cyclesCompleted + 1): blockLen=\(blockLen), verifyLen=\(verifyTokenIDs.dim(0)), acceptanceLen=\(acceptanceLen), commitCount=\(1 + acceptanceLen)")
-+                fflush(stdout)
-+
-+                committedHidden = extractContextFeatureFromDict(
-+                    capturedDict: verifyHiddenStates,
-+                    targetLayerIDs: targetLayerIDList
-+                )[0..., ..<(1 + acceptanceLen), 0...]
-+                // Schedule hidden states before prefetch and rollback.
-+                asyncEval(committedHidden)
+                 if DFlashDumper.isEnabled {
+                     DFlashDumper.save("swift_cycle_draft", drafted ?? MLXArray())
+                 }
              }
--            let verifyIDs = verifyTokenIDs[.newAxis]
--
--            armTargetRollback(targetCache: targetCache, prefixLen: start)
--
--            let verifyStart = Int(DispatchTime.now().uptimeNanoseconds)
--            let (verifyLogits, verifyHiddenStates) = targetModel.dflashForwardWithCapture(
--                inputIDs: verifyIDs,
--                cache: targetCache,
--                captureLayerIDs: captureLayerIDs
--            )
--            // Batched asyncEval: enqueue logits + all hidden states without blocking
--            asyncEval(verifyLogits)
--            for v in verifyHiddenStates.values { asyncEval(v) }
+
++            try Task.checkCancellation()
+             // ── Verify Phase ────────────────────────────────────
+             let verifyTokenCount = min(blockLen, verifyLenCap)
+             let verifyTokenIDs: MLXArray
+@@ -571,49 +586,53 @@ public enum DFlashRuntime {
+                 cache: targetCache,
+                 captureLayerIDs: captureLayerIDs
+             )
++            try Task.checkCancellation()
+             // Batched asyncEval: enqueue logits + all hidden states without blocking
+             asyncEval(verifyLogits)
+             for v in verifyHiddenStates.values { asyncEval(v) }
 -            verifyNsTotal += Int(DispatchTime.now().uptimeNanoseconds) - verifyStart
 -
 -            // ── Accept/Reject ──────────────────────────────────
@@ -1071,14 +916,45 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 -                acceptanceLen = 0
 -            }
 -            print("[DFlash] Cycle \(cyclesCompleted + 1): blockLen=\(blockLen), verifyLen=\(verifyTokenIDs.dim(0)), acceptanceLen=\(acceptanceLen), commitCount=\(1 + acceptanceLen)")
--            fflush(stdout)
--
--            let committedHidden = extractContextFeatureFromDict(
--                capturedDict: verifyHiddenStates,
--                targetLayerIDs: targetLayerIDList
--            )[0..., ..<(1 + acceptanceLen), 0...]
++            draft.proposed += verifyTokenIDs.size - 1
++            let (acceptanceLen, stagedFirstNext) = sampling.verify(
++                logits: verifyLogits, ids: verifyTokenIDs,
++                remaining: remaining - (firstTokenYielded ? 0 : 1), stops: stopTokenSet)
++            try Task.checkCancellation()
++            try targetModel.dflashCheckTargetStorage()
++            draft.verifyNs += Int(DispatchTime.now().uptimeNanoseconds) - verifyStart
++            print("[DFlash] Cycle \(progress.cycles + 1): blockLen=\(blockLen), verifyLen=\(verifyTokenIDs.dim(0)), acceptanceLen=\(acceptanceLen), commitCount=\(1 + acceptanceLen)")
+             fflush(stdout)
+
+             let committedHidden = extractContextFeatureFromDict(
+                 capturedDict: verifyHiddenStates,
+                 targetLayerIDs: targetLayerIDList
+             )[0..., ..<(1 + acceptanceLen), 0...]
 -            // asyncEval: don't block — prefetch + rollback can overlap
--            asyncEval(committedHidden)
++            // Schedule hidden states before prefetch and rollback.
+             asyncEval(committedHidden)
++            return .init(tokens: verifyTokenIDs, accepted: acceptanceLen, next: stagedFirstNext, hidden: committedHidden)
++        }
++
++        func advanceBlock(stagedFirst: MLXArray, sampling: inout DFlashSampling) throws -> MLXArray? {
++            let remaining = maxNewTokens - generatedTokenIDs.count
++            let blockLen = draft.blockLength(remaining: remaining, sampled: sampling.sampler != nil)
++            let result: DFlashSerialDraft.Block
++            if draft.usesTree {
++                result = try draft.verifyTree(
++                    target: .init(target: targetModel, cache: targetCache, captureLayerIDs: captureLayerIDs,
++                                  layerIDs: targetLayerIDList, start: start),
++                    input: .init(stagedFirst: stagedFirst, targetHidden: targetHidden!, blockLen: blockLen,
++                                 maskTokenTail: maskTokenTail, suppressTokenMask: sampling.mask),
++                    stops: stopTokenSet, sampling: &sampling)
++            } else {
++                result = try verifyPath(
++                    stagedFirst: stagedFirst, blockLen: blockLen, remaining: remaining, sampling: &sampling)
++            }
++            let verifyTokenIDs = result.tokens
++            let acceptanceLen = result.accepted
++            let stagedFirstNext = result.next
++            let committedHidden = result.hidden
 
              let commitCount = 1 + acceptanceLen
              let committedSegment = verifyTokenIDs[..<(commitCount)]
@@ -1089,21 +965,7 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
              // Decide which committed tokens will actually be emitted this cycle before
              // sizing the next prefetch. Cycle 1 skips index 0 (`firstTokenID` was already
              // appended after prefill); double-counting it made Cycle 1 prefetch with
-@@ -629,11 +736,12 @@ public enum DFlashRuntime {
-             if emitStart < committedIDs.count && maxEmittable > 0 {
-                 tokensToEmit.reserveCapacity(min(committedIDs.count - emitStart, maxEmittable))
-                 for tokenID in committedIDs[emitStart...] {
--                    tokensToEmit.append(tokenID)
-                     if stopTokenSet.contains(tokenID) {
-+                        if includeStopToken { tokensToEmit.append(tokenID) }
-                         hitStop = true
-                         break
-                     }
-+                    tokensToEmit.append(tokenID)
-                     if tokensToEmit.count >= maxEmittable {
-                         break
-                     }
-@@ -643,7 +751,7 @@ public enum DFlashRuntime {
+@@ -643,7 +662,7 @@ public enum DFlashRuntime {
              let nextRemaining = maxNewTokens - nextGeneratedCount
              let nextStagedTokenID: Int?
              let nextStagedIsStop: Bool
@@ -1112,7 +974,7 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
                  let candidate = Int(stagedFirstNext.item(Int.self))
                  nextStagedTokenID = candidate
                  nextStagedIsStop = stopTokenSet.contains(candidate)
-@@ -654,19 +762,11 @@ public enum DFlashRuntime {
+@@ -654,19 +673,11 @@ public enum DFlashRuntime {
 
              // ── Prefetch next draft (overlaps with rollback on GPU) ──
              let nextBlockLen = max(1, min(effectiveBlockTokens, nextRemaining))
@@ -1127,8 +989,8 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 -                    maskTokenTail: maskTokenTail,
 -                    suppressTokenMask: suppressTokenMask
 -                )
-+            if !usesCandidateTree, prefetch, !hitStop, !nextStagedIsStop, nextBlockLen > 1, let stagedFirstNext {
-+                prefetchedDraft = submitDraft(
++            if !draft.usesTree, prefetch, !hitStop, !nextStagedIsStop, nextBlockLen > 1, let stagedFirstNext {
++                prefetchedDraft = draft.submit(target: targetModel,
 +                    anchor: stagedFirstNext, hidden: committedHidden, length: nextBlockLen,
 +                    mask: sampling.mask)
                  prefetchedBlockLen = nextBlockLen
@@ -1136,21 +998,19 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
              } else {
                  prefetchedDraft = nil
                  prefetchedBlockLen = nil
-@@ -678,7 +778,12 @@ public enum DFlashRuntime {
+@@ -678,7 +689,10 @@ public enum DFlashRuntime {
              targetHidden = committedHidden
              let draftedTokens = blockLen - 1
              let replayNs: Int
 -            if draftedTokens > 0, acceptanceLen < draftedTokens,
-+            if usesCandidateTree {
++            if draft.usesTree {
 +                replayNs = 0
-+                verificationDepth?.record(
-+                    proposed: draftedTokens, accepted: acceptanceLen, draftNs: cycleDraftNs,
-+                    verifyNs: cycleVerifyNs, replayNs: replayNs)
++                draft.record(result, proposed: draftedTokens)
 +            } else if draftedTokens > 0, acceptanceLen < draftedTokens,
                 needsReplayAfterPartialAcceptance(targetCache)
              {
                  // Recurrent layers the runtime cannot roll back in place: they are
-@@ -686,11 +791,10 @@ public enum DFlashRuntime {
+@@ -686,11 +700,10 @@ public enum DFlashRuntime {
                  // through the target again. Before this, their state kept the rejected
                  // drafts and the generation degenerated after the first block.
                  replayNs = replayCommittedTokens(
@@ -1165,27 +1025,38 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
                  }
              } else {
                  replayNs = engine.rollback(
-@@ -700,12 +804,19 @@ public enum DFlashRuntime {
+@@ -700,12 +713,15 @@ public enum DFlashRuntime {
                      draftedTokens: draftedTokens
                  )
              }
+-            replayNsTotal += replayNs
+-            cyclesCompleted += 1
 +            try Task.checkCancellation()
 +            try targetModel.dflashCheckTargetStorage()
-             replayNsTotal += replayNs
-             cyclesCompleted += 1
++            progress.replayNs += replayNs
++            progress.cycles += 1
              let emittedAcceptedDrafts = wasFirstTokenYielded
                  ? tokensToEmit.count
                  : max(0, tokensToEmit.count - 1)
-             acceptedFromDraft += emittedAcceptedDrafts
-+            reportUsage?(DFlashUsage(
-+                proposedTokens: proposedTokens, acceptedTokens: acceptedFromDraft,
-+                verifyCycles: cyclesCompleted, draftMs: Double(draftNsTotal) / 1_000_000,
-+                replayMs: Double(replayNsTotal) / 1_000_000, verifyMs: Double(verifyNsTotal) / 1_000_000,
-+                elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000))
+-            acceptedFromDraft += emittedAcceptedDrafts
++            progress.record(accepted: emittedAcceptedDrafts, endsOnStop: hitStop)
++            progress.publish(draft)
 
              // ── Emit tokens ───────────────────────────────────
              firstTokenYielded = false
-@@ -723,9 +834,10 @@ public enum DFlashRuntime {
+@@ -713,55 +729,50 @@ public enum DFlashRuntime {
+                 generatedTokenIDs.append(tokenID)
+
+                 let acceptanceRatio = generatedTokenIDs.count > 0
+-                    ? Double(acceptedFromDraft) / Double(generatedTokenIDs.count)
++                    ? Double(progress.accepted) / Double(generatedTokenIDs.count)
+                     : 0.0
+                 yield(.token(
+                     tokenID: tokenID,
+                     generatedTokens: generatedTokenIDs.count,
+                     acceptanceRatio: acceptanceRatio,
+-                    cyclesCompleted: cyclesCompleted
++                    cyclesCompleted: progress.cycles
                  ))
              }
 
@@ -1193,13 +1064,17 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 +            if hitStop { return nil }
 
              if nextStagedIsStop, let stopID = nextStagedTokenID {
-+                guard includeStopToken else { return nil }
                  generatedTokenIDs.append(stopID)
                  let acceptanceRatio = generatedTokenIDs.count > 0
-                     ? Double(acceptedFromDraft) / Double(generatedTokenIDs.count)
-@@ -736,32 +848,52 @@ public enum DFlashRuntime {
+-                    ? Double(acceptedFromDraft) / Double(generatedTokenIDs.count)
++                    ? Double(progress.accepted) / Double(generatedTokenIDs.count)
+                     : 0.0
+                 yield(.token(
+                     tokenID: stopID,
+                     generatedTokens: generatedTokenIDs.count,
                      acceptanceRatio: acceptanceRatio,
-                     cyclesCompleted: cyclesCompleted
+-                    cyclesCompleted: cyclesCompleted
++                    cyclesCompleted: progress.cycles
                  ))
 -                break
 +                return nil
@@ -1242,32 +1117,7 @@ index 4b2a47f7281b6d86e7329f4b772cee326cb1c223..a6e2851cf3a53a2d2edc48833f2331cd
 -            )
 -        )))
 +            try Task.checkCancellation()
-+            let elapsedNanos = Int(DispatchTime.now().uptimeNanoseconds) - Int(startNanos)
-+            reportUsage?(DFlashUsage(
-+                proposedTokens: proposedTokens, acceptedTokens: acceptedFromDraft,
-+                verifyCycles: cyclesCompleted, draftMs: Double(draftNsTotal) / 1_000_000,
-+                replayMs: Double(replayNsTotal) / 1_000_000, verifyMs: Double(verifyNsTotal) / 1_000_000,
-+                elapsedMs: Double(elapsedNanos) / 1_000_000))
-+            let acceptanceRatio = generatedTokenIDs.count > 0
-+                ? Double(acceptedFromDraft) / Double(generatedTokenIDs.count)
-+                : 0.0
-+
-+            yield(.summary(DFlashSummary(
-+                elapsedUs: Double(elapsedNanos) / 1000.0,
-+                promptTokenCount: promptLen,
-+                generatedTokenIDs: generatedTokenIDs,
-+                proposedTokens: proposedTokens,
-+                acceptedFromDraft: acceptedFromDraft,
-+                acceptanceRatio: acceptanceRatio,
-+                blockTokens: effectiveBlockTokens,
-+                cyclesCompleted: cyclesCompleted,
-+                phaseTimingsUs: .init(
-+                    prefill: Double(prefillNanos) / 1000.0,
-+                    draft: Double(draftNsTotal) / 1000.0,
-+                    verify: Double(verifyNsTotal) / 1000.0,
-+                    replay: Double(replayNsTotal) / 1000.0
-+                )
-+            )))
++            yield(.summary(progress.summary(draft, promptCount: promptLen, generated: generatedTokenIDs)))
 +            return false
 +        }
      }
@@ -1342,10 +1192,10 @@ index e9508baef287c5117fe89ed578be8a079ccf429f..ca895b8e167cc419f74b5b00d07a10ac
      public var dflashIsHybridGDN: Bool { languageModel.dflashIsHybridGDN }
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b93aef7b3c057ee56a86fcd73d5208661087bcd
+index 0000000000000000000000000000000000000000..dccf1deeb46c9c06d36094c726b7bbba2a2a644d
 --- /dev/null
 +++ b/tests/SwiftLMTests/DFlash2Tests.swift
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,492 @@
 +//
 +//  DFlash2Tests.swift
 +//  SwiftLMTests
@@ -1367,6 +1217,30 @@ index 0000000000000000000000000000000000000000..5b93aef7b3c057ee56a86fcd73d52086
 +
 +@testable import DFlash
 +@testable import SwiftLM
++
++extension DFlashRuntime {
++    // Inspect each verification block before the next block updates the same cache.
++    static func generateSync(
++        targetModel: any DFlashTargetModel,
++        draftModel: DFlashDraftModel,
++        promptTokens: [Int],
++        maxNewTokens: Int,
++        blockTokens: Int? = nil,
++        suppressTokenIDs: [Int]? = nil,
++        parameters: GenerateParameters,
++        reportUsage: ((DFlashUsage) -> Void)? = nil
++    ) throws -> [DFlashEvent] {
++        var events: [DFlashEvent] = []
++        let step = try generationStep(
++            targetModel: targetModel, draftModel: draftModel, promptTokens: promptTokens,
++            maxNewTokens: maxNewTokens, blockTokens: blockTokens, stopTokenIDs: [],
++            suppressTokenIDs: suppressTokenIDs, draftSinkSize: 64, draftWindowSize: 1024,
++            parameters: parameters, reportUsage: reportUsage,
++            yield: { events.append($0) })
++        while try step() {}
++        return events
++    }
++}
 +
 +final class DFlash2Tests: XCTestCase {
 +    private let json = """
@@ -1814,8 +1688,116 @@ index 0000000000000000000000000000000000000000..5b93aef7b3c057ee56a86fcd73d52086
 +    }
 +
 +}
+diff --git a/tests/SwiftLMTests/DFlashRuntimeTests.swift b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+index f70579cd179a24dfe5cd89c013fa27f818273cab..1279cc6517eb3e911ad5d4ffb867c6a9bb4b58f8 100644
+--- a/tests/SwiftLMTests/DFlashRuntimeTests.swift
++++ b/tests/SwiftLMTests/DFlashRuntimeTests.swift
+@@ -25,10 +25,17 @@ final class DFlashRuntimeTests: XCTestCase {
+     private static let hiddenSize = 8
+     private static let stopToken = 31
+
+-    private func makeTinyDraftModel(blockSize: Int = 8) throws -> DFlashDraftModel {
++    private func makeTinyDraftModel(blockSize: Int = 8, batched: Bool = false) throws -> DFlashDraftModel {
++        let architecture = batched ? """
++          "model_type": "qwen3", "architectures": ["DFlash2DraftModel"],
++          "layer_types": ["sliding_attention"], "sliding_window": 4, "is_causal": true
++        """ : #""model_type": "dflash_qwen3""#
++        let selector = batched ? """
++          "conv_kernel_size": 2, "conv_group_size": 2, "selector_rank": 2, "selector_top_k": 1,
++        """ : ""
+         let json = """
+         {
+-          "model_type": "dflash_qwen3",
++          \(architecture),
+           "hidden_size": \(Self.hiddenSize),
+           "num_hidden_layers": 1,
+           "intermediate_size": 16,
+@@ -39,6 +46,7 @@ final class DFlashRuntimeTests: XCTestCase {
+           "num_target_layers": 4,
+           "block_size": \(blockSize),
+           "dflash_config": {
++            \(selector)
+             "target_layer_ids": [1],
+             "mask_token_id": 0
+           }
+@@ -52,7 +60,7 @@ final class DFlashRuntimeTests: XCTestCase {
+     /// Deterministic mock target model that controls both drafted tokens (via
+     /// `dflashLmHeadLogits`) and verified posterior tokens (via `dflashForwardWithCapture`),
+     /// while recording every draft and forward invocation.
+-    private final class MockDFlashTargetModel: Module, DFlashTargetModel, @unchecked Sendable {
++    private final class MockDFlashTargetModel: Module, DFlashBatchTargetModel, @unchecked Sendable {
+         struct VerifyPlan {
+             let acceptCount: Int
+             let nextToken: Int
+@@ -92,7 +100,15 @@ final class DFlashRuntimeTests: XCTestCase {
+         }
+
+         func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+-            [KVCacheSimple()]
++            (0..<4).map { _ in KVCacheSimple() }
++        }
++
++        func forwardBatchWithCapture(
++            _ inputs: MLXArray, caches: [[KVCache]], captureLayerIDs: Set<Int>
++        ) -> (MLXArray, [Int: MLXArray]) {
++            precondition(caches.count == 1)
++            return dflashForwardWithCapture(
++                inputIDs: inputs, cache: caches[0], captureLayerIDs: captureLayerIDs)
+         }
+
+         func dflashEmbedTokens(_ tokens: MLXArray) -> MLXArray {
+@@ -268,6 +284,49 @@ final class DFlashRuntimeTests: XCTestCase {
+
+     // MARK: - Stop-token termination
+
++    func testSerialHandlerReceivesStopTokensWithoutIncreasingUsage() async throws {
++        try await checkStopTokens(batched: false)
++    }
++
++    func testBatchedHandlerReceivesStopTokensWithoutIncreasingUsage() async throws {
++        try await checkStopTokens(batched: true)
++    }
++
++    private func checkStopTokens(batched: Bool) async throws {
++        let stop = Self.stopToken
++        let limit = 10
++        let prompt = [1, 2, 3]
++        let draft = try makeTinyDraftModel(blockSize: 4, batched: batched)
++        func check(
++            first: Int, proposals: [Int], accepted: Int, next: Int, visible: [Int],
++            parameters: GenerateParameters? = nil, line: UInt = #line
++        ) async throws {
++            let target = MockDFlashTargetModel(
++                firstTokenID: first, draftPlans: [proposals],
++                verifyPlans: [.init(acceptCount: accepted, nextToken: next)])
++            let events: AsyncStream<DFlashEvent>
++            if batched {
++                let batcher = DFlashBatcher(targetModel: target, draftModel: draft)
++                events = try await batcher.generate(
++                    promptTokens: prompt, maxNewTokens: limit, stopTokenIDs: [stop],
++                    parameters: parameters)
++            } else {
++                events = DFlashRuntime.generate(
++                    targetModel: target, draftModel: draft, promptTokens: prompt,
++                    maxNewTokens: limit, stopTokenIDs: [stop], parameters: parameters)
++            }
++            await DFlashStreamBridgeTests.assertStop(
++                events, stop: stop, visible: visible, limit: limit, file: #filePath, line: line)
++        }
++        try await check(first: stop, proposals: [], accepted: 0, next: 14, visible: [])
++        try await check(first: 10, proposals: [stop, 12, 13], accepted: 3, next: 14, visible: [10])
++        try await check(first: 10, proposals: [11, 20, 21], accepted: 1, next: stop, visible: [10, 11])
++        // A history penalty selects the sampler even at zero temperature.
++        try await check(
++            first: 10, proposals: [11, 20, 21], accepted: 1, next: stop, visible: [10, 11],
++            parameters: GenerateParameters(temperature: 0, repetitionPenalty: 1.1))
++    }
++
+     /// When prefill already produces a stop token, the decode loop must not run at all.
+     func testImmediateStopTokenAfterPrefillSkipsDecodeLoop() throws {
+         let draft = try makeTinyDraftModel(blockSize: 8)
 diff --git a/tests/SwiftLMTests/DFlashStreamBridgeTests.swift b/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
-index c24b15599452c95afd511eab5473a4d524e06f31..228ce0d597bc23fc74893740c0a16fb61ee6c3be 100644
+index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a8293645a891 100644
 --- a/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
 +++ b/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
 @@ -70,7 +70,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
@@ -1827,7 +1809,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..228ce0d597bc23fc74893740c0a16fb6
                  if received.count == 3 { break }
              }
          }
-@@ -94,15 +94,29 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -94,44 +94,57 @@ final class DFlashStreamBridgeTests: XCTestCase {
          var info: GenerateCompletionInfo?
          // A handler may hold text back and release it later, or at the end of the generation.
          let handler = SpellingHandler(holdBack: [1], flushAtEnd: "end ")
@@ -1859,25 +1841,78 @@ index c24b15599452c95afd511eab5473a4d524e06f31..228ce0d597bc23fc74893740c0a16fb6
          XCTAssertEqual(info?.promptTokenCount, 7)
          XCTAssertEqual(info?.stopReason, .length, "3 generated against a limit of 3 is a length stop")
      }
-@@ -127,7 +141,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+
+     // MARK: the handler sees tokens the way the standard loop shows them to it
+
+-    /// DFlash yields the stop token it ends on. The standard loop hands such a token to
+-    /// `onStopToken`, which a handler ignores unless it asked for stop tokens, so the end
+-    /// marker never reaches the client as text.
+-    func testStopTokenGoesToOnStopTokenNotOnToken() async throws {
+-        let (events, continuation) = AsyncStream<DFlashEvent>.makeStream()
+-        continuation.yield(.token(tokenID: 5, generatedTokens: 1, acceptanceRatio: 0, cyclesCompleted: 1))
+-        continuation.yield(.token(tokenID: 99, generatedTokens: 2, acceptanceRatio: 0, cyclesCompleted: 1))
+-        continuation.yield(.summary(DFlashSummary(
+-            elapsedUs: 1_000, promptTokenCount: 1, generatedTokenIDs: [5, 99], acceptedFromDraft: 0,
+-            acceptanceRatio: 0, blockTokens: 16, cyclesCompleted: 1,
+-            phaseTimingsUs: .init(prefill: 0, draft: 0, verify: 0, replay: 0))))
+-        continuation.finish()
+-
++    static func assertStop(
++        _ events: AsyncStream<DFlashEvent>, stop: Int, visible: [Int], limit: Int,
++        file: StaticString = #filePath, line: UInt = #line
++    ) async {
+         let seen = SpellingHandler.Seen()
+         var chunks: [String] = []
++        var infos: [GenerateCompletionInfo] = []
          for await item in dflashGenerationStream(
-             events, tokenLimit: 10, stopTokenIDs: [99], handler: SpellingHandler(seen: seen))
+-            events, tokenLimit: 10, stopTokenIDs: [99], handler: SpellingHandler(seen: seen))
++            events, tokenLimit: limit, stopTokenIDs: [stop], handler: SpellingHandler(seen: seen))
          {
 -            if case .chunk(let text, _) = item { chunks.append(text) }
-+            if case .chunk(let text, _, _) = item { chunks.append(text) }
-         }
-         XCTAssertEqual(chunks, ["t5 "])
-         XCTAssertEqual(seen.tokens, [5])
-@@ -157,7 +171,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
-             events, tokenLimit: 10, stopTokenIDs: [99], handler: SpellingHandler(seen: seen))
-         {
-             switch item {
--            case .chunk(let text, _): chunks.append(text)
++            switch item {
 +            case .chunk(let text, _, _): chunks.append(text)
-             case .info(let i): infos.append(i)
-             default: break
-             }
-@@ -182,7 +196,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
++            case .info(let info): infos.append(info)
++            default: break
++            }
+         }
+-        XCTAssertEqual(chunks, ["t5 "])
+-        XCTAssertEqual(seen.tokens, [5])
+-        XCTAssertEqual(seen.stopTokens, [99])
++        XCTAssertEqual(chunks, visible.map { "t\($0) " }, file: file, line: line)
++        XCTAssertEqual(seen.tokens, visible, file: file, line: line)
++        XCTAssertEqual(seen.stopTokens, [stop], file: file, line: line)
++        XCTAssertEqual(infos.count, 1, file: file, line: line)
++        XCTAssertEqual(infos.first?.stopReason, .stop, file: file, line: line)
++        XCTAssertEqual(infos.first?.generationTokenCount, visible.count, file: file, line: line)
+     }
+
+     /// A stop id ends the generation whatever the handler answers, as on the standard path
+@@ -150,23 +163,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+             phaseTimingsUs: .init(prefill: 0, draft: 0, verify: 0, replay: 0))))
+         continuation.finish()
+
+-        let seen = SpellingHandler.Seen()
+-        var chunks: [String] = []
+-        var infos: [GenerateCompletionInfo] = []
+-        for await item in dflashGenerationStream(
+-            events, tokenLimit: 10, stopTokenIDs: [99], handler: SpellingHandler(seen: seen))
+-        {
+-            switch item {
+-            case .chunk(let text, _): chunks.append(text)
+-            case .info(let i): infos.append(i)
+-            default: break
+-            }
+-        }
+-        XCTAssertEqual(chunks, ["t5 "], "tokens after the stop token were emitted")
+-        XCTAssertEqual(seen.tokens, [5], "tokens after the stop token reached onToken")
+-        XCTAssertEqual(seen.stopTokens, [99])
+-        XCTAssertEqual(infos.count, 1, "the generation ends once, with one completion event")
+-        XCTAssertEqual(infos.first?.stopReason, .stop)
++        await Self.assertStop(events, stop: 99, visible: [5], limit: 10)
+     }
+
+     /// A handler that ends the generation (one of the model's stop strings) ends the
+@@ -182,7 +179,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
                  handler: SpellingHandler(stopAt: 3, flushAtEnd: "end "))
              for await item in generation {
                  switch item {
@@ -1886,7 +1921,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..228ce0d597bc23fc74893740c0a16fb6
                  case .info(let i): info = i
                  default: break
                  }
-@@ -222,7 +236,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -222,7 +219,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
          var info: GenerateCompletionInfo?
          for await item in dflashGenerationStream(events, tokenLimit: 1_000, stopTokenIDs: [], handler: handler) {
              switch item {
@@ -1895,7 +1930,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..228ce0d597bc23fc74893740c0a16fb6
              case .toolCall(let call): calls.append(call)
              case .info(let i): info = i
              default: break
-@@ -235,18 +249,10 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -235,18 +232,10 @@ final class DFlashStreamBridgeTests: XCTestCase {
          XCTAssertEqual(info?.stopReason, .stop)
      }
 
@@ -1917,7 +1952,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..228ce0d597bc23fc74893740c0a16fb6
          let (events, continuation) = AsyncStream<DFlashEvent>.makeStream()
          continuation.yield(.prefillProgress(tokensProcessed: 2048, tokensTotal: 5000))
          continuation.yield(.prefillProgress(tokensProcessed: 5000, tokensTotal: 5000))
-@@ -259,11 +265,17 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -259,11 +248,17 @@ final class DFlashStreamBridgeTests: XCTestCase {
          continuation.finish()
 
          for await _ in dflashGenerationStream(
@@ -1940,6 +1975,15 @@ index c24b15599452c95afd511eab5473a4d524e06f31..228ce0d597bc23fc74893740c0a16fb6
      }
  }
 
+@@ -274,6 +269,8 @@ final class DFlashStreamBridgeTests: XCTestCase {
+ private struct SpellingHandler: TokenLoopHandler {
+     typealias Output = Generation
+
++    let receivesStopTokens = true
++
+     final class Seen: @unchecked Sendable {
+         var tokens: [Int] = []
+         var stopTokens: [Int] = []
 diff --git a/tests/SwiftLMTests/DFlashVerificationDepthTests.swift b/tests/SwiftLMTests/DFlashVerificationDepthTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..7aa8ad38c767386ed4f4712b41d453f1988118a6

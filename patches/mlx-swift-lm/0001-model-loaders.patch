@@ -641,22 +641,6 @@ index dcee33214c8724ce896ba7cc45acc59ebd913f53..9ace003d6890367590bb3af843c9799a
 
      public init(resolvers: [any VLMProcessorLoadingResolver] = []) {
          self.resolvers = resolvers
-diff --git a/Package.swift b/Package.swift
-index bb30153784547a0c303f47db37894a02ca4906d2..5c8612fd14b208093d6c9daa2b4710a870e5705f 100644
---- a/Package.swift
-+++ b/Package.swift
-@@ -206,7 +206,10 @@ let package = Package(
-             exclude: [
-                 "README.md"
-             ],
--            resources: [.process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov")]
-+            resources: [
-+                .process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov"),
-+                .copy("Resources/GemmaVideoTokenizer"),
-+            ]
-         ),
-         .macro(
-             name: "MLXHuggingFaceMacros",
 diff --git a/Tests/MLXLMTests/MLXTestingSuite.swift b/Tests/MLXLMTests/MLXTestingSuite.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..f869e0961b795b5e2648745e509c79ae74a6c1a0

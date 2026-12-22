@@ -54,7 +54,30 @@ public struct Qwen4MoEConfiguration: Decodable, GGUFQwen4Dimensions {
   public var width: Int { hcCount * hiddenSize }
   var rotaryDim: Int { Int(Float(headDim) * ropeParameters.partialRotaryFactor) }
 
-  public func validate() throws {
+  // Text checkpoints store the decoder fields at the root. Vision checkpoints use text_config.
+  private struct Checkpoint: Decodable {
+    let text: Qwen4MoEConfiguration
+
+    enum CodingKeys: String, CodingKey {
+      case textConfig
+    }
+
+    init(from decoder: Decoder) throws {
+      let fields = try decoder.container(keyedBy: CodingKeys.self)
+      text =
+        try fields.decodeIfPresent(Qwen4MoEConfiguration.self, forKey: .textConfig)
+        ?? Qwen4MoEConfiguration(from: decoder)
+    }
+  }
+
+  public static func decode(_ data: Data, using decoder: JSONDecoder) throws -> Self {
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let config = try decoder.decode(Checkpoint.self, from: data).text
+    try config.validate()
+    return config
+  }
+
+  private func validate() throws {
     let pair = 2
     func invalid(_ reason: String) -> DecodingError {
       .dataCorrupted(.init(codingPath: [], debugDescription: "Invalid Qwen4 MoE \(reason)."))

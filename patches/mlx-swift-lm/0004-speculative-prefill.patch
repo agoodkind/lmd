@@ -1,0 +1,102 @@
+# LMD chooses the prompt tokens. The library controls chunk scheduling
+# and checks its internal cache plan before LMD [reuses a saved prompt prefix](https://github.com/ml-explore/mlx-swift-lm/issues/660).
+# The cancellation tests account for [reduced GPU precision](https://github.com/ml-explore/mlx-swift-lm/issues/357)
+# when they compare a restored prompt with a fresh prompt.
+
+diff --git a/Libraries/MLXLMCommon/PrefillParameters.swift b/Libraries/MLXLMCommon/PrefillParameters.swift
+index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..37910fef99bb609562f3f565629e465402f0ade4 100644
+--- a/Libraries/MLXLMCommon/PrefillParameters.swift
++++ b/Libraries/MLXLMCommon/PrefillParameters.swift
+@@ -2,6 +2,7 @@
+
+ import Foundation
+ import MLX
++import os
+
+ /// Parameters controlling how a prompt is prefilled into the ``KVCache``.
+ ///
+@@ -53,7 +54,13 @@ public struct PrefillParameters: Sendable {
+     /// Whether ``forEachChunk(total:reserving:defaultStepSize:maximumStepSize:_:)`` stops
+     /// between chunks when its task is cancelled. A caller that turns this off gets a prefill
+     /// that writes all of its input or none of it, and checks cancellation itself.
+-    package var checksCancellation = true
++    public var checksCancellation = true
++
++    // TokenIterator samples just the final prompt row. Direct callers can need every row.
++    public var promptTailOnly = false
++
++    // Only the default text path supplies a schedule. Custom models finish their own preparation.
++    public var deferredTextChunks: OSAllocatedUnfairLock<PrefillChunks?>?
+
+     /// Strategy dividing the prompt into prefill forwards.
+     public enum Chunking: Sendable {
+@@ -147,28 +154,13 @@ public struct PrefillParameters: Sendable {
+         reserving: Int = 1,
+         defaultStepSize: Int = PrefillParameters.defaultStepSize,
+         maximumStepSize: Int? = nil,
+-        _ body: (Range<Int>) -> Void
++        _ body: (Range<Int>) throws -> Void
+     ) throws -> Int {
+-        guard
+-            let chunkLength = chunkLength(
+-                forChunking: total - reserving,
+-                defaultStepSize: defaultStepSize, maximumStepSize: maximumStepSize)
+-        else {
+-            return 0
+-        }
+-        let slack = min(reserving, 1)
+-        var processed = 0
+-        while total - processed > reserving {
+-            if checksCancellation { try Task.checkCancellation() }
+-            autoreleasepool {
+-                let n = min(chunkLength, total - processed - slack)
+-                body(processed ..< processed + n)
+-                processed += n
+-                progress?(processed, total)
+-                Memory.clearCache()
+-            }
+-        }
+-        return processed
++        var chunks = PrefillChunks(
++            self, total: total, reserving: reserving, defaultStepSize: defaultStepSize,
++            maximumStepSize: maximumStepSize)
++        while chunks.hasNext { try chunks.advance(body) }
++        return chunks.processed
+     }
+ }
+
+@@ -177,7 +169,7 @@ extension PrefillParameters {
+     ///
+     /// `offset` positions precede the pass in a prefill of `total`. The caller reports
+     /// ``prefix`` once, before the first pass, so the pass reports none.
+-    package func pass(after offset: Int, of total: Int) -> PrefillParameters {
++    public func pass(after offset: Int, of total: Int) -> PrefillParameters {
+         var pass = self
+         pass.prefix = nil
+         if let progress {
+diff --git a/Tests/MLXLMTests/CancelledPrefillTests.swift b/Tests/MLXLMTests/CancelledPrefillTests.swift
+index 602be08889bbafce6c029bf79f3b2e16178f44b8..dc501df9a8ffa15df26bfd3bdda93bdf94916933 100644
+--- a/Tests/MLXLMTests/CancelledPrefillTests.swift
++++ b/Tests/MLXLMTests/CancelledPrefillTests.swift
+@@ -233,7 +233,7 @@ private func respond(
+     var info: GenerateCompletionInfo?
+     for try await generation in session.streamDetails(to: prompt, images: [], videos: []) {
+         switch generation {
+-        case .chunk(let chunk): text += chunk
++        case .chunk(let chunk, _, _): text += chunk
+         case .info(let completion): info = completion
+         default: break
+         }
+@@ -431,8 +431,11 @@ private func expectWarmMatchesCold(_ model: SSMStateRecordingModel, prompt: [Int
+     eval(model.base(MLXArray(Array(prompt.dropLast(last.tokens.count)))[.newAxis], cache: cache))
+     let cold = cache.compactMap { ($0 as? MambaCache)?[1] }
+
++    try #require(last.ssmStates.count == cold.count)
+     let error = zip(last.ssmStates, cold).map { warm, cold in
+         abs(warm - cold).max().item(Float.self) / abs(cold).max().item(Float.self)
+     }.max()
+-    #expect(try #require(error) < 1e-3)
++    let stateError = try #require(error)
++    let tolerance: Float = MatmulPrecision.tolerance(float32: 1e-3, reduced: 3e-3)
++    #expect(stateError < tolerance)
+ }

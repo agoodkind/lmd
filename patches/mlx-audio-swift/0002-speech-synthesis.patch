@@ -3,7 +3,7 @@
 # [limit the number of frames](https://github.com/Neywa-Labs/mlx-audio-swift/issues/135) before it allocates memory for speech.
 
 diff --git a/Package.swift b/Package.swift
-index 11c7c5a5a9e04f6fdbcf6eea8cfabdbcbcd48a70..64936140d18b752004e1382465e3b509d10f1a60 100644
+index 423e057b909abb663708b354d04466bd8549d97c..72a28c3ff6495713b476507ba761c3d1d7194ac3 100644
 --- a/Package.swift
 +++ b/Package.swift
 @@ -8,6 +8,8 @@ let package = Package(
@@ -15,10 +15,10 @@ index 11c7c5a5a9e04f6fdbcf6eea8cfabdbcbcd48a70..64936140d18b752004e1382465e3b509
      ],
      dependencies: [
          .package(path: "../SwiftLM/mlx-swift"),
-@@ -50,5 +52,35 @@ let package = Package(
-             sources: ["Generation.swift", "Shared/Tokenizer.swift", "Models/Whisper", "Models/GraniteSpeech5CTC"]
+@@ -52,5 +54,35 @@ let package = Package(
+                 "Models/Whisper",
+             ]
          ),
-         .testTarget(
 +        .target(
 +            name: "MLXAudioTTS",
 +            dependencies: [
@@ -429,7 +429,7 @@ index 0000000000000000000000000000000000000000..d9dd2e3730f2e59caf9d2eed82309379
 +    }
 +}
 diff --git a/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSModel.swift b/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSModel.swift
-index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260827ffd80 100644
+index ec07ea470c234264dc5440f356cf7dd31e720268..6e7635b8dd86ca1b4dcf00a9743348cb0b4d01d1 100644
 --- a/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSModel.swift
 +++ b/Sources/MLXAudioTTS/Models/StyleTTS2/KittenTTS/KittenTTSModel.swift
 @@ -1,13 +1,11 @@
@@ -447,10 +447,11 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
 
      @ModuleInfo var bert: Albert
      @ModuleInfo(key: "bert_encoder") var bertEncoder: Linear
-@@ -18,14 +16,12 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
+@@ -17,15 +15,12 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
+
      private var voices: [String: MLXArray] = [:]
      private let contextLength: Int
-     /// Optional text processor for G2P. When nil, input is expected to be pre-phonemized IPA.
+-    /// Optional text processor for G2P. When nil, input is expected to be pre-phonemized IPA.
 -    /// Default: built-in MisakiTextProcessor (English).
 -    private var textProcessor: TextProcessor?
 +    private let textProcessor: TextProcessor?
@@ -464,7 +465,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
          self.contextLength = config.plbert.maxPositionEmbeddings
 
          _bert = ModuleInfo(wrappedValue: Albert(config: config.plbert, vocabSize: config.nToken))
-@@ -47,8 +43,8 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
+@@ -47,8 +42,8 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
      // MARK: - Forward Pass
 
      func callAsFunction(
@@ -475,7 +476,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
          let seqLen = inputIds.shape[inputIds.ndim - 1]
          let inputLengths = MLXArray([Int32(seqLen)])
          var textMask = MLXArray(Array(0..<Int32(seqLen))).reshaped([1, -1])
-@@ -63,7 +59,15 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
+@@ -63,7 +58,15 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
          let (x, _) = predictor.lstm(d)
          let duration = predictor.durationProj(x)
          let durSigmoid = MLX.sigmoid(duration).sum(axis: -1) / speed
@@ -492,7 +493,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
 
          let durArray: [Int32] = predDur.asArray(Int32.self)
          var indices = [MLXArray]()
-@@ -84,156 +88,103 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
+@@ -84,156 +87,83 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
          let tEn = textEncoder(inputIds, inputLengths: inputLengths, mask: textMask)
          let asr = MLX.matmul(tEn, predAln)
 
@@ -503,10 +504,6 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
 
 -    // MARK: - SpeechGenerationModel
 +    // MARK: - Local Synthesis
-+
-+    public func availableVoices() -> [String] {
-+        voices.keys.sorted()
-+    }
 
      public func generate(
 -        text: String,
@@ -518,7 +515,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
 -    ) async throws -> MaterializedArray {
 -        _ = refAudio; _ = refText; _ = generationParameters
 -        let (inputIds, refS, speed) = try prepareInputs(text: text, voice: voice, language: language)
-+        text: String, voice: String, language: String? = nil, speed: Float = 1,
++        text: String, voice: String, speed: Float,
 +        maximumFrames: Int
 +    ) throws -> MaterializedArray {
          try Task.checkCancellation()
@@ -526,23 +523,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
 +        guard let textProcessor else {
 +            throw AudioGenerationError.invalidInput("Load local English pronunciation assets for Kitten text input.")
 +        }
-+        let phonemes = try textProcessor.process(text: text, language: language ?? "en-us")
-+        return try synthesize(
-+            phonemes: phonemes, referenceLength: text.count, voice: voice, speed: speed,
-+            maximumFrames: maximumFrames)
-+    }
-+
-+    public func generate(
-+        phonemes: String, voice: String, speed: Float = 1, maximumFrames: Int
-+    ) throws -> MaterializedArray {
-+        try synthesize(
-+            phonemes: phonemes, referenceLength: phonemes.count, voice: voice, speed: speed,
-+            maximumFrames: maximumFrames)
-+    }
-+
-+    private func synthesize(
-+        phonemes: String, referenceLength: Int, voice: String, speed: Float, maximumFrames: Int
-+    ) throws -> MaterializedArray {
++        let phonemes = try textProcessor.process(text: text, language: "en-us")
          try Task.checkCancellation()
 -        return (audio.reshaped([-1])).materialized()
 -    }
@@ -608,7 +589,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
 +        guard !tokens.isEmpty, tokens.count <= limit, tokens.allSatisfy({ (1..<config.nToken).contains($0) })
 +        else { throw AudioGenerationError.invalidInput("Check the Kitten phonemes and token limit.") }
 +        let input = MLXArray([Int32(0)] + tokens.map(Int32.init) + [0]).reshaped([1, -1])
-+        let index = min(referenceLength, embedding.dim(0) - 1)
++        let index = min(text.count, embedding.dim(0) - 1)
 +        let reference = embedding[index..<(index + 1)]
 +        let (audio, _) = try callAsFunction(
 +            inputIds: input, refS: reference, speed: adjustedSpeed, maximumFrames: maximumFrames)
@@ -721,7 +702,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
          return model
      }
 
-@@ -318,35 +269,35 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
+@@ -318,35 +248,35 @@ public final class KittenTTSModel: Module, SpeechGenerationModel, @unchecked Sen
          return result
      }
 
@@ -780,7 +761,7 @@ index ec07ea470c234264dc5440f356cf7dd31e720268..fdaec06b4fb9cd3cd83c52ef06012260
          }
          return allWeights
 diff --git a/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift b/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift
-index 04c05e8ece98720db03ef35f890c43f4b01cba7b..64d85d02cc56b376de21fc60e9a92a1e1a3f6680 100644
+index 04c05e8ece98720db03ef35f890c43f4b01cba7b..1d95780020da1cd44c35719b3121c4fb3c4d20e3 100644
 --- a/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift
 +++ b/Sources/MLXAudioTTS/Models/StyleTTS2/Kokoro/KokoroModel.swift
 @@ -1,13 +1,11 @@
@@ -1019,7 +1000,7 @@ index 04c05e8ece98720db03ef35f890c43f4b01cba7b..64d85d02cc56b376de21fc60e9a92a1e
      public func availableVoices() -> [String] {
          guard let dir = modelDirectory else { return [] }
          let voicesDir = dir.appendingPathComponent("voices")
-@@ -294,35 +227,18 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+@@ -294,35 +227,17 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
 
      // MARK: - Loading
 
@@ -1047,9 +1028,7 @@ index 04c05e8ece98720db03ef35f890c43f4b01cba7b..64d85d02cc56b376de21fc60e9a92a1e
 -
      public static func fromModelDirectory(
          _ modelDir: URL,
--        textProcessor: TextProcessor? = nil
-+        textProcessor: TextProcessor? = nil,
-+        requireCompleteWeights: Bool = false
+         textProcessor: TextProcessor? = nil
      ) async throws -> KokoroModel {
 +        guard modelDir.isFileURL else {
 +            throw AudioGenerationError.invalidInput("Use a local Kokoro checkpoint directory.")
@@ -1057,22 +1036,20 @@ index 04c05e8ece98720db03ef35f890c43f4b01cba7b..64d85d02cc56b376de21fc60e9a92a1e
          let configURL = modelDir.appendingPathComponent("config.json")
          let configData = try Data(contentsOf: configURL)
          let config = try JSONDecoder().decode(KokoroConfig.self, from: configData)
-+        if requireCompleteWeights { try validateLocalConfiguration(config) }
++        try validateLocalConfiguration(config)
          let model = KokoroModel(config: config, modelDirectory: modelDir, textProcessor: textProcessor)
 
          let weights = try loadWeights(modelDir: modelDir)
-@@ -335,7 +251,9 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+@@ -335,7 +250,7 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
              )
          }
 
 -        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .noUnusedKeys)
-+        try model.update(
-+            parameters: ModuleParameters.unflattened(sanitized),
-+            verify: requireCompleteWeights ? .all : .noUnusedKeys)
++        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
 
          try await model.textProcessor?.prepare()
 
-@@ -344,6 +262,43 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
+@@ -344,6 +259,42 @@ public final class KokoroModel: Module, SpeechGenerationModel, @unchecked Sendab
          return model
      }
 
@@ -1084,8 +1061,7 @@ index 04c05e8ece98720db03ef35f890c43f4b01cba7b..64d85d02cc56b376de21fc60e9a92a1e
 +            throw AudioGenerationError.invalidInput("Use local Kokoro and English pronunciation directories.")
 +        }
 +        return try await fromModelDirectory(
-+            directory, textProcessor: MisakiTextProcessor(localResources: englishResources),
-+            requireCompleteWeights: true)
++            directory, textProcessor: MisakiTextProcessor(localResources: englishResources))
 +    }
 +
 +    private static func validateLocalConfiguration(_ config: KokoroConfig) throws {
@@ -1118,10 +1094,10 @@ index 04c05e8ece98720db03ef35f890c43f4b01cba7b..64d85d02cc56b376de21fc60e9a92a1e
      func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
 diff --git a/Tests/KittenLocalTests/KittenLocalTests.swift b/Tests/KittenLocalTests/KittenLocalTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa6c6ac633ac117c7fd4bb09dd15a11f3f273dc2
+index 0000000000000000000000000000000000000000..e99df4049a1537124bb30792541e6bb3c87b80e7
 --- /dev/null
 +++ b/Tests/KittenLocalTests/KittenLocalTests.swift
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,177 @@
 +import Darwin
 +import Foundation
 +import Metal
@@ -1133,6 +1109,9 @@ index 0000000000000000000000000000000000000000..aa6c6ac633ac117c7fd4bb09dd15a11f
 +
 +@Suite("Kitten local synthesis")
 +struct KittenLocalTests {
++    private struct Pronunciation: TextProcessor {
++        func process(text: String, language: String?) throws -> String { text }
++    }
 +    @Test func localCheckpointSynthesizesWithAValidatedVoiceAndFrameBudget() async throws {
 +        guard MTLCreateSystemDefaultDevice() != nil else { return }
 +        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1142,23 +1121,23 @@ index 0000000000000000000000000000000000000000..aa6c6ac633ac117c7fd4bb09dd15a11f
 +            catch { Issue.record("Could not remove the Kitten fixture: \(error)") }
 +        }
 +        try writeCheckpoint(to: root)
-+        let model = try await KittenTTSModel.fromModelDirectory(root)
-+        #expect(model.availableVoices() == ["expr-voice-2-f"])
++        let unconfigured = try await KittenTTSModel.fromModelDirectory(root)
++        #expect(throws: AudioGenerationError.self) {
++            try unconfigured.generate(text: "hello", voice: "Bella", speed: 1, maximumFrames: 100)
++        }
++        let model = try await KittenTTSModel.fromModelDirectory(root, textProcessor: Pronunciation())
 +        #expect(model.sampleRate == 24_000)
 +        #expect(throws: AudioGenerationError.self) {
-+            try model.generate(phonemes: "ab", voice: "missing", maximumFrames: 100)
++            try model.generate(text: "ab", voice: "missing", speed: 1, maximumFrames: 100)
 +        }
 +        #expect(throws: AudioGenerationError.self) {
-+            try model.generate(phonemes: "ab", voice: "Bella", maximumFrames: 1)
-+        }
-+        #expect(throws: AudioGenerationError.self) {
-+            try model.generate(text: "hello", voice: "Bella", maximumFrames: 100)
++            try model.generate(text: "ab", voice: "Bella", speed: 1, maximumFrames: 1)
 +        }
 +        let actual = try withRandomState(MLXRandom.RandomState(seed: 71)) {
-+            try model.generate(phonemes: "ab", voice: "Bella", maximumFrames: 100)
++            try model.generate(text: "ab", voice: "Bella", speed: 1, maximumFrames: 100)
 +        }
 +        let canonical = try withRandomState(MLXRandom.RandomState(seed: 71)) {
-+            try model.generate(phonemes: "ab", voice: "expr-voice-2-f", maximumFrames: 100)
++            try model.generate(text: "ab", voice: "expr-voice-2-f", speed: 1, maximumFrames: 100)
 +        }
 +        let samples = actual.asArray(Float.self)
 +        #expect(!samples.isEmpty && samples.count <= 60_000)
@@ -1168,7 +1147,7 @@ index 0000000000000000000000000000000000000000..aa6c6ac633ac117c7fd4bb09dd15a11f
 +        let cancelled = await Task {
 +            withUnsafeCurrentTask { $0?.cancel() }
 +            do {
-+                _ = try model.generate(phonemes: "ab", voice: "Bella", maximumFrames: 100)
++                _ = try model.generate(text: "ab", voice: "Bella", speed: 1, maximumFrames: 100)
 +                return false
 +            } catch is CancellationError {
 +                return true
@@ -1189,6 +1168,7 @@ index 0000000000000000000000000000000000000000..aa6c6ac633ac117c7fd4bb09dd15a11f
 +        }
 +        try writeCheckpoint(to: root)
 +        let checkpoint = try KittenTTSLocalCheckpoint(directory: root)
++        #expect(checkpoint.voiceIDs == ["expr-voice-2-f"])
 +        let packedBytes = try Data(contentsOf: checkpoint.voices).count
 +        let weightBytes = try Data(contentsOf: checkpoint.weights[0]).count
 +        #expect(checkpoint.voiceBytes == Int64(packedBytes))
@@ -1244,7 +1224,7 @@ index 0000000000000000000000000000000000000000..aa6c6ac633ac117c7fd4bb09dd15a11f
 +        let checkpoint = try KittenTTSLocalCheckpoint(directory: directory)
 +        let model = try await KittenTTSModel.fromLocalCheckpoint(directory, englishResources: g2p)
 +        let result = try withRandomState(MLXRandom.RandomState(seed: 71)) {
-+            try model.generate(text: "hello", voice: "Bella", maximumFrames: KittenTTSLocalCheckpoint.maximumFrames)
++            try model.generate(text: "hello", voice: "Bella", speed: 1, maximumFrames: KittenTTSLocalCheckpoint.maximumFrames)
 +        }
 +        let samples = result.asArray(Float.self)
 +        try #require(!samples.isEmpty)
@@ -1297,7 +1277,7 @@ index 0000000000000000000000000000000000000000..aa6c6ac633ac117c7fd4bb09dd15a11f
 +}
 diff --git a/Tests/KokoroLocalTests/KokoroLocalTests.swift b/Tests/KokoroLocalTests/KokoroLocalTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..234198bc24dd85ef44f0189e7b556b7eaeb5e7fb
+index 0000000000000000000000000000000000000000..de341c9e7a52ca3a7be49b58beed93fb22204dde
 --- /dev/null
 +++ b/Tests/KokoroLocalTests/KokoroLocalTests.swift
 @@ -0,0 +1,207 @@
@@ -1444,7 +1424,7 @@ index 0000000000000000000000000000000000000000..234198bc24dd85ef44f0189e7b556b7e
 +            arrays: ["voice": MLXArray.zeros([4, 1, 255])],
 +            url: voices.appendingPathComponent("invalid.safetensors"))
 +
-+        let model = try await KokoroModel.fromModelDirectory(root, requireCompleteWeights: true)
++        let model = try await KokoroModel.fromModelDirectory(root)
 +        #expect(try model.loadVoice(named: "test").shape == [4, 256])
 +        #expect(throws: AudioGenerationError.self) { try model.loadVoice(named: "../test") }
 +        #expect(throws: AudioGenerationError.self) { try model.loadVoice(named: "invalid") }

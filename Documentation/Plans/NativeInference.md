@@ -4,7 +4,7 @@ LMD implements inference in Swift and Metal. The comparison covers [oMLX 0.8.6rc
 
 ## Work tracker
 
-Use `agoodkind/lmd-restructure` for all native inference work. Voice and distributed inference remain outside the current work.
+The patch review uses `agoodkind/lmd-patch-audit` from the merge of #167. The review excludes new voice and distributed inference features.
 
 | Phase | Status | Evidence and remaining work |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ Use `agoodkind/lmd-restructure` for all native inference work. Voice and distrib
 | 1. Implement and test with small models | Release passed | All seven in-scope [inference suites](InferenceQA.md) passed with isolated brokers. They cover lifecycle, architectures, draft decoding, embeddings, expert streaming, media and multi-token prediction. The Release broker matched the D1 reference scores. GLM-4.5V counted two prompt tokens for text and eight with an image. |
 | 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
 | 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
-| 4. Verify and prepare for review | In progress | Debug and Release builds passed. LMD reported 1,175 tests with 22 skips and zero failures on a full rerun. The terminal restoration test failed once before passing unchanged. All nine build tool tests and both SwiftLM test bundles passed. The selected model library tests passed 274 checks and skipped five. |
+| 4. Verify and prepare for review | In progress | All 34 patch checksums match. LMD calls all 18 added SwiftLM options. The model library passed 290 selected checks at default precision. |
 
 ### Dependency changes
 
@@ -20,18 +20,18 @@ Use `agoodkind/lmd-restructure` for all native inference work. Voice and distrib
 | --- | --- |
 | Model support | LMD registers Flint, Kimi K2, Kimi K3 and K3.1. LMD implements MiniMax M3 text and vision processing. LMD also implements ColQwen2.5 retrieval, SigLIP and Qwen2 code embeddings, and ModernBERT encoding and reranking. |
 | Attention | DeepSeek V4, DeepSeek V4.1, Kimi K3 and GLM-5 Next use one implementation for per-head projections. Dense, 4-bit and 8-bit projections matched the prior implementation bit for bit in 39 CPU and 39 GPU comparisons. |
-| Vision | LMD registers DeepSeek V4.1 and GLM-5 Next for text and vision. GLM-4V and GLM-4.5V share the library's image encoder. LMD prepares their prompts and loads their weights. LMD implements DOTS, both DeepSeek OCR versions and Unlimited OCR. The library supplies the shared DeepSeek OCR decoder. |
+| Vision | LMD registers DeepSeek V4.1 and GLM-5 Next for text and vision. GLM-4V and GLM-4.5V share the library's image encoder. LMD prepares their prompts and loads their weights. LMD implements DOTS, both DeepSeek OCR versions and Unlimited OCR. LMD builds the shared DeepSeek OCR decoder with attention and expert layers from the library. |
 | Inkling | LMD registers both first-generation models and checks their weights and media tokens. LMD also converts Inkling 2 weights. The library exposes the decoder's embeddings and scores for draft verification. |
 | Qwen4 | LMD registers the vision model and processor. [LMDWeights](../../Packages/LMDWeights/) builds the decoder layers, computes attention and chooses experts. The library supplies the expert operations and updates each request's cache. |
-| Expert streaming | LMD validates MiMo attention settings, combines weights for individual experts and calculates how much memory the model needs. The server and generation loop check the same reader for errors. The model library calls the reader inside each layer. |
-| GGUF | [LMDGGUF](../../Packages/LMDGGUF/) maps files, validates tensor layouts and selects vision projectors. LMD also decodes tensors on the GPU, manages the embedding row cache and loads vision models. The model library still installs weights and configures prediction layers. |
+| Expert streaming | LMD validates MiMo layer dimensions and expert routing. The resident and streamed loaders share weight packing checks. The server and the generation loop check the same reader for errors. |
+| GGUF | [LMDGGUF](../../Packages/LMDGGUF/) maps files, validates tensor layouts and selects vision projectors. LMD loads the weights, prepares prediction layers and manages the embedding row cache. The loader compiles with the model library to access internal layer constructors. |
 | Adapter loading | LMD validates GGUF and safetensors adapters against the target model before loading weights. The model library provides projection shapes. |
 | Prompt selection and memory | LMD selects prompt tokens and stores attention data on disk. It registers its BF16, INT8 and NVFP4 cache types with the model library. LMD validates TurboQuant snapshots before restoring them. The library selects the attention kernel and restores recurrent state after a rejected draft. |
 | Serving | LMD validates generation settings, applies sampling penalties and prepares compressed prompts. It implements multi-token prediction, Core ML prefill, draft configuration, prompt lookup, tokenization and stream monitoring. |
 | Scoring | LMD uses the library's D1 and D1 Omni loaders. For LFM3 models, LMD groups questions and scores the answers with the library's decoder. SwiftLM handles HTTP requests and concurrency. |
-| Prompt storage | LMD reads, validates, writes and evicts snapshots. SwiftLM chooses when to save or restore live model state. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
-| Server integration | Upstream SwiftLM cancels ordinary queued requests when a client disconnects. LMD handles priority preemption and monitors response streams. |
-| Source layout | [Inference features](../../Packages/Inference/) group related implementations. Each feature keeps its target directories. [SwiftLM integration](../../Packages/Inference/Integration/SwiftLM/) connects those implementations to the server. |
+| Prompt storage | LMD selects the reusable prefix, restores the model state and saves the reply after generation finishes. SwiftLM supplies the live request and model. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
+| Server integration | SwiftLM announces readiness after the HTTP socket opens. LMD validates chat and text settings, selects a batcher and monitors response streams. |
+| Source layout | LMD groups [server extensions](../../Packages/Inference/) and [model extensions](../../Packages/LMDModels/Sources/) by feature. The build links each group to the compilation target that defines the required internal types. |
 
 ### Patch counts and maintenance
 
@@ -39,37 +39,85 @@ The comparison counts patch files and added production Swift lines separately. E
 
 | Dependency | Patch files at `32f74cab` | Current files | Added lines at `32f74cab` | Current added lines |
 | --- | ---: | ---: | ---: | ---: |
-| SwiftLM | 201 | 9 | 11,070 | 2,857 |
-| mlx-swift-lm | 237 | 20 | 32,171 | 5,592 |
+| SwiftLM | 201 | 9 | 11,070 | 1,675 |
+| mlx-swift-lm | 237 | 19 | 32,171 | 3,069 |
 | mlx-swift | 9 | 3 | 52 | 52 |
-| mlx-audio-swift | 13 | 3 | 922 | 922 |
+| mlx-audio-swift | 13 | 3 | 922 | 900 |
 
-Each of the 35 patches explains why LMD needs the change and links to related upstream issues. Two patches configure package builds.
+All 34 patches explain why LMD needs the change. Each links to related upstream issues. Both build patches retain their dependency update banners.
 
-Compared with [the merge of #166](https://github.com/agoodkind/lmd/pull/166), LMD gained 3,199 net production Swift lines across its packages and application targets. The model library patches add 2,499 fewer production lines. The other dependencies have the same production line counts as before.
+Compared with [the merge of #167](https://github.com/agoodkind/lmd/pull/167), the patches add 3,727 fewer production Swift lines. The Metal backend also adds nine fewer C++ lines. LMD's production sources grew by 6,101 lines after deletions. The table separates code that needs internal APIs from code that compiles in LMD's own targets.
 
-| Feature | Added lines at `98f92a7d` | Current added lines | What the library still controls |
+| Compilation targets | Net Swift lines since #167 | Net Swift lines since [e95715eb](https://github.com/agoodkind/lmd/commit/e95715eb38b2c70f9de6214cf8d9d4d9587c7987) |
+| --- | ---: | ---: |
+| Model library | 2,742 | 2,742 |
+| SwiftLM and DFlash | 2,532 | 943 |
+| LMD | 827 | 368 |
+| Total | 6,101 | 4,053 |
+
+### Section 12 review
+
+SwiftPM evaluated all ten distinct package manifests. The final manifests matched the files that the build prepared. Periphery indexed all 36 LMD extensions that compile in the model library.
+
+LMD runs the GGUF exporter and the Gemma video geometry tests in its backend test suite. The exporter matched the previous checkpoint on all 31 metadata fields, all 54 tensors and all four reference values. Both the resident and streamed GGUF models produced the six expected tokens. Each model proposed three draft tokens and accepted one.
+
+| Scope | What changed |
+| --- | --- |
+| Server | LMD prepares requests, selects batchers and manages reusable prompts. SwiftLM reports readiness after binding its socket. The HTTP tests wait for that event and check the health endpoint. |
+| Generation | LMD verifies draft tokens. The serial and batched DFlash generators report the terminal token to the response handler. The server excludes that token from completion and reasoning counts. |
+| Model loading | LMD uses the library's GLM configuration decoder. The decoded values matched the previous implementation in five OCR and vision configurations. |
+| Speech | Whisper keeps the segment callback that LMD uses. Kitten tests call the text API with a substitute pronunciation processor. Kokoro validates all weights on every local load. |
+| Test coverage | The manifest selects both prompt cancellation suites and the DFlash stop tests. All 46 selected SwiftLM tests passed without skips. LMD checks video timestamps, frame dimensions and the effect of padding on model scores. |
+
+The [D1 Omni tests](https://github.com/ml-explore/mlx-swift-lm/blob/cfab85b1f0da40e34e3408118e1141d0f4db5f30/Tests/MLXLMTests/D1OmniTests.swift#L1085-L1116) compare scores with and without a shared prefix. Both versions failed the same two comparisons on the M5 at default GPU precision. The long prompt produced a maximum score difference of 0.0064911842 in each version. The test allows 0.00084539916. The full precision test changed only the test process's matrix multiplication setting. See the upstream report on [TF32 differences in prefill tests](https://github.com/ml-explore/mlx-swift-lm/issues/357).
+
+| D1 Omni suite | Tests passing at default precision | Tests passing at full float32 precision |
+| --- | ---: | ---: |
+| Unmodified model library | 34 of 36 | 36 of 36 |
+| LMD build | 35 of 37 | 37 of 37 |
+
+### Retained patches
+
+The SwiftLM build patch gives LMD access to the server's request and draft types. The model library build patch compiles LMD's extensions with the library's internal layers. Both packages use the same local MLX build.
+
+| Dependency | Patch | Why LMD needs the change |
+| --- | --- | --- |
+| SwiftLM | 0001 | The inference engine and calibrator read the library's three fields for each generated token. |
+| SwiftLM | 0002 | The architecture probe chooses the loader before a request starts. |
+| SwiftLM | 0003 | DFlash controls when to verify tokens, stop a block and restore model state after rejection. |
+| SwiftLM | 0004 | The executable parses command options, binds the socket and gives LMD access to the live request and model. |
+| SwiftLM | 0005 through 0008 | These tests need the server's internal prefill, prompt cache, batching and draft handlers. The [integration workflow](../../.github/workflows/lmd_integration.yml) runs both SwiftLM test bundles. |
+| mlx-swift | 0001 | MLX manages allocation, selects Metal kernels and releases compiled functions. |
+| mlx-swift | 0002 | The module update must find the first replacement when quantization skips earlier layers. |
+| mlx-swift | 0003 | The Swift package needs C bindings and Metal kernels for the pinned MLX revision. |
+| mlx-audio-swift | 0001 | Whisper loads a local tokenizer and checks cancellation between transcript segments. |
+| mlx-audio-swift | 0002 | The synthesizer validates local weights and limits frames before allocating memory. |
+| mlx-audio-swift | 0003 | The Granite decoder checks the vocabulary and reports the padded frame count to the model host. |
+
+The model library still needs the following changes for features that use internal model state.
+
+| Model library patch | Added lines at `88de00d1` | Current added lines | Why LMD needs the change |
 | --- | ---: | ---: | --- |
-| Model loading | 872 | 248 | The loader selects weight files and installs tensors. |
-| Qwen vision and recurrence | 861 | 715 | The decoder reports intermediate outputs and updates recurrent state. |
-| Qwen4 | 710 | 515 | The library creates the expert layers and records the state needed to undo rejected tokens. |
-| Qwen3 Omni | 706 | 19 | The model library exposes the decoder and stores audio with the prompt. |
-| Expert streaming | 677 | 485 | Each model reads the selected experts during its forward pass. |
-| Generation | 655 | 531 | The token loop controls sampling and cache updates. |
-| GGUF | 571 | 546 | The loader installs weights in private input and output layers. |
-| Attention cache | 553 | 553 | The library creates cache layers and restores recurrent state after a rejected draft. |
-| Document recognition | 398 | 398 | DeepSeek OCR needs internal attention and expert layers. |
-| DeepSeek | 323 | 90 | The loader decodes model settings and selects the tool parser. |
-| Embedding and ranking | 307 | 307 | The encoders need internal attention masks and vision layers. |
-| Inkling | 298 | 133 | The decoder supplies embeddings and scores during draft verification. |
-| Guided generation | 289 | 222 | The library checks each token against the grammar. |
-| Decisions | 215 | 218 | The library exposes its text decoder and audio filter. |
-| Gemma video | 192 | 192 | The encoder matches sampled frames to prompt tokens and ignores padding. |
-| Draft verification | 182 | 178 | The draft model resumes at the target model's last saved token. |
-| Model adapters | 128 | 107 | The decoder reports intermediate layer outputs during draft verification. |
-| Selective prefill | 93 | 74 | The library checks the cache plan and schedules prompt chunks. |
-| GLM | 61 | 61 | LMD needs the library's expert constructors and video frame count. |
-| Total | 8,091 | 5,592 | The series still contains 20 patch files. |
+| 0001 Model loading | 248 | 248 | The model factory selects weight files, creates internal model layers and calls LMD's loaders. |
+| 0002 Guided generation | 222 | 222 | The library checks the grammar between model evaluation and token selection. |
+| 0003 Model adapters | 107 | 110 | Draft verification reads decoder outputs. DeepSeek OCR needs the internal Llama attention layer. |
+| 0004 Selective prefill | 74 | 15 | The library supplies a schedule that LMD can resume between prompt chunks. |
+| 0005 Draft verification | 178 | 178 | The draft model resumes at the target model's last saved token. |
+| 0006 Attention cache | 553 | 298 | The library creates the cache layers. It must restore recurrent state after a rejected draft. |
+| 0007 Expert streaming | 485 | 100 | MiMo selects experts inside the model. LMD supplies the requested weights and reports failed reads. |
+| 0008 Embedding and ranking | 307 | 263 | LMD calls Jina scoring with the library's document limit. The embedding encoder needs access to LFM2 layers. |
+| 0009 Decisions | 218 | 164 | The LFM3 decision model needs the internal text decoder and image features. |
+| 0010 Document recognition | 398 | 156 | The OCR decoder uses the internal DeepSeek expert constructor and GLM image encoder. |
+| 0011 Gemma video | 192 | 65 | Gemma's private encoder crops padding from frames and projects the final token's scores. |
+| 0012 DeepSeek | 90 | 18 | The library selects the V4.1 parser and returns every tool call in a response frame. |
+| 0013 GLM | 61 | 61 | GLM models need access to expert constructors and the video frame budget. |
+| 0014 Inkling | 133 | 133 | Inkling 2 supplies embeddings and scores during draft verification. |
+| 0015 Qwen3 Omni | 19 | 19 | The library exposes the Qwen decoder and aligns audio with other inputs. |
+| 0016 Qwen4 | 515 | 119 | The decoder installs expert layers and restores cache state for rejected drafts. |
+| 0017 Qwen vision and recurrence | 715 | 598 | Drafts need intermediate decoder outputs and recurrent state. Kimi and GLM need the internal decay calculation. The count includes 138 unchanged lines for distributed inference. |
+| 0018 Generation | 531 | 302 | The token loop controls sampling, cancellation and cache updates. |
+| GGUF checkpoint patch | 546 | 0 | LMD supplies the checkpoint loader, test exporter and GGML license. |
+| Total | 5,592 | 3,069 | The model library needs 18 feature patches and one build patch. |
 
 LMD registers Qwen3 Omni at server startup and when the standalone engine inspects a local checkpoint. Inkling and Qwen3 Omni share the library's Qwen2 message formatter. The registry comparison counts only models that the library registers itself.
 

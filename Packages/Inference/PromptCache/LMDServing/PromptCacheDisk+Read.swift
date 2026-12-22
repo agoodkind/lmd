@@ -209,6 +209,9 @@ extension PromptCacheDisk {
           metadata.count >= minimumRingFields, Int(metadata[offsetIndex]) == record.tokens.count
         else { throw StoreError.invalidSnapshot }
       } else {
+        if layer is KVCacheSimple, state[0].dim(1) != state[1].dim(1) {
+          throw StoreError.invalidSnapshot
+        }
         guard state.allSatisfy({ $0.dim(PromptTensor.tokenAxis) == record.tokens.count }) else {
           throw StoreError.invalidSnapshot
         }
