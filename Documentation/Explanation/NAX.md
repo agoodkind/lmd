@@ -1,10 +1,10 @@
 # NAX accelerator kernels
 
-lmd compiles the M5 GPU matrix-multiply accelerator (NAX) GEMM kernels ahead of time and loads those prebuilt kernels at runtime, because the macOS 26.5 Metal compiler miscompiles the runtime-compiled form. Without the prebuilt kernels, unquantized 16-bit models produce garbage output with no error, while the accelerator stays on the whole time.
+lmd compiles the M5 GPU matrix-multiply accelerator (NAX) GEMM kernels ahead of time and loads those prebuilt kernels at runtime, because MLX before ml-explore/mlx#3810 miscompiles the runtime-compiled form. Without the prebuilt kernels, unquantized 16-bit models produce garbage output with no error, while the accelerator stays on the whole time.
 
 ## Why the prebuilt kernels exist
 
-The accelerator's 16-bit matrix-multiply kernel is written against Apple's Metal 4 `mpp::tensor_ops`. On macOS 26.5 the Metal compiler miscompiles that kernel when it is compiled at runtime, so the result is NaN and the model emits token-salad. Compiling the same kernel source ahead of time from its `.metal` file is correct.
+The accelerator's 16-bit matrix-multiply kernel is written against Apple's Metal 4 `mpp::tensor_ops`. MLX before ml-explore/mlx#3810 miscompiles that kernel when it is compiled at runtime, so the result is NaN and the model emits token-salad. Compiling the same kernel source ahead of time from its `.metal` file is correct.
 
 Quantized models are unaffected in practice: their matrix-multiply accumulates in float32 and their accelerator kernel is covered by the same prebuilt set. Only unquantized 16-bit weights (BF16 or FP16) surface the miscompile, and they do so silently.
 
@@ -25,7 +25,7 @@ Both directories are additive: if the kernel source or the Metal compiler is abs
 
 ## The accelerator stays enabled
 
-LMD keeps the accelerator enabled. The precompiled kernels prevent the compiler error during 16-bit matrix multiplication.
+LMD keeps the accelerator enabled. The precompiled kernels prevent the MLX error during 16-bit matrix multiplication.
 
 ## Verifying and diagnosing
 
