@@ -87,7 +87,7 @@ The SwiftLM build patch gives LMD access to the server's request and draft types
 | SwiftLM | 0003 | DFlash controls when to verify tokens, stop a block and restore model state after rejection. |
 | SwiftLM | 0004 | The executable parses command options, binds the socket and gives LMD access to the live request and model. |
 | SwiftLM | 0005 through 0008 | These tests need the server's internal prefill, prompt cache, batching and draft handlers. The [integration workflow](../../.github/workflows/lmd_integration.yml) runs both SwiftLM test bundles. |
-| mlx-swift | 0001 | MLX manages allocation, selects Metal kernels and releases compiled functions. |
+| mlx-swift | 0001 | MLX manages allocation and releases compiled functions. |
 | mlx-swift | 0002 | The module update must find the first replacement when quantization skips earlier layers. |
 | mlx-swift | 0003 | The Swift package needs C bindings for the pinned MLX revision. |
 | mlx-audio-swift | 0001 | Whisper loads a local tokenizer and checks cancellation between transcript segments. |

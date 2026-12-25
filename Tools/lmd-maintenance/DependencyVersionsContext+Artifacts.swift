@@ -23,11 +23,6 @@ private final class DependencyVersionsShaderArchive {
   let context: DependencyVersionsContext
   let directory: URL
   var records: [DependencyVersionsShaderRecord] = []
-  let names = [
-    "steel_gemm_fused_nax", "steel_gemm_splitk_nax", "steel_gemm_gather_nax",
-    "steel_gemm_segmented_nax", "steel_gemm_thin_nax", "steel_attention_nax",
-    "quantized_nax", "fp_quantized_nax",
-  ]
 
   init(context: DependencyVersionsContext, configuration: String) {
     self.context = context
@@ -91,16 +86,6 @@ extension DependencyVersionsContext {
       child.appendingPathComponent("default.metallib"),
       products.appendingPathComponent("swiftlm/default.metallib"),
       "swiftlm/default.metallib")
-    for name in archive.names {
-      try archive.add(
-        root.appendingPathComponent("Derived/nax/" + name + ".metallib"),
-        products.appendingPathComponent("nax/" + name + ".metallib"),
-        "lmd/nax/" + name + ".metallib")
-      try archive.add(
-        child.appendingPathComponent("nax/" + name + ".metallib"),
-        products.appendingPathComponent("swiftlm/nax/" + name + ".metallib"),
-        "swiftlm/nax/" + name + ".metallib")
-    }
     try stateBinaries(products: products, child: child)
   }
 
@@ -111,12 +96,6 @@ extension DependencyVersionsContext {
       defaultShader(configuration: "Debug"),
       runner.appendingPathComponent("mlx.metallib"),
       "tests/mlx.metallib")
-    for name in archive.names {
-      try archive.add(
-        root.appendingPathComponent("Derived/nax/" + name + ".metallib"),
-        runner.appendingPathComponent("nax/" + name + ".metallib"),
-        "tests/nax/" + name + ".metallib")
-    }
   }
   func stateBinaries(products: URL, child: URL) throws {
     Output.debug("versions.binary.verify products=\(products.path)")

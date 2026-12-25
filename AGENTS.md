@@ -29,7 +29,6 @@ Edit the source of truth, not this file.
 | User-facing overview | `README.md` |
 | Feature inventory | Update [FEATURES.md](FEATURES.md) when a feature changes or its merge status changes. |
 | Using and observing a running lmd | `Documentation/Guides/Operations.md` |
-| M5 accelerator (NAX) kernels and the 16-bit miscompile workaround | `Documentation/Explanation/NAX.md` |
 | Quantized embedding weights and how to put them in production | `Documentation/Explanation/Quantization.md` |
 
 If you find yourself enumerating targets, categories, or filenames in prose, link to the source of truth instead.
