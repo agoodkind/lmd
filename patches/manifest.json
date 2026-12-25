@@ -22,7 +22,8 @@
         }
       ],
       "fork_commit": "2a1866667cf31b4300eb78c4862091f45b3cead7",
-      "expected_tree": "ae155d7481eedb7a7cecc85667dda0b6ca39c4ef",
+      "expected_tree": "b529dd6b9ca5db1d6effe5ea063b0d1da4df9cb1",
+      "generated_tree": "ae155d7481eedb7a7cecc85667dda0b6ca39c4ef",
       "patches": [
         {
           "path": "mlx-swift/0001-custom-operations.patch",
@@ -36,8 +37,8 @@
         },
         {
           "path": "mlx-swift/0003-mlx-033-bindings-and-metal.patch",
-          "sha256": "96540e3136e5ace7a47a831213f2b171308d0ef2b32d4798d293898a66c63a9a",
-          "expected_tree": "ae155d7481eedb7a7cecc85667dda0b6ca39c4ef"
+          "sha256": "5bc597d286137e3b52a0193664304de96365d6ebcc82bb1fabcf0c281659721e",
+          "expected_tree": "b529dd6b9ca5db1d6effe5ea063b0d1da4df9cb1"
         }
       ],
       "profiles": []

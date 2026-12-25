@@ -80,7 +80,8 @@ After editing a patch, update `patches/manifest.json`:
 
 1. Update the edited patch's `sha256` checksum.
 2. Update `expected_tree` for that patch and for every later patch in that dependency's series with a changed Git tree.
-3. Run `make prepare-sources` to verify that every patch and tree hash matches.
+3. Update `generated_tree` when a changed `mlx-swift` patch or MLX revision changes the tree after kernel generation.
+4. Run `make prepare-sources` on macOS to verify that every patch and tree hash matches.
 
 SwiftPM also resolves `macos-smc-fan` from its `main` branch.
 
