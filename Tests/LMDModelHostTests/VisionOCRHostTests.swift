@@ -11,6 +11,7 @@ import CoreText
 import Foundation
 import ImageIO
 import Nimble
+import Vision
 import XCTest
 
 @testable import lmd_model_host
@@ -18,8 +19,27 @@ import XCTest
 final class VisionOCRHostTests: XCTestCase {
   func testReadsGeneratedText() async throws {
     let image = try Self.render("SAMPLE 482")
-    let text = try await recognizeImageText([image])
+    let text: String
+    do {
+      text = try await recognizeImageText([image])
+    } catch {
+      try await Self.skipIfVisionFails(on: image)
+      throw error
+    }
     expect(text).to(contain("SAMPLE 482"))
+  }
+
+  /// Apple Vision cannot recognize text on GitHub-hosted runners. Skip only when a
+  /// request that does not use LMD code also fails.
+  private static func skipIfVisionFails(on image: Data) async throws {
+    guard #available(macOS 15, *) else {
+      throw XCTSkip("Apple Vision text recognition requires macOS 15 or later.")
+    }
+    do {
+      _ = try await RecognizeTextRequest().perform(on: image)
+    } catch {
+      throw XCTSkip("Apple Vision cannot recognize text on this Mac: \(error)")
+    }
   }
 
   private static func render(_ text: String) throws -> Data {
