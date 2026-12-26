@@ -94,9 +94,7 @@ struct InferenceContext: Sendable {
     return try await send(request, label: label, status: status)
   }
 
-  func send(
-    _ request: URLRequest, label: String, status: Int, contentType: String? = nil
-  ) async throws -> Data {
+  func send(_ request: URLRequest, label: String, status: Int) async throws -> Data {
     try checkDestination(request.url)
     let configuration = Self.sessionConfiguration(timeout: request.timeoutInterval)
     let session = URLSession(
@@ -114,9 +112,6 @@ struct InferenceContext: Sendable {
     try JSONEncoder().encode(metadata).write(to: descriptor, options: .atomic)
     guard http.statusCode == status else {
       throw InferenceFailure("\(label) expected HTTP \(status). See \(path.path).")
-    }
-    if let contentType {
-      try require(metadata.contentType == contentType, "\(label) expected \(contentType).")
     }
     log.debug("inference.request_verified label=\(label, privacy: .public)")
     return data

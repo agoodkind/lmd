@@ -51,8 +51,6 @@ struct Catalog: Decodable {
   }
 
   let sources: [Source]
-  // Only the original three dependencies have fork revisions for comparison.
-  let archiveOnly: [Source]
 }
 
 // MARK: - Failure
@@ -330,14 +328,13 @@ func prepare() throws {
   let decoder = JSONDecoder()
   decoder.keyDecodingStrategy = .convertFromSnakeCase
   let catalog = try decoder.decode(Catalog.self, from: Data(contentsOf: manifest))
-  let paths = ["SwiftLM/mlx-swift", "SwiftLM/mlx-swift-lm", "SwiftLM", "mlx-audio-swift"]
+  let paths = ["SwiftLM/mlx-swift", "SwiftLM/mlx-swift-lm", "SwiftLM"]
   let packages = [
     "ml-explore/mlx-swift", "ml-explore/mlx-swift-lm", "SharpAI/SwiftLM",
-    "Neywa-Labs/mlx-audio-swift",
   ]
-  let sources = catalog.sources + catalog.archiveOnly
+  let sources = catalog.sources
   guard sources.map(\.upstreamRepository) == packages else {
-    throw Failure("Expected mlx-swift, mlx-swift-lm, SwiftLM and mlx-audio-swift in the catalog.")
+    throw Failure("Expected mlx-swift, mlx-swift-lm and SwiftLM in the catalog.")
   }
   let series = try sources.map(selectedPatches)
   let key =

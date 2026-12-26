@@ -62,31 +62,6 @@ extension InferenceFixtures.ExportPlan {
       exports: exports)
   }
 
-  func audio() throws {
-    guard suites.contains("speech") else { return }
-    let package = root.appending(path: "Products/Patched/mlx-audio-swift")
-    try xcode(
-      "speech",
-      scheme: "MLXAudio-Package",
-      package: package,
-      exports: [
-        Export("KOKORO", "kokoro", "KokoroLocalTests/KokoroLocalTests"),
-        Export("GRANITE_CTC", "granite", "GraniteCTCLocalTests/GraniteCTCLocalTests"),
-      ])
-  }
-
-  func kitten() throws {
-    let package = root.appending(path: "Products/Patched/mlx-audio-swift")
-    let pronunciation = fixtures.appending(path: "kokoro/kokoro/g2p")
-    let assets = ["us_gold.json", "us_silver.json", "us_bart_config.json", "us_bart.safetensors"]
-    for asset in assets { try requireNonemptyFile(pronunciation.appending(component: asset)) }
-    try xcode(
-      "kitten",
-      scheme: "MLXAudio-Package",
-      package: package,
-      exports: [Export("KITTEN_TTS", "kitten", "KittenLocalTests/KittenLocalTests")])
-  }
-
   private func xcode(_ label: String, scheme: String, package: URL, exports: [Export]) throws {
     let derived = work.appending(path: "Derived").appending(path: scheme)
     var arguments = [
@@ -96,23 +71,17 @@ extension InferenceFixtures.ExportPlan {
     ]
     var environment: [String: String] = [:]
     for export in exports {
-      let prefix = scheme == "MLXAudio-Package" ? "" : "MLXLMTests/"
-      arguments.append("-only-testing:\(prefix)\(export.test)")
+      arguments.append("-only-testing:MLXLMTests/\(export.test)")
       environment["TEST_RUNNER_LMD_\(export.key)_FIXTURE_DIR"] = path(export.folder)
     }
-    if label == "mlx-swift-lm", suites.contains("experts") {
+    if suites.contains("experts") {
       arguments.append(
         "-only-testing:MLXLMTests/Qwen4ExpertStreamingTests/testQwen35MixedShardsRecoverAfterCancelledPrefill"
       )
     }
-    if label == "kitten" {
-      environment["TEST_RUNNER_LMD_KITTEN_TTS_PRONUNCIATION_DIR"] = path("kokoro/kokoro/g2p")
-    }
     let isolated = try isolatedPackage(package)
     try run(label, arguments, at: isolated, exports: environment)
-    let requestExports: Set<String> = [
-      "omni", "gemma2", "qwen3-vl", "kokoro", "kitten",
-    ]
+    let requestExports: Set<String> = ["omni", "gemma2", "qwen3-vl"]
     for export in exports {
       try check(export.folder, requiresRequest: requestExports.contains(export.folder))
     }
@@ -122,7 +91,6 @@ extension InferenceFixtures.ExportPlan {
   private func isolatedPackage(_ package: URL) throws -> URL {
     // Other development commands can generate an Xcode project beside Package.swift.
     let fileManager = FileManager.default
-    let packages = work.appending(path: "Products/Patched")
     let local = work.appending(path: "Packages")
     try fileManager.createDirectory(at: local, withIntermediateDirectories: true)
     for name in ["LMDGGUF", "LMDWeights", "LMDModels"] {
@@ -133,15 +101,13 @@ extension InferenceFixtures.ExportPlan {
       }
     }
     let source = serverDirectory.appending(path: "mlx-swift")
-    let dependency = packages.appending(path: "SwiftLM/mlx-swift")
+    let dependency = work.appending(path: "Products/Patched/SwiftLM/mlx-swift")
     try fileManager.createDirectory(
       at: dependency.deletingLastPathComponent(), withIntermediateDirectories: true)
     if !fileManager.fileExists(atPath: dependency.path) {
       try fileManager.createSymbolicLink(at: dependency, withDestinationURL: source)
     }
-    let parent =
-      package.lastPathComponent == "mlx-swift-lm"
-      ? dependency.deletingLastPathComponent() : packages
+    let parent = dependency.deletingLastPathComponent()
     let target = parent.appending(path: package.lastPathComponent)
     if fileManager.fileExists(atPath: target.path) { return target }
     let staging = parent.appending(component: "\(package.lastPathComponent).\(UUID().uuidString)")

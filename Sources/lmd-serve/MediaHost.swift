@@ -18,11 +18,6 @@ func invokeMediaHost(_ input: MediaRecognition.Request) async throws -> String {
   try MediaRecognition.decodeReply(await mediaReplyData(input))
 }
 
-func invokeSpeechHost(_ input: AudioTranscription.Input) async throws -> MediaRecognition.Reply {
-  let data = try await mediaReplyData(.recording(input))
-  return try PropertyListDecoder().decode(MediaRecognition.Reply.self, from: data)
-}
-
 func mediaReplyData(_ input: MediaRecognition.Request) async throws -> Data {
   let interval = signposter.beginInterval("recognition.invoke", id: signposter.makeSignpostID())
   defer { signposter.endInterval("recognition.invoke", interval) }
@@ -57,8 +52,7 @@ func mediaReplyData(_ input: MediaRecognition.Request) async throws -> Data {
   let deadline: DispatchWorkItem?
   switch input {
   case .documents: deadline = schedulePDFTimeout(for: process)
-  case .kittenSynthesis, .synthesis: deadline = scheduleSynthesisTimeout(for: process)
-  case .images, .recording: deadline = nil
+  case .images: deadline = nil
   }
   defer { deadline?.cancel() }
   return try await withTaskCancellationHandler {
@@ -76,24 +70,8 @@ func mediaReplyData(_ input: MediaRecognition.Request) async throws -> Data {
     return bytes
   } onCancel: {
     guard process.isRunning else { return }
-    if input.isSynthesis {
-      // Native speech synthesis can wait inside a Metal command. This host owns one request.
-      kill(process.processIdentifier, SIGKILL)
-    } else {
-      process.terminate()
-    }
+    process.terminate()
   }
-}
-
-private func scheduleSynthesisTimeout(for process: Process) -> DispatchWorkItem {
-  let limitSeconds = 120
-  let deadline = DispatchWorkItem {
-    guard process.isRunning else { return }
-    log.error("speech.host_timed_out pid=\(process.processIdentifier, privacy: .public)")
-    kill(process.processIdentifier, SIGKILL)
-  }
-  DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(limitSeconds), execute: deadline)
-  return deadline
 }
 
 private func startMediaProcess(_ process: Process) throws -> Task<Int32?, Never> {

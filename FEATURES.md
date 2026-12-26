@@ -370,15 +370,6 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 | Mixed text and graphics processing | **WIP** |
 | Apple Vision OCR | **WIP** |
 | Model-based OCR | **WIP** |
-| Local speech synthesis | **WIP** |
-| Voice enumeration and selection | **WIP** |
-| WAV audio generation | **WIP** |
-| Audio transcription | **WIP** |
-| Incremental transcript events for uploaded audio | **WIP** |
-| Realtime transcription with Apple Speech and local Whisper | **WIP** |
-| Speaker identification and diarization | **WIP** |
-| Overlapping speech recognition | **WIP** |
-| Native compatible speech model execution | **WIP** |
 
 ## 10. Structured output and tool calling
 
@@ -495,7 +486,7 @@ The regular `lmd-serve` broker currently disables fan control. The standalone be
 
 ## 14. HTTP API inventory
 
-The merged broker registers 14 HTTP method and path combinations. The inference worktree adds 28 HTTP combinations and a WebSocket endpoint for live transcription.
+The merged broker registers 14 HTTP method and path combinations. The inference worktree adds 25 HTTP combinations.
 
 ### OpenAI and Anthropic APIs
 
@@ -526,10 +517,6 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | POST | `/v1/decisions` | **WIP** |
 | POST | `/v1/judgments` | **WIP** |
 | POST | `/v1/systemone` | **WIP** |
-| GET | `/v1/audio/voices` | **WIP** |
-| POST | `/v1/audio/speech` | **WIP** |
-| POST | `/v1/audio/transcriptions` | **WIP** |
-| GET | `/v1/audio/transcriptions/realtime` (WebSocket) | **WIP** |
 | GET | `/v1/mcp/servers` | **WIP** |
 | GET | `/v1/mcp/tools` | **WIP** |
 | POST | `/v1/mcp/execute` | **WIP** |
@@ -707,7 +694,6 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | Codex | **WIP** |
 | OpenCode | **WIP** |
 | MCP clients and external tool servers | **WIP** |
-| OpenAI-compatible speech clients | **WIP** |
 | Reranking and decision clients | **WIP** |
 
 ## 20. Build, testing and distribution
