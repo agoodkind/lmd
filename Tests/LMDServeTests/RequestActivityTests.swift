@@ -192,8 +192,6 @@ final class RequestActivityTests: XCTestCase {
     expect(conflict.mode) == nil
     let invalid = try cacheStatus(nil, fields: #","kv_bits":"4""#)
     expect(invalid.mode) == nil
-    let cluster = try cacheStatus(ChatLoadOptions(cluster: .init(plan: Data())))
-    expect(cluster.mode) == nil
   }
 
   func testSnapshotMeasuresAgeFromAdmission() {

@@ -37,13 +37,11 @@ public struct ChatMemoryEstimate: Codable, Equatable, Sendable {
   public let isLowerBound: Bool
   public internal(set) var expertStreaming: ExpertStorage?
   public internal(set) var adapterBytes: Int64?
-  public internal(set) var clusterOverheadBytes: Int64?
 
   private enum CodingKeys: String, CodingKey {
     case adapterBytes = "adapter_bytes"
     case allocatorPaddingBytes = "allocator_padding_bytes"
     case cacheBytes = "cache_bytes"
-    case clusterOverheadBytes = "cluster_overhead_bytes"
     case contextLength = "context_length"
     case decodeBytes = "decode_bytes"
     case draftBytes = "draft_bytes"

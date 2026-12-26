@@ -6,9 +6,14 @@
 //  Copyright © 2026, all rights reserved.
 //
 
+import AppLogger
 import Foundation
 
+private let log = AppLogger.logger(category: "SafetensorMemory")
+
 extension ChatMemoryEstimate {
+  private static let maximumHeaderBytes = 100_000_000
+
   static func safetensorSizes(
     in directory: URL,
     validate: ((String, String?, [Int]?, Int64) throws -> Void)? = nil,
@@ -46,6 +51,39 @@ extension ChatMemoryEstimate {
       }
     }
     return sizes
+  }
+
+  static func safetensorHeader(_ file: URL) throws -> (data: Data, payloadBytes: UInt64) {
+    try Task.checkCancellation()
+    let handle = try FileHandle(forReadingFrom: file)
+    defer {
+      do {
+        try handle.close()
+      } catch {
+        log.error("memory.header_close_failed path=\(file.path, privacy: .public)")
+      }
+    }
+    let prefixSize = MemoryLayout<UInt64>.size
+    guard let prefix = try handle.read(upToCount: prefixSize) else {
+      throw EstimationError.invalid("Missing safetensors length in \(file.lastPathComponent).")
+    }
+    guard prefix.count == prefixSize else {
+      throw EstimationError.invalid("Missing safetensors length prefix.")
+    }
+    let raw = prefix.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+    let size = UInt64(littleEndian: raw)
+    guard size > 0, size <= maximumHeaderBytes else {
+      throw EstimationError.invalid("Invalid safetensors header length.")
+    }
+    let length = Int(size)
+    let end = try handle.seekToEnd()
+    let start = UInt64(prefixSize + length)
+    guard end >= start else { throw EstimationError.invalid("Truncated safetensors header.") }
+    try handle.seek(toOffset: UInt64(prefixSize))
+    guard let header = try handle.read(upToCount: length), header.count == length else {
+      throw EstimationError.invalid("Incomplete safetensors header.")
+    }
+    return (header, end - start)
   }
 
   private struct TensorSpan: Decodable {

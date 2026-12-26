@@ -82,7 +82,7 @@ extension ChatMemoryEstimate {
     guard !options.languageOnly, !options.usesDFlash, options.speculation == nil,
       options.draftModel == nil, options.adapter == nil, !options.streamExperts,
       !options.preemption,
-      options.cluster == nil, options.prefillBackend == nil || options.prefillBackend == .mlx
+      options.prefillBackend == nil || options.prefillBackend == .mlx
     else {
       throw EstimationError.invalid("Use ordinary MLX page generation for DeepSeek-OCR-2.")
     }

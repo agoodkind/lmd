@@ -29,7 +29,7 @@ extension ChatMemoryEstimate.Model {
   func validateFlintDraftOptions(_ options: ChatLoadOptions) throws {
     guard options.speculation == .dflash2, !options.usesVisionDFlash,
       (options.parallel ?? 1) == 1, !options.preemption, !options.streamExperts,
-      options.cluster == nil, options.adapter == nil,
+      options.adapter == nil,
       options.prefillBackend == nil || options.prefillBackend == .mlx
     else {
       throw ChatMemoryEstimate.EstimationError.invalid(

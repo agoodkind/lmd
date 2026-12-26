@@ -99,7 +99,6 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
   public let memoryLimitMB: Int?
   public let defaultReasoningEffort: ReasoningEffort?
   public let reasoningEffort: ReasoningEffort?
-  public let cluster: ClusterLoadOptions?
 
   public init(
     prefillBackend: PrefillBackend? = nil,
@@ -122,8 +121,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     preemption: Bool = false,
     memoryLimitMB: Int? = nil,
     defaultReasoningEffort: ReasoningEffort? = nil,
-    reasoningEffort: ReasoningEffort? = nil,
-    cluster: ClusterLoadOptions? = nil
+    reasoningEffort: ReasoningEffort? = nil
   ) {
     self.prefillBackend = prefillBackend
     self.languageOnly = languageOnly
@@ -146,7 +144,6 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     self.memoryLimitMB = memoryLimitMB
     self.defaultReasoningEffort = defaultReasoningEffort
     self.reasoningEffort = reasoningEffort
-    self.cluster = cluster
   }
 
   enum CodingKeys: String, CodingKey {
@@ -174,7 +171,6 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case memoryLimitMB = "memory_limit_mb"
     case defaultReasoningEffort = "default_reasoning_effort"
     case reasoningEffort = "reasoning_effort"
-    case cluster
   }
 
   public init(from decoder: Decoder) throws {
@@ -201,8 +197,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       memoryLimitMB: values.decodeIfPresent(Int.self, forKey: .memoryLimitMB),
       defaultReasoningEffort: values.decodeIfPresent(
         ReasoningEffort.self, forKey: .defaultReasoningEffort),
-      reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort),
-      cluster: values.decodeIfPresent(ClusterLoadOptions.self, forKey: .cluster)
+      reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)
     )
     adapterDigest = try values.decodeIfPresent(String.self, forKey: .adapterDigest)
     mtpTarget = try values.decodeIfPresent(SpeculativeTarget.self, forKey: .mtpTarget)
@@ -246,7 +241,7 @@ extension ChatLoadOptions {
   public var usesVisionDFlash: Bool { usesDFlash && !languageOnly && dflashTarget == .vision }
 
   public var supportsVisionDFlash: Bool {
-    (parallel ?? 1) == 1 && !preemption && !streamExperts && cluster == nil
+    (parallel ?? 1) == 1 && !preemption && !streamExperts
       && (prefillBackend == nil || prefillBackend == .mlx)
       && !turboKV && kvBits == nil && kvFormat == nil && stateFormat != .bf16
       && recurrentSnapshot != .int8 && activeKVDiskMB == nil
@@ -254,7 +249,7 @@ extension ChatLoadOptions {
   }
 
   var loadsTextOnly: Bool {
-    if languageOnly || streamExperts || cluster != nil { return true }
+    if languageOnly || streamExperts { return true }
     if speculation == .mtp { return mtpTarget == .text }
     if usesDFlash { return !usesVisionDFlash }
     return draftModel != nil
@@ -287,7 +282,7 @@ extension ChatLoadOptions {
     speculation == .mtp && !usesVisionMTP && draftModel == nil && !preemption
       && (prefillBackend ?? .mlx) == .mlx
       && kvBits == nil && kvFormat != .nvfp4 && activeKVDiskMB == nil
-      && cluster == nil && adapter == nil && stateFormat != .bf16 && recurrentSnapshot != .int8
+      && adapter == nil && stateFormat != .bf16 && recurrentSnapshot != .int8
   }
 
   public var supportsExpertStreaming: Bool {
@@ -297,7 +292,7 @@ extension ChatLoadOptions {
 
   public var supportsQwen4ExpertDFlash2: Bool {
     speculation == .dflash2 && streamExperts && !usesVisionDFlash
-      && !preemption && cluster == nil && adapter == nil
+      && !preemption && adapter == nil
       && (prefillBackend == nil || prefillBackend == .mlx)
       && !turboKV && kvBits == nil && activeKVDiskMB == nil
   }
@@ -307,7 +302,7 @@ extension ChatLoadOptions {
   public var usesCompressedDraftTarget: Bool {
     draftModel != nil && (speculation == .standard || speculation == nil)
       && (kvBits != nil || turboKV) && kvFormat == nil && !preemption && !streamExperts
-      && activeKVDiskMB == nil && cluster == nil && adapter == nil
+      && activeKVDiskMB == nil && adapter == nil
       && (prefillBackend ?? .mlx) == .mlx && stateFormat == nil && recurrentSnapshot == nil
   }
 
@@ -323,7 +318,7 @@ extension ChatLoadOptions {
       && !preemption && !turboKV && !streamExperts
       && kvBits == nil && (stateFormat ?? .fp32) == .fp32
       && (recurrentSnapshot ?? .exact) == .exact && activeKVDiskMB == nil
-      && cluster == nil && adapter == nil && (prefillBackend ?? .mlx) == .mlx
+      && adapter == nil && (prefillBackend ?? .mlx) == .mlx
   }
 
   public var usesCoreMLPrefill: Bool {
@@ -363,7 +358,7 @@ extension ChatLoadOptions {
   public var requiresMemoryEstimate: Bool {
     usesDFlash || speculation == .mtp || preemption || streamExperts
       || prefillBackend == .specPrefill || activeKVDiskMB != nil || kvFormat != nil
-      || stateFormat != nil || kvBits != nil || recurrentSnapshot != nil || cluster != nil
+      || stateFormat != nil || kvBits != nil || recurrentSnapshot != nil
   }
 
   private var decodingArguments: [String] {

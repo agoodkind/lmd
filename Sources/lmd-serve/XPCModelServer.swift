@@ -81,7 +81,7 @@ final class XPCModelServer: ModelServer, @unchecked Sendable {
     self.swiftLMBinaryPath = swiftLMBinaryPath
     self.swiftLMLogPath = swiftLMLogPath
     self.contextLength = contextLength
-    if kind == .chat, contextLength != nil, chatOptions?.cluster == nil {
+    if kind == .chat, contextLength != nil {
       cappedModelType = Self.readModelType(at: descriptor.path)
     } else {
       cappedModelType = nil

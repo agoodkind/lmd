@@ -146,19 +146,9 @@ if args.kind == .video {
 }
 
 let chatRequests = ChatRequestRegistry()
-let chatHost: (any ResidentChatHost)?
+let chatHost: ChatHost?
 do {
-  if let options = args.chatOptions, let cluster = options.cluster {
-    try options.validateCluster()
-    let coordinator = ClusterCoordinator(
-      model: args.modelPath, options: cluster, contextLength: args.contextLength)
-    chatHost = ClusterHost(
-      coordinator: coordinator, options: cluster, contextLength: args.contextLength
-    ) {
-      log.error("cluster.host_unavailable")
-      exit(EXIT_FAILURE)
-    }
-  } else if args.kind == .chat {
+  if args.kind == .chat {
     chatHost = try ChatHost(
       modelPath: args.modelPath,
       binaryPath: args.swiftLMBinaryPath,
@@ -310,11 +300,6 @@ DispatchQueue.global().async {
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 let signalReap: @Sendable () -> Void = {
-  if args.chatOptions?.cluster != nil {
-    log.notice("cluster.host_stopping")
-    exitAfterShutdown(EXIT_SUCCESS)
-    return
-  }
   log.notice("host.signal_reap killing child and exiting")
   childReaper.killNow()
   exit(0)

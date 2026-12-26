@@ -73,7 +73,7 @@ extension ChatMemoryEstimate {
         options?.kvBits == nil, options?.kvFormat == nil, options?.turboKV != true,
         options?.stateFormat != .bf16, options?.recurrentSnapshot != .int8,
         (options?.promptCacheDiskMB ?? 0) == 0, options?.activeKVDiskMB == nil,
-        options?.cluster == nil, options?.prefillBackend == nil || options?.prefillBackend == .mlx
+        options?.prefillBackend == nil || options?.prefillBackend == .mlx
       else {
         throw EstimationError.invalid("Use ordinary GLM-4.5V image generation with native caches.")
       }

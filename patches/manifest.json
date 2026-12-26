@@ -50,12 +50,12 @@
       "archive_sha256": "7c5557b2f28880f82f4e3aa0d97b0fb00a9cec49c9fcf9015e3127bd785e8c14",
       "archive_gitlinks": {},
       "build_patch": {
-        "expected_tree": "7b8459da04c4f7ee81335ce27b399c27d469972e",
+        "expected_tree": "ac07bf50ee22bf335cd7ac031c0ff533f4fd15be",
         "path": "mlx-swift-lm/local-core.patch",
         "sha256": "806e731c42ab29ad8b3b266f9ccad4ac0743839eadb63e9667b34d91c1719f14"
       },
       "fork_commit": "90d2106275fc3331e9a82ae1b4aec101293e2c66",
-      "expected_tree": "db8b0d72d6ae4c60b6802001f70b680d32f53ec0",
+      "expected_tree": "1f85fa873d88d6ae25e16d487cdabe9377ee2593",
       "patches": [
         {
           "path": "mlx-swift-lm/0001-model-loaders.patch",
@@ -134,13 +134,13 @@
         },
         {
           "path": "mlx-swift-lm/0017-qwen-vision-and-recurrence.patch",
-          "sha256": "f530c1bdae640f1db691d866eafa7a320a4613280c659d94b8419b671764e857",
-          "expected_tree": "11879e69707a6c9cdc41fe8fb432f7bbaa7548b2"
+          "sha256": "5b6f9ad94bc05d1f168f1c0359cf96518759f7c474215d0dbf6bd891f83586e3",
+          "expected_tree": "eddba0955470a7f58313b562a8854ad3377141fc"
         },
         {
           "path": "mlx-swift-lm/0018-generation.patch",
           "sha256": "6542c8db09f6f0e39cce920e3810574a41d2ed991822657559e65a2e9d33bc0b",
-          "expected_tree": "db8b0d72d6ae4c60b6802001f70b680d32f53ec0"
+          "expected_tree": "1f85fa873d88d6ae25e16d487cdabe9377ee2593"
         }
       ],
       "profiles": []

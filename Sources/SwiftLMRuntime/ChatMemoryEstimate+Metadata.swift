@@ -176,7 +176,7 @@ extension ChatMemoryEstimate.Model {
         && config.explicitNativeDFlash2ContextLength != nil
       guard options.speculation == .dflash2, config.dflash2ContextLength != nil || explicitText,
         (options.parallel ?? 1) == 1, !options.preemption, !options.streamExperts,
-        !options.usesVisionDFlash, options.cluster == nil,
+        !options.usesVisionDFlash,
         options.prefillBackend == nil || options.prefillBackend == .mlx
       else {
         throw EstimationError.invalid(

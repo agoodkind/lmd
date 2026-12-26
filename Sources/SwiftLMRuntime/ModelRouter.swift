@@ -719,8 +719,7 @@ public actor ModelRouter {
     _ model: ModelDescriptor,
     kind: SwiftLMTrace.BackendKind = .chat,
     loadConfig: ModelLoadConfig? = nil,
-    requestID: UUID? = nil,
-    cluster: Bool = false
+    requestID: UUID? = nil
   ) async throws -> ModelServer {
     try Task.checkCancellation()
     pendingRoutes[model.id, default: 0] += 1
@@ -752,7 +751,7 @@ public actor ModelRouter {
     while true {
       do {
         let result = try await attemptRoute(
-          model, kind: kind, loadConfig: loadConfig, deadline: deadline, cluster: cluster)
+          model, kind: kind, loadConfig: loadConfig, deadline: deadline)
         routed = result
         if Task.isCancelled {
           requestDone(modelID: model.id, kind: kind, requestID: requestID)
@@ -792,32 +791,11 @@ public actor ModelRouter {
     }
   }
 
-  /// Only an explicit chat preload may select a different backend.
-  private func validateBackend(
-    modelID: String, kind: RouteKind, requested: ModelLoadConfig?, cluster: Bool
-  ) throws {
-    if kind == .chat, requested != nil, !cluster { return }
-    let current: ModelLoadConfig?
-    switch routes[modelID] {
-    case .loaded(let entry): current = entry.loadConfig
-    case .loading(let entry): current = entry.config
-    case nil: current = releasedModels[modelID]?.config
-    }
-    if cluster {
-      guard kind == .chat, let current, current.chat?.cluster != nil,
-        requested == nil || requested?.normalized(for: .chat) == current
-      else { throw RouteError.loadConfigConflict(modelID: modelID) }
-    } else if current?.chat?.cluster != nil || requested?.chat?.cluster != nil {
-      throw RouteError.loadConfigConflict(modelID: modelID)
-    }
-  }
-
   private func attemptRoute(
     _ model: ModelDescriptor,
     kind: SwiftLMTrace.BackendKind,
     loadConfig: ModelLoadConfig?,
-    deadline: QueueDeadline,
-    cluster: Bool
+    deadline: QueueDeadline
   ) async throws -> RoutedServer {
     if powerHalted {
       throw RouteError.powerPaused(reason: powerHaltReason ?? "battery")
@@ -825,7 +803,6 @@ public actor ModelRouter {
     try validateRouteKind(model: model, kind: kind)
     routeAcquire: while true {
       pruneStoppedServers()
-      try validateBackend(modelID: model.id, kind: kind, requested: loadConfig, cluster: cluster)
       guard let state = routes[model.id] else { break }
       switch state {
       case .loaded(let entry):
@@ -856,7 +833,7 @@ public actor ModelRouter {
       }
     }
     return try await spawnAndBegin(
-      model: model, kind: kind, requested: loadConfig, deadline: deadline, cluster: cluster)
+      model: model, kind: kind, requested: loadConfig, deadline: deadline)
   }
 
   /// Decide how to serve a request that found `model` already loaded: admit it,
@@ -961,8 +938,7 @@ public actor ModelRouter {
     model: ModelDescriptor,
     kind: RouteKind,
     requested: ModelLoadConfig?,
-    deadline: QueueDeadline,
-    cluster: Bool
+    deadline: QueueDeadline
   ) async throws -> RoutedServer {
     let saved = releasedModels[model.id]
     var loadConfig = resolvedConfig(model.id, kind: kind, requested: requested)
@@ -980,7 +956,7 @@ public actor ModelRouter {
     // Another request may have created the route while memory settled.
     if routes[model.id] != nil {
       return try await attemptRoute(
-        model, kind: kind, loadConfig: requested, deadline: deadline, cluster: cluster)
+        model, kind: kind, loadConfig: requested, deadline: deadline)
     }
     try validateEmbeddingHeadroom(
       loadConfig, kind: kind, modelID: model.id, unreservedBytes: reservation)
@@ -1058,7 +1034,6 @@ public actor ModelRouter {
   private func concurrencyLimit(for entry: LoadedEntry, priority: RequestPriority) -> Int? {
     switch entry.kind {
     case .chat:
-      if entry.loadConfig.chat?.cluster != nil { return 1 }
       guard let options = entry.loadConfig.chat, options.preemption else {
         return chatMaxConcurrency
       }
@@ -1087,10 +1062,6 @@ public actor ModelRouter {
       return (modelID, entry)
     }
     for (modelID, entry) in stoppedEntries {
-      if entry.loadConfig.chat?.cluster != nil {
-        release(modelID, entry: entry)
-        continue
-      }
       removeRoute(modelID: modelID)
       log.notice(
         "router.model_pruned model=\(modelID, privacy: .public) kind=\(entry.kind.rawValue, privacy: .public) reason=server_exited"
@@ -1107,20 +1078,6 @@ public actor ModelRouter {
         extras: ["reason": "server_exited"]
       )
       eventSink(.modelUnloaded(modelID: modelID, kind: entry.kind))
-    }
-  }
-
-  public func clusterDone(
-    modelID: String, server: any ModelServer, requestID: UUID, interrupted: Bool
-  ) {
-    guard case .loaded(let entry) = routes[modelID], entry.server === server,
-      entry.loadConfig.chat?.cluster != nil
-    else { return }
-    if interrupted || !server.isRunning {
-      // An interrupted coordinator can still have a partial reply on its channel.
-      release(modelID, entry: entry)
-    } else {
-      requestDone(modelID: modelID, requestID: requestID)
     }
   }
 

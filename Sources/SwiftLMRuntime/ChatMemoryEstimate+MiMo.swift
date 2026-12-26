@@ -128,7 +128,7 @@ extension ChatMemoryEstimate {
       if streaming {
         guard experts > 0, let options, (options.parallel ?? 1) == 1,
           options.streamExperts, options.supportsExpertStreaming,
-          options.kvBits == nil, options.cluster == nil, options.adapter == nil,
+          options.kvBits == nil, options.adapter == nil,
           let context, let maximum = model.maxPositionEmbeddings, context <= maximum
         else {
           throw EstimationError.invalid(

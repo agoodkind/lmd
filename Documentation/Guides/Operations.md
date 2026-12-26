@@ -258,43 +258,6 @@ Set `temperature`, `top_p`, `top_k` and `seed` in each variant to compare sampli
 
 Inspect `benchmark.output_gap_seconds` for the median, 95th percentile and maximum delay between nonempty text or reasoning events. A single event can include several tokens. LMD omits these measurements when the stream contains fewer than two output events.
 
-## Run Llama, Qwen2, Qwen3 or Qwen3.5 workers
-
-Run `lmd cluster infer peers.json --model "$MODEL" --ring --max-tokens 12 1 42` with at least two local workers. Replace `1 42` with the prompt token IDs. Each worker sends its output tensor to the next worker over loopback TCP. The final worker returns the prediction to the coordinator. Omit `--ssh` with `--ring`.
-
-Run `lmd cluster ring` to check MLX communication on this Mac. Three local processes verify each sum and report the time in nanoseconds. This command does not load a model or measure network performance between Macs.
-
-1. Install the same LMD version on each Mac. Copy identical safetensors shards and configuration files to each Mac, including the coordinator. Choose a bias-free Llama, dense Qwen3 or dense Qwen3.5 checkpoint, or a Qwen2 checkpoint with query, key and value biases. Use SiLU and default rotary embeddings. Qwen3 requires full attention, explicit head dimensions and query and key normalization weights. Qwen3.5 workers use the text layers and accept both full attention and gated delta layers. LMD supports floating-point weights and MLX affine quantization. Keep the scales and biases for each packed matrix, including any in separate shards.
-2. Set `MODEL` to the checkpoint directory on the coordinator. Reserve memory for the operating system, activations and attention cache. Set `LOCAL_BYTES` and `REMOTE_BYTES` to the remaining weight budgets.
-3. Run `lmd cluster inventory --model "$MODEL" --peer "local=$LOCAL_BYTES" --peer "studio=$REMOTE_BYTES" > peers.json`. Replace `studio` with a configured SSH host. Check the layer assignments with `lmd cluster plan peers.json`. If the model shares its input and output weights, each endpoint needs a copy when the first and last layers run on different workers.
-4. Run `lmd cluster infer peers.json --model "$MODEL" --max-tokens 16 --ssh studio 1 42 > result.json`. Replace `1 42` with prompt token IDs. If `studio` stores the checkpoint in a different directory, add `--peer-model studio=/Volumes/Models/TinyLlama`. Each peer runs locally unless an explicit `--ssh` option selects it. Remote workers require an established SSH host key, noninteractive authentication and `lmd` on the remote SSH command path. Use `--ssh-executable` with an absolute path without spaces to select a specific binary on every SSH peer. Add `--ssh-config "$SSH_CONFIG"` to use a separate OpenSSH configuration file for all remote workers.
-5. Add `--measure-transport` to measure round-trip latency and payload throughput between the coordinator and each worker. Under `timings`, check `transport.prompt` and `transport.decode` for the JSON encoding and decoding time at both ends. The remaining time includes transfer and scheduling.
-6. Add `--rebalance-from result.json` to another run with the same peers in the same order and the same connection types. Supply a single inference result or the output from `--batch`. Save the new output to a different file.
-
-Check `rebalance.planningMS` for the time the coordinator spent selecting a layer assignment. LMD weights each request by its decode step count. A request that stops during prompt processing does not contribute a decode sample. `previousPeakMS` and `selectedPeakMS` predict the slowest worker’s time per decode step under each assignment. Compare actual runs before drawing conclusions about latency.
-
-With `--ring`, check `ringSetupMS` for connection time and `ringSentBytes` for total activation bytes. Inspect `ringPrompt` and `ringDecode` for each phase. Each worker reports the bytes it sent and received, including precision headers. `receiveWaitMS` includes time waiting for earlier workers to compute. LMD excludes that wait from the placement estimate. The coordinator probes its own control channel when `--measure-transport` is active.
-
-To keep workers open across requests, run `lmd cluster infer peers.json --model "$MODEL" --max-tokens 16 --batch`. Enter one JSON array of prompts per line. For example, enter `[[1,42,7],[1,42,9]]` and then `[[1,42,9,12]]`. Each response line lists results in input order. End standard input to close the workers.
-
-Each worker retains up to two prompts and selects the longest reusable prefix. Check `cachedTokens` for the number of prompt tokens each request reused. Exact matches process the final token again. Local and SSH workers can process different prompts on separate ranks at the same time. TCP Ring alternates between two requests after each complete exchange. Omit `--local-decode` in batch mode.
-
-To check the broker’s reservation before loading, run `lmd load "$MODEL" --cluster peers.json --estimate-only --echo-load-config` with the same transport, context and generation options. The `cluster_overhead_bytes` field includes runtime and TCP Ring buffers for local workers. The broker excludes workers on SSH peers from its local memory budget.
-
-For Qwen3.5 with recurrent layers, workers can resume just before or just after the final token of either retained prompt. Appending tokens reuses the entire matching prompt. Replacing the final token reuses the preceding tokens. An earlier edit requires a fresh start unless the other retained prompt supplies a compatible checkpoint.
-
-To keep the workers available across CLI invocations, use the broker.
-
-1. Run `lmd load "$MODEL" --cluster peers.json --max-tokens 16`. Use the same SSH or Ring options as for direct inference. The broker checks the inventory against the checkpoint and waits for all workers before reporting the model as loaded.
-2. Run `lmd cluster generate "$MODEL" 1 42` or use `lmd cluster generate "$MODEL" --batch` with the same JSON lines as direct inference. Each result includes the generated token IDs, the reused prompt length and the worker timings.
-3. Run `lmd unload "$MODEL"` to stop the coordinator and workers.
-
-Use XPC for cluster settings and token batches. The broker rejects ordinary chat requests for a cluster model. A canceled batch discards the active worker sessions. The next request can restart the workers from the saved configuration.
-
-If setup reports a checkpoint mismatch, compare the weight files, model configuration and optional generation configuration across the Macs. When all workers use SSH, the coordinator reads its local checkpoint once to check the workers' digests before sending the prompt.
-
-To run only prompt processing on the selected peers, add `--local-decode` and request at least two tokens. The peers generate the first token, then a worker on this Mac restores each layer’s attention cache or its convolution history and FP32 recurrent state. Use a single floating-point precision for dense weights, scales and biases. The full text model must fit locally. Set `--local-decode-bytes` to cap the space for weights, caches and transfer buffers. Check `transferredCacheBytes`, `cacheTransferMS` and `localDecodeTiming`. If the first token ends generation, the workers skip cache transfer.
-
 ## Check what lmd is doing
 
 Use `GET /ready` for admission checks. The endpoint returns HTTP 503 during release, a power pause, critical memory pressure or shutdown. A model can be ready to restore even when its weights are absent from memory.

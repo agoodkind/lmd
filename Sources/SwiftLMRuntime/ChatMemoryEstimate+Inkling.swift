@@ -131,7 +131,7 @@ extension ChatMemoryEstimate {
     let directory = URL(fileURLWithPath: model.path, isDirectory: true)
     let (profile, packedExpertWidth) = try inklingMemoryGeometry(metadata, in: directory)
     let options = config.chat
-    guard (options?.parallel ?? 1) == 1, options?.preemption != true, options?.cluster == nil,
+    guard (options?.parallel ?? 1) == 1, options?.preemption != true,
       options?.speculation == nil, options?.draftModel == nil, options?.adapter == nil,
       options?.languageOnly != true, (config.draftBytes ?? 0) == 0,
       options?.streamExperts != true,

@@ -155,11 +155,6 @@ actor ChatHost {
     _ request: BackendRequest,
     send: @escaping @Sendable (BackendFrame) -> Void
   ) async {
-    guard request.clusterPrompts == nil else {
-      send(
-        .failed(requestID: request.requestID, message: "Load a cluster to submit token batches."))
-      return
-    }
     await SwiftLMMetrics.withRequestSpan(
       "chat.request",
       modelID: modelPath,

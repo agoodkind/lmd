@@ -163,7 +163,7 @@ extension ChatMemoryEstimate {
     }
     guard options.speculation == nil, options.draftModel == nil,
       !options.streamExperts || allowsStreaming,
-      options.cluster == nil, options.prefillBackend == nil || options.prefillBackend == .mlx
+      options.prefillBackend == nil || options.prefillBackend == .mlx
     else {
       throw EstimationError.invalid("Use ordinary MLX text decoding with indexed caches.")
     }

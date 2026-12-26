@@ -18,17 +18,9 @@ protocol ChatRequestHost: Actor {
   func serve(_ request: BackendRequest, send: @escaping @Sendable (BackendFrame) -> Void) async
 }
 
-// MARK: - ResidentChatHost
-
-protocol ResidentChatHost: ChatRequestHost {
-  func load() async throws
-  func stats() async -> BackendStats?
-  func shutdown() async
-}
-
 // MARK: - ChatHost
 
-extension ChatHost: ResidentChatHost {}
+extension ChatHost: ChatRequestHost {}
 
 // MARK: - VideoHost
 
