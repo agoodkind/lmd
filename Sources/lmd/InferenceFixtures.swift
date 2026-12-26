@@ -50,7 +50,6 @@ enum InferenceFixtures {
         names.formUnion(["video", "long-video"])
       }
       if suites.contains("lifecycle") { names.insert("utf17") }
-      if suites.contains("cluster") { names.insert("cluster") }
       var sources = names.sorted().map { inputs.appending(path: $0) }
       if suites.contains("architectures") {
         sources.append(root.appending(path: "red_32x32_2s.mp4"))

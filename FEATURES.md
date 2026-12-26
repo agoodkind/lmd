@@ -455,35 +455,6 @@ The merged MLX dependency registers **71 text model types, 28 vision model types
 
 The regular `lmd-serve` broker currently disables fan control. The standalone benchmark harness has its own fan coordinator.
 
-## 13. Distributed inference
-
-| Feature | Status |
-|---|---|
-| Local multi-process inference workers | **WIP** |
-| SSH worker transport | **WIP** |
-| TCP Ring transport | **WIP** |
-| Distributed collective operations | **WIP** |
-| Bonjour worker discovery | **WIP** |
-| Worker memory budget discovery | **WIP** |
-| Checkpoint weight inventory | **WIP** |
-| Layer partition planning | **WIP** |
-| Unequal worker memory budgets | **WIP** |
-| Distributed Llama inference | **WIP** |
-| Distributed Qwen2 inference with query, key and value biases | **WIP** |
-| Distributed dense Qwen3 inference with full attention | **WIP** |
-| Distributed dense Qwen3.5 text inference with recurrent and full attention layers | **WIP** |
-| Quantized distributed inference | **WIP** |
-| Distributed prompt processing with local decoding | **WIP** |
-| Attention cache and recurrent state transfer | **WIP** |
-| Checkpoint integrity validation | **WIP** |
-| Persistent workers across token batches | **WIP** |
-| Shared prompt prefixes on every rank | **WIP** |
-| Concurrent pipeline execution over local and SSH connections | **WIP** |
-| Layer rebalancing from individual or batched decode timings | **WIP** |
-| Worker failure and cancellation handling | **WIP** |
-| Worker computation, JSON processing, TCP Ring transfers and placement timing | **WIP** |
-| Broker-managed distributed execution over XPC with admission, cancellation and recovery | **WIP** |
-
 ## 14. HTTP API inventory
 
 The merged broker registers 14 HTTP method and path combinations. The inference worktree adds 25 HTTP combinations.
@@ -575,16 +546,6 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | `lmd cache live` | Inspect a resident model's cache | **WIP** |
 | `lmd cache clear` | Delete cached snapshots | **WIP** |
 | `lmd export-prefill` | Compile a Core ML prompt encoder | **WIP** |
-| `lmd cluster advertise` | Advertise a worker | **WIP** |
-| `lmd cluster peers` | Discover workers | **WIP** |
-| `lmd cluster inventory` | Inspect checkpoint weights | **WIP** |
-| `lmd cluster plan` | Calculate layer assignments | **WIP** |
-| `lmd cluster infer` | Run partitioned inference | **WIP** |
-| `lmd load --cluster` | Load partitioned workers under the broker | **WIP** |
-| `lmd cluster generate` | Generate token batches with a loaded cluster | **WIP** |
-| `lmd cluster infer --ring` | Exchange activation tensors between local workers over TCP | **WIP** |
-| `lmd cluster worker` | Run an inference worker | **WIP** |
-| `lmd cluster ring` | Verify TCP Ring collectives | **WIP** |
 
 ## 16. Terminal interface
 
@@ -675,7 +636,6 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | Long-context tests through 128K tokens | **WIP** |
 | Sustained 30-minute load tests | **WIP** |
 | CPU, GPU and Neural Engine comparisons | **WIP** |
-| Distributed execution performance comparisons | **WIP** |
 
 ## 19. Client compatibility
 
@@ -744,8 +704,6 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | Capability | Status |
 |---|---|
 | NVIDIA CUDA execution | **No hardware to test** |
-| Physical multi-Mac verification | **No hardware to test** |
-| Thunderbolt RDMA and JACCL | **No hardware to test** |
 | Dual Neural Engine execution | **No hardware to test** |
 
 ## Scope exclusions

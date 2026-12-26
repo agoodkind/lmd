@@ -22,7 +22,7 @@ Build the selected configuration with `make build CONFIG=Debug` or `make build C
 
 The harness copies the selected build into a private run directory under `--scratch`. It records the hashes of those copies and generates the fixtures in the same workspace. Choose a volume where macOS allows launchd to read the launch files, start the broker and write its error log.
 
-Each suite uses its own isolated broker. Lifecycle probes start separate brokers for each check. The command prints the evidence directory. Suite reports record independent failures and preserve responses from failed assertions. The cluster suite uses the Mac's SSH loopback setup.
+Each suite uses its own isolated broker. Lifecycle probes start separate brokers for each check. The command prints the evidence directory. Suite reports record independent failures and preserve responses from failed assertions.
 
 Run `make verify-build-reuse CONFIG=Debug` and `make verify-build-reuse CONFIG=Release` after the matching builds. Run `make verify-package` after the Release build from a clean checkout. `make verify-archives` exercises archive recovery and rejection in a separate scratch directory. `make verify-registry` compares the prepared model factories with the pinned reference inventory.
 
@@ -97,17 +97,6 @@ Architecture line numbers refer to verify-isolated-architectures.rb (f9c13cb7faf
 | CORE | verify-isolated-coreml-prefill.rb, 841ca01c8406, two identical copies | Run Qwen2 native, monolithic and split cold loads. Verify the requested model and echoed backend. Require one assistant choice, reference finish reason and exact prompt and completion counts. Both Core ML messages must equal the entire native message. Check child health at /health, model path, enabled flag and all exported prefill counters. Require exactly one unloaded ID and confirm neither model nor instance remains. |
 | CHILD | CORE 113 to 165 | Count new host notices for the exact model since the previous sample. Reject multiple events or a port outside 1 through 65535. Allow 15 seconds, polling every 250 ms. Check HTTP status with a 180-second deadline and bypass proxies. |
 
-## Hybrid inference on one Mac
-
-The cluster baseline uses verify-cluster-hybrid.rb (a7b7d68a1fe0). The fixture requires a four-layer Qwen3.5 text checkpoint of width 64 with fewer than 1,000,000 weight bytes. Run CPU inference with an eight-token output limit. Retain arguments, stdout and stderr per case.
-
-| ID | Input | Required observations |
-| --- | --- | --- |
-| RANK | Local, TCP Ring and SSH loopback | Generate 192 tokens as (position × 31) modulo 250 plus 3, and 132 as (position × 17) modulo 251 plus 5. Extend the first by [15,19,25] and the second by [7,9]. Match two batches of two requests, generated tokens and finish reasons against a single rank. Require three timing records, positive Ring sends from both nonfinal ranks, one localhost SSH worker and warm reuse of at least 191 and 131 tokens. |
-| TRANSFER | Ring prefill and local decode | Match serial tokens and stop reason. Require positive transferred cache bytes and positive local decode steps. |
-| REBALANCE | Ring timing profile | Rebalance from the previous run. Match the serial continuation and require exactly four samples. |
-| WEIGHTS | SSH loopback with an ED25519 host key | Preserve shapes and flip the low bit four bytes before the end of the peer weights. Require failure, empty stdout and an error requesting the same model and generation settings on every peer. Protect temporary SSH files with mode 0600. |
-
 ## Fixture and reference integrity
 
 | ID | Baseline | Required observations |
@@ -155,7 +144,6 @@ This source review compares the Swift checks with the baseline. It does not esta
 | ROW, PAIR, PACK, SSD | [External drafts](../../Sources/lmd/InferenceDraftSuites+Pairs.swift) | The checks compare unequal prompts, stored prefixes, native draft caches with compressed targets and active disk reads and writes. They compare each concurrent reply with its serial result. The fixture tests also force draft rejection, restore 64 tokens from disk and admit a shorter request after recovery. |
 | NEXT, HEAD, GGUF | [Multi-token prediction](../../Sources/lmd/InferenceDraftSuites+MTP.swift) | The checks compare serial and concurrent replies, disk reuse and resident and streamed experts. The fixture tests verify private cache restoration after cancellation. The GGUF check uses the exporter's reference for model bytes, expert bytes and output. |
 | EXPERT, SHARED | [Expert streaming](../../Sources/lmd/InferenceDraftSuites+Experts.swift) | The checks compare reservation components, token strings and shared cache limits. The fixture tests verify recovery from canceled mixed-shard prefill and enforce the expert cache limit. The EXPERT catalog, estimates, loads, completions and unloads use the 120-second timeout. |
-| RANK, TRANSFER, REBALANCE, WEIGHTS | [Local cluster](../../Sources/lmd/InferenceClusterChecks.swift) | The checks compare all three transports with one rank, verify cache transfer and rebalancing and reject a changed checkpoint. The harness sets mode 0600 on the SSH configuration and known hosts files. |
 | DRAFT-EXPORT, EPS | Fixture exports and input conversion | Each run creates fresh checkpoints. The SwiftLM exporter requires regular, nonempty weights and the expected parseable chat requests. The repair inserts only a missing epsilon and compares both tensor files byte for byte. |
 | REGISTRY | [Registry comparison](../../Tools/lmd-dev/DevTool+Registry.swift) | The tool compares the three factories and Omni admission against the [saved registry reference](../../Tests/Fixtures/inference/registry.json) and records source hashes and revision. |
 | CACHE, ZIP | [Build and package checks](../../Tools/lmd-dev/DevTool+Verification.swift) | The development tool checks product reuse per configuration. It compares the extracted Release package with staging and verifies signatures, resources, aliases, version and archive copy. |

@@ -236,7 +236,7 @@ public final class RequestActivity: Sendable {
       contextLength: Int?,
       modelType: String? = nil
     ) {
-      guard request.endpoint.generatesText, options?.cluster == nil else { return nil }
+      guard request.endpoint.generatesText else { return nil }
       let affine: ChatLoadOptions.AffineBits?
       if let value = request.json["kv_bits"], !(value is NSNull) {
         guard let bits = value as? Int, let precision = ChatLoadOptions.AffineBits(rawValue: bits)

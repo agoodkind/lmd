@@ -38,9 +38,6 @@ public let brokerXPCServiceName =
 /// overloading an existing one with optional fields. The handler-side
 /// switch is the contract.
 public enum BrokerRequest: Codable, Sendable {
-  case cancelCluster(UUID)
-  case clusterInfer(id: UUID, model: String, prompts: [[Int32]])
-  case clusterLoad(id: UUID, request: ModelLoadRequest)
   case embed(model: String, inputs: [String])
   case events
   case health
@@ -65,8 +62,6 @@ public enum BrokerRequest: Codable, Sendable {
 /// reply stream emits one `pullEvent` per progress notification, then
 /// terminates with `pullCompleted` or `error`.
 public enum BrokerResponse: Codable, Sendable {
-  case clusterError(UUID, BrokerError)
-  case clusterJSON(UUID, Data)
   case embeddingMatrices([[[Float]]])
   case embeddings([[Float]])
   case error(BrokerError)
@@ -176,7 +171,6 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     var draftBytes: Int64?
     if let resolved = options {
       try validate(resolved, for: target, maxParallel: maxParallel)
-      if resolved.cluster != nil { try resolved.validateCluster() }
       guard resolved.defaultReasoningEffort == nil || resolved.reasoningEffort == nil else {
         throw BrokerError(
           kind: .invalidRequest,

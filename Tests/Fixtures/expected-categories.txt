@@ -39,10 +39,8 @@ VideoHost
 
 # SwiftLMCore
 ChildProcessIdentity
-Qwen35PartitionConfiguration
 
 # SwiftLMBackend
-HybridPartition
 SwiftLMServer
 MLXVLMVideoBackend
 
@@ -55,7 +53,6 @@ NVMistralBiDirectionalModel
 BenchConfig
 BenchOrchestrator
 BrokerBenchBackend
-ClusterRebalance
 FanCoordinator
 LiveFanSMCController
 ModelCatalog

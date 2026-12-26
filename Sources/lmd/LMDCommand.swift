@@ -28,7 +28,6 @@ struct LMDCommand: AsyncParsableCommand {
       LMDTUICommand.self,
       LMDBenchCommand.self,
       LMDCacheCommand.self,
-      LMDClusterCommand.self,
       LMDProfileCommand.self,
       LMDQACommand.self,
       LMDListCommand.self,

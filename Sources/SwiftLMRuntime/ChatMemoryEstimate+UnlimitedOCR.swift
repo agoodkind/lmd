@@ -79,7 +79,7 @@ extension ChatMemoryEstimate {
     guard let options else { return }
     guard !options.languageOnly, !options.usesDFlash, options.speculation == nil,
       options.draftModel == nil, options.adapter == nil, !options.streamExperts,
-      !options.preemption, options.cluster == nil, (options.parallel ?? 1) == 1,
+      !options.preemption, (options.parallel ?? 1) == 1,
       options.prefillBackend == nil || options.prefillBackend == .mlx
     else {
       throw EstimationError.invalid("Use one ordinary MLX generation slot for Unlimited-OCR.")

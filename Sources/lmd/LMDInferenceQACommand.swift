@@ -49,7 +49,7 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
   var scratch = InferenceProcess.defaultScratch
 
   private static let suites = [
-    "lifecycle", "architectures", "cluster", "draft", "embeddings", "experts", "media", "mtp",
+    "lifecycle", "architectures", "draft", "embeddings", "experts", "media", "mtp",
   ]
 
   mutating func run() async throws {
@@ -293,8 +293,6 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       try await InferenceArchitectureChecks.run(context: context)
     case "embeddings":
       try await InferenceEmbeddingChecks.run(context: context)
-    case "cluster":
-      try InferenceClusterChecks(context: context, broker: broker).run()
     case "long-video": try await InferenceLifecycleChecks.longVideo(context)
     case "coreml": try await InferenceLifecycleChecksCoreML(context: context, broker: broker).run()
     case "smoke": try await InferenceLifecycleChecks.runSmoke(context: context, broker: broker)

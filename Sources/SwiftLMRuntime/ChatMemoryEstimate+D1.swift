@@ -101,7 +101,7 @@ extension ChatMemoryEstimate {
       throw EstimationError.invalid("Remove \(filename) from the D1 checkpoint.")
     }
     guard let options else { return }
-    guard (options.parallel ?? 1) == 1, !options.preemption, options.cluster == nil,
+    guard (options.parallel ?? 1) == 1, !options.preemption,
       options.speculation == nil, options.draftModel == nil, options.adapter == nil,
       !options.streamExperts, options.prefillBackend == nil || options.prefillBackend == .mlx
     else {

@@ -40,7 +40,7 @@ extension ModelLoadRequest {
       contextLength == nil, options.kvFormat != .nvfp4, options.kvBits == nil,
       (options.prefillBackend ?? .mlx) == .mlx, options.adapter == nil,
       options.adapterDigest == nil,
-      options.cluster == nil, options.activeKVDiskMB == nil, options.prefillSize != 1,
+      options.activeKVDiskMB == nil, options.prefillSize != 1,
       (options.stateFormat ?? .fp32) == .fp32, (options.recurrentSnapshot ?? .exact) == .exact
     else { throw unsupported }
 
@@ -187,7 +187,7 @@ extension ModelLoadRequest {
       (!options.turboKV && options.kvBits == nil) || options.usesCompressedDraftTarget,
       !options.streamExperts,
       options.kvFormat == nil || options.usesPairedStoredDraftSnapshots,
-      options.cluster == nil, options.adapter == nil, options.activeKVDiskMB == nil,
+      options.adapter == nil, options.activeKVDiskMB == nil,
       (options.prefillBackend ?? .mlx) == .mlx, (options.stateFormat ?? .fp32) == .fp32,
       (options.recurrentSnapshot ?? .exact) == .exact
     else { throw unsupported }

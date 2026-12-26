@@ -377,12 +377,10 @@ func brokerLoadedSnapshot(
   state: BrokerState,
   snap: ModelRouter.Snapshot,
   reading: MemoryReading,
-  reserveBytes: Int64,
-  includeCluster: Bool = false
+  reserveBytes: Int64
 ) -> LoadedSnapshot {
   let entries = snap.loaded.map { candidate -> LoadedSnapshot.LoadedModel in
     let descriptor = state.hostServers.descriptor(for: candidate.modelID)
-    let privateLaunch = !includeCluster && candidate.loadConfig.chat?.cluster != nil
     return LoadedSnapshot.LoadedModel(
       modelID: candidate.modelID,
       sizeGB: Double(candidate.sizeBytes) / bytesPerGigabyte,
@@ -394,7 +392,7 @@ func brokerLoadedSnapshot(
       identifier: candidate.loadConfig.identifier,
       contextLength: candidate.loadConfig.contextLength,
       ttlSeconds: candidate.loadConfig.ttlSeconds,
-      loadConfig: privateLaunch ? nil : candidate.loadConfig,
+      loadConfig: candidate.loadConfig,
       capabilities: descriptor?.capabilities ?? .textOnly
     )
   }
@@ -453,10 +451,6 @@ private func chatMemoryEstimate(
     return try Data(contentsOf: url)
   }
   do {
-    if let cluster = config.chat?.cluster {
-      return try ChatMemoryEstimate.estimateCluster(
-        model: descriptor, options: cluster, contextLength: config.contextLength)
-    }
     if descriptor.path.lowercased().hasSuffix(".gguf") {
       return try ChatMemoryEstimate.estimate(
         ggufAt: URL(fileURLWithPath: descriptor.path),
@@ -521,12 +515,8 @@ private func preloadModel(
 
 func performModelLoad(
   state: BrokerState,
-  request: ModelLoadRequest,
-  allowCluster: Bool = false
+  request: ModelLoadRequest
 ) async throws -> ModelLoadResponse {
-  guard allowCluster || request.chat?.cluster == nil else {
-    throw BrokerError(kind: .invalidRequest, message: "Load cluster workers over XPC.")
-  }
   guard let descriptor = state.resolve(id: request.model) else {
     throw BrokerError(kind: .modelNotFound, message: "unknown model \(request.model)")
   }
