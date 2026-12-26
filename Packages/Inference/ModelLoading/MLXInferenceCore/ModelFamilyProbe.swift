@@ -9,6 +9,7 @@
 import AppLogger
 import Foundation
 import LMDModels
+import MLXLLM
 import MLXLMCommon
 import MLXVLM
 
@@ -116,9 +117,14 @@ struct ModelFamilyProbe {
         modelType: modelType, processorClass: processorClass, supportsVision: compatible)
     }
     if modelType == "qwen4_exp" {
-      let compatible = try await flashNextVision(metadata, processor: processor, tokenID: tokenID)
-      return ModelArchitectureInfo(
+      let data = try metadata()
+      let compatible = try await flashNextVision(data, processor: processor, tokenID: tokenID)
+      var info = ModelArchitectureInfo(
         modelType: modelType, processorClass: processorClass, supportsVision: compatible)
+      info.flashNextContextLimit = try JSONDecoder().decode(
+        FlashNextDraft.Context.self, from: data
+      ).limit
+      return info
     }
     return nil
   }
@@ -228,7 +234,7 @@ struct ModelFamilyProbe {
   }
 
   private func flashNextVision(
-    _ metadata: () throws -> Data, processor: () throws -> Data?, tokenID: (String) -> Int?
+    _ metadata: Data, processor: () throws -> Data?, tokenID: (String) -> Int?
   ) async throws -> Bool {
     guard !languageOnly,
       let start = tokenID("vision_start_token_id"),
@@ -238,7 +244,7 @@ struct ModelFamilyProbe {
     else { return false }
     do {
       guard let data = try processor() else { return false }
-      try Qwen4MoE.validateFlashNext(configuration: metadata(), processor: data)
+      try Qwen4MoE.validateFlashNext(configuration: metadata, processor: data)
     } catch {
       return false
     }

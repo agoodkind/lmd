@@ -66,7 +66,9 @@ final class Qwen2CodeEmbedding: Module, EmbeddingModel {
 
   func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
     var result: [String: MLXArray] = [:]
-    for (key, value) in filterLMHeadWeights(from: weights, tiedWordEmbeddings: true) {
+    for (key, value) in weights {
+      // The embedding model does not contain a language head or stored rotary frequencies.
+      if key.split(separator: ".").contains("lm_head") { continue }
       if key.contains("self_attn.rotary_emb.inv_freq") { continue }
       result[key.hasPrefix("model.") ? key : "model." + key] = value
     }

@@ -68,9 +68,8 @@ extension MLXServer {
     }
     guard dflash else { return (nil, fallback) }
     let limit = await target.perform { context in
-      Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
-        ?? (context.model as? Qwen4ExpModel)?.dflash2ContextLength
-        ?? (context.model as? Qwen4ExpModel)?.explicitNativeDFlash2ContextLength
+      if context.model is Qwen4ExpModel { return fallback }
+      return Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
         ?? (context.model as? Inkling2)?.config.textConfiguration.modelMaxLength
     }
     return (nil, limit)
@@ -97,8 +96,8 @@ extension MLXServer {
     let defaults = defaults(
       for: modelType, generation: generation, deepseekOCR: deepseekOCRLimit != nil)
     let indexed = await target?.perform { context in
-      context.model is Qwen4MoEModel || context.model is Qwen4MoE
-        || context.model is Qwen4ExpModel
+      context.model is Qwen4MoEModel || context.model is Qwen4MoEVisionModel
+        || context.model is Qwen4ExpModel || context.model is Qwen4MoE
     }
     let maximumBlock = await mtpDrafter?.perform { $0.model.maximumBlockSize }
     let width = maximumBlock.map { min(numMtpTokens, $0 - 1) } ?? numMtpTokens
@@ -114,7 +113,7 @@ extension MLXServer {
       thinking: flint || thinking,
       thinkingBudget: thinkingBudget,
       maxPromptTokens: maxPromptTokens,
-      generationPromptLimit: generationPromptLimit,
+      generationPromptLimit: inference.generationPromptLimit,
       promptCacheEntries: promptCacheEntries,
       tokenEcho: !noTokenEcho,
       isVision: loadedAsVision,
@@ -128,11 +127,11 @@ extension MLXServer {
       flint: flint,
       prefillSize: prefillSize,
       turboKV: turboKV,
-      turboKVPrecision: turboKVBits ?? .three,
-      kvBits: kvBits,
-      stateFormat: stateFormat,
-      attentionFormat: attentionFormat,
-      activeDisk: activeKVDiskMB.map { budget in
+      turboKVPrecision: inference.turboKVBits ?? .three,
+      kvBits: inference.kvBits,
+      stateFormat: inference.stateFormat,
+      attentionFormat: inference.attentionFormat,
+      activeDisk: inference.activeKVDiskMB.map { budget in
         ActiveAttentionDisk(quotaBytes: Int64(budget) * Self.bytesPerMiB)
       },
       mtp: mtp,
@@ -143,8 +142,8 @@ extension MLXServer {
       experts: experts,
       indexedAttention: indexed == true || indexedTextLimit != nil,
       sparse: sparse,
-      defaultReasoningEffort: defaultReasoningEffort,
-      reasoningEffort: reasoningEffort
+      defaultReasoningEffort: inference.defaultReasoningEffort,
+      reasoningEffort: inference.reasoningEffort
     )
   }
 }

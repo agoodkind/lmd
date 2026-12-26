@@ -189,6 +189,23 @@ struct LlamaPartitionWeights {
 // MARK: - LlamaPartitionWeights
 
 extension LlamaPartitionWeights {
+  /// Check every convolution before the model library changes its axis order.
+  static func prepareHybrid(_ weights: [String: MLXArray], tied: Bool) throws -> [String: MLXArray]
+  {
+    let suffix = ".linear_attn.conv1d.weight"
+    let shapes = weights.filter { $0.key.hasSuffix(suffix) }.mapValues(\.shape)
+    let rank = 3
+    for (name, shape) in shapes {
+      guard shape.count == rank, shape.dropFirst().count(where: { $0 == 1 }) == 1 else {
+        throw Invalid("Invalid convolution shape for \(name).")
+      }
+    }
+    guard Set(shapes.values.map { $0[1] == 1 }).count <= 1 else {
+      throw Invalid("Mixed Qwen3.5 convolution layouts.")
+    }
+    return try Qwen35PartitionBlock.prepareWeights(weights, tied: tied)
+  }
+
   mutating func hybridLayer(
     _ index: Int, metadata: Qwen35PartitionConfiguration, text: Qwen35TextConfiguration
   ) throws -> Qwen35PartitionBlock {
@@ -220,7 +237,7 @@ extension LlamaPartitionWeights {
       }
     }
     // Validate the assigned weights and budget before constructing the layer.
-    let block = try Qwen35PartitionBlock(text, index: index)
+    let block = Qwen35PartitionBlock(text, index: index)
     if !replacements.isEmpty {
       let modules = ModuleChildren.unflattened(replacements)
       try block.module.update(modules: modules, verify: .noUnusedKeys)

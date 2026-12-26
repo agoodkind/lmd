@@ -116,8 +116,8 @@ final class LFM3Decision: Module, DecisionModel {
     let (count, overflow) = previous.addingReportingOverflow(plan.count)
     guard !overflow, count <= limit else {
       throw DecisionError.inputTooLong(
-        count: overflow ? Int.max : count,
-        limit: limit)
+        positions: overflow ? Int.max : count,
+        maximum: limit)
     }
     return try makePatches(pixels(), plan: plan)
   }

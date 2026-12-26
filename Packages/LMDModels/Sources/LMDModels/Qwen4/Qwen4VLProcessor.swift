@@ -14,7 +14,7 @@ import MLXVLM
 struct Qwen4VLProcessor: UserInputProcessor {
   let settings: Qwen3VLProcessorConfiguration
   let declaredType: String?
-  private let tokenizer: any Tokenizer
+  let tokenizer: any Tokenizer
 
   init(
     _ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer, declaredType: String? = nil
@@ -62,10 +62,12 @@ struct Qwen4VLProcessor: UserInputProcessor {
     }
     let tokens = try expandVideos(
       tokens: prepared.text.tokens.asArray(Int.self), grids: grids, timestamps: timestamps)
+    // Each timestamp introduces a separate video marker with one temporal grid.
+    let slices = grids.flatMap { Array(repeating: THW(1, $0.h, $0.w), count: $0.t) }
     return LMInput(
       text: .init(tokens: MLXArray(tokens).expandedDimensions(axis: 0)),
       image: prepared.image,
-      video: .init(pixels: concatenated(pixels), frames: grids))
+      video: .init(pixels: concatenated(pixels), frames: slices))
   }
 
   private func expandVideos(tokens: [Int], grids: [THW], timestamps: [[Double]]) throws -> [Int] {

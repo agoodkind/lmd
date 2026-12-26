@@ -130,7 +130,7 @@ extension MLXVLM.Qwen35 {
     let maximumRank = 2
     guard !layers.isEmpty, layers.allSatisfy(loraLayers.indices.contains),
       cache.count == loraLayers.count,
-      anchorCacheOffset(cache) == 0, input.text.tokens.size > 0,
+      cache.allSatisfy({ $0.offset == 0 }), input.text.tokens.size > 0,
       (1...maximumRank).contains(input.text.tokens.ndim),
       input.text.tokens.size == input.text.tokens.dim(-1)
     else {
@@ -145,11 +145,12 @@ extension MLXVLM.Qwen35 {
     guard
       case .logits(let output) = try prepare(
         input, cache: cache, state: request, prefill: options),
-      var state = output.state
+      let delta = output.state?[visionDeltaKey]
     else {
       throw ModelFactoryError.invalidConfiguration("Missing Qwen35 image position state.")
     }
-    try finishVisionCapture(&state)
+    var state = LMOutput.State()
+    state[visionDeltaKey] = delta
     return (LMOutput(logits: output.logits, state: state), capture.features)
   }
 

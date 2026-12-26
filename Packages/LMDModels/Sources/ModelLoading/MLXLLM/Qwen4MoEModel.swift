@@ -12,9 +12,6 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-typealias Qwen4MoEConfiguration = LMDWeights.Qwen4MoEConfiguration
-typealias Qwen4Rotary = LMDWeights.Qwen4Rotary
-
 typealias Qwen4MLP = Qwen4Experts<Qwen3NextMLP, SwitchGLU>
 
 // MARK: - Qwen4MoEModel
@@ -54,7 +51,7 @@ public final class Qwen4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
     }
   }
 
-  public static func create(_ data: Data) throws -> any LanguageModel {
+  public static func create(_ data: Data) throws -> Qwen4MoEModel {
     Qwen4MoEModel(try Qwen4MoEConfiguration.decode(data, using: .json5()))
   }
 

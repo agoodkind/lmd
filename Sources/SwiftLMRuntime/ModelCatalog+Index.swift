@@ -79,7 +79,7 @@ extension ModelCatalog {
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let family = try decoder.decode(ChatMemoryEstimate.Discriminator.self, from: targetConfig)
     if family.modelType == "qwen4_exp" {
-      let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: targetConfig)
+      let config = try JSONDecoder().decode(FlashNextDraft.self, from: targetConfig)
       guard config.explicitNativeDFlash2ContextLength != nil else { return }
     } else {
       guard try Qwen35MoEDraft.supportsExplicitNativeTarget(targetConfig) else { return }

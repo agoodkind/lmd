@@ -16,42 +16,45 @@ import MLXLMCommon
 private let log = AppLogger.logger(category: "MLXServerPromptCache")
 
 extension MLXServer {
-  struct PromptCacheInputs {
-    let audio: Bool
-    let batchVision: Bool
-    let gguf: Bool
-    let standardDraft: URL?
-    let draft: DraftModelRef?
-    let cacheableDraft: Bool
+  func cacheExecution(vision: Bool, adapterDigest: String?) -> PromptCacheDisk.Execution {
+    var execution = PromptCacheDisk.Execution(recurrentSnapshot: inference.recurrentSnapshot)
+    execution.vision = vision
+    execution.streamExperts = streamExperts
+    execution.adapterDigest = adapterDigest
+    execution.coreMLPrefill = inference.coreMLPrefillPath.map { URL(filePath: $0) }
+    execution.stateFormat = inference.stateFormat
+    execution.attentionFormat = inference.attentionFormat
+    return execution
   }
 
-  func makePromptCache(
-    container: ModelContainer,
-    config: ServerConfig,
-    inputs: PromptCacheInputs,
-    execution: PromptCacheDisk.Execution
-  ) async throws -> PromptCache {
-    var execution = execution
-    if let directory = inputs.standardDraft, !preemption, !streamExperts,
-      !config.isVision, !inputs.audio, !mtp, ctxSize == nil || attentionFormat != nil,
-      StandardDraftPrompt.supports(attentionFormat: attentionFormat),
-      coreMLPrefillPath == nil, specPrefillDraft == nil, execution.adapterDigest == nil,
-      gpuLayers == nil, recurrentSnapshot == .exact, stateFormat == .fp32,
+  func makePromptCache(config: ServerConfig, inputs: GenerationInputs) async throws -> PromptCache {
+    let container = inputs.container
+    var execution = inputs.execution
+    if inference.promptCacheDiskMB > 0, let directory = inputs.draft?.snapshotDirectory,
+      !inference.preemption, !streamExperts,
+      !config.isVision, !inputs.audio, !mtp, ctxSize == nil || inference.attentionFormat != nil,
+      StandardDraftPrompt.supports(attentionFormat: inference.attentionFormat),
+      inference.coreMLPrefillPath == nil, inference.specPrefillDraft == nil,
+      execution.adapterDigest == nil,
+      gpuLayers == nil, inference.recurrentSnapshot == .exact, inference.stateFormat == .fp32,
       await container.perform({ type(of: $0.model) == Qwen2Model.self })
     {
       execution.standardDraft = (directory, numDraftTokens)
     }
     if draftModel != nil, !dflash {
-      try await validatePairedDraft(inputs, target: container, execution: execution)
+      try await validatePairedDraft(inputs, execution: execution)
     }
     let eligible =
       execution.nativeMTP != nil
       || (!mtp
         && (inputs.cacheableDraft || execution.standardDraft != nil
           || (draftModel == nil && !dflash)))
-    guard promptCacheDiskMB > 0, !config.isVision || inputs.batchVision, !inputs.audio, eligible
+    guard inference.promptCacheDiskMB > 0, !config.isVision || inputs.batchVision, !inputs.audio,
+      eligible
     else {
-      guard recurrentSnapshot == .exact, promptCacheDiskMB == 0 || stateFormat == .fp32 else {
+      guard inference.recurrentSnapshot == .exact,
+        inference.promptCacheDiskMB == 0 || inference.stateFormat == .fp32
+      else {
         throw ValidationError("This execution mode cannot save recurrent prompt snapshots on disk.")
       }
       return PromptCache(maxEntries: config.promptCacheEntries)
@@ -65,29 +68,28 @@ extension MLXServer {
     let disk = try PromptCacheDisk(
       model: modelURL,
       contextSize: snapshotContext,
-      budget: Int64(promptCacheDiskMB) * Self.bytesPerMiB,
+      budget: Int64(inference.promptCacheDiskMB) * Self.bytesPerMiB,
       execution: execution)
     return PromptCache(maxEntries: config.promptCacheEntries, disk: disk)
   }
 
   private func validatePairedDraft(
-    _ inputs: PromptCacheInputs,
-    target: ModelContainer,
+    _ inputs: GenerationInputs,
     execution: PromptCacheDisk.Execution
   ) async throws {
-    if turboKV || kvBits != nil {
-      guard !preemption, ctxSize == nil, !execution.vision, !inputs.audio, !streamExperts,
+    if turboKV || inference.kvBits != nil {
+      guard !inference.preemption, ctxSize == nil, !execution.vision, !inputs.audio, !streamExperts,
         !inputs.gguf, mtpAssistantModel == nil, execution.adapterDigest == nil,
-        specPrefillDraft == nil,
+        inference.specPrefillDraft == nil,
         let draft = inputs.draft, type(of: draft.model) == Qwen2Model.self,
-        await target.perform({ type(of: $0.model) == Qwen2Model.self }),
-        promptCacheDiskMB == 0 || execution.standardDraft != nil
+        await inputs.container.perform({ type(of: $0.model) == Qwen2Model.self }),
+        inference.promptCacheDiskMB == 0 || execution.standardDraft != nil
       else {
         throw ValidationError(
           "Use two uncapped Qwen2 text checkpoints for a compressed target and native draft.")
       }
     }
-    if bf16KV || int8KV, execution.standardDraft == nil {
+    if inference.bf16KV || inference.int8KV, execution.standardDraft == nil {
       throw ValidationError("Use local Qwen2 text checkpoints for paired disk snapshots.")
     }
   }

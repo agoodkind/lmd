@@ -164,10 +164,9 @@ extension ChatMemoryEstimate.Model {
     guard let layerTypes, layerTypes.count == numHiddenLayers, let ngramSize, ngramSize > 1,
       let headsPerNgram, headsPerNgram > 0, (ngramSize - 1) <= Int64.max / headsPerNgram
     else { throw EstimationError.invalid("Check the Flash-Next layer and n-gram settings.") }
-    let config: Qwen4ExpConfiguration
+    let config: FlashNextDraft
     do {
-      config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: data)
-      try config.validateModelConfiguration()
+      config = try JSONDecoder().decode(FlashNextDraft.self, from: data)
     } catch {
       throw EstimationError.invalid("Check the Flash-Next text configuration. \(error)")
     }

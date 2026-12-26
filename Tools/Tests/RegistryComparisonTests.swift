@@ -20,11 +20,15 @@ final class RegistryComparisonTests: XCTestCase {
     let paths = report.registrySources
     let language = Data(
       """
-      ModelTypeRegistry<Text> = .init(creators: [
-          "mimo_v2_flash": makeMiMo,
-          "cohere2_moe": makeCohere,
-          "mimo_v2": makeMiMo,
-          "mimo_v2": makeMiMo,
+      ModelTypeRegistry<Text> = .init(
+          creators: [
+              "mimo_v2_flash": makeMiMo,
+              "cohere2_moe": makeCohere,
+              "mimo_v2": makeMiMo,
+              "mimo_v2": makeMiMo,
+          ],
+          pipeliners: [
+              "pipeline_only": makePipeline,
           ])
       """.utf8)
     let vision = Data(
@@ -33,10 +37,16 @@ final class RegistryComparisonTests: XCTestCase {
           "llava": create,
           ])
       """.utf8)
+    let embedding = Data(
+      """
+      ModelTypeRegistry<Embedding> = .init(creators: [
+          "bert": create,
+          ])
+      """.utf8)
     let sources = [
       try XCTUnwrap(paths["text"]): language,
       try XCTUnwrap(paths["vision"]): vision,
-      try XCTUnwrap(paths["embedding"]): language,
+      try XCTUnwrap(paths["embedding"]): embedding,
     ]
     try report.compare(
       root: tool.repoRoot,
@@ -44,6 +54,7 @@ final class RegistryComparisonTests: XCTestCase {
       read: { try XCTUnwrap(sources[$0]) },
       digest: tool.sha256Hex(of:))
     expect(report.registered["text"]) == ["cohere2_moe", "mimo_v2", "mimo_v2_flash"]
+    expect(report.registered["embedding"]) == ["bert"]
     expect(report.addedFactoryKeys?["text"]) == ["cohere2_moe"]
     expect(report.removedFactoryKeys?["vision"]).to(contain("qwen3_omni_moe"))
     expect(report.addedFactoryKeys?["vision"]) == ["llava"]

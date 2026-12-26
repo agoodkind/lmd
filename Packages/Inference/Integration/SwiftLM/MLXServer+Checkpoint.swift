@@ -74,12 +74,12 @@ extension MLXServer {
   }
 
   func configureAttention(in container: ModelContainer) async throws {
-    if activeKVDiskMB != nil {
+    if inference.activeKVDiskMB != nil {
       try await container.perform { context in
         try validateActiveAttentionModel(context.model)
       }
     }
-    if let attentionFormat {
+    if let attentionFormat = inference.attentionFormat {
       let hasDraft = dflash
       try await container.perform { context in
         try configureAttentionCache(attentionFormat, model: context.model, dflash: hasDraft)
@@ -88,24 +88,26 @@ extension MLXServer {
   }
 
   func validateDecisionOptions(audioEnabled: Bool, speculativeDecodingRequested: Bool) throws {
-    guard !audioEnabled, !speculativeDecodingRequested, coreMLPrefillPath == nil, adapter == nil,
-      !turboKV, kvBits == nil, !streamExperts, attentionFormat == nil, activeKVDiskMB == nil,
-      recurrentSnapshot == .exact, stateFormat == .fp32
+    guard !audioEnabled, !speculativeDecodingRequested, inference.coreMLPrefillPath == nil,
+      inference.adapter == nil,
+      !turboKV, inference.kvBits == nil, !streamExperts, inference.attentionFormat == nil,
+      inference.activeKVDiskMB == nil,
+      inference.recurrentSnapshot == .exact, inference.stateFormat == .fp32
     else {
       throw ValidationError("Use decision models without generation options or adapters.")
     }
   }
 
   func validateGenerationCache(in container: ModelContainer) async throws {
-    if stateFormat == .bf16 || recurrentSnapshot == .int8 {
-      let precision = stateFormat
-      let snapshot = recurrentSnapshot
+    if inference.stateFormat == .bf16 || inference.recurrentSnapshot == .int8 {
+      let precision = inference.stateFormat
+      let snapshot = inference.recurrentSnapshot
       try await container.perform { context in
         try snapshot.validate(model: context.model, stateFormat: precision)
       }
     }
-    if let kvBits {
-      let persist = promptCacheDiskMB > 0
+    if let kvBits = inference.kvBits {
+      let persist = inference.promptCacheDiskMB > 0
       try await container.perform { context in
         try validateAffineDefault(kvBits, model: context.model, persist: persist)
       }

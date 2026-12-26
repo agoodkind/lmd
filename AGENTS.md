@@ -48,7 +48,9 @@ The broker starts one model host per loaded model. Clients use the control servi
 
 Embedding and video hosts run their models directly. The chat host starts SwiftLM and sends OpenAI requests over loopback HTTP. SwiftLM implements the response stream in its executable. Its library does not expose that server.
 
-LMD registers Flint, Kimi K2, Kimi K3, Kimi K3.1 and DeepSeek V4 through the public text model registry. It registers text and vision models for MiniMax M3, DeepSeek V4.1 and GLM-5 Next. LMD registers vision models and processors for Qwen4 and GLM-4V, including GLM-4.5V. LMD also registers Inkling, OCR and Qwen3 Omni. Inkling and Qwen3 Omni share the library's Qwen2 message formatter.
+LMD registers Flint, Kimi K2, Kimi K3, Kimi K3.1 and DeepSeek V4 through the public text model registry. It registers text and vision models for MiniMax M3, DeepSeek V4.1 and GLM-5 Next. LMD registers vision models and processors for GLM-4V, including GLM-4.5V. LMD also registers Inkling, OCR and Qwen3 Omni. Inkling and Qwen3 Omni share the library's Qwen2 message formatter.
+
+Register the models before opening a checkpoint. LMD registers MiMo V2 for text. The server uses the library's Flash-Next decoder for text and vision. LMD registers Qwen4 MoE separately for expert streaming, GGUF loading and per-request cache state.
 
 LMD registers a Gemma 4 video processor. It uses the library's text and image processor and preserves the timestamps of frames that LMD already sampled. Qwen4 and MiniMax M3 use the same frame sampling code.
 
@@ -60,7 +62,7 @@ LMD implements scoring, sampling penalties and prompt storage. It validates recu
 
 LMD checks the checkpoint architecture before loading a decision model. It uses the library's loader for D1 and D1 Omni. LMD implements grouped scoring for the LFM3 variants.
 
-SwiftLM owns the HTTP handlers and the live model state. LMD prepares requests and manages prompt reuse. DFlash reports the terminal token to the response handler. The server excludes that token from completion and reasoning counts.
+SwiftLM binds the listening socket, manages the live model and writes streaming responses. LMD registers the routes, validates requests and selects a batcher. It counts tokens before SwiftLM decodes them into text. A fragment can include several tokens. DFlash reports the terminal token separately. The server excludes that token from completion and reasoning counts.
 
 ### 3.2 Build SwiftLM
 
@@ -70,9 +72,9 @@ The build patches link each feature to its compilation target. SwiftLM compiles 
 
 Run `make build` to stage the SwiftLM executable, its Metal library and the GGML license. [LMDGGUF](Packages/LMDGGUF/) supplies the license, maps checkpoint files, validates tensor layouts, decodes weights on the CPU and estimates temporary memory. [LMDWeights](Packages/LMDWeights/) implements Qwen4 layers, expert reads and GGUF tensor conversion with MLX.
 
-The server uses [LMDModels](Packages/LMDModels/) for vision and decision scoring. The inference engine uses its multi-token prediction iterator. The draft tests use its model configurations and inspect the library's cache with a test-only import.
+The server uses [LMDModels](Packages/LMDModels/) for vision and decision scoring. It uses the model library's draft iterator for multi-token prediction. The draft tests use checkpoint configurations from LMD and inspect the library's cache with a test-only import.
 
-Compile the expert streaming settings in MLXInferenceCore. Both the inference engine and the server read those settings. The SwiftLM target compiles LMD's server configuration, tokenizer routes and prompt cache setup. It also compiles prompt scheduling, scoring routes and vision batching. LMDServing combines Qwen4 cache rows for draft verification.
+Compile the expert streaming settings in MLXInferenceCore. Both the inference engine and the server read those settings. The SwiftLM target compiles LMD's command options and route handlers alongside the executable's internal request types. LMD observes the library's token loop to report usage and token probabilities. LMDServing combines Qwen4 cache rows for draft verification.
 
 When the server selects an attention format, LMD registers its cache types with the model library. The library uses this registry to create new layers and reopen saved prompts.
 

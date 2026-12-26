@@ -21,7 +21,29 @@ struct DFlashGeneration {
   let blockSize: Int?
   let limit: Int
 
-  func events(stops: [Int], tokenizer: any MLXLMCommon.Tokenizer) async throws
+  func reply() async throws -> AsyncStream<Generation> {
+    let tokenizer = await request.container.tokenizer
+    let configuration = await request.container.configuration
+    let handler = request.decoder(tokenizer: tokenizer, configuration: configuration)
+    let stops = Set(
+      stopTokenIDs(
+        eosTokenIDs: configuration.eosTokenIds,
+        tokenizerEOS: tokenizer.eosTokenId,
+        extraEOSTokens: configuration.extraEOSTokens,
+        tokenID: tokenizer.convertTokenToId)
+    ).union(handler.additionalStopTokenIDs)
+    let stream = try await events(stops: Array(stops), tokenizer: tokenizer)
+    return dflashGenerationStream(
+      stream,
+      tokenLimit: limit,
+      progress: request.slot.prefill,
+      reasoningCounter: request.params.reasoningCounter,
+      usage: request.slot.textCounts,
+      stopTokenIDs: stops,
+      handler: handler)
+  }
+
+  private func events(stops: [Int], tokenizer: any MLXLMCommon.Tokenizer) async throws
     -> AsyncStream<DFlashEvent>
   {
     let slot = request.slot

@@ -52,7 +52,7 @@ extension ContinuousBatcher {
       }
     }
 
-    var handler: TextToolTokenLoopHandler
+    var handler: ObservedTokens<TextToolTokenLoopHandler>
     var visionState: LMOutput.State?
     var recurrent: RecurrentBatchPrompt?
     var prefillEnd: Date?

@@ -96,10 +96,9 @@ extension MLXServer {
 
   func validateVisionDFlash() throws {
     guard vision, dflash else { return }
-    guard parallel == 1, !preemption, !audio, !streamExperts, !mtp,
-      coreMLPrefillPath == nil, specPrefillDraft == nil, exportPrefill == nil,
-      stateFormat == .fp32, attentionFormat == nil, !turboKV, kvBits == nil,
-      recurrentSnapshot == .exact, promptCacheDiskMB == 0, promptCacheEntries == 1,
+    guard parallel == 1, !inference.preemption, !audio, !streamExperts, !mtp,
+      inference.usesDefaultPrefill,
+      usesNativeCache,
       (ctxSize ?? 1) > 0
     else {
       throw ValidationError(
@@ -110,30 +109,35 @@ extension MLXServer {
   func loadDFlashDraft(
     target: (any DFlashTargetModel)?,
     tokenizer: (any MLXLMCommon.Tokenizer)? = nil,
-    gguf: Bool = false
+    gguf: Bool = false,
+    flashNextContextLimit: Int? = nil
   ) throws -> (model: DFlashDraftModel, weights: URL) {
     guard let target else {
       throw ValidationError("The target model does not support DFlash.")
     }
-    let selection = try selectDraft(target: target, gguf: gguf)
+    let selection = try selectDraft(target: target, gguf: gguf, limit: flashNextContextLimit)
     let checkpoint = try readDraft(reference: selection.reference, tokenizer: tokenizer)
     try validateDraft(selection, checkpoint: checkpoint)
     try validateQwenDraft(selection, config: checkpoint.config)
     return try loadDraftWeights(selection, checkpoint: checkpoint)
   }
 
-  private func selectDraft(target: any DFlashTargetModel, gguf: Bool) throws -> DraftSelection {
+  private func selectDraft(target: any DFlashTargetModel, gguf: Bool, limit: Int?) throws
+    -> DraftSelection
+  {
     let flashNext = target as? Qwen4ExpDFlashTarget
-    let releasedFlashNextLimit = flashNext?.target.dflash2ContextLength
+    let checkpoint = flashNext.map { FlashNextDraft(target: $0.target, limit: limit) }
+    let releasedFlashNextLimit = checkpoint?.dflash2ContextLength
     let explicitFlashNextLimit =
       draftModel != nil && noVision && !gguf
-      ? flashNext?.target.explicitNativeDFlash2ContextLength : nil
+      ? checkpoint?.explicitNativeDFlash2ContextLength : nil
     let flashNextLimit = releasedFlashNextLimit ?? explicitFlashNextLimit
     if flashNext != nil {
       guard flashNextLimit != nil,
-        !vision, !audio, !streamExperts, !preemption, parallel == 1,
-        !mtp, adapter == nil, coreMLPrefillPath == nil, specPrefillDraft == nil,
-        activeKVDiskMB == nil
+        !vision, !audio, !streamExperts, !inference.preemption, parallel == 1,
+        !mtp, inference.adapter == nil, inference.coreMLPrefillPath == nil,
+        inference.specPrefillDraft == nil,
+        inference.activeKVDiskMB == nil
       else {
         throw ValidationError(
           "Use a compatible Flash-Next text checkpoint and one native MLX slot for DFlash2.")
@@ -291,8 +295,7 @@ extension MLXServer {
       throw ValidationError(
         "Noncausal DFlash2 requires a compatible Qwen, Flint or Inkling target.")
     }
-    guard stateFormat == .fp32, attentionFormat == nil, !turboKV, kvBits == nil,
-      recurrentSnapshot == .exact, promptCacheDiskMB == 0, promptCacheEntries == 1
+    guard usesNativeCache
     else {
       throw ValidationError(
         "Use native KV and FP32 recurrent state without prompt snapshots for serial DFlash2.")

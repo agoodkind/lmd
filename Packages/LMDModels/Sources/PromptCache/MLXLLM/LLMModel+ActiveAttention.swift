@@ -34,12 +34,42 @@ public func validateActiveAttentionModel(_ model: any LanguageModel) throws {
 // MARK: - LLMModel
 
 extension LLMModel where Self: KVCacheDimensionProvider {
-  func activeAttentionCache(
-    store: any ActiveAttentionStorage,
-    parameters: GenerateParameters
-  ) throws -> [KVCache] {
-    try validateActiveAttentionModel(self)
-    _ = try parameters.kvCachePlan()
-    return store.makeLayers(for: self)
+  func requestedAttentionCache(_ parameters: GenerateParameters?) throws -> [KVCache]? {
+    guard let parameters else { return nil }
+    if let store = parameters.activeAttention {
+      try validateActiveAttentionModel(self)
+      _ = try parameters.kvCachePlan()
+      return store.makeLayers(for: self)
+    }
+    guard let format = parameters.attentionFormat, !(self is LlamaModel) else { return nil }
+    if let qwen = self as? Qwen3Model, qwen.configuration.layerTypes.contains(.slidingAttention) {
+      throw ModelFactoryError.invalidConfiguration(
+        "Use the native cache for Qwen3 sliding windows.")
+    }
+    return try kvHeads.map { heads in
+      try format.denseLayer(heads: heads, start: kvCacheStart, parameters: parameters)
+    }
+  }
+}
+
+// MARK: - FullAttentionModel
+
+protocol FullAttentionModel: LLMModel, KVCacheDimensionProvider {}
+
+// MARK: - FullAttentionModel
+
+extension FullAttentionModel {
+  // Qwen3 can use sliding windows and creates its own cache for those layers.
+  func fullAttentionCache(_ parameters: GenerateParameters?) throws -> [KVCache] {
+    try requestedAttentionCache(parameters)
+      ?? kvHeads.map { _ in try makeAttentionKVCache(parameters: parameters, start: kvCacheStart) }
+  }
+}
+
+// MARK: - LlamaModel
+
+extension LlamaModel: FullAttentionModel {
+  public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+    try fullAttentionCache(parameters)
   }
 }

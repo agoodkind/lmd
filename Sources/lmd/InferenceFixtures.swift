@@ -175,7 +175,7 @@ enum InferenceFixtures {
       if suites.contains("draft") {
         selectors += [
           "testNativeDraftRollsBackAgainstAffineAndTurboTargets", "FlintDFlashTests",
-          "DFlashVerificationDepthTests", "SpecPrefillServingTests",
+          "SpecPrefillServingTests", "DFlashRuntimeTests", "DFlashStreamBridgeTests",
           "testSampledQwen4AcceptanceAndRollbackMatchDirectDecoding",
           "testTurboWidthsPreserveContinuationAcrossMemoryAndDiskRestores",
           "testINT8DiskRestoreRejectsCorruptionBeforeUpdatingAnyLayer",
@@ -184,9 +184,12 @@ enum InferenceFixtures {
       if suites.contains("experts") {
         selectors.append("testStreamedDFlash2ReadFailureStopsBothRowsBeforeOutput")
       }
-      if suites.contains("mtp") { selectors.append("NativeMTPTests") }
+      if suites.contains("mtp") { selectors += ["NativeMTPTests", "ToolGenerationSchemaTests"] }
       if suites.contains("lifecycle") {
-        selectors += ["CoreMLExportTests", "BatchAdmissionPromotionTests"]
+        selectors += [
+          "CoreMLExportTests", "OwnFeatureHTTPTests", "HybridCacheCheckpointTests",
+          "QwenVLMPromptCacheTests",
+        ]
       }
       return selectors
     }

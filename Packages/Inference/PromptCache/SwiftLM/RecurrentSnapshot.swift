@@ -29,7 +29,9 @@ extension RecurrentSnapshot {
     else {
       throw ValidationError("The model does not support the selected recurrent state precision.")
     }
-    if model is Qwen4MoEModel || model is Qwen4MoE, Qwen4PromptState(cache) != nil { return }
+    if model is Qwen4MoEModel || model is Qwen4MoEVisionModel, Qwen4PromptState(cache) != nil {
+      return
+    }
 
     // Jamba also creates MambaCache entries, but its second slot has three dimensions.
     let gatedDelta = RecurrentBatchLayer.supports(model) || isQwenHybridVLM(model)

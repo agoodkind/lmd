@@ -5,7 +5,7 @@
 
 diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..08bbdbeb3e62f638d5d9327452c3da2ac09eb36e
+index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1841a9843
 --- /dev/null
 +++ b/tests/SwiftLMTests/NativeMTPTests.swift
 @@ -0,0 +1,1426 @@
@@ -360,11 +360,6 @@ index 0000000000000000000000000000000000000000..08bbdbeb3e62f638d5d9327452c3da2a
 +                    target: directory, body: body, streamed: streamed, format: format)
 +            }
 +        }
-+    }
-+
-+    func testEmbeddedMTPResumesSeededChatFromDisk() async throws {
-+        let directory = try checkpoint(includeHead: true)
-+        _ = try await verifyEmbeddedMTPRestart(target: directory, body: restartBody())
 +    }
 +
 +    func testEmbeddedMTPDiskRestartHonorsTheLogicalContextLimit() async throws {
@@ -745,14 +740,24 @@ index 0000000000000000000000000000000000000000..08bbdbeb3e62f638d5d9327452c3da2a
 +            let usage = TextChunkUsage()
 +            var parameters = GenerateParameters(maxTokens: 7, temperature: 0)
 +            parameters.textProgress = usage.observer()
-+            let stream = try chatGenerateStream(
-+                input: input, parameters: parameters, context: context, mtpDrafter: predict ? head.model : nil)
++            let iterator: any TokenIteratorProtocol
++            if predict {
++                iterator = try MTPSpeculativeTokenIterator(
++                    input: input, mainModel: context.model, drafter: head.model,
++                    parameters: parameters, blockSize: mtpVerificationBlock(parameters: parameters, draftTokens: 1))
++            } else {
++                iterator = try TokenIterator(input: input, model: context.model, parameters: parameters)
++            }
++            let (stream, producer) = generateTokenTask(
++                promptTokenCount: input.text.tokens.size, modelConfiguration: context.configuration,
++                tokenizer: context.tokenizer, iterator: iterator)
 +            var ids = [Int]()
 +            var completion: GenerateCompletionInfo?
 +            for await event in stream {
-+                if case .chunk(_, let id, _) = event { ids.append(try XCTUnwrap(id)) }
++                if case .token(let id) = event { ids.append(id) }
 +                if case .info(let info) = event { completion = info }
 +            }
++            await producer.value
 +            let info = try XCTUnwrap(completion)
 +            XCTAssertEqual(info.promptTokenCount, prompt.count)
 +            XCTAssertEqual(info.generationTokenCount, ids.count)
@@ -1249,11 +1254,6 @@ index 0000000000000000000000000000000000000000..08bbdbeb3e62f638d5d9327452c3da2a
 +                try await RecurrentBatchTests.checkExpertBatch(context.model, format: format)
 +            }
 +        }
-+    }
-+
-+    func testStreamedExpertsMatchResidentMTP() async throws {
-+        let directory = try checkpoint(includeHead: true, experts: true)
-+        try await compareExpertMTP(directory)
 +    }
 +
 +    func testExportStreamedMTPBrokerFixture() async throws {

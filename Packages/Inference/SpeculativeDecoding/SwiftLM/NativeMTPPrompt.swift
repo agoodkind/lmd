@@ -173,19 +173,25 @@ struct NativeMTPPrompt {
     return Prefix(assistant: prepared.cache, hidden: snapshot.boundaryHidden, length: length)
   }
 
-  func prepare() async throws -> MTPSpeculativeTokenIterator? {
+  func prepare() async throws -> MTPSpeculativeTokenIterator {
     let started = Date()
-    guard let prefix = try await preparePrefix() else { return nil }
-    let length = prefix.length
-    guard
-      let continuation = MTPDrafterContinuation(
-        nativePromptCache: prefix.assistant,
-        targetBoundaryHidden: prefix.hidden,
-        targetProcessedTokenCount: length)
-    else {
-      throw ValidationError("The native MTP target and assistant prefix positions do not match.")
+    let continuation: MTPDrafterContinuation?
+    let suffix: LMInput
+    if let prefix = try await preparePrefix() {
+      guard
+        let saved = MTPDrafterContinuation(
+          nativePromptCache: prefix.assistant,
+          targetBoundaryHidden: prefix.hidden,
+          targetProcessedTokenCount: prefix.length)
+      else {
+        throw ValidationError("The native MTP target and assistant prefix positions do not match.")
+      }
+      continuation = saved
+      suffix = LMInput(text: sliceText(input.text, from: prefix.length))
+    } else {
+      continuation = nil
+      suffix = input
     }
-    let suffix = LMInput(text: sliceText(input.text, from: length))
     let preparationTime = Date().timeIntervalSince(started)
     var iterator = try MTPSpeculativeTokenIterator(
       input: suffix,
@@ -210,17 +216,18 @@ extension MLXServer {
     config: inout ServerConfig,
     execution: inout PromptCacheDisk.Execution
   ) async throws {
-    guard mtp, promptCacheDiskMB > 0 else { return }
+    guard mtp, inference.promptCacheDiskMB > 0 else { return }
     let incompatible = ValidationError(
       "Use a local full-attention Qwen3.5 text checkpoint with one embedded MTP layer, "
         + "native prediction state and exact disk snapshots.")
     guard let drafter = config.mtpDrafter, let modelType,
       ["qwen3_5", "qwen3_5_text", "qwen3_5_moe"].contains(modelType), mtpAssistantModel == nil,
       !dflash, draftModel == nil,
-      parallel > 0, !preemption, !config.isVision, !audio,
-      attentionFormat != .nvfp4, kvBits == nil, coreMLPrefillPath == nil, specPrefillDraft == nil,
-      execution.adapterDigest == nil, gpuLayers == nil, activeKVDiskMB == nil,
-      recurrentSnapshot == .exact, stateFormat == .fp32
+      !inference.preemption, !config.isVision, !audio,
+      inference.attentionFormat != .nvfp4, inference.kvBits == nil,
+      inference.coreMLPrefillPath == nil, inference.specPrefillDraft == nil,
+      execution.adapterDigest == nil, gpuLayers == nil, inference.activeKVDiskMB == nil,
+      inference.recurrentSnapshot == .exact, inference.stateFormat == .fp32
     else { throw incompatible }
     let loaded = await target.configuration
     guard case .directory(let directory) = loaded.id, directory.isFileURL,

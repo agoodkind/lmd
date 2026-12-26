@@ -29,10 +29,11 @@ extension LMDModelTypes {
 
   static func registerQwen4Vision() async {
     _ = visionResolvers
-    for name in visionFamilies {
-      await VLMTypeRegistry.shared.registerModelType(name) { data in
-        try Qwen4MoE.makeModel(data)
-      }
+    await VLMTypeRegistry.shared.registerModelType("qwen4_exp") { data in
+      try Qwen4MoE.makeFlashNext(data)
+    }
+    await VLMTypeRegistry.shared.registerModelType("qwen4_moe") { data in
+      try Qwen4MoEVisionModel.makeModel(data)
     }
     let processors = VLMProcessorTypeRegistry.shared
     await processors.registerProcessorType("Qwen4VLProcessor") { data, tokenizer in

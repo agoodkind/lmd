@@ -74,12 +74,10 @@ extension ChatCompletionRequest {
     in container: ModelContainer,
     config: ServerConfig,
     generate: Bool,
-    dflash: Bool,
-    draft: DraftModelRef?
+    dflash: Bool
   ) async throws -> (any MLXLMCommon.Tokenizer)? {
     guard generate, logprobs == true else { return nil }
-    guard !dflash, !config.mtp || config.mtpDrafter != nil, !(draft?.model is DualModelMTP)
-    else {
+    guard !dflash, !config.mtp || config.mtpDrafter != nil else {
       throw ChatConstraint.invalid(.logprobs, "This speculative decoder cannot report logprobs.")
     }
     return try await container.perform { context in

@@ -24,13 +24,7 @@ public final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
   public var dflashIsHybridGDN: Bool { false }
 
   public func newCache(parameters _: GenerateParameters?) throws -> [KVCache] {
-    try target.newCache(parameters: nil).map { entry -> KVCache in
-      guard let arrays = entry as? ArraysCache else { return entry }
-      // Verification can reject a token after the model has updated several history slots.
-      let checkpoint = MambaCache()
-      arrays.copyContents(to: checkpoint)
-      return checkpoint
-    }
+    try target.newCache(parameters: nil)
   }
 
   public func prepare(
@@ -50,7 +44,7 @@ public final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
   }
 
   public func dflashLmHeadLogits(_ hiddenStates: MLXArray) -> MLXArray {
-    target.projectLogits(hiddenStates)
+    target.logits(hiddenStates)
   }
 
   public func dflashPromptInput(_ hidden: MLXArray) -> MLXArray {
@@ -60,16 +54,7 @@ public final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
   public func dflashHiddenStates(
     inputIDs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
   ) -> (MLXArray, [Int: MLXArray]) {
-    var features = [Int: MLXArray]()
-    let streamAxis = -2
-    let hidden = target.hiddenStates(inputIDs, cache: cache) { index, streams in
-      // DFlash reserves index zero for token embeddings.
-      let key = index + 1
-      guard captureLayerIDs.contains(key) else { return }
-      let rows = streams.reshaped(
-        inputIDs.dim(0), inputIDs.dim(1), self.target.residualStreamCount, -1)
-      features[key] = rows.mean(axis: streamAxis)
-    }
+    let result = target.callCapturing(inputIDs, cache: cache, captureLayerIDs: captureLayerIDs)
     for entry in cache {
       if let list = entry as? CacheList {
         list.offset = list[0].offset
@@ -77,6 +62,6 @@ public final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
         recurrent.offset += inputIDs.dim(1)
       }
     }
-    return (hidden, features)
+    return result
   }
 }

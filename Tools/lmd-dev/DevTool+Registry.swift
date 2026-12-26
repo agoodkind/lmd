@@ -77,7 +77,7 @@ struct RegistryComparison: Codable {
     guard let text = String(data: data, encoding: .utf8),
       let match = text.firstMatch(
         of:
-          #/(?ms)ModelTypeRegistry<[^>]+> = (?:\.init\(creators: |makeRegistry\()\[\n(.*?)^    \]\)/#
+          #/(?ms)ModelTypeRegistry<[^>]+> = (?:\.init\(\s*creators:|makeRegistry\()\s*\[(.*?)^\s*\][,)]/#
       )
     else { throw ToolError.failure("Cannot read the model registry in \(source).") }
     return match.1

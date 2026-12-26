@@ -58,9 +58,10 @@ extension MLXServer {
     media: Bool,
     speculative: Bool
   ) async throws -> ScoringBackend {
-    guard !media, !speculative, coreMLPrefillPath == nil,
-      adapter == nil, kvBits == nil, attentionFormat == nil, activeKVDiskMB == nil,
-      recurrentSnapshot == .exact, stateFormat == .fp32
+    guard !media, !speculative, inference.coreMLPrefillPath == nil,
+      inference.adapter == nil, inference.kvBits == nil, inference.attentionFormat == nil,
+      inference.activeKVDiskMB == nil,
+      inference.recurrentSnapshot == .exact, inference.stateFormat == .fp32
     else {
       throw ValidationError("Use text-only encoder reranking without generation options.")
     }

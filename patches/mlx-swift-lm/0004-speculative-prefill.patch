@@ -75,18 +75,9 @@ index 674a1a3ed5b9ccc1cd8a328c114111486da166bf..37910fef99bb609562f3f565629e4654
          pass.prefix = nil
          if let progress {
 diff --git a/Tests/MLXLMTests/CancelledPrefillTests.swift b/Tests/MLXLMTests/CancelledPrefillTests.swift
-index 602be08889bbafce6c029bf79f3b2e16178f44b8..dc501df9a8ffa15df26bfd3bdda93bdf94916933 100644
+index 602be08889bbafce6c029bf79f3b2e16178f44b8..cd792f1a9deac431acca43cd5a6e21f08e2c99f5 100644
 --- a/Tests/MLXLMTests/CancelledPrefillTests.swift
 +++ b/Tests/MLXLMTests/CancelledPrefillTests.swift
-@@ -233,7 +233,7 @@ private func respond(
-     var info: GenerateCompletionInfo?
-     for try await generation in session.streamDetails(to: prompt, images: [], videos: []) {
-         switch generation {
--        case .chunk(let chunk): text += chunk
-+        case .chunk(let chunk, _, _): text += chunk
-         case .info(let completion): info = completion
-         default: break
-         }
 @@ -431,8 +431,11 @@ private func expectWarmMatchesCold(_ model: SSMStateRecordingModel, prompt: [Int
      eval(model.base(MLXArray(Array(prompt.dropLast(last.tokens.count)))[.newAxis], cache: cache))
      let cold = cache.compactMap { ($0 as? MambaCache)?[1] }

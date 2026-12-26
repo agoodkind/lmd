@@ -124,10 +124,10 @@ actor ColQwen25Retriever {
   }
 
   private func prepare(_ input: ColQwen25Input, maximumInputTokens: Int) throws -> (
-    tokens: [Int], image: LMInput.ProcessedImage?
+    tokens: [Int], image: ColQwen25Model.Image?
   ) {
     let tokens: [Int]
-    let image: LMInput.ProcessedImage?
+    let image: ColQwen25Model.Image?
     switch input {
     case .query(let query):
       let querySuffixLength = 10
@@ -154,7 +154,7 @@ actor ColQwen25Retriever {
         throw ColQwen25Error.input(
           "ColQwen2.5 image placeholders do not match the image grid.")
       }
-      image = .init(pixels: pixels, frames: [frame])
+      image = .init(pixels: pixels, frame: frame)
     }
     let text = config.backbone.textConfiguration
     let limit = min(text.maxPositionEmbeddings, maximumInputTokens)

@@ -39,16 +39,6 @@ extension GenerateParameters {
     return type.init(repetition: repetition, presence: presence, frequency: frequency)
   }
 
-  public func mtpCache(for model: any MTPLanguageModel, cache: [KVCache]?) throws -> [KVCache] {
-    try validateGreedySelection(ordinary: false)
-    let layers = try cache ?? model.newCache(parameters: self)
-    try ActiveAttentionCache.validate(layers, storeID: nil)
-    guard layers.allSatisfy({ $0.isTrimmable || $0 is MambaCache }) else {
-      throw KVCacheError(message: "MTP Speculative decoding requires trimmable KV caches.")
-    }
-    return layers
-  }
-
   func validateGreedySelection(ordinary: Bool) throws {
     if normalizeGreedy, !ordinary || temperature != 0 {
       throw ModelFactoryError.invalidConfiguration(

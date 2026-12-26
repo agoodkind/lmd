@@ -36,6 +36,36 @@ extension MLXServer {
     }
   }
 
+  func checkpointVision(for architecture: ModelArchitectureInfo, gguf: Bool) throws -> Bool {
+    let type = architecture.modelType
+    let qwen4MoE = type == "qwen4_moe" || type == "qwen4_moe_text"
+    let indexed = qwen4MoE || (gguf && type == "qwen4exp")
+    if turboKV, qwen4MoE || type == "qwen4exp" {
+      throw ValidationError("Qwen4 requires uncompressed indexer history. Omit TurboQuant.")
+    }
+    if inference.kvBits != nil, indexed {
+      throw ValidationError("Qwen4 MoE requires uncompressed indexer history. Omit --kv-bits.")
+    }
+    if !gguf { try validateStreamedSafetensors(for: architecture) }
+    let selected = try autoSelectVision(for: architecture)
+    if inference.nvfp4KV {
+      guard indexed else {
+        throw ValidationError("--nvfp4-kv requires a Qwen4 MoE text model.")
+      }
+      guard !selected else {
+        throw ValidationError("Select the Qwen4 MoE text model with --no-vision for --nvfp4-kv.")
+      }
+    }
+    return selected
+  }
+
+  func allowsTextFallback(for architecture: ModelArchitectureInfo, gguf: Bool) -> Bool {
+    !gguf && !vision && !mtp && !dflash
+      && !architecture.isDeepseekOCR && !architecture.isGlm4V && !architecture.isGlm4VMoE
+      && !Self.isDeepSeekV41(architecture.modelType) && architecture.inklingContextLimit == nil
+      && architecture.qwen3OmniContextLimit == nil
+  }
+
   func autoSelectVision(for architecture: ModelArchitectureInfo) throws -> Bool {
     if architecture.modelType == Qwen3OmniChatAdmission.modelType {
       return try omniVision(architecture)
@@ -71,12 +101,10 @@ extension MLXServer {
     else {
       throw ValidationError("Select a compatible local Qwen3 Omni Thinker checkpoint.")
     }
-    guard parallel == 1, !preemption, adapter == nil, !streamExperts, !ssdPrefetch,
-      !mtp, !dflash, draftModel == nil, specPrefillDraft == nil,
-      coreMLPrefillPath == nil, exportPrefill == nil,
-      !turboKV, !bf16KV, !int8KV, !nvfp4KV, kvBits == nil,
-      attentionFormat == nil, activeKVDiskMB == nil, stateFormat == .fp32,
-      recurrentSnapshot == .exact, promptCacheEntries == 1, promptCacheDiskMB == 0,
+    guard parallel == 1, !inference.preemption, inference.adapter == nil, !streamExperts,
+      !ssdPrefetch,
+      !mtp, !dflash, draftModel == nil, inference.usesDefaultPrefill,
+      usesNativeCache,
       (ctxSize ?? 1) > 0, prefillSize > 0
     else {
       throw ValidationError("Use one Qwen3 Omni Thinker slot with native caches.")
@@ -85,11 +113,8 @@ extension MLXServer {
   }
 
   private func inklingVision() throws -> Bool {
-    guard !noVision, !streamExperts, !preemption, parallel == 1, adapter == nil,
-      !mtp, !dflash, draftModel == nil, coreMLPrefillPath == nil, exportPrefill == nil,
-      specPrefillDraft == nil, stateFormat == .fp32, attentionFormat == nil,
-      !turboKV, kvBits == nil, activeKVDiskMB == nil, recurrentSnapshot == .exact,
-      promptCacheEntries == 1, promptCacheDiskMB == 0,
+    guard !noVision, !streamExperts, !inference.preemption, parallel == 1, inference.adapter == nil,
+      !mtp, !dflash, draftModel == nil, inference.usesDefaultPrefill, usesNativeCache,
       (ctxSize ?? 1) > 0, prefillSize > 0
     else {
       throw ValidationError(
@@ -99,11 +124,9 @@ extension MLXServer {
   }
 
   private func inklingDraftVision(_ architecture: ModelArchitectureInfo) throws -> Bool {
-    guard !vision || architecture.supportsVision, !audio, !mtp, !preemption,
-      !streamExperts, parallel == 1, adapter == nil, coreMLPrefillPath == nil,
-      exportPrefill == nil, specPrefillDraft == nil, stateFormat == .fp32,
-      attentionFormat == nil, !turboKV, kvBits == nil, activeKVDiskMB == nil,
-      recurrentSnapshot == .exact, promptCacheEntries == 1, promptCacheDiskMB == 0,
+    guard !vision || architecture.supportsVision, !audio, !mtp, !inference.preemption,
+      !streamExperts, parallel == 1, inference.adapter == nil, inference.usesDefaultPrefill,
+      usesNativeCache,
       (ctxSize ?? 1) > 0, prefillSize > 0
     else {
       throw ValidationError(
@@ -126,38 +149,35 @@ extension MLXServer {
     }
     guard !audio, !streamExperts || architecture.modelType == "deepseek_v4",
       !mtp, !dflash, draftModel == nil,
-      coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil
+      inference.usesDefaultPrefill
     else {
       throw ValidationError("Use ordinary MLX decoding with \(family).")
     }
-    guard !turboKV, kvBits == nil, attentionFormat == nil, activeKVDiskMB == nil,
-      recurrentSnapshot == .exact, stateFormat == .fp32,
-      promptCacheEntries == 1, promptCacheDiskMB == 0
-    else {
+    guard usesNativeCache else {
       throw ValidationError("Use native \(family) caches without prompt snapshots.")
     }
-    guard (ctxSize ?? 1) > 0, prefillSize > 0, parallel > 0 else {
-      throw ValidationError("Use positive context, prefill and parallel slot sizes.")
+    guard (ctxSize ?? 1) > 0, prefillSize > 0 else {
+      throw ValidationError("Use positive context and prefill sizes.")
     }
     return media
   }
 
   private func flintVision() throws -> Bool {
-    guard !vision, !audio, !streamExperts, !preemption, !mtp, draftModel == nil || dflash,
-      coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil
+    guard !vision, !audio, !streamExperts, !inference.preemption, !mtp, draftModel == nil || dflash,
+      inference.usesDefaultPrefill
     else {
       throw ValidationError("Use ordinary MLX text generation or a Flint DFlash2 draft.")
     }
     if dflash {
-      guard parallel == 1, adapter == nil, kvBits == nil,
-        promptCacheEntries == 1, promptCacheDiskMB == 0
+      guard parallel == 1, inference.adapter == nil, inference.kvBits == nil,
+        promptCacheEntries == 1, inference.promptCacheDiskMB == 0
       else {
         throw ValidationError(
           "Flint DFlash2 requires one native KV slot without adapters or prompt snapshots.")
       }
     }
-    guard !turboKV, attentionFormat == nil, activeKVDiskMB == nil,
-      stateFormat == .fp32, recurrentSnapshot == .exact
+    guard !turboKV, inference.attentionFormat == nil, inference.activeKVDiskMB == nil,
+      inference.stateFormat == .fp32, inference.recurrentSnapshot == .exact
     else {
       throw ValidationError("Flint supports native KV and affine KV on full-attention layers.")
     }
@@ -175,8 +195,9 @@ extension MLXServer {
     }
     let unlimitedOCR = architecture.modelType == "unlimited_ocr"
     if unlimitedOCR {
-      guard architecture.isDeepseekOCR, parallel == 1, adapter == nil, !ssdPrefetch,
-        !bf16KV, !int8KV, recurrentSnapshot == .exact, promptCacheEntries == 1
+      guard architecture.isDeepseekOCR, parallel == 1, inference.adapter == nil, !ssdPrefetch,
+        !inference.bf16KV, !inference.int8KV, inference.recurrentSnapshot == .exact,
+        promptCacheEntries == 1
       else {
         throw ValidationError("Use one native MLX generation slot for Unlimited-OCR base mode.")
       }
@@ -184,14 +205,16 @@ extension MLXServer {
     if architecture.isDeepseekOCR || architecture.isGlm4V || architecture.isGlm4VMoE {
       let family =
         unlimitedOCR ? "Unlimited-OCR" : (architecture.isDeepseekOCR ? "DeepSeek-OCR" : "GLM-4V")
-      guard !noVision, !audio, !streamExperts, !preemption, draftModel == nil, !mtp, !dflash,
-        coreMLPrefillPath == nil, exportPrefill == nil, specPrefillDraft == nil,
+      guard !noVision, !audio, !streamExperts, !inference.preemption, draftModel == nil, !mtp,
+        !dflash,
+        inference.usesDefaultPrefill,
         !calibrate || architecture.isGlm4V
       else {
         throw ValidationError("\(family) requires vision with ordinary image generation.")
       }
-      guard !turboKV, kvBits == nil, attentionFormat == nil, activeKVDiskMB == nil,
-        promptCacheDiskMB == 0, stateFormat == .fp32
+      guard !turboKV, inference.kvBits == nil, inference.attentionFormat == nil,
+        inference.activeKVDiskMB == nil,
+        inference.promptCacheDiskMB == 0, inference.stateFormat == .fp32
       else {
         throw ValidationError("\(family) requires its native cache without disk snapshots.")
       }
@@ -205,13 +228,14 @@ extension MLXServer {
 
   private func generationVision(_ architecture: ModelArchitectureInfo) throws -> Bool {
     if streamExperts { return false }
-    if activeKVDiskMB != nil, architecture.supportsVision, !noVision {
+    if inference.activeKVDiskMB != nil, architecture.supportsVision, !noVision {
       throw ValidationError("Select the text model with --no-vision for --active-kv-disk-mb.")
     }
-    if bf16KV || int8KV || kvBits != nil || turboKV, architecture.supportsVision, !noVision, !dflash
+    if inference.bf16KV || inference.int8KV || inference.kvBits != nil || turboKV,
+      architecture.supportsVision, !noVision, !dflash
     {
       guard let type = architecture.modelType, ["qwen2_5_vl", "qwen3_vl"].contains(type),
-        !mtp, draftModel == nil, !audio, !preemption
+        !mtp, draftModel == nil, !audio, !inference.preemption
       else {
         throw ValidationError("Use Qwen2.5-VL or Qwen3-VL for compressed vision attention.")
       }
@@ -224,7 +248,8 @@ extension MLXServer {
       return true
     }
     // A Qwen checkpoint can include vision weights even when the caller requests text speculation.
-    return !audio && architecture.supportsVision && draftModel == nil && specPrefillDraft == nil
+    return !audio && architecture.supportsVision && draftModel == nil
+      && inference.specPrefillDraft == nil
       && !dflash && !mtp && !noVision
   }
 }

@@ -169,15 +169,6 @@ public final class CoreMLPrefill: @unchecked Sendable {
 
   public var status: Status { lock.withLock { counters } }
 
-  public func statusJSON() throws -> String {
-    let encoder = JSONEncoder()
-    encoder.keyEncodingStrategy = .convertToSnakeCase
-    guard let json = String(data: try encoder.encode(status), encoding: .utf8) else {
-      throw Failure("Cannot encode the Core ML status as UTF-8.")
-    }
-    return json
-  }
-
   /// SHA-256 over sorted UTF-8 filenames, a zero byte after each name, and each
   /// file's raw 32-byte SHA-256 digest. Include config.json and every safetensors shard.
   public static func signature(directory: URL) throws -> String {

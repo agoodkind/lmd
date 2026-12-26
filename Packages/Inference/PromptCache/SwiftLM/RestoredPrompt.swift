@@ -220,7 +220,7 @@ extension CachedGeneration {
     let hybrid =
       isQwenHybridVLM(model) && draftModelRef == nil && !config.mtp && !config.turboKV
       && hybridCacheBoundary(promptTokens: promptTokens, imStartId: turnID, cache: layers) != nil
-    let safe = hybrid || (model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil)
+    let safe = hybrid || (model is MLXVLM.Gemma4 && !config.mtp)
     let affine: AffinePromptLayout?
     if params.kvBits != nil, !vision, !model.capabilities.contains(.blockDiffusion),
       draftModelRef == nil, !config.mtp, config.sparse == nil, coreMLPrefill == nil

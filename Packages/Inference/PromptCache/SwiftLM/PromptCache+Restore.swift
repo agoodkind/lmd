@@ -152,13 +152,6 @@ extension PromptCache {
     let result = request.apply(entry, point: best.point)
     restored = result.length
     hits += 1
-    if restored == best.point.length {
-      reportCacheHit(
-        result,
-        newTokens: request.tokens,
-        hybrid: request.limit != nil,
-        checkpoint: best.point.checkpoint)
-    }
     log.debug(
       "cache.restored count=\(restored, privacy: .public) disk=\(fromDisk, privacy: .public)")
     return result

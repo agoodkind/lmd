@@ -103,7 +103,7 @@ extension GenerationSlot {
     let draft: DraftModelRef?
     let proposals: Int
     let components: GenerationComponents
-    let handler: ChatTokenLoopHandler
+    let handler: ChatHandler
   }
 
   func activeGeneration(_ request: ActiveRequest) throws -> AsyncStream<Generation> {

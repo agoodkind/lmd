@@ -95,14 +95,17 @@ extension GenerationSlot {
     let draft = textCounts.dflash(generated: generated, finished: info != nil)
     // Client stops use the last consumed fragment. Final usage excludes the model's stop token.
     let mtp = textCounts.drafts(generated: generated, finished: info != nil)
+    let telemetry = info?.speculativeDecodingTelemetry
     return GenerationTimings(
       prompt: prompt,
       cached: cachedPromptTokens,
       generated: generated,
       elapsed: textCounts.started.duration(to: .now),
       first: first,
-      proposed: draft?.proposedTokens ?? mtp?.proposed ?? info?.proposedDraftTokens,
-      accepted: draft?.acceptedTokens ?? mtp?.accepted ?? info?.acceptedDraftTokens,
+      proposed: draft?.proposedTokens ?? mtp?.proposed ?? info?.proposedDraftTokens
+        ?? telemetry?.draftTokenCount,
+      accepted: draft?.acceptedTokens ?? mtp?.accepted ?? info?.acceptedDraftTokens
+        ?? telemetry?.acceptedDraftTokenCount,
       skipped: prefill.skippedTokens,
       active: activeAttention?.store.metrics(),
       dflash: draft)

@@ -21,7 +21,7 @@ index 12374dd3a39920a6c55f5dfaf5e8614efbe16772..f0a2e85956e838f75525f569660e2ee1
      quantizedKeys: (MLXArray, MLXArray, MLXArray?),
      quantizedValues: (MLXArray, MLXArray, MLXArray?),
 diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
-index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b44305350236d9f2 100644
+index 042642ed6a60bb75fc0efbf68593f8b6f5ef2d69..05b7dd132c78a5731e7dfbad159a05c962d5e438 100644
 --- a/Libraries/MLXLMCommon/KVCache.swift
 +++ b/Libraries/MLXLMCommon/KVCache.swift
 @@ -5,7 +5,7 @@ import MLX
@@ -33,134 +33,15 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      let input = array.ndim == 0 ? array.reshaped(1) : array
      return take(input, MLXArray(0 ..< input.dim(0)), axis: 0).reshaped(array.shape)
  }
-@@ -488,42 +488,40 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+@@ -488,6 +488,7 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
 
      internal var keys: MLXArray?
      internal var values: MLXArray?
-+    public var turboQuantEnabled: Bool = false
++    public var turboQuantEnabled = false
      public var step = 256
 
      public override init() {
-         super.init()
-     }
-
-+    // A chunked cache evicts old rows but keeps the absolute offset for rotary positions.
-+    fileprivate var retainedCount: Int { offset - evictedTokenCount }
-+
-     public override func innerState() -> [MLXArray] {
-         [self.keys, self.values].compactMap { $0 }
-     }
-
-     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
--        let previous = self.offset
--
--        let reset =
--            if let currentKeys = self.keys, (previous + keys.dim(2)) > currentKeys.dim(2) {
--                true
--            } else {
--                self.keys == nil
--            }
--        if reset {
--            let B = keys.dim(0)
-+        let previous = retainedCount
-+        let required = previous + keys.dim(2)
-+        let capacity = self.keys?.dim(2) ?? 0
-+        if self.keys == nil || required > capacity {
-+            let batch = keys.dim(0)
-             let kvHeads = keys.dim(1)
-             let kHeadDim = keys.dim(3)
-             let vHeadDim = values.dim(3)
-
--            let nSteps = (step + keys.dim(2) - 1) / step
--            let kShape = [B, kvHeads, nSteps * step, kHeadDim]
--            let vShape = [B, kvHeads, nSteps * step, vHeadDim]
-+            // A balanced prompt chunk can begin inside an existing page.
-+            // The update below overwrites every unused row before the new page.
-+            let pages = (required + step - 1) / step
-+            let growth = pages * step - capacity
-+            let kShape = [batch, kvHeads, growth, kHeadDim]
-+            let vShape = [batch, kvHeads, growth, vHeadDim]
-             let newK = MLXArray.zeros(kShape, dtype: keys.dtype)
-             let newV = MLXArray.zeros(vShape, dtype: values.dtype)
-
--            if var currentKeys = self.keys, var currentValues = self.values {
--                if previous % step != 0 {
--                    currentKeys = currentKeys[.ellipsis, ..<previous, 0...]
--                    currentValues = currentValues[.ellipsis, ..<previous, 0...]
--                }
-+            if let currentKeys = self.keys, let currentValues = self.values {
-                 self.keys = concatenated([currentKeys, newK], axis: 2)
-                 self.values = concatenated([currentValues, newV], axis: 2)
-             } else {
-@@ -534,11 +532,11 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
-
-         self.offset += keys.dim(2)
-
--        self.keys?[.ellipsis, previous ..< self.offset, 0...] = keys
--        self.values?[.ellipsis, previous ..< self.offset, 0...] = values
-+        self.keys?[.ellipsis, previous ..< required, 0...] = keys
-+        self.values?[.ellipsis, previous ..< required, 0...] = values
-
--        let returnedKeys = self.keys![.ellipsis, ..<self.offset, 0...]
--        let returnedValues = self.values![.ellipsis, ..<self.offset, 0...]
-+        let returnedKeys = self.keys![.ellipsis, ..<required, 0...]
-+        let returnedValues = self.values![.ellipsis, ..<required, 0...]
-
-         return (returnedKeys, returnedValues)
-     }
-@@ -546,12 +544,13 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
-     public override var state: [MLXArray] {
-         get {
-             guard let keys = self.keys, let values = self.values else { return [] }
--            if offset == keys.dim(2) {
-+            let count = retainedCount
-+            if count == keys.dim(2) {
-                 return [keys, values]
-             } else {
-                 return [
--                    keys[.ellipsis, ..<offset, 0...],
--                    values[.ellipsis, ..<offset, 0...],
-+                    keys[.ellipsis, ..<count, 0...],
-+                    values[.ellipsis, ..<count, 0...],
-                 ]
-             }
-         }
-@@ -561,13 +560,13 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
-             }
-             self.keys = newValue[0]
-             self.values = newValue[1]
--            self.offset = self.keys!.dim(2)
-+            self.offset = evictedTokenCount + newValue[0].dim(2)
-         }
-     }
-
-     public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
-         guard let keys, let values else { return nil }
--        let count = Swift.min(offset, keys.dim(2))
-+        let count = Swift.min(retainedCount, keys.dim(2))
-         return (
-             keys[.ellipsis, ..<count, 0...],
-             values[.ellipsis, ..<count, 0...]
-@@ -578,7 +577,7 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
-
-     @discardableResult
-     public override func trim(_ n: Int) -> Int {
--        let trimmed = min(offset, n)
-+        let trimmed = min(retainedCount, max(0, n))
-         offset -= trimmed
-         return trimmed
-     }
-@@ -590,6 +589,9 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
-     /// - Throws: If neither the requested group size nor another supported group size can
-     ///   represent both the key and value head dimensions.
-     public func toQuantized(groupSize: Int = 64, bits: Int = 4) throws -> QuantizedKVCache {
-+        guard evictedTokenCount == 0 else {
-+            throw KVCacheError(message: "QuantizedKVCache requires the complete prefix.")
-+        }
-         if let keys = self.keys, let values = self.values {
-             // Quantize the current keys and values
-             let currentKeys = keys[.ellipsis, ..<offset, 0...]
-@@ -741,6 +743,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+@@ -741,6 +742,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
      private var maxCacheSize: Int
      private var step: Int
      private var idx: Int = 0
@@ -168,7 +49,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
 
      /// Additional historical rows retained for exact prefix rewinds.
      /// The attention window remains ``maxSize``. Zero preserves the usual memory bound.
-@@ -838,6 +841,11 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+@@ -838,6 +840,11 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
 
      package var preservedPrefixTokens: Int { keep }
 
@@ -180,7 +61,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      public override var maxSize: Int? { maxCacheSize }
 
      public override var evictedTokenCount: Int {
-@@ -857,6 +865,11 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+@@ -857,6 +864,11 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
          super.init()
      }
 
@@ -192,7 +73,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      public override func innerState() -> [MLXArray] {
          [self.keys, self.values].compactMap { $0 }
      }
-@@ -1068,6 +1081,9 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+@@ -1068,6 +1080,9 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
      }
 
      public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -202,7 +83,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
          wrappedFlag = wrapped
          let count = keys.dim(2)
          if rewindCapacity > 0, count == 0 {
-@@ -1345,6 +1361,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
+@@ -1345,6 +1360,7 @@ public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebug
 
      public override func copy() -> any KVCache {
          let new = RotatingKVCache(maxSize: maxCacheSize, keep: keep, step: step)
@@ -210,7 +91,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
          let s = self.state
          if !s.isEmpty {
              new.state = s.map { $0[.ellipsis] }
-@@ -1852,7 +1869,9 @@ public class ChunkedKVCache: KVCacheSimple {
+@@ -1871,7 +1887,9 @@ public class ChunkedKVCache: KVCacheSimple {
  }
 
  /// Base cache for array-based state storage
@@ -221,7 +102,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      public override class var serializedClassName: String? { "ArraysCache" }
 
      public override class func restore(
-@@ -1863,7 +1882,7 @@ public class ArraysCache: BaseKVCache {
+@@ -1882,7 +1900,7 @@ public class ArraysCache: BaseKVCache {
          return cache
      }
 
@@ -230,7 +111,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      internal var leftPadding: MLXArray?
      internal var lengths: MLXArray?
 
-@@ -1879,7 +1898,7 @@ public class ArraysCache: BaseKVCache {
+@@ -1898,7 +1916,7 @@ public class ArraysCache: BaseKVCache {
 
      public subscript(index: Int) -> MLXArray? {
          get { cache[index] }
@@ -239,7 +120,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      }
 
      public override var state: [MLXArray] {
-@@ -1888,16 +1907,18 @@ public class ArraysCache: BaseKVCache {
+@@ -1907,16 +1925,18 @@ public class ArraysCache: BaseKVCache {
          }
          set {
              cache = newValue.map { $0 as MLXArray? }
@@ -260,7 +141,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
          new.cache = cache.map { $0?[.ellipsis] }
          new.offset = self.offset
          new.leftPadding = self.leftPadding
-@@ -1945,6 +1966,7 @@ public class ArraysCache: BaseKVCache {
+@@ -1964,6 +1984,7 @@ public class ArraysCache: BaseKVCache {
          cache = zip(cache, other.cache).map { c, o in
              concatenate(c, o)
          }
@@ -268,7 +149,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
          leftPadding = concatenate(leftPadding, other.leftPadding)
          lengths = concatenate(lengths, other.lengths)
      }
-@@ -2064,7 +2086,7 @@ public class ArraysCache: BaseKVCache {
+@@ -2083,7 +2104,7 @@ public class ArraysCache: BaseKVCache {
  }
 
  /// Simple cache for Mamba-style state space models
@@ -277,7 +158,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      public override class var serializedClassName: String? { "MambaCache" }
 
      public override class func restore(
-@@ -2075,6 +2097,8 @@ public class MambaCache: ArraysCache {
+@@ -2094,6 +2115,8 @@ public class MambaCache: ArraysCache {
          return cache
      }
 
@@ -286,7 +167,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      private struct SpeculativeCheckpoint {
          var state: [MLXArray?]
          var offset: Int
-@@ -2083,11 +2107,42 @@ public class MambaCache: ArraysCache {
+@@ -2102,6 +2125,7 @@ public class MambaCache: ArraysCache {
      }
 
      private var speculativeCheckpoint: SpeculativeCheckpoint?
@@ -294,6 +175,8 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
 
      public init(leftPadding: [Int]? = nil) {
          super.init(size: 2, leftPadding: leftPadding)
+@@ -2112,6 +2136,36 @@ public class MambaCache: ArraysCache {
+         super.init(size: size)
      }
 
 +    // Only speculative verification saves a rollback point. An ordinary
@@ -329,16 +212,19 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      /// Save the recurrent state at the last unconditionally committed token
      /// inside a speculative verification pass.
      package func saveSpeculativeCheckpoint(
-@@ -2096,7 +2151,7 @@ public class MambaCache: ArraysCache {
-         advancedBy tokenCount: Int
-     ) {
+@@ -2125,8 +2179,10 @@ public class MambaCache: ArraysCache {
+     /// Save every slot at the last unconditionally committed token inside a
+     /// speculative verification pass.
+     package func saveSpeculativeCheckpoint(states: [MLXArray], advancedBy tokenCount: Int) {
++        var snapshot: [MLXArray?] = states
++        if snapshot.indices.contains(1) { snapshot[1] = storedDelta(snapshot[1]) }
          speculativeCheckpoint = SpeculativeCheckpoint(
--            state: [convState, recurrentState],
-+            state: [convState, storedDelta(recurrentState)],
+-            state: states,
++            state: snapshot,
              offset: offset,
              leftPadding: leftPadding.map { $0 - tokenCount },
              lengths: lengths.map { $0 - tokenCount })
-@@ -2109,12 +2164,17 @@ public class MambaCache: ArraysCache {
+@@ -2139,12 +2195,17 @@ public class MambaCache: ArraysCache {
      @discardableResult
      package func restoreSpeculativeCheckpoint() -> Bool {
          guard let checkpoint = speculativeCheckpoint else { return false }
@@ -358,7 +244,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      }
 
      package func discardSpeculativeCheckpoint() {
-@@ -2467,6 +2527,7 @@ public class CacheList: BaseKVCache {
+@@ -2497,6 +2558,7 @@ public class CacheList: BaseKVCache {
      public override func copy() -> any KVCache {
          let copiedCaches = caches.map { $0.copy() }
          let new = CacheList(caches: copiedCaches)
@@ -366,7 +252,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
          return new
      }
 
-@@ -2533,11 +2594,12 @@ public class CacheList: BaseKVCache {
+@@ -2563,11 +2625,12 @@ public class CacheList: BaseKVCache {
 
      @discardableResult
      public override func trim(_ n: Int) -> Int {
@@ -380,7 +266,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
          return result
      }
 
-@@ -2610,10 +2672,11 @@ public class CacheList: BaseKVCache {
+@@ -2640,10 +2703,11 @@ public class CacheList: BaseKVCache {
 
  // MARK: - Error Types
 
@@ -394,7 +280,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
  }
 
  // MARK: - Utility Functions
-@@ -3117,28 +3180,31 @@ private func canRewindConvolutionCache(_ cache: KVCache, positions: Int) -> Bool
+@@ -3221,29 +3285,31 @@ private func canRewindConvolutionCache(_ cache: KVCache, positions: Int) -> Bool
  package func rewindSpeculativePromptCache(
      _ cache: [KVCache], numTokens: Int
  ) -> Int {
@@ -408,7 +294,8 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
      guard numTokens > 0,
          cache.allSatisfy({ entry in
 -            if entry.isTrimmable {
--                return entry.offset >= numTokens
+-                // A cache list holds its offsets in its children.
+-                return entry.maxTrimCount >= numTokens
 -                    && canRewindConvolutionCache(entry, positions: numTokens)
 +            if let recurrent = recurrentCheckpoint(entry) {
 +                return numTokens == 1 && recurrent.hasSpeculativeCheckpoint
@@ -418,7 +305,7 @@ index 83623729883baff5e747c90a90861079b80f5a9f..9420ebb1de134945f39fd773b4430535
 -            // caches (for example LFM's RewindableConvolutionCache).
 -            return numTokens == 1
 -                && (entry as? MambaCache)?.hasSpeculativeCheckpoint == true
-+            return entry.isTrimmable && entry.offset >= numTokens
++            return entry.isTrimmable && entry.maxTrimCount >= numTokens
 +                && canRewindConvolutionCache(entry, positions: numTokens)
          })
      else { return 0 }
@@ -475,7 +362,7 @@ index 192d733d45064b7fab08d2fbb5295b3e76d4100d..f35662f2e66a5bd21ebc7307bc0d01a3
          package init?(legacyBitWidth: Int) {
              switch legacyBitWidth {
 diff --git a/Libraries/MLXLMCommon/KVCachePlan.swift b/Libraries/MLXLMCommon/KVCachePlan.swift
-index 3a6d1a29388f7638111218fc377e2b8b095949c6..8866011b01cdad55497d009b0f5ef410cb1583fc 100644
+index ed6f038775ede14fe9537eb7501eab9e5418a0a6..4631534051aca521248c8c0e8960630fa9237517 100644
 --- a/Libraries/MLXLMCommon/KVCachePlan.swift
 +++ b/Libraries/MLXLMCommon/KVCachePlan.swift
 @@ -11,6 +11,9 @@ package struct KVCachePlan: Sendable, Equatable {
@@ -528,16 +415,7 @@ index 3a6d1a29388f7638111218fc377e2b8b095949c6..8866011b01cdad55497d009b0f5ef410
          storage.cache = try validated(storage.cache)
          return storage
      }
-@@ -572,6 +590,8 @@ package final class KVCacheStorage {
-         let leaves = KVCacheTree.leaves(in: cache)
-         let attentionOffsets = leaves.filter(\.isAttentionCache).map { $0.cache.offset }
-         if let inferred = attentionOffsets.min() {
-+            // Active layers validate all offsets against their request before prefill and throw on mismatch.
-+            if leaves.contains(where: { $0.cache is any ActiveAttentionLayer }) { return inferred }
-             assert(
-                 attentionOffsets.allSatisfy { $0 == inferred },
-                 "Attention cache offsets diverged before storage adoption")
-@@ -614,6 +634,15 @@ extension GenerateParameters {
+@@ -631,6 +649,15 @@ extension GenerateParameters {
      }
 
      package func kvCachePlan() throws -> KVCachePlan {
@@ -553,7 +431,7 @@ index 3a6d1a29388f7638111218fc377e2b8b095949c6..8866011b01cdad55497d009b0f5ef410
          let configuration = try resolvedKVCacheConfiguration()
          let requestSource: KVCacheStatus.RequestSource? =
              if configuration == nil {
-@@ -625,7 +654,8 @@ extension GenerateParameters {
+@@ -642,7 +669,8 @@ extension GenerateParameters {
              }
          return KVCachePlan(
              configuration: configuration,

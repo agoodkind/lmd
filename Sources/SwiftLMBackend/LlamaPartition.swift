@@ -9,7 +9,6 @@
 import AppLogger
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
 
@@ -315,7 +314,7 @@ extension LlamaPartition {
       self.config = config
       let source =
         try config.modelType == .qwen35
-        ? Qwen35PartitionBlock.prepareWeights(weights, tied: config.tieWordEmbeddings) : weights
+        ? LlamaPartitionWeights.prepareHybrid(weights, tied: config.tieWordEmbeddings) : weights
       var reader = try LlamaPartitionWeights(
         source: source,
         configuration: configuration,

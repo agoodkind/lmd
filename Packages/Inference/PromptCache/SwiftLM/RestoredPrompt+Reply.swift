@@ -19,11 +19,12 @@ extension RestoredPrompt {
   func begin(
     _ context: ModelContext,
     input: LMInput,
-    handler: ChatTokenLoopHandler,
+    handler: ChatHandler,
     iterator: TokenIterator?
   ) async throws -> PreparedGeneration {
     if let selection {
-      return try selectedReply(context, runs: selection.runs, skipped: selection.skipped)
+      return try selectedReply(
+        context, handler: handler, runs: selection.runs, skipped: selection.skipped)
     }
     var promptLayers = cache
     let stream: AsyncStream<Generation>
@@ -37,9 +38,9 @@ extension RestoredPrompt {
       )
     }
     if let draft = request.draftModelRef {
-      stream = try await speculativeReply(context, draft: draft)
+      stream = try await speculativeReply(context, draft: draft, handler: handler)
     } else if request.config.mtpDrafter != nil || request.config.mtp {
-      stream = try await multiTokenReply(context, input: input)
+      stream = try await multiTokenReply(context, input: input, handler: handler)
     } else if !skipCache, !request.config.turboKV,
       PromptCache.supportsReply(cache, allowStored: true)
     {
@@ -52,19 +53,19 @@ extension RestoredPrompt {
       )
       saveReply(reply)
       return (reply.stream, nil)
-    } else {
-      stream = try chatGenerateStream(
+    } else if let model = context.model as? any BlockDiffusionLanguageModel {
+      let sequence = try BlockDiffusionTokenIterator(
         input: input,
+        model: model,
         cache: cache,
         parameters: parameters,
-        context: context,
-        components: request.genComponents,
-        tools: request.toolSpecs,
-        enableThinking: request.enableThinking,
-        thinkingPreOpened: request.thinkingPreOpened,
-        suspensionSlot: suspensionSlot,
-        preparedIterator: iterator
-      ) { promptLayers = $0 }
+        components: request.genComponents)
+      stream = handler.generate(sequence, input: input, context: context)
+    } else {
+      let sequence = try iterator ?? tokenIterator(context, input: input, cache: cache)
+      promptLayers = sequence.cache
+      stream = handler.generate(
+        sequence, input: input, context: context, suspension: suspensionSlot)
     }
     return (stream, savePrompt(promptLayers))
   }
@@ -72,7 +73,7 @@ extension RestoredPrompt {
   private func hybridReply(
     _ context: ModelContext,
     input: LMInput,
-    handler: ChatTokenLoopHandler,
+    handler: ChatHandler,
     iterator: TokenIterator?,
     boundary: Int
   ) throws -> PreparedGeneration {
@@ -90,23 +91,27 @@ extension RestoredPrompt {
       saveRecurrentReply(reply, snapshot: snapshot, boundary: boundary)
       return (reply.stream, nil)
     }
-    let stream = try chatGenerateStream(
-      input: input,
-      cache: cache,
-      state: state,
-      parameters: parameters,
-      context: context,
-      components: request.genComponents,
-      tools: request.toolSpecs,
-      enableThinking: request.enableThinking,
-      thinkingPreOpened: request.thinkingPreOpened,
-      suspensionSlot: suspensionSlot,
-      preparedIterator: iterator
-    )
+    let sequence = try iterator ?? tokenIterator(context, input: input, cache: cache, state: state)
+    let stream = handler.generate(
+      sequence, input: input, context: context, suspension: suspensionSlot)
     return (stream, nil)
   }
 
-  private func selectedReply(_ context: ModelContext, runs: [Range<Int>], skipped: Int) throws
+  private func tokenIterator(
+    _ context: ModelContext, input: LMInput, cache: [KVCache], state: LMOutput.State? = nil
+  ) throws -> TokenIterator {
+    try TokenIterator(
+      input: input,
+      model: context.model,
+      cache: cache,
+      state: state,
+      parameters: parameters,
+      components: request.genComponents)
+  }
+
+  private func selectedReply(
+    _ context: ModelContext, handler: ChatHandler, runs: [Range<Int>], skipped: Int
+  ) throws
     -> PreparedGeneration
   {
     try Task.checkCancellation()
@@ -120,23 +125,14 @@ extension RestoredPrompt {
     request.slot.prefill.skippedTokens = skipped
     let selected = LMInput(text: sliceText(request.lmInput.text, from: prefix))
     // A later request can select different rows from the same prompt.
-    let stream = try chatGenerateStream(
-      input: selected,
-      cache: layers,
-      parameters: parameters,
-      context: context,
-      components: request.genComponents,
-      tools: request.toolSpecs,
-      enableThinking: request.enableThinking,
-      thinkingPreOpened: request.thinkingPreOpened
-    )
-    return (stream, nil)
+    let sequence = try tokenIterator(context, input: selected, cache: layers)
+    return (handler.generate(sequence, input: selected, context: context), nil)
   }
 
   private func replyGeneration(
     _ context: ModelContext,
     input: LMInput,
-    handler: ChatTokenLoopHandler,
+    handler: ChatHandler,
     iterator: TokenIterator?,
     recurrent: RecurrentReply?
   ) throws -> ReplyGeneration {
@@ -154,7 +150,9 @@ extension RestoredPrompt {
     )
   }
 
-  private func speculativeReply(_ context: ModelContext, draft: DraftModelRef) async throws
+  private func speculativeReply(
+    _ context: ModelContext, draft: DraftModelRef, handler: ChatHandler
+  ) async throws
     -> AsyncStream<Generation>
   {
     log.debug("draft.started")
@@ -170,71 +168,45 @@ extension RestoredPrompt {
       scope: scope,
       prefill: request.slot.prefill
     ).prepare()
-    return try chatGenerateStream(
-      input: request.lmInput,
-      cache: cache,
-      parameters: parameters,
-      context: context,
-      draftModel: draft.model,
-      numDraftTokens: request.numDraftTokens,
-      tools: request.toolSpecs,
-      enableThinking: request.enableThinking,
-      thinkingPreOpened: request.thinkingPreOpened,
-      preparedSpeculativeIterator: prepared
-    )
+    let iterator =
+      try prepared
+      ?? SpeculativeTokenIterator(
+        input: request.lmInput,
+        mainModel: context.model,
+        draftModel: draft.model,
+        mainCache: cache,
+        parameters: parameters,
+        numDraftTokens: request.numDraftTokens,
+        nativeDraftCache: StandardDraftPrompt.usesNativeDraft(parameters))
+    return handler.generate(iterator, input: request.lmInput, context: context)
   }
 
-  private func multiTokenReply(_ context: ModelContext, input: LMInput) async throws
-    -> AsyncStream<Generation>
-  {
-    let count = request.config.numMtpTokens
-    if let drafter = request.config.mtpDrafter {
-      // The target container keeps exclusive access until the drafter finishes this call.
-      nonisolated(unsafe) let target = context
-      nonisolated(unsafe) let layers = cache
-      return try await drafter.perform { [parameters, request, scope] draft in
-        let prepared = try await NativeMTPPrompt(
-          input: input,
-          tokens: request.promptTokens,
-          target: target.model,
-          targetCache: layers,
-          drafter: draft.model,
-          parameters: parameters,
-          blockSize: mtpVerificationBlock(parameters: parameters, draftTokens: count),
-          components: request.genComponents,
-          store: request.promptCache,
-          scope: scope,
-          prefill: request.slot.prefill
-        ).prepare()
-        return try chatGenerateStream(
-          input: input,
-          cache: layers,
-          parameters: parameters,
-          context: target,
-          components: request.genComponents,
-          mtpDrafter: draft.model,
-          numMTPTokens: count,
-          tools: request.toolSpecs,
-          enableThinking: request.enableThinking,
-          thinkingPreOpened: request.thinkingPreOpened,
-          preparedMTPIterator: prepared
-        )
-      }
-    }
-    guard let target = mtpContext(main: context, assistant: request.mtpAssistant) else {
+  private func multiTokenReply(
+    _ context: ModelContext, input: LMInput, handler: ChatHandler
+  ) async throws -> AsyncStream<Generation> {
+    guard let drafter = request.config.mtpDrafter else {
       throw ValidationError("The selected model does not provide a compatible MTP head.")
     }
-    return try chatGenerateStream(
-      input: input,
-      cache: cache,
-      parameters: parameters,
-      context: target,
-      mtp: true,
-      numMTPTokens: count,
-      tools: request.toolSpecs,
-      enableThinking: request.enableThinking,
-      thinkingPreOpened: request.thinkingPreOpened
-    )
+    // The target container keeps exclusive access until the drafter finishes this call.
+    nonisolated(unsafe) let target = context
+    nonisolated(unsafe) let layers = cache
+    return try await drafter.perform { [parameters, request, scope] draft in
+      let iterator = try await NativeMTPPrompt(
+        input: input,
+        tokens: request.promptTokens,
+        target: target.model,
+        targetCache: layers,
+        drafter: draft.model,
+        parameters: parameters,
+        blockSize: mtpVerificationBlock(
+          parameters: parameters, draftTokens: request.config.numMtpTokens),
+        components: request.genComponents,
+        store: request.promptCache,
+        scope: scope,
+        prefill: request.slot.prefill
+      ).prepare()
+      return handler.generate(iterator, input: input, context: target)
+    }
   }
 
   private func savePrompt(_ layers: [KVCache]) -> (() async -> Void)? {

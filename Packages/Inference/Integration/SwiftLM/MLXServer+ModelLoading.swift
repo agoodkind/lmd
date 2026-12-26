@@ -22,24 +22,26 @@ extension MLXServer {
   private static let adapterDigestLength = 64
 
   func validateAdapter() throws {
-    guard adapter != nil || adapterDigest != nil else { return }
-    guard let adapter, adapter.hasPrefix("/"), let adapterDigest,
+    guard inference.adapter != nil || inference.adapterDigest != nil else { return }
+    guard let adapter = inference.adapter, adapter.hasPrefix("/"),
+      let adapterDigest = inference.adapterDigest,
       adapterDigest.utf8.count == Self.adapterDigestLength,
       adapterDigest.allSatisfy(\.isHexDigit)
     else {
       throw ValidationError(
         "Provide --adapter with an absolute path and --adapter-digest with 64 hex digits.")
     }
-    guard !audio, !streamExperts, !dflash, !mtp, draftModel == nil, specPrefillDraft == nil,
-      coreMLPrefillPath == nil, exportPrefill == nil, !info
+    guard !audio, !streamExperts, !dflash, !mtp, draftModel == nil, inference.usesDefaultPrefill,
+      !info
     else {
       throw ValidationError("Use LoRA with ordinary MLX text or vision generation.")
     }
   }
 
   func loadAdapter(into container: ModelContainer) async throws -> String? {
-    try validateAdapter()
-    guard let adapter, let adapterDigest else { return nil }
+    guard let adapter = inference.adapter, let adapterDigest = inference.adapterDigest else {
+      return nil
+    }
     let revision = try LocalLoRAAdapter.inspect(at: URL(fileURLWithPath: adapter), log: log)
     guard revision.digest == adapterDigest.lowercased() else {
       throw ValidationError("The LoRA adapter changed. Inspect the adapter and reload the model.")
@@ -66,7 +68,7 @@ extension MLXServer {
     downloader: any Downloader
   ) async throws -> MTPDrafterContainer? {
     guard mtp else { return nil }
-    if turboKV || attentionFormat != nil,
+    if turboKV || inference.attentionFormat != nil,
       loadedAsVision || modelType.map(Qwen35MTPDraftModel.modelTypes.contains) != true
     {
       throw ValidationError("Compressed MTP requires an embedded Qwen text head.")
@@ -85,13 +87,10 @@ extension MLXServer {
     let qwen = modelType.map(Qwen35MTPDraftModel.modelTypes.contains) ?? false
     let gemma = gemmaAssistantTarget(modelType)
     guard qwen || gemma else {
-      if mtpAssistantModel == nil {
-        let supported = await target.perform { context in context.model is any MTPLanguageModel }
-        guard supported else {
-          throw ValidationError("The selected model does not support --mtp.")
-        }
+      if mtpAssistantModel != nil {
+        throw ValidationError("The selected MTP assistant cannot predict tokens for this model.")
       }
-      return nil
+      throw ValidationError("The selected model does not support --mtp.")
     }
     if gemma, !loadedAsVision || mtpAssistantModel == nil {
       throw ValidationError("Load a Gemma 4 vision-language target and a compatible MTP assistant.")
@@ -117,15 +116,47 @@ extension MLXServer {
     }
   }
 
-  func ggufCheckpoint(at url: URL) throws -> (
-    info: GGUFModelInfo, configuration: ModelConfiguration
-  ) {
-    try validateExpertOptions()
+  struct GGUFCheckpoint {
+    let url: URL
+    let info: GGUFModelInfo
+    let configuration: ModelConfiguration
+
+    var architecture: ModelArchitectureInfo {
+      ModelArchitectureInfo(
+        modelType: info.architecture, processorClass: nil, supportsVision: info.projectorURL != nil)
+    }
+
+    func profile(modelId: String) -> ModelProfile {
+      ModelProfile(
+        modelType: info.architecture,
+        numLayers: info.layers,
+        hiddenSize: info.hiddenSize,
+        numAttentionHeads: info.attentionHeads,
+        numKVHeads: info.kvHeads,
+        headDim: info.headSize,
+        intermediateSize: info.intermediateSize,
+        vocabSize: info.vocabularySize,
+        quantBits: info.bitsPerWeight,
+        isMoE: info.expertCount != nil,
+        numExperts: info.expertCount,
+        numActiveExperts: info.activeExpertCount,
+        weightFileSizeBytes: Int(info.weightBytes),
+        modelId: modelId)
+    }
+  }
+
+  func localGGUF(phase: inout LoadPhase) throws -> GGUFCheckpoint? {
+    let url = URL(filePath: model)
+    guard url.pathExtension.lowercased() == "gguf", !url.hasDirectoryPath else { return nil }
+    phase = .architectureProbe
+    return try ggufCheckpoint(at: url)
+  }
+
+  func ggufCheckpoint(at url: URL) throws -> GGUFCheckpoint {
     guard !streamExperts || !dflash else {
       throw ValidationError("Use native Qwen4 safetensors for streamed DFlash2.")
     }
     guard !audio else { throw ValidationError("GGUF loading does not support audio.") }
-    try validateVisionDFlash()
     let textDraft = dflash ? !vision : draftModel != nil
     guard !vision || !textDraft else {
       throw ValidationError("GGUF vision requires --dflash with a separate draft model.")
@@ -139,7 +170,7 @@ extension MLXServer {
     try validateGGUF(info)
     var configuration = ModelConfiguration(directory: url)
     configuration.streamExperts = streamExperts
-    return (info, configuration)
+    return GGUFCheckpoint(url: url, info: info, configuration: configuration)
   }
 
   private func validateGGUF(_ info: GGUFModelInfo) throws {
@@ -181,13 +212,15 @@ extension MLXServer {
     case "qwen4_moe", "qwen4_moe_text":
       return
     case "qwen3_5_moe":
-      guard !dflash, !turboKV || mtp, kvBits == nil, attentionFormat != .nvfp4 else {
+      guard !dflash, !turboKV || mtp, inference.kvBits == nil, inference.attentionFormat != .nvfp4
+      else {
         throw ValidationError(
           "Use native, BF16 or INT8 attention with Qwen3.5 experts, or TurboQuant with MTP.")
       }
     case "mimo_v2", "deepseek_v4":
-      guard parallel == 1, !dflash, !turboKV, kvBits == nil, attentionFormat == nil,
-        stateFormat == .fp32, recurrentSnapshot == .exact
+      guard parallel == 1, !dflash, !turboKV, inference.kvBits == nil,
+        inference.attentionFormat == nil,
+        inference.stateFormat == .fp32, inference.recurrentSnapshot == .exact
       else {
         throw ValidationError("Use one native text slot with streamed MiMo or DeepSeek experts.")
       }
@@ -216,11 +249,10 @@ extension MLXServer {
   }
 
   func validateD1Options() throws {
-    guard !audio, !streamExperts, !ssdPrefetch, gpuLayers == nil, !preemption, parallel == 1,
-      !mtp, !dflash, draftModel == nil, specPrefillDraft == nil, adapter == nil,
-      coreMLPrefillPath == nil, !calibrate, !turboKV, kvBits == nil, attentionFormat == nil,
-      activeKVDiskMB == nil, recurrentSnapshot == .exact, stateFormat == .fp32,
-      promptCacheEntries == 1, promptCacheDiskMB == 0
+    guard !audio, !streamExperts, !ssdPrefetch, gpuLayers == nil, !inference.preemption,
+      parallel == 1,
+      !mtp, !dflash, draftModel == nil, inference.specPrefillDraft == nil, inference.adapter == nil,
+      inference.coreMLPrefillPath == nil, !calibrate, usesNativeCache
     else {
       throw ValidationError("Use one D1 scoring slot without generation, cache or adapter options.")
     }
@@ -232,33 +264,35 @@ extension MLXServer {
   func supportsContinuousBatching(
     _ container: ModelContainer, batchVision: Bool, audioEnabled: Bool
   ) async -> Bool {
-    guard parallel > 1 || batchVision || preemption,
+    guard parallel > 1 || batchVision || inference.preemption,
       !audioEnabled, !mtp, !dflash, draftModel == nil,
-      coreMLPrefillPath == nil, specPrefillDraft == nil, activeKVDiskMB == nil
+      inference.coreMLPrefillPath == nil, inference.specPrefillDraft == nil,
+      inference.activeKVDiskMB == nil
     else { return false }
     // The vision path already checked this container before opening its prompt cache.
-    if batchVision { return stateFormat == .fp32 && attentionFormat != .nvfp4 }
-    if turboKV, ctxSize != nil || kvBits != nil || preemption { return false }
-    if kvBits != nil || turboKV {
+    if batchVision { return inference.stateFormat == .fp32 && inference.attentionFormat != .nvfp4 }
+    if turboKV, ctxSize != nil || inference.kvBits != nil || inference.preemption { return false }
+    if inference.kvBits != nil || turboKV {
       let dense = await container.perform { context in
         context.model is Qwen2Model || context.model is Qwen3Model || context.model is LlamaModel
       }
       guard dense else { return false }
     }
     return await ContinuousBatcher.supports(
-      container, recurrentState: stateFormat, attentionFormat: attentionFormat)
+      container, recurrentState: inference.stateFormat, attentionFormat: inference.attentionFormat)
   }
 
   func validateExpertOptions() throws {
     guard streamExperts else { return }
-    guard parallel > 0, !preemption, !ssdPrefetch,
+    guard !inference.preemption, !ssdPrefetch,
       !vision, !audio, dflash || draftModel == nil
     else {
       throw ValidationError(
-        "Use positive text slot counts without preemption, prefetch or a standard draft.")
+        "Use text slots without preemption, prefetch or a standard draft.")
     }
     if mtp {
-      guard mtpAssistantModel == nil, kvBits == nil, attentionFormat != .nvfp4, stateFormat == .fp32
+      guard mtpAssistantModel == nil, inference.kvBits == nil, inference.attentionFormat != .nvfp4,
+        inference.stateFormat == .fp32
       else {
         throw ValidationError(
           "Use the embedded Qwen3.5 MoE prediction head with native, BF16, INT8 or TurboQuant attention."
@@ -266,9 +300,9 @@ extension MLXServer {
       }
     }
     guard dflash else { return }
-    guard noVision, draftModel != nil, !turboKV, kvBits == nil,
-      activeKVDiskMB == nil, coreMLPrefillPath == nil,
-      specPrefillDraft == nil, adapter == nil, gpuLayers == nil
+    guard noVision, draftModel != nil, !turboKV, inference.kvBits == nil,
+      inference.activeKVDiskMB == nil, inference.coreMLPrefillPath == nil,
+      inference.specPrefillDraft == nil, inference.adapter == nil, gpuLayers == nil
     else {
       throw ValidationError(
         "Use a local Qwen4 DFlash2 draft with MLX text and an uncompressed indexer.")

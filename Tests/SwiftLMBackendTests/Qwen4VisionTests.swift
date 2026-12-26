@@ -63,6 +63,7 @@ final class Qwen4VisionTests: XCTestCase {
       let reference = Qwen3VLProcessor(config, tokenizer: tokenizer)
       let (pixels, _) = try reference.preprocess(
         images: frames.map { try $0.image.asCIImage() }, processing: input.processing)
+      expect(video.frames?.map(\.t)) == [1, 1]
       expect(video.pixels.shape) == pixels.shape
       expect(arrayEqual(video.pixels, pixels).item(Bool.self)) == true
       expect(result.text.tokens.asArray(Int.self)) == [3, 0, 1, 2, 4, 0, 1, 2]
@@ -94,6 +95,35 @@ final class Qwen4VisionTests: XCTestCase {
         parts.first?["type"] == "video"
       else { throw MLXLMCommon.TokenizerError.missingChatTemplate }
       return [0, 1, 2]
+    }
+  }
+
+  func testFlashNextLoadsTextAndFlattenedVisionWeights() async throws {
+    try await Device.withDefaultDevice(.cpu) {
+      await LMDModelTypes.register()
+      let config =
+        metadata
+        .replacingOccurrences(of: "qwen4_moe", with: "qwen4_exp")
+        .replacingOccurrences(
+          of: #""image_token_id":60"#,
+          with: #""image_token_id":60,"architectures":["Qwen4ExpForConditionalGeneration"]"#)
+      let model = try await VLMTypeRegistry.shared.createModel(
+        configuration: Data(config.utf8), modelType: "qwen4_exp")
+      let embeddings = MLXArray.ones([64, 32])
+      let patches = MLXArray(0..<(16 * 24)).reshaped(16, 24).asType(.float32)
+      let weights = [
+        "model.language_model.embed_tokens.weight": embeddings,
+        "model.visual.patch_embed.proj.weight": patches,
+      ]
+      let checkpoint = try model.prepareCheckpoint(.init(weights: weights))
+      try model.update(
+        parameters: .unflattened(checkpoint.weights), verify: [.noUnusedKeys, .shapeMismatch])
+      let loaded = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+      let text = try XCTUnwrap(loaded["model.embed_tokens.weight"])
+      let vision = try XCTUnwrap(loaded["vision_tower.patch_embed.proj.weight"])
+      let expected = patches.reshaped(16, 3, 2, 2, 2).transposed(0, 2, 3, 4, 1)
+      expect(arrayEqual(text, embeddings).item(Bool.self)) == true
+      expect(arrayEqual(vision, expected).item(Bool.self)) == true
     }
   }
 

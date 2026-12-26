@@ -105,6 +105,7 @@ let package = Package(
         .product(name: "Tokenizers", package: "swift-transformers"),
       ],
       path: "Products/Patched/SwiftLM/Sources/MLXInferenceCore",
+      exclude: ["InferenceEngine.swift"],
       swiftSettings: [.swiftLanguageMode(.v5), .enableExperimentalFeature("StrictConcurrency")]
     ),
     .executableTarget(
@@ -372,7 +373,9 @@ let package = Package(
     nimbleTests(
       "SwiftLMBackendTests",
       dependencies: [
-        "AppLogger", "LMDServing", "MLXInferenceCore", "SwiftLMBackend", "SwiftLMCore",
+        "AppLogger", "DFlash", "LMDServing", "MLXInferenceCore", "SwiftLM", "SwiftLMBackend",
+        "SwiftLMCore",
+        .product(name: "Hummingbird", package: "hummingbird"),
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "LMDModels", package: "LMDModels"),
         .product(name: "MLX", package: "mlx-swift"),
