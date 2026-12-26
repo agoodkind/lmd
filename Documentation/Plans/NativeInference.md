@@ -40,11 +40,11 @@ The comparison counts patch files and added production Swift lines separately. E
 | Dependency | Patch files at `32f74cab` | Current files | Added lines at `32f74cab` | Current added lines |
 | --- | ---: | ---: | ---: | ---: |
 | SwiftLM | 201 | 9 | 11,070 | 1,675 |
-| mlx-swift-lm | 237 | 19 | 32,171 | 3,069 |
+| mlx-swift-lm | 237 | 18 | 32,171 | 3,004 |
 | mlx-swift | 9 | 3 | 52 | 52 |
 | mlx-audio-swift | 13 | 3 | 922 | 900 |
 
-All 34 patches explain why LMD needs the change. Each links to related upstream issues. Both build patches retain their dependency update banners.
+All 33 patches explain why LMD needs the change. Each links to related upstream issues. Both build patches retain their dependency update banners.
 
 Compared with [the merge of #167](https://github.com/agoodkind/lmd/pull/167), the patches add 3,727 fewer production Swift lines. The Metal backend also adds nine fewer C++ lines. LMD's production sources grew by 6,101 lines after deletions. The table separates code that needs internal APIs from code that compiles in LMD's own targets.
 
@@ -108,7 +108,6 @@ The model library still needs the following changes for features that use intern
 | 0008 Embedding and ranking | 307 | 263 | LMD calls Jina scoring with the library's document limit. The embedding encoder needs access to LFM2 layers. |
 | 0009 Decisions | 218 | 164 | The LFM3 decision model needs the internal text decoder and image features. |
 | 0010 Document recognition | 398 | 156 | The OCR decoder uses the internal DeepSeek expert constructor and GLM image encoder. |
-| 0011 Gemma video | 192 | 65 | Gemma's private encoder crops padding from frames and projects the final token's scores. |
 | 0012 DeepSeek | 90 | 18 | The library selects the V4.1 parser and returns every tool call in a response frame. |
 | 0013 GLM | 61 | 61 | GLM models need access to expert constructors and the video frame budget. |
 | 0014 Inkling | 133 | 133 | Inkling 2 supplies embeddings and scores during draft verification. |
@@ -117,7 +116,7 @@ The model library still needs the following changes for features that use intern
 | 0017 Qwen vision and recurrence | 715 | 598 | Drafts need intermediate decoder outputs and recurrent state. Kimi and GLM need the internal decay calculation. The count includes 138 unchanged lines for distributed inference. |
 | 0018 Generation | 531 | 302 | The token loop controls sampling, cancellation and cache updates. |
 | GGUF checkpoint patch | 546 | 0 | LMD supplies the checkpoint loader, test exporter and GGML license. |
-| Total | 5,592 | 3,069 | The model library needs 18 feature patches and one build patch. |
+| Total | 5,592 | 3,004 | The model library needs 17 feature patches and one build patch. |
 
 LMD registers Qwen3 Omni at server startup and when the standalone engine inspects a local checkpoint. Inkling and Qwen3 Omni share the library's Qwen2 message formatter. The registry comparison counts only models that the library registers itself.
 

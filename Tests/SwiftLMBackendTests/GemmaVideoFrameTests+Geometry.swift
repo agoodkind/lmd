@@ -17,6 +17,8 @@ import MLXVLM
 import Nimble
 import XCTest
 
+@testable import SwiftLMBackend
+
 private let log = AppLogger.logger(category: "GemmaVideoGeometryTests")
 
 extension GemmaVideoFrameTests {
@@ -88,6 +90,38 @@ extension GemmaVideoFrameTests {
     let paddedInput = LMInput(text: input.text, video: .init(pixels: pixels, frames: frames))
     let result = try logits(model: model, input: paddedInput)
     expect(allClose(original, result, rtol: 0, atol: 0).item(Bool.self)) == true
+  }
+
+  func testGroupedFramesAndImageMatchSinglePass() async throws {
+    let frameCount = 5
+    let clip = try await videoInput(
+      sizes: Array(repeating: Frame.square, count: frameCount),
+      tokenCounts: Array(repeating: Frame.squareTokens, count: frameCount)
+    )
+    let video = try XCTUnwrap(clip.video)
+    let imageToken = 258_880
+    let picture = Array(repeating: imageToken, count: Frame.squareTokens)
+    let clipTokens = clip.text.tokens.asArray(Int.self)
+    let separator = Array(clipTokens.suffix(1))
+    let tokens = separator + picture + clipTokens + picture + separator
+    let side = Frame.squareSide
+    let input = LMInput(
+      text: .init(tokens: MLXArray(tokens, [1, tokens.count])),
+      image: .init(
+        pixels: concatenated([video.pixels[..<1], 1 - video.pixels[..<1]]),
+        frames: [THW(1, side, side), THW(1, side, side)]
+      ),
+      video: video
+    )
+    let model = try makeModel()
+    model.apply { $0.asType(.float32) }
+    // The M5 GPU rounds float32 products differently for each batch shape.
+    try Device.withDefaultDevice(.cpu) {
+      let expected = try logits(target: model, input: input)
+      let actual = try logits(model: model, input: input)
+      let tolerance: Double = 1e-3
+      expect(allClose(actual, expected, rtol: tolerance, atol: tolerance).item(Bool.self)) == true
+    }
   }
 
   func testLegacyVideoSequenceLengthPreservesFortyFramesThroughInference() async throws {
@@ -174,23 +208,28 @@ extension GemmaVideoFrameTests {
   }
 
   private func logits(model: Gemma4, input: LMInput) throws -> MLXArray {
-    let result = try model.prepare(
+    try logits(target: Gemma4VideoPrompt(model), input: input)
+  }
+
+  private func logits(target: any LanguageModel, input: LMInput) throws -> MLXArray {
+    let result = try target.prepare(
       input,
-      cache: model.newCache(parameters: nil),
+      cache: target.newCache(parameters: nil),
       state: nil,
       prefill: .init(chunking: .unchunked)
     )
     guard case .logits(let output) = result else {
       throw VLMError.processing("Gemma 4 did not produce logits for the video prompt.")
     }
-    eval(output.logits)
-    return output.logits
+    let last = output.logits[0..., (-1)..., 0...]
+    eval(last)
+    return last
   }
 
   private func makeModel(patchSize: Int = 16, poolingKernelSize: Int = 3) throws -> Gemma4 {
     let metadata = """
       {
-        "model_type":"gemma4","video_token_id":258884,"video_frame_chunk_size":1,
+        "model_type":"gemma4","video_token_id":258884,
         "text_config":{
           "hidden_size":8,"num_hidden_layers":1,"intermediate_size":16,
           "num_attention_heads":1,"num_key_value_heads":1,

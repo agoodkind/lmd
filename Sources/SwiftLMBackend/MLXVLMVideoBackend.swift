@@ -221,7 +221,7 @@ public actor MLXVLMVideoBackend {
       requested: request.maxTokens, prompt: promptTokenCount, context: contextLimit)
     parameters.maxTokens = maximum
     var iterator = try TokenIterator(
-      input: input, model: context.model, parameters: parameters)
+      input: input, model: Gemma4VideoPrompt.target(for: context.model), parameters: parameters)
     var stops = VideoStopMatcher(request.stopSequences)
 
     var detokenizer = NaiveStreamingDetokenizer(tokenizer: context.tokenizer)
