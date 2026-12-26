@@ -65,7 +65,7 @@ SwiftLM owns the HTTP handlers and the live model state. LMD prepares requests a
 
 ### 3.2 Build SwiftLM
 
-Run `make prepare-sources` to reconstruct the dependencies from the pinned archives. The preparation tool checks each patch against its checksum and verifies the resulting Git tree. Edit the original sources in LMD. The next preparation replaces the generated files.
+Run `make prepare-sources` to reconstruct the dependencies from the pinned archives. The preparation tool checks each patch against its checksum and verifies the resulting Git tree. On macOS it also runs the `mlx-swift` kernel generator and verifies the generated files. Edit the original sources in LMD. The next preparation replaces the generated files.
 
 The build patches link each feature to its compilation target. SwiftLM compiles [LMD's server extensions](Packages/Inference/) with its request and draft types. The model library compiles [LMD's model extensions](Packages/LMDModels/Sources/) with its decoder layers, cache updates and sampling state. Keep upstream edits limited to integration points and required compatibility fixes. The SwiftLM build excludes the upstream benchmark and audio profiling examples that require different model APIs.
 

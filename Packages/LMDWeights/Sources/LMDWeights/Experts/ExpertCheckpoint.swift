@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import LMDGGUF
 
 public struct ExpertCheckpoint {
   public enum Model {
