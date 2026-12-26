@@ -60,7 +60,8 @@ func recognizeImageText(_ images: [Data]) async throws -> String {
       )
       return try await cpuRequest.perform(on: image)
     } retryFast: { error in
-      // On macOS 27.0, the accurate model can fail to load on every compute device.
+      // macOS 27.0.1 compiles the accurate model only for the Neural Engine, which
+      // virtual machines do not have.
       var fastRequest = request
       fastRequest.recognitionLevel = .fast
       let failure = error as NSError
