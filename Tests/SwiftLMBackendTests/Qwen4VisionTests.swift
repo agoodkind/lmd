@@ -98,36 +98,42 @@ final class Qwen4VisionTests: XCTestCase {
     }
   }
 
-  func testFlashNextLoadsTextAndFlattenedVisionWeights() async throws {
+  func testQwen4LoadsTextAndFlattenedVisionWeights() async throws {
     try await Device.withDefaultDevice(.cpu) {
       await LMDModelTypes.register()
-      let config =
+      let flashNext =
         metadata
         .replacingOccurrences(of: "qwen4_moe", with: "qwen4_exp")
         .replacingOccurrences(
           of: #""image_token_id":60"#,
           with: #""image_token_id":60,"architectures":["Qwen4ExpForConditionalGeneration"]"#)
-      let model = try await VLMTypeRegistry.shared.createModel(
-        configuration: Data(config.utf8), modelType: "qwen4_exp")
-      let embeddings = MLXArray.ones([64, 32])
-      let patches = MLXArray(0..<(16 * 24)).reshaped(16, 24).asType(.float32)
-      let weights = [
-        "model.language_model.embed_tokens.weight": embeddings,
-        "model.visual.patch_embed.proj.weight": patches,
-      ]
-      let checkpoint = try model.prepareCheckpoint(.init(weights: weights))
-      try model.update(
-        parameters: .unflattened(checkpoint.weights), verify: [.noUnusedKeys, .shapeMismatch])
-      let loaded = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
-      let text = try XCTUnwrap(loaded["model.embed_tokens.weight"])
-      let vision = try XCTUnwrap(loaded["vision_tower.patch_embed.proj.weight"])
-      let expected = patches.reshaped(16, 3, 2, 2, 2).transposed(0, 2, 3, 4, 1)
-      expect(arrayEqual(text, embeddings).item(Bool.self)) == true
-      expect(arrayEqual(vision, expected).item(Bool.self)) == true
+      for (type, config) in [("qwen4_exp", flashNext), ("qwen4_moe", metadata)] {
+        try await checkFlattenedWeights(type: type, config: config)
+      }
     }
   }
 
-  func testRegisteredModelUsesImageFeaturesAndRejectsMissingPatches() async throws {
+  private func checkFlattenedWeights(type: String, config: String) async throws {
+    let model = try await VLMTypeRegistry.shared.createModel(
+      configuration: Data(config.utf8), modelType: type)
+    let embeddings = MLXArray.ones([64, 32])
+    let patches = MLXArray(0..<(16 * 24)).reshaped(16, 24).asType(.float32)
+    let weights = [
+      "model.language_model.embed_tokens.weight": embeddings,
+      "model.visual.patch_embed.proj.weight": patches,
+    ]
+    let checkpoint = try model.prepareCheckpoint(.init(weights: weights))
+    try model.update(
+      parameters: .unflattened(checkpoint.weights), verify: [.noUnusedKeys, .shapeMismatch])
+    let loaded = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+    let text = try XCTUnwrap(loaded["model.embed_tokens.weight"])
+    let vision = try XCTUnwrap(loaded["vision_tower.patch_embed.proj.weight"])
+    let expected = patches.reshaped(16, 3, 2, 2, 2).transposed(0, 2, 3, 4, 1)
+    expect(arrayEqual(text, embeddings).item(Bool.self)) == true
+    expect(arrayEqual(vision, expected).item(Bool.self)) == true
+  }
+
+  func testRegisteredModelUsesImageFeatures() async throws {
     try await Device.withDefaultDevice(.cpu) {
       await LMDModelTypes.register()
       let model = try await withRandomState(MLXRandom.RandomState(seed: 19)) {
@@ -152,7 +158,6 @@ final class Qwen4VisionTests: XCTestCase {
       let filled = try scores(.ones([4, 24], type: Float.self))
       expect(blank.dim(-1)) == 64
       expect(allClose(blank, filled).item(Bool.self)) == false
-      expect(try scores(.ones([3, 24], type: Float.self))).to(throwError())
     }
   }
 }

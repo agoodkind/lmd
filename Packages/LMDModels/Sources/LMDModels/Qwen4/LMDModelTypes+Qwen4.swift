@@ -31,9 +31,6 @@ extension LMDModelTypes {
     await VLMTypeRegistry.shared.registerModelType("qwen4_exp") { data in
       try Qwen4MoE.makeFlashNext(data)
     }
-    await VLMTypeRegistry.shared.registerModelType("qwen4_moe") { data in
-      try Qwen4MoEVisionModel.makeModel(data)
-    }
     let processors = VLMProcessorTypeRegistry.shared
     await processors.registerProcessorType("Qwen4VLProcessor") { data, tokenizer in
       let decoder = JSONDecoder.json5()
