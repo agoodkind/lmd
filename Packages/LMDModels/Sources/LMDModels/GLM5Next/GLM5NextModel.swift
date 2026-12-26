@@ -37,20 +37,17 @@ final class GLM5NextMLP: Module, UnaryLayer {
 // MARK: - GLM5NextMoE
 
 final class GLM5NextMoE: Module, UnaryLayer {
-  let gate: GLM4MoEGate
+  let gate: GLMExpertRouter
   @ModuleInfo(key: "switch_mlp") var experts: SwitchGLU
   @ModuleInfo(key: "shared_experts") var shared: GLM5NextMLP
 
   init(_ settings: GLM5NextConfiguration.Text) {
-    gate = GLM4MoEGate(
+    gate = GLMExpertRouter(
       hiddenSize: settings.hiddenSize,
-      nRoutedExperts: settings.experts,
-      topK: settings.topK,
-      normTopkProb: settings.normalize,
-      routedScalingFactor: settings.routeScale,
-      nGroup: settings.groups,
-      topkGroup: settings.selectedGroups,
-      scoringFunc: settings.scoring)
+      experts: settings.experts,
+      selected: settings.topK,
+      normalizes: settings.normalize && settings.topK > 1,
+      scale: settings.routeScale)
     _experts.wrappedValue = SwitchGLU(
       inputDims: settings.hiddenSize,
       hiddenDims: settings.moeIntermediate,

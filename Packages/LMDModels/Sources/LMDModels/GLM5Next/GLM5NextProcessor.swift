@@ -300,22 +300,17 @@ struct GLM5NextProcessor: UserInputProcessor {
       }
       times = frames.map(\.timeStamp.seconds)
     } else {
-      let targetFPS: (CMTime) -> Double = { _ in settings.fps }
-      let decoded = try await MediaProcessing.asProcessedSequence(
+      (arrays, times) = try await VisionFrames.decoded(
         source,
         processing: processing.video,
-        targetFPS: targetFPS,
-        maxFrames: settings.maxFrames
-      ) { frame, count in
-        let frameImage = try MediaProcessing.apply(
-          frame.image.asCIImage(), processing: processing)
+        defaultFPS: settings.fps,
+        maximum: settings.maxFrames
+      ) { image, count in
+        let frameImage = MediaProcessing.apply(image, processing: processing)
         let size = try spec.canvas(
           frameImage.extent.size, frames: count, processing: processing)
-        let value = spec.render(frameImage, canvas: size, frames: count)
-        return UserInput.VideoFrame(image: .ciImage(value), timeStamp: frame.timeStamp)
+        return spec.render(frameImage, canvas: size, frames: count)
       }
-      arrays = decoded.frames
-      times = decoded.timestamps.map(\.seconds)
     }
     guard !arrays.isEmpty, arrays.count == times.count,
       times.allSatisfy({ $0.isFinite && $0 >= 0 }),

@@ -150,7 +150,7 @@ struct InklingWaveformProcessor: Sendable {
     var processing = UserInput.AudioProcessing()
     processing.sampleRate = Double(sampleRate)
     processing.channels = 1
-    return try await audio.asMLXArray(processing: processing)
+    return try await audio.waveform(processing: processing)
   }
 
   func buckets(_ samples: MLXArray) throws -> MLXArray {

@@ -12,7 +12,7 @@ The server and Qwen review compares `agoodkind/lmd-server-qwen` with [the merge 
 | 1. Implement and test with small models | Release passed | All seven in-scope [inference suites](InferenceQA.md) passed with isolated brokers. They cover lifecycle, architectures, draft decoding, embeddings, expert streaming, media and multi-token prediction. The Release broker matched the D1 reference scores. GLM-4.5V counted two prompt tokens for text and eight with an image. |
 | 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
 | 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
-| 4. Verify and prepare for review | In progress | The build verified all 30 patches against the pinned archives. LMD supplies all 18 additional SwiftLM options. At `d4b28084`, the Release build, all seven Release inference suites, 18 maintenance tests and the protected model library tests passed. |
+| 4. Verify and prepare for review | In progress | The build verified all 28 patches against the pinned archives. LMD supplies all 18 additional SwiftLM options. At `d4b28084`, the Release build, all seven Release inference suites, 18 maintenance tests and the protected model library tests passed. |
 
 ### Dependency changes
 
@@ -20,7 +20,7 @@ The server and Qwen review compares `agoodkind/lmd-server-qwen` with [the merge 
 | --- | --- |
 | Model support | LMD registers Flint, Kimi K2, Kimi K3 and K3.1. LMD implements MiniMax M3 text and vision processing. LMD also implements ColQwen2.5 retrieval, SigLIP and Qwen2 code embeddings, and ModernBERT encoding and reranking. |
 | Attention | DeepSeek V4, DeepSeek V4.1, Kimi K3 and GLM-5 Next use one implementation for per-head projections. Dense, 4-bit and 8-bit projections matched the prior implementation bit for bit in 39 CPU and 39 GPU comparisons. |
-| Vision | LMD registers DeepSeek V4.1 and GLM-5 Next for text and vision. GLM-4V and GLM-4.5V share the library's image encoder. LMD prepares their prompts and loads their weights. LMD implements DOTS, both DeepSeek OCR versions and Unlimited OCR. LMD builds the shared DeepSeek OCR decoder with attention and expert layers from the library. |
+| Vision | LMD registers DeepSeek V4.1 and GLM-5 Next for text and vision. GLM-4V and GLM-4.5V share the library's image encoder. LMD prepares their prompts and loads their weights. LMD implements DOTS, both DeepSeek OCR versions and Unlimited OCR. LMD supplies the attention and expert layers for the shared DeepSeek OCR decoder. |
 | Inkling | LMD registers both first-generation models and checks their weights and media tokens. LMD also converts Inkling 2 weights. The library exposes the decoder's embeddings and scores for draft verification. |
 | Qwen4 | The model library supplies the Flash-Next decoder for text and vision. LMD registers separate Qwen4 MoE models for expert streaming, multimodal GGUF files and per-request cache updates. [LMDWeights](../../Packages/LMDWeights/) builds their decoder layers and selects experts. |
 | Expert streaming | LMD registers MiMo V2 through the public model registry and checks its layer dimensions and expert routing. The resident and streamed loaders share weight packing checks. The server and the generation loop check the same reader for errors. |
@@ -40,10 +40,10 @@ Each count compares the final dependency tree with its own upstream revision. Pr
 | Dependency | Files at `32f74cab` | Current files | Added lines at `32f74cab` | Added lines at #168 | Current added lines | Current removed lines |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | SwiftLM | 201 | 9 | 11,070 | 1,675 | 1,210 | 1,892 |
-| mlx-swift-lm | 237 | 18 | 32,171 | 3,069 | 2,347 | 1,001 |
+| mlx-swift-lm | 237 | 16 | 32,171 | 3,069 | 2,218 | 926 |
 | mlx-swift | 9 | 3 | 52 | 52 | 52 | 18 |
 
-All 30 patches explain why LMD needs the change. Their comments link to 53 distinct upstream issues. Both build patches retain their dependency update banners.
+All 28 patches explain why LMD needs the change. Their comments link to 49 distinct upstream issues. Both build patches retain their dependency update banners.
 
 The SwiftLM server patch adds 839 production lines, down from 1,293 at #168. The server needs one additional field to tell the draft loader how many tokens a Flash-Next checkpoint supports. The model library uses its original text events and no longer needs extra fields for token IDs or probabilities.
 
@@ -101,22 +101,22 @@ The model library still needs the following changes for features that use intern
 | --- | ---: | ---: | --- |
 | 0001 Model loading | 248 | 234 | The model factory selects weight files, creates internal model layers and calls LMD's loaders. |
 | 0002 Guided generation | 222 | 177 | The library checks the grammar between model evaluation and token selection. |
-| 0003 Model adapters | 110 | 29 | Draft verification reads decoder outputs. DeepSeek OCR needs the internal Llama attention layer. |
+| 0003 Model adapters | 110 | 18 | Draft verification reads decoder outputs. Generation creates the Qwen3 attention cache inside the library. |
 | 0004 Selective prefill | 15 | 15 | The library supplies a schedule that LMD can resume between prompt chunks. |
 | 0005 Draft verification | 178 | 178 | The draft model resumes at the target model's last saved token. |
 | 0006 Attention cache | 298 | 269 | The library creates the cache layers. It must restore recurrent state after a rejected draft. |
 | 0007 Expert streaming | 100 | 100 | MiMo selects experts inside the model. LMD supplies the requested weights and reports failed reads. |
-| 0008 Embedding and ranking | 263 | 234 | LMD calls Jina scoring with the library's document limit. The embedding encoder needs access to LFM2 layers. |
-| 0009 Decisions | 164 | 158 | The LFM3 decision model needs the internal text decoder and image features. |
-| 0010 Document recognition | 156 | 156 | The OCR decoder uses the internal DeepSeek expert constructor and GLM image encoder. |
+| 0008 Embedding and ranking | 263 | 229 | LMD calls Jina scoring with the library's document limit. The embedding encoder needs access to LFM2 layers. |
+| 0009 Decisions | 164 | 154 | The LFM3 decision model needs the internal text decoder and image features. |
+| 0010 Document recognition | 156 | 127 | GLM-4V and GLM-5 Next use the library's internal image encoder. GLM-4.5V supplies its own text decoder. |
 | 0012 DeepSeek | 18 | 18 | The library selects the V4.1 parser and returns every tool call in a response frame. |
-| 0013 GLM | 61 | 61 | GLM models need access to expert constructors and the video frame budget. |
+| 0013 GLM | 61 | 0 | LMD supplies the expert layers and counts the sampled video frames. |
 | 0014 Inkling | 133 | 133 | Inkling 2 supplies embeddings and scores during draft verification. |
-| 0015 Qwen3 Omni | 19 | 19 | The library exposes the Qwen decoder and aligns audio with other inputs. |
+| 0015 Qwen3 Omni | 19 | 0 | LMD implements the text decoder and keeps audio data in memory until the processor decodes it. |
 | 0016 Qwen4 | 119 | 12 | DFlash needs the decoder's intermediate outputs and vocabulary scores. The loader must check for duplicate tables before it converts row shards. |
 | 0017 Qwen vision and recurrence | 598 | 315 | Qwen3.5 updates recurrent state inside the decoder. ColQwen2.5 reads the rows before the language head scores them. Kimi and GLM use the internal decay calculation. |
 | 0018 Generation | 302 | 239 | The token loop controls sampling, cancellation and cache updates. |
-| Total | 3,004 | 2,347 | The model library needs 17 feature patches and one build patch. |
+| Total | 3,004 | 2,218 | The model library needs 15 feature patches and one build patch. |
 
 LMD registers Qwen3 Omni at server startup and when the standalone engine inspects a local checkpoint. Inkling and Qwen3 Omni share the library's Qwen2 message formatter. The registry comparison counts only models that the library registers itself.
 

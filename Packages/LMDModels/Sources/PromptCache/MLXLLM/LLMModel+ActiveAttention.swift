@@ -73,3 +73,11 @@ extension LlamaModel: FullAttentionModel {
     try fullAttentionCache(parameters)
   }
 }
+
+// MARK: - Qwen2Model
+
+extension Qwen2Model: FullAttentionModel {
+  public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+    try fullAttentionCache(parameters)
+  }
+}

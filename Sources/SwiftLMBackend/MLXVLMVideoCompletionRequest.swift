@@ -10,6 +10,7 @@
 //
 
 import Foundation
+import LMDModels
 import MLXLMCommon
 import SwiftLMCore
 

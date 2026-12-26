@@ -390,36 +390,10 @@ index a41cfa991412b0fdf2a20cfd9e68bdd04f24ceb9..5d40b02e854c084499a370151db78b57
                  prefix: prefix, ids: ids, markers: markers, question: named.question,
                  calibrate: media == nil)
 diff --git a/Libraries/MLXDecisions/Models/D1OmniAudio.swift b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
-index aa187f441ed853fc7ec29523fafb4f1636af937c..737cf404edb5a6e0da36582554cd9f0692299ee9 100644
+index aa187f441ed853fc7ec29523fafb4f1636af937c..cebbdbac6028df28a7dc5535a39f0eeb0be9c1a2 100644
 --- a/Libraries/MLXDecisions/Models/D1OmniAudio.swift
 +++ b/Libraries/MLXDecisions/Models/D1OmniAudio.swift
-@@ -100,21 +100,19 @@ func d1OmniWaveform(_ audio: UserInput.Audio) async throws -> MLXArray {
-     switch audio.source {
-     case .array(let samples):
-         return try d1OmniWaveform(samples)
--    case .url(let url):
-+    case .url, .data:
-         var processing = UserInput.AudioProcessing()
-         processing.sampleRate = Double(D1OmniMelFrontend.sampleRate)
-         let samples: MLXArray
-         do {
--            // A new value, not the caller's, crosses into the concurrent decoder.
--            samples = try await UserInput.Audio.url(url).asMLXArray(processing: processing)
-+            samples = try await audio.asMLXArray(processing: processing)
-         } catch let error as CancellationError {
-             throw error
-         } catch {
--            throw DecisionError.invalidAudio(
--                "\(url.lastPathComponent): \(error.localizedDescription)")
-+            throw DecisionError.invalidAudio(error.localizedDescription)
-         }
-         guard samples.size > 0 else {
--            throw DecisionError.invalidAudio("\(url.lastPathComponent): the file has no samples")
-+            throw DecisionError.invalidAudio("the file has no samples")
-         }
-         return try d1OmniWaveform(samples)
-     }
-@@ -124,7 +122,7 @@ func d1OmniWaveform(_ audio: UserInput.Audio) async throws -> MLXArray {
+@@ -124,7 +124,7 @@ func d1OmniWaveform(_ audio: UserInput.Audio) async throws -> MLXArray {
 
  /// NeMo `FilterbankFeatures` in eval mode: preemphasis, centred STFT, power, Slaney mel, log and
  /// per-bin normalisation over the valid frames. Always float32.
@@ -428,7 +402,7 @@ index aa187f441ed853fc7ec29523fafb4f1636af937c..737cf404edb5a6e0da36582554cd9f06
      static let sampleRate = 16_000
      static let minimumSamples = 8_000
      static let maximumSamples = 480_000
-@@ -163,6 +161,12 @@ struct D1OmniMelFrontend {
+@@ -163,6 +163,12 @@ struct D1OmniMelFrontend {
      ///
      /// Computed in Double with librosa's float32 roundings, which reproduces it bit for bit.
      static func slaneyFilterbank(melBins: Int) -> [Float] {
@@ -441,7 +415,7 @@ index aa187f441ed853fc7ec29523fafb4f1636af937c..737cf404edb5a6e0da36582554cd9f06
          let fSp = 200.0 / 3
          let minLogHz = 1000.0
          let minLogMel = minLogHz / fSp
-@@ -193,8 +197,9 @@ struct D1OmniMelFrontend {
+@@ -193,8 +199,9 @@ struct D1OmniMelFrontend {
                  let f = Double(k) * binWidth
                  let lower = -(hz[i] - f) / (hz[i + 1] - hz[i])
                  let upper = (hz[i + 2] - f) / (hz[i + 2] - hz[i + 1])

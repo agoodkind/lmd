@@ -340,7 +340,7 @@ index 49faed67f540b562d404c9aef37efb60f22a6683..ada3851dec3c2cc62517145aef34a212
      ) -> RGB8Image {
          precondition(newWidth >= 1 && newHeight >= 1, "height and width must be > 0")
 diff --git a/Libraries/MLXVLM/EmbeddingGemma2.swift b/Libraries/MLXVLM/EmbeddingGemma2.swift
-index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3f7c8c9f5 100644
+index 9467d145bf79dcbf18ce974b3e14df09e53f808a..7814648a125013150202a68b9f80cf88fbfbd8ab 100644
 --- a/Libraries/MLXVLM/EmbeddingGemma2.swift
 +++ b/Libraries/MLXVLM/EmbeddingGemma2.swift
 @@ -26,7 +26,7 @@ nonisolated(unsafe) private let embeddingImageContext = CIContext(options: [
@@ -361,19 +361,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
          let scale = Double(input) / Double(output)
          let filterScale = max(scale, 1)
          let support = 2 * filterScale
-@@ -403,6 +403,11 @@ package struct EmbeddingGemma2AudioProcessor: Sendable {
-             processing.sampleRate = Double(sampleRate)
-             // A new value, not the caller's, crosses into the concurrent decoder.
-             samples = try await UserInput.Audio.url(url).asMLXArray(processing: processing)
-+        case .data(let data, let format):
-+            var processing = UserInput.AudioProcessing()
-+            processing.sampleRate = Double(sampleRate)
-+            samples = try await UserInput.Audio.data(data, format: format)
-+                .asMLXArray(processing: processing)
-         }
-         guard samples.ndim == 1 else { throw EmbeddingGemma2Embedding.Error.invalidMedia }
-         let frames = features(samples: samples)
-@@ -470,10 +475,20 @@ package enum EmbeddingGemma2Sequence {
+@@ -470,10 +470,20 @@ package enum EmbeddingGemma2Sequence {
      ///   Text loses its last tokens to fit `limit`; media is never cut.
      package static func tokens(
          _ segments: [Segment], configuration: EmbeddingGemma2Configuration,
@@ -395,7 +383,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
          guard textBudget >= 0 else { throw EmbeddingGemma2Embedding.Error.contextExceeded }
          let placeholders = Set(configuration.softTokenIDs)
          var tokens = [beginOfSequence]
-@@ -492,6 +507,11 @@ package enum EmbeddingGemma2Sequence {
+@@ -492,6 +502,11 @@ package enum EmbeddingGemma2Sequence {
              }
          }
          tokens.append(endOfSequence)
@@ -407,7 +395,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
          return tokens
      }
 
-@@ -558,7 +578,7 @@ package enum EmbeddingGemma2Sequence {
+@@ -558,7 +573,7 @@ package enum EmbeddingGemma2Sequence {
  ///     .init([.text("Aurora over Tromsø: "), .video(.url(movie)), .audio(.url(narration))]),
  ///     task: .document)
  /// ```
@@ -416,7 +404,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
 
      public typealias Modality = EmbeddingModality
      /// Media keeps its own budget: video samples one frame per second, at most 32, without
-@@ -577,6 +597,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+@@ -577,6 +592,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
          case placeholderInText
          case contextExceeded
          case invalidEmbedding
@@ -424,7 +412,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
          case invalidDimension
 
          public var errorDescription: String? {
-@@ -595,6 +616,8 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+@@ -595,6 +611,8 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
                  "Embedding dimensions must be 128, 256, 512, or the checkpoint output size."
              case .invalidEmbedding:
                  "The model returned an invalid embedding."
@@ -433,7 +421,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
              }
          }
      }
-@@ -683,12 +706,25 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+@@ -683,12 +701,25 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
      public func embed(
          _ inputs: [Input], task: Task, dimensions: Int? = nil
      ) async throws -> [[Float]] {
@@ -460,7 +448,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
              guard let softTokens else {
                  texts.append((index, tokens))
                  continue
-@@ -718,7 +754,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+@@ -718,7 +749,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
              }
          }
          try Swift.Task.checkCancellation()
@@ -469,7 +457,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
      }
 
      /// Embeds one item; returns a unit-length float32 vector.
-@@ -744,7 +780,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+@@ -744,7 +775,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
 
      /// The token sequence of one input, and the soft tokens that fill its media; `nil`
      /// when it has none.
@@ -478,7 +466,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..095f6ce72a5bfcc2e34dabac6bc2d7b3
          tokens: [Int], softTokens: MLXArray?
      ) {
          for part in input.parts {
-@@ -791,7 +827,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
+@@ -791,7 +822,7 @@ public actor EmbeddingGemma2Embedding: MultimodalEmbedding {
 
          let tokens = try EmbeddingGemma2Sequence.tokens(
              segments, configuration: model.config, beginOfSequence: begin, endOfSequence: end,

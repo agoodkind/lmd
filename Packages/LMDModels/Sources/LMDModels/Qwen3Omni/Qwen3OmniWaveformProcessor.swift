@@ -50,7 +50,7 @@ struct Qwen3OmniWaveformProcessor: Sendable {
   func callAsFunction(_ audio: UserInput.Audio) async throws -> MaterializedArray {
     var processing = UserInput.AudioProcessing()
     processing.sampleRate = Double(Self.sampleRate)
-    let waveform = try await audio.asMLXArray(processing: processing)
+    let waveform = try await audio.waveform(processing: processing)
     return try features(from: waveform).materialized()
   }
 

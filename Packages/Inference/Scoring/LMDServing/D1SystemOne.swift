@@ -92,6 +92,7 @@ struct D1SystemOne: Decodable {
   private static let questionRange = 1...64
   private static let imageLimit = 4
   private static let sampleRates = 8_000.0...96_000.0
+  private static let modelSampleRate = 16_000.0
   private static let audioChannels: ClosedRange<AVAudioChannelCount> = 1...2
   private static let maximumDuration = 30.0
   private static let choiceRange = 2...255
@@ -124,14 +125,16 @@ struct D1SystemOne: Decodable {
     _ = try fields.decodeIfPresent(Bool.self, forKey: .truncate)
   }
 
-  func request(imagesAllowed: Bool, audioAllowed: Bool = false) throws -> DecisionRequest {
+  func request(
+    imagesAllowed: Bool, audioAllowed: Bool = false
+  ) async throws -> DecisionRequest {
     guard !model.isEmpty, Self.questionRange.contains(questions.count) else {
       throw ScoringError("questions", "Provide a model and 1 to 64 D1 questions.")
     }
     guard videos?.isEmpty != false else {
       throw ScoringError("videos", "D1 does not accept video.")
     }
-    let clip = try audioInput(allowed: audioAllowed)
+    let clip = try await audioInput(allowed: audioAllowed)
     guard clip == nil || images?.isEmpty != false else {
       throw ScoringError("audio", "Send images or audio in a single D1 request.")
     }
@@ -176,7 +179,7 @@ struct D1SystemOne: Decodable {
     }
   }
 
-  private func audioInput(allowed: Bool) throws -> UserInput.Audio? {
+  private func audioInput(allowed: Bool) async throws -> UserInput.Audio? {
     let list = audios ?? []
     if audio == nil, list.isEmpty { return nil }
     guard allowed, list.count <= 1, audio == nil || list.isEmpty,
@@ -219,7 +222,16 @@ struct D1SystemOne: Decodable {
     else {
       throw ScoringError("audio", "Use up to 30 seconds of mono or stereo audio at 8 to 96 kHz.")
     }
-    return .data(data, format: format)
+    // Both D1 audio models use 16 kHz mono samples.
+    var processing = UserInput.AudioProcessing()
+    processing.sampleRate = Self.modelSampleRate
+    do {
+      return .array(try await UserInput.Audio.url(url).asMLXArray(processing: processing))
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      throw ScoringError("audio", "Provide a readable audio clip.")
+    }
   }
 
   private static func question(_ source: DecisionScorer.Question, name: String) throws
@@ -323,7 +335,7 @@ extension DecisionScorer {
     -> Data
   {
     let input = try JSONDecoder().decode(D1SystemOne.self, from: data)
-    let request = try input.request(
+    let request = try await input.request(
       imagesAllowed: imagesAllowed,
       audioAllowed: imagesAllowed && container.capabilities.media.contains(.audio))
     let questions = request.questions

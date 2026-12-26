@@ -8,14 +8,12 @@
 
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
 
 // MARK: - DeepseekOCRTextConfiguration
 struct DeepseekOCRTextConfiguration: Decodable, Sendable {
-  let text: DeepseekV2Configuration
-  let attention: LlamaConfiguration
+  let text: DeepseekOCRTextMetadata
   var width: Int { text.hiddenSize }
   var vocabulary: Int { text.vocabSize }
   var context: Int { text.maxPositionEmbeddings }
@@ -91,7 +89,7 @@ struct DeepseekOCRTextConfiguration: Decodable, Sendable {
       try Self.validateFullAttention(decoder)
     }
     let fields = try decoder.container(keyedBy: Key.self)
-    let settings = try DeepseekV2Configuration(from: decoder)
+    let settings = try DeepseekOCRTextMetadata(from: decoder)
     let maximumContext = referenceWindow == nil ? Limits.fullContext : Limits.extendedContext
     let expectedValueWidth =
       referenceWindow == nil ? 0 : settings.hiddenSize / max(1, settings.numAttentionHeads)
@@ -127,18 +125,6 @@ struct DeepseekOCRTextConfiguration: Decodable, Sendable {
           : "Check the non-MLA Unlimited-OCR decoder metadata.")
     }
     text = settings
-    attention = LlamaConfiguration(
-      hiddenSize: settings.hiddenSize,
-      hiddenLayers: settings.numHiddenLayers,
-      intermediateSize: settings.intermediateSize,
-      attentionHeads: settings.numAttentionHeads,
-      rmsNormEps: settings.rmsNormEps,
-      vocabularySize: settings.vocabSize,
-      kvHeads: settings.numKeyValueHeads,
-      maxPositionEmbeddings: settings.maxPositionEmbeddings,
-      ropeTheta: settings.ropeTheta,
-      ropeTraditional: false,
-      tieWordEmbeddings: false)
   }
 
   func routed(_ layer: Int) -> Bool {
@@ -146,49 +132,50 @@ struct DeepseekOCRTextConfiguration: Decodable, Sendable {
   }
 }
 
-// MARK: - DeepseekOCRLayer
+// MARK: - DeepseekOCRExpertRouter
 
-private final class DeepseekOCRLayer: Module {
-  @ModuleInfo(key: "self_attn") var attention: LlamaAttention
-  @ModuleInfo(key: "input_layernorm") var inputNorm: RMSNorm
-  @ModuleInfo(key: "post_attention_layernorm") var postNorm: RMSNorm
-  let mlp: any UnaryLayer
+private final class DeepseekOCRExpertRouter: Module, ExpertRouter {
+  @ParameterInfo(key: "weight") var weight: MLXArray
+  private let selected: Int
+  private let scale: Float
 
-  init(_ config: DeepseekOCRTextConfiguration, index: Int) {
-    _attention.wrappedValue = LlamaAttention(config.attention)
-    _inputNorm.wrappedValue = RMSNorm(dimensions: config.width, eps: config.text.rmsNormEps)
-    _postNorm.wrappedValue = RMSNorm(dimensions: config.width, eps: config.text.rmsNormEps)
-    mlp = config.text.makeMLP(routed: config.routed(index))
+  init(_ config: DeepseekOCRTextConfiguration) {
+    selected = config.activeExperts
+    scale = config.text.routedScalingFactor
+    _weight.wrappedValue = MLXArray.zeros([config.experts, config.width])
   }
 
-  func callAsFunction(
-    _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
-  ) -> MLXArray {
-    let hidden = x + attention(inputNorm(x), mask: mask, cache: cache)
-    return hidden + mlp(postNorm(hidden))
+  func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
+    let scores = softmax(x.matmul(weight.T), axis: -1, precise: true)
+    let ids = argPartition(-scores, kth: selected - 1, axis: -1)[.ellipsis, ..<selected]
+    return (ids, takeAlong(scores, ids, axis: -1) * scale)
   }
 }
 
-// MARK: - DeepseekOCRBackbone
+// MARK: - RotaryTextDecoder
 
-final class DeepseekOCRBackbone: Module {
-  @ModuleInfo(key: "embed_tokens") private(set) var embedding: Embedding
-  private let layers: [DeepseekOCRLayer]
-  private let norm: RMSNorm
-  var loraLayers: [Module] { layers }
-
-  init(_ config: DeepseekOCRTextConfiguration) {
-    _embedding.wrappedValue = Embedding(embeddingCount: config.vocabulary, dimensions: config.width)
-    layers = (0..<config.layers).map { DeepseekOCRLayer(config, index: $0) }
-    norm = RMSNorm(dimensions: config.width, eps: config.text.rmsNormEps)
-  }
-
-  func callAsFunction(_ embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
-    let mask = createAttentionMask(h: embeddings, cache: cache?.first)
-    var hidden = embeddings
-    for (index, layer) in layers.enumerated() {
-      hidden = layer(hidden, mask: mask, cache: cache?[index])
+extension RotaryTextDecoder {
+  convenience init(_ config: DeepseekOCRTextConfiguration) {
+    let mlps = (0..<config.layers).map { index -> any UnaryLayer in
+      guard config.routed(index) else {
+        return GatedMLP(dimensions: config.width, hiddenDimensions: config.intermediate)
+      }
+      return RoutedMLP(
+        dimensions: config.width,
+        expertDimensions: config.expertIntermediate,
+        expertCount: config.experts,
+        sharedCount: config.sharedExperts,
+        gate: DeepseekOCRExpertRouter(config))
     }
-    return norm(hidden)
+    self.init(
+      RotaryAttentionLayout(
+        hiddenSize: config.width,
+        heads: config.text.numAttentionHeads,
+        keyValueHeads: config.heads,
+        headDimension: config.headDim),
+      vocabulary: config.vocabulary,
+      epsilon: config.text.rmsNormEps,
+      rope: RoPE(dimensions: config.headDim, base: config.text.ropeTheta),
+      mlps: mlps)
   }
 }

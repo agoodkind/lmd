@@ -9,7 +9,6 @@
 import CoreImage
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
 import MLXVLM
@@ -25,7 +24,8 @@ public struct DeepseekOCR2VisionConfiguration: Decodable, Sendable {
   public static let maximumSourcePixels = 16_777_216
   public static let samScoreElements = OCRShape.scoreBlocks * OCRShape.kibibyte * OCRShape.kibibyte
   let sam: DeepseekOCRConfiguration.SAM
-  let encoder: Qwen2Configuration
+  let encoder: RotaryAttentionLayout
+  let encoderTheta: Float
   public let pageSize: Int
   public let width: Int
   public let outputWidth: Int
@@ -282,20 +282,13 @@ public struct DeepseekOCR2VisionConfiguration: Decodable, Sendable {
     else {
       throw ModelFactoryError.invalidConfiguration("Check the DeepSeek-OCR-2 vision metadata.")
     }
-    // The vision stack supplies embeddings directly and does not allocate a token table.
-    encoder = Qwen2Configuration(
+    encoder = RotaryAttentionLayout(
       hiddenSize: width,
-      hiddenLayers: layers,
-      intermediateSize: intermediate,
-      attentionHeads: heads,
-      rmsNormEps: epsilon,
-      vocabularySize: 1,
-      kvHeads: kv,
-      ropeTheta: theta,
-      ropeTraditional: false,
-      ropeScaling: nil,
-      tieWordEmbeddings: true,
-      attentionBias: true)
+      heads: heads,
+      keyValueHeads: kv,
+      headDimension: width / heads,
+      bias: true)
+    encoderTheta = theta
     try validateEncoder(kv: kv, theta: theta)
   }
 }
@@ -303,7 +296,8 @@ public struct DeepseekOCR2VisionConfiguration: Decodable, Sendable {
 // MARK: - DeepseekOCR2QueryEncoder
 
 final class DeepseekOCR2QueryEncoder: Module {
-  private let layers: [Qwen2TransformerBlock]
+  private let layers: [RotaryDecoderLayer]
+  private let rope: RoPE
   private let norm: RMSNorm
   @ParameterInfo(key: "query_1024") private var globalQueries: MLXArray
   @ParameterInfo(key: "query_768") private var tileQueries: MLXArray
@@ -316,7 +310,14 @@ final class DeepseekOCR2QueryEncoder: Module {
     _tileQueries.wrappedValue = MLXArray.zeros([
       DeepseekOCR2VisionConfiguration.localTileSlots, config.width,
     ])
-    layers = (0..<config.encoderLayers).map { _ in Qwen2TransformerBlock(config.encoder) }
+    layers = (0..<config.encoderLayers).map { _ in
+      RotaryDecoderLayer(
+        config.encoder,
+        epsilon: config.encoderNormEpsilon,
+        mlp: GatedMLP(
+          dimensions: config.width, hiddenDimensions: config.encoderIntermediate))
+    }
+    rope = RoPE(dimensions: config.encoder.headDimension, base: config.encoderTheta)
     norm = RMSNorm(dimensions: width, eps: config.encoderNormEpsilon)
   }
 
@@ -346,7 +347,9 @@ final class DeepseekOCR2QueryEncoder: Module {
     let mask = Self.attentionMask(imageRows: count, queryRows: count, dtype: hidden.dtype)
     for layer in layers {
       try Task.checkCancellation()
-      hidden = layer(hidden, mask: .array(mask), cache: nil)
+      hidden = layer(hidden, mask: .array(mask), cache: nil) { [rope] rows in
+        rope(rows, offset: 0)
+      }
       try checkedEval(hidden)
     }
     return norm(hidden[0..., count..., 0...])

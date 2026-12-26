@@ -10,7 +10,6 @@
 import CoreImage
 import Foundation
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
 import MLXVLM
@@ -146,6 +145,47 @@ struct DotsOcrProcessor: UserInputProcessor {
   }
 }
 
+// MARK: - DotsOcrLanguage
+
+private final class DotsOcrLanguage: Module {
+  let model: RotaryTextDecoder
+  @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+  init(_ config: DotsOcrConfiguration) {
+    let text = config.text
+    let head = text.width / text.heads
+    model = RotaryTextDecoder(
+      RotaryAttentionLayout(
+        hiddenSize: text.width,
+        heads: text.heads,
+        keyValueHeads: text.kvHeads,
+        headDimension: head,
+        bias: text.bias),
+      vocabulary: config.vocabularySize,
+      epsilon: text.eps,
+      rope: RoPE(
+        dimensions: head,
+        traditional: text.traditional,
+        base: text.theta,
+        scale: text.positionScale),
+      mlps: (0..<text.layers).map { _ in
+        GatedMLP(dimensions: text.width, hiddenDimensions: text.intermediate)
+      })
+    if !config.tied {
+      _lmHead.wrappedValue = Linear(text.width, config.vocabularySize, bias: false)
+    }
+  }
+
+  func scores(_ hidden: MLXArray) -> MLXArray {
+    lmHead?(hidden) ?? model.embedding.asLinear(hidden)
+  }
+
+  func prefill(_ embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
+    let hidden = model(embeddings, cache: cache)
+    return scores(NextTokenProjection.rows(hidden, projection: lmHead ?? model.embedding))
+  }
+}
+
 // MARK: - DotsOcr
 
 final class DotsOcr: Module, VLMProcessorConfiguring, RecognitionModel, KVCacheDimensionProvider,
@@ -153,19 +193,21 @@ final class DotsOcr: Module, VLMProcessorConfiguring, RecognitionModel, KVCacheD
   InputOnlyEmbeddingsProviding
 {
   @ModuleInfo(key: "vision_tower") private var tower: DotsVision
-  @ModuleInfo(key: "language_model") private var language: Qwen2Model
+  @ModuleInfo(key: "language_model") private var language: DotsOcrLanguage
 
   let config: DotsOcrConfiguration
-  var vocabularySize: Int { language.vocabularySize }
-  var kvHeads: [Int] { language.kvHeads }
-  var kvCacheStart: KVCacheStart { language.kvCacheStart }
-  var loraLayers: [Module] { language.loraLayers }
-  var inputOnlyEmbeddings: [Embedding] { language.inputOnlyEmbeddings }
+  var vocabularySize: Int { config.vocabularySize }
+  var kvHeads: [Int] { Array(repeating: config.text.kvHeads, count: config.text.layers) }
+  var kvCacheStart: KVCacheStart { .compressed(headDim: config.text.width / config.text.heads) }
+  var loraLayers: [Module] { language.model.layers }
+  var inputOnlyEmbeddings: [Embedding] {
+    language.lmHead == nil ? [] : [language.model.embedding]
+  }
 
   init(_ config: DotsOcrConfiguration) {
     self.config = config
     _tower.wrappedValue = DotsVision(config.vision)
-    _language.wrappedValue = Qwen2Model(config.text)
+    _language.wrappedValue = DotsOcrLanguage(config)
   }
 
   func configuredProcessor(
@@ -224,7 +266,7 @@ final class DotsOcr: Module, VLMProcessorConfiguring, RecognitionModel, KVCacheD
       throw VLMError.processing("The DOTS-OCR prompt contains a token outside the vocabulary.")
     }
     let markers = values.count { $0 == config.imageTokenId }
-    var embeddings = language.tokenEmbeddings(ids)
+    var embeddings = language.model.embedding(ids)
     if let image = input.image {
       let visual = try features(image, placeholders: markers)
       embeddings = QwenVL.mergeInputIdsWithImageFeatures(
@@ -239,20 +281,20 @@ final class DotsOcr: Module, VLMProcessorConfiguring, RecognitionModel, KVCacheD
     var processed = 0
     if !cache.isEmpty {
       processed = try prefill.forEachChunk(total: count) { range in
-        _ = language.prefill(embeddings: embeddings[0..., range, 0...], cache: cache)
+        _ = language.prefill(embeddings[0..., range, 0...], cache: cache)
         asyncEval(cache)
       }
       if processed > 0 { eval(cache) }
     }
     try Task.checkCancellation()
     let logits = language.prefill(
-      embeddings: embeddings[0..., processed..., 0...], cache: cache.isEmpty ? nil : cache)
+      embeddings[0..., processed..., 0...], cache: cache.isEmpty ? nil : cache)
     prefill.progress?(count, count)
     return .logits(LMOutput(logits: logits))
   }
 
   func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-    language(inputs, cache: cache)
+    language.scores(language.model(language.model.embedding(inputs), cache: cache))
   }
 
   func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int) -> LMInput? {
@@ -290,7 +332,7 @@ final class DotsOcr: Module, VLMProcessorConfiguring, RecognitionModel, KVCacheD
     // DOTS uses the embedding table only when a tied checkpoint omits its output head.
     if config.tied {
       let explicit = prepared.weights["language_model.lm_head.weight"] != nil
-      let hasHead = !language.inputOnlyEmbeddings.isEmpty
+      let hasHead = language.lmHead != nil
       if explicit != hasHead {
         let head: ModuleChildren =
           explicit

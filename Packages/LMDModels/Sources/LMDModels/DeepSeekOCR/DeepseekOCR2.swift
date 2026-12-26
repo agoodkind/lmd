@@ -78,7 +78,7 @@ final class DeepseekOCR2: Module, RecognitionModel, KVCacheDimensionProvider,
     Array(repeating: configuration.text.heads, count: configuration.text.layers)
   }
   var kvCacheStart: KVCacheStart { .compressed(headDim: configuration.text.headDim) }
-  var loraLayers: [Module] { languageModel.model.loraLayers }
+  var loraLayers: [Module] { languageModel.model.layers }
   var inputOnlyEmbeddings: [Embedding] { [languageModel.model.embedding] }
 
   init(_ config: DeepseekOCR2VisionConfiguration) {
