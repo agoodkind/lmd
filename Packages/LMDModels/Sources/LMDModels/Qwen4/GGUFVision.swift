@@ -12,6 +12,16 @@ import MLXLMCommon
 import MLXVLM
 
 public enum GGUFVision {
+  /// Load a GGUF file with its projector, or a checkpoint directory.
+  public static func loadContainer(
+    from url: URL, using tokenizerLoader: any TokenizerLoader
+  ) async throws -> ModelContainer {
+    guard url.pathExtension.lowercased() == "gguf", !url.hasDirectoryPath else {
+      return try await VLMModelFactory.shared.loadContainer(from: url, using: tokenizerLoader)
+    }
+    return ModelContainer(context: try await loadContext(from: url, using: tokenizerLoader))
+  }
+
   /// Load the embedded Qwen3.5 prediction layer with the vision target's rotary offsets.
   public static func loadMTPDrafter(from url: URL) throws -> MTPDrafterContainer {
     let checkpoint = try GGUFVisionCheckpoint(url: url)
@@ -30,35 +40,31 @@ public enum GGUFVision {
   private static let rotaryMultiple = 4
   private static let markerCount = 4
 
-  static func loadContext(
-    _ configuration: ResolvedModelConfiguration,
-    tokenizerLoader: any TokenizerLoader
+  private static func loadContext(
+    from url: URL, using tokenizerLoader: any TokenizerLoader
   ) async throws -> sending ModelContext {
-    let modelDirectory = configuration.modelDirectory
-    guard configuration.excludedComponents.isEmpty else {
-      throw VLMError.processing(
-        "GGUF vision requires the full model.")
-    }
-    let checkpoint = try GGUFVisionCheckpoint(url: modelDirectory)
+    let checkpoint = try GGUFVisionCheckpoint(url: url)
     let baseConfig = try JSONDecoder().decode(
       BaseConfiguration.self, from: checkpoint.configuration)
-    let tokenizer: any Tokenizer
-    if configuration.tokenizerDirectory == modelDirectory {
-      tokenizer = try await checkpoint.tokenizer(using: tokenizerLoader)
-    } else {
-      tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
-    }
+    let tokenizer = try await checkpoint.tokenizer(using: tokenizerLoader)
     let (model, processor) = try GGUFVision.load(checkpoint, tokenizer: tokenizer)
     checkpoint.materialize(model)
     try model.validate(tokenizer: tokenizer)
-    return VLMModelFactory.shared.makeContext(
-      configuration: configuration,
-      baseConfig: baseConfig,
+    let conventions = VLMModelFactory.shared.conventionsRegistry
+    let name = ModelConfiguration(directory: url).name
+    let type = baseConfig.modelType
+    let configuration = ModelConfiguration(
+      directory: url,
       eosTokenIds: baseConfig.effectiveEOSTokenIds,
+      toolCallFormat: conventions.toolCallFormat(modelId: name, modelType: type)
+        ?? model.toolCallFormat,
+      reasoningConfig: conventions.reasoningConfig(modelId: name, modelType: type)
+        ?? model.reasoningConfig)
+    return ModelContext(
+      configuration: configuration,
       model: model,
-      baseProcessor: processor,
-      tokenizer: tokenizer,
-      ggufProjectorURL: checkpoint.info.projectorURL)
+      processor: processor,
+      tokenizer: tokenizer)
   }
 
   private struct Text: Decodable {

@@ -44,7 +44,7 @@ public final class Qwen4ExpDFlashTarget: Module, DFlashPromptTarget {
   }
 
   public func dflashLmHeadLogits(_ hiddenStates: MLXArray) -> MLXArray {
-    target.logits(hiddenStates)
+    target.projectLogits(hiddenStates)
   }
 
   public func dflashPromptInput(_ hidden: MLXArray) -> MLXArray {

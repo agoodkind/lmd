@@ -154,8 +154,19 @@ struct NativeMTPPrompt {
     guard let hidden = output.state?[mtpLastHiddenStatesKey] else {
       throw ValidationError("The Qwen MTP target did not return prompt hidden states.")
     }
-    let prepared = try assistantModel.prepareNativePromptCache(
-      target: target, tokens: prompt, targetHidden: hidden)
+    // The last prefix token stands in for the bonus, which leaves the assistant one token behind.
+    try assistantModel.validateCompatibility(with: target)
+    let last = length - 1
+    var prepared = assistantModel.makeState(parameters: nil)
+    assistantModel.prepareDrafterState(
+      target: target,
+      promptTokens: prompt[0..., ..<last],
+      targetHidden: hidden[0..., ..<last, 0...],
+      firstBonus: prompt[0..., last...],
+      positionDeltas: nil,
+      state: &prepared,
+      sampler: ArgMaxSampler())
+    eval(prepared.cache)
     guard let layer = prepared.cache.first, prepared.cache.count == 1 else {
       throw ValidationError("The Qwen MTP prompt cache requires one prediction layer.")
     }
@@ -178,15 +189,10 @@ struct NativeMTPPrompt {
     let continuation: MTPDrafterContinuation?
     let suffix: LMInput
     if let prefix = try await preparePrefix() {
-      guard
-        let saved = MTPDrafterContinuation(
-          nativePromptCache: prefix.assistant,
-          targetBoundaryHidden: prefix.hidden,
-          targetProcessedTokenCount: prefix.length)
-      else {
-        throw ValidationError("The native MTP target and assistant prefix positions do not match.")
-      }
-      continuation = saved
+      continuation = MTPDrafterContinuation(
+        state: MTPDrafterState(cache: prefix.assistant, nextPosition: prefix.length - 1),
+        targetBoundaryHidden: prefix.hidden,
+        targetProcessedTokenCount: prefix.length)
       suffix = LMInput(text: sliceText(input.text, from: prefix.length))
     } else {
       continuation = nil

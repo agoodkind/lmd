@@ -1,33 +1,9 @@
-# [DFlash2](https://github.com/ml-explore/mlx-swift-lm/issues/606) needs intermediate layers and
-# the private language head to verify drafts. LMD uses the model's cache to
+# [DFlash2](https://github.com/ml-explore/mlx-swift-lm/issues/606) needs intermediate layers
+# to verify drafts. LMD uses the model's cache to
 # [undo rejected tokens](https://github.com/ml-explore/mlx-swift-lm/issues/645).
-# Only the checkpoint loader can check for conflicting tables before it splits
-# row shards and assigns quantization settings to each head.
 
-diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
-index c752d20a6afeb2485b5059f041beabfeca04633d..e3d68e968fdfab037a44d4f7406dbf026d8c152e 100644
---- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
-+++ b/Libraries/MLXLLM/Models/Qwen4Exp.swift
-@@ -92,7 +92,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider,
-             LMOutput(logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams)))
-     }
-
--    private func logits(_ hidden: MLXArray) -> MLXArray {
-+    public func logits(_ hidden: MLXArray) -> MLXArray {
-         if let lmHead {
-             return lmHead(hidden)
-         }
-@@ -114,7 +114,7 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider,
-     }
-
-     public var excludedCheckpointNamespaces: [String] {
--        ["mtp", "model.mtp", "language_model.mtp"]
-+        ["mtp", "model.mtp", "language_model.mtp", "language_model.model.mtp"]
-     }
-
-     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index d89a6070e273ec721b0928275aa7bd785384a891..840233cb6b39669e8ad48be9e089c2f3463aa35e 100644
+index d89a6070e273ec721b0928275aa7bd785384a891..c7812164c12ceff8e232b1d10de48ed724c88ec7 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -2142,7 +2142,8 @@ package final class Qwen4ExpModelInner: Module {
@@ -47,37 +23,4 @@ index d89a6070e273ec721b0928275aa7bd785384a891..840233cb6b39669e8ad48be9e089c2f3
 +            capture?(i, h)
          }
          return (hyperConnectionMixer(h).mixed, h)
-     }
-@@ -2310,9 +2312,10 @@ extension Qwen4ExpModelInner {
-                 $0.hasPrefix("\(prefix)shards.") && $0.hasSuffix(".weight")
-             }
-             let sizes = try ngramEmbedding(forKey: key).headVocabSizes
-+            let heads = try checkpoint.qwen4HeadNames(prefix: prefix, indices: sizes.indices, weights: weights)
-             try Self.moveQuantization(
-                 &checkpoint, from: (0 ..< count).map { "\(prefix)shards.\($0)" },
--                to: sizes.indices.map { "\(prefix)\($0)" })
-+                to: heads)
-             // A quantized table splits its scales and biases by the same rows.
-             for name in ["weight", "scales", "biases"]
-             where weights["\(prefix)shards.0.\(name)"] != nil {
-@@ -2347,7 +2350,9 @@ extension Qwen4ExpModelInner {
-
-     /// The model name of a checkpoint tensor or layer, or `nil` to drop it.
-     private static func checkpointName(_ name: String, vision: Bool) -> String? {
--        if name.hasPrefix("mtp.") || name.hasPrefix("model.mtp.") {
-+        if name.hasPrefix("mtp.") || name.hasPrefix("model.mtp.")
-+            || name.hasPrefix("language_model.model.mtp.")
-+        {
-             return nil
-         }
-         for prefix in ["model.visual.", "model.vision_tower.", "visual.", "vision_tower."]
-@@ -2362,7 +2367,7 @@ extension Qwen4ExpModelInner {
-             name.removeFirst("language_model.".count)
-         }
-         // Rename the n-gram shards to `shards.{i}`, as mlx-vlm saves them.
--        return name.replacing(/\.ngram_embedding\.shard_(\d+)\./) {
--            ".ngram_embedding.shards.\($0.1)."
-+        return name.replacing(/\.ngram_embedding\.shard_(\d+)(?=\.|$)/) {
-+            ".ngram_embedding.shards.\($0.1)"
-         }
      }

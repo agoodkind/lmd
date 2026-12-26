@@ -23,7 +23,7 @@ extension MLXServer {
     let execution: PromptCacheDisk.Execution
     let audio: Bool
     let batchVision: Bool
-    let gguf: Bool
+    let gguf: GGUFModelInfo?
     let draft: DraftModelRef?
     let dflashModel: DFlashDraftModel?
     let dflashTarget: (any DFlashTargetModel)?

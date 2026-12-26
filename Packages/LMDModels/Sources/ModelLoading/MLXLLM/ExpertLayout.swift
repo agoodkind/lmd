@@ -78,18 +78,14 @@ struct ExpertLayout {
   let target: Target
   let storage: ExpertStorage?
 
-  func makeModel(registry: ModelTypeRegistry<LanguageModel>, data: Data) async throws
-    -> any LanguageModel
-  {
-    let streaming = Qwen4ExpertStreaming(layout: self)
+  func makeModel(streaming: Qwen4ExpertStreaming) throws -> any LanguageModel {
     switch target {
     case .qwen4(let config): return Qwen4MoEModel(config, streaming: streaming)
     case .qwen35(let config): return Qwen35MoEModel(config, streaming: streaming)
     case .mimo(let config): return MiMoV2FlashModel(config, streaming: streaming)
     case .deepseek:
-      return try await Qwen4ExpertStreaming.$loadingDeepSeek.withValue(streaming) {
-        try await registry.createModel(configuration: data, modelType: "deepseek_v4")
-      }
+      // MLXLLM does not contain the DeepSeek V4 decoder.
+      throw ModelFactoryError.unsupportedModelType("deepseek_v4")
     }
   }
 

@@ -24,7 +24,6 @@ extension LMDModelTypes {
     let loaders = VLMProcessorLoadingRegistry.shared
     let types = Dictionary(uniqueKeysWithValues: visionFamilies.map { ($0, "Qwen4VLProcessor") })
     loaders.register(ModelTypeProcessorResolver(processorTypes: types))
-    loaders.registerContextLoader(for: "gguf", loader: GGUFVision.loadContext)
   }()
 
   static func registerQwen4Vision() async {
