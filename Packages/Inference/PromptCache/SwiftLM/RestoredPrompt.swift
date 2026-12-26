@@ -50,8 +50,10 @@ final class RestoredPrompt {
     }
 
     let turnID = context.tokenizer.convertTokenToId("<|im_start|>")
-    let qwen = context.model is Qwen4MoEModel ? Qwen4PromptState(layers) : nil
-    let policy = request.reusePolicy(context.model, layers: layers, turnID: turnID)
+    let indexed = context.model is Qwen4MoEModel || context.model is Qwen4MoE
+    let qwen = indexed ? Qwen4PromptState(layers) : nil
+    let policy = request.reusePolicy(
+      context.model, layers: qwen?.layers ?? layers, turnID: turnID)
     scope = policy.affine?.scope(baseScope) ?? baseScope
     state = policy.state
     skipCache = policy.skip
@@ -218,7 +220,8 @@ extension CachedGeneration {
   {
     let vision = model is any VLMModel
     let hybrid =
-      isQwenHybridVLM(model) && draftModelRef == nil && !config.mtp && !config.turboKV
+      (isQwenHybridVLM(model) || model is Qwen4MoE)
+      && draftModelRef == nil && !config.mtp && !config.turboKV
       && hybridCacheBoundary(promptTokens: promptTokens, imStartId: turnID, cache: layers) != nil
     let safe = hybrid || (model is MLXVLM.Gemma4 && !config.mtp)
     let affine: AffinePromptLayout?
@@ -240,7 +243,7 @@ extension CachedGeneration {
       )
     return ReusePolicy(
       affine: affine,
-      state: hybrid ? textOnlyContinuationState() : nil,
+      state: hybrid && !(model is Qwen4MoE) ? textOnlyContinuationState() : nil,
       skip: skip
     )
   }

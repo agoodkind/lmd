@@ -79,7 +79,12 @@ extension PromptCacheEntry {
   public func restoreLayers(into cache: [KVCache], length: Int) {
     for position in cache.indices {
       var layer = cache[position]
-      layer.state = restoredLayer(position, length: length).map(detachedArray)
+      let saved = restoredLayer(position, length: length)
+      if layer is IndexerPromptLayer {
+        layer.state = saved.map { $0[0..., ..<length, 0...] }
+        continue
+      }
+      layer.state = saved.map(detachedArray)
       // ArraysCache rejects metadata assignments. Its state belongs to a single boundary.
       if layer.recurrentPromptState { continue }
       if !blocks.isEmpty, let format = CompressedPromptLayer(layer) {
@@ -95,7 +100,7 @@ extension PromptCacheEntry {
     guard classes.count == cache.count else { return false }
     for (position, layer) in cache.enumerated() {
       guard classes[position] == ObjectIdentifier(type(of: layer)) else { return false }
-      if layer.recurrentPromptState, (layer as? ArraysCache)?.recurrentState != stateFormat {
+      if let recurrent = layer as? ArraysCache, recurrent.recurrentState != stateFormat {
         return false
       }
       if layer.compressedPromptState {

@@ -30,7 +30,10 @@ extension PromptCache {
     init?(base: CachedState, layers: [KVCache], last: RecurrentCheckpoint) {
       metadata = base.metaStates
       for (layerIndex, layer) in layers.enumerated() {
-        if layer.recurrentPromptState {
+        if layer is IndexerPromptLayer {
+          previous[layerIndex] = base.states[layerIndex]
+          states.append(layer.state.map { $0[0..., ..<last.position, 0...] })
+        } else if layer.recurrentPromptState {
           guard let end = last.layers[layerIndex], end.count == base.states[layerIndex].count else {
             return nil
           }
@@ -82,8 +85,8 @@ extension PromptCache {
       return
     }
     let durable = prefill.replayedReply && count >= ReplyCheckpoint.pageSize
-    let indices = Set(last.layers.keys)
     guard let saved = RecurrentLayers(base: base, layers: layers, last: last) else { return }
+    let indices = Set(saved.previous.keys)
     rememberReply(scope: scope, prompt: prompt, generated: generated)
     entries[index].reply = ReplyCheckpoint(
       tokens: ids[...],

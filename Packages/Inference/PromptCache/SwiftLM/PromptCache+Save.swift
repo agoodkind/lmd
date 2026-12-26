@@ -99,7 +99,7 @@ extension PromptCache {
     var inherited = source.checkpoints.filter { $0.position <= resumedFrom }
     func inherit(position: Int, states: [[MLXArray]]) {
       var layers: [Int: [MLXArray]] = [:]
-      for (index, layer) in cache.enumerated() where layer.recurrentPromptState {
+      for (index, layer) in cache.enumerated() where layer.needsCheckpoint {
         layers[index] = states[index]
       }
       inherited.append(RecurrentCheckpoint(position: position, layers: layers))

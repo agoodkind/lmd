@@ -47,7 +47,7 @@ func configureAttentionCache(
   }
 }
 
-/// Qwen4 indexes attention with a second key and value pair. A fresh CacheList
+/// Qwen4 indexes attention with a second cache. A fresh CacheList
 /// cannot infer child sizes from its empty arrays, so restore each child directly.
 struct Qwen4PromptState {
   let layers: [KVCache]
@@ -58,22 +58,32 @@ struct Qwen4PromptState {
     var cacheLayers: [KVCache] = []
     var indexCaches: [CacheList] = []
     var recurrentCaches: [Qwen4RecurrentCache] = []
+    var hasRecurrentState = false
     for layer in cache {
       if let state = layer as? Qwen4RecurrentCache {
         guard !state.isArmed else { return nil }
         cacheLayers.append(state)
         recurrentCaches.append(state)
+        hasRecurrentState = true
+      } else if type(of: layer) == MambaCache.self {
+        cacheLayers.append(layer)
+        hasRecurrentState = true
       } else if let pair = layer as? CacheList, pair.metaState.first == "2",
-        PromptCache.supportsReply([pair[0]], allowStored: true),
-        PromptCache.supportsReply([pair[1]])
+        PromptCache.supportsReply([pair[0]], allowStored: true)
       {
-        cacheLayers += [pair[0], pair[1]]
+        if PromptCache.supportsReply([pair[1]]) {
+          cacheLayers += [pair[0], pair[1]]
+        } else if let indexer = IndexerPromptLayer(pair[1]) {
+          cacheLayers += [pair[0], indexer]
+        } else {
+          return nil
+        }
         indexCaches.append(pair)
       } else {
         return nil
       }
     }
-    guard !recurrentCaches.isEmpty, !indexCaches.isEmpty else { return nil }
+    guard hasRecurrentState, !indexCaches.isEmpty else { return nil }
     self.layers = cacheLayers
     self.indexed = indexCaches
     self.recurrent = recurrentCaches

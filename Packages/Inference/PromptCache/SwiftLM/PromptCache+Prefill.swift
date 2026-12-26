@@ -126,7 +126,8 @@ extension PromptCache.CheckpointPlan {
       try await prefill(LMInput(text: sliceText(text, from: from, to: stop)))
       try Task.checkCancellation()
       if let index = plan.selected.firstIndex(where: { $0.position == stop }) {
-        plan.selected[index] = RecurrentCheckpoint(position: stop, layers: recurrentSnapshot(cache))
+        let layers = recurrentSnapshot(cache).filter { cache[$0.key].needsCheckpoint }
+        plan.selected[index] = RecurrentCheckpoint(position: stop, layers: layers)
       }
       from = stop
     }
