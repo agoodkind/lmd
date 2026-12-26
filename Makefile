@@ -81,6 +81,7 @@ include bootstrap.mk
 include $(PATCH_RULES)
 
 preflight clean: $(PATCH_STAMP)
+$(PATCH_STAMP): | swift-mk-bin
 
 # swift-mk checks LMD's Swift sources to decide whether a repeat build can
 # skip compilation. Those checks do not inspect patches/manifest.json or
