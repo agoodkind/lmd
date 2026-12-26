@@ -21,6 +21,8 @@ jobs:
   swift:
     uses: agoodkind/swift-makefile/.github/workflows/_ci.yml@main
     with:
+      # Run CI on stacked pull requests from bottom to top.
+      wait-for-downstack: true
       brew-packages: ccache cmake
       setup-target: preflight
       # Use the same tag for Verify and the signed dry run to test the cached CLI.
