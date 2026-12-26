@@ -117,7 +117,19 @@ public enum VisionOCR {
 
   public static func recognizeWithComputeRecovery<Value>(
     _ recognize: () async throws -> Value,
-    retryOnCPU: (any Error) async throws -> Value
+    retryOnCPU: (any Error) async throws -> Value,
+    retryFast: (any Error) async throws -> Value
+  ) async throws -> Value {
+    try await retryReaderFailure {
+      try await retryReaderFailure(recognize, retry: retryOnCPU)
+    } retry: { error in
+      try await retryFast(error)
+    }
+  }
+
+  private static func retryReaderFailure<Value>(
+    _ recognize: () async throws -> Value,
+    retry: (any Error) async throws -> Value
   ) async throws -> Value {
     do {
       return try await recognize()
@@ -127,7 +139,7 @@ public enum VisionOCR {
       let readerError = "TextRecognition.CRImageReaderError"
       guard failure.domain == readerError || String(reflecting: type(of: error)) == readerError
       else { throw error }
-      return try await retryOnCPU(error)
+      return try await retry(error)
     }
   }
 

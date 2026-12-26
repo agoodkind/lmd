@@ -59,6 +59,15 @@ func recognizeImageText(_ images: [Data]) async throws -> String {
         "ocr.retry_cpu domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
       )
       return try await cpuRequest.perform(on: image)
+    } retryFast: { error in
+      // On macOS 27.0, the accurate model can fail to load on every compute device.
+      var fastRequest = request
+      fastRequest.recognitionLevel = .fast
+      let failure = error as NSError
+      log.notice(
+        "ocr.retry_fast domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
+      )
+      return try await fastRequest.perform(on: image)
     }
     let lines = observations.compactMap { $0.topCandidates(1).first?.string }
     pages.append(lines.joined(separator: "\n"))
