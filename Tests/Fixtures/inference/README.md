@@ -8,6 +8,5 @@ The inference harness runs the repository's Swift, MLX and SwiftLM test exporter
 | Qwen2 | The original dense and 17-token checkpoints supply fixed weights and token IDs for the integration and paired-draft requests. The harness checks projection shapes before changing the attention geometry. |
 | Qwen3.5 | The cluster input includes the four-layer hybrid checkpoint and peer plans for one, two and three ranks. The video inputs include the fixed-answer checkpoint, red clip, two-minute clip and expected prompt counts. The harness resolves video URLs in its temporary copy. |
 | DeepSeek V4.1, Inkling and Qwen3 Omni | The reduced reference exports retain the validated image, waveform, model and tokenizer combinations. The packed Inkling tokenizer declares its media markers independently of the model configuration. The Omni processor includes the video position metadata. |
-| Speech | The overlapping synthetic voices and the independently recorded word and frame labels let the harness measure transcription and attribution separately. |
 
 These inputs verify routing, cache consistency and reference output on small models. They do not measure trained-model accuracy.

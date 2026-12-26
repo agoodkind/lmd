@@ -50,7 +50,6 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
 
   private static let suites = [
     "lifecycle", "architectures", "cluster", "draft", "embeddings", "experts", "media", "mtp",
-    "speech",
   ]
 
   mutating func run() async throws {
@@ -292,8 +291,6 @@ struct LMDInferenceQACommand: AsyncParsableCommand {
       try await InferenceDraftSuites.run(name, context: context)
     case "architectures":
       try await InferenceArchitectureChecks.run(context: context)
-    case "speech":
-      try await InferenceSpeechChecks.run(context: context)
     case "embeddings":
       try await InferenceEmbeddingChecks.run(context: context)
     case "cluster":

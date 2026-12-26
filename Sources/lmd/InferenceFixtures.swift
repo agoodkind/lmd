@@ -23,10 +23,6 @@ enum InferenceFixtures {
     try await checks.attempt("copy-references") { try plan.copyReferences() }
     try await checks.attempt("application") { try plan.application(configuration: configuration) }
     try await checks.attempt("library") { try plan.library() }
-    try await checks.attempt("audio") { try plan.audio() }
-    if suites.contains("speech") {
-      try await checks.attempt("kitten") { try plan.kitten() }
-    }
     try await checks.attempt("server") { try plan.server() }
     try await checks.attempt("normalize") { try await plan.normalize() }
     log.notice("fixtures.attempted path=\(fixtures.path, privacy: .public)")
@@ -55,7 +51,6 @@ enum InferenceFixtures {
       }
       if suites.contains("lifecycle") { names.insert("utf17") }
       if suites.contains("cluster") { names.insert("cluster") }
-      if suites.contains("speech") { names.insert("speech") }
       var sources = names.sorted().map { inputs.appending(path: $0) }
       if suites.contains("architectures") {
         sources.append(root.appending(path: "red_32x32_2s.mp4"))
@@ -102,10 +97,6 @@ enum InferenceFixtures {
       if suites.contains("mtp") {
         exports["LMD_GGUF_MTP_FIXTURE_DIR"] = path("gguf-mtp")
         tests.append("GGUFQwen35MTPTests")
-      }
-      if suites.contains("speech") {
-        exports["LMD_WHISPER_FIXTURE_DIR"] = path("whisper")
-        tests.append("WhisperFixtureTests")
       }
       if suites.contains("lifecycle") {
         exports["LMD_MINIMAX_FIXTURE_DIR"] = path("minimax")

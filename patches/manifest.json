@@ -287,32 +287,5 @@
         "MLXLMTests/MLXTestingSuite/Qwen35FramingTests"
       ]
     }
-  ],
-  "archive_only": [
-    {
-      "upstream_repository": "Neywa-Labs/mlx-audio-swift",
-      "upstream_commit": "ea001a1087a813abd1d73d7267fb9f807bddb319",
-      "archive_sha256": "96c4ca05131ef3a18602340c6da2fc43e878eb4a0318fb688d541f42c544363e",
-      "archive_gitlinks": {},
-      "expected_tree": "c486e4dd547bbda387aa2a013418e153ce5623e5",
-      "patches": [
-        {
-          "path": "mlx-audio-swift/0001-whisper.patch",
-          "sha256": "e1ec902d15a946f54065706c4bce91312a8876d5d8f1a717d1db8bf9287b01be",
-          "expected_tree": "20330e4bad5bf4a2d898f73d8c40ab278723252d"
-        },
-        {
-          "path": "mlx-audio-swift/0002-speech-synthesis.patch",
-          "sha256": "a1f5e2a07d5e7641cc3b92db16cf9b8691042eeeec5ec2c96bf0d619c4acb27f",
-          "expected_tree": "9b7b04fec327456c30df7f626624bcb7589dd267"
-        },
-        {
-          "path": "mlx-audio-swift/0003-granite-ctc.patch",
-          "sha256": "556b5c9a3ba660b0b197ea61ff0e9fa42edcbd1c7dd679fe079e64483f8cff16",
-          "expected_tree": "c486e4dd547bbda387aa2a013418e153ce5623e5"
-        }
-      ],
-      "profiles": []
-    }
   ]
 }

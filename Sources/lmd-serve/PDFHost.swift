@@ -50,7 +50,7 @@ actor PDFHost {
         return pages
       case .rejected(let failure):
         throw failure
-      case .diarized, .text, .wave:
+      case .text:
         throw MediaRecognition.Failure.unavailable("The media host did not return PDF pages.")
       }
     } catch let failure as MediaRecognition.Failure {

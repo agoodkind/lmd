@@ -29,12 +29,6 @@ extension InferenceFixtures {
       "fixture/inkling-nvfp4-reduced": "inkling-packed/inkling-nvfp4-reduced",
       "fixture/qwen3-omni": "qwen3-omni/fixture/qwen3-omni",
     ],
-    "speech": [
-      "fixture/kokoro": "kokoro/kokoro",
-      "fixture/kitten-tts": "kitten/models/fixture/kitten-tts",
-      "lmd-fixtures/whisper-upload": "whisper/models/lmd-fixtures/whisper-upload",
-      "fixture/granite-ctc": "granite/models/fixture/granite-ctc",
-    ],
     "embeddings": [
       "fixture/colqwen25": "colqwen25/colqwen25-fixture",
       "fixture/embedding-gemma2": "gemma2/embedding-gemma2-fixture",

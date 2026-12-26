@@ -17,24 +17,12 @@ public enum MediaRecognition {
   public enum Request: Codable, Sendable {
     case documents(InlinePDF.Input)
     case images([Data])
-    case kittenSynthesis(KittenCheckpoint.Request)
-    case recording(AudioTranscription.Input)
-    case synthesis(KokoroCheckpoint.Request)
-
-    public var isSynthesis: Bool {
-      switch self {
-      case .kittenSynthesis, .synthesis: return true
-      case .documents, .images, .recording: return false
-      }
-    }
   }
 
   public enum Reply: Codable, Sendable {
-    case diarized(SpeakerTranscript)
     case pages([[InlinePDF.Page]])
     case rejected(Failure)
     case text(String)
-    case wave(Data)
   }
 
   public enum Failure: Error, Equatable, Codable {
@@ -45,7 +33,7 @@ public enum MediaRecognition {
 
   public static func decodeReply(_ data: Data) throws -> String {
     switch try PropertyListDecoder().decode(Reply.self, from: data) {
-    case .diarized, .pages, .wave:
+    case .pages:
       throw Failure.unavailable("Expected a plain text recognition result.")
     case .text(let text):
       return text

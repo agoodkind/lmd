@@ -29,16 +29,10 @@ private let log = AppLogger.logger(category: "ModelHost")
 
 let mediaMode = CommandLine.arguments.dropFirst()
 
-if mediaMode.elementsEqual([MediaRecognition.hostArgument])
-  || mediaMode.elementsEqual([RealtimeSpeech.hostArgument])
-{
+if mediaMode.elementsEqual([MediaRecognition.hostArgument]) {
   Task {
     do {
-      if mediaMode.first == RealtimeSpeech.hostArgument {
-        try await runRealtimeSpeechHost()
-      } else {
-        try await runRecognitionHost()
-      }
+      try await runRecognitionHost()
       exit(EXIT_SUCCESS)
     } catch {
       log.error("recognition.failed kind=\(String(reflecting: type(of: error)), privacy: .public)")

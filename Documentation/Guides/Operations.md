@@ -44,23 +44,9 @@ Choose a model ID from the list. Use `GET /v1/models/{id}` to inspect its input 
 - Supply a string in `input` or a list of user messages. For images, include `input_text` and `input_image` parts in the message’s `content`. Set `image_url` to a base64 image data URL. OpenJev accepts one image. A compatible Qwen3.5 chat model uses the original order of the parts.
 - Use a matching joint head for Clef, a D3 v1 readout for Decision 3.0, or a D1 checkpoint with an LFM2-VL or LFM3-VL backbone. Omit generation options and adapters for dedicated decision models. For Decision 3.0 videos, send inline video data URLs in `videos` to `POST /v1/systemone`. Image patches and video frames count toward the prompt limit.
 - Set `defer_loading` on a Messages tool to omit its definition until a tool result includes a `tool_reference` with its `tool_name`. Include the same history when counting tokens.
-- Request `GET /v1/audio/voices` to list local voices. Send a voice ID in `voice`, the text in `input` and `"model":"apple-tts"` to `POST /v1/audio/speech`. The response contains mono WAV audio. Limit the input to 4,096 characters.
-- Send multipart audio to `POST /v1/audio/transcriptions` with `model=apple-speech` and a `file` field. Apple Speech requires installed language assets. To receive text as Apple Speech commits each segment, add `stream=true`. Append each `transcript.text.delta` value and read the full text from `transcript.text.done`. For speaker labels, omit streaming and set `response_format=diarized_json`. Install the compiled FluidInference models `pyannote_segmentation.mlmodelc` and `wespeaker_v2.mlmodelc` in `~/Library/Application Support/io.goodkind.lmd/diarization/`. Labels distinguish speakers within one recording. For multiple speakers, `speaker_activity` lists the start and end of each voice interval in seconds. Intervals can overlap. Each recognized word appears once in `segments`. An `unknown` label means the timeline could not identify a single speaker for that segment.
 - Use `apple-vision-ocr` to read text from images or PDF pages. For GLM-OCR or DOTS-OCR, send still images to Chat Completions. Omit user text for the default recognition prompt or supply a custom instruction.
 - For DeepSeek-OCR v1, load a floating-point checkpoint in vision mode and send a single user message with one image up to 640 × 640 pixels. Omit text to request Markdown or include an instruction. Use ordinary decoding without tools, preemption or disk snapshots.
 - For dense GLM-4V, use a floating-point checkpoint and its matching image processor. Send text or one user image per conversation. Later turns can refer to the original image. Omit video and audio.
-
-## Transcribe live audio
-
-Use a native WebSocket client on the same Mac as LMD. Apple Speech accepts one live session at a time. Install the speech assets for the requested language.
-
-1. Connect to `ws://localhost:5400/v1/audio/transcriptions/realtime` on the broker port. Omit the `Origin` header.
-2. Within ten seconds, send `{"type":"start","model":"apple-speech","language":"en-US"}` as text. Omit `language` to use the current locale.
-3. Wait for `{"type":"ready"}`. Send binary messages with 16 kHz mono audio. Use signed little-endian 16-bit PCM, omit the WAV header and send at most 256 KiB of complete samples per message.
-4. Append the `delta` string from each `transcript.delta` event, including spaces. Start a new session before the transcript exceeds 1 MiB of UTF-8 text.
-5. Send `{"type":"stop"}` as text after the last sample. Continue reading until `transcript.done` supplies the full transcript in `text`. Closing the socket early cancels transcription.
-
-If LMD sends an `error` event, read `detail` before opening another session.
 
 ## Control generation and track progress
 

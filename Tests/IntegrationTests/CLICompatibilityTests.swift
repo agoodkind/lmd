@@ -236,7 +236,6 @@ final class CLICompatibilityTests: XCTestCase {
     expect(Set(listed.output.split(separator: "\n").map(String.init)))
       == Set([
         "architectures", "cluster", "draft", "embeddings", "experts", "lifecycle", "media", "mtp",
-        "speech",
       ])
     let invalid = try run(binary: binary, arguments: command + ["--suite", "unknown"])
     expect(invalid.status) != 0

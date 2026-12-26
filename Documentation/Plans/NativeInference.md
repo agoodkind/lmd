@@ -12,7 +12,7 @@ The patch review uses `agoodkind/lmd-patch-audit` from the merge of #167. The re
 | 1. Implement and test with small models | Release passed | All seven in-scope [inference suites](InferenceQA.md) passed with isolated brokers. They cover lifecycle, architectures, draft decoding, embeddings, expert streaming, media and multi-token prediction. The Release broker matched the D1 reference scores. GLM-4.5V counted two prompt tokens for text and eight with an image. |
 | 2. Verify trained models | Paused after the first check | All three embedding models exceeded the difference limit against the full-precision reference. EmbeddingGemma also returned different vectors for the same text in a batch and alone. Diagnose both differences before continuing with reranking and the remaining model groups. |
 | 3. Measure and improve speed | Full comparison pending | Compare LMD with oMLX and Splash. Measure time to first text for an 8K prompt and throughput with eight concurrent 128K prompts. |
-| 4. Verify and prepare for review | In progress | All 34 patch checksums match. LMD calls all 18 added SwiftLM options. The model library passed 290 selected checks at default precision. |
+| 4. Verify and prepare for review | In progress | All 30 patch checksums match. LMD calls all 18 added SwiftLM options. The model library passed 290 selected checks at default precision. |
 
 ### Dependency changes
 
@@ -42,18 +42,17 @@ The comparison counts patch files and added production Swift lines separately. E
 | SwiftLM | 201 | 9 | 11,070 | 1,675 |
 | mlx-swift-lm | 237 | 18 | 32,171 | 3,004 |
 | mlx-swift | 9 | 3 | 52 | 52 |
-| mlx-audio-swift | 13 | 3 | 922 | 900 |
 
-All 33 patches explain why LMD needs the change. Each links to related upstream issues. Both build patches retain their dependency update banners.
+All 30 patches explain why LMD needs the change. Each links to related upstream issues. Both build patches retain their dependency update banners.
 
-Compared with [the merge of #167](https://github.com/agoodkind/lmd/pull/167), the patches add 3,727 fewer production Swift lines. The Metal backend also adds nine fewer C++ lines. LMD's production sources grew by 6,101 lines after deletions. The table separates code that needs internal APIs from code that compiles in LMD's own targets.
+Compared with [the merge of #167](https://github.com/agoodkind/lmd/pull/167), the patches add 4,627 fewer production Swift lines. The Metal backend also adds nine fewer C++ lines. LMD's production sources grew by 1,796 lines after deletions. The table separates code that needs internal APIs from code that compiles in LMD's own targets.
 
 | Compilation targets | Net Swift lines since #167 | Net Swift lines since [e95715eb](https://github.com/agoodkind/lmd/commit/e95715eb38b2c70f9de6214cf8d9d4d9587c7987) |
 | --- | ---: | ---: |
 | Model library | 2,742 | 2,742 |
 | SwiftLM and DFlash | 2,532 | 943 |
-| LMD | 827 | 368 |
-| Total | 6,101 | 4,053 |
+| LMD | -3,478 | -3,937 |
+| Total | 1,796 | -252 |
 
 ### Section 12 review
 
@@ -66,7 +65,6 @@ LMD runs the GGUF exporter and the Gemma video geometry tests in its backend tes
 | Server | LMD prepares requests, selects batchers and manages reusable prompts. SwiftLM reports readiness after binding its socket. The HTTP tests wait for that event and check the health endpoint. |
 | Generation | LMD verifies draft tokens. The serial and batched DFlash generators report the terminal token to the response handler. The server excludes that token from completion and reasoning counts. |
 | Model loading | LMD uses the library's GLM configuration decoder. The decoded values matched the previous implementation in five OCR and vision configurations. |
-| Speech | Whisper keeps the segment callback that LMD uses. Kitten tests call the text API with a substitute pronunciation processor. Kokoro validates all weights on every local load. |
 | Test coverage | The manifest selects both prompt cancellation suites and the DFlash stop tests. All 46 selected SwiftLM tests passed without skips. LMD checks video timestamps, frame dimensions and the effect of padding on model scores. |
 
 The [D1 Omni tests](https://github.com/ml-explore/mlx-swift-lm/blob/cfab85b1f0da40e34e3408118e1141d0f4db5f30/Tests/MLXLMTests/D1OmniTests.swift#L1085-L1116) compare scores with and without a shared prefix. Both versions failed the same two comparisons on the M5 at default GPU precision. The long prompt produced a maximum score difference of 0.0064911842 in each version. The test allows 0.00084539916. The full precision test changed only the test process's matrix multiplication setting. See the upstream report on [TF32 differences in prefill tests](https://github.com/ml-explore/mlx-swift-lm/issues/357).
@@ -90,9 +88,6 @@ The SwiftLM build patch gives LMD access to the server's request and draft types
 | mlx-swift | 0001 | MLX manages allocation and releases compiled functions. |
 | mlx-swift | 0002 | The module update must find the first replacement when quantization skips earlier layers. |
 | mlx-swift | 0003 | The Swift package needs C bindings for the pinned MLX revision. |
-| mlx-audio-swift | 0001 | Whisper loads a local tokenizer and checks cancellation between transcript segments. |
-| mlx-audio-swift | 0002 | The synthesizer validates local weights and limits frames before allocating memory. |
-| mlx-audio-swift | 0003 | The Granite decoder checks the vocabulary and reports the padded frame count to the model host. |
 
 The model library still needs the following changes for features that use internal model state.
 
@@ -227,10 +222,6 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Multimodal decisions | At `df19e75`, the broker passed 11 Decision 3.0 checks, nine Clef checks, ten OpenJev checks and ten generic Qwen3.5 checks. These included image choices, video pairs for Decision 3.0, expanded token counts, context rejection and invalid inputs. | Verify trained checkpoints. |
 | LiquidAI D1 | Small LFM2-VL and LFM3-VL checkpoints matched native choice, score and predicate probabilities for text and images on both endpoints. Both accepted 512 tokens and rejected 513. The largest probability change between dark and bright inputs was 0.2383 for LFM2-VL and 0.0481 for LFM3-VL. | Verify trained models and Omni inputs separately. |
 | DOTS-OCR | The isolated broker returned `OK` and stopped after two tokens on four synthetic requests. Image-only and explicit recognition prompts used 97 tokens, a custom prompt used 35 and a two-page prompt used 107. | Verify OCR accuracy on a trained checkpoint. |
-| Speech | The broker listed 49 local voices and produced a 31,644-byte mono WAV at 22,050 Hz with Samantha. At `5d62aa7` a WebSocket client streamed 77 chunks of 16 kHz mono PCM. Apple Speech returned one segment before the client sent stop. The two segments reproduced the expected sentences and matched the final reply. After a disconnect, the next session became ready in 713 ms. HTTP requests succeeded before, during and after the stream. | Verify live input with overlapping speakers. |
-| Voice selection and realtime transcription | The broker rejected an unknown voice and produced distinct 22,050 Hz mono WAV files for Samantha and Daniel. The decoder verified every sample. A WebSocket client sent 136 chunks from a 33.76-second recording. All six updates arrived before the client stopped the stream. Apple Speech substituted one of 72 words. | Verify additional languages and voices. |
-| Speaker identification | The broker attributed all 72 words correctly across six labeled clips when Samantha and Daniel took turns. During 4.7 seconds of overlapping speech, it detected both speakers in 232 of 235 reference intervals of 20 ms each without reporting overlap outside those intervals. Apple Speech recognized 56 of 72 words. Using the preceding voice to resolve ties during continuous speech improved attribution from 46 to 55 of those 56 words. | Apple Speech omitted all 14 words of Daniel’s overlapping sentence. The activity intervals identify simultaneous speakers independently of the transcript. |
-| Uploaded recordings | The broker transcribed a 1,226,944-byte WAV of repeated synthetic speech. All ten streamed segments together matched the expected 419 characters and the nonstreaming response. Invalid audio and requests for streaming speaker labels returned HTTP 400 with explanations. | Verify cancellation during long recordings. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
 | Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
 
@@ -1019,7 +1010,7 @@ The Swift factories select implementations by model type. A registration establi
 | --- | --- |
 | Decoding | Compare longer sampled replies across model families. |
 | Storage | Compare more prompts across cache formats. Measure sustained disk use after eviction and under memory pressure. |
-| Media | Verify cancellation on longer clips and transcribe simultaneous words from two voices. |
+| Media | Verify cancellation on longer clips. |
 | Acceleration | Compare M5 kernels with the upstream Metal implementation. |
 | Distributed inference | Measure sustained hybrid batches with larger context windows and uneven budgets. |
 
@@ -1075,7 +1066,7 @@ The disk cache test used a two-layer Qwen2 fixture and a 1 MiB quota. Each of 10
 | Tokenization | The broker renders the generation template, counts chat tokens and encodes and decodes text. | Verify multimodal counts against each processor. |
 | Scoring | SwiftLM scored text with synthetic Jina and Qwen3 rerankers. The broker answered a single-choice System One request and rejected an ordinary chat model for reranking. | Verify additional ranking heads, probability calibration and typed decision client compatibility. |
 | PDF input | A sandboxed media process converts each inline PDF page into selectable text and a PNG. Apple Vision read both page labels in order through Chat Completions, Messages and Responses. The three-API test took 3.145 seconds in one debug run and 92.202 seconds in another. A sample of the OCR worker during the longer run showed TextRecognition calling ANECompiler. The broker also rejected 13 malformed PDFs, including nine concurrent requests in groups of three. Qwen3.5 0.8B identified red and blue pages with an open question but answered red for both when the question listed those choices. | Verify longer documents, sustained load and mixed text and graphics. |
-| Media | The broker sampled four frames at 2 fps from each of two clips. Qwen3.5 0.8B identified both colors correctly. Apple Vision read a synthetic PNG. Apple Speech and two Core ML speaker models transcribed 27.8 seconds of synthesized speech and identified the returning speaker. | Investigate a Metal timeout during the first synthetic Qwen4 video request. The same request succeeded after two separate model reloads. Verify speaker accuracy on real recordings and overlapping speech. |
+| Media | The broker sampled four frames at 2 fps from each of two clips. Qwen3.5 0.8B identified both colors correctly. Apple Vision read a synthetic PNG. | Investigate a Metal timeout during the first synthetic Qwen4 video request. The same request succeeded after two separate model reloads. |
 | Video cancellation | A buffered client and a streaming client disconnected while the debug host loaded Qwen3.5 0.8B. A third request shared the load. The host reported two cancellations and generated one reply. A subsequent stream returned the correct color and the completion marker. | Verify cancellation during sustained generation. |
 | Usage | The broker saved hourly totals and restored them after a restart. Each metric tracks how many responses supplied that count. The status API reports cache reuse, active requests, host memory and stored responses. Retrieving a response and continuing from it counted two hits. Deleting it freed all retained bytes and the next lookup counted one miss. | Measure growth during sustained use and compare disk write and scheduler fields with [Splash status](https://github.com/incoai/splash/blob/1.8.0/docs/api.md#status-readiness-and-metrics). |
 | Readiness and release | Release returned HTTP 409 while a 180-token request finished. Afterward, release stopped the worker processes and the broker stayed ready. Reload restored DFlash2, two slots and a three-token prefill size. A separate test verified alias and disk cache restoration. | Verify pressure and shutdown behavior on a live broker. |

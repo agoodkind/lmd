@@ -233,7 +233,6 @@ public actor ModelRouter {
   public let eventSink: @Sendable (RouterLifecycleEvent) -> Void
 
   private var routes: [String: RouteState] = [:]
-  private var transcriptionBytes: Int64 = 0
 
   private struct ReleasedModel {
     let kind: RouteKind
@@ -350,33 +349,8 @@ public actor ModelRouter {
 
   // MARK: - Headroom enforcement
 
-  /// Reserve memory until the recording host exits, including cancellation and failure.
-  @preconcurrency
-  public func withTranscriptionReservation<Result: Sendable>(
-    modelID: String,
-    bytes: Int64,
-    operation: @Sendable () async throws -> Result
-  ) async throws -> Result {
-    try Task.checkCancellation()
-    guard !powerHalted else { throw RouteError.powerPaused(reason: powerHaltReason ?? "battery") }
-    let reading = memoryProbe()
-    guard bytes > 0, !reading.underPressure, bytes <= reading.availableBytes,
-      headroomDeficit(reading: reading, needing: bytes) == 0
-    else {
-      throw RouteError.insufficientHeadroom(
-        modelID: modelID, needing: bytes, availableBytes: reading.availableBytes)
-    }
-    transcriptionBytes += bytes
-    defer {
-      transcriptionBytes -= bytes
-      wakeAdmissionWaiters()
-    }
-    return try await operation()
-  }
-
-  /// Include temporary recording hosts in the cost of concurrent admissions.
   private func reservedLoadingBytes() -> Int64 {
-    var total = Int128(transcriptionBytes)
+    var total: Int128 = 0
     for state in routes.values {
       if case .loading(let loading) = state {
         total += Int128(loading.needingBytes)
