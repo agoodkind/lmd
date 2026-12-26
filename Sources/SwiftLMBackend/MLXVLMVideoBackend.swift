@@ -47,7 +47,7 @@ public actor MLXVLMVideoBackend {
     videoLog.debug("vlm_video.loading model=\(self.model.id, privacy: .public)")
     let pending = loadTask { url in
       await LMDModelTypes.register()
-      return try await VLMModelFactory.shared.loadContainer(
+      return try await GGUFVision.loadContainer(
         from: url, using: VideoTokenizerLoader())
     }
     try await pending?.value

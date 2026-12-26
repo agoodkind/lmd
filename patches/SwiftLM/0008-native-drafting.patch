@@ -5,10 +5,10 @@
 
 diff --git a/tests/SwiftLMTests/NativeMTPTests.swift b/tests/SwiftLMTests/NativeMTPTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1841a9843
+index 0000000000000000000000000000000000000000..03732da6af3fe812024deaa2162a33e48f219709
 --- /dev/null
 +++ b/tests/SwiftLMTests/NativeMTPTests.swift
-@@ -0,0 +1,1426 @@
+@@ -0,0 +1,1421 @@
 +//
 +//  NativeMTPTests.swift
 +//  SwiftLMTests
@@ -441,11 +441,10 @@ index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1
 +        try server.validateExpertOptions()
 +
 +        func complete(_ name: String) async throws -> (Reply, PromptCache) {
-+            var configuration = ModelConfiguration(directory: directory)
-+            configuration.streamExperts = streamed
++            let configuration = ModelConfiguration(directory: directory)
 +            let info = try await ModelArchitectureProbe.inspect(configuration: configuration)
 +            try server.validateStreamedSafetensors(for: info)
-+            let target = try await LLMModelFactory.shared.loadContainer(
++            let target = try await server.loadText(
 +                from: Offline(), using: TransformersTokenizerLoader(), configuration: configuration)
 +            let experts = try await server.checkedExperts(in: target, gguf: nil)
 +            let head = try await server.loadMTPDrafter(
@@ -551,8 +550,8 @@ index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1
 +            let server = try MLXServer.parse(arguments + ["--vision"])
 +            let selected = try server.ggufCheckpoint(at: file)
 +            XCTAssertEqual(selected.info.projectorURL, projector)
-+            let target = try await VLMModelFactory.shared.loadContainer(
-+                from: Offline(), using: TransformersTokenizerLoader(), configuration: selected.configuration)
++            let target = try await server.loadVision(
++                from: Offline(), using: TransformersTokenizerLoader(), configuration: selected.configuration, gguf: selected)
 +            let head = try await server.loadMTPDrafter(
 +                target: target, modelType: selected.info.architecture, loadedAsVision: server.vision,
 +                gguf: file, downloader: Offline())
@@ -925,8 +924,8 @@ index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1
 +            "--model", file.path, "--vision", "--dflash", "--draft-model", override.path,
 +        ])
 +        let selected = try server.ggufCheckpoint(at: file)
-+        let target = try await VLMModelFactory.shared.loadContainer(
-+            from: Offline(), using: TransformersTokenizerLoader(), configuration: selected.configuration)
++        let target = try await server.loadVision(
++            from: Offline(), using: TransformersTokenizerLoader(), configuration: selected.configuration, gguf: selected)
 +        let vision = try await target.perform { context in
 +            Qwen35VisionDFlashTarget(try XCTUnwrap(context.model as? MLXVLM.Qwen35))
 +        }
@@ -1245,12 +1244,11 @@ index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1
 +    func testStreamedQwen35OrdinaryBatchesMatchSerial() async throws {
 +        for hybrid in [false, true] {
 +            let directory = try checkpoint(includeHead: false, experts: true, hybrid: hybrid)
-+            var configuration = ModelConfiguration(directory: directory)
-+            configuration.streamExperts = true
++            let configuration = ModelConfiguration(directory: directory)
 +            for format in [AttentionCacheFormat?.none, .bf16, .int8] {
-+                let context = try await LLMModelFactory.shared._load(
++                let context = try await ExpertModelLoader.load(
 +                    configuration: configuration.resolved(modelDirectory: directory, tokenizerDirectory: directory),
-+                    tokenizerLoader: TransformersTokenizerLoader())
++                    using: TransformersTokenizerLoader())
 +                try await RecurrentBatchTests.checkExpertBatch(context.model, format: format)
 +            }
 +        }
@@ -1271,11 +1269,10 @@ index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1
 +        let resident = try await complete(directory: directory, prediction: true)
 +        let server = try MLXServer.parse(["--model", directory.path, "--stream-experts", "--mtp"])
 +        try server.validateExpertOptions()
-+        var configuration = ModelConfiguration(directory: directory)
-+        configuration.streamExperts = true
++        let configuration = ModelConfiguration(directory: directory)
 +        let info = try await ModelArchitectureProbe.inspect(configuration: configuration)
 +        try server.validateStreamedSafetensors(for: info)
-+        let target = try await LLMModelFactory.shared.loadContainer(
++        let target = try await server.loadText(
 +            from: Offline(), using: TransformersTokenizerLoader(), configuration: configuration)
 +        let storage = try await server.checkedExperts(in: target, gguf: nil)
 +        let active = try XCTUnwrap(storage)
@@ -1305,9 +1302,8 @@ index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1
 +                "--prefill-size", "3", "--prompt-cache-disk-mb", "8",
 +            ] + (format.map { ["--\($0.rawValue)-kv"] } ?? []))
 +            try server.validateExpertOptions()
-+            var configuration = ModelConfiguration(directory: directory)
-+            configuration.streamExperts = true
-+            let target = try await LLMModelFactory.shared.loadContainer(
++            let configuration = ModelConfiguration(directory: directory)
++            let target = try await server.loadText(
 +                from: Offline(), using: TransformersTokenizerLoader(), configuration: configuration)
 +            let reader = try await server.checkedExperts(in: target, gguf: nil)
 +            let experts = try XCTUnwrap(reader)
@@ -1403,9 +1399,8 @@ index 0000000000000000000000000000000000000000..d523f2ae913c3b6f1d166918ada9d6b1
 +        let server = try MLXServer.parse([
 +            "--model", directory.path, "--no-vision", "--mtp", "--stream-experts", "--parallel", "2",
 +        ])
-+        var configuration = ModelConfiguration(directory: directory)
-+        configuration.streamExperts = true
-+        let target = try await LLMModelFactory.shared.loadContainer(
++        let configuration = ModelConfiguration(directory: directory)
++        let target = try await server.loadText(
 +            from: Offline(), using: TransformersTokenizerLoader(), configuration: configuration)
 +        let reader = try await server.checkedExperts(in: target, gguf: nil)
 +        let experts = try XCTUnwrap(reader)

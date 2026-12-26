@@ -106,6 +106,10 @@ extension Qwen35Model: MTPPromptProjectionModel {}
 extension Qwen4ExpModel: QwenLayerCapture {
   public func embedTokens(_ ids: MLXArray) -> MLXArray { qwen4ExpModel.embedTokens(ids) }
 
+  public func projectLogits(_ hidden: MLXArray) -> MLXArray {
+    qwen4ExpLMHead?(hidden) ?? qwen4ExpModel.embedTokens.asLinear(hidden)
+  }
+
   public func callCapturing(
     _ inputs: MLXArray, cache: [KVCache], captureLayerIDs: Set<Int>
   ) -> (MLXArray, [Int: MLXArray]) {

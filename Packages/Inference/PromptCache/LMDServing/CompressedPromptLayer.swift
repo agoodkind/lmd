@@ -169,5 +169,10 @@ extension KVCache {
     self is TurboQuantKVCache || self is QuantizedKVCache || self is StoredAttentionCache
   }
 
-  public var recurrentPromptState: Bool { self is MambaCache || self is Qwen4RecurrentCache }
+  public var recurrentPromptState: Bool {
+    self is MambaCache || self is Qwen4RecurrentCache || self is IndexerPromptLayer
+  }
+
+  // A shorter prefix of the saved indexer keys replaces a separate copy per checkpoint.
+  public var needsCheckpoint: Bool { recurrentPromptState && !(self is IndexerPromptLayer) }
 }

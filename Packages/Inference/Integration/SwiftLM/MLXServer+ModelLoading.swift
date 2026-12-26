@@ -168,9 +168,8 @@ extension MLXServer {
       streamExperts: streamExperts,
       includePrediction: streamExperts && mtp)
     try validateGGUF(info)
-    var configuration = ModelConfiguration(directory: url)
-    configuration.streamExperts = streamExperts
-    return GGUFCheckpoint(url: url, info: info, configuration: configuration)
+    return GGUFCheckpoint(
+      url: url, info: info, configuration: ModelConfiguration(directory: url))
   }
 
   private func validateGGUF(_ info: GGUFModelInfo) throws {
@@ -228,6 +227,46 @@ extension MLXServer {
       throw ValidationError(
         "Select Qwen4 MoE, Qwen3.5 MoE, MiMo V2 or DeepSeek V4 text safetensors.")
     }
+  }
+
+  func loadText(
+    from downloader: any Downloader,
+    using tokenizerLoader: any TokenizerLoader,
+    configuration: ModelConfiguration,
+    progress: (@Sendable (Progress) -> Void)? = nil
+  ) async throws -> ModelContainer {
+    guard streamExperts else {
+      return try await LLMModelFactory.shared.loadContainer(
+        from: downloader,
+        using: tokenizerLoader,
+        configuration: configuration,
+        progress: .download { progress?($0) })
+    }
+    let resolved = try await resolve(
+      configuration: configuration, from: downloader, useLatest: false
+    ) { progress?($0) }
+    return ModelContainer(
+      context: try await ExpertModelLoader.load(configuration: resolved, using: tokenizerLoader))
+  }
+
+  func loadVision(
+    from downloader: any Downloader,
+    using tokenizerLoader: any TokenizerLoader,
+    configuration: ModelConfiguration,
+    gguf: GGUFCheckpoint?,
+    progress: (@Sendable (Progress) -> Void)? = nil
+  ) async throws -> ModelContainer {
+    guard !streamExperts else {
+      throw ValidationError("Load the text model with --no-vision to stream experts.")
+    }
+    if let gguf {
+      return try await GGUFVision.loadContainer(from: gguf.url, using: tokenizerLoader)
+    }
+    return try await VLMModelFactory.shared.loadContainer(
+      from: downloader,
+      using: tokenizerLoader,
+      configuration: configuration,
+      progress: .download { progress?($0) })
   }
 
   func checkedExperts(in container: ModelContainer, gguf: GGUFModelInfo?) async throws

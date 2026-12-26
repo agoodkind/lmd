@@ -17,6 +17,9 @@ extension Qwen35TextConfiguration: GGUFQwen35Dimensions {}
 // MARK: - GGUFCheckpoint
 
 struct GGUFCheckpoint: Sendable {
+  /// The model and its weights must share one expert reader.
+  @TaskLocal static var streamed: GGUFCheckpoint?
+
   let archive: GGUFArchive
   let info: GGUFModelInfo
   let expertStreaming: Qwen4ExpertStreaming?

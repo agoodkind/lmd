@@ -25,7 +25,7 @@ index 2320c632086fc53d103f7d782712ff5a58555b89..6e30a80fd0c33730cbbc2fd83bc1378f
          modelID: String,
          using tokenizerLoader: any TokenizerLoader,
 diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
-index 36daa923fcd71e11b715cf8c5f246030823c815b..f8dbfb181e08b79d33706c2bd6f7af5d44201841 100644
+index 36daa923fcd71e11b715cf8c5f246030823c815b..af38016f4ce87e2243f90ecc95b0c2be16f03935 100644
 --- a/Libraries/MLXLLM/LLMModelFactory.swift
 +++ b/Libraries/MLXLLM/LLMModelFactory.swift
 @@ -821,12 +821,20 @@ public final class LLMModelFactory: GenericModelFactory {
@@ -36,7 +36,7 @@ index 36daa923fcd71e11b715cf8c5f246030823c815b..f8dbfb181e08b79d33706c2bd6f7af5d
 +            if modelDirectory.pathExtension.lowercased() == "gguf"
 +                && !modelDirectory.hasDirectoryPath
 +            {
-+                try GGUFCheckpoint(url: modelDirectory, streamExperts: configuration.streamExperts)
++                try GGUFCheckpoint.streamed ?? GGUFCheckpoint(url: modelDirectory)
 +            } else {
 +                nil
 +            }
@@ -50,21 +50,7 @@ index 36daa923fcd71e11b715cf8c5f246030823c815b..f8dbfb181e08b79d33706c2bd6f7af5d
          } catch {
              throw ModelFactoryError.configurationFileError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -845,9 +853,21 @@ public final class LLMModelFactory: GenericModelFactory {
-                 model = try await typeRegistry.createModel(
-                     configuration: configData, modelType: baseConfig.modelType,
-                     pipeline: pipeline)
-+            } else if configuration.streamExperts {
-+                guard configuration.weightFileSelection == .automatic else {
-+                    throw ModelFactoryError.invalidConfiguration(
-+                        "Use automatic weight selection for streamed experts.")
-+                }
-+                if let gguf {
-+                    model = try gguf.streamingModel()
-+                } else {
-+                    model = try await ExpertLayout(directory: modelDirectory, data: configData)
-+                        .makeModel(registry: typeRegistry, data: configData)
-+                }
+@@ -848,6 +856,7 @@ public final class LLMModelFactory: GenericModelFactory {
              } else {
                  model = try await typeRegistry.createModel(
                      configuration: configData, modelType: baseConfig.modelType)
@@ -72,7 +58,7 @@ index 36daa923fcd71e11b715cf8c5f246030823c815b..f8dbfb181e08b79d33706c2bd6f7af5d
              }
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
-@@ -898,18 +918,28 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -898,18 +907,28 @@ public final class LLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -111,24 +97,7 @@ index 36daa923fcd71e11b715cf8c5f246030823c815b..f8dbfb181e08b79d33706c2bd6f7af5d
 
          try model.validate(tokenizer: tokenizer)
 
-@@ -926,7 +956,7 @@ public final class LLMModelFactory: GenericModelFactory {
-             configuration.tokenizerDirectory == modelDirectory
-             ? nil
-             : .directory(configuration.tokenizerDirectory)
--        let modelConfig = ModelConfiguration(
-+        var modelConfig = ModelConfiguration(
-             directory: modelDirectory,
-             tokenizerSource: tokenizerSource,
-             defaultPrompt: configuration.defaultPrompt,
-@@ -938,6 +968,7 @@ public final class LLMModelFactory: GenericModelFactory {
-             messageGenerator: mutableConfiguration.messageGenerator,
-             generationConfig: mutableConfiguration.generationConfig,
-             embeddingStorage: configuration.embeddingStorage)
-+        modelConfig.streamExperts = configuration.streamExperts
-
-         let processor = LLMUserInputProcessor(
-             tokenizer: tokenizer, configuration: modelConfig,
-@@ -961,3 +992,7 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
+@@ -961,3 +980,7 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
          [Qwen35MTPDraftModel.self, LFM2DSparkDraftModel.self, Qwen4ExpMTPDraftModel.self]
      }
  }
@@ -136,36 +105,6 @@ index 36daa923fcd71e11b715cf8c5f246030823c815b..f8dbfb181e08b79d33706c2bd6f7af5d
 +public protocol LLMDirectoryPreparing {
 +    func prepareModelDirectory(_ directory: URL) throws
 +}
-diff --git a/Libraries/MLXLMCommon/Downloader.swift b/Libraries/MLXLMCommon/Downloader.swift
-index 9c73c4efc3aecd92934b1a3698c6bfc9b060b49f..6d5e251e9a0a4c023b9fd10494188f08460f27cb 100644
---- a/Libraries/MLXLMCommon/Downloader.swift
-+++ b/Libraries/MLXLMCommon/Downloader.swift
-@@ -93,6 +93,7 @@ public struct ResolvedModelConfiguration: Sendable {
-
-     /// Storage for supported frozen, lookup-only embedding tables.
-     public var embeddingStorage: EmbeddingStoragePolicy
-+    public var streamExperts: Bool
-
-     public init(
-         modelDirectory: URL,
-@@ -108,7 +109,8 @@ public struct ResolvedModelConfiguration: Sendable {
-         generationConfig: GenerationConfigFile? = nil,
-         weightFileSelection: WeightFileSelection = .automatic,
-         excludedComponents: Set<ModelComponent> = [],
--        embeddingStorage: EmbeddingStoragePolicy = .automatic
-+        embeddingStorage: EmbeddingStoragePolicy = .automatic,
-+        streamExperts: Bool = false
-     ) {
-         self.modelDirectory = modelDirectory
-         self.tokenizerDirectory = tokenizerDirectory
-@@ -124,6 +126,7 @@ public struct ResolvedModelConfiguration: Sendable {
-         self.weightFileSelection = weightFileSelection
-         self.excludedComponents = excludedComponents
-         self.embeddingStorage = embeddingStorage
-+        self.streamExperts = streamExperts
-     }
- }
-
 diff --git a/Libraries/MLXLMCommon/Load.swift b/Libraries/MLXLMCommon/Load.swift
 index 12a904698d6b080ad883b29337e83f07e58492df..21edea8eb9bb8b7fc295f44a2cdd76e44b215ce2 100644
 --- a/Libraries/MLXLMCommon/Load.swift
@@ -203,64 +142,19 @@ index 12a904698d6b080ad883b29337e83f07e58492df..21edea8eb9bb8b7fc295f44a2cdd76e4
      selection: WeightFileSelection = .automatic,
      additionalFiles: [String] = []
 diff --git a/Libraries/MLXLMCommon/ModelConfiguration.swift b/Libraries/MLXLMCommon/ModelConfiguration.swift
-index 8c5690190b95ac887275dbc4a438ce9ce31c0655..56e00eb8b8a4816a6cc1891f5e0085f2ad14c73f 100644
+index 8c5690190b95ac887275dbc4a438ce9ce31c0655..b75925aa3da67d2bcdb88160e70345992a73cdbd 100644
 --- a/Libraries/MLXLMCommon/ModelConfiguration.swift
 +++ b/Libraries/MLXLMCommon/ModelConfiguration.swift
-@@ -50,6 +50,10 @@ public struct ModelConfiguration: Sendable {
+@@ -50,6 +50,9 @@ public struct ModelConfiguration: Sendable {
      /// such as `4bit/`, `8bit/`, and `bf16/`, without downloading every variant.
      public let modelSubdirectory: String?
 
 +    /// Request memory-mapped lazy weight loading when streaming experts from SSD.
 +    public var lazyLoad: Bool = false
-+    public var streamExperts: Bool = false
 +
      /// A display-friendly name for the model.
      ///
      /// For Hub models, this returns the repo ID. For local directories,
-@@ -238,7 +242,8 @@ public struct ModelConfiguration: Sendable {
-             messageGenerator: messageGenerator,
-             generationConfig: generationConfig,
-             weightFileSelection: weightFileSelection,
--            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage)
-+            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage,
-+            streamExperts: streamExperts)
-     }
-
-     /// Validated, canonical repository-relative model directory.
-@@ -295,6 +300,7 @@ extension ModelConfiguration: Equatable {
-             && lhs.excludedComponents == rhs.excludedComponents
-             && lhs.generationConfig == rhs.generationConfig
-             && lhs.embeddingStorage == rhs.embeddingStorage
-+            && lhs.streamExperts == rhs.streamExperts
-             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
-     }
-
-diff --git a/Libraries/MLXLMCommon/ModelFactory.swift b/Libraries/MLXLMCommon/ModelFactory.swift
-index b49e3caf3f1b4499b7e0f840bea676fbf9f4ded6..f6d3fa358d5b3b6644a034ba09366b6b450e55df 100644
---- a/Libraries/MLXLMCommon/ModelFactory.swift
-+++ b/Libraries/MLXLMCommon/ModelFactory.swift
-@@ -78,10 +78,12 @@ public struct ModelContext {
-     public var model: any LanguageModel
-     public var processor: any UserInputProcessor
-     public var tokenizer: Tokenizer
-+    public let ggufProjectorURL: URL?
-
-     public init(
-         configuration: ModelConfiguration, model: any LanguageModel,
--        processor: any UserInputProcessor, tokenizer: any Tokenizer
-+        processor: any UserInputProcessor, tokenizer: any Tokenizer,
-+        ggufProjectorURL: URL? = nil
-     ) {
-         // MLX modules default to training mode.  A ModelContext is the inference boundary used by
-         // generation, so normalize the complete module tree to evaluation mode.  Training APIs
-@@ -91,6 +93,7 @@ public struct ModelContext {
-         self.model = model
-         self.processor = processor
-         self.tokenizer = tokenizer
-+        self.ggufProjectorURL = ggufProjectorURL
-     }
- }
-
 diff --git a/Libraries/MLXRerankers/RerankerModelFactory.swift b/Libraries/MLXRerankers/RerankerModelFactory.swift
 index 625ce1b79ef8860e6054ff99bcf882e1427ad253..c914e8188fb331221f129a56d44067f0aa2acc33 100644
 --- a/Libraries/MLXRerankers/RerankerModelFactory.swift
@@ -304,29 +198,10 @@ index 625ce1b79ef8860e6054ff99bcf882e1427ad253..c914e8188fb331221f129a56d44067f0
 
          if let family {
 diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
-index 9f538f01243126e6e90db7359fef91dda2dadb98..db9c78b8cec4a7be1e8c9285da76aa1dcd35bbad 100644
+index 9f538f01243126e6e90db7359fef91dda2dadb98..04870d9c2da8f217755851787b4718e318d71d70 100644
 --- a/Libraries/MLXVLM/VLMModelFactory.swift
 +++ b/Libraries/MLXVLM/VLMModelFactory.swift
-@@ -439,7 +439,18 @@ public final class VLMModelFactory: GenericModelFactory {
-         configuration: ResolvedModelConfiguration,
-         tokenizerLoader: any TokenizerLoader
-     ) async throws -> sending ModelContext {
-+        guard !configuration.streamExperts else {
-+            throw VLMError.processing("Load the Qwen4 text model to stream experts.")
-+        }
-         let modelDirectory = configuration.modelDirectory
-+        if modelDirectory.isFileURL, !modelDirectory.hasDirectoryPath,
-+            modelDirectory.pathExtension.lowercased() == "gguf"
-+        {
-+            guard let load = processorLoadingRegistry.contextLoader(for: "gguf") else {
-+                throw ModelFactoryError.unsupportedModelType("gguf")
-+            }
-+            return try await load(configuration, tokenizerLoader)
-+        }
-
-         // Load config.json once and decode for both base config and model-specific config
-         let configurationURL = modelDirectory.appending(component: "config.json")
-@@ -458,10 +469,16 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -458,10 +458,16 @@ public final class VLMModelFactory: GenericModelFactory {
                  configurationURL.lastPathComponent, configuration.name, error)
          }
 
@@ -344,148 +219,40 @@ index 9f538f01243126e6e90db7359fef91dda2dadb98..db9c78b8cec4a7be1e8c9285da76aa1d
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -485,6 +502,93 @@ public final class VLMModelFactory: GenericModelFactory {
-         // token IDs so the token iterators mask them during sampling.
-         mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
-
-+        // Load tokenizer from model directory (or alternate tokenizer repo),
-+        // processor config, and weights in parallel using async let.
-+        // Note: loadProcessorConfig does synchronous I/O but is marked async to enable
-+        // parallel scheduling. This may briefly block a cooperative thread pool thread,
-+        // but the config file is small and model loading is not a high-concurrency path.
-+        let processorLoadingContext = VLMProcessorLoadingContext(
-+            modelId: configuration.name,
-+            modelType: baseConfig.modelType,
+@@ -519,14 +525,16 @@ public final class VLMModelFactory: GenericModelFactory {
+         let processorLoadingContext = VLMProcessorLoadingContext(
+             modelId: configuration.name,
+             modelType: baseConfig.modelType,
+-            configurationData: configData)
 +            configurationData: modelData)
-+        async let tokenizerTask = tokenizerLoader.load(
-+            from: configuration.tokenizerDirectory)
+         async let tokenizerTask = tokenizerLoader.load(
+             from: configuration.tokenizerDirectory)
 +        let provider = type(of: model) as? any VLMProcessorMetadataProviding.Type
-+        async let processorConfigTask = resolveProcessorConfiguration(
-+            from: modelDirectory,
-+            context: processorLoadingContext,
+         async let processorConfigTask = resolveProcessorConfiguration(
+             from: modelDirectory,
+             context: processorLoadingContext,
+-            registry: processorLoadingRegistry)
 +            registry: processorLoadingRegistry, provider: provider)
-+
+
 +        try Self.prepareDirectory(modelDirectory, for: model)
-+        try await loadWeights(
-+            modelDirectory: modelDirectory, model: model,
-+            perLayerQuantization: baseConfig.perLayerQuantization,
-+            weightFileSelection: configuration.weightFileSelection,
-+            excludedComponents: configuration.excludedComponents,
-+            embeddingStorage: configuration.embeddingStorage)
-+
-+        let tokenizer = try await tokenizerTask
-+        try model.validate(tokenizer: tokenizer)
-+        let processorConfiguration: VLMProcessorConfiguration
-+        do {
-+            processorConfiguration = try await processorConfigTask
-+        } catch let error as ProcessorConfigError {
-+            if let decodingError = error.underlying as? DecodingError {
-+                throw ModelFactoryError.configurationDecodingError(
-+                    error.filename, configuration.name, decodingError)
-+            }
-+            throw ModelFactoryError.configurationFileError(
-+                error.filename, configuration.name, error.underlying)
-+        } catch let error as DecodingError {
-+            throw ModelFactoryError.configurationDecodingError(
-+                configurationURL.lastPathComponent, configuration.name, error)
-+        }
-+
+         try await loadWeights(
+             modelDirectory: modelDirectory, model: model,
+             perLayerQuantization: baseConfig.perLayerQuantization,
+@@ -551,16 +559,34 @@ public final class VLMModelFactory: GenericModelFactory {
+                 configurationURL.lastPathComponent, configuration.name, error)
+         }
+
+-        let baseProcessor = try await processorRegistry.createModel(
 +        var baseProcessor = try await processorRegistry.createModel(
-+            configuration: processorConfiguration.data,
-+            processorType: processorConfiguration.processorType, tokenizer: tokenizer)
+             configuration: processorConfiguration.data,
+             processorType: processorConfiguration.processorType, tokenizer: tokenizer)
+-        let processor: any UserInputProcessor
 +        try Self.configureProcessor(
 +            &baseProcessor, type: processorConfiguration.processorType, model: model,
 +            directory: modelDirectory, tokenizerDirectory: configuration.tokenizerDirectory)
 +        if processorConfiguration.processorType == "DeepseekOCR2Processor", !(model is any RecognitionModel) {
 +            throw ModelFactoryError.invalidConfiguration("DeepseekOCR2Processor requires DeepSeek-OCR-2.")
 +        }
-+        return makeContext(
-+            configuration: configuration, baseConfig: baseConfig, eosTokenIds: eosTokenIds,
-+            generationConfig: generationConfig, model: model,
-+            baseProcessor: baseProcessor, tokenizer: tokenizer)
-+    }
-+
-+    private static func prepareDirectory(_ directory: URL, for model: any LanguageModel) throws {
-+        if let preparable = model as? any VLMDirectoryPreparing {
-+            try preparable.prepareModelDirectory(directory)
-+        }
-+    }
-+
-+    private static func configureProcessor(
-+        _ processor: inout any UserInputProcessor, type: String, model: any LanguageModel,
-+        directory: URL, tokenizerDirectory: URL
-+    ) throws {
-+        if let configurable = model as? any VLMProcessorConfiguring {
-+            processor = try configurable.configuredProcessor(
-+                processor, in: directory, tokenizerDirectory: tokenizerDirectory)
-+        } else if type == "Glm4vProcessor" {
-+            throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")
-+        } else if type == "MiniMaxM3VLProcessor" {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "MiniMaxM3VLProcessor requires MiniMax M3.")
-+        } else if type == "Glm5NextProcessor" {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "Glm5NextProcessor requires a GLM-5 Next model.")
-+        }
-+    }
-+
-+    public func makeContext(
-+        configuration: ResolvedModelConfiguration, baseConfig: BaseConfiguration,
-+        eosTokenIds: Set<Int>, generationConfig: GenerationConfigFile? = nil, model: any LanguageModel,
-+        baseProcessor: any UserInputProcessor, tokenizer: any Tokenizer, ggufProjectorURL: URL? = nil
-+    ) -> ModelContext {
-+        let modelDirectory = configuration.modelDirectory
-         var mutableConfiguration = configuration
-         mutableConfiguration.eosTokenIds = eosTokenIds
-         mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
-@@ -511,56 +615,25 @@ public final class VLMModelFactory: GenericModelFactory {
-                 ?? model.reasoningConfig
-         }
-
--        // Load tokenizer from model directory (or alternate tokenizer repo),
--        // processor config, and weights in parallel using async let.
--        // Note: loadProcessorConfig does synchronous I/O but is marked async to enable
--        // parallel scheduling. This may briefly block a cooperative thread pool thread,
--        // but the config file is small and model loading is not a high-concurrency path.
--        let processorLoadingContext = VLMProcessorLoadingContext(
--            modelId: configuration.name,
--            modelType: baseConfig.modelType,
--            configurationData: configData)
--        async let tokenizerTask = tokenizerLoader.load(
--            from: configuration.tokenizerDirectory)
--        async let processorConfigTask = resolveProcessorConfiguration(
--            from: modelDirectory,
--            context: processorLoadingContext,
--            registry: processorLoadingRegistry)
--
--        try await loadWeights(
--            modelDirectory: modelDirectory, model: model,
--            perLayerQuantization: baseConfig.perLayerQuantization,
--            weightFileSelection: configuration.weightFileSelection,
--            excludedComponents: configuration.excludedComponents,
--            embeddingStorage: configuration.embeddingStorage)
--
--        let tokenizer = try await tokenizerTask
--        try model.validate(tokenizer: tokenizer)
--        let processorConfiguration: VLMProcessorConfiguration
--        do {
--            processorConfiguration = try await processorConfigTask
--        } catch let error as ProcessorConfigError {
--            if let decodingError = error.underlying as? DecodingError {
--                throw ModelFactoryError.configurationDecodingError(
--                    error.filename, configuration.name, decodingError)
--            }
--            throw ModelFactoryError.configurationFileError(
--                error.filename, configuration.name, error.underlying)
--        } catch let error as DecodingError {
--            throw ModelFactoryError.configurationDecodingError(
--                configurationURL.lastPathComponent, configuration.name, error)
--        }
--
--        let baseProcessor = try await processorRegistry.createModel(
--            configuration: processorConfiguration.data,
--            processorType: processorConfiguration.processorType, tokenizer: tokenizer)
--        let processor: any UserInputProcessor
 +        var processor: any UserInputProcessor
          if let messageGenerator = mutableConfiguration.messageGenerator {
              processor = MessageGeneratorUserInputProcessor(
@@ -508,16 +275,35 @@ index 9f538f01243126e6e90db7359fef91dda2dadb98..db9c78b8cec4a7be1e8c9285da76aa1d
 
          // Build a ModelConfiguration for the ModelContext
          let tokenizerSource: TokenizerSource? =
-@@ -582,7 +655,7 @@ public final class VLMModelFactory: GenericModelFactory {
-
-         return .init(
-             configuration: modelConfig, model: model, processor: processor,
--            tokenizer: tokenizer)
-+            tokenizer: tokenizer, ggufProjectorURL: ggufProjectorURL)
+@@ -585,6 +611,27 @@ public final class VLMModelFactory: GenericModelFactory {
+             tokenizer: tokenizer)
      }
 
++    private static func prepareDirectory(_ directory: URL, for model: any LanguageModel) throws {
++        try (model as? any VLMDirectoryPreparing)?.prepareModelDirectory(directory)
++    }
++
++    private static func configureProcessor(
++        _ processor: inout any UserInputProcessor, type: String, model: any LanguageModel,
++        directory: URL, tokenizerDirectory: URL
++    ) throws {
++        if let configurable = model as? any VLMProcessorConfiguring {
++            processor = try configurable.configuredProcessor(
++                processor, in: directory, tokenizerDirectory: tokenizerDirectory)
++        } else if type == "Glm4vProcessor" {
++            throw ModelFactoryError.invalidConfiguration("Glm4vProcessor requires a GLM-4V model.")
++        } else if type == "MiniMaxM3VLProcessor" {
++            throw ModelFactoryError.invalidConfiguration(
++                "MiniMaxM3VLProcessor requires MiniMax M3.")
++        } else if type == "Glm5NextProcessor" {
++            throw ModelFactoryError.invalidConfiguration(
++                "Glm5NextProcessor requires a GLM-5 Next model.")
++        }
++    }
  }
-@@ -597,8 +670,12 @@ struct ProcessorConfigError: Error {
+
+ /// Error wrapper that includes the filename for better error messages.
+@@ -597,8 +644,12 @@ struct ProcessorConfigError: Error {
  func resolveProcessorConfiguration(
      from modelDirectory: URL,
      context: VLMProcessorLoadingContext,

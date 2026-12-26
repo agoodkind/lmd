@@ -1182,10 +1182,10 @@ index e9508baef287c5117fe89ed578be8a079ccf429f..ca895b8e167cc419f74b5b00d07a10ac
      public var dflashIsHybridGDN: Bool { languageModel.dflashIsHybridGDN }
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..0863d8c892a558a0226983359234fd93372681fe
+index 0000000000000000000000000000000000000000..428d56ccfc8ab23c74a625f445f579da3514e46d
 --- /dev/null
 +++ b/tests/SwiftLMTests/DFlash2Tests.swift
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,492 @@
 +//
 +//  DFlash2Tests.swift
 +//  SwiftLMTests
@@ -1631,11 +1631,9 @@ index 0000000000000000000000000000000000000000..0863d8c892a558a0226983359234fd93
 +    private func loadStreamedQwen4(at root: URL) async throws -> Qwen4MoEModel {
 +        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 +            .deletingLastPathComponent().appendingPathComponent("fixtures/dense")
-+        var configuration = ModelConfiguration(directory: root)
-+        configuration.streamExperts = true
-+        let context = try await LLMModelFactory.shared._load(
-+            configuration: configuration.resolved(modelDirectory: root, tokenizerDirectory: fixture),
-+            tokenizerLoader: TransformersTokenizerLoader())
++        let context = try await ExpertModelLoader.load(
++            configuration: ModelConfiguration(directory: root).resolved(modelDirectory: root, tokenizerDirectory: fixture),
++            using: TransformersTokenizerLoader())
 +        return try XCTUnwrap(context.model as? Qwen4MoEModel)
 +    }
 +

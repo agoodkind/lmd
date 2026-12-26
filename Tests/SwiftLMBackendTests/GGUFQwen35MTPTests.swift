@@ -63,6 +63,26 @@ final class GGUFQwen35MTPTests: XCTestCase {
     log.debug("gguf.fixture_exported path=\(url.path, privacy: .public)")
   }
 
+  func testStreamedGGUFMatchesResident() async throws {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("\(UUID().uuidString).gguf")
+    var archive = FixtureWriter()
+    try archive.encode(checkpoint()).write(to: url)
+    addTeardownBlock { try FileManager.default.removeItem(at: url) }
+    let resident = try await LLMModelFactory.shared.load(
+      from: url, using: #huggingFaceTokenizerLoader())
+    let streamed = try await ExpertModelLoader.load(
+      configuration: ResolvedModelConfiguration(directory: url),
+      using: #huggingFaceTokenizerLoader())
+    let experts = try XCTUnwrap((streamed.model as? Qwen35Model)?.expertStreaming)
+    let tokens = LMInput.Text(tokens: MLXArray([36, 37, 38], [1, 3]))
+    let expected = resident.model(tokens, cache: nil, state: nil).logits
+    let actual = streamed.model(tokens, cache: nil, state: nil).logits
+    expect(allClose(actual, expected, rtol: 1e-5, atol: 1e-5).item(Bool.self)) == true
+    try experts.throwIfFailed()
+    expect(experts.metrics().readCount) > 0
+  }
+
   private func generateReply(from url: URL) async throws -> String {
     let drafter = try GGUFModelInfo.loadMTPDrafter(from: url)
     return try await drafter.perform { draft in

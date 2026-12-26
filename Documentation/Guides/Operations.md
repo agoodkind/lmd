@@ -219,7 +219,7 @@ For Qwen2, Qwen3, Qwen3.5 or Qwen4 MoE text models with full attention, use `--k
 
 Use ordinary decoding or Qwen4 DFlash2 with these formats. Select `--language-only` for a vision checkpoint. Omit other attention compression, preemption, Core ML and SpecPrefill. The context limit applies to the combined prompt and reply.
 
-For Qwen3.5 and Qwen4 MoE models with recurrent layers, use `--state-format bf16` to store active recurrent state at half the default FP32 size. The model still computes each state update in FP32. Use MLX prefill and omit separate drafts except for DFlash2.
+For Qwen3.5 and text-only Qwen4 MoE models with recurrent layers, use `--state-format bf16` to store active recurrent state at half the default FP32 size. The model still computes each state update in FP32. Use MLX prefill and omit separate drafts except for DFlash2.
 
 To compress recurrent state on disk, set a positive disk quota and add `--recurrent-snapshot int8`. Use native attention or `--kv-format`. For a vision checkpoint with ordinary decoding, select `--language-only`. Use `--recurrent-snapshot exact` or omit the option to save the active precision.
 

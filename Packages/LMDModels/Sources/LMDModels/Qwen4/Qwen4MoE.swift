@@ -80,8 +80,8 @@ private struct Qwen4VisionConfiguration: Decodable {
     case start = "vision_start_token_id"
   }
 
-  func validateProcessor(_ settings: Qwen3VLProcessorConfiguration, name: String?) throws {
-    guard let name, ["Qwen3VLProcessor", "Qwen4VLProcessor"].contains(name),
+  func validateProcessor(_ settings: Qwen3VLProcessorConfiguration, name: String) throws {
+    guard ["Qwen3VLProcessor", "Qwen4VLProcessor"].contains(name),
       settings.imageProcessorType == "Qwen2VLImageProcessorFast",
       settings.patchSize == vision.patchSize,
       settings.mergeSize == vision.spatialMergeSize,
@@ -91,7 +91,7 @@ private struct Qwen4VisionConfiguration: Decodable {
       settings.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
       settings.minPixels > 0, settings.maxPixels >= settings.minPixels
     else {
-      throw VLMError.processing("The image processor does not match the Flash-Next vision tower.")
+      throw VLMError.processing("The image processor does not match the Qwen4 vision tower.")
     }
   }
 }
@@ -171,19 +171,20 @@ extension Qwen4VLProcessor: Qwen4VisionProcessor {
   func validate(in directory: URL) throws {
     let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
     let config = try JSONDecoder.json5().decode(Qwen4VisionConfiguration.self, from: data)
-    try config.validateProcessor(settings, name: declaredType)
+    // Some converted Qwen4 MoE checkpoints omit the processor class.
+    try config.validateProcessor(settings, name: declaredType ?? "Qwen4VLProcessor")
     guard let end = config.end,
       tokenizer.convertTokenToId("<|vision_start|>") == config.start,
       tokenizer.convertTokenToId("<|vision_end|>") == end,
       tokenizer.convertTokenToId("<|image_pad|>") == config.image,
       tokenizer.convertTokenToId("<|video_pad|>") == config.video
-    else { throw VLMError.processing("The Flash-Next tokenizer has incompatible media tokens.") }
+    else { throw VLMError.processing("The Qwen4 tokenizer has incompatible media tokens.") }
   }
 }
 
 // MARK: - Qwen4MoEVisionModel
 
-/// Qwen4 MoE uses the same indexed language model for GGUF and native weights.
+/// The library reads native weights. This model reads GGUF weights.
 public final class Qwen4MoEVisionModel: Module, VLMModel, PreparedInputSplitting {
   private let config: Qwen4VisionConfiguration
   @ModuleInfo(key: "language_model") private var language: Qwen4MoEModel
@@ -218,19 +219,6 @@ public final class Qwen4MoEVisionModel: Module, VLMModel, PreparedInputSplitting
 
   public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
     try language.newCache(parameters: parameters)
-  }
-
-  public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-    let text = try language.sanitize(weights: weights)
-    var result = Dictionary(
-      uniqueKeysWithValues: text.map { ("language_model." + $0.key, $0.value) })
-    let prefixes = ["model.visual.", "model.vision_tower.", "vision_tower.", "visual."]
-    for (key, value) in weights {
-      if let prefix = prefixes.first(where: { key.hasPrefix($0) }) {
-        result["vision_tower." + key.dropFirst(prefix.count)] = value
-      }
-    }
-    return Qwen3VLVision.VisionModel.sanitize(weights: result, config: config.vision)
   }
 }
 

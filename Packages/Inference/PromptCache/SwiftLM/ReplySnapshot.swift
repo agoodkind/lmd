@@ -62,7 +62,10 @@ final class RecurrentReply: @unchecked Sendable {
     guard end.isMultiple(of: ReplyCheckpoint.pageSize),
       layers.allSatisfy({ $0.recurrentPromptState || $0.offset == end })
     else { return }
-    last = RecurrentCheckpoint(position: end, layers: recurrentSnapshot(layers))
+    // Appending to the indexer copies its keys while a snapshot shares them. The finalizer
+    // reads the indexer after the reply instead.
+    let states = recurrentSnapshot(layers).filter { layers[$0.key].needsCheckpoint }
+    last = RecurrentCheckpoint(position: end, layers: states)
   }
 }
 

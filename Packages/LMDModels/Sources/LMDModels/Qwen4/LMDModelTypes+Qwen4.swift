@@ -24,16 +24,12 @@ extension LMDModelTypes {
     let loaders = VLMProcessorLoadingRegistry.shared
     let types = Dictionary(uniqueKeysWithValues: visionFamilies.map { ($0, "Qwen4VLProcessor") })
     loaders.register(ModelTypeProcessorResolver(processorTypes: types))
-    loaders.registerContextLoader(for: "gguf", loader: GGUFVision.loadContext)
   }()
 
   static func registerQwen4Vision() async {
     _ = visionResolvers
     await VLMTypeRegistry.shared.registerModelType("qwen4_exp") { data in
       try Qwen4MoE.makeFlashNext(data)
-    }
-    await VLMTypeRegistry.shared.registerModelType("qwen4_moe") { data in
-      try Qwen4MoEVisionModel.makeModel(data)
     }
     let processors = VLMProcessorTypeRegistry.shared
     await processors.registerProcessorType("Qwen4VLProcessor") { data, tokenizer in

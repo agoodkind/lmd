@@ -55,11 +55,15 @@ final class DeepSeekStreamingTests: XCTestCase {
     #endif
     let resource = bundle.url(forResource: "GemmaVideoTokenizer", withExtension: nil)
     let tokenizer = try XCTUnwrap(resource)
-    var settings = ModelConfiguration(directory: url)
-    settings.streamExperts = stream
-    let context = try await LLMModelFactory.shared._load(
-      configuration: settings.resolved(modelDirectory: url, tokenizerDirectory: tokenizer),
-      tokenizerLoader: VideoTokenizerLoader())
+    let settings = ModelConfiguration(directory: url).resolved(
+      modelDirectory: url, tokenizerDirectory: tokenizer)
+    let context =
+      if stream {
+        try await ExpertModelLoader.load(configuration: settings, using: VideoTokenizerLoader())
+      } else {
+        try await LLMModelFactory.shared._load(
+          configuration: settings, tokenizerLoader: VideoTokenizerLoader())
+      }
     return try XCTUnwrap(context.model as? DeepseekV4Model)
   }
 

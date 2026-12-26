@@ -64,7 +64,7 @@ extension MLXServer {
       throw ValidationError("Disk prompt caching requires a local model with its own tokenizer.")
     }
     let snapshotContext = config.nativeMTPSnapshots ? config.ctxSize : ctxSize
-    execution.ggufProjectorURL = await container.perform { $0.ggufProjectorURL }
+    execution.ggufProjectorURL = inputs.gguf?.projectorURL
     let disk = try PromptCacheDisk(
       model: modelURL,
       contextSize: snapshotContext,
@@ -79,7 +79,7 @@ extension MLXServer {
   ) async throws {
     if turboKV || inference.kvBits != nil {
       guard !inference.preemption, ctxSize == nil, !execution.vision, !inputs.audio, !streamExperts,
-        !inputs.gguf, mtpAssistantModel == nil, execution.adapterDigest == nil,
+        inputs.gguf == nil, mtpAssistantModel == nil, execution.adapterDigest == nil,
         inference.specPrefillDraft == nil,
         let draft = inputs.draft, type(of: draft.model) == Qwen2Model.self,
         await inputs.container.perform({ type(of: $0.model) == Qwen2Model.self }),

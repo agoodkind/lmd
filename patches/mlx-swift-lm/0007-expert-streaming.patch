@@ -233,15 +233,11 @@ index 8e9ddbb29ec4b85c8d5a03c0bdb86e922b6d8068..1b75a069d20ae232ab21e62040673a63
  }
 
 diff --git a/Libraries/MLXLMCommon/FileBackedEmbedding.swift b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
-index d1e4b8b2302175797e68d7c53bc8634e4d21c2cd..df71e967b000ada493d27ec2e7d151e2f9b51076 100644
+index d1e4b8b2302175797e68d7c53bc8634e4d21c2cd..ed9f54576351f7082e0cedb0bcbad619956de563 100644
 --- a/Libraries/MLXLMCommon/FileBackedEmbedding.swift
 +++ b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
-@@ -329,9 +329,11 @@ package func prepareEmbeddingStorage(
-     return prepared.count
- }
+@@ -331,7 +331,7 @@ package func prepareEmbeddingStorage(
 
-+#endif
-+
  /// Replace each named module through its parent. `update(modules:)` cannot leave out the
  /// first elements of an array, so each changed array gets all its elements.
 -private func replaceModules(_ replacements: [(String, Module)], in model: Module) throws {
@@ -249,12 +245,6 @@ index d1e4b8b2302175797e68d7c53bc8634e4d21c2cd..df71e967b000ada493d27ec2e7d151e2
      let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
      var children: [String: [String: Module]] = [:]
      for (name, module) in replacements {
-@@ -359,5 +361,3 @@ private func replaceModules(_ replacements: [(String, Module)], in model: Module
-         try parentModule.update(modules: ModuleChildren.unflattened(Array(entries)), verify: [])
-     }
- }
--
--#endif
 diff --git a/Libraries/MLXLMCommon/FusedQuantizedLinear.swift b/Libraries/MLXLMCommon/FusedQuantizedLinear.swift
 index 0b3dcc9af96998015dc026917d283c3828e41dae..82bf02891bbaf66e33ca2bb014d58fe94f40213f 100644
 --- a/Libraries/MLXLMCommon/FusedQuantizedLinear.swift
@@ -316,10 +306,10 @@ index 33fcfd008b6aed636ec5a2a8e5d8878854ba7215..d6bbdbb5692cddb7e692ee2a1657e34a
      _ hidden: MLXArray, head: Linear?, embedding: Embedding
 diff --git a/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..f06e210dad83e952bae2142f199042ec66597e35
+index 0000000000000000000000000000000000000000..de9387ce6bb3d9f36ee69a8d277f7a32097ce550
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen4ExpertStreamingTests.swift
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,210 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-13.
 +
 +import Foundation
@@ -367,11 +357,10 @@ index 0000000000000000000000000000000000000000..f06e210dad83e952bae2142f199042ec
 +        _ = try writeQwen35MixedShards(to: directory)
 +
 +        func load(_ streaming: Bool) async throws -> sending ModelContext {
-+            var model = ModelConfiguration(directory: directory)
-+            model.streamExperts = streaming
-+            return try await LLMModelFactory.shared._load(
-+                configuration: model.resolved(modelDirectory: directory, tokenizerDirectory: directory),
-+                tokenizerLoader: Loader())
++            guard streaming else {
++                return try await LLMModelFactory.shared.load(from: directory, using: Loader())
++            }
++            return try await ExpertModelLoader.load(configuration: .init(directory: directory), using: Loader())
 +        }
 +
 +        let resident = try await load(false)
