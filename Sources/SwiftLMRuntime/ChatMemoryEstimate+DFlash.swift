@@ -25,7 +25,6 @@ extension ChatMemoryEstimate.Model {
 
   var isSerialDFlashTarget: Bool {
     isDenseDFlashTarget || modelType == "flint" || isMoEDFlashTarget || isFlashNext
-      || inklingConfiguration != nil
   }
 
   var isMoEDFlashTarget: Bool {
@@ -71,9 +70,6 @@ extension ChatMemoryEstimate {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let root = try decoder.decode(Discriminator.self, from: data)
-    if root.modelType == "inkling2_loop" {
-      return try inklingProfile(data).configuration.visionConfiguration != nil
-    }
     guard ["qwen3_5", "qwen3_8", "qwen3_5_moe"].contains(root.modelType) else { return false }
     let model = try Model.read(data)
     return try model.isDenseDFlashTarget || model.moeDraft(data) != nil
@@ -84,12 +80,6 @@ extension ChatMemoryEstimate {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let root = try decoder.decode(Discriminator.self, from: metadata)
-    if root.modelType == "inkling2_loop" {
-      guard try inklingProfile(metadata).matchesMini else {
-        throw EstimationError.invalid("Choose an explicit compatible Inkling DFlash2 draft.")
-      }
-      return Inkling2DraftProfile.draft
-    }
     if root.modelType == "flint" {
       guard try flintTarget(metadata).matchesReleasedDraft else {
         throw EstimationError.invalid("Select a compatible Flint DFlash2 draft with --draft-model.")
@@ -270,13 +260,14 @@ extension ChatMemoryEstimate {
     let quantizationConfig: JSONValue?
 
     func validateSliding(target: Model, draft: Model, captures: [Int64], metadata: Data) throws {
-      try validateSelector(target: target, captures: captures)
-      try target.inklingConfiguration?.validateMiniDraft(metadata)
       let maximum = Int64(Int32.max)
       let kernelWidth: Int64 = 2
       let coefficientCount = kernelWidth * Limits.pair
       let qwen38Mask: Int64 = 248_070
       let features = dflashConfig
+      guard features.finalLogitSoftcapping == nil,
+        features.selectorSoftcapMode != "after_correction"
+      else { throw EstimationError.invalid("Unexpected DFlash2 selector cap.") }
       guard isCausal == .bool(false),
         draft.tieWordEmbeddings == nil || draft.tieWordEmbeddings == .bool(false),
         (features.outputMultiplier ?? 1) == 1,
@@ -334,31 +325,6 @@ extension ChatMemoryEstimate {
           captures: captures)
     }
 
-    private func validateSelector(target: Model, captures: [Int64]) throws {
-      let features = dflashConfig
-      guard let inkling = target.inklingConfiguration else {
-        guard features.finalLogitSoftcapping == nil,
-          features.selectorSoftcapMode != "after_correction"
-        else { throw EstimationError.invalid("Unexpected DFlash2 selector cap.") }
-        return
-      }
-      let cap: Float
-      switch features.finalLogitSoftcapping {
-      case .int(let value): cap = Float(value)
-      case .double(let value): cap = Float(value)
-      default: throw EstimationError.invalid("Provide the Inkling DFlash2 selector cap.")
-      }
-      guard features.selectorSoftcapMode == "after_correction",
-        let block = features.blockSize, let top = features.selectorTopK,
-        inkling.accepts(
-          mask: Int(features.maskTokenId),
-          captures: captures.map { Int($0) },
-          topK: Int(top),
-          cap: cap,
-          block: Int(block))
-      else { throw EstimationError.invalid("Check Inkling DFlash2 visit IDs, mask and score cap.") }
-    }
-
     func validate(second: Bool) throws {
       let expected = second ? "DFlash2DraftModel" : "DFlashDraftModel"
       guard architectures == [expected], modelType == "qwen3", textConfig == nil,
@@ -394,11 +360,9 @@ extension ChatMemoryEstimate {
     second: Bool,
     profile: SerialProfile? = nil
   ) throws -> DraftMetadata {
-    let visits = target.inklingConfiguration.map { Int64($0.visits) }
-    if !second || (profile == nil && target.modelType != "flint" && visits == nil) {
+    if !second || (profile == nil && target.modelType != "flint") {
       try validateDFlashTarget(target)
     }
-    let layers = visits ?? target.numHiddenLayers
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     let settings = try decoder.decode(DraftMetadata.self, from: metadata)
@@ -409,12 +373,12 @@ extension ChatMemoryEstimate {
       tokens <= limit, tokens <= draftLimit, let block = size, block > 1,
       block <= draftLimit, draft.hiddenSize == target.hiddenSize,
       draft.vocabSize == target.vocabSize,
-      settings.numTargetLayers == layers,
+      settings.numTargetLayers == target.numHiddenLayers,
       (0..<target.vocabSize).contains(settings.dflashConfig.maskTokenId)
     else { throw EstimationError.invalid("Check DFlash target dimensions, mask and context.") }
     guard let captures = draft.dflashConfig?.targetLayerIds, !captures.isEmpty,
       Set(captures).count == captures.count,
-      captures.allSatisfy({ $0 >= 0 && ($0 < layers || $0 == visits) })
+      captures.allSatisfy({ $0 >= 0 && $0 < target.numHiddenLayers })
     else { throw EstimationError.invalid("Check DFlash target layer IDs.") }
     guard let width = draft.headDim, width.isMultiple(of: Limits.pair),
       draft.numKeyValueHeads != nil, draft.intermediateSize != nil,

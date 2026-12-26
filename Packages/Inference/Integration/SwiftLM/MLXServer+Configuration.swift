@@ -70,7 +70,6 @@ extension MLXServer {
     let limit = await target.perform { context in
       if context.model is Qwen4ExpModel { return fallback }
       return Self.qwen35DraftTarget(context.model)?.maxPositionEmbeddings
-        ?? (context.model as? Inkling2)?.config.textConfiguration.modelMaxLength
     }
     return (nil, limit)
   }

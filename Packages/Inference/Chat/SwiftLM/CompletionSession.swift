@@ -56,10 +56,7 @@ struct CompletionSession {
     let suppressed = try await request.validatedSuppression(
       config: config, container: container, speculative: speculative)
     let reasoning = try ChatReasoning(request, config: config)
-    try await request.validateModelInput(
-      config: config,
-      container: container,
-      inklingDraft: target is Inkling2DFlashTarget && dflash != nil)
+    try await request.validateModelInput(config: config, container: container)
     try await request.validateCompression(config: config, container: container)
     let guided = try await GuidedChat.prepare(
       request,

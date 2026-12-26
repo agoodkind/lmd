@@ -112,42 +112,6 @@ extension DFlashDraftConfiguration {
   public func acceptsTarget(
     width: Int, vocabulary: Int, layers: Int, contextLength: Int? = nil
   ) -> Bool {
-    acceptsGeometry(
-      width: width,
-      vocabulary: vocabulary,
-      layers: layers,
-      contextLength: contextLength,
-      finalVisit: false)
-  }
-
-  package struct InklingSelection {
-    package let mask: Int
-    package let captures: [Int]
-    package let topK: Int
-    package let cap: Float
-    package let block: Int
-  }
-
-  package func inklingSelection(width: Int, vocabulary: Int, visits: Int, context: Int)
-    -> InklingSelection?
-  {
-    guard isQwen35DFlash2, let settings = dflashConfig,
-      let mask = settings.maskTokenId, let captures = settings.targetLayerIds,
-      let topK = settings.selectorTopK, let cap = settings.finalLogitSoftcapping,
-      settings.selectorSoftcapMode == "after_correction",
-      acceptsGeometry(
-        width: width,
-        vocabulary: vocabulary,
-        layers: visits,
-        contextLength: context,
-        finalVisit: true)
-    else { return nil }
-    return InklingSelection(mask: mask, captures: captures, topK: topK, cap: cap, block: blockSize)
-  }
-
-  private func acceptsGeometry(
-    width: Int, vocabulary: Int, layers: Int, contextLength: Int?, finalVisit: Bool
-  ) -> Bool {
     guard width == hiddenSize, vocabulary == vocabularySize, layers > 0,
       let targets = dflashConfig?.targetLayerIds, !targets.isEmpty
     else { return false }
@@ -157,7 +121,7 @@ extension DFlashDraftConfiguration {
     guard architectures == [isDFlash2 ? "DFlash2DraftModel" : "DFlashDraftModel"],
       modelType == "qwen3",
       numTargetLayers == layers, Set(targets).count == targets.count,
-      targets.allSatisfy({ $0 >= 0 && ($0 < layers || (finalVisit && $0 == layers)) }),
+      targets.allSatisfy({ $0 >= 0 && $0 < layers }),
       let mask = dflashConfig?.maskTokenId, mask >= 0, mask < vocabulary,
       isCausal != true, dflashConfig?.causalHead != true,
       hiddenAct == nil || hiddenAct == "silu", ropeScaling == nil,
@@ -182,9 +146,8 @@ extension DFlashDraftConfiguration {
         !attentionBias, !tieWordEmbeddings, useSlidingWindow == true,
         dflashConfig?.convKernelSize == Shape.kernelSize,
         dflashConfig?.outputMultiplier == nil || dflashConfig?.outputMultiplier == 1,
-        finalVisit
-          || (dflashConfig?.finalLogitSoftcapping == nil
-            && dflashConfig?.selectorSoftcapMode != "after_correction")
+        dflashConfig?.finalLogitSoftcapping == nil,
+        dflashConfig?.selectorSoftcapMode != "after_correction"
       else { return false }
       return true
     }

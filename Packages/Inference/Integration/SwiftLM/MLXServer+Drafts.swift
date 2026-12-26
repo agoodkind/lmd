@@ -39,7 +39,6 @@ extension MLXServer {
     let qwen35: QwenDraftTarget?
     let family: Qwen35MoEDraft?
     let flint: FlintConfiguration?
-    let inkling: Inkling2DFlashTarget?
     let reference: String
     let gguf: Bool
   }
@@ -148,16 +147,9 @@ extension MLXServer {
     let family = try (qwen35?.numExperts ?? 0) > 0 ? Self.moeDraftFamily(target) : nil
     let selected = draftModel ?? automatic ?? family?.automaticReference(for: model)
     let flint = (target as? FlintModel)?.configuration
-    let inkling = target as? Inkling2DFlashTarget
-    let reference: String?
-    if let inkling, draftModel == nil {
-      let profile = try Inkling2DraftProfile(inkling.target.config)
-      reference = profile.matchesMini ? Inkling2DraftProfile.draft : nil
-    } else {
-      reference = DFlashDraftRegistry.resolveDraftRef(
-        modelRef: model, draftRef: selected, flint: flint)
-    }
-    guard let reference,
+    guard
+      let reference = DFlashDraftRegistry.resolveDraftRef(
+        modelRef: model, draftRef: selected, flint: flint),
       !reference.isEmpty
     else {
       throw ValidationError("Specify a local DFlash draft for \(model) with --draft-model.")
@@ -170,7 +162,6 @@ extension MLXServer {
       qwen35: qwen35,
       family: family,
       flint: flint,
-      inkling: inkling,
       reference: reference,
       gguf: gguf)
   }
@@ -198,9 +189,6 @@ extension MLXServer {
 
   private func validateDraft(_ selected: DraftSelection, checkpoint: DraftCheckpoint) throws {
     let config = checkpoint.config
-    let tokenizer = checkpoint.tokenizer
-    let metadata = checkpoint.metadata
-    let reference = selected.reference
     let qwen35 = selected.qwen35
     let explicitMoE =
       config.isQwen35DFlash2 && selected.family == nil
@@ -213,12 +201,6 @@ extension MLXServer {
     }
     try validateFlint(selected, checkpoint: checkpoint)
     try validateFlashNext(selected, checkpoint: checkpoint)
-    if let inkling = selected.inkling {
-      guard let tokenizer else { throw ValidationError("Use the Inkling target tokenizer.") }
-      try inkling.validate(config, metadata: metadata, tokenizer: tokenizer, context: ctxSize)
-    } else if reference == Inkling2DraftProfile.draft {
-      throw ValidationError("Select an Inkling-2 loop target for the Inkling DFlash2 draft.")
-    }
     if let wrapper = selected.target as? Qwen35VisionDFlashTarget {
       guard vision, !wrapper.target.config.isHeadless,
         qwen35?.numExperts == 0 || (config.isQwen35DFlash2 && selected.family != nil)
@@ -289,18 +271,17 @@ extension MLXServer {
     let tokenizer = checkpoint.tokenizer
     let family = selected.family
     guard
-      selected.flint != nil || selected.inkling != nil || selected.flashNext != nil || family != nil
+      selected.flint != nil || selected.flashNext != nil || family != nil
         || explicitMoE || selected.qwen35?.numExperts == 0
     else {
-      throw ValidationError(
-        "Noncausal DFlash2 requires a compatible Qwen, Flint or Inkling target.")
+      throw ValidationError("Noncausal DFlash2 requires a compatible Qwen or Flint target.")
     }
     guard usesNativeCache
     else {
       throw ValidationError(
         "Use native KV and FP32 recurrent state without prompt snapshots for serial DFlash2.")
     }
-    if selected.flint == nil, selected.flashNext == nil, selected.inkling == nil {
+    if selected.flint == nil, selected.flashNext == nil {
       guard let tokenizer,
         family.map({ config.acceptsMoEDraft($0, tokenizer: tokenizer) })
           ?? config.acceptsTokenizer(tokenizer)
@@ -380,9 +361,7 @@ extension MLXServer {
         : nil
       let draft = DFlashDraftModel(config, fullContextLength: context, maskEmbedding: mask)
       let tensors = draft.sanitize(weights: weights)
-      if selected.qwen35 != nil || selected.flint != nil || selected.flashNext != nil
-        || selected.inkling != nil
-      {
+      if selected.qwen35 != nil || selected.flint != nil || selected.flashNext != nil {
         let expected = Set(draft.parameters().flattened().map(\.0))
         guard expected == Set(tensors.keys) else {
           throw ValidationError(

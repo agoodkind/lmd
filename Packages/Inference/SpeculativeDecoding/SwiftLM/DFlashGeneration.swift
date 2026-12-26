@@ -103,13 +103,6 @@ struct DFlashGeneration {
   }
 
   private func preparedTarget() throws -> any DFlashTargetModel {
-    if let inkling = target as? Inkling2DFlashTarget {
-      return try inkling.request(
-        request.lmInput,
-        layers: draft.targetLayerIDs,
-        blockSize: draft.blockSize,
-        prefill: request.params.prefill)
-    }
     if let vision = target as? Qwen35VisionDFlashTarget {
       return try vision.request(
         request.lmInput,

@@ -67,7 +67,6 @@ extension MLXServer {
   }
 
   static func draftTarget(for model: any MLXLMCommon.LanguageModel) -> (any DFlashTargetModel)? {
-    if let inkling = model as? Inkling2 { return Inkling2DFlashTarget(inkling) }
     if let vision = model as? MLXVLM.Qwen35 { return Qwen35VisionDFlashTarget(vision) }
     if let flashNext = model as? Qwen4ExpModel { return Qwen4ExpDFlashTarget(flashNext) }
     return model as? any DFlashTargetModel

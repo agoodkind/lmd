@@ -1,6 +1,6 @@
 //
 //  Inkling2Layout.swift
-//  LMDWeights
+//  LMDModels
 //
 //  Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-21.
 //  Copyright © 2026, all rights reserved.
@@ -8,59 +8,18 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
+import MLXVLM
 
-public protocol InklingLoop {
-  var gateRank: Int { get }
-  var core: Range<Int> { get }
-}
+/// mlx-vlm stores split experts. oMLX fuses the attention projections and the loop controllers.
+struct Inkling2Layout {
+  typealias Settings = BaseConfiguration.PerLayerQuantization
 
-// MARK: - InklingDimensions
+  private(set) var weights: [String: MLXArray]
+  private(set) var settings: Settings?
+  private(set) var origins = [String: String]()
 
-public protocol InklingDimensions {
-  associatedtype Loop: InklingLoop
-
-  var loop: Loop? { get }
-  var hiddenLayers: Int { get }
-  var hiddenSize: Int { get }
-  var localLayerIds: [Int] { get }
-  var attentionHeads: Int { get }
-  var slidingAttentionHeads: Int { get }
-  var kvHeads: Int { get }
-  var slidingKVHeads: Int { get }
-  var headDim: Int { get }
-  var slidingHeadDim: Int { get }
-  var relativeDim: Int { get }
-  var convolutionKernelSize: Int { get }
-  var experts: Int { get }
-  var intermediateSize: Int { get }
-}
-
-// MARK: - InklingQuantization
-
-public protocol InklingQuantization {
-  associatedtype Option
-  associatedtype Quantization: Equatable
-
-  var perLayerQuantization: [String: Option] { get set }
-
-  func quantization(layer: String) -> Quantization?
-}
-
-// MARK: - InklingLayoutError
-
-public enum InklingLayoutError: Error {
-  case collision(String, String)
-  case invalidConfiguration(String)
-}
-
-// MARK: - Inkling2Layout
-
-public struct Inkling2Layout<Settings: InklingQuantization> {
-  public private(set) var weights: [String: MLXArray]
-  public private(set) var settings: Settings?
-  public private(set) var origins = [String: String]()
-
-  public init(weights: [String: MLXArray], settings: Settings?) {
+  init(weights: [String: MLXArray], settings: Settings?) {
     self.weights = weights
     self.settings = settings
   }
@@ -69,7 +28,7 @@ public struct Inkling2Layout<Settings: InklingQuantization> {
 
   private mutating func insert(_ value: MLXArray, at name: String, from origin: String) throws {
     guard weights[name] == nil else {
-      throw InklingLayoutError.collision(origin, name)
+      throw ModelCheckpoint.MappingError.collision(origin, name, destination: name)
     }
     weights[name] = value
     origins[name] = origin
@@ -77,12 +36,12 @@ public struct Inkling2Layout<Settings: InklingQuantization> {
 
   private mutating func take(_ name: String, shape: [Int]) throws -> MLXArray {
     guard let value = weights.removeValue(forKey: name), value.shape == shape else {
-      throw InklingLayoutError.invalidConfiguration("Inkling 2 needs \(name) with shape \(shape).")
+      throw ModelFactoryError.invalidConfiguration("Inkling 2 needs \(name) with shape \(shape).")
     }
     return value
   }
 
-  public mutating func unpack(_ text: some InklingDimensions) throws {
+  mutating func unpack(_ text: Inkling2TextConfiguration) throws {
     let matrixRank = 2
     for (name, value) in weights {
       if name.hasSuffix(".conv1d.weight"), value.ndim == matrixRank {
@@ -144,10 +103,10 @@ public struct Inkling2Layout<Settings: InklingQuantization> {
       let name = "\(module).\(suffix)"
       guard let value = weights.removeValue(forKey: name) else {
         if suffix != "weight" { continue }
-        throw InklingLayoutError.invalidConfiguration("Missing Inkling 2 tensor \(name).")
+        throw ModelFactoryError.invalidConfiguration("Missing Inkling 2 tensor \(name).")
       }
       guard value.ndim == matrixRank, value.dim(0) == rows else {
-        throw InklingLayoutError.invalidConfiguration("Inkling 2 needs \(rows) rows in \(name).")
+        throw ModelFactoryError.invalidConfiguration("Inkling 2 needs \(rows) rows in \(name).")
       }
       var first = 0
       for (part, count) in parts {
@@ -190,8 +149,7 @@ public struct Inkling2Layout<Settings: InklingQuantization> {
     return fp4Maximum * fp8Maximum
   }
 
-  public mutating func joinExperts(_ text: some InklingDimensions, float32Suffixes: [String]) throws
-  {
+  mutating func joinExperts(_ text: Inkling2TextConfiguration, float32Suffixes: [String]) throws {
     let matrixRank = 2
     let expertRank = 3
     for (name, value) in weights where float32Suffixes.contains(where: name.hasSuffix) {
@@ -204,7 +162,7 @@ public struct Inkling2Layout<Settings: InklingQuantization> {
       let fused = "\(path).gate_up_proj"
       let down = "\(path).down_proj"
       guard settings?.quantization(layer: gate) == settings?.quantization(layer: up) else {
-        throw InklingLayoutError.invalidConfiguration(
+        throw ModelFactoryError.invalidConfiguration(
           "Use matching gate and up quantization for \(path).")
       }
       let option = settings?.perLayerQuantization.removeValue(forKey: gate)
@@ -218,7 +176,7 @@ public struct Inkling2Layout<Settings: InklingQuantization> {
           left.dtype == right.dtype, left.dim(0) == text.experts,
           left.dim(1) == text.intermediateSize
         else {
-          throw InklingLayoutError.invalidConfiguration(
+          throw ModelFactoryError.invalidConfiguration(
             "Check both gate and up \(suffix) tensors for \(path).")
         }
         let joined = stacked([left, right], axis: matrixRank).reshaped(
@@ -228,14 +186,14 @@ public struct Inkling2Layout<Settings: InklingQuantization> {
           at: "\(fused).\(suffix)",
           from: "\(gate).\(suffix)")
       }
-      // mlx-lm divides amax by the product of the FP4 and FP8 maxima.
+      // mlx-vlm divides amax by the product of the FP4 and FP8 maxima.
       for suffix in ["weight_scale_2", "global_scale"] {
         let factor: Float = suffix == "weight_scale_2" ? scaleFactor : 1
         if weights["\(gate).\(suffix)"] != nil || weights["\(up).\(suffix)"] != nil {
           let left = try take("\(gate).\(suffix)", shape: [text.experts])
           let right = try take("\(up).\(suffix)", shape: [text.experts])
           guard arrayEqual(left, right).item(Bool.self) else {
-            throw InklingLayoutError.invalidConfiguration(
+            throw ModelFactoryError.invalidConfiguration(
               "Use equal gate and up expert scales for \(path).")
           }
           try insert(

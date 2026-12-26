@@ -8,7 +8,7 @@
 # LMD counts only the tokens the handler accepts.
 
 diff --git a/Sources/SwiftLM/Server.swift b/Sources/SwiftLM/Server.swift
-index 41fd9f487e9c202a6b63b1fd5a1cfae4e14155fb..4b2466a589ac209dd995e79cc328e48fc970f6fe 100644
+index 41fd9f487e9c202a6b63b1fd5a1cfae4e14155fb..c8f56171a777244af5e68e43398c96e8db138cdc 100644
 --- a/Sources/SwiftLM/Server.swift
 +++ b/Sources/SwiftLM/Server.swift
 @@ -9,6 +9,7 @@
@@ -581,7 +581,7 @@ index 41fd9f487e9c202a6b63b1fd5a1cfae4e14155fb..4b2466a589ac209dd995e79cc328e48f
                  tracker.printProgress(progress)
              }
 -        } else if isVision {
-+        } else if qwen3Omni || isVision || (dflash && architecture.modelType == "inkling2_loop") {
++        } else if qwen3Omni || isVision {
              print("[SwiftLM] Loading VLM (vision-language model)...")
              do {
 -                container = try await VLMModelFactory.shared.loadContainer(

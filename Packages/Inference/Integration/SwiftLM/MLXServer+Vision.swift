@@ -73,9 +73,6 @@ extension MLXServer {
     if architecture.inklingContextLimit != nil {
       return try inklingVision()
     }
-    if architecture.modelType == "inkling2_loop", dflash {
-      return try inklingDraftVision(architecture)
-    }
     if let family = Self.indexedTextFamily(architecture.modelType) {
       return try indexedVision(architecture, family: family)
     }
@@ -121,18 +118,6 @@ extension MLXServer {
         "Use one native Inkling slot with its multimodal checkpoint and native caches.")
     }
     return true
-  }
-
-  private func inklingDraftVision(_ architecture: ModelArchitectureInfo) throws -> Bool {
-    guard !vision || architecture.supportsVision, !audio, !mtp, !inference.preemption,
-      !streamExperts, parallel == 1, inference.adapter == nil, inference.usesDefaultPrefill,
-      usesNativeCache,
-      (ctxSize ?? 1) > 0, prefillSize > 0
-    else {
-      throw ValidationError(
-        "Use one native Inkling DFlash2 slot without adapters, compression or snapshots.")
-    }
-    return vision
   }
 
   private func indexedVision(_ architecture: ModelArchitectureInfo, family: String) throws -> Bool {

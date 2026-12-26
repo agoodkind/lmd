@@ -55,7 +55,7 @@ extension ChatMemoryEstimate.Model {
     requested: Int?, bounded: Bool, dflash: Bool, gguf: ChatMemoryEstimate.GGUFWorkspace?
   ) throws -> Int {
     if dflash, !isQwen4, !isSerialDFlashTarget {
-      throw EstimationError.unsupported("Select a compatible Qwen, Flint or Inkling target.")
+      throw EstimationError.unsupported("Select a compatible Qwen or Flint target.")
     }
     let native = try Int(elementBytes(gguf: gguf) * Limits.bitsPerByte)
     guard let requested, requested != native else { return native }
@@ -147,8 +147,6 @@ extension ChatMemoryEstimate.Model {
     _ type: String, data: Data, options: ChatLoadOptions, decoder: JSONDecoder
   ) throws -> Self? {
     switch type {
-    case "inkling2_loop":
-      return try readInklingDraftTarget(data, options: options, decoder: decoder)
     case "flint":
       var target = try decoder.decode(Self.self, from: data)
       target.flintConfiguration = try ChatMemoryEstimate.flintTarget(data)
@@ -265,7 +263,6 @@ extension ChatMemoryEstimate.Model {
         let family =
           switch modelType {
           case "flint": "Flint"
-          case "inkling2_loop_text": "Inkling"
           default: "serial"
           }
         throw EstimationError.invalid(
