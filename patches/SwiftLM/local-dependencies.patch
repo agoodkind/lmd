@@ -3,12 +3,14 @@
 # use the [same MLX version](https://github.com/SharpAI/SwiftLM/issues/204) as the model host.
 
 diff --git a/Package.swift b/Package.swift
-index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710ab81cbdc9 100644
+index b944d80a9cd9a23553db54d2c22681146ba31dc1..4cebda1d28c163ffa8184c234e8e9c827eeb25bc 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -10,12 +10,23 @@ let package = Package(
+@@ -8,14 +8,24 @@ let package = Package(
+         .library(name: "MLXInferenceCore", targets: ["MLXInferenceCore"]),
+         .library(name: "DFlash", targets: ["DFlash"]),
          .executable(name: "SwiftLM", targets: ["SwiftLM"]),
-         .executable(name: "SwiftBuddy", targets: ["SwiftBuddy"]),
+-        .executable(name: "SwiftBuddy", targets: ["SwiftBuddy"]),
          .executable(name: "DFlashKernelBench", targets: ["DFlashKernelBench"]),
 -        .executable(name: "Gemma4MTPBench", targets: ["Gemma4MTPBench"])
      ],
@@ -33,10 +35,12 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710a
          .package(path: "./mlx-swift-lm"),
          // HuggingFace tokenizers + model download
          .package(url: "https://github.com/huggingface/swift-transformers", .upToNextMinor(from: "1.2.0")),
-@@ -25,8 +36,30 @@ let package = Package(
+@@ -23,10 +33,30 @@ let package = Package(
+         .package(url: "https://github.com/hummingbird-project/hummingbird", from: "2.0.0"),
+         // Async argument parser (for CLI flags: --model, --port)
          .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
-         // SwiftSoup for HTML parsing
-         .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.7.0"),
+-        // SwiftSoup for HTML parsing
+-        .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.7.0"),
 +        .package(path: "../../../Packages/LMDModels"),
 +        .package(url: "https://github.com/apple/swift-log.git", from: "1.12.0"),
      ],
@@ -64,7 +68,7 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710a
          // ── CLI HTTP server (macOS only) ──────────────────────────────
          .executableTarget(
              name: "SwiftLM",
-@@ -34,13 +67,19 @@ let package = Package(
+@@ -34,13 +64,19 @@ let package = Package(
                  "MLXInferenceCore",
                  "DFlash",
                  .product(name: "MLX", package: "mlx-swift"),
@@ -84,7 +88,7 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710a
              ],
              path: "Sources/SwiftLM"
          ),
-@@ -54,32 +93,6 @@ let package = Package(
+@@ -54,51 +90,12 @@ let package = Package(
              ],
              path: "Sources/DFlashKernelBench"
          ),
@@ -114,10 +118,22 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710a
 -            exclude: ["ground_truth.py"]
 -        ),
 -
-         // ── macOS GUI App (SwiftBuddy) ──────────────────────────────
-         .executableTarget(
-             name: "SwiftBuddy",
-@@ -99,6 +112,8 @@ let package = Package(
+-        // ── macOS GUI App (SwiftBuddy) ──────────────────────────────
+-        .executableTarget(
+-            name: "SwiftBuddy",
+-            dependencies: [
+-                "MLXInferenceCore",
+-                .product(name: "Hummingbird", package: "hummingbird"),
+-                .product(name: "SwiftSoup", package: "SwiftSoup"),
+-            ],
+-            path: "SwiftBuddy/SwiftBuddy",
+-            exclude: [
+-                "Assets.xcassets",
+-                "SwiftBuddy.entitlements",
+-                "Personas/Lumina.json"
+-            ]
+-        ),
+         // ── Shared inference library for SwiftLM Chat (iOS + macOS) ──
          .target(
              name: "MLXInferenceCore",
              dependencies: [
@@ -126,7 +142,15 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710a
                  .product(name: "MLX", package: "mlx-swift"),
                  .product(name: "MLXLLM", package: "mlx-swift-lm"),
                  .product(name: "MLXVLM", package: "mlx-swift-lm"),
-@@ -116,9 +131,11 @@ let package = Package(
+@@ -108,6 +105,7 @@ let package = Package(
+                 .product(name: "Tokenizers", package: "swift-transformers"),
+             ],
+             path: "Sources/MLXInferenceCore",
++            exclude: ["InferenceEngine.swift"],
+             swiftSettings: [
+                 .enableExperimentalFeature("StrictConcurrency")
+             ]
+@@ -116,24 +114,25 @@ let package = Package(
          .target(
              name: "DFlash",
              dependencies: [
@@ -138,7 +162,12 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710a
              ],
              path: "Sources/DFlash",
              exclude: ["DFlashKernelsOptimized.swift"]
-@@ -131,8 +148,10 @@ let package = Package(
+         ),
+         // ── Automated Test Harness ──────────────────────────────────
+-        .testTarget(
+-            name: "SwiftBuddyTests",
+-            dependencies: ["SwiftBuddy", "MLXInferenceCore"]
+-        ),
          .testTarget(
              name: "SwiftLMTests",
              dependencies: [
@@ -146,10 +175,13 @@ index b944d80a9cd9a23553db54d2c22681146ba31dc1..f3d5f8f1b70f35a681aebbd1abb8710a
 +                "SwiftLM", "MLXInferenceCore", "DFlash", "LMDServing",
 +                .product(name: "MLXDecisions", package: "mlx-swift-lm"),
                  .product(name: "MLXRandom", package: "mlx-swift"),
+-            ]
 +                .product(name: "LMDModels", package: "LMDModels"),
-             ]
++            ],
++            exclude: ["InferenceEngineGenerationTests.swift", "ThinkingTagStripTests.swift"]
          )
      ]
+ )
 diff --git a/Sources/AppLogger b/Sources/AppLogger
 new file mode 120000
 index 0000000000000000000000000000000000000000..0ceb391ca2dc972e9686dedf8a81fb36ad819595
@@ -221,14 +253,6 @@ index 0000000000000000000000000000000000000000..73b5f011ead4f19505feaa5af8d44e9b
 +++ b/Sources/LMDServing/LMD/SpeculativeDecoding
 @@ -0,0 +1 @@
 +../../../../../../Packages/Inference/SpeculativeDecoding/LMDServing
-\ No newline at end of file
-diff --git a/Sources/MLXInferenceCore/LMD/Audio b/Sources/MLXInferenceCore/LMD/Audio
-new file mode 120000
-index 0000000000000000000000000000000000000000..f875428a3f5bc3cd7b32ab0671e8a0c7fb9ada03
---- /dev/null
-+++ b/Sources/MLXInferenceCore/LMD/Audio
-@@ -0,0 +1 @@
-+../../../../../../Packages/Inference/Audio/MLXInferenceCore
 \ No newline at end of file
 diff --git a/Sources/MLXInferenceCore/LMD/ModelLoading b/Sources/MLXInferenceCore/LMD/ModelLoading
 new file mode 120000

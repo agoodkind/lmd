@@ -144,6 +144,7 @@ extension ContinuousBatcher {
       precondition(ordered.count == inputs.count, "Every Qwen4 row must have a result.")
       return ordered
     }
+    let vision = model as? any BatchedVisionDecoder
     var recurrent = [RecurrentBatchLayer]()
     let layers: [KVCache] =
       inputs.count == 1
@@ -156,22 +157,24 @@ extension ContinuousBatcher {
           recurrent.append(combined)
           return combined.cache
         }
-        return BatchLayer(rows: caches.map { $0[layer] }, lengths: lengths)
+        let combined = BatchLayer(rows: caches.map { $0[layer] }, lengths: lengths)
+        if vision != nil {
+          // Qwen3-VL checks for a warm cache before it reads the per-row rotary offsets.
+          combined.offset = combined.offsets.min() ?? 0
+        }
+        return combined
       }
     let ids = inputs.flatMap { row in
       row.map(Int32.init) + [Int32](repeating: 0, count: width - row.count)
     }
     let tokens = MLXArray(ids, [inputs.count, width])
     let logits: MLXArray
-    if let vision = model as? any BatchedVisionDecoder {
+    if let vision {
       precondition(width == 1 && states.count == inputs.count)
-      if inputs.count == 1 {
-        logits =
-          vision.nextTokenLogits(.init(tokens: tokens), cache: layers, state: states[0]).logits
-      } else {
-        logits = vision.decodeBatch(
-          tokens, cache: layers, offsets: caches.map { $0[0].offset }, states: states)
-      }
+      logits =
+        vision.nextTokenLogits(
+          .init(tokens: tokens), cache: layers, state: vision.batchState(states)
+        ).logits
     } else {
       let output = model(tokens, cache: layers)
       if recurrent.isEmpty {

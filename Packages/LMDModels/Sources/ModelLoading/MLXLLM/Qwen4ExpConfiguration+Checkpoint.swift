@@ -7,10 +7,70 @@
 //
 
 import Foundation
+import LMDWeights
 import MLXLMCommon
 
 extension Qwen4ExpConfiguration {
   public static let dflash2Draft = "incoai/Qwen3.8-Flash-Next-DFlash2"
+
+  public static func validateVisionText(_ data: Data) throws {
+    // Validate the shared Qwen4 geometry before constructing any embedding tables.
+    _ = try Qwen4MoEConfiguration.decode(data, using: .json5())
+    let config = try JSONDecoder.json5().decode(Self.self, from: data)
+    try config.validateModelConfiguration()
+    try config.validateGates()
+  }
+
+  private func validateGates() throws {
+    guard text.hiddenAct == "silu", text.outputGateType == "sigmoid" else {
+      throw ModelFactoryError.invalidConfiguration("Flash-Next requires SiLU and sigmoid gates.")
+    }
+  }
+}
+
+// MARK: - FlashNextDraft
+
+/// The catalog checks a checkpoint before loading weights. The server checks the loaded decoder.
+public struct FlashNextDraft: Decodable {
+  private let text: Qwen4ExpTextConfiguration
+  private let limit: Int?
+
+  public init(from decoder: Decoder) throws {
+    let configuration = try Qwen4ExpConfiguration(from: decoder)
+    try configuration.validateModelConfiguration()
+    text = configuration.text
+    limit = try Context(from: decoder).limit
+  }
+
+  public init(target: Qwen4ExpModel, limit: Int?) {
+    text = target.configuration
+    self.limit = limit
+  }
+
+  private struct Text: Decodable {
+    let modelType: String?
+    let maxPositionEmbeddings: Int?
+
+    enum CodingKeys: String, CodingKey {
+      case modelType = "model_type"
+      case maxPositionEmbeddings = "max_position_embeddings"
+    }
+  }
+
+  public struct Context: Decodable {
+    private let modelType: String?
+    private let text: Text?
+
+    private enum CodingKeys: String, CodingKey {
+      case modelType = "model_type"
+      case text = "text_config"
+    }
+
+    public var limit: Int? {
+      guard modelType == "qwen4_exp", text?.modelType == "qwen4_exp_text" else { return nil }
+      return text?.maxPositionEmbeddings
+    }
+  }
 
   private enum FlashNext {
     static let width = 2_560
@@ -47,30 +107,27 @@ extension Qwen4ExpConfiguration {
 
   // Only the released architecture has a trained draft for the completed layers.
   public var dflash2ContextLength: Int? {
-    guard isFlashNext, text.hiddenSize == FlashNext.width, text.hiddenLayers == FlashNext.depth,
+    guard text.hcCount == FlashNext.streamCount, text.hiddenSize == FlashNext.width,
+      text.hiddenLayers == FlashNext.depth,
       text.vocabularySize == FlashNext.vocabulary, text.hcLowrank == FlashNext.projectionRank,
-      text.maxPositionEmbeddings == FlashNext.maxContext, !text.tieWordEmbeddings,
+      limit == FlashNext.maxContext, !text.tieWordEmbeddings,
       matchesEmbedding, matchesAttention, matchesLinearAttention, matchesExperts
     else { return nil }
-    return text.maxPositionEmbeddings
+    return limit
   }
 
   // Reduced checkpoints require an explicit draft with its own mask token.
   public var explicitNativeDFlash2ContextLength: Int? {
     let minimumVocabulary = 2
-    guard isFlashNext, (minimumVocabulary..<FlashNext.vocabulary).contains(text.vocabularySize),
+    guard text.hcCount == FlashNext.streamCount,
+      (minimumVocabulary..<FlashNext.vocabulary).contains(text.vocabularySize),
       text.hiddenSize > 0, text.hcLowrank > 0, !text.pleLayerIds.isEmpty,
       text.layerTypes.contains("linear_attention"), text.layerTypes.contains("full_attention"),
       text.kvHeads > 0, text.attentionHeads >= text.kvHeads,
       text.attentionHeads.isMultiple(of: text.kvHeads), text.headDim > 0,
-      let context = text.maxPositionEmbeddings, (1...Int(Int32.max)).contains(context)
+      let context = limit, (1...Int(Int32.max)).contains(context)
     else { return nil }
     return context
-  }
-
-  private var isFlashNext: Bool {
-    modelType == "qwen4_exp" && text.modelType == "qwen4_exp_text"
-      && text.hcCount == FlashNext.streamCount
   }
 
   private var matchesEmbedding: Bool {
@@ -108,16 +165,5 @@ extension Qwen4ExpConfiguration {
       && text.moeIntermediateSize == FlashNext.expertWidth
       && text.sharedExpertIntermediateSize == FlashNext.expertWidth
       && text.hiddenAct == "silu"
-  }
-
-  public static func visionText(_ data: Data) throws -> Self {
-    // Validate the shared Qwen4 geometry before constructing any embedding tables.
-    _ = try Qwen4MoEConfiguration.decode(data, using: .json5())
-    let config = try JSONDecoder.json5().decode(Self.self, from: data)
-    try config.validateModelConfiguration()
-    guard config.text.hiddenAct == "silu", config.text.outputGateType == "sigmoid" else {
-      throw ModelFactoryError.invalidConfiguration("Flash-Next requires SiLU and sigmoid gates.")
-    }
-    return config
   }
 }

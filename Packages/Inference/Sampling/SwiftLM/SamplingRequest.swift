@@ -221,11 +221,11 @@ extension ModelContext {
     return ids
   }
 
-  func textHandler(progress: TextTokenProgress? = nil) -> TextToolTokenLoopHandler {
-    TextToolTokenLoopHandler(
+  func textHandler(progress: TextTokenProgress? = nil) -> ObservedTokens<TextToolTokenLoopHandler> {
+    let handler = TextToolTokenLoopHandler(
       tokenizer: tokenizer,
       stopStrings: configuration.effectiveStopStrings,
-      format: configuration.toolCallFormat ?? .json,
-      textProgress: progress)
+      format: configuration.toolCallFormat ?? .json)
+    return ObservedTokens(handler, progress: progress)
   }
 }

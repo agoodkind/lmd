@@ -3,10 +3,10 @@
 # from [models that can process images](https://github.com/SharpAI/SwiftLM/issues/200) and decision models.
 
 diff --git a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
-index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629ded434370 100644
+index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..6556a84aa1c1a36337f66705adbcc4441ec64e69 100644
 --- a/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
 +++ b/Sources/MLXInferenceCore/ModelArchitectureProbe.swift
-@@ -6,11 +6,10 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
+@@ -6,11 +6,11 @@ public struct ModelArchitectureInfo: Sendable, Equatable {
      public let processorClass: String?
      public let supportsVision: Bool
 
@@ -19,10 +19,11 @@ index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629d
 +    public let isGlm4V: Bool
 +    public let inklingContextLimit: Int?
 +    public let qwen3OmniContextLimit: Int?
++    public internal(set) var flashNextContextLimit: Int?
  }
 
  public enum ModelArchitectureProbe {
-@@ -48,8 +47,7 @@ public enum ModelArchitectureProbe {
+@@ -48,8 +48,7 @@ public enum ModelArchitectureProbe {
          "glm_ocr",
      ]
 
@@ -32,7 +33,7 @@ index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629d
      public static let textOnlyModelTypes: Set<String> = ["qwen4_exp"]
 
      private static let knownVisionProcessors: Set<String> = [
-@@ -80,14 +78,26 @@ public enum ModelArchitectureProbe {
+@@ -80,14 +79,26 @@ public enum ModelArchitectureProbe {
          let config = try readRequiredJSON(
              at: modelDirectory.appendingPathComponent("config.json"),
          )
@@ -61,7 +62,7 @@ index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629d
          let hasImageProcessorType =
              (preprocessor?["image_processor_type"] as? String).map { !$0.isEmpty } ?? false
 
-@@ -102,7 +112,8 @@ public enum ModelArchitectureProbe {
+@@ -102,7 +113,8 @@ public enum ModelArchitectureProbe {
          return ModelArchitectureInfo(
              modelType: modelType,
              processorClass: processorClass,
@@ -71,7 +72,7 @@ index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629d
          )
      }
 
-@@ -120,7 +131,7 @@ public enum ModelArchitectureProbe {
+@@ -120,7 +132,7 @@ public enum ModelArchitectureProbe {
              return try await downloader.download(
                  id: id,
                  revision: revision,
@@ -80,7 +81,7 @@ index d75cd30b4a88845d8da8d3ac323c1d7c6021473e..ac96770050b117631b3aa085173f629d
                  useLatest: false
              ) { _ in }
          }
-@@ -145,7 +156,7 @@ public enum ModelArchitectureProbe {
+@@ -145,7 +157,7 @@ public enum ModelArchitectureProbe {
          }
 
          let data = try Data(contentsOf: url)
@@ -381,10 +382,10 @@ index 0000000000000000000000000000000000000000..cb6bf77b6f6f2a270b0e35612cc80975
 +}
 diff --git a/tests/SwiftLMTests/FlashNextRoutingTests.swift b/tests/SwiftLMTests/FlashNextRoutingTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..acbbab55220148e1954924f8354d8ffe750a5d43
+index 0000000000000000000000000000000000000000..34243edc8e7c5484fb0a2ac895605751854efb30
 --- /dev/null
 +++ b/tests/SwiftLMTests/FlashNextRoutingTests.swift
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,211 @@
 +// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
 +
 +import ArgumentParser
@@ -505,11 +506,15 @@ index 0000000000000000000000000000000000000000..acbbab55220148e1954924f8354d8ffe
 +        let context = try await LLMModelFactory.shared.load(from: target, using: TransformersTokenizerLoader())
 +        let model = try XCTUnwrap(context.model as? Qwen4ExpModel)
 +        let adapter = Qwen4ExpDFlashTarget(model)
++        let architecture = try await ModelArchitectureProbe.inspect(configuration: .init(directory: target))
++        let limit = try XCTUnwrap(architecture.flashNextContextLimit)
 +        let args = ["--model", target.path, "--no-vision", "--dflash", "--ctx-size", "32"]
 +        let automatic = try MLXServer.parse(args)
-+        XCTAssertThrowsError(try automatic.loadDFlashDraft(target: adapter, tokenizer: context.tokenizer))
++        XCTAssertThrowsError(try automatic.loadDFlashDraft(
++            target: adapter, tokenizer: context.tokenizer, flashNextContextLimit: limit))
 +        let explicit = try MLXServer.parse(args + ["--draft-model", draft.path])
-+        let proposal = try explicit.loadDFlashDraft(target: adapter, tokenizer: context.tokenizer).model
++        let proposal = try explicit.loadDFlashDraft(
++            target: adapter, tokenizer: context.tokenizer, flashNextContextLimit: limit).model
 +        let input = try await context.processor.prepare(input: UserInput(chat: [.user("abcde")]))
 +        let prompt = input.text.tokens.asArray(Int.self)
 +        guard prompt == [3, 6, 9, 12, 17] else {

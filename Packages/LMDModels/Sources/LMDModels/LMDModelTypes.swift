@@ -55,6 +55,11 @@ public enum LMDModelTypes {
         try KimiK3TextModel.create(configuration: data)
       }
     }
+    // LMD's Qwen4 decoder can update the indexer separately for each request in a batch.
+    for key in ["qwen4_moe", "qwen4_moe_text"] {
+      await LLMTypeRegistry.shared.registerModelType(key, creator: Qwen4MoEModel.create)
+    }
+    await registerText(["mimo_v2"], MiMoV2FlashModel.init)
     await registerText(["deepseek_v4"], DeepseekV4Model.init)
     await registerText(["deepseek_v41", "deepseek_v41_text"], DeepseekV41Model.init)
     await registerText(["glm5_next", "glm5_next_text"], GLM5NextModel.init)

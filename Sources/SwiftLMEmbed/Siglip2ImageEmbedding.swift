@@ -179,22 +179,56 @@ final class Siglip2ImageModel: Module, BaseLanguageModel {
     return result
   }
 
+  /// The learned probe queries every patch in the image.
+  final class ProbeAttention: Module {
+    @ModuleInfo(key: "q_proj") var query: Linear
+    @ModuleInfo(key: "k_proj") var key: Linear
+    @ModuleInfo(key: "v_proj") var value: Linear
+    @ModuleInfo(key: "out_proj") var output: Linear
+    private let heads: Int
+    private let scale: Float
+    private let tokenAxis = 2
+
+    init(width: Int, heads: Int) {
+      self.heads = heads
+      scale = 1 / Float(width / heads).squareRoot()
+      _query.wrappedValue = Linear(width, width)
+      _key.wrappedValue = Linear(width, width)
+      _value.wrappedValue = Linear(width, width)
+      _output.wrappedValue = Linear(width, width)
+    }
+
+    func callAsFunction(_ probe: MLXArray, _ patches: MLXArray) -> MLXArray {
+      let attended = MLXFast.scaledDotProductAttention(
+        queries: split(query(probe)),
+        keys: split(key(patches)),
+        values: split(value(patches)),
+        scale: scale,
+        mask: .none)
+      return output(attended.swappedAxes(1, tokenAxis).reshaped(probe.shape))
+    }
+
+    private func split(_ projected: MLXArray) -> MLXArray {
+      projected.reshaped(projected.dim(0), projected.dim(1), heads, -1)
+        .swappedAxes(1, tokenAxis)
+    }
+  }
+
   final class PoolingHead: Module {
     @ParameterInfo var probe: MLXArray
-    let attention: Siglip2NaFlex.Attention
+    let attention: ProbeAttention
     let layernorm: LayerNorm
     let mlp: Siglip2NaFlex.MLP
 
     init(_ config: Siglip2NaFlex.Configuration) {
       _probe.wrappedValue = MLXArray.zeros([1, 1, config.hiddenSize])
-      attention = Siglip2NaFlex.Attention(
-        dims: config.hiddenSize, numHeads: config.numAttentionHeads)
+      attention = ProbeAttention(width: config.hiddenSize, heads: config.numAttentionHeads)
       layernorm = LayerNorm(dimensions: config.hiddenSize, eps: config.layerNormEps)
       mlp = Siglip2NaFlex.MLP(config)
     }
 
     func callAsFunction(_ hidden: MLXArray) -> MLXArray {
-      let output = attention(probe, context: hidden)
+      let output = attention(probe, hidden)
       return (output + mlp(layernorm(output)))[0, 0]
     }
   }

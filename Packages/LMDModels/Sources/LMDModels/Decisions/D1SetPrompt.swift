@@ -90,7 +90,7 @@ struct D1SetPrompt {
         throw DecisionError.missingToken("Cannot locate the D1 question in the tokenized prompt.")
       }
       guard part.count <= limit - ids.count else {
-        throw DecisionError.inputTooLong(count: ids.count + part.count, limit: limit)
+        throw DecisionError.inputTooLong(positions: ids.count + part.count, maximum: limit)
       }
       ids.append(contentsOf: part)
       membership.append(contentsOf: repeatElement(-1, count: part.count - own))

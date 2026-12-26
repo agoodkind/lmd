@@ -4,7 +4,7 @@
 # to reuse the library's tokenizer and probability calculations.
 
 diff --git a/Libraries/MLXDecisions/Decision.swift b/Libraries/MLXDecisions/Decision.swift
-index 620ffd6b129064d66082ab551d4d36abdce98bbf..29e786f2dc9d84f8ede6b1c80c3e6836665f688d 100644
+index 19abf8c6613457bda62327bd75c02261bb672b73..3ea051cd0ca8b9a10c883e30dfa0ed9f8720cc9b 100644
 --- a/Libraries/MLXDecisions/Decision.swift
 +++ b/Libraries/MLXDecisions/Decision.swift
 @@ -133,7 +133,7 @@ public indirect enum DecisionJSON: Sendable, Hashable {
@@ -54,24 +54,6 @@ index 620ffd6b129064d66082ab551d4d36abdce98bbf..29e786f2dc9d84f8ede6b1c80c3e6836
          questionKinds: Set<DecisionQuestionKind>,
          media: Set<DecisionMediaKind>,
          maximumScoreLevels: Int? = nil
-@@ -393,6 +402,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
-     case invalidAudio(String)
-     /// An execution option is out of range.
-     case invalidExecutionOption(name: String, value: Int)
-+    /// One prompt exceeds the caller's limit or the model context.
-+    case inputTooLong(count: Int, limit: Int)
-     /// The model returned malformed probabilities.
-     case invalidProbabilities(String)
-
-@@ -439,6 +450,8 @@ public enum DecisionError: LocalizedError, Sendable, Equatable {
-             "Failed to load audio: \(message)"
-         case .invalidExecutionOption(let name, let value):
-             "\(name) must be positive, got \(value)"
-+        case .inputTooLong(let count, let limit):
-+            "The decision input needs \(count) tokens. Shorten it to \(limit) tokens."
-         case .invalidProbabilities(let message):
-             message
-         }
 diff --git a/Libraries/MLXDecisions/DecisionContainer.swift b/Libraries/MLXDecisions/DecisionContainer.swift
 index 9374751607b79666eaa9f1680fca61aaa377c984..8ef122101deadb7f2539c15b5bd5cd89d1473fe7 100644
 --- a/Libraries/MLXDecisions/DecisionContainer.swift
@@ -109,7 +91,7 @@ index 9374751607b79666eaa9f1680fca61aaa377c984..8ef122101deadb7f2539c15b5bd5cd89
      var decisionCapabilities: DecisionCapabilities { get }
 
 diff --git a/Libraries/MLXDecisions/Models/D1.swift b/Libraries/MLXDecisions/Models/D1.swift
-index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd3164138991e777 100644
+index 56fe684154c49859f130cec3bb8961f769f629cb..702fc1c214f660b68bc66306e44e59dba5a922db 100644
 --- a/Libraries/MLXDecisions/Models/D1.swift
 +++ b/Libraries/MLXDecisions/Models/D1.swift
 @@ -11,17 +11,17 @@ import MLXVLM
@@ -246,19 +228,7 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd316413
          let size = cappedSize(width: image.width, height: image.height, maxPixels: maxPixels)
          return image.stored.resizedPILBicubic(
              width: size.width, height: size.height, orientation: image.orientation)
-@@ -256,9 +267,9 @@ struct D1Inputs {
- /// LiquidAI d1-3B: LFM2-VL weights read as a decision model at the answer slot.
- ///
- /// ``DecisionModelFactory`` wraps the `LFM2VL` that `VLMModelFactory` loads for `lfm2_vl`
--/// checkpoints whose `auto_map.AutoModel` ends in `D1Model`.
-+/// checkpoint uses `D1Model` as the suffix of `auto_map.AutoModel`.
- final class D1: Module, DecisionModel {
--    /// The LFM2-VL model, a child module so that `train(false)` reaches it.
-+    /// The parent module applies `train(false)` to this LFM2-VL model.
-     let base: LFM2VL
-
-     /// How images become views and tokens: the checkpoint's processor settings, which the chat
-@@ -283,7 +294,7 @@ final class D1: Module, DecisionModel {
+@@ -286,7 +297,7 @@ final class D1: Module, DecisionModel, DecisionBackboneProviding {
          let questions = request.questions.map(\.question)
          let inputs = try decisionInputs(
              state: request.state, questions: questions, images: request.images,
@@ -267,7 +237,7 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd316413
          if inputs.vision != nil {
              // The first image reads the vision tower from disk.
              try await base.loadMediaComponents([.vision])
-@@ -297,10 +308,12 @@ final class D1: Module, DecisionModel {
+@@ -300,10 +311,12 @@ final class D1: Module, DecisionModel, DecisionBackboneProviding {
      /// Each question's option probabilities and the tokens read.
      func probabilities(
          state: DecisionState?, questions: [DecisionQuestion], images: [UserInput.Image] = [],
@@ -282,7 +252,7 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd316413
          return try probabilities(
              inputs, questions: questions, tokenizer: tokenizer, tokenBudget: tokenBudget)
      }
-@@ -334,15 +347,12 @@ final class D1: Module, DecisionModel {
+@@ -337,15 +350,12 @@ final class D1: Module, DecisionModel, DecisionBackboneProviding {
      /// processor.
      func decisionInputs(
          state: DecisionState?, questions: [DecisionQuestion], images: [UserInput.Image] = [],
@@ -300,20 +270,20 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd316413
          var branches = zip(questions, aliases).map { D1Prompt.suffixText($0, aliases: $1) }
          if branches.count == 1 {
              prefix += branches[0]
-@@ -353,7 +363,11 @@ final class D1: Module, DecisionModel {
+@@ -356,7 +366,11 @@ final class D1: Module, DecisionModel, DecisionBackboneProviding {
          }
          var inputs = D1Inputs(
              trunk: encode(prefix), branches: branches.map(encode), vision: nil, aliases: aliases)
 -        if !pixels.isEmpty {
 +        var longestInput = inputs.trunk.count + (inputs.branches.map(\.count).max() ?? 0)
 +        if let limit = maximumInputTokens, longestInput > limit {
-+            throw DecisionError.inputTooLong(count: longestInput, limit: limit)
++            throw DecisionError.inputTooLong(positions: longestInput, maximum: limit)
 +        }
 +        if !images.isEmpty {
              let processing: LFM2VLImageProcessing
              do {
                  processing = try LFM2VLImageProcessing(
-@@ -362,12 +376,28 @@ final class D1: Module, DecisionModel {
+@@ -365,12 +379,28 @@ final class D1: Module, DecisionModel, DecisionBackboneProviding {
                  // The tokenizer lacks an image marker token.
                  throw DecisionError.missingToken(message)
              }
@@ -334,7 +304,7 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd316413
 +                        // The unexpanded prompt already counts one placeholder per image.
 +                        longestInput += run - 1
 +                        guard longestInput <= limit else {
-+                            throw DecisionError.inputTooLong(count: longestInput, limit: limit)
++                            throw DecisionError.inputTooLong(positions: longestInput, maximum: limit)
 +                        }
 +                    }
 +                    return D1Prompt.capPixels(source)
@@ -344,7 +314,7 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd316413
              inputs.trunk = try processing.expand(inputs.trunk, tokenRuns: processed.tokenRuns)
              // Python keeps the patch rows up to the longest view.
              var vision = processed.patches
-@@ -497,7 +527,7 @@ extension D1: ModelComponentsProviding {
+@@ -448,7 +478,7 @@ final class D1: Module, DecisionModel, DecisionBackboneProviding {
 
  /// Run image decoding or layout code for a decision model, reporting its failures as
  /// `DecisionError.invalidImage`.
@@ -354,7 +324,7 @@ index 45b81c0601dd2465a792e88122d62d2ce95555ec..8ba06ad57946345d4f022ac3cd316413
          return try body()
      } catch VLMError.imageProcessingFailure(let message) {
 diff --git a/Libraries/MLXDecisions/Models/D1Omni.swift b/Libraries/MLXDecisions/Models/D1Omni.swift
-index a41cfa991412b0fdf2a20cfd9e68bdd04f24ceb9..90590221d6853993cf90db4b3de14d7d5cab15e7 100644
+index a41cfa991412b0fdf2a20cfd9e68bdd04f24ceb9..5d40b02e854c084499a370151db78b57ad72627a 100644
 --- a/Libraries/MLXDecisions/Models/D1Omni.swift
 +++ b/Libraries/MLXDecisions/Models/D1Omni.swift
 @@ -799,10 +799,11 @@ final class D1Omni: Module, DecisionModel, InputOnlyEmbeddingsProviding {
@@ -393,7 +363,7 @@ index a41cfa991412b0fdf2a20cfd9e68bdd04f24ceb9..90590221d6853993cf90db4b3de14d7d
 +                D1OmniConformer.halved(length)
 +            }
 +            if let maximumPositions, positions > maximumPositions {
-+                throw DecisionError.inputTooLong(count: positions, limit: maximumPositions)
++                throw DecisionError.inputTooLong(positions: positions, maximum: maximumPositions)
 +            }
 +            let prefix = self.audio(waveform)[0]
              // FFT graphs must be evaluated before an async return can switch threads.
@@ -414,7 +384,7 @@ index a41cfa991412b0fdf2a20cfd9e68bdd04f24ceb9..90590221d6853993cf90db4b3de14d7d
                  maxLength: maxLength, noulDefault: media == nil ? nil : D1OmniPrompt.yesNo,
                  audio: media == .audio, name: named.name)
 +            if let maximumInputTokens, ids.count + prefixLength > maximumInputTokens {
-+                throw DecisionError.inputTooLong(count: ids.count + prefixLength, limit: maximumInputTokens)
++                throw DecisionError.inputTooLong(positions: ids.count + prefixLength, maximum: maximumInputTokens)
 +            }
              return D1OmniRow(
                  prefix: prefix, ids: ids, markers: markers, question: named.question,
@@ -484,7 +454,7 @@ index aa187f441ed853fc7ec29523fafb4f1636af937c..737cf404edb5a6e0da36582554cd9f06
          }
          return weights
 diff --git a/Libraries/MLXDecisions/Models/D1OmniVision.swift b/Libraries/MLXDecisions/Models/D1OmniVision.swift
-index 9d88dc357f0c359bd0ef50b26b69dea33cb09f2d..21fd3e546bb332979d50adf2bd0dc4dc24b40456 100644
+index 9d88dc357f0c359bd0ef50b26b69dea33cb09f2d..5a5dc3b348845d41e5a81ad9fdcdfaf27d8ddf0f 100644
 --- a/Libraries/MLXDecisions/Models/D1OmniVision.swift
 +++ b/Libraries/MLXDecisions/Models/D1OmniVision.swift
 @@ -90,8 +90,24 @@ final class D1OmniVision: Module {
@@ -504,7 +474,7 @@ index 9d88dc357f0c359bd0ef50b26b69dea33cb09f2d..21fd3e546bb332979d50adf2bd0dc4dc
 +                total + ((shape.0 + 1) / 2) * ((shape.1 + 1) / 2)
 +            }
 +            if let maximumPositions, positions > maximumPositions {
-+                throw DecisionError.inputTooLong(count: positions, limit: maximumPositions)
++                throw DecisionError.inputTooLong(positions: positions, maximum: maximumPositions)
 +            }
 +            let prefix = self(patches)
 +            try MLX.checkedEval(prefix)
@@ -604,7 +574,7 @@ index 4afe7c2032085b08c85d3ffb8a77224bc3eccc25..cb820ddf29da96a72228c75e00d60e97
      /// image. Images are decoded one at a time, so only one full-size image is alive at once.
      func process<Source>(
 diff --git a/Libraries/MLXVLM/Models/LFM3VL.swift b/Libraries/MLXVLM/Models/LFM3VL.swift
-index cf9236b69d1f8199a07671c0faeedd43be111d2f..11f94126c5981697f3ec1eb2dfc1184bd017e755 100644
+index 1f89aab7e36f975f5a992f308ddf6c21a66c92ff..cbb29e51bb61cb6ecdedc3c1c20d59acdeb7e013 100644
 --- a/Libraries/MLXVLM/Models/LFM3VL.swift
 +++ b/Libraries/MLXVLM/Models/LFM3VL.swift
 @@ -137,6 +137,14 @@ final class LFM3VL: Module, LanguageModel, KVCacheDimensionProvider, LoRAModel {

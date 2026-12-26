@@ -10,6 +10,7 @@ import AppLogger
 import ArgumentParser
 import DFlash
 import LMDServing
+import MLXLLM
 import MLXLMCommon
 
 private let log = AppLogger.logger(category: "MLXServerBatching")
@@ -20,7 +21,7 @@ extension MLXServer {
   {
     guard loadedAsVision else { return false }
     let supported = await ContinuousBatcher.supports(container)
-    if !supported, !dflash, attentionFormat != nil || kvBits != nil || turboKV {
+    if !supported, !dflash, inference.attentionFormat != nil || inference.kvBits != nil || turboKV {
       throw ValidationError(
         "Compressed vision requires a decoder with independent rotary positions.")
     }
@@ -44,9 +45,20 @@ extension MLXServer {
       container: container,
       promptCache: promptCache,
       prefillSize: config.prefillSize,
-      recurrentState: stateFormat,
-      attentionFormat: attentionFormat,
+      recurrentState: inference.stateFormat,
+      attentionFormat: inference.attentionFormat,
       turbo: config.turboKV ? config.turboKVPrecision : nil)
+  }
+
+  func makeNativeMTPBatcher(container: ModelContainer, config: ServerConfig) async
+    -> NativeMTPBatcher?
+  {
+    guard parallel > 1, config.numMtpTokens == 1, let head = config.mtpDrafter,
+      mtpAssistantModel == nil, !config.isVision,
+      await head.perform({ $0.model is Qwen35MTPDraftModel })
+    else { return nil }
+    return NativeMTPBatcher(
+      target: container, head: head, turbo: config.turboKV ? config.turboKVPrecision : nil)
   }
 
   func makeDFlashBatcher(
@@ -71,7 +83,7 @@ extension MLXServer {
     config: ServerConfig,
     audioEnabled: Bool
   ) async -> SpeculativeBatcher? {
-    guard parallel > 1 || preemption, !audioEnabled, !config.isVision, !mtp, !dflash,
+    guard parallel > 1 || inference.preemption, !audioEnabled, !config.isVision, !mtp, !dflash,
       !streamExperts,
       let draft, await SpeculativeBatcher.supports(container: container, draft: draft)
     else { return nil }
@@ -80,7 +92,7 @@ extension MLXServer {
       draft: draft,
       numDraftTokens: numDraftTokens,
       prefillSize: config.prefillSize,
-      attentionFormat: attentionFormat,
+      attentionFormat: inference.attentionFormat,
       turbo: config.turboKV ? config.turboKVPrecision : nil)
   }
 }

@@ -65,6 +65,10 @@ struct InferenceLifecycleChecksCoreML {
       let port = try await childPort(previous, label: label)
       let response = try await client.chat(request, "\(label)-chat")
       let reply = try verifyReply(response, label)
+      let warm = try await client.chat(request, "\(label)-warm-chat")
+      try client.check(
+        verifyReply(warm, label) == reply && warm.dPrefix().dInt("cached_tokens") > 0,
+        "\(label) did not reuse the prompt.")
       try await verifyHealth(port, label: label, enabled: backend != nil)
       return reply
     } unload: {

@@ -48,6 +48,9 @@ extension LLMModel {
     prefill: PrefillParameters,
     active: (any ActiveAttentionStorage)? = nil
   ) throws -> PrepareResult {
+    if active == nil, prefill.deferredTextChunks == nil {
+      return try prepareInChunks(LMInput(text: text), cache: cache, state: state, prefill: prefill)
+    }
     let step = prefill.resolvedStepSize()
     guard text.tokens.size > step else { return .tokens(text) }
     var chunks = PrefillChunks(text: text, prefill: prefill, step: step)

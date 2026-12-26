@@ -60,13 +60,28 @@ final class ColQwen25Model: Module, BaseLanguageModel {
     return result
   }
 
-  func rows(tokens: [Int], image: LMInput.ProcessedImage?) throws -> ColQwen25Embedding {
+  struct Image {
+    let pixels: MLXArray
+    let frame: THW
+  }
+
+  func rows(tokens: [Int], image: Image?) throws -> ColQwen25Embedding {
     let ids = MLXArray(tokens).expandedDimensions(axis: 0)
-    let hidden = try vlm.retrievalHiddenStates(ids, image: image)
-    let projected = projector(hidden).asType(.float32)
-    let lengths = sqrt((projected * projected).sum(axis: -1, keepDims: true))
-    let floor: Float = 1e-12
-    let normalized = projected / MLX.maximum(lengths, MLXArray(floor))
+    let embeddings = try image.map { image in
+      try vlm.mergedVisionEmbeds(
+        inputIds: ids,
+        pixelValues: image.pixels.asType(vlm.visionInputDType),
+        frames: [image.frame]
+      ) { state in
+        try Task.checkCancellation()
+        try MLX.checkedEval(state)
+      }
+    }
+    // ColQwen2.5 projects each decoder row before the language head scores the vocabulary.
+    let hidden = try vlm.decoderHiddenStates(
+      ids, embeddings: embeddings, beforeLayer: Task.checkCancellation
+    ) { try MLX.checkedEval($0) }
+    let normalized = projector(hidden).asType(.float32).l2Normalized()
     try MLX.checkedEval(normalized)
     let vectors = (0..<tokens.count).map { normalized[0, $0].asArray(Float.self) }
     guard

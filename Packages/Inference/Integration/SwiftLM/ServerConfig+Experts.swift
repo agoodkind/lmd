@@ -8,42 +8,17 @@
 
 import AppLogger
 import Foundation
+import MLXLMCommon
 
 private let log = AppLogger.logger(category: "ServerConfigExperts")
 
 extension ServerConfig {
-  func healthDetails(plan: PartitionPlan?) throws -> String {
-    var details = ""
-    if let plan {
-      var info = plan.healthInfo
-      if experts != nil {
-        info["strategy"] = "ssd_streaming"
-        info["estimated_tok_s"] = plan.streamingEstimate
-        info["gpu_layers"] = plan.totalLayers
-        info["cpu_layers"] = 0
-      }
-      info.removeValue(forKey: "system_ram_gb")
-      info["ssd_stream"] = experts != nil
-      let data = try JSONSerialization.data(withJSONObject: info)
-      details += ",\"partition\":" + (try jsonText(data))
-    }
-    if let experts {
-      let encoder = JSONEncoder()
-      encoder.keyEncodingStrategy = .convertToSnakeCase
-      let data = try encoder.encode(experts.metrics())
-      details += ",\"experts\":" + (try jsonText(data))
-    }
-    return details
-  }
-
-  private func jsonText(_ data: Data) throws -> String {
-    guard let text = String(data: data, encoding: .utf8) else {
-      throw EncodingError.invalidValue(
-        data,
-        .init(codingPath: [], debugDescription: "The health response requires UTF-8 JSON.")
-      )
-    }
-    return text
+  func healthPartition(_ plan: PartitionPlan) -> [String: JSONValue] {
+    var info = plan.healthInfo
+    if experts != nil { info.merge(plan.streamingInfo) { _, value in value } }
+    info.removeValue(forKey: "system_ram_gb")
+    info["ssd_stream"] = experts != nil
+    return info.mapValues(JSONValue.from)
   }
 
   func appendStorageMetrics(to lines: inout [String]) {
@@ -76,7 +51,17 @@ extension ServerConfig {
 // MARK: - PartitionPlan
 
 extension PartitionPlan {
-  var streamingEstimate: Double {
+  var streamingInfo: [String: any Sendable] {
+    [
+      "strategy": "ssd_streaming",
+      "ssd_stream": true,
+      "estimated_tok_s": streamingEstimate,
+      "gpu_layers": totalLayers,
+      "cpu_layers": 0,
+    ]
+  }
+
+  private var streamingEstimate: Double {
     let tenths = 10.0
     let estimate = max(estimatedTokensPerSec, estimatedTokensPerSec * overcommitRatio)
     return round(estimate * tenths) / tenths

@@ -4,7 +4,7 @@
 # and [stop partway through a block](https://github.com/SharpAI/SwiftLM/issues/265).
 
 diff --git a/Sources/DFlash/DFlashDraftBackend.swift b/Sources/DFlash/DFlashDraftBackend.swift
-index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..73d6bc51f87de163f0ee8d47992564f1d570a67e 100644
+index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..14e693b893408622e6e4f167699d3784420f362a 100644
 --- a/Sources/DFlash/DFlashDraftBackend.swift
 +++ b/Sources/DFlash/DFlashDraftBackend.swift
 @@ -20,8 +20,14 @@ public final class DFlashDraftBackend: @unchecked Sendable {
@@ -24,7 +24,7 @@ index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..73d6bc51f87de163f0ee8d47992564f1
          }
      }
 
-@@ -49,13 +55,37 @@ public final class DFlashDraftBackend: @unchecked Sendable {
+@@ -49,13 +55,31 @@ public final class DFlashDraftBackend: @unchecked Sendable {
      ) -> MLXArray {
          precondition(blockLen > 1, "draftGreedy requires blockLen > 1")
 
@@ -32,16 +32,11 @@ index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..73d6bc51f87de163f0ee8d47992564f1
 +            targetModel: targetModel, draftModel: draftModel, draftCache: draftCache,
 +            stagedFirst: stagedFirst, targetHidden: targetHidden, blockLen: blockLen,
 +            maskTokenTail: maskTokenTail)
-+        if let selector = draftModel.selector {
-+            let tokens = selector(
-+                hidden: hidden, logits: draftLogits, anchor: stagedFirst, suppress: suppressTokenMask
-+            ).squeezed(axis: 0)
-+            asyncEval(tokens)
-+            return tokens
++        let selected = draftModel.selector.map {
++            $0(hidden: hidden, logits: draftLogits, anchor: stagedFirst, suppress: suppressTokenMask)
 +        }
-+        let drafted = DFlashRuntime.greedyTokensWithMask(
-+            logits: draftLogits, suppressTokenMask: suppressTokenMask
-+        ).squeezed(axis: 0)
++        let drafted = (selected ?? DFlashRuntime.greedyTokensWithMask(
++            logits: draftLogits, suppressTokenMask: suppressTokenMask)).squeezed(axis: 0)
 +        asyncEval(drafted)
 +        return drafted
 +    }
@@ -51,7 +46,6 @@ index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..73d6bc51f87de163f0ee8d47992564f1
 +        draftCache: [ContextOnlyDraftKVCache], stagedFirst: MLXArray, targetHidden: MLXArray,
 +        blockLen: Int, maskTokenTail: MLXArray
 +    ) -> (MLXArray, MLXArray) {
-+
          let blockTokenIDs = concatenated(
              [stagedFirst[..<1], maskTokenTail[..<(blockLen - 1)]],
              axis: 0
@@ -63,7 +57,7 @@ index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..73d6bc51f87de163f0ee8d47992564f1
          if DFlashDumper.isEnabled {
              DFlashDumper.saveInt("swift_block_token_ids", blockTokenIDs[.newAxis])
              DFlashDumper.save("swift_noise_embedding", noiseEmbedding)
-@@ -71,21 +101,12 @@ public final class DFlashDraftBackend: @unchecked Sendable {
+@@ -71,21 +95,12 @@ public final class DFlashDraftBackend: @unchecked Sendable {
              DFlashDumper.save("swift_draft_hidden", draftHidden)
          }
 
@@ -89,7 +83,7 @@ index e7bccae4dd918bd80f3108aa5f0a5c2dbe1e89cc..73d6bc51f87de163f0ee8d47992564f1
      }
  }
 diff --git a/Sources/DFlash/DFlashDraftModel.swift b/Sources/DFlash/DFlashDraftModel.swift
-index 5548abe0cc7ea2a7b5c5e76f2864f5262fd9a435..850b4896a05bb99cfe702426222b0b2097ef3327 100644
+index 5548abe0cc7ea2a7b5c5e76f2864f5262fd9a435..e36aeeb409832dc2c4d6e8f2c652717cdc58a08d 100644
 --- a/Sources/DFlash/DFlashDraftModel.swift
 +++ b/Sources/DFlash/DFlashDraftModel.swift
 @@ -4,6 +4,7 @@
@@ -370,20 +364,16 @@ index 5548abe0cc7ea2a7b5c5e76f2864f5262fd9a435..850b4896a05bb99cfe702426222b0b20
      let args: DFlashDraftConfiguration
      public let modelType: String
 
-@@ -372,10 +357,21 @@ public final class DFlashDraftModel: Module {
+@@ -372,10 +357,17 @@ public final class DFlashDraftModel: Module {
      @ModuleInfo(key: "hidden_norm") var hiddenNorm: RMSNorm
      public let blockSize: Int
      public let maskTokenID: Int
 +    let fullContextLength: Int?
++    let maskEmbedding: MaskEmbedding?
 
 -    public init(_ args: DFlashDraftConfiguration) {
-+    let maskEmbedding: MaskEmbedding?
-+    public convenience init(_ args: DFlashDraftConfiguration) {
-+        self.init(args, fullContextLength: nil)
-+    }
-+
 +    package init(
-+        _ args: DFlashDraftConfiguration, fullContextLength: Int?, maskEmbedding: MaskEmbedding? = nil
++        _ args: DFlashDraftConfiguration, fullContextLength: Int? = nil, maskEmbedding: MaskEmbedding? = nil
 +    ) {
 +        self.maskEmbedding = maskEmbedding
 +        self.fullContextLength = fullContextLength
@@ -394,7 +384,7 @@ index 5548abe0cc7ea2a7b5c5e76f2864f5262fd9a435..850b4896a05bb99cfe702426222b0b20
 
          self.layers = (0 ..< args.numHiddenLayers).map { _ in
              DFlashDecoderLayer(args)
-@@ -421,15 +417,13 @@ public final class DFlashDraftModel: Module {
+@@ -421,15 +413,13 @@ public final class DFlashDraftModel: Module {
          }
          let projectedHidden = projectTargetHidden(targetHidden)
 
@@ -412,7 +402,7 @@ index 5548abe0cc7ea2a7b5c5e76f2864f5262fd9a435..850b4896a05bb99cfe702426222b0b20
              )
              if DFlashDumper.isEnabled {
                  DFlashDumper.save("swift_draft_layer\(i)_output", hiddenStates)
-@@ -443,7 +437,7 @@ public final class DFlashDraftModel: Module {
+@@ -443,7 +433,7 @@ public final class DFlashDraftModel: Module {
      }
 
      public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -1192,10 +1182,10 @@ index e9508baef287c5117fe89ed578be8a079ccf429f..ca895b8e167cc419f74b5b00d07a10ac
      public var dflashIsHybridGDN: Bool { languageModel.dflashIsHybridGDN }
 diff --git a/tests/SwiftLMTests/DFlash2Tests.swift b/tests/SwiftLMTests/DFlash2Tests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..dccf1deeb46c9c06d36094c726b7bbba2a2a644d
+index 0000000000000000000000000000000000000000..0863d8c892a558a0226983359234fd93372681fe
 --- /dev/null
 +++ b/tests/SwiftLMTests/DFlash2Tests.swift
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,494 @@
 +//
 +//  DFlash2Tests.swift
 +//  SwiftLMTests
@@ -1207,6 +1197,7 @@ index 0000000000000000000000000000000000000000..dccf1deeb46c9c06d36094c726b7bbba
 +import Foundation
 +import HTTPTypes
 +import Hummingbird
++import LMDModels
 +import LMDServing
 +import MLX
 +import MLXLLM
@@ -1283,6 +1274,7 @@ index 0000000000000000000000000000000000000000..dccf1deeb46c9c06d36094c726b7bbba
 +    }
 +
 +    private func makeTarget(extraLayer: Bool = false, headDim: Int = 4) async throws -> Qwen4MoEModel {
++        await LMDModelTypes.register()
 +        let config = try targetConfiguration(extraLayer: extraLayer, headDim: headDim)
 +        let model = try await withRandomState(MLXRandom.RandomState(seed: 7)) {
 +            try await LLMTypeRegistry.shared.createModel(
@@ -1797,7 +1789,7 @@ index f70579cd179a24dfe5cd89c013fa27f818273cab..1279cc6517eb3e911ad5d4ffb867c6a9
      func testImmediateStopTokenAfterPrefillSkipsDecodeLoop() throws {
          let draft = try makeTinyDraftModel(blockSize: 8)
 diff --git a/tests/SwiftLMTests/DFlashStreamBridgeTests.swift b/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
-index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a8293645a891 100644
+index c24b15599452c95afd511eab5473a4d524e06f31..ba2ccc622f69b6a29c33f3934e641a1cf308351c 100644
 --- a/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
 +++ b/tests/SwiftLMTests/DFlashStreamBridgeTests.swift
 @@ -70,7 +70,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
@@ -1805,11 +1797,43 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
                  events.stream, tokenLimit: 1_000, stopTokenIDs: [], handler: SpellingHandler())
              for await item in generation {
 -                if case .chunk(let text, _) = item { received.append(text) }
-+                if case .chunk(let text, _, _) = item { received.append(text) }
++                if case .chunk(let text) = item { received.append(text) }
                  if received.count == 3 { break }
              }
          }
-@@ -94,44 +94,57 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -78,6 +78,31 @@ final class DFlashStreamBridgeTests: XCTestCase {
+         await fulfillment(of: [events.terminated], timeout: 2)
+     }
+
++    func testBridgeQueuesSeparateCountsForReasoningAndAnswer() async {
++        let (events, output) = AsyncStream<DFlashEvent>.makeStream()
++        output.yield(.token(tokenID: 1, generatedTokens: 1, acceptanceRatio: 0, cyclesCompleted: 1))
++        output.yield(.token(tokenID: 2, generatedTokens: 2, acceptanceRatio: 0, cyclesCompleted: 1))
++        output.finish()
++
++        var handler = SpellingHandler()
++        handler.reasoningToken = 1
++        let usage = TextChunkUsage()
++        var fragments = [String]()
++        for await event in dflashGenerationStream(
++            events, tokenLimit: 2, usage: usage, stopTokenIDs: [], handler: handler)
++        {
++            switch event {
++            case .reasoning(let text): fragments.append("reasoning \(text)")
++            case .chunk(let text): fragments.append("answer \(text)")
++            default: break
++            }
++        }
++        XCTAssertEqual(fragments, ["reasoning t1 ", "answer t2 "])
++        XCTAssertEqual(usage.next()?.generated, 1)
++        XCTAssertEqual(usage.next()?.generated, 2)
++        XCTAssertNil(usage.next())
++    }
++
+     func testBridgeMapsTokensAndSummary() async throws {
+         let summary = DFlashSummary(
+             elapsedUs: 2_000_000, promptTokenCount: 7, generatedTokenIDs: [1, 2, 3],
+@@ -94,44 +119,57 @@ final class DFlashStreamBridgeTests: XCTestCase {
          var info: GenerateCompletionInfo?
          // A handler may hold text back and release it later, or at the end of the generation.
          let handler = SpellingHandler(holdBack: [1], flushAtEnd: "end ")
@@ -1825,7 +1849,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
 +            usage: usage, stopTokenIDs: [], handler: handler) {
              switch item {
 -            case .chunk(let text, _): chunks.append(text)
-+            case .chunk(let text, _, _): chunks.append(text)
++            case .chunk(let text): chunks.append(text)
              case .info(let i): info = i
              default: break
              }
@@ -1870,7 +1894,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
          {
 -            if case .chunk(let text, _) = item { chunks.append(text) }
 +            switch item {
-+            case .chunk(let text, _, _): chunks.append(text)
++            case .chunk(let text): chunks.append(text)
 +            case .info(let info): infos.append(info)
 +            default: break
 +            }
@@ -1887,7 +1911,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
      }
 
      /// A stop id ends the generation whatever the handler answers, as on the standard path
-@@ -150,23 +163,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -150,23 +188,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
              phaseTimingsUs: .init(prefill: 0, draft: 0, verify: 0, replay: 0))))
          continuation.finish()
 
@@ -1912,25 +1936,25 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
      }
 
      /// A handler that ends the generation (one of the model's stop strings) ends the
-@@ -182,7 +179,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -182,7 +204,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
                  handler: SpellingHandler(stopAt: 3, flushAtEnd: "end "))
              for await item in generation {
                  switch item {
 -                case .chunk(let text, _): chunks.append(text)
-+                case .chunk(let text, _, _): chunks.append(text)
++                case .chunk(let text): chunks.append(text)
                  case .info(let i): info = i
                  default: break
                  }
-@@ -222,7 +219,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -222,7 +244,7 @@ final class DFlashStreamBridgeTests: XCTestCase {
          var info: GenerateCompletionInfo?
          for await item in dflashGenerationStream(events, tokenLimit: 1_000, stopTokenIDs: [], handler: handler) {
              switch item {
 -            case .chunk(let text, _): content += text
-+            case .chunk(let text, _, _): content += text
++            case .chunk(let text): content += text
              case .toolCall(let call): calls.append(call)
              case .info(let i): info = i
              default: break
-@@ -235,18 +232,10 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -235,18 +257,10 @@ final class DFlashStreamBridgeTests: XCTestCase {
          XCTAssertEqual(info?.stopReason, .stop)
      }
 
@@ -1952,7 +1976,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
          let (events, continuation) = AsyncStream<DFlashEvent>.makeStream()
          continuation.yield(.prefillProgress(tokensProcessed: 2048, tokensTotal: 5000))
          continuation.yield(.prefillProgress(tokensProcessed: 5000, tokensTotal: 5000))
-@@ -259,11 +248,17 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -259,11 +273,17 @@ final class DFlashStreamBridgeTests: XCTestCase {
          continuation.finish()
 
          for await _ in dflashGenerationStream(
@@ -1975,7 +1999,7 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
      }
  }
 
-@@ -274,6 +269,8 @@ final class DFlashStreamBridgeTests: XCTestCase {
+@@ -274,6 +294,8 @@ final class DFlashStreamBridgeTests: XCTestCase {
  private struct SpellingHandler: TokenLoopHandler {
      typealias Output = Generation
 
@@ -1984,130 +2008,34 @@ index c24b15599452c95afd511eab5473a4d524e06f31..a33bc2f6f787afaefbbc1abb7da5a829
      final class Seen: @unchecked Sendable {
          var tokens: [Int] = []
          var stopTokens: [Int] = []
-diff --git a/tests/SwiftLMTests/DFlashVerificationDepthTests.swift b/tests/SwiftLMTests/DFlashVerificationDepthTests.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..7aa8ad38c767386ed4f4712b41d453f1988118a6
---- /dev/null
-+++ b/tests/SwiftLMTests/DFlashVerificationDepthTests.swift
-@@ -0,0 +1,118 @@
-+import XCTest
-+
-+@testable import DFlash
-+
-+final class DFlashVerificationDepthTests: XCTestCase {
-+    private func observe(
-+        _ depth: inout DFlashVerificationDepth, cycles: Int, accepting limit: Int,
-+        draft: Int = 100, verify: Int = 100, replay: Int = 100
-+    ) {
-+        for _ in 0..<cycles {
-+            let proposed = depth.blockLength(remaining: 100) - 1
-+            depth.record(
-+                proposed: proposed, accepted: min(proposed, limit),
-+                draftNs: draft, verifyNs: verify, replayNs: replay)
-+        }
-+    }
-+
-+    func testIgnoresClippingAndPreservesAnchorOnlyConfiguration() {
-+        let single = DFlashVerificationDepth(maximum: 1, sampled: false)
-+        XCTAssertEqual(single.blockLength(remaining: 12), 1)
-+        XCTAssertEqual(single.blockLength(remaining: 0), 0)
-+        var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
-+        for remaining in [7, 3, 2, 1, 4, 4, 4] {
-+            let length = depth.blockLength(remaining: remaining)
-+            XCTAssertEqual(length, remaining)
-+            depth.record(proposed: length - 1, accepted: 0, draftNs: 100, verifyNs: 100, replayNs: 10)
-+        }
-+        XCTAssertEqual(depth.blockLength(remaining: 100), 8)
-+        observe(&depth, cycles: 3, accepting: 2)
-+        XCTAssertEqual(depth.blockLength(remaining: 100), 3)
-+        XCTAssertEqual(depth.blockLength(remaining: 1), 1)
-+    }
-+
-+    func testOneStallAndOneRejectedBlockDoNotShortenTheNextBlock() {
-+        var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
-+        observe(&depth, cycles: 1, accepting: 0, verify: 1_000_000)
-+        XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+        observe(&depth, cycles: 2, accepting: 7)
-+        XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+        observe(&depth, cycles: 3, accepting: 0, draft: 0, verify: 0, replay: 0)
-+        XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+    }
-+
-+    func testDraftVerificationAndRollbackEachAffectTheMeasuredWinner() {
-+        for (draft, verify, replay, expected) in [
-+            (80, 80, 80, 2), (180, 80, 80, 8), (80, 180, 80, 8), (80, 80, 180, 8),
-+        ] {
-+            var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
-+            observe(&depth, cycles: 3, accepting: 0)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
-+            observe(&depth, cycles: 1, accepting: 0, verify: 1_000_000)
-+            observe(&depth, cycles: 2, accepting: 0, draft: draft, verify: verify, replay: replay)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), expected)
-+        }
-+    }
-+
-+    func testUsesTimePerCommittedTokenIncludingTheAnchor() {
-+        for (verify, expected) in [(180, 3), (220, 8)] {
-+            var depth = DFlashVerificationDepth(maximum: 8, sampled: false)
-+            // The initial block commits three tokens in 300 ns.
-+            observe(&depth, cycles: 3, accepting: 2)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 3)
-+            // The shorter block commits two tokens in either 180 or 220 ns.
-+            observe(&depth, cycles: 3, accepting: 1, draft: 0, verify: verify, replay: 0)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), expected)
-+        }
-+    }
-+
-+    func testEveryCommittedTokenCountsWhenMostRoundsReject() {
-+        for sampled in [false, true] {
-+            var depth = DFlashVerificationDepth(maximum: 8, sampled: sampled)
-+            let accepted = sampled ? [0, 0, 0, 7, 7] : [0, 0, 7]
-+            for count in accepted {
-+                observe(&depth, cycles: 1, accepting: count, draft: 0, verify: 100, replay: 0)
-+            }
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
-+            // Both windows cost the same. Width eight commits 10 versus 4 tokens
-+            // when greedy and 19 versus 7 when sampled.
-+            for count in accepted {
-+                observe(&depth, cycles: 1, accepting: count, draft: 0, verify: 100, replay: 0)
-+            }
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+        }
-+    }
-+
-+    func testSustainedSlowMinimumWidthRechecksTheFullBlock() {
-+        for sampled in [false, true] {
-+            let window = sampled ? 5 : 3
-+            var depth = DFlashVerificationDepth(maximum: 8, sampled: sampled)
-+            observe(&depth, cycles: window, accepting: 0)
-+            observe(&depth, cycles: window, accepting: 0, verify: 50)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
-+            observe(&depth, cycles: 4 * window - 1, accepting: 0, verify: 500)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
-+            observe(&depth, cycles: 1, accepting: 0, verify: 500)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+            observe(&depth, cycles: window, accepting: 0)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+        }
-+    }
-+
-+    func testSampledAndGreedyRequestsLearnAndRecoverIndependently() {
-+        for sampled in [false, true] {
-+            let window = sampled ? 5 : 3
-+            var depth = DFlashVerificationDepth(maximum: 8, sampled: sampled)
-+            observe(&depth, cycles: window - 1, accepting: 0)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+            observe(&depth, cycles: 1, accepting: 0)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
-+            observe(&depth, cycles: window * 6, accepting: 0, verify: 50)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 2)
-+            observe(&depth, cycles: window, accepting: 1, verify: 50)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+            observe(&depth, cycles: window * 5, accepting: 7)
-+            XCTAssertEqual(depth.blockLength(remaining: 20), 8)
-+        }
-+    }
-+}
+@@ -281,6 +303,7 @@ private struct SpellingHandler: TokenLoopHandler {
+
+     var seen = Seen()
+     var holdBack: Set<Int> = []
++    var reasoningToken: Int?
+     var stopAt: Int? = nil
+     var flushAtEnd: String? = nil
+
+@@ -298,7 +321,9 @@ private struct SpellingHandler: TokenLoopHandler {
+         seen.tokens.append(token)
+         if token == stopAt { return .stop }
+         if holdBack.contains(token) { return .more }
+-        return emit(.chunk("t\(token) ", tokenId: token)) ? .more : .cancelled
++        let text = "t\(token) "
++        let event: Generation = token == reasoningToken ? .reasoning(text) : .chunk(text)
++        return emit(event) ? .more : .cancelled
+     }
+
+     mutating func onStopToken(
+@@ -310,7 +335,7 @@ private struct SpellingHandler: TokenLoopHandler {
+     }
+
+     mutating func onGenerationEnd(emit: (sending Generation) -> Bool) -> TokenLoopDisposition {
+-        if let flushAtEnd { _ = emit(.chunk(flushAtEnd, tokenId: -1)) }
++        if let flushAtEnd { _ = emit(.chunk(flushAtEnd)) }
+         return .more
+     }
+
 diff --git a/tests/SwiftLMTests/FlintDFlashTests.swift b/tests/SwiftLMTests/FlintDFlashTests.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..35c3429e3026b2385b9230962200c81074ef599c

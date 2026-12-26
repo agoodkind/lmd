@@ -32,7 +32,6 @@ struct CachedGeneration {
   let coreMLPrefill: CoreMLPrefill?
   let draftModelRef: DraftModelRef?
   let numDraftTokens: Int
-  var mtpAssistant: (any DualModelMTP)?
   var genComponents = GenerationComponents()
   var toolSpecs: [[String: any Sendable]]?
   var enableThinking = false
@@ -56,16 +55,23 @@ struct CachedGeneration {
     }
   }
 
-  private func prepare(_ context: ModelContext) async throws -> Start {
-    let handler = makeChatTokenLoopHandler(
-      tokenizer: context.tokenizer,
-      configuration: context.configuration,
+  func decoder(tokenizer: any MLXLMCommon.Tokenizer, configuration: ModelConfiguration)
+    -> ChatTokenLoopHandler
+  {
+    makeChatTokenLoopHandler(
+      tokenizer: tokenizer,
+      configuration: configuration,
       tools: toolSpecs,
       toolCallPolicy: params.toolCallPolicy,
       enableThinking: enableThinking,
-      thinkingPreOpened: thinkingPreOpened,
-      textProgress: params.textProgress
+      thinkingPreOpened: thinkingPreOpened
     )
+  }
+
+  private func prepare(_ context: ModelContext) async throws -> Start {
+    let handler = ObservedTokens(
+      decoder(tokenizer: context.tokenizer, configuration: context.configuration),
+      progress: params.textProgress)
     if let disk = config.activeDisk {
       // Each active disk store owns one request and cannot reuse another prompt.
       let stream = try slot.activeGeneration(
@@ -113,7 +119,7 @@ extension RestoredPrompt {
   func resume(
     modelID: ObjectIdentifier,
     permit: BatchPermit,
-    handler: ChatTokenLoopHandler
+    handler: ChatHandler
   ) async throws -> PreparedGeneration {
     let gate = permit.beforeNextToken()
     let input = try await preparePrefix { segment in

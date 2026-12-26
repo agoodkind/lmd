@@ -93,8 +93,6 @@ func testTarget(
   )
 }
 
-let commandLineToolNames = ["lmd", "lmd-serve", "SwiftLM"]
-
 let modelTestLibraries = [
   "LMDModels", "MLXLLM", "MLX", "MLXNN", "MLXLMCommon", "MLXVLM", "MLXHuggingFace", "Tokenizers",
 ]
@@ -104,8 +102,9 @@ let tests: [Target] = [
   testTarget("SwiftLMCoreTests", ["SwiftLMCore"]),
   testTarget(
     "SwiftLMBackendTests",
-    ["AppLogger", "LMDServing", "MLXInferenceCore", "SwiftLMBackend", "SwiftLMCore"],
-    external: modelTestLibraries,
+    ["DFlash", "LMDServing", "MLXInferenceCore", "SwiftLM", "SwiftLMBackend", "SwiftLMCore"]
+      + ["AppLogger"],
+    external: modelTestLibraries + ["Hummingbird"],
     resources: [.folderReference(path: "Tests/SwiftLMBackendTests/Fixtures/GemmaVideoTokenizer")]),
   testTarget(
     "SwiftLMEmbedTests",
@@ -131,7 +130,7 @@ let tests: [Target] = [
 
 let testTargetNames = tests.map(\.name)
 
-let commandLineToolSchemes = commandLineToolNames.map { name in
+let commandLineToolSchemes = ["lmd", "lmd-serve", "SwiftLM"].map { name in
   Scheme.scheme(
     name: name,
     buildAction: .buildAction(targets: [.target(name)]),
@@ -197,9 +196,10 @@ let project = Project(
       ],
       sources: [
         "Packages/Inference/*/MLXInferenceCore/**/*.swift",
+        "Products/Patched/SwiftLM/Sources/MLXInferenceCore/ALM/*.swift",
         .glob(
-          "Products/Patched/SwiftLM/Sources/MLXInferenceCore/**/*.swift",
-          excluding: ["Products/Patched/SwiftLM/Sources/MLXInferenceCore/LMD/**"]),
+          "Products/Patched/SwiftLM/Sources/MLXInferenceCore/*.swift",
+          excluding: ["Products/Patched/SwiftLM/Sources/MLXInferenceCore/InferenceEngine.swift"]),
       ],
       settings: .settings(base: [
         "SWIFT_VERSION": "5.0",

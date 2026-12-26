@@ -3,7 +3,7 @@
 # LMD needs the internal Qwen2 layers to supply [input embeddings](https://github.com/ml-explore/mlx-swift-lm/issues/82).
 
 diff --git a/Libraries/MLXLLM/Models/Llama.swift b/Libraries/MLXLLM/Models/Llama.swift
-index e899c4cf11d80e4255436accdacbc1e4eed39ccd..73643db2637e28bd7ead96340bdcd18670321f60 100644
+index 1697c14bcf71ceca5fcc5efe7524f152bd20347a..1c8c7c889c8419ad4710cfd7fe38ee0085ec18df 100644
 --- a/Libraries/MLXLLM/Models/Llama.swift
 +++ b/Libraries/MLXLLM/Models/Llama.swift
 @@ -7,7 +7,7 @@ import MLXNN
@@ -42,56 +42,38 @@ index e899c4cf11d80e4255436accdacbc1e4eed39ccd..73643db2637e28bd7ead96340bdcd186
 
      let layers: [LlamaTransformerBlock]
      let norm: RMSNorm
-@@ -136,15 +136,23 @@ public class LlamaModelInner: Module {
+@@ -151,16 +151,18 @@ public class LlamaModelInner: Module {
      }
 
-     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
-+        callCapturing(inputs, cache: cache, captureLayerIDs: []).0
-+    }
-+
-+    public func callCapturing(
-+        _ inputs: MLXArray, cache: [KVCache?]? = nil, captureLayerIDs: Set<Int>
-+    ) -> (MLXArray, [Int: MLXArray]) {
+     func forward(
+-        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
++        _ inputs: MLXArray, cache: [KVCache?]?, gather: Bool, communicate: Bool = true,
++        capture: ((Int, MLXArray) -> Void)? = nil
+     ) -> MLXArray {
          var h = embedTokens(inputs)
 
 -        let mask = createAttentionMask(h: h, cache: cache?.first)
 +        let mask = createAttentionMask(h: h, cache: cache?.first ?? nil)
 
-+        var captured = [Int: MLXArray]()
+         if communicate, let pipeline { h = pipeline.receive(like: h) }
+
          for (i, layer) in layers.enumerated() {
              h = layer(h, mask: mask, cache: cache?[i])
-+            if captureLayerIDs.contains(i) { captured[i] = h }
++            capture?(i, h)
          }
 
--        return norm(h)
-+        return (norm(h), captured)
-     }
- }
-
-@@ -158,11 +166,20 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
-         .compressed(headDim: configuration.resolvedHeadDimensions)
-     }
-
-+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-+        if let parameters, let store = parameters.activeAttention {
-+            return try activeAttentionCache(store: store, parameters: parameters)
-+        }
-+        return try kvHeads.map { _ in
-+            try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
-+        }
-+    }
-+
-     public let model: LlamaModelInner
+         if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
+@@ -183,7 +185,7 @@ public class LlamaModel: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
 
      let configuration: LlamaConfiguration
 
 -    @ModuleInfo(key: "lm_head") var lmHead: Linear?
 +    @ModuleInfo(key: "lm_head") public var lmHead: Linear?
 
-     public init(_ args: LlamaConfiguration) {
-         self.vocabularySize = args.vocabularySize
+     public convenience init(_ args: LlamaConfiguration) {
+         self.init(args, pipeline: nil)
 diff --git a/Libraries/MLXLLM/Models/Qwen2.swift b/Libraries/MLXLLM/Models/Qwen2.swift
-index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..f102f88d9b277dabc094a54d3bc28fff10d517d7 100644
+index 5057e130fdded60fc5409868b38fccb550302f44..41c0bc50b5a8e4daabc570a4fdc2c7f006068edc 100644
 --- a/Libraries/MLXLLM/Models/Qwen2.swift
 +++ b/Libraries/MLXLLM/Models/Qwen2.swift
 @@ -33,9 +33,9 @@ class Qwen2Attention: Module {
@@ -101,13 +83,13 @@ index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..f102f88d9b277dabc094a54d3bc28fff
 -        _wq.wrappedValue = Linear(dim, heads * headDim, bias: true)
 -        _wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: true)
 -        _wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: true)
-+        _wq.wrappedValue = Linear(dim, heads * headDim, bias: args.attentionBias)
-+        _wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
-+        _wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
++        _wq.wrappedValue = args.attentionProjection(heads * headDim)
++        _wk.wrappedValue = args.attentionProjection(kvHeads * headDim)
++        _wv.wrappedValue = args.attentionProjection(kvHeads * headDim)
          _wo.wrappedValue = Linear(heads * headDim, dim, bias: false)
 
-         let ropeScale: Float
-@@ -105,7 +105,7 @@ class Qwen2MLP: Module, UnaryLayer {
+         self.rope = initializeRope(
+@@ -92,7 +92,7 @@ class Qwen2MLP: Module, UnaryLayer {
      }
  }
 
@@ -116,84 +98,29 @@ index 49ee62a302d9ee4c26c2dbfd7945cb2c452e178f..f102f88d9b277dabc094a54d3bc28fff
      @ModuleInfo(key: "self_attn") var attention: Qwen2Attention
      let mlp: Qwen2MLP
 
-@@ -152,7 +152,11 @@ public class Qwen2ModelInner: Module {
+@@ -152,9 +152,10 @@ public class Qwen2ModelInner: Module {
      }
 
-     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+     func forward(
+-        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
++        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true,
++        embedded: Bool = false
+     ) -> MLXArray {
 -        var h = embedTokens(inputs)
-+        hiddenStates(embeddings: embedTokens(inputs), cache: cache)
-+    }
-+
-+    fileprivate func hiddenStates(embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
-+        var h = embeddings
++        var h = embedded ? inputs : embedTokens(inputs)
 
          let mask = createAttentionMask(h: h, cache: cache?.first)
 
-@@ -173,6 +177,18 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
-         .compressed(headDim: configuration.hiddenSize / configuration.attentionHeads)
-     }
-
-+    public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-+        if let parameters, let store = parameters.activeAttention {
-+            return try activeAttentionCache(store: store, parameters: parameters)
-+        }
-+        return try kvHeads.map { heads -> KVCache in
-+            if let format = parameters?.attentionFormat {
-+                return try format.denseLayer(heads: heads, start: kvCacheStart, parameters: parameters)
-+            }
-+            return try makeAttentionKVCache(parameters: parameters, start: kvCacheStart)
-+        }
-+    }
-+
-     public let model: Qwen2ModelInner
-     let configuration: Qwen2Configuration
-
-@@ -199,6 +215,15 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
-         return out
-     }
-
-+    public func tokenEmbeddings(_ tokens: MLXArray) -> MLXArray {
-+        model.embedTokens(tokens)
-+    }
-+
-+    public func prefill(embeddings: MLXArray, cache: [KVCache]?) -> MLXArray {
-+        let hidden = model.hiddenStates(embeddings: embeddings, cache: cache)
-+        return nextTokenVocabularyProjection(hidden, head: lmHead, embedding: model.embedTokens)
-+    }
-+
-     public func nextTokenLogits(
-         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
-     ) -> LMOutput {
-@@ -232,6 +257,27 @@ public struct Qwen2Configuration: Codable, Sendable {
-     var ropeTraditional: Bool = false
+@@ -251,6 +252,7 @@ public struct Qwen2Configuration: Codable, Sendable {
      var ropeScaling: [String: StringOrNumber]? = nil
+     var maxPositionEmbeddings: Int = 32768
      var tieWordEmbeddings = false
 +    var attentionBias = true
-+
-+    public init(
-+        hiddenSize: Int, hiddenLayers: Int, intermediateSize: Int, attentionHeads: Int,
-+        rmsNormEps: Float, vocabularySize: Int, kvHeads: Int, ropeTheta: Float,
-+        ropeTraditional: Bool, ropeScaling: [String: StringOrNumber]?,
-+        tieWordEmbeddings: Bool, attentionBias: Bool
-+    ) {
-+        self.hiddenSize = hiddenSize
-+        self.hiddenLayers = hiddenLayers
-+        self.intermediateSize = intermediateSize
-+        self.attentionHeads = attentionHeads
-+        self.rmsNormEps = rmsNormEps
-+        self.vocabularySize = vocabularySize
-+        self.kvHeads = kvHeads
-+        self.ropeTheta = ropeTheta
-+        self.ropeTraditional = ropeTraditional
-+        self.ropeScaling = ropeScaling
-+        self.tieWordEmbeddings = tieWordEmbeddings
-+        self.attentionBias = attentionBias
-+    }
 
      enum CodingKeys: String, CodingKey {
          case hiddenSize = "hidden_size"
 diff --git a/Libraries/MLXLLM/Models/Qwen3.swift b/Libraries/MLXLLM/Models/Qwen3.swift
-index aa5f161162a26550490e763f7590cdd2ff0483aa..7e88b9192db48f744fcfcd40e3d37162ee213ec3 100644
+index a762295db50092b4547ceef1613bc72175fc0890..0e4513734cafce65be256351f7a4c2900c059482 100644
 --- a/Libraries/MLXLLM/Models/Qwen3.swift
 +++ b/Libraries/MLXLLM/Models/Qwen3.swift
 @@ -132,7 +132,7 @@ class Qwen3TransformerBlock: Module {
@@ -205,72 +132,46 @@ index aa5f161162a26550490e763f7590cdd2ff0483aa..7e88b9192db48f744fcfcd40e3d37162
 
      fileprivate let layers: [Qwen3TransformerBlock]
      let norm: RMSNorm
-@@ -155,22 +155,30 @@ public class Qwen3ModelInner: Module {
+@@ -168,7 +168,8 @@ public class Qwen3ModelInner: Module {
      }
 
-     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
-+        callCapturing(inputs, cache: cache, captureLayerIDs: []).0
-+    }
-+
-+    public func callCapturing(
-+        _ inputs: MLXArray, cache: [KVCache?]? = nil, captureLayerIDs: Set<Int>
-+    ) -> (MLXArray, [Int: MLXArray]) {
+     func forward(
+-        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
++        _ inputs: MLXArray, cache: [KVCache?]?, gather: Bool, communicate: Bool = true,
++        capture: ((Int, MLXArray) -> Void)? = nil
+     ) -> MLXArray {
          var h = embedTokens(inputs)
 
-         let fullIndex = layerTypes.firstIndex(of: .fullAttention)
-         let slidingIndex = layerTypes.firstIndex(of: .slidingAttention)
--        let fullMask = createAttentionMask(h: h, cache: fullIndex.flatMap { cache?[$0] })
-+        let fullMask = createAttentionMask(h: h, cache: fullIndex.flatMap { cache?[$0] ?? nil })
-         let slidingMask =
-             slidingIndex.map {
--                createAttentionMask(h: h, cache: cache?[$0], windowSize: slidingWindow)
-+                createAttentionMask(h: h, cache: cache?[$0] ?? nil, windowSize: slidingWindow)
-             } ?? fullMask
-
-+        var captured = [Int: MLXArray]()
+@@ -185,6 +186,7 @@ public class Qwen3ModelInner: Module {
          for (i, layer) in layers.enumerated() {
              let mask = layerTypes[i] == .slidingAttention ? slidingMask : fullMask
              h = layer(h, mask: mask, cache: cache?[i])
-+            if captureLayerIDs.contains(i) { captured[i] = h }
++            capture?(i, h)
          }
 
--        return norm(h)
-+        return (norm(h), captured)
-     }
- }
-
-@@ -184,7 +192,7 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
+         if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
+@@ -203,7 +205,7 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
      public let model: Qwen3ModelInner
      let configuration: Qwen3Configuration
 
 -    @ModuleInfo(key: "lm_head") var lmHead: Linear?
 +    @ModuleInfo(key: "lm_head") public var lmHead: Linear?
 
-     public init(_ args: Qwen3Configuration) {
-         self.configuration = args
-@@ -221,7 +229,16 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
+     public convenience init(_ args: Qwen3Configuration) {
+         self.init(args, pipeline: nil)
+@@ -252,6 +254,7 @@ public class Qwen3Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEm
      }
 
      public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
--        try configuration.makeCache(parameters: parameters)
-+        if let parameters, let store = parameters.activeAttention {
-+            return try activeAttentionCache(store: store, parameters: parameters)
-+        }
-+        guard let format = parameters?.attentionFormat else {
-+            return try configuration.makeCache(parameters: parameters)
-+        }
-+        guard !configuration.layerTypes.contains(.slidingAttention) else {
-+            throw ModelFactoryError.invalidConfiguration("Use the native cache for Qwen3 sliding windows.")
-+        }
-+        return try kvHeads.map { try format.denseLayer(heads: $0, start: kvCacheStart, parameters: parameters) }
++        if let cache = try requestedAttentionCache(parameters) { return cache }
+         let cache = try configuration.makeCache(parameters: parameters)
+         return model.pipeline.map { Array(cache[$0.layers]) } ?? cache
      }
- }
-
 diff --git a/Libraries/MLXLLM/Models/Qwen3MoE.swift b/Libraries/MLXLLM/Models/Qwen3MoE.swift
-index bd318fb42e02a1b06c3700f65133dc72631f2f0f..b3460aa804b369c323a1fbbfa105b432d6719773 100644
+index 446220b9cb31b4ec43a2b21fbf3dc6a383163cc5..740dc1caf729e6e50577640df3dd75db63ac4e4c 100644
 --- a/Libraries/MLXLLM/Models/Qwen3MoE.swift
 +++ b/Libraries/MLXLLM/Models/Qwen3MoE.swift
-@@ -196,7 +196,7 @@ class Qwen3MoeDecoderLayer: Module {
+@@ -183,7 +183,7 @@ class Qwen3MoeDecoderLayer: Module {
  }
 
  public class Qwen3MoEModelInner: Module {
@@ -279,38 +180,33 @@ index bd318fb42e02a1b06c3700f65133dc72631f2f0f..b3460aa804b369c323a1fbbfa105b432
 
      fileprivate let layers: [Qwen3MoeDecoderLayer]
      let norm: RMSNorm
-@@ -217,15 +217,23 @@ public class Qwen3MoEModelInner: Module {
+@@ -216,16 +216,18 @@ public class Qwen3MoEModelInner: Module {
      }
 
-     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
-+        callCapturing(inputs, cache: cache, captureLayerIDs: []).0
-+    }
-+
-+    public func callCapturing(
-+        _ inputs: MLXArray, cache: [KVCache?]? = nil, captureLayerIDs: Set<Int>
-+    ) -> (MLXArray, [Int: MLXArray]) {
+     func forward(
+-        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
++        _ inputs: MLXArray, cache: [KVCache?]?, gather: Bool, communicate: Bool = true,
++        capture: ((Int, MLXArray) -> Void)? = nil
+     ) -> MLXArray {
          var h = embedTokens(inputs)
 
 -        let mask = createAttentionMask(h: h, cache: cache?.first)
 +        let mask = createAttentionMask(h: h, cache: cache?.first ?? nil)
 
-+        var captured = [Int: MLXArray]()
+         if communicate, let pipeline { h = pipeline.receive(like: h) }
+
          for (i, layer) in layers.enumerated() {
              h = layer(h, mask: mask, cache: cache?[i])
-+            if captureLayerIDs.contains(i) { captured[i] = h }
++            capture?(i, h)
          }
 
--        return norm(h)
-+        return (norm(h), captured)
-     }
- }
-
-@@ -240,7 +248,7 @@ public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnl
+         if communicate, let pipeline { h = pipeline.send(h, gather: gather) }
+@@ -245,7 +247,7 @@ public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, InputOnl
      public let model: Qwen3MoEModelInner
      let configuration: Qwen3MoEConfiguration
 
 -    @ModuleInfo(key: "lm_head") var lmHead: Linear?
 +    @ModuleInfo(key: "lm_head") public var lmHead: Linear?
 
-     public init(_ args: Qwen3MoEConfiguration) {
-         self.configuration = args
+     public convenience init(_ args: Qwen3MoEConfiguration) {
+         self.init(args, pipeline: nil)

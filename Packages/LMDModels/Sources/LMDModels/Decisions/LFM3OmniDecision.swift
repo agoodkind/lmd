@@ -193,7 +193,7 @@ final class LFM3OmniDecision: Module, DecisionModel {
         tokenizer: tokenizer,
         maximumPositions: limit)
     } catch let DecisionError.mediaTooLong(count, maximum) {
-      throw DecisionError.inputTooLong(count: count, limit: maximum)
+      throw DecisionError.inputTooLong(positions: count, maximum: maximum)
     }
   }
 }

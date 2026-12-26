@@ -7,29 +7,13 @@
 //
 
 import AppLogger
-import Foundation
-import os
 
 private let log = AppLogger.logger(category: "ExpertStreamingConfig")
 
-public final class ExpertStreamingConfig: Sendable {
-  public static let shared = ExpertStreamingConfig()
+/// SwiftLM's layer split reads this flag. LMD streams experts inside each model
+/// and does not turn on streaming for the whole process.
+public struct ExpertStreamingConfig: Sendable {
+  public static let shared = Self()
 
-  private let enabled: OSAllocatedUnfairLock<Bool>
-
-  private init() {
-    enabled = OSAllocatedUnfairLock(initialState: false)
-  }
-
-  public var isEnabled: Bool { enabled.withLock { $0 } }
-
-  func activate(modelDirectory _: URL, useDirectIO _: Bool) {
-    enabled.withLock { $0 = true }
-    log.info("expert_streaming.activated")
-  }
-
-  func deactivate() {
-    enabled.withLock { $0 = false }
-    log.info("expert_streaming.deactivated")
-  }
+  public let isEnabled = false
 }

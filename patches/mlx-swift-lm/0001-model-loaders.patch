@@ -2,39 +2,8 @@
 # The loader must select the weight files and apply each layer's
 # [quantization settings](https://github.com/SharpAI/SwiftLM/issues/153) before it creates the model context.
 
-diff --git a/Libraries/IntegrationTestHelpers/IntegrationTestHelpers.swift b/Libraries/IntegrationTestHelpers/IntegrationTestHelpers.swift
-index b19dea4c79bdd48230d5e876c3bdd6a7062a046a..83d1679499cda0fb55c50fe130a70a96f11ab04b 100644
---- a/Libraries/IntegrationTestHelpers/IntegrationTestHelpers.swift
-+++ b/Libraries/IntegrationTestHelpers/IntegrationTestHelpers.swift
-@@ -407,7 +407,7 @@ public enum ChatSessionTests {
-             to: "What is the weather in San Francisco?", images: [], videos: [])
-         {
-             switch generation {
--            case .chunk(let text):
-+            case .chunk(let text, _, _):
-                 print(text, terminator: "")
-                 responseText += text
-             case .reasoning:
-@@ -495,7 +495,7 @@ public enum ChatSessionTests {
-                 id: call.id)
-         ]) {
-             switch generation {
--            case .chunk(let text):
-+            case .chunk(let text, _, _):
-                 followUpText += text
-             case .reasoning, .steering:
-                 break
-@@ -1561,7 +1561,7 @@ public enum ToolCallTests {
-             var toolCalls: [ToolCall] = []
-             for try await generation in stream {
-                 switch generation {
--                case .chunk(let chunk):
-+                case .chunk(let chunk, _, _):
-                     text += chunk
-                 case .reasoning, .steering:
-                     break
 diff --git a/Libraries/MLXDecisions/DecisionModelFactory.swift b/Libraries/MLXDecisions/DecisionModelFactory.swift
-index f6df40db9d9ed973f122c2f54f8e6268441f653b..8d26fa71b3fb3de52a4d7e1734b5eeaddf1cd26f 100644
+index 2320c632086fc53d103f7d782712ff5a58555b89..6e30a80fd0c33730cbbc2fd83bc1378faf653c30 100644
 --- a/Libraries/MLXDecisions/DecisionModelFactory.swift
 +++ b/Libraries/MLXDecisions/DecisionModelFactory.swift
 @@ -94,7 +94,7 @@ public final class DecisionModelFactory: Sendable {
@@ -46,7 +15,7 @@ index f6df40db9d9ed973f122c2f54f8e6268441f653b..8d26fa71b3fb3de52a4d7e1734b5eead
          resolved: ResolvedModelConfiguration,
          modelID: String,
          using tokenizerLoader: any TokenizerLoader
-@@ -134,7 +134,7 @@ public final class DecisionModelFactory: Sendable {
+@@ -172,7 +172,7 @@ public final class DecisionModelFactory: Sendable {
 
      /// Load a decision model that has no generative counterpart: build it from `config.json`
      /// with `create`, load its weights and tokenizer, and wrap it.
@@ -56,28 +25,11 @@ index f6df40db9d9ed973f122c2f54f8e6268441f653b..8d26fa71b3fb3de52a4d7e1734b5eead
          modelID: String,
          using tokenizerLoader: any TokenizerLoader,
 diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
-index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797988f036d 100644
+index 36daa923fcd71e11b715cf8c5f246030823c815b..f8dbfb181e08b79d33706c2bd6f7af5d44201841 100644
 --- a/Libraries/MLXLLM/LLMModelFactory.swift
 +++ b/Libraries/MLXLLM/LLMModelFactory.swift
-@@ -73,6 +73,8 @@ public enum LLMTypeRegistry {
-         "qwen3_8": create(Qwen35Configuration.self, Qwen35Model.init),
-         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
-         "qwen3_8_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
-+        "qwen4_moe": Qwen4MoEModel.create,
-+        "qwen4_moe_text": Qwen4MoEModel.create,
-         "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
-         "prism_hadamard_qwen35": createPrismHadamardQwen35Model,
-         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
-@@ -88,6 +90,7 @@ public enum LLMTypeRegistry {
-         "granitemoehybrid": create(
-             GraniteMoeHybridConfiguration.self, GraniteMoeHybridModel.init),
-         "mimo": create(MiMoConfiguration.self, MiMoModel.init),
-+        "mimo_v2": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
-         "mimo_v2_flash": create(MiMoV2FlashConfiguration.self, MiMoV2FlashModel.init),
-         "minimax": create(MiniMaxConfiguration.self, MiniMaxModel.init),
-         "glm4": create(GLM4Configuration.self, GLM4Model.init),
-@@ -758,12 +761,20 @@ public final class LLMModelFactory: GenericModelFactory {
-         tokenizerLoader: any TokenizerLoader
+@@ -821,12 +821,20 @@ public final class LLMModelFactory: GenericModelFactory {
+         pipeline: PipelineConfiguration?
      ) async throws -> ModelContext {
          let modelDirectory = configuration.modelDirectory
 +        let gguf: GGUFCheckpoint? =
@@ -98,13 +50,11 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797
          } catch {
              throw ModelFactoryError.configurationFileError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -778,8 +789,22 @@ public final class LLMModelFactory: GenericModelFactory {
-
-         let model: LanguageModel
-         do {
--            model = try await typeRegistry.createModel(
--                configuration: configData, modelType: baseConfig.modelType)
-+            if configuration.streamExperts {
+@@ -845,9 +853,21 @@ public final class LLMModelFactory: GenericModelFactory {
+                 model = try await typeRegistry.createModel(
+                     configuration: configData, modelType: baseConfig.modelType,
+                     pipeline: pipeline)
++            } else if configuration.streamExperts {
 +                guard configuration.weightFileSelection == .automatic else {
 +                    throw ModelFactoryError.invalidConfiguration(
 +                        "Use automatic weight selection for streamed experts.")
@@ -115,15 +65,14 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797
 +                    model = try await ExpertLayout(directory: modelDirectory, data: configData)
 +                        .makeModel(registry: typeRegistry, data: configData)
 +                }
-+            } else {
-+                model = try await typeRegistry.createModel(
-+                    configuration: configData, modelType: baseConfig.modelType)
+             } else {
+                 model = try await typeRegistry.createModel(
+                     configuration: configData, modelType: baseConfig.modelType)
 +                try (model as? any LLMDirectoryPreparing)?.prepareModelDirectory(modelDirectory)
-+            }
+             }
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
-                 configurationURL.lastPathComponent, configuration.name, error)
-@@ -829,18 +854,28 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -898,18 +918,28 @@ public final class LLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -162,7 +111,7 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797
 
          try model.validate(tokenizer: tokenizer)
 
-@@ -857,7 +892,7 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -926,7 +956,7 @@ public final class LLMModelFactory: GenericModelFactory {
              configuration.tokenizerDirectory == modelDirectory
              ? nil
              : .directory(configuration.tokenizerDirectory)
@@ -171,7 +120,7 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797
              directory: modelDirectory,
              tokenizerSource: tokenizerSource,
              defaultPrompt: configuration.defaultPrompt,
-@@ -869,6 +904,7 @@ public final class LLMModelFactory: GenericModelFactory {
+@@ -938,6 +968,7 @@ public final class LLMModelFactory: GenericModelFactory {
              messageGenerator: mutableConfiguration.messageGenerator,
              generationConfig: mutableConfiguration.generationConfig,
              embeddingStorage: configuration.embeddingStorage)
@@ -179,8 +128,8 @@ index d51bbd22b74a895c4207be72e87ba316770afc23..dff13cca20bd7a752664f26d04b62797
 
          let processor = LLMUserInputProcessor(
              tokenizer: tokenizer, configuration: modelConfig,
-@@ -890,3 +926,7 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
-         [Qwen35MTPDraftModel.self, LFM2DSparkDraftModel.self]
+@@ -961,3 +992,7 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
+         [Qwen35MTPDraftModel.self, LFM2DSparkDraftModel.self, Qwen4ExpMTPDraftModel.self]
      }
  }
 +
@@ -218,7 +167,7 @@ index 9c73c4efc3aecd92934b1a3698c6bfc9b060b49f..6d5e251e9a0a4c023b9fd10494188f08
  }
 
 diff --git a/Libraries/MLXLMCommon/Load.swift b/Libraries/MLXLMCommon/Load.swift
-index e175bc745a0f85aeeec7802176cd6b6d162a7d5e..c1e3dd8dcbe841245f39c632ae4d36b2b592b2b9 100644
+index 12a904698d6b080ad883b29337e83f07e58492df..21edea8eb9bb8b7fc295f44a2cdd76e44b215ce2 100644
 --- a/Libraries/MLXLMCommon/Load.swift
 +++ b/Libraries/MLXLMCommon/Load.swift
 @@ -18,17 +18,17 @@ import MLXNN
@@ -287,7 +236,7 @@ index 8c5690190b95ac887275dbc4a438ce9ce31c0655..56e00eb8b8a4816a6cc1891f5e0085f2
      }
 
 diff --git a/Libraries/MLXLMCommon/ModelFactory.swift b/Libraries/MLXLMCommon/ModelFactory.swift
-index 356f5eef0fb71e701f6a13cfa8622e83ff99fc08..e4433f828525aaed0e51a15dc141ab2ab08c2a6c 100644
+index b49e3caf3f1b4499b7e0f840bea676fbf9f4ded6..f6d3fa358d5b3b6644a034ba09366b6b450e55df 100644
 --- a/Libraries/MLXLMCommon/ModelFactory.swift
 +++ b/Libraries/MLXLMCommon/ModelFactory.swift
 @@ -78,10 +78,12 @@ public struct ModelContext {
@@ -311,27 +260,6 @@ index 356f5eef0fb71e701f6a13cfa8622e83ff99fc08..e4433f828525aaed0e51a15dc141ab2a
 +        self.ggufProjectorURL = ggufProjectorURL
      }
  }
-
-diff --git a/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift b/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift
-index 1d03b12bfb438d07d7c74e9c3e733129b127d9ad..b04d5ddaee6bd156e7ed606e4c4eebca80233042 100644
---- a/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift
-+++ b/Libraries/MLXLMCommon/Registries/ModelTypeRegistry.swift
-@@ -19,9 +19,13 @@ public actor ModelTypeRegistry<T> {
-     }
-
-     /// Creates a registry with given creators.
--    public init(creators: [String: (Data) throws -> T]) {
--        self.creators = creators.mapValues { creator in
--            [CreatorEntry(matches: { _ in true }, create: creator)]
-+    public init(
-+        creators: [String: (Data) throws -> T], predicates: [String: (Data) -> Bool] = [:]
-+    ) {
-+        self.creators = creators.reduce(into: [:]) { entries, pair in
-+            entries[pair.key] = [
-+                CreatorEntry(matches: predicates[pair.key] ?? { _ in true }, create: pair.value)
-+            ]
-         }
-     }
 
 diff --git a/Libraries/MLXRerankers/RerankerModelFactory.swift b/Libraries/MLXRerankers/RerankerModelFactory.swift
 index 625ce1b79ef8860e6054ff99bcf882e1427ad253..c914e8188fb331221f129a56d44067f0aa2acc33 100644
@@ -376,10 +304,10 @@ index 625ce1b79ef8860e6054ff99bcf882e1427ad253..c914e8188fb331221f129a56d44067f0
 
          if let family {
 diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
-index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb73821ad9 100644
+index 9f538f01243126e6e90db7359fef91dda2dadb98..db9c78b8cec4a7be1e8c9285da76aa1dcd35bbad 100644
 --- a/Libraries/MLXVLM/VLMModelFactory.swift
 +++ b/Libraries/MLXVLM/VLMModelFactory.swift
-@@ -430,7 +430,18 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -439,7 +439,18 @@ public final class VLMModelFactory: GenericModelFactory {
          configuration: ResolvedModelConfiguration,
          tokenizerLoader: any TokenizerLoader
      ) async throws -> sending ModelContext {
@@ -398,7 +326,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb
 
          // Load config.json once and decode for both base config and model-specific config
          let configurationURL = modelDirectory.appending(component: "config.json")
-@@ -449,10 +460,16 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -458,10 +469,16 @@ public final class VLMModelFactory: GenericModelFactory {
                  configurationURL.lastPathComponent, configuration.name, error)
          }
 
@@ -416,7 +344,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb
          } catch let error as DecodingError {
              throw ModelFactoryError.configurationDecodingError(
                  configurationURL.lastPathComponent, configuration.name, error)
-@@ -476,6 +493,93 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -485,6 +502,93 @@ public final class VLMModelFactory: GenericModelFactory {
          // token IDs so the token iterators mask them during sampling.
          mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
 
@@ -510,7 +438,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb
          var mutableConfiguration = configuration
          mutableConfiguration.eosTokenIds = eosTokenIds
          mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
-@@ -502,56 +606,25 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -511,56 +615,25 @@ public final class VLMModelFactory: GenericModelFactory {
                  ?? model.reasoningConfig
          }
 
@@ -580,7 +508,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb
 
          // Build a ModelConfiguration for the ModelContext
          let tokenizerSource: TokenizerSource? =
-@@ -573,7 +646,7 @@ public final class VLMModelFactory: GenericModelFactory {
+@@ -582,7 +655,7 @@ public final class VLMModelFactory: GenericModelFactory {
 
          return .init(
              configuration: modelConfig, model: model, processor: processor,
@@ -589,7 +517,7 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb
      }
 
  }
-@@ -588,8 +661,12 @@ struct ProcessorConfigError: Error {
+@@ -597,8 +670,12 @@ struct ProcessorConfigError: Error {
  func resolveProcessorConfiguration(
      from modelDirectory: URL,
      context: VLMProcessorLoadingContext,
@@ -604,10 +532,10 @@ index 3862bd1f54feffeeff605c4a60d583a6c0d6ead5..9f4611150e379722846e6f19ed1322bb
          try registry.fallbackProcessorConfiguration(for: context)
      }
 diff --git a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
-index dcee33214c8724ce896ba7cc45acc59ebd913f53..9ace003d6890367590bb3af843c9799a73587205 100644
+index 6b96bd823ac9ad3cd59f4c9602aea73b1397621c..9b93dbe5ffc8478b6f64bca66c36c9044c38da7a 100644
 --- a/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
 +++ b/Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
-@@ -78,8 +78,33 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
+@@ -81,8 +81,33 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
          ]),
      ])
 

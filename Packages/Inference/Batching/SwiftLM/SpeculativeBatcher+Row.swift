@@ -38,7 +38,7 @@ extension SpeculativeBatcher {
     private var rounds = 0
     private var proposedDraftTokens = 0
     private var acceptedDraftTokens = 0
-    private var handler: TextToolTokenLoopHandler
+    private var handler: ObservedTokens<TextToolTokenLoopHandler>
     private var draftTail: Int?
     private(set) var anchor: Int
     private(set) var finished = false

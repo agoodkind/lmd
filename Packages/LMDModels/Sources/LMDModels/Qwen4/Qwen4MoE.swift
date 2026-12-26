@@ -15,27 +15,6 @@ import MLXVLM
 
 private let ropeDelta = LMOutput.Key<MLXArray>("qwen4_moe.ropeDeltas")
 
-// MARK: - Qwen4Language
-
-private protocol Qwen4Language: LLMModel {
-  func embedTokens(_ ids: MLXArray) -> MLXArray
-  func multimodalLogits(
-    ids: MLXArray,
-    embeddings: MLXArray,
-    rotation: (MLXArray, MLXArray),
-    cache: [KVCache]?,
-    lastTokenOnly: Bool
-  ) -> MLXArray
-}
-
-// MARK: - Qwen4MoEModel
-
-extension Qwen4MoEModel: Qwen4Language {}
-
-// MARK: - Qwen4ExpModel
-
-extension Qwen4ExpModel: Qwen4Language {}
-
 // MARK: - Qwen4VisionRope
 
 private struct Qwen4VisionRope: Decodable {
@@ -100,32 +79,50 @@ private struct Qwen4VisionConfiguration: Decodable {
     case video = "video_token_id"
     case start = "vision_start_token_id"
   }
+
+  func validateProcessor(_ settings: Qwen3VLProcessorConfiguration, name: String?) throws {
+    guard let name, ["Qwen3VLProcessor", "Qwen4VLProcessor"].contains(name),
+      settings.imageProcessorType == "Qwen2VLImageProcessorFast",
+      settings.patchSize == vision.patchSize,
+      settings.mergeSize == vision.spatialMergeSize,
+      settings.temporalPatchSize == vision.temporalPatchSize,
+      settings.imageMean.count == Layout.channels, settings.imageMean.allSatisfy(\.isFinite),
+      settings.imageStd.count == Layout.channels,
+      settings.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
+      settings.minPixels > 0, settings.maxPixels >= settings.minPixels
+    else {
+      throw VLMError.processing("The image processor does not match the Flash-Next vision tower.")
+    }
+  }
+}
+
+// MARK: - Layout
+
+private enum Layout {
+  static let mediaTokens = 4
+  static let axes = 3
+  static let rotaryPairs = 2
+  static let matrixRank = 2
+  static let channels = 3
+  static let rotaryMultiple = 4
+  static let merge = 2
+  static let temporalPatch = 2
+  static let widthIndex = 2
 }
 
 // MARK: - Qwen4MoE
 
-public final class Qwen4MoE: Module, VLMProcessorConfiguring, PreparedInputSplitting {
-  private enum Layout {
-    static let mediaTokens = 4
-    static let axes = 3
-    static let rotaryPairs = 2
-    static let patchRank = 5
-    static let matrixRank = 2
-    static let channels = 3
-    static let rotaryMultiple = 4
-    static let merge = 2
-    static let temporalPatch = 2
-    static let widthIndex = 2
+extension Qwen4MoE {
+  static func makeFlashNext(_ data: Data) throws -> Qwen4MoE {
+    let decoder = JSONDecoder.json5()
+    let metadata = try decoder.decode(Qwen4VisionConfiguration.self, from: data)
+    try validateModel(data, config: metadata)
+    let config = try decoder.decode(MLXVLM.Qwen4MoEConfiguration.self, from: data)
+    try config.validateModelConfiguration()
+    return Qwen4MoE(config)
   }
 
-  private let config: Qwen4VisionConfiguration
-  @ModuleInfo(key: "language_model") private var language: any Qwen4Language
-  @ModuleInfo(key: "vision_tower") private var vision: Qwen3VLVision.VisionModel
-  private let rotary: Qwen3VLLanguage.RotaryEmbedding
-
-  private static func flashNext(_ data: Data, config: Qwen4VisionConfiguration) throws
-    -> Qwen4ExpConfiguration
-  {
+  private static func validateModel(_ data: Data, config: Qwen4VisionConfiguration) throws {
     let tower = config.vision
     let text = config.text
     let params = text.rope
@@ -139,7 +136,7 @@ public final class Qwen4MoE: Module, VLMProcessorConfiguring, PreparedInputSplit
     else {
       throw VLMError.processing("Select a Flash-Next vision checkpoint with distinct media tokens.")
     }
-    let textConfig = try Qwen4ExpConfiguration.visionText(data)
+    try Qwen4ExpConfiguration.validateVisionText(data)
     let side = Double(tower.numPositionEmbeddings).squareRoot()
     let sections = params.mropeSection
     let half = Int(Float(text.headDim) * Float(params.partialRotaryFactor)) / Layout.rotaryPairs
@@ -156,88 +153,58 @@ public final class Qwen4MoE: Module, VLMProcessorConfiguring, PreparedInputSplit
       sections.reduce(0, +) == half, sections[1] <= (half + 1) / Layout.axes,
       sections[Layout.widthIndex] <= half / Layout.axes
     else { throw VLMError.processing("Invalid Flash-Next vision dimensions or rotary sections.") }
-    return textConfig
   }
 
   public static func validateFlashNext(configuration: Data, processor: Data) throws {
     let decoder = JSONDecoder.json5()
     let parsed = try decoder.decode(Qwen4VisionConfiguration.self, from: configuration)
-    _ = try flashNext(configuration, config: parsed)
+    try validateModel(configuration, config: parsed)
     let name = try decoder.decode(BaseProcessorConfiguration.self, from: processor).processorClass
     let settings = try decoder.decode(Qwen3VLProcessorConfiguration.self, from: processor)
-    try validateProcessor(settings, name: name, config: parsed)
+    try parsed.validateProcessor(settings, name: name)
   }
+}
 
-  public func configuredProcessor(
-    _ processor: any UserInputProcessor,
-    in _: URL,
-    tokenizerDirectory _: URL
-  ) throws -> any UserInputProcessor {
-    guard let input = processor as? Qwen4VLProcessor else {
-      throw VLMError.processing("Select the Qwen4 vision processor.")
-    }
-    if config.modelType == "qwen4_exp" {
-      try Self.validateProcessor(input.settings, name: input.declaredType, config: config)
-    }
-    return input
-  }
+// MARK: - Qwen4VLProcessor
 
-  private static func validateProcessor(
-    _ settings: Qwen3VLProcessorConfiguration,
-    name: String?,
-    config: Qwen4VisionConfiguration
-  ) throws {
-    guard let name, ["Qwen3VLProcessor", "Qwen4VLProcessor"].contains(name),
-      settings.imageProcessorType == "Qwen2VLImageProcessorFast",
-      settings.patchSize == config.vision.patchSize,
-      settings.mergeSize == config.vision.spatialMergeSize,
-      settings.temporalPatchSize == config.vision.temporalPatchSize,
-      settings.imageMean.count == Layout.channels, settings.imageMean.allSatisfy(\.isFinite),
-      settings.imageStd.count == Layout.channels,
-      settings.imageStd.allSatisfy({ $0.isFinite && $0 > 0 }),
-      settings.minPixels > 0, settings.maxPixels >= settings.minPixels
-    else {
-      throw VLMError.processing("The image processor does not match the Flash-Next vision tower.")
-    }
-  }
-
-  public func validate(tokenizer: any Tokenizer) throws {
-    guard language is Qwen4ExpModel, let end = config.end else { return }
-    guard tokenizer.convertTokenToId("<|vision_start|>") == config.start,
+extension Qwen4VLProcessor: Qwen4VisionProcessor {
+  func validate(in directory: URL) throws {
+    let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    let config = try JSONDecoder.json5().decode(Qwen4VisionConfiguration.self, from: data)
+    try config.validateProcessor(settings, name: declaredType)
+    guard let end = config.end,
+      tokenizer.convertTokenToId("<|vision_start|>") == config.start,
       tokenizer.convertTokenToId("<|vision_end|>") == end,
       tokenizer.convertTokenToId("<|image_pad|>") == config.image,
       tokenizer.convertTokenToId("<|video_pad|>") == config.video
     else { throw VLMError.processing("The Flash-Next tokenizer has incompatible media tokens.") }
   }
+}
 
-  static func loadGGUF(_ checkpoint: GGUFVisionCheckpoint) throws -> Qwen4MoE {
-    let model = try makeModel(checkpoint.configuration)
-    try checkpoint.loadLanguage(into: model.language)
-    try checkpoint.projector.load(into: model.vision)
-    return model
-  }
+// MARK: - Qwen4MoEVisionModel
 
-  static func makeModel(_ data: Data) throws -> Qwen4MoE {
+/// Qwen4 MoE uses the same indexed language model for GGUF and native weights.
+public final class Qwen4MoEVisionModel: Module, VLMModel, PreparedInputSplitting {
+  private let config: Qwen4VisionConfiguration
+  @ModuleInfo(key: "language_model") private var language: Qwen4MoEModel
+  @ModuleInfo(key: "vision_tower") private var vision: Qwen3VLVision.VisionModel
+  private let rotary: Qwen3VLLanguage.RotaryEmbedding
+
+  static func makeModel(_ data: Data) throws -> Qwen4MoEVisionModel {
     let parsed = try JSONDecoder.json5().decode(Qwen4VisionConfiguration.self, from: data)
     let params = parsed.text.rope
-    if parsed.modelType == "qwen4_exp" {
-      let decoderModel = try Qwen4ExpModel(flashNext(data, config: parsed))
-      let width = Int(Float(parsed.text.headDim) * Float(params.partialRotaryFactor))
-      return Qwen4MoE(parsed, language: decoderModel, rotaryDim: width)
-    }
     let dim = Int(Double(parsed.text.headDim) * params.partialRotaryFactor)
     guard parsed.vision.outHiddenSize == parsed.text.hiddenSize,
       parsed.vision.deepstackVisualIndexes.isEmpty, parsed.vision.spatialMergeSize > 0,
       params.mropeSection.count == Layout.axes,
-      params.mropeSection.reduce(0, +) == dim / Layout.rotaryPairs,
-      let decoderModel = try Qwen4MoEModel.create(data) as? Qwen4MoEModel
+      params.mropeSection.reduce(0, +) == dim / Layout.rotaryPairs
     else {
       throw VLMError.processing("Qwen4 vision and text dimensions do not match.")
     }
-    return Qwen4MoE(parsed, language: decoderModel, rotaryDim: dim)
+    return try Qwen4MoEVisionModel(parsed, language: Qwen4MoEModel.create(data), rotaryDim: dim)
   }
 
-  private init(_ config: Qwen4VisionConfiguration, language: any Qwen4Language, rotaryDim: Int) {
+  private init(_ config: Qwen4VisionConfiguration, language: Qwen4MoEModel, rotaryDim: Int) {
     self.config = config
     _language.wrappedValue = language
     _vision.wrappedValue = Qwen3VLVision.VisionModel(config.vision)
@@ -250,48 +217,10 @@ public final class Qwen4MoE: Module, VLMProcessorConfiguring, PreparedInputSplit
   public var loraLayers: [Module] { language.loraLayers }
 
   public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
-    if let flash = language as? Qwen4ExpModel {
-      return try flash.makeCache(parameters: parameters, vision: true)
-    }
-    return try language.newCache(parameters: parameters)
-  }
-
-  private func offset(_ cache: [KVCache]?) -> Int {
-    // Flash-Next's recurrent cache tracks padding. Only attention tracks token positions.
-    if language is Qwen4ExpModel {
-      guard let layer = cache?.first(where: { $0 is CacheList }) as? CacheList else { return 0 }
-      return layer[0].offset
-    }
-    return cache?.first?.offset ?? 0
-  }
-
-  public var excludedCheckpointNamespaces: [String] {
-    language is Qwen4ExpModel ? ["mtp", "model.mtp", "language_model.model.mtp"] : []
-  }
-
-  public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-    guard let flash = language as? Qwen4ExpModel else {
-      var result = checkpoint
-      result.weights = try sanitize(weights: checkpoint.weights)
-      return result
-    }
-    var result = try flash.prepareCheckpoint(checkpoint, retainingVision: true)
-    guard let patch = result.weights["vision_tower.patch_embed.proj.weight"],
-      patch.ndim == Layout.patchRank,
-      patch.dim(1) == config.vision.inChannels || patch.dim(-1) == config.vision.inChannels
-    else {
-      throw ModelFactoryError.invalidConfiguration(
-        "Missing or invalid Flash-Next patch projection.")
-    }
-    result.weights = Qwen3VLVision.VisionModel.sanitize(
-      weights: result.weights, config: config.vision)
-    return result
+    try language.newCache(parameters: parameters)
   }
 
   public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
-    if language is Qwen4ExpModel {
-      return try prepareCheckpoint(.init(weights: weights)).weights
-    }
     let text = try language.sanitize(weights: weights)
     var result = Dictionary(
       uniqueKeysWithValues: text.map { ("language_model." + $0.key, $0.value) })
@@ -303,12 +232,11 @@ public final class Qwen4MoE: Module, VLMProcessorConfiguring, PreparedInputSplit
     }
     return Qwen3VLVision.VisionModel.sanitize(weights: result, config: config.vision)
   }
-
 }
 
-// MARK: - Qwen4MoE
+// MARK: - Qwen4MoEVisionModel
 
-extension Qwen4MoE {
+extension Qwen4MoEVisionModel {
   private func mergedEmbeddings(_ input: LMInput, ids: MLXArray) throws -> MLXArray {
     let values = ids.asArray(Int.self)
     var embeddings = language.embedTokens(ids)
@@ -388,9 +316,9 @@ extension Qwen4MoE {
     guard ids.ndim == Layout.matrixRank, ids.dim(0) == 1, ids.dim(1) > 0 else {
       throw VLMError.processing("Qwen4 vision requires one nonempty token sequence.")
     }
-    let offset = offset(cache)
+    let offset = cache.first?.offset ?? 0
     let start = try QwenVL.continuationAnchor(
-      model: "Qwen4MoE",
+      model: "Qwen4MoEVisionModel",
       key: ropeDelta,
       cacheOffset: offset,
       batchSize: 1,
@@ -398,12 +326,10 @@ extension Qwen4MoE {
     let imageGrid = input.image?.frames
     let videoGrid = input.video?.frames
     let embeddings = try mergedEmbeddings(input, ids: ids)
-    // Each video timestamp starts a new temporal grid in the language model.
-    let slices = videoGrid?.flatMap { Array(repeating: THW(1, $0.h, $0.w), count: $0.t) }
     let (positions, deltas) = Qwen3VLLanguage.getRopeIndex(
       inputIds: ids,
       imageGridTHW: imageGrid,
-      videoGridTHW: slices,
+      videoGridTHW: videoGrid,
       spatialMergeSize: config.vision.spatialMergeSize,
       imageTokenId: config.image,
       videoTokenId: config.video,
@@ -445,7 +371,7 @@ extension Qwen4MoE {
     -> LMOutput
   {
     let ids = input.tokens.ndim == 1 ? input.tokens[.newAxis] : input.tokens
-    let offset = offset(cache)
+    let offset = cache?.first?.offset ?? 0
     precondition(
       offset == 0 || state?[ropeDelta] != nil, "Qwen4 needs the saved media position delta.")
     let delta = state?[ropeDelta] ?? MLXArray([0])

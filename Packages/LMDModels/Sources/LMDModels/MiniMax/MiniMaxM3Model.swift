@@ -12,6 +12,18 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
+// MARK: - MiniMaxM3Configuration
+
+extension MiniMaxM3Configuration {
+  /// Clamp the gate from above and the input on both sides before applying SwiGLU.
+  func clampedSwiGLU(_ input: MLXArray, gate: MLXArray) -> MLXArray {
+    // Plain Float bounds preserve the activation precision. An MLXArray bound promotes it to FP32.
+    let clampedGate = clip(gate, max: limit)
+    let clampedInput = clip(input, min: -limit, max: limit)
+    return clampedGate * sigmoid(alpha * clampedGate) * (clampedInput + 1)
+  }
+}
+
 // MARK: - MiniMaxM3FeedForward
 
 final class MiniMaxM3FeedForward: Module, UnaryLayer {
@@ -28,7 +40,7 @@ final class MiniMaxM3FeedForward: Module, UnaryLayer {
   }
 
   func callAsFunction(_ x: MLXArray) -> MLXArray {
-    down(swigluOAI(up(x), gate(x), alpha: config.alpha, limit: config.limit))
+    down(config.clampedSwiGLU(up(x), gate: gate(x)))
   }
 }
 
@@ -50,7 +62,7 @@ final class MiniMaxM3Experts: Module, UnaryLayer {
       numExperts: config.numExperts + 1,
       activation: MLXNN.silu
     ) { gate, up in
-      swigluOAI(up, gate, alpha: config.alpha, limit: config.limit)
+      config.clampedSwiGLU(up, gate: gate)
     }
   }
 

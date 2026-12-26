@@ -75,7 +75,7 @@ index 6219ed556beb55795c353c60b3429670c56d833b..f6be4d172e66ac8565e6a55a0daf55d4
          state: consuming MTPDrafterState,
          targetBoundaryHidden: MLXArray,
 diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
-index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d2fdd9aea 100644
+index a4019428a7b9da9b2a4b4168447761edc68f2178..0a6f50da6beca258b0500c054a2c6fd7a2a3a1f5 100644
 --- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
 +++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
 @@ -3,6 +3,29 @@
@@ -116,7 +116,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
 
      var mainState: LMOutput.State?
      let mainCacheStorage: KVCacheStorage
-@@ -166,6 +190,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -171,6 +195,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
      public var promptPrefillTime: TimeInterval = 0.0
      private var telemetry = SpeculativeDecodingTelemetry()
@@ -124,7 +124,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
      public var speculativeDecodingTelemetry: SpeculativeDecodingTelemetry? {
          telemetry.roundCount > 0 ? telemetry : nil
      }
-@@ -174,11 +199,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -179,11 +204,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          KVCacheTree.leaves(in: mainCache).map(\.cache.evictedTokenCount).max() ?? 0
      }
 
@@ -141,7 +141,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
          processor?.didEmit(token: token)
      }
 
-@@ -209,6 +238,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -214,6 +243,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          mainModel: any LanguageModel,
          drafter: any MTPDrafterModel,
          mainCache: [KVCache]? = nil,
@@ -149,7 +149,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
          parameters: GenerateParameters,
          blockSize: Int,
          blockSizing: MTPBlockSizing = .fixed,
-@@ -217,12 +247,36 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -222,12 +252,36 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          try drafter.validateCompatibility(with: mainModel)
 
          let kvCachePlan = try parameters.kvCachePlan()
@@ -186,7 +186,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
              parameters: parameters,
              blockSize: blockSize,
              blockSizing: blockSizing,
-@@ -241,6 +295,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -246,6 +300,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          blockSizing: MTPBlockSizing = .fixed,
          components: GenerationComponents = .init()
      ) throws {
@@ -194,7 +194,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
          try drafter.validateCompatibility(with: mainModel)
 
          guard !mainModel.capabilities.contains(.blockDiffusion) else {
-@@ -260,6 +315,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -269,6 +324,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          self.y = input.text
          self.mainModel = mainModel
          self.drafter = drafter
@@ -206,7 +206,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
 
          self.mainCacheStorage = mainCacheStorage
          self.mainState = mainState
-@@ -295,6 +355,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -304,6 +364,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          }
 
          self.maxTokens = parameters.maxTokens
@@ -214,7 +214,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
          // A round presents `blockSize` positions at once, and a sliding layer can only show a
          // query the `maxSize` entries before it. Past that the extra drafts still decode
          // correctly -- masks are position-relative and the staged view is clamped -- but the
-@@ -394,8 +455,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -403,8 +464,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          // prompt token, so their `prepare` call receives the emit flag. Other
          // drafters are primed by the explicit one-token follow-up below.
 
@@ -228,7 +228,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
          switch try mainModel.prepare(
              input, cache: mainCache, state: incomingPrefillState, prefill: prefill)
          {
-@@ -408,7 +473,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -417,7 +482,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
              y = tokens
              // Final prompt position not yet evaluated -- run one forward to
              // produce the bonus token AND prime drafter state.
@@ -237,8 +237,8 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
 +                model: mainModel, input: y[text: .newAxis], cache: mainCache, state: prefillState)
              mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
              let modelLogits = result.logits[0..., -1, 0...]
-             let logits = processor?.process(logits: modelLogits) ?? modelLogits
-@@ -578,6 +644,49 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             let logits =
+@@ -593,6 +659,49 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          }
 
          try kvCachePlan.applyAndValidate(to: mainCacheStorage)
@@ -288,7 +288,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
      }
 
      /// Single round: draft `blockSize - 1` tokens, verify with main, accept
-@@ -725,20 +834,31 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -740,20 +849,31 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
              return
          }
 
@@ -325,7 +325,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
 
          var accepted = 0
          let emittedFinalToken: MLXArray
-@@ -832,6 +952,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -849,6 +969,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
              targetVerified: numDraft + 1,
              draftModelCalls: 1
          )
@@ -333,7 +333,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
 
          if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
              var currentDrafterState = drafterState
-@@ -888,6 +1009,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -905,6 +1026,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          // at which point the target's emit-hook cannot provide full_attention
          // shared K/V and the next round transitions to passthrough.
          kvCachePlan.apply(to: mainCacheStorage)
@@ -341,7 +341,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
          blockSizer?.record(
              drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
 
-@@ -1008,6 +1130,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1026,6 +1148,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          var stepState = mainState
          if maintainingDrafterState {
              stepState = stepState ?? LMOutput.State()
@@ -349,7 +349,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
              stepState?[mtpEmitFlagKey] = true
              stepState?[mtpTargetLayerIdsKey] = drafter.targetLayerIds
              stepState?[mtpCacheCheckpointIndexKey] = nil
-@@ -1064,6 +1187,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1084,6 +1207,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
          y = .init(tokens: token)
          kvCachePlan.apply(to: mainCacheStorage)
@@ -357,7 +357,7 @@ index edb4c70f0f45cfeaad781f320647a888c45e15d9..a7c334984f7aa351b924e6003dac387d
          return (
              tokenInt,
              DeferredTokenLogProbabilities.recording(
-@@ -1272,6 +1396,8 @@ extension MTPDrafterState {
+@@ -1292,6 +1416,8 @@ extension MTPDrafterState {
  private func persistentTargetState(from state: LMOutput.State?) -> LMOutput.State? {
      guard var state else { return nil }
      state[mtpEmitFlagKey] = nil

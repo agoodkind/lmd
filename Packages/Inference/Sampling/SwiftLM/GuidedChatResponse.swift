@@ -68,11 +68,7 @@ struct GuidedChatResponse: Sendable {
       model: model,
       created: Int(Date().timeIntervalSince1970),
       choices: [Choice(index: 0, message: message, finishReason: result.reason)],
-      usage: TokenUsage(
-        promptTokens: promptCount,
-        completionTokens: result.count,
-        totalTokens: promptCount + result.count,
-        details: .miss),
+      usage: CompletionUsage(prompt: promptCount, generated: result.count),
       timings: timings)
     let data = try JSONEncoder().encode(response)
     return Response(
@@ -102,11 +98,8 @@ struct GuidedChatResponse: Sendable {
         timings: timings))
     if includeUsage {
       sink.yield(
-        sseUsageChunk(
-          modelId: model,
-          promptTokens: promptCount,
-          completionTokens: result.count,
-          timings: timings))
+        CompletionUsage(prompt: promptCount, generated: result.count)
+          .event(model: model, timings: timings))
     }
   }
 

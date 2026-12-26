@@ -99,7 +99,7 @@ extension ChatMemoryEstimate {
     let model = try Model.read(metadata)
     if model.isQwen4 { return "incoai/Qwen4-35B-A3B-DFlash2" }
     if model.isFlashNext {
-      let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: metadata)
+      let config = try JSONDecoder().decode(FlashNextDraft.self, from: metadata)
       guard config.dflash2ContextLength != nil else {
         throw EstimationError.invalid("Select the released Flash-Next text checkpoint for DFlash2.")
       }
@@ -184,7 +184,7 @@ extension ChatMemoryEstimate {
       guard second else { return nil }
       let explicitText = nativeText && options?.languageOnly == true && options?.draftModel != nil
       if target.isFlashNext {
-        let config = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: metadata)
+        let config = try JSONDecoder().decode(FlashNextDraft.self, from: metadata)
         if explicitText, config.explicitNativeDFlash2ContextLength != nil { return .explicitNative }
         return .qwen(.flashNext)
       }

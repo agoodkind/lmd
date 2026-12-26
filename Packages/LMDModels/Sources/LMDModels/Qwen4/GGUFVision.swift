@@ -99,28 +99,35 @@ public enum GGUFVision {
     try validate(metadata, processor: processor)
     try validateTokens(metadata, tokenizer: tokenizer)
 
+    let model: any VLMModel
     switch checkpoint.architecture {
     case "qwen3vl":
       let config = try decoder.decode(
         Qwen3VLConfiguration.self, from: checkpoint.configuration)
-      let model = Qwen3VL(config)
-      try model.loadGGUFWeights(
-        language: checkpoint.loadLanguage(into:), vision: checkpoint.projector.load(into:))
-      return (model, Qwen3VLProcessor(processor, tokenizer: tokenizer))
+      model = Qwen3VL(config)
     case "qwen4exp":
-      let model = try Qwen4MoE.loadGGUF(checkpoint)
-      return (model, Qwen4VLProcessor(processor, tokenizer: tokenizer))
+      model = try Qwen4MoEVisionModel.makeModel(checkpoint.configuration)
     case "qwen35", "qwen35moe":
       let config = try decoder.decode(
         MLXVLM.Qwen35Configuration.self, from: checkpoint.configuration)
-      let model = checkpoint.architecture == "qwen35moe" ? Qwen35MoE(config) : Qwen35(config)
-      try model.loadGGUFWeights(
-        language: checkpoint.loadLanguage(into:), vision: checkpoint.projector.load(into:))
-      return (model, Qwen3VLProcessor(processor, tokenizer: tokenizer))
+      model = Qwen35.gguf(config, moe: checkpoint.architecture == "qwen35moe")
     default:
       throw VLMError.processing(
         "Unsupported GGUF vision architecture: \(checkpoint.architecture).")
     }
+
+    let children = model.children()
+    guard case .value(let language) = children["language_model"],
+      case .value(let vision) = children["vision_tower"]
+    else {
+      throw VLMError.processing("Qwen GGUF requires both language and vision weights.")
+    }
+    try checkpoint.loadLanguage(into: language)
+    try checkpoint.projector.load(into: vision)
+    if model is Qwen4MoEVisionModel {
+      return (model, Qwen4VLProcessor(processor, tokenizer: tokenizer))
+    }
+    return (model, Qwen3VLProcessor(processor, tokenizer: tokenizer))
   }
 
   private static func validate(

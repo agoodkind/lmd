@@ -68,14 +68,6 @@ struct LogprobEntry: Encodable, Sendable {
     }
   }
 
-  init(text: String, probability: Float) {
-    token = text
-    metaspace = false
-    logprob = Double(probability)
-    bytes = Array(text.utf8)
-    topLogprobs = []
-  }
-
   // SentencePiece strips a leading space at the start of a sequence.
   mutating func alignLeadingSpace(with visible: Substring.UTF8View) {
     guard metaspace, bytes.first == UInt8(ascii: " "), visible.first != bytes.first,

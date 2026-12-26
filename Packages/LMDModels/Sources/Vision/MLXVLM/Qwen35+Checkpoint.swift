@@ -7,17 +7,25 @@
 //
 
 import MLXLMCommon
-import MLXNN
+
+extension Qwen35Configuration {
+  /// Transformers omits the vocabulary head when it saves the Qwen3.5 base model.
+  public var isHeadless: Bool {
+    modelType == "qwen3_5" && architectures == ["Qwen3_5Model"]
+  }
+
+  var tiedVocabularyHead: Bool { !isHeadless && textConfiguration.tieWordEmbeddings }
+}
+
+// MARK: - Qwen35
 
 extension Qwen35 {
   public var usesGGUFWeights: Bool { languageModel.isGGUF }
 
-  public func loadGGUFWeights(
-    language: (Module) throws -> Void, vision: (Module) throws -> Void
-  ) throws {
-    languageModel.isGGUF = true
-    try language(languageModel)
-    try vision(self.vision())
+  public static func gguf(_ config: Qwen35Configuration, moe: Bool) -> Qwen35 {
+    let model = moe ? Qwen35MoE(config) : Qwen35(config)
+    model.languageModel.isGGUF = true
+    return model
   }
 
   func prepareTarget(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -35,7 +43,7 @@ extension Qwen35 {
     return try Qwen35CheckpointPolicy.prepareTarget(
       target,
       layout: .vision,
-      tiedWordEmbeddings: !config.isHeadless && config.textConfiguration.tieWordEmbeddings
+      tiedWordEmbeddings: config.tiedVocabularyHead
     )
   }
 }

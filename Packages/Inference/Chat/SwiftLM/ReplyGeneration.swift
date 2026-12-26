@@ -40,7 +40,7 @@ struct ReplyGeneration: Sendable {
     parameters: GenerateParameters,
     context: ModelContext,
     components: GenerationComponents,
-    handler: ChatTokenLoopHandler? = nil,
+    handler: ChatHandler? = nil,
     recurrent: RecurrentReply? = nil,
     state: LMOutput.State? = nil,
     permit: BatchPermit? = nil,
@@ -57,12 +57,13 @@ struct ReplyGeneration: Sendable {
         components: components)
     let base =
       handler
-      ?? makeChatTokenLoopHandler(
-        tokenizer: context.tokenizer,
-        configuration: context.configuration,
-        tools: nil,
-        toolCallPolicy: parameters.toolCallPolicy,
-        textProgress: parameters.textProgress)
+      ?? ChatHandler(
+        makeChatTokenLoopHandler(
+          tokenizer: context.tokenizer,
+          configuration: context.configuration,
+          tools: nil,
+          toolCallPolicy: parameters.toolCallPolicy),
+        progress: parameters.textProgress)
     let result = OSAllocatedUnfairLock(initialState: [Int]())
     let run = generateLoopTask(
       promptTokenCount: input.text.tokens.size,
@@ -86,7 +87,7 @@ struct ReplyGeneration: Sendable {
   private struct Recorder: TokenLoopHandler {
     typealias Output = Generation
 
-    var base: ChatTokenLoopHandler
+    var base: ChatHandler
     let result: OSAllocatedUnfairLock<[Int]>
     let recurrent: RecurrentReply?
     var tokens: [Int] = []

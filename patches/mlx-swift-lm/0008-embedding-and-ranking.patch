@@ -68,7 +68,7 @@ index 9f75fa95f6dc0b0af7cef88d136728d02b60e09e..00000000000000000000000000000000
 -    }
 -}
 diff --git a/Libraries/MLXEmbedders/Models/Bert.swift b/Libraries/MLXEmbedders/Models/Bert.swift
-index 8363b2624cef629014d1704f9c92a060fd9df9d0..0db618438e9fafdb13dd765803f11b43c1ac6772 100644
+index e26d35ec55ab5b8f91f680b25a32c62c62c9e653..fb51e4d1e012361d71b0a3856d2a7635ac5185aa 100644
 --- a/Libraries/MLXEmbedders/Models/Bert.swift
 +++ b/Libraries/MLXEmbedders/Models/Bert.swift
 @@ -379,7 +379,7 @@ public class BertRerankerModel: Module, RerankerModel {
@@ -144,8 +144,8 @@ index 8363b2624cef629014d1704f9c92a060fd9df9d0..0db618438e9fafdb13dd765803f11b43
          let inputKind: EncoderRerankerModelConfiguration.InputKind =
              usesPaddingAwarePositionIDs ? .xlmRoberta : .bert
          let maximumInputTokens: Int? =
-@@ -732,13 +732,13 @@ public struct BertConfiguration: Decodable, Sendable {
-         }?.key
+@@ -734,13 +734,13 @@ public struct BertConfiguration: Decodable, Sendable {
+         return matches.count == 1 ? matches.first?.key : nil
      }
 
 -    var isSequenceClassification: Bool {
@@ -160,7 +160,7 @@ index 8363b2624cef629014d1704f9c92a060fd9df9d0..0db618438e9fafdb13dd765803f11b43
          case layerNormEps = "layer_norm_eps"
          case maxTrainedPositions = "max_trained_positions"
          case vocabularySize = "vocab_size"
-@@ -752,7 +752,7 @@ public struct BertConfiguration: Decodable, Sendable {
+@@ -754,7 +754,7 @@ public struct BertConfiguration: Decodable, Sendable {
      }
 
      /// Standard BERT naming conventions in JSON.
@@ -294,97 +294,11 @@ index e2dd7131f331239916f1287a15582189840db2a7..7fd4fc3b8a5edde914a3dfb1271ea21c
          query: String,
          documents: [String],
          instruction: String?,
-diff --git a/Libraries/MLXLMCommon/Models/EmbeddingGemma2.swift b/Libraries/MLXLMCommon/Models/EmbeddingGemma2.swift
-index 77fc9d1b47fddbe3be32c753c933531333d59a5f..3feb4133451720cdc1d7665f06fde28606558eb1 100644
---- a/Libraries/MLXLMCommon/Models/EmbeddingGemma2.swift
-+++ b/Libraries/MLXLMCommon/Models/EmbeddingGemma2.swift
-@@ -530,11 +530,11 @@ private final class EmbeddingGemma2TextModel: Module {
-         let global = EmbeddingGemma2Span.full(
-             EmbeddingGemma2Masks.bidirectional(
-                 batch: batch, seqLen: length, paddingMask: attentionMask))
--        // The window equals the full span while the sequence fits inside it. Blocks score
--        // `3 * slidingWindow` keys per query and pay off once that is less than the square.
--        let blocks = (length + slidingWindow - 1) / slidingWindow
-+        // Count the padded rows and the extra keys on both sides of each block.
-+        let block = EmbeddingGemma2Span.queryBlock(radius: slidingWindow, dtype: x.dtype)
-+        let blocks = (length + block - 1) / block
-         let local: EmbeddingGemma2Span =
--            if 3 * blocks * slidingWindow * slidingWindow < length * length {
-+            if blocks * block * (block + 2 * slidingWindow) < length * length {
-                 .window(radius: slidingWindow, validKeys: attentionMask)
-             } else if length - 1 > slidingWindow {
-                 .full(
-@@ -734,11 +734,15 @@ enum EmbeddingGemma2Span {
-     /// Every key, under an optional `[B, 1, L, L]` mask.
-     case full(MLXArray?)
-
--    /// Keys within `radius` on both sides; `validKeys` is `[B, L]`, `1` for real tokens.
--    /// Blocks of `radius` queries read only their own keys and `radius` more on each side,
--    /// so the cost grows linearly with the sequence instead of with its square.
-+    /// Each query reads up to `radius` keys on each side. The mask excludes padding.
-     case window(radius: Int, validKeys: MLXArray?)
-
-+    static func queryBlock(radius: Int, dtype: DType) -> Int {
-+        // Metal can switch to a wide matrix-vector product for up to twelve
-+        // FP32 queries. Larger blocks match the precision of long dense prompts.
-+        dtype == .float32 ? max(13, radius) : radius
-+    }
-+
-     /// Bidirectional attention with unit scale over `[B, heads, L, headDim]` inputs.
-     func attention(queries: MLXArray, keys: MLXArray, values: MLXArray) -> MLXArray {
-         switch self {
-@@ -748,14 +752,15 @@ enum EmbeddingGemma2Span {
-                 mask: mask.map { .array($0) } ?? .none)
-         case .window(let radius, let validKeys):
-             let (batch, length) = (queries.dim(0), queries.dim(2))
--            let blocks = (length + radius - 1) / radius
--            let span = 3 * radius
-+            let block = Self.queryBlock(radius: radius, dtype: queries.dtype)
-+            let blocks = (length + block - 1) / block
-+            let span = block + 2 * radius
-             // Row `b` of `indices` gathers block `b`'s keys from the sequence padded with
-             // `radius` positions on both sides.
-             let indices =
--                (MLXArray(0 ..< blocks).reshaped(blocks, 1) * radius
-+                (MLXArray(0 ..< blocks).reshaped(blocks, 1) * block
-                 + MLXArray(0 ..< span).reshaped(1, span)).flattened()
--            let tail = blocks * radius - length
-+            let tail = blocks * block - length
-             let context = IntOrPair((radius, radius + tail))
-             func blocked(_ x: MLXArray) -> MLXArray {
-                 MLX.padded(x, widths: [0, 0, context, 0])
-@@ -765,11 +770,11 @@ enum EmbeddingGemma2Span {
-                     .reshaped(batch * blocks, x.dim(1), span, x.dim(3))
-             }
-             let blockQueries = MLX.padded(queries, widths: [0, 0, .init((0, tail)), 0])
--                .reshaped(batch, queries.dim(1), blocks, radius, queries.dim(3))
-+                .reshaped(batch, queries.dim(1), blocks, block, queries.dim(3))
-                 .transposed(0, 2, 1, 3, 4)
--                .reshaped(batch * blocks, queries.dim(1), radius, queries.dim(3))
-+                .reshaped(batch * blocks, queries.dim(1), block, queries.dim(3))
-             // Key `j` of a block sits `j - radius` positions after its first query.
--            let row = MLXArray(0 ..< radius).reshaped(radius, 1)
-+            let row = MLXArray(0 ..< block).reshaped(block, 1)
-             let column = MLXArray(0 ..< span).reshaped(1, span)
-             let valid = MLX.padded(
-                 (validKeys ?? MLXArray.ones([batch, length])).asType(.bool),
-@@ -784,9 +789,9 @@ enum EmbeddingGemma2Span {
-             let output = MLXFast.scaledDotProductAttention(
-                 queries: blockQueries, keys: blocked(keys), values: blocked(values), scale: 1,
-                 mask: .array(mask))
--            return output.reshaped(batch, blocks, queries.dim(1), radius, values.dim(3))
-+            return output.reshaped(batch, blocks, queries.dim(1), block, values.dim(3))
-                 .transposed(0, 2, 1, 3, 4)
--                .reshaped(batch, queries.dim(1), blocks * radius, values.dim(3))[
-+                .reshaped(batch, queries.dim(1), blocks * block, values.dim(3))[
-                     0..., 0..., ..<length, 0...]
-         }
-     }
 diff --git a/Libraries/MLXLMCommon/Reranker.swift b/Libraries/MLXLMCommon/Reranker.swift
-index 9a3c5533d673d5e0477cfe569051e758a6152283..b0a46b7b70177737b059661f353c7e8aef4201dc 100644
+index c8ed4c5c0a1e44c4186b490c165628dff12ffa88..4a24d6afb43969f405ac12f320f0f78003b706c5 100644
 --- a/Libraries/MLXLMCommon/Reranker.swift
 +++ b/Libraries/MLXLMCommon/Reranker.swift
-@@ -955,6 +955,19 @@ package struct JinaRerankerInputProcessor: ListwiseRerankerInputProcessor {
+@@ -964,6 +964,18 @@ package struct JinaRerankerInputProcessor: ListwiseRerankerInputProcessor {
 
  extension ModelContainer {
      /// Score a supported causal reranking protocol in document order.
@@ -392,7 +306,6 @@ index 9a3c5533d673d5e0477cfe569051e758a6152283..b0a46b7b70177737b059661f353c7e8a
 +        query: String, documents: [String], instruction: String?, maxInputTokens: Int,
 +        options: RerankExecutionOptions
 +    ) async throws -> [Double] {
-+        guard !documents.isEmpty else { return [] }
 +        let family = CausalRerankerFamily.qwen3
 +        let policy = try family.scorePolicy(
 +            metadata: nil, tokenizer: await tokenizer, vocabularySize: nil)
@@ -633,10 +546,10 @@ index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..b256b6b032e74d78dafad7d4e0b56444
          case .url(let url):
              self = try OrientedImage(contentsOf: url)
 diff --git a/Libraries/MLXVLM/Models/Siglip2NaFlex.swift b/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
-index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..ab499672c3835e9cce6812ec8c5b92c76145ea6b 100644
+index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..072af71fdd6c6b96166d56abee63aa852434cd26 100644
 --- a/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
 +++ b/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
-@@ -8,21 +8,35 @@ import MLXLMCommon
+@@ -8,18 +8,32 @@ import MLXLMCommon
  import MLXNN
 
  /// SigLIP2 NaFlex vision tower (no pooling head), as LFM2-VL uses it.
@@ -678,38 +591,8 @@ index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..ab499672c3835e9cce6812ec8c5b92c7
 +        }
      }
 
--    final class Attention: Module {
-+    public final class Attention: Module {
-         let numHeads: Int
-         let scale: Float
-
-@@ -31,7 +45,7 @@ package enum Siglip2NaFlex {
-         @ModuleInfo(key: "v_proj") var vProj: Linear
-         @ModuleInfo(key: "out_proj") var outProj: Linear
-
--        init(dims: Int, numHeads: Int, bias: Bool = true) {
-+        public init(dims: Int, numHeads: Int, bias: Bool = true) {
-             precondition(
-                 dims % numHeads == 0,
-                 "The input feature dimensions should be divisible by the number of heads")
-@@ -45,11 +59,13 @@ package enum Siglip2NaFlex {
-             self._outProj.wrappedValue = Linear(dims, dims, bias: bias)
-         }
-
--        func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
-+        public func callAsFunction(_ x: MLXArray, context: MLXArray? = nil, mask: MLXArray? = nil) -> MLXArray {
-             let (B, L) = (x.dim(0), x.dim(1))
-+            let source = context ?? x
-+            let keysLength = source.dim(1)
-             let queries = qProj(x).reshaped(B, L, numHeads, -1).transposed(0, 2, 1, 3)
--            let keys = kProj(x).reshaped(B, L, numHeads, -1).transposed(0, 2, 1, 3)
--            let values = vProj(x).reshaped(B, L, numHeads, -1).transposed(0, 2, 1, 3)
-+            let keys = kProj(source).reshaped(B, keysLength, numHeads, -1).transposed(0, 2, 1, 3)
-+            let values = vProj(source).reshaped(B, keysLength, numHeads, -1).transposed(0, 2, 1, 3)
-
-             let output = MLXFast.scaledDotProductAttention(
-                 queries: queries, keys: keys, values: values,
-@@ -63,16 +79,16 @@ package enum Siglip2NaFlex {
+     final class Attention: Module {
+@@ -63,16 +77,16 @@ package enum Siglip2NaFlex {
          }
      }
 
@@ -729,7 +612,7 @@ index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..ab499672c3835e9cce6812ec8c5b92c7
              fc2(geluTanh(fc1(x)))
          }
      }
-@@ -105,14 +121,14 @@ package enum Siglip2NaFlex {
+@@ -105,14 +119,14 @@ package enum Siglip2NaFlex {
          }
      }
 
@@ -747,7 +630,7 @@ index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..ab499672c3835e9cce6812ec8c5b92c7
              layers.reduce(x) { h, layer in layer(h, mask: mask) }
          }
      }
-@@ -171,12 +187,12 @@ package enum Siglip2NaFlex {
+@@ -171,12 +185,12 @@ package enum Siglip2NaFlex {
          }
      }
 
@@ -762,7 +645,7 @@ index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..ab499672c3835e9cce6812ec8c5b92c7
              self.embeddings = VisionEmbeddings(config)
              self.encoder = Encoder(config)
              self._postLayernorm.wrappedValue = LayerNorm(
-@@ -185,7 +201,7 @@ package enum Siglip2NaFlex {
+@@ -185,7 +199,7 @@ package enum Siglip2NaFlex {
 
          /// pixels `[B, P, C*p*p]`, mask `[B, P]` (1 = real patch) or nil, one `(h, w)` per row.
          /// Returns the post-layernorm last hidden state `[B, P, D]`.
@@ -771,7 +654,7 @@ index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..ab499672c3835e9cce6812ec8c5b92c7
              -> MLXArray
          {
              let x = embeddings(pixels, spatialShapes: spatialShapes)
-@@ -251,17 +267,17 @@ package enum Siglip2NaFlex {
+@@ -251,17 +265,17 @@ package enum Siglip2NaFlex {
  // MARK: - Patches
 
  /// The SigLIP2 NaFlex vision-tower input for a set of views.
