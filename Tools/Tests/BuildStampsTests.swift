@@ -22,14 +22,8 @@ final class BuildStampsTests: XCTestCase {
   func testSilentBuildAcceptsUnchangedProductsAndRejectsAReplacedLicense() throws {
     let tool = try DevTool()
     let root = try workspace(tool)
-    for path in ["nax", "swiftlm/nax"] {
-      let directory = root.appending(path: path)
-      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-      for source in naxKernelSources {
-        let name = URL(fileURLWithPath: source).lastPathComponent + ".metallib"
-        try Data([1]).write(to: directory.appending(component: name))
-      }
-    }
+    try FileManager.default.createDirectory(
+      at: root.appending(path: "swiftlm"), withIntermediateDirectories: true)
     let license = "swiftlm/LICENSE.ggml"
     let products = productBinaries + ["default.metallib", "swiftlm/SwiftLM", license]
     for name in products {
@@ -37,7 +31,7 @@ final class BuildStampsTests: XCTestCase {
     }
 
     let count = try tool.verifyBuildReuse(in: root) { "" }
-    expect(count) == products.count + 2 * naxKernelSources.count
+    expect(count) == products.count
     expect(
       try tool.verifyBuildReuse(in: root) {
         try Data([2]).write(to: root.appending(path: license))
@@ -133,39 +127,6 @@ final class BuildStampsTests: XCTestCase {
     let current = try inputs()
     _ = try write(script, Data([9]))
     expect(try tool.metalDependencyStamp(root: root, prepared: current)).to(throwError())
-  }
-
-  func testNaxKeysIncludeKernelAndHeaderBytesButIgnoreMountPaths() throws {
-    let tool = try DevTool()
-    let first = try workspace(tool)
-    let second = try workspace(tool)
-    for root in [first, second] {
-      try Data([1]).write(to: root.appendingPathComponent("gemm.metal"))
-      try Data([2]).write(to: root.appendingPathComponent("shared.h"))
-    }
-    func stamp(
-      _ root: URL,
-      target: String = "27.2.1",
-      compiler: String = "metal",
-      sources: [String] = ["gemm"]
-    ) throws -> String {
-      let context = tool.makeNaxBuildContext(
-        kernelsDirectory: root, output: root, deploymentTarget: target)
-      return try tool.naxStamp(
-        context: context, presentSources: sources, dependencies: "mlx", compiler: compiler)
-    }
-    let key = try stamp(first)
-    expect(try stamp(second)) == key
-    expect(try stamp(second, target: "27.2.2")) != key
-    expect(try stamp(second, compiler: "updated")) != key
-    expect(try stamp(second, sources: [])) != key
-    try Data([3]).write(to: second.appendingPathComponent("shared.h"))
-    expect(try stamp(second)) != key
-    try Data([3]).write(to: first.appendingPathComponent("gemm.metal"))
-    expect(try stamp(first)) != key
-    try tool.writeStamp(key, to: tool.naxStampURL(in: first))
-    let valid = tool.naxOutputIsCurrent(in: first, presentSources: ["gemm"], expectedStamp: key)
-    expect(valid) == false
   }
 
   func testSwiftLMMetalCacheChecksIdentityAndContents() throws {

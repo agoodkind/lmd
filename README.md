@@ -67,7 +67,6 @@ log show --subsystem io.goodkind.lmd --last 30m --style ndjson
 
 Additional technical documentation:
 
-- [NAX.md](Documentation/Explanation/NAX.md) explains M5 accelerator (NAX) kernels and a 16-bit Metal JIT workaround.
 - [Quantization.md](Documentation/Explanation/Quantization.md) explains quantized embedding weights and deployment steps.
 
 ## Develop

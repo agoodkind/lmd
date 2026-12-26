@@ -1,5 +1,4 @@
-# Only the Metal backend can [reuse buffers as the cache grows](https://github.com/ml-explore/mlx/issues/3886)
-# and select precompiled kernels to avoid [incorrect 16-bit products](https://github.com/ml-explore/mlx/issues/3586).
+# Only the Metal backend can [reuse buffers as the cache grows](https://github.com/ml-explore/mlx/issues/3886).
 # If a stream lacks a command encoder, MLX must create one on the
 # [calling thread](https://github.com/ml-explore/mlx-swift/issues/457).
 # When a compiled function releases its resources, it must acquire locks in the
@@ -73,91 +72,10 @@ index 2842a3bc67e200ec7edf752027921d840943db00..708ce50880d9b8a7099778249d665d6f
    virtual void free(Buffer buffer) override;
    virtual size_t size(Buffer buffer) const override;
 diff --git a/Source/Cmlx/mlx/mlx/backend/metal/device.cpp b/Source/Cmlx/mlx/mlx/backend/metal/device.cpp
-index b657e0a719df6d96c253836d0bd89b720fba2e6f..cdaa85ff6288b679a6f61cd1b8f1e6909dabd7bb 100644
+index b657e0a719df6d96c253836d0bd89b720fba2e6f..c31aba217fb783df893f06152615ad719c1ce175 100644
 --- a/Source/Cmlx/mlx/mlx/backend/metal/device.cpp
 +++ b/Source/Cmlx/mlx/mlx/backend/metal/device.cpp
-@@ -1,6 +1,9 @@
- // Copyright © 2023-2024 Apple Inc.
-
-+#include <cctype>
-+#include <cstdio>
- #include <cstdlib>
-+#include <filesystem>
- #include <functional>
- #include <sstream>
-
-@@ -952,13 +955,64 @@ MTL::Library* Device::get_library(
-     return it->second.get();
-   }
-
--  if (!config::get("MLX_METAL_RUNTIME_COMPILE", 1)) {
--    throw std::runtime_error(
--        "[metal::Device] Library " + name +
--        " is not loaded and runtime compilation is disabled.");
--  }
-+  auto sanitize = [](std::string value) {
-+    for (auto& character : value) {
-+      if (!std::isalnum(static_cast<unsigned char>(character)) &&
-+          character != '_') {
-+        character = '_';
-+      }
-+    }
-+    return value;
-+  };
-
--  auto mtl_lib = build_library_(builder(), compile_options);
-+  NS::SharedPtr<MTL::Library> mtl_lib;
-+  // Load precompiled 16-bit NAX kernels to avoid Metal JIT errors.
-+  if (name.find("nax") != std::string::npos &&
-+      name.find("float16") != std::string::npos) {
-+    const auto aot_dir = current_binary_dir() / "nax";
-+    static bool logged_aot_dir = false;
-+    if (!logged_aot_dir) {
-+      std::fprintf(stderr, "[nax-aot] kernel directory: %s\n", aot_dir.c_str());
-+      logged_aot_dir = true;
-+    }
-+    std::string requested = sanitize(name);
-+    std::error_code dir_error;
-+    for (const auto& entry :
-+         std::filesystem::directory_iterator(aot_dir, dir_error)) {
-+      if (entry.path().extension() != ".metallib") {
-+        continue;
-+      }
-+      std::string stem = entry.path().stem().string();
-+      if (requested.rfind(stem, 0) != 0) {
-+        continue;
-+      }
-+      auto [lib, error] =
-+          load_library_from_path(device_.get(), entry.path().c_str());
-+      if (lib != nullptr) {
-+        std::fprintf(
-+            stderr,
-+            "[nax-aot] %s loaded from %s\n",
-+            name.c_str(),
-+            entry.path().filename().c_str());
-+        mtl_lib = NS::TransferPtr(lib);
-+      } else {
-+        std::fprintf(
-+            stderr,
-+            "[nax-aot] %s load failed from %s, falling back to JIT\n",
-+            name.c_str(),
-+            entry.path().filename().c_str());
-+      }
-+      break;
-+    }
-+  }
-+  if (!mtl_lib) {
-+    if (!config::get("MLX_METAL_RUNTIME_COMPILE", 1)) {
-+      throw std::runtime_error(
-+          "[metal::Device] Library " + name +
-+          " is not loaded and runtime compilation is disabled.");
-+    }
-+    mtl_lib = build_library_(builder(), compile_options);
-+  }
-   library_map_.insert({name, mtl_lib});
-   return mtl_lib.get();
- }
-@@ -1065,12 +1119,12 @@ CommandEncoder& get_command_encoder(Stream s) {
+@@ -1065,12 +1065,12 @@ CommandEncoder& get_command_encoder(Stream s) {
    auto it = encoders.find(s.index);
    if (it == encoders.end()) {
      auto& global_encoders = get_global_command_encoders();

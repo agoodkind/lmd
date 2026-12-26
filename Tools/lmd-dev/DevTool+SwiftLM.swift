@@ -72,11 +72,6 @@ extension DevTool {
       metalSource = try buildSwiftLMMetal(stamp: shader, into: releaseDirectory)
     }
 
-    try buildSwiftLMNaxMetallibs(releaseDirectory: releaseDirectory, rebuild: didHeavyBuild)
-
-    // Record the stamp only after the nax metallibs also built, so a nax failure
-    // does not leave a success stamp that skips the rebuild and ships a partial
-    // AOT set.
     if didHeavyBuild,
       let completedShader = try shader ?? swiftLMMetalStamp(dependencies: dependencies)
     {
@@ -294,59 +289,6 @@ extension DevTool {
       environment: swiftLMEnvironment(in: swiftLMDirectory))
   }
 
-  /// Build the shared AOT NAX metallibs into `Derived/nax` (skipped when the
-  /// stamp matches) and copy them into `nax/` beside the SwiftLM binary.
-  private func buildSwiftLMNaxMetallibs(releaseDirectory: URL, rebuild: Bool) throws {
-    Output.debug("buildSwiftLMNaxMetallibs rebuild=\(rebuild)")
-    let kernelsDirectory = mlxKernels
-    let probe = kernelsDirectory.appendingPathComponent(
-      "steel/gemm/kernels/steel_gemm_fused_nax.metal")
-    let naxOutput = releaseDirectory.appendingPathComponent("nax")
-    let stagedStamp = releaseDirectory.appendingPathComponent(".nax-staged-sha")
-    guard fileManager.fileExists(atPath: probe.path) else {
-      // Remove any nax/ from a prior SwiftLM/MLX revision so stageSwiftLMArtifacts
-      // does not stage stale kernels; without live source the chat child JITs,
-      // matching the log line.
-      try removeIfExists(naxOutput)
-      try removeIfExists(stagedStamp)
-      try writeLine("  swiftlm: nax kernel source not found, chat will JIT")
-      return
-    }
-    let libraries = naxLibraryDirectory()
-    try buildNaxMetallibs(kernelsDirectory: kernelsDirectory, into: libraries)
-    let libraryStamp = readStamp(at: naxStampURL(in: libraries))
-    if !rebuild, let libraryStamp, readStamp(at: stagedStamp) == libraryStamp,
-      swiftLMNaxMetallibsPresent(in: naxOutput, kernelsDirectory: kernelsDirectory)
-    {
-      try writeLine("  swiftlm: nax metallibs up to date")
-      return
-    }
-    try removeIfExists(stagedStamp)
-    try stageNaxLibraries(from: libraries, to: releaseDirectory)
-    if let libraryStamp {
-      try writeStamp(libraryStamp, to: stagedStamp)
-    }
-  }
-
-  /// Whether `naxOutput` holds a `.metallib` for every NAX kernel whose `.metal`
-  /// source is present. Checking the full set, not a fixed two, means a partial
-  /// nax directory from a failed or interrupted earlier build forces a rebuild
-  /// instead of shipping an incomplete AOT set that silently JIT-miscompiles.
-  private func swiftLMNaxMetallibsPresent(in naxOutput: URL, kernelsDirectory: URL) -> Bool {
-    for source in naxKernelSources {
-      let metalSource = kernelsDirectory.appendingPathComponent(source + ".metal")
-      guard fileManager.fileExists(atPath: metalSource.path) else {
-        continue
-      }
-      let stem = (source as NSString).lastPathComponent
-      let metallib = naxOutput.appendingPathComponent(stem + ".metallib")
-      if !fileManager.fileExists(atPath: metallib.path) {
-        return false
-      }
-    }
-    return true
-  }
-
   // Preparing new SwiftLM sources replaces the entire package, including its build directory.
   private var swiftLMMetalCache: URL {
     productsDirectory().appendingPathComponent("Build/swiftlm-metal")
@@ -441,17 +383,6 @@ extension DevTool {
     let license = repoRoot.appendingPathComponent("Packages/LMDGGUF/LICENSE.ggml")
     try copyReplacingItem(at: license, to: staging.appendingPathComponent("LICENSE.ggml"))
     try writeLine("  staged swiftlm/LICENSE.ggml")
-    // Stage the AOT NAX metallibs beside the binary so the chat child's
-    // `current_binary_dir/nax` lookup resolves them instead of JIT-compiling.
-    // Clear the staging copy first so a prior build's kernels cannot outlive
-    // their source when the current build produced no nax directory.
-    let naxSource = releaseDirectory.appendingPathComponent("nax")
-    let stagedNax = staging.appendingPathComponent("nax")
-    try removeIfExists(stagedNax)
-    if fileManager.fileExists(atPath: naxSource.path) {
-      try copyReplacingItem(at: naxSource, to: stagedNax)
-      try writeLine("  staged swiftlm/nax")
-    }
   }
 
   /// Recursively find the first file with `name` under `directory`, or nil.

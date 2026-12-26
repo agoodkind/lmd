@@ -31,10 +31,6 @@ extension DevTool {
       .appendingPathComponent(".metallib-built-sha")
   }
 
-  func naxStampURL(in output: URL) -> URL {
-    output.appendingPathComponent(".nax-built-sha")
-  }
-
   func releaseBuildStampURL() -> URL {
     releaseBuildDirectory().appendingPathComponent(".release-built-sha")
   }
@@ -56,20 +52,14 @@ extension DevTool {
       let dependencies = try dependencyStamp()
       let tag = environment.values["RELEASE_TAG"] ?? ""
       guard let shader = try swiftLMMetalStamp(dependencies: dependencies),
-        let metal = try metallibStampInputs(),
-        let nax = try naxStampInputs(
-          context: makeNaxBuildContext(
-            kernelsDirectory: mlxKernels,
-            output: naxLibraryDirectory(),
-            deploymentTarget: hostDeploymentTarget),
-          presentSources: presentNaxSources(in: mlxKernels))
+        let metal = try metallibStampInputs()
       else {
         return nil
       }
       let swiftLMStamp = try swiftLMArtifactStamp(dependencies: dependencies, shader: shader)
       let head = try runCapturedStdout("git", ["rev-parse", "HEAD"]).output
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      let payload = "\(head)\n\(swiftLMStamp)\n\(metal)\n\(nax)\n\(tag)"
+      let payload = "\(head)\n\(swiftLMStamp)\n\(metal)\n\(tag)"
       return sha256Hex(of: Data(payload.utf8))
     } catch {
       Output.debug("release build stamp unavailable error=\(error)")
@@ -83,12 +73,8 @@ extension DevTool {
     else {
       return false
     }
-    let kernels = presentNaxSources(in: mlxKernels).flatMap { source in
-      let stem = (source as NSString).lastPathComponent
-      return ["nax/\(stem).metallib", "swiftlm/nax/\(stem).metallib"]
-    }
     let requiredPaths =
-      productBinaries + kernels + [
+      productBinaries + [
         "swiftlm/SwiftLM",
         "swiftlm/default.metallib",
         "swiftlm/LICENSE.ggml",
@@ -266,46 +252,5 @@ extension DevTool {
       to: destinationProducts.appendingPathComponent("mlx-swift_Cmlx.bundle")
     )
     try writeStamp(stamp, to: metallibStampURL(configuration: destinationConfiguration))
-  }
-
-  func naxStampInputs(
-    context: NaxBuildContext,
-    presentSources: [String]
-  ) throws -> String? {
-    Output.debug("naxStampInputs kernels=\(presentSources.count)")
-    let inputs = try metalDependencyStamp(root: repoRoot, prepared: dependencyStamp())
-    guard let compiler = metalCompilerIdentity() else { return nil }
-    return try naxStamp(
-      context: context, presentSources: presentSources, dependencies: inputs, compiler: compiler)
-  }
-
-  func naxStamp(
-    context: NaxBuildContext, presentSources: [String], dependencies: String, compiler: String
-  ) throws -> String {
-    let sources = try shaderTreeDigest(in: context.kernelsDirectory)
-    return [
-      dependencies, compiler, "sources=\(sources)",
-      "compile=\(context.compileFlags.joined(separator: " "))",
-      "link=\(context.linkFlags.joined(separator: " "))",
-      "kernels=\(presentSources.sorted().joined(separator: ","))",
-    ].joined(separator: "\n") + "\n"
-  }
-
-  func naxOutputIsCurrent(
-    in output: URL,
-    presentSources: [String],
-    expectedStamp: String
-  ) -> Bool {
-    guard readStamp(at: naxStampURL(in: output)) == expectedStamp else {
-      return false
-    }
-    for source in presentSources {
-      let stem = (source as NSString).lastPathComponent
-      let metallib = output.appendingPathComponent(stem + ".metallib")
-      if !fileManager.fileExists(atPath: metallib.path) {
-        return false
-      }
-    }
-    return true
   }
 }

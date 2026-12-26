@@ -102,8 +102,6 @@ The [native inference work tracker](Documentation/Plans/NativeInference.md#work-
 | GPU inference through Metal | Merged |
 | MLX tensor operations | Merged |
 | Apple M5 Neural Accelerator matrix multiplication | Merged |
-| Ahead-of-time compilation of seven NAX kernels | Merged |
-| FP16 and BF16 Metal compiler workaround | Merged |
 | MLX allocator reuse and memory controls | Merged |
 | Standard speculative decoding for chat and text completions | **WIP** |
 | Automatic and explicit local DFlash draft selection for Qwen3.5 | **WIP** |
@@ -727,8 +725,7 @@ The merged broker registers 14 HTTP method and path combinations. The inference 
 | Incremental compilation | Merged |
 | SwiftLM binary caching | Merged |
 | Metal library caching | Merged |
-| NAX kernel caching | Merged |
-| Metal and NAX cache reuse after SwiftLM and MLX Swift LM changes | **WIP** |
+| Metal cache reuse after SwiftLM and MLX Swift LM changes | **WIP** |
 | Compiler and build-setting cache invalidation | Merged |
 | Dependency regression protection tests | Merged |
 | SwiftLint, Swift formatting and complexity checks | Merged |

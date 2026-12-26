@@ -124,27 +124,10 @@ extension DevTool {
     }
   }
 
-  private func accelerators(_ directory: URL) throws -> [URL] {
-    let shaders = try fileManager.contentsOfDirectory(
-      at: directory, includingPropertiesForKeys: nil
-    )
-    .filter { $0.pathExtension == "metallib" }
-    let required = Set(
-      naxKernelSources.map { URL(fileURLWithPath: $0).lastPathComponent + ".metallib" })
-    let expectedCount = 8
-    guard shaders.count == expectedCount, Set(shaders.map(\.lastPathComponent)) == required else {
-      throw ToolError.failure("Expected eight NAX libraries in \(directory.path).")
-    }
-    return shaders
-  }
-
   private func fingerprint(_ root: URL) throws -> [URL: Fingerprint] {
     let resources = ["default.metallib", "swiftlm/SwiftLM", "swiftlm/LICENSE.ggml"]
-    var paths = (productBinaries + resources).map { name in
+    let paths = (productBinaries + resources).map { name in
       root.appending(path: name)
-    }
-    for directory in ["nax", "swiftlm/nax"] {
-      paths += try accelerators(root.appending(path: directory))
     }
     return try Dictionary(uniqueKeysWithValues: paths.map { ($0, try Fingerprint($0, tool: self)) })
   }
@@ -208,7 +191,6 @@ extension DevTool {
       "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib", "pdf.sb",
     ]
     for name in resources { _ = try verifyDigest(root.appending(path: name)) }
-    for name in ["nax", "swiftlm/nax"] { _ = try accelerators(root.appending(path: name)) }
     for (name, command) in compatibilityCommandLinks {
       let link = root.appending(component: name)
       guard
@@ -228,7 +210,7 @@ extension DevTool {
     }
     let staged = buildDirectory(configuration: "Release")
     let original = try contents(staged)
-    let expectedCount = 30
+    let expectedCount = 14
     guard original.count == expectedCount else {
       throw ToolError.failure("Expected \(expectedCount) Release entries. Found \(original.count).")
     }

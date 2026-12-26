@@ -36,7 +36,7 @@ Only the linear layers are quantized. They hold 6.98 of the model's 7.11 billion
 
 ### Run the converter from the staged build
 
-Run the converter from the Debug build directory. Keep the Metal library and the `nax` directory beside the executable. The converter reads the [accelerator kernels](NAX.md) from that directory.
+Run the converter from the Debug build directory. Keep the Metal library beside the executable.
 
 ## How the loader picks precision
 
