@@ -14,13 +14,11 @@ private let log = AppLogger.logger(category: "InferenceMediaChecks")
 
 struct InferenceMediaChecks {
   private static let omni = "fixture/d1-omni"
-  private static let audioModel = "lmd-fixtures/d1-lfm3-omni"
   private static let ocr = "fixture/deepseek-ocr2"
   private static let unlimited = "fixture/unlimited-ocr-base"
   private static let glm = "fixture/glm45v-moe"
   private static let decisions = "/v1/decisions"
   private static let invalidStatus = 400
-  private static let tolerance = 1e-5
 
   let context: InferenceContext
 
@@ -32,10 +30,6 @@ struct InferenceMediaChecks {
     try await checks.attempt(Self.omni) {
       try suite.discover(Self.omni, features: ["text", "vision", "audio"], in: catalog)
       try await suite.omniDecisions()
-    }
-    try await checks.attempt(Self.audioModel) {
-      try suite.discover(Self.audioModel, features: ["text", "audio"], in: catalog)
-      try await suite.audioDecisions()
     }
     try await checks.attempt(Self.ocr) {
       try suite.discover(Self.ocr, features: ["text", "vision"], in: catalog)
@@ -130,30 +124,6 @@ struct InferenceMediaChecks {
     try context.require(
       rejected.dField("error").dString("type") == "invalid_request_error",
       "D1 Omni did not reject combined image and audio input.")
-  }
-
-  private func audioDecisions() async throws {
-    let reference = try fixture("omni-lfm3/expected")
-    let reply = try await context.request(
-      Self.decisions, label: "d1-lfm3-omni-audio", body: fixture("omni-lfm3/decisions"))
-    let score = try predicate(reply, name: "sound")
-    let expected = try number(reference.dField("decisions_probability"))
-    let usage = try reply.dField("usage")
-    try context.require(
-      abs(score - expected) <= Self.tolerance
-        && usage.dInt("input_tokens") == reference.dInt("input_tokens")
-        && usage.dInt("output_tokens") == reference.dInt("output_tokens"),
-      "D1 Omni 2B did not match the offline score and token counts.")
-    let rejected = try await context.request(
-      Self.decisions,
-      label: "d1-lfm3-omni-mixed",
-      body: fixture("omni-lfm3/decisions-mixed"),
-      status: reference.dInt("decisions_mixed_status"))
-    let failure = try rejected.dField("error")
-    try context.require(
-      failure.dString("type") == "invalid_request_error"
-        && failure.dString("message") == reference.dString("decisions_mixed_message"),
-      "D1 Omni 2B returned an unexpected mixed-modality error.")
   }
 
   private func tokenCount(_ request: JSONValue, label: String, output: ClosedRange<Int>)

@@ -49,9 +49,6 @@ public struct D1Checkpoint {
     case .directory(let url):
       directory = url
     case let .id(id, revision):
-      if family == "lfm3_omni" {
-        throw ScoringError("model", "Load an installed local LFM3-Omni decision checkpoint.")
-      }
       directory = try await downloader.download(
         id: id, revision: revision, matching: ["config.json"], useLatest: false
       ) { _ in
@@ -59,12 +56,7 @@ public struct D1Checkpoint {
       }
     }
     let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
-    let omni =
-      try family == "lfm3_omni"
-      ? D1OmniAudioAdmission.inspect(configuration: data, directory: directory) : nil
-    if omni == nil {
-      guard try D1ModelLoader.supportsD1(configuration: data) else { return nil }
-    }
+    guard try D1ModelLoader.supportsD1(configuration: data) else { return nil }
     for name in [
       "joint_head_config.json", "joint_head.safetensors", "decision_config.json",
       "readout.safetensors",
@@ -76,9 +68,8 @@ public struct D1Checkpoint {
     decoder.allowsJSON5 = true
     let metadata = try decoder.decode(Metadata.self, from: data)
     let limit =
-      omni?.contextLength
-      ?? (family == "d1_omni"
-        ? metadata.maxLength ?? omniContext : metadata.textConfig?.maxPositionEmbeddings)
+      family == "d1_omni"
+      ? metadata.maxLength ?? omniContext : metadata.textConfig?.maxPositionEmbeddings
     guard let limit, limit > 0 else {
       throw ScoringError("model", "Provide a positive D1 context length.")
     }
@@ -164,7 +155,10 @@ struct D1SystemOne: Decodable {
       return .url(url)
     }
     return DecisionRequest(
-      state: state.map { .json(DecisionJSON($0)) }, questions: named, images: pictures, audio: clip)
+      state: state.map { .json(DecisionJSON(sorting: $0)) },
+      questions: named,
+      images: pictures,
+      audio: clip)
   }
 
   private static func checkImage(_ data: Data) throws {
@@ -325,6 +319,25 @@ struct D1SystemOne: Decodable {
       "usage": .object(["input_tokens": .int(result.inputTokens), "output_tokens": .int(0)]),
     ]
     return try JSONEncoder().encode(output)
+  }
+}
+
+// MARK: - DecisionJSON
+
+extension DecisionJSON {
+  /// Sort the keys because `JSONValue` does not preserve the order of object members.
+  init(sorting value: JSONValue) {
+    switch value {
+    case .null: self = .null
+    case .bool(let flag): self = .bool(flag)
+    case .int(let number): self = .int(number)
+    case .double(let number): self = .double(number)
+    case .string(let text): self = .string(text)
+    case .array(let items): self = .array(items.map { Self(sorting: $0) })
+    case .object(let members):
+      let ordered = members.sorted { $0.key < $1.key }
+      self = .object(ordered.map { Member(key: $0.key, value: Self(sorting: $0.value)) })
+    }
   }
 }
 

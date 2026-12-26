@@ -143,7 +143,6 @@ enum InferenceFixtures {
       if suites.contains("mtp") { exports["NATIVE_MTP_RESTART"] = "native-mtp" }
       if suites.contains("lifecycle") { exports["COREML_SPLIT_BROKER"] = "coreml" }
       if suites.contains("media") {
-        exports["D1_LFM3_OMNI"] = "omni-lfm3"
         exports["BATCH_VISION"] = "batch-vision"
       }
       guard !exports.isEmpty else { return }

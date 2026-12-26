@@ -8,7 +8,6 @@
 
 import AppLogger
 import ArgumentParser
-import LMDModels
 import LMDServing
 import MLX
 import MLXDecisions
@@ -32,11 +31,11 @@ extension MLXServer {
     do {
       let tracker = ProgressTracker(modelId: model)
       defer { tracker.finish() }
-      let resolved = try await resolve(
-        configuration: configuration, from: downloader, useLatest: false
+      decision = try await DecisionModelFactory.shared.loadContainer(
+        from: downloader,
+        using: TransformersTokenizerLoader(modelId: model),
+        configuration: configuration
       ) { progress in tracker.printProgress(progress) }
-      decision = try await D1ModelLoader.loadContainer(
-        resolved: resolved, using: TransformersTokenizerLoader(modelId: model))
     }
     Memory.clearCache()
     if vision, noVision || !decision.capabilities.media.contains(.images) {

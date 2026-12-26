@@ -15,7 +15,6 @@ extension InferenceFixtures {
   private static let models = [
     "media": [
       "fixture/d1-omni": "omni/model",
-      "lmd-fixtures/d1-lfm3-omni": "omni-lfm3/models/lmd-fixtures/d1-lfm3-omni",
       "fixture/deepseek-ocr2": "ocr2/model",
       "fixture/unlimited-ocr-base": "unlimited-crops/unlimited-ocr-base-fixture",
       "fixture/glm45v-moe": "glm45",

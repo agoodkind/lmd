@@ -28,21 +28,12 @@ extension ChatMemoryEstimate {
     let decoder = JSONDecoder()
     decoder.allowsJSON5 = true
     let family = try decoder.decode(D1Family.self, from: metadata)
-    let omniAudio =
-      try family.modelType == "lfm3_omni"
-      ? ModelCatalog.inspectD1OmniAudio(configuration: metadata, directory: directory) : nil
-    if omniAudio == nil {
-      guard try D1ModelLoader.supportsD1(configuration: metadata) else { return nil }
-    }
+    guard try D1ModelLoader.supportsD1(configuration: metadata) else { return nil }
     try validateD1(directory, options: options)
     let omni =
       try family.modelType == "d1_omni" ? decoder.decode(D1OmniMetadata.self, from: metadata) : nil
-    let config =
-      try omni == nil && omniAudio == nil
-      ? decoder.decode(D1Metadata.self, from: metadata) : nil
-    guard
-      let maximum = omniAudio?.contextLength ?? omni?.maximum ?? config?.text.maxPositionEmbeddings
-    else {
+    let config = try omni == nil ? decoder.decode(D1Metadata.self, from: metadata) : nil
+    guard let maximum = omni?.maximum ?? config?.text.maxPositionEmbeddings else {
       throw EstimationError.invalid("Check the D1 context length.")
     }
     let length = min(contextLength ?? maximum, maximum)
@@ -53,9 +44,7 @@ extension ChatMemoryEstimate {
     let budget = D1Budget(
       tokens: Int64(length), step: Int64(step), images: options?.languageOnly != true)
     let costs: D1Budget.Costs
-    if let omniAudio {
-      costs = try budget.omniAudioCosts(omniAudio)
-    } else if let omni {
+    if let omni {
       costs = try budget.omniCosts(omni)
     } else if let config {
       costs = try budget.costs(config, metadata: metadata, directory: directory, decoder: decoder)
@@ -131,18 +120,12 @@ extension ChatMemoryEstimate {
   }
 
   struct D1Metadata: Decodable {
-    let modelType: String
     let dtype: String?
     let text: D1Text
-    let groupSize: Int?
-    let imagePixels: Int64?
 
     enum CodingKeys: String, CodingKey {
-      case modelType = "model_type"
       case dtype
       case text = "text_config"
-      case groupSize = "d1_set_size"
-      case imagePixels = "d1_vision_max_pixels"
     }
 
     func precision() throws -> Int64 {
@@ -173,14 +156,6 @@ extension ChatMemoryEstimate {
       -> Costs
     {
       let precision = try config.precision()
-      if config.modelType == "lfm3_vl" {
-        let model = try decoder.decode(D1SetModel.self, from: metadata)
-        let media = try setVision(model, config: config, directory: directory)
-        let defaultSize = 4
-        let size = min(Self.questions, Int64(config.groupSize ?? defaultSize))
-        let work = try setWorkspace(model.text, size: size)
-        return Costs(cache: 0, prefill: try sum(media, work), bytes: precision)
-      }
       let model = try decoder.decode(LFM2VLConfiguration.self, from: metadata)
       let text = model.textConfiguration
       let layers = try attentionLayers(text, settings: config.text)
@@ -266,25 +241,6 @@ extension ChatMemoryEstimate {
       guard let scaled = Int64(exactly: (Double(reduced) * multiplier).rounded(.down)), scaled > 0
       else { throw EstimationError.invalid("Check the D1 feed-forward multiplier.") }
       return try product(sum(scaled, multiple - 1) / multiple, multiple)
-    }
-
-    func setWorkspace(_ text: LFM3Configuration, size: Int64) throws -> Int64 {
-      let hidden = Int64(text.hiddenSize)
-      let heads = Int64(text.attentionHeads)
-      let query = try product(heads, Int64(text.headDim))
-      let work = try layerWork(
-        hidden: hidden, intermediate: Int64(text.intermediateSize), queries: query, rows: tokens)
-      // Full attention sees the entire group. Sliding attention reads a subset of these keys.
-      let tileLimit: Int64 = 256
-      let maskLimit: Int64 = 8_388_608
-      let tile = min(step, tileLimit, max(1, maskLimit / tokens))
-      let mask = try product(tile, tokens, Limits.floatBytes)
-      let scores = try attentionWork(
-        heads: heads, dimension: Int64(text.headDim), queries: tile, keys: tokens)
-      // Each slot gathers the tied embeddings for up to two spellings per option.
-      let columns = min(Int64(text.vocabularySize), try product(Self.choices, Limits.pair))
-      let readout = try product(size, columns, sum(hidden, 1), Limits.floatBytes)
-      return try sum(work, mask, scores, readout)
     }
 
     func layerWork(hidden: Int64, intermediate: Int64, queries: Int64, rows: Int64) throws -> Int64

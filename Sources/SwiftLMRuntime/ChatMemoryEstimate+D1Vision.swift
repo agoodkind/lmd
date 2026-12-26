@@ -14,51 +14,9 @@ import MLXVLM
 private let log = AppLogger.logger(category: "D1VisionMemory")
 
 extension ChatMemoryEstimate {
-  struct D1Tower: Decodable {
-    let hidden: Int64
-    let intermediate: Int64
-    let heads: Int64
-    let patch: Int64
-    let temporal: Int64
-    let merge: Int64
-    let channels: Int64
-
-    enum CodingKeys: String, CodingKey {
-      case hidden = "hidden_size"
-      case intermediate = "intermediate_size"
-      case heads = "num_attention_heads"
-      case patch = "patch_size"
-      case temporal = "temporal_patch_size"
-      case merge = "spatial_merge_size"
-      case channels = "in_channels"
-    }
-  }
-
-  struct D1SetModel: Decodable {
-    let text: LFM3Configuration
-    let vision: D1Tower
-    let downsample: Int64
-    let projector: Int64
-
-    enum CodingKeys: String, CodingKey {
-      case text = "text_config"
-      case vision = "vision_config"
-      case downsample = "downsample_factor"
-      case projector = "projector_hidden_size"
-    }
-  }
-
   struct D1ImageProcessor: Decodable {
-    struct Size: Decodable {
-      let shortestEdge: Int64?
-      let longestEdge: Int64?
-    }
-
     struct Settings: Decodable {
       let patchSize: Int64?
-      let temporalPatchSize: Int64?
-      let mergeSize: Int64?
-      let size: Size?
       let encoderPatchSize: Int64?
       let downsampleFactor: Int64?
       let tileSize: Int64?
@@ -90,51 +48,6 @@ extension ChatMemoryEstimate.D1Budget {
   private typealias Limits = Estimate.Limits
   private typealias EstimationError = Estimate.EstimationError
 
-  func setVision(
-    _ model: ChatMemoryEstimate.D1SetModel, config: ChatMemoryEstimate.D1Metadata, directory: URL
-  ) throws -> Int64 {
-    let vision = model.vision
-    let channels: Int64 = 3
-    guard model.downsample == vision.merge, vision.merge > 0, vision.channels == channels,
-      vision.temporal > 0, vision.patch > 0, model.projector > 0,
-      vision.hidden > 0, vision.intermediate > 0, vision.heads > 0,
-      vision.hidden.isMultiple(of: vision.heads)
-    else { throw EstimationError.invalid("Check the D1 LFM3 vision and projector dimensions.") }
-    guard let image = try Estimate.D1ImageProcessor.read(directory).first,
-      image.patchSize == vision.patch, image.mergeSize == vision.merge,
-      image.temporalPatchSize == vision.temporal, let minimum = image.size?.shortestEdge,
-      let maximum = image.size?.longestEdge, minimum > 0, maximum >= minimum
-    else { throw EstimationError.invalid("Match the D1 image processor to the LFM3 vision tower.") }
-    guard images else { return 0 }
-
-    let area = try Estimate.product(vision.merge, vision.merge)
-    let stride = try Estimate.product(area, vision.patch, vision.patch)
-    let defaultPixels: Int64 = 1_048_576
-    let pixels = max(minimum, config.imagePixels ?? defaultPixels)
-    // The processor rounds each edge to a patch group. At a 200:1 aspect ratio the
-    // sum of the two edge lengths stays below 15 times the square root of the area.
-    let edgeFactor = 15.0
-    let groups = Double(pixels) / Double(stride)
-    let upper = groups + edgeFactor * groups.squareRoot() + 1
-    let active = upper < Double(tokens) ? Int64(upper.rounded(.up)) : tokens
-    let patches = try Estimate.product(active, area)
-    let values = try Estimate.product(vision.patch, vision.patch, vision.temporal, channels)
-    let inputs = try Estimate.product(tokens, area, values, Limits.floatBytes)
-    let encoding = try layerWork(
-      hidden: vision.hidden,
-      intermediate: vision.intermediate,
-      queries: vision.hidden,
-      rows: patches)
-    let scores = try attentionWork(
-      heads: vision.heads, dimension: vision.hidden / vision.heads, queries: patches, keys: patches)
-    let projection = try Estimate.product(active, model.projector, Limits.pair, Limits.floatBytes)
-    // Each group reuses the evaluated features and their concatenation.
-    let features = try Estimate.product(
-      tokens, Int64(model.text.hiddenSize), Limits.pair, Limits.floatBytes)
-    log.debug("decision.d1_image_patches count=\(patches, privacy: .public)")
-    return try Estimate.sum(inputs, features, encoding, scores, projection)
-  }
-
   func branchVision(_ model: LFM2VLConfiguration, directory: URL) throws -> Int64 {
     let tower = model.visionConfiguration
     let hidden = Int64(tower.hiddenSize)
@@ -145,6 +58,7 @@ extension ChatMemoryEstimate.D1Budget {
     else { throw EstimationError.invalid("Check the D1 SigLIP and projector dimensions.") }
     let views = try branchViews(model, directory: directory)
     guard images else { return 0 }
+    log.debug("decision.d1_image_patches count=\(views.real, privacy: .public)")
     let patch = Int64(tower.patchSize)
     let values = try Estimate.product(patch, patch, channels)
     let inputs = try Estimate.product(views.padded, values, Limits.floatBytes)

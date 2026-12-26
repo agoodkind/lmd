@@ -60,7 +60,7 @@ The server and embedding host register ModernBERT. The embedding host also regis
 
 LMD implements scoring, sampling penalties and prompt storage. It validates recurrent cache dimensions before restoring a prompt. The model library checks whether the cache format supports that operation.
 
-LMD checks the checkpoint architecture before loading a decision model. It uses the library's loader for D1 and D1 Omni. LMD implements grouped scoring for the LFM3 variants.
+LMD checks the checkpoint architecture before loading a decision model. It uses the library's loader for D1 and D1 Omni.
 
 SwiftLM binds the listening socket, manages the live model and writes streaming responses. LMD registers the routes, validates requests and selects a batcher. It counts tokens before SwiftLM decodes them into text. A fragment can include several tokens. DFlash reports the terminal token separately. The server excludes that token from completion and reasoning counts.
 

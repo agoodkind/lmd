@@ -203,7 +203,7 @@ struct InklingWaveformProcessor: Sendable {
     concatenated([MLXArray.zeros([left]), mono, MLXArray.zeros([right])])
   }
 
-  private static func slaney(sampleRate: Int, fftSize: Int, melBins: Int) -> [Float] {
+  static func slaney(sampleRate: Int, fftSize: Int, melBins: Int) -> [Float] {
     let linearStep = linearRange / linearBins
     let transitionHz = 1_000.0
     let transitionMel = transitionHz / linearStep

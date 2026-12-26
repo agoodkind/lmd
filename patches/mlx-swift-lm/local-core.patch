@@ -128,14 +128,6 @@ index 0000000000000000000000000000000000000000..1fa0868ccb858177b86ae0d5b4152381
 @@ -0,0 +1 @@
 +../../../../../../../Packages/LMDModels/Sources/Sampling/MLXLMCommon
 \ No newline at end of file
-diff --git a/Libraries/MLXVLM/LMD/Scoring b/Libraries/MLXVLM/LMD/Scoring
-new file mode 120000
-index 0000000000000000000000000000000000000000..b677f4a2a1d03050c0abf271d8a27faaeae2119d
---- /dev/null
-+++ b/Libraries/MLXVLM/LMD/Scoring
-@@ -0,0 +1 @@
-+../../../../../../../Packages/LMDModels/Sources/Scoring/MLXVLM
-\ No newline at end of file
 diff --git a/Libraries/MLXVLM/LMD/Vision b/Libraries/MLXVLM/LMD/Vision
 new file mode 120000
 index 0000000000000000000000000000000000000000..8a15be48e2f7b9d93f8ffd0662e04164b3257cfd

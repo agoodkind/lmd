@@ -228,9 +228,6 @@ extension ModelCatalog {
   ) -> ModelKind {
     let config = jsonObject(at: "\(modelDir)/config.json", fileManager: fileManager)
     let architectures = config?["architectures"] as? [String] ?? []
-    if config?["model_type"] as? String == "lfm3_omni", architectures.contains("D1Model") {
-      return .chat
-    }
     let modelType = config?["model_type"] as? String
     let codeEmbedding = ModelKind.qwen2CodeEmbedding(
       architectures: architectures,
