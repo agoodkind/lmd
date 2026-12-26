@@ -25,6 +25,12 @@ public enum LMDModelTypes {
     await registerQwen4Vision()
     await Qwen3OmniChatAdmission.registerModelTypes()
     await InklingModelAdmission.registerModelTypes()
+    for key in ["inkling2", "inkling2_loop"] {
+      await VLMTypeRegistry.shared.registerModelType(key) { data in
+        let config = try JSONDecoder.json5().decode(Inkling2Configuration.self, from: data)
+        return ConvertedInkling2(config)
+      }
+    }
     await VLMModelFactory.registerDeepSeekV41Vision()
     await VLMTypeRegistry.shared.registerModelType("glm5_next") { data in
       let config = try JSONDecoder.json5().decode(GLM5NextVisionConfiguration.self, from: data)

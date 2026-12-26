@@ -209,60 +209,6 @@ index 30413129acd5dba794e0828814a135d40b0b2f5b..3c8997cb2712c9562bf461e271607239
      var rerankerConfiguration: EncoderRerankerModelConfiguration { get }
 
      func score(
-diff --git a/Libraries/MLXLLM/Models/LFM2.swift b/Libraries/MLXLLM/Models/LFM2.swift
-index a1e385fde42bd77654ea3c7ab767385faff2d785..2bc47cfe74d3528e16700a88fb8804d782151b4b 100644
---- a/Libraries/MLXLLM/Models/LFM2.swift
-+++ b/Libraries/MLXLLM/Models/LFM2.swift
-@@ -15,12 +15,12 @@ import MLXNN
- public struct LFM2Configuration: Codable, Sendable {
-     let modelType: String
-     let vocabularySize: Int
--    let hiddenSize: Int
--    let hiddenLayers: Int
--    let attentionHeads: Int
-+    public let hiddenSize: Int
-+    public let hiddenLayers: Int
-+    public let attentionHeads: Int
-     let kvHeads: Int
-     let maxPositionEmbeddings: Int?
--    let normEps: Float
-+    public let normEps: Float
-     let convBias: Bool
-     let convLCache: Int
-     private let _blockDim: Int?
-@@ -30,9 +30,9 @@ public struct LFM2Configuration: Codable, Sendable {
-     /// `intermediate_size` is used by the Transformers LFM2.5 checkpoints while
-     /// older MLX exports use `block_ff_dim`. Prefer the architecture-specific
-     /// field when both are present, but support both checkpoint dialects.
--    var blockFFDim: Int { _blockFFDim ?? intermediateSize ?? hiddenSize }
--    let blockMultipleOf: Int
--    let blockFFNDimMultiplier: Float
-+    public var blockFFDim: Int { _blockFFDim ?? intermediateSize ?? hiddenSize }
-+    public let blockMultipleOf: Int
-+    public let blockFFNDimMultiplier: Float
-     let blockAutoAdjustFFDim: Bool
-     private let _fullAttnIdxs: [Int]?
-     private let layerTypes: [String]?
-@@ -51,7 +51,7 @@ public struct LFM2Configuration: Codable, Sendable {
-         return Array(0 ..< hiddenLayers)
-     }
-     let ropeTheta: Float
--    var headDimensions: Int { hiddenSize / attentionHeads }
-+    public var headDimensions: Int { hiddenSize / attentionHeads }
-
-     enum CodingKeys: String, CodingKey {
-         case modelType = "model_type"
-@@ -333,8 +333,8 @@ class LFM2MLP: Module, UnaryLayer {
-     }
- }
-
--class LFM2DecoderLayer: Module {
--    let isAttentionLayer: Bool
-+public class LFM2DecoderLayer: Module {
-+    public let isAttentionLayer: Bool
-
-     @ModuleInfo(key: "self_attn") var attention: LFM2Attention?
-     @ModuleInfo(key: "conv") var conv: LFM2ShortConv?
 diff --git a/Libraries/MLXLMCommon/JinaRerankerScoring.swift b/Libraries/MLXLMCommon/JinaRerankerScoring.swift
 index e2dd7131f331239916f1287a15582189840db2a7..7fd4fc3b8a5edde914a3dfb1271ea21c2e7738b3 100644
 --- a/Libraries/MLXLMCommon/JinaRerankerScoring.swift
@@ -476,7 +422,7 @@ index 9467d145bf79dcbf18ce974b3e14df09e53f808a..7814648a125013150202a68b9f80cf88
      }
 
 diff --git a/Libraries/MLXVLM/ImagePixels.swift b/Libraries/MLXVLM/ImagePixels.swift
-index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..b256b6b032e74d78dafad7d4e0b564444d05f39d 100644
+index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..3e58f9e6349f1abf7b27af482e60eb7b7b119795 100644
 --- a/Libraries/MLXVLM/ImagePixels.swift
 +++ b/Libraries/MLXVLM/ImagePixels.swift
 @@ -15,11 +15,11 @@ import MLXLMCommon
@@ -504,35 +450,6 @@ index 5b1a0ef4eea42f7d6b6478577e52daadeeabce59..b256b6b032e74d78dafad7d4e0b56444
          self = try OrientedImage(image).upright
      }
 
-@@ -428,7 +428,7 @@ extension RGB8Image {
- /// Decoded pixels as stored, and the EXIF orientation (1...8) that turns them upright as
- /// `ImageOps.exif_transpose` does. `resized` reads the stored pixels through the orientation,
- /// so a large photo is not rotated at full size first.
--package struct OrientedImage: Sendable {
-+public struct OrientedImage: Sendable {
-     package var stored: RGB8Image
-     package var orientation: Int
-
-@@ -439,8 +439,8 @@ package struct OrientedImage: Sendable {
-     }
-
-     /// The upright size.
--    package var width: Int { orientation >= 5 ? stored.height : stored.width }
--    package var height: Int { orientation >= 5 ? stored.width : stored.height }
-+    public var width: Int { orientation >= 5 ? stored.height : stored.width }
-+    public var height: Int { orientation >= 5 ? stored.width : stored.height }
-
-     package var upright: RGB8Image { stored.oriented(orientation) }
-
-@@ -451,7 +451,7 @@ package struct OrientedImage: Sendable {
-
-     /// `.url` reads the file and keeps its EXIF orientation, as `load_image` applies it.
-     /// `.ciImage` is read in its colour space, and `.array` is used as given.
--    package init(_ image: UserInput.Image) throws {
-+    public init(_ image: UserInput.Image) throws {
-         switch image.source {
-         case .url(let url):
-             self = try OrientedImage(contentsOf: url)
 diff --git a/Libraries/MLXVLM/Models/Siglip2NaFlex.swift b/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
 index d654007eb546bfd74486b2b9e9f8ef2925aac4cc..072af71fdd6c6b96166d56abee63aa852434cd26 100644
 --- a/Libraries/MLXVLM/Models/Siglip2NaFlex.swift
@@ -702,7 +619,7 @@ index 7bec4ae3b6574f4a6cd26a4fab9db26d79ffbbff..8c4cf40ec1eb1b26c0d0fb721c923a3f
 +    func embedWithUsage(_ inputs: sending [EmbeddingInput]) async throws -> EmbeddingBatch
 +}
 diff --git a/Libraries/MLXVLM/PillowBicubicResize.swift b/Libraries/MLXVLM/PillowBicubicResize.swift
-index 91003d480533b662f734578ed03100c0d921bbd8..79dfe8977cb0b761f919bcd8df91b938f40ce3fd 100644
+index 91003d480533b662f734578ed03100c0d921bbd8..588812b4398d5b6b8dd4532b32717b3aeec26fd5 100644
 --- a/Libraries/MLXVLM/PillowBicubicResize.swift
 +++ b/Libraries/MLXVLM/PillowBicubicResize.swift
 @@ -13,10 +13,16 @@ extension ResampleTaps {
@@ -743,7 +660,7 @@ index 91003d480533b662f734578ed03100c0d921bbd8..79dfe8977cb0b761f919bcd8df91b938
  }
 
  /// Pillow `bicubic_filter`: the Keys cubic with a = -0.5, in Pillow's arithmetic.
-@@ -56,11 +66,21 @@ private func pillowBicubic(_ x: Double) -> Double {
+@@ -56,6 +66,16 @@ private func pillowBicubic(_ x: Double) -> Double {
      return 0
  }
 
@@ -760,12 +677,6 @@ index 91003d480533b662f734578ed03100c0d921bbd8..79dfe8977cb0b761f919bcd8df91b938
  extension RGB8Image {
      /// PIL `Image.resize((width, height), Image.Resampling.BICUBIC)` on the RGB image
      /// `oriented(orientation)`, without `box` or `reducing_gap`. Large images run on the GPU
-     /// with the same bytes, as `resized` does.
--    package func resizedPILBicubic(
-+    public func resizedPILBicubic(
-         width newWidth: Int, height newHeight: Int, orientation: Int = 1
-     ) -> RGB8Image {
-         precondition(newWidth >= 1 && newHeight >= 1, "height and width must be > 0")
 @@ -73,6 +93,22 @@ extension RGB8Image {
      /// skipped when its size already matches. Pillow sums in a C `int`, as the GPU kernel does.
      func pillowBicubicPasses(

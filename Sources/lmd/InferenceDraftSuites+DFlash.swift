@@ -54,19 +54,12 @@ extension InferenceDraftSuites {
 
   private func explicitCases() async throws {
     let generic = "Select a compatible DFlash2 draft with --draft-model."
-    let inklingPrompt = 7
     let moePrompt = 6
     let flashPrompt = 5
     let standardCompletion = 12
     let moeCompletion = 14
     let ornithCompletion = 9
     let cases = [
-      ExplicitCase(
-        folder: "inkling-draft",
-        model: "fixture/inkling-target",
-        prompt: inklingPrompt,
-        completion: standardCompletion,
-        diagnostic: "Choose an explicit compatible Inkling DFlash2 draft."),
       ExplicitCase(
         folder: "qwen36",
         model: "fixture/qwen36-moe-target",

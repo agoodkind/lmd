@@ -8,7 +8,6 @@
 
 import Foundation
 import MLX
-import MLXDecisions
 import MLXLMCommon
 
 /// Qwen3 Omni uses Whisper features to represent each audio clip.
@@ -35,11 +34,8 @@ struct Qwen3OmniWaveformProcessor: Sendable {
     }
     self.melBins = melBins
     self.maximumSamples = maximumSamples
-    filterbank = D1OmniMelFrontend.slaneyFilterbank(
-      melBins: melBins,
-      fftSize: Self.fftSize,
-      roundTriangleToFloat32: false
-    )
+    filterbank = InklingWaveformProcessor.slaney(
+      sampleRate: Self.sampleRate, fftSize: Self.fftSize, melBins: melBins)
     let amplitude = 0.5
     let period = Double.pi + Double.pi
     window = (0..<Self.fftSize).map { index in

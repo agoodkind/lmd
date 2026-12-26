@@ -15,7 +15,6 @@ extension InferenceFixtures {
   private static let models = [
     "media": [
       "fixture/d1-omni": "omni/model",
-      "lmd-fixtures/d1-lfm3-omni": "omni-lfm3/models/lmd-fixtures/d1-lfm3-omni",
       "fixture/deepseek-ocr2": "ocr2/model",
       "fixture/unlimited-ocr-base": "unlimited-crops/unlimited-ocr-base-fixture",
       "fixture/glm45v-moe": "glm45",
@@ -39,8 +38,6 @@ extension InferenceFixtures {
       "fixture/qwen2-code-embedding": "qwen2-code/qwen2-code-embedding",
     ],
     "draft": [
-      "fixture/inkling-target": "inkling-draft/inkling-target",
-      "fixture/inkling-dflash2": "inkling-draft/inkling-dflash2",
       "fixture/qwen36-moe-target": "qwen36/qwen36-moe-target",
       "fixture/qwen36-moe-dflash2": "qwen36/qwen36-moe-dflash2",
       "fixture/Qwen3.8-27B-reduced": "qwen38/fixture/Qwen3.8-27B-reduced",

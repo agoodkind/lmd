@@ -21,14 +21,14 @@ The server and Qwen review compares `agoodkind/lmd-server-qwen` with [the merge 
 | Model support | LMD registers Flint, Kimi K2, Kimi K3 and K3.1. LMD implements MiniMax M3 text and vision processing. LMD also implements ColQwen2.5 retrieval, SigLIP and Qwen2 code embeddings, and ModernBERT encoding and reranking. |
 | Attention | DeepSeek V4, DeepSeek V4.1, Kimi K3 and GLM-5 Next use one implementation for per-head projections. Dense, 4-bit and 8-bit projections matched the prior implementation bit for bit in 39 CPU and 39 GPU comparisons. |
 | Vision | LMD registers DeepSeek V4.1 and GLM-5 Next for text and vision. GLM-4V and GLM-4.5V share the library's image encoder. LMD prepares their prompts and loads their weights. LMD implements DOTS, both DeepSeek OCR versions and Unlimited OCR. LMD supplies the attention and expert layers for the shared DeepSeek OCR decoder. |
-| Inkling | LMD registers both first-generation models and checks their weights and media tokens. LMD also converts Inkling 2 weights. The library exposes the decoder's embeddings and scores for draft verification. |
+| Inkling | LMD registers both first-generation models and checks their weights and media tokens. LMD registers a wrapper around the library's Inkling 2 model that converts mlx-vlm and oMLX weights before the library loads them. |
 | Qwen4 | The model library supplies the Flash-Next decoder for text and vision. LMD registers separate Qwen4 MoE models for expert streaming, multimodal GGUF files and per-request cache updates. [LMDWeights](../../Packages/LMDWeights/) builds their decoder layers and selects experts. |
 | Expert streaming | LMD registers MiMo V2 through the public model registry and checks its layer dimensions and expert routing. The resident and streamed loaders share weight packing checks. The server and the generation loop check the same reader for errors. |
 | GGUF | [LMDGGUF](../../Packages/LMDGGUF/) maps files, validates tensor layouts and selects vision projectors. LMD loads the weights, prepares prediction layers and manages the embedding row cache. The loader compiles with the model library to access internal layer constructors. |
 | Adapter loading | LMD validates GGUF and safetensors adapters against the target model before loading weights. The model library provides projection shapes. |
 | Prompt selection and memory | LMD selects prompt tokens and stores attention data on disk. It registers its BF16, INT8 and NVFP4 cache types with the model library. LMD validates TurboQuant snapshots before restoring them. The library selects the attention kernel and restores recurrent state after a rejected draft. |
 | Serving | LMD validates generation settings and selects the decoder. It uses the model library's iterator for multi-token prediction. LMD manages Core ML prefill, prompt reuse, tokenization and batch scheduling. |
-| Scoring | LMD uses the library's D1 and D1 Omni loaders. For LFM3 models, LMD groups questions and scores the answers with the library's decoder. SwiftLM handles HTTP requests and concurrency. |
+| Scoring | LMD uses the library's D1 and D1 Omni loaders. SwiftLM handles HTTP requests and concurrency. |
 | Prompt storage | LMD selects the reusable prefix, restores the model state and saves the reply after generation finishes. SwiftLM supplies the live request and model. After a restart, builds `d6ded234` and `cf23853a` each read a snapshot from the other version and reproduced the original reply. |
 | Server integration | SwiftLM announces readiness after the HTTP socket opens. LMD registers the generation, scoring and health routes. It observes the decoder to count reasoning and answer tokens and report the probabilities of the tokens the model chose. |
 | Source layout | LMD groups [server extensions](../../Packages/Inference/) and [model extensions](../../Packages/LMDModels/Sources/) by feature. The build links each group to the compilation target that defines the required internal types. |
@@ -40,10 +40,10 @@ Each count compares the final dependency tree with its own upstream revision. Pr
 | Dependency | Files at `32f74cab` | Current files | Added lines at `32f74cab` | Added lines at #168 | Current added lines | Current removed lines |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | SwiftLM | 201 | 9 | 11,070 | 1,675 | 1,212 | 1,895 |
-| mlx-swift-lm | 237 | 16 | 32,171 | 3,069 | 2,050 | 874 |
+| mlx-swift-lm | 237 | 15 | 32,171 | 3,069 | 1,820 | 790 |
 | mlx-swift | 9 | 3 | 52 | 52 | 52 | 18 |
 
-All 28 patches explain why LMD needs the change. Their comments link to 49 distinct upstream issues. Both build patches retain their dependency update banners.
+All 27 patches explain why LMD needs the change. Their comments link to 48 distinct upstream issues. Both build patches retain their dependency update banners.
 
 The SwiftLM server patch adds 841 production lines, down from 1,293 at #168. The server needs one additional field to tell the draft loader how many tokens a Flash-Next checkpoint supports. The model library uses its original text events and no longer needs extra fields for token IDs or probabilities.
 
@@ -99,30 +99,28 @@ The model library still needs the following changes for features that use intern
 
 | Model library patch | Added lines at #168 | Current added lines | Why LMD needs the change |
 | --- | ---: | ---: | --- |
-| 0001 Model loading | 248 | 142 | The model factory selects weight files, creates internal model layers and calls LMD's loaders. |
+| 0001 Model loading | 248 | 140 | The model factory selects weight files, creates internal model layers and calls LMD's loaders. |
 | 0002 Guided generation | 222 | 177 | The library checks the grammar between model evaluation and token selection. |
 | 0003 Model adapters | 110 | 18 | Draft verification reads decoder outputs. Generation creates the Qwen3 attention cache inside the library. |
 | 0004 Selective prefill | 15 | 15 | The library supplies a schedule that LMD can resume between prompt chunks. |
 | 0005 Draft verification | 178 | 113 | The draft model resumes at the target model's last saved token. |
 | 0006 Attention cache | 298 | 269 | The library creates the cache layers. It must restore recurrent state after a rejected draft. |
 | 0007 Expert streaming | 100 | 98 | MiMo selects experts inside the model. LMD supplies the requested weights and reports failed reads. |
-| 0008 Embedding and ranking | 263 | 229 | LMD calls Jina scoring with the library's document limit. The embedding encoder needs access to LFM2 layers. |
-| 0009 Decisions | 164 | 154 | The LFM3 decision model needs the internal text decoder and image features. |
+| 0008 Embedding and ranking | 263 | 214 | LMD calls Jina scoring with the library's document limit. |
+| 0009 Decisions | 164 | 74 | D1 and D1 Omni enforce the configured context limit before they encode images or audio. |
 | 0010 Document recognition | 156 | 127 | GLM-4V and GLM-5 Next use the library's internal image encoder. GLM-4.5V supplies its own text decoder. |
 | 0012 DeepSeek | 18 | 18 | The library selects the V4.1 parser and returns every tool call in a response frame. |
 | 0013 GLM | 61 | 0 | LMD supplies the expert layers and counts the sampled video frames. |
-| 0014 Inkling | 133 | 133 | Inkling 2 supplies embeddings and scores during draft verification. |
+| 0014 Inkling | 133 | 0 | LMD converts the weights before the library loads Inkling 2. |
 | 0015 Qwen3 Omni | 19 | 0 | LMD implements the text decoder and keeps audio data in memory until the processor decodes it. |
 | 0016 Qwen4 | 119 | 3 | DFlash needs the decoder's intermediate outputs. |
 | 0017 Qwen vision and recurrence | 598 | 315 | Qwen3.5 updates recurrent state inside the decoder. ColQwen2.5 reads the rows before the language head scores them. Kimi and GLM use the internal decay calculation. |
 | 0018 Generation | 302 | 239 | The token loop controls sampling, cancellation and cache updates. |
-| Total | 3,004 | 2,050 | The model library needs 15 feature patches and one build patch. |
+| Total | 3,004 | 1,820 | The model library needs 14 feature patches and one build patch. |
 
 LMD registers Qwen3 Omni at server startup and when the standalone engine inspects a local checkpoint. Inkling and Qwen3 Omni share the library's Qwen2 message formatter. The registry comparison counts only models that the library registers itself.
 
 LMD schedules prompt chunks and guided generation. It checks the video token budget before rendering frames and computes image positions for each request in a batch. During draft verification, LMD combines Qwen4 cache rows and saves the outputs of the requested layers.
-
-The shared audio filter reproduced all 190,528 original values bit for bit. The comparison covered both rounding rules with 80 and 128 frequency bands at transform sizes of 400 and 512.
 
 ### Checks for the merge of #166
 
@@ -225,7 +223,7 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | Clef and OpenJev | The broker scored four questions with each synthetic checkpoint and counted 917 input tokens for Clef and 633 for OpenJev. Both reported zero generated tokens. Clef chose the same label after a choice reversal with probability 0.9526. OpenJev selected the second choice in either order with probability 0.8808. With equal Clef scores, LMD selected the first label in request order. | Compare trained answers. |
 | Generic chat decisions | A synthetic Qwen3.5 checkpoint with low total answer probability returned four refusals. A second checkpoint selected the expected label after a choice reversal and scored the predicate and ordered levels. With 27 options it selected the second winner across groups of 14 and 13 and reported 664 input tokens. | Verify trained model behavior across templates. |
 | Multimodal decisions | At `df19e75`, the broker passed 11 Decision 3.0 checks, nine Clef checks, ten OpenJev checks and ten generic Qwen3.5 checks. These included image choices, video pairs for Decision 3.0, expanded token counts, context rejection and invalid inputs. | Verify trained checkpoints. |
-| LiquidAI D1 | Small LFM2-VL and LFM3-VL checkpoints matched native choice, score and predicate probabilities for text and images on both endpoints. Both accepted 512 tokens and rejected 513. The largest probability change between dark and bright inputs was 0.2383 for LFM2-VL and 0.0481 for LFM3-VL. | Verify trained models and Omni inputs separately. |
+| LiquidAI D1 | A small LFM2-VL checkpoint matched native choice, score and predicate probabilities for text and images on both endpoints. It accepted 512 tokens and rejected 513. The largest probability change between dark and bright inputs was 0.2383. | Verify trained models and Omni inputs separately. |
 | DOTS-OCR | The isolated broker returned `OK` and stopped after two tokens on four synthetic requests. Image-only and explicit recognition prompts used 97 tokens, a custom prompt used 35 and a two-page prompt used 107. | Verify OCR accuracy on a trained checkpoint. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
 

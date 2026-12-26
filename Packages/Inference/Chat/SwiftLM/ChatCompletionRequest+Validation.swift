@@ -88,16 +88,13 @@ extension ChatCompletionRequest {
     }
   }
 
-  func validateModelInput(
-    config: ServerConfig, container: ModelContainer, inklingDraft: Bool
-  ) async throws {
+  func validateModelInput(config: ServerConfig, container: ModelContainer) async throws {
     guard !config.isVision else { return }
     if config.modelId.lowercased().hasSuffix(".gguf"), messages.contains(where: \.hasImagePart) {
       throw ChatConstraint.invalid(
         .messages, "Load the GGUF with a matching vision projector before sending images.")
     }
     if config.mtp { try validateTextOnly(for: "This MTP model") }
-    if inklingDraft { try validateTextOnly(for: "Inkling text DFlash2") }
     guard !config.fullVisionContext, messages.contains(where: \.hasImagePart) else { return }
     let acceptsImages = await container.perform { $0.model is any VLMModel }
     guard acceptsImages else {

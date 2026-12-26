@@ -2,28 +2,6 @@
 # The loader must select the weight files and apply each layer's
 # [quantization settings](https://github.com/SharpAI/SwiftLM/issues/153) before it creates the model context.
 
-diff --git a/Libraries/MLXDecisions/DecisionModelFactory.swift b/Libraries/MLXDecisions/DecisionModelFactory.swift
-index 2320c632086fc53d103f7d782712ff5a58555b89..6e30a80fd0c33730cbbc2fd83bc1378faf653c30 100644
---- a/Libraries/MLXDecisions/DecisionModelFactory.swift
-+++ b/Libraries/MLXDecisions/DecisionModelFactory.swift
-@@ -94,7 +94,7 @@ public final class DecisionModelFactory: Sendable {
-         try loadDescriptor(ResolvedModelConfiguration(directory: directory)).architecture != nil
-     }
-
--    private func loadContainer(
-+    public func loadContainer(
-         resolved: ResolvedModelConfiguration,
-         modelID: String,
-         using tokenizerLoader: any TokenizerLoader
-@@ -172,7 +172,7 @@ public final class DecisionModelFactory: Sendable {
-
-     /// Load a decision model that has no generative counterpart: build it from `config.json`
-     /// with `create`, load its weights and tokenizer, and wrap it.
--    func loadDecisionModel(
-+    public func loadDecisionModel(
-         resolved: ResolvedModelConfiguration,
-         modelID: String,
-         using tokenizerLoader: any TokenizerLoader,
 diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
 index 36daa923fcd71e11b715cf8c5f246030823c815b..af38016f4ce87e2243f90ecc95b0c2be16f03935 100644
 --- a/Libraries/MLXLLM/LLMModelFactory.swift

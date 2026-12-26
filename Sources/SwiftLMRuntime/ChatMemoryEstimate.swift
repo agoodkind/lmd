@@ -212,7 +212,6 @@ extension ChatMemoryEstimate {
     let maxWindowLayers: Int64?
     let dflashConfig: Drafter?
     var flintConfiguration: FlintConfiguration?
-    var inklingConfiguration: Inkling2DraftProfile?
 
     struct Rope: Decodable { let partialRotaryFactor: Float? }
 

@@ -64,18 +64,6 @@ extension ModelCatalog {
         return .textOnly
       }
     }
-    if family == "lfm3_omni" {
-      do {
-        let directory = URL(fileURLWithPath: modelDir, isDirectory: true)
-        let model = try inspectD1OmniAudio(
-          configuration: encodeModel(), directory: directory, files: fileManager)
-        guard model != nil else { return nil }
-        return ModelCapabilities(audio: true)
-      } catch {
-        log.debug("catalog.invalid_d1_omni_metadata path=\(modelDir, privacy: .public)")
-        return .textOnly
-      }
-    }
     guard let family, imageFamilies.contains(family) else { return nil }
     do {
       return try imageCapabilities(
@@ -87,28 +75,6 @@ extension ModelCatalog {
         && !InklingModelAdmission.modelTypes.contains(family)
       return ModelCapabilities(text: supportsText)
     }
-  }
-
-  static func inspectD1OmniAudio(
-    configuration: Data, directory: URL, files: FileManager = .default
-  ) throws -> D1OmniAudioAdmission? {
-    guard
-      let model = try D1OmniAudioAdmission.inspect(
-        configuration: configuration, directory: directory)
-    else { return nil }
-    guard try hasSafetensors(in: directory.path),
-      try imageMarkersMatch(
-        ["<|audio|>": model.audioTokenID],
-        directory: directory,
-        files: files,
-        requireAll: true,
-        boundaries: ["<|vision_start|>", "<|vision_end|>"],
-        vocabulary: model.text.vocabularySize)
-    else {
-      throw ChatMemoryEstimate.EstimationError.invalid(
-        "Provide local LFM3-Omni weights and matching audio span markers.")
-    }
-    return model
   }
 
   private struct D1OmniCatalogSettings: Decodable {

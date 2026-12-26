@@ -133,7 +133,7 @@ enum InferenceFixtures {
       var exports: [String: String] = [:]
       if suites.contains("draft") {
         exports = [
-          "INKLING_DFLASH2": "inkling-draft", "QWEN36_MOE_DFLASH2": "qwen36",
+          "QWEN36_MOE_DFLASH2": "qwen36",
           "FLINT_DFLASH2": "flint", "FLASH_NEXT_DFLASH2": "flash-next",
           "ORNITH_SIDECAR": "ornith", "QWEN38_EXPLICIT_DFLASH2": "qwen38",
         ]
@@ -143,7 +143,6 @@ enum InferenceFixtures {
       if suites.contains("mtp") { exports["NATIVE_MTP_RESTART"] = "native-mtp" }
       if suites.contains("lifecycle") { exports["COREML_SPLIT_BROKER"] = "coreml" }
       if suites.contains("media") {
-        exports["D1_LFM3_OMNI"] = "omni-lfm3"
         exports["BATCH_VISION"] = "batch-vision"
       }
       guard !exports.isEmpty else { return }
@@ -160,7 +159,7 @@ enum InferenceFixtures {
         at: serverDirectory,
         exports: environment)
       let chatExports: Set<String> = [
-        "INKLING_DFLASH2", "QWEN36_MOE_DFLASH2", "FLINT_DFLASH2", "FLASH_NEXT_DFLASH2",
+        "QWEN36_MOE_DFLASH2", "FLINT_DFLASH2", "FLASH_NEXT_DFLASH2",
         "ORNITH_SIDECAR", "NATIVE_MTP_RESTART", "COREML_SPLIT_BROKER",
       ]
       for (key, folder) in exports.sorted(by: { $0.key < $1.key }) {

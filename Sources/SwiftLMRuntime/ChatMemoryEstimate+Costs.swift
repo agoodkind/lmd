@@ -120,10 +120,6 @@ extension ChatMemoryEstimate {
       if model.modelType == "flint", let draft {
         return try model.flintCosts(tokens: tokens, step: step, draft: draft, bits: bits)
       }
-      if let inkling = model.inklingConfiguration, let draft {
-        return try InklingBudget(inkling, model: model).costs(
-          tokens: tokens, step: step, draft: draft, vision: options?.usesVisionDFlash == true)
-      }
       let sparse = options?.prefillBackend == .specPrefill
       let tower = try visionMetadata.map { try qwenImageWorkspace(metadata: $0, tokens: tokens) }
       let image = tower ?? gguf?.image
