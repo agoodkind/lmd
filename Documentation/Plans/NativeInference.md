@@ -40,7 +40,7 @@ Each count compares the final dependency tree with its own upstream revision. Pr
 | Dependency | Files at `32f74cab` | Current files | Added lines at `32f74cab` | Added lines at #168 | Current added lines | Current removed lines |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | SwiftLM | 201 | 9 | 11,070 | 1,675 | 1,210 | 1,892 |
-| mlx-swift-lm | 237 | 18 | 32,171 | 3,069 | 2,459 | 1,003 |
+| mlx-swift-lm | 237 | 18 | 32,171 | 3,069 | 2,347 | 1,001 |
 | mlx-swift | 9 | 3 | 52 | 52 | 52 | 18 |
 
 All 30 patches explain why LMD needs the change. Their comments link to 53 distinct upstream issues. Both build patches retain their dependency update banners.
@@ -114,9 +114,9 @@ The model library still needs the following changes for features that use intern
 | 0014 Inkling | 133 | 133 | Inkling 2 supplies embeddings and scores during draft verification. |
 | 0015 Qwen3 Omni | 19 | 19 | The library exposes the Qwen decoder and aligns audio with other inputs. |
 | 0016 Qwen4 | 119 | 12 | DFlash needs the decoder's intermediate outputs and vocabulary scores. The loader must check for duplicate tables before it converts row shards. |
-| 0017 Qwen vision and recurrence | 598 | 427 | Qwen3.5 updates recurrent state inside the decoder. ColQwen2.5 reads the rows before the language head scores them. Kimi and GLM use the internal decay calculation. The count includes 107 lines for distributed inference. |
+| 0017 Qwen vision and recurrence | 598 | 315 | Qwen3.5 updates recurrent state inside the decoder. ColQwen2.5 reads the rows before the language head scores them. Kimi and GLM use the internal decay calculation. |
 | 0018 Generation | 302 | 239 | The token loop controls sampling, cancellation and cache updates. |
-| Total | 3,004 | 2,459 | The model library needs 17 feature patches and one build patch. |
+| Total | 3,004 | 2,347 | The model library needs 17 feature patches and one build patch. |
 
 LMD registers Qwen3 Omni at server startup and when the standalone engine inspects a local checkpoint. Inkling and Qwen3 Omni share the library's Qwen2 message formatter. The registry comparison counts only models that the library registers itself.
 
@@ -159,7 +159,7 @@ The preparation script checked each intermediate source tree. Removing a generat
 
 SwiftLM passed 560 selected tests with patches through `0073` and MLX Swift LM patches through `0072`. The tests covered tool arguments and selection, reasoning, cache restoration and speculative decoding. The Qwen3.5 draft retained every committed key and value across two appends at both 1,536 and 2,048 tokens. Canceling during the last prompt chunk stopped generation before vocabulary projection or usage reporting. Standard drafts and DFlash reported accepted tokens through the last consumed text fragment when a stop string interrupted a verification round. A tool call separated the stop checks for the preceding and following text. With patch `0072`, MLX Swift LM passed 28 XCTest cases and 112 Swift Testing cases. Coverage included the trained 8-bit Qwen3.5 prefill check, dense and mixture-of-experts GGUF image input, projection precision, recurrent rollback and sampled verification.
 
-MLX Swift LM patch `0068` exposes individual Qwen3.5 layers and uses MLX operations on CPU for layouts that require a custom Metal kernel on GPU. Thirteen tests passed for gated delta computation, convolution, prompt replay, weight conversion and partitioned decoding.
+MLX Swift LM patch `0068` uses MLX operations on CPU for layouts that require a custom Metal kernel on GPU. Thirteen tests passed for gated delta computation, convolution, prompt replay, weight conversion and partitioned decoding.
 
 At `df19e75`, LMD passed 964 unit tests and skipped 12 tests. Ten of the skipped tests passed separately against an isolated `Interactive` launchd broker. They covered HTTP, XPC, embedding batches, parallel chat, disk restoration, PDF recognition and model downloads. The large-model restriction defers two BF16 diagnostics that load a 14 GB embedding checkpoint.
 
@@ -228,7 +228,6 @@ The following checks used synthetic checkpoints or small fixtures on one M5 Max.
 | LiquidAI D1 | Small LFM2-VL and LFM3-VL checkpoints matched native choice, score and predicate probabilities for text and images on both endpoints. Both accepted 512 tokens and rejected 513. The largest probability change between dark and bright inputs was 0.2383 for LFM2-VL and 0.0481 for LFM3-VL. | Verify trained models and Omni inputs separately. |
 | DOTS-OCR | The isolated broker returned `OK` and stopped after two tokens on four synthetic requests. Image-only and explicit recognition prompts used 97 tokens, a custom prompt used 35 and a two-page prompt used 107. | Verify OCR accuracy on a trained checkpoint. |
 | Benchmarks | The CLI recorded token counts and output event gaps for four requests at concurrency two. The reference backend tests checked model identity and separate results for oMLX and Splash. | Compare matched cache states, longer prompts and sustained loads. |
-| Distributed inference | All seven CPU and Metal runs matched 12 greedy token IDs. Both local decoding runs restored 5,120 bytes of attention state. Three local TCP Ring processes each verified five sums of 4,096 integers. | Measure worker scheduling and transport on longer prompts. |
 
 ### Trained speculative decoding
 
@@ -882,113 +881,6 @@ The guided decoder releases model access before it waits for its next token. It 
 
 At `125c9c4`, the isolated broker used one generation slot and a `Background` job. The background request had to generate 448 copies of the letter B. After the first background text arrived, a foreground request generated 16 copies of the letter A. The foreground response finished 42.1 milliseconds after the first background text. The background response finished 805.0 milliseconds after that first text. Both outputs and usage counts matched their uninterrupted references.
 
-### Local TCP Ring
-
-On the Debug build at `2c76306`, two and three local workers ran a four-layer synthetic Llama on CPU and Metal. Each run used a 20-token prompt. All eight combinations of device, worker count and decode location matched all 12 single-worker greedy tokens. Each nonfinal rank sent 2,032 bytes for distributed decoding or 1,284 bytes for prompt processing alone. Local decoding restored 5,120 bytes of attention state. A stop on the first prediction skipped that transfer. All 24 first-step logits matched the single-worker results within 0.00001 on both devices.
-
-For a two-layer synthetic Qwen2 checkpoint, the planner accepted worker budgets of 111,104 and 111,232 bytes. Reducing the first budget by one byte failed placement. The two-worker local and TCP Ring runs matched all 288 first-step scores and all 12 greedy tokens from the single-worker run on each device. Local decoding restored 768 bytes of cache. The first rank sent 388 bytes with transfer and 1,840 bytes without transfer.
-
-### Persistent workers
-
-The four-layer Qwen2 fixture used seven prompts in three batches. On CPU and Metal, each two-worker and three-worker configuration used local processes, SSH loopback and TCP Ring. The SSH cases used one SSH worker with the isolated binary. All 84 responses matched eight greedy token IDs from individual cold runs. All ranks agreed on the reused lengths of 0, 5, 3, 0, 6, 7 and 7 tokens.
-
-A second four-layer fixture used dense Qwen3 with a hidden width of 64 and four attention heads of width 32. The CPU and Metal runs repeated the same seven prompts and all six worker configurations. All 84 replies matched the corresponding single-worker token IDs. The CPU tests also compared the partition scores with MLXLLM for floating-point and four-bit affine projections after prompt edits and exact replay.
-
-With two local workers on CPU, interrupting the coordinator while it waited for input, read a partial line or waited for a slow output reader took 118, 125 and 123 ms respectively. Each process returned status 130 for the requested interrupt.
-
-An isolated XPC broker repeated the seven prompts with two workers on local CPU, Metal with one SSH worker and Metal over TCP Ring. All 21 replies matched the single-worker token IDs and reused the expected prefixes. Both HTTP load routes rejected the cluster settings. The HTTP model listing omitted the private launch configuration.
-
-The CLI canceled a pending load while an SSH peer withheld its readiness message. The broker removed the pending entry and the peer exited. Terminating a worker stopped the other rank and coordinator. A later generation request started fresh workers. Separate tests interrupted the CLI and ended it abruptly during active generation. Both retries returned the same 512 token IDs.
-
-At token eight, CPU and Metal selected different tokens in both single-worker and distributed runs. When the CPU processed the prefix again, IDs 85 and 117 both scored 0.41796875. Metal scored ID 117 about 0.00049 higher than ID 85.
-
-### Qwen3.5 hybrid partitions
-
-At `7342008`, the single-worker reference and the two- and three-worker TCP Ring runs used an 8-bit Qwen3.5 0.8B checkpoint. Each worker retained two prompt histories. Both worker counts matched all 18 eight-token replies, prefix lengths and transfer sizes. The synthetic CPU and Metal runs matched all 72 replies.
-
-For the five-token regression prompt, Metal gave tokens 16 and 760 equal scores of 15 at prediction six. Processing the last prompt token alone increased the score for token 760 to 15.0625, even without a cache. Using paired projection rows for the last token and saving only its own state reproduced every score in ten prompt splits and replay cases on one and two workers.
-
-At `fb474cf`, workers ran the text layers of dense Qwen3.5 checkpoints. Each recurrent layer saved the convolution history and FP32 state matrix before and after the last prompt token. Workers with only full attention used the same prefix length as workers with recurrent layers. An earlier prompt edit required full recomputation.
-
-The CPU tests compared each score with the complete MLXLLM model after a prompt and two decode steps. Floating-point and affine 4-bit weights matched within 0.0001. The isolated CLI and XPC runs compared eight greedy token IDs per reply with cold single-worker references. The seven prompts included repeats, extensions, an edit at the last token and an earlier edit. All 147 replies matched.
-
-| Model | Device | Workers | Transports | Replies | Reused tokens in prompt order |
-| --- | --- | --- | --- | ---: | --- |
-| Four-layer F32 fixture | CPU and Metal | 2 and 3 | Local, SSH loopback and TCP Ring | 84 | 0, 5, 0, 0, 6, 7, 7 |
-| Qwen3.5 0.8B 8-bit | Metal | 2 and 3 | Local, SSH loopback and TCP Ring | 42 | 0, 4, 0, 0, 5, 6, 6 |
-| Qwen3.5 0.8B 8-bit through XPC | Metal | 3 | Local, SSH loopback and TCP Ring | 21 | 0, 4, 0, 0, 5, 6, 6 |
-
-A separate Chat Completions request asked for the capital of France in one word. SwiftLM returned Paris, token 57590. With the same 24 input tokens and the explicit end-of-turn token 248046, a single Metal worker, two workers with SSH loopback and three workers over TCP Ring all matched. The Ring run restored 19,832,832 bytes for local decoding. Three CPU workers also matched at `9ed0ee7`.
-
-The four-layer fixture transferred 22,528 bytes for a six-token prompt. The local decoder accepted a 908,320-byte budget and rejected 908,319 bytes. The budget includes one tied embedding, two growing attention caches, two recurrent states and the temporary restore buffers. The three-rank collective test also verified all five sums on each rank.
-
-### Worker memory at startup
-
-The 24-layer checkpoint uses 799,885,504 bytes of text weights on one worker. When separate workers own the first and last layers, each needs the 270,172,160-byte embedding. At `fb474cf`, a three-worker Metal run over TCP Ring reserved 1,521,110,720 bytes with a 128-token context.
-
-The table sums resident bytes for the coordinator and its three workers at the same points in separate runs. Each worker initially kept a reference to the entire mapped shard. At `fb474cf`, each worker evaluates its assigned weights before reporting readiness.
-
-| Revision | Before the first prompt | After the first reply |
-| --- | ---: | ---: |
-| `9ed0ee7` | 3,542,073,344 | 1,451,360,256 |
-| `fb474cf` | 1,450,115,072 | 1,493,663,744 |
-
-Several processes can count the same mapped pages. The sums measure resident memory at those points and cannot establish a physical RAM reduction or a peak during loading. The ownership test verified that the checkpoint data could deallocate before the first prompt.
-
-### Cluster memory during loading and inference
-
-At `fb474cf`, three local Metal workers over TCP Ring used up to 2,162,593,560 bytes of combined process footprint during the first reply. This exceeded the original reservation despite the lower resident memory readings. The workers now clear unused allocation buffers after loading. The broker reserves runtime memory for each local worker, TCP Ring communication buffers and overlapping projection outputs from earlier layers on each Metal worker.
-
-The four-layer fixture measured up to 14.27 MiB of footprint per CPU worker and 150.72 MiB per Metal worker on this M5 Max. The estimates use 16 MiB and 160 MiB respectively. TCP Ring allocates two 8 MiB buffers per direction on each rank. The measured three-worker increase over local processes was about 96 MiB on both devices.
-
-At `1ff3ec9`, a native probe sampled the coordinator and its workers with `proc_pid_rusage` while polling for replies at five-millisecond intervals. Each run started new processes for Qwen3.5 0.8B 8-bit with a 128-token context. The probe excluded the broker and model host. Loading ended when the coordinator reported readiness. The first reply included Metal initialization. In every run, the largest sum of simultaneous footprint samples matched the sum of the individual lifetime peaks at completion.
-
-The table reports the highest observed footprint in each phase across 13 runs. The margin divides the reservation minus the larger peak by that peak. Each 24-token run returned Paris. Each 120-token run matched the eight output IDs from a single worker.
-
-| Workers | Transport | Prompt tokens | Runs | Reserved bytes | Loading peak | First reply peak | Margin |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | Local | 120 | 1 | 1,458,096,832 | 1,146,505,184 | 1,292,044,256 | 12.85% |
-| 2 | Local | 120 | 1 | 2,000,235,720 | 1,427,540,824 | 1,893,649,408 | 5.63% |
-| 2 | TCP Ring | 120 | 1 | 1,994,403,008 | 1,495,010,112 | 1,945,390,128 | 2.52% |
-| 3 | Local | 120 | 2 | 2,247,162,232 | 1,403,735,496 | 2,099,892,040 | 7.01% |
-| 3 | TCP Ring | 120 | 5 | 2,203,864,768 | 1,504,857,616 | 2,196,279,136 | 0.35% |
-| 3 | TCP Ring | 24 | 3 | 2,203,864,768 | 1,504,890,360 | 2,007,027,360 | 9.81% |
-
-### Worker timing and rebalancing
-
-At `08d6fec`, the Debug CLI used the four-layer Qwen3 fixture with two or three workers on one M5 Max. Each run submitted seven prompts in three batches over local processes, SSH loopback or TCP Ring. Each request generated eight tokens. All 168 replies before and after planning matched the cold single-worker references for the same device. All hosts reused the expected prompt prefixes. Three additional runs through the isolated XPC broker matched all 21 replies.
-
-The planner used 49 decode steps from seven requests for each placement. The median planning time across 12 placements was 0.089 ms. Ten placements kept the original layer counts. On Metal, TCP Ring changed from 2/1/1 layers to 1/2/1 and SSH changed to 1/1/2. A separate TCP Ring run restored 6,144 bytes of attention state before seven local decode steps. The planner rejected that report because the prompt workers did not decode any tokens.
-
-The timing test kept three workers running for one warmup and five measured passes per configuration. Each pass timed the three batches from writing each request to reading its complete reply. Worker startup and model loading preceded the measurements. Each pass generated 56 tokens. The table reports the median and nearest-rank p95 of the five pass durations and aggregate output tokens per second. The second series reversed the order of the two placements for each transport.
-
-| Device | Transport | Layers | Series | Median (ms) | p95 (ms) | Tokens/s |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| CPU | Local | 2/1/1 | 1 | 191.0 | 206.6 | 289.1 |
-| CPU | TCP Ring | 2/1/1 | 1 | 274.6 | 281.0 | 203.5 |
-| CPU | SSH loopback | 2/1/1 | 1 | 230.9 | 235.7 | 241.5 |
-| Metal | Local | 2/1/1 | 1 | 209.3 | 211.1 | 267.6 |
-| Metal | TCP Ring | 2/1/1 | 1 | 318.3 | 330.8 | 175.9 |
-| Metal | TCP Ring | 1/2/1 | 1 | 305.0 | 307.4 | 183.4 |
-| Metal | SSH loopback | 2/1/1 | 1 | 570.0 | 605.4 | 103.8 |
-| Metal | SSH loopback | 1/1/2 | 1 | 305.3 | 322.8 | 181.0 |
-| Metal | SSH loopback | 2/1/1 | 2 | 325.6 | 351.5 | 171.6 |
-| Metal | SSH loopback | 1/1/2 | 2 | 318.9 | 336.4 | 176.2 |
-| Metal | TCP Ring | 2/1/1 | 2 | 486.0 | 664.1 | 105.7 |
-| Metal | TCP Ring | 1/2/1 | 2 | 388.5 | 437.9 | 139.5 |
-
-All 420 measured replies matched the cold output tokens. On each measured pass the workers reused 5, 5, 3, 0, 6, 7 and 7 prompt tokens. The two series varied substantially even at the same placement. These short synthetic runs do not isolate the effect of changing the layer counts.
-
-The CPU measurements below sum each component across all three workers and all seven replies, then take the median across five passes. All values use milliseconds. The channel column includes coordinator transport and scheduling. Worker intervals overlap. The TCP Ring receive wait also includes computation on earlier ranks, so adding the columns would overstate elapsed time.
-
-| Transport | Worker computation | JSON encoding and decoding | Channel | Activation send | Receive wait |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Local | 261.83 | 7.00 | 3.68 | N/A | N/A |
-| SSH loopback | 312.99 | 9.44 | 13.21 | N/A | N/A |
-| TCP Ring | 250.61 | 3.99 | 4.54 | 9.80 | 319.79 |
-
-The TCP Ring workers sent 16,064 activation bytes per measured pass including precision headers. Incoming byte counts matched outgoing counts on both links. On an interrupt, the coordinator exited in 52 ms while idle, 53 ms with a partial input line and 54 ms with a blocked output reader.
-
 ### Model registry comparison
 
 The Swift factories select implementations by model type. A registration establishes which loader the factory selects. Each checkpoint still needs an inference test.
@@ -1017,7 +909,6 @@ The Swift factories select implementations by model type. A registration establi
 | Storage | Compare more prompts across cache formats. Measure sustained disk use after eviction and under memory pressure. |
 | Media | Verify cancellation on longer clips. |
 | Acceleration | Compare M5 kernels with the upstream Metal implementation. |
-| Distributed inference | Measure sustained hybrid batches with larger context windows and uneven budgets. |
 
 The project excludes physical multi-Mac tests, Thunderbolt RDMA, dual Neural Engine execution and CUDA helpers. Verification on trained large checkpoints remains deferred under the current model restriction.
 
@@ -1078,8 +969,5 @@ The disk cache test used a two-layer Qwen2 fixture and a 1 MiB quota. Each of 10
 | Scheduling | The router orders requests waiting for model slots by priority and promotes waiting requests every ten seconds. Two synthetic Qwen4 requests with 250 ms and 100 ms deadlines returned HTTP 504. The worker generated 20 of 180 and 15 of 200 tokens. Buffered and streaming disconnects also stopped the worker's generation. | Evaluate preemption of active generation and fairness under sustained contention. Compare per-token progress and phase reporting with the reference engines. |
 | Model management | The CLI searches Hugging Face and downloads selected files. An isolated broker refreshed its catalog and served a tiny Qwen2 GGUF. A saved profile generated seven tokens with `ignore_eos`. An explicit `false` stopped the next request at the first end token without reloading. Claude Code, Codex and OpenCode each completed a local request with a synthetic model. | Verify multi-turn coding tasks and tool execution with a trained checkpoint. |
 | Benchmarks | The CLI measures time to first text, generation and aggregate throughput, cache hits, DFlash2 acceptance and verification time. Two fixed-length runs produced 16 tokens each. Both controls stopped at the first end token and produced zero. In a separate broker test, 4-bit Qwen2.5 0.5B produced identical replies with and without a draft. Ordinary batching averaged 171 output tokens/s. A draft with the first two layers of the target averaged 108 tokens/s. | Compare trained drafts, longer contexts and cache hits. |
-| Distributed inference | LMD partitions Llama weights and starts local or SSH workers. It checks each worker's checkpoint before sending the prompt. Three workers on one Mac matched all 12 single-worker token IDs on CPU and Metal for a 20-token prompt. Metal also matched after rebalancing the four layers from 1/2/1 to 2/1/1. A fourth worker reproduced the same output after restoring 5,120 bytes of attention state. | Verify discovery, SSH inference, cancellation, cache transfer and rebalancing across separate Macs. Compare [oMLX distributed inference](https://github.com/jundot/omlx/blob/v0.8.6rc1/docs/experimental/distributed-cluster.md), including Ring and JACCL. |
-| SSH checkpoints | One and three SSH workers on loopback rejected a different model configuration. With matching files at different paths, three SSH workers matched all 12 local token IDs on CPU and Metal. A local worker and two SSH workers also matched after transferring 2,048 bytes of attention state for an eight-token prompt. | Verify separate machines with different home directories and independent copies of a checkpoint. |
-| Quantized workers | Three workers ran [4-bit SmolLM 135M](https://huggingface.co/mlx-community/SmolLM-135M-4bit) on one Mac. Two used SSH over loopback. All 12 greedy tokens matched direct MLX inference after Metal rebalancing from 8/15/7 to 11/15/4 layers. CPU and Metal also matched after a local worker restored 460,800 bytes of attention state. Interrupting the coordinator stopped all workers. | Measure memory budgets and transport costs on separate Macs. |
 
 The broker comparison used one Mac without competing builds. Each configuration ran one warmup and three timed pairs of concurrent requests. Each request used greedy decoding, 56 prompt tokens, zero cached tokens and 48 output tokens. Aggregate throughput divides 288 output tokens by total client time, including curl startup and HTTP. The three pairs took 1.68 seconds without the draft and 2.67 seconds with it. The draft used a truncated checkpoint for testing.

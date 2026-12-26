@@ -9,7 +9,7 @@
 # when the target model rejects a draft token.
 
 diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
-index 16ee64e970ac0725ca74891017faa31d6129f82d..a07249da86111ac2ea1af3ee8c037c770e98a2e1 100644
+index 16ee64e970ac0725ca74891017faa31d6129f82d..dc408c7f7f193e334693b0d6fd66139e624da1ca 100644
 --- a/Libraries/MLXLLM/Models/Qwen35.swift
 +++ b/Libraries/MLXLLM/Models/Qwen35.swift
 @@ -19,7 +19,7 @@ private enum RopeParametersCodingKey: String, CodingKey {
@@ -394,28 +394,7 @@ index 16ee64e970ac0725ca74891017faa31d6129f82d..a07249da86111ac2ea1af3ee8c037c77
      }
 
      public func prepare() throws {
-@@ -1411,6 +1457,10 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
-     }
-
-     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-+        Self.sanitize(weights: weights, tied: configuration.tieWordEmbeddings)
-+    }
-+
-+    static func sanitize(weights: [String: MLXArray], tied: Bool) -> [String: MLXArray] {
-         let hasUnsanitizedConv1d = weights.contains { key, value in
-             key.contains("conv1d.weight") && value.dim(-1) != 1
-         }
-@@ -1422,8 +1472,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
-
-         var weights = Qwen35CheckpointPolicy.targetWeights(weights)
-
--        weights = filterLMHeadWeights(
--            from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
-+        weights = filterLMHeadWeights(from: weights, tiedWordEmbeddings: tied)
-
-         let normKeys = [
-             ".input_layernorm.weight",
-@@ -1500,18 +1549,30 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
+@@ -1500,18 +1546,30 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
      public let kvHeads: [Int]
      public var kvCacheStart: KVCacheStart { languageModel.kvCacheStart }
 
@@ -447,7 +426,7 @@ index 16ee64e970ac0725ca74891017faa31d6129f82d..a07249da86111ac2ea1af3ee8c037c77
      public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
          languageModel(inputs, cache: cache)
      }
-@@ -1537,7 +1598,7 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
+@@ -1537,7 +1595,7 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
      }
 
      public var excludedCheckpointNamespaces: [String] {
@@ -456,7 +435,7 @@ index 16ee64e970ac0725ca74891017faa31d6129f82d..a07249da86111ac2ea1af3ee8c037c77
      }
 
      public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-@@ -1557,6 +1618,8 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
+@@ -1557,6 +1615,8 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
      }
  }
 
@@ -480,119 +459,6 @@ index c261363699538e79ced657e65ee98113956b2926..2cbb60c3916b7cddf0a28b134932dfd6
 
      enum CodingKeys: String, CodingKey {
          case modelType = "model_type"
-diff --git a/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift b/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..7376897858f02a1112b8de9379c4fa14ffb384ed
---- /dev/null
-+++ b/Libraries/MLXLLM/Models/Qwen35PartitionBlock.swift
-@@ -0,0 +1,107 @@
-+// Created by Alexander Goodkind <alex@goodkind.io> on 2026-12-15.
-+
-+import MLX
-+import MLXLMCommon
-+import MLXNN
-+
-+/// One dense Qwen3.5 decoder layer at its original position in the checkpoint.
-+public final class Qwen35PartitionBlock {
-+    private let layer: Qwen35DecoderLayer
-+    private var hasAffineWeights = false
-+
-+    public var module: Module { layer }
-+    public var isLinear: Bool { layer.isLinear }
-+
-+    public init(_ configuration: Qwen35TextConfiguration, index: Int) {
-+        layer = Qwen35DecoderLayer(configuration, layerIdx: index)
-+    }
-+
-+    /// Normalize the full set of tensor names before selecting layers for a worker.
-+    public static func prepareWeights(_ weights: [String: MLXArray], tied: Bool) throws
-+        -> [String: MLXArray]
-+    {
-+        let checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
-+            ModelCheckpoint(weights: weights), layout: .text, tiedWordEmbeddings: tied)
-+        return Qwen35TextModel.sanitize(weights: checkpoint.weights, tied: tied)
-+    }
-+
-+    /// Call after loading this layer's weights into the module.
-+    public func prepare() throws {
-+        layer.train(false)
-+        hasAffineWeights = layer.modules().contains { ($0 as? QuantizedLinear)?.mode == .affine }
-+        _ = try layer.linearAttn?.prepareFusedInputProjection()
-+    }
-+
-+    public func newCache() -> KVCache {
-+        if isLinear { return MambaCache() }
-+        return KVCacheSimple()
-+    }
-+
-+    public func callAsFunction(_ hidden: MLXArray, cache: KVCache) -> MLXArray {
-+        forward(hidden, cache: cache, checkpointAfter: nil)
-+    }
-+
-+    /// Preserve the recurrent state needed to replay the final prompt token.
-+    public func prefill(_ hidden: MLXArray, cache: KVCache) throws -> (
-+        output: MLXArray, beforeLast: KVCache?
-+    ) {
-+        // Metal reduces affine products in a different order for a single input row.
-+        // Replay with two projection rows and retain the state of the first token.
-+        let paired = hidden.dim(1) == 1 && hasAffineWeights && Device.defaultDevice().deviceType == .gpu
-+        if !isLinear {
-+            if paired {
-+                return (prefillAttentionToken(hidden, cache: cache), nil)
-+            }
-+            return (self(hidden, cache: cache), nil)
-+        }
-+        guard let recurrent = cache as? MambaCache else {
-+            throw ModelFactoryError.invalidConfiguration("Use a recurrent cache for this layer.")
-+        }
-+        let split = hidden.dim(1) - 1
-+        if split == 0 {
-+            let previous = recurrent.state.isEmpty ? nil : recurrent.copy()
-+            guard paired else { return (self(hidden, cache: recurrent), previous) }
-+            let rows = concatenated([hidden, hidden], axis: 1)
-+            let snapshot = MambaCache()
-+            recurrent.copyContents(to: snapshot)
-+            let output = forward(rows, cache: snapshot, checkpointAfter: 1)
-+            guard snapshot.restoreSpeculativeCheckpoint() else {
-+                throw ModelFactoryError.invalidConfiguration(
-+                    "The recurrent layer missed the first token checkpoint.")
-+            }
-+            snapshot.copyContents(to: recurrent)
-+            return (output[0..., ..<1, 0...], previous)
-+        }
-+        let snapshot = MambaCache()
-+        recurrent.copyContents(to: snapshot)
-+        let output = forward(hidden, cache: snapshot, checkpointAfter: split)
-+        // A contiguous convolution slice can still retain the entire prompt allocation.
-+        recurrent.state = snapshot.copyForCheckpoint().state
-+        guard snapshot.restoreSpeculativeCheckpoint() else {
-+            throw ModelFactoryError.invalidConfiguration(
-+                "The recurrent layer missed its checkpoint.")
-+        }
-+        return (output, snapshot.copyForCheckpoint())
-+    }
-+
-+    // Only the real token contributes a key and a value to the attention cache.
-+    private func prefillAttentionToken(_ hidden: MLXArray, cache: KVCache) -> MLXArray {
-+        let rows = concatenated([hidden, hidden], axis: 1)
-+        let (queries, gate, keys, values) = layer.attentionPreBody(x: rows)
-+        let attention = layer.attentionCacheStep(
-+            queries: queries[0..., 0..., ..<1], keys: keys[0..., 0..., ..<1],
-+            values: values[0..., 0..., ..<1], cache: cache, mask: .none)
-+        let output = layer.attentionPostBody(
-+            x: rows, attention: concatenated([attention, attention], axis: 2), gate: gate)
-+        return output[0..., ..<1, 0...]
-+    }
-+
-+    private func forward(_ hidden: MLXArray, cache: KVCache, checkpointAfter: Int?) -> MLXArray {
-+        layer(
-+            hidden,
-+            attentionMask: isLinear ? .none : createAttentionMask(h: hidden, cache: cache),
-+            ssmMask: isLinear ? createSSMMask(h: hidden, cache: cache as? MambaCache) : nil,
-+            cache: cache,
-+            checkpointAfter: checkpointAfter)
-+    }
-+}
 diff --git a/Libraries/MLXLLM/Models/Qwen3Next.swift b/Libraries/MLXLLM/Models/Qwen3Next.swift
 index c033d777b1049b50de0a78115ff7792106be66f3..9f1a680cafa504d6df08b98524ee362ca9dd5a07 100644
 --- a/Libraries/MLXLLM/Models/Qwen3Next.swift
