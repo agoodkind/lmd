@@ -226,7 +226,7 @@ func replay(
   /// CMake configuration, which downloads packages that the kernels do not use.
   func generateKernels(in directory: URL, expectedTree: String) throws {
     Output.info("dependency.generate target=mlx-generated")
-    try ensureMetalCompiler()
+    try ensureMetalToolchain()
     // The upstream scripts split paths at spaces, so generate outside Products.
     let package = files.temporaryDirectory.appendingPathComponent("lmd-mlx-\(UUID().uuidString)")
     try files.createDirectory(at: package, withIntermediateDirectories: false)
@@ -281,12 +281,12 @@ func replay(
     }
   }
 
-  /// Xcode distributes the Metal compiler as a separate component.
-  func ensureMetalCompiler() throws {
+  /// Xcode distributes Metal Toolchain as a separate component.
+  func ensureMetalToolchain() throws {
     do {
       try run("xcrun", ["metal", "--version"])
     } catch {
-      Output.error("dependency.metal_compiler_missing error=\(error)")
+      Output.error("dependency.metal_toolchain_missing error=\(error)")
       let swiftMK = ProcessInfo.processInfo.environment["SWIFT_MK_BIN"] ?? "swift-mk"
       try run(swiftMK, ["toolchain", "download-component", "MetalToolchain"])
     }
