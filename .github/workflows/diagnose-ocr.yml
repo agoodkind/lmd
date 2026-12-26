@@ -1,0 +1,25 @@
+name: Diagnose OCR
+
+on:
+  push:
+    branches: [agoodkind/diagnose-ocr]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [xcode-27, macos-26, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: sw_vers
+      - run: sysctl machdep.cpu.brand_string kern.hv_vmm_present hw.memsize
+      - run: swiftc -parse-as-library -O diagnose-ocr.swift -o diagnose-ocr
+      - run: ./diagnose-ocr
+      - run: log show --last 5m --style compact --predicate 'process == "diagnose-ocr" AND (messageType == error OR messageType == fault)'
+        if: always()
