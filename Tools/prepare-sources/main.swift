@@ -287,9 +287,26 @@ func replay(
       try run("xcrun", ["metal", "--version"])
     } catch {
       Output.error("dependency.metal_toolchain_missing error=\(error)")
-      let swiftMK = ProcessInfo.processInfo.environment["SWIFT_MK_BIN"] ?? "swift-mk"
-      try run(swiftMK, ["toolchain", "download-component", "MetalToolchain"])
+      try downloadMetalToolchain()
     }
+  }
+
+  /// Apple's download catalog sometimes fails to answer. Wait and try again after each delay.
+  func downloadMetalToolchain() throws {
+    let firstDelay: TimeInterval = 15
+    let secondDelay: TimeInterval = 60
+    let swiftMK = ProcessInfo.processInfo.environment["SWIFT_MK_BIN"] ?? "swift-mk"
+    let arguments = ["toolchain", "download-component", "MetalToolchain"]
+    for delay in [firstDelay, secondDelay] {
+      do {
+        try run(swiftMK, arguments)
+        return
+      } catch {
+        Output.error("dependency.metal_toolchain_retry seconds=\(delay) error=\(error)")
+        _ = DispatchSemaphore(value: 0).wait(timeout: .now() + delay)
+      }
+    }
+    try run(swiftMK, arguments)
   }
 #endif
 
