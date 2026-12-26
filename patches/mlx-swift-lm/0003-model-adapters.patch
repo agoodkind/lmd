@@ -1,38 +1,11 @@
 # The public model call returns final scores. [DFlash2](https://github.com/ml-explore/mlx-swift-lm/issues/606)
 # also needs intermediate layer outputs to verify draft tokens.
-# LMD needs the internal Qwen2 layers to supply [input embeddings](https://github.com/ml-explore/mlx-swift-lm/issues/82).
+# Generation creates the Qwen3 cache inside the library. Qwen3 must select LMD's attention storage there.
 
 diff --git a/Libraries/MLXLLM/Models/Llama.swift b/Libraries/MLXLLM/Models/Llama.swift
-index 1697c14bcf71ceca5fcc5efe7524f152bd20347a..1c8c7c889c8419ad4710cfd7fe38ee0085ec18df 100644
+index 1697c14bcf71ceca5fcc5efe7524f152bd20347a..2c6bd06c66d70907d986faa0d1f09df9f9d9abab 100644
 --- a/Libraries/MLXLLM/Models/Llama.swift
 +++ b/Libraries/MLXLLM/Models/Llama.swift
-@@ -7,7 +7,7 @@ import MLXNN
-
- // port of https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/llama.py
-
--class LlamaAttention: Module {
-+public class LlamaAttention: Module {
-
-     let args: LlamaConfiguration
-     let scale: Float
-@@ -19,7 +19,7 @@ class LlamaAttention: Module {
-
-     let rope: RoPELayer
-
--    init(_ args: LlamaConfiguration) {
-+    public init(_ args: LlamaConfiguration) {
-         self.args = args
-
-         let dim = args.hiddenSize
-@@ -41,7 +41,7 @@ class LlamaAttention: Module {
-             maxPositionEmbeddings: args.maxPositionEmbeddings)
-     }
-
--    func callAsFunction(
-+    public func callAsFunction(
-         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
-     ) -> MLXArray {
-         let (B, L) = (x.dim(0), x.dim(1))
 @@ -120,7 +120,7 @@ class LlamaTransformerBlock: Module {
 
  public class LlamaModelInner: Module {
@@ -72,53 +45,6 @@ index 1697c14bcf71ceca5fcc5efe7524f152bd20347a..1c8c7c889c8419ad4710cfd7fe38ee00
 
      public convenience init(_ args: LlamaConfiguration) {
          self.init(args, pipeline: nil)
-diff --git a/Libraries/MLXLLM/Models/Qwen2.swift b/Libraries/MLXLLM/Models/Qwen2.swift
-index 5057e130fdded60fc5409868b38fccb550302f44..41c0bc50b5a8e4daabc570a4fdc2c7f006068edc 100644
---- a/Libraries/MLXLLM/Models/Qwen2.swift
-+++ b/Libraries/MLXLLM/Models/Qwen2.swift
-@@ -33,9 +33,9 @@ class Qwen2Attention: Module {
-         let headDim = args.hiddenSize / heads
-         self.scale = pow(Float(headDim), -0.5)
-
--        _wq.wrappedValue = Linear(dim, heads * headDim, bias: true)
--        _wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: true)
--        _wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: true)
-+        _wq.wrappedValue = args.attentionProjection(heads * headDim)
-+        _wk.wrappedValue = args.attentionProjection(kvHeads * headDim)
-+        _wv.wrappedValue = args.attentionProjection(kvHeads * headDim)
-         _wo.wrappedValue = Linear(heads * headDim, dim, bias: false)
-
-         self.rope = initializeRope(
-@@ -92,7 +92,7 @@ class Qwen2MLP: Module, UnaryLayer {
-     }
- }
-
--class Qwen2TransformerBlock: Module {
-+public class Qwen2TransformerBlock: Module {
-     @ModuleInfo(key: "self_attn") var attention: Qwen2Attention
-     let mlp: Qwen2MLP
-
-@@ -152,9 +152,10 @@ public class Qwen2ModelInner: Module {
-     }
-
-     func forward(
--        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true
-+        _ inputs: MLXArray, cache: [KVCache]?, gather: Bool, communicate: Bool = true,
-+        embedded: Bool = false
-     ) -> MLXArray {
--        var h = embedTokens(inputs)
-+        var h = embedded ? inputs : embedTokens(inputs)
-
-         let mask = createAttentionMask(h: h, cache: cache?.first)
-
-@@ -251,6 +252,7 @@ public struct Qwen2Configuration: Codable, Sendable {
-     var ropeScaling: [String: StringOrNumber]? = nil
-     var maxPositionEmbeddings: Int = 32768
-     var tieWordEmbeddings = false
-+    var attentionBias = true
-
-     enum CodingKeys: String, CodingKey {
-         case hiddenSize = "hidden_size"
 diff --git a/Libraries/MLXLLM/Models/Qwen3.swift b/Libraries/MLXLLM/Models/Qwen3.swift
 index a762295db50092b4547ceef1613bc72175fc0890..0e4513734cafce65be256351f7a4c2900c059482 100644
 --- a/Libraries/MLXLLM/Models/Qwen3.swift

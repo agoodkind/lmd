@@ -15,11 +15,11 @@ import MLXVLM
 // MARK: - DeepseekOCRDecoder
 
 final class DeepseekOCRDecoder: Module {
-  let model: DeepseekOCRBackbone
+  let model: RotaryTextDecoder
   @ModuleInfo(key: "lm_head") var lmHead: Linear
 
   init(_ config: DeepseekOCRTextConfiguration) {
-    model = DeepseekOCRBackbone(config)
+    model = RotaryTextDecoder(config)
     _lmHead.wrappedValue = Linear(config.width, config.vocabulary, bias: false)
   }
 
@@ -96,7 +96,7 @@ public final class DeepseekOCR: Module, RecognitionModel, KVCacheDimensionProvid
   public var vocabularySize: Int { config.text.vocabulary }
   public var kvHeads: [Int] { Array(repeating: config.text.heads, count: config.text.layers) }
   public var kvCacheStart: KVCacheStart { .compressed(headDim: config.text.headDim) }
-  public var loraLayers: [Module] { languageModel.model.loraLayers }
+  public var loraLayers: [Module] { languageModel.model.layers }
   public var inputOnlyEmbeddings: [Embedding] { [languageModel.model.embedding] }
 
   public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {

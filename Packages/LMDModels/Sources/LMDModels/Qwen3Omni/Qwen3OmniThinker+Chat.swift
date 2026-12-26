@@ -17,9 +17,12 @@ extension Qwen3OmniThinker {
   private static let positionAxes = 3
   private static let matrixRank = 2
 
-  var kvHeads: [Int] { language.kvHeads }
-  var kvCacheStart: KVCacheStart { language.kvCacheStart }
-  var loraLayers: [Module] { language.loraLayers }
+  var kvHeads: [Int] {
+    let text = configuration.language.textConfiguration
+    return Array(repeating: text.numKeyValueHeads, count: text.numHiddenLayers)
+  }
+  var kvCacheStart: KVCacheStart { .deferred }
+  var loraLayers: [Module] { language.model.layers }
 
   func prepare(
     _ input: LMInput,
@@ -142,16 +145,18 @@ extension Qwen3OmniThinker {
     }
     let output = language(
       ids,
+      input: .init(
+        embeddings: merged,
+        positions: positions,
+        media: .init(
+          images: positions == nil ? grids : nil,
+          videos: positions == nil ? nil : grids,
+          slots: slots,
+          layerFeatures: deepstack.map { $0.asType(embedded.dtype) }
+        )
+      ),
       cache: cache,
       state: state,
-      inputEmbeddings: merged,
-      mask: nil,
-      positionIds: positions,
-      visualMask: ids .== marker,
-      deepstackEmbeds: deepstack.map { $0.asType(embedded.dtype) },
-      pixelValues: pixels,
-      imageGridTHW: positions == nil ? grids : nil,
-      videoGridTHW: positions == nil ? nil : grids,
       nextTokenOnly: true
     )
     prefill.progress?(tokens.count, tokens.count)
@@ -223,16 +228,9 @@ extension Qwen3OmniThinker {
     }
     return language(
       ids,
+      input: .init(embeddings: embedded, positions: positions),
       cache: cache,
       state: state,
-      inputEmbeddings: embedded,
-      mask: nil,
-      positionIds: positions,
-      visualMask: nil,
-      deepstackEmbeds: nil,
-      pixelValues: nil,
-      imageGridTHW: nil,
-      videoGridTHW: nil,
       nextTokenOnly: nextTokenOnly
     )
   }

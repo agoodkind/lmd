@@ -91,34 +91,13 @@ final class FlintAttention: Module {
   }
 }
 
-// MARK: - FlintMLP
-
-final class FlintMLP: Module, UnaryLayer {
-  @ModuleInfo(key: "gate_proj") var gate: Linear
-  @ModuleInfo(key: "down_proj") var down: Linear
-  @ModuleInfo(key: "up_proj") var up: Linear
-
-  init(dimensions: Int, hiddenDimensions: Int) {
-    _gate.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
-    _down.wrappedValue = Linear(hiddenDimensions, dimensions, bias: false)
-    _up.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
-  }
-
-  func callAsFunction(_ x: MLXArray) -> MLXArray {
-    let gated = gate(x)
-    let input = up(x)
-    guard gated.dtype == input.dtype else { return down(silu(gated) * input) }
-    return down(compiledSiluProduct(gated, input))
-  }
-}
-
 // MARK: - FlintExperts
 
 final class FlintExperts: Module, UnaryLayer {
   @ModuleInfo var gate: Linear
   @ParameterInfo(key: "expert_bias") var selectionBias: MLXArray
   @ModuleInfo(key: "switch_mlp") var routed: SwitchGLU
-  @ModuleInfo(key: "shared_expert") var shared: FlintMLP
+  @ModuleInfo(key: "shared_expert") var shared: GatedMLP
   private let selected: Int
 
   init(_ config: FlintConfiguration) {
@@ -127,7 +106,7 @@ final class FlintExperts: Module, UnaryLayer {
     _selectionBias.wrappedValue = MLXArray.zeros([config.experts])
     _routed.wrappedValue = SwitchGLU(
       inputDims: config.hiddenSize, hiddenDims: config.expertWidth, numExperts: config.experts)
-    _shared.wrappedValue = FlintMLP(
+    _shared.wrappedValue = GatedMLP(
       dimensions: config.hiddenSize, hiddenDimensions: config.sharedWidth)
   }
 
@@ -157,7 +136,7 @@ private final class FlintLayer: Module {
     _inputNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
     _postNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.epsilon)
     if config.denseLayers.contains(layer) {
-      mlp = FlintMLP(dimensions: config.hiddenSize, hiddenDimensions: config.intermediateSize)
+      mlp = GatedMLP(dimensions: config.hiddenSize, hiddenDimensions: config.intermediateSize)
     } else {
       mlp = FlintExperts(config)
     }

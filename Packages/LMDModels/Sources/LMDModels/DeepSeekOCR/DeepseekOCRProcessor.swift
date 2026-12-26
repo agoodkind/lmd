@@ -14,7 +14,8 @@ import MLXVLM
 
 func deepseekOCRMarker(using tokenizer: any Tokenizer, model: String) throws -> Int {
   let name = "<image>"
-  guard let id = tokenizer.singleTokenID(for: name), id > 1, id <= Int32.max,
+  guard let id = tokenizer.convertTokenToId(name), id != tokenizer.unknownTokenId,
+    id > 1, id <= Int32.max,
     tokenizer.convertIdToToken(id) == name,
     tokenizer.encode(text: name, addSpecialTokens: false) == [id],
     tokenizer.decode(tokenIds: [id], skipSpecialTokens: false) == name

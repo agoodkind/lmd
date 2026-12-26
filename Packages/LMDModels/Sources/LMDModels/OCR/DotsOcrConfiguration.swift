@@ -8,7 +8,6 @@
 //  This implementation adapts mlx-vlm's models/dots_ocr.
 
 import Foundation
-import MLXLLM
 import MLXLMCommon
 import MLXVLM
 
@@ -37,7 +36,7 @@ enum DotsLayout {
 // MARK: - DotsOcrConfiguration
 
 public struct DotsOcrConfiguration: Decodable, Sendable {
-  let text: Qwen2Configuration
+  let text: Text
   let tied: Bool
   let vision: Vision
   public let imageTokenId: Int
@@ -68,6 +67,19 @@ public struct DotsOcrConfiguration: Decodable, Sendable {
     case postNorm = "post_norm"
     case useBias = "use_bias"
     case causal = "is_causal"
+  }
+
+  struct Text: Sendable {
+    let width: Int
+    let layers: Int
+    let intermediate: Int
+    let heads: Int
+    let kvHeads: Int
+    let eps: Float
+    let theta: Float
+    let traditional: Bool
+    let positionScale: Float
+    let bias: Bool
   }
 
   struct Vision: Decodable, Sendable {
@@ -160,10 +172,12 @@ public struct DotsOcrConfiguration: Decodable, Sendable {
     let eps = try values.decodeIfPresent(Float.self, forKey: .eps) ?? DotsLayout.epsilon
     let theta = try values.decodeIfPresent(Float.self, forKey: .theta) ?? DotsLayout.rotaryBase
     let scaling = try values.decodeIfPresent([String: StringOrNumber].self, forKey: .scaling)
+    var positionScale: Float = 1
     if let scaling {
       guard scaling["type"] == .string("linear"), let factor = scaling["factor"]?.asFloat(),
         factor > 0, factor.isFinite
       else { throw ModelFactoryError.invalidConfiguration("Use linear DOTS-OCR RoPE scaling.") }
+      positionScale = 1 / factor
     }
     guard width == vision.output, width > 0, intermediate > 0, layers > 0, heads > 0, kvHeads > 0,
       width.isMultiple(of: heads), (width / heads).isMultiple(of: DotsLayout.rotaryPair),
@@ -174,19 +188,17 @@ public struct DotsOcrConfiguration: Decodable, Sendable {
     }
     _ = try Self.product([width, max(intermediate, vocabularySize, width)])
     tied = try values.decodeIfPresent(Bool.self, forKey: .tied) ?? false
-    text = try Qwen2Configuration(
-      hiddenSize: width,
-      hiddenLayers: layers,
-      intermediateSize: intermediate,
-      attentionHeads: heads,
-      rmsNormEps: eps,
-      vocabularySize: vocabularySize,
+    text = try Text(
+      width: width,
+      layers: layers,
+      intermediate: intermediate,
+      heads: heads,
       kvHeads: kvHeads,
-      ropeTheta: theta,
-      ropeTraditional: values.decodeIfPresent(Bool.self, forKey: .traditional) ?? false,
-      ropeScaling: scaling,
-      tieWordEmbeddings: tied,
-      attentionBias: values.decodeIfPresent(Bool.self, forKey: .bias) ?? true)
+      eps: eps,
+      theta: theta,
+      traditional: values.decodeIfPresent(Bool.self, forKey: .traditional) ?? false,
+      positionScale: positionScale,
+      bias: values.decodeIfPresent(Bool.self, forKey: .bias) ?? true)
   }
 
   public func validate(processor: DotsOcrProcessorConfiguration) throws {

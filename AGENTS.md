@@ -54,7 +54,7 @@ Register the models before opening a checkpoint. LMD registers MiMo V2 for text.
 
 LMD registers a Gemma 4 video processor. It uses the library's text and image processor and preserves the timestamps of frames that LMD already sampled. Qwen4 and MiniMax M3 use the same frame sampling code.
 
-LMD builds the DeepSeek OCR decoder with the model library's attention and expert layers. The Unlimited OCR loader checks the local tokenizer. Register the GGUF vision loader before opening a multimodal GGUF checkpoint.
+LMD builds the DeepSeek OCR, DOTS and Qwen3 Omni decoders with its own attention layer. The Unlimited OCR loader checks the local tokenizer. Register the GGUF vision loader before opening a multimodal GGUF checkpoint.
 
 The server and embedding host register ModernBERT. The embedding host also registers SigLIP and Qwen2 code embeddings.
 

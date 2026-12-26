@@ -135,7 +135,7 @@ final class Qwen3OmniThinker: Module, VLMModel, KVCacheDimensionProvider {
 
   let configuration: Qwen3OmniThinkerConfiguration
   let frameVideo: Bool
-  @ModuleInfo(key: "language_model") var language: Qwen3VLMoELanguage.LanguageModel
+  @ModuleInfo(key: "language_model") var language: Qwen3OmniLanguage
   @ModuleInfo(key: "audio_tower") var audio: Qwen3OmniAudioEncoder
   @ModuleInfo(key: "vision_tower") var vision: Qwen3VLVision.VisionModel
 
@@ -145,7 +145,7 @@ final class Qwen3OmniThinker: Module, VLMModel, KVCacheDimensionProvider {
   ) throws {
     self.configuration = configuration
     self.frameVideo = frameVideo
-    _language.wrappedValue = Qwen3VLMoELanguage.LanguageModel(configuration.language)
+    _language.wrappedValue = Qwen3OmniLanguage(configuration.language)
     _audio.wrappedValue = try Qwen3OmniAudioEncoder(configuration.audio)
     try configuration.validateVision()
     _vision.wrappedValue = Qwen3VLVision.VisionModel(configuration.language.visionConfiguration)
@@ -315,7 +315,7 @@ final class Qwen3OmniThinker: Module, VLMModel, KVCacheDimensionProvider {
       try Task.checkCancellation()
       return try clip.map { try audio($0.features, lengths: $0.clipLengths) }
     }
-    let text = language.tokenEmbedding(inputIDs)
+    let text = language.model.embedding(inputIDs)
     return try Qwen3OmniAudioPlacement.insert(
       features,
       into: text,

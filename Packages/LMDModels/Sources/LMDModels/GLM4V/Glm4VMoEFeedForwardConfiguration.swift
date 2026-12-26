@@ -7,7 +7,6 @@
 //
 
 import MLX
-import MLXLLM
 import MLXLMCommon
 import MLXNN
 
@@ -82,24 +81,19 @@ struct Glm4VMoEFeedForwardConfiguration: Decodable, Sendable {
       throw ModelFactoryError.invalidConfiguration("Check the GLM-4V MoE layer index.")
     }
     if usesExperts(at: layerIndex) {
-      let gate = GLM4MoEGate(
-        hiddenSize: hiddenSize,
-        nRoutedExperts: metadata.routedExperts,
-        topK: metadata.expertsPerToken,
-        normTopkProb: metadata.normalizeTopK,
-        routedScalingFactor: metadata.routedScaling,
-        nGroup: metadata.groupCount,
-        topkGroup: metadata.selectedGroups,
-        scoringFunc: "sigmoid",
-        visionRouting: true)
-      return GLM4MoE(
-        hiddenSize: hiddenSize,
-        expertSize: metadata.expertSize,
-        routedExperts: metadata.routedExperts,
-        sharedExperts: metadata.sharedExperts,
-        gate: gate)
+      return RoutedMLP(
+        dimensions: hiddenSize,
+        expertDimensions: metadata.expertSize,
+        expertCount: metadata.routedExperts,
+        sharedCount: metadata.sharedExperts,
+        gate: GLMExpertRouter(
+          hiddenSize: hiddenSize,
+          experts: metadata.routedExperts,
+          selected: metadata.expertsPerToken,
+          normalizes: metadata.normalizeTopK,
+          scale: metadata.routedScaling))
     }
-    return GLM4MoEMLP(hiddenSize: hiddenSize, intermediateSize: metadata.intermediateSize)
+    return GatedMLP(dimensions: hiddenSize, hiddenDimensions: metadata.intermediateSize)
   }
 
   func stackExperts(in checkpoint: ModelCheckpoint, layerPath: String) throws -> ModelCheckpoint {
