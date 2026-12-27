@@ -123,6 +123,7 @@ The [native inference work tracker](Documentation/Plans/NativeInference.md#work-
 | Qwen2, Qwen3, Qwen3.5 and Qwen3-Next batches with BF16 or INT8 attention | **WIP** |
 | Dense Qwen2, Qwen3 and Llama batches with affine or TurboQuant attention | **WIP** |
 | Qwen2.5-VL and Qwen3-VL batches with compressed attention and separate media positions | **WIP** |
+| Concurrent text requests with Qwen4 vision models | **WIP** |
 | Qwen2 targets with affine or TurboQuant attention and native external draft caches | **WIP** |
 | Dynamic admission into running batches | **WIP** |
 | Concurrent speculative decoding | **WIP** |

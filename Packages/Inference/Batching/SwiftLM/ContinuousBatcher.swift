@@ -23,7 +23,7 @@ actor ContinuousBatcher {
   private static let maximumPrefillStep = 128
   private let container: ModelContainer
   private let promptCache: PromptCache
-  private let stepSize: Int
+  private let prefillSize: Int
   private let recurrentState: RecurrentStatePrecision
   private let attentionFormat: AttentionCacheFormat?
   private let turbo: TurboKVPrecision?
@@ -44,8 +44,7 @@ actor ContinuousBatcher {
   ) {
     self.container = container
     self.promptCache = promptCache
-    // Bound padding when one request starts a long prefill during another request's decode.
-    self.stepSize = max(1, min(prefillSize, Self.maximumPrefillStep))
+    self.prefillSize = max(1, prefillSize)
     self.recurrentState = recurrentState
     self.attentionFormat = attentionFormat
     self.turbo = turbo
@@ -69,7 +68,7 @@ actor ContinuousBatcher {
       else { return false }
       guard
         context.model is Qwen2Model || context.model is Qwen3Model
-          || hybrid || indexed
+          || hybrid || indexed || context.model is Qwen4MoE
           || context.model is LlamaModel || context.model is any BatchedVisionDecoder
       else { return false }
       if let qwen = context.model as? Qwen25VL, qwen.config.textConfiguration.ropeTraditional {
@@ -171,9 +170,13 @@ actor ContinuousBatcher {
         continue
       }
       let cacheStore = promptCache
-      let width = stepSize
-      let (finished, count) = await container.perform { [turbo] context in
-        await Self.advance(
+      let (finished, count) = await container.perform { [turbo, prefillSize] context in
+        // Bound padding when one request starts a long prefill during another request's decode.
+        // Qwen4 vision rows run separately without padding.
+        let width =
+          context.model is Qwen4MoE
+          ? prefillSize : min(prefillSize, Self.maximumPrefillStep)
+        return await Self.advance(
           pending,
           context: context,
           cacheStore: cacheStore,
