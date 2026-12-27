@@ -59,6 +59,16 @@ func recognizeImageText(_ images: [Data]) async throws -> String {
         "ocr.retry_cpu domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
       )
       return try await cpuRequest.perform(on: image)
+    } retryFast: { error in
+      // macOS 27.0.1 compiles the accurate model only for the Neural Engine, which
+      // virtual machines do not have.
+      var fastRequest = request
+      fastRequest.recognitionLevel = .fast
+      let failure = error as NSError
+      log.notice(
+        "ocr.retry_fast domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
+      )
+      return try await fastRequest.perform(on: image)
     }
     let lines = observations.compactMap { $0.topCandidates(1).first?.string }
     pages.append(lines.joined(separator: "\n"))

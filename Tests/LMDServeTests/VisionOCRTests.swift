@@ -23,6 +23,9 @@ final class VisionOCRTests: XCTestCase {
       attempts.append("cpu")
       expect(error as NSError) == failure
       return "ORANGE 975"
+    } retryFast: { _ in
+      fail("Unexpected fast retry.")
+      return ""
     }
     expect(text) == "ORANGE 975"
     expect(attempts) == ["default", "cpu"]
@@ -38,6 +41,9 @@ final class VisionOCRTests: XCTestCase {
         } retryOnCPU: { _ in
           fail("Unexpected CPU retry.")
           return ""
+        } retryFast: { _ in
+          fail("Unexpected fast retry.")
+          return ""
         }
         fail("Expected the original failure.")
       } catch {
@@ -46,20 +52,36 @@ final class VisionOCRTests: XCTestCase {
     }
   }
 
-  func testPropagatesCPUFailureWithoutAnotherAttempt() async throws {
+  func testUsesFastRecognitionAfterCPUFailure() async throws {
     let first = NSError(domain: "TextRecognition.CRImageReaderError", code: 0)
     let second = NSError(domain: "TextRecognition.CRImageReaderError", code: 1)
+    let text: String = try await VisionOCR.recognizeWithComputeRecovery {
+      throw first
+    } retryOnCPU: { _ in
+      throw second
+    } retryFast: { error in
+      expect(error as NSError) == second
+      return "ORANGE 975"
+    }
+    expect(text) == "ORANGE 975"
+  }
+
+  func testPropagatesFastFailureWithoutAnotherAttempt() async throws {
+    let first = NSError(domain: "TextRecognition.CRImageReaderError", code: 0)
+    let last = NSError(domain: "TextRecognition.CRImageReaderError", code: 2)
     var attempts = 0
     do {
       let _: String = try await VisionOCR.recognizeWithComputeRecovery {
         throw first
-      } retryOnCPU: { _ in
+      } retryOnCPU: { error in
+        throw error
+      } retryFast: { _ in
         attempts += 1
-        throw second
+        throw last
       }
-      fail("Expected the CPU failure.")
+      fail("Expected the fast recognition failure.")
     } catch {
-      guard error as NSError == second else { throw error }
+      guard error as NSError == last else { throw error }
     }
     expect(attempts) == 1
   }
