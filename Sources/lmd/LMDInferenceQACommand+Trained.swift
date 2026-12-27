@@ -9,6 +9,7 @@
 import AppLogger
 import ArgumentParser
 import Foundation
+import MLXLMCommon
 
 private let log = AppLogger.logger(category: "InferenceQATrained")
 
@@ -22,7 +23,7 @@ struct InferenceRunSettings: Sendable {
 // MARK: - LMDInferenceQACommand
 
 extension LMDInferenceQACommand {
-  static let trainedSuites = [InferenceTrainedEmbeddings.suite]
+  static let trainedSuites = TrainedSuite.allCases.map(\.rawValue)
 
   func select(from available: [String], defaults: [String]) throws -> [String] {
     let requested = suite.isEmpty ? defaults : suite
@@ -68,7 +69,10 @@ extension LMDInferenceQACommand {
     guard let manifest = settings.manifest else {
       throw InferenceFailure("Pass --checkpoints to run \(name).")
     }
-    let checkpoints = try InferenceTrainedEmbeddings.repos.map(manifest.downloaded)
+    guard let suite = TrainedSuite(rawValue: name) else {
+      throw InferenceFailure("Unknown trained suite \(name).")
+    }
+    let checkpoints = try suite.repos.map(manifest.downloaded)
     log.notice(
       "inference.trained_suite_started suite=\(name, privacy: .public) count=\(checkpoints.count, privacy: .public)"
     )
@@ -77,13 +81,15 @@ extension LMDInferenceQACommand {
     var checks = InferenceChecks()
     let report = evidence.appending(component: "checks.json")
     do {
-      try await checks.attempt("references") {
-        try InferenceTrainedEmbeddings.exportReferences(
-          checkpoints,
-          root: build.root,
-          work: work,
-          references: references,
-          configuration: settings.configuration)
+      if suite == .embeddings {
+        try await checks.attempt("references") {
+          try InferenceTrainedEmbeddings.exportReferences(
+            checkpoints,
+            root: build.root,
+            work: work,
+            references: references,
+            configuration: settings.configuration)
+        }
       }
       try await checks.attempt(name) {
         let broker = try InferenceBroker(build: build, work: work.appending(component: name))
@@ -94,7 +100,7 @@ extension LMDInferenceQACommand {
           suite: name,
           checkpoints: checkpoints
         ) { context in
-          try await InferenceTrainedEmbeddings.run(
+          try await suite.run(
             context: context,
             checkpoints: checkpoints,
             references: references,
@@ -110,5 +116,94 @@ extension LMDInferenceQACommand {
       throw failure
     }
     try checks.finish(at: report)
+  }
+}
+
+// MARK: - TrainedSuite
+
+private enum TrainedSuite: String, CaseIterable {
+  case embeddings = "trained-embeddings"
+  case rerankers = "trained-rerankers"
+
+  var repos: [String] {
+    switch self {
+    case .embeddings: InferenceTrainedEmbeddings.repos
+    case .rerankers: InferenceTrainedRerankers.repos
+    }
+  }
+
+  func run(
+    context: InferenceContext,
+    checkpoints: [InferenceCheckpoint],
+    references: URL,
+    reserveBytes: Int64
+  ) async throws {
+    let catalog = try await context.request("/v1/models", label: "trained-catalog").dList("data")
+    var checks = InferenceChecks()
+    for checkpoint in checkpoints {
+      try await checks.attempt(checkpoint.repo) {
+        let label = InferenceTrainedEmbeddings.slug(checkpoint.repo)
+        try await admit(checkpoint, context: context, label: label, reserveBytes: reserveBytes)
+        try discover(checkpoint.repo, in: catalog)
+        try await withInferenceModel(checkpoint.repo) {
+          switch self {
+          case .embeddings:
+            try await InferenceTrainedEmbeddings.verify(
+              checkpoint, checker: .init(context: context), references: references)
+          case .rerankers:
+            try await InferenceTrainedRerankers.verify(checkpoint, label: label, context: context)
+          }
+        } unload: {
+          _ = try await context.request(
+            "/api/v1/models/unload",
+            label: "\(label)-unload",
+            body: .object(["model": .string(checkpoint.repo)]))
+        }
+      }
+    }
+    let report =
+      self == .embeddings ? "trained-embedding-checks.json" : "trained-reranker-checks.json"
+    try checks.finish(at: context.evidence.appending(component: report))
+    log.notice("inference.trained_suite_verified suite=\(rawValue, privacy: .public)")
+  }
+
+  private func admit(
+    _ checkpoint: InferenceCheckpoint, context: InferenceContext, label: String, reserveBytes: Int64
+  ) async throws {
+    let present = InferenceTrainedEmbeddings.exists(checkpoint)
+    var estimate: Int64?
+    if present {
+      let body: JSONValue = .object([
+        "model": .string(checkpoint.repo), "estimate_only": .bool(true),
+      ])
+      let reply = try await context.request(
+        "/api/v1/models/load", label: "\(label)-estimate", body: body)
+      estimate = Int64(try reply.dInt("reservation_bytes"))
+    }
+    let memory = InferenceAdmission.MemoryReading(
+      availableBytes: try InferenceProcess.availableMemory(),
+      pressureLevel: try InferenceProcess.memoryPressure())
+    let admission = InferenceAdmission.decide(
+      checkpoint: checkpoint,
+      pathExists: present,
+      estimateBytes: estimate,
+      memory: memory,
+      reserveBytes: reserveBytes)
+    let record = context.evidence.appending(component: "admission-\(label).json")
+    try admission.save(to: record)
+    if let limit = admission.blockingLimit {
+      throw InferenceFailure(
+        "Skipped \(checkpoint.repo) at the \(limit.rawValue) limit. See \(record.path).")
+    }
+  }
+
+  private func discover(_ repo: String, in catalog: [JSONValue]) throws {
+    let kind = self == .embeddings ? "embedding" : "chat"
+    guard let row = try catalog.first(where: { try $0.dString("id") == repo }),
+      try row.dString("kind") == kind
+    else {
+      let expected = self == .embeddings ? "an embedding" : "a chat model"
+      throw InferenceFailure("The broker catalog does not list \(repo) as \(expected).")
+    }
   }
 }

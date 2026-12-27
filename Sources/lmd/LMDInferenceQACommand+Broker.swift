@@ -118,7 +118,12 @@ extension LMDInferenceQACommand {
         "Verify that the isolated broker stopped before removing \(broker.work.path). \(cleanup.localizedDescription)",
         primary: failure)
     }
-    do { try captureBrokerLogs(broker, evidence: evidence) } catch {
+    do {
+      try captureBrokerLogs(broker, evidence: evidence)
+      if FileManager.default.fileExists(atPath: broker.standardError.path) {
+        try FileManager.default.removeItem(at: broker.standardError)
+      }
+    } catch {
       let message = [failure?.localizedDescription, error.localizedDescription]
         .compactMap(\.self).joined(separator: "\n")
       if failure is InferenceWorkspaceCleanupFailure {
@@ -206,7 +211,7 @@ extension LMDInferenceQACommand {
     log.debug("inference.collecting_broker_log label=\(broker.label, privacy: .public)")
     let child = "Library/Application Support/io.goodkind.lmd/logs/lmd-serve.log"
     let sources = [
-      "broker.log": broker.work.appending(component: "broker.log"),
+      "broker.log": broker.standardError,
       "swiftlm.log": broker.home.appending(path: child),
     ]
     var failures: [String] = []
