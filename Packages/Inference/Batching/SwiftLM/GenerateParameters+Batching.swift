@@ -41,8 +41,9 @@ extension GenerateParameters {
 // MARK: - ChatCompletionRequest
 
 extension ChatCompletionRequest {
-  func allowsBatching(parameters: GenerateParameters) -> Bool {
-    !parameters.usesHistoryPenalty && logprobs != true && activeTools?.isEmpty != false
+  func allowsBatching(parameters: GenerateParameters, parsesTools: Bool = false) -> Bool {
+    !parameters.usesHistoryPenalty && logprobs != true
+      && (parsesTools || activeTools?.isEmpty != false)
       && (kvBits == nil || (parameters.kvBits == kvBits && parameters.supportsContinuousBatching))
   }
 }

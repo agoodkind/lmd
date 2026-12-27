@@ -29,11 +29,13 @@ extension ContinuousBatcher {
     let cacheStore: PromptCache
     let turbo: TurboKVPrecision?
     let continuation: AsyncStream<Generation>.Continuation
+    let decoder: ContinuousBatcher.ChatDecoder?
 
     func prepare(_ context: ModelContext) async throws -> (Row, Bool)? {
       let cache = try context.model.newCache(parameters: parameters)
+      let streamed = (context.model as? Qwen4MoEModel)?.expertStreaming != nil
       let indexed =
-        (context.model as? Qwen4MoEModel)?.expertStreaming == nil ? nil : Qwen4PromptState(cache)
+        streamed || context.model is Qwen4MoE ? Qwen4PromptState(cache) : nil
       guard let mode = mode(context, cache: cache, indexed: indexed) else { return nil }
       let (scope, hybrid) = mode
       let row = Row(
@@ -45,7 +47,8 @@ extension ContinuousBatcher {
         scope: scope,
         prefill: slot.prefill,
         output: continuation,
-        permit: slot.permit)
+        permit: slot.permit,
+        chat: decoder?(context.withInlineReasoning))
       try row.storage?.throwIfFailed()
       row.indexed = indexed
       if hybrid || indexed != nil {

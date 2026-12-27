@@ -123,6 +123,34 @@ extension ContinuousBatcher {
     }
   }
 
+  private static func evaluateIndexed(
+    _ indexed: Qwen4MoEModel, inputs: [[Int]], caches: [[KVCache]]
+  ) -> [MLXArray] {
+    // Every Qwen4 row advances its own indexer by the exact number of valid tokens.
+    var result = [Int: MLXArray]()
+    for (length, group) in Dictionary(grouping: inputs.indices, by: { inputs[$0].count }) {
+      let ids = MLXArray(group.flatMap { inputs[$0].map(Int32.init) }, [group.count, length])
+      let (output, _) = indexed.forwardBatchWithCapture(
+        ids, caches: group.map { caches[$0] }, captureLayerIDs: [])
+      for (row, index) in group.enumerated() {
+        result[index] = output[row..<(row + 1), -1, 0...]
+      }
+    }
+    let ordered = inputs.indices.compactMap { result[$0] }
+    precondition(ordered.count == inputs.count, "Every Qwen4 row must have a result.")
+    return ordered
+  }
+
+  /// The library's Qwen4 indexer cache tracks one position for all rows in a batch.
+  private static func evaluateSeparately(
+    _ model: Qwen4MoE, inputs: [[Int]], caches: [[KVCache]]
+  ) -> [MLXArray] {
+    zip(inputs, caches).map { ids, cache in
+      let text = LMInput.Text(tokens: MLXArray(ids.map(Int32.init), [1, ids.count]))
+      return model.nextTokenLogits(text, cache: cache, state: nil).logits[0..., -1, 0...]
+    }
+  }
+
   /// Each sampler expects a single row with shape [1, vocabularySize].
   static func evaluate(
     model: LanguageModel, inputs: [[Int]], caches: [[KVCache]], states: [LMOutput.State?] = []
@@ -130,19 +158,10 @@ extension ContinuousBatcher {
     let lengths = inputs.map(\.count)
     guard let width = lengths.max(), let first = caches.first else { return [] }
     if let indexed = model as? Qwen4MoEModel {
-      // Every Qwen4 row advances its own indexer by the exact number of valid tokens.
-      var result = [Int: MLXArray]()
-      for (length, group) in Dictionary(grouping: inputs.indices, by: { lengths[$0] }) {
-        let ids = MLXArray(group.flatMap { inputs[$0].map(Int32.init) }, [group.count, length])
-        let (output, _) = indexed.forwardBatchWithCapture(
-          ids, caches: group.map { caches[$0] }, captureLayerIDs: [])
-        for (row, index) in group.enumerated() {
-          result[index] = output[row..<(row + 1), -1, 0...]
-        }
-      }
-      let ordered = inputs.indices.compactMap { result[$0] }
-      precondition(ordered.count == inputs.count, "Every Qwen4 row must have a result.")
-      return ordered
+      return evaluateIndexed(indexed, inputs: inputs, caches: caches)
+    }
+    if let qwen = model as? Qwen4MoE {
+      return evaluateSeparately(qwen, inputs: inputs, caches: caches)
     }
     let vision = model as? any BatchedVisionDecoder
     var recurrent = [RecurrentBatchLayer]()

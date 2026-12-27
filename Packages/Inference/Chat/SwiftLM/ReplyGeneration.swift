@@ -44,7 +44,8 @@ struct ReplyGeneration: Sendable {
     recurrent: RecurrentReply? = nil,
     state: LMOutput.State? = nil,
     permit: BatchPermit? = nil,
-    preparedIterator: TokenIterator? = nil
+    preparedIterator: TokenIterator? = nil,
+    turn: ModelTurn? = nil
   ) throws {
     let iterator =
       try preparedIterator
@@ -65,13 +66,15 @@ struct ReplyGeneration: Sendable {
           toolCallPolicy: parameters.toolCallPolicy),
         progress: parameters.textProgress)
     let result = OSAllocatedUnfairLock(initialState: [Int]())
+    let gate = permit?.beforeNextToken()
     let run = generateLoopTask(
       promptTokenCount: input.text.tokens.size,
       modelConfiguration: context.configuration,
       tokenizer: context.tokenizer,
       iterator: iterator,
-      beforeNextToken: permit?.beforeNextToken(),
+      beforeNextToken: turn?.beforeNextToken(gate) ?? gate,
       handler: Recorder(base: base, result: result, recurrent: recurrent))
+    turn?.release(after: run.1)
     stream = run.0
     producer = run.1
     recorded = result

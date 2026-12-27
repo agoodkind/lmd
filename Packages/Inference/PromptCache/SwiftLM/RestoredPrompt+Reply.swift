@@ -65,7 +65,11 @@ extension RestoredPrompt {
       let sequence = try iterator ?? tokenIterator(context, input: input, cache: cache)
       promptLayers = sequence.cache
       stream = handler.generate(
-        sequence, input: input, context: context, suspension: suspensionSlot)
+        sequence,
+        input: input,
+        context: context,
+        suspension: suspensionSlot,
+        turn: turn(context))
     }
     return (stream, savePrompt(promptLayers))
   }
@@ -93,8 +97,16 @@ extension RestoredPrompt {
     }
     let sequence = try iterator ?? tokenIterator(context, input: input, cache: cache, state: state)
     let stream = handler.generate(
-      sequence, input: input, context: context, suspension: suspensionSlot)
+      sequence,
+      input: input,
+      context: context,
+      suspension: suspensionSlot,
+      turn: turn(context))
     return (stream, nil)
+  }
+
+  private func turn(_ context: ModelContext) -> ModelTurn? {
+    ModelTurn(request.container, model: context.model)
   }
 
   private func tokenIterator(
@@ -126,7 +138,10 @@ extension RestoredPrompt {
     let selected = LMInput(text: sliceText(request.lmInput.text, from: prefix))
     // A later request can select different rows from the same prompt.
     let sequence = try tokenIterator(context, input: selected, cache: layers)
-    return (handler.generate(sequence, input: selected, context: context), nil)
+    return (
+      handler.generate(
+        sequence, input: selected, context: context, turn: turn(context)), nil
+    )
   }
 
   private func replyGeneration(
@@ -146,7 +161,8 @@ extension RestoredPrompt {
       recurrent: recurrent,
       state: recurrent == nil ? nil : state,
       permit: suspensionSlot?.permit,
-      preparedIterator: iterator
+      preparedIterator: iterator,
+      turn: turn(context)
     )
   }
 
@@ -205,7 +221,11 @@ extension RestoredPrompt {
         scope: scope,
         prefill: request.slot.prefill
       ).prepare()
-      return handler.generate(iterator, input: input, context: target)
+      return handler.generate(
+        iterator,
+        input: input,
+        context: target,
+        turn: ModelTurn(request.container, model: target.model))
     }
   }
 

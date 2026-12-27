@@ -12,6 +12,7 @@ import DFlash
 import LMDServing
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 
 private let log = AppLogger.logger(category: "MLXServerBatching")
 
@@ -20,7 +21,8 @@ extension MLXServer {
     -> Bool
   {
     guard loadedAsVision else { return false }
-    let supported = await ContinuousBatcher.supports(container)
+    let batched = await container.perform { $0.model is any BatchedVisionDecoder }
+    let supported = batched ? await ContinuousBatcher.supports(container) : false
     if !supported, !dflash, inference.attentionFormat != nil || inference.kvBits != nil || turboKV {
       throw ValidationError(
         "Compressed vision requires a decoder with independent rotary positions.")
@@ -47,7 +49,8 @@ extension MLXServer {
       prefillSize: config.prefillSize,
       recurrentState: inference.stateFormat,
       attentionFormat: inference.attentionFormat,
-      turbo: config.turboKV ? config.turboKVPrecision : nil)
+      turbo: config.turboKV ? config.turboKVPrecision : nil,
+      separateRows: await container.perform { $0.model is Qwen4MoE })
   }
 
   func makeNativeMTPBatcher(container: ModelContainer, config: ServerConfig) async

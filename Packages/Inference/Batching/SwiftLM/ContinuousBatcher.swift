@@ -20,10 +20,14 @@ private let log = AppLogger.logger(category: "ContinuousBatcher")
 // MARK: - ContinuousBatcher
 
 actor ContinuousBatcher {
+  typealias ChatDecoder = @Sendable (ModelContext) -> ChatHandler
+
   private static let maximumPrefillStep = 128
+  /// Rows run one after another without padding. They can also parse tools and reasoning.
+  let separateRows: Bool
   private let container: ModelContainer
   private let promptCache: PromptCache
-  private let stepSize: Int
+  private let prefillSize: Int
   private let recurrentState: RecurrentStatePrecision
   private let attentionFormat: AttentionCacheFormat?
   private let turbo: TurboKVPrecision?
@@ -40,15 +44,16 @@ actor ContinuousBatcher {
     recurrentState: RecurrentStatePrecision = .fp32,
     attentionFormat: AttentionCacheFormat? = nil,
     turbo: TurboKVPrecision? = nil,
+    separateRows: Bool = false,
     afterStep: @escaping @Sendable (Int) async -> Void = { _ in await Task.yield() }
   ) {
     self.container = container
     self.promptCache = promptCache
-    // Bound padding when one request starts a long prefill during another request's decode.
-    self.stepSize = max(1, min(prefillSize, Self.maximumPrefillStep))
+    self.prefillSize = max(1, prefillSize)
     self.recurrentState = recurrentState
     self.attentionFormat = attentionFormat
     self.turbo = turbo
+    self.separateRows = separateRows
     self.afterStep = afterStep
   }
 
@@ -69,7 +74,7 @@ actor ContinuousBatcher {
       else { return false }
       guard
         context.model is Qwen2Model || context.model is Qwen3Model
-          || hybrid || indexed
+          || hybrid || indexed || context.model is Qwen4MoE
           || context.model is LlamaModel || context.model is any BatchedVisionDecoder
       else { return false }
       if let qwen = context.model as? Qwen25VL, qwen.config.textConfiguration.ropeTraditional {
@@ -111,7 +116,8 @@ actor ContinuousBatcher {
     limit: Int,
     parameters: GenerateParameters,
     slot: GenerationSlot,
-    scope requestScope: PromptCacheScope? = nil
+    scope requestScope: PromptCacheScope? = nil,
+    decoder: ChatDecoder? = nil
   ) async throws -> AsyncStream<Generation>? {
     log.debug("batch.requested")
     guard !tokens.isEmpty, limit > 0, input?.audio == nil,
@@ -134,7 +140,8 @@ actor ContinuousBatcher {
         requestScope: requestScope,
         cacheStore: cacheStore,
         turbo: turbo,
-        continuation: continuation
+        continuation: continuation,
+        decoder: decoder
       ).prepare(context)
     }
     guard let (row, needsDecode) = admission else { return nil }
@@ -171,7 +178,8 @@ actor ContinuousBatcher {
         continue
       }
       let cacheStore = promptCache
-      let width = stepSize
+      // Bound padding when one request starts a long prefill during another request's decode.
+      let width = separateRows ? prefillSize : min(prefillSize, Self.maximumPrefillStep)
       let (finished, count) = await container.perform { [turbo] context in
         await Self.advance(
           pending,

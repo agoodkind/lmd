@@ -88,7 +88,8 @@ extension ObservedTokens {
     _ iterator: any TokenIteratorProtocol,
     input: LMInput,
     context: ModelContext,
-    suspension: GenerationSlot? = nil
+    suspension: GenerationSlot? = nil,
+    turn: ModelTurn? = nil
   ) -> AsyncStream<Generation> {
     let gate = suspension?.permit?.beforeNextToken()
     let (stream, producer) = generateLoopTask(
@@ -96,8 +97,9 @@ extension ObservedTokens {
       modelConfiguration: context.configuration,
       tokenizer: context.tokenizer,
       iterator: iterator,
-      beforeNextToken: gate,
+      beforeNextToken: turn?.beforeNextToken(gate) ?? gate,
       handler: self)
+    turn?.release(after: producer)
     if let suspension, gate != nil {
       suspension.setReplyFinalizer {
         producer.cancel()

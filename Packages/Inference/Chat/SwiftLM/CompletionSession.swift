@@ -133,7 +133,10 @@ struct CompletionSession {
         limit: limit)
       return (try await flash.reply(), nil)
     }
-    if allowBatching,
+    // Separate rows parse reasoning, but only the ordinary path can enforce its token budget.
+    let separate =
+      batcher?.separateRows == true && request.genComponents.logitProcessorFactory == nil
+    if allowBatching || separate,
       let stream = try await request.batchedReply(
         limit: limit, continuous: batcher, speculative: speculativeBatcher, chat: chat?.request)
     {

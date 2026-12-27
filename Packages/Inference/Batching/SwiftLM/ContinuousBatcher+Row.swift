@@ -52,7 +52,8 @@ extension ContinuousBatcher {
       }
     }
 
-    var handler: ObservedTokens<TextToolTokenLoopHandler>
+    var handler: BatchTokenHandler
+    private var reasoning: ReasoningTokenCounter?
     var visionState: LMOutput.State?
     var recurrent: RecurrentBatchPrompt?
     var prefillEnd: Date?
@@ -71,7 +72,8 @@ extension ContinuousBatcher {
       scope: PromptCacheScope?,
       prefill: PrefillState,
       output: AsyncStream<Generation>.Continuation,
-      permit: BatchPermit?
+      permit: BatchPermit?,
+      chat: ChatHandler? = nil
     ) {
       self.permit = permit
       self.prompt = prompt
@@ -86,7 +88,9 @@ extension ContinuousBatcher {
         (context.model as? Qwen4MoEModel)?.expertStreaming
         ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
       self.output = output
-      self.handler = context.textHandler(progress: parameters.textProgress)
+      self.handler = BatchTokenHandler(
+        context, chat: chat, progress: parameters.textProgress)
+      self.reasoning = parameters.reasoningCounter
       self.stopIDs = context.generationStopIDs
     }
 
@@ -110,6 +114,7 @@ extension ContinuousBatcher {
         }
       } else {
         generated += 1
+        reasoning?.record(token)
         if capturesReply { generatedIDs.append(token) }
         previousToken = token
         switch handler.onToken(token, logProbabilities: nil, emit: emit) {
@@ -124,6 +129,8 @@ extension ContinuousBatcher {
       completion = .init(
         promptTokenCount: prompt.count,
         generationTokenCount: generated,
+        reasoningTokenCount: reasoning?.count,
+        answerTokenCount: reasoning.map { generated - $0.count },
         promptTime: ready.timeIntervalSince(start),
         generationTime: Date().timeIntervalSince(ready),
         stopReason: reason)
