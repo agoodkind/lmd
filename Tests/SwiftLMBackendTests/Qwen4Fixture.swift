@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import LMDModels
 import MLX
 import MLXLMCommon
 import MLXVLM
