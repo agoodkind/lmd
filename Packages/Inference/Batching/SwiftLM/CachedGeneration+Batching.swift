@@ -19,8 +19,11 @@ extension CachedGeneration {
     chat: ChatCompletionRequest? = nil
   ) async throws -> AsyncStream<Generation>? {
     let textOnly: Bool
+    let separate = continuous?.separateRows == true
     if let chat {
-      guard chat.allowsBatching(parameters: params), lmInput.audio == nil else { return nil }
+      guard chat.allowsBatching(parameters: params, parsesTools: separate),
+        lmInput.audio == nil
+      else { return nil }
       textOnly = lmInput.image == nil && lmInput.video == nil
     } else {
       guard config.activeDisk == nil, !params.usesHistoryPenalty else { return nil }
@@ -58,6 +61,22 @@ extension CachedGeneration {
       limit: limit,
       parameters: params,
       slot: slot,
-      scope: cacheScope)
+      scope: cacheScope,
+      decoder: separate ? batchDecoder : nil)
+  }
+
+  /// The ordinary path and the batcher share this decoder for tools and reasoning.
+  private var batchDecoder: ContinuousBatcher.ChatDecoder {
+    { [toolSpecs, enableThinking, thinkingPreOpened, params] context in
+      ObservedTokens(
+        makeChatTokenLoopHandler(
+          tokenizer: context.tokenizer,
+          configuration: context.configuration,
+          tools: toolSpecs,
+          toolCallPolicy: params.toolCallPolicy,
+          enableThinking: enableThinking,
+          thinkingPreOpened: thinkingPreOpened),
+        progress: params.textProgress)
+    }
   }
 }

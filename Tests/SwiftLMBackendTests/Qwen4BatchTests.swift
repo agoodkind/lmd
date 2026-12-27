@@ -13,11 +13,13 @@ import MLXLMCommon
 import MLXVLM
 import Nimble
 import XCTest
+import os
 
 @testable import SwiftLM
 
 final class Qwen4BatchTests: XCTestCase {
   private static let limit = 12
+  private static let penalty: Float = 0.5
   private let parameters = GenerateParameters(maxTokens: limit, temperature: 0)
   private let question = (0..<40).map { 8 + $0 * 13 % 50 }
 
@@ -35,7 +37,11 @@ final class Qwen4BatchTests: XCTestCase {
         for await _ in resume.stream { break }
       }
       let batcher = ContinuousBatcher(
-        container: container, promptCache: store, prefillSize: 8, afterStep: pause)
+        container: container,
+        promptCache: store,
+        prefillSize: 8,
+        separateRows: true,
+        afterStep: pause)
       let first = [7] + question + [7, 5]
       let second = [7] + question.reversed() + [9, 7, 5]
 
@@ -62,29 +68,136 @@ final class Qwen4BatchTests: XCTestCase {
     }
   }
 
-  func testMediaRequestsUseTheOrdinaryPath() async throws {
+  func testToolAndReasoningRequestsJoinTheBatchWithTheSameEvents() async throws {
     try await Device.withDefaultDevice(.cpu) {
       await LMDModelTypes.register()
-      let store = PromptCache()
-      let batcher = ContinuousBatcher(
-        container: try await Qwen4Fixture.container(), promptCache: store, prefillSize: 8)
-      let image = LMInput.ProcessedImage(
-        pixels: .ones([4, 24], type: Float.self), frames: [THW(1, 2, 2)])
-      let stream = try await submit([7, 62, 60, 63, 7, 5], to: batcher, store: store, image: image)
-      expect(stream == nil) == true
+      let container = try await Qwen4Fixture.container(writesToolCalls: true)
+      let ordinary = try await session(container, batched: false)
+      let batched = try await session(container, batched: true)
+      let expected = try await events(start(.tools, in: ordinary))
+      let joined = try await events(start(.tools, in: batched))
+      expect(joined) == expected
+      expect(joined.contains { $0.hasPrefix("tools: read") }) == true
+      let peak = await batched.batcher?.peakBatchSize
+      expect(peak) == 1
     }
+  }
+
+  func testOverlappingRequestTypesMatchSeparateRuns() async throws {
+    try await Device.withDefaultDevice(.cpu) {
+      await LMDModelTypes.register()
+      let container = try await Qwen4Fixture.container()
+      let kinds = Kind.allCases
+      var expected = [[String]]()
+      for kind in kinds {
+        let alone = try await session(container, batched: false)
+        expected.append(try await events(start(kind, in: alone)))
+      }
+      let shared = try await session(container, batched: true)
+      var streams = [AsyncStream<Generation>]()
+      for kind in kinds + kinds { streams.append(try await start(kind, in: shared)) }
+      for (index, stream) in streams.enumerated() {
+        let reply = await events(stream)
+        expect(reply).to(equal(expected[index % kinds.count]), description: "request \(index)")
+      }
+    }
+  }
+
+  func testCancelledReplyReleasesTheModel() async throws {
+    try await Device.withDefaultDevice(.cpu) {
+      await LMDModelTypes.register()
+      let container = try await Qwen4Fixture.container()
+      let shared = try await session(container, batched: true)
+      do {
+        let stream = try await start(.penalty, in: shared)
+        for await _ in stream { break }
+      }
+      let next = try await events(start(.text, in: shared))
+      expect(next.isEmpty) == false
+    }
+  }
+
+  func testTurnBlocksOtherModelWorkUntilItsRelease() async throws {
+    await LMDModelTypes.register()
+    let container = try await Qwen4Fixture.container()
+    let created = await container.perform { ModelTurn(container, model: $0.model) }
+    let turn = try XCTUnwrap(created)
+    let order = OSAllocatedUnfairLock(initialState: [String]())
+    await turn.beforeNextToken()()
+    let other = Task {
+      await container.perform { _ in order.withLock { $0.append("other") } }
+    }
+    order.withLock { $0.append("token") }
+    turn.release()
+    await other.value
+    expect(order.withLock { $0 }) == ["token", "other"]
+  }
+
+  private enum Kind: CaseIterable {
+    case text, tools, image, penalty
+  }
+
+  private func session(_ container: ModelContainer, batched: Bool) async throws
+    -> CompletionSession
+  {
+    let server = try MLXServer.parse(["--model", "fixture/qwen4"])
+    let store = PromptCache(maxEntries: 2)
+    return CompletionSession(
+      config: await server.serverConfig(loadedAsVision: true, mtpDrafter: nil),
+      container: container,
+      promptCache: store,
+      batcher: batched
+        ? ContinuousBatcher(
+          container: container, promptCache: store, prefillSize: 8, separateRows: true) : nil,
+      speculativeBatcher: nil,
+      coreMLPrefill: nil,
+      draft: nil,
+      numDraftTokens: 0)
+  }
+
+  private func start(_ kind: Kind, in session: CompletionSession) async throws
+    -> AsyncStream<Generation>
+  {
+    let tokens = [7] + question + (kind == .image ? [62, 60, 63] : []) + [7, 5]
+    let ids = MLXArray(tokens.map(Int32.init), [1, tokens.count])
+    let image = LMInput.ProcessedImage(
+      pixels: .ones([4, 24], type: Float.self), frames: [THW(1, 2, 2)])
+    var settings = parameters
+    if kind == .penalty { settings.frequencyPenalty = Self.penalty }
+    var request = session.generation(
+      LMInput(text: .init(tokens: ids), image: kind == .image ? image : nil),
+      tokens: tokens,
+      parameters: settings,
+      scope: await session.promptCache.scope(for: nil),
+      slot: GenerationSlot(semaphore: AsyncSemaphore(limit: 1)))
+    if kind == .tools {
+      request.toolSpecs = [["type": "function", "function": ["name": "read"]]]
+      request.enableThinking = true
+      request.thinkingPreOpened = true
+    }
+    return try await session.start(request, limit: Self.limit, allowBatching: kind == .text).0
+  }
+
+  private func events(_ stream: AsyncStream<Generation>) async -> [String] {
+    var kinds = [String: String]()
+    for await event in stream {
+      if let text = event.chunk { kinds["text", default: ""] += text }
+      if case .reasoning(let text) = event { kinds["reasoning", default: ""] += text }
+      if let call = event.toolCall { kinds["tools", default: ""] += call.function.name }
+      if let info = event.info { kinds["count"] = "\(info.generationTokenCount)" }
+    }
+    return kinds.map { "\($0.key): \($0.value)" }.sorted()
   }
 
   private func submit(
     _ tokens: [Int],
     to batcher: ContinuousBatcher,
-    store: PromptCache,
-    image: LMInput.ProcessedImage? = nil
+    store: PromptCache
   ) async throws -> AsyncStream<Generation>? {
     let ids = MLXArray(tokens.map(Int32.init), [1, tokens.count])
     return try await batcher.generate(
       tokens: tokens,
-      input: LMInput(text: .init(tokens: ids), image: image),
+      input: LMInput(text: .init(tokens: ids)),
       limit: Self.limit,
       parameters: parameters,
       slot: GenerationSlot(semaphore: AsyncSemaphore(limit: 1)),

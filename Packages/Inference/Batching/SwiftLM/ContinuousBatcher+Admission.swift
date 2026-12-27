@@ -29,6 +29,7 @@ extension ContinuousBatcher {
     let cacheStore: PromptCache
     let turbo: TurboKVPrecision?
     let continuation: AsyncStream<Generation>.Continuation
+    let decoder: ContinuousBatcher.ChatDecoder?
 
     func prepare(_ context: ModelContext) async throws -> (Row, Bool)? {
       let cache = try context.model.newCache(parameters: parameters)
@@ -46,7 +47,8 @@ extension ContinuousBatcher {
         scope: scope,
         prefill: slot.prefill,
         output: continuation,
-        permit: slot.permit)
+        permit: slot.permit,
+        chat: decoder?(context.withInlineReasoning))
       try row.storage?.throwIfFailed()
       row.indexed = indexed
       if hybrid || indexed != nil {

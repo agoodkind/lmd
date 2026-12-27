@@ -49,7 +49,8 @@ extension MLXServer {
       prefillSize: config.prefillSize,
       recurrentState: inference.stateFormat,
       attentionFormat: inference.attentionFormat,
-      turbo: config.turboKV ? config.turboKVPrecision : nil)
+      turbo: config.turboKV ? config.turboKVPrecision : nil,
+      separateRows: await container.perform { $0.model is Qwen4MoE })
   }
 
   func makeNativeMTPBatcher(container: ModelContainer, config: ServerConfig) async

@@ -20,7 +20,11 @@ private let log = AppLogger.logger(category: "ContinuousBatcher")
 // MARK: - ContinuousBatcher
 
 actor ContinuousBatcher {
+  typealias ChatDecoder = @Sendable (ModelContext) -> ChatHandler
+
   private static let maximumPrefillStep = 128
+  /// Rows run one after another without padding. They can also parse tools and reasoning.
+  let separateRows: Bool
   private let container: ModelContainer
   private let promptCache: PromptCache
   private let prefillSize: Int
@@ -40,6 +44,7 @@ actor ContinuousBatcher {
     recurrentState: RecurrentStatePrecision = .fp32,
     attentionFormat: AttentionCacheFormat? = nil,
     turbo: TurboKVPrecision? = nil,
+    separateRows: Bool = false,
     afterStep: @escaping @Sendable (Int) async -> Void = { _ in await Task.yield() }
   ) {
     self.container = container
@@ -48,6 +53,7 @@ actor ContinuousBatcher {
     self.recurrentState = recurrentState
     self.attentionFormat = attentionFormat
     self.turbo = turbo
+    self.separateRows = separateRows
     self.afterStep = afterStep
   }
 
@@ -110,7 +116,8 @@ actor ContinuousBatcher {
     limit: Int,
     parameters: GenerateParameters,
     slot: GenerationSlot,
-    scope requestScope: PromptCacheScope? = nil
+    scope requestScope: PromptCacheScope? = nil,
+    decoder: ChatDecoder? = nil
   ) async throws -> AsyncStream<Generation>? {
     log.debug("batch.requested")
     guard !tokens.isEmpty, limit > 0, input?.audio == nil,
@@ -133,7 +140,8 @@ actor ContinuousBatcher {
         requestScope: requestScope,
         cacheStore: cacheStore,
         turbo: turbo,
-        continuation: continuation
+        continuation: continuation,
+        decoder: decoder
       ).prepare(context)
     }
     guard let (row, needsDecode) = admission else { return nil }
@@ -170,13 +178,10 @@ actor ContinuousBatcher {
         continue
       }
       let cacheStore = promptCache
-      let (finished, count) = await container.perform { [turbo, prefillSize] context in
-        // Bound padding when one request starts a long prefill during another request's decode.
-        // Qwen4 vision rows run separately without padding.
-        let width =
-          context.model is Qwen4MoE
-          ? prefillSize : min(prefillSize, Self.maximumPrefillStep)
-        return await Self.advance(
+      // Bound padding when one request starts a long prefill during another request's decode.
+      let width = separateRows ? prefillSize : min(prefillSize, Self.maximumPrefillStep)
+      let (finished, count) = await container.perform { [turbo] context in
+        await Self.advance(
           pending,
           context: context,
           cacheStore: cacheStore,

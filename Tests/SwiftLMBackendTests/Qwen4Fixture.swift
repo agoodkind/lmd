@@ -39,7 +39,7 @@ enum Qwen4Fixture {
        "ngram_vocab_size_base":11,"heads_per_ngram":1}}
     """
 
-  static func container() async throws -> ModelContainer {
+  static func container(writesToolCalls: Bool = false) async throws -> ModelContainer {
     let config = metadata.replacingOccurrences(
       of: #""ple_layer_ids":[]"#, with: #""ple_layer_ids":[1]"#)
     let model = try await withRandomState(MLXRandom.RandomState(seed: seed)) {
@@ -54,7 +54,7 @@ enum Qwen4Fixture {
          "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
          "patch_size":2,"merge_size":2,"temporal_patch_size":2,"min_pixels":16,"max_pixels":16}
         """.utf8))
-    let tokenizer = TurnTokens()
+    let tokenizer = TurnTokens(writesToolCalls: writesToolCalls)
     return ModelContainer(
       context: ModelContext(
         configuration: ModelConfiguration(
@@ -68,12 +68,17 @@ enum Qwen4Fixture {
     let bosToken: String? = nil
     let eosToken: String? = nil
     let unknownToken: String? = nil
+    let writesToolCalls: Bool
 
     func convertTokenToId(_ token: String) -> Int? { token == "<|im_start|>" ? turnMarker : nil }
     func convertIdToToken(_: Int) -> String? { nil }
     func encode(text _: String, addSpecialTokens _: Bool) -> [Int] { [] }
     func decode(tokenIds: [Int], skipSpecialTokens _: Bool) -> String {
-      String(tokenIds.compactMap { Unicode.Scalar(firstScalar + $0).map(Character.init) })
+      if writesToolCalls {
+        let call = #"<tool_call>{"name":"read","arguments":{}}</tool_call>"#
+        return String(repeating: call, count: tokenIds.count)
+      }
+      return String(tokenIds.compactMap { Unicode.Scalar(firstScalar + $0).map(Character.init) })
     }
     func applyChatTemplate(
       messages _: [MLXLMCommon.Message],
