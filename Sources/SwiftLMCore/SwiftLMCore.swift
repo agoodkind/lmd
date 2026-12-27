@@ -70,15 +70,16 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     }
   }
 
-  private enum SpeculativeTarget: String, Codable, Sendable {
+  private enum ModelTarget: String, Codable, Sendable {
     case text
     case vision
   }
 
   public let prefillBackend: PrefillBackend?
   public let languageOnly: Bool
-  private var mtpTarget: SpeculativeTarget?
-  private var dflashTarget: SpeculativeTarget?
+  private var mtpTarget: ModelTarget?
+  private var dflashTarget: ModelTarget?
+  private var expertTarget: ModelTarget?
   public var adapter: String?
   public var adapterDigest: String?
   public var draftModel: String?
@@ -151,6 +152,7 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
     case languageOnly = "language_only"
     case mtpTarget = "mtp_target"
     case dflashTarget = "dflash_target"
+    case expertTarget = "expert_target"
     case adapter
     case adapterDigest = "adapter_digest"
     case draftModel = "draft_model"
@@ -200,8 +202,9 @@ public struct ChatLoadOptions: Codable, Equatable, Sendable {
       reasoningEffort: values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)
     )
     adapterDigest = try values.decodeIfPresent(String.self, forKey: .adapterDigest)
-    mtpTarget = try values.decodeIfPresent(SpeculativeTarget.self, forKey: .mtpTarget)
-    dflashTarget = try values.decodeIfPresent(SpeculativeTarget.self, forKey: .dflashTarget)
+    mtpTarget = try values.decodeIfPresent(ModelTarget.self, forKey: .mtpTarget)
+    dflashTarget = try values.decodeIfPresent(ModelTarget.self, forKey: .dflashTarget)
+    expertTarget = try values.decodeIfPresent(ModelTarget.self, forKey: .expertTarget)
   }
 }
 
@@ -248,8 +251,22 @@ extension ChatLoadOptions {
       && (promptCacheDiskMB ?? 0) == 0 && (promptCacheEntries ?? 1) == 1
   }
 
+  public mutating func resolveExpertVision(
+    for target: ModelDescriptor, compatible: (ModelDescriptor) throws -> Bool
+  ) rethrows {
+    expertTarget = nil
+    guard streamExperts, !languageOnly, target.capabilities.vision,
+      supportsExpertStreaming, try compatible(target)
+    else { return }
+    expertTarget = .vision
+  }
+
+  public var usesVisionExperts: Bool { streamExperts && !languageOnly && expertTarget == .vision }
+
+  private var disablesVision: Bool { languageOnly || (streamExperts && !usesVisionExperts) }
+
   var loadsTextOnly: Bool {
-    if languageOnly || streamExperts { return true }
+    if disablesVision { return true }
     if speculation == .mtp { return mtpTarget == .text }
     if usesDFlash { return !usesVisionDFlash }
     return draftModel != nil
@@ -381,9 +398,9 @@ extension ChatLoadOptions {
 
   public func swiftLMArguments(for modelPath: String) -> [String] {
     var arguments: [String] = []
-    if languageOnly || streamExperts {
+    if disablesVision {
       arguments.append("--no-vision")
-    } else if usesVisionMTP || usesVisionDFlash {
+    } else if usesVisionMTP || usesVisionDFlash || usesVisionExperts {
       arguments.append("--vision")
     }
     if let adapter { arguments += ["--adapter", adapter] }

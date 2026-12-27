@@ -216,9 +216,15 @@ public struct ModelLoadRequest: Codable, Sendable, Equatable {
     throws
   {
     guard options.streamExperts else { return }
-    guard !target.capabilities.vision || options.languageOnly else {
-      throw BrokerError(
-        kind: .invalidRequest, message: "Use language_only to stream experts from a vision model.")
+    if target.capabilities.vision, !options.languageOnly {
+      guard options.usesVisionExperts, options.adapter == nil, options.kvFormat == nil,
+        options.stateFormat != .bf16, options.recurrentSnapshot != .int8
+      else {
+        throw BrokerError(
+          kind: .invalidRequest,
+          message: "Use Qwen4 MoE vision safetensors with native caches and without a draft "
+            + "or adapter, or select language_only to stream text experts.")
+      }
     }
     if options.speculation == .dflash2 {
       guard options.supportsQwen4ExpertDFlash2 else {

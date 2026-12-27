@@ -84,9 +84,7 @@ extension ContinuousBatcher {
       self.prefill = prefill
       self.capturesReply = PromptCache.supportsReply(cache, allowStored: true)
       self.cache = cache
-      self.storage =
-        (context.model as? Qwen4MoEModel)?.expertStreaming
-        ?? (context.model as? MLXLLM.Qwen35Model)?.expertStreaming
+      self.storage = (context.model as? any CheckedExpertModel)?.expertStreaming
       self.output = output
       self.handler = BatchTokenHandler(
         context, chat: chat, progress: parameters.textProgress)

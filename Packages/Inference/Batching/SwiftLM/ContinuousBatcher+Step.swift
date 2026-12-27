@@ -157,7 +157,7 @@ extension ContinuousBatcher {
   ) -> [MLXArray] {
     let lengths = inputs.map(\.count)
     guard let width = lengths.max(), let first = caches.first else { return [] }
-    if let indexed = model as? Qwen4MoEModel {
+    if let indexed = model.streamedVisionDecoder ?? (model as? Qwen4MoEModel) {
       return evaluateIndexed(indexed, inputs: inputs, caches: caches)
     }
     if let qwen = model as? Qwen4MoE {

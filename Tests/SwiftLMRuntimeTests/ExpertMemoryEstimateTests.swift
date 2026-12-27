@@ -228,6 +228,33 @@ final class ExpertMemoryEstimateTests: XCTestCase {
     expect(restored.memoryEstimate?.expertStreaming?.workspaceBytes) == 200
   }
 
+  func testStreamedQwen4ReservesImageWorkspaceForEachRequest() throws {
+    let vision = """
+      "vision_config":{"patch_size":8,"spatial_merge_size":2,"temporal_patch_size":2,
+        "hidden_size":16,"intermediate_size":32,"num_heads":2,"out_hidden_size":16},
+      "text_config":
+      """
+    let base = try XCTUnwrap(String(data: ChatMemoryFixtures.hybrid, encoding: .utf8))
+    let data = Data(base.replacingOccurrences(of: #""text_config":"#, with: vision).utf8)
+    let model = ModelDescriptor(
+      id: "qwen", displayName: "qwen", path: "/qwen", capabilities: .init(vision: true))
+    for slots in [1, 2] {
+      var options = ChatLoadOptions(streamExperts: true, parallel: slots)
+      options.resolveExpertVision(for: model) { _ in true }
+      let streamed = try ChatMemoryEstimate.estimateStreaming(
+        metadata: data, modelBytes: 1_000, contextLength: 16, options: options
+      ) { try self.storage() }
+      // Each prompt can contain 64 RGB patches of two 8 by 8 frames each.
+      let pixels: Int64 = 64 * 3 * 2 * 8 * 8 * 4
+      expect(streamed.prefillBytes) > Int64(slots) * pixels
+      expect(streamed.modelBytes) == 100
+      let snapshots = try XCTUnwrap(streamed.promptSnapshotBytes)
+      let history = try XCTUnwrap(streamed.historySnapshotBytes)
+      let total = streamed.cacheBytes + snapshots + history + streamed.prefillBytes
+      expect(streamed.totalBytes) == total + 100 + 100 + 200
+    }
+  }
+
   func testStreamingRequiresAValidLayoutAndContextBudget() throws {
     let options = ChatLoadOptions(streamExperts: true)
     expect(

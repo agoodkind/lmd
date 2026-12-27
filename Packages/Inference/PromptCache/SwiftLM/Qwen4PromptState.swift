@@ -17,6 +17,20 @@ import MLXVLM
 
 private let log = AppLogger.logger(category: "Qwen4PromptState")
 
+extension LanguageModel {
+  /// Only text requests can reuse a Qwen4 prompt without the image position offsets.
+  var streamedVisionDecoder: Qwen4MoEModel? {
+    guard let vision = self as? Qwen4MoEVisionModel, vision.expertStreaming != nil else {
+      return nil
+    }
+    return vision.language
+  }
+
+  var usesQwen4VisionTurns: Bool {
+    self is Qwen4MoE || streamedVisionDecoder != nil
+  }
+}
+
 func configureAttentionCache(
   _ format: AttentionCacheFormat, model: any LanguageModel, dflash: Bool = false
 ) throws {
@@ -46,6 +60,8 @@ func configureAttentionCache(
       "Every attention layer must support \(format.rawValue) without a rotating window.")
   }
 }
+
+// MARK: - Qwen4PromptState
 
 /// Qwen4 indexes attention with a second cache. A fresh CacheList
 /// cannot infer child sizes from its empty arrays, so restore each child directly.

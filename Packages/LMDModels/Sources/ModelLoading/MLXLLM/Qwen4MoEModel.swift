@@ -52,7 +52,18 @@ public final class Qwen4MoEModel: Module, LLMModel, KVCacheDimensionProvider {
   }
 
   public static func create(_ data: Data) throws -> Qwen4MoEModel {
-    Qwen4MoEModel(try Qwen4MoEConfiguration.decode(data, using: .json5()))
+    try create(data, streamingFrom: nil)
+  }
+
+  public static func create(_ data: Data, streamingFrom directory: URL?) throws -> Qwen4MoEModel {
+    guard let directory else {
+      return Qwen4MoEModel(try Qwen4MoEConfiguration.decode(data, using: .json5()))
+    }
+    let layout = try ExpertLayout(directory: directory, data: data)
+    guard case .qwen4(let config) = layout.target else {
+      throw ModelFactoryError.invalidConfiguration("Select Qwen4 MoE expert weights.")
+    }
+    return Qwen4MoEModel(config, streaming: Qwen4ExpertStreaming(layout: layout))
   }
 
   init(_ config: Qwen4MoEConfiguration, streaming: Qwen4ExpertStreaming? = nil) {

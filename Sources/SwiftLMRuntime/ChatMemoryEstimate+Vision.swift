@@ -172,6 +172,14 @@ extension ChatMemoryEstimate {
 
   static let batchedVisionFamilies = ["qwen2_5_vl": "qwen2", "qwen3_vl": "qwen3"]
 
+  public static func supportsExpertVision(_ model: ModelDescriptor) throws -> Bool {
+    guard !model.path.lowercased().hasSuffix(".gguf"),
+      try ModelCatalog.hasSafetensors(in: model.path)
+    else { return false }
+    let family = try JSONDecoder().decode(VisionFamily.self, from: configuration(model))
+    return family.modelType == "qwen4_moe"
+  }
+
   public static func supportsCompressedVision(_ model: ModelDescriptor) throws -> Bool {
     guard !model.path.lowercased().hasSuffix(".gguf") else { return false }
     let family = try JSONDecoder().decode(VisionFamily.self, from: configuration(model))
@@ -210,7 +218,7 @@ extension ChatMemoryEstimate {
       || batchedVisionFamilies[root.modelType] != nil
   }
 
-  private static func visionWeightPadding(model: ModelDescriptor) throws -> Int64? {
+  static func visionWeightPadding(model: ModelDescriptor) throws -> Int64? {
     let directory = URL(fileURLWithPath: model.path, isDirectory: true)
     let sizes = try safetensorSizes(in: directory)
     guard !sizes.isEmpty else { return nil }

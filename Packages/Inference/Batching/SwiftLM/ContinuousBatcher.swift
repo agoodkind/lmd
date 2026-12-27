@@ -74,7 +74,7 @@ actor ContinuousBatcher {
       else { return false }
       guard
         context.model is Qwen2Model || context.model is Qwen3Model
-          || hybrid || indexed || context.model is Qwen4MoE
+          || hybrid || indexed || context.model.usesQwen4VisionTurns
           || context.model is LlamaModel || context.model is any BatchedVisionDecoder
       else { return false }
       if let qwen = context.model as? Qwen25VL, qwen.config.textConfiguration.ropeTraditional {

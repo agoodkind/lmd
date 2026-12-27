@@ -9,6 +9,8 @@
 import Foundation
 import LMDModels
 import MLX
+import MLXInferenceCore
+import MLXLLM
 import MLXLMCommon
 import MLXVLM
 import Nimble
@@ -217,6 +219,109 @@ final class Qwen4BatchTests: XCTestCase {
         model: context.model,
         parameters: parameters)
       return context.tokenizer.decode(tokenIds: Array(AnyIterator { iterator.next() }))
+    }
+  }
+}
+
+// MARK: - Qwen4BatchTests
+
+extension Qwen4BatchTests {
+  private func loadedSession(_ directory: URL, streaming: Bool) async throws -> CompletionSession {
+    let arguments = ["--model", directory.path, "--parallel", "2", "--prompt-cache-entries", "2"]
+    let server = try MLXServer.parse(streaming ? arguments + ["--stream-experts"] : arguments)
+    let configuration = ModelConfiguration(directory: directory)
+    let architecture = try await ModelArchitectureProbe.inspect(configuration: configuration)
+    let vision = try server.checkpointVision(for: architecture, gguf: false)
+    expect(vision) == true
+    let tokenizer = Qwen4Fixture.TurnTokens(writesToolCalls: false)
+    let resolved = configuration.resolved(modelDirectory: directory, tokenizerDirectory: directory)
+    let context =
+      if streaming {
+        try await Qwen4MoEVisionModel.loadStreaming(configuration: resolved, using: tokenizer)
+      } else {
+        try await VLMModelFactory.shared._load(configuration: resolved, tokenizerLoader: tokenizer)
+      }
+    let container = ModelContainer(context: context)
+    let experts = try await server.checkedExperts(in: container, gguf: nil)
+    let config = await server.serverConfig(
+      loadedAsVision: vision, mtpDrafter: nil, experts: experts, target: container)
+    let store = PromptCache(maxEntries: 2)
+    let batchVision = try await server.supportsVisionBatching(container, loadedAsVision: vision)
+    let batcher = await server.makeContinuousBatcher(
+      container: container,
+      promptCache: store,
+      config: config,
+      batchVision: batchVision,
+      audioEnabled: false)
+    return CompletionSession(
+      config: config,
+      container: container,
+      promptCache: store,
+      batcher: batcher,
+      speculativeBatcher: nil,
+      coreMLPrefill: nil,
+      draft: nil,
+      numDraftTokens: 0)
+  }
+
+  private func checkpoint() async throws -> URL {
+    await LMDModelTypes.register()
+    let directory = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    try await Qwen4Fixture.writeCheckpoint(to: directory)
+    return directory
+  }
+
+  func testStreamedVisionReportsTruncatedExpertsBeforeAnswering() async throws {
+    try await Device.withDefaultDevice(.cpu) {
+      let directory = try await checkpoint()
+      let streamed = try await loadedSession(directory, streaming: true)
+      let file = directory.appending(component: Qwen4Fixture.expertShard)
+      let shard = try FileHandle(forWritingTo: file)
+      try shard.truncate(atOffset: 0)
+      try shard.close()
+      do {
+        try await streamed.container.perform { context in
+          let image = LMInput.ProcessedImage(
+            pixels: .ones([4, 24], type: Float.self), frames: [THW(1, 2, 2)])
+          let input = LMInput(text: .init(tokens: MLXArray([1, 62, 60, 63, 2])), image: image)
+          _ = try context.model.prepare(
+            input,
+            cache: context.model.newCache(parameters: nil),
+            state: nil,
+            prefill: PrefillParameters())
+        }
+        XCTFail("Qwen4 accepted an incomplete expert weight.")
+      } catch {
+        guard case Qwen4ExpertError.truncated(let name) = error else { throw error }
+        expect(name).to(contain(".mlp.switch_mlp."))
+      }
+    }
+  }
+
+  func testStreamedVisionMatchesResidentImageAndTextReplies() async throws {
+    try await Device.withDefaultDevice(.cpu) {
+      let directory = try await checkpoint()
+      let resident = try await loadedSession(directory, streaming: false)
+      let referenceImage = try await events(start(.image, in: resident))
+      let referenceText = try await events(start(.text, in: resident))
+      expect(referenceImage.contains { $0.hasPrefix("text: ") }) == true
+      expect(referenceText.contains { $0.hasPrefix("text: ") }) == true
+
+      let streamed = try await loadedSession(directory, streaming: true)
+      let storage = try XCTUnwrap(streamed.config.experts)
+      expect(storage.metrics().readCount) == 0
+      let image = try await start(.image, in: streamed)
+      let text = try await start(.text, in: streamed)
+      let actualImage = await events(image)
+      let actualText = await events(text)
+      try storage.throwIfFailed()
+      expect(storage.metrics().bytesRead) > 0
+      expect(actualImage) == referenceImage
+      expect(actualText) == referenceText
+      let peak = await streamed.batcher?.peakBatchSize
+      expect(peak) == 1
     }
   }
 }

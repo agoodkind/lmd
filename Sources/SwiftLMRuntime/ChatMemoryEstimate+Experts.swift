@@ -112,7 +112,7 @@ extension ChatMemoryEstimate {
       }
       return try StreamingWeights(
         experts: ExpertStorage(Qwen4ExpertStreaming.inspect(directory: directory)),
-        padding: nil,
+        padding: options.usesVisionExperts ? visionWeightPadding(model: model) : nil,
         float32: false)
     }
   }
@@ -163,7 +163,7 @@ extension ChatMemoryEstimate {
     let padding: Int64?
     let float32: Bool
 
-    func concurrent(_ metadata: Data, bytes: Int64, length: Int, options: ChatLoadOptions) throws
+    func ordinary(_ metadata: Data, bytes: Int64, length: Int, options: ChatLoadOptions) throws
       -> ChatMemoryEstimate
     {
       try estimateOrdinary(
@@ -172,7 +172,8 @@ extension ChatMemoryEstimate {
         contextLength: length,
         gguf: nil,
         options: options,
-        allocatorPaddingBytes: padding
+        allocatorPaddingBytes: padding,
+        vision: options.usesVisionExperts
       ).includingExperts(experts)
     }
   }
@@ -237,8 +238,8 @@ extension ChatMemoryEstimate {
       experts.streamedBytes > 0, experts.streamedBytes < modelBytes,
       experts.cacheLimitBytes > 0, experts.workspaceBytes > 0
     else { throw EstimationError.invalid("Check the expert layout and streaming options.") }
-    if (options.parallel ?? 1) > 1 {
-      return try storage.concurrent(metadata, bytes: modelBytes, length: length, options: options)
+    if (options.parallel ?? 1) > 1 || options.usesVisionExperts {
+      return try storage.ordinary(metadata, bytes: modelBytes, length: length, options: options)
     }
     let unknown = target.unknownPrecision
     // Budget FP32 activations when the checkpoint does not declare its activation precision.

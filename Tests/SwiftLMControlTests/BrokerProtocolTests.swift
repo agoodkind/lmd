@@ -308,13 +308,17 @@ extension BrokerProtocolTests {
     let fileConfig = try resolve(options, for: gguf)
     let flags = ["--no-vision", "--stream-experts"]
     expect(fileConfig.chat?.swiftLMArguments(for: gguf.path)) == flags
+    let directory = try draftDirectory(["qwen"]).appendingPathComponent("qwen")
+    let metadata = directory.appendingPathComponent("config.json")
     let vision = ModelDescriptor(
-      id: "vision",
-      displayName: "vision",
-      path: "/vision",
-      sizeBytes: 128,
-      capabilities: ModelCapabilities(text: true, vision: true, video: true))
+      id: "qwen", displayName: "qwen", path: directory.path, capabilities: .init(vision: true))
+    try Data(#"{"model_type":"qwen3_5_moe"}"#.utf8).write(to: metadata)
     expect(try resolve(options, for: vision)).to(throwError())
+    try Data(#"{"model_type":"qwen4_moe"}"#.utf8).write(to: metadata)
+    let data = try JSONEncoder().encode(resolve(options, for: vision))
+    let host = try decoder.decode(ModelLoadConfig.self, from: data)
+    expect(vision.loaded(with: host.chat).capabilities) == vision.capabilities
+    expect(host.chat?.swiftLMArguments(for: vision.path)) == ["--vision", "--stream-experts"]
     let language = ChatLoadOptions(languageOnly: true, streamExperts: true)
     let text = try resolve(language, for: vision)
     expect(text.chat?.swiftLMArguments(for: vision.path)) == ["--no-vision", "--stream-experts"]

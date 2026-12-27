@@ -39,6 +39,36 @@ enum Qwen4Fixture {
        "ngram_vocab_size_base":11,"heads_per_ngram":1}}
     """
 
+  private static let processor = Data(
+    """
+    {"processor_class":"Qwen4VLProcessor","image_processor_type":"Qwen2VLImageProcessorFast",
+     "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
+     "patch_size":2,"merge_size":2,"temporal_patch_size":2,"min_pixels":16,"max_pixels":16}
+    """.utf8)
+
+  static let expertShard = "model-experts.safetensors"
+
+  static func writeCheckpoint(to directory: URL) async throws {
+    let model = try await withRandomState(MLXRandom.RandomState(seed: seed)) {
+      try await VLMTypeRegistry.shared.createModel(
+        configuration: Data(metadata.utf8), modelType: "qwen4_moe")
+    }
+    var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+    let patch = "vision_tower.patch_embed.proj.weight"
+    guard let projection = weights[patch] else {
+      throw VLMError.processing("The Qwen4 fixture lacks the image projection.")
+    }
+    // Converted Qwen4 checkpoints flatten image patches with channels first.
+    weights[patch] = projection.movedAxis(source: -1, destination: 1).reshaped(
+      projection.dim(0), -1)
+    try Data(metadata.utf8).write(to: directory.appending(component: "config.json"))
+    try processor.write(to: directory.appending(component: "preprocessor_config.json"))
+    let experts = weights.filter { $0.key.contains(".mlp.switch_mlp.") }
+    for key in experts.keys { weights.removeValue(forKey: key) }
+    try MLX.save(arrays: experts, url: directory.appending(component: expertShard))
+    try MLX.save(arrays: weights, url: directory.appending(component: "model.safetensors"))
+  }
+
   static func container(writesToolCalls: Bool = false) async throws -> ModelContainer {
     let config = metadata.replacingOccurrences(
       of: #""ple_layer_ids":[]"#, with: #""ple_layer_ids":[1]"#)
@@ -46,14 +76,7 @@ enum Qwen4Fixture {
       try await VLMTypeRegistry.shared.createModel(
         configuration: Data(config.utf8), modelType: "qwen4_moe")
     }
-    let settings = try JSONDecoder().decode(
-      Qwen3VLProcessorConfiguration.self,
-      from: Data(
-        """
-        {"image_processor_type":"Qwen2VLImageProcessorFast",
-         "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
-         "patch_size":2,"merge_size":2,"temporal_patch_size":2,"min_pixels":16,"max_pixels":16}
-        """.utf8))
+    let settings = try JSONDecoder().decode(Qwen3VLProcessorConfiguration.self, from: processor)
     let tokenizer = TurnTokens(writesToolCalls: writesToolCalls)
     return ModelContainer(
       context: ModelContext(
@@ -64,13 +87,22 @@ enum Qwen4Fixture {
         tokenizer: tokenizer))
   }
 
-  private struct TurnTokens: MLXLMCommon.Tokenizer {
+  struct TurnTokens: MLXLMCommon.Tokenizer, TokenizerLoader {
     let bosToken: String? = nil
     let eosToken: String? = nil
     let unknownToken: String? = nil
     let writesToolCalls: Bool
 
-    func convertTokenToId(_ token: String) -> Int? { token == "<|im_start|>" ? turnMarker : nil }
+    private static let firstMediaToken = 60
+    private static let media = [
+      "<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>",
+    ]
+
+    func load(from _: URL) -> any MLXLMCommon.Tokenizer { self }
+    func convertTokenToId(_ token: String) -> Int? {
+      if token == "<|im_start|>" { return turnMarker }
+      return Self.media.firstIndex(of: token).map { Self.firstMediaToken + $0 }
+    }
     func convertIdToToken(_: Int) -> String? { nil }
     func encode(text _: String, addSpecialTokens _: Bool) -> [Int] { [] }
     func decode(tokenIds: [Int], skipSpecialTokens _: Bool) -> String {

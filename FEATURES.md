@@ -200,7 +200,7 @@ The [native inference work tracker](Documentation/Plans/NativeInference.md#work-
 | GGUF prediction heads | **WIP** |
 | Local MLX text model conversion to affine, MXFP4, MXFP8 or NVFP4 weights | **WIP** |
 | Quantized checkpoint quality comparisons | **WIP** |
-| SSD expert streaming for stacked Qwen4 MoE safetensors | **WIP** |
+| SSD expert streaming for text and vision with stacked Qwen4 MoE safetensors | **WIP** |
 | Qwen4 MoE DFlash2 with concurrent expert streaming, compressed attention and disk snapshots | **WIP** |
 | Candidate trees with streamed Qwen4 MoE experts and a DFlash2 selector | **WIP** |
 | Bounded expert cache for Qwen4 and Qwen3.5 MoE GGUF files and split checkpoints | **WIP** |

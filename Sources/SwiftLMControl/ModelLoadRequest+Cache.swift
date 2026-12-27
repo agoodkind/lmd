@@ -61,6 +61,12 @@ extension ModelLoadRequest {
     guard var chat else { return nil }
     try chat.resolveMTPVision(for: target, hasSafetensors: ModelCatalog.hasSafetensors)
     do {
+      try chat.resolveExpertVision(for: target, compatible: ChatMemoryEstimate.supportsExpertVision)
+    } catch {
+      throw BrokerError(
+        kind: .invalidRequest, message: "Cannot inspect the expert streaming target. \(error)")
+    }
+    do {
       try chat.resolveDFlashVision(for: target, compatible: ChatMemoryEstimate.supportsDFlashVision)
     } catch {
       throw BrokerError(
@@ -315,7 +321,7 @@ extension ModelLoadRequest {
         options.speculation == nil || options.speculation == .dflash2 || pairedSnapshots,
         options.draftModel == nil || options.speculation == .dflash2 || pairedSnapshots,
         options.prefillBackend == nil || options.prefillBackend == .mlx,
-        !target.capabilities.vision || options.languageOnly || options.streamExperts
+        !target.capabilities.vision || options.languageOnly
           || options.speculation == .dflash2
       else {
         throw BrokerError(

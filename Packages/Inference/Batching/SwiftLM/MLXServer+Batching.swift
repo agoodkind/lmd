@@ -50,7 +50,7 @@ extension MLXServer {
       recurrentState: inference.stateFormat,
       attentionFormat: inference.attentionFormat,
       turbo: config.turboKV ? config.turboKVPrecision : nil,
-      separateRows: await container.perform { $0.model is Qwen4MoE })
+      separateRows: await container.perform { $0.model.usesQwen4VisionTurns })
   }
 
   func makeNativeMTPBatcher(container: ModelContainer, config: ServerConfig) async
