@@ -16,9 +16,10 @@ Build the selected configuration with `make build CONFIG=Debug` or `make build C
 
 - `--scratch <directory>`: folder for run folders and the child `TMPDIR`, default `/Volumes/Scratch/tmp`.
 - `--memory-watch-seconds <seconds>`: memory watch limit for the run and for each suite, default 7,200.
-- `--checkpoints <manifest path>`: checkpoint store manifest that `trained-embeddings` requires.
+- `--checkpoints <manifest path>`: checkpoint store manifest that trained suites require.
 - `--reserve-gib <GiB>`: memory that must remain available after each trained checkpoint load, default 20.
 - `trained-embeddings`: compares three downloaded BF16 embedding checkpoints with FP32 CPU references.
+- `trained-rerankers` checks document order and `top_n` scores with ModernBERT and XLM-RoBERTa.
 
 The harness copies the selected build into a private run directory under `--scratch`. It records the hashes of those copies and generates the fixtures in the same workspace. Choose a volume where macOS allows launchd to read the launch files, start the broker and write its error log.
 

@@ -38,6 +38,8 @@ struct InferenceBroker: Sendable {
 
   var home: URL { work.appendingPathComponent("home", isDirectory: true) }
   var catalog: URL { home.appendingPathComponent(".lmstudio/models", isDirectory: true) }
+  // launchd cannot open standard error on a removable volume.
+  var standardError: URL { URL.libraryDirectory.appending(path: "Logs/\(label).stderr") }
   var domain: String { "gui/\(getuid())" }
   var controlService: String { "io.goodkind.lmd.control.test.\(identity)" }
   var hostService: String { "io.goodkind.lmd.host.test.\(identity)" }
@@ -175,7 +177,7 @@ struct InferenceBroker: Sendable {
       "LMD_SERVE_PATH": server.path, "LMD_CONFIG_PATH": config.path,
       "OTEL_EXPORTER_OTLP_ENDPOINT": "", "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
       "OTEL_METRIC_EXPORT_INTERVAL": "2000",
-      "STDERR_LOG": work.appendingPathComponent("broker.log").path,
+      "STDERR_LOG": standardError.path,
     ]
     for (key, value) in values {
       template = template.replacingOccurrences(of: "{{\(key)}}", with: Self.xml(value))

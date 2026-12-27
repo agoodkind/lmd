@@ -13,7 +13,6 @@ import MLXLMCommon
 private let log = AppLogger.logger(category: "InferenceTrainedEmbeddings")
 
 enum InferenceTrainedEmbeddings {
-  static let suite = "trained-embeddings"
   static let repos = [
     "mlx-community/embeddinggemma-2-bf16",
     "mlx-community/LFM2.5-Embedding-350M-bf16",
@@ -33,70 +32,6 @@ enum InferenceTrainedEmbeddings {
     repo.replacingOccurrences(of: "/", with: "--")
   }
 
-  static func run(
-    context: InferenceContext,
-    checkpoints: [InferenceCheckpoint],
-    references: URL,
-    reserveBytes: Int64
-  ) async throws {
-    let catalog = try await context.request("/v1/models", label: "trained-catalog").dList("data")
-    let checker = InferenceEmbeddingChecks.Checks(context: context)
-    var checks = InferenceChecks()
-    for checkpoint in checkpoints {
-      try await checks.attempt(checkpoint.repo) {
-        let admission = try await admit(checkpoint, context: context, reserveBytes: reserveBytes)
-        let record = context.evidence.appending(
-          component: "admission-\(slug(checkpoint.repo)).json")
-        try admission.save(to: record)
-        if let limit = admission.blockingLimit {
-          throw InferenceFailure(
-            "Skipped \(checkpoint.repo) at the \(limit.rawValue) limit. See \(record.path).")
-        }
-        try discover(checkpoint.repo, in: catalog)
-        try await withInferenceModel(checkpoint.repo) {
-          try await verify(checkpoint, checker: checker, references: references)
-        } unload: {
-          _ = try await context.request(
-            "/api/v1/models/unload",
-            label: "\(slug(checkpoint.repo))-unload",
-            body: .object(["model": .string(checkpoint.repo)]))
-        }
-      }
-    }
-    try checks.finish(at: context.evidence.appending(component: "trained-embedding-checks.json"))
-    log.notice("inference.trained_embeddings_verified")
-  }
-
-  static func admit(
-    _ checkpoint: InferenceCheckpoint, context: InferenceContext, reserveBytes: Int64
-  ) async throws -> InferenceAdmission {
-    let present = exists(checkpoint)
-    var estimate: Int64?
-    if present {
-      let body: JSONValue = .object([
-        "model": .string(checkpoint.repo), "estimate_only": .bool(true),
-      ])
-      let reply = try await context.request(
-        "/api/v1/models/load", label: "\(slug(checkpoint.repo))-estimate", body: body)
-      estimate = Int64(try reply.dInt("reservation_bytes"))
-    }
-    let memory = InferenceAdmission.MemoryReading(
-      availableBytes: try InferenceProcess.availableMemory(),
-      pressureLevel: try InferenceProcess.memoryPressure())
-    return InferenceAdmission.decide(
-      checkpoint: checkpoint,
-      pathExists: present,
-      estimateBytes: estimate,
-      memory: memory,
-      reserveBytes: reserveBytes)
-  }
-
-  private static func discover(_ repo: String, in catalog: [JSONValue]) throws {
-    guard let row = try catalog.first(where: { try $0.dString("id") == repo }),
-      try row.dString("kind") == "embedding"
-    else { throw InferenceFailure("The broker catalog does not list \(repo) as an embedding.") }
-  }
-
   struct Report: Encodable {
     let model: String
     let revision: String
@@ -112,9 +47,10 @@ enum InferenceTrainedEmbeddings {
     let promptTokens: [Int]
     let referencePromptTokens: [Int]
     let failures: [String]
+    var controls: [String: Double] = [:]
 
     enum CodingKeys: String, CodingKey {
-      case model, revision, quantization, width, failures
+      case model, revision, quantization, width, failures, controls
       case maximumNormError = "maximum_norm_error"
       case normalizationTolerance = "normalization_tolerance"
       case batchSingleMaximumDifference = "batch_single_maximum_difference"
@@ -129,10 +65,12 @@ enum InferenceTrainedEmbeddings {
 
   private struct Reference: Decodable {
     let vectors: [[Double]]
+    let batchVectors: [[Double]]
     let promptTokens: [Int]
 
     enum CodingKeys: String, CodingKey {
       case vectors
+      case batchVectors = "batch_vectors"
       case promptTokens = "prompt_tokens"
     }
   }
@@ -142,7 +80,7 @@ enum InferenceTrainedEmbeddings {
     let promptTokens: Int
   }
 
-  private static func verify(
+  static func verify(
     _ checkpoint: InferenceCheckpoint,
     checker: InferenceEmbeddingChecks.Checks,
     references: URL
@@ -168,8 +106,10 @@ enum InferenceTrainedEmbeddings {
         "Row widths \(widths.sorted()) differ from the configured width \(width) for \(checkpoint.repo)."
       )
     }
-    let report = try measure(
+    var report = try measure(
       checkpoint, width: width, batched: batched, singles: singles, reference: reference)
+    report.controls = try comparisons(
+      file: file, reference: reference, served: served)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let destination = checker.context.evidence.appending(component: "trained-\(label).json")
@@ -180,6 +120,45 @@ enum InferenceTrainedEmbeddings {
     guard report.failures.isEmpty else {
       throw InferenceFailure(report.failures.joined(separator: " "))
     }
+  }
+
+  private static func comparisons(
+    file: URL, reference: Reference, served: [[Double]]
+  ) throws -> [String: Double] {
+    func load(_ suffix: String) throws -> Reference {
+      let path = file.deletingPathExtension().appendingPathExtension(suffix + ".json")
+      let rows = try JSONDecoder().decode(Reference.self, from: Data(contentsOf: path))
+      guard rows.promptTokens == reference.promptTokens else {
+        throw InferenceFailure("Token counts differ in \(path.lastPathComponent).")
+      }
+      return rows
+    }
+
+    func difference(_ left: [[Double]], _ right: [[Double]]) throws -> Double {
+      guard left.count == right.count, !left.isEmpty else {
+        throw InferenceFailure("Embedding controls have inconsistent row counts.")
+      }
+      var maximum = 0.0
+      for (first, second) in zip(left, right) {
+        maximum = max(maximum, try InferenceQuality.maximumAbsoluteDifference(first, second))
+      }
+      return maximum
+    }
+
+    let cpu16 = try load("cpu-bfloat16")
+    let gpu16 = try load("gpu-bfloat16")
+    let gpu32 = try load("gpu-float32")
+    return [
+      "cpu_fp32_batch_vs_single": try difference(reference.batchVectors, reference.vectors),
+      "cpu_bf16_batch_vs_single": try difference(cpu16.batchVectors, cpu16.vectors),
+      "gpu_fp32_batch_vs_single": try difference(gpu32.batchVectors, gpu32.vectors),
+      "gpu_bf16_batch_vs_single": try difference(gpu16.batchVectors, gpu16.vectors),
+      "cpu_bf16_vs_fp32": try difference(cpu16.vectors, reference.vectors),
+      "gpu_bf16_vs_fp32": try difference(gpu16.vectors, gpu32.vectors),
+      "fp32_cpu_vs_gpu": try difference(reference.vectors, gpu32.vectors),
+      "bf16_cpu_vs_gpu": try difference(cpu16.vectors, gpu16.vectors),
+      "broker_vs_gpu_bf16": try difference(served, gpu16.batchVectors + gpu16.vectors),
+    ]
   }
 
   private static func embed(
