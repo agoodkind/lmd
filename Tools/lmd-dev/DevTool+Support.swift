@@ -115,6 +115,12 @@ extension DevTool {
 // MARK: - Process execution
 
 extension DevTool {
+  func executableOnPath(_ name: String, in settings: [String: String]) -> String? {
+    settings["PATH"]?.split(separator: ":")
+      .map { "\($0)/\(name)" }
+      .first(where: fileManager.isExecutableFile(atPath:))
+  }
+
   @discardableResult
   func runPassthrough(
     _ executable: String,
@@ -213,13 +219,13 @@ extension DevTool {
     }
 
     try process.run()
-    process.waitUntilExit()
 
     var output = ""
     if captureOutput {
       let data = pipe.fileHandleForReading.readDataToEndOfFile()
       output = String(data: data, encoding: .utf8) ?? ""
     }
+    process.waitUntilExit()
 
     if process.terminationStatus != 0 {
       if captureOutput, !output.isEmpty {

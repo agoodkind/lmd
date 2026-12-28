@@ -1,0 +1,3 @@
+// The build reads shell settings first. Uncomment local overrides as needed.
+// DEVELOPMENT_TEAM =
+// CODE_SIGN_IDENTITY =

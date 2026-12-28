@@ -232,12 +232,6 @@ extension DevTool {
     buildDirectory(configuration: configuration).appendingPathComponent("swiftlm")
   }
 
-  private func swiftLMEnvironment(in swiftLMDirectory: URL) -> [String: String] {
-    let mlxSwiftPath = swiftLMDirectory.appendingPathComponent("mlx-swift").path
-    return mergedProcessEnvironment(
-      mergedCxxPrefixMapEnvironment(base: [:], mapping: "\(mlxSwiftPath)=/^mlx-swift"))
-  }
-
   /// Ask SwiftPM through swift-mk for the Release directory so the path matches
   /// the build system and flags `compileSwiftLMBinary` uses.
   private func swiftLMReleaseDirectory(_ swiftLMDirectory: URL) throws -> URL {
@@ -248,7 +242,7 @@ extension DevTool {
         "--configuration", "Release",
         "--product", swiftLMBinaryName,
       ],
-      environment: swiftLMEnvironment(in: swiftLMDirectory))
+      environment: swiftPackageEnvironment())
     let path = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !path.isEmpty else {
       throw ToolError.failure("swift build --show-bin-path returned no path for SwiftLM")
@@ -286,7 +280,7 @@ extension DevTool {
         "--configuration", "Release",
         "--product", swiftLMBinaryName,
       ],
-      environment: swiftLMEnvironment(in: swiftLMDirectory))
+      environment: swiftPackageEnvironment())
   }
 
   // Preparing new SwiftLM sources replaces the entire package, including its build directory.

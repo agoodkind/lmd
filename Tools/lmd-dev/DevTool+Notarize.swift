@@ -101,18 +101,7 @@ extension DevTool {
       let signing = try localSigningConfig()
       notarizeEnvironment["NOTARY_PROFILE"] = try signing.required("NOTARY_PROFILE")
     }
-    guard let swiftMk = swiftMkBinaryPath() else {
-      throw ToolError.failure("notarize: swift-mk binary not found; run make swift-mk-bin")
-    }
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: swiftMk)
-    process.arguments = ["notarize", zipPath.path]
-    process.environment = notarizeEnvironment
-    try process.run()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else {
-      throw ToolError.failure("notarize: swift-mk notarize failed for \(zipPath.path)")
-    }
+    try runSwiftMk(["notarize", zipPath.path], environment: notarizeEnvironment)
     if case .ci = mode {
       try appendGitHubOutput(name: "artifact", value: zipPath.path)
     }
