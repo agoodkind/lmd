@@ -5,11 +5,6 @@ TUIQA/
 .swiftpm/
 xcuserdata/
 DerivedData/
-Derived/
-LMD.xcodeproj/
-LMD.xcworkspace/
-lmd.xcodeproj/
-lmd.xcworkspace/
 Packages/LMDGGUF/LMDGGUF.xcodeproj/
 Packages/LMDModels/LMDModels.xcodeproj/
 Packages/LMDWeights/LMDWeights.xcodeproj/
@@ -21,9 +16,15 @@ Tuist/.build/
 config/signing.env
 Products/
 
-# swift-mk scratch (fetched modules, built binary, logs)
-.make/
-
 # Editors (personal / machine-specific)
 .vscode/
-.config/mise/conf.d/swift-mk.toml
+
+# Local build products and configuration
+/.make/
+/.build/
+/.derived-data/
+/Config/local.xcconfig
+/.config/mise/conf.d/swift-mk.toml
+/*.xcworkspace
+/*.xcodeproj
+/Derived/

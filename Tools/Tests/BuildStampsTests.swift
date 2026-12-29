@@ -13,6 +13,28 @@ import XCTest
 @testable import lmd_dev
 
 final class BuildStampsTests: XCTestCase {
+  func testDirectBuildRequiresMake() async throws {
+    let tool = try DevTool()
+    do {
+      try await tool.run(arguments: ["build"])
+      XCTFail("lmd-dev accepted a direct build.")
+    } catch ToolError.usage(let message) {
+      expect(message).to(contain("make build"))
+    }
+  }
+
+  func testMLXBuildPreservesRemoteCacheAndPrefixMaps() throws {
+    let tool = try DevTool()
+    let socket = "SWIFT_MK_CAS_REMOTE_SERVICE_PATH"
+    let maps = "SWIFT_MK_SWIFTPM_CXX_PREFIX_MAPS"
+    let settings = tool.swiftPackageEnvironment(extra: [
+      socket: "/tmp/cache.sock", maps: "/existing=/^existing",
+    ])
+    expect(settings[socket]) == "/tmp/cache.sock"
+    expect(settings[maps])
+      == "\(tool.patchedSwiftLM.path)/mlx-swift=/^mlx-swift\n/existing=/^existing"
+  }
+
   private func workspace(_ tool: DevTool) throws -> URL {
     let root = try tool.temporaryDirectory(prefix: "shader-cache")
     addTeardownBlock { try FileManager.default.removeItem(at: root) }

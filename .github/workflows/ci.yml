@@ -15,6 +15,7 @@ permissions:
   # cannot hold a permission the caller withheld.
   checks: write
   statuses: write
+  id-token: write
 
 jobs:
   # The caller job id is the middle segment of every reusable-workflow status
@@ -22,20 +23,13 @@ jobs:
   swift:
     uses: agoodkind/swift-makefile/.github/workflows/_ci.yml@main
     with:
-      # Run CI on stacked pull requests from bottom to top.
-      wait-for-downstack: true
       brew-packages: ccache cmake
       setup-target: preflight
       # Use the same tag for Verify and the signed dry run to test the cached CLI.
-      make-args: "CONFIG=Release SWIFT_MK_DEV_DIR=.swift-makefile RELEASE_TAG=dry-run"
+      make-args: "CONFIG=Release RELEASE_TAG=dry-run"
       # Import the Developer ID certificate once so lmd-dev ci-release signs
       # the CLI binaries and MLX bundle during the release dry run.
       import-signing-cert: true
-      # The identity and team come from repository variables, so rotating a
-      # certificate or moving teams is one settings edit rather than a commit in
-      # every repository. Each certificate keeps its own variable because a
-      # release signs Developer ID while an unregistered CI runner signs Apple
-      # Distribution, and one shared slot for both was a defect once already.
       signing-identity-name: ${{ vars.APPLE_DEVELOPER_ID_IDENTITY }}
       apple-team-id: ${{ vars.APPLE_TEAM_ID }}
       # Run the signed release stages inside Verify on the machine whose ccache
@@ -54,5 +48,4 @@ jobs:
         Products/.swiftlm-built-sha
         Derived
         Products/Build
-        .swift-makefile/swiftcheck/.build
     secrets: inherit
