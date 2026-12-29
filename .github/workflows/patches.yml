@@ -78,7 +78,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: agoodkind/lmd
-          ref: d0d9b2d61e164c53446c8d90df13c6806a8e2103
+          ref: cb6417f9618b8fc925ff6ee6eeafe2a27cfa7b2f
           path: lmd/validation-tools
           persist-credentials: false
 

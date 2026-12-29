@@ -48,8 +48,6 @@ endif
 # Periphery needs fresh Swift index records for cross-module imports.
 PERIPHERY_ARGS ?= scan --config .make/periphery.yml --strict -- $(LMD_MAINTENANCE_SWIFTPM_ARGS) -Xswiftc -Xfrontend -Xswiftc -no-cache-compile-job
 
-SWIFT_MK_BASE_URL := https://raw.githubusercontent.com/agoodkind/swift-makefile/agoodkind/engine-in-binary
-SWIFT_MK_RELEASE_TAG := 26.12.29-pre.202612290005+4612d52
 include bootstrap.mk
 
 preflight clean: $(PATCH_STAMP)
